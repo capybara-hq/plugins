@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-browser
 
+## 0.1.0-rc.22
+
+### Patch Changes
+
+- 3eaf13b: Add browser console and request logs, viewport and location emulation, drag and form actions, PDF export, browser permission controls, and loopback-only scripts and site data tools.
+
 ## 0.1.0-rc.21
 
 ### Patch Changes
