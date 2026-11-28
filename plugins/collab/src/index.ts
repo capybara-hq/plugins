@@ -29,7 +29,7 @@ import { registerUiActions } from "./ui/actions.js";
  */
 export default defineExtension({
   name: "collab",
-  version: "0.1.0-rc.3",
+  version: "0.1.0-rc.4",
   sdk: "^0.1.0-rc.89",
   provides: [TRIGGER_SOURCE_EXTENSION_POINT],
   ui: [
