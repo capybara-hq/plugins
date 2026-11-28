@@ -271,6 +271,7 @@ describe("board", () => {
           statusName: { zh: "待处理", en: "Open" },
           statusCategory: "todo",
           agent: PRESET_AGENT,
+          awaitingMe: false,
         },
       ],
       total: 1,

@@ -53,6 +53,11 @@ export interface NotFound {
 
 export type ProjectRole = "owner" | "member" | "guest";
 export type StatusCategory = "backlog" | "todo" | "in_progress" | "review" | "done" | "canceled";
+/**
+ * What the executing agent is doing: the plugin's own record (`items.agent_state`), kept in step
+ * with the kernel by the `run.lifecycle` observer. `working`: the newest conversation of the
+ * executing pair (agent and responsible person) has a queued or running run.
+ */
 export type AgentState = "working" | "waiting" | "idle" | "declined";
 export type LinkKind = "blocks" | "relates" | "duplicates";
 export type DecisionKind = "question" | "gate";
@@ -107,6 +112,23 @@ export interface StatusInfo {
   defaultAssignment: DefaultAssignmentRule | null;
 }
 
+/**
+ * Done / total of a set of items: `total` leaves canceled items out, `done` counts the items in a
+ * done-category status.
+ */
+export interface Progress {
+  done: number;
+  total: number;
+}
+
+/** A face of a member stack: a person, or an agent working in the project. */
+export interface MemberFace {
+  kind: "person" | "agent";
+  id: string;
+  name: string;
+  avatar: AvatarValue;
+}
+
 /** A short reference to another item. */
 export interface ItemRef {
   id: string;
@@ -140,6 +162,30 @@ export interface ProjectRow {
   owner: PersonRef;
   /** Items not in a done / canceled status. */
   openItems: number;
+  /** All the project's items (see {@link Progress}). */
+  progress: Progress;
+  /** Open items per item type: every type of the project, in type order (counts may be 0). */
+  openByType: TypeCount[];
+  /**
+   * Open decisions of the project's items that wait on the viewer: gate requests they confirm and
+   * questions addressed to them.
+   */
+  awaitingMe: number;
+  /**
+   * The member stack: up to {@link PROJECT_FACES_PER_KIND} people (the owner first, then by join
+   * order), then up to as many agents (agents executing open items first, then members' default
+   * agents). `memberCount` has the full numbers.
+   */
+  members: MemberFace[];
+  memberCount: { people: number; agents: number };
+  /** The latest activity in the project (an item change or history entry; else its creation). */
+  updatedAt: string;
+}
+/** Items of one item type. */
+export interface TypeCount {
+  type: string;
+  name: LocalText;
+  count: number;
 }
 
 /** Filters the board and the table share; all optional, combined with AND. */
@@ -173,6 +219,11 @@ export interface ProjectBoardResult {
   truncated: boolean;
   /** The viewer may create and move items (owner or member, and the project is not archived). */
   canEdit: boolean;
+  /**
+   * Items matching the filter per item type key (every type, for the type scope); not capped by
+   * {@link BOARD_MAX_CARDS}.
+   */
+  typeCounts: Record<string, number>;
 }
 export interface BoardColumn extends StatusInfo {
   /**
@@ -184,6 +235,8 @@ export interface BoardColumn extends StatusInfo {
 export interface BoardCard {
   id: string;
   key: string;
+  /** The item type key. */
+  type: string;
   title: string;
   statusKey: string;
   priority: Priority;
@@ -192,11 +245,15 @@ export interface BoardCard {
   responsible: PersonRef | null;
   agent: AgentRef | null;
   agentState: AgentState | null;
+  /** The executing agent has a run going (`agentState` is `working`, see {@link AgentState}). */
+  running: boolean;
   parentKey: string | null;
   /** Open decisions of the item (questions and gate requests). */
   openDecisions: number;
   /** The status an open gate request waits to move it to, if any. */
   pendingGate: string | null;
+  /** One of the item's open decisions waits on the viewer (a gate to confirm, a question). */
+  awaitingMe: boolean;
   updatedAt: string;
 }
 
@@ -236,6 +293,10 @@ export interface ItemRow {
   responsible: PersonRef | null;
   agent: AgentRef | null;
   agentState: AgentState | null;
+  /** The executing agent has a run going (`agentState` is `working`, see {@link AgentState}). */
+  running: boolean;
+  /** One of the item's open decisions waits on the viewer. */
+  awaitingMe: boolean;
   updatedAt: string;
   createdAt: string;
 }
@@ -253,6 +314,10 @@ export interface ItemDetailResult {
   statuses: StatusInfo[];
   parent: ItemRef | null;
   children: ItemRef[];
+  /** All the children (not only the ones listed), see {@link Progress}. */
+  childProgress: Progress;
+  /** The tab counts: everything the item has, not only what this result lists. */
+  counts: ItemCounts;
   links: ItemLinkRow[];
   artifacts: ArtifactRow[];
   /** Newest first: open ones, then up to 20 closed ones. */
@@ -261,6 +326,15 @@ export interface ItemDetailResult {
   watching: boolean;
   /** Some decisions, children, links or artifacts were left out (size budget). */
   truncated?: boolean;
+}
+export interface ItemCounts {
+  /** History entries (`item.activity`). */
+  activity: number;
+  artifacts: number;
+  /** Decisions in every state. */
+  decisions: number;
+  /** Conversations serving the item (`item.conversations`); null when the kernel could not say. */
+  conversations: number | null;
 }
 export interface ItemDetail {
   id: string;
@@ -278,6 +352,8 @@ export interface ItemDetail {
   agent: AgentRef | null;
   agentState: AgentState | null;
   agentStateAt: string | null;
+  /** The executing agent has a run going (`agentState` is `working`, see {@link AgentState}). */
+  running: boolean;
   /** The conversation the agent last worked in (a link target), if known. */
   agentConversationId: string | null;
   closedAt: string | null;
@@ -683,6 +759,8 @@ export interface ActionMap {
 }
 export type ActionId = keyof ActionMap;
 
+/** People (and as many agents) a project row's member stack lists at most. */
+export const PROJECT_FACES_PER_KIND = 5;
 /** The most cards `project.board` returns. */
 export const BOARD_MAX_CARDS = 500;
 /** The largest `project.items` page. */

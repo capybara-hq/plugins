@@ -11,6 +11,7 @@ import type {
   CollabDatabase,
   Decision,
   Item,
+  ItemType,
   Project,
   ProjectRole,
   Status,
@@ -37,17 +38,21 @@ import {
   type ItemRow,
   type ItemSortField,
   type ItemTypeInfo,
+  type MemberFace,
   type MemberRow,
   type NotFound,
   type PeopleSearchResult,
   type PersonRef,
+  PROJECT_FACES_PER_KIND,
   type Priority,
+  type Progress,
   type ProjectBoardResult,
   type ProjectHeader,
   type ProjectItemsResult,
   type ProjectSettingsResult,
   type ProjectsListResult,
   type StatusInfo,
+  type TypeCount,
 } from "./contract.js";
 import { Directory } from "./people.js";
 
@@ -247,25 +252,81 @@ async function workflowsOf(
     list.push(status);
     statuses.set(type_key, list);
   }
-  // Seeded types keep their seed order (one transaction: equal created_at), the rest by key.
+  return { types: sortTypes(typeRows).map(typeInfo), statuses };
+}
+
+type TypeRow = Pick<ItemType, "key" | "name_zh" | "name_en" | "icon" | "created_at">;
+
+/**
+ * Item types in type order: seeded types keep their seed order (one transaction: equal
+ * created_at), the rest by key.
+ */
+function sortTypes<T extends TypeRow>(rows: T[]): T[] {
   const seedOrder = (key: string) => {
     const i = DEFAULT_TYPES.findIndex((t) => t.key === key);
     return i === -1 ? DEFAULT_TYPES.length : i;
   };
-  typeRows.sort(
+  return [...rows].sort(
     (a, b) =>
       a.created_at.getTime() - b.created_at.getTime() ||
       seedOrder(a.key) - seedOrder(b.key) ||
       a.key.localeCompare(b.key),
   );
-  return {
-    types: typeRows.map((t) => ({
-      key: t.key,
-      name: { zh: t.name_zh, en: t.name_en },
-      icon: t.icon,
-    })),
-    statuses,
-  };
+}
+
+function typeInfo(t: TypeRow): ItemTypeInfo {
+  return { key: t.key, name: { zh: t.name_zh, en: t.name_en }, icon: t.icon };
+}
+
+/**
+ * Done / total per group of items (`project_id` or `parent_id`), in one aggregate: an item's
+ * category is its status's in its type's workflow (canceled ones leave the total).
+ */
+async function progressBy(
+  db: CollabDb,
+  orgId: string,
+  by: "project_id" | "parent_id",
+  ids: string[],
+): Promise<Map<string, Progress>> {
+  const out = new Map<string, Progress>();
+  if (ids.length === 0) return out;
+  const rows = await db
+    .selectFrom("items as i")
+    .leftJoin("item_types as t", (j) =>
+      j
+        .onRef("t.org_id", "=", "i.org_id")
+        .onRef("t.project_id", "=", "i.project_id")
+        .onRef("t.key", "=", "i.type"),
+    )
+    .leftJoin("statuses as s", (j) =>
+      j
+        .onRef("s.org_id", "=", "i.org_id")
+        .onRef("s.workflow_id", "=", "t.workflow_id")
+        .onRef("s.key", "=", "i.status_key"),
+    )
+    .select(`i.${by} as group_id`)
+    .select([
+      sql<string>`count(*) FILTER (WHERE s.category IS DISTINCT FROM 'canceled')`.as("total"),
+      sql<string>`count(*) FILTER (WHERE s.category = 'done')`.as("done"),
+    ])
+    .where("i.org_id", "=", orgId)
+    .where(`i.${by}`, "in", ids)
+    .groupBy(`i.${by}`)
+    .execute();
+  for (const r of rows) {
+    if (r.group_id) out.set(r.group_id, { done: Number(r.done), total: Number(r.total) });
+  }
+  return out;
+}
+
+/** The SQL test "this open decision waits on the viewer" (its addressee or one of its recipients). */
+function waitsOn(viewer: string) {
+  return sql<SqlBool>`(d.addressee_account_id = ${viewer} OR ${viewer} = ANY(d.addressees))`;
+}
+
+/** Whether an item's executing agent has a run going (the recorded run state, see `AgentState`). */
+function isRunning(item: Pick<Item, "executing_agent_id" | "agent_state">): boolean {
+  return item.executing_agent_id !== null && item.agent_state === "working";
 }
 
 function statusInfo(s: Status): StatusInfo {
@@ -347,25 +408,38 @@ function filterConds(eb: ItemsEb, f: ItemFilter, viewer: string): Expression<Sql
   return conds;
 }
 
-/** Open decisions per item and the target of an open gate request, for a set of items. */
+interface OpenDecisionStats {
+  count: number;
+  gate: string | null;
+  /** One of them waits on the viewer. */
+  mine: boolean;
+}
+
+/**
+ * Open decisions per item, the target of an open gate request and whether one waits on the
+ * viewer, for a set of items.
+ */
 async function openDecisionStats(
   db: CollabDb,
   orgId: string,
+  viewer: string,
   itemIds: string[],
-): Promise<Map<string, { count: number; gate: string | null }>> {
-  const stats = new Map<string, { count: number; gate: string | null }>();
+): Promise<Map<string, OpenDecisionStats>> {
+  const stats = new Map<string, OpenDecisionStats>();
   if (itemIds.length === 0) return stats;
   const rows = await db
-    .selectFrom("decisions")
-    .select(["item_id", "kind", "gate_target"])
-    .where("org_id", "=", orgId)
-    .where("state", "=", "open")
-    .where("item_id", "in", itemIds)
+    .selectFrom("decisions as d")
+    .select(["d.item_id", "d.kind", "d.gate_target"])
+    .select(waitsOn(viewer).as("mine"))
+    .where("d.org_id", "=", orgId)
+    .where("d.state", "=", "open")
+    .where("d.item_id", "in", itemIds)
     .execute();
   for (const r of rows) {
-    const s = stats.get(r.item_id) ?? { count: 0, gate: null };
+    const s = stats.get(r.item_id) ?? { count: 0, gate: null, mine: false };
     s.count += 1;
     if (r.kind === "gate" && r.gate_target) s.gate = r.gate_target;
+    if (r.mine) s.mine = true;
     stats.set(r.item_id, s);
   }
   return stats;
@@ -437,26 +511,34 @@ async function projectsList(deps: QueryDeps, call: QueryCall): Promise<ProjectsL
     )
     .selectAll("p")
     .select("m.role")
-    .select((eb) =>
-      eb
-        .selectFrom("items")
-        .select((e) => e.fn.countAll<string>().as("n"))
-        .whereRef("items.project_id", "=", "p.id")
-        .where("items.org_id", "=", call.orgId)
-        .where("items.closed_at", "is", null)
-        .as("open_items"),
-    )
     .where("p.org_id", "=", call.orgId)
     .where("m.account_id", "=", call.accountId)
     .orderBy("p.archived")
     .orderBy("p.name")
     .execute();
+  const ids = rows.map((r) => r.id);
+  const facts = await projectFacts(db, call.orgId, call.accountId, ids);
   const dir = new Directory(deps.ctx, call.orgId);
-  await dir.load(rows.map((r) => r.owner_account_id));
-  const projects: ProjectsListResult["projects"] = [];
-  const truncated = fill(
-    new Budget(),
-    rows.map((r) => ({
+  // Only the faces shown are named: one people read, one usable-agents read per person.
+  const faces = new Map(
+    rows.map((r) => [r.id, shownFaces(r.owner_account_id, facts.members.get(r.id))]),
+  );
+  await dir.load([
+    ...rows.map((r) => r.owner_account_id),
+    ...[...faces.values()].flatMap((f) => f.people),
+  ]);
+  const agentOwners = [...faces.values()].flatMap((f) => f.agents.map(([acc]) => acc));
+  await dir.prefetchAgents(agentOwners);
+  const all: ProjectsListResult["projects"] = [];
+  for (const r of rows) {
+    const shown = faces.get(r.id) ?? { people: [], agents: [], peopleCount: 0, agentCount: 0 };
+    const members: MemberFace[] = shown.people.map((id) => ({ kind: "person", ...dir.person(id) }));
+    for (const [acc, agentId] of shown.agents) {
+      const a = await dir.agent(acc, agentId);
+      if (a) members.push({ kind: "agent", ...a });
+    }
+    const latest = facts.latest.get(r.id);
+    all.push({
       id: r.id,
       key: r.key,
       name: r.name,
@@ -464,11 +546,154 @@ async function projectsList(deps: QueryDeps, call: QueryCall): Promise<ProjectsL
       archived: r.archived,
       role: r.role,
       owner: dir.person(r.owner_account_id),
-      openItems: Number(r.open_items ?? 0),
-    })),
-    projects,
-  );
+      openItems: facts.openItems.get(r.id) ?? 0,
+      progress: facts.progress.get(r.id) ?? { done: 0, total: 0 },
+      openByType: facts.openByType.get(r.id) ?? [],
+      awaitingMe: facts.awaitingMe.get(r.id) ?? 0,
+      members,
+      memberCount: { people: shown.peopleCount, agents: shown.agentCount },
+      updatedAt: isoOf(latest && latest > r.created_at ? latest : r.created_at),
+    });
+  }
+  const projects: ProjectsListResult["projects"] = [];
+  const truncated = fill(new Budget(), all, projects);
   return { projects, canCreate: call.role !== "guest", truncated };
+}
+
+/** A project's people and the agents working in it, as {@link projectFacts} reads them. */
+interface ProjectMembers {
+  /** Account ids in join order. */
+  people: string[];
+  /** [the person whose agent it is, agent id]: executing agents of open items, then default agents. */
+  agents: [string | null, string][];
+}
+
+/** The member stack of a project row: who is named, and how many there are of each. */
+function shownFaces(owner: string, m: ProjectMembers | undefined) {
+  const people = [owner, ...(m?.people ?? []).filter((id) => id !== owner)];
+  const seen = new Set<string>();
+  const agents: [string | null, string][] = [];
+  for (const pair of m?.agents ?? []) {
+    if (seen.has(pair[1])) continue;
+    seen.add(pair[1]);
+    agents.push(pair);
+  }
+  return {
+    people: people.slice(0, PROJECT_FACES_PER_KIND),
+    agents: agents.slice(0, PROJECT_FACES_PER_KIND),
+    peopleCount: people.length,
+    agentCount: agents.length,
+  };
+}
+
+/**
+ * What the projects list shows of each project beyond its own row, each fact one aggregate over
+ * all the projects (no query per project).
+ */
+async function projectFacts(db: CollabDb, orgId: string, viewer: string, ids: string[]) {
+  const progress = await progressBy(db, orgId, "project_id", ids);
+  const openByType = new Map<string, TypeCount[]>();
+  const openItems = new Map<string, number>();
+  const awaitingMe = new Map<string, number>();
+  const latest = new Map<string, Date>();
+  const members = new Map<string, ProjectMembers>();
+  const facts = { progress, openByType, openItems, awaitingMe, latest, members };
+  if (ids.length === 0) return facts;
+  const typeRows = await db
+    .selectFrom("item_types")
+    .select(["project_id", "key", "name_zh", "name_en", "icon", "created_at"])
+    .where("org_id", "=", orgId)
+    .where("project_id", "in", ids)
+    .execute();
+  const openRows = await db
+    .selectFrom("items")
+    .select(["project_id", "type", (eb) => eb.fn.countAll<string>().as("n")])
+    .where("org_id", "=", orgId)
+    .where("project_id", "in", ids)
+    .where("closed_at", "is", null)
+    .groupBy(["project_id", "type"])
+    .execute();
+  const open = new Map(openRows.map((r) => [`${r.project_id}/${r.type}`, Number(r.n)]));
+  for (const r of openRows) {
+    openItems.set(r.project_id, (openItems.get(r.project_id) ?? 0) + Number(r.n));
+  }
+  for (const t of sortTypes(typeRows)) {
+    const list = openByType.get(t.project_id) ?? [];
+    list.push({
+      type: t.key,
+      name: { zh: t.name_zh, en: t.name_en },
+      count: open.get(`${t.project_id}/${t.key}`) ?? 0,
+    });
+    openByType.set(t.project_id, list);
+  }
+  const waiting = await db
+    .selectFrom("decisions as d")
+    .innerJoin("items as i", (j) =>
+      j.onRef("i.id", "=", "d.item_id").onRef("i.org_id", "=", "d.org_id"),
+    )
+    .select(["i.project_id", (eb) => eb.fn.countAll<string>().as("n")])
+    .where("d.org_id", "=", orgId)
+    .where("d.state", "=", "open")
+    .where(waitsOn(viewer))
+    .where("i.project_id", "in", ids)
+    .groupBy("i.project_id")
+    .execute();
+  for (const r of waiting) awaitingMe.set(r.project_id, Number(r.n));
+  // The newest item change or history entry (each item's newest entry is one index lookup).
+  const changed = await db
+    .selectFrom("items as i")
+    .select((eb) => {
+      const newestEntry = eb
+        .selectFrom("activity as a")
+        .select((e) => e.fn.max("a.created_at").as("at"))
+        .whereRef("a.item_id", "=", "i.id")
+        .whereRef("a.org_id", "=", "i.org_id");
+      return ["i.project_id", sql<Date>`max(greatest(i.updated_at, (${newestEntry})))`.as("at")];
+    })
+    .where("i.org_id", "=", orgId)
+    .where("i.project_id", "in", ids)
+    .groupBy("i.project_id")
+    .execute();
+  for (const r of changed) if (r.at) latest.set(r.project_id, new Date(r.at));
+  const memberRows = await db
+    .selectFrom("project_members")
+    .select(["project_id", "account_id", "default_agent_id"])
+    .where("org_id", "=", orgId)
+    .where("project_id", "in", ids)
+    .orderBy("project_id")
+    .orderBy("created_at")
+    .orderBy("account_id")
+    .execute();
+  const executing = await db
+    .selectFrom("items")
+    .select(["project_id", "responsible_account_id", "executing_agent_id"])
+    .select((eb) => eb.fn.max("updated_at").as("at"))
+    .where("org_id", "=", orgId)
+    .where("project_id", "in", ids)
+    .where("closed_at", "is", null)
+    .where("executing_agent_id", "is not", null)
+    .groupBy(["project_id", "responsible_account_id", "executing_agent_id"])
+    .orderBy("at", "desc")
+    .execute();
+  const entry = (id: string) => {
+    let m = members.get(id);
+    if (!m) {
+      m = { people: [], agents: [] };
+      members.set(id, m);
+    }
+    return m;
+  };
+  for (const r of executing) {
+    if (r.executing_agent_id) {
+      entry(r.project_id).agents.push([r.responsible_account_id, r.executing_agent_id]);
+    }
+  }
+  for (const r of memberRows) {
+    const m = entry(r.project_id);
+    m.people.push(r.account_id);
+    if (r.default_agent_id) m.agents.push([r.account_id, r.default_agent_id]);
+  }
+  return facts;
 }
 
 async function projectBoard(
@@ -513,8 +738,20 @@ async function projectBoard(
   const stats = await openDecisionStats(
     db,
     call.orgId,
+    call.accountId,
     items.map((i) => i.id),
   );
+  // The type scope's counts: the same filter, every type.
+  const perType = await db
+    .selectFrom("items")
+    .select(["type", (eb) => eb.fn.countAll<string>().as("n")])
+    .where("org_id", "=", call.orgId)
+    .where("project_id", "=", project.id)
+    .where((eb) => eb.and(filterConds(eb, filter, call.accountId)))
+    .groupBy("type")
+    .execute();
+  const typeCounts: Record<string, number> = Object.fromEntries(types.map((t) => [t.key, 0]));
+  for (const r of perType) typeCounts[r.type] = Number(r.n);
   const dir = new Directory(deps.ctx, call.orgId);
   await dir.load([project.owner_account_id, ...items.map((i) => i.responsible_account_id)]);
   await dir.prefetchAgents(items.map((i) => i.responsible_account_id));
@@ -523,6 +760,7 @@ async function projectBoard(
     all.push({
       id: i.id,
       key: `${project.key}-${i.number}`,
+      type: i.type,
       title: i.title,
       statusKey: i.status_key,
       priority: i.priority as Priority,
@@ -531,9 +769,11 @@ async function projectBoard(
       responsible: dir.personOrNull(i.responsible_account_id),
       agent: await dir.agent(i.responsible_account_id, i.executing_agent_id),
       agentState: i.agent_state,
+      running: isRunning(i),
       parentKey: i.parent_id ? (parentKey.get(i.parent_id) ?? null) : null,
       openDecisions: stats.get(i.id)?.count ?? 0,
       pendingGate: stats.get(i.id)?.gate ?? null,
+      awaitingMe: stats.get(i.id)?.mine ?? false,
       updatedAt: isoOf(i.updated_at),
     });
   }
@@ -542,6 +782,7 @@ async function projectBoard(
     types,
     type,
     columns: columns.map((s) => ({ ...statusInfo(s), locked: s.gate !== null })),
+    typeCounts,
   };
   const budget = new Budget();
   budget.take(head);
@@ -605,6 +846,12 @@ async function projectItems(
     .offset((page - 1) * pageSize)
     .execute();
   const { types, statuses } = await workflowsOf(db, call.orgId, project.id);
+  const stats = await openDecisionStats(
+    db,
+    call.orgId,
+    call.accountId,
+    rows.map((i) => i.id),
+  );
   const dir = new Directory(deps.ctx, call.orgId);
   await dir.load([project.owner_account_id, ...rows.map((i) => i.responsible_account_id)]);
   await dir.prefetchAgents(rows.map((i) => i.responsible_account_id));
@@ -625,6 +872,8 @@ async function projectItems(
       responsible: dir.personOrNull(i.responsible_account_id),
       agent: await dir.agent(i.responsible_account_id, i.executing_agent_id),
       agentState: i.agent_state,
+      running: isRunning(i),
+      awaitingMe: stats.get(i.id)?.mine ?? false,
       updatedAt: isoOf(i.updated_at),
       createdAt: isoOf(i.created_at),
     });
@@ -737,6 +986,38 @@ async function itemDetail(
     .orderBy("created_at", "desc")
     .limit(CLOSED_DECISIONS)
     .execute();
+  const childProgress = (await progressBy(db, call.orgId, "parent_id", [item.id])).get(item.id) ?? {
+    done: 0,
+    total: 0,
+  };
+  const counted = await db
+    .selectNoFrom((eb) => [
+      eb
+        .selectFrom("activity")
+        .select((e) => e.fn.countAll<string>().as("n"))
+        .where("org_id", "=", call.orgId)
+        .where("item_id", "=", item.id)
+        .as("activity"),
+      eb
+        .selectFrom("artifacts")
+        .select((e) => e.fn.countAll<string>().as("n"))
+        .where("org_id", "=", call.orgId)
+        .where("item_id", "=", item.id)
+        .as("artifacts"),
+      eb
+        .selectFrom("decisions")
+        .select((e) => e.fn.countAll<string>().as("n"))
+        .where("org_id", "=", call.orgId)
+        .where("item_id", "=", item.id)
+        .as("decisions"),
+    ])
+    .executeTakeFirstOrThrow();
+  const counts = {
+    activity: Number(counted.activity ?? 0),
+    artifacts: Number(counted.artifacts ?? 0),
+    decisions: Number(counted.decisions ?? 0),
+    conversations: await conversationCount(deps, call.orgId, item.id),
+  };
   const dir = new Directory(deps.ctx, call.orgId);
   await dir.load([
     project.owner_account_id,
@@ -778,6 +1059,7 @@ async function itemDetail(
       agent: await dir.agent(item.responsible_account_id, item.executing_agent_id),
       agentState: item.agent_state,
       agentStateAt: iso(item.agent_state_at),
+      running: isRunning(item),
       agentConversationId: item.agent_conversation_id,
       closedAt: iso(item.closed_at),
       createdAt: isoOf(item.created_at),
@@ -786,6 +1068,8 @@ async function itemDetail(
     type,
     statuses: (statuses.get(item.type) ?? []).map(statusInfo),
     parent: parent ? itemRef(parent, project.key, statuses) : null,
+    childProgress,
+    counts,
     canEdit: role !== "guest" && !project.archived,
     watching: await isWatching(db, call.orgId, item.id, call.accountId),
   };
@@ -817,6 +1101,24 @@ async function itemDetail(
   truncated = fill(budget, links, kept.links) || truncated;
   truncated = fill(budget, artifacts, kept.artifacts) || truncated;
   return { ...head, ...kept, decisions, truncated };
+}
+
+/** How many conversations serve the item (null when the kernel read fails: the page still shows). */
+async function conversationCount(
+  deps: QueryDeps,
+  orgId: string,
+  itemId: string,
+): Promise<number | null> {
+  try {
+    const list = await deps.ctx.conversations.bySubject({
+      orgId,
+      subject: { kind: "item", id: itemId },
+    });
+    return list.length;
+  } catch (err) {
+    deps.ctx.log.warn("collab could not count an item's conversations", { orgId, err });
+    return null;
+  }
 }
 
 /** Account and agent ids an activity entry's detail names (assignment pairs, addressees). */

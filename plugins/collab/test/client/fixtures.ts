@@ -68,6 +68,7 @@ export function card(over: Partial<BoardCard> = {}): BoardCard {
   return {
     id: "22222222-2222-4222-8222-222222222222",
     key: "APP-1",
+    type: "task",
     title: "Write the login page",
     statusKey: "open",
     priority: 3,
@@ -76,9 +77,11 @@ export function card(over: Partial<BoardCard> = {}): BoardCard {
     responsible: MIA,
     agent: MIA_AGENT,
     agentState: "working",
+    running: true,
     parentKey: null,
     openDecisions: 0,
     pendingGate: null,
+    awaitingMe: false,
     updatedAt: "2026-11-28T08:00:00.000Z",
     ...over,
   };
@@ -93,6 +96,7 @@ export function boardResult(over: Partial<ProjectBoardResult> = {}): ProjectBoar
     cards: [card()],
     truncated: false,
     canEdit: true,
+    typeCounts: { task: 1, bug: 0 },
     ...over,
   };
 }
@@ -109,6 +113,18 @@ export const PROJECTS_LIST: ProjectsListResult = {
       role: "owner",
       owner: MIA,
       openItems: 3,
+      progress: { done: 2, total: 5 },
+      openByType: [
+        { type: "task", name: { zh: "任务", en: "Task" }, count: 3 },
+        { type: "bug", name: { zh: "缺陷", en: "Bug" }, count: 0 },
+      ],
+      awaitingMe: 1,
+      members: [
+        { kind: "person", ...MIA },
+        { kind: "agent", ...MIA_AGENT },
+      ],
+      memberCount: { people: 1, agents: 1 },
+      updatedAt: "2026-11-28T08:00:00.000Z",
     },
   ],
 };
@@ -155,6 +171,7 @@ export function detailResult(): ItemDetailResult {
       agent: MIA_AGENT,
       agentState: "working",
       agentStateAt: null,
+      running: true,
       agentConversationId: null,
       closedAt: null,
       createdAt: "2026-11-27T08:00:00.000Z",
@@ -164,6 +181,8 @@ export function detailResult(): ItemDetailResult {
     statuses: STATUSES,
     parent: null,
     children: [],
+    childProgress: { done: 0, total: 0 },
+    counts: { activity: 3, artifacts: 0, decisions: 1, conversations: 1 },
     links: [],
     artifacts: [],
     decisions: [decision()],
