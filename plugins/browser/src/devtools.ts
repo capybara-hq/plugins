@@ -205,7 +205,7 @@ const EVALUATE: ToolSpec = {
   name: "browser_evaluate",
   title: "Run page script",
   description:
-    "Run JavaScript in the active loopback page and return the result and its console messages. Use it to inspect or change local app state. Use browser_snapshot to read the accessibility tree.",
+    "Run JavaScript in the active page and return the result and its console messages. Use it to inspect or change app state. Sites outside loopback require site approval. Use browser_snapshot for the accessibility tree.",
   inputSchema: {
     type: "object",
     properties: {
@@ -240,9 +240,9 @@ const ORIGIN = {
 
 const STORAGE: ToolSpec = {
   name: "browser_storage",
-  title: "Manage local site data",
+  title: "Manage browser site data",
   description:
-    "List or clear cookies, local storage and session storage for a loopback site. Use it to inspect saved site state or reset a local test session. Clearing cookies affects the site's shared browser profile.",
+    "List or clear cookies, local storage and session storage. Use it to inspect saved state or reset a session. Sites outside loopback must be the active page and require site approval. Clearing cookies affects the shared browser profile.",
   inputSchema: {
     type: "object",
     properties: {
@@ -322,7 +322,7 @@ const PERMISSIONS: ToolSpec = {
   name: "browser_permissions",
   title: "Manage browser permissions",
   description:
-    "List, grant or revoke supported web permissions for a site, or set the conversation's emulated location. Use it to test permission flows with fake media and the browser clipboard. Grants apply device-wide until the browser restarts.",
+    "List, grant or revoke supported web permissions for a site, or set the conversation's emulated location. Use it to test permission flows with fake media and the browser clipboard. Grants apply device-wide until the browser restarts. Clipboard read on a site outside loopback requires site approval.",
   inputSchema: {
     type: "object",
     properties: {

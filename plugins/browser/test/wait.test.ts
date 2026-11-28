@@ -60,7 +60,14 @@ function fake(answer: (req: ToolRequest) => ToolReply | Error) {
       },
       async request(_call, req) {
         const body = JSON.parse(new TextDecoder().decode(req.body)) as ToolRequest;
-        const { conversationId, rootConversationId, loopbackPorts: _l, ...op } = body;
+        const {
+          conversationId,
+          rootConversationId,
+          loopbackPorts: _l,
+          siteGrants: _g,
+          siteAccess: _a,
+          ...op
+        } = body;
         sent.push({
           op: op as ToolOp,
           conversationId,
@@ -74,6 +81,10 @@ function fake(answer: (req: ToolRequest) => ToolReply | Error) {
         return new TextEncoder().encode(JSON.stringify(a));
       },
       reportBlockedHosts() {},
+      requestSiteAccess() {},
+      async siteGrants() {
+        return [];
+      },
       async loopbackPorts() {
         return [];
       },

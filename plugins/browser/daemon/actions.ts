@@ -41,12 +41,15 @@ import { fillForm } from "./devtools-form.js";
 import { PageLogs } from "./devtools-logs.js";
 import { printPdf } from "./devtools-pdf.js";
 import {
-  activeOrigin,
-  evaluateLoopback,
+  activeSiteDocument,
+  evaluateSite,
   geolocationFrom,
   parseOrigin,
+  type RegisterSiteGrant,
+  requireSiteAccess,
   SiteAccessRefusal,
-  storageLoopback,
+  type SiteGrantLease,
+  storageSite,
 } from "./devtools-site.js";
 import { fetchIcon, iconForPanel, iconUrlOf } from "./favicon.js";
 import { loopbackGrantHostOf } from "./loopback.js";
@@ -2046,6 +2049,7 @@ export class BrowserSession {
     conversationId: string,
     op: string,
     fn: () => Promise<T>,
+    siteGrantUsed?: () => boolean,
   ): Promise<T | undefined> {
     let wake!: () => void;
     const opened = new Promise<"dialog">((r) => {
@@ -2060,6 +2064,14 @@ export class BrowserSession {
       if (out !== "dialog") return out as T;
       done.catch((e: unknown) => {
         if (isTimeout(e)) return;
+        // The next call may be after the grant's expiry. Do not carry protected output into it.
+        if (siteGrantUsed?.() === true) {
+          this.noteTo(
+            conversationId,
+            "The site action that opened a dialog failed afterwards. Check the page before retrying.",
+          );
+          return;
+        }
         const why = e instanceof ActionError ? e.message : firstLine(e);
         this.noteTo(conversationId, `The ${op} that opened a dialog failed afterwards: ${why}`);
       });
@@ -2400,6 +2412,8 @@ export class BrowserSession {
     origin: string,
     permission: BrowserPermission,
     allow: boolean,
+    verify?: () => Promise<void>,
+    grant?: SiteGrantLease,
   ): Promise<void> {
     const browser = this.ctx.browser();
     if (browser === null)
@@ -2409,6 +2423,8 @@ export class BrowserSession {
     const { targetInfo } = await cdp.send("Target.getTargetInfo");
     this.permissionSession ??= browser.newBrowserCDPSession();
     const permissions = await this.permissionSession;
+    await verify?.();
+    grant?.verify();
     await permissions.send("Browser.setPermission", {
       origin,
       ...(targetInfo.browserContextId === undefined
@@ -2427,6 +2443,7 @@ export class BrowserSession {
   private async permissionsOp(
     page: Page,
     req: Extract<ToolRequest, { op: "permissions" }>,
+    register: RegisterSiteGrant,
   ): Promise<string> {
     const { action, conversationId: conv } = req;
     if (action !== "list" && action !== "grant" && action !== "revoke")
@@ -2446,8 +2463,10 @@ export class BrowserSession {
     if (action !== "list" && list.length === 0 && req.geolocation === undefined)
       throw new Error("Pass permissions or an emulated location to change.");
     const cdp = await this.ctx.newCDPSession(page);
+    let grant: SiteGrantLease | undefined;
     try {
-      const current = await activeOrigin(cdp);
+      const active = await activeSiteDocument(cdp);
+      const current = active.origin;
       const selected = req.origin === undefined ? current : parseOrigin(req.origin);
       // Location is tab emulation, so setting it alone needs no site's permission origin.
       if (
@@ -2457,35 +2476,56 @@ export class BrowserSession {
         throw new Error(
           "Open an HTTP or HTTPS page, or pass a loopback origin to browser_permissions.",
         );
-      if (selected !== undefined) {
-        const local = loopbackGrantHostOf(selected.hostname) !== undefined;
-        if (!local && selected.origin !== current?.origin)
-          throw new Error("Open the requested site's page first, or pass a loopback origin.");
-        if (!local && action === "grant" && list.includes("clipboard-read"))
-          throw new SiteAccessRefusal(selected.origin);
+      const onActive = selected !== undefined && selected.origin === current?.origin;
+      if (
+        selected !== undefined &&
+        !onActive &&
+        loopbackGrantHostOf(selected.hostname) === undefined
+      ) {
+        if (req.siteAccess !== undefined) throw new SiteAccessRefusal();
+        throw new Error("Open the requested site's page first, or pass a loopback origin.");
       }
+      const clipboardGrant = action === "grant" && list.includes("clipboard-read");
+      if (!clipboardGrant && req.siteAccess !== undefined) throw new SiteAccessRefusal();
+      grant = clipboardGrant
+        ? requireSiteAccess(
+            req,
+            selected,
+            "permission-grant",
+            `Grant: ${[...new Set(list)].sort().join(", ")}${req.geolocation === undefined ? "" : `\nLocation: ${JSON.stringify(next ?? null)}`}`,
+            register,
+          )
+        : undefined;
+      const grantNote = grant?.note;
+      if (onActive) await active.verify();
+      grant?.verify();
       if (req.geolocation !== undefined) {
-        if (next === undefined) this.geolocations.delete(conv);
-        else this.geolocations.set(conv, next);
         await this.queueProfileChange(async () => {
+          if (onActive) await active.verify();
+          grant?.verify();
+          if (next === undefined) this.geolocations.delete(conv);
+          else this.geolocations.set(conv, next);
           await Promise.all(this.tabsOf(conv).map((id) => this.applyViewport(this.tabById(id))));
           this.emit({ type: "state" });
         });
       }
       if (selected !== undefined && action !== "list") {
         for (const permission of new Set(list)) {
-          if (
-            selected.origin === current?.origin &&
-            (await activeOrigin(cdp))?.origin !== current?.origin
-          )
-            throw new SiteAccessRefusal();
-          await this.setSitePermission(cdp, selected.origin, permission, action === "grant");
+          await this.setSitePermission(
+            cdp,
+            selected.origin,
+            permission,
+            action === "grant",
+            onActive ? active.verify : undefined,
+            grant,
+          );
         }
       }
       const grants =
         selected === undefined ? [] : [...(this.permissionGrants.get(selected.origin) ?? [])];
       const position = this.geolocations.get(conv);
       return [
+        ...(grantNote === undefined ? [] : [grantNote]),
         ...(selected === undefined
           ? []
           : [
@@ -2497,6 +2537,7 @@ export class BrowserSession {
       ].join("\n");
     } finally {
       await cdp.detach().catch(() => undefined);
+      grant?.verify();
     }
   }
 
@@ -3426,6 +3467,11 @@ export class BrowserSession {
       downloads: [],
     };
     this.collectors.add(c);
+    const siteResult: { verify?: () => void } = {};
+    const execute = () =>
+      this.exec(req, (verify) => {
+        siteResult.verify = verify;
+      });
     let reply: ToolReply;
     try {
       // Hand back runs before page actions. Dialog answers must pass a viewport change paused
@@ -3445,13 +3491,13 @@ export class BrowserSession {
       const out =
         (await (beside
           ? req.op === "wait"
-            ? this.raceDialog(conv, req.op, () => this.exec(req))
-            : this.exec(req)
+            ? this.raceDialog(conv, req.op, execute)
+            : execute()
           : this.serial(conv, () => {
               if (opts.takenOver?.() === true)
                 throw new ActionError("taken_over", TAKEN_OVER_MESSAGE);
               this.refuseIfBlocked(req);
-              return this.raceDialog(conv, req.op, () => this.exec(req));
+              return this.raceDialog(conv, req.op, execute, () => siteResult.verify !== undefined);
             }))) ?? {};
       if (req.op !== "dialog" && this.dialogFor(conv) === undefined) await this.viewportGate;
       await this.settleProbes(c);
@@ -3488,8 +3534,15 @@ export class BrowserSession {
         ...(out.watch === undefined ? {} : { watch: out.watch }),
         ...(dialog === undefined ? {} : { dialog }),
       };
-    } catch (e) {
+      siteResult.verify?.();
+    } catch (error) {
       await this.settleProbes(c);
+      let e = error;
+      try {
+        siteResult.verify?.();
+      } catch (expired) {
+        e = expired;
+      }
       let code: ToolErrorCode =
         e instanceof SiteAccessRefusal
           ? "site_access"
@@ -3524,7 +3577,15 @@ export class BrowserSession {
         // the plugin server adds the one next step (the network ask or note), so no advice here
         message = blockedMessage(blockedHostsOf(c));
       }
-      reply = { ok: false, error: code, message, blockedHosts: blockedHostsOf(c) };
+      reply = {
+        ok: false,
+        error: code,
+        message,
+        blockedHosts: blockedHostsOf(c),
+        ...(e instanceof SiteAccessRefusal && e.challenge !== undefined
+          ? { siteAccess: e.challenge }
+          : {}),
+      };
       if (lateOwn.length > 0)
         this.unreported.set(conv, [...lateOwn, ...(this.unreported.get(conv) ?? [])]);
       this.unreportedAll.unshift(...lateAll);
@@ -3993,6 +4054,7 @@ export class BrowserSession {
 
   private async exec(
     req: ToolRequest,
+    register: RegisterSiteGrant,
   ): Promise<{ text?: string; image?: string; watch?: WatchState }> {
     const conv = req.conversationId;
     const root = req.rootConversationId;
@@ -4049,7 +4111,7 @@ export class BrowserSession {
       case "network":
         return { text: this.logs.get(await activePage())?.network(req) ?? "No network history." };
       case "permissions":
-        return { text: await this.permissionsOp(await activePage(), req) };
+        return { text: await this.permissionsOp(await activePage(), req, register) };
       case "viewport":
         await activePage();
         return { text: await this.setConversationViewport(conv, req) };
@@ -4058,13 +4120,17 @@ export class BrowserSession {
       case "evaluate": {
         const page = await activePage();
         return {
-          text: await evaluateLoopback(this.ctx, page, req, (ref) => this.locate(page, ref)),
+          text: await evaluateSite(this.ctx, page, req, (ref) => this.locate(page, ref), register),
         };
       }
       case "storage":
         return {
-          text: await storageLoopback(this.ctx, await activePage(), req, (origin, inspect) =>
-            this.withLocalStoragePage(origin, inspect),
+          text: await storageSite(
+            this.ctx,
+            await activePage(),
+            req,
+            (origin, inspect) => this.withLocalStoragePage(origin, inspect),
+            register,
           ),
         };
       case "dialog":

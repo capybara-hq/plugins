@@ -47,6 +47,10 @@ function setup(over: Partial<RouteDeps["deviceAccess"]> = {}, refreshWaitMs = 0)
         calls.push({ fn: "request", arg: { ...body, ifRunning: req.ifRunning === true } });
         return new TextEncoder().encode(JSON.stringify({ ok: true, blockedHosts: [] }));
       },
+      async siteGrants() {
+        return [];
+      },
+      async revokeSiteGrant() {},
       async loopbackPorts(arg) {
         calls.push({ fn: "loopbackPorts", arg });
         return [
@@ -90,6 +94,62 @@ const conv: RouteCaller = {
 };
 
 describe("browser routes", () => {
+  it("lists and revokes site approvals within the signed embed scope", async () => {
+    const origin = "https://fixture.example:8443";
+    const grant = {
+      origin,
+      action: "storage-read",
+      source: "human",
+      expiresAt: "2099-01-01T00:00:00.000Z",
+    } as const;
+    const scope = { orgId: "org", conversationId: "conv", accountId: "acc", service: "browser" };
+    const seen: unknown[] = [];
+    const s = setup({
+      async siteGrants(arg) {
+        seen.push(arg);
+        return [grant];
+      },
+      async revokeSiteGrant(arg) {
+        seen.push(arg);
+      },
+    });
+    expect(await (await s.hit("GET /ui/site-grants", undefined, conv)).json()).toEqual({
+      grants: [grant],
+    });
+    expect(
+      (
+        await s.hit(
+          "POST /ui/site-grants/revoke",
+          { origin, action: grant.action, conversationId: "other" },
+          conv,
+        )
+      ).status,
+    ).toBe(200);
+    expect(seen).toEqual([scope, { ...scope, origin, action: grant.action }]);
+    expect(s.calls).toEqual([]);
+  });
+
+  it("rejects malformed site revoke targets and preserves kernel owner refusals", async () => {
+    const s = setup({
+      async revokeSiteGrant() {
+        throw new DeviceAccessError("not_owner", "The device belongs to the conversation owner.");
+      },
+    });
+    const key = "POST /ui/site-grants/revoke";
+    expect(
+      (await s.hit(key, { origin: "https://a.example/path", action: "evaluate" }, conv)).status,
+    ).toBe(400);
+    expect(
+      (await s.hit(key, { origin: "http://[::1]", action: "storage-read" }, conv)).status,
+    ).toBe(400);
+    expect((await s.hit(key, { origin: "https://a.example", action: "other" }, conv)).status).toBe(
+      400,
+    );
+    const denied = await s.hit(key, { origin: "https://a.example", action: "evaluate" }, conv);
+    expect(denied.status).toBe(403);
+    expect(await denied.json()).toMatchObject({ error: { code: "not_owner" } });
+  });
+
   it("stream-ticket route passes caller account and conversation", async () => {
     const s = setup();
     const res = await s.hit("POST /ui/stream-ticket", {}, conv);
@@ -379,7 +439,11 @@ describe("manifest", () => {
         icon: "globe",
       },
     ]);
-    expect(ext.permissions?.deviceAccess).toEqual({ services: ["browser"], loopbackPorts: true });
+    expect(ext.permissions?.deviceAccess).toEqual({
+      services: ["browser"],
+      loopbackPorts: true,
+      siteAccess: true,
+    });
     expect(ext.permissions?.ui).toEqual({ embeds: ["browser"] });
   });
 });

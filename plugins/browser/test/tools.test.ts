@@ -25,6 +25,8 @@ import {
   MAX_TABS_PER_CONVERSATION,
   type PendingDialogView,
   REPLY_TOO_LARGE_MESSAGE,
+  type SiteAccessChallenge,
+  type SiteAccessGrant,
   type ToolOp,
   type ToolReply,
   type ToolRequest,
@@ -72,6 +74,9 @@ function fake(
   /** The root's live loopback ports the kernel answers, and the scopes it was asked for. */
   let livePorts: number[] = [];
   const portScopes: unknown[] = [];
+  const siteAsks: (SiteAccessChallenge & { service: string })[] = [];
+  const siteScopes: unknown[] = [];
+  let liveSiteGrants: (SiteAccessGrant & { source: "human"; expiresAt: string })[] = [];
   let failWith: Error | undefined;
   /** Requests that throw instead of answering (the daemon's socket gone), by request index. */
   const requestFailures = new Map<number, Error>();
@@ -87,7 +92,14 @@ function fake(
         const body = JSON.parse(new TextDecoder().decode(req.body)) as ToolRequest;
         log.push(`request:${req.service}:${body.op}`);
         sent.push(body);
-        const { conversationId: _c, rootConversationId: _r, loopbackPorts: _l, ...op } = body;
+        const {
+          conversationId: _c,
+          rootConversationId: _r,
+          loopbackPorts: _l,
+          siteAccess: _a,
+          siteGrants: _g,
+          ...op
+        } = body;
         requests.push(op as ToolOp);
         const failure = requestFailures.get(requests.length - 1);
         if (failure) throw failure;
@@ -97,6 +109,13 @@ function fake(
         log.push("report");
         reported.push({ hosts, url: opts?.url });
         reportedServices.push(opts?.service);
+      },
+      requestSiteAccess(_call, ask) {
+        siteAsks.push(ask);
+      },
+      async siteGrants(scope) {
+        siteScopes.push(scope);
+        return liveSiteGrants;
       },
       async loopbackPorts(scope) {
         portScopes.push(scope);
@@ -126,6 +145,11 @@ function fake(
     reported,
     reportedServices,
     portScopes,
+    siteAsks,
+    siteScopes,
+    setSiteGrants: (grants: typeof liveSiteGrants) => {
+      liveSiteGrants = grants;
+    },
     setLivePorts: (ports: number[]) => {
       livePorts = ports;
     },
@@ -213,6 +237,99 @@ describe("browser tools", () => {
     expect(f.sent.map((r) => r.conversationId)).toEqual(["conv", "conv", "conv"]);
   });
 
+  it("reports one validated browser site crossing and presents the pending action", async () => {
+    const challenge = {
+      action: "evaluate",
+      origin: "https://fixture.example",
+      detail: "document.title",
+    } as const;
+    const f = fake(() => ({
+      ok: false,
+      error: "site_access",
+      message: "Approval needed.",
+      siteAccess: challenge,
+      blockedHosts: [{ host: "internal.test", port: 443, layer: "device" }],
+    }));
+    await expect(f.run("browser_evaluate", { expression: challenge.detail })).rejects.toThrow(
+      /an approval was requested/i,
+    );
+    expect(f.siteAsks).toEqual([{ ...challenge, service: "browser" }]);
+    expect(f.reported).toEqual([]);
+    const approval = {
+      action: "evaluate",
+      origin: challenge.origin,
+      detailSha256: "a".repeat(64),
+      source: "human",
+    } as const;
+    await expect(
+      f.run("browser_evaluate", { expression: challenge.detail }, call({ siteAccess: approval })),
+    ).rejects.toThrow("Approval needed.");
+    expect(f.siteAsks).toHaveLength(1);
+  });
+
+  it("does not turn an invalid or unrelated daemon detail into an approval", async () => {
+    for (const siteAccess of [
+      { action: "storage-clear", origin: "https://fixture.example", detail: "cookies" },
+      { action: "evaluate", origin: "http://[::1]", detail: "title" },
+      { action: "evaluate", origin: "https://fixture.example/path", detail: "title" },
+      { action: "evaluate", origin: "https://fixture.example", detail: "" },
+    ] as const) {
+      const f = fake(() => ({
+        ok: false,
+        error: "site_access",
+        message: "Approval needed.",
+        siteAccess,
+        blockedHosts: [],
+      }));
+      await expect(f.run("browser_evaluate", { expression: "document.title" })).rejects.toThrow(
+        "Approval needed.",
+      );
+      expect(f.siteAsks).toEqual([]);
+    }
+  });
+
+  it("reads site grants afresh and sends only kernel approval on the wire", async () => {
+    const f = fake();
+    const origin = "https://fixture.example";
+    const grant = {
+      action: "evaluate",
+      origin,
+      source: "human",
+      expiresAt: "2099-01-01T00:00:00.000Z",
+    } as const;
+    f.setSiteGrants([grant]);
+    const request = {
+      expression: "document.title",
+      siteAccess: { origin: "https://spoof.example" },
+    };
+    await f.run(
+      "browser_evaluate",
+      request,
+      call({ conversationId: "child", rootConversationId: "root" }),
+    );
+    expect(f.sent[0]).toMatchObject({
+      conversationId: "child",
+      rootConversationId: "root",
+      siteGrants: [{ action: grant.action, origin, expiresAt: grant.expiresAt }],
+    });
+    expect(f.sent[0]).not.toHaveProperty("siteAccess");
+    f.setSiteGrants([]);
+    const approval = {
+      action: "evaluate",
+      origin,
+      detailSha256: "a".repeat(64),
+      source: "review-model",
+    } as const;
+    await f.run("browser_evaluate", request, call({ siteAccess: approval }));
+    expect(f.sent[1]).toMatchObject({ siteGrants: [], siteAccess: approval });
+    expect(f.siteScopes[0]).toEqual({
+      orgId: "org",
+      accountId: "acc",
+      conversationId: "child",
+      service: "browser",
+    });
+  });
+
   it("non-owner trigger fails with the owner message", async () => {
     const f = fake();
     await expect(f.run("browser_snapshot", {}, call({ accountId: "other" }))).rejects.toThrow(
@@ -283,6 +400,30 @@ describe("browser tools", () => {
     ]);
   });
 
+  it("dispatches a once-approved site action only once to a replacement that loses its reply", async () => {
+    const f = fake(
+      (_request) => ({
+        ok: false,
+        error: "restart",
+        message: "installed",
+        blockedHosts: [],
+      }),
+      ["old", "replacement", "replacement"],
+    );
+    f.failRequest(1, new Error("reply lost after execution"));
+    const siteAccess = {
+      action: "evaluate",
+      origin: "https://fixture.example",
+      detailSha256: "a".repeat(64),
+      source: "human",
+    } as const;
+    await expect(
+      f.run("browser_evaluate", { expression: "document.title" }, call({ siteAccess })),
+    ).rejects.toThrow(/outcome is unknown/i);
+    expect(f.sent).toHaveLength(2);
+    expect(f.sent[1]).toMatchObject({ op: "evaluate", siteAccess });
+  });
+
   it("a daemon that keeps asking for a restart ends in an actionable error", async () => {
     const f = fake(
       () => ({ ok: false, error: "restart", message: "installed", blockedHosts: [] }),
@@ -307,6 +448,32 @@ describe("browser tools", () => {
     const r = await f.run("browser_snapshot", {});
     expect(textOf(r)).toContain("Example");
     expect(f.log.filter((l) => l.startsWith("request"))).toHaveLength(3);
+  });
+
+  it("reauthorizes site grants after the browser reports that it is installing", async () => {
+    let installing = true;
+    const f = fake(() => {
+      if (!installing) return { ok: true, page: PAGE, blockedHosts: [] };
+      installing = false;
+      f.setSiteGrants([]);
+      return {
+        ok: false,
+        error: "installing",
+        message: "The browser is installing.",
+        blockedHosts: [],
+      };
+    });
+    f.deps.installWait = { maxMs: 1000, firstPauseMs: 1 };
+    const grant = {
+      origin: "https://fixture.example",
+      action: "evaluate",
+      source: "human",
+      expiresAt: "2099-01-01T00:00:00.000Z",
+    } as const;
+    f.setSiteGrants([grant]);
+    await f.run("browser_evaluate", { expression: "document.title" });
+    expect(f.sent[0]?.siteGrants).toHaveLength(1);
+    expect(f.sent[1]?.siteGrants).toEqual([]);
   });
 
   it("a long install ends the call with the daemon's progress, never a service timeout", async () => {
@@ -648,6 +815,7 @@ describe("browser tools", () => {
         conversationId: "child",
         rootConversationId: "root",
         loopbackPorts: [],
+        siteGrants: [],
       },
       {
         op: "tabs",
@@ -655,8 +823,15 @@ describe("browser tools", () => {
         conversationId: "child",
         rootConversationId: "root",
         loopbackPorts: [],
+        siteGrants: [],
       },
-      { op: "snapshot", conversationId: "conv", rootConversationId: "conv", loopbackPorts: [] },
+      {
+        op: "snapshot",
+        conversationId: "conv",
+        rootConversationId: "conv",
+        loopbackPorts: [],
+        siteGrants: [],
+      },
     ]);
     expect(JSON.stringify(f.sent)).not.toContain("evil");
   });

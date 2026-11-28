@@ -1,7 +1,7 @@
 // The browser panel (browser use spec §8): the live view of the agent's browser in the
 // conversation's right panel. It runs in the sandboxed embed iframe, so it talks to the host only
 // through the embed bridge and to the plugin only through relative routes (`stream-ticket`,
-// `network-hosts`, `handoff-answer`, `loopback-ports`) plus the ticket's WebSocket. Every
+// `network-hosts`, `handoff-answer`, `loopback-ports`, `site-grants`) plus the ticket's WebSocket. Every
 // (re)connect rebuilds the whole UI from the daemon's first `state` message; nothing else
 // survives an iframe remount (the opaque-origin sandbox has no usable storage). The host keeps the frame mounted across its full
 // mode and tells the panel the mode it draws (`panel-mode` after `init` and on every change).
@@ -18,6 +18,8 @@
 // trees' tabs are listed under "Other conversations", each movable here ("Move here", an adopt).
 import type {
   PendingDialogView,
+  SiteAccessAction,
+  SiteAccessGrant,
   ViewerFrame,
   ViewerHandoff,
   ViewerIn,
@@ -26,10 +28,19 @@ import type {
   ViewerTab,
   ViewerViewport,
 } from "../../daemon/protocol.js";
-import { decodeFrame, isIconDataUrl, VIEWPORT } from "../../daemon/protocol.js";
+import { decodeFrame, isIconDataUrl, isSiteAction, VIEWPORT } from "../../daemon/protocol.js";
 import { type Locale, type StringKey, t } from "./i18n.js";
 import { mountInput } from "./input.js";
 import { ICONS, withSystemFaces } from "./page.js";
+
+const SITE_GRANT_LABELS = {
+  evaluate: "siteGrantScript",
+  "storage-read": "siteGrantRead",
+  "storage-clear": "siteGrantClear",
+  "permission-grant": "siteGrantClipboard",
+} as const satisfies Record<SiteAccessAction, StringKey>;
+
+type SiteApproval = Required<SiteAccessGrant>;
 
 const PROTOCOL = "capybara-embed/1";
 const ASPECT = VIEWPORT.width / VIEWPORT.height;
@@ -200,6 +211,9 @@ export function mountPanel(opts: PanelOptions): void {
   let loopbackTimer: ReturnType<typeof setTimeout> | undefined;
   /** The conversation's open local ports (its root's loopback grants), as last read. */
   let grants: { port: number; database: boolean }[] = [];
+  let siteGrants: SiteApproval[] = [];
+  let siteGrantsRequest: Promise<void> | undefined;
+  let siteGrantsRefresh = false;
   /** The connection whose first state read the grants (read again on every new connection). */
   let portsReadOn: Socket | null = null;
   /** The newest pending handoff of the tree (the banner's; its answer echoes its conversation). */
@@ -286,6 +300,7 @@ export function mountPanel(opts: PanelOptions): void {
     set("blocked-label", "blocked");
     set("loopback-allow", "loopbackAllow");
     set("ports-label", "portsTitle");
+    set("site-grants-label", "siteGrantsTitle");
     set("dialog-label", "dialog");
     set("handoff-label", "handoff");
     set("handoff-done", "handoffDone");
@@ -420,6 +435,7 @@ export function mountPanel(opts: PanelOptions): void {
           ).replace("{port}", String(loopback.port)) +
           (DATABASE_PORTS.includes(loopback.port) ? text("loopbackDatabase") : "");
     renderPorts();
+    renderSiteGrants();
     if (!isLive || control !== "user" || viewport.mobile) $("phonehint").hidden = true;
     renderDialogBox();
     renderPermission();
@@ -446,6 +462,39 @@ export function mountPanel(opts: PanelOptions): void {
       remove.type = "button";
       remove.textContent = text("portsRemove");
       remove.addEventListener("click", () => void revokePort(g.port));
+      item.appendChild(remove);
+      list.appendChild(item);
+    }
+  }
+
+  function renderSiteGrants(): void {
+    $("site-grants").hidden = siteGrants.length === 0;
+    const list = $("site-grants-list");
+    list.textContent = "";
+    for (const { origin, action, expiresAt } of siteGrants) {
+      const item = doc.createElement("span");
+      item.className = "site-grant";
+      const time = new Date(expiresAt).toLocaleTimeString(locale, {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      const expires = text("siteGrantExpiry").replace("{time}", time);
+      const label = doc.createElement("span");
+      label.textContent = `${origin} · ${text(SITE_GRANT_LABELS[action])} · ${expires}`;
+      item.appendChild(label);
+      const remove = doc.createElement("button");
+      remove.type = "button";
+      remove.textContent = text("portsRemove");
+      remove.setAttribute(
+        "aria-label",
+        `${text("portsRemove")} ${origin} · ${text(SITE_GRANT_LABELS[action])}`,
+      );
+      remove.addEventListener("click", () => {
+        remove.disabled = true;
+        void revokeSiteGrant(origin, action).finally(() => {
+          remove.disabled = false;
+        });
+      });
       item.appendChild(remove);
       list.appendChild(item);
     }
@@ -1098,6 +1147,7 @@ export function mountPanel(opts: PanelOptions): void {
           portsReadOn = sock;
           void readPorts();
         }
+        void readSiteGrants();
         break;
       case "blocked":
         // a local port is the conversation's to open, never the device list's
@@ -1335,6 +1385,71 @@ export function mountPanel(opts: PanelOptions): void {
       return;
     }
     await readPorts();
+  }
+
+  function siteGrantsFetch(target?: {
+    origin: string;
+    action: SiteAccessAction;
+  }): Promise<Response> {
+    const headers = { authorization: `Bearer ${token}` };
+    return target === undefined
+      ? doFetch("site-grants", { method: "GET", headers, credentials: "omit" })
+      : doFetch("site-grants/revoke", {
+          method: "POST",
+          headers: { ...headers, "content-type": "application/json" },
+          credentials: "omit",
+          body: JSON.stringify(target),
+        });
+  }
+
+  /** Refresh with daemon state changes, including an action resumed after approval. */
+  function readSiteGrants(): Promise<void> {
+    siteGrantsRefresh = true;
+    siteGrantsRequest ??= (async () => {
+      while (siteGrantsRefresh) {
+        siteGrantsRefresh = false;
+        siteGrants = [];
+        try {
+          const response = await siteGrantsFetch();
+          if (response.ok) {
+            const { grants } = (await response.json()) as { grants?: unknown };
+            if (Array.isArray(grants)) {
+              siteGrants = grants.slice(0, 20).filter((grant: unknown): grant is SiteApproval => {
+                const item = grant as Partial<SiteApproval> | null;
+                return (
+                  typeof item?.origin === "string" &&
+                  item.origin.length <= 300 &&
+                  isSiteAction(item.action) &&
+                  typeof item.expiresAt === "string" &&
+                  Date.parse(item.expiresAt) > Date.now()
+                );
+              });
+            }
+          }
+        } catch {
+          // A failed read shows no grants.
+        }
+        renderSiteGrants();
+      }
+    })().finally(() => {
+      siteGrantsRequest = undefined;
+      if (siteGrantsRefresh) void readSiteGrants();
+    });
+    return siteGrantsRequest;
+  }
+
+  async function revokeSiteGrant(origin: string, action: SiteAccessAction): Promise<void> {
+    try {
+      const response = await siteGrantsFetch({ origin, action });
+      if (!response.ok) {
+        notice("siteGrantRemoveFailed", await refusalOf(response));
+        return;
+      }
+    } catch {
+      notice("siteGrantRemoveFailed", "");
+      return;
+    }
+    await readSiteGrants();
   }
 
   async function answerHandoff(done: boolean): Promise<void> {

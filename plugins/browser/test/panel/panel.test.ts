@@ -93,6 +93,7 @@ function setup(
     hosts?: () => Response;
     /** The loopback-ports route's answer, by method (default: `{}`). */
     ports?: (method: string) => Response;
+    sites?: (method: string) => Response;
     /** Storage throws, as in the opaque-origin sandboxed iframe. */
     noStorage?: boolean;
     /** The iframe's viewport height (the stage is 400 px of it). */
@@ -144,6 +145,7 @@ function setup(
     }
     if (url === "handoff-answer" && opts.answer) return opts.answer();
     if (url === "network-hosts" && opts.hosts) return opts.hosts();
+    if (url.startsWith("site-grants") && opts.sites) return opts.sites(init?.method ?? "GET");
     if (url.startsWith("loopback-ports") && opts.ports) return opts.ports(init?.method ?? "GET");
     return new Response("{}", { status: 200 });
   };
@@ -1069,6 +1071,35 @@ describe("panel", () => {
     await live(s);
     await vi.waitFor(() => expect(s.fetchCalls.some((c) => c.url === "loopback-ports")).toBe(true));
     expect(($(s, "ports") as HTMLElement).hidden).toBe(true);
+  });
+
+  it("shows site approvals with locale labels and removes the exact grant", async () => {
+    const origin = "https://fixture.example:8443";
+    let grants = [
+      { origin, action: "storage-read", source: "human", expiresAt: "2099-01-01T00:00:00Z" },
+    ];
+    const s = setup({
+      locale: "zh",
+      sites: (method) => {
+        if (method === "POST") grants = [];
+        return new Response(JSON.stringify(method === "GET" ? { grants } : { ok: true }), {
+          status: 200,
+        });
+      },
+    });
+    await live(s);
+    await vi.waitFor(() => expect(($(s, "site-grants") as HTMLElement).hidden).toBe(false));
+    expect($(s, "site-grants-label").textContent).toBe("网站授权");
+    const list = $(s, "site-grants-list");
+    expect(list.textContent).toContain(origin);
+    expect(list.textContent).toContain("查看网站数据");
+    const remove = list.querySelector("button") as HTMLButtonElement;
+    expect(remove.textContent).toBe("移除");
+    remove.click();
+    await vi.waitFor(() => expect(($(s, "site-grants") as HTMLElement).hidden).toBe(true));
+    expect(
+      s.fetchCalls.find((c) => c.url === "site-grants/revoke" && c.method === "POST")?.body,
+    ).toEqual({ origin, action: "storage-read" });
   });
 
   it("keeps the database ports the SDK names", async () => {
