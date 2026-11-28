@@ -948,7 +948,7 @@
     },
     {
       "name": "browser",
-      "version": "0.1.0-rc.22",
+      "version": "0.1.0-rc.23",
       "summary": {
         "en": "A real browser in the conversation owner's device for agents: navigate, read and act on pages through tools, with a live view in the conversation panel and takeover by the person",
         "zh": "在对话所有者的设备中为智能体运行真实浏览器：通过工具打开、读取和操作网页，在对话面板中实时查看，并可由本人接管"
@@ -964,10 +964,12 @@
           "permissions.deviceaccess.loopbackports",
           "permissions.deviceaccess:browser",
           "permissions.http.embed:GET /ui/loopback-ports",
+          "permissions.http.embed:GET /ui/site-grants",
           "permissions.http.embed:POST /ui/handoff-answer",
           "permissions.http.embed:POST /ui/loopback-ports",
           "permissions.http.embed:POST /ui/loopback-ports/revoke",
           "permissions.http.embed:POST /ui/network-hosts",
+          "permissions.http.embed:POST /ui/site-grants/revoke",
           "permissions.http.embed:POST /ui/stream-ticket",
           "permissions.http.public:GET /ui/browser",
           "permissions.http.public:GET /ui/panel.js",
@@ -1003,10 +1005,12 @@
           "permissions.deviceaccess.loopbackports",
           "permissions.deviceaccess:browser",
           "permissions.http.embed:GET /ui/loopback-ports",
+          "permissions.http.embed:GET /ui/site-grants",
           "permissions.http.embed:POST /ui/handoff-answer",
           "permissions.http.embed:POST /ui/loopback-ports",
           "permissions.http.embed:POST /ui/loopback-ports/revoke",
           "permissions.http.embed:POST /ui/network-hosts",
+          "permissions.http.embed:POST /ui/site-grants/revoke",
           "permissions.http.embed:POST /ui/stream-ticket",
           "permissions.http.public:GET /ui/browser",
           "permissions.http.public:GET /ui/panel.js",
@@ -1042,8 +1046,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-browser",
-          "version": "0.1.0-rc.22",
-          "integrity": "sha512-e26yrBbC6b3GWkTY1DeefKB1O8Q3Uc7Rbmef1FDjt4yT/Zt+tqtIU5Z40/TA0imWaHhFMrVDZOXpoLdncJ3ifw=="
+          "version": "0.1.0-rc.23",
+          "integrity": "sha512-IOAG4OX/KmD0rnXO2OzPanW6vUZ5o7+WU2gSVaFzgKXQZrEUQTAHGrYDyWMrnjGwT5gyocvRC3I6Iouj8LruvQ=="
         }
       }
     },
