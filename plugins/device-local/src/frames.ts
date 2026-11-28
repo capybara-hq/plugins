@@ -11,6 +11,7 @@ import {
   ToolError,
 } from "@capybara-hq/plugin-sdk";
 import {
+  type AttestRetiredRequest,
   type BackgroundReadOutputRequest,
   type BindInstanceRequest,
   type DeviceOperation,
@@ -87,13 +88,14 @@ export function machineCall(dialIn: Pick<DialInChannel, "request">): MachineCall
   };
 }
 
-/** The request an answer is checked against: an output read's bounds, a binding's identity. */
+/** The original request when result validation checks bounds or an exact identity. */
 function requestOf(
   op: DeviceOperation,
   args: Readonly<Record<string, unknown>>,
-): BackgroundReadOutputRequest | BindInstanceRequest | undefined {
+): BackgroundReadOutputRequest | BindInstanceRequest | AttestRetiredRequest | undefined {
   if (op === "backgroundReadOutput") return args as unknown as BackgroundReadOutputRequest;
   if (op === "bindInstance") return args as unknown as BindInstanceRequest;
+  if (op === "attestRetired") return args as unknown as AttestRetiredRequest;
   return undefined;
 }
 

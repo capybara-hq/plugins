@@ -21,6 +21,7 @@ import type { BindInstanceRequest } from "@capybara-hq/plugin-sdk/device-protoco
 import { describe, expect, it } from "vitest";
 import plugin, {
   createDeviceLocalProvider,
+  createDialInHandler,
   EXEC_DEADLINE_MARGIN_MS,
   FRAME_ENVELOPE_BYTES,
   type LocalDeviceHandle,
@@ -38,9 +39,11 @@ import {
   fakeLog,
   LIMITS,
   memoryStore,
+  OWNER_CEILING,
   ROOTS,
   rejection,
   type SentRequest,
+  SUPPORT,
   scopeOf,
   signal,
 } from "./fakes.js";
@@ -78,7 +81,7 @@ function setup(m = machine()) {
   const provider = createDeviceLocalProvider({ dialIn: dial.channel, log }, store, {
     now: () => clock++,
   });
-  return { provider, dial, store, rows, warnings, m };
+  return { provider, dial, store, rows, warnings, m, log };
 }
 
 /** A created instance's handle (the machine answered create and the binding). */
@@ -106,6 +109,92 @@ describe("device-local manifest", () => {
     expect(provider.concurrentExec).toBe(true);
     expect(provider.networkAllowlist).toBe(true);
     expect(provider.sessionIsolation).toBe(false);
+  });
+});
+
+describe("local retirement proof", () => {
+  const generation = "123";
+  const req = { deviceId: DEVICE, generation };
+  const handler = (s: ReturnType<typeof setup>) =>
+    createDialInHandler({ devices: { reportChanged: async () => {} }, log: s.log }, s.store);
+  const identify = (s: ReturnType<typeof setup>, capable: boolean, connectionId = "connection-1") =>
+    handler(s).onHello(
+      DEVICE,
+      {
+        mode: "os",
+        roots: ROOTS,
+        sessionIsolation: false,
+        features: capable ? ["retirementProof"] : [],
+        permissionSupport: {
+          ...SUPPORT,
+          restricted: null,
+          network: { openPublic: false, allowlist: false, perOperationHosts: false },
+          background: false,
+          unavailableReason: "The instance is not bound yet",
+        },
+        ownerCeiling: OWNER_CEILING,
+        instanceGeneration: null,
+      },
+      signal(),
+      { connectionId, machineId: "machine-1" },
+    );
+
+  it("uses the exact handle generation and returns only a matching machine answer", async () => {
+    const s = setup(
+      machine({ attestRetired: () => ({ ok: true, result: { ...req, retired: true } }) }),
+    );
+    const h = await created(s);
+    expect(s.provider.retirement?.generation(h)).toBe(h.generation);
+    expect(s.provider.retirement?.generation({ id: DEVICE })).toBeNull();
+    expect(await identify(s, true)).toEqual({ ok: true });
+    const ctl = signal();
+    expect(await s.provider.retirement?.attestRetired(DEVICE, generation, ctl)).toBe(true);
+    expect(s.dial.sent).toMatchObject([
+      { deviceId: DEVICE, op: "attestRetired", args: req, signal: ctl },
+    ]);
+  });
+
+  it("sends no query to an older machine", async () => {
+    const s = setup();
+    expect(await identify(s, false)).toEqual({ ok: true });
+    expect(await s.provider.retirement?.attestRetired(DEVICE, generation, signal())).toBe(false);
+    expect(s.dial.sent).toEqual([]);
+  });
+
+  it.each([
+    { ...req, retired: false },
+    { ...req, retired: "true" },
+    { ...req, deviceId: "another-device", retired: true },
+    { ...req, generation: "124", retired: true },
+  ])("fails closed on a negative or invalid reply (%#)", async (result) => {
+    const s = setup(machine({ attestRetired: () => ({ ok: true, result }) }));
+    expect(await identify(s, true)).toEqual({ ok: true });
+    expect(await s.provider.retirement?.attestRetired(DEVICE, generation, signal())).toBe(false);
+  });
+
+  it("discards positive evidence if the machine reconnects before the reply is accepted", async () => {
+    const s = setup();
+    expect(await identify(s, true)).toEqual({ ok: true });
+    s.dial.state.answer = async () => {
+      expect(await identify(s, true, "connection-2")).toEqual({ ok: true });
+      return { ok: true, result: { ...req, retired: true } };
+    };
+    expect(await s.provider.retirement?.attestRetired(DEVICE, generation, signal())).toBe(false);
+    expect(s.dial.ops()).toEqual(["attestRetired"]);
+  });
+
+  it("discards positive evidence if the same connection is revoked before the reply is accepted", async () => {
+    const s = setup();
+    expect(await identify(s, true)).toEqual({ ok: true });
+    s.dial.state.answer = async () => {
+      await handler(s).onClose?.(DEVICE, "revoked", {
+        machineId: "machine-1",
+        connectionId: "connection-1",
+      });
+      return { ok: true, result: { ...req, retired: true } };
+    };
+    expect(await s.provider.retirement?.attestRetired(DEVICE, generation, signal())).toBe(false);
+    expect(s.dial.ops()).toEqual(["attestRetired"]);
   });
 });
 
