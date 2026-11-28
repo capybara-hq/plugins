@@ -143,9 +143,13 @@ sign-in through the code flow, a `Bash` call, a restart that keeps the binding a
 changed runtime that is rebound, another machine replacing the first, revocation and a new login,
 and deletion. Each program runs under a temporary `HOME` and `XDG_CONFIG_HOME`.
 
-Set `CAPYBARA_TEST_DEVICE_LOCAL_RETIREMENT=1` along with the E2E flag and select a published
-`CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION` that supports retirement proof to run the quarantine
-acceptance cases. They start real managed background work, move the connected machine to a newer
-generation, and retry a quarantine after a program restart with the exact receipt present or
-missing. Both cases use the test kernel's database and preserve the device's name, project, and
-conversation binding.
+Run the quarantine acceptance cases with `capybara-device` `0.1.0-rc.50` or newer. They start real
+managed background work, move the connected machine to a newer generation, and retry a quarantine
+after a program restart with the exact receipt present or missing. Both cases use the test kernel's
+database and preserve the device's name, project, and conversation binding.
+
+```sh
+CAPYBARA_TEST_NO_SHARED=1 CAPYBARA_TEST_DEVICE_LOCAL_E2E=1 \
+  CAPYBARA_TEST_DEVICE_LOCAL_RETIREMENT=1 CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION=0.1.0-rc.50 \
+  pnpm exec vitest run plugins/device-local/test/e2e.test.ts -t 'checks a quarantined real managed generation'
+```
