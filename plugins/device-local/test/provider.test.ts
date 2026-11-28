@@ -115,11 +115,10 @@ describe("device-local manifest", () => {
 describe("local retirement proof", () => {
   const generation = "123";
   const req = { deviceId: DEVICE, generation };
+  const handler = (s: ReturnType<typeof setup>) =>
+    createDialInHandler({ devices: { reportChanged: async () => {} }, log: s.log }, s.store);
   const identify = (s: ReturnType<typeof setup>, capable: boolean, connectionId = "connection-1") =>
-    createDialInHandler(
-      { devices: { reportChanged: async () => {} }, log: s.log },
-      s.store,
-    ).onHello(
+    handler(s).onHello(
       DEVICE,
       {
         mode: "os",
@@ -178,6 +177,20 @@ describe("local retirement proof", () => {
     expect(await identify(s, true)).toEqual({ ok: true });
     s.dial.state.answer = async () => {
       expect(await identify(s, true, "connection-2")).toEqual({ ok: true });
+      return { ok: true, result: { ...req, retired: true } };
+    };
+    expect(await s.provider.retirement?.attestRetired(DEVICE, generation, signal())).toBe(false);
+    expect(s.dial.ops()).toEqual(["attestRetired"]);
+  });
+
+  it("discards positive evidence if the same connection is revoked before the reply is accepted", async () => {
+    const s = setup();
+    expect(await identify(s, true)).toEqual({ ok: true });
+    s.dial.state.answer = async () => {
+      await handler(s).onClose?.(DEVICE, "revoked", {
+        machineId: "machine-1",
+        connectionId: "connection-1",
+      });
       return { ok: true, result: { ...req, retired: true } };
     };
     expect(await s.provider.retirement?.attestRetired(DEVICE, generation, signal())).toBe(false);

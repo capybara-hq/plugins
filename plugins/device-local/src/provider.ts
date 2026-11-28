@@ -438,9 +438,13 @@ export function createDeviceLocalProvider(
           { deadlineMs: OP_DEADLINE_MS, signal },
         ).catch(() => null)) as AttestRetiredResult | null;
         if (result?.retired !== true || signal.aborted) return false;
-        // A reply from a replaced connection cannot contribute proof for this attempt.
+        // Closing a revoked machine advances its epoch even when the recorded IDs stay the same.
         const current = (await store.state(deviceId)).connection;
-        return !signal.aborted && sameVia(current, viaOf(before));
+        return (
+          !signal.aborted &&
+          current?.machineEpoch === before.machineEpoch &&
+          sameVia(current, viaOf(before))
+        );
       },
     },
 
