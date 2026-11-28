@@ -1,23 +1,27 @@
 import {
-  Badge,
+  type AvatarStackItem,
   Button,
-  CellTitle,
-  DataTable,
+  CardGrid,
   Dialog,
+  Disclosure,
+  EmptyState,
   Field,
   Input,
   ListPage,
-  PersonName,
+  type MenuItem,
+  ObjectCard,
+  Stack,
   Text,
   Textarea,
   useNavigate,
 } from "@capybara-hq/plugin-client";
 import { useState } from "react";
 import type { ProjectRow } from "../page/contract.js";
-import { COPY, ROLE_LABEL } from "./i18n.js";
+import { COPY, type Copy, ROLE_LABEL } from "./i18n.js";
 import {
-  avatarUrl,
   errorText,
+  fill,
+  pageHref,
   TruncatedNote,
   useCollabAction,
   useCollabQuery,
@@ -26,73 +30,170 @@ import {
 
 const KEY_RE = /^[A-Z][A-Z0-9]{1,9}$/;
 
-/** The projects the viewer is a member of (no page params). */
+/**
+ * The projects the viewer is a member of (no page params): one card each, newest activity first;
+ * archived projects in a closed section after the grid.
+ */
 export function ProjectsList() {
   const t = useT();
   const navigate = useNavigate();
   const q = useCollabQuery("projects.list", {});
   const [creating, setCreating] = useState(false);
+  const [search, setSearch] = useState("");
   const data = q.data;
-  const rows = data?.projects ?? [];
+  const needle = search.trim().toLowerCase();
+  const rows = (data?.projects ?? [])
+    .filter(
+      (r) =>
+        needle === "" ||
+        r.name.toLowerCase().includes(needle) ||
+        r.key.toLowerCase().includes(needle) ||
+        r.description.toLowerCase().includes(needle),
+    )
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const active = rows.filter((r) => !r.archived);
+  const archived = rows.filter((r) => r.archived);
+  const canCreate = data?.canCreate === true;
 
   return (
     <ListPage
       header={{
         title: t(COPY.projects),
-        ...(data !== undefined && { count: rows.length }),
-        actions:
-          data?.canCreate === true
-            ? [{ label: t(COPY.newProject), variant: "primary", onSelect: () => setCreating(true) }]
-            : [],
+        ...(data !== undefined && { count: data.projects.filter((r) => !r.archived).length }),
+        actions: canCreate
+          ? [
+              {
+                label: t(COPY.newProject),
+                icon: "plus",
+                variant: "primary",
+                onSelect: () => setCreating(true),
+              },
+            ]
+          : [],
+        search: { label: t(COPY.searchProjects), value: search, onChange: setSearch },
       }}
       listLabel={t(COPY.projectsLabel)}
-      loading={q.status === "loading"}
     >
-      <TruncatedNote truncated={data?.truncated} />
-      <DataTable<ProjectRow>
-        label={t(COPY.projectsLabel)}
-        state={q.status === "error" ? "error" : q.status === "loading" ? "loading" : "ready"}
-        error={{ code: q.error ?? "ui.query_failed", onRetry: q.refetch }}
-        rows={rows}
-        rowKey={(r) => r.id}
-        onOpen={(r) => navigate({ params: { project: r.key } })}
-        empty={{ title: t(COPY.noProjects), hint: t(COPY.noProjectsHint) }}
-        columns={[
-          {
-            key: "name",
-            header: t(COPY.name),
-            compact: "title",
-            cell: (r) => <CellTitle title={r.name} description={r.description} trailing={r.key} />,
-          },
-          {
-            key: "owner",
-            header: t(ROLE_LABEL.owner),
-            compact: "meta",
-            cell: (r) => (
-              <PersonName name={r.owner.name} avatarUrl={avatarUrl(r.owner.avatar)} size={16} />
-            ),
-          },
-          {
-            key: "role",
-            header: t(COPY.role),
-            compact: "hidden",
-            cell: (r) => <Badge>{t(ROLE_LABEL[r.role])}</Badge>,
-          },
-          {
-            key: "open",
-            header: t(COPY.openItems),
-            align: "right",
-            compact: "trailing",
-            cell: (r) => String(r.openItems),
-          },
-        ]}
-      />
+      {q.status === "error" ? (
+        <EmptyState
+          text={t(COPY.loadFailed)}
+          {...(q.error !== undefined && { hint: q.error })}
+          action={{ label: t(COPY.retry), variant: "default", onSelect: q.refetch }}
+          size="page"
+        />
+      ) : (
+        <Stack gap={24}>
+          <TruncatedNote truncated={data?.truncated} />
+          <CardGrid
+            label={t(COPY.projectsLabel)}
+            loading={q.status === "loading"}
+            empty={
+              needle !== ""
+                ? { text: t(COPY.noMatches), size: "page" }
+                : {
+                    text: t(COPY.noProjects),
+                    hint: t(COPY.noProjectsHint),
+                    size: "page",
+                    ...(canCreate && {
+                      action: {
+                        label: t(COPY.newProject),
+                        icon: "plus" as const,
+                        variant: "primary" as const,
+                        onSelect: () => setCreating(true),
+                      },
+                    }),
+                  }
+            }
+          >
+            {active.length === 0 ? null : active.map((r) => <ProjectCard key={r.id} project={r} />)}
+          </CardGrid>
+          {archived.length > 0 && (
+            <Disclosure
+              summary={
+                <Text tone="muted">{fill(t(COPY.archivedCount), { n: archived.length })}</Text>
+              }
+            >
+              <CardGrid label={t(COPY.archivedProjects)}>
+                {archived.map((r) => (
+                  <ProjectCard key={r.id} project={r} />
+                ))}
+              </CardGrid>
+            </Disclosure>
+          )}
+        </Stack>
+      )}
       <ProjectCreateDialog
         open={creating}
         onOpenChange={setCreating}
         onCreated={(key) => navigate({ params: { project: key } })}
       />
     </ListPage>
+  );
+}
+
+/**
+ * The card's meta line: the open items per type (zero counts left out); progress and members say
+ * the rest.
+ */
+function projectMeta(p: ProjectRow, t: (c: Copy) => string): string | string[] {
+  if (p.progress.total === 0 && p.openItems === 0) return t(COPY.noItemsYet);
+  const counts = p.openByType.filter((x) => x.count > 0).map((x) => `${t(x.name)} ${x.count}`);
+  return counts.length > 0 ? counts : t(COPY.allDone);
+}
+
+/** One project as a card: key mark, name, role and what waits on the viewer, progress, members. */
+function ProjectCard({ project: p }: { project: ProjectRow }) {
+  const t = useT();
+  const navigate = useNavigate();
+  const act = useCollabAction();
+  const [busy, setBusy] = useState(false);
+  const setArchived = async (archived: boolean) => {
+    setBusy(true);
+    try {
+      await act("settings.save", { projectId: p.id, archived });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const members: AvatarStackItem[] = p.members.map((m) => ({
+    kind: m.kind,
+    name: m.name,
+    avatar: m.avatar,
+  }));
+  const menu: MenuItem[] = [
+    {
+      label: t(COPY.settings),
+      onSelect: () => navigate({ params: { project: p.key, settings: "1" } }),
+    },
+  ];
+  // Archiving is the owner's (the settings save refuses anyone else).
+  if (p.role === "owner") {
+    menu.push(
+      p.archived
+        ? { label: t(COPY.restore), onSelect: () => void setArchived(false) }
+        : { label: t(COPY.archive), onSelect: () => void setArchived(true) },
+    );
+  }
+  return (
+    <ObjectCard
+      avatar={{ text: p.key }}
+      title={p.name}
+      href={pageHref({ project: p.key })}
+      chips={[
+        { label: t(ROLE_LABEL[p.role]) },
+        ...(p.awaitingMe > 0
+          ? [{ label: fill(t(COPY.awaitingMeCount), { n: p.awaitingMe }), tone: "warn" as const }]
+          : []),
+      ]}
+      {...(p.description !== "" && { description: p.description })}
+      {...(p.archived && { state: { label: t(COPY.archived), tone: "muted" as const } })}
+      progress={p.progress}
+      members={members}
+      meta={projectMeta(p, t)}
+      menu={menu}
+      busy={busy}
+      oneButton
+    />
   );
 }
 

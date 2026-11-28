@@ -162,6 +162,24 @@ export const COPY = {
   agentItems: { zh: "执行中的事项", en: "Items in progress" },
   noAgentItems: { zh: "这个智能体没有正在执行的事项", en: "This agent executes no items" },
   openDecisions: { zh: "待回答的决策", en: "Open decisions" },
+
+  searchProjects: { zh: "搜索项目", en: "Search projects" },
+  archivedProjects: { zh: "已归档的项目", en: "Archived projects" },
+  archivedCount: { zh: "已归档 {n}", en: "Archived {n}" },
+  archive: { zh: "归档", en: "Archive" },
+  restore: { zh: "恢复", en: "Restore" },
+  awaitingMeCount: { zh: "待我确认 {n}", en: "Awaiting me {n}" },
+  noItemsYet: { zh: "还没有事项", en: "No items yet" },
+  allDone: { zh: "全部完成", en: "All done" },
+  noMatches: { zh: "没有匹配的项目", en: "No matching projects" },
+  searchItems: { zh: "搜索事项", en: "Search items" },
+  itemType: { zh: "事项类型", en: "Item type" },
+  awaitingYou: { zh: "待你确认", en: "Awaiting you" },
+  running: { zh: "运行中", en: "Running" },
+  moreActions: { zh: "更多操作", en: "More actions" },
+  copyLink: { zh: "复制链接", en: "Copy link" },
+  childrenDone: { zh: "{done}/{total} 已完成", en: "{done}/{total} done" },
+  workConversation: { zh: "工作会话", en: "Work conversation" },
 } satisfies Record<string, Copy>;
 
 export const ROLE_LABEL: Record<"owner" | "member" | "guest", Copy> = {

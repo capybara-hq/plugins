@@ -130,15 +130,18 @@ describe("board states", () => {
     expect(document.querySelector('[data-fake-design="Board"]')).not.toBeNull();
   });
 
-  it("a card with a pending gate request says it awaits confirmation and where to", async () => {
+  it("a card waiting on the viewer says so instead of the agent's run", async () => {
     renderPage(
       { project: "APP" },
-      { "project.board": () => boardResult({ cards: [card({ pendingGate: "ready" })] }) },
+      {
+        "project.board": () =>
+          boardResult({ cards: [card({ pendingGate: "ready", awaitingMe: true })] }),
+      },
     );
     await flush();
-    expect(document.querySelector(`[data-card="${card().id}"]`)?.textContent).toContain(
-      "Awaiting confirmation → Ready",
-    );
+    const body = document.querySelector(`[data-card="${card().id}"]`);
+    expect(body?.textContent).toContain("Awaiting you");
+    expect(body?.querySelector('[data-fake-design="StatusMark"]')).toBeNull();
   });
 
   it("the table goes back to page 1 when the filter changes", async () => {
