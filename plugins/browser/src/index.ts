@@ -14,7 +14,7 @@ import { registerBrowserTools } from "./tools.js";
 export default defineExtension({
   name: "browser",
   version: "0.1.0-rc.22",
-  sdk: "^0.1.0-rc.90",
+  sdk: "^0.1.0-rc.94",
   provides: [],
   ui: [
     {
@@ -68,7 +68,7 @@ export default defineExtension({
       { method: "POST", path: "/ui/site-grants/revoke", access: "embed" },
     ],
     ui: { embeds: ["browser"] },
-    deviceAccess: { services: ["browser"], loopbackPorts: true },
+    deviceAccess: { services: ["browser"], loopbackPorts: true, siteAccess: true },
   },
   setup(ctx) {
     // arrow wrappers: never depend on how the kernel binds ctx.deviceAccess's methods
@@ -91,6 +91,12 @@ export default defineExtension({
         ctx.deviceAccess.revokeLoopbackPort(...a),
       loopbackPorts: (...a: Parameters<typeof ctx.deviceAccess.loopbackPorts>) =>
         ctx.deviceAccess.loopbackPorts(...a),
+      requestSiteAccess: (...a: Parameters<typeof ctx.deviceAccess.requestSiteAccess>) =>
+        ctx.deviceAccess.requestSiteAccess(...a),
+      siteGrants: (...a: Parameters<typeof ctx.deviceAccess.siteGrants>) =>
+        ctx.deviceAccess.siteGrants(...a),
+      revokeSiteGrant: (...a: Parameters<typeof ctx.deviceAccess.revokeSiteGrant>) =>
+        ctx.deviceAccess.revokeSiteGrant(...a),
     };
     const deps = { deviceAccess, serviceSpec: serviceSpecLoader(), log: ctx.log };
     registerBrowserTools(ctx, deps);

@@ -2,12 +2,21 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type {
+  DeviceAccessCtx,
+  ExtensionContext,
+  SiteAccessAsk,
+  ToolCallContext,
+  ToolHandler,
+} from "@capybara-hq/plugin-sdk";
 import type { BrowserContext } from "playwright-core";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { launchChromium } from "../../daemon/chromium.js";
 import { evaluateSite, parseOrigin } from "../../daemon/devtools-site.js";
 import { loopbackGrantHostOf } from "../../daemon/loopback.js";
 import type { SiteAccessApproval, SiteAccessChallenge } from "../../daemon/protocol.js";
+import browser from "../../src/index.js";
+import * as service from "../../src/service.js";
 import {
   conv,
   openViewer,
@@ -303,6 +312,93 @@ it("binds a once approval to exact active origin, action and script", async () =
     ok: true,
     page: { title: "Site fixture" },
   });
+});
+
+it("carries a site decision through extension setup to the exact daemon origin", async () => {
+  const origin = fixture.url.replace("127.0.0.1", "remote.test");
+  const second = fixture.url.replace("127.0.0.1", "second.test");
+  const scope = conv("extension-site-access");
+  const input = { expression: "document.title = 'Approved fixture evaluation'" };
+  const handlers = new Map<string, ToolHandler>();
+  const challenges: SiteAccessAsk[] = [];
+  const call: ToolCallContext = {
+    ...scope,
+    orgId: "org",
+    accountId: "owner",
+    ownerAccountId: "owner",
+    agentId: "agent",
+    callId: "evaluate",
+    signal: new AbortController().signal,
+  };
+  const access = {
+    async ensureService(_call, spec) {
+      return { name: spec.name, state: "running", startedAt: null, stateDir: daemon.stateDir };
+    },
+    async request(_call, req) {
+      const body: unknown = JSON.parse(new TextDecoder().decode(req.body));
+      return new TextEncoder().encode(JSON.stringify(await rawRequest(daemon.socketPath, body)));
+    },
+    reportBlockedHosts() {},
+    async siteGrants() {
+      return [];
+    },
+    async loopbackPorts() {
+      return [];
+    },
+    requestSiteAccess(receivedCall, ask) {
+      expect(receivedCall).toBe(call);
+      challenges.push(ask);
+    },
+  } satisfies Pick<
+    DeviceAccessCtx,
+    | "ensureService"
+    | "request"
+    | "reportBlockedHosts"
+    | "siteGrants"
+    | "loopbackPorts"
+    | "requestSiteAccess"
+  >;
+  const spec = vi.spyOn(service, "serviceSpecLoader").mockReturnValue(async () => ({
+    name: "browser",
+    runtime: "node",
+    args: [],
+    entry: "daemon.mjs",
+    files: {},
+  }));
+  try {
+    const context = {
+      deviceAccess: access,
+      http: { route() {} },
+      tools: {
+        register: (tool, handler) => void handlers.set(tool.name, handler),
+      },
+    } satisfies Pick<ExtensionContext, "http" | "tools"> & { deviceAccess: typeof access };
+    await browser.setup(context as unknown as ExtensionContext);
+    const evaluate = handlers.get("browser_evaluate");
+    if (!evaluate) throw new Error("browser_evaluate is missing after extension setup");
+
+    await run({ op: "navigate", url: `${origin}/site` }, scope);
+    await expect(evaluate(input, call)).rejects.toThrow(/an approval was requested/i);
+    expect(challenges).toEqual([
+      { action: "evaluate", service: "browser", origin, detail: input.expression },
+    ]);
+    const [challenge] = challenges;
+    if (!challenge) throw new Error("missing site access challenge");
+    const approvedCall = { ...call, siteAccess: approve(challenge) };
+    await expect(evaluate(input, approvedCall)).resolves.toMatchObject({
+      content: [{ type: "text", text: expect.stringContaining("Approved fixture evaluation") }],
+    });
+
+    await run({ op: "navigate", url: `${second}/site` }, scope);
+    await expect(evaluate(input, approvedCall)).rejects.toThrow(/page moved/i);
+    expect(challenges).toHaveLength(1);
+    expect(await run({ op: "snapshot" }, scope)).toMatchObject({
+      ok: true,
+      page: { title: "Site fixture" },
+    });
+  } finally {
+    spec.mockRestore();
+  }
 });
 
 it("uses site grants only for the matching action and request and keeps HttpOnly values hidden", async () => {

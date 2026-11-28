@@ -25,7 +25,6 @@ import {
   MAX_TABS_PER_CONVERSATION,
   type PendingDialogView,
   REPLY_TOO_LARGE_MESSAGE,
-  type SiteAccessApproval,
   type SiteAccessChallenge,
   type SiteAccessGrant,
   type ToolOp,
@@ -169,8 +168,7 @@ function fake(
   };
 }
 
-type SiteCall = ToolCallContext & { siteAccess?: SiteAccessApproval };
-const call = (over: Partial<SiteCall> = {}): SiteCall => ({
+const call = (over: Partial<ToolCallContext> = {}): ToolCallContext => ({
   orgId: "org",
   accountId: "acc",
   ownerAccountId: "acc",

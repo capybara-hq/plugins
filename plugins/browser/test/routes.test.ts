@@ -47,6 +47,10 @@ function setup(over: Partial<RouteDeps["deviceAccess"]> = {}, refreshWaitMs = 0)
         calls.push({ fn: "request", arg: { ...body, ifRunning: req.ifRunning === true } });
         return new TextEncoder().encode(JSON.stringify({ ok: true, blockedHosts: [] }));
       },
+      async siteGrants() {
+        return [];
+      },
+      async revokeSiteGrant() {},
       async loopbackPorts(arg) {
         calls.push({ fn: "loopbackPorts", arg });
         return [
@@ -435,7 +439,11 @@ describe("manifest", () => {
         icon: "globe",
       },
     ]);
-    expect(ext.permissions?.deviceAccess).toEqual({ services: ["browser"], loopbackPorts: true });
+    expect(ext.permissions?.deviceAccess).toEqual({
+      services: ["browser"],
+      loopbackPorts: true,
+      siteAccess: true,
+    });
     expect(ext.permissions?.ui).toEqual({ embeds: ["browser"] });
   });
 });

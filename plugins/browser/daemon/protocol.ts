@@ -1,6 +1,6 @@
 // The browser daemon's message contract (browser use spec §5, §8–§10), shared by the daemon, the
-// plugin server (tool requests) and the panel (viewer streams). Pure types and constants: no
-// imports, so every side can load it (Node and the browser).
+// plugin server (tool requests) and the panel (viewer streams). Only type imports, so every
+// side can load it (Node and the browser).
 //
 // Transport: the device service socket protocol of @capybara-hq/plugin-sdk (`device-service.ts`).
 // Every message is one UTF-8 JSON value.
@@ -33,6 +33,15 @@
 // - Viewer coordinates are viewport CSS pixels (the panel maps them back through its scale).
 // - Viewer key input: `down` / `up` carry a key name (KeyboardEvent.key); a printable key's `down`
 //   types its character. `char` inserts text (IME composition, paste); never send both for one key.
+
+import type {
+  SiteAccessAction,
+  SiteAccessApproval,
+  SiteAccessAsk,
+  SiteGrantView,
+} from "@capybara-hq/plugin-sdk";
+
+export type { SiteAccessAction, SiteAccessApproval };
 
 /**
  * The kernel's roll check (the SDK's `DEVICE_SERVICE_ROLL_CHECK`): asked before the service is
@@ -407,32 +416,16 @@ export const SITE_ACCESS_ACTIONS = [
   "storage-clear",
   "permission-grant",
 ] as const;
-export type SiteAccessAction = (typeof SITE_ACCESS_ACTIONS)[number];
 
 export function isSiteAction(action: unknown): action is SiteAccessAction {
   return typeof action === "string" && (SITE_ACCESS_ACTIONS as readonly string[]).includes(action);
 }
 
-export interface SiteAccessChallenge {
-  action: SiteAccessAction;
-  /** Canonical HTTP(S) origin from Chromium's active document, at most 300 characters. */
-  origin: string;
-  /** The exact nonempty detail hashed by the kernel, at most 20,000 characters. */
-  detail: string;
-}
+/** The challenge from the daemon, without the service name the plugin server supplies. */
+export type SiteAccessChallenge = Omit<SiteAccessAsk, "service">;
 
-export interface SiteAccessApproval {
-  action: SiteAccessAction;
-  origin: string;
-  detailSha256: string;
-  source: "human" | "review-model" | "full-access";
-}
-
-export interface SiteAccessGrant {
-  action: SiteAccessAction;
-  origin: string;
-  expiresAt: string;
-}
+/** A live grant the server has verified for this request's root conversation. */
+export type SiteAccessGrant = Pick<SiteGrantView, "origin" | "action" | "expiresAt">;
 
 /**
  * What every request carries besides its operation: the tool call's conversation and the root of

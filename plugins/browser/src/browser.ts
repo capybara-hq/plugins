@@ -21,13 +21,7 @@ import {
   type ToolRequest,
 } from "../daemon/protocol.js";
 import { NOT_OWNER_MESSAGE } from "./messages.js";
-import {
-  SITE_ACTION_TEXT,
-  type SiteAccessCall,
-  type SiteAccessDeviceAccess,
-  siteActionOf,
-  validSiteChallenge,
-} from "./site-access.js";
+import { SITE_ACTION_TEXT, siteActionOf, validSiteChallenge } from "./site-access.js";
 
 export { NOT_OWNER_MESSAGE };
 
@@ -49,9 +43,13 @@ export const SERVICE = "browser";
 export interface BrowserDeps {
   deviceAccess: Pick<
     DeviceAccessCtx,
-    "ensureService" | "request" | "reportBlockedHosts" | "loopbackPorts"
-  > &
-    Partial<SiteAccessDeviceAccess>;
+    | "ensureService"
+    | "request"
+    | "reportBlockedHosts"
+    | "loopbackPorts"
+    | "requestSiteAccess"
+    | "siteGrants"
+  >;
   /** The daemon's service spec (its files are read once per extension instance). */
   serviceSpec: () => Promise<DeviceServiceSpec>;
   /** Where the cause of an unrecognised failure goes (never to the model). */
@@ -424,13 +422,13 @@ async function liveSiteGrants(
   call: ToolCallContext,
 ): Promise<SiteAccessGrant[]> {
   try {
-    const grants = await deps.deviceAccess.siteGrants?.({
+    const grants = await deps.deviceAccess.siteGrants({
       orgId: call.orgId,
       conversationId: call.conversationId,
       accountId: call.accountId,
       service: SERVICE,
     });
-    return grants?.map(({ action, origin, expiresAt }) => ({ action, origin, expiresAt })) ?? [];
+    return grants.map(({ action, origin, expiresAt }) => ({ action, origin, expiresAt }));
   } catch (error) {
     deps.log?.warn("browser site grants unreadable", {
       error: error instanceof Error ? error.message : String(error),
@@ -453,7 +451,7 @@ async function requestBody(
     siteGrants: _untrustedGrants,
     ...op
   } = req as ToolRequest;
-  const siteAccess = (call as SiteAccessCall).siteAccess;
+  const siteAccess = call.siteAccess;
   const [loopbackPorts, siteGrants] = await Promise.all([
     liveLoopbackPorts(deps, call),
     liveSiteGrants(deps, call),
@@ -559,11 +557,7 @@ function finishReply(
   const tail = tabs === undefined ? "" : `\n${tabsLine(tabs)}`;
   if (!reply.ok && reply.error === "site_access") {
     const challenge: unknown = reply.siteAccess;
-    if (
-      (call as SiteAccessCall).siteAccess === undefined &&
-      deps.deviceAccess.requestSiteAccess !== undefined &&
-      validSiteChallenge(challenge, req)
-    ) {
+    if (call.siteAccess === undefined && validSiteChallenge(challenge, req)) {
       deps.deviceAccess.requestSiteAccess(call, {
         service: SERVICE,
         origin: challenge.origin,
