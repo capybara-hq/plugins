@@ -137,8 +137,15 @@ choosing this provider.
 ## Tests
 
 `test/e2e.test.ts` runs the published `capybara-device` (installed from npm into a temporary
-directory: rc.28 unless `CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION` names another) against a kernel
+directory: rc.30 unless `CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION` names another) against a kernel
 with this plugin, only with `CAPYBARA_TEST_DEVICE_LOCAL_E2E=1` (Docker for the test containers):
 sign-in through the code flow, a `Bash` call, a restart that keeps the binding and one under a
 changed runtime that is rebound, another machine replacing the first, revocation and a new login,
 and deletion. Each program runs under a temporary `HOME` and `XDG_CONFIG_HOME`.
+
+Set `CAPYBARA_TEST_DEVICE_LOCAL_RETIREMENT=1` along with the E2E flag and select a published
+`CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION` that supports retirement proof to run the quarantine
+acceptance cases. They start real managed background work, move the connected machine to a newer
+generation, and retry a quarantine after a program restart with the exact receipt present or
+missing. Both cases use the test kernel's database and preserve the device's name, project, and
+conversation binding.
