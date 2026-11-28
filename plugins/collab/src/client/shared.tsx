@@ -1,6 +1,5 @@
 import {
   Avatar,
-  type AvatarProps,
   type JsonValue,
   type PrincipalOption,
   type QueryState,
@@ -109,26 +108,17 @@ export function isNotFound(value: unknown): value is NotFound {
   return typeof value === "object" && value !== null && "notFound" in value;
 }
 
-/**
- * An avatar as the forwarded `Avatar` / `PrincipalPicker` take it. The host's components are the
- * design's, which draw a preset animal on a square (agent) avatar and the initial on a circle; the
- * published plugin-client types still name only images, so a preset is passed through that type.
- */
-export function avatarValue(avatar: AvatarValue): AvatarProps["value"] {
-  return avatar as AvatarProps["value"];
-}
-
 /** The image route of an avatar, for `PersonName` (a person: a preset draws as the initial anyway). */
 export function avatarUrl(avatar: AvatarValue): string | null {
   return avatar !== null && avatar.kind === "image" ? avatar.src : null;
 }
 
 export function personOption(p: PersonRef): PrincipalOption {
-  return { kind: "person", id: p.id, name: p.name, avatar: avatarValue(p.avatar) };
+  return { kind: "person", id: p.id, name: p.name, avatar: p.avatar };
 }
 
 export function agentOption(a: AgentRef): PrincipalOption {
-  return { kind: "agent", id: a.id, name: a.name, avatar: avatarValue(a.avatar) };
+  return { kind: "agent", id: a.id, name: a.name, avatar: a.avatar };
 }
 
 /**
@@ -139,7 +129,7 @@ export function agentOption(a: AgentRef): PrincipalOption {
 export function AgentName({ agent, secondary }: { agent: AgentRef; secondary?: string }) {
   return (
     <Stack direction="row" gap={4} align="center">
-      <Avatar value={avatarValue(agent.avatar)} name={agent.name} size={16} />
+      <Avatar value={agent.avatar} name={agent.name} size={16} />
       <Text truncate title={agent.name}>
         {agent.name}
       </Text>
@@ -168,6 +158,11 @@ export function pageHref(params: Record<string, string>): string {
 /** `?item=KEY` from anywhere in the app. */
 export function itemPath(key: string): string {
   return `${PAGE_PATH}?${new URLSearchParams({ item: key }).toString()}`;
+}
+
+/** Fills `{name}` placeholders of a translated copy entry. */
+export function fill(text: string, vars: Record<string, string | number>): string {
+  return text.replace(/\{(\w+)\}/g, (m, k: string) => (k in vars ? String(vars[k]) : m));
 }
 
 /** An action's thrown error as text for an inline message. */

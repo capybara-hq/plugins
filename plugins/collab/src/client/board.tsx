@@ -1,5 +1,6 @@
 import {
-  Avatar,
+  AvatarStack,
+  type AvatarStackItem,
   Badge,
   Board,
   type BoardCard as BoardCardShape,
@@ -7,8 +8,8 @@ import {
   FilterChip,
   ListPage,
   type PageAction,
-  Segmented,
   Stack,
+  StatusMark,
   Text,
   useNavigate,
   usePageParams,
@@ -21,30 +22,29 @@ import type {
   ItemTypeInfo,
   ProjectHeader,
 } from "../page/contract.js";
-import { COPY, type Copy, PRIORITY_LABEL } from "./i18n.js";
+import { COPY, PRIORITY_LABEL } from "./i18n.js";
 import { ItemForm } from "./item-form.js";
-import {
-  AGENT_STATE_LABEL,
-  avatarValue,
-  isNotFound,
-  pageHref,
-  useCollabAction,
-  useCollabQuery,
-  useT,
-} from "./shared.js";
+import { isNotFound, pageHref, useCollabAction, useCollabQuery, useT } from "./shared.js";
 
-/** The filters a project page reads from its params (`type`, `mine=1`). */
+/** The value of the type scope that shows every type (the list only; the board shows one). */
+const ALL_TYPES = "";
+
+/** The filters a project page reads from its params (`type`, `mine=1`, `q`). */
 export function useProjectFilter(): { type: string | undefined; filter: ItemFilter } {
   const params = usePageParams();
   return {
     type: params.type,
-    filter: params.mine === "1" ? { responsible: "me" } : {},
+    filter: {
+      ...(params.mine === "1" && { responsible: "me" }),
+      ...(params.q !== undefined && params.q !== "" && { q: params.q }),
+    },
   };
 }
 
 /**
- * The frame both views of a project share: one `ListPage` with the project's header (new item,
- * settings), the board / list switch, the type chips and "mine".
+ * The frame both views of a project share: one `ListPage` with the project's head (name, key,
+ * description, settings, new item), the board / list tabs with the search, the item type scope
+ * and "mine".
  */
 export function ProjectFrame(props: {
   projectKey: string;
@@ -52,6 +52,8 @@ export function ProjectFrame(props: {
   types: ItemTypeInfo[] | undefined;
   /** The type the view shows (the board always shows one). */
   activeType?: string | undefined;
+  /** Items per type for the scope (the board's `typeCounts`). */
+  typeCounts?: Record<string, number> | undefined;
   canEdit: boolean;
   notFound: boolean;
   loading: boolean;
@@ -77,63 +79,75 @@ export function ProjectFrame(props: {
     );
   }
 
-  const actions: PageAction[] = [];
+  const actions: PageAction[] = [
+    {
+      label: t(COPY.settings),
+      variant: "default",
+      href: pageHref({ project: props.projectKey, settings: "1" }),
+    },
+  ];
   if (props.canEdit && props.project !== undefined) {
-    actions.push({ label: t(COPY.newItem), variant: "primary", onSelect: () => setCreating(true) });
+    actions.push({
+      label: t(COPY.newItem),
+      icon: "plus",
+      variant: "primary",
+      onSelect: () => setCreating(true),
+    });
   }
-  actions.push({
-    label: t(COPY.settings),
-    variant: "default",
-    href: pageHref({ project: props.projectKey, settings: "1" }),
-  });
+  const counts = props.typeCounts;
+  const typeOptions = types.map((ty) => ({
+    value: ty.key,
+    label: t(ty.name),
+    ...(counts !== undefined && { count: counts[ty.key] ?? 0 }),
+  }));
 
   return (
     <ListPage
       header={{
         title: props.project?.name ?? props.projectKey,
+        count: props.projectKey,
         ...(props.project?.description && { description: props.project.description }),
         actions,
+        tabs: [
+          {
+            id: "board",
+            label: t(COPY.board),
+            onSelect: () => navigate({ params: { view: null }, replace: true }),
+          },
+          {
+            id: "list",
+            label: t(COPY.list),
+            onSelect: () => navigate({ params: { view: "list" }, replace: true }),
+          },
+        ],
+        activeTab: view,
+        search: {
+          label: t(COPY.searchItems),
+          value: params.q ?? "",
+          onChange: (v) => navigate({ params: { q: v === "" ? null : v }, replace: true }),
+        },
       }}
       loading={props.loading}
-      filterCount={(params.type !== undefined ? 1 : 0) + (mine ? 1 : 0)}
+      {...(types.length > 0 && {
+        scope: {
+          label: t(COPY.itemType),
+          // The list may show every type; the board shows one at a time.
+          value: view === "list" ? (params.type ?? ALL_TYPES) : (activeType ?? ALL_TYPES),
+          options:
+            view === "list"
+              ? [{ value: ALL_TYPES, label: t(COPY.allTypes) }, ...typeOptions]
+              : typeOptions,
+          onChange: (v: string) =>
+            navigate({ params: { type: v === ALL_TYPES ? null : v }, replace: true }),
+        },
+      })}
+      filterCount={mine ? 1 : 0}
       filters={
-        <Stack direction="row" gap={8} wrap align="center">
-          <Segmented
-            label={t(COPY.viewSwitch)}
-            density="dense"
-            value={view}
-            options={[
-              { value: "board", label: t(COPY.board) },
-              { value: "list", label: t(COPY.list) },
-            ]}
-            onChange={(v) =>
-              navigate({ params: { view: v === "list" ? "list" : null }, replace: true })
-            }
-          />
-          {view === "list" && (
-            <FilterChip
-              label={t(COPY.allTypes)}
-              density="dense"
-              selected={params.type === undefined}
-              onSelect={() => navigate({ params: { type: null }, replace: true })}
-            />
-          )}
-          {types.map((ty) => (
-            <FilterChip
-              key={ty.key}
-              label={t(ty.name)}
-              density="dense"
-              selected={activeType === ty.key}
-              onSelect={() => navigate({ params: { type: ty.key }, replace: true })}
-            />
-          ))}
-          <FilterChip
-            label={t(COPY.mine)}
-            density="dense"
-            selected={mine}
-            onSelect={() => navigate({ params: { mine: mine ? null : "1" }, replace: true })}
-          />
-        </Stack>
+        <FilterChip
+          label={t(COPY.mine)}
+          selected={mine}
+          onSelect={() => navigate({ params: { mine: mine ? null : "1" }, replace: true })}
+        />
       }
     >
       {props.failed === undefined ? (
@@ -178,6 +192,7 @@ export function ProjectBoard({ project }: { project: string }) {
   const data = q.data !== undefined && !isNotFound(q.data) ? q.data : undefined;
   const columns = data?.columns ?? [];
   const byKey = new Map<string, BoardColumn>(columns.map((c) => [c.key, c]));
+  const typeNames = new Map((data?.types ?? []).map((ty) => [ty.key, t(ty.name)]));
   const cards: Card[] = (data?.cards ?? []).map((c) => ({ ...c, columnId: c.statusKey }));
 
   const onMove = async (cardId: string, to: string) => {
@@ -195,6 +210,7 @@ export function ProjectBoard({ project }: { project: string }) {
       project={data?.project}
       types={data?.types}
       activeType={data?.type}
+      typeCounts={data?.typeCounts}
       canEdit={data?.canEdit ?? false}
       notFound={q.data !== undefined && isNotFound(q.data)}
       loading={q.status === "loading"}
@@ -227,73 +243,65 @@ export function ProjectBoard({ project }: { project: string }) {
             navigate({ params: { item: card.key, project: null, view: null } });
         }}
         empty={<Text tone="muted">{t(COPY.emptyBoard)}</Text>}
-        renderCard={(card) => <CardBody card={card} gateTarget={gateTargetName(card, byKey, t)} />}
+        renderCard={(card) => (
+          <CardBody card={card} typeName={typeNames.get(card.type) ?? card.type} />
+        )}
       />
     </ProjectFrame>
   );
 }
 
-/** The status an open gate request of the card waits to move it to, by name. */
-function gateTargetName(
-  card: Card,
-  byKey: Map<string, BoardColumn>,
-  t: (c: Copy) => string,
-): string | null {
-  if (card.pendingGate === null) return null;
-  const column = byKey.get(card.pendingGate);
-  return column === undefined ? card.pendingGate : t(column.name);
-}
+/** The seeded bug type (its badge is drawn in `fail`). */
+const BUG_TYPE = "bug";
 
 /**
- * A card's content: key, title, priority, a pending gate request ("待确认 → 状态"), labels, open
- * decisions and who works on it.
+ * A card's content (no buttons or links: the card is the button): key, type and priority, the
+ * title, who works on it (the responsible person and the agent), and either "awaiting you" (an
+ * open decision waits on the viewer) or the agent's run.
  */
-function CardBody({ card, gateTarget }: { card: Card; gateTarget: string | null }) {
+function CardBody({ card, typeName }: { card: Card; typeName: string }) {
   const t = useT();
+  const people: AvatarStackItem[] = [
+    ...(card.responsible !== null
+      ? [{ kind: "person" as const, name: card.responsible.name, avatar: card.responsible.avatar }]
+      : []),
+    ...(card.agent !== null
+      ? [{ kind: "agent" as const, name: card.agent.name, avatar: card.agent.avatar }]
+      : []),
+  ];
   return (
-    <Stack gap={4}>
-      <Stack direction="row" gap={8} justify="between" align="center">
-        <Text variant="micro" tone="muted">
+    <Stack gap={8}>
+      <Stack direction="row" gap={8} align="center" justify="between">
+        <Text variant="small" tone="muted">
           {card.key}
         </Text>
-        {card.priority !== 0 && card.priority <= 2 && (
-          <Badge tone={card.priority === 1 ? "warn" : "default"}>
-            {t(PRIORITY_LABEL[card.priority] ?? COPY.none)}
-          </Badge>
-        )}
+        <Stack direction="row" gap={4} align="center">
+          <Badge tone={card.type === BUG_TYPE ? "fail" : "default"}>{typeName}</Badge>
+          {card.priority !== 0 && (
+            <Badge tone={card.priority === 1 ? "warn" : "default"}>
+              {t(PRIORITY_LABEL[card.priority] ?? COPY.none)}
+            </Badge>
+          )}
+        </Stack>
       </Stack>
       <Text>{card.title}</Text>
-      {gateTarget !== null && (
-        <Text variant="small" tone="warn">
-          {`${t(COPY.pendingGate)} → ${gateTarget}`}
-        </Text>
-      )}
-      <Stack direction="row" gap={4} wrap align="center">
-        {card.openDecisions > 0 && <Badge tone="count">{card.openDecisions}</Badge>}
-        {card.labels.map((l) => (
-          <Badge key={l}>{l}</Badge>
-        ))}
-      </Stack>
-      {(card.responsible !== null || card.agent !== null) && (
-        <Stack direction="row" gap={4} align="center">
-          {card.responsible !== null && (
-            <Avatar
-              value={avatarValue(card.responsible.avatar)}
-              name={card.responsible.name}
-              size={16}
-              shape="circle"
-            />
-          )}
-          {card.agent !== null && (
-            <>
-              <Avatar value={avatarValue(card.agent.avatar)} name={card.agent.name} size={16} />
+      {(people.length > 0 || card.awaitingMe) && (
+        <Stack direction="row" gap={8} align="center" justify="between">
+          <Stack direction="row" gap={8} align="center">
+            {people.length > 0 && <AvatarStack items={people} />}
+            {card.agent !== null && (
               <Text variant="small" tone="muted" truncate>
-                {card.agentState === null
-                  ? card.agent.name
-                  : `${card.agent.name} · ${t(AGENT_STATE_LABEL[card.agentState])}`}
+                {card.agent.name}
               </Text>
-            </>
-          )}
+            )}
+          </Stack>
+          {card.awaitingMe ? (
+            <Text variant="small" tone="warn" icon="hand">
+              {t(COPY.awaitingYou)}
+            </Text>
+          ) : card.running ? (
+            <StatusMark status="running" label={t(COPY.running)} />
+          ) : null}
         </Stack>
       )}
     </Stack>

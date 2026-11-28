@@ -32,7 +32,7 @@
     "kysely": "^0.29.8"
   },
   "devDependencies": {
-    "@capybara-hq/plugin-client": "^0.1.0-rc.10",
+    "@capybara-hq/plugin-client": "^0.1.0-rc.12",
     "@capybara-hq/testing": "^0.1.0-rc.49",
     "@types/pg": "^8.23.1",
     "@types/react": "^19.3.0",
@@ -42,6 +42,6 @@
     "react-dom": "^19.3.1"
   },
   "peerDependencies": {
-    "@capybara-hq/plugin-client": "^0.1.0-rc.10"
+    "@capybara-hq/plugin-client": "^0.1.0-rc.12"
   }
 }

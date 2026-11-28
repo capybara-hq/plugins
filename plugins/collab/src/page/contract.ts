@@ -17,14 +17,20 @@
  *   (show "showing the first N" / open the table), the activity page ends early at its cursor.
  */
 
+import type { AvatarValue } from "@capybara-hq/plugin-sdk";
+
 /** Text in both UI languages. */
 export interface LocalText {
   zh: string;
   en: string;
 }
 
-/** An avatar as the kernel gives it (the shape `Avatar` / `PrincipalPicker` take). */
-export type AvatarValue = { kind: "preset"; id: string } | { kind: "image"; src: string } | null;
+/**
+ * An avatar as the kernel gives it: a built-in preset, an image or none (the shape `Avatar`,
+ * `AvatarStack` and `PrincipalPicker` take). A type-only import: the client bundle stays free of
+ * the SDK.
+ */
+export type { AvatarValue };
 
 /** A person; `name` falls back to the account id when the kernel does not know them (left the org). */
 export interface PersonRef {
