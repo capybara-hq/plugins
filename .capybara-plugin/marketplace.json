@@ -1049,7 +1049,7 @@
     },
     {
       "name": "collab",
-      "version": "0.1.0-rc.5",
+      "version": "0.1.0-rc.6",
       "summary": {
         "en": "Project tracker for people and agents: projects, requirements, tasks and bugs with workflows, confirmation steps, decisions and artifacts, assigned to a person and an agent",
         "zh": "人与智能体共用的项目协作：项目、需求、任务和缺陷，带工作流、确认步骤、决策与产物，可同时指派给成员和智能体"
@@ -1136,8 +1136,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-collab",
-          "version": "0.1.0-rc.5",
-          "integrity": "sha512-zwpytW+XsbJZSpzqCEdv+hK73wkn0cE4Fy7F6NuL7DExAhGOhxP4g9iUdPcviKnTSgoYwIDBMl3y01YDzPChqA=="
+          "version": "0.1.0-rc.6",
+          "integrity": "sha512-UbVUS2qsWWdBKTHlsxN4NKStqy7b1T6xrxdXn8Hft+IJaYwk80m5W8ZuQXOcmnq8zT4Ll+xGsGxTpM6+0FJNBw=="
         }
       }
     }
