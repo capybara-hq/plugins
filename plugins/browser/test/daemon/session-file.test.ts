@@ -33,6 +33,8 @@ function fakeSession(tabs: ReturnType<BrowserSession["tabs"]> = []) {
   let next = 1;
   const session = {
     tabs: () => tabs,
+    savedViewport: () => undefined,
+    savedGeolocation: () => undefined,
     restoreTab: async (owner: TabOwner, url: string) => {
       restored.push({ owner, url });
       return `t${next++}`;

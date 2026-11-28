@@ -138,7 +138,7 @@ describe("permission requests", () => {
     await v.next((m) => isPermission(m) && m.permission === "geolocation");
     const geo = `${geoReply.text}\n${ok(await request(d.socketPath, { op: "tabs", action: "list" })).text}`;
     expect(geo).toContain(
-      "The page asked for geolocation permission, which was denied. The device's browser cannot provide it.",
+      "The page asked for geolocation permission, which was denied. Call browser_permissions to grant a supported permission and repeat the page action.",
     );
     expect(ok(await request(d.socketPath, { op: "snapshot" })).text).toContain("geo:1");
     const clipReply = await visit(d, "/clip", "clip:");

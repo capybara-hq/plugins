@@ -63,7 +63,9 @@ export const CONVERSATION_DELETED_MESSAGE =
  */
 export const VIEWPORT = { width: 1280, height: 800 } as const;
 
-/** The viewport profiles a person in control may choose (dialogs spec §7.1). */
+export const VIEWPORT_MAX = { width: 1920, height: 1440 } as const;
+
+/** The viewport profiles a person in control may choose. */
 export type ViewportProfile = "desktop" | "phone";
 
 // capybara:allow-module-state read-only constant (a profile table, never written)
@@ -74,6 +76,32 @@ export const VIEWPORT_PROFILES = {
   ViewportProfile,
   { width: number; height: number; mobile: boolean; scale: number }
 >;
+
+export type ViewportPreset = ViewportProfile | "laptop" | "tablet" | "phone-landscape";
+export interface BrowserViewport {
+  width: number;
+  height: number;
+  mobile: boolean;
+  scale: number;
+  name: ViewportPreset | "custom";
+}
+
+// capybara:allow-module-state read-only permission allowlist
+export const BROWSER_PERMISSIONS = [
+  "geolocation",
+  "notifications",
+  "clipboard-read",
+  "clipboard-write",
+  "camera",
+  "microphone",
+] as const;
+export type BrowserPermission = (typeof BROWSER_PERMISSIONS)[number];
+
+export interface GeolocationOverride {
+  latitude: number;
+  longitude: number;
+  accuracy: number;
+}
 
 /** The viewport viewers see in `state.viewport` (their input maps through it). */
 export interface ViewerViewport {
@@ -412,6 +440,55 @@ export type ToolOp =
       url?: string;
     }
   | { op: "snapshot" }
+  | {
+      op: "permissions";
+      action: "list" | "grant" | "revoke";
+      origin?: string;
+      permissions?: BrowserPermission[];
+      geolocation?: (Omit<GeolocationOverride, "accuracy"> & { accuracy?: number }) | null;
+    }
+  | {
+      op: "viewport";
+      preset?: ViewportPreset;
+      width?: number;
+      height?: number;
+      deviceScaleFactor?: number;
+      mobile?: boolean;
+    }
+  | { op: "evaluate"; expression: string; ref?: string; timeoutMs?: number }
+  | {
+      op: "storage";
+      action: "list" | "clear";
+      kinds?: ("cookies" | "localStorage" | "sessionStorage")[];
+      origin?: string;
+      name?: string;
+    }
+  | {
+      op: "console";
+      sinceSeq?: number;
+      limit?: number;
+      level?: "all" | "error" | "warning";
+      textContains?: string;
+    }
+  | {
+      op: "network";
+      sinceSeq?: number;
+      limit?: number;
+      urlContains?: string;
+      resourceTypes?: string[];
+      failedOnly?: boolean;
+    }
+  | {
+      op: "pdf";
+      name?: string;
+      format?: "A4" | "Letter";
+      landscape?: boolean;
+      printBackground?: boolean;
+      pageRanges?: string;
+    }
+  | { op: "drag"; fromRef: string; toRef: string }
+  | { op: "drag_at"; fromX: number; fromY: number; toX: number; toY: number }
+  | { op: "fill_form"; fields: { ref: string; value: string | boolean | string[] }[] }
   | { op: "click" | "hover"; ref: string }
   | { op: "type"; ref: string; text: string; submit?: boolean }
   | { op: "select"; ref: string; values: string[] }
@@ -469,6 +546,21 @@ export type ToolOp =
    */
   | { op: "loopback_ports" };
 
+/** Operations introduced by the browser developer tools. All require a dialog-free active tab. */
+// capybara:allow-module-state read-only operation list
+export const DEVTOOLS_OPS: readonly ToolOp["op"][] = [
+  "console",
+  "network",
+  "pdf",
+  "viewport",
+  "permissions",
+  "evaluate",
+  "storage",
+  "drag",
+  "drag_at",
+  "fill_form",
+];
+
 /** A request as it travels on the socket: an operation and its conversation. */
 export type ToolRequest = ToolOp & RequestConversation;
 
@@ -486,6 +578,7 @@ export type ToolErrorCode =
   | "dialog_open"
   | "no_such_ref"
   | "timeout"
+  | "site_access"
   | "blocked"
   | "unreachable"
   | "network_unavailable"
@@ -527,7 +620,7 @@ export type ToolReply =
   | {
       ok: true;
       /** The conversation's active tab; absent when the conversation has no tab. */
-      page?: { url: string; title: string; tabId: string };
+      page?: { url: string; title: string; tabId: string; viewport?: BrowserViewport };
       text?: string;
       /** base64 JPEG */
       image?: string;
@@ -707,6 +800,8 @@ export type ViewerOut =
       dialogs: PendingDialogView[];
       /** The viewport the page has now (input and the picture's aspect follow it). */
       viewport: ViewerViewport;
+      locationEmulated?: boolean;
+      restoredViewport?: boolean;
     }
   /**
    * A host the device refused for a page of the viewer's tree. `url`: the page to open once the

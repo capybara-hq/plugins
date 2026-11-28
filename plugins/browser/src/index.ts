@@ -13,7 +13,7 @@ import { registerBrowserTools } from "./tools.js";
  */
 export default defineExtension({
   name: "browser",
-  version: "0.1.0-rc.21",
+  version: "0.1.0-rc.22",
   sdk: "^0.1.0-rc.90",
   provides: [],
   ui: [
@@ -31,6 +31,16 @@ export default defineExtension({
       "browser_navigate",
       "browser_tabs",
       "browser_snapshot",
+      "browser_console",
+      "browser_network",
+      "browser_pdf",
+      "browser_viewport",
+      "browser_permissions",
+      "browser_evaluate",
+      "browser_storage",
+      "browser_drag",
+      "browser_drag_at",
+      "browser_fill_form",
       "browser_screenshot",
       "browser_click",
       "browser_type",

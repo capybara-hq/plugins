@@ -8,7 +8,7 @@ import {
   type ToolSpec,
 } from "@capybara-hq/plugin-sdk";
 import type { ToolOp } from "../daemon/protocol.js";
-import { REPLY_TOO_LARGE_MESSAGE, VIEWPORT } from "../daemon/protocol.js";
+import { REPLY_TOO_LARGE_MESSAGE, VIEWPORT_MAX } from "../daemon/protocol.js";
 import {
   type BrowserDeps,
   REQUEST_TIMEOUT_MS,
@@ -16,6 +16,7 @@ import {
   TOOL_TIMEOUT_MS,
   toResult,
 } from "./browser.js";
+import { registerDevTools } from "./devtools.js";
 import { WAIT_DEFAULT_MS, WAIT_MAX_MS, waitHandler, waitWatcher } from "./wait.js";
 
 export { WAIT_INLINE_MAX_MS, WAIT_MAX_MS } from "./wait.js";
@@ -105,7 +106,7 @@ const SCREENSHOT: ToolSpec = {
   name: "browser_screenshot",
   title: "Screenshot",
   description:
-    "Take a JPEG screenshot of the active page (viewport 1280x800 " +
+    "Take a JPEG screenshot of the active page (current viewport in " +
     "CSS pixels, or the full page). Use it when the visual layout, an image or a canvas matters, " +
     "or to find coordinates for browser_click_at and browser_type_at. To read text and find " +
     "elements, use browser_snapshot instead.",
@@ -277,14 +278,14 @@ const POINT = {
   x: {
     type: "number",
     minimum: 0,
-    maximum: VIEWPORT.width,
-    description: `Viewport x in CSS pixels (0-${VIEWPORT.width}), from a viewport screenshot.`,
+    maximum: VIEWPORT_MAX.width,
+    description: `Viewport x in CSS pixels (0-${VIEWPORT_MAX.width}), from a viewport screenshot.`,
   },
   y: {
     type: "number",
     minimum: 0,
-    maximum: VIEWPORT.height,
-    description: `Viewport y in CSS pixels (0-${VIEWPORT.height}), from a viewport screenshot.`,
+    maximum: VIEWPORT_MAX.height,
+    description: `Viewport y in CSS pixels (0-${VIEWPORT_MAX.height}), from a viewport screenshot.`,
   },
 } as const;
 
@@ -535,6 +536,7 @@ export function registerBrowserTools(
       text: need(str(i.text), "text", "browser_type_at"),
     })),
   );
+  registerDevTools(ctx, deps);
   // a long wait parks the run; its watcher polls the daemon's watch (browser long waits spec §6)
   ctx.tools.register(WAIT, waitHandler(deps), { watch: waitWatcher(deps) });
 }

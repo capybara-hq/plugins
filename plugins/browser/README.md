@@ -19,9 +19,12 @@ A real browser in the person's device for agents (browser use spec,
 ## The extension (`src/`)
 
 - Tools (`plugin__browser__<name>`): `browser_navigate`, `browser_tabs`, `browser_snapshot`,
-  `browser_screenshot`, `browser_wait` and `browser_handoff` declare `defaultPolicy: "allow"`;
+  `browser_screenshot`, `browser_wait`, `browser_handoff`, `browser_console`, `browser_network`,
+  `browser_viewport`, `browser_pdf`, `browser_evaluate`, `browser_storage` and
+  `browser_permissions` declare `defaultPolicy: "allow"`;
   `browser_click`, `browser_type`, `browser_select`, `browser_press`, `browser_scroll`,
-  `browser_hover`, `browser_upload`, `browser_click_at`, `browser_type_at` and `browser_dialog`
+  `browser_hover`, `browser_upload`, `browser_click_at`, `browser_type_at`, `browser_dialog`,
+  `browser_drag`, `browser_drag_at` and `browser_fill_form`
   declare `ask`.
   Each call runs only for the conversation's owner, starts the `browser` service through
   `ctx.deviceAccess.ensureService` (files: every file under `ui/service/`, read once per
@@ -265,16 +268,34 @@ capybara-hq/core.
   the binding, so only a known permission name is read: the origin is the calling frame's, at most
   5 reports per page load and 50 origin–permission pairs. The owner's next reply notes it once per
   pair; the tree's viewers get a `permission` strip, and the person in control may allow
-  notifications or clipboard reading for that origin (`grantPermissions`, for the daemon's life,
-  only for a pair recorded on a tab of the viewer's tree). Geolocation, camera and microphone are
-  reported as unavailable.
-- **Phone viewport and touch.** Only the person in control switches (`viewport` `phone`: 390×844,
-  scale 2, mobile, touch, a mobile user agent from the browser's own version); every tab and tabs
-  opened meanwhile get it (a tab's first document may keep the desktop user agent until a reload).
-  Hand back restores the desktop profile ahead of every conversation's next request, so the agent
-  always acts on 1280×800. Touch input is dispatched as touch events in phone and becomes a click
-  (tap) or a scroll (one-finger pan) in desktop. Viewer input clamps and the screencast follow the
-  profile; the profile switch is ordered with the person's input.
+  notifications or clipboard reading for that origin when a tab of the viewer's tree recorded
+  the request. The agent can use `browser_permissions` to grant supported permissions and retry.
+- **Viewport and touch.** `browser_viewport` applies to the conversation's tabs, including new
+  and adopted tabs. The panel follows the shown tab's viewport. The person in control can
+  temporarily select phone or desktop width. Hand back restores each conversation's viewport
+  before its next request. A phone viewport dispatches touch events, while a desktop viewport
+  translates taps and one-finger pans to mouse clicks and scrolls.
+
+## Browser developer tools
+
+- `browser_console` and `browser_network` return up to 200 matching entries from per-tab rings.
+  Use `sinceSeq` to get newer entries. The network ring records request metadata, including status,
+  timing and the device's network refusals. The ring retains no headers or bodies.
+- `browser_evaluate` runs page JavaScript in the active loopback document. `browser_storage`
+  lists or clears data for a loopback origin. Session storage belongs to the active tab, while
+  cookies and local storage belong to the browser profile. HttpOnly cookie values stay in the
+  browser. Running scripts or accessing storage on other sites needs a newer Capybara.
+- `browser_drag` takes two snapshot refs. `browser_drag_at` takes two viewport coordinates.
+  `browser_fill_form` validates all fields before filling them. Submit separately with
+  `browser_click`.
+- `browser_pdf` streams the document to a new PDF under the workspace's `downloads` directory.
+  The existing download cap applies and existing files keep their names.
+- `browser_permissions` manages origin-specific grants in the running browser. Geolocation is
+  emulated per conversation, and notifications and clipboard access use headless Chromium's
+  browser-local facilities. Clipboard-read grants for remote sites need a newer Capybara.
+  Chromium starts with fake camera and microphone devices. On the tested Mac headless shell
+  build, `getUserMedia` reports that capture is unsupported. The full Mac build accepted the
+  permission overrides but did not return a stream in the fixture test.
 
 ## Tabs
 

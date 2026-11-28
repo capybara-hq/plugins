@@ -1,4 +1,4 @@
-import type { ExtensionContext, JsonValue, UiQueryArgs } from "@capybara-hq/plugin-sdk";
+import type { ExtensionContext, JsonValue, UiOrgQueryArgs } from "@capybara-hq/plugin-sdk";
 import { type Expression, type ExpressionBuilder, type SqlBool, sql } from "kysely";
 import { AGENT_ITEMS, ITEM_PANEL, ITEM_PROPERTIES, PROJECTS } from "../constants.js";
 import { roleIn } from "../domain/access.js";
@@ -62,9 +62,9 @@ export interface QueryDeps {
   db: CollabDb;
 }
 
-/** The org call position of a query (the parts of `UiQueryArgs` the handlers read). */
+/** The org call position of a query (the parts of `UiOrgQueryArgs` the handlers read). */
 export type QueryCall = Pick<
-  UiQueryArgs,
+  UiOrgQueryArgs,
   "orgId" | "accountId" | "role" | "query" | "params" | "conversationId" | "agentId"
 >;
 
@@ -1571,6 +1571,9 @@ export async function runQuery(
 export function registerQueries(ctx: ExtensionContext): void {
   const deps: QueryDeps = { ctx, db: collabDb(ctx.db) };
   for (const component of Object.keys(QUERIES)) {
-    ctx.ui.query(component, (args) => runQuery(deps, component, args));
+    ctx.ui.query(component, async (args) => {
+      if (args.scope === "platform") throw new Error("collab: queries are org-scoped");
+      return runQuery(deps, component, args);
+    });
   }
 }

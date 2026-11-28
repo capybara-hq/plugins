@@ -97,6 +97,8 @@ describe("chromium launch plan", () => {
     });
     expect(shell.build).toBe("chromium-headless-shell");
     expect(shell.args).toContain("--single-process");
+    expect(shell.args).toContain("--use-fake-device-for-media-stream");
+    expect(full.args).toContain("--use-fake-device-for-media-stream");
     expect(shell.args.some((a) => a.startsWith("--proxy-server"))).toBe(false);
   });
 

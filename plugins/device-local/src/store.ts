@@ -114,7 +114,7 @@ export const viaOf = (c: Connection | null): BindVia | null =>
   c ? { machineId: c.machineId, connectionId: c.connectionId } : null;
 
 /** Whether the stored record still names `via` (both absent counts as the same). */
-const sameVia = (c: Connection | null, via: BindVia | null): boolean =>
+export const sameVia = (c: Connection | null, via: BindVia | null): boolean =>
   c === null || via === null
     ? c === null && via === null
     : c.machineId === via.machineId && c.connectionId === via.connectionId;
