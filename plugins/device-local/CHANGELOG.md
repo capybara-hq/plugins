@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-device-local
 
+## 0.1.0-rc.15
+
+### Patch Changes
+
+- 4450f24: Relay exact retirement proof queries to compatible connected machines so device owners can recover a quarantined local device when proof is available.
+
 ## 0.1.0-rc.14
 
 ### Minor Changes
