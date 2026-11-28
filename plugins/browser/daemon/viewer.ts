@@ -265,7 +265,7 @@ export class ViewerSession {
           const page = this.shownPage();
           if (page === undefined) return;
           this.concern(this.browser.tabIdOf(page));
-          const vp = this.browser.viewport;
+          const vp = this.browser.viewportFor(page);
           const points: { id: number; x: number; y: number }[] = [];
           for (const q of Array.isArray(m.points) ? m.points.slice(0, 10) : []) {
             const at = point(q, vp);
@@ -395,7 +395,7 @@ export class ViewerSession {
   /** A pointer move: coalesced while one waits (the newest position wins), then the cursor. */
   private move(m: Extract<ViewerIn, { t: "mouse" }>): void {
     if (this.state.control !== "user") return;
-    const p = point(m, this.browser.viewport);
+    const p = point(m, this.viewport);
     if (p === null) return;
     if (this.moveSlot !== undefined) {
       this.moveSlot.x = p.x;
@@ -690,11 +690,11 @@ export class ViewerSession {
     this.shown = this.computeShown(tree);
     this.pinShownOwner();
     // the screencast follows the shown tab and the viewport profile
-    const viewport = this.browser.viewport;
+    const viewport = this.viewport;
     const vpKey = `${viewport.width}x${viewport.height}`;
     if (this.browser.pageById(this.shown) !== this.page || vpKey !== this.streamedViewport) {
       void this.serial(async () => {
-        const key = `${this.browser.viewport.width}x${this.browser.viewport.height}`;
+        const key = `${this.viewport.width}x${this.viewport.height}`;
         if (this.browser.pageById(this.shown) === this.page && key === this.streamedViewport)
           return;
         await this.detach();
@@ -744,11 +744,17 @@ export class ViewerSession {
         : { waiting: { label: waiting.label.slice(0, 200), until: waiting.until } }),
       dialogs: this.browser.dialogsOf(this.root),
       viewport,
+      locationEmulated: this.browser.locationEmulated(this.shownPage()),
+      restoredViewport: this.browser.restoredViewport(this.shownPage()),
     });
   }
 
+  private get viewport() {
+    return this.browser.viewportFor(this.shownPage());
+  }
+
   private get scale(): number {
-    const vp = this.browser.viewport;
+    const vp = this.viewport;
     return (
       Math.min(1, this.maxWidth / vp.width, this.maxHeight / vp.height) * this.frameQuality.shrink
     );
@@ -764,7 +770,7 @@ export class ViewerSession {
     // the tree owns no tab: no frames (the panel shows its empty state)
     const page = this.shownPage();
     if (page === undefined) return;
-    this.streamedViewport = `${this.browser.viewport.width}x${this.browser.viewport.height}`;
+    this.streamedViewport = `${this.viewport.width}x${this.viewport.height}`;
     const cdp = await this.browser.context.newCDPSession(page);
     this.page = page;
     this.cdp = cdp;
@@ -800,8 +806,8 @@ export class ViewerSession {
     await cdp.send("Page.startScreencast", {
       format: "jpeg",
       quality: this.frameQuality.quality,
-      maxWidth: Math.max(16, Math.floor(this.browser.viewport.width * this.scale)),
-      maxHeight: Math.max(16, Math.floor(this.browser.viewport.height * this.scale)),
+      maxWidth: Math.max(16, Math.floor(this.viewport.width * this.scale)),
+      maxHeight: Math.max(16, Math.floor(this.viewport.height * this.scale)),
       everyNthFrame: 1,
     });
   }
@@ -916,7 +922,7 @@ export class ViewerSession {
 
   private async mouse(m: Extract<ViewerIn, { t: "mouse" }>): Promise<void> {
     const page = this.shownPage();
-    const p = point(m, this.browser.viewport);
+    const p = point(m, this.viewport);
     if (p === null || page === undefined) return;
     this.concern(this.browser.tabIdOf(page));
     const { x, y } = p;

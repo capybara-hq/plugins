@@ -165,6 +165,16 @@ const POLICIES: Record<string, "allow" | "ask"> = {
   browser_navigate: "allow",
   browser_tabs: "allow",
   browser_snapshot: "allow",
+  browser_console: "allow",
+  browser_network: "allow",
+  browser_pdf: "allow",
+  browser_viewport: "allow",
+  browser_permissions: "allow",
+  browser_evaluate: "allow",
+  browser_storage: "allow",
+  browser_drag: "ask",
+  browser_drag_at: "ask",
+  browser_fill_form: "ask",
   browser_screenshot: "allow",
   browser_wait: "allow",
   browser_handoff: "allow",
@@ -188,6 +198,19 @@ describe("browser tools", () => {
     expect(f.requests[0]).toEqual({ op: "navigate", url: "https://example.com" });
     expect(textOf(r)).toContain("Example");
     expect(textOf(r)).toContain("https://example.com/");
+  });
+
+  it("passes only validated developer tool fields to the device", async () => {
+    const f = fake();
+    await f.run("browser_console", { sinceSeq: 42, conversationId: "other" });
+    await f.run("browser_network", { failedOnly: true });
+    await f.run("browser_pdf", { name: "report", landscape: true });
+    expect(f.requests).toEqual([
+      { op: "console", sinceSeq: 42 },
+      { op: "network", failedOnly: true },
+      { op: "pdf", name: "report", landscape: true },
+    ]);
+    expect(f.sent.map((r) => r.conversationId)).toEqual(["conv", "conv", "conv"]);
   });
 
   it("non-owner trigger fails with the owner message", async () => {

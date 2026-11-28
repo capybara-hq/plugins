@@ -192,6 +192,8 @@ function daemonToolError(code: ToolErrorCode, message: string, tail: string): To
     case "dialog_open":
       // the daemon's message names the dialog and how to answer it with browser_dialog
       return new ToolError(`${message} Then call this tool again if it is still needed.${tail}`);
+    case "site_access":
+      return new ToolError(`${message} Use a loopback origin for this operation.${tail}`);
     case "no_such_ref":
       return new ToolError(`${message} Call browser_snapshot for the current element refs.${tail}`);
     case "timeout":
@@ -539,7 +541,12 @@ function finishReply(deps: BrowserDeps, call: ToolCallContext, reply: ToolReply)
 
 /** The page line every result starts with (after the takeover note, if any). */
 function pageLine(page: NonNullable<OkReply["page"]>): string {
-  return `Page: ${page.title === "" ? "(no title)" : page.title} - ${page.url} (tab ${page.tabId})`;
+  const viewport = page.viewport;
+  const size =
+    viewport === undefined
+      ? ""
+      : ` Viewport ${viewport.width}x${viewport.height} (${viewport.name}).`;
+  return `Page: ${page.title === "" ? "(no title)" : page.title} - ${page.url} (tab ${page.tabId})${size}`;
 }
 
 /**

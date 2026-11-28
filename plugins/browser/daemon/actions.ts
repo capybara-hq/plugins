@@ -18,6 +18,7 @@ import {
   readdirSync,
   readSync,
   realpathSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeSync,
@@ -36,19 +37,35 @@ import type {
   Response,
   Route,
 } from "playwright-core";
+import { fillForm } from "./devtools-form.js";
+import { PageLogs } from "./devtools-logs.js";
+import { printPdf } from "./devtools-pdf.js";
+import {
+  activeOrigin,
+  evaluateLoopback,
+  geolocationFrom,
+  parseOrigin,
+  SiteAccessRefusal,
+  storageLoopback,
+} from "./devtools-site.js";
 import { fetchIcon, iconForPanel, iconUrlOf } from "./favicon.js";
 import { loopbackGrantHostOf } from "./loopback.js";
 import { PERMISSION_REPORTS_PER_LOAD, permissionInitScript } from "./permissions.js";
 import {
   AUTH_SIGN_IN_TEXT,
   type BlockedHost,
+  BROWSER_PERMISSIONS,
+  type BrowserPermission,
+  type BrowserViewport,
   blockedByDialogText,
   clipCodePoints,
+  DEVTOOLS_OPS,
   DIALOG_QUOTE_CHARS,
   type DialogKind,
   dialogMessageMatches,
   dialogQuote,
   EVICT_MIN_IDLE_MS,
+  type GeolocationOverride,
   GRANTABLE_PERMISSIONS,
   MAX_TABS,
   MAX_TABS_PER_CONVERSATION,
@@ -59,8 +76,6 @@ import {
   type ToolOp,
   type ToolReply,
   type ToolRequest,
-  VIEWPORT,
-  VIEWPORT_PROFILES,
   type ViewerViewport,
   type ViewportProfile,
   type WaitCondition,
@@ -69,7 +84,14 @@ import {
 import { takeSnapshot } from "./snapshot.js";
 import { type Clock, systemClock } from "./state.js";
 import { isVerificationPage, type TabBlocker, VERIFICATION_NOTE } from "./verification.js";
-import { mobileUserAgent, type TouchAction, TouchTranslator } from "./viewport.js";
+import {
+  BROWSER_VIEWPORTS,
+  mobileUserAgent,
+  sameViewport,
+  type TouchAction,
+  TouchTranslator,
+  viewportFromRequest,
+} from "./viewport.js";
 import { parseCondition, Watches, type WatchParks } from "./watches.js";
 
 /**
@@ -893,6 +915,7 @@ const seqOf = (h: HeldDialog) => Number(h.view.id.slice(1));
  * too: a modal dialog stops the page's renderer, so even a capture never answers.
  */
 const BLOCKED_OPS = new Set<ToolOp["op"]>([
+  ...DEVTOOLS_OPS,
   "screenshot",
   "navigate",
   "click",
@@ -1120,10 +1143,16 @@ export class BrowserSession {
   private readonly permissionPairs = new Set<string>();
   /** The pairs recorded on each tab (a viewer grants only for pairs of its tree's tabs). */
   private readonly tabPermissions = new Map<string, Set<string>>();
-  /** The viewport profile the person chose (desktop while the agent drives). */
-  private profile: ViewportProfile = "desktop";
-  /** The profile the pages have now (the chosen one once applied). */
-  private applied: ViewportProfile = "desktop";
+  /** The person's temporary override and the viewports the agent set on its own tabs. */
+  private profile: ViewportProfile | undefined;
+  private readonly viewports = new Map<string, BrowserViewport>();
+  private readonly geolocations = new Map<string, GeolocationOverride>();
+  private readonly appliedGeolocation = new WeakMap<Page, GeolocationOverride | null>();
+  private permissionSession: Promise<CDPSession> | undefined;
+  private readonly permissionGrants = new Map<string, Set<BrowserPermission>>();
+  /** Tabs whose viewport changed at the most recent hand back. */
+  private readonly restoredViewportTabs = new WeakSet<Page>();
+  private readonly appliedViewports = new WeakMap<Page, BrowserViewport>();
   /** The CDP sessions holding the phone overrides, per page (detached on restore). */
   private readonly profileSessions = new Map<Page, Promise<CDPSession | undefined>[]>();
   /** Every agent request waits for this (a restore to desktop after hand back). */
@@ -1276,14 +1305,19 @@ export class BrowserSession {
   /** The live page of a tab, if it is open (and not closing). */
   pageById(tabId: string | undefined): Page | undefined {
     const page = tabId === undefined ? undefined : this.pages.get(tabId);
-    return page === undefined || page.isClosed() || this.closing.has(tabId as string)
+    return page === undefined ||
+      page.isClosed() ||
+      this.storagePages.has(page) ||
+      this.closing.has(tabId as string)
       ? undefined
       : page;
   }
 
   /** The open tabs that are not closing, in tab order. */
   private live(): [string, Page][] {
-    return [...this.pages.entries()].filter(([id, p]) => !p.isClosed() && !this.closing.has(id));
+    return [...this.pages.entries()].filter(
+      ([id, p]) => !p.isClosed() && !this.storagePages.has(p) && !this.closing.has(id),
+    );
   }
 
   /** A tab's owner, if it has one. */
@@ -1411,6 +1445,8 @@ export class BrowserSession {
   private assign(tabId: string, to: TabOwner): TabOwner | undefined {
     const before = this.owners.get(tabId);
     this.owners.set(tabId, to);
+    const page = this.pageById(tabId);
+    if (page !== undefined) this.refreshViewport(page);
     this.gainedAt.set(tabId, ++this.gainSeq);
     if (before !== undefined && before.owner !== to.owner) this.activeMovedOff(before.owner, tabId);
     return before;
@@ -1584,8 +1620,10 @@ export class BrowserSession {
    * conversation already owns MAX_TABS_PER_CONVERSATION tabs. The previous owner is told.
    */
   adopt(conversationId: string, root: string, tabId: string): "ok" | "in_use" | "cap" {
-    this.tabById(tabId);
+    const page = this.tabById(tabId);
     const before = this.owners.get(tabId);
+    if (isStartBlank({ owner: before?.owner, url: page.url() }))
+      throw new ActionError("failed", "Use browser_tabs list to find a tab you can adopt.");
     if (before?.owner === conversationId) {
       this.setActive(conversationId, tabId);
       return "ok";
@@ -1640,9 +1678,11 @@ export class BrowserSession {
       // not a URL a tab opens: the tab stays blank
     }
     if (target !== undefined) {
-      const nav: Promise<void> = this.viewerNav(page, { url: target }).finally(() => {
-        if (this.restoring.get(id) === nav) this.restoring.delete(id);
-      });
+      const nav: Promise<void> = this.viewportGate
+        .then(() => this.viewerNav(page, { url: target }))
+        .finally(() => {
+          if (this.restoring.get(id) === nav) this.restoring.delete(id);
+        });
       this.restoring.set(id, nav);
     }
     return id;
@@ -1716,6 +1756,8 @@ export class BrowserSession {
       this.unreported.delete(c);
       this.claiming.delete(c);
       this.actedSeq.delete(c);
+      this.viewports.delete(c);
+      this.geolocations.delete(c);
     }
     if (ids.length > 0) await this.keepAPage();
     await Promise.all(
@@ -1742,14 +1784,16 @@ export class BrowserSession {
     }
   }
 
+  private readonly logs = new WeakMap<Page, PageLogs>();
+  private readonly storagePages = new WeakSet<Page>();
+
   private track(page: Page): void {
     if (this.ids.has(page)) return;
     const id = `t${this.nextId++}`;
     this.ids.set(page, id);
     this.pages.set(id, page);
-    // a page opened while the person shows the phone profile gets it too (after Playwright's own
-    // setup of the page, which ran before the page event)
-    if (this.profile === "phone") this.queueProfileChange(() => this.applyPhone(page));
+    this.logs.set(page, new PageLogs(page));
+
     const refresh = () => {
       page
         .title()
@@ -1796,7 +1840,7 @@ export class BrowserSession {
         !f.url().startsWith("chrome-error:")
       )
         this.clearHeld(id);
-      this.reapplyPhone(page);
+      this.refreshViewport(page, true);
       refresh();
     });
     page.on("domcontentloaded", refresh);
@@ -1957,7 +2001,11 @@ export class BrowserSession {
     const h = this.held.get(tabId);
     if (h === undefined) return;
     this.held.delete(tabId);
-    if (h.view.kind !== "auth") this.usage.unpark(h.owner.owner, DIALOG_PARK, h.view.id);
+    if (h.view.kind !== "auth") {
+      this.usage.unpark(h.owner.owner, DIALOG_PARK, h.view.id);
+      const page = this.pageById(tabId);
+      if (page !== undefined) this.refreshViewport(page);
+    }
     this.emit({ type: "state" });
   }
 
@@ -2316,7 +2364,7 @@ export class BrowserSession {
     if (fresh)
       this.noteTo(
         o.owner,
-        `The page asked for ${permission} permission, which was denied.${grantable ? " The user can allow it from the browser panel." : " The device's browser cannot provide it."}`,
+        `The page asked for ${permission} permission, which was denied.${grantable ? " The user can allow it from the browser panel." : ""} Call browser_permissions to grant a supported permission and repeat the page action.`,
       );
     this.emit({ type: "permission", origin, permission, grantable, root: o.root });
   }
@@ -2329,50 +2377,214 @@ export class BrowserSession {
     if (typeof origin !== "string" || typeof permission !== "string") return false;
     if (!(GRANTABLE_PERMISSIONS as readonly string[]).includes(permission)) return false;
     const pair = `${origin}\u0000${permission}`;
-    const inTree = [...this.tabPermissions].some(
+    const tab = [...this.tabPermissions].find(
       ([id, pairs]) => pairs.has(pair) && this.owners.get(id)?.root === root,
     );
-    if (!inTree) return false;
+    const page = this.pageById(tab?.[0]);
+    if (page === undefined) return false;
     try {
-      await this.ctx.grantPermissions([permission], { origin });
+      const cdp = await this.ctx.newCDPSession(page);
+      try {
+        await this.setSitePermission(cdp, origin, permission as BrowserPermission, true);
+      } finally {
+        await cdp.detach().catch(() => undefined);
+      }
       return true;
     } catch {
       return false;
     }
   }
 
+  private async setSitePermission(
+    cdp: CDPSession,
+    origin: string,
+    permission: BrowserPermission,
+    allow: boolean,
+  ): Promise<void> {
+    const browser = this.ctx.browser();
+    if (browser === null)
+      throw new Error(
+        "The browser's permission session is unavailable; retry after reopening the browser.",
+      );
+    const { targetInfo } = await cdp.send("Target.getTargetInfo");
+    this.permissionSession ??= browser.newBrowserCDPSession();
+    const permissions = await this.permissionSession;
+    await permissions.send("Browser.setPermission", {
+      origin,
+      ...(targetInfo.browserContextId === undefined
+        ? {}
+        : { browserContextId: targetInfo.browserContextId }),
+      permission: { name: permission },
+      setting: allow ? "granted" : "denied",
+    });
+    const grants = this.permissionGrants.get(origin) ?? new Set<BrowserPermission>();
+    if (allow) grants.add(permission);
+    else grants.delete(permission);
+    if (grants.size > 0) this.permissionGrants.set(origin, grants);
+    else this.permissionGrants.delete(origin);
+  }
+
+  private async permissionsOp(
+    page: Page,
+    req: Extract<ToolRequest, { op: "permissions" }>,
+  ): Promise<string> {
+    const { action, conversationId: conv } = req;
+    if (action !== "list" && action !== "grant" && action !== "revoke")
+      throw new Error("Pass list, grant or revoke to browser_permissions.");
+    const list = req.permissions ?? [];
+    if (!Array.isArray(list) || !list.every((name) => BROWSER_PERMISSIONS.includes(name)))
+      throw new Error(
+        "Pass supported browser permissions only. Use browser_permissions with action list to see grants.",
+      );
+    const next = geolocationFrom(req.geolocation);
+    if (req.geolocation !== undefined && req.geolocation !== null && next === undefined)
+      throw new Error(
+        "Pass a latitude from -90 to 90, a longitude from -180 to 180, and a nonnegative accuracy.",
+      );
+    if (action === "list" && req.geolocation !== undefined)
+      throw new Error("Use grant or revoke to change the emulated location.");
+    if (action !== "list" && list.length === 0 && req.geolocation === undefined)
+      throw new Error("Pass permissions or an emulated location to change.");
+    const cdp = await this.ctx.newCDPSession(page);
+    try {
+      const current = await activeOrigin(cdp);
+      const selected = req.origin === undefined ? current : parseOrigin(req.origin);
+      // Location is tab emulation, so setting it alone needs no site's permission origin.
+      if (
+        selected === undefined &&
+        (req.origin !== undefined || list.length > 0 || action === "list")
+      )
+        throw new Error(
+          "Open an HTTP or HTTPS page, or pass a loopback origin to browser_permissions.",
+        );
+      if (selected !== undefined) {
+        const local = loopbackGrantHostOf(selected.hostname) !== undefined;
+        if (!local && selected.origin !== current?.origin)
+          throw new Error("Open the requested site's page first, or pass a loopback origin.");
+        if (!local && action === "grant" && list.includes("clipboard-read"))
+          throw new SiteAccessRefusal(selected.origin);
+      }
+      if (req.geolocation !== undefined) {
+        if (next === undefined) this.geolocations.delete(conv);
+        else this.geolocations.set(conv, next);
+        await this.queueProfileChange(async () => {
+          await Promise.all(this.tabsOf(conv).map((id) => this.applyViewport(this.tabById(id))));
+          this.emit({ type: "state" });
+        });
+      }
+      if (selected !== undefined && action !== "list") {
+        for (const permission of new Set(list)) {
+          if (
+            selected.origin === current?.origin &&
+            (await activeOrigin(cdp))?.origin !== current?.origin
+          )
+            throw new SiteAccessRefusal();
+          await this.setSitePermission(cdp, selected.origin, permission, action === "grant");
+        }
+      }
+      const grants =
+        selected === undefined ? [] : [...(this.permissionGrants.get(selected.origin) ?? [])];
+      const position = this.geolocations.get(conv);
+      return [
+        ...(selected === undefined
+          ? []
+          : [
+              `Browser grants for ${JSON.stringify(selected.origin)}: ${grants.length > 0 ? grants.map((name) => JSON.stringify(name)).join(", ") : "none"}.`,
+            ]),
+        position === undefined
+          ? "No emulated location."
+          : `Location emulated at ${position.latitude}, ${position.longitude} (accuracy ${position.accuracy} m).`,
+      ].join("\n");
+    } finally {
+      await cdp.detach().catch(() => undefined);
+    }
+  }
+
   // ---- viewport profiles and touch (dialogs spec §7)
 
-  /** The viewport the pages have now (a switch counts once applied). */
-  get viewport(): ViewerViewport {
-    const p = VIEWPORT_PROFILES[this.applied];
-    return { width: p.width, height: p.height, mobile: p.mobile };
+  /** The viewport of the shown tab, or desktop while waiting for a tab. */
+  viewportFor(page: Page | undefined): ViewerViewport {
+    const { width, height, mobile } = this.appliedViewport(page);
+    return { width, height, mobile };
   }
 
-  /** Switches every tab (and tabs opened later) to the profile (the person's choice). */
-  setProfile(profile: ViewportProfile): Promise<void> {
-    if (profile !== "desktop" && profile !== "phone") return this.viewportGate;
+  private appliedViewport(page: Page | undefined): BrowserViewport {
+    return (
+      (page === undefined ? undefined : this.appliedViewports.get(page)) ??
+      BROWSER_VIEWPORTS.desktop
+    );
+  }
+
+  private desiredViewport(page: Page): BrowserViewport {
+    if (this.profile !== undefined) return BROWSER_VIEWPORTS[this.profile];
+    const owner = this.ownerOfPage(page)?.owner;
+    return (
+      (owner === undefined ? undefined : this.viewports.get(owner)) ?? BROWSER_VIEWPORTS.desktop
+    );
+  }
+
+  savedViewport(conversationId: string): BrowserViewport | undefined {
+    return this.viewports.get(conversationId);
+  }
+
+  restoreSavedViewport(conversationId: string, viewport: BrowserViewport): void {
+    this.viewports.set(conversationId, viewport);
+  }
+
+  savedGeolocation(conversationId: string): GeolocationOverride | undefined {
+    return this.geolocations.get(conversationId);
+  }
+
+  restoreSavedGeolocation(conversationId: string, location: GeolocationOverride): void {
+    this.geolocations.set(conversationId, location);
+  }
+
+  locationEmulated(page: Page | undefined): boolean {
+    return page !== undefined && this.appliedGeolocation.get(page) != null;
+  }
+
+  restoredViewport(page: Page | undefined): boolean {
+    return page !== undefined && this.restoredViewportTabs.has(page);
+  }
+
+  private desiredGeolocation(page: Page): GeolocationOverride | null {
+    const owner = this.ownerOfPage(page)?.owner;
+    return (owner === undefined ? undefined : this.geolocations.get(owner)) ?? null;
+  }
+
+  /** Switch the person's tabs temporarily. Hand back restores each owner's own viewport. */
+  setProfile(profile?: ViewportProfile): Promise<void> {
     if (profile === this.profile) return this.viewportGate;
+    if (profile !== undefined && profile !== "desktop" && profile !== "phone")
+      return this.viewportGate;
     this.profile = profile;
     this.touchTranslator.reset();
-    const pages = this.live().map(([, p]) => p);
-    this.queueProfileChange(async () => {
-      if (profile === "phone") await Promise.all(pages.map((p) => this.applyPhone(p)));
-      else await this.restoreAll();
-      if (this.profile === profile) this.applied = profile;
+    return this.queueProfileChange(async () => {
+      await Promise.all(
+        this.live().map(async ([, page]) => {
+          const before = this.appliedViewport(page);
+          await this.applyViewport(page);
+          if (profile === undefined && !sameViewport(before, this.appliedViewport(page)))
+            this.restoredViewportTabs.add(page);
+          else this.restoredViewportTabs.delete(page);
+        }),
+      );
+      this.emit({ type: "state" });
     });
-    this.emit({ type: "state" });
-    // once applied: the viewers' screencast restarts on the new size
-    void this.viewportGate.then(() => this.emit({ type: "state" }));
-    return this.viewportGate;
   }
 
-  /**
-   * Back to the desktop profile (hand back): every agent request of any conversation waits for
-   * it, so the agent always acts on 1280x800.
-   */
-  restoreDesktop(): Promise<void> {
-    return this.setProfile("desktop");
+  private async setConversationViewport(
+    conv: string,
+    req: Extract<ToolOp, { op: "viewport" }>,
+  ): Promise<string> {
+    const vp = viewportFromRequest(req);
+    if (sameViewport(vp, BROWSER_VIEWPORTS.desktop)) this.viewports.delete(conv);
+    else this.viewports.set(conv, vp);
+    await this.queueProfileChange(async () => {
+      await Promise.all(this.tabsOf(conv).map((id) => this.applyViewport(this.tabById(id))));
+      this.emit({ type: "state" });
+    });
+    return `Viewport ${vp.width}x${vp.height} (${vp.name}), scale ${vp.scale}, ${vp.mobile ? "mobile" : "desktop"}.`;
   }
 
   /**
@@ -2406,82 +2618,67 @@ export class BrowserSession {
     return made;
   }
 
-  /**
-   * Applies the phone profile to a page: Playwright's own viewport first (its emulation, which it
-   * may send again on a navigation, then agrees on the size, and the restore is a real change for
-   * it), then the mobile metrics, touch and user agent through the page's profile session.
-   */
-  private async applyPhone(page: Page, fresh = false): Promise<CDPSession | undefined> {
+  /** Keep Playwright's view size and the page's metrics on the same CDP profile. */
+  private async applyViewport(page: Page, refresh = false): Promise<void> {
+    if (page.isClosed() || this.blockingDialog(page) !== undefined) return;
+    const vp = this.desiredViewport(page);
+    const before = this.appliedViewport(page);
+    const viewportChanged = !sameViewport(vp, before);
+    const fresh = refresh && !sameViewport(vp, BROWSER_VIEWPORTS.desktop);
+    const geo = this.desiredGeolocation(page);
+    if (!viewportChanged && !fresh && geo === this.appliedGeolocation.get(page)) return;
     const cdp = await this.profileSession(page, fresh);
-    if (cdp === undefined || this.profile !== "phone" || page.isClosed()) return undefined;
+    if (cdp === undefined || page.isClosed()) return;
     try {
-      await page.setViewportSize({
-        width: VIEWPORT_PROFILES.phone.width,
-        height: VIEWPORT_PROFILES.phone.height,
-      });
-      const p = VIEWPORT_PROFILES.phone;
-      await cdp.send("Emulation.setDeviceMetricsOverride", {
-        width: p.width,
-        height: p.height,
-        deviceScaleFactor: p.scale,
-        mobile: true,
-        screenWidth: p.width,
-        screenHeight: p.height,
-      });
-      this.withMetrics.add(cdp);
-      await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
-      await cdp.send("Emulation.setUserAgentOverride", {
-        userAgent: this.mobileUa ?? mobileUserAgent(""),
-      });
-      return cdp;
-    } catch {
-      return undefined;
+      const list = this.profileSessions.get(page) ?? [];
+      this.profileSessions.set(page, list.slice(-1));
+      for (const old of list.slice(0, -1)) await (await old)?.detach().catch(() => undefined);
+      if (viewportChanged || fresh) {
+        if (page.viewportSize()?.width !== vp.width || page.viewportSize()?.height !== vp.height)
+          await page.setViewportSize({ width: vp.width, height: vp.height });
+        await this.applyMetrics(cdp, vp);
+        await cdp.send("Emulation.setTouchEmulationEnabled", {
+          enabled: vp.mobile,
+          maxTouchPoints: vp.mobile ? 5 : 1,
+        });
+        const userAgent = vp.mobile ? this.mobileUa : this.desktopUa;
+        if (userAgent !== undefined)
+          await cdp.send("Emulation.setUserAgentOverride", { userAgent });
+        this.appliedViewports.set(page, vp);
+      }
+      // Empty parameters emulate an unavailable position, so Chrome never asks the host OS.
+      await cdp.send("Emulation.setGeolocationOverride", geo ?? {});
+      this.appliedGeolocation.set(page, geo);
+    } catch (error) {
+      if (!page.isClosed()) throw error;
     }
   }
 
-  /**
-   * A page back on desktop: its older profile sessions end (each detach drops the page's
-   * metrics), the newest sends the desktop values and the agent's user agent, and Playwright gets
-   * its own 1280x800 again.
-   */
-  private async applyDesktop(page: Page): Promise<void> {
-    const list = this.profileSessions.get(page) ?? [];
-    const sessions = await Promise.all(list);
-    this.profileSessions.set(page, list.slice(-1));
-    for (const old of sessions.slice(0, -1)) await old?.detach().catch(() => undefined);
-    if (page.isClosed()) return;
-    const cdp = sessions.at(-1);
-    if (cdp !== undefined) {
-      await cdp
-        .send("Emulation.setDeviceMetricsOverride", {
-          width: VIEWPORT.width,
-          height: VIEWPORT.height,
-          deviceScaleFactor: 1,
-          mobile: false,
-          screenWidth: VIEWPORT.width,
-          screenHeight: VIEWPORT.height,
-        })
-        .then(() => this.withMetrics.add(cdp))
-        .catch(() => undefined);
-      await cdp
-        .send("Emulation.setTouchEmulationEnabled", { enabled: false })
-        .catch(() => undefined);
-      if (this.desktopUa !== undefined)
-        await cdp
-          .send("Emulation.setUserAgentOverride", { userAgent: this.desktopUa })
-          .catch(() => undefined);
-    }
-    await page.setViewportSize({ ...VIEWPORT }).catch(() => undefined);
+  private async applyMetrics(cdp: CDPSession, vp: BrowserViewport): Promise<void> {
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: vp.width,
+      height: vp.height,
+      deviceScaleFactor: vp.scale,
+      mobile: vp.mobile,
+      screenWidth: vp.width,
+      screenHeight: vp.height,
+    });
+    this.withMetrics.add(cdp);
   }
 
-  /**
-   * A page navigated while the phone profile is on: Playwright may send its own metrics again,
-   * and a renderer swapped in keeps no overrides, so they go again on a fresh session (in the
-   * profile chain: a restore waits for it).
-   */
-  private reapplyPhone(page: Page): void {
-    if (this.profile !== "phone") return;
-    this.queueProfileChange(() => this.applyPhone(page, true));
+  private refreshViewport(page: Page, navigation = false): void {
+    const before = this.appliedViewport(page);
+    const desired = this.desiredViewport(page);
+    if (
+      sameViewport(before, desired) &&
+      this.desiredGeolocation(page) === this.appliedGeolocation.get(page) &&
+      (!navigation || sameViewport(desired, BROWSER_VIEWPORTS.desktop))
+    )
+      return;
+    void this.queueProfileChange(async () => {
+      await this.applyViewport(page, navigation);
+      this.emit({ type: "state" });
+    }).catch(() => undefined);
   }
 
   /**
@@ -2489,16 +2686,14 @@ export class BrowserSession {
    * after the changes before it and once the clipped captures in flight are done (bounded: a
    * capture of a page a JS dialog holds never answers).
    */
-  private queueProfileChange(change: () => Promise<unknown>): void {
+  private queueProfileChange(change: () => Promise<unknown>): Promise<void> {
     const run = async () => {
       await this.bounded(Promise.allSettled([...this.captures]), []);
       await change();
     };
     const next = this.viewportGate.then(run, run);
-    this.viewportGate = next.then(
-      () => undefined,
-      () => undefined,
-    );
+    this.viewportGate = next.catch(() => undefined);
+    return next;
   }
 
   /**
@@ -2525,7 +2720,7 @@ export class BrowserSession {
       await this.bounded(before, undefined);
       const cdp = await this.metricsSession(page);
       if (cdp === undefined) throw new ActionError("failed", "The tab is gone.");
-      const scale = VIEWPORT_PROFILES[this.applied].scale;
+      const scale = this.appliedViewport(page).scale;
       return captureFitting(cdp, { ...opts, deviceScale: scale });
     })();
     this.captureTail = shot.catch(() => undefined);
@@ -2545,22 +2740,8 @@ export class BrowserSession {
   private async metricsSession(page: Page): Promise<CDPSession | undefined> {
     const cdp = await this.profileSession(page);
     if (cdp === undefined || this.withMetrics.has(cdp)) return cdp;
-    const p = VIEWPORT_PROFILES[this.applied];
-    await cdp.send("Emulation.setDeviceMetricsOverride", {
-      width: p.width,
-      height: p.height,
-      deviceScaleFactor: p.scale,
-      mobile: p.mobile,
-      screenWidth: p.width,
-      screenHeight: p.height,
-    });
-    this.withMetrics.add(cdp);
+    await this.applyMetrics(cdp, this.appliedViewport(page));
     return cdp;
-  }
-
-  /** Every page that got the phone profile back on desktop. */
-  private async restoreAll(): Promise<void> {
-    await Promise.all([...this.profileSessions.keys()].map((page) => this.applyDesktop(page)));
   }
 
   /**
@@ -2572,7 +2753,7 @@ export class BrowserSession {
     kind: "start" | "move" | "end" | "cancel",
     points: { id: number; x: number; y: number }[],
   ): Promise<void> {
-    if (this.profile === "phone") {
+    if (this.appliedViewport(page).mobile) {
       const cdp = await this.profileSession(page);
       if (cdp === undefined) return;
       const type =
@@ -2706,6 +2887,81 @@ export class BrowserSession {
       }
     })();
     for (const c of this.collectors) if (c.conv === owner) c.downloads.push(entry);
+  }
+
+  /** Chromium's DOMStorage agent needs a frame of the named origin. Use a private, inert frame
+   * without contacting a local server or running its service workers. Session storage is never
+   * read from this temporary page.
+   */
+  private withLocalStoragePage(
+    origin: URL,
+    inspect: (session: CDPSession) => Promise<void>,
+  ): Promise<void> {
+    return this.allocate(async () => {
+      const page = await this.ctx.newPage();
+      this.storagePages.add(page);
+      try {
+        const cdp = await this.ctx.newCDPSession(page);
+        await cdp.send("Network.setBypassServiceWorker", { bypass: true });
+        await page.route("**/*", (route) =>
+          route.request().isNavigationRequest() &&
+          new URL(route.request().url()).origin === origin.origin
+            ? route.fulfill({
+                contentType: "text/html",
+                headers: { "content-security-policy": "default-src 'none'" },
+                body: "<!doctype html>",
+              })
+            : route.abort(),
+        );
+        await page.goto(
+          new URL(`/.capybara-storage-${randomBytes(16).toString("hex")}`, origin).href,
+          {
+            waitUntil: "domcontentloaded",
+            timeout: ACTION_TIMEOUT_MS,
+          },
+        );
+        await inspect(cdp);
+      } finally {
+        await page.close().catch(() => undefined);
+      }
+    });
+  }
+
+  private async savePdf(page: Page, req: Extract<ToolOp, { op: "pdf" }>): Promise<string> {
+    const workspace = this.workspace;
+    const staging = this.downloadsTmp;
+    if (workspace === undefined || staging === undefined)
+      throw new ActionError(
+        "failed",
+        "This browser has no workspace downloads directory; ask the user to check the device.",
+      );
+    mkdirSync(staging, { recursive: true, mode: 0o700 });
+    const source = join(staging, `pdf-${randomBytes(16).toString("hex")}`);
+    const title =
+      typeof req.name === "string" ? req.name : await this.bounded(page.title(), "Page");
+    const name = `${safeFileName(title.replace(/\.pdf$/i, ""))}.pdf`;
+    const cdp = await this.ctx.newCDPSession(page);
+    try {
+      const bytes = await printPdf(cdp, req, source, this.downloadMaxBytes).catch(
+        (error: unknown) => {
+          const message = firstLine(error);
+          if (this.singleProcess && /not supported|method not found|wasn't found/i.test(message))
+            throw new ActionError(
+              "failed",
+              "Saving as PDF needs the full browser; ask the user to update capybara-device on that machine.",
+            );
+          throw new ActionError(
+            "failed",
+            `${message} Check the page range or retry with fewer pages.`,
+          );
+        },
+      );
+      const target = this.saveDownload(workspace, name, source);
+      return `Saved PDF to ${JSON.stringify(target)} (${bytes} bytes).`;
+    } finally {
+      rmSync(source, { force: true });
+      await cdp.detach().catch(() => undefined);
+    }
   }
 
   /**
@@ -3007,7 +3263,10 @@ export class BrowserSession {
       this.probes.set(key, probe);
     }
     for (const c of this.collectors) if (c.conv === owner?.owner) c.pending.push(probe);
-    return probe;
+    return probe.then((refused) => {
+      if (refused && r !== undefined) this.logs.get(page)?.blocked(r);
+      return refused;
+    });
   }
 
   /**
@@ -3095,6 +3354,7 @@ export class BrowserSession {
       await route.fallback().catch(() => undefined);
       return;
     }
+    if (page !== undefined) this.logs.get(page)?.blocked(r);
     if (owner !== undefined && page !== undefined)
       this.recordBlocked(
         owner,
@@ -3168,8 +3428,9 @@ export class BrowserSession {
     this.collectors.add(c);
     let reply: ToolReply;
     try {
-      // a restore to the desktop profile (hand back) runs ahead of every request
-      await this.viewportGate;
+      // Hand back runs before page actions. Dialog answers must pass a viewport change paused
+      // by the dialog they are answering.
+      if (req.op !== "dialog") await this.viewportGate;
       await this.restoredTabsOf(conv);
       // the tab list and adopt only read and move what the session tracks: they answer while an
       // action runs (wait runs beside the queue too); a dialog answer must not wait behind the
@@ -3192,6 +3453,7 @@ export class BrowserSession {
               this.refuseIfBlocked(req);
               return this.raceDialog(conv, req.op, () => this.exec(req));
             }))) ?? {};
+      if (req.op !== "dialog" && this.dialogFor(conv) === undefined) await this.viewportGate;
       await this.settleProbes(c);
       await this.settleDownloads(c);
       // from here on, notes go to later replies (none is lost between this one and the next)
@@ -3228,7 +3490,12 @@ export class BrowserSession {
       };
     } catch (e) {
       await this.settleProbes(c);
-      let code: ToolErrorCode = e instanceof ActionError ? e.code : "failed";
+      let code: ToolErrorCode =
+        e instanceof SiteAccessRefusal
+          ? "site_access"
+          : e instanceof ActionError
+            ? e.code
+            : "failed";
       let message = e instanceof ActionError ? e.message : firstLine(e);
       if (!(e instanceof ActionError) && e instanceof Error && e.name === "TimeoutError") {
         code = "timeout";
@@ -3247,7 +3514,12 @@ export class BrowserSession {
         code = "unreachable";
         message = own ? probeNote(c.probes) : `${message} ${probeNote(c.probes)}`;
       }
-      if (c.blocked.size > 0 && code !== "no_such_ref" && code !== "taken_over") {
+      if (
+        c.blocked.size > 0 &&
+        code !== "no_such_ref" &&
+        code !== "taken_over" &&
+        code !== "site_access"
+      ) {
         code = "blocked";
         // the plugin server adds the one next step (the network ask or note), so no advice here
         message = blockedMessage(blockedHostsOf(c));
@@ -3287,7 +3559,8 @@ export class BrowserSession {
     if (!BLOCKED_OPS.has(req.op)) return;
     const tab = this.activeTabOf(conv);
     const h = tab === undefined ? undefined : this.held.get(tab);
-    if (blocks(h)) throw new ActionError("dialog_open", blockedByDialogText(h.view));
+    if (h !== undefined && (h.view.kind !== "auth" || DEVTOOLS_OPS.includes(req.op)))
+      throw new ActionError("dialog_open", blockedByDialogText(h.view));
   }
 
   /** The JS dialog that blocks a page, if any. */
@@ -3378,7 +3651,9 @@ export class BrowserSession {
     return blocked;
   }
 
-  async pageInfo(page: Page): Promise<{ url: string; title: string; tabId: string }> {
+  async pageInfo(
+    page: Page,
+  ): Promise<{ url: string; title: string; tabId: string; viewport?: BrowserViewport }> {
     const known = this.titles.get(this.tabIdOf(page)) ?? "";
     // a page a JS dialog blocks answers no query: its known title
     const title =
@@ -3392,6 +3667,9 @@ export class BrowserSession {
       url: clip(page.url(), MAX_URL_CHARS),
       title: clip(title, MAX_TITLE_CHARS),
       tabId: this.tabIdOf(page),
+      ...(sameViewport(this.appliedViewport(page), BROWSER_VIEWPORTS.desktop)
+        ? {}
+        : { viewport: this.appliedViewport(page) }),
     };
   }
 
@@ -3453,11 +3731,12 @@ export class BrowserSession {
     return { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) };
   }
 
-  private checkPoint(x: number, y: number): void {
-    if (!(x >= 0 && y >= 0 && x < VIEWPORT.width && y < VIEWPORT.height)) {
+  private checkPoint(page: Page, x: number, y: number): void {
+    const { width, height } = this.appliedViewport(page);
+    if (!(x >= 0 && y >= 0 && x < width && y < height)) {
       throw new ActionError(
         "failed",
-        `(${x}, ${y}) is outside the ${VIEWPORT.width}x${VIEWPORT.height} viewport; use viewport pixel coordinates from a screenshot.`,
+        `(${x}, ${y}) is outside the ${width}x${height} viewport; use viewport pixel coordinates from a screenshot.`,
       );
     }
   }
@@ -3717,7 +3996,11 @@ export class BrowserSession {
   ): Promise<{ text?: string; image?: string; watch?: WatchState }> {
     const conv = req.conversationId;
     const root = req.rootConversationId;
-    const activePage = () => this.pageFor(conv, root);
+    const activePage = async () => {
+      const page = await this.pageFor(conv, root);
+      await this.viewportGate;
+      return page;
+    };
     switch (req.op) {
       case "navigate": {
         const page = await activePage();
@@ -3761,6 +4044,29 @@ export class BrowserSession {
         if (blocking !== undefined) return { text: blockedByDialogText(blocking) };
         return { text: await takeSnapshot(page) };
       }
+      case "console":
+        return { text: this.logs.get(await activePage())?.console(req) ?? "No console history." };
+      case "network":
+        return { text: this.logs.get(await activePage())?.network(req) ?? "No network history." };
+      case "permissions":
+        return { text: await this.permissionsOp(await activePage(), req) };
+      case "viewport":
+        await activePage();
+        return { text: await this.setConversationViewport(conv, req) };
+      case "pdf":
+        return { text: await this.savePdf(await activePage(), req) };
+      case "evaluate": {
+        const page = await activePage();
+        return {
+          text: await evaluateLoopback(this.ctx, page, req, (ref) => this.locate(page, ref)),
+        };
+      }
+      case "storage":
+        return {
+          text: await storageLoopback(this.ctx, await activePage(), req, (origin, inspect) =>
+            this.withLocalStoragePage(origin, inspect),
+          ),
+        };
       case "dialog":
         return this.dialogOp(req);
       case "click":
@@ -3775,6 +4081,37 @@ export class BrowserSession {
         if (at !== undefined) this.markClick(page, at.x, at.y);
         await this.settled(page, () => loc.click());
         return {};
+      }
+      case "drag": {
+        const page = await activePage();
+        const from = await this.locate(page, req.fromRef);
+        const to = await this.locate(page, req.toRef);
+        const end = await this.centerOf(to);
+        if (end !== undefined) this.markClick(page, end.x, end.y);
+        await this.settled(page, () => from.dragTo(to));
+        return {};
+      }
+      case "drag_at": {
+        const page = await activePage();
+        this.checkPoint(page, req.fromX, req.fromY);
+        this.checkPoint(page, req.toX, req.toY);
+        this.markClick(page, Math.round(req.toX), Math.round(req.toY));
+        await this.settled(page, async () => {
+          await page.mouse.move(req.fromX, req.fromY);
+          await page.mouse.down();
+          try {
+            await page.mouse.move(req.toX, req.toY, { steps: 10 });
+          } finally {
+            await page.mouse.up();
+          }
+        });
+        return {};
+      }
+      case "fill_form": {
+        const page = await activePage();
+        return {
+          text: await fillForm(req.fields, (ref) => this.locate(page, ref), ACTION_TIMEOUT_MS),
+        };
       }
       case "type": {
         const page = await activePage();
@@ -3818,7 +4155,7 @@ export class BrowserSession {
       case "click_at":
       case "type_at": {
         const page = await activePage();
-        this.checkPoint(req.x, req.y);
+        this.checkPoint(page, req.x, req.y);
         this.markClick(page, Math.round(req.x), Math.round(req.y));
         await this.settled(page, () => page.mouse.click(req.x, req.y));
         if (req.op === "type_at") await page.keyboard.type(req.text);
@@ -3845,9 +4182,10 @@ export class BrowserSession {
             `The page does not fit in a ${maxBytes}-byte screenshot even at the smallest size; use snapshot instead.`,
           );
         }
+        const vp = this.appliedViewport(page);
         return {
           image: shot.data,
-          text: `Screenshot ${shot.width}x${shot.height} (viewport ${VIEWPORT.width}x${VIEWPORT.height}).`,
+          text: `Screenshot ${shot.width}x${shot.height} (viewport ${vp.width}x${vp.height}).`,
         };
       }
     }
@@ -3870,6 +4208,7 @@ export class BrowserSession {
           this.countOf(conv) === 0
             ? await this.pageFor(conv, root)
             : await this.openTab(conv, root);
+        await this.viewportGate;
         if (req.url !== undefined) await this.goto(page, normalizeUrl(req.url));
         return {};
       }
