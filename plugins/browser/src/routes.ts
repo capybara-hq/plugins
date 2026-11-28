@@ -8,8 +8,10 @@
 // shows its "not running" state. `service_not_running` is the code reserved for that state in a
 // ticket answer, should the kernel ever report it at mint time.
 import type { DeviceAccessCtx, RouteCaller } from "@capybara-hq/plugin-sdk";
+import { isSiteAction } from "../daemon/protocol.js";
 import { PANEL_HTML } from "../ui-src/panel/page.js";
 import { LOOPBACK_REFRESH_WAIT_MS, refreshLoopbackPorts, SERVICE } from "./browser.js";
+import { isRemoteSiteOrigin, type SiteAccessDeviceAccess } from "./site-access.js";
 
 /** What the routes need: the kernel's device access and the built panel script. */
 export interface RouteDeps {
@@ -22,7 +24,8 @@ export interface RouteDeps {
     | "revokeLoopbackPort"
     | "loopbackPorts"
     | "request"
-  >;
+  > &
+    Partial<Pick<SiteAccessDeviceAccess, "siteGrants" | "revokeSiteGrant">>;
   /** Where an undelivered loopback refresh is logged. */
   log?: { warn(msg: string, meta?: Record<string, unknown>): void };
   /** How long a grant or remove waits for the service to take the new set (default 20 s). */
@@ -68,7 +71,12 @@ function scopeOf(
 function statusOf(code: string): number {
   if (code === "not_owner") return 403;
   if (code === "question.not_found") return 404;
-  if (code === "service_not_declared" || code === "loopback_not_declared") return 500;
+  if (
+    code === "service_not_declared" ||
+    code === "loopback_not_declared" ||
+    code === "site_access_not_declared"
+  )
+    return 500;
   if (code === "invalid_request") return 400;
   return 409;
 }
@@ -249,6 +257,36 @@ export function registerRoutes(
       await deps.deviceAccess.revokeLoopbackPort({ ...scope, service: SERVICE, port });
       const applied = await refreshLoopbackPorts(deps, scope, refreshWait);
       return json(200, { ok: true, applied });
+    }),
+  );
+  ctx.http.route(
+    "GET",
+    "/ui/site-grants",
+    data(async (scope) => {
+      if (deps.deviceAccess.siteGrants === undefined)
+        return error(404, "not_found", "Site approvals need a newer Capybara.");
+      const grants = await deps.deviceAccess.siteGrants({ ...scope, service: SERVICE });
+      return json(200, { grants });
+    }),
+  );
+
+  ctx.http.route(
+    "POST",
+    "/ui/site-grants/revoke",
+    data(async (scope, req) => {
+      const body = await readJson(req);
+      const origin = body?.origin;
+      const action = body?.action;
+      if (!isRemoteSiteOrigin(origin) || !isSiteAction(action))
+        return error(
+          400,
+          "invalid_body",
+          "Pass the site origin and action shown in the approvals list.",
+        );
+      if (deps.deviceAccess.revokeSiteGrant === undefined)
+        return error(404, "not_found", "Site approvals need a newer Capybara.");
+      await deps.deviceAccess.revokeSiteGrant({ ...scope, service: SERVICE, origin, action });
+      return json(200, { ok: true });
     }),
   );
 }

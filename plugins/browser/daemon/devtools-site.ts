@@ -1,10 +1,17 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { BrowserContext, CDPSession, Locator, Page } from "playwright-core";
 import { loopbackGrantHostOf } from "./loopback.js";
-import { clipCodePoints, type GeolocationOverride, type ToolOp } from "./protocol.js";
+import {
+  clipCodePoints,
+  type GeolocationOverride,
+  type RequestConversation,
+  type SiteAccessAction,
+  type SiteAccessChallenge,
+  type ToolRequest,
+} from "./protocol.js";
 
-type EvalOptions = Extract<ToolOp, { op: "evaluate" }>;
-type StorageOptions = Extract<ToolOp, { op: "storage" }>;
+type EvalOptions = Extract<ToolRequest, { op: "evaluate" }>;
+type StorageOptions = Extract<ToolRequest, { op: "storage" }>;
 type Frame = Awaited<ReturnType<typeof frame>>;
 interface DocumentContext {
   id: number;
@@ -15,11 +22,81 @@ interface DocumentContext {
 const MAX_TEXT = 20_000;
 
 export class SiteAccessRefusal extends Error {
-  constructor(origin?: string) {
-    super(
-      `This operation is available only on loopback pages${origin === undefined ? "" : `; the requested origin is ${JSON.stringify(origin)}`}. Operating on other sites needs a newer Capybara. Use browser_snapshot or browser_network to inspect the page.`,
-    );
+  constructor(
+    message = "The page moved while checking site access. Call browser_snapshot and retry.",
+    readonly challenge?: SiteAccessChallenge,
+  ) {
+    super(message);
   }
+}
+
+const actionText: Record<SiteAccessAction, string> = {
+  evaluate: "scripts",
+  "storage-read": "reading site data",
+  "storage-clear": "clearing site data",
+  "permission-grant": "granting clipboard read",
+};
+
+/** Authorize only this action and origin. Neither approvals nor grants are retained. */
+export function requireSiteAccess(
+  req: Pick<RequestConversation, "siteAccess" | "siteGrants">,
+  origin: URL | undefined,
+  action: SiteAccessAction,
+  detail: string,
+): string | undefined {
+  const approval = req.siteAccess;
+  if (approval !== undefined) {
+    if (origin === undefined || approval?.origin !== origin.origin) {
+      const moved = origin === undefined ? "" : ` to ${JSON.stringify(origin.origin)}`;
+      throw new SiteAccessRefusal(
+        `The page moved${moved} since the approval. Call the tool again.`,
+      );
+    }
+    if (
+      (approval.source !== "human" &&
+        approval.source !== "review-model" &&
+        approval.source !== "full-access") ||
+      approval.action !== action ||
+      detail.length === 0 ||
+      detail.length > MAX_TEXT ||
+      approval.detailSha256 !== createHash("sha256").update(detail, "utf8").digest("hex")
+    )
+      throw new SiteAccessRefusal(
+        "The action or its inputs changed since approval. Call the tool again.",
+      );
+    return undefined;
+  }
+  if (origin === undefined)
+    throw new SiteAccessRefusal(
+      "This document has no eligible HTTP or HTTPS origin. Open a site and retry.",
+    );
+  if (isLoopback(origin)) return undefined;
+  if (detail.length === 0)
+    throw new SiteAccessRefusal("Pass a script or selection to request site approval.");
+  if (detail.length > MAX_TEXT)
+    throw new SiteAccessRefusal(
+      "The site request is too long to approve. Pass a shorter script or selection.",
+    );
+  const now = Date.now();
+  const grant =
+    Array.isArray(req.siteGrants) && req.siteGrants.length <= 20
+      ? req.siteGrants.find(
+          (g) =>
+            g?.origin === origin.origin &&
+            g.action === action &&
+            (g.expiresAt === undefined ||
+              (typeof g.expiresAt === "string" && Date.parse(g.expiresAt) > now)),
+        )
+      : undefined;
+  if (grant !== undefined) {
+    const until =
+      grant.expiresAt === undefined ? "" : ` (until ${new Date(grant.expiresAt).toISOString()})`;
+    return `Ran under this conversation's approval for ${actionText[action]} on ${JSON.stringify(origin.origin)}${until}.`;
+  }
+  throw new SiteAccessRefusal(
+    `This operation on ${JSON.stringify(origin.origin)} needs site approval. Call the tool again after approval.`,
+    { action, origin: origin.origin, detail },
+  );
 }
 
 /** Accept only an HTTP(S) origin, never an opaque scheme, userinfo, path, query or fragment. */
@@ -62,8 +139,14 @@ function documentOrigin(doc: Frame): URL | undefined {
   return undefined;
 }
 
-export async function activeOrigin(cdp: CDPSession): Promise<URL | undefined> {
-  return documentOrigin(await frame(cdp));
+export async function activeSiteDocument(cdp: CDPSession) {
+  const document = await frame(cdp);
+  return {
+    origin: documentOrigin(document),
+    async verify() {
+      if (!documentUnchanged(document, await frame(cdp))) throw new SiteAccessRefusal();
+    },
+  };
 }
 
 export function geolocationFrom(value: unknown): GeolocationOverride | undefined {
@@ -166,7 +249,7 @@ async function formatValue(
   }
 }
 
-export async function evaluateLoopback(
+export async function evaluateSite(
   ctx: BrowserContext,
   page: Page,
   req: EvalOptions,
@@ -174,6 +257,8 @@ export async function evaluateLoopback(
 ): Promise<string> {
   if (typeof req.expression !== "string" || req.expression.length > MAX_TEXT)
     throw new Error("Pass a JavaScript expression of at most 20,000 characters.");
+  if (req.ref !== undefined && (typeof req.ref !== "string" || req.ref.length > 40))
+    throw new Error("Pass an element ref from browser_snapshot.");
   const timeout = req.timeoutMs ?? 10_000;
   if (!Number.isInteger(timeout) || timeout < 1000 || timeout > 60_000)
     throw new Error("Pass a timeoutMs between 1000 and 60000.");
@@ -206,14 +291,22 @@ export async function evaluateLoopback(
   const marker = `data-capybara-${randomBytes(12).toString("hex")}`;
   let cleanup: (() => Promise<void>) | undefined;
   try {
-    if (origin === undefined || !isLoopback(origin)) throw new SiteAccessRefusal(origin?.origin);
+    const detail =
+      req.ref === undefined
+        ? req.expression
+        : `Element ref ${JSON.stringify(req.ref)}\n${req.expression}`;
+    const grantNote = requireSiteAccess(req, origin, "evaluate", detail);
+    const check = async () => {
+      if (!documentUnchanged(document, await frame(cdp))) throw new SiteAccessRefusal();
+    };
     await cdp.send("Runtime.enable");
     const context = current;
-    if (context === undefined || parseOrigin(context.origin)?.origin !== origin.origin)
+    if (context === undefined || parseOrigin(context.origin)?.origin !== origin?.origin)
       throw new SiteAccessRefusal();
     let expression = req.expression;
     if (req.ref !== undefined) {
       const loc = await locate(req.ref);
+      await check();
       const handle = await loc.elementHandle({ timeout });
       cleanup = async () => {
         await handle
@@ -223,6 +316,7 @@ export async function evaluateLoopback(
       };
       if ((await handle.ownerFrame()) !== page.mainFrame())
         throw new Error("Pass a ref from the main frame to browser_evaluate.");
+      await check();
       await handle.evaluate((el, attr) => el.setAttribute(attr, ""), marker);
       expression = `(() => {
         const el = document.querySelector(${JSON.stringify(`[${marker}]`)});
@@ -258,11 +352,14 @@ export async function evaluateLoopback(
       out === undefined
         ? "(non-serializable result)"
         : await formatValue(cdp, out.result, deadline - Date.now());
-    const limit = MAX_TEXT - 15;
+    const limit = MAX_TEXT - 15 - (grantNote === undefined ? 0 : grantNote.length + 1);
     const last = value.charCodeAt(limit - 1);
     const end = value.length > limit && last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit;
     const result = value.slice(0, end);
-    const lines = [`Result: ${result}${value.length > result.length ? " (cut)" : ""}`];
+    const lines = [
+      ...(grantNote === undefined ? [] : [grantNote]),
+      `Result: ${result}${value.length > result.length ? " (cut)" : ""}`,
+    ];
     for (const log of logs) {
       if (lines.join("\n").length + log.length + 1 > MAX_TEXT) break;
       lines.push(log);
@@ -279,11 +376,15 @@ export type StorageKind = (typeof STORAGE_KINDS)[number];
 
 class StorageReport {
   private chars = 0;
+  constructor(private readonly reserve: number) {}
   private readonly entries: string[] = [];
   private more = 0;
 
   add(line: string): void {
-    if (this.entries.length >= 200 || this.chars + line.length + 1 > MAX_TEXT - 500) {
+    if (
+      this.entries.length >= 200 ||
+      this.chars + line.length + 1 > MAX_TEXT - this.reserve - 500
+    ) {
       this.more++;
       return;
     }
@@ -302,7 +403,7 @@ class StorageReport {
   }
 }
 
-export async function storageLoopback(
+export async function storageSite(
   ctx: BrowserContext,
   page: Page,
   req: StorageOptions,
@@ -323,14 +424,24 @@ export async function storageLoopback(
     const doc = await frame(cdp);
     const active = documentOrigin(doc);
     const selected = req.origin === undefined ? active : parseOrigin(req.origin);
-    if (selected === undefined || !isLoopback(selected))
-      throw new SiteAccessRefusal(selected?.origin);
+    // A foreign site is eligible only while its own document is active.
+    if (selected !== undefined && !isLoopback(selected) && selected.origin !== active?.origin) {
+      if (req.siteAccess !== undefined) throw new SiteAccessRefusal();
+      throw new SiteAccessRefusal(
+        "Open the requested site's page first, or pass a loopback origin.",
+      );
+    }
+    const action = req.action === "list" ? "storage-read" : "storage-clear";
+    const detail = `Kinds: ${[...new Set(kinds)].sort().join(", ")}${req.name === undefined ? "" : `\nName: ${JSON.stringify(req.name)}`}`;
+    const grantNote = requireSiteAccess(req, selected, action, detail);
+    if (selected === undefined) throw new SiteAccessRefusal();
     const origin = selected.origin;
     const onActivePage = origin === active?.origin;
     const check = async () => {
       if (onActivePage && !documentUnchanged(doc, await frame(cdp))) throw new SiteAccessRefusal();
     };
-    const report = new StorageReport();
+    const withGrant = (text: string) => (grantNote === undefined ? text : `${grantNote}\n${text}`);
+    const report = new StorageReport((grantNote?.length ?? 0) + 1);
     const cleared: string[] = [];
     if (kinds.includes("cookies")) {
       await check();
@@ -393,11 +504,13 @@ export async function storageLoopback(
     }
     if (req.action === "list") {
       await check();
-      return report.format(origin);
+      return withGrant(report.format(origin));
     }
-    return cleared.length === 0
-      ? "No matching storage kinds in this tab."
-      : `Cleared ${cleared.join(", ")} for ${JSON.stringify(origin)}.`;
+    return withGrant(
+      cleared.length === 0
+        ? "No matching storage kinds in this tab."
+        : `Cleared ${cleared.join(", ")} for ${JSON.stringify(origin)}.`,
+    );
   } finally {
     await cdp.detach().catch(() => undefined);
   }

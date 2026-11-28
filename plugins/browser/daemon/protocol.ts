@@ -399,6 +399,41 @@ export const DOWNLOAD_BLOCKED_PREFIX =
 export const REPLY_TOO_LARGE_MESSAGE =
   "The reply was too large to send; ask for less (a smaller maxBytes).";
 
+/** Site action types shared with the kernel's device access crossing. */
+// capybara:allow-module-state read-only action list
+export const SITE_ACCESS_ACTIONS = [
+  "evaluate",
+  "storage-read",
+  "storage-clear",
+  "permission-grant",
+] as const;
+export type SiteAccessAction = (typeof SITE_ACCESS_ACTIONS)[number];
+
+export function isSiteAction(action: unknown): action is SiteAccessAction {
+  return typeof action === "string" && (SITE_ACCESS_ACTIONS as readonly string[]).includes(action);
+}
+
+export interface SiteAccessChallenge {
+  action: SiteAccessAction;
+  /** Canonical HTTP(S) origin from Chromium's active document, at most 300 characters. */
+  origin: string;
+  /** The exact nonempty detail hashed by the kernel, at most 20,000 characters. */
+  detail: string;
+}
+
+export interface SiteAccessApproval {
+  action: SiteAccessAction;
+  origin: string;
+  detailSha256: string;
+  source: "human" | "review-model" | "full-access";
+}
+
+export interface SiteAccessGrant {
+  action: SiteAccessAction;
+  origin: string;
+  expiresAt?: string;
+}
+
 /**
  * What every request carries besides its operation: the tool call's conversation and the root of
  * its conversation tree (equal outside sub-agents). Both non-empty strings, from the kernel's tool
@@ -414,6 +449,10 @@ export interface RequestConversation {
    * only while its owner's root holds it.
    */
   loopbackPorts?: number[];
+  /** Trusted kernel approval for a single rerun, written by the plugin server. */
+  siteAccess?: SiteAccessApproval;
+  /** The tree's whole set of live grants, fetched by the plugin server for this request. */
+  siteGrants?: SiteAccessGrant[];
 }
 
 /**
@@ -640,6 +679,8 @@ export type ToolReply =
   | {
       ok: false;
       error: ToolErrorCode;
+      /** Present on an initial site_access refusal with an identifiable HTTP(S) origin. */
+      siteAccess?: SiteAccessChallenge;
       message: string;
       blockedHosts: BlockedHost[];
       tabs?: TabCount;

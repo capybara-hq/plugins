@@ -13,6 +13,7 @@ import {
   type BlockedHost,
   DOWNLOAD_BLOCKED_PREFIX,
   dialogLine,
+  type SiteAccessGrant,
   type TabCount,
   type ToolErrorCode,
   type ToolOp,
@@ -20,6 +21,12 @@ import {
   type ToolRequest,
 } from "../daemon/protocol.js";
 import { NOT_OWNER_MESSAGE } from "./messages.js";
+import {
+  SITE_ACTION_TEXT,
+  type SiteAccessCall,
+  type SiteAccessDeviceAccess,
+  validSiteChallenge,
+} from "./site-access.js";
 
 export { NOT_OWNER_MESSAGE };
 
@@ -42,7 +49,8 @@ export interface BrowserDeps {
   deviceAccess: Pick<
     DeviceAccessCtx,
     "ensureService" | "request" | "reportBlockedHosts" | "loopbackPorts"
-  >;
+  > &
+    Partial<SiteAccessDeviceAccess>;
   /** The daemon's service spec (its files are read once per extension instance). */
   serviceSpec: () => Promise<DeviceServiceSpec>;
   /** Where the cause of an unrecognised failure goes (never to the model). */
@@ -193,7 +201,7 @@ function daemonToolError(code: ToolErrorCode, message: string, tail: string): To
       // the daemon's message names the dialog and how to answer it with browser_dialog
       return new ToolError(`${message} Then call this tool again if it is still needed.${tail}`);
     case "site_access":
-      return new ToolError(`${message} Use a loopback origin for this operation.${tail}`);
+      return new ToolError(`${message} Use browser_snapshot to check the active page.${tail}`);
     case "no_such_ref":
       return new ToolError(`${message} Call browser_snapshot for the current element refs.${tail}`);
     case "timeout":
@@ -305,9 +313,6 @@ export async function runRequest(
     pauseMs = Math.min(pauseMs * 2, RESTART_PAUSE_MAX_MS);
     return !call.signal.aborted;
   };
-  // the body (with the tree's live loopback ports) is reused by the install retries and read
-  // again after a restart
-  let body: Uint8Array | undefined;
   for (let restarts = 0; ; ) {
     let startedAt: string | null;
     try {
@@ -323,7 +328,7 @@ export async function runRequest(
       throw new ToolError(RESTARTING_MESSAGE);
     }
     try {
-      body ??= await requestBody(deps, call, req);
+      const body = await requestBody(deps, call, req);
       reply = parseReply(
         await deps.deviceAccess.request(call, { service: SERVICE, body, timeoutMs }),
       );
@@ -348,13 +353,11 @@ export async function runRequest(
     if (reply.ok || reply.error !== "restart") break;
     if (restarts >= RESTART_ATTEMPTS) throw new ToolError(RESTARTING_MESSAGE);
     restarts++;
-    // a restart may follow a revoke (it changes the service's network): read the set again
-    body = undefined;
     exiting = { startedAt };
     waitUntil = Date.now() + RESTART_WAIT_MS;
     pauseMs = RESTART_PAUSE_FIRST_MS;
   }
-  return finishReply(deps, call, reply);
+  return finishReply(deps, call, req, reply);
 }
 
 /**
@@ -380,7 +383,7 @@ export async function requestIfRunning(
     if (deviceAccessCode(e) === "not_running") throw e;
     throw failure(deps, call, e, false);
   }
-  return finishReply(deps, call, reply);
+  return finishReply(deps, call, req, reply);
 }
 
 /**
@@ -405,20 +408,52 @@ async function liveLoopbackPorts(deps: BrowserDeps, call: ToolCallContext): Prom
   }
 }
 
+async function liveSiteGrants(
+  deps: BrowserDeps,
+  call: ToolCallContext,
+): Promise<SiteAccessGrant[]> {
+  try {
+    const grants = await deps.deviceAccess.siteGrants?.({
+      orgId: call.orgId,
+      conversationId: call.conversationId,
+      accountId: call.accountId,
+      service: SERVICE,
+    });
+    return grants?.map(({ action, origin, expiresAt }) => ({ action, origin, expiresAt })) ?? [];
+  } catch (error) {
+    deps.log?.warn("browser site grants unreadable", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return [];
+  }
+}
+
 /**
- * A daemon request's body: the operation with the call's conversation, its root and the root's
- * live loopback ports (read again for every request, so an ended grant closes the port at once).
+ * The operation, trusted call identities and approval, and fresh site and loopback grants for
+ * each daemon request.
  */
 async function requestBody(
   deps: BrowserDeps,
   call: ToolCallContext,
   req: ToolOp,
 ): Promise<Uint8Array> {
+  const {
+    siteAccess: _untrustedApproval,
+    siteGrants: _untrustedGrants,
+    ...op
+  } = req as ToolRequest;
+  const siteAccess = (call as SiteAccessCall).siteAccess;
+  const [loopbackPorts, siteGrants] = await Promise.all([
+    liveLoopbackPorts(deps, call),
+    liveSiteGrants(deps, call),
+  ]);
   const sent: ToolRequest = {
-    ...req,
+    ...op,
     conversationId: call.conversationId,
     rootConversationId: call.rootConversationId,
-    loopbackPorts: await liveLoopbackPorts(deps, call),
+    loopbackPorts,
+    ...(siteAccess === undefined ? {} : { siteAccess }),
+    siteGrants,
   };
   return new TextEncoder().encode(JSON.stringify(sent));
 }
@@ -503,7 +538,33 @@ const isPort = (v: unknown): v is number =>
   typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 65535;
 
 /** The refused hosts reported, then the ok reply, or the failure reply as an actionable ToolError. */
-function finishReply(deps: BrowserDeps, call: ToolCallContext, reply: ToolReply): OkReply {
+function finishReply(
+  deps: BrowserDeps,
+  call: ToolCallContext,
+  req: ToolOp,
+  reply: ToolReply,
+): OkReply {
+  const tabs = tabCountOf(reply);
+  const tail = tabs === undefined ? "" : `\n${tabsLine(tabs)}`;
+  if (!reply.ok && reply.error === "site_access") {
+    const challenge: unknown = reply.siteAccess;
+    if (
+      (call as SiteAccessCall).siteAccess === undefined &&
+      deps.deviceAccess.requestSiteAccess !== undefined &&
+      validSiteChallenge(challenge, req)
+    ) {
+      deps.deviceAccess.requestSiteAccess(call, {
+        service: SERVICE,
+        origin: challenge.origin,
+        action: challenge.action,
+        detail: challenge.detail,
+      });
+      throw new ToolError(
+        `This page is on ${challenge.origin}. ${SITE_ACTION_TEXT[challenge.action]} there uses the user's browser session and needs approval for this call. An approval was requested. Use browser_snapshot to inspect the page while waiting.${tail}`,
+      );
+    }
+    throw daemonToolError(reply.error, reply.message, tail);
+  }
   // each host with its port and the layer the daemon read from the device's proxy: the kernel
   // asks about a `device` host it can offer, asks for a `loopback` port, and writes the
   // private-address note for any other `address` one
@@ -528,14 +589,7 @@ function finishReply(deps: BrowserDeps, call: ToolCallContext, reply: ToolReply)
       ...(reply.ok && reply.page !== undefined ? { url: reply.page.url } : {}),
       service: SERVICE,
     });
-  if (!reply.ok) {
-    const tabs = tabCountOf(reply);
-    throw daemonToolError(
-      reply.error,
-      reply.message,
-      tabs === undefined ? "" : `\n${tabsLine(tabs)}`,
-    );
-  }
+  if (!reply.ok) throw daemonToolError(reply.error, reply.message, tail);
   return reply;
 }
 

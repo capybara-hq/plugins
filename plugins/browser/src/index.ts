@@ -64,6 +64,8 @@ export default defineExtension({
       { method: "GET", path: "/ui/loopback-ports", access: "embed" },
       { method: "POST", path: "/ui/loopback-ports", access: "embed" },
       { method: "POST", path: "/ui/loopback-ports/revoke", access: "embed" },
+      { method: "GET", path: "/ui/site-grants", access: "embed" },
+      { method: "POST", path: "/ui/site-grants/revoke", access: "embed" },
     ],
     ui: { embeds: ["browser"] },
     deviceAccess: { services: ["browser"], loopbackPorts: true },

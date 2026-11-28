@@ -281,10 +281,11 @@ capybara-hq/core.
 - `browser_console` and `browser_network` return up to 200 matching entries from per-tab rings.
   Use `sinceSeq` to get newer entries. The network ring records request metadata, including status,
   timing and the device's network refusals. The ring retains no headers or bodies.
-- `browser_evaluate` runs page JavaScript in the active loopback document. `browser_storage`
-  lists or clears data for a loopback origin. Session storage belongs to the active tab, while
-  cookies and local storage belong to the browser profile. HttpOnly cookie values stay in the
-  browser. Running scripts or accessing storage on other sites needs a newer Capybara.
+- `browser_evaluate` runs JavaScript in the active document. `browser_storage` lists or clears
+  data for the active site or a named loopback origin. Session storage belongs to the active tab,
+  while cookies and local storage belong to the browser profile. HttpOnly cookie values stay in
+  the browser. Running scripts, reading site data and clearing site data on other origins each
+  require their own approval.
 - `browser_drag` takes two snapshot refs. `browser_drag_at` takes two viewport coordinates.
   `browser_fill_form` validates all fields before filling them. Submit separately with
   `browser_click`.
@@ -292,10 +293,16 @@ capybara-hq/core.
   The existing download cap applies and existing files keep their names.
 - `browser_permissions` manages origin-specific grants in the running browser. Geolocation is
   emulated per conversation, and notifications and clipboard access use headless Chromium's
-  browser-local facilities. Clipboard-read grants for remote sites need a newer Capybara.
+  browser-local facilities. Granting clipboard read on sites outside loopback requires approval.
   Chromium starts with fake camera and microphone devices. On the tested Mac headless shell
   build, `getUserMedia` reports that capture is unsupported. The full Mac build accepted the
   permission overrides but did not return a stream in the fixture test.
+
+A conversation's permission profile decides each site-access request. The person can approve
+the specific call or remember the site and action class for the conversation tree for 24 hours.
+The browser panel lists these remembered site approvals and lets the owner remove them. The daemon
+checks the active Chromium document at the point of use. A once approval also binds the exact
+input detail, and each daemon request carries a fresh list of the tree's live grants.
 
 ## Tabs
 

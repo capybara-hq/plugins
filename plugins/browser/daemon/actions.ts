@@ -41,12 +41,13 @@ import { fillForm } from "./devtools-form.js";
 import { PageLogs } from "./devtools-logs.js";
 import { printPdf } from "./devtools-pdf.js";
 import {
-  activeOrigin,
-  evaluateLoopback,
+  activeSiteDocument,
+  evaluateSite,
   geolocationFrom,
   parseOrigin,
+  requireSiteAccess,
   SiteAccessRefusal,
-  storageLoopback,
+  storageSite,
 } from "./devtools-site.js";
 import { fetchIcon, iconForPanel, iconUrlOf } from "./favicon.js";
 import { loopbackGrantHostOf } from "./loopback.js";
@@ -2400,6 +2401,7 @@ export class BrowserSession {
     origin: string,
     permission: BrowserPermission,
     allow: boolean,
+    verify?: () => Promise<void>,
   ): Promise<void> {
     const browser = this.ctx.browser();
     if (browser === null)
@@ -2409,6 +2411,7 @@ export class BrowserSession {
     const { targetInfo } = await cdp.send("Target.getTargetInfo");
     this.permissionSession ??= browser.newBrowserCDPSession();
     const permissions = await this.permissionSession;
+    await verify?.();
     await permissions.send("Browser.setPermission", {
       origin,
       ...(targetInfo.browserContextId === undefined
@@ -2447,7 +2450,8 @@ export class BrowserSession {
       throw new Error("Pass permissions or an emulated location to change.");
     const cdp = await this.ctx.newCDPSession(page);
     try {
-      const current = await activeOrigin(cdp);
+      const active = await activeSiteDocument(cdp);
+      const current = active.origin;
       const selected = req.origin === undefined ? current : parseOrigin(req.origin);
       // Location is tab emulation, so setting it alone needs no site's permission origin.
       if (
@@ -2457,13 +2461,26 @@ export class BrowserSession {
         throw new Error(
           "Open an HTTP or HTTPS page, or pass a loopback origin to browser_permissions.",
         );
-      if (selected !== undefined) {
-        const local = loopbackGrantHostOf(selected.hostname) !== undefined;
-        if (!local && selected.origin !== current?.origin)
-          throw new Error("Open the requested site's page first, or pass a loopback origin.");
-        if (!local && action === "grant" && list.includes("clipboard-read"))
-          throw new SiteAccessRefusal(selected.origin);
+      const onActive = selected !== undefined && selected.origin === current?.origin;
+      if (
+        selected !== undefined &&
+        !onActive &&
+        loopbackGrantHostOf(selected.hostname) === undefined
+      ) {
+        if (req.siteAccess !== undefined) throw new SiteAccessRefusal();
+        throw new Error("Open the requested site's page first, or pass a loopback origin.");
       }
+      const clipboardGrant = action === "grant" && list.includes("clipboard-read");
+      if (!clipboardGrant && req.siteAccess !== undefined) throw new SiteAccessRefusal();
+      const grantNote = clipboardGrant
+        ? requireSiteAccess(
+            req,
+            selected,
+            "permission-grant",
+            `Grant: ${[...new Set(list)].sort().join(", ")}${req.geolocation === undefined ? "" : `\nLocation: ${JSON.stringify(next ?? null)}`}`,
+          )
+        : undefined;
+      if (onActive) await active.verify();
       if (req.geolocation !== undefined) {
         if (next === undefined) this.geolocations.delete(conv);
         else this.geolocations.set(conv, next);
@@ -2474,18 +2491,20 @@ export class BrowserSession {
       }
       if (selected !== undefined && action !== "list") {
         for (const permission of new Set(list)) {
-          if (
-            selected.origin === current?.origin &&
-            (await activeOrigin(cdp))?.origin !== current?.origin
-          )
-            throw new SiteAccessRefusal();
-          await this.setSitePermission(cdp, selected.origin, permission, action === "grant");
+          await this.setSitePermission(
+            cdp,
+            selected.origin,
+            permission,
+            action === "grant",
+            onActive ? active.verify : undefined,
+          );
         }
       }
       const grants =
         selected === undefined ? [] : [...(this.permissionGrants.get(selected.origin) ?? [])];
       const position = this.geolocations.get(conv);
       return [
+        ...(grantNote === undefined ? [] : [grantNote]),
         ...(selected === undefined
           ? []
           : [
@@ -3524,7 +3543,15 @@ export class BrowserSession {
         // the plugin server adds the one next step (the network ask or note), so no advice here
         message = blockedMessage(blockedHostsOf(c));
       }
-      reply = { ok: false, error: code, message, blockedHosts: blockedHostsOf(c) };
+      reply = {
+        ok: false,
+        error: code,
+        message,
+        blockedHosts: blockedHostsOf(c),
+        ...(e instanceof SiteAccessRefusal && e.challenge !== undefined
+          ? { siteAccess: e.challenge }
+          : {}),
+      };
       if (lateOwn.length > 0)
         this.unreported.set(conv, [...lateOwn, ...(this.unreported.get(conv) ?? [])]);
       this.unreportedAll.unshift(...lateAll);
@@ -4058,12 +4085,12 @@ export class BrowserSession {
       case "evaluate": {
         const page = await activePage();
         return {
-          text: await evaluateLoopback(this.ctx, page, req, (ref) => this.locate(page, ref)),
+          text: await evaluateSite(this.ctx, page, req, (ref) => this.locate(page, ref)),
         };
       }
       case "storage":
         return {
-          text: await storageLoopback(this.ctx, await activePage(), req, (origin, inspect) =>
+          text: await storageSite(this.ctx, await activePage(), req, (origin, inspect) =>
             this.withLocalStoragePage(origin, inspect),
           ),
         };

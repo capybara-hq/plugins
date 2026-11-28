@@ -1,13 +1,17 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { BrowserContext } from "playwright-core";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { launchChromium } from "../../daemon/chromium.js";
-import { parseOrigin } from "../../daemon/devtools-site.js";
+import { evaluateSite, parseOrigin } from "../../daemon/devtools-site.js";
 import { loopbackGrantHostOf } from "../../daemon/loopback.js";
+import type { SiteAccessApproval, SiteAccessChallenge } from "../../daemon/protocol.js";
 import {
   conv,
   openViewer,
+  rawRequest,
   removeDir,
   request,
   startFixtureServer,
@@ -18,6 +22,7 @@ import {
 
 let fixture: Awaited<ReturnType<typeof startFixtureServer>>;
 let daemon: TestDaemon;
+let chromium: BrowserContext;
 let workspace: string;
 
 beforeAll(async () => {
@@ -79,14 +84,21 @@ document.getElementById("dest").ondrop = (event) => {
   });
   daemon = await startTestDaemon({
     env: { ...TEST_ENV, CAPYBARA_SERVICE_WORKSPACE: workspace },
-    launch: (plan, hooks) =>
-      launchChromium(
+    launch: async (plan, hooks) => {
+      chromium = await launchChromium(
         {
           ...plan,
-          args: [...plan.args, "--host-resolver-rules=MAP remote.test 127.0.0.1"],
+          args: [
+            ...plan.args,
+            "--host-resolver-rules=MAP remote.test 127.0.0.1, MAP second.test 127.0.0.1",
+            // Clipboard permission requires a secure context. Only this local fixture is trusted.
+            `--unsafely-treat-insecure-origin-as-secure=${fixture.url.replace("127.0.0.1", "second.test")}`,
+          ],
         },
         hooks,
-      ),
+      );
+      return chromium;
+    },
   });
 });
 
@@ -233,21 +245,133 @@ it("pins scripts to a real loopback document and supports element refs", async (
   });
 });
 
-it("refuses guarded operations on a foreign document even when it comes from a fixture server", async () => {
+const approve = (ask: SiteAccessChallenge): SiteAccessApproval => ({
+  action: ask.action,
+  origin: ask.origin,
+  detailSha256: createHash("sha256").update(ask.detail, "utf8").digest("hex"),
+  source: "human",
+});
+
+it("binds a once approval to exact active origin, action and script", async () => {
   const foreign = fixture.url.replace("127.0.0.1", "remote.test");
-  expect(await run({ op: "navigate", url: `${foreign}/site` })).toMatchObject({
+  const scope = conv("site-access");
+  const op = { op: "evaluate", expression: "document.title = 'Local fixture marker'" } as const;
+  const send = (siteAccess: ReturnType<typeof approve>, expression: string = op.expression) =>
+    rawRequest(daemon.socketPath, { ...scope, ...op, siteAccess, expression });
+  expect(await run({ op: "navigate", url: `${foreign}/site` }, scope)).toMatchObject({ ok: true });
+  const challenge = await run(op, scope);
+  expect(challenge).toMatchObject({
+    ok: false,
+    error: "site_access",
+    siteAccess: { action: "evaluate", origin: foreign, detail: op.expression },
+  });
+  expect(await run({ op: "snapshot" }, scope)).toMatchObject({
     ok: true,
-    page: { url: `${foreign}/site` },
+    page: { title: "Site fixture" },
   });
-  expect(await run({ op: "evaluate", expression: "document.title" })).toMatchObject({
-    ok: false,
-    error: "site_access",
-    message: expect.stringContaining("newer Capybara"),
-  });
-  expect(await run({ op: "storage", action: "clear", origin: foreign })).toMatchObject({
+  const approved = approve({ action: "evaluate", origin: foreign, detail: op.expression });
+  expect(await send({ ...approved, action: "storage-read" })).toMatchObject({
     ok: false,
     error: "site_access",
   });
+  expect(await send({ ...approved, origin: foreign.replace("http:", "https:") })).toMatchObject({
+    ok: false,
+    error: "site_access",
+  });
+  expect(await send(approved, "document.title = 'Changed marker'")).toMatchObject({
+    ok: false,
+    error: "site_access",
+  });
+  expect(await send(approved)).toMatchObject({ ok: true, page: { title: "Local fixture marker" } });
+  const second = fixture.url.replace("127.0.0.1", "second.test");
+  await run({ op: "navigate", url: `${second}/site` }, scope);
+  expect(
+    await rawRequest(daemon.socketPath, {
+      ...scope,
+      ...op,
+      siteAccess: approved,
+      siteGrants: [{ action: "evaluate", origin: second }],
+    }),
+  ).toMatchObject({
+    ok: false,
+    error: "site_access",
+    message: expect.stringContaining("page moved"),
+  });
+  await run({ op: "navigate", url: `${fixture.url}/site` }, scope);
+  expect(await send(approved)).toMatchObject({ ok: false, error: "site_access" });
+  expect(await run({ op: "snapshot" }, scope)).toMatchObject({
+    ok: true,
+    page: { title: "Site fixture" },
+  });
+});
+
+it("uses site grants only for the matching action and request and keeps HttpOnly values hidden", async () => {
+  const foreign = fixture.url.replace("127.0.0.1", "remote.test");
+  const scope = conv("site-access");
+  expect(await run({ op: "navigate", url: `${foreign}/site` }, scope)).toMatchObject({ ok: true });
+  const op = { op: "storage", action: "list", kinds: ["cookies"] } as const;
+  const send = (action: "storage-read" | "storage-clear", expiresAt?: string) =>
+    rawRequest(daemon.socketPath, {
+      ...scope,
+      ...op,
+      siteGrants: [{ action, origin: foreign, expiresAt }],
+    });
+  expect(await send("storage-clear")).toMatchObject({
+    ok: false,
+    error: "site_access",
+    siteAccess: { action: "storage-read", origin: foreign },
+  });
+  expect(await send("storage-read", "2000-01-01T00:00:00.000Z")).toMatchObject({
+    ok: false,
+    error: "site_access",
+  });
+  const read = await send("storage-read", "2099-01-01T00:00:00.000Z");
+  expect(read).toMatchObject({
+    ok: true,
+    text: expect.stringContaining("Ran under this conversation"),
+  });
+  if (!read.ok) throw new Error(read.message);
+  expect(read.text).toContain("(HttpOnly: value hidden)");
+  expect(read.text).not.toContain("synthetic-private");
+  const again = await run({ ...op, kinds: ["cookies"] }, scope);
+  expect(again).toMatchObject({ ok: false, error: "site_access" });
+  const other = foreign.replace("remote.test", "second.test");
+  const unrelated = await run({ ...op, kinds: ["cookies"], origin: other }, scope);
+  expect(unrelated).toMatchObject({ ok: false });
+  expect(unrelated).not.toHaveProperty("siteAccess");
+});
+
+it("reports a clipboard crossing before changing any permissions in the same call", async () => {
+  const foreign = fixture.url.replace("127.0.0.1", "second.test");
+  const scope = conv("site-access");
+  expect(await run({ op: "navigate", url: `${foreign}/site` }, scope)).toMatchObject({ ok: true });
+  const op = {
+    op: "permissions",
+    action: "grant",
+    permissions: ["clipboard-read", "notifications"],
+  } as const;
+  const ask = await run({ ...op, permissions: [...op.permissions] }, scope);
+  expect(ask).toMatchObject({
+    ok: false,
+    error: "site_access",
+    siteAccess: {
+      action: "permission-grant",
+      origin: foreign,
+      detail: expect.stringContaining("clipboard-read"),
+    },
+  });
+  expect(await run({ op: "permissions", action: "list" }, scope)).toMatchObject({
+    ok: true,
+    text: expect.stringContaining("none"),
+  });
+  if (ask.ok || !ask.siteAccess) throw new Error("Expected a clipboard permission challenge.");
+  const allowed = await rawRequest(daemon.socketPath, {
+    ...scope,
+    ...op,
+    siteAccess: approve(ask.siteAccess),
+  });
+  if (!allowed.ok) throw new Error(allowed.message);
+  expect(allowed.text).toContain('"clipboard-read"');
 });
 
 it("reports HttpOnly cookies without their values and clears only matching site storage", async () => {
@@ -475,5 +599,55 @@ it("refuses developer tools while the active tab is waiting for HTTP sign-in", a
       { op: "dialog", action: "dismiss", dialogId: nav.dialog.id, message: nav.dialog.message },
       scope,
     );
+  }
+});
+
+it("refuses remote evaluation when a navigation replaces the approved document while resolving a ref", async () => {
+  const foreign = fixture.url.replace("127.0.0.1", "remote.test");
+  const initial = `${foreign}/site?pending-ref`;
+  const scope = conv("site-access");
+  expect(await run({ op: "navigate", url: initial }, scope)).toMatchObject({ ok: true });
+  const page = chromium.pages().find((p) => p.url() === initial);
+  if (page === undefined) throw new Error("The fixture page did not open.");
+  const expression = "el.textContent = 'Unexpected change'";
+  const ref = "e1";
+  const siteAccess = approve({
+    action: "evaluate",
+    origin: foreign,
+    detail: `Element ref "e1"\n${expression}`,
+  });
+  await expect(
+    evaluateSite(
+      chromium,
+      page,
+      { ...scope, op: "evaluate", expression, ref, siteAccess },
+      async () => {
+        await page.goto(`${foreign}/site?new-document`);
+        return page.locator("h1");
+      },
+    ),
+  ).rejects.toThrow("The page moved");
+  expect(await page.locator("h1").textContent()).toBe("Site fixture");
+});
+
+it("bounds a script challenge without cutting its exact approval detail", async () => {
+  const foreign = fixture.url.replace("127.0.0.1", "remote.test");
+  const scope = conv("site-access");
+  expect(await run({ op: "navigate", url: `${foreign}/site` }, scope)).toMatchObject({ ok: true });
+  const expression = `1 //${" x".repeat(9998)}`;
+  expect(expression.length).toBe(20_000);
+  const challenge = await run({ op: "evaluate", expression }, scope);
+  expect(challenge).toMatchObject({ ok: false, error: "site_access" });
+  if (challenge.ok || challenge.siteAccess === undefined)
+    throw new Error("Missing site challenge.");
+  expect(challenge.siteAccess.detail).toBe(expression);
+  for (const invalid of [
+    { expression: "" },
+    { expression: `${expression}x` },
+    { expression, ref: "e1" },
+  ]) {
+    const reply = await run({ op: "evaluate", ...invalid }, scope);
+    expect(reply).toMatchObject({ ok: false });
+    expect(reply).not.toHaveProperty("siteAccess");
   }
 });
