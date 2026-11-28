@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-browser
 
+## 0.1.0-rc.23
+
+### Patch Changes
+
+- 7e13f42: Use conversation site approvals for scripts, site data, and clipboard access. Show remembered site approvals in the browser panel and let the conversation owner remove them.
+
 ## 0.1.0-rc.22
 
 ### Patch Changes
