@@ -431,7 +431,7 @@ export interface SiteAccessApproval {
 export interface SiteAccessGrant {
   action: SiteAccessAction;
   origin: string;
-  expiresAt?: string;
+  expiresAt: string;
 }
 
 /**

@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BrowserContext } from "playwright-core";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { launchChromium } from "../../daemon/chromium.js";
 import { evaluateSite, parseOrigin } from "../../daemon/devtools-site.js";
 import { loopbackGrantHostOf } from "../../daemon/loopback.js";
@@ -321,6 +321,8 @@ it("uses site grants only for the matching action and request and keeps HttpOnly
     error: "site_access",
     siteAccess: { action: "storage-read", origin: foreign },
   });
+  expect(await send("storage-read")).toMatchObject({ ok: false, error: "site_access" });
+  expect(await send("storage-read", "invalid")).toMatchObject({ ok: false, error: "site_access" });
   expect(await send("storage-read", "2000-01-01T00:00:00.000Z")).toMatchObject({
     ok: false,
     error: "site_access",
@@ -649,5 +651,115 @@ it("bounds a script challenge without cutting its exact approval detail", async 
     const reply = await run({ op: "evaluate", ...invalid }, scope);
     expect(reply).toMatchObject({ ok: false });
     expect(reply).not.toHaveProperty("siteAccess");
+  }
+});
+
+it("refuses a remembered approval that expires while resolving an element ref", async () => {
+  const foreign = fixture.url.replace("127.0.0.1", "remote.test");
+  const url = `${foreign}/site?expiry-ref`;
+  const scope = conv("site-access");
+  expect(await run({ op: "navigate", url }, scope)).toMatchObject({ ok: true });
+  const page = chromium.pages().find((p) => p.url() === url);
+  if (!page) throw new Error("The fixture page did not open.");
+  const expiry = Date.now() + 10_000;
+  const clock = vi.spyOn(Date, "now").mockReturnValue(expiry - 1);
+  try {
+    await expect(
+      evaluateSite(
+        chromium,
+        page,
+        {
+          ...scope,
+          op: "evaluate",
+          ref: "e1",
+          expression: "el.textContent = 'unexpected marker'",
+          siteGrants: [
+            { action: "evaluate", origin: foreign, expiresAt: new Date(expiry).toISOString() },
+          ],
+        },
+        async () => {
+          clock.mockReturnValue(expiry);
+          return page.locator("h1");
+        },
+      ),
+    ).rejects.toThrow(/approval expired/i);
+    expect(await page.locator("h1").textContent()).toBe("Site fixture");
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it("withholds an evaluation result that comes back after approval expiry", async () => {
+  const foreign = fixture.url.replace("127.0.0.1", "remote.test");
+  const url = `${foreign}/site?expiry-result`;
+  const scope = conv("site-access");
+  expect(await run({ op: "navigate", url }, scope)).toMatchObject({ ok: true });
+  const page = chromium.pages().find((p) => p.url() === url);
+  if (!page) throw new Error("The fixture page did not open.");
+  const expiry = Date.now() + 10_000;
+  const clock = vi.spyOn(Date, "now").mockReturnValue(expiry - 1);
+  try {
+    const request = rawRequest(daemon.socketPath, {
+      ...scope,
+      op: "evaluate",
+      expression:
+        "new Promise(resolve => { globalThis.fixtureComplete = () => resolve('synthetic result'); })",
+      siteGrants: [
+        { action: "evaluate", origin: foreign, expiresAt: new Date(expiry).toISOString() },
+      ],
+    });
+    await page.waitForFunction("typeof globalThis.fixtureComplete === 'function'");
+    clock.mockReturnValue(expiry);
+    await page.evaluate("globalThis.fixtureComplete()");
+    const reply = await request;
+    expect(reply).toMatchObject({
+      ok: false,
+      error: "site_access",
+      message: expect.stringMatching(/approval expired/i),
+    });
+    expect(JSON.stringify(reply)).not.toContain("synthetic result");
+    expect(reply).not.toHaveProperty("siteAccess");
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it("stops a cookie clear when its grant expires while looking up the cookies", async () => {
+  const foreign = fixture.url.replace("127.0.0.1", "remote.test");
+  const scope = conv("site-access");
+  expect(await run({ op: "navigate", url: `${foreign}/site?expiry-cookies` }, scope)).toMatchObject(
+    { ok: true },
+  );
+  const expiry = Date.now() + 10_000;
+  const clock = vi.spyOn(Date, "now").mockReturnValue(expiry - 1);
+  const cookies = chromium.cookies.bind(chromium);
+  const lookup = vi.spyOn(chromium, "cookies").mockImplementation(async (urls) => {
+    const entries = await cookies(urls);
+    clock.mockReturnValue(expiry);
+    return entries;
+  });
+  try {
+    const reply = await rawRequest(daemon.socketPath, {
+      ...scope,
+      op: "storage",
+      action: "clear",
+      name: "visible",
+      kinds: ["cookies"],
+      siteGrants: [
+        { action: "storage-clear", origin: foreign, expiresAt: new Date(expiry).toISOString() },
+      ],
+    });
+    expect(reply).toMatchObject({
+      ok: false,
+      error: "site_access",
+      message: expect.stringMatching(/approval expired/i),
+    });
+    expect(reply).not.toHaveProperty("siteAccess");
+    expect(await cookies(foreign)).toEqual(
+      expect.arrayContaining([expect.objectContaining({ name: "visible" })]),
+    );
+  } finally {
+    lookup.mockRestore();
+    clock.mockRestore();
   }
 });

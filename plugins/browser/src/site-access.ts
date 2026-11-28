@@ -40,7 +40,7 @@ export function isRemoteSiteOrigin(origin: unknown): origin is string {
   }
 }
 
-function siteActionOf(req: ToolOp): SiteAccessAction | undefined {
+export function siteActionOf(req: ToolOp): SiteAccessAction | undefined {
   switch (req.op) {
     case "evaluate":
       return "evaluate";

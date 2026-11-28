@@ -25,6 +25,7 @@ import {
   SITE_ACTION_TEXT,
   type SiteAccessCall,
   type SiteAccessDeviceAccess,
+  siteActionOf,
   validSiteChallenge,
 } from "./site-access.js";
 
@@ -327,12 +328,22 @@ export async function runRequest(
       if (call.signal.aborted) throw failure(deps, call, call.signal.reason, true);
       throw new ToolError(RESTARTING_MESSAGE);
     }
+    let dispatched = false;
     try {
       const body = await requestBody(deps, call, req);
+      dispatched = true;
       reply = parseReply(
         await deps.deviceAccess.request(call, { service: SERVICE, body, timeoutMs }),
       );
     } catch (e) {
+      // The service may have acted before a transport failure. Only an explicit pre-action
+      // restart or install reply can retry a protected operation.
+      if (dispatched && siteActionOf(req) !== undefined) {
+        if (call.signal.aborted) throw failure(deps, call, e, false);
+        throw new ToolError(
+          "The browser lost the site action's reply. Its outcome is unknown. Check the site before calling the tool again.",
+        );
+      }
       // the sealed daemon may still be exiting, or the new one not yet listening
       if (exiting !== undefined && !call.signal.aborted) {
         if (await waitMore()) continue;

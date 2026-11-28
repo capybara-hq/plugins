@@ -37,13 +37,21 @@ const actionText: Record<SiteAccessAction, string> = {
   "permission-grant": "granting clipboard read",
 };
 
+export interface SiteGrantLease {
+  note: string;
+  verify(): void;
+}
+
+export type RegisterSiteGrant = (verify: SiteGrantLease["verify"]) => void;
+
 /** Authorize only this action and origin. Neither approvals nor grants are retained. */
 export function requireSiteAccess(
   req: Pick<RequestConversation, "siteAccess" | "siteGrants">,
   origin: URL | undefined,
   action: SiteAccessAction,
   detail: string,
-): string | undefined {
+  register?: RegisterSiteGrant,
+): SiteGrantLease | undefined {
   const approval = req.siteAccess;
   if (approval !== undefined) {
     if (origin === undefined || approval?.origin !== origin.origin) {
@@ -80,18 +88,30 @@ export function requireSiteAccess(
   const now = Date.now();
   const grant =
     Array.isArray(req.siteGrants) && req.siteGrants.length <= 20
-      ? req.siteGrants.find(
-          (g) =>
-            g?.origin === origin.origin &&
-            g.action === action &&
-            (g.expiresAt === undefined ||
-              (typeof g.expiresAt === "string" && Date.parse(g.expiresAt) > now)),
-        )
+      ? req.siteGrants.find((entry) => {
+          if (
+            entry?.origin !== origin.origin ||
+            entry.action !== action ||
+            typeof entry.expiresAt !== "string"
+          )
+            return false;
+          const expires = Date.parse(entry.expiresAt);
+          return expires > now && new Date(expires).toISOString() === entry.expiresAt;
+        })
       : undefined;
   if (grant !== undefined) {
-    const until =
-      grant.expiresAt === undefined ? "" : ` (until ${new Date(grant.expiresAt).toISOString()})`;
-    return `Ran under this conversation's approval for ${actionText[action]} on ${JSON.stringify(origin.origin)}${until}.`;
+    const expires = Date.parse(grant.expiresAt);
+    const lease: SiteGrantLease = {
+      note: `Ran under this conversation's approval for ${actionText[action]} on ${JSON.stringify(origin.origin)} (until ${grant.expiresAt}).`,
+      verify() {
+        if (Date.now() >= expires)
+          throw new SiteAccessRefusal(
+            "The site approval expired. Check the site's current state before calling the tool again.",
+          );
+      },
+    };
+    register?.(lease.verify);
+    return lease;
   }
   throw new SiteAccessRefusal(
     `This operation on ${JSON.stringify(origin.origin)} needs site approval. Call the tool again after approval.`,
@@ -213,6 +233,7 @@ async function formatValue(
   cdp: CDPSession,
   result: ScriptResult,
   remainingMs: number,
+  grant?: SiteGrantLease,
 ): Promise<string> {
   if (result.unserializableValue !== undefined) return result.unserializableValue;
   if (result.type === "undefined") return "undefined";
@@ -227,6 +248,7 @@ async function formatValue(
   if (result.objectId === undefined) return JSON.stringify(result.value) ?? description();
   // Serialize the original object in its own execution context and cap the text before it
   // crosses CDP. A cyclic object or an object whose serializer throws gets a description.
+  grant?.verify();
   try {
     const serialized = await cdp.send(
       "Runtime.callFunctionOn",
@@ -254,6 +276,7 @@ export async function evaluateSite(
   page: Page,
   req: EvalOptions,
   locate: (ref: string) => Promise<Locator>,
+  register?: RegisterSiteGrant,
 ): Promise<string> {
   if (typeof req.expression !== "string" || req.expression.length > MAX_TEXT)
     throw new Error("Pass a JavaScript expression of at most 20,000 characters.");
@@ -290,16 +313,20 @@ export async function evaluateSite(
   });
   const marker = `data-capybara-${randomBytes(12).toString("hex")}`;
   let cleanup: (() => Promise<void>) | undefined;
+  let grant: SiteGrantLease | undefined;
   try {
     const detail =
       req.ref === undefined
         ? req.expression
         : `Element ref ${JSON.stringify(req.ref)}\n${req.expression}`;
-    const grantNote = requireSiteAccess(req, origin, "evaluate", detail);
+    grant = requireSiteAccess(req, origin, "evaluate", detail, register);
+    const grantNote = grant?.note;
+    grant?.verify();
     const check = async () => {
       if (!documentUnchanged(document, await frame(cdp))) throw new SiteAccessRefusal();
     };
     await cdp.send("Runtime.enable");
+    grant?.verify();
     const context = current;
     if (context === undefined || parseOrigin(context.origin)?.origin !== origin?.origin)
       throw new SiteAccessRefusal();
@@ -307,16 +334,28 @@ export async function evaluateSite(
     if (req.ref !== undefined) {
       const loc = await locate(req.ref);
       await check();
+      grant?.verify();
       const handle = await loc.elementHandle({ timeout });
+      let marked = false;
       cleanup = async () => {
-        await handle
-          .evaluate((el, attr) => el.removeAttribute(attr), marker)
-          .catch(() => undefined);
-        await handle.dispose().catch(() => undefined);
+        try {
+          if (marked) {
+            await check();
+            grant?.verify();
+            await handle.evaluate((el, attr) => el.removeAttribute(attr), marker);
+          }
+        } catch {
+          // The marker belongs to the original document. Its cleanup cannot run later on
+          // another document or with an expired grant.
+        } finally {
+          await handle.dispose().catch(() => undefined);
+        }
       };
       if ((await handle.ownerFrame()) !== page.mainFrame())
         throw new Error("Pass a ref from the main frame to browser_evaluate.");
       await check();
+      grant?.verify();
+      marked = true;
       await handle.evaluate((el, attr) => el.setAttribute(attr, ""), marker);
       expression = `(() => {
         const el = document.querySelector(${JSON.stringify(`[${marker}]`)});
@@ -329,6 +368,7 @@ export async function evaluateSite(
       throw new SiteAccessRefusal();
     executing = context.id;
     const deadline = Date.now() + timeout;
+    grant?.verify();
     const out = await evaluateInContext(cdp, expression, context.uniqueId, timeout).catch(
       (error: unknown) => {
         const message = error instanceof Error ? error.message : "";
@@ -342,6 +382,7 @@ export async function evaluateSite(
         throw new Error("The browser could not run the script; check the expression and retry.");
       },
     );
+    grant?.verify();
     if (out?.exceptionDetails !== undefined) {
       const e = out.exceptionDetails;
       throw new Error(
@@ -351,7 +392,7 @@ export async function evaluateSite(
     const value =
       out === undefined
         ? "(non-serializable result)"
-        : await formatValue(cdp, out.result, deadline - Date.now());
+        : await formatValue(cdp, out.result, deadline - Date.now(), grant);
     const limit = MAX_TEXT - 15 - (grantNote === undefined ? 0 : grantNote.length + 1);
     const last = value.charCodeAt(limit - 1);
     const end = value.length > limit && last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit;
@@ -368,6 +409,7 @@ export async function evaluateSite(
   } finally {
     await cleanup?.();
     await cdp.detach().catch(() => undefined);
+    grant?.verify();
   }
 }
 
@@ -411,6 +453,7 @@ export async function storageSite(
     origin: URL,
     inspect: (session: CDPSession) => Promise<void>,
   ) => Promise<void>,
+  register?: RegisterSiteGrant,
 ): Promise<string> {
   if (req.action !== "list" && req.action !== "clear")
     throw new Error("Pass list or clear as the browser_storage action.");
@@ -420,6 +463,7 @@ export async function storageSite(
   if (req.name !== undefined && typeof req.name !== "string")
     throw new Error("Pass the cookie name or storage key as text.");
   const cdp = await ctx.newCDPSession(page);
+  let grant: SiteGrantLease | undefined;
   try {
     const doc = await frame(cdp);
     const active = documentOrigin(doc);
@@ -433,7 +477,8 @@ export async function storageSite(
     }
     const action = req.action === "list" ? "storage-read" : "storage-clear";
     const detail = `Kinds: ${[...new Set(kinds)].sort().join(", ")}${req.name === undefined ? "" : `\nName: ${JSON.stringify(req.name)}`}`;
-    const grantNote = requireSiteAccess(req, selected, action, detail);
+    grant = requireSiteAccess(req, selected, action, detail, register);
+    const grantNote = grant?.note;
     if (selected === undefined) throw new SiteAccessRefusal();
     const origin = selected.origin;
     const onActivePage = origin === active?.origin;
@@ -445,12 +490,15 @@ export async function storageSite(
     const cleared: string[] = [];
     if (kinds.includes("cookies")) {
       await check();
+      grant?.verify();
       const cookies = (await ctx.cookies(selected.href)).filter(
         (c) => req.name === undefined || c.name === req.name,
       );
+      grant?.verify();
       if (req.action === "clear") {
         for (const cookie of cookies) {
           await check();
+          grant?.verify();
           await ctx.clearCookies({ domain: cookie.domain, path: cookie.path, name: cookie.name });
         }
         cleared.push(`${cookies.length} cookies`);
@@ -469,11 +517,13 @@ export async function storageSite(
       document: Frame,
       kind: "localStorage" | "sessionStorage",
     ) => {
+      grant?.verify();
       const { storageKey } = await session.send("Storage.getStorageKeyForFrame", {
         frameId: document.id,
       });
       if (!documentUnchanged(document, await frame(session))) throw new SiteAccessRefusal();
       const storageId = { storageKey, isLocalStorage: kind === "localStorage" };
+      grant?.verify();
       if (req.action === "clear") {
         if (req.name === undefined) await session.send("DOMStorage.clear", { storageId });
         else await session.send("DOMStorage.removeDOMStorageItem", { storageId, key: req.name });
@@ -482,6 +532,7 @@ export async function storageSite(
       }
       const { entries } = await session.send("DOMStorage.getDOMStorageItems", { storageId });
       if (!documentUnchanged(document, await frame(session))) throw new SiteAccessRefusal();
+      grant?.verify();
       for (const [name, value] of entries) {
         if (
           name !== undefined &&
@@ -513,5 +564,6 @@ export async function storageSite(
     );
   } finally {
     await cdp.detach().catch(() => undefined);
+    grant?.verify();
   }
 }

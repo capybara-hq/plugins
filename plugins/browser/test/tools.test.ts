@@ -402,6 +402,30 @@ describe("browser tools", () => {
     ]);
   });
 
+  it("dispatches a once-approved site action only once to a replacement that loses its reply", async () => {
+    const f = fake(
+      (_request) => ({
+        ok: false,
+        error: "restart",
+        message: "installed",
+        blockedHosts: [],
+      }),
+      ["old", "replacement", "replacement"],
+    );
+    f.failRequest(1, new Error("reply lost after execution"));
+    const siteAccess = {
+      action: "evaluate",
+      origin: "https://fixture.example",
+      detailSha256: "a".repeat(64),
+      source: "human",
+    } as const;
+    await expect(
+      f.run("browser_evaluate", { expression: "document.title" }, call({ siteAccess })),
+    ).rejects.toThrow(/outcome is unknown/i);
+    expect(f.sent).toHaveLength(2);
+    expect(f.sent[1]).toMatchObject({ op: "evaluate", siteAccess });
+  });
+
   it("a daemon that keeps asking for a restart ends in an actionable error", async () => {
     const f = fake(
       () => ({ ok: false, error: "restart", message: "installed", blockedHosts: [] }),
