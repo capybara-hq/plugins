@@ -1,6 +1,8 @@
 import {
+  Avatar,
   Badge,
   Button,
+  Card,
   DetailPage,
   EmptyState,
   ItemList,
@@ -11,23 +13,34 @@ import {
   type MenuItem,
   type PageAction,
   PersonName,
+  Select,
   Stack,
+  StatusMark,
+  type StatusMarkProps,
   Text,
   Textarea,
+  TextLink,
   useNavigate,
 } from "@capybara-hq/plugin-client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ActivityEntry, ItemDetailResult, ItemRef, StatusInfo } from "../page/contract.js";
+import type {
+  ActivityEntry,
+  ItemDetailResult,
+  ItemRef,
+  StatusCategory,
+  StatusInfo,
+} from "../page/contract.js";
 import { DecisionItem } from "./decisions.js";
 import { COPY, type Copy, PRIORITY_LABEL } from "./i18n.js";
 import { ItemForm } from "./item-form.js";
 import {
   AGENT_STATE_LABEL,
-  AgentName,
   avatarUrl,
   ErrorLine,
   errorText,
+  fill,
   isNotFound,
+  itemPath,
   pageHref,
   TruncatedNote,
   useActionRunner,
@@ -72,7 +85,12 @@ export function ItemDetail({ itemKey }: { itemKey: string }) {
   }
   const data = q.data;
   if (data === undefined) {
-    return <DetailPage header={{ title: itemKey }} loading={{ facts: true, blocks: 3 }} />;
+    return (
+      <DetailPage
+        header={{ title: itemKey }}
+        loading={{ facts: { rows: 5, columns: 2 }, content: [{ kind: "lines", lines: 6 }] }}
+      />
+    );
   }
   return <LoadedDetail data={data} tab={tab} onTab={setTab} />;
 }
@@ -84,76 +102,112 @@ function LoadedDetail(props: { data: ItemDetailResult; tab: TabId; onTab(id: Tab
   const { item, project } = data;
   const [editing, setEditing] = useState(false);
   const status = data.statuses.find((s) => s.key === item.statusKey);
-  const openDecisions = data.decisions.filter((d) => d.state === "open").length;
 
   const mover = useActionRunner();
   const watcher = useActionRunner();
-  const move = (to: StatusInfo) => () =>
-    void mover.run("move", () =>
-      act("item.move", { itemId: item.id, version: item.version, to: to.key }),
-    );
   const allowed = (s: StatusInfo) =>
-    s.key !== item.statusKey &&
-    (status === undefined || status.next.length === 0 || status.next.includes(s.key));
-  const moveItems: MenuItem[] = data.statuses.filter(allowed).map((s) => ({
-    label: t(s.name),
-    ...(s.gate !== null && { description: t(COPY.gate) }),
-    onSelect: move(s),
-  }));
+    s.key === item.statusKey ||
+    status === undefined ||
+    status.next.length === 0 ||
+    status.next.includes(s.key);
+  const moveTo = (to: string) => {
+    if (to === item.statusKey) return;
+    // A gated status asks its confirmer: the host shows the toast, the select stays.
+    void mover.run("move", () => act("item.move", { itemId: item.id, version: item.version, to }));
+  };
 
-  const actions: PageAction[] = [];
+  const menu: MenuItem[] = [
+    {
+      label: t(COPY.copyLink),
+      onSelect: () =>
+        void navigator.clipboard?.writeText(new URL(itemPath(item.key), location.href).href),
+    },
+  ];
   if (data.canEdit) {
-    actions.push({ label: t(COPY.edit), variant: "default", onSelect: () => setEditing(true) });
-    actions.push({
+    menu.unshift({
       label: t(data.watching ? COPY.unfollow : COPY.follow),
-      variant: "default",
-      loading: watcher.busy !== null,
       disabled: watcher.busy !== null,
       onSelect: () =>
         void watcher.run("watch", () =>
           act("item.watch", { itemId: item.id, watching: !data.watching }),
         ),
     });
-    if (moveItems.length > 0) actions.push({ label: t(COPY.moveTo), menu: moveItems });
   }
+  const actions: PageAction[] = [];
+  if (data.canEdit) {
+    actions.push({ label: t(COPY.edit), variant: "default", onSelect: () => setEditing(true) });
+  }
+  actions.push({ label: t(COPY.moreActions), menu });
 
+  const statusName = status === undefined ? item.statusKey : t(status.name);
   const agentLine =
     item.agent === null ? (
       <Text tone="faint">{t(COPY.none)}</Text>
     ) : (
-      <AgentName
-        agent={item.agent}
-        {...(item.agentState !== null && { secondary: t(AGENT_STATE_LABEL[item.agentState]) })}
-      />
+      <Stack direction="row" gap={8} align="center">
+        <Avatar value={item.agent.avatar} name={item.agent.name} size={16} />
+        <Text truncate title={item.agent.name}>
+          {item.agent.name}
+        </Text>
+        {item.running ? (
+          <StatusMark status="running" label={t(COPY.running)} />
+        ) : (
+          <Text tone="muted">{t(AGENT_STATE_LABEL[item.agentState ?? "idle"])}</Text>
+        )}
+      </Stack>
     );
+  const counts = data.counts;
+  const tabCount: Partial<Record<TabId, number | null>> = {
+    activity: counts.activity,
+    artifacts: counts.artifacts,
+    decisions: counts.decisions,
+    conversations: counts.conversations,
+  };
 
   return (
     <DetailPage
       header={{
         path: [{ label: project.name, href: pageHref({ project: project.key }) }],
         title: `${item.key} ${item.title}`,
-        status: (
-          <Badge tone="accent">{status === undefined ? item.statusKey : t(status.name)}</Badge>
-        ),
+        status: <StatusMark status={STATUS_MARK[status?.category ?? "todo"]} label={statusName} />,
         actions,
       }}
       tabs={{
         label: t(COPY.detailTabs),
         value: tab,
         onChange: (id) => props.onTab((TABS.find((x) => x.id === id)?.id ?? "overview") as TabId),
-        items: TABS.map((x) => ({
-          id: x.id,
-          label: t(x.label),
-          ...(x.id === "decisions" && openDecisions > 0 && { count: openDecisions }),
-          ...(x.id === "artifacts" &&
-            data.artifacts.length > 0 && { count: data.artifacts.length }),
-        })),
+        items: TABS.map((x) => {
+          const count = tabCount[x.id];
+          return {
+            id: x.id,
+            label: t(x.label),
+            ...(count !== undefined && count !== null && count > 0 && { count }),
+          };
+        }),
       }}
       facts={
         <KeyValue
           columns={2}
           rows={[
-            { k: t(COPY.status), v: status === undefined ? item.statusKey : t(status.name) },
+            {
+              k: t(COPY.status),
+              v: (
+                <Stack direction="row">
+                  <Select
+                    aria-label={t(COPY.status)}
+                    density="dense"
+                    disabled={!data.canEdit || mover.busy !== null}
+                    options={data.statuses.map((s) => ({
+                      value: s.key,
+                      label: t(s.name),
+                      ...(!allowed(s) && { disabled: true }),
+                    }))}
+                    value={item.statusKey}
+                    onChange={(e) => moveTo(e.target.value)}
+                  />
+                </Stack>
+              ),
+            },
             {
               k: t(COPY.responsible),
               v:
@@ -168,18 +222,56 @@ function LoadedDetail(props: { data: ItemDetailResult; tab: TabId; onTab(id: Tab
                 ),
             },
             { k: t(COPY.agent), v: agentLine },
-            { k: t(COPY.priority), v: t(PRIORITY_LABEL[item.priority] ?? COPY.none) },
             { k: t(COPY.type), v: t(data.type.name) },
+            { k: t(COPY.priority), v: t(PRIORITY_LABEL[item.priority] ?? COPY.none) },
             {
               k: t(COPY.parent),
               v:
                 data.parent === null ? (
                   <Text tone="faint">{t(COPY.none)}</Text>
                 ) : (
-                  `${data.parent.key} ${data.parent.title}`
+                  <TextLink href={pageHref({ item: data.parent.key })}>
+                    {`${data.parent.key} ${data.parent.title}`}
+                  </TextLink>
                 ),
             },
-            ...(item.labels.length > 0 ? [{ k: t(COPY.labels), v: item.labels.join(", ") }] : []),
+            ...(item.labels.length > 0
+              ? [
+                  {
+                    k: t(COPY.labels),
+                    v: (
+                      <Stack direction="row" gap={4} wrap>
+                        {item.labels.map((l) => (
+                          <Badge key={l}>{l}</Badge>
+                        ))}
+                      </Stack>
+                    ),
+                  },
+                ]
+              : []),
+            ...(item.agentConversationId !== null
+              ? [
+                  {
+                    k: t(COPY.workConversation),
+                    v: (
+                      <TextLink href={conversationHref(item.agentConversationId)}>
+                        {t(COPY.workConversation)}
+                      </TextLink>
+                    ),
+                  },
+                ]
+              : []),
+            ...(data.childProgress.total > 0
+              ? [
+                  {
+                    k: t(COPY.children),
+                    v: fill(t(COPY.childrenDone), {
+                      done: data.childProgress.done,
+                      total: data.childProgress.total,
+                    }),
+                  },
+                ]
+              : []),
           ]}
         />
       }
@@ -210,6 +302,21 @@ function LoadedDetail(props: { data: ItemDetailResult; tab: TabId; onTab(id: Tab
   );
 }
 
+/** The header's status mark of a status category. */
+const STATUS_MARK: Record<StatusCategory, StatusMarkProps["status"]> = {
+  backlog: "queued",
+  todo: "queued",
+  in_progress: "running",
+  review: "waiting",
+  done: "success",
+  canceled: "cancelled",
+};
+
+/** The app's conversation page (`/chat/<id>`). */
+function conversationHref(id: string): string {
+  return `/chat/${encodeURIComponent(id)}`;
+}
+
 const refRow = (r: ItemRef, t: (c: Copy) => string): ItemListRow => ({
   id: r.id,
   title: r.title,
@@ -229,7 +336,9 @@ function OverviewTab({ data }: { data: ItemDetailResult }) {
       {data.item.description.trim() === "" ? (
         <Text tone="muted">{t(COPY.noDescription)}</Text>
       ) : (
-        <Markdown text={data.item.description} />
+        <Card>
+          <Markdown text={data.item.description} />
+        </Card>
       )}
       <ItemList
         label={t(COPY.children)}

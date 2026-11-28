@@ -222,6 +222,7 @@ export interface CollabDatabase {
 export type Project = Selectable<ProjectsTable>;
 export type ProjectMember = Selectable<ProjectMembersTable>;
 export type Status = Selectable<StatusesTable>;
+export type ItemType = Selectable<ItemTypesTable>;
 export type Item = Selectable<ItemsTable>;
 export type Comment = Selectable<CommentsTable>;
 export type ItemLink = Selectable<ItemLinksTable>;

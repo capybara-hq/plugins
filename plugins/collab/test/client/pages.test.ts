@@ -1,12 +1,18 @@
 // @vitest-environment jsdom
 
+import { Avatar, Select, TextLink } from "@capybara-hq/plugin-client";
 import type { FakeHost } from "@capybara-hq/plugin-client/testing";
-import { act, createElement, type ReactElement } from "react";
+import { act, createElement, isValidElement, type ReactElement, type ReactNode } from "react";
 import { afterEach, describe, expect, it } from "vitest";
 import { ProjectsPage } from "../../src/client/router.js";
-import { AgentName, agentOption } from "../../src/client/shared.js";
+import { agentOption } from "../../src/client/shared.js";
 import extension from "../../src/client.js";
-import type { ProjectItemsResult, ProjectSettingsResult } from "../../src/page/contract.js";
+import type {
+  ItemDetailResult,
+  ProjectItemsResult,
+  ProjectSettingsResult,
+  ProjectsListResult,
+} from "../../src/page/contract.js";
 import {
   BEN,
   boardResult,
@@ -67,6 +73,28 @@ const QUERIES = {
 
 type Call = { actionId: string; payload: unknown };
 
+/** The first element of `type` in a rendered-to-be tree (the fake DetailPage draws no facts). */
+function findElement(node: ReactNode, type: unknown): ReactElement<Record<string, unknown>> | null {
+  if (Array.isArray(node)) {
+    for (const n of node) {
+      const found = findElement(n, type);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (!isValidElement<Record<string, unknown>>(node)) return null;
+  if (node.type === type) return node;
+  return findElement(node.props.children as ReactNode, type);
+}
+
+type FactRow = { k: string; v: ReactNode };
+
+/** The item page's facts rows, by key. */
+function facts(): Record<string, ReactNode> {
+  const el = lastProps.DetailPage?.facts as ReactElement<{ rows: FactRow[] }>;
+  return Object.fromEntries(el.props.rows.map((r) => [r.k, r.v]));
+}
+
 let host: FakeHost | undefined;
 afterEach(() => {
   host?.unmount();
@@ -116,20 +144,13 @@ describe("principal options", () => {
 });
 
 describe("project pages router", () => {
-  it("no params renders the projects list", async () => {
+  it("no params renders the projects as cards", async () => {
     renderPage({});
     await flush();
     expect(document.querySelector('[data-fake-design="ListPage"]')).not.toBeNull();
-    expect(document.querySelector('table[aria-label="Projects"]')).not.toBeNull();
-    expect(text()).toContain("App");
+    const grid = document.querySelector('ul[aria-label="Projects"]');
+    expect(grid?.querySelectorAll('[data-fake-design="ObjectCard"]')).toHaveLength(1);
     expect(host?.queryCalls("projects.list")).toBe(1);
-  });
-
-  it("opening a project row navigates to its board", async () => {
-    const { host: h } = renderPage({});
-    await flush();
-    await click(document.querySelector(`tr[data-row-key="${PROJECT.id}"]`) as Element);
-    expect(h.navigations).toEqual([{ params: { project: "APP" } }]);
   });
 
   it("exactly one template per route", async () => {
@@ -159,6 +180,81 @@ describe("project pages router", () => {
     await flush();
     expect(templateCount()).toBe(1);
     expect(lastProps.ListPage?.empty).toMatchObject({ text: "Not found, or you cannot see it." });
+  });
+});
+
+describe("projects list", () => {
+  const archivedRow = {
+    ...PROJECTS_LIST.projects[0],
+    id: "99999999-9999-4999-8999-999999999999",
+    key: "OLD",
+    name: "Old app",
+    archived: true,
+    awaitingMe: 0,
+  } as ProjectsListResult["projects"][number];
+
+  it("a card shows the key mark, role, what waits on me, progress, members and open counts", async () => {
+    renderPage({});
+    await flush();
+    const props = lastProps.ObjectCard as Record<string, unknown>;
+    expect(props).toMatchObject({
+      avatar: { text: "APP" },
+      title: "App",
+      href: "?project=APP",
+      description: "The app",
+      chips: [{ label: "Owner" }, { label: "Awaiting me 1", tone: "warn" }],
+      progress: { done: 2, total: 5 },
+      // zero counts are left out
+      meta: ["Task 3"],
+    });
+    expect(props.members).toEqual([
+      { kind: "person", name: "Mia", avatar: null },
+      { kind: "agent", name: "Mia's coder", avatar: null },
+    ]);
+    const header = lastProps.ListPage?.header as { actions: { icon?: string }[]; tabs?: unknown };
+    expect(header.actions[0]?.icon).toBe("plus");
+    expect(header.tabs).toBeUndefined();
+  });
+
+  it("archived projects wait in a closed section after the grid", async () => {
+    const list: ProjectsListResult = {
+      ...PROJECTS_LIST,
+      projects: [...PROJECTS_LIST.projects, archivedRow],
+    };
+    renderPage({}, { queries: { ...QUERIES, "projects.list": () => list } });
+    await flush();
+    expect(text()).not.toContain("Old app");
+    const toggle = document.querySelector('[data-fake-design="Disclosure"] button');
+    expect(toggle?.textContent).toBe("Archived 1");
+    await click(toggle as Element);
+    expect(document.querySelector('ul[aria-label="Archived projects"]')?.textContent).toContain(
+      "Old app",
+    );
+  });
+
+  it("an owner archives from the card menu; restoring an archived one unarchives it", async () => {
+    const list: ProjectsListResult = {
+      ...PROJECTS_LIST,
+      projects: [...PROJECTS_LIST.projects, archivedRow],
+    };
+    const { calls } = renderPage({}, { queries: { ...QUERIES, "projects.list": () => list } });
+    await flush();
+    await click(buttonByText("Archive"));
+    await click(document.querySelector('[data-fake-design="Disclosure"] button') as Element);
+    await click(buttonByText("Restore"));
+    expect(calls).toEqual([
+      { actionId: "settings.save", payload: { projectId: PROJECT.id, archived: true } },
+      { actionId: "settings.save", payload: { projectId: archivedRow.id, archived: false } },
+    ]);
+  });
+
+  it("the search narrows the cards", async () => {
+    renderPage({});
+    await flush();
+    const header = lastProps.ListPage?.header as { search: { onChange(v: string): void } };
+    await act(async () => header.search.onChange("nothing like it"));
+    await flush();
+    expect(text()).toContain("No matching projects");
   });
 });
 
@@ -248,11 +344,53 @@ describe("board", () => {
       },
     );
     await flush();
-    const avatar = document.querySelector(
-      `[data-card="${card().id}"] [data-fake-design="Avatar"][data-name="${PRESET_AGENT.name}"]`,
+    expect(lastProps.AvatarStack?.items).toEqual([
+      { kind: "person", name: "Mia", avatar: null },
+      { kind: "agent", name: PRESET_AGENT.name, avatar: { kind: "preset", id: "fox" } },
+    ]);
+  });
+
+  it("a card shows its type, priority and the agent's run", async () => {
+    renderPage(
+      { project: "APP" },
+      {
+        queries: {
+          ...QUERIES,
+          "project.board": () => boardResult({ cards: [card({ type: "bug", priority: 1 })] }),
+        },
+      },
     );
-    expect(avatar?.getAttribute("data-drawn")).toBe("preset");
-    expect(avatar?.getAttribute("data-preset")).toBe("fox");
+    await flush();
+    const body = document.querySelector(`[data-card="${card().id}"]`);
+    expect(body?.textContent).toContain("Bug");
+    expect(body?.textContent).toContain("Urgent");
+    expect(body?.querySelector('[data-fake-design="StatusMark"]')?.textContent).toBe("Running");
+    expect(lastProps.Badge).toBeDefined();
+  });
+
+  it("the head names the project with its key; the scope switches types with their counts", async () => {
+    const { host: h } = renderPage({ project: "APP" });
+    await flush();
+    const page = lastProps.ListPage as {
+      header: { title: string; count: string; actions: { label: string; icon?: string }[] };
+      scope: {
+        value: string;
+        options: { value: string; count?: number }[];
+        onChange(v: string): void;
+      };
+    };
+    expect(page.header).toMatchObject({ title: "App", count: "APP" });
+    expect(page.header.actions.map((a) => [a.label, a.icon])).toEqual([
+      ["Project settings", undefined],
+      ["New item", "plus"],
+    ]);
+    expect(page.scope.value).toBe("task");
+    expect(page.scope.options).toEqual([
+      { value: "task", label: "Task", count: 1 },
+      { value: "bug", label: "Bug", count: 0 },
+    ]);
+    await act(async () => page.scope.onChange("bug"));
+    expect(h.navigations).toEqual([{ params: { type: "bug" }, replace: true }]);
   });
 
   it("view=list renders the item table in the same frame", async () => {
@@ -271,6 +409,7 @@ describe("board", () => {
           statusName: { zh: "待处理", en: "Open" },
           statusCategory: "todo",
           agent: PRESET_AGENT,
+          awaitingMe: false,
         },
       ],
       total: 1,
@@ -313,22 +452,70 @@ describe("item page", () => {
       },
     );
     await flush();
-    // the fake DetailPage draws no facts: read the agent row of the facts' KeyValue
-    const facts = lastProps.DetailPage?.facts as ReactElement<{
-      rows: { k: string; v: ReactElement<{ agent: unknown }> }[];
-    }>;
-    const agentRow = facts.props.rows.find((r) => r.k === "Agent");
-    expect(agentRow?.v.type).toBe(AgentName);
-    expect(agentRow?.v.props.agent).toEqual(PRESET_AGENT);
+    const avatar = findElement(facts().Agent, Avatar);
+    expect(avatar?.props.value).toEqual({ kind: "preset", id: "fox" });
   });
 
-  it("the follow action subscribes to the current item", async () => {
+  it("the tabs count what the item has; the facts link the parent and the work conversation", async () => {
+    const detail = (): ItemDetailResult => {
+      const d = detailResult();
+      return {
+        ...d,
+        item: { ...d.item, agentConversationId: "conv-1" },
+        parent: {
+          id: "p",
+          key: "APP-0",
+          title: "Login",
+          statusKey: "open",
+          statusName: { zh: "待处理", en: "Open" },
+          statusCategory: "todo",
+        },
+        childProgress: { done: 1, total: 2 },
+        counts: { activity: 12, artifacts: 0, decisions: 1, conversations: null },
+      };
+    };
+    renderPage({ item: "APP-1" }, { queries: { ...QUERIES, "item.detail": detail } });
+    await flush();
+    const tabs = (lastProps.DetailPage as { tabs: { items: { id: string; count?: number }[] } })
+      .tabs.items;
+    expect(Object.fromEntries(tabs.map((x) => [x.id, x.count]))).toEqual({
+      overview: undefined,
+      activity: 12,
+      artifacts: undefined,
+      decisions: 1,
+      conversations: undefined,
+    });
+    const rows = facts();
+    expect(findElement(rows.Parent, TextLink)?.props).toMatchObject({ href: "?item=APP-0" });
+    expect(findElement(rows["Work conversation"], TextLink)?.props).toMatchObject({
+      href: "/chat/conv-1",
+    });
+    expect(rows.Children).toBe("1/2 done");
+    expect(Object.keys(rows)).not.toContain("Due");
+    const header = lastProps.DetailPage?.header as { status: ReactElement<{ status: string }> };
+    expect(header.status.props.status).toBe("queued");
+  });
+
+  it("the status select moves the item", async () => {
+    const { calls } = renderPage({ item: "APP-1" });
+    await flush();
+    const select = findElement(facts().Status, Select);
+    if (select === null) throw new Error("no status select");
+    const onChange = select.props.onChange as (e: { target: { value: string } }) => void;
+    await act(async () => onChange({ target: { value: "doing" } }));
+    expect(calls).toEqual([
+      { actionId: "item.move", payload: { itemId: card().id, version: 4, to: "doing" } },
+    ]);
+  });
+
+  it("the follow action in the overflow menu subscribes to the current item", async () => {
     const { calls } = renderPage({ item: "APP-1" });
     await flush();
     const header = lastProps.DetailPage?.header as {
-      actions: { label: string; onSelect?: () => void }[];
+      actions: { label: string; menu?: { label: string; onSelect?: () => void }[] }[];
     };
-    const follow = header.actions.find((action) => action.label === "Follow");
+    expect(header.actions.map((a) => a.label)).toEqual(["Edit", "More actions"]);
+    const follow = header.actions[1]?.menu?.find((m) => m.label === "Follow");
     expect(follow).toBeDefined();
     await act(async () => follow?.onSelect?.());
     expect(calls).toEqual([
