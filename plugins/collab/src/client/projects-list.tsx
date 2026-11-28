@@ -87,23 +87,25 @@ export function ProjectsList() {
           <CardGrid
             label={t(COPY.projectsLabel)}
             loading={q.status === "loading"}
-            empty={
-              needle !== ""
-                ? { text: t(COPY.noMatches), size: "page" }
-                : {
-                    text: t(COPY.noProjects),
-                    hint: t(COPY.noProjectsHint),
-                    size: "page",
-                    ...(canCreate && {
-                      action: {
-                        label: t(COPY.newProject),
-                        icon: "plus" as const,
-                        variant: "primary" as const,
-                        onSelect: () => setCreating(true),
-                      },
-                    }),
-                  }
-            }
+            // CardGrid draws `empty` instead of its children whenever it is given: only with no cards
+            {...(active.length === 0 && {
+              empty:
+                needle !== ""
+                  ? { text: t(COPY.noMatches), size: "page" as const }
+                  : {
+                      text: t(COPY.noProjects),
+                      hint: t(COPY.noProjectsHint),
+                      size: "page" as const,
+                      ...(canCreate && {
+                        action: {
+                          label: t(COPY.newProject),
+                          icon: "plus" as const,
+                          variant: "primary" as const,
+                          onSelect: () => setCreating(true),
+                        },
+                      }),
+                    },
+            })}
           >
             {active.length === 0 ? null : active.map((r) => <ProjectCard key={r.id} project={r} />)}
           </CardGrid>

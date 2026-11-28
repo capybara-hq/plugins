@@ -255,6 +255,14 @@ function installRicherDesign(): void {
       return Stub(props);
     };
   }
+  // the design CardGrid draws `empty` instead of its children whenever it is given
+  wrapped.CardGrid = (p) => {
+    lastProps.CardGrid = p;
+    const empty = p.empty as { text?: string } | undefined;
+    return empty !== undefined
+      ? createElement("div", { "data-fake-design": "CardGrid", "data-empty": "" }, empty.text ?? "")
+      : (design.CardGrid as (q: Record<string, unknown>) => ReactNode)(p);
+  };
   // stand-ins that show their text props, so tests read what a person would see
   for (const [name, prop] of Object.entries(TEXT_PROPS)) {
     wrapped[name] = (p) => {
