@@ -346,6 +346,7 @@ export function chromiumLaunchPlan(
   const args = [
     "--headless",
     "--use-mock-keychain",
+    "--use-fake-device-for-media-stream",
     `--window-size=${VIEWPORT.width},${VIEWPORT.height}`,
     `--user-agent=${chromeUserAgent(opts.platform, release?.version ?? "")}`,
     `--disable-features=${DISABLED_FEATURES.join(",")}`,
@@ -569,6 +570,9 @@ export async function launchChromium(
     executablePath,
     args: plan.args,
     viewport: { ...VIEWPORT },
+    // Baseline synthetic position during Chromium's tab setup. The session then applies each
+    // owner's position or sets position unavailable before an agent navigates the tab.
+    geolocation: { latitude: 0, longitude: 0, accuracy: 0 },
     // downloads are saved into the workspace by the session (actions.ts)
     acceptDownloads: true,
     downloadsPath: plan.downloadsTmp,

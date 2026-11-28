@@ -313,6 +313,8 @@ export function mountPanel(opts: PanelOptions): void {
       $(id).setAttribute("title", text(key));
     }
     url.setAttribute("aria-label", text("address"));
+    $("location-chip").title = text("locationEmulated");
+    $("location-chip").setAttribute("aria-label", text("locationEmulated"));
     view.setAttribute("aria-label", text("view"));
     doc.title = text("title");
     doc.documentElement.lang = locale;
@@ -342,6 +344,7 @@ export function mountPanel(opts: PanelOptions): void {
       icon = loading ? ICONS.spin : ICONS.dot;
       lead = "statusAgent";
       if (loading) detail = "statusLoading";
+      else if (lastState?.restoredViewport === true) detail = "statusViewportRestored";
       const waiting = lastState?.waiting;
       if (waiting !== undefined && !loading) {
         lead = "statusWaiting";
@@ -796,6 +799,14 @@ export function mountPanel(opts: PanelOptions): void {
     tabs = s.tabs;
     otherTabs = s.otherTabs;
     if (s.viewport !== undefined) viewport = s.viewport;
+    const viewportChip = $("viewport-chip");
+    viewportChip.hidden =
+      tabs.length === 0 ||
+      (viewport.width === VIEWPORT.width &&
+        viewport.height === VIEWPORT.height &&
+        !viewport.mobile);
+    viewportChip.textContent = `${viewport.width}×${viewport.height}`;
+    $("location-chip").hidden = s.locationEmulated !== true;
     // the tree lost its last tab: its next first tab starts from the idle layer, not a stale frame
     if (tabs.length === 0) image = null;
     const was = control;

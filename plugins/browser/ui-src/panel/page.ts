@@ -28,6 +28,8 @@ export const ICONS = {
   spin: '<svg class="spin" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9"/></svg>',
   dot: '<svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4" fill="currentColor"/></svg>',
   hand: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 11V5a2 2 0 0 1 4 0v6"/><path d="M13 10V8a2 2 0 0 1 4 0v5a7 7 0 0 1-7 7h-.5A6.5 6.5 0 0 1 5 17.5L4 15a2 2 0 0 1 3.4-2L9 15"/></svg>',
+  location:
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 10c0 5-8 11-8 11S4 15 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="2"/></svg>',
   pause:
     '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>',
 } as const;
@@ -190,6 +192,7 @@ export const PANEL_HTML = `<!doctype html>
   #urltext span:first-child { flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
   #urltext span:last-child { color: var(--cb-muted, #5E5E5A); overflow: hidden; text-overflow: ellipsis; }
   #url:focus ~ #urltext { visibility: hidden; }
+  .page-metric { flex: none; display: inline-flex; align-items: center; margin-left: 4px; padding: 2px 5px; border-radius: 4px; color: var(--cb-muted, #5E5E5A); background: var(--cb-hover, rgba(26,26,24,.05)); font-size: 11px; font-variant-numeric: tabular-nums; }
   #takeover, #handback { margin-left: 4px; }
   /* the takeover slot is always reserved: gone only when hand back takes its place */
   #takeover[hidden]:not([data-gone]) { display: inline-grid !important; visibility: hidden; }
@@ -300,6 +303,7 @@ export const PANEL_HTML = `<!doctype html>
     <button type="button" id="reload">${ICONS.reload}</button>
     <button type="button" id="tabsbtn" aria-haspopup="menu"><span class="fav" data-glyph="site">${ICONS.globe}</span><span class="name" id="tabsbtn-name"></span><span class="count" id="tabsbtn-count"></span></button>
     <label id="field"><span id="lock" role="img" hidden>${ICONS.lock}</span><input id="url" type="text" spellcheck="false" autocomplete="off"><span id="urltext"><span id="urltext-host"></span><span id="urltext-path"></span></span></label>
+    <span id="viewport-chip" class="page-metric" hidden></span><span id="location-chip" class="page-metric" role="img" hidden>${ICONS.location}</span>
     <button type="button" id="more" aria-haspopup="menu">${ICONS.more}</button>
     <button type="button" id="takeover" class="primary" hidden></button>
     <button type="button" id="handback" class="outline" hidden></button>

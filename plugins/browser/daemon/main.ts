@@ -43,6 +43,7 @@ import {
   BROWSER_RESTARTED_NOTE,
   CONVERSATION_DELETED_MESSAGE,
   DEFAULT_FRAME_MAX_BYTES,
+  DEVTOOLS_OPS,
   DOWNLOAD_BLOCKED_PREFIX,
   MAX_TABS_PER_CONVERSATION,
   NO_CONVERSATION_MESSAGE,
@@ -154,6 +155,7 @@ const REQUEST_OPS = new Set<string>([
   "navigate",
   "tabs",
   "snapshot",
+  ...DEVTOOLS_OPS,
   "click",
   "hover",
   "type",
@@ -326,13 +328,21 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
    * Keeps the tabs a crash closed for the next launch to reopen, each for its owner, the active
    * ones active again (the session file's shape; the crash's own saves already dropped them).
    */
-  function reopenAfterCrash(lost: LostTab[]): void {
+  function reopenAfterCrash(session: BrowserSession, lost: LostTab[]): void {
     if (lost.length === 0) return;
     const conversations: SavedSession["conversations"] = [];
     for (const t of lost) {
       if (conversations.some((c) => c.id === t.owner)) continue;
       const active = lost.findLastIndex((x) => x.owner === t.owner && x.active);
-      conversations.push({ id: t.owner, root: t.root, ...(active < 0 ? {} : { active }) });
+      const viewport = session.savedViewport(t.owner);
+      const geolocation = session.savedGeolocation(t.owner);
+      conversations.push({
+        id: t.owner,
+        root: t.root,
+        ...(active < 0 ? {} : { active }),
+        ...(viewport === undefined ? {} : { viewport }),
+        ...(geolocation === undefined ? {} : { geolocation }),
+      });
     }
     saved = {
       version: SESSION_FILE_VERSION,
@@ -401,7 +411,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
         if (session !== undefined) {
           crashed.add(session);
           if (live === session) live = undefined;
-          reopenAfterCrash(session.lostTabs());
+          reopenAfterCrash(session, session.lostTabs());
         }
         // the crashed browser's leftover processes (its group) go with it
         if (pid !== undefined) killChromium(pid);
@@ -430,12 +440,12 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
           : { navigationTimeoutMs: opts.navigationTimeoutMs }),
       });
       await session.ready;
-      // hand back restores the desktop viewport ahead of every conversation's next request (the
+      // hand back restores each conversation’s viewport ahead of every conversation's next request (the
       // listener runs inside the hand back, before any request can pass the control check)
       const s = session;
       unlisten.push(
         state.onChange(() => {
-          if (state.control === "agent") void s.restoreDesktop();
+          if (state.control === "agent") void s.setProfile().catch(() => undefined);
         }),
       );
       // a shipped browser of another revision runs: the next tool result says so

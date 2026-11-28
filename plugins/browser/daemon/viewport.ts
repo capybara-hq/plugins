@@ -2,6 +2,80 @@
 // agent of the phone profile, and the desktop profile's translation of touch input (a tap is a
 // click, a one-finger pan scrolls; anything else is ignored). Pure: no browser here.
 
+import {
+  type BrowserViewport,
+  type ToolOp,
+  VIEWPORT_MAX,
+  VIEWPORT_PROFILES,
+  type ViewportPreset,
+} from "./protocol.js";
+
+// capybara:allow-module-state read-only preset table
+export const BROWSER_VIEWPORTS = {
+  desktop: { ...VIEWPORT_PROFILES.desktop, name: "desktop" },
+  laptop: { width: 1440, height: 900, mobile: false, scale: 1, name: "laptop" },
+  tablet: { width: 820, height: 1180, mobile: true, scale: 2, name: "tablet" },
+  phone: { ...VIEWPORT_PROFILES.phone, name: "phone" },
+  "phone-landscape": { width: 844, height: 390, mobile: true, scale: 2, name: "phone-landscape" },
+} as const satisfies Record<ViewportPreset, BrowserViewport>;
+
+function validMetrics(vp: BrowserViewport): boolean {
+  return (
+    Number.isInteger(vp.width) &&
+    vp.width >= 320 &&
+    vp.width <= VIEWPORT_MAX.width &&
+    Number.isInteger(vp.height) &&
+    vp.height >= 320 &&
+    vp.height <= VIEWPORT_MAX.height &&
+    Number.isFinite(vp.scale) &&
+    vp.scale >= 1 &&
+    vp.scale <= 3 &&
+    typeof vp.mobile === "boolean"
+  );
+}
+
+export function sameViewport(a: BrowserViewport, b: BrowserViewport): boolean {
+  return (
+    a.width === b.width &&
+    a.height === b.height &&
+    a.mobile === b.mobile &&
+    a.scale === b.scale &&
+    a.name === b.name
+  );
+}
+
+export function viewportFromRequest(req: Extract<ToolOp, { op: "viewport" }>): BrowserViewport {
+  const preset = req.preset ?? "desktop";
+  const known = Object.hasOwn(BROWSER_VIEWPORTS, preset);
+  if (
+    !known ||
+    (req.preset === undefined && (req.width === undefined) !== (req.height === undefined))
+  )
+    throw new Error("Pass a viewport preset, or both width and height for a custom viewport.");
+  const base = BROWSER_VIEWPORTS[preset];
+  const vp: BrowserViewport = {
+    width: req.width ?? base.width,
+    height: req.height ?? base.height,
+    scale: req.deviceScaleFactor ?? base.scale,
+    mobile: req.mobile ?? base.mobile,
+    name: base.name,
+  };
+  if (!validMetrics(vp))
+    throw new Error(
+      "Pass a width from 320 to 1920, a height from 320 to 1440, and a scale from 1 to 3.",
+    );
+  return sameViewport(vp, base) ? base : { ...vp, name: "custom" };
+}
+
+export function savedViewport(value: unknown): BrowserViewport | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const { width, height, mobile, scale, name } = value as BrowserViewport;
+  const vp = { width, height, mobile, scale, name };
+  if (!validMetrics(vp) || (name !== "custom" && !Object.hasOwn(BROWSER_VIEWPORTS, name)))
+    return undefined;
+  return vp;
+}
+
 /** A tap moves less than this (CSS pixels) from where it started. */
 export const TAP_SLOP_PX = 10;
 /** A tap lasts less than this. */

@@ -9,8 +9,15 @@ import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DEVICE_SERVICE_RESTORE_MAX_AGE_MS } from "@capybara-hq/plugin-sdk";
 import type { BrowserSession } from "./actions.js";
-import { HANDOFF_MAX_CHARS, MAX_TABS } from "./protocol.js";
+import { geolocationFrom } from "./devtools-site.js";
+import {
+  type BrowserViewport,
+  type GeolocationOverride,
+  HANDOFF_MAX_CHARS,
+  MAX_TABS,
+} from "./protocol.js";
 import { type Clock, type DaemonState, HANDOFF_PARK } from "./state.js";
+import { savedViewport } from "./viewport.js";
 
 /**
  * A session file older than this is not restored: the SDK's restore window, for which the kernel
@@ -33,6 +40,8 @@ export interface SavedConversation {
   root: string;
   /** Index of the conversation's active tab in `tabs`. */
   active?: number;
+  viewport?: BrowserViewport;
+  geolocation?: GeolocationOverride;
   handoff?: { callId: string; message: string };
   /** Persistent conversation parks besides the handoff. */
   parks?: { kind: string; key: string }[];
@@ -98,6 +107,8 @@ export class SessionFile {
       if (typeof c !== "object" || c === null) continue;
       const x = c as Partial<SavedConversation>;
       if (!isId(x.id) || !isId(x.root)) continue;
+      const viewport = savedViewport(x.viewport);
+      const geolocation = geolocationFrom(x.geolocation);
       const h = x.handoff;
       const handoff =
         typeof h === "object" && h !== null && isId(h.callId) && typeof h.message === "string"
@@ -114,6 +125,8 @@ export class SessionFile {
       conversations.push({
         id: x.id,
         root: x.root,
+        ...(viewport === undefined ? {} : { viewport }),
+        ...(geolocation === undefined ? {} : { geolocation }),
         ...(typeof x.active === "number" ? { active: x.active } : {}),
         ...(handoff === undefined ? {} : { handoff }),
         ...(parks.length === 0 ? {} : { parks }),
@@ -146,14 +159,25 @@ export class SessionFile {
         if (root === undefined) continue;
         const active = kept.findIndex((t) => t.owner === id && t.active);
         const handoff = state.handoffOf(id);
+        const viewport = session.savedViewport(id);
+        const geolocation = session.savedGeolocation(id);
         const parks = state
           .parksOf(id)
           .filter((p) => p.persist === true && p.tabId === undefined && p.kind !== HANDOFF_PARK)
           .map((p) => ({ kind: p.kind, key: p.key }));
-        if (active < 0 && handoff === undefined && parks.length === 0) continue;
+        if (
+          active < 0 &&
+          handoff === undefined &&
+          parks.length === 0 &&
+          viewport === undefined &&
+          geolocation === undefined
+        )
+          continue;
         conversations.push({
           id,
           root,
+          ...(viewport === undefined ? {} : { viewport }),
+          ...(geolocation === undefined ? {} : { geolocation }),
           ...(active < 0 ? {} : { active }),
           ...(handoff === undefined ? {} : { handoff }),
           ...(parks.length === 0 ? {} : { parks }),
@@ -218,6 +242,10 @@ export class SessionFile {
    * first request after a restart does not wait for every page to load.
    */
   async restoreTabs(session: BrowserSession, saved: SavedSession): Promise<void> {
+    for (const c of saved.conversations) {
+      if (c.viewport !== undefined) session.restoreSavedViewport(c.id, c.viewport);
+      if (c.geolocation !== undefined) session.restoreSavedGeolocation(c.id, c.geolocation);
+    }
     const ids: (string | undefined)[] = [];
     for (const t of saved.tabs) {
       try {
