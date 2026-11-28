@@ -26,7 +26,10 @@ import {
   ToolError,
   validateAllowHost,
 } from "@capybara-hq/plugin-sdk";
-import type { BackgroundReadOutputResult } from "@capybara-hq/plugin-sdk/device-protocol";
+import type {
+  AttestRetiredResult,
+  BackgroundReadOutputResult,
+} from "@capybara-hq/plugin-sdk/device-protocol";
 import { createInstanceBindings } from "./bindings.js";
 import {
   EXEC_DEADLINE_MARGIN_MS,
@@ -36,7 +39,7 @@ import {
   ServiceOpRefusedError,
   serviceCall,
 } from "./frames.js";
-import type { DeviceLocalStore } from "./store.js";
+import { type DeviceLocalStore, sameVia, viaOf } from "./store.js";
 
 export { EXEC_DEADLINE_MARGIN_MS, OP_DEADLINE_MS } from "./frames.js";
 
@@ -419,6 +422,27 @@ export function createDeviceLocalProvider(
     concurrentExec: true,
     networkAllowlist: true,
     sessionIsolation: false,
+
+    retirement: {
+      generation: (handle) => localHandle(handle)?.generation ?? null,
+
+      async attestRetired(deviceId, generation, signal) {
+        signal.throwIfAborted();
+        const before = (await store.state(deviceId)).connection;
+        if (!before?.features.includes("retirementProof")) return false;
+        signal.throwIfAborted();
+        const result = (await call(
+          deviceId,
+          "attestRetired",
+          { deviceId, generation },
+          { deadlineMs: OP_DEADLINE_MS, signal },
+        ).catch(() => null)) as AttestRetiredResult | null;
+        if (result?.retired !== true || signal.aborted) return false;
+        // A reply from a replaced connection cannot contribute proof for this attempt.
+        const current = (await store.state(deviceId)).connection;
+        return !signal.aborted && sameVia(current, viaOf(before));
+      },
+    },
 
     operation: async (h, input, signal) => {
       const scope = parseSandboxOperationScope(input);
