@@ -82,7 +82,7 @@ It asks for no storage, network, sandbox, model or secret access, and has no con
 | `item_search` | Searches items by project, title words or key, status, type, "assigned to me" | allow |
 | `item_get` | One item in full, with the allowed next statuses and the `version` | allow |
 | `item_create` | Creates an item (another responsible person asks first) | allow |
-| `item_update` | Changes title, description, priority, labels, parent, custom fields | allow |
+| `item_update` | Changes title, description, priority, due date, labels, parent, custom fields | allow |
 | `item_transition` | Moves the item to another status (a gate asks its confirmer) | allow |
 | `item_assign` | Assigns a person and agent (anyone but the person asks first) | allow |
 | `item_comment` | Comments in Markdown | allow |
@@ -101,7 +101,7 @@ The tools act as the **conversation's owner**; a run started by another member i
 asking pair while it holds the item), `gate.requested`.
 
 Every event carries the filterable facts `projectKey`, `itemType`, `status`, `statusCategory`,
-`priority`, `labels`, `responsibleAccountId`, `executingAgentId`, `changedFields`, and `watchers` (account IDs when the event was recorded).
+`priority`, `dueDate`, `labels`, `responsibleAccountId`, `executingAgentId`, `changedFields`, and `watchers` (account IDs when the event was recorded).
 Events are written to an outbox in the same transaction as the change and emitted after the
 commit; a per-org drain job (queued before the write) re-emits anything a crash or an outage left
 behind, retrying on a ladder up to an hour. The kernel dedupes on the event's key, so a row emitted

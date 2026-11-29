@@ -67,7 +67,7 @@ describe("collab migration", { timeout: 180_000 }, () => {
         await expect(outbox("o1")).rejects.toThrow(/duplicate key/);
 
         // The kernel applies a migration once; running the same SQL again is a no-op.
-        for (const name of ["0001_init.sql", "0002_item_watchers.sql"]) {
+        for (const name of ["0001_init.sql", "0002_item_watchers.sql", "0003_item_due_date.sql"]) {
           const text = readFileSync(new URL(`../migrations/${name}`, import.meta.url), "utf8");
           await sql.raw(text).execute(db);
         }

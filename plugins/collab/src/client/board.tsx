@@ -19,7 +19,14 @@ import type { BoardCard, ItemFilter, ItemTypeInfo, ProjectHeader } from "../page
 import { cardColumnId, resolveBoardDrop } from "./board-drop.js";
 import { COPY, PRIORITY_LABEL } from "./i18n.js";
 import { ItemForm } from "./item-form.js";
-import { isNotFound, pageHref, useCollabAction, useCollabQuery, useT } from "./shared.js";
+import {
+  isNotFound,
+  isOverdue,
+  pageHref,
+  useCollabAction,
+  useCollabQuery,
+  useT,
+} from "./shared.js";
 
 /** The value of the type scope that shows every type (board and list). */
 const ALL_TYPES = "";
@@ -249,13 +256,17 @@ export function ProjectBoard({ project }: { project: string }) {
             navigate({ params: { item: card.key, project: null, view: null } });
         }}
         empty={<Text tone="muted">{t(COPY.emptyBoard)}</Text>}
-        renderCard={(card) => (
-          <CardBody
-            card={card}
-            typeName={typeNames.get(card.type) ?? card.type}
-            showStatus={isCategoryBoard}
-          />
-        )}
+        renderCard={(card) => {
+          const closed = card.statusCategory === "done" || card.statusCategory === "canceled";
+          return (
+            <CardBody
+              card={card}
+              typeName={typeNames.get(card.type) ?? card.type}
+              showStatus={isCategoryBoard}
+              overdue={isOverdue(card.dueDate, closed)}
+            />
+          );
+        }}
       />
     </ProjectFrame>
   );
@@ -273,10 +284,12 @@ function CardBody({
   card,
   typeName,
   showStatus,
+  overdue,
 }: {
   card: Card;
   typeName: string;
   showStatus: boolean;
+  overdue: boolean;
 }) {
   const t = useT();
   const people: AvatarStackItem[] = [
@@ -311,6 +324,14 @@ function CardBody({
               {t(PRIORITY_LABEL[card.priority] ?? COPY.none)}
             </Badge>
           )}
+          {card.dueDate !== null &&
+            (overdue ? (
+              <Badge tone="fail">{`${t(COPY.overdue)} ${card.dueDate}`}</Badge>
+            ) : (
+              <Text variant="small" tone="muted">
+                {card.dueDate}
+              </Text>
+            ))}
         </Stack>
       </Stack>
       <Text>{card.title}</Text>

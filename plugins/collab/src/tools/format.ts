@@ -1,4 +1,5 @@
 import { ToolError, type ToolResult } from "@capybara-hq/plugin-sdk";
+import { dueDateOf } from "../domain/due.js";
 import type { CollabError } from "../domain/errors.js";
 import type { Actor, Item, Status } from "../store/types.js";
 
@@ -93,7 +94,9 @@ export function itemLine(projectKey: string, item: Item, names: Map<string, stri
   const who = item.responsible_account_id
     ? `responsible ${personLabel(names, item.responsible_account_id)}${item.executing_agent_id ? `, agent ${item.executing_agent_id}` : ""}`
     : "unassigned";
-  return `- ${keyOf(projectKey, item)} [${item.type}] ${item.status_key} "${item.title}" (${who}; priority ${item.priority}; version ${item.version})`;
+  const due = dueDateOf(item);
+  const duePart = due ? `; due ${due}` : "";
+  return `- ${keyOf(projectKey, item)} [${item.type}] ${item.status_key} "${item.title}" (${who}; priority ${item.priority}${duePart}; version ${item.version})`;
 }
 
 /** Priority words: 0 none, 1 urgent, 2 high, 3 normal, 4 low. */

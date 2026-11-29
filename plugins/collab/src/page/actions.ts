@@ -309,8 +309,8 @@ async function projectCreate(deps: ActionDeps, args: UiOrgActionArgs): Promise<U
 }
 
 const ITEM_INPUT = text(
-  "请检查标题（1–200 字）、描述、标签和父事项。",
-  "Check the title (1–200 characters), description, labels and parent.",
+  "请检查标题（1–200 字）、描述、截止日期、标签和父事项。",
+  "Check the title (1–200 characters), description, due date, labels and parent.",
 );
 
 /** `item.create`: the agent must be one the responsible person may use. */
@@ -324,6 +324,7 @@ async function itemCreate(deps: ActionDeps, args: UiOrgActionArgs): Promise<UiAc
   const responsible = optString(p, "responsibleAccountId", ID_MAX);
   const agentId = optString(p, "agentId", ID_MAX);
   const priority = optPriority(p);
+  const dueDate = nullableString(p, "dueDate", 32);
   const labels = optLabels(p);
   return refusing(
     async () => {
@@ -353,6 +354,7 @@ async function itemCreate(deps: ActionDeps, args: UiOrgActionArgs): Promise<UiAc
             ...(responsible ? { responsibleAccountId: responsible } : {}),
             ...(agentId ? { executingAgentId: agentId } : {}),
             ...(priority !== undefined ? { priority } : {}),
+            ...(dueDate !== undefined ? { dueDate } : {}),
             ...(labels ? { labels } : {}),
           },
           { agentAllowed: agentAllowedFor(deps, args.orgId), decisions: hooks },
@@ -375,6 +377,7 @@ async function itemUpdate(deps: ActionDeps, args: UiOrgActionArgs): Promise<UiAc
   const title = optString(p, "title", 1000);
   const description = optString(p, "description", 60_000);
   const priority = optPriority(p);
+  const dueDate = nullableString(p, "dueDate", 32);
   const labels = optLabels(p);
   const parentId = p.parentId === null ? null : optUuid(p, "parentId");
   const responsible = optString(p, "responsibleAccountId", ID_MAX);
@@ -396,6 +399,7 @@ async function itemUpdate(deps: ActionDeps, args: UiOrgActionArgs): Promise<UiAc
             ...(title !== undefined ? { title } : {}),
             ...(description !== undefined ? { description } : {}),
             ...(priority !== undefined ? { priority } : {}),
+            ...(dueDate !== undefined ? { dueDate } : {}),
             ...(labels !== undefined ? { labels } : {}),
             ...(parentId !== undefined ? { parentId } : {}),
           });

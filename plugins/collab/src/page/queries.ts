@@ -3,6 +3,7 @@ import { type Expression, type ExpressionBuilder, type SqlBool, sql } from "kyse
 import { AGENT_ITEMS, ITEM_PANEL, ITEM_PROPERTIES, PROJECTS } from "../constants.js";
 import { roleIn } from "../domain/access.js";
 import { currentAddressee } from "../domain/decision-state.js";
+import { dueDateOf } from "../domain/due.js";
 import { isWatching } from "../domain/internal.js";
 import { DEFAULT_TYPES } from "../domain/seed.js";
 import type { DefaultAssignmentRule, GateRule } from "../domain/workflow.js";
@@ -551,6 +552,7 @@ async function projectsList(deps: QueryDeps, call: QueryCall): Promise<ProjectsL
       role: r.role,
       owner: dir.person(r.owner_account_id),
       openItems: facts.openItems.get(r.id) ?? 0,
+      overdueItems: facts.overdueItems.get(r.id) ?? 0,
       progress: facts.progress.get(r.id) ?? { done: 0, total: 0 },
       openByType: facts.openByType.get(r.id) ?? [],
       awaitingMe: facts.awaitingMe.get(r.id) ?? 0,
@@ -598,10 +600,11 @@ async function projectFacts(db: CollabDb, orgId: string, viewer: string, ids: st
   const progress = await progressBy(db, orgId, "project_id", ids);
   const openByType = new Map<string, TypeCount[]>();
   const openItems = new Map<string, number>();
+  const overdueItems = new Map<string, number>();
   const awaitingMe = new Map<string, number>();
   const latest = new Map<string, Date>();
   const members = new Map<string, ProjectMembers>();
-  const facts = { progress, openByType, openItems, awaitingMe, latest, members };
+  const facts = { progress, openByType, openItems, overdueItems, awaitingMe, latest, members };
   if (ids.length === 0) return facts;
   const typeRows = await db
     .selectFrom("item_types")
@@ -621,6 +624,17 @@ async function projectFacts(db: CollabDb, orgId: string, viewer: string, ids: st
   for (const r of openRows) {
     openItems.set(r.project_id, (openItems.get(r.project_id) ?? 0) + Number(r.n));
   }
+  const overdueRows = await db
+    .selectFrom("items")
+    .select(["project_id", (eb) => eb.fn.countAll<string>().as("n")])
+    .where("org_id", "=", orgId)
+    .where("project_id", "in", ids)
+    .where("closed_at", "is", null)
+    .where("due_date", "is not", null)
+    .where(sql<boolean>`due_date < CURRENT_DATE`)
+    .groupBy("project_id")
+    .execute();
+  for (const r of overdueRows) overdueItems.set(r.project_id, Number(r.n));
   for (const t of sortTypes(typeRows)) {
     const list = openByType.get(t.project_id) ?? [];
     list.push({
@@ -805,6 +819,7 @@ async function projectBoard(
       statusName: st.name,
       statusCategory: st.category,
       priority: i.priority as Priority,
+      dueDate: dueDateOf(i),
       labels: i.labels,
       version: i.version,
       responsible: dir.personOrNull(i.responsible_account_id),
@@ -843,6 +858,7 @@ const SORT_COLUMNS: Record<ItemSortField, string> = {
   title: "title",
   status: "status_key",
   priority: "priority",
+  due: "due_date",
   updated: "updated_at",
   created: "created_at",
 };
@@ -880,9 +896,15 @@ async function projectItems(
   const total = await base
     .select((eb) => eb.fn.countAll<string>().as("n"))
     .executeTakeFirstOrThrow();
-  const rows = await base
-    .selectAll()
-    .orderBy(sql.ref(SORT_COLUMNS[field]), dirSort)
+  const ordered =
+    field === "due"
+      ? base
+          .selectAll()
+          .orderBy("due_date", (ob) =>
+            dirSort === "asc" ? ob.asc().nullsLast() : ob.desc().nullsLast(),
+          )
+      : base.selectAll().orderBy(sql.ref(SORT_COLUMNS[field]), dirSort);
+  const rows = await ordered
     .orderBy("number", "desc")
     .limit(pageSize)
     .offset((page - 1) * pageSize)
@@ -909,6 +931,7 @@ async function projectItems(
       statusName: s.name,
       statusCategory: s.category,
       priority: i.priority as Priority,
+      dueDate: dueDateOf(i),
       labels: i.labels,
       version: i.version,
       responsible: dir.personOrNull(i.responsible_account_id),
@@ -1094,6 +1117,7 @@ async function itemDetail(
       description: item.description,
       statusKey: item.status_key,
       priority: item.priority as Priority,
+      dueDate: dueDateOf(item),
       labels: item.labels,
       version: item.version,
       requester: dir.person(item.requester_account_id),
@@ -1517,6 +1541,7 @@ async function itemByConversation(
       statusName: s.name,
       statusCategory: s.category,
       priority: item.priority as Priority,
+      dueDate: dueDateOf(item),
       labels: item.labels,
       version: item.version,
       responsible: dir.personOrNull(item.responsible_account_id),

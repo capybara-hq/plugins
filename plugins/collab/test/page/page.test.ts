@@ -606,4 +606,87 @@ describe("page actions", () => {
     );
     expect(list.projects).toMatchObject([{ key: "NEW", role: "owner" }]);
   });
+
+  it("due dates round-trip through actions, queries, due sorting, and overdue project counts", async () => {
+    const org = "org-page-due";
+    const project = await teamProject(db, org, "DUE");
+    const fake = pageCtx(db, AGENTS);
+    expect(
+      await fake.act(org, OWNER.accountId, "item.create", {
+        projectId: project.id,
+        type: "task",
+        title: "Past due",
+        dueDate: "2020-01-01",
+      }),
+    ).toMatchObject({ invalidate: expect.any(Array) });
+    expect(
+      await fake.act(org, OWNER.accountId, "item.create", {
+        projectId: project.id,
+        type: "task",
+        title: "Future due",
+        dueDate: "2099-06-01",
+      }),
+    ).toMatchObject({ invalidate: expect.any(Array) });
+    expect(
+      await fake.act(org, OWNER.accountId, "item.create", {
+        projectId: project.id,
+        type: "task",
+        title: "No due",
+      }),
+    ).toMatchObject({ invalidate: expect.any(Array) });
+    expect(
+      (
+        await fake.act(org, OWNER.accountId, "item.create", {
+          projectId: project.id,
+          type: "task",
+          title: "Invalid due",
+          dueDate: "2026-02-30",
+        })
+      ).toast?.en,
+    ).toContain("due date");
+
+    const detail = await fake.query<ItemDetailResult>(org, OWNER.accountId, "item.detail", {
+      key: "DUE-1",
+    });
+    expect(detail.item.dueDate).toBe("2020-01-01");
+
+    const list = await fake.query<{ projects: { key: string; overdueItems: number }[] }>(
+      org,
+      OWNER.accountId,
+      "projects.list",
+    );
+    expect(list.projects.find((p) => p.key === "DUE")?.overdueItems).toBe(1);
+
+    const sorted = await fake.query<ProjectItemsResult>(org, OWNER.accountId, "project.items", {
+      project: "DUE",
+      sort: { field: "due", dir: "asc" },
+    });
+    expect(sorted.rows.map((r) => [r.key, r.dueDate])).toEqual([
+      ["DUE-1", "2020-01-01"],
+      ["DUE-2", "2099-06-01"],
+      ["DUE-3", null],
+    ]);
+
+    const board = await fake.query<ProjectBoardResult>(org, OWNER.accountId, "project.board", {
+      project: "DUE",
+      type: "task",
+    });
+    expect(board.cards.find((c) => c.key === "DUE-1")?.dueDate).toBe("2020-01-01");
+
+    await fake.act(org, OWNER.accountId, "item.update", {
+      itemId: detail.item.id,
+      version: detail.item.version,
+      dueDate: null,
+    });
+    const cleared = await fake.query<ItemDetailResult>(org, OWNER.accountId, "item.detail", {
+      key: "DUE-1",
+    });
+    expect(cleared.item.dueDate).toBeNull();
+    const listAfter = await fake.query<{ projects: { key: string; overdueItems: number }[] }>(
+      org,
+      OWNER.accountId,
+      "projects.list",
+    );
+    expect(listAfter.projects.find((p) => p.key === "DUE")?.overdueItems).toBe(0);
+  });
 });

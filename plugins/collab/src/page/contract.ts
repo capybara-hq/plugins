@@ -168,6 +168,8 @@ export interface ProjectRow {
   owner: PersonRef;
   /** Items not in a done / canceled status. */
   openItems: number;
+  /** Open items whose due date has passed (`due_date < CURRENT_DATE`). */
+  overdueItems: number;
   /** All the project's items (see {@link Progress}). */
   progress: Progress;
   /** Open items per item type: every type of the project, in type order (counts may be 0). */
@@ -262,6 +264,8 @@ export interface BoardCard {
   statusName: LocalText;
   statusCategory: StatusCategory;
   priority: Priority;
+  /** Calendar day `YYYY-MM-DD`, or null when unset. */
+  dueDate: string | null;
   labels: string[];
   version: number;
   responsible: PersonRef | null;
@@ -289,7 +293,7 @@ export interface ProjectItemsParams {
   sort?: { field: ItemSortField; dir: "asc" | "desc" };
   filter?: ItemFilter & { type?: string; status?: string; open?: boolean };
 }
-export type ItemSortField = "key" | "title" | "status" | "priority" | "updated" | "created";
+export type ItemSortField = "key" | "title" | "status" | "priority" | "due" | "updated" | "created";
 export interface ProjectItemsResult {
   project: ProjectHeader;
   types: ItemTypeInfo[];
@@ -310,6 +314,8 @@ export interface ItemRow {
   statusName: LocalText;
   statusCategory: StatusCategory;
   priority: Priority;
+  /** Calendar day `YYYY-MM-DD`, or null when unset. */
+  dueDate: string | null;
   labels: string[];
   version: number;
   responsible: PersonRef | null;
@@ -367,6 +373,8 @@ export interface ItemDetail {
   description: string;
   statusKey: string;
   priority: Priority;
+  /** Calendar day `YYYY-MM-DD`, or null when unset. */
+  dueDate: string | null;
   labels: string[];
   version: number;
   requester: PersonRef;
@@ -571,6 +579,8 @@ export interface PanelItem {
   statusName: LocalText;
   statusCategory: StatusCategory;
   priority: Priority;
+  /** Calendar day `YYYY-MM-DD`, or null when unset. */
+  dueDate: string | null;
   labels: string[];
   version: number;
   responsible: PersonRef | null;
@@ -644,6 +654,8 @@ export interface ItemCreatePayload {
   /** Needs `responsibleAccountId`. */
   agentId?: string;
   priority?: Priority;
+  /** Calendar day `YYYY-MM-DD`, or null. */
+  dueDate?: string | null;
   labels?: string[];
 }
 
@@ -654,6 +666,8 @@ export interface ItemUpdatePayload {
   title?: string;
   description?: string;
   priority?: Priority;
+  /** Calendar day `YYYY-MM-DD`; null clears it. */
+  dueDate?: string | null;
   labels?: string[];
   /** Null removes the parent. */
   parentId?: string | null;

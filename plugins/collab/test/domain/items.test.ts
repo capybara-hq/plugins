@@ -212,4 +212,41 @@ describe("collab items", () => {
     expect(await attach({ url: "/relative" })).toBe("invalid_input");
     expect(await attach({ url: "https://example.com/prd.pdf" })).toBe("ok");
   });
+
+  it("stores, updates, clears, and emits due dates while refusing invalid calendar days", async () => {
+    const org = "org-due";
+    const project = await teamProject(db, org, "DUE");
+    expect(
+      await code(
+        createItem(db, org, OWNER, {
+          projectId: project.id,
+          type: "task",
+          title: "bad",
+          dueDate: "2026-02-29",
+        }),
+      ),
+    ).toBe("invalid_input");
+    const created = await createItem(db, org, OWNER, {
+      projectId: project.id,
+      type: "task",
+      title: "release",
+      dueDate: "2026-12-31",
+    });
+    const same = await updateItem(db, org, OWNER, created.id, created.version, {
+      dueDate: "2026-12-31",
+    });
+    expect(same.version).toBe(created.version);
+    const moved = await updateItem(db, org, OWNER, created.id, created.version, {
+      dueDate: "2027-01-15",
+    });
+    expect(moved.version).toBe(created.version + 1);
+    const cleared = await updateItem(db, org, OWNER, moved.id, moved.version, { dueDate: null });
+    expect(cleared.due_date).toBeNull();
+    const outbox = await outboxOf(db, org, created.id);
+    expect(outbox.map((r) => (r.facts as { dueDate?: string }).dueDate)).toEqual([
+      "2026-12-31",
+      "2027-01-15",
+      undefined,
+    ]);
+  });
 });

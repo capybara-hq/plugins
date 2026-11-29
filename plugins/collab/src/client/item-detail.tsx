@@ -40,6 +40,7 @@ import {
   errorText,
   fill,
   isNotFound,
+  isOverdue,
   itemPath,
   pageHref,
   TruncatedNote,
@@ -224,6 +225,20 @@ function LoadedDetail(props: { data: ItemDetailResult; tab: TabId; onTab(id: Tab
             { k: t(COPY.agent), v: agentLine },
             { k: t(COPY.type), v: t(data.type.name) },
             { k: t(COPY.priority), v: t(PRIORITY_LABEL[item.priority] ?? COPY.none) },
+            {
+              k: t(COPY.dueDate),
+              v:
+                item.dueDate === null ? (
+                  <Text tone="faint">{t(COPY.none)}</Text>
+                ) : isOverdue(item.dueDate, item.closedAt !== null) ? (
+                  <Stack direction="row" gap={4} align="center">
+                    <Text tone="fail">{item.dueDate}</Text>
+                    <Badge tone="fail">{t(COPY.overdue)}</Badge>
+                  </Stack>
+                ) : (
+                  item.dueDate
+                ),
+            },
             {
               k: t(COPY.parent),
               v:

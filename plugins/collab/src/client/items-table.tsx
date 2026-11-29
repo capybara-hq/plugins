@@ -3,6 +3,7 @@ import {
   CellTitle,
   DataTable,
   PersonName,
+  Stack,
   Text,
   useNavigate,
 } from "@capybara-hq/plugin-client";
@@ -15,6 +16,7 @@ import {
   AgentName,
   avatarUrl,
   isNotFound,
+  isOverdue,
   TruncatedNote,
   useCollabQuery,
   useT,
@@ -26,6 +28,7 @@ const SORTABLE: Record<string, ItemSortField> = {
   title: "title",
   status: "status",
   priority: "priority",
+  due: "due",
   updated: "updated",
 };
 
@@ -158,6 +161,26 @@ export function ItemsTable(props: {
             sortable: true,
             compact: "hidden",
             cell: (r) => t(PRIORITY_LABEL[r.priority] ?? COPY.none),
+          },
+          {
+            key: "due",
+            header: t(COPY.dueDate),
+            sortable: true,
+            compact: "hidden",
+            cell: (r) => {
+              if (r.dueDate === null) return <Text tone="faint">{t(COPY.none)}</Text>;
+              const closed = r.statusCategory === "done" || r.statusCategory === "canceled";
+              return isOverdue(r.dueDate, closed) ? (
+                <Stack direction="row" gap={4} align="center">
+                  <Text variant="small" tone="fail">
+                    {r.dueDate}
+                  </Text>
+                  <Badge tone="fail">{t(COPY.overdue)}</Badge>
+                </Stack>
+              ) : (
+                r.dueDate
+              );
+            },
           },
           {
             key: "updated",

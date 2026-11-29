@@ -15,6 +15,7 @@ const FACTS: Record<string, TriggerFactDeclaration> = {
     filterable: true,
   },
   priority: { type: "number", name: { zh: "优先级", en: "Priority" }, filterable: true },
+  dueDate: { type: "string", name: { zh: "截止日期", en: "Due date" }, filterable: true },
   labels: { type: "string[]", name: { zh: "标签", en: "Labels" }, filterable: true },
   responsibleAccountId: {
     type: "string",

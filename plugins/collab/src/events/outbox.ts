@@ -1,3 +1,4 @@
+import { dueDateOf } from "../domain/due.js";
 import { actorJson, isAgent, watcherIds } from "../domain/internal.js";
 import type { CollabDb } from "../store/db.js";
 import type { Actor, Item, StatusCategory } from "../store/types.js";
@@ -79,6 +80,8 @@ export async function outboxFor(
     changedFields: clipList(extra.changedFields ?? []),
     watchers: await watcherIds(tx, orgId, item.id),
   };
+  const due = dueDateOf(item);
+  if (due) facts.dueDate = due;
   if (item.responsible_account_id) facts.responsibleAccountId = item.responsible_account_id;
   if (item.executing_agent_id) facts.executingAgentId = item.executing_agent_id;
   // The kernel accepts only an absolute http(s) subject url, so none is stored here: the in-app
