@@ -1,5 +1,15 @@
 # @capybara-hq/plugin-collab
 
+## 0.1.0-rc.7
+
+### Minor Changes
+
+- 59430f0: Add optional due dates (`YYYY-MM-DD`) on collab items across the data model, agent tools, item form, item detail facts, table sorting, board cards, and overdue counts on the projects list.
+
+### Patch Changes
+
+- ff26a81: Add an All (`全部`) scope to the project board that groups items across all types into four status-category columns (`Open`, `In progress`, `Review`, `Closed`), displays each card's own status badge, and resolves drag-and-drop moves against each item type's workflow and gates.
+
 ## 0.1.0-rc.6
 
 ### Patch Changes
