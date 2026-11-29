@@ -713,6 +713,9 @@ export class ViewerSession {
         active: t.id === this.shown,
         group,
         ...(t.blocker === undefined ? {} : { blocker: t.blocker }),
+        ...(t.unreachableLocalPort === undefined
+          ? {}
+          : { unreachableLocalPort: t.unreachableLocalPort }),
         ...(t.favicon === undefined ? {} : { favicon: t.favicon }),
         ...(t.loading === true ? { loading: true as const } : {}),
       };

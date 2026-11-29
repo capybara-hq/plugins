@@ -225,6 +225,40 @@ afterEach(() => {
   FakeSocket.all = [];
 });
 
+it("shows a local connection failure only on the affected active tab", async () => {
+  const s = setup({ locale: "zh" });
+  const failed = {
+    id: "t1",
+    title: "",
+    url: "http://localhost:3100/",
+    active: true,
+    unreachableLocalPort: 3100,
+  };
+  const other = { id: "t2", title: "Other", url: "https://example.com/", active: false };
+  const sock = await live(s, state({ tabs: [failed, other] }));
+  await vi.waitFor(() => expect($(s, "local-unreachable").hidden).toBe(false));
+  expect($(s, "local-unreachable-title").textContent).toBe("无法连接到本机端口 3100");
+  expect($(s, "local-unreachable-body").textContent).toBe(
+    "请确认设备上的服务已启动，然后刷新页面。",
+  );
+
+  sock.push(
+    state({
+      tabs: [
+        { ...failed, active: false },
+        { ...other, active: true },
+      ],
+    }),
+  );
+  await vi.waitFor(() => expect($(s, "local-unreachable").hidden).toBe(true));
+  sock.push(state({ tabs: [failed, other] }));
+  await vi.waitFor(() => expect($(s, "local-unreachable").hidden).toBe(false));
+  sock.push(
+    state({ tabs: [{ id: failed.id, title: "Dev app", url: failed.url, active: true }, other] }),
+  );
+  await vi.waitFor(() => expect($(s, "local-unreachable").hidden).toBe(true));
+});
+
 describe("geometry", () => {
   it("maps a click at canvas (240,150) in a 480x300 view to page (640,400)", () => {
     const r = letterbox(480, 300);

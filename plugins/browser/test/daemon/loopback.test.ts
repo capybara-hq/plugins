@@ -1,4 +1,4 @@
-import { createServer, request as httpRequest, type Server } from "node:http";
+import { createServer, request as httpRequest, type Server, type ServerResponse } from "node:http";
 import { connect } from "node:net";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { canonicalHost, loopbackGrantHostOf } from "../../daemon/loopback.js";
@@ -56,7 +56,7 @@ async function startLoopbackProxy(
         r.pipe(res);
       },
     );
-    up.on("error", () => res.writeHead(502).end());
+    up.on("error", () => res.writeHead(502, { "content-type": "text/plain" }).end("Bad Gateway"));
     req.pipe(up);
   });
   server.on("connect", (req, sock) => {
@@ -78,7 +78,7 @@ async function startLoopbackProxy(
       sock.write("HTTP/1.1 200 OK\r\n\r\n"),
     );
     up.pipe(sock).pipe(up);
-    up.on("error", () => sock.destroy());
+    up.on("error", () => sock.end("HTTP/1.1 502 Bad Gateway\r\n\r\n"));
     sock.on("error", () => up.destroy());
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -150,6 +150,103 @@ afterAll(async () => {
 });
 
 describe("browser daemon loopback ports", () => {
+  it("gates a local dev page, preserves in-memory state through a hot update, and reports a stopped listener", async () => {
+    let updates: ServerResponse | undefined;
+    let headingSource = "export default 'Original heading';";
+    const dev = await startFixtureServer({
+      "/": `<!doctype html><title>Dev app</title><h1></h1>
+<button>Count 0</button><script type="module">
+  let count = 0;
+  const button = document.querySelector("button");
+  button.onclick = () => { button.textContent = "Count " + ++count; };
+  async function loadHeading(version) {
+    const heading = await import("/heading.js?v=" + version);
+    document.querySelector("h1").textContent = heading.default;
+  }
+  await loadHeading(0);
+  new EventSource("/updates").onmessage = (event) => { void loadHeading(event.data); };
+</script>`,
+      "/heading.js": (_req, res) =>
+        void res.writeHead(200, { "content-type": "text/javascript" }).end(headingSource),
+      "/updates": (_req, res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.flushHeaders();
+        updates = res;
+      },
+      "/app-error": (_req, res) =>
+        void res.writeHead(502, { "content-type": "text/plain" }).end("Bad Gateway"),
+    });
+    const A = conv("lb-dev-cycle");
+    const port = portOf(dev.url);
+    const url = `${dev.url}/`;
+    // This file's shared daemon reaches its global tab cap in the remaining tests.
+    const daemon = await startTestDaemon({
+      env: { HTTPS_PROXY: proxy.url, HTTP_PROXY: proxy.url },
+    });
+    const v = await openViewer(daemon.socketPath, { maxWidth: 480, maxHeight: 300 }, A);
+    const run = (action: Parameters<typeof request>[1], ports: number[] = [port]) =>
+      request(daemon.socketPath, action, holding(A, ports));
+    try {
+      expect(await run({ op: "navigate", url }, [])).toMatchObject({
+        ok: false,
+        error: "blocked",
+        blockedHosts: [{ port, class: "loopback" }],
+      });
+      open.add(port);
+      expect(await run({ op: "navigate", url })).toMatchObject({ ok: true });
+      const snap = await run({ op: "snapshot" });
+      if (!snap.ok) throw new Error(snap.message);
+      const ref = snap.text?.match(/button "Count 0" \[ref=([^\]]+)\]/)?.[1];
+      if (ref === undefined) throw new Error("The dev page's button has no ref.");
+      expect(await run({ op: "click", ref })).toMatchObject({ ok: true });
+      headingSource = "export default 'Updated heading';";
+      const stream = await vi.waitFor(() => {
+        if (updates === undefined) throw new Error("The dev page has not subscribed to updates.");
+        return updates;
+      });
+      stream.write("data: 1\n\n");
+      expect(await run({ op: "wait", text: "Updated heading", timeoutMs: 4000 })).toMatchObject({
+        ok: true,
+      });
+      expect(await run({ op: "snapshot" })).toMatchObject({
+        ok: true,
+        text: expect.stringContaining('button "Count 1"'),
+      });
+
+      const appError = `${dev.url}/app-error`;
+      await run({ op: "navigate", url: appError });
+      await vi.waitFor(() => {
+        expect(v.messages.filter((m) => m.t === "state").at(-1)?.tabs).toEqual(
+          expect.arrayContaining([expect.objectContaining({ url: appError })]),
+        );
+      });
+      expect(v.messages.filter((m) => m.t === "state").at(-1)?.tabs).not.toEqual(
+        expect.arrayContaining([expect.objectContaining({ unreachableLocalPort: port })]),
+      );
+
+      expect(await run({ op: "navigate", url })).toMatchObject({ ok: true });
+      await dev.close();
+      await run({ op: "navigate", action: "reload" });
+      await vi.waitFor(() => {
+        expect(v.messages.filter((m) => m.t === "state").at(-1)?.tabs).toEqual(
+          expect.arrayContaining([expect.objectContaining({ url, unreachableLocalPort: port })]),
+        );
+      });
+      await run({ op: "navigate", url: "about:blank" });
+      await vi.waitFor(() => {
+        const tabs = v.messages.filter((m) => m.t === "state").at(-1)?.tabs;
+        expect(tabs?.find((tab) => tab.active)).toMatchObject({ url: "about:blank" });
+        expect(tabs?.find((tab) => tab.active)?.unreachableLocalPort).toBeUndefined();
+      });
+    } finally {
+      await v.close();
+      await daemon.stop();
+      removeDir(daemon.stateDir);
+      open.delete(port);
+      await dev.close();
+    }
+  });
+
   it("reports the port and the loopback class", async () => {
     // the root holds the port, the device has not applied it yet: the proxy refuses it
     const A = conv("lb-proxy");

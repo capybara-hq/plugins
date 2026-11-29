@@ -772,6 +772,8 @@ export interface ViewerTab {
    * stable field: the panel builds on `kind` and `url`.
    */
   blocker?: { kind: "verification"; url: string };
+  /** Granted local port the device proxy could not connect to for the shown document. */
+  unreachableLocalPort?: number;
   /**
    * The site's icon as a `data:image/(png|x-icon|gif|jpeg|webp|svg+xml);base64,…` URL (at most
    * FAVICON_MAX_BYTES of image), fetched by the browser through the device's network rules;

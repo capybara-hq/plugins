@@ -392,9 +392,16 @@ export function mountPanel(opts: PanelOptions): void {
     $("takeover").toggleAttribute("data-gone", isLive && control === "user");
     // the active tab shows a verification page (the daemon's tab blocker, cleared on its next
     // navigation)
-    const verifying =
-      isLive && control === "agent" && tabs.find((x) => x.active)?.blocker?.kind === "verification";
+    const active = tabs.find((x) => x.active);
+    const verifying = isLive && control === "agent" && active?.blocker?.kind === "verification";
     $("verify").hidden = !verifying;
+    const unreachablePort = isLive ? active?.unreachableLocalPort : undefined;
+    $("local-unreachable-title").textContent =
+      unreachablePort === undefined
+        ? ""
+        : text("localUnreachableTitle").replace("{port}", String(unreachablePort));
+    $("local-unreachable-body").textContent = text("localUnreachableBody");
+    $("local-unreachable").hidden = unreachablePort === undefined;
     // one primary action: while a verification waits, take over steps back
     $("takeover").className = verifying ? "secondary" : "primary";
     $("handoff").hidden = pendingHandoff === null || verifying;
