@@ -12,7 +12,14 @@ import {
 import type { PanelItem } from "../page/contract.js";
 import { DecisionItem } from "./decisions.js";
 import { COPY, PRIORITY_LABEL } from "./i18n.js";
-import { AGENT_STATE_LABEL, PAGE_ID, TruncatedNote, useCollabQuery, useT } from "./shared.js";
+import {
+  AGENT_STATE_LABEL,
+  isOverdue,
+  PAGE_ID,
+  TruncatedNote,
+  useCollabQuery,
+  useT,
+} from "./shared.js";
 
 /**
  * The item the open conversation serves, or null (also while loading or failed). Read again when
@@ -32,6 +39,7 @@ const REFRESH_ON = ["tool.finished", "run.finished"] as const;
 
 function ItemFacts({ item }: { item: PanelItem }) {
   const t = useT();
+  const closed = item.statusCategory === "done" || item.statusCategory === "canceled";
   return (
     <KeyValue
       rows={[
@@ -47,6 +55,21 @@ function ItemFacts({ item }: { item: PanelItem }) {
                 : `${item.agent.name} · ${t(AGENT_STATE_LABEL[item.agentState])}`,
         },
         { k: t(COPY.priority), v: t(PRIORITY_LABEL[item.priority] ?? COPY.none) },
+        ...(item.dueDate !== null
+          ? [
+              {
+                k: t(COPY.dueDate),
+                v: isOverdue(item.dueDate, closed) ? (
+                  <Stack direction="row" gap={4} align="center">
+                    <Text tone="fail">{item.dueDate}</Text>
+                    <Badge tone="fail">{t(COPY.overdue)}</Badge>
+                  </Stack>
+                ) : (
+                  item.dueDate
+                ),
+              },
+            ]
+          : []),
       ]}
     />
   );

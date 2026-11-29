@@ -31,6 +31,7 @@ import {
   recipientsOf,
   requireHooks,
 } from "./decision-state.js";
+import { checkDueDate, dueDateOf } from "./due.js";
 import { CollabError } from "./errors.js";
 import {
   actorJson,
@@ -68,6 +69,8 @@ export interface CreateItemInput {
   executingAgentId?: string;
   priority?: number;
   labels?: string[];
+  /** A calendar day `YYYY-MM-DD`; omitted or null: no due date. */
+  dueDate?: string | null;
 }
 
 export interface ItemPatch {
@@ -75,6 +78,8 @@ export interface ItemPatch {
   description?: string;
   priority?: number;
   labels?: string[];
+  /** A calendar day `YYYY-MM-DD`; null clears it. */
+  dueDate?: string | null;
   parentId?: string | null;
   fields?: Record<string, unknown>;
 }
@@ -248,6 +253,7 @@ export async function createItem(
     const description = checkDescription(input.description ?? "");
     const labels = checkLabels(input.labels ?? []);
     const priority = input.priority === undefined ? undefined : checkPriority(input.priority);
+    const dueDate = checkDueDate(input.dueDate ?? null);
     const statuses = await statusesForType(tx, orgId, project.id, input.type);
     const status = initialStatus(statuses);
     if (input.parentId) await checkParent(tx, orgId, project.id, input.parentId);
@@ -289,6 +295,7 @@ export async function createItem(
         executing_agent_id: assignee?.agentId ?? null,
         priority,
         labels,
+        due_date: dueDate,
         parent_id: input.parentId ?? null,
         closed_at: isClosed(status.category) ? new Date() : null,
       })
@@ -361,6 +368,13 @@ export async function updateItemIn(
   if (patch.priority !== undefined && checkPriority(patch.priority) !== item.priority) {
     set.priority = patch.priority;
     changed.push("priority");
+  }
+  if (patch.dueDate !== undefined) {
+    const due = checkDueDate(patch.dueDate);
+    if (due !== dueDateOf(item)) {
+      set.due_date = due;
+      changed.push("dueDate");
+    }
   }
   const labels = patch.labels === undefined ? undefined : checkLabels(patch.labels);
   if (labels !== undefined && labels.join("\n") !== item.labels.join("\n")) {

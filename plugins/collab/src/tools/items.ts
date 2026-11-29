@@ -6,6 +6,7 @@ import {
 } from "@capybara-hq/plugin-sdk";
 import { decisionHooks } from "../decisions-queue.js";
 import { assign, validateAssignee } from "../domain/assignment.js";
+import { dueDateOf } from "../domain/due.js";
 import { CollabError } from "../domain/errors.js";
 import { loadItem } from "../domain/internal.js";
 import {
@@ -192,6 +193,10 @@ const ITEM_CREATE: ToolSpec = {
         maxItems: 20,
         description: "Labels.",
       },
+      dueDate: {
+        type: "string",
+        description: 'Optional due date as YYYY-MM-DD, e.g. "2026-12-31".',
+      },
     },
     required: ["project", "type", "title"],
     additionalProperties: false,
@@ -204,7 +209,7 @@ const ITEM_UPDATE: ToolSpec = {
   name: "item_update",
   title: "Update item",
   description:
-    "Change a tracker item's own fields: title, description, priority, labels, parent or custom " +
+    "Change a tracker item's own fields: title, description, priority, dueDate, labels, parent or custom " +
     "fields, at the version you last read.\n" +
     "Fields left out of patch stay. Use item_transition to change the status and item_assign to " +
     "change who works on it.",
@@ -223,6 +228,10 @@ const ITEM_UPDATE: ToolSpec = {
             description: "Replaces the whole description.",
           },
           priority: { type: "integer", minimum: 0, maximum: 4 },
+          dueDate: {
+            type: ["string", "null"],
+            description: 'Due date as YYYY-MM-DD (e.g. "2026-12-31"), or null to clear.',
+          },
           labels: {
             type: "array",
             items: { type: "string", maxLength: 50 },
@@ -596,6 +605,8 @@ async function renderItem(
     `Requested by: ${personLabel(names, item.requester_account_id)}`,
     `Priority: ${item.priority} (${PRIORITY_NAMES[item.priority] ?? "?"}); labels: ${item.labels.join(", ") || "none"}`,
   ];
+  const due = dueDateOf(item);
+  if (due) lines.push(`Due: ${due}`);
   if (parent) lines.push(`Parent: ${keyOf(project.key, parent)} "${parent.title}"`);
   if (Object.keys(item.fields).length > 0) lines.push(`Fields: ${JSON.stringify(item.fields)}`);
   lines.push("", "Description:", item.description || "(none)");
@@ -828,6 +839,7 @@ export function registerItemTools(deps: ToolDeps): void {
                 }
               : {}),
             ...(typeof input.priority === "number" ? { priority: input.priority } : {}),
+            ...(typeof input.dueDate === "string" ? { dueDate: input.dueDate } : {}),
             ...(Array.isArray(input.labels) ? { labels: input.labels as string[] } : {}),
           },
           { agentAllowed: agentAllowedFor(deps, call.orgId) },
@@ -856,6 +868,7 @@ export function registerItemTools(deps: ToolDeps): void {
       if (typeof raw.title === "string") patch.title = raw.title;
       if (typeof raw.description === "string") patch.description = raw.description;
       if (typeof raw.priority === "number") patch.priority = raw.priority;
+      if (raw.dueDate === null || typeof raw.dueDate === "string") patch.dueDate = raw.dueDate;
       if (Array.isArray(raw.labels)) patch.labels = raw.labels as string[];
       if (raw.fields && typeof raw.fields === "object") {
         patch.fields = raw.fields as Record<string, unknown>;

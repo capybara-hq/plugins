@@ -186,6 +186,9 @@ function ProjectCard({ project: p }: { project: ProjectRow }) {
         ...(p.awaitingMe > 0
           ? [{ label: fill(t(COPY.awaitingMeCount), { n: p.awaitingMe }), tone: "warn" as const }]
           : []),
+        ...(p.overdueItems > 0
+          ? [{ label: fill(t(COPY.overdueCount), { n: p.overdueItems }), tone: "warn" as const }]
+          : []),
       ]}
       {...(p.description !== "" && { description: p.description })}
       {...(p.archived && { state: { label: t(COPY.archived), tone: "muted" as const } })}

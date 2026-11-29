@@ -229,3 +229,20 @@ export function ErrorLine({ error }: { error: string | null }) {
     </Text>
   );
 }
+
+/** Today in the viewer's local calendar, as `YYYY-MM-DD`. */
+export function localToday(now: Date = new Date()): string {
+  const y = String(now.getFullYear()).padStart(4, "0");
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+/** Whether an open item's calendar due date is strictly before today. */
+export function isOverdue(
+  dueDate: string | null,
+  closed: boolean,
+  today: string = localToday(),
+): boolean {
+  return !closed && dueDate !== null && dueDate < today;
+}

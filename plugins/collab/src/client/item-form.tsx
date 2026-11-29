@@ -66,6 +66,7 @@ function ItemFormDialog(props: ItemFormProps) {
   const [responsible, setResponsible] = useState<PersonRef | null>(item?.responsible ?? null);
   const [agent, setAgent] = useState<AgentRef | null>(item?.agent ?? null);
   const [priority, setPriority] = useState<Priority>(item?.priority ?? 3);
+  const [dueDate, setDueDate] = useState(item?.dueDate ?? "");
   const [labels, setLabels] = useState((item?.labels ?? []).join(", "));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -100,6 +101,7 @@ function ItemFormDialog(props: ItemFormProps) {
       ...(responsible !== null && { responsibleAccountId: responsible.id }),
       ...(responsible !== null && agent !== null && { agentId: agent.id }),
       priority,
+      ...(dueDate !== "" && { dueDate }),
       labels: parseLabels(labels),
     });
     return r.toast === undefined;
@@ -107,10 +109,12 @@ function ItemFormDialog(props: ItemFormProps) {
 
   const update = async (current: ItemDetail): Promise<boolean> => {
     const nextLabels = parseLabels(labels);
+    const nextDueDate = dueDate === "" ? null : dueDate;
     const fieldsChanged =
       title.trim() !== current.title ||
       description !== current.description ||
       priority !== current.priority ||
+      nextDueDate !== current.dueDate ||
       nextLabels.join("\n") !== current.labels.join("\n");
     const assignChanged =
       responsible !== null &&
@@ -133,6 +137,7 @@ function ItemFormDialog(props: ItemFormProps) {
             title: title.trim(),
             description,
             priority,
+            dueDate: nextDueDate,
             labels: nextLabels,
             ...(assignChanged &&
               responsible !== null && {
@@ -243,6 +248,24 @@ function ItemFormDialog(props: ItemFormProps) {
               label: t(PRIORITY_LABEL[p] ?? COPY.none),
             }))}
             onChange={(v) => setPriority(Number(v) as Priority)}
+          />
+        </Field>
+        <Field
+          label={t(COPY.dueDate)}
+          optional
+          action={
+            dueDate === "" ? null : (
+              <Button variant="ghost" onClick={() => setDueDate("")}>
+                {t(COPY.clearDueDate)}
+              </Button>
+            )
+          }
+        >
+          <Input
+            type="date"
+            aria-label={t(COPY.dueDate)}
+            value={dueDate}
+            onChange={(e) => setDueDate(e.target.value)}
           />
         </Field>
         <Field label={t(COPY.labels)} optional help={t(COPY.labelsHelp)}>

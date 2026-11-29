@@ -703,7 +703,7 @@ describe("item page", () => {
       href: "/chat/conv-1",
     });
     expect(rows.Children).toBe("1/2 done");
-    expect(Object.keys(rows)).not.toContain("Due");
+    expect(Object.keys(rows)).toContain("Due");
     const header = lastProps.DetailPage?.header as { status: ReactElement<{ status: string }> };
     expect(header.status.props.status).toBe("queued");
   });
@@ -831,5 +831,65 @@ describe("settings", () => {
         },
       },
     ]);
+  });
+});
+
+function nodeText(node: ReactNode): string {
+  if (node === null || node === undefined || typeof node === "boolean") return "";
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(nodeText).join(" ");
+  if (isValidElement<{ children?: ReactNode }>(node)) return nodeText(node.props.children);
+  return "";
+}
+
+describe("due dates in UI", () => {
+  it("shows due date and overdue state on detail facts, board cards, and projects list", async () => {
+    const overdueDetail = detailResult();
+    overdueDetail.item.dueDate = "2020-01-01";
+    renderPage({ item: "APP-1" }, { queries: { ...QUERIES, "item.detail": () => overdueDetail } });
+    await flush();
+    expect(nodeText(facts().Due)).toContain("2020-01-01");
+    expect(nodeText(facts().Due)).toContain("Overdue");
+
+    host?.unmount();
+    const closedDetail = detailResult();
+    closedDetail.item.dueDate = "2020-01-01";
+    closedDetail.item.closedAt = "2020-01-02T00:00:00.000Z";
+    renderPage({ item: "APP-1" }, { queries: { ...QUERIES, "item.detail": () => closedDetail } });
+    await flush();
+    expect(facts().Due).toBe("2020-01-01");
+
+    host?.unmount();
+    renderPage(
+      { project: "APP" },
+      {
+        queries: {
+          ...QUERIES,
+          "project.board": () =>
+            boardResult({
+              cards: [
+                card({ id: "c1", key: "APP-1", dueDate: "2020-01-01" }),
+                card({ id: "c2", key: "APP-2", dueDate: "2099-01-01" }),
+              ],
+            }),
+        },
+      },
+    );
+    await flush();
+    expect(text()).toContain("Overdue 2020-01-01");
+    expect(text()).toContain("2099-01-01");
+
+    host?.unmount();
+    const firstProject = PROJECTS_LIST.projects[0];
+    if (!firstProject) throw new Error("missing fixture project");
+    const overdueList: ProjectsListResult = {
+      ...PROJECTS_LIST,
+      projects: [{ ...firstProject, overdueItems: 2 }],
+    };
+    renderPage({}, { queries: { ...QUERIES, "projects.list": () => overdueList } });
+    await flush();
+    expect(lastProps.ObjectCard?.chips).toEqual(
+      expect.arrayContaining([{ label: "2 overdue", tone: "warn" }]),
+    );
   });
 });

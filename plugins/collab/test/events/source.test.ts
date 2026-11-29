@@ -28,6 +28,7 @@ describe("collab trigger source", () => {
       expect(Object.keys(e.facts).sort()).toEqual(
         [
           "changedFields",
+          "dueDate",
           "executingAgentId",
           "itemType",
           "labels",

@@ -146,9 +146,58 @@ describe("item form, editing", () => {
           title: "Login page v2",
           description: "Login with **OAuth**",
           priority: 3,
+          dueDate: null,
           labels: ["web"],
           responsibleAccountId: BEN.id,
           agentId: BEN_AGENT.id,
+        },
+      },
+    ]);
+  });
+
+  it("creates and updates an item with a due date and clears it", async () => {
+    const createRun = renderFormFor();
+    await flush();
+    await fireInput(
+      document.querySelector<HTMLInputElement>('input[aria-label="Title"]'),
+      "Ship release",
+    );
+    await fireInput(
+      document.querySelector<HTMLInputElement>('input[aria-label="Due"]'),
+      "2026-12-15",
+    );
+    await click(buttonByText("Create"));
+    expect(createRun.calls).toEqual([
+      {
+        actionId: "item.create",
+        payload: {
+          projectId: PROJECT.id,
+          type: "task",
+          title: "Ship release",
+          priority: 3,
+          dueDate: "2026-12-15",
+          labels: [],
+        },
+      },
+    ]);
+
+    host?.unmount();
+    const existing = { ...detailResult().item, dueDate: "2026-12-15" };
+    const editRun = renderFormFor(existing);
+    await flush();
+    await fireInput(document.querySelector<HTMLInputElement>('input[aria-label="Due"]'), "");
+    await click(buttonByText("Save"));
+    expect(editRun.calls).toEqual([
+      {
+        actionId: "item.update",
+        payload: {
+          itemId: existing.id,
+          version: existing.version,
+          title: existing.title,
+          description: existing.description,
+          priority: existing.priority,
+          dueDate: null,
+          labels: existing.labels,
         },
       },
     ]);

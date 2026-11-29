@@ -98,6 +98,11 @@ export interface ItemsTable {
   priority: Generated<number>;
   labels: Generated<string[]>;
   parent_id: string | null;
+  /**
+   * A `date` column: written as `YYYY-MM-DD`; node-postgres reads it as a local-midnight `Date`
+   * (`dueDateOf` turns either back into the day).
+   */
+  due_date: Generated<Date | string | null>;
   fields: JsonDefault<Record<string, unknown>>;
   version: Generated<number>;
   agent_state: Generated<AgentState | null>;

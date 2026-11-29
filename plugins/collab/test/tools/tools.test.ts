@@ -70,6 +70,42 @@ describe("collab tools", () => {
     ).toEqual([]);
   });
 
+  it("item_create, item_update, and item_get handle dueDate", async () => {
+    const org = "org-tools-due";
+    await teamProject(db, org, "TD");
+    text(
+      await tools.run(
+        "item_create",
+        { project: "TD", type: "task", title: "Ship it", dueDate: "2026-12-31" },
+        pm(org),
+      ),
+    );
+    expect(text(await tools.run("item_get", { key: "TD-1" }, pm(org)))).toContain(
+      "Due: 2026-12-31",
+    );
+    expect(text(await tools.run("item_search", { project: "TD" }, pm(org)))).toContain(
+      "due 2026-12-31",
+    );
+    text(
+      await tools.run(
+        "item_update",
+        { key: "TD-1", version: 1, patch: { dueDate: "2027-01-10" } },
+        pm(org),
+      ),
+    );
+    expect(text(await tools.run("item_get", { key: "TD-1" }, pm(org)))).toContain(
+      "Due: 2027-01-10",
+    );
+    text(
+      await tools.run(
+        "item_update",
+        { key: "TD-1", version: 2, patch: { dueDate: null } },
+        pm(org),
+      ),
+    );
+    expect(text(await tools.run("item_get", { key: "TD-1" }, pm(org)))).not.toContain("Due:");
+  });
+
   it("item_get on a foreign project returns not found", async () => {
     const org = "org-foreign";
     await createProject(db, org, { accountId: "acct-stranger" }, { key: "SEC", name: "Secret" });
