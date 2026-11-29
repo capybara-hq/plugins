@@ -1,11 +1,13 @@
 # Capybara official plugins
 
-The official plugins of [Capybara](https://github.com/capybara-hq/core), an open-source enterprise
-agent platform. Each plugin is published to npm as `@capybara-hq/plugin-<name>` (a plugin tgz, with
-npm provenance naming this repository) and listed in the official marketplace,
-[`.capybara-plugin/marketplace.json`](.capybara-plugin/marketplace.json), with the sha512 of every
-published version. A Capybara deployment imports them from the marketplace (on by default) or from
-npm; the kernel verifies each download against that integrity.
+Official plugins for [Capybara](https://github.com/capybara-hq/core), the open-source enterprise AI
+agent platform. Connect models, internal APIs, chat channels and execution environments through
+the official marketplace, or use these implementations as a starting point for a plugin of your own.
+
+To use a published plugin, find it in your deployment's marketplace, review its permissions and
+enable it for the organization. The [marketplace manifest](.capybara-plugin/marketplace.json) lists
+published `@capybara-hq/plugin-<name>` releases and their SHA-512 hashes. The kernel checks package
+integrity on download.
 
 | Plugin | What it provides |
 |---|---|
