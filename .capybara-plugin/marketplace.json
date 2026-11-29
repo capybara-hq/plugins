@@ -948,7 +948,7 @@
     },
     {
       "name": "browser",
-      "version": "0.1.0-rc.23",
+      "version": "0.1.0-rc.24",
       "summary": {
         "en": "A real browser in the conversation owner's device for agents: navigate, read and act on pages through tools, with a live view in the conversation panel and takeover by the person",
         "zh": "在对话所有者的设备中为智能体运行真实浏览器：通过工具打开、读取和操作网页，在对话面板中实时查看，并可由本人接管"
@@ -1046,14 +1046,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-browser",
-          "version": "0.1.0-rc.23",
-          "integrity": "sha512-IOAG4OX/KmD0rnXO2OzPanW6vUZ5o7+WU2gSVaFzgKXQZrEUQTAHGrYDyWMrnjGwT5gyocvRC3I6Iouj8LruvQ=="
+          "version": "0.1.0-rc.24",
+          "integrity": "sha512-3bm8Klk5AH+dXYvyBWBY3ay035ERaKsn91io1UU9LpUm2Bjh0UA7Gu1ElH6085y28WPjkIjk2rXqeCJYL64mOw=="
         }
       }
     },
     {
       "name": "collab",
-      "version": "0.1.0-rc.6",
+      "version": "0.1.0-rc.7",
       "summary": {
         "en": "Project tracker for people and agents: projects, requirements, tasks and bugs with workflows, confirmation steps, decisions and artifacts, assigned to a person and an agent",
         "zh": "人与智能体共用的项目协作：项目、需求、任务和缺陷，带工作流、确认步骤、决策与产物，可同时指派给成员和智能体"
@@ -1140,8 +1140,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-collab",
-          "version": "0.1.0-rc.6",
-          "integrity": "sha512-UbVUS2qsWWdBKTHlsxN4NKStqy7b1T6xrxdXn8Hft+IJaYwk80m5W8ZuQXOcmnq8zT4Ll+xGsGxTpM6+0FJNBw=="
+          "version": "0.1.0-rc.7",
+          "integrity": "sha512-yedW3mjfVCVIoclIt0tZoFd3mNovJ+6cf4yduUgi31hH3tmP0mKOx60YNicBB4QGCBnikG0KTfF5dosgxesn2g=="
         }
       }
     }

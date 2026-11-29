@@ -1,5 +1,12 @@
 # @capybara-hq/plugin-browser
 
+## 0.1.0-rc.24
+
+### Patch Changes
+
+- eae5bf5: Explain when the device browser cannot connect to an approved local port and guide the user to restart the service and reload.
+- a7ae122: Make the local port approval button more compact and clear the browser panel prompt as soon as it learns that an approval in the conversation opened the port.
+
 ## 0.1.0-rc.23
 
 ### Patch Changes
