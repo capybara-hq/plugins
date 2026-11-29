@@ -45,6 +45,7 @@ describe("the proxy's refusal layer", () => {
     expect(await probeProxy(proxy, "private.test", 443)).toEqual({
       verdict: "refused",
       reason: "resolved to a private address",
+      status: 403,
     });
   });
 

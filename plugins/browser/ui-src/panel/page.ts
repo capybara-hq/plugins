@@ -319,6 +319,10 @@ export const PANEL_HTML = `<!doctype html>
   <div id="touchbar" hidden><button type="button" id="viewport-toggle" class="secondary"></button><button type="button" id="keyboard" class="secondary"></button><span class="grow"></span><button type="button" id="touch-handback" class="outline"></button></div>
   <div id="stage">
     <canvas id="view" tabindex="0"></canvas>
+    <div id="local-unreachable" class="center" role="status" hidden>
+      <h2 id="local-unreachable-title"></h2>
+      <p id="local-unreachable-body"></p>
+    </div>
     <div id="flash" hidden></div>
     <div id="pdialog" role="dialog" aria-modal="false" hidden>
       <p class="kind" id="pdialog-kind"></p>

@@ -744,6 +744,7 @@ const PROXY_DOWN_CODES = new Set([
 export interface ProxyAnswer {
   verdict: ProxyVerdict;
   reason: string;
+  status?: number | undefined;
 }
 
 /**
@@ -797,6 +798,7 @@ export function probeProxy(proxy: string, host: string, port: number): Promise<P
       verdict:
         res.statusCode === 403 ? "refused" : res.statusCode === 200 ? "connected" : "unreachable",
       reason: res.statusMessage ?? "",
+      status: res.statusCode,
     });
     req.on("connect", (res, socket) => {
       socket.destroy();
@@ -1030,6 +1032,8 @@ export interface TabInfo {
   url: string;
   /** Set while the tab shows a verification page (bot check, CAPTCHA); cleared when it changes. */
   blocker?: TabBlocker;
+  /** Granted local port the proxy could not connect to for the current document. */
+  unreachableLocalPort?: number;
   /** The tab's site icon as a `data:image/...` URL, once fetched (the panel shows a glyph). */
   favicon?: string;
   /** The tab is loading a document (the panel's icon slot spins). */
@@ -1067,6 +1071,7 @@ export class BrowserSession {
   private readonly blockers = new Map<string, TabBlocker>();
   /** The status of each tab's current document (main-frame response), by tab id. */
   private readonly docStatus = new Map<string, number>();
+  private readonly unreachableLocalPorts = new Map<string, number>();
   /** Each page's main-frame navigation request in flight (until it commits, fails or finishes). */
   private readonly pendingNavs = new WeakMap<Page, Request>();
   private readonly listeners = new Set<(e: SessionEvent) => void>();
@@ -1376,6 +1381,7 @@ export class BrowserSession {
       const blocker = this.blockers.get(id);
       const icon = this.favicons.get(id)?.data;
       const o = this.owners.get(id);
+      const port = this.unreachableLocalPorts.get(id);
       return {
         id,
         title: clip(this.titles.get(id) ?? "", MAX_TITLE_CHARS),
@@ -1383,6 +1389,9 @@ export class BrowserSession {
         active: o !== undefined && this.activeOf.get(o.owner) === id,
         ...(o === undefined ? {} : { owner: o.owner, root: o.root }),
         ...(blocker === undefined ? {} : { blocker }),
+        ...(port !== undefined && o !== undefined && this.loopbackPorts(o.root)?.has(port)
+          ? { unreachableLocalPort: port }
+          : {}),
         ...(icon === undefined || icon === null ? {} : { favicon: icon }),
         ...(this.loadingTabs.has(id) ? { loading: true as const } : {}),
       };
@@ -1805,6 +1814,28 @@ export class BrowserSession {
         .then(() => this.checkVerification(page, id))
         .finally(() => this.emit({ type: "state" }));
     };
+    let latestNavigation: Request | undefined;
+    const checkLocalConnection = async (r: Request) => {
+      if (this.proxy === undefined || latestNavigation !== r) return;
+      const url = new URL(r.url());
+      const host = loopbackGrantHostOf(url.hostname);
+      if (host === undefined || (url.protocol !== "http:" && url.protocol !== "https:")) return;
+      const port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
+      const owner = this.owners.get(id);
+      if (owner === undefined || !this.loopbackPorts(owner.root)?.has(port)) return;
+      // An app can return the same HTTP 502 as the proxy. CONNECT only tests the listener;
+      // it never sends an HTTP request to the app.
+      const answer = await probeProxy(this.proxy, host, port);
+      if (
+        answer.status !== 502 ||
+        latestNavigation !== r ||
+        this.owners.get(id)?.root !== owner.root ||
+        !this.loopbackPorts(owner.root)?.has(port)
+      )
+        return;
+      this.unreachableLocalPorts.set(id, port);
+      this.emit({ type: "state" });
+    };
     const settle = (r: Request) => {
       if (this.pendingNavs.get(page) === r) this.pendingNavs.delete(page);
     };
@@ -1823,6 +1854,8 @@ export class BrowserSession {
     });
     page.on("request", (r) => {
       if (r.isNavigationRequest() && r.frame() === page.mainFrame()) {
+        latestNavigation = r;
+        this.unreachableLocalPorts.delete(id);
         this.pendingNavs.set(page, r);
         this.loadingTabs.add(id);
         this.emit({ type: "state" });
@@ -1830,6 +1863,16 @@ export class BrowserSession {
     });
     page.on("framenavigated", (f) => {
       if (f !== page.mainFrame()) return;
+      // about:blank and history restores can commit without a new request. Keep a failed
+      // navigation's diagnosis when Chromium commits its own error document.
+      if (
+        latestNavigation !== undefined &&
+        !f.url().startsWith("chrome-error:") &&
+        docUrl(f.url()) !== docUrl(latestNavigation.url())
+      ) {
+        latestNavigation = undefined;
+        this.unreachableLocalPorts.delete(id);
+      }
       this.pendingNavs.delete(page);
       // a new document: a verification shown before is gone (refresh looks at the new one)
       this.blockers.delete(id);
@@ -1857,6 +1900,7 @@ export class BrowserSession {
       const err = r.failure()?.errorText ?? "";
       if (r.isNavigationRequest() && r.frame() === page.mainFrame()) {
         this.loadingTabs.delete(id);
+        if (PROXY_FAILURE_RE.test(err)) void checkLocalConnection(r);
         this.emit({ type: "state" });
       }
       // a request the device's network change dropped may have been a refused one: the proxy is
@@ -1878,6 +1922,7 @@ export class BrowserSession {
       if (r.request().isNavigationRequest() && r.frame() === page.mainFrame()) {
         this.docStatus.set(id, r.status());
         if (r.status() === 401) this.onUnauthorized(page, id, r);
+        if (r.status() === 502) void checkLocalConnection(r.request());
       }
       if (this.proxy !== undefined && r.status() === 403 && r.url().startsWith("http:")) {
         this.checkBlocked(page, r.url(), this.pageToOpen(page, r.request()), r.request());
@@ -1909,6 +1954,7 @@ export class BrowserSession {
       this.blockers.delete(id);
       this.favicons.delete(id);
       this.docStatus.delete(id);
+      this.unreachableLocalPorts.delete(id);
       this.tabUsedAt.delete(id);
       this.gainedAt.delete(id);
       this.clicks.delete(id);
