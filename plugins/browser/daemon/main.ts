@@ -265,9 +265,14 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   const loopbackFile = new LoopbackFile(opts.stateDir);
   const loopbackByRoot = loopbackFile.load(clock.now());
   const setLoopback = (root: string, ports: number[] | undefined) => {
+    const previous = loopbackByRoot.get(root)?.ports;
+    const next = new Set(ports);
     if (ports === undefined) loopbackByRoot.delete(root);
-    else loopbackByRoot.set(root, { ports: new Set(ports), at: clock.now() });
+    else loopbackByRoot.set(root, { ports: next, at: clock.now() });
     loopbackFile.save(loopbackByRoot);
+    if ((previous?.size ?? 0) !== next.size || [...next].some((port) => !previous?.has(port))) {
+      live?.loopbackPortsChanged(root);
+    }
   };
   const state = new DaemonState({
     clock,

@@ -212,6 +212,34 @@ describe("browser daemon loopback ports", () => {
     await v.close();
   });
 
+  it("notifies only the granted conversation tree when a browser call carries a new port", async () => {
+    const root = conv("lb-granted-viewer");
+    const child = conv("lb-granted-child", root.rootConversationId);
+    const viewer = await openViewer(d.socketPath, { maxWidth: 480, maxHeight: 300 }, root);
+    const otherViewer = await openViewer(
+      d.socketPath,
+      { maxWidth: 480, maxHeight: 300 },
+      conv("lb-other-viewer"),
+    );
+    try {
+      await Promise.all([
+        viewer.next((m) => m.t === "state"),
+        otherViewer.next((m) => m.t === "state"),
+      ]);
+      await request(
+        d.socketPath,
+        { op: "tabs", action: "list" },
+        holding(child, [portOf(app.url)]),
+      );
+      await vi.waitFor(() =>
+        expect(viewer.messages.some((m) => m.t === "loopback-ports-changed")).toBe(true),
+      );
+      expect(otherViewer.messages).not.toContainEqual({ t: "loopback-ports-changed" });
+    } finally {
+      await Promise.all([viewer.close(), otherViewer.close()]);
+    }
+  });
+
   it("refuses a granted port for another root's tab", async () => {
     // the device's proxy lets the port through (root A holds it); root B does not hold it
     const port = portOf(app.url);

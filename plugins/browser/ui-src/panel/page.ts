@@ -246,6 +246,10 @@ export const PANEL_HTML = `<!doctype html>
   /* short-lived notices float over the picture's bottom edge: they never move it */
   #strips { position: absolute; left: 12px; right: 12px; bottom: 12px; display: flex; flex-direction: column; gap: 6px; pointer-events: none; }
   .strip { display: flex; align-items: center; gap: 8px; padding: 6px 6px 6px 12px; pointer-events: auto; border-radius: var(--cb-radius-md, 8px); background: var(--cb-raised, #fff); box-shadow: var(--cb-shadow-float, 0 8px 24px rgba(26,26,24,.08)), 0 0 0 1px var(--cb-line-soft, #E8E7E2); }
+  /* The compact pill sits inside the wider touch target. */
+  #loopback-allow { background: transparent; }
+  #loopback-action-label { display: inline-grid; place-items: center; height: 28px; padding: 0 12px; border-radius: var(--radius); }
+  #loopback-allow:hover #loopback-action-label { background: var(--cb-accent-hover, var(--cb-accent, #CC4609)); }
   .strip p { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; }
   .strip .label { color: var(--cb-muted, #5E5E5A); }
   .strip:not(:has(button)) { padding-right: 12px; }
@@ -331,7 +335,7 @@ export const PANEL_HTML = `<!doctype html>
       <p class="hint" id="pdialog-hint" hidden></p>
     </div>
     <div id="strips">
-      <div id="loopback" class="strip" hidden><p id="loopback-text"></p><button type="button" id="loopback-allow" class="primary"></button></div>
+      <div id="loopback" class="strip" hidden><p id="loopback-text"></p><button type="button" id="loopback-allow"><span id="loopback-action-label" class="primary"></span></button></div>
       <div id="blocked" class="strip" hidden><p><span id="blocked-label" class="label"></span> <span id="blocked-host"></span></p><button type="button" id="allow" class="primary"></button></div>
       <div id="dialog" class="strip" hidden><p><span id="dialog-label" class="label"></span> <span id="dialog-text"></span></p></div>
       <div id="permission" class="strip" hidden><p><span id="permission-origin"></span> <span id="permission-label" class="label"></span> <span id="permission-name"></span></p><button type="button" id="permission-allow" class="primary"></button></div>
