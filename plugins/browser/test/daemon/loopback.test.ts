@@ -519,10 +519,14 @@ describe("browser daemon loopback asks: page-started navigations and frames", ()
     const back = await request(d.socketPath, { op: "navigate", action: "back" }, holding(A, []));
     expect(back.blockedHosts).toEqual([]);
     expect(back.ok).toBe(false);
-    // on the local page again (while granted), a reload after the grant ended asks for its port
-    expect(
-      await request(d.socketPath, { op: "navigate", url: `${app.url}/` }, holding(A, [port])),
-    ).toMatchObject({ ok: true, page: { title: "App" } });
+    // Reopen the local page with the grant, then wait for its document before reloading it.
+    const url = `${app.url}/`;
+    const reopened = await request(d.socketPath, { op: "navigate", url }, holding(A, [port]));
+    expect(reopened.ok).toBe(true);
+    await vi.waitFor(async () => {
+      const current = await request(d.socketPath, { op: "tabs", action: "list" }, A);
+      expect(current).toMatchObject({ ok: true, page: { url, title: "App" } });
+    });
     const reload = await request(
       d.socketPath,
       { op: "navigate", action: "reload" },
