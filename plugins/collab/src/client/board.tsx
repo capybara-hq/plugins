@@ -15,18 +15,13 @@ import {
   usePageParams,
 } from "@capybara-hq/plugin-client";
 import { type ReactNode, useState } from "react";
-import type {
-  BoardCard,
-  BoardColumn,
-  ItemFilter,
-  ItemTypeInfo,
-  ProjectHeader,
-} from "../page/contract.js";
+import type { BoardCard, ItemFilter, ItemTypeInfo, ProjectHeader } from "../page/contract.js";
+import { cardColumnId, resolveBoardDrop } from "./board-drop.js";
 import { COPY, PRIORITY_LABEL } from "./i18n.js";
 import { ItemForm } from "./item-form.js";
 import { isNotFound, pageHref, useCollabAction, useCollabQuery, useT } from "./shared.js";
 
-/** The value of the type scope that shows every type (the list only; the board shows one). */
+/** The value of the type scope that shows every type (board and list). */
 const ALL_TYPES = "";
 
 /** The filters a project page reads from its params (`type`, `mine=1`, `q`). */
@@ -50,8 +45,8 @@ export function ProjectFrame(props: {
   projectKey: string;
   project: ProjectHeader | undefined;
   types: ItemTypeInfo[] | undefined;
-  /** The type the view shows (the board always shows one). */
-  activeType?: string | undefined;
+  /** The type the view shows (null on the all-types category board). */
+  activeType?: string | null | undefined;
   /** Items per type for the scope (the board's `typeCounts`). */
   typeCounts?: Record<string, number> | undefined;
   canEdit: boolean;
@@ -68,7 +63,7 @@ export function ProjectFrame(props: {
   const view = params.view === "list" ? "list" : "board";
   const mine = params.mine === "1";
   const types = props.types ?? [];
-  const activeType = props.activeType ?? params.type;
+  const activeType = props.activeType !== undefined ? props.activeType : params.type;
 
   if (props.notFound) {
     return (
@@ -95,11 +90,20 @@ export function ProjectFrame(props: {
     });
   }
   const counts = props.typeCounts;
-  const typeOptions = types.map((ty) => ({
-    value: ty.key,
-    label: t(ty.name),
-    ...(counts !== undefined && { count: counts[ty.key] ?? 0 }),
-  }));
+  const totalCount =
+    counts !== undefined ? Object.values(counts).reduce((sum, n) => sum + n, 0) : undefined;
+  const typeOptions = [
+    {
+      value: ALL_TYPES,
+      label: t(COPY.allTypes),
+      ...(totalCount !== undefined && { count: totalCount }),
+    },
+    ...types.map((ty) => ({
+      value: ty.key,
+      label: t(ty.name),
+      ...(counts !== undefined && { count: counts[ty.key] ?? 0 }),
+    })),
+  ];
 
   return (
     <ListPage
@@ -131,12 +135,8 @@ export function ProjectFrame(props: {
       {...(types.length > 0 && {
         scope: {
           label: t(COPY.itemType),
-          // The list may show every type; the board shows one at a time.
-          value: view === "list" ? (params.type ?? ALL_TYPES) : (activeType ?? ALL_TYPES),
-          options:
-            view === "list"
-              ? [{ value: ALL_TYPES, label: t(COPY.allTypes) }, ...typeOptions]
-              : typeOptions,
+          value: activeType ?? ALL_TYPES,
+          options: typeOptions,
           onChange: (v: string) =>
             navigate({ params: { type: v === ALL_TYPES ? null : v }, replace: true }),
         },
@@ -166,7 +166,7 @@ export function ProjectFrame(props: {
           onOpenChange={setCreating}
           project={{ id: props.project.id, key: props.project.key }}
           types={types}
-          {...(activeType !== undefined && { defaultType: activeType })}
+          {...(activeType !== undefined && activeType !== null && { defaultType: activeType })}
         />
       )}
     </ListPage>
@@ -176,8 +176,9 @@ export function ProjectFrame(props: {
 type Card = BoardCard & BoardCardShape;
 
 /**
- * The board of one item type: a column per status of its workflow (a gated column is locked: a
- * drop there asks its confirmer), a card per item; dragging calls `item.move`.
+ * The project board: either all item types grouped by status category (`type` omitted) or one item
+ * type's workflow as columns (gated columns are locked). Dragging resolves the target status in
+ * the card's workflow and calls `item.move`.
  */
 export function ProjectBoard({ project }: { project: string }) {
   const t = useT();
@@ -191,14 +192,19 @@ export function ProjectBoard({ project }: { project: string }) {
   });
   const data = q.data !== undefined && !isNotFound(q.data) ? q.data : undefined;
   const columns = data?.columns ?? [];
-  const byKey = new Map<string, BoardColumn>(columns.map((c) => [c.key, c]));
+  const isCategoryBoard = data?.type === null;
   const typeNames = new Map((data?.types ?? []).map((ty) => [ty.key, t(ty.name)]));
-  const cards: Card[] = (data?.cards ?? []).map((c) => ({ ...c, columnId: c.statusKey }));
+  const cards: Card[] = (data?.cards ?? []).map((c) => ({
+    ...c,
+    columnId: cardColumnId(c, columns, isCategoryBoard),
+  }));
 
   const onMove = async (cardId: string, to: string) => {
     const card = cards.find((c) => c.id === cardId);
-    if (card === undefined || card.statusKey === to) return;
-    const r = await act("item.move", { itemId: card.id, version: card.version, to });
+    if (card === undefined || data === undefined || card.columnId === to) return;
+    const targetStatus = resolveBoardDrop(card, to, data);
+    if (targetStatus === null) return;
+    const r = await act("item.move", { itemId: card.id, version: card.version, to: targetStatus });
     // A toast is a refusal or a gate request (the item stays): the card snaps back; the host shows
     // the toast and refetches what the action names.
     if (r.toast !== undefined) throw new Error(r.toast);
@@ -226,15 +232,15 @@ export function ProjectBoard({ project }: { project: string }) {
         columns={columns.map((c) => ({
           id: c.key,
           title: t(c.name),
-          count: cards.filter((card) => card.statusKey === c.key).length,
+          count: cards.filter((card) => card.columnId === c.key).length,
           locked: c.locked,
           ...(c.locked && { hint: t(COPY.gateHint) }),
         }))}
         cards={cards}
         canMove={(card, to) => {
           if (data?.canEdit !== true) return false;
-          const next = byKey.get(card.statusKey)?.next ?? [];
-          return next.length === 0 || next.includes(to);
+          if (card.columnId === to) return false;
+          return resolveBoardDrop(card, to, data) !== null;
         }}
         onMove={(cardId, to) => onMove(cardId, to)}
         onOpen={(cardId) => {
@@ -244,7 +250,11 @@ export function ProjectBoard({ project }: { project: string }) {
         }}
         empty={<Text tone="muted">{t(COPY.emptyBoard)}</Text>}
         renderCard={(card) => (
-          <CardBody card={card} typeName={typeNames.get(card.type) ?? card.type} />
+          <CardBody
+            card={card}
+            typeName={typeNames.get(card.type) ?? card.type}
+            showStatus={isCategoryBoard}
+          />
         )}
       />
     </ProjectFrame>
@@ -255,11 +265,19 @@ export function ProjectBoard({ project }: { project: string }) {
 const BUG_TYPE = "bug";
 
 /**
- * A card's content (no buttons or links: the card is the button): key, type and priority, the
- * title, who works on it (the responsible person and the agent), and either "awaiting you" (an
- * open decision waits on the viewer) or the agent's run.
+ * A card's content (no buttons or links: the card is the button): key, type, optional status (on
+ * the category board) and priority, the title, who works on it (the responsible person and the
+ * agent), and either "awaiting you" (an open decision waits on the viewer) or the agent's run.
  */
-function CardBody({ card, typeName }: { card: Card; typeName: string }) {
+function CardBody({
+  card,
+  typeName,
+  showStatus,
+}: {
+  card: Card;
+  typeName: string;
+  showStatus: boolean;
+}) {
   const t = useT();
   const people: AvatarStackItem[] = [
     ...(card.responsible !== null
@@ -277,6 +295,17 @@ function CardBody({ card, typeName }: { card: Card; typeName: string }) {
         </Text>
         <Stack direction="row" gap={4} align="center">
           <Badge tone={card.type === BUG_TYPE ? "fail" : "default"}>{typeName}</Badge>
+          {showStatus && (
+            <Badge
+              tone={
+                card.statusCategory === "in_progress" || card.statusCategory === "review"
+                  ? "accent"
+                  : "default"
+              }
+            >
+              {t(card.statusName)}
+            </Badge>
+          )}
           {card.priority !== 0 && (
             <Badge tone={card.priority === 1 ? "warn" : "default"}>
               {t(PRIORITY_LABEL[card.priority] ?? COPY.none)}

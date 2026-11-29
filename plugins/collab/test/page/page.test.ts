@@ -104,6 +104,7 @@ describe("page queries", () => {
     const fake = pageCtx(db, AGENTS);
     const board = await fake.query<ProjectBoardResult>(org, ENGINEER.accountId, "project.board", {
       project: "BRD",
+      type: "requirement",
     });
     expect(board.type).toBe("requirement");
     expect(board.cards).toHaveLength(500);
@@ -114,6 +115,8 @@ describe("page queries", () => {
     expect(board.cards[0]).toMatchObject({
       responsible: { id: ENGINEER.accountId, name: "Zhang" },
       agent: { id: "agent-eng", name: "Engineer agent" },
+      statusName: { zh: "待规划", en: "Backlog" },
+      statusCategory: "backlog",
       version: 1,
     });
     expect(board.canEdit).toBe(true);
@@ -123,7 +126,7 @@ describe("page queries", () => {
       org,
       ENGINEER.accountId,
       "project.board",
-      { project: "BRD", filter: { q: "Item 50" } },
+      { project: "BRD", type: "requirement", filter: { q: "Item 50" } },
     );
     // "Item 50" matches 50 and 500–505 by title, and number 50 by key.
     expect(filtered.cards.map((c) => c.key).sort()).toContain("BRD-50");
@@ -139,6 +142,80 @@ describe("page queries", () => {
     expect(table.total).toBe(505);
     expect(table.rows[0]?.key).toBe("BRD-101");
     expect(table.canEdit).toBe(false);
+  });
+
+  it("board query without type returns the all-types category board", async () => {
+    const org = "org-page-board-all";
+    const project = await teamProject(db, org, "MIX");
+    await createItem(db, org, OWNER, {
+      projectId: project.id,
+      type: "requirement",
+      title: "Req one",
+    });
+    const task = await createItem(db, org, OWNER, {
+      projectId: project.id,
+      type: "task",
+      title: "Task one",
+    });
+    await transition(db, org, ENGINEER, task.id, task.version, "in_progress", {
+      decisions: NO_DECISION_JOBS,
+    });
+    const bug = await createItem(db, org, OWNER, {
+      projectId: project.id,
+      type: "bug",
+      title: "Bug one",
+    });
+    const bugFixing = await transition(db, org, ENGINEER, bug.id, bug.version, "fixing", {
+      decisions: NO_DECISION_JOBS,
+    });
+    if (!("item" in bugFixing)) throw new Error("unexpected gate");
+    await transition(db, org, ENGINEER, bug.id, bugFixing.item.version, "verifying", {
+      decisions: NO_DECISION_JOBS,
+    });
+
+    const fake = pageCtx(db, AGENTS);
+    const board = await fake.query<ProjectBoardResult>(org, OWNER.accountId, "project.board", {
+      project: "MIX",
+    });
+    expect(board.type).toBeNull();
+    expect(board.columns.map((c) => [c.key, c.categories, c.locked])).toEqual([
+      ["open", ["backlog", "todo"], false],
+      ["in_progress", ["in_progress"], false],
+      ["review", ["review"], false],
+      ["closed", ["done", "canceled"], false],
+    ]);
+    expect(board.columns.map((c) => c.name)).toEqual([
+      { zh: "待处理", en: "Open" },
+      { zh: "进行中", en: "In progress" },
+      { zh: "评审中", en: "Review" },
+      { zh: "已结束", en: "Closed" },
+    ]);
+    expect(Object.keys(board.workflows).sort()).toEqual(["bug", "requirement", "task"]);
+    expect(board.typeCounts).toEqual({ requirement: 1, task: 1, bug: 1 });
+    expect(board.cards).toHaveLength(3);
+    const byType = Object.fromEntries(board.cards.map((c) => [c.type, c]));
+    expect(byType.requirement).toMatchObject({
+      statusKey: "backlog",
+      statusName: { zh: "待规划", en: "Backlog" },
+      statusCategory: "backlog",
+    });
+    expect(byType.task).toMatchObject({
+      statusKey: "in_progress",
+      statusName: { zh: "进行中", en: "In progress" },
+      statusCategory: "in_progress",
+    });
+    expect(byType.bug).toMatchObject({
+      statusKey: "verifying",
+      statusName: { zh: "待验证", en: "Verifying" },
+      statusCategory: "review",
+    });
+
+    expect(
+      await fake.query(org, OWNER.accountId, "project.board", {
+        project: "MIX",
+        type: "unknown",
+      }),
+    ).toEqual({ notFound: true });
   });
 
   it("non-member gets not found for every query", async () => {

@@ -118,7 +118,8 @@ twice is one event. Only people the project shows the item to see its events.
 
 ## Limits
 
-- Board: 500 cards per type (open first, then the newest closed); table pages of up to 100 rows;
+- Board: up to 500 cards (all item types grouped by status category, or one type's workflow; open
+  first, then the newest closed); table pages of up to 100 rows;
   activity in pages of 50; page results stay under ~900 KB (larger lists say they were truncated).
 - Decisions: question ≤ 2000 characters, ≤ 10 options, deadline ≤ 30 days; at most 5 open questions
   per item and asker, an identical open question is not asked twice; open decisions expire after
