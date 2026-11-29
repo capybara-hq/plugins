@@ -852,6 +852,8 @@ export type ViewerOut =
       /** For a loopback port a page's subresource requested: that page's host. */
       origin?: string;
     }
+  /** The tree's loopback grant list changed; the panel re-reads it from the kernel. */
+  | { t: "loopback-ports-changed" }
   /**
    * An informational dialog on a page of the viewer's tree: an alert (already closed) or a file
    * chooser. Decision dialogs are in `state.dialogs`.

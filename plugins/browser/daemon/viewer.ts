@@ -615,6 +615,7 @@ export class ViewerSession {
         this.choice = this.browser.activeTabOf(e.conversationId);
       this.queueState();
     } else if (e.root !== this.root) return;
+    else if (e.type === "loopback-ports-changed") this.send({ t: "loopback-ports-changed" });
     else if (e.type === "blocked")
       this.send({
         t: "blocked",

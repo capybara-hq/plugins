@@ -899,6 +899,34 @@ describe("panel", () => {
     ).toBeGreaterThanOrEqual(2);
   });
 
+  it.each(["grant notification", "service restart"] as const)(
+    "hides the loopback strip after an external grant on %s",
+    async (signal) => {
+      let ports: { port: number; database: boolean }[] = [];
+      const s = setup({
+        ports: (method) =>
+          new Response(JSON.stringify(method === "GET" ? { ports } : { ok: true }), {
+            status: 200,
+          }),
+      });
+      const sock = await live(s, state({ control: "user" }));
+      const refusal = {
+        t: "blocked",
+        host: "127.0.0.1",
+        url: "http://127.0.0.1:3100/",
+        port: 3100,
+        kind: "loopback",
+      } as const;
+      sock.push(refusal);
+      expect(($(s, "loopback") as HTMLElement).hidden).toBe(false);
+      ports = [{ port: 3100, database: false }];
+      if (signal === "grant notification") sock.push({ t: "loopback-ports-changed" });
+      else sock.drop(1012);
+      await vi.waitFor(() => expect(($(s, "loopback") as HTMLElement).hidden).toBe(true));
+      expect($(s, "ports-list").textContent).toContain("3100");
+    },
+  );
+
   it("hides the loopback strip once its port is in the granted list", async () => {
     let ports: { port: number; database: boolean }[] = [];
     const s = setup({

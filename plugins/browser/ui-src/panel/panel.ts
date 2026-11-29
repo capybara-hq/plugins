@@ -208,6 +208,7 @@ export function mountPanel(opts: PanelOptions): void {
   let blockedUrl = "";
   /** The newest local port refused to the tree (the loopback strip's) and the page to reopen. */
   let loopback: { port: number; url: string; origin?: string; shownAt: number } | null = null;
+  let portsReadVersion = 0;
   let loopbackTimer: ReturnType<typeof setTimeout> | undefined;
   /** The conversation's open local ports (its root's loopback grants), as last read. */
   let grants: { port: number; database: boolean }[] = [];
@@ -298,7 +299,7 @@ export function mountPanel(opts: PanelOptions): void {
     set("allow", "allow");
     set("reconnect", "reconnect");
     set("blocked-label", "blocked");
-    set("loopback-allow", "loopbackAllow");
+    set("loopback-action-label", "loopbackAllow");
     set("ports-label", "portsTitle");
     set("site-grants-label", "siteGrantsTitle");
     set("dialog-label", "dialog");
@@ -1149,6 +1150,9 @@ export function mountPanel(opts: PanelOptions): void {
         }
         void readSiteGrants();
         break;
+      case "loopback-ports-changed":
+        void readPorts();
+        break;
       case "blocked":
         // a local port is the conversation's to open, never the device list's
         if (msg.kind === "loopback" && typeof msg.port === "number") showLoopback(msg);
@@ -1176,6 +1180,8 @@ export function mountPanel(opts: PanelOptions): void {
   function onClose(code: number): void {
     sock = null;
     lastState = null;
+    // A grant can restart the service. Resolve the prompt before the browser reconnects.
+    if (loopback !== null) void readPorts();
     if (quiet && code !== 4401 && code !== 4409 && code !== 1009) {
       // a quiet look that found no browser: still "not running", look again later
       show("empty");
@@ -1319,6 +1325,7 @@ export function mountPanel(opts: PanelOptions): void {
 
   /** Reads the conversation's open local ports; a failed read shows none. */
   async function readPorts(): Promise<void> {
+    const version = ++portsReadVersion;
     let next: { port: number; database: boolean }[] = [];
     try {
       const res = await portsFetch("loopback-ports", "GET");
@@ -1333,6 +1340,8 @@ export function mountPanel(opts: PanelOptions): void {
     } catch {
       next = [];
     }
+    // A read started before the grant notification can still finish after the fresh read.
+    if (version !== portsReadVersion) return;
     grants = next;
     if (loopback !== null && grants.some((g) => g.port === loopback?.port)) {
       loopback = null;

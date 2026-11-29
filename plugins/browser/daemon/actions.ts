@@ -105,6 +105,7 @@ import { parseCondition, Watches, type WatchParks } from "./watches.js";
 export type SessionEvent =
   | { type: "state" }
   | { type: "active"; conversationId: string }
+  | { type: "loopback-ports-changed"; root: string }
   | {
       type: "blocked";
       host: string;
@@ -1299,6 +1300,10 @@ export class BrowserSession {
   on(fn: (e: SessionEvent) => void): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
+  }
+
+  loopbackPortsChanged(root: string): void {
+    this.emit({ type: "loopback-ports-changed", root });
   }
 
   tabIdOf(page: Page): string {
