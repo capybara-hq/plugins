@@ -25,6 +25,8 @@ import {
   type ArtifactRow,
   BOARD_MAX_CARDS,
   type BoardCard,
+  type BoardColumn,
+  type CategoryColumnKey,
   type DecisionRow,
   ITEMS_MAX_PAGE_SIZE,
   type ItemActivityResult,
@@ -38,6 +40,7 @@ import {
   type ItemRow,
   type ItemSortField,
   type ItemTypeInfo,
+  type LocalText,
   type MemberFace,
   type MemberRow,
   type NotFound,
@@ -51,6 +54,7 @@ import {
   type ProjectItemsResult,
   type ProjectSettingsResult,
   type ProjectsListResult,
+  type StatusCategory,
   type StatusInfo,
   type TypeCount,
 } from "./contract.js";
@@ -696,6 +700,19 @@ async function projectFacts(db: CollabDb, orgId: string, viewer: string, ids: st
   return facts;
 }
 
+/** Columns of the all-types category board, in display and drop-priority order. */
+// capybara:allow-module-state read-only constant
+const CATEGORY_COLUMNS: readonly {
+  key: CategoryColumnKey;
+  name: LocalText;
+  categories: readonly [StatusCategory, ...StatusCategory[]];
+}[] = [
+  { key: "open", name: { zh: "待处理", en: "Open" }, categories: ["backlog", "todo"] },
+  { key: "in_progress", name: { zh: "进行中", en: "In progress" }, categories: ["in_progress"] },
+  { key: "review", name: { zh: "评审中", en: "Review" }, categories: ["review"] },
+  { key: "closed", name: { zh: "已结束", en: "Closed" }, categories: ["done", "canceled"] },
+];
+
 async function projectBoard(
   deps: QueryDeps,
   call: QueryCall,
@@ -706,16 +723,37 @@ async function projectBoard(
   if (!found) return NOT_FOUND;
   const { project, role } = found;
   const { types, statuses } = await workflowsOf(db, call.orgId, project.id);
-  const type = optStr(p, "type") ?? types[0]?.key;
-  const columns = type ? statuses.get(type) : undefined;
-  if (!type || !columns) return NOT_FOUND;
+  const requested = optStr(p, "type");
+  const type = requested !== undefined && requested !== "" ? requested : null;
+  let columns: BoardColumn[];
+  if (type !== null) {
+    const typeStatuses = statuses.get(type);
+    if (!typeStatuses) return NOT_FOUND;
+    columns = typeStatuses.map((s) => ({ ...statusInfo(s), locked: s.gate !== null }));
+  } else {
+    columns = CATEGORY_COLUMNS.map((c) => ({
+      key: c.key,
+      name: c.name,
+      category: c.categories[0],
+      categories: [...c.categories],
+      next: [],
+      gate: null,
+      defaultAssignment: null,
+      locked: false,
+    }));
+  }
+  const workflows: Record<string, StatusInfo[]> = {};
+  for (const t of types) {
+    workflows[t.key] = (statuses.get(t.key) ?? []).map(statusInfo);
+  }
   const filter = filterOf(p);
-  const rows = await db
+  let itemsQuery = db
     .selectFrom("items")
     .selectAll()
     .where("org_id", "=", call.orgId)
-    .where("project_id", "=", project.id)
-    .where("type", "=", type)
+    .where("project_id", "=", project.id);
+  if (type !== null) itemsQuery = itemsQuery.where("type", "=", type);
+  const rows = await itemsQuery
     .where((eb) => eb.and(filterConds(eb, filter, call.accountId)))
     // Open items first, then the newest closed ones.
     .orderBy(sql`closed_at IS NULL`, "desc")
@@ -757,12 +795,15 @@ async function projectBoard(
   await dir.prefetchAgents(items.map((i) => i.responsible_account_id));
   const all: BoardCard[] = [];
   for (const i of items) {
+    const st = statusOf(statuses, i.type, i.status_key);
     all.push({
       id: i.id,
       key: `${project.key}-${i.number}`,
       type: i.type,
       title: i.title,
       statusKey: i.status_key,
+      statusName: st.name,
+      statusCategory: st.category,
       priority: i.priority as Priority,
       labels: i.labels,
       version: i.version,
@@ -781,7 +822,8 @@ async function projectBoard(
     project: header(project, role, dir),
     types,
     type,
-    columns: columns.map((s) => ({ ...statusInfo(s), locked: s.gate !== null })),
+    columns,
+    workflows,
     typeCounts,
   };
   const budget = new Budget();

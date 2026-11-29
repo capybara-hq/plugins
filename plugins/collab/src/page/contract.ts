@@ -205,20 +205,28 @@ export interface ItemFilter {
   priority?: Priority;
 }
 
-/** `project.board`: one item type's workflow as columns, with its cards. */
+/** Column keys of the all-types category board, in display order. */
+export type CategoryColumnKey = "open" | "in_progress" | "review" | "closed";
+
+/** `project.board`: all types by status category when `type` is omitted, or one type's workflow. */
 export interface ProjectBoardParams {
   /** The project key. */
   project: string;
-  /** The item type; default the project's first type. */
+  /** The item type; omitted shows every type grouped by status category. */
   type?: string;
   filter?: ItemFilter;
 }
 export interface ProjectBoardResult {
   project: ProjectHeader;
   types: ItemTypeInfo[];
-  /** The item type shown. */
-  type: string;
+  /** The item type shown, or null on the all-types category board. */
+  type: string | null;
   columns: BoardColumn[];
+  /**
+   * Each item type's workflow in board order, keyed by type key. Used by the client to resolve
+   * drops on the all-types category board.
+   */
+  workflows: Record<string, StatusInfo[]>;
   /** At most {@link BOARD_MAX_CARDS}: open items first, then the newest closed ones. */
   cards: BoardCard[];
   /** More items matched than the board shows (use the table). */
@@ -234,9 +242,15 @@ export interface ProjectBoardResult {
 export interface BoardColumn extends StatusInfo {
   /**
    * The column has a gate: dropping a card here asks its confirmer instead of moving it, unless
-   * the viewer is the confirmer (then the drop moves it). Show a lock.
+   * the viewer is the confirmer (then the drop moves it). Show a lock. Always false on the
+   * all-types category board (whether a move is gated depends on the card).
    */
   locked: boolean;
+  /**
+   * Status categories gathered into this column on the all-types category board (`type === null`),
+   * in drop-resolution priority order. Omitted on a single-type board.
+   */
+  categories?: StatusCategory[];
 }
 export interface BoardCard {
   id: string;
@@ -245,6 +259,8 @@ export interface BoardCard {
   type: string;
   title: string;
   statusKey: string;
+  statusName: LocalText;
+  statusCategory: StatusCategory;
   priority: Priority;
   labels: string[];
   version: number;

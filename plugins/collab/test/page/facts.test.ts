@@ -197,6 +197,7 @@ describe("page data of the redesigned screens", () => {
     const { fake } = await seeded(org, "BRD");
     const board = await fake.query<ProjectBoardResult>(org, OWNER.accountId, "project.board", {
       project: "BRD",
+      type: "requirement",
     });
     expect(board.type).toBe("requirement");
     expect(board.typeCounts).toEqual({ requirement: 1, task: 3, bug: 1 });
@@ -208,6 +209,12 @@ describe("page data of the redesigned screens", () => {
       pendingGate: "ready",
       agent: { id: "agent-eng", name: "Engineer agent" },
     });
+    const allBoard = await fake.query<ProjectBoardResult>(org, OWNER.accountId, "project.board", {
+      project: "BRD",
+    });
+    expect(allBoard.type).toBeNull();
+    expect(allBoard.cards).toHaveLength(5);
+    expect(allBoard.typeCounts).toEqual({ requirement: 1, task: 3, bug: 1 });
     const asEngineer = await fake.query<ProjectBoardResult>(
       org,
       ENGINEER.accountId,
@@ -220,6 +227,7 @@ describe("page data of the redesigned screens", () => {
     );
     const engReq = await fake.query<ProjectBoardResult>(org, ENGINEER.accountId, "project.board", {
       project: "BRD",
+      type: "requirement",
     });
     expect(engReq.cards[0]).toMatchObject({ running: true, awaitingMe: false });
 
@@ -243,6 +251,7 @@ describe("page data of the redesigned screens", () => {
       (
         await fake.query<ProjectBoardResult>(org, OWNER.accountId, "project.board", {
           project: "IDL",
+          type: "requirement",
         })
       ).cards[0];
     await setItem(req.id, { agent_state: "waiting" });

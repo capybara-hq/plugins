@@ -386,11 +386,223 @@ describe("board", () => {
     ]);
     expect(page.scope.value).toBe("task");
     expect(page.scope.options).toEqual([
+      { value: "", label: "All", count: 1 },
       { value: "task", label: "Task", count: 1 },
       { value: "bug", label: "Bug", count: 0 },
     ]);
     await act(async () => page.scope.onChange("bug"));
-    expect(h.navigations).toEqual([{ params: { type: "bug" }, replace: true }]);
+    await act(async () => page.scope.onChange(""));
+    expect(h.navigations).toEqual([
+      { params: { type: "bug" }, replace: true },
+      { params: { type: null }, replace: true },
+    ]);
+  });
+
+  it("category board (All) shows four unlocked columns, card status badges, and resolves drops per type", async () => {
+    const bugCard = card({
+      id: "44444444-4444-4444-8444-444444444444",
+      key: "APP-2",
+      type: "bug",
+      title: "Fix crash",
+      statusKey: "verifying",
+      statusName: { zh: "待验证", en: "Verifying" },
+      statusCategory: "review",
+      version: 2,
+    });
+    const taskCard = card({
+      id: "22222222-2222-4222-8222-222222222222",
+      key: "APP-1",
+      type: "task",
+      title: "Write the login page",
+      statusKey: "todo",
+      statusName: { zh: "待处理", en: "To do" },
+      statusCategory: "todo",
+      version: 4,
+    });
+    const allBoard = boardResult({
+      type: null,
+      columns: [
+        {
+          key: "open",
+          name: { zh: "待处理", en: "Open" },
+          category: "backlog",
+          categories: ["backlog", "todo"],
+          next: [],
+          gate: null,
+          defaultAssignment: null,
+          locked: false,
+        },
+        {
+          key: "in_progress",
+          name: { zh: "进行中", en: "In progress" },
+          category: "in_progress",
+          categories: ["in_progress"],
+          next: [],
+          gate: null,
+          defaultAssignment: null,
+          locked: false,
+        },
+        {
+          key: "review",
+          name: { zh: "评审中", en: "Review" },
+          category: "review",
+          categories: ["review"],
+          next: [],
+          gate: null,
+          defaultAssignment: null,
+          locked: false,
+        },
+        {
+          key: "closed",
+          name: { zh: "已结束", en: "Closed" },
+          category: "done",
+          categories: ["done", "canceled"],
+          next: [],
+          gate: null,
+          defaultAssignment: null,
+          locked: false,
+        },
+      ],
+      workflows: {
+        task: [
+          {
+            key: "todo",
+            name: { zh: "待处理", en: "To do" },
+            category: "todo",
+            next: ["in_progress", "canceled"],
+            gate: null,
+            defaultAssignment: null,
+          },
+          {
+            key: "in_progress",
+            name: { zh: "进行中", en: "In progress" },
+            category: "in_progress",
+            next: ["testing", "todo", "canceled"],
+            gate: null,
+            defaultAssignment: null,
+          },
+          {
+            key: "testing",
+            name: { zh: "待测试", en: "Testing" },
+            category: "review",
+            next: ["done", "in_progress", "canceled"],
+            gate: null,
+            defaultAssignment: null,
+          },
+          {
+            key: "done",
+            name: { zh: "已完成", en: "Done" },
+            category: "done",
+            next: ["in_progress"],
+            gate: null,
+            defaultAssignment: null,
+          },
+          {
+            key: "canceled",
+            name: { zh: "已取消", en: "Canceled" },
+            category: "canceled",
+            next: ["todo"],
+            gate: null,
+            defaultAssignment: null,
+          },
+        ],
+        bug: [
+          {
+            key: "open",
+            name: { zh: "待修复", en: "Open" },
+            category: "todo",
+            next: ["fixing", "wont_fix"],
+            gate: null,
+            defaultAssignment: null,
+          },
+          {
+            key: "fixing",
+            name: { zh: "修复中", en: "Fixing" },
+            category: "in_progress",
+            next: ["verifying", "open", "wont_fix"],
+            gate: null,
+            defaultAssignment: null,
+          },
+          {
+            key: "verifying",
+            name: { zh: "待验证", en: "Verifying" },
+            category: "review",
+            next: ["closed", "fixing"],
+            gate: null,
+            defaultAssignment: null,
+          },
+          {
+            key: "closed",
+            name: { zh: "已关闭", en: "Closed" },
+            category: "done",
+            next: ["open"],
+            gate: null,
+            defaultAssignment: null,
+          },
+          {
+            key: "wont_fix",
+            name: { zh: "不修复", en: "Won't fix" },
+            category: "canceled",
+            next: ["open"],
+            gate: null,
+            defaultAssignment: null,
+          },
+        ],
+      },
+      cards: [taskCard, bugCard],
+      typeCounts: { task: 1, bug: 1 },
+    });
+    const { calls } = renderPage(
+      { project: "APP" },
+      { queries: { ...QUERIES, "project.board": () => allBoard } },
+    );
+    await flush();
+
+    const page = lastProps.ListPage as {
+      scope: { value: string; options: { value: string; label: string; count?: number }[] };
+    };
+    expect(page.scope.value).toBe("");
+    expect(page.scope.options).toEqual([
+      { value: "", label: "All", count: 2 },
+      { value: "task", label: "Task", count: 1 },
+      { value: "bug", label: "Bug", count: 1 },
+    ]);
+
+    const columns = lastProps.Board?.columns as {
+      id: string;
+      count: number;
+      locked?: boolean;
+    }[];
+    expect(columns.map((c) => [c.id, c.count, c.locked])).toEqual([
+      ["open", 1, false],
+      ["in_progress", 0, false],
+      ["review", 1, false],
+      ["closed", 0, false],
+    ]);
+
+    // Cards show their own type's status name on the category board.
+    expect(document.querySelector(`[data-card="${taskCard.id}"]`)?.textContent).toContain("To do");
+    expect(document.querySelector(`[data-card="${bugCard.id}"]`)?.textContent).toContain(
+      "Verifying",
+    );
+
+    // Task in todo cannot jump straight to review, but can move to in_progress.
+    const canMove = lastProps.Board?.canMove as (c: unknown, to: string) => boolean;
+    const boardCards = lastProps.Board?.cards as { id: string }[];
+    const renderedTask = boardCards.find((c) => c.id === taskCard.id);
+    const renderedBug = boardCards.find((c) => c.id === bugCard.id);
+    expect(canMove(renderedTask, "review")).toBe(false);
+    expect(canMove(renderedTask, "in_progress")).toBe(true);
+    expect(canMove(renderedBug, "closed")).toBe(true);
+
+    // Dropping the bug into closed calls item.move with its own workflow's "closed" status.
+    const onMove = lastProps.Board?.onMove as (id: string, to: string, i: number) => Promise<void>;
+    await act(async () => {
+      await onMove(bugCard.id, "closed", 0);
+    });
+    expect(calls).toEqual([
+      { actionId: "item.move", payload: { itemId: bugCard.id, version: 2, to: "closed" } },
+    ]);
   });
 
   it("view=list renders the item table in the same frame", async () => {
