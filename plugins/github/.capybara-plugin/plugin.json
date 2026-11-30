@@ -9,8 +9,8 @@
   "version": "0.1.0-rc.4",
   "publisher": "Capybara",
   "description": {
-    "en": "Agents work with GitHub as the connected person: issues, pull requests, reviews, repositories and Actions runs, through GitHub's remote MCP server. Each member connects with OAuth through a GitHub App (or OAuth App) the org admin registers",
-    "zh": "智能体以连接者本人的身份使用 GitHub：issue、拉取请求、评审、仓库与 Actions 运行，经 GitHub 的远程 MCP 服务器。每位成员通过组织管理员注册的 GitHub App（或 OAuth App）用 OAuth 连接"
+    "zh": "让智能体以成员本人身份处理 GitHub 仓库、议题、拉取请求与工作流。",
+    "en": "Let agents work with GitHub repositories, issues, pull requests, and Actions as each connected member."
   },
   "icon": "./icon.svg",
   "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/github#readme",

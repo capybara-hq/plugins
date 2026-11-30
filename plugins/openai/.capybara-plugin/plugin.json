@@ -8,6 +8,9 @@
   "version": "0.1.0-rc.15",
   "publisher": "Capybara",
   "icon": "./icon.svg",
-  "description": "OpenAI model provider (model-provider@2) using the official SDK and the native Responses API",
+  "description": {
+    "zh": "接入 OpenAI 模型。",
+    "en": "Use OpenAI models."
+  },
   "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/openai#readme"
 }

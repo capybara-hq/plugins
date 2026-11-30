@@ -8,6 +8,9 @@
   "version": "0.1.0-rc.12",
   "publisher": "Capybara",
   "icon": "./icon.svg",
-  "description": "Object storage (object-store@1) on any S3-compatible service (AWS S3, MinIO, Ceph, OSS, TOS, ...) using the official @aws-sdk/client-s3",
+  "description": {
+    "zh": "为平台接入兼容 S3 的对象存储，用于保存文件与附件。",
+    "en": "Store platform files and attachments on any S3-compatible object storage service."
+  },
   "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/object-store-s3#readme"
 }

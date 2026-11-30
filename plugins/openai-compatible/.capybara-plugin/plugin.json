@@ -8,6 +8,9 @@
   "version": "0.1.0-rc.16",
   "publisher": "Capybara",
   "icon": "./icon.svg",
-  "description": "Model provider (model-provider@2) for Chat Completions-compatible services (vLLM, DeepSeek, Qwen, ...) using the official openai SDK",
+  "description": {
+    "zh": "接入兼容 OpenAI 接口的模型服务（如 vLLM、千问等）。",
+    "en": "Use OpenAI-compatible model services such as vLLM and Qwen."
+  },
   "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/openai-compatible#readme"
 }

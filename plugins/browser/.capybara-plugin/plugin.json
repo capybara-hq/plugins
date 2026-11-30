@@ -9,8 +9,8 @@
   "publisher": "Capybara",
   "icon": "./icon.svg",
   "description": {
-    "en": "A real browser in the conversation owner's device for agents: navigate, read and act on pages through tools, with a live view in the conversation panel and takeover by the person",
-    "zh": "在对话所有者的设备中为智能体运行真实浏览器：通过工具打开、读取和操作网页，在对话面板中实时查看，并可由本人接管"
+    "zh": "让智能体在设备中操作真实浏览器，支持实时查看与人工接管。",
+    "en": "Let agents use a real browser on the device, with live viewing and manual takeover."
   },
   "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/browser#readme"
 }

@@ -4,5 +4,8 @@
   "version": "0.1.0-rc.4",
   "publisher": "Capybara",
   "icon": "./icon.svg",
-  "description": "Reference plugin: a multi-replica-safe counter (db transaction + idempotent queue job + provide)"
+  "description": {
+    "zh": "示例插件：演示基础的计数工具与数据存储。",
+    "en": "Example plugin showing a basic counter tool and data storage."
+  }
 }

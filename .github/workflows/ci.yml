@@ -28,6 +28,7 @@ permissions: {}
 #     the tool design rules, migrations, plugin-test-imports, plugin-release-metadata); on PRs with
 #     `--base`, which also rejects an edit, deletion or rename of an applied migration;
 #   - check:plugin-icons (every functional published plugin's icon is the composed capybara form),
+#     check:plugin-descriptions (every plugin.json description is localized zh/en without contract names),
 #     check:synced-skills (the shared skills match their recorded hashes) and
 #     check:skills-frontmatter (English, valid YAML, description <= 1024 characters);
 #   - `capybara-plugin marketplace --check`: every public plugin has its
@@ -116,6 +117,7 @@ jobs:
             pnpm exec capybara-plugin check
           fi
       - run: pnpm check:plugin-icons
+      - run: pnpm check:plugin-descriptions
       - run: pnpm check:synced-skills
       - run: pnpm check:skills-frontmatter
       - name: Build plugin UI

@@ -9,8 +9,8 @@
   "publisher": "Capybara",
   "icon": "./icon.svg",
   "description": {
-    "en": "Telegram (channel@1 bot over the Bot API: long polling or webhook, inline keyboard cards)",
-    "zh": "Telegram 机器人渠道（channel@1，Bot API：长轮询或 webhook，内联键盘卡片）"
+    "zh": "接入 Telegram 机器人，在对话中与智能体互动。",
+    "en": "Connect a Telegram bot so members can chat with agents."
   },
   "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/telegram#readme"
 }

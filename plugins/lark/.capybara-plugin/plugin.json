@@ -8,7 +8,10 @@
   "version": "0.1.0-rc.17",
   "publisher": "Capybara",
   "icon": "./icon.svg",
-  "description": "Lark (channel@1 bot over the Lark long connection with interactive cards, identity-source@1 web login, directory@1)",
+  "description": {
+    "zh": "接入飞书机器人、网页登录与组织通讯录同步。",
+    "en": "Connect Lark bots, web sign-in, and directory sync."
+  },
   "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/lark#readme",
   "setupGuides": [
     {
