@@ -446,8 +446,15 @@ describe("the PG store (the plugin's migrated schema)", () => {
       reconnected,
     );
     await expect(anotherGate(h, undefined, async () => "sent")).rejects.toThrow("did not confirm");
+    // A rolling replica on the old version can advance the binding without knowing the proof
+    // columns. The prior generation's proof must not become evidence for its replacement.
     const next = { ...row, generation: "301", bindingId: "b-301", previousGeneration: "300" };
-    expect(await second.commitBinding(next, "300")).toBe(true);
+    await sql`UPDATE plugin_device_local.bindings
+      SET generation = ${next.generation}, binding_id = ${next.bindingId},
+          previous_generation = ${next.previousGeneration}, status = 'awaiting-device',
+          runtime_identity = NULL, permission_support = NULL, owner_ceiling = NULL
+      WHERE device_id = ${h.id}`.execute(raw);
+    expect((await second.binding(h.id))?.projectReachProof).toBeUndefined();
     await second.installBinding(
       h.id,
       next.generation,

@@ -99,12 +99,14 @@ function bindingOf(r: Row | undefined): Binding | null {
   const installed = r.status === "installed" ? installedOf(r) : undefined;
   const limits = limitsOf(r.limits);
   const fenceToken = tokenOf(r.fence_token);
-  const proof = r.project_reach_proof;
-  const reach = r.verified_project_reach;
+  const generation = String(r.generation);
+  const proofIsCurrent = r.project_reach_generation === generation;
+  const proof = proofIsCurrent ? r.project_reach_proof : undefined;
+  const reach = proofIsCurrent ? r.verified_project_reach : undefined;
   return {
     deviceId: String(r.device_id),
     instanceId: String(r.instance_id),
-    generation: String(r.generation),
+    generation,
     bindingId: String(r.binding_id),
     previousGeneration: r.previous_generation === null ? null : String(r.previous_generation),
     // an installed row whose facts are unreadable admits nothing until a binding answer again
@@ -228,6 +230,7 @@ async function writeBinding(db: Db, b: Binding): Promise<void> {
     unattested: b.unattested === true,
     limits: b.limits === undefined ? null : JSON.stringify(b.limits),
     fence_token: b.fenceToken ?? null,
+    project_reach_generation: b.projectReachProof || b.verifiedProjectReach ? b.generation : null,
     project_reach_proof: b.projectReachProof ?? null,
     verified_project_reach: b.verifiedProjectReach ?? null,
     updated_at: sql`now()`,

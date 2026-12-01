@@ -247,11 +247,9 @@ export function createDeviceLocalProvider(
       ),
     );
   };
-  const checkAdmission = async (h: SandboxHandle) => {
+  const checkAdmission = (h: SandboxHandle) => {
     const l = requireLocal(h);
-    const b = await store.binding(l.id);
-    if (b?.generation === l.generation) assertReachAvailable(b);
-    return l;
+    return admit(l, undefined, async () => l);
   };
 
   /**

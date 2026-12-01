@@ -498,6 +498,17 @@ describe("device-local services", () => {
         timeoutMs: 100,
       }),
     ).rejects.toThrow("did not confirm");
+    await expect(
+      provider.serviceRequest?.(
+        { ...HANDLE, generation: "0" } as LocalDeviceHandle,
+        SPEC.name,
+        new Uint8Array(),
+        {
+          signal: signal(),
+          timeoutMs: 100,
+        },
+      ),
+    ).rejects.toThrow("no longer holds this instance generation");
     expect(m.requests).toHaveLength(sent);
     await provider.stopService?.(HANDLE, SPEC.name, signal());
     expect(m.requests.at(-1)).toMatchObject({ op: "service.stop" });
