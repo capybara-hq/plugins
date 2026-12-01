@@ -22,7 +22,8 @@ import {
 import { sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { pgRows, revisionOf, storeOver } from "../src/index.js";
-import { LIMITS, OWNER_CEILING, ROOTS, SUPPORT } from "./fakes.js";
+import { createProjectReachGate } from "../src/project-reach.js";
+import { fakeLog, LIMITS, OWNER_CEILING, ROOTS, SUPPORT } from "./fakes.js";
 
 /**
  * device-local in one in-process kernel (api, worker and gateway roles): a fake machine speaking
@@ -375,6 +376,89 @@ describe("the PG store (the plugin's migrated schema)", () => {
 
     await store.forget("pg-dev");
     expect(await store.state("pg-dev")).toEqual({ connection: null, binding: null });
+  });
+
+  it("fences admissions in another PG-backed provider and keeps the fence through rebind", async () => {
+    const first = storeOver(pgRows(raw.withSchema("plugin_device_local")));
+    const second = storeOver(pgRows(raw.withSchema("plugin_device_local")));
+    const row = { ...binding("300", null), deviceId: "pg-reach", instanceId: "pg-reach" };
+    const h = { id: row.deviceId, generation: row.generation };
+    const via = { machineId: "reach-machine", connectionId: "first" };
+    await first.commitBinding(row, null);
+    await first.change(h.id, () => ({
+      result: undefined,
+      connection: {
+        ...via,
+        deviceId: h.id,
+        orgId: null,
+        machineEpoch: 1,
+        mode: "os",
+        roots: ROOTS,
+        home: null,
+        sessionIsolation: false,
+        features: ["projectReach"],
+        permissionSupport: SUPPORT,
+        ownerReport: null,
+        sharedProjectRoots: [],
+        instanceGeneration: h.generation,
+        runtimeIdentity: null,
+      },
+    }));
+    await first.installBinding(h.id, h.generation, row.bindingId, installed(h.generation, 1), via);
+    const gate = createProjectReachGate(first, fakeLog());
+    const anotherGate = createProjectReachGate(second, fakeLog());
+    const authority = { ceiling: "workspace", instanceGeneration: h.generation } as const;
+    let reserved!: () => void;
+    const admitted = new Promise<void>((resolve) => {
+      reserved = resolve;
+    });
+    let sendReply!: () => void;
+    const respond = new Promise<void>((resolve) => {
+      sendReply = resolve;
+    });
+    const relay = gate(h, authority, async (_authority, reply) => {
+      reserved();
+      await respond;
+      reply?.(undefined);
+    });
+    const rejected = expect(relay).rejects.toThrow("did not confirm");
+    try {
+      await admitted;
+      await expect(anotherGate(h, authority, async () => "sent")).rejects.toThrow(
+        "still confirming",
+      );
+    } finally {
+      sendReply();
+    }
+    await rejected;
+    expect(await second.binding(h.id)).toMatchObject({ projectReachProof: "failed" });
+
+    const reconnected = { ...via, connectionId: "second" };
+    await second.change(h.id, ({ connection }) => ({
+      result: undefined,
+      ...(connection && { connection: { ...connection, ...reconnected } }),
+    }));
+    await second.installBinding(
+      h.id,
+      h.generation,
+      row.bindingId,
+      installed(h.generation, 2),
+      reconnected,
+    );
+    await expect(anotherGate(h, undefined, async () => "sent")).rejects.toThrow("did not confirm");
+    const next = { ...row, generation: "301", bindingId: "b-301", previousGeneration: "300" };
+    expect(await second.commitBinding(next, "300")).toBe(true);
+    await second.installBinding(
+      h.id,
+      next.generation,
+      next.bindingId,
+      installed(next.generation, 3),
+      reconnected,
+    );
+    await expect(
+      anotherGate({ ...h, generation: "301" }, undefined, async () => "sent"),
+    ).resolves.toBe("sent");
+    await first.forget(h.id);
   });
 
   it("stores the generation's limits and fence token, refusing a stale update atomically", async () => {

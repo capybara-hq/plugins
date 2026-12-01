@@ -9,11 +9,13 @@ import {
   type FileSystemHandle,
   isDeviceOfflineError,
   type NetworkBlockedHost,
+  type ProjectReachAuthority,
   parseSandboxBrowseScope,
   parseSandboxOperationScope,
   parseSandboxPreparationScope,
   type SandboxBackground,
   type SandboxBrowse,
+  type SandboxBrowseScope,
   SandboxGoneError,
   type SandboxHandle,
   type SandboxLimits,
@@ -21,6 +23,7 @@ import {
   type SandboxOperationScope,
   SandboxPermissionUnsupportedError,
   type SandboxPreparation,
+  type SandboxPreparationScope,
   type SandboxRoots,
   StaleFenceError,
   ToolError,
@@ -36,6 +39,7 @@ import {
   ServiceOpRefusedError,
   serviceCall,
 } from "./frames.js";
+import { assertReachAvailable, createProjectReachGate } from "./project-reach.js";
 import type { DeviceLocalStore } from "./store.js";
 
 export { EXEC_DEADLINE_MARGIN_MS, OP_DEADLINE_MS } from "./frames.js";
@@ -219,12 +223,36 @@ export type DeviceLocalLifecycle = Omit<DeviceProvider, "report" | "permissionSu
  * `resume` or `create` ends it before anything else runs).
  */
 export function createDeviceLocalProvider(
-  ctx: Pick<ExtensionContext, "dialIn" | "log">,
+  ctx: Pick<ExtensionContext, "dialIn" | "log"> & Partial<Pick<ExtensionContext, "devices">>,
   store: DeviceLocalStore,
   opts: { now?: () => number } = {},
 ): DeviceLocalLifecycle {
   const call = machineCall(ctx.dialIn);
   const bindings = createInstanceBindings(call, store, opts.now);
+  const admit = createProjectReachGate(store, ctx);
+  const scopedCall = (
+    h: LocalDeviceHandle,
+    op: Parameters<typeof call>[1],
+    scope: { projectReach?: ProjectReachAuthority },
+    args: Record<string, unknown>,
+    opts: Parameters<typeof call>[3],
+  ) => {
+    const { projectReach: requestedReach, ...scoped } = scope;
+    return admit(h, requestedReach, (projectReach, reachReply) =>
+      call(
+        h.id,
+        op,
+        { ...args, scope: { ...scoped, ...(projectReach && { projectReach }) } },
+        { ...opts, reachReply },
+      ),
+    );
+  };
+  const checkAdmission = async (h: SandboxHandle) => {
+    const l = requireLocal(h);
+    const b = await store.binding(l.id);
+    if (b?.generation === l.generation) assertReachAvailable(b);
+    return l;
+  };
 
   /**
    * The machine's `create`: it drops the bound generation's tracked background work (exact stops
@@ -287,6 +315,7 @@ export function createDeviceLocalProvider(
       throw new SandboxGoneError(
         "The machine restarted without this instance's binding (for example after an upgrade)",
       );
+    assertReachAvailable(b);
     // the limits in force: the binding's, which `update` replaces
     return b.limits ? { ...l, limits: b.limits } : l;
   };
@@ -314,16 +343,17 @@ export function createDeviceLocalProvider(
 
   /** The scoped native methods of one operation, relayed under `prefix` with their scope. */
   const native = (
-    h: SandboxHandle,
-    scope: unknown,
+    h: LocalDeviceHandle,
+    scope: SandboxOperationScope | SandboxBrowseScope | SandboxPreparationScope,
     prefix: "" | "prepare" | "browse",
     factorySignal: AbortSignal,
   ): Omit<Required<SandboxOperation>, "exec"> => {
     const send = (op: string, args: Record<string, unknown>, signal: AbortSignal) =>
-      call(
-        h.id,
+      scopedCall(
+        h,
         (prefix ? prefix + op.charAt(0).toUpperCase() + op.slice(1) : op) as never,
-        { scope, ...args },
+        scope,
+        args,
         { deadlineMs: OP_DEADLINE_MS, signal: AbortSignal.any([factorySignal, signal]) },
       );
     return {
@@ -364,24 +394,28 @@ export function createDeviceLocalProvider(
       // the machine knows its bound generation: the kernel's generation never goes on the wire
       const { signal, instanceGeneration: _generation, ...rest } = args;
       signal.throwIfAborted();
-      return (await call(
-        h.id,
+      return (await scopedCall(
+        l,
         "backgroundStart",
-        { scope, ...rest, limits: commandLimits(l, scope) },
+        scope,
+        { ...rest, limits: commandLimits(l, scope) },
         { deadlineMs: args.timeoutMs + EXEC_DEADLINE_MARGIN_MS, signal },
       )) as Awaited<ReturnType<SandboxBackground["start"]>>;
     },
-    status: async (h, ref, signal) =>
-      (await call(
+    status: async (h, ref, signal) => {
+      await checkAdmission(h);
+      return (await call(
         h.id,
         "backgroundStatus",
         { ref },
         { deadlineMs: OP_DEADLINE_MS, signal },
-      )) as Awaited<ReturnType<SandboxBackground["status"]>>,
+      )) as Awaited<ReturnType<SandboxBackground["status"]>>;
+    },
     readOutput: async (h, ref, o) => {
       o.signal.throwIfAborted();
       const cap = await frameCapacity(ctx.dialIn, h.id);
       const maxBytes = Math.min(o.maxBytes, OUTPUT_READ_BYTES, maxReadBytes(cap));
+      await checkAdmission(h);
       const r = (await call(
         h.id,
         "backgroundReadOutput",
@@ -398,6 +432,7 @@ export function createDeviceLocalProvider(
     },
     tail: async (h, ref, o) => {
       const cap = await frameCapacity(ctx.dialIn, h.id);
+      await checkAdmission(h);
       const r = (await call(
         h.id,
         "backgroundTail",
@@ -423,7 +458,7 @@ export function createDeviceLocalProvider(
     operation: async (h, input, signal) => {
       const scope = parseSandboxOperationScope(input);
       const l = await assertLive(h);
-      const methods = native(h, scope, "", signal);
+      const methods = native(l, scope, "", signal);
       return {
         ...methods,
         exec: async (args) => {
@@ -431,10 +466,11 @@ export function createDeviceLocalProvider(
           const limits = commandLimits(l, scope);
           const combined = AbortSignal.any([signal, callSignal]);
           combined.throwIfAborted();
-          const result = (await call(
-            h.id,
+          const result = (await scopedCall(
+            l,
             "exec",
-            { scope, ...rest, limits },
+            scope,
+            { ...rest, limits },
             { deadlineMs: args.timeoutMs + EXEC_DEADLINE_MARGIN_MS, signal: combined },
           )) as ExecResult;
           if (result.network?.blocked === undefined) return result;
@@ -444,8 +480,8 @@ export function createDeviceLocalProvider(
     },
     prepare: async (h, input, signal) => {
       const scope = parseSandboxPreparationScope(input);
-      await assertLive(h);
-      const n = native(h, scope, "prepare", signal);
+      const l = await assertLive(h);
+      const n = native(l, scope, "prepare", signal);
       return {
         readFile: n.readFile,
         writeFile: n.writeFile,
@@ -454,8 +490,8 @@ export function createDeviceLocalProvider(
     },
     browse: async (h, input, signal) => {
       const scope = parseSandboxBrowseScope(input);
-      await assertLive(h);
-      const n = native(h, scope, "browse", signal);
+      const l = await assertLive(h);
+      const n = native(l, scope, "browse", signal);
       return { stat: n.stat, list: n.list, scan: n.scan } satisfies SandboxBrowse;
     },
     revokeOperation: async (h, ref, signal) => {
@@ -591,37 +627,40 @@ export function createDeviceLocalProvider(
         hosts: [...inForce.hosts],
         ...(loopback && { loopbackPorts: [...(o?.loopbackPorts ?? [])] }),
       };
-      const opts = { deadlineMs: SERVICE_OP_DEADLINE_MS, signal };
+      const ensure = (body: Extract<Parameters<typeof serviceCall>[2], { op: "service.ensure" }>) =>
+        admit(l, o?.projectReach, (projectReach, reachReply) =>
+          serviceCall(
+            ctx.dialIn,
+            l.id,
+            { ...body, ...(projectReach && { projectReach }) },
+            { deadlineMs: SERVICE_OP_DEADLINE_MS, signal, reachReply },
+          ),
+        );
       // ifRunning finds a running service by its name: nothing to start, so no files and no retry.
       if (o?.ifRunning)
         return statusOf(
-          await serviceCall(
-            ctx.dialIn,
-            l.id,
-            { op: "service.ensure", spec: { name: spec.name }, network, ifRunning: true },
-            opts,
-          ),
+          await ensure({
+            op: "service.ensure",
+            spec: { name: spec.name },
+            network,
+            ifRunning: true,
+          }),
         );
       const filesDigest = deviceServiceFilesDigest(spec.files);
       const send = async (files?: Record<string, string>) =>
         statusOf(
-          await serviceCall(
-            ctx.dialIn,
-            l.id,
-            {
-              op: "service.ensure",
-              network,
-              spec: {
-                name: spec.name,
-                entry: spec.entry,
-                args: spec.args,
-                ...(files && { files }),
-                ...(spec.env && { env: spec.env }),
-              },
-              filesDigest,
+          await ensure({
+            op: "service.ensure",
+            network,
+            spec: {
+              name: spec.name,
+              entry: spec.entry,
+              args: spec.args,
+              ...(files && { files }),
+              ...(spec.env && { env: spec.env }),
             },
-            opts,
-          ),
+            filesDigest,
+          }),
         );
       // The digest goes first, so a machine that holds these files starts without them crossing
       // the relay (`files_needed` asks for them); an older machine, which does not know the digest
@@ -658,7 +697,7 @@ export function createDeviceLocalProvider(
     },
 
     async serviceStatus(h, name, signal) {
-      const l = requireLocal(h);
+      const l = await checkAdmission(h);
       return statusOf(
         await serviceCall(
           ctx.dialIn,
@@ -670,7 +709,7 @@ export function createDeviceLocalProvider(
     },
 
     async serviceRequest(h, name, body, o) {
-      const l = requireLocal(h);
+      const l = await checkAdmission(h);
       const result = (await serviceCall(
         ctx.dialIn,
         l.id,
@@ -685,7 +724,7 @@ export function createDeviceLocalProvider(
     },
 
     async openStream(h, target, signal) {
-      const l = requireLocal(h);
+      const l = await checkAdmission(h);
       return await ctx.dialIn.openStream(l.id, { service: target.service }, { signal });
     },
 

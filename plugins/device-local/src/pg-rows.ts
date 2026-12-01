@@ -19,6 +19,7 @@ const FEATURES: readonly DeviceFeature[] = Object.freeze([
   "networkReport",
   "projects",
   "loopbackPorts",
+  "projectReach",
 ]);
 
 /** Values a json column gives back: pg parses jsonb itself, a string is parsed here. */
@@ -98,6 +99,8 @@ function bindingOf(r: Row | undefined): Binding | null {
   const installed = r.status === "installed" ? installedOf(r) : undefined;
   const limits = limitsOf(r.limits);
   const fenceToken = tokenOf(r.fence_token);
+  const proof = r.project_reach_proof;
+  const reach = r.verified_project_reach;
   return {
     deviceId: String(r.device_id),
     instanceId: String(r.instance_id),
@@ -110,6 +113,10 @@ function bindingOf(r: Row | undefined): Binding | null {
     ...(installed && r.unattested === true && { unattested: true as const }),
     ...(limits && { limits }),
     ...(fenceToken !== undefined && { fenceToken }),
+    ...(proof === "pending" || proof === "failed" ? { projectReachProof: proof } : {}),
+    ...(reach === "workspace" || reach === "paths" || reach === "machine"
+      ? { verifiedProjectReach: reach }
+      : {}),
   };
 }
 
@@ -221,6 +228,8 @@ async function writeBinding(db: Db, b: Binding): Promise<void> {
     unattested: b.unattested === true,
     limits: b.limits === undefined ? null : JSON.stringify(b.limits),
     fence_token: b.fenceToken ?? null,
+    project_reach_proof: b.projectReachProof ?? null,
+    verified_project_reach: b.verifiedProjectReach ?? null,
     updated_at: sql`now()`,
   };
   const { device_id: _key, ...update } = values;

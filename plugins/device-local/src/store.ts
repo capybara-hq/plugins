@@ -1,4 +1,5 @@
 import {
+  type DeviceProjectReach,
   type SandboxLimits,
   type SandboxPermissionSupport,
   type SandboxRoots,
@@ -56,6 +57,10 @@ export interface Binding {
    * written before tokens were stored (nothing to compare).
    */
   fenceToken?: number;
+  /** Pending until the relay proves enforcement or definitely refuses. Failed until replaced. */
+  projectReachProof?: "pending" | "failed";
+  /** The latest ceiling acknowledged for this binding, independent of the owner's ceiling. */
+  verifiedProjectReach?: DeviceProjectReach;
 }
 
 /**

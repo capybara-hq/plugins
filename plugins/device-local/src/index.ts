@@ -73,7 +73,7 @@ export {
 const plugin = defineExtension({
   name: "device-local",
   version: "0.1.0-rc.17",
-  sdk: "^0.1.0-rc.96",
+  sdk: "^0.1.0-rc.97",
   provides: [DEVICE_PROVIDER_EXTENSION_POINT],
   permissions: { dialIn: { protocol: DEVICE_DIAL_IN_PROTOCOL } },
   migrations: "../migrations",

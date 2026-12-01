@@ -2,6 +2,8 @@ import {
   type DeviceServiceNetwork,
   type DialInChannel,
   FileSystemGoneError,
+  type ProjectReachAuthority,
+  parseProjectReachAuthority,
   SandboxGoneError,
   SandboxOperationOutcomeUnknownError,
   SandboxPermissionUnsupportedError,
@@ -14,6 +16,7 @@ import {
   type BackgroundReadOutputRequest,
   type BindInstanceRequest,
   type DeviceOperation,
+  type DeviceRequestBody,
   type DeviceResponseBody,
   parseDeviceFrame,
   parseOperationResult,
@@ -40,12 +43,21 @@ export const EXEC_DEADLINE_MARGIN_MS = 5000;
 /** How long the machine may take for one operation other than a command. */
 export const OP_DEADLINE_MS = 30_000;
 
+/** A success proof, or null for a definite device refusal (which carries no proof). */
+export type ReachReply = (proof: ProjectReachAuthority | null | undefined) => void;
+
+interface CallOptions {
+  deadlineMs: number;
+  signal: AbortSignal;
+  reachReply?: ReachReply | undefined;
+}
+
 /** One protocol 6 operation on the device's machine, resolving its validated result. */
 export type MachineCall = (
   deviceId: string,
   op: DeviceOperation,
   args: Record<string, unknown>,
-  opts: { deadlineMs: number; signal: AbortSignal },
+  opts: CallOptions,
 ) => Promise<unknown>;
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -67,7 +79,14 @@ const invalidAnswer = (op: string, e: unknown): ToolError =>
  */
 export function machineCall(dialIn: Pick<DialInChannel, "request">): MachineCall {
   return async (deviceId, op, args, opts) => {
-    const body = parseDeviceFrame({ op, args }, "req");
+    let body: DeviceRequestBody;
+    try {
+      opts.signal.throwIfAborted();
+      body = parseDeviceFrame({ op, args }, "req");
+    } catch (error) {
+      opts.reachReply?.(null);
+      throw error;
+    }
     const raw = await dialIn.request(deviceId, body, {
       timeoutMs: opts.deadlineMs,
       signal: opts.signal,
@@ -78,7 +97,17 @@ export function machineCall(dialIn: Pick<DialInChannel, "request">): MachineCall
     } catch (e) {
       throw invalidAnswer(op, e);
     }
-    if (!res.ok) throw failureOf(res.error, op);
+    if (!res.ok) {
+      if (
+        res.error.kind === "denied" ||
+        res.error.kind === "unsupported" ||
+        res.error.kind === "project_refused" ||
+        res.error.kind === "policy"
+      )
+        opts.reachReply?.(null);
+      throw failureOf(res.error, op);
+    }
+    opts.reachReply?.(res.projectReach);
     try {
       return parseOperationResult(op, res.result, requestOf(op, body.args));
     } catch (e) {
@@ -149,6 +178,7 @@ export type ServiceBody =
       op: "service.ensure";
       spec: { name: string };
       network: DeviceServiceNetwork;
+      projectReach?: ProjectReachAuthority;
       ifRunning: true;
     }
   | {
@@ -163,6 +193,7 @@ export type ServiceBody =
       /** `sha256:` + hex over the files ({@link deviceServiceFilesDigest}); sent with or without `files`. */
       filesDigest?: string;
       network: DeviceServiceNetwork;
+      projectReach?: ProjectReachAuthority;
     }
   | { op: "service.stop"; name: string }
   | { op: "service.status"; name: string }
@@ -221,8 +252,12 @@ export async function serviceCall(
   dialIn: Pick<DialInChannel, "request">,
   deviceId: string,
   body: ServiceBody,
-  opts: { deadlineMs: number; signal: AbortSignal },
+  opts: CallOptions,
 ): Promise<unknown> {
+  if (opts.signal.aborted) {
+    opts.reachReply?.(null);
+    opts.signal.throwIfAborted();
+  }
   const raw = await dialIn.request(deviceId, body, {
     timeoutMs: opts.deadlineMs,
     signal: opts.signal,
@@ -233,7 +268,21 @@ export async function serviceCall(
   if (!res.ok) {
     const e = res.error;
     if (typeof e !== "object" || e === null) throw invalidAnswer(body.op, "no error body");
+    if (
+      "kind" in e &&
+      typeof e.kind === "string" &&
+      (e.kind === "files_needed" || e.kind === "denied" || e.kind === "unsupported") &&
+      "message" in e &&
+      typeof e.message === "string"
+    )
+      opts.reachReply?.(null);
     throw serviceFailure(e, body.op);
+  }
+  if (opts.reachReply) {
+    const proof = raw as { projectReach?: unknown };
+    opts.reachReply(
+      proof.projectReach === undefined ? undefined : parseProjectReachAuthority(proof.projectReach),
+    );
   }
   return res.result;
 }

@@ -44,13 +44,16 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
  */
 
 const PLUGIN_DIR = fileURLToPath(new URL("../", import.meta.url));
-const DEVICE_LOCAL = fileURLToPath(new URL("../src/index.ts", import.meta.url));
+const REACH = process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E_REACH;
+const DEVICE_LOCAL = fileURLToPath(
+  new URL(REACH ? "./reach-device-extension.ts" : "../src/index.ts", import.meta.url),
+);
 const MODEL_FAKE = "@capybara-hq/plugin-model-fake";
 /**
  * The published program under test: `@capybara-hq/device` at this version (a plugin may not depend
  * on it, so the test installs it from npm into a temporary directory).
  */
-const DEVICE_VERSION = process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION ?? "0.1.0-rc.51";
+const DEVICE_VERSION = process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION ?? "0.1.0-rc.52";
 let program: string;
 let programDir: string;
 
@@ -285,8 +288,13 @@ async function sessionCookie(name: string): Promise<string> {
 
 /** The plugin's binding row of `deviceId` (schema `plugin_device_local`). */
 async function bindingRow(deviceId: string) {
-  const r = await sql<{ generation: string; unattested: boolean; status: string }>`
-    SELECT generation, unattested, status FROM plugin_device_local.bindings
+  const r = await sql<{
+    generation: string;
+    unattested: boolean;
+    status: string;
+    verified_project_reach: string | null;
+  }>`
+    SELECT generation, unattested, status, verified_project_reach FROM plugin_device_local.bindings
     WHERE device_id = ${deviceId}`.execute(raw);
   return r.rows[0];
 }
@@ -442,7 +450,11 @@ describe.skipIf(!process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E)(
       const r = await bash("echo hi");
       expect(r.isError, `${r.content}\n${first.output}`).toBe(false);
       expect(r.content).toMatch(/(^|\n)hi\n?/);
-      expect(await bindingRow(deviceId)).toMatchObject({ status: "installed", unattested: false });
+      expect(await bindingRow(deviceId)).toMatchObject({
+        status: "installed",
+        unattested: false,
+        verified_project_reach: REACH && REACH !== "machine" ? REACH : null,
+      });
     });
 
     it("a restart keeps the binding; a restart under a changed runtime is re-probed and rebound", async () => {
