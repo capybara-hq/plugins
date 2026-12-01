@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-device-local
 
+## 0.1.0-rc.16
+
+### Patch Changes
+
+- 230633d: Remove the release-candidate retirement proof RPC and feature flag from the local device provider. Keep generation binding and exact managed operations on the current device protocol.
+
 ## 0.1.0-rc.15
 
 ### Patch Changes
