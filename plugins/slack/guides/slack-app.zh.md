@@ -1,7 +1,7 @@
 # 创建 Slack 应用
 
 这会把一个 Slack 工作区以机器人的形式接入 Capybara。成员可以直接私信机器人、在频道里 @ 它，
-并使用斜杠命令 `/new`、`/env` 和 `/capybara`。你需要有在该工作区创建应用的权限（工作区开启了
+并使用斜杠命令 `/new`、`/device` 和 `/capybara`。你需要有在该工作区创建应用的权限（工作区开启了
 「Only allow pre-approved apps」时，第 2 步之后需要工作区管理员批准该应用）。
 
 ## 1. 用 manifest 创建应用
@@ -33,8 +33,8 @@ features:
     - command: /new
       description: Start a new conversation (direct message)
       should_escape: false
-    - command: /env
-      description: List or set your default environment (direct message)
+    - command: /device
+      description: List or set your default device (direct message)
       usage_hint: "[name]"
       should_escape: false
     - command: /capybara
@@ -49,7 +49,7 @@ oauth_config:
     bot:
       - chat:write # post and update replies and cards
       - files:write # upload conversation files
-      - commands # slash commands /new, /env, /capybara
+      - commands # slash commands /new, /device, /capybara
       - im:write # conversations.open: tell the bot's own DM from other DMs
       - im:history # message.im: direct messages to the bot
       - app_mentions:read # app_mention: @capybara in channels
@@ -103,7 +103,7 @@ oauth_config:
     bot:
       - chat:write # post and update replies and cards
       - files:write # upload conversation files
-      - commands # slash commands /new, /env, /capybara
+      - commands # slash commands /new, /device, /capybara
       - im:write # conversations.open: tell the bot's own DM from other DMs
       - im:history # message.im: direct messages to the bot
       - app_mentions:read # app_mention: @capybara in channels
@@ -174,9 +174,9 @@ features:
       url: "{{webhookUrl}}"
       description: Start a new conversation (direct message)
       should_escape: false
-    - command: /env
+    - command: /device
       url: "{{webhookUrl}}"
-      description: List or set your default environment (direct message)
+      description: List or set your default device (direct message)
       usage_hint: "[name]"
       should_escape: false
     - command: /capybara
@@ -192,7 +192,7 @@ oauth_config:
     bot:
       - chat:write # post and update replies and cards
       - files:write # upload conversation files
-      - commands # slash commands /new, /env, /capybara
+      - commands # slash commands /new, /device, /capybara
       - im:write # conversations.open: tell the bot's own DM from other DMs
       - im:history # message.im: direct messages to the bot
       - app_mentions:read # app_mention: @capybara in channels

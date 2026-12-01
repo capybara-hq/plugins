@@ -1,7 +1,7 @@
 # Create the Slack app
 
 This connects one Slack workspace to Capybara as a bot. People message the bot directly, mention
-it in channels and use the slash commands `/new`, `/env` and `/capybara`. You need permission to
+it in channels and use the slash commands `/new`, `/device` and `/capybara`. You need permission to
 create apps in the workspace (with "Only allow pre-approved apps", a workspace admin approves the
 app after step 2).
 
@@ -34,8 +34,8 @@ features:
     - command: /new
       description: Start a new conversation (direct message)
       should_escape: false
-    - command: /env
-      description: List or set your default environment (direct message)
+    - command: /device
+      description: List or set your default device (direct message)
       usage_hint: "[name]"
       should_escape: false
     - command: /capybara
@@ -50,7 +50,7 @@ oauth_config:
     bot:
       - chat:write # post and update replies and cards
       - files:write # upload conversation files
-      - commands # slash commands /new, /env, /capybara
+      - commands # slash commands /new, /device, /capybara
       - im:write # conversations.open: tell the bot's own DM from other DMs
       - im:history # message.im: direct messages to the bot
       - app_mentions:read # app_mention: @capybara in channels
@@ -105,7 +105,7 @@ oauth_config:
     bot:
       - chat:write # post and update replies and cards
       - files:write # upload conversation files
-      - commands # slash commands /new, /env, /capybara
+      - commands # slash commands /new, /device, /capybara
       - im:write # conversations.open: tell the bot's own DM from other DMs
       - im:history # message.im: direct messages to the bot
       - app_mentions:read # app_mention: @capybara in channels
@@ -178,9 +178,9 @@ features:
       url: "{{webhookUrl}}"
       description: Start a new conversation (direct message)
       should_escape: false
-    - command: /env
+    - command: /device
       url: "{{webhookUrl}}"
-      description: List or set your default environment (direct message)
+      description: List or set your default device (direct message)
       usage_hint: "[name]"
       should_escape: false
     - command: /capybara
@@ -196,7 +196,7 @@ oauth_config:
     bot:
       - chat:write # post and update replies and cards
       - files:write # upload conversation files
-      - commands # slash commands /new, /env, /capybara
+      - commands # slash commands /new, /device, /capybara
       - im:write # conversations.open: tell the bot's own DM from other DMs
       - im:history # message.im: direct messages to the bot
       - app_mentions:read # app_mention: @capybara in channels
