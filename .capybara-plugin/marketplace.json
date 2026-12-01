@@ -237,7 +237,7 @@
     },
     {
       "name": "slack",
-      "version": "0.1.0-rc.19",
+      "version": "0.1.0-rc.20",
       "summary": {
         "en": "Connect Slack bots, web sign-in, and directory sync.",
         "zh": "接入 Slack 机器人、网页登录与组织通讯录同步。"
@@ -277,8 +277,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-slack",
-          "version": "0.1.0-rc.19",
-          "integrity": "sha512-1N2Wel43jnl8ZAHqUiJ/7DNyHdZ61fSroGLpMwYjlcWUsMbVC+VGXehCRfoc4coI5VMSph/ARYUdTTDKkQT9Hg=="
+          "version": "0.1.0-rc.20",
+          "integrity": "sha512-ekg34yKjbCqSSBLijjDvjOo6448NseShK3cys9aWYSx7q5W8RcVe+eIsnwvTvexPoMim13wFGGHuNDCpHyLyUA=="
         }
       }
     },
