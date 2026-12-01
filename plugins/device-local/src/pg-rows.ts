@@ -19,7 +19,6 @@ const FEATURES: readonly DeviceFeature[] = Object.freeze([
   "networkReport",
   "projects",
   "loopbackPorts",
-  "retirementProof",
 ]);
 
 /** Values a json column gives back: pg parses jsonb itself, a string is parsed here. */

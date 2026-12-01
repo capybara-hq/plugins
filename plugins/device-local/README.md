@@ -16,7 +16,6 @@ answer strictly (the machine is not trusted).
 | `resume` | Needs the machine online. `create` again (ends any background work a suspension could not reach), then the identical `bindInstance`; `gone` when the roots changed (a new login into another directory or mode) or the machine can no longer hold the generation (its runtime changed) |
 | `update` | Nothing on the machine: a widening of the network (every host still allowed) is stored with the generation's binding, new resources included (commands carry them from then on), and answers `updated`; the next `ensureService` sends the network, and the machine restarts a running service started with another. A narrowing or a call without a fence answers `recreate` |
 | `suspend` / `destroy` | `create` when the machine is online: the generation's tracked background work ends, files are kept. Never fails while the machine is offline |
-| `retirement.attestRetired` | One read-only request for a named earlier generation when the machine advertised `retirementProof`. A positive result must come from the same authenticated connection and exactly match the request |
 | `operation` / `prepare` / `browse` / `background` / `revokeOperation` | The scoped protocol 6 operations, each with its admitted scope |
 | raw `exec` / `readFile` / … , `killAll` / `killTagged` | Refused or nothing: a protocol 6 machine runs work only under an admitted operation scope |
 
@@ -43,11 +42,6 @@ Reads, output reads and tails are sized by the connection's negotiated frame cap
 `CAPYBARA_DEVICES__DIAL_IN__MAX_FRAME_BYTES`), read before each request; a write that cannot fit
 one frame is refused with a hint to write smaller parts. No capacity (no machine holds the device)
 is the device being offline.
-
-The retirement check uses the local generation from the original handle. Only a positive answer
-from the connected machine's durable retirement journal can confirm that generation. A hello, a
-restart, or a later binding provides no such evidence. Older machines can continue serving device
-operations without the optional proof query.
 
 ## Hello, owner report and device report
 
@@ -137,19 +131,8 @@ choosing this provider.
 ## Tests
 
 `test/e2e.test.ts` runs the published `capybara-device` (installed from npm into a temporary
-directory: rc.30 unless `CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION` names another) against a kernel
+directory: rc.51 unless `CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION` names another) against a kernel
 with this plugin, only with `CAPYBARA_TEST_DEVICE_LOCAL_E2E=1` (Docker for the test containers):
 sign-in through the code flow, a `Bash` call, a restart that keeps the binding and one under a
-changed runtime that is rebound, another machine replacing the first, revocation and a new login,
-and deletion. Each program runs under a temporary `HOME` and `XDG_CONFIG_HOME`.
-
-Run the quarantine acceptance cases with `capybara-device` `0.1.0-rc.50` or newer. They start real
-managed background work, move the connected machine to a newer generation, and retry a quarantine
-after a program restart with the exact receipt present or missing. Both cases use the test kernel's
-database and preserve the device's name, project, and conversation binding.
-
-```sh
-CAPYBARA_TEST_NO_SHARED=1 CAPYBARA_TEST_DEVICE_LOCAL_E2E=1 \
-  CAPYBARA_TEST_DEVICE_LOCAL_RETIREMENT=1 CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION=0.1.0-rc.50 \
-  pnpm exec vitest run plugins/device-local/test/e2e.test.ts -t 'checks a quarantined real managed generation'
-```
+changed runtime that is rebound, another machine replacing the first, and device deletion. Each
+program runs under a temporary `HOME` and `XDG_CONFIG_HOME`.

@@ -230,6 +230,7 @@ describe("page queries", () => {
     fake.conversations.set(item.id, [
       {
         id: "conv-hid",
+        title: null,
         ownerAccountId: ENGINEER.accountId,
         agentId: "agent-eng",
         state: "idle",

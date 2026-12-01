@@ -11,7 +11,6 @@ import {
   ToolError,
 } from "@capybara-hq/plugin-sdk";
 import {
-  type AttestRetiredRequest,
   type BackgroundReadOutputRequest,
   type BindInstanceRequest,
   type DeviceOperation,
@@ -92,10 +91,9 @@ export function machineCall(dialIn: Pick<DialInChannel, "request">): MachineCall
 function requestOf(
   op: DeviceOperation,
   args: Readonly<Record<string, unknown>>,
-): BackgroundReadOutputRequest | BindInstanceRequest | AttestRetiredRequest | undefined {
+): BackgroundReadOutputRequest | BindInstanceRequest | undefined {
   if (op === "backgroundReadOutput") return args as unknown as BackgroundReadOutputRequest;
   if (op === "bindInstance") return args as unknown as BindInstanceRequest;
-  if (op === "attestRetired") return args as unknown as AttestRetiredRequest;
   return undefined;
 }
 

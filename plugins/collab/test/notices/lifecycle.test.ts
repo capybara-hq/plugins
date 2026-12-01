@@ -31,9 +31,13 @@ async function assigned(orgId: string, key: string): Promise<Item> {
   });
 }
 
-function conv(state: SubjectConversation["state"], over: Partial<SubjectConversation> = {}) {
+function conv(
+  state: SubjectConversation["state"],
+  over: Partial<SubjectConversation> = {},
+): SubjectConversation {
   return {
     id: "conv-work",
+    title: null,
     ownerAccountId: ENGINEER.accountId,
     agentId: "agent-eng",
     state,
