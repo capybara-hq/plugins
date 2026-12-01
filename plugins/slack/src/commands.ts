@@ -1,8 +1,8 @@
 /**
  * Slack slash commands. Slack treats a message that starts with `/` as a slash command and rejects
- * names no app registered ("/env is not a valid command"), so the kernel's text commands (`/new`,
- * `/env [name]`, `/<skill> args`) never arrive as message events. The app manifest registers `/new`,
- * `/env` and one generic `/capybara <skill> [args]`; this module turns their payloads back into the
+ * names no app registered ("/device is not a valid command"), so the kernel's text commands (`/new`,
+ * `/device [name]`, `/<skill> args`) never arrive as message events. The app manifest registers `/new`,
+ * `/device` and one generic `/capybara <skill> [args]`; this module turns their payloads back into the
  * text the kernel parses. The extension still parses no command itself: it only rebuilds the text
  * the person would have typed.
  *
@@ -26,7 +26,7 @@ export interface SlashCommand {
 
 const str = (v: unknown) => (typeof v === "string" && v !== "" ? v : undefined);
 
-/** The generic entry of the manifest; every command other than `/new` and `/env` maps like it. */
+/** The generic entry of the manifest; every command other than `/new` and `/device` maps like it. */
 export const GENERIC_COMMAND = "/capybara";
 
 /** Reads a slash command payload (Socket Mode payload or decoded webhook form); null when malformed. */
@@ -54,7 +54,7 @@ const unescapeSlack = (s: string) =>
   s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 
 /**
- * The message text the kernel gets for a command: `/new` → `/new`, `/env x` → `/env x`, and any
+ * The message text the kernel gets for a command: `/new` → `/new`, `/device x` → `/device x`, and any
  * other command (the generic `/capybara`, or whatever name an admin gave it) `/capybara foo bar`
  * → `/foo bar` (a leading `/` the person typed after it is not doubled). Null when the generic
  * command has no skill name (the caller answers with the usage).
@@ -62,7 +62,7 @@ const unescapeSlack = (s: string) =>
 export function slashCommandText(command: string, text: string): string | null {
   const args = unescapeSlack(text).trim();
   const name = command.toLowerCase();
-  if (name === "/new" || name === "/env") return args === "" ? name : `${name} ${args}`;
+  if (name === "/new" || name === "/device") return args === "" ? name : `${name} ${args}`;
   const rest = args.replace(/^\/+/, "");
   return rest === "" ? null : `/${rest}`;
 }

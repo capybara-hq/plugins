@@ -114,10 +114,11 @@ const pushCommand = (payload: Record<string, unknown>) =>
   slack.push({ type: "slash_commands", payload });
 
 describe("slash command text mapping", () => {
-  it("/new and /env keep their name; the generic command becomes /<skill> args", () => {
+  it("/new and /device keep their name; the generic command becomes /<skill> args", () => {
     expect(slashCommandText("/new", "")).toBe("/new");
-    expect(slashCommandText("/env", "  staging ")).toBe("/env staging");
-    expect(slashCommandText("/env", "")).toBe("/env");
+    expect(slashCommandText("/device", "  staging ")).toBe("/device staging");
+    expect(slashCommandText("/device", "name")).toBe("/device name");
+    expect(slashCommandText("/device", "")).toBe("/device");
     expect(slashCommandText("/capybara", "foo bar")).toBe("/foo bar");
     expect(slashCommandText("/capybara", "/fix-issue 12")).toBe("/fix-issue 12");
     expect(slashCommandText("/capybara", "github:fix-issue 12")).toBe("/github:fix-issue 12");
@@ -170,15 +171,15 @@ describe("slash commands over Socket Mode", () => {
     ]);
   });
 
-  it("DM /env x and /capybara foo bar → '/env x' and '/foo bar'", async () => {
+  it("DM /device x and /capybara foo bar → '/device x' and '/foo bar'", async () => {
     const events = await connect(createSlackChannel({ apiUrl: slack.apiUrl, log }));
     botDmIs("DU1");
-    await slack.waitForAck(pushCommand(command("/env", "x")));
+    await slack.waitForAck(pushCommand(command("/device", "x")));
     botDmIs("DU1");
     const env = pushCommand(command("/capybara", "foo <@U2> &lt;!channel&gt;"));
     const ack = await slack.waitForAck(env);
     expect(events.map((e) => e.type === "message" && e.text)).toEqual([
-      "/env x",
+      "/device x",
       "/foo <@U2> <!channel>",
     ]);
     // The echo is escaped: a typed <!channel> stays text
@@ -279,7 +280,7 @@ describe("slash commands over webhook", () => {
   it("DM command → the same event as Socket Mode, acked with the ephemeral echo", async () => {
     const ch = createSlackChannel({ apiUrl: slack.apiUrl, log });
     botDmIs("DU1");
-    const p = command("/env", "staging");
+    const p = command("/device", "staging");
     const r = await handle(ch, commandRequest(p));
     expect(r).toEqual({
       kind: "events",
@@ -289,14 +290,14 @@ describe("slash commands over webhook", () => {
           messageId: `DU1:cmd-${p.trigger_id}`,
           target: { chatId: "DU1", chatType: "dm" },
           sender: { externalId: "U1", tenantId: "T1", displayName: "Ally" },
-          text: "/env staging",
+          text: "/device staging",
           mentionsBot: false,
         },
       ],
       ack: {
         status: 200,
         headers: { "content-type": "application/json; charset=utf-8" },
-        body: JSON.stringify({ response_type: "ephemeral", text: "/env staging" }),
+        body: JSON.stringify({ response_type: "ephemeral", text: "/device staging" }),
       },
     });
   });

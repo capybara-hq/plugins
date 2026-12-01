@@ -165,7 +165,7 @@ describe("guides/slack-app.md", () => {
       expect(m.settings.token_rotation_enabled).toBe(false);
       expect(m.features.slash_commands?.map((c) => c.command)).toEqual([
         "/new",
-        "/env",
+        "/device",
         "/capybara",
       ]);
       // Text arrives as typed (no <@U…> rewriting of mentions)

@@ -48,7 +48,7 @@ The manifest's bot scopes:
 |---|---|
 | `chat:write` | Post and update replies and cards |
 | `files:write` | Upload conversation files (artifacts the agent delivers) |
-| `commands` | Slash commands `/new`, `/env`, `/capybara` |
+| `commands` | Slash commands `/new`, `/device`, `/capybara` |
 | `im:write` | `conversations.open`: tell the bot's own DM from other DMs |
 | `im:history` | `message.im`: direct messages to the bot |
 | `app_mentions:read` | `app_mention`: @capybara in channels |
@@ -218,31 +218,31 @@ Notes for operators:
 
 ## Commands
 
-The kernel parses commands from the message text: `/new` (DM: start a new conversation), `/env [name]`
-(DM: list or set your default environment) and `/<skill> args` (invoke a skill). The Slack client,
+The kernel parses commands from the message text: `/new` (DM: start a new conversation), `/device [name]`
+(DM: list or set your default device) and `/<skill> args` (invoke a skill). The Slack client,
 however, treats any message starting with `/` as a slash command and refuses names no app registered
-("/env is not a valid command"), so those messages never reach the bot. The app therefore registers
+("/device is not a valid command"), so those messages never reach the bot. The app therefore registers
 three slash commands, and the plugin turns each back into the text the kernel parses (it parses no
 command itself):
 
 | Slash command | Text the kernel gets |
 |---|---|
 | `/new` | `/new` |
-| `/env [name]` | `/env [name]` |
+| `/device [name]` | `/device [name]` |
 | `/capybara <skill> [args]` | `/<skill> [args]` (`/capybara fix-issue 12` → `/fix-issue 12`; also `/capybara github:fix-issue 12`) |
 
 `@capybara /fix-issue 12` in a channel still works as plain text, as before. Commands other than `/new`
-and `/env` map like `/capybara`, so an admin may rename it (for example when another app already owns
-`/capybara`). Slack lets several apps register `/new` or `/env`; a person who has two such apps picks
+and `/device` map like `/capybara`, so an admin may rename it (for example when another app already owns
+`/capybara`). Slack lets several apps register `/new` or `/device`; a person who has two such apps picks
 one in Slack's menu.
 
 - **In your DM with the bot**: the command becomes a DM message from you, exactly as if you had typed
-  the text (binding, `/new`, `/env` and skills behave the same). Slack shows no slash command in the
+  the text (binding, `/new`, `/device` and skills behave the same). Slack shows no slash command in the
   conversation, so the ack carries an ephemeral echo of what you ran ("only visible to you"); the
   kernel's reply follows as usual. The message id is `<DM channel>:cmd-<trigger_id>`.
 - **In a channel**: the bot first posts a visible echo `@you: /capybara fix-issue 12` and the event is
   that message, with `mentionsBot: true` (the same as `@capybara /fix-issue 12`): the kernel applies its
-  group rules (`/new` and `/env` are plain text in a group) and replies in the echo's thread, where you
+  group rules (`/new` and `/device` are plain text in a group) and replies in the echo's thread, where you
   can follow up by @-mentioning the bot. The bot must be in the channel; otherwise you get an
   ephemeral "invite the app first" hint and nothing is sent to the kernel.
 - **In a DM between two people** (where the bot cannot reply): an ephemeral hint to use your DM with
