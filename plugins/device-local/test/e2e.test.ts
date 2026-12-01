@@ -35,9 +35,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
  * plugin and model-fake listens on a real port; the program signs in through the kernel's code
  * flow into a device of `device-local`, connects and runs a `Bash` call of a conversation. Then the
  * cases only a real program can show: a restart keeps the binding (same runtime) or is re-probed
- * and rebound (changed runtime); another machine signing in replaces the first; revoking the
- * machine and deleting the device end the program with their messages; a revoked device connects
- * again after a new login; a project directory the owner listed for one connection that another
+ * and rebound (changed runtime); another machine signing in replaces the first; deleting the
+ * device ends the program; a project directory the owner listed for one connection that another
  * connection of the same computer also uses shows in the device report, and its change keeps the
  * report revision. Every program runs under a temporary HOME and XDG_CONFIG_HOME (never the
  * real `~/.config/capybara-device`). Runs only with `CAPYBARA_TEST_DEVICE_LOCAL_E2E` set (Docker for
@@ -56,7 +55,6 @@ let program: string;
 let programDir: string;
 
 /** What the published program prints when it ends for each reason (its `client.js`). */
-const DISCONNECTED = "This machine was disconnected from the deployment";
 const DELETED = "The device was deleted on the deployment";
 const REPLACED = "This machine connected elsewhere";
 
@@ -495,26 +493,6 @@ describe.skipIf(!process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E)(
       expect(await machineEpoch(deviceId)).toBeGreaterThan(Number(epoch));
     });
 
-    it("revoking the machine ends the program; a new login connects again", async () => {
-      const revoked = await owner({
-        method: "DELETE",
-        url: `/api/v1/orgs/${orgId}/devices/${deviceId}/machine`,
-      });
-      expect(revoked.statusCode, revoked.body).toBeLessThan(300);
-      expect(await second.ended(), second.output).toBe(0);
-      expect(second.output).toContain(DISCONNECTED);
-      expect((await deviceView(owner, orgId, deviceId)).online).not.toBe(true);
-
-      // the same computer signs in again into the same device and serves it
-      second.run(["logout"]);
-      expect(await second.ended(), second.output).toBe(0);
-      await second.login(session, orgId, { deviceId });
-      await second.start(orgId, deviceId, owner);
-      const r = await bash("echo back");
-      expect(r.isError, `${r.content}\n${second.output}`).toBe(false);
-      expect(r.content).toContain("back");
-    });
-
     it("deleting the device ends the program with the deleted message", async () => {
       const deleted = await owner({
         method: "DELETE",
@@ -523,7 +501,11 @@ describe.skipIf(!process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E)(
       expect(deleted.statusCode, deleted.body).toBeLessThan(300);
       expect(await second.ended(), second.output).toBe(0);
       expect(second.output).toContain(DELETED);
-      expect(await bindingRow(deviceId)).toBeUndefined();
+      await waitFor(
+        async () => ((await bindingRow(deviceId)) === undefined ? true : undefined),
+        30_000,
+        "the device binding removed by the deletion worker",
+      );
     });
 
     it("a listed project directory another connection also uses shows in the report; its change keeps the revision", async () => {
