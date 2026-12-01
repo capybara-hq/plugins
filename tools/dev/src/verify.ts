@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
 import { type Plan, planAll, type Workspace } from "@capybara-hq/ci/affected";
 import type { Check } from "./report.ts";
 
@@ -159,4 +160,55 @@ export function safePlan(compute: () => Plan): Plan {
   } catch (e) {
     return planAll(`could not compute the plan: ${e instanceof Error ? e.message : String(e)}`);
   }
+}
+
+const DEPS_HASH_FILES = ["pnpm-lock.yaml", "pnpm-workspace.yaml"] as const;
+const DEPS_HASH_STAMP = join("node_modules", ".cache", "capybara-verify", "deps-hash");
+const BUILD_INFO_SKIP_DIRS = new Set(["node_modules", ".git", ".claude", "artifacts", "coverage"]);
+
+/** Hashes the workspace dependency manifests so a bump invalidates incremental tsc build info. */
+export function computeDepsHash(root: string): string {
+  const hash = createHash("sha256");
+  for (const file of DEPS_HASH_FILES) {
+    hash.update(file);
+    hash.update("\0");
+    const full = join(root, file);
+    if (existsSync(full)) hash.update(readFileSync(full));
+    else hash.update("\0missing");
+    hash.update("\0");
+  }
+  return hash.digest("hex");
+}
+
+function findTsBuildInfoFiles(root: string, dir = root, out: string[] = []): string[] {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      if (BUILD_INFO_SKIP_DIRS.has(entry.name)) continue;
+      findTsBuildInfoFiles(root, join(dir, entry.name), out);
+    } else if (entry.isFile() && entry.name.endsWith(".tsbuildinfo")) {
+      out.push(join(dir, entry.name));
+    }
+  }
+  return out;
+}
+
+/**
+ * Deletes stale `*.tsbuildinfo` files whenever `pnpm-lock.yaml` or `pnpm-workspace.yaml` changed
+ * since the last recorded verify run, so `tsc -b` does not reuse pre-bump incremental caches.
+ */
+export function cleanStaleTsBuildInfo(root: string): { cleaned: boolean; removed: string[] } {
+  const current = computeDepsHash(root);
+  const stampPath = join(root, DEPS_HASH_STAMP);
+  const recorded = existsSync(stampPath) ? readFileSync(stampPath, "utf8").trim() : null;
+  if (recorded === current) return { cleaned: false, removed: [] };
+
+  const files = findTsBuildInfoFiles(root);
+  const removed: string[] = [];
+  for (const file of files) {
+    rmSync(file, { force: true });
+    removed.push(relative(root, file));
+  }
+  mkdirSync(dirname(stampPath), { recursive: true });
+  writeFileSync(stampPath, `${current}\n`, "utf8");
+  return { cleaned: true, removed: removed.sort() };
 }

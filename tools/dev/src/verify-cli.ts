@@ -14,6 +14,7 @@ import { type Check, printReport } from "./report.ts";
 import {
   baseChecks,
   changesetWarning,
+  cleanStaleTsBuildInfo,
   fastSteps,
   safePlan,
   tryChangedFiles,
@@ -34,6 +35,14 @@ function runSteps(steps: VerifyStep[]): Check[] {
     if (step.cmd === null) {
       checks.push({ id: step.id, title: step.title, status: "skip", detail: step.note ?? "" });
       continue;
+    }
+    if (step.id === "typecheck") {
+      const clean = cleanStaleTsBuildInfo(root);
+      if (clean.cleaned && clean.removed.length > 0) {
+        say(
+          `\n==> Typecheck cache: dependency files changed, removed ${clean.removed.length} stale .tsbuildinfo file(s)`,
+        );
+      }
     }
     say(`\n==> ${step.title}: ${step.cmd.join(" ")}`);
     const [cmd, ...args] = step.cmd as [string, ...string[]];
