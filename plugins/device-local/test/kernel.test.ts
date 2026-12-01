@@ -311,7 +311,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
         roots: ROOTS,
         home: "/home/me",
         sessionIsolation: false,
-        features: ["projects", "loopbackPorts", "retirementProof"],
+        features: ["projects", "loopbackPorts"],
         permissionSupport: SUPPORT,
         ownerReport: {
           report: { ...OWNER_CEILING, sequence: 2, revision: "owner-2" },
@@ -324,6 +324,11 @@ describe("the PG store (the plugin's migrated schema)", () => {
       },
       ...(s.binding && { binding: { ...s.binding, unattested: true as const } }),
     }));
+    // A connection persisted by a previous plugin version may have an obsolete feature.
+    await sql`UPDATE plugin_device_local.connections
+      SET features = array_append(features, 'retirementProof') WHERE device_id = 'pg-dev'`.execute(
+      raw,
+    );
     const before = await store.state("pg-dev");
     expect(before.binding?.unattested).toBe(true);
     expect(before.connection).toMatchObject({
@@ -331,7 +336,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
       connectionId: "connection-1",
       mode: "os",
       roots: ROOTS,
-      features: ["projects", "loopbackPorts", "retirementProof"],
+      features: ["projects", "loopbackPorts"],
       sharedProjectRoots: ["/home/me/a", "/home/me/b"],
     });
     // an answer sent through another machine than the recorded one is never installed

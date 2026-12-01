@@ -227,10 +227,6 @@ class Machine {
     return this.stateFiles(/^instance-binding-[0-9a-f]{64}\.json$/);
   }
 
-  retirementReceipts(): Promise<string[]> {
-    return this.stateFiles(/^retirement-journal-[0-9a-f]{64}\.json$/);
-  }
-
   async invalidateRuntimeAttestation(): Promise<void> {
     const [file] = await this.bindingFiles();
     if (!file) throw new Error("The isolated program did not write a binding");
@@ -271,7 +267,6 @@ async function deviceView(owner: KernelRequest, orgId: string, deviceId: string)
       device: {
         online: boolean | null;
         name: string | null;
-        retirement?: "pending" | "recreateRequired" | null;
       };
     }
   ).device;
@@ -419,7 +414,7 @@ describe.skipIf(!process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E)(
     }
 
     /** One `Bash` call through the conversation (model-fake's `tool:` script); its result. */
-    async function bash(command: string, background = false) {
+    async function bash(command: string) {
       await postMessage(
         owner,
         orgId,
@@ -427,7 +422,6 @@ describe.skipIf(!process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E)(
         `tool:Bash:${JSON.stringify({
           description: "E2E step",
           command,
-          ...(background && { run_in_background: true }),
         })}`,
       );
       calls += 1;
@@ -576,164 +570,5 @@ describe.skipIf(!process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E)(
       expect(gone.revision).toBe(shown.revision);
       await computer.stop();
     });
-
-    it
-      .skipIf(!process.env.CAPYBARA_TEST_DEVICE_LOCAL_RETIREMENT)
-      .each(["present", "missing"] as const)(
-      "checks a quarantined real managed generation with its durable receipt %s",
-      async (receipt) => {
-        const computer = await Machine.create();
-        const name = `retirement-${receipt}-${randomUUID().slice(0, 6)}`;
-        const id = await computer.login(session, orgId, { name });
-        const devices = `/api/v1/orgs/${orgId}/devices/${id}`;
-        await computer.start(orgId, id, owner);
-        conv = await conversationOn(id);
-
-        const started = await bash("sleep 90", true);
-        expect(started.isError, `${started.content}\n${computer.output}`).toBe(false);
-        const task = await db
-          .selectFrom("background_tasks")
-          .select(["id", "operation_id"])
-          .where("org_id", "=", orgId)
-          .where("conversation_id", "=", conv)
-          .where("device_id", "=", id)
-          .where("launch_state", "=", "acknowledged")
-          .executeTakeFirstOrThrow();
-        if (!task.operation_id) throw new Error("Expected a managed background task");
-        const operationId = task.operation_id;
-        const old = await db
-          .selectFrom("sandbox_operation_intents")
-          .select(["instance_generation", "execution_ref"])
-          .where("org_id", "=", orgId)
-          .where("device_id", "=", id)
-          .where("operation_id", "=", operationId)
-          .executeTakeFirstOrThrow();
-        const localG1 = (await bindingRow(id))?.generation;
-        expect(old.execution_ref?.instanceGeneration).toBe(localG1);
-        const stop = await owner({
-          method: "POST",
-          url: `/api/v1/orgs/${orgId}/conversations/${conv}/background-tasks/${task.id}/stop`,
-        });
-        expect(stop.statusCode, stop.body).toBe(200);
-
-        await mkdir(join(computer.home, "proof-project"));
-        const project = await owner({
-          method: "POST",
-          url: `${devices}/projects`,
-          payload: { name: "proof-project", path: "proof-project" },
-        });
-        expect(project.statusCode, project.body).toBe(201);
-
-        await computer.stop();
-        await computer.invalidateRuntimeAttestation();
-        await computer.start(orgId, id, owner);
-        await waitFor(async () => (await bindingRow(id))?.unattested || undefined);
-        const rebuild = await bash("echo rebuilt");
-        if (rebuild.isError) {
-          const again = await bash("echo rebuilt");
-          expect(again.isError, `${again.content}\n${computer.output}`).toBe(false);
-        }
-        expect((await bindingRow(id))?.generation).not.toBe(localG1);
-        const current = await db
-          .selectFrom("device_instances")
-          .select("created_at")
-          .where("org_id", "=", orgId)
-          .where("device_id", "=", id)
-          .executeTakeFirstOrThrow();
-        expect(String(current.created_at.getTime())).not.toBe(old.instance_generation);
-        const [receiptPath] = await computer.retirementReceipts();
-        if (!receiptPath) throw new Error("The binder did not persist a retirement receipt");
-        expect(JSON.parse(await readFile(receiptPath, "utf8"))).toMatchObject({
-          deviceId: id,
-          generation: localG1,
-          successorGeneration: (await bindingRow(id))?.generation,
-        });
-
-        // Model the old quarantine with the real managed execution ref, only in this test database.
-        // Modern rebuilds already record provider destruction, so remove that one fixture record.
-        const obligation = await db.transaction().execute(async (tx) => {
-          await tx
-            .deleteFrom("device_instance_destructions")
-            .where("device_id", "=", id)
-            .where("provider", "=", "device-local")
-            .where("instance_generation", "=", old.instance_generation)
-            .execute();
-          await tx
-            .updateTable("sandbox_operation_intents")
-            .set({ state: "revoked", revoke_acknowledged: false })
-            .where("org_id", "=", orgId)
-            .where("operation_id", "=", operationId)
-            .execute();
-          const row = await tx
-            .insertInto("device_retirement_obligations")
-            .values({
-              device_id: id,
-              org_id: orgId,
-              provider: "device-local",
-              instance_generation: old.instance_generation,
-              state: "quarantined",
-            })
-            .returning("id")
-            .executeTakeFirstOrThrow();
-          await tx
-            .insertInto("device_retirement_members")
-            .values({ obligation_id: row.id, kind: "revoked-start", ref_id: operationId })
-            .execute();
-          return row;
-        });
-
-        const connectionId = async () =>
-          (
-            await sql<{
-              connection_id: string;
-            }>`SELECT connection_id FROM plugin_device_local.connections
-               WHERE device_id = ${id}`.execute(raw)
-          ).rows[0]?.connection_id;
-        const beforeRestart = await connectionId();
-        await computer.stop();
-        if (receipt === "missing") await rm(receiptPath);
-        await computer.start(orgId, id, owner);
-        await waitFor(async () => {
-          const now = await connectionId();
-          return now && now !== beforeRestart ? now : undefined;
-        });
-        expect((await deviceView(owner, orgId, id)).retirement).toBe("recreateRequired");
-        const checked = await waitFor(async () => {
-          const response = await owner({ method: "POST", url: `${devices}/retirement/check` });
-          expect(response.statusCode, response.body).toBe(200);
-          return (response.json() as { status: string }).status === "busy" ? undefined : response;
-        });
-        expect(checked.json()).toEqual({ status: receipt === "present" ? "clear" : "blocked" });
-        const resolved = await db
-          .selectFrom("device_retirement_obligations")
-          .select(["state", "resolution"])
-          .where("id", "=", obligation.id)
-          .executeTakeFirstOrThrow();
-        expect(resolved).toEqual(
-          receipt === "present"
-            ? { state: "resolved", resolution: "provider-destroyed" }
-            : { state: "quarantined", resolution: null },
-        );
-
-        expect(await deviceView(owner, orgId, id)).toMatchObject({
-          name,
-          retirement: receipt === "present" ? null : "recreateRequired",
-        });
-        const projects = await db
-          .selectFrom("device_projects")
-          .select("name")
-          .where("device_id", "=", id)
-          .execute();
-        expect(projects).toEqual([{ name: "proof-project" }]);
-        const conversation = await db
-          .selectFrom("conversations")
-          .select("device_id")
-          .where("org_id", "=", orgId)
-          .where("id", "=", conv)
-          .executeTakeFirstOrThrow();
-        expect(conversation.device_id).toBe(id);
-        await computer.stop();
-      },
-    );
   },
 );
