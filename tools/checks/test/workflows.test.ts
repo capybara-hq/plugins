@@ -248,6 +248,7 @@ describe("ci.yml", () => {
       'capybara-plugin marketplace --check --base \\"$(git rev-parse HEAD^1)\\"',
     );
     expect(text).toContain("pnpm check:plugin-icons");
+    expect(text).toContain("pnpm check:plugin-descriptions");
     expect(text).toContain("pnpm check:synced-skills");
     expect(text).toContain("pnpm check:skills-frontmatter");
     expect(text).toContain("pnpm lint");

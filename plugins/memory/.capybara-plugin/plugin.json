@@ -10,8 +10,8 @@
   "publisher": "Capybara",
   "icon": "./icon.svg",
   "description": {
-    "en": "Memory for agents: each agent remembers each member across conversations, with an index at run start, memory tools, hybrid search and a memory page",
-    "zh": "智能体记忆：每个智能体跨会话记住每位成员，运行开始时给出记忆索引，提供记忆工具、混合检索和记忆页面"
+    "zh": "让智能体跨对话记住每位成员的偏好与信息，并支持检索管理。",
+    "en": "Let agents remember each member across conversations, with search and a memory page."
   },
   "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/memory#readme"
 }

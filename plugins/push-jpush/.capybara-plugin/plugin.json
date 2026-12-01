@@ -9,8 +9,8 @@
   "publisher": "Capybara",
   "icon": "./icon.svg",
   "description": {
-    "en": "JPush (push-provider@1): push notifications to Android phones in mainland China through JPush and the Huawei, Honor, Xiaomi, OPPO and vivo vendor channels",
-    "zh": "极光推送（push-provider@1）：经极光及华为、荣耀、小米、OPPO、vivo 厂商通道，向中国大陆的 Android 手机发送推送通知"
+    "zh": "通过极光及主流国产厂商通道向中国大陆 Android 手机发送推送通知。",
+    "en": "Send push notifications to Android devices in mainland China via JPush and vendor channels."
   },
   "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/push-jpush#readme",
   "setupGuides": [

@@ -8,6 +8,9 @@
   "version": "0.1.0-rc.13",
   "publisher": "Capybara",
   "icon": "./icon.svg",
-  "description": "MCP connector (connector@1): tools and resources of remote MCP servers over Streamable HTTP",
+  "description": {
+    "zh": "连接远程 MCP 服务，把它的工具和资源交给智能体使用。",
+    "en": "Connect remote MCP servers so agents can use their tools and resources."
+  },
   "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/connector-mcp#readme"
 }

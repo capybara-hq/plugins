@@ -8,6 +8,9 @@
   "version": "0.1.0-rc.10",
   "publisher": "Capybara",
   "icon": "./icon.svg",
-  "description": "Web search and page reading (web-search@1, web-fetch@1) through Jina's search and reader APIs",
+  "description": {
+    "zh": "让智能体搜索网页、读取网页内容（Jina）。",
+    "en": "Let agents search the web and read pages (Jina)."
+  },
   "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/jina#readme"
 }

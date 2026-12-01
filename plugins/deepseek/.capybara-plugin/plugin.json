@@ -9,8 +9,8 @@
   "publisher": "Capybara",
   "icon": "./icon.svg",
   "description": {
-    "en": "Model provider (model-provider@2) for DeepSeek chat models through the Chat Completions API",
-    "zh": "DeepSeek 对话模型（model-provider@2），通过 Chat Completions API 调用"
+    "zh": "接入 DeepSeek 对话模型。",
+    "en": "Use DeepSeek chat models."
   },
   "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/deepseek#readme"
 }

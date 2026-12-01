@@ -8,6 +8,9 @@
   "version": "0.1.0-rc.13",
   "publisher": "Capybara",
   "icon": "./icon.svg",
-  "description": "OpenAPI connector (connector@1): one tool per operation of an OpenAPI 3.0 / 3.1 HTTP API",
+  "description": {
+    "zh": "连接 OpenAPI HTTP 服务，将其接口转为智能体可用的工具。",
+    "en": "Connect OpenAPI HTTP services and turn their operations into tools for agents."
+  },
   "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/connector-openapi#readme"
 }

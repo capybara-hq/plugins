@@ -24,7 +24,7 @@ plugins. Data locations keep their old names (`plugin_<name>` schemas, `/plugin-
 | `tools/ci` | The CI plan for a diff (`tools/ci/src/affected.ts`, run by the `changes` job) |
 | `tools/dev` | `pnpm doctor:env` and `pnpm verify` (same JSON contract as core's) |
 | `tools/worktree` | `pnpm wt:new` / `wt:rm` / `wt:ls`, paired with `.claude/hooks/branch-safety.sh` |
-| `tools/checks` | `check:plugin-icons`, `check:synced-skills`, `check:skills-frontmatter`, and the workflow layout tests |
+| `tools/checks` | `check:plugin-icons`, `check:plugin-descriptions`, `check:synced-skills`, `check:skills-frontmatter`, and the workflow layout tests |
 | `tools/icons` | `pnpm icons:generate`: writes a functional plugin's composed `icon.svg` from the pixel capybara bitmap and one of the seven function glyphs |
 | `.agents/skills/` | Agent-facing skills (`.claude/skills` symlinks here): the author half of core's writing skills, plus `onboarding`, `contributing`, `reviewing-prs`, synced from `capybara-hq/.github` (edit them there and run the sync; `check:synced-skills` rejects in-place edits) |
 
@@ -169,7 +169,7 @@ workers and other tests' child processes run plain Node. This is temporary, unti
   |---|---|---|
   | `ci`: `pnpm lint`, `pnpm typecheck` | full | cheap |
   | `capybara-plugin check` (dependency boundary, extension state, permissions incl. `perm-hooks` / `perm-ui`, plugin pack, tool design, migrations, `plugin-test-imports`, `plugin-release-metadata`); on PRs with `--base "$(git rev-parse HEAD^1)"`, which also fails when the diff edits, deletes or renames an applied migration | full | reads every plugin, seconds |
-  | `check:plugin-icons`, `check:synced-skills`, `check:skills-frontmatter` | full | reads every plugin's icon reference and a few small files |
+  | `check:plugin-icons`, `check:plugin-descriptions`, `check:synced-skills`, `check:skills-frontmatter` | full | reads every plugin's icon reference, manifest description and a few small files |
   | `capybara-plugin marketplace --check`; on PRs with `--base "$(git rev-parse HEAD^1)"`: a plugin's version may only increase, a same version keeps its integrity, and changed entries match their packs | full | packs every public plugin, seconds; the release gate depends on it |
   | `pnpm pack-plugins` (artifact `plugin-packages`), commitlint (PRs) | full | cheap |
   | `test` (vitest; Docker on the runner; live tests skip without their env vars) | by diff | the changed plugins plus every plugin that depends on them (by `plugin.json` dependencies or package.json dependencies, transitively); `.claude/hooks/**` and `.claude/settings.json` run `tools/worktree`, `.agents/**` runs `tools/checks`; 2 shards on a full run, else 1 |

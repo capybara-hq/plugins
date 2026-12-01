@@ -8,6 +8,9 @@
   "version": "0.1.0-rc.12",
   "publisher": "Capybara",
   "icon": "./icon.svg",
-  "description": "Anthropic model provider (model-provider@2) using the official SDK and the native Messages API",
+  "description": {
+    "zh": "接入 Anthropic 的 Claude 模型。",
+    "en": "Use Anthropic's Claude models."
+  },
   "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/anthropic#readme"
 }

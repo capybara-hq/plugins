@@ -4,5 +4,8 @@
   "version": "0.1.0-rc.4",
   "publisher": "Capybara",
   "icon": "./icon.svg",
-  "description": "Reference plugin for embedded apps: a workflow progress board (embed token, SSE over ctx.bus)"
+  "description": {
+    "zh": "示例插件：在界面中嵌入工作流进度看板。",
+    "en": "Example plugin showing an embedded workflow progress board."
+  }
 }

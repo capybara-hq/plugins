@@ -8,7 +8,10 @@
   "version": "0.1.0-rc.18",
   "publisher": "Capybara",
   "icon": "./icon.svg",
-  "description": "Slack (channel@1 bot over Socket Mode with Block Kit cards, identity-source@1 Sign in with Slack, directory@1)",
+  "description": {
+    "zh": "接入 Slack 机器人、网页登录与组织通讯录同步。",
+    "en": "Connect Slack bots, web sign-in, and directory sync."
+  },
   "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/slack#readme",
   "dependencies": [
     {

@@ -8,6 +8,9 @@
   "version": "0.1.0-rc.15",
   "publisher": "Capybara",
   "icon": "./icon.svg",
-  "description": "Todo list tool for agents: plugin__todo__write keeps a per-conversation todo list in PostgreSQL",
+  "description": {
+    "zh": "为智能体提供按对话管理的待办清单工具。",
+    "en": "Give agents a per-conversation todo list tool."
+  },
   "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/todo#readme"
 }

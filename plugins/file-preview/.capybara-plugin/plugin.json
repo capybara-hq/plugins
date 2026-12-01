@@ -9,8 +9,8 @@
   "publisher": "Capybara",
   "icon": "./icon.svg",
   "description": {
-    "en": "Previews code, archives, spreadsheets, documents, PDFs and SVG files in the conversation; entries inside archives are previewed regardless of per-previewer settings",
-    "zh": "在对话中预览代码、压缩包、表格、文档、PDF 和 SVG 文件；压缩包内的条目不受各预览器开关影响，一律可预览"
+    "zh": "在对话中直接预览代码、文档、表格、PDF、SVG 和压缩包。",
+    "en": "Preview code, documents, spreadsheets, PDFs, SVGs, and archives inline in conversations."
   },
   "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/file-preview#readme"
 }
