@@ -6,7 +6,7 @@
     "zh": "Atlassian",
     "en": "Atlassian"
   },
-  "version": "0.1.0-rc.2",
+  "version": "0.1.0-rc.3",
   "publisher": "Capybara",
   "description": {
     "zh": "让智能体以成员本人身份访问 Jira、Confluence 和 Bitbucket。",
