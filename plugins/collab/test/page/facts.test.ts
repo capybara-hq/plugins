@@ -278,6 +278,7 @@ describe("page data of the redesigned screens", () => {
     fake.conversations.set(req.id, [
       {
         id: "conv-work",
+        title: null,
         ownerAccountId: ENGINEER.accountId,
         agentId: "agent-eng",
         state: "running",
