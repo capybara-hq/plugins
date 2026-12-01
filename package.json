@@ -39,7 +39,7 @@
     "@capybara-hq/plugin-model-fake": "0.1.0-rc.97",
     "@capybara-hq/plugin-sdk": "0.1.0-rc.97",
     "@capybara-hq/plugin-tools": "0.1.0-rc.28",
-    "@capybara-hq/testing": "0.1.0-rc.52",
+    "@capybara-hq/testing": "0.1.0-rc.53",
     "@changesets/cli": "^3.0.3",
     "@commitlint/cli": "^21.2.3",
     "@commitlint/config-conventional": "^21.2.3",

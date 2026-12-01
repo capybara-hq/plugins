@@ -1,7 +1,6 @@
+import { randomUUID } from "node:crypto";
 import {
   type ExtensionContext,
-  isDeviceOfflineError,
-  isDeviceRequestNotSent,
   matchesProjectReachAck,
   type ProjectReachAuthority,
   SandboxGoneError,
@@ -11,7 +10,7 @@ import {
   SandboxWorkUnsettledError,
 } from "@capybara-hq/plugin-sdk";
 import { negotiateDeviceProjectReach } from "@capybara-hq/plugin-sdk/device-protocol";
-import type { ReachReply } from "./frames.js";
+import { OP_DEADLINE_MS, type ReachReply } from "./frames.js";
 import { ownerFactsOf } from "./owner-report.js";
 import type { Binding, DeviceLocalStore } from "./store.js";
 
@@ -21,25 +20,23 @@ export const FAILED_REACH_PROOF =
 export function assertReachAvailable(binding: Binding | null): void {
   if (binding?.projectReachProof === "failed")
     throw new SandboxPermissionUnsupportedError(FAILED_REACH_PROOF);
-  if (binding?.projectReachProof === "pending")
-    throw new SandboxWorkUnsettledError(
-      "The device is still confirming the project reach ceiling. If this persists, recreate the instance.",
-    );
 }
 
 /**
- * Reserves the current generation before sending negotiated work. No replica can admit another
- * operation while proof is pending. A lost worker leaves the reservation closed, and only a new
- * binding replaces failed proof. No transaction is held during the device round trip.
+ * Only the first proof for a generation and ceiling needs a reservation. Once verified, each
+ * call still checks its own reply and may fence the generation. The reservation expires at the
+ * relay deadline, so a lost worker cannot hold it forever.
  */
 export function createProjectReachGate(
   store: DeviceLocalStore,
   ctx: Pick<ExtensionContext, "log"> & Partial<Pick<ExtensionContext, "devices">>,
+  now: () => number = Date.now,
 ) {
   return async function admit<T>(
     handle: { id: string; generation: string },
     requested: ProjectReachAuthority | undefined,
     send: (authority?: ProjectReachAuthority, reply?: ReachReply) => Promise<T>,
+    deadlineMs = OP_DEADLINE_MS,
   ): Promise<T> {
     const { id, generation } = handle;
     if (!requested) {
@@ -53,7 +50,10 @@ export function createProjectReachGate(
       throw new SandboxScopeDeniedError(
         "Project reach belongs to another instance generation; refresh the device binding",
       );
-    const authority = await store.change(id, ({ binding, connection }) => {
+
+    const admission = await store.change<
+      { authority: ProjectReachAuthority; holder: string | null } | undefined
+    >(id, ({ binding, connection }) => {
       if (
         binding?.generation !== generation ||
         binding.unattested ||
@@ -73,34 +73,60 @@ export function createProjectReachGate(
       if (decision.kind === "unavailable")
         throw new SandboxPermissionUnsupportedError(decision.reason);
       if (decision.kind === "owner") return { result: undefined };
+
+      const { authority } = decision;
+      const previous = binding.projectReachChecks?.[authority.ceiling];
+      if (previous === "verified") return { result: { authority, holder: null } };
+      const startedAt = now();
+      if (previous && previous.expiresAt > startedAt)
+        throw new SandboxWorkUnsettledError(
+          "The device is still confirming this project reach ceiling. Retry after the current operation.",
+        );
+      const holder = randomUUID();
       return {
-        result: decision.authority,
-        binding: { ...binding, projectReachProof: "pending" },
+        result: { authority, holder },
+        binding: {
+          ...binding,
+          projectReachChecks: {
+            ...binding.projectReachChecks,
+            [authority.ceiling]: { holder, expiresAt: startedAt + Math.ceil(deadlineMs) },
+          },
+        },
       };
     });
-    if (!authority) return send();
+    if (!admission) return send();
+    const { authority, holder } = admission;
+    const { ceiling } = authority;
 
-    let verified = false;
-    let refused = false;
+    let proof: "verified" | "failed" | undefined;
     const reply: ReachReply = (echoed) => {
-      refused = echoed === null;
-      verified = echoed !== null && matchesProjectReachAck(authority, echoed);
-      if (!refused && !verified) throw new SandboxOperationOutcomeUnknownError(FAILED_REACH_PROOF);
+      proof = matchesProjectReachAck(authority, echoed) ? "verified" : "failed";
     };
-
-    const settle = async (failure: boolean) => {
+    const settle = async () => {
+      if (!holder && !proof) return;
       const changed = await store.change(id, ({ binding }) => {
-        if (binding?.generation !== generation || binding.projectReachProof !== "pending")
+        if (binding?.generation !== generation || binding.projectReachProof === "failed")
           return { result: false };
-        const { projectReachProof: _pending, ...kept } = binding;
-        return {
-          result: failure || (verified && binding.verifiedProjectReach !== authority.ceiling),
-          binding: {
-            ...kept,
-            ...(failure && { projectReachProof: "failed" as const }),
-            ...(verified && { verifiedProjectReach: authority.ceiling }),
-          },
-        };
+
+        const checks = { ...binding.projectReachChecks };
+        if (proof === "failed")
+          return {
+            result: true,
+            binding: { ...binding, projectReachProof: "failed" as const },
+          };
+        const current = checks[ceiling];
+        if (holder && (typeof current !== "object" || current.holder !== holder))
+          return { result: false };
+        if (proof === "verified") {
+          if (!holder && binding.verifiedProjectReach === ceiling) return { result: false };
+          checks[ceiling] = "verified";
+          return {
+            result: binding.verifiedProjectReach !== ceiling,
+            binding: { ...binding, projectReachChecks: checks, verifiedProjectReach: ceiling },
+          };
+        }
+        delete checks[ceiling];
+        return { result: false, binding: { ...binding, projectReachChecks: checks } };
       });
       if (changed && ctx.devices) {
         try {
@@ -114,19 +140,19 @@ export function createProjectReachGate(
       }
     };
 
-    let result: T;
     try {
-      result = await send(authority, reply);
+      const result = await send(authority, reply);
+      if (proof !== "verified") {
+        proof = "failed";
+        throw new SandboxOperationOutcomeUnknownError(FAILED_REACH_PROOF);
+      }
+      return result;
     } catch (error) {
-      const failure =
-        !verified && !refused && !isDeviceRequestNotSent(error) && !isDeviceOfflineError(error);
-      await settle(failure);
-      if (failure)
+      if (proof === "failed" && !(error instanceof SandboxOperationOutcomeUnknownError))
         throw new SandboxOperationOutcomeUnknownError(FAILED_REACH_PROOF, { cause: error });
       throw error;
+    } finally {
+      await settle();
     }
-    await settle(!verified);
-    if (!verified) throw new SandboxOperationOutcomeUnknownError(FAILED_REACH_PROOF);
-    return result;
   };
 }

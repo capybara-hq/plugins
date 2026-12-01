@@ -405,8 +405,61 @@ describe("the PG store (the plugin's migrated schema)", () => {
       },
     }));
     await first.installBinding(h.id, h.generation, row.bindingId, installed(h.generation, 1), via);
-    const gate = createProjectReachGate(first, fakeLog());
-    const anotherGate = createProjectReachGate(second, fakeLog());
+    let now = 1_000;
+    const gate = createProjectReachGate(first, fakeLog(), () => now);
+    const anotherGate = createProjectReachGate(second, fakeLog(), () => now);
+    const paths = { ceiling: "paths", instanceGeneration: h.generation } as const;
+    let startedDone!: () => void;
+    const started = new Promise<void>((resolve) => {
+      startedDone = resolve;
+    });
+    let disconnectedDone!: () => void;
+    const disconnected = new Promise<void>((resolve) => {
+      disconnectedDone = resolve;
+    });
+    const abandoned = gate(
+      h,
+      paths,
+      async () => {
+        startedDone();
+        await disconnected;
+        throw new Error("the old holder lost the relay");
+      },
+      10,
+    );
+    const lost = expect(abandoned).rejects.toThrow("old holder lost the relay");
+    let takeoverStartedDone!: () => void;
+    const takeoverStarted = new Promise<void>((resolve) => {
+      takeoverStartedDone = resolve;
+    });
+    let takeoverReplyDone!: () => void;
+    const takeoverReply = new Promise<void>((resolve) => {
+      takeoverReplyDone = resolve;
+    });
+    try {
+      await started;
+      await expect(anotherGate(h, paths, async () => "sent")).rejects.toThrow("still confirming");
+      await expect(anotherGate(h, undefined, async () => "status")).resolves.toBe("status");
+      now = 1_010;
+      const takeover = anotherGate(h, paths, async (authority, reply) => {
+        takeoverStartedDone();
+        await takeoverReply;
+        reply?.(authority);
+        return "verified";
+      });
+      const verified = expect(takeover).resolves.toBe("verified");
+      await takeoverStarted;
+      disconnectedDone();
+      await lost;
+      // A late rejection from the previous holder cannot release the successor's reservation.
+      await expect(gate(h, paths, async () => "sent")).rejects.toThrow("still confirming");
+      takeoverReplyDone();
+      await verified;
+      expect((await first.binding(h.id))?.projectReachChecks).toEqual({ paths: "verified" });
+    } finally {
+      disconnectedDone();
+      takeoverReplyDone();
+    }
     const authority = { ceiling: "workspace", instanceGeneration: h.generation } as const;
     let reserved!: () => void;
     const admitted = new Promise<void>((resolve) => {

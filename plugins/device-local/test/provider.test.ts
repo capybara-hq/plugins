@@ -2,6 +2,7 @@ import {
   DeviceOfflineError,
   type DeviceProjectReach,
   DeviceRequestNotSentError,
+  DialInAnswerTimeoutError,
   FileSystemGoneError,
   isDeviceOfflineError,
   isDeviceRequestNotSent,
@@ -1183,6 +1184,88 @@ describe("negotiated project reach", () => {
       expect(args.scope).toMatchObject({ projectReach: authority });
   });
 
+  it.each(["error", "unsettled", "gone", "fs_gone", "invalid"] as const)(
+    "a typed %s reply clears the first-proof reservation",
+    async (kind) => {
+      const s = setup();
+      const h = await created(s);
+      await advertiseReach(s, h, ["projectReach"]);
+      const projectReach = { ceiling: "workspace", instanceGeneration: h.generation } as const;
+      const op = await s.provider.operation?.(h, scopeOf({ projectReach }), signal());
+      const args = { command: "true", timeoutMs: 100, maxOutputBytes: 20, signal: signal() };
+      s.dial.state.answer = () => ({ ok: false, error: { kind, message: "device failure" } });
+      await expect(op?.exec(args)).rejects.toThrow("device failure");
+      s.dial.state.answer = () => ({ ok: true, result: EXEC_RESULT, projectReach });
+      await expect(op?.exec(args)).resolves.toEqual(EXEC_RESULT);
+    },
+  );
+
+  it.each(["abort", "deadline"] as const)(
+    "a mid-flight %s leaves only that call's outcome unknown",
+    async (interruption) => {
+      const s = setup();
+      const h = await created(s);
+      await advertiseReach(s, h, ["projectReach"]);
+      const projectReach = { ceiling: "workspace", instanceGeneration: h.generation } as const;
+      const op = await s.provider.operation?.(h, scopeOf({ projectReach }), signal());
+      const controller = new AbortController();
+      const args = {
+        command: "true",
+        timeoutMs: 100,
+        maxOutputBytes: 20,
+        signal: controller.signal,
+      };
+      s.dial.state.answer = ({ signal: onWire }) => {
+        if (interruption === "deadline") throw new DialInAnswerTimeoutError(100);
+        const reply = new Promise((_resolve, reject) => {
+          onWire?.addEventListener("abort", () => reject(onWire.reason), { once: true });
+        });
+        controller.abort(new Error("person stopped the command"));
+        return reply;
+      };
+      await expect(op?.exec(args)).rejects.toSatisfy(isSandboxOperationOutcomeUnknownError);
+      s.dial.state.answer = () => ({ ok: true, result: EXEC_RESULT, projectReach });
+      await expect(op?.exec({ ...args, signal: signal() })).resolves.toEqual(EXEC_RESULT);
+    },
+  );
+
+  it("admits concurrent calls for a verified ceiling and fences a malformed answer", async () => {
+    const s = setup();
+    const h = await created(s);
+    await advertiseReach(s, h, ["projectReach"]);
+    const projectReach = { ceiling: "workspace", instanceGeneration: h.generation } as const;
+    const op = await s.provider.operation?.(h, scopeOf({ projectReach }), signal());
+    const args = { command: "true", timeoutMs: 100, maxOutputBytes: 20, signal: signal() };
+    const success = { ok: true, result: EXEC_RESULT, projectReach };
+    s.dial.state.answer = () => success;
+    await op?.exec(args);
+    let markSent!: () => void;
+    const sent = new Promise<void>((resolve) => {
+      markSent = resolve;
+    });
+    let finish!: (answer: Answer) => void;
+    const answer = new Promise<Answer>((resolve) => {
+      finish = resolve;
+    });
+    s.dial.state.answer = () => {
+      markSent();
+      return answer;
+    };
+    const slow = op?.exec(args);
+    await sent;
+    try {
+      s.dial.state.answer = () => success;
+      await expect(op?.exec(args)).resolves.toEqual(EXEC_RESULT);
+      s.dial.state.answer = () => ({ ok: true, result: { bad: "result" }, projectReach });
+      await expect(op?.exec(args)).rejects.toSatisfy(isSandboxOperationOutcomeUnknownError);
+      await expect(op?.exec(args)).rejects.toSatisfy(isSandboxPermissionUnsupportedError);
+    } finally {
+      finish(success);
+      await slow;
+    }
+    await expect(op?.exec(args)).rejects.toSatisfy(isSandboxPermissionUnsupportedError);
+  });
+
   it.each(["missing", "wrong-generation", "wrong-ceiling", "matching"] as const)(
     "requires a %s success acknowledgment before admitting another operation",
     async (reply) => {
@@ -1196,7 +1279,7 @@ describe("negotiated project reach", () => {
       );
       const scope = scopeOf({ projectReach: authority });
       const first = await s.provider.operation?.(h, scope, signal());
-      const alreadyOpened = await second.operation?.(h, scopeOf(), signal());
+      const alreadyOpened = await second.operation?.(h, scope, signal());
       const args = { command: "true", timeoutMs: 100, maxOutputBytes: 20, signal: signal() };
       let markSent!: () => void;
       const sent = new Promise<void>((resolve) => {

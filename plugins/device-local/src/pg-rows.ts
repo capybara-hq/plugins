@@ -94,6 +94,27 @@ function tokenOf(v: unknown): number | undefined {
   return Number.isSafeInteger(t) && t >= 0 ? t : undefined;
 }
 
+function reachChecksOf(raw: unknown): NonNullable<Binding["projectReachChecks"]> {
+  const checks: NonNullable<Binding["projectReachChecks"]> = {};
+  const value = json(raw);
+  if (typeof value !== "object" || value === null) return checks;
+  for (const ceiling of ["workspace", "paths"] as const) {
+    const check = (value as Record<string, unknown>)[ceiling];
+    if (check === "verified") checks[ceiling] = check;
+    else if (
+      typeof check === "object" &&
+      check !== null &&
+      "holder" in check &&
+      typeof check.holder === "string" &&
+      "expiresAt" in check &&
+      typeof check.expiresAt === "number" &&
+      Number.isSafeInteger(check.expiresAt)
+    )
+      checks[ceiling] = { holder: check.holder, expiresAt: check.expiresAt };
+  }
+  return checks;
+}
+
 function bindingOf(r: Row | undefined): Binding | null {
   if (!r) return null;
   const installed = r.status === "installed" ? installedOf(r) : undefined;
@@ -115,7 +136,11 @@ function bindingOf(r: Row | undefined): Binding | null {
     ...(installed && r.unattested === true && { unattested: true as const }),
     ...(limits && { limits }),
     ...(fenceToken !== undefined && { fenceToken }),
-    ...(proof === "pending" || proof === "failed" ? { projectReachProof: proof } : {}),
+    ...(proof === "failed" && { projectReachProof: proof }),
+    ...(proofIsCurrent &&
+      r.project_reach_checks != null && {
+        projectReachChecks: reachChecksOf(r.project_reach_checks),
+      }),
     ...(reach === "workspace" || reach === "paths" || reach === "machine"
       ? { verifiedProjectReach: reach }
       : {}),
@@ -230,7 +255,9 @@ async function writeBinding(db: Db, b: Binding): Promise<void> {
     unattested: b.unattested === true,
     limits: b.limits === undefined ? null : JSON.stringify(b.limits),
     fence_token: b.fenceToken ?? null,
-    project_reach_generation: b.projectReachProof || b.verifiedProjectReach ? b.generation : null,
+    project_reach_generation:
+      b.projectReachProof || b.projectReachChecks || b.verifiedProjectReach ? b.generation : null,
+    project_reach_checks: b.projectReachChecks ? JSON.stringify(b.projectReachChecks) : null,
     project_reach_proof: b.projectReachProof ?? null,
     verified_project_reach: b.verifiedProjectReach ?? null,
     updated_at: sql`now()`,

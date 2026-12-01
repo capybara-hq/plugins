@@ -85,10 +85,13 @@ generation under another runtime identity is refused (`local.invalid_hello`,
   boundary. With a narrower ceiling, a program that lacks the feature can serve work if its
   owner's reported reach is already within the ceiling. Otherwise it must be upgraded.
   The binding records the last verified ceiling and the report shows it alongside the owner's
-  reach. An unconfirmed operation blocks further admissions on all replicas while its proof is
-  pending. A missing or mismatched acknowledgment fences the generation, changes its report
-  revision, and appears as unavailable permission support. Reconnection and owner changes leave
-  the fence in place. Stopping and revoking existing work remain available.
+  reach. On all replicas, the first request for a generation and ceiling reserves that pair until
+  the reply or the reservation's deadline. Once verified, requests for the same pair can run
+  concurrently, and each successful reply must still echo the exact authority. A missing or
+  mismatched proof on success, or a malformed reply, fences the generation, changes its report
+  revision, and appears as unavailable permission support. A typed device failure, abort or
+  timeout releases the reservation. Reconnection and owner changes leave the fence in place.
+  Stopping and revoking existing work remain available.
 - **Shared project directories.** The machine's policy summary (hello and `policy` event) may carry
   `sharedProjectRoots`: this connection's project directories another connection on the same
   computer also uses, only those the owner listed in this connection's `projectPaths`, never naming

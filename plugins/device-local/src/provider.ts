@@ -238,13 +238,17 @@ export function createDeviceLocalProvider(
     opts: Parameters<typeof call>[3],
   ) => {
     const { projectReach: requestedReach, ...scoped } = scope;
-    return admit(h, requestedReach, (projectReach, reachReply) =>
-      call(
-        h.id,
-        op,
-        { ...args, scope: { ...scoped, ...(projectReach && { projectReach }) } },
-        { ...opts, reachReply },
-      ),
+    return admit(
+      h,
+      requestedReach,
+      (projectReach, reachReply) =>
+        call(
+          h.id,
+          op,
+          { ...args, scope: { ...scoped, ...(projectReach && { projectReach }) } },
+          { ...opts, reachReply },
+        ),
+      opts.deadlineMs,
     );
   };
   const checkAdmission = (h: SandboxHandle) => {
@@ -626,40 +630,41 @@ export function createDeviceLocalProvider(
         ...(loopback && { loopbackPorts: [...(o?.loopbackPorts ?? [])] }),
       };
       const ensure = (body: Extract<Parameters<typeof serviceCall>[2], { op: "service.ensure" }>) =>
-        admit(l, o?.projectReach, (projectReach, reachReply) =>
-          serviceCall(
-            ctx.dialIn,
-            l.id,
-            { ...body, ...(projectReach && { projectReach }) },
-            { deadlineMs: SERVICE_OP_DEADLINE_MS, signal, reachReply },
-          ),
+        admit(
+          l,
+          o?.projectReach,
+          (projectReach, reachReply) =>
+            serviceCall(
+              ctx.dialIn,
+              l.id,
+              { ...body, ...(projectReach && { projectReach }) },
+              { deadlineMs: SERVICE_OP_DEADLINE_MS, signal, reachReply },
+              statusOf,
+            ),
+          SERVICE_OP_DEADLINE_MS,
         );
       // ifRunning finds a running service by its name: nothing to start, so no files and no retry.
       if (o?.ifRunning)
-        return statusOf(
-          await ensure({
-            op: "service.ensure",
-            spec: { name: spec.name },
-            network,
-            ifRunning: true,
-          }),
-        );
+        return await ensure({
+          op: "service.ensure",
+          spec: { name: spec.name },
+          network,
+          ifRunning: true,
+        });
       const filesDigest = deviceServiceFilesDigest(spec.files);
-      const send = async (files?: Record<string, string>) =>
-        statusOf(
-          await ensure({
-            op: "service.ensure",
-            network,
-            spec: {
-              name: spec.name,
-              entry: spec.entry,
-              args: spec.args,
-              ...(files && { files }),
-              ...(spec.env && { env: spec.env }),
-            },
-            filesDigest,
-          }),
-        );
+      const send = (files?: Record<string, string>) =>
+        ensure({
+          op: "service.ensure",
+          network,
+          spec: {
+            name: spec.name,
+            entry: spec.entry,
+            args: spec.args,
+            ...(files && { files }),
+            ...(spec.env && { env: spec.env }),
+          },
+          filesDigest,
+        });
       // The digest goes first, so a machine that holds these files starts without them crossing
       // the relay (`files_needed` asks for them); an older machine, which does not know the digest
       // and answers `invalid`, gets the files once.
