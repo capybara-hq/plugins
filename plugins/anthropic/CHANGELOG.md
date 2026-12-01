@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-anthropic
 
+## 0.1.0-rc.13
+
+### Patch Changes
+
+- 97a244a: Rewrite plugin manifest descriptions as admin-facing localized `{ zh, en }` text without developer contract names or implementation details.
+
 ## 0.1.0-rc.12
 
 ### Patch Changes

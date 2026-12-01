@@ -319,7 +319,7 @@ const title = { zh: "待办", en: "Todos" };
 
 export default defineExtension({
   name: "todo",
-  version: "0.1.0-rc.15",
+  version: "0.1.0-rc.16",
   sdk: "^0.1.0-rc.0",
   provides: [],
   migrations: "../migrations",

@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-ark
 
+## 0.1.0-rc.16
+
+### Patch Changes
+
+- 97a244a: Rewrite plugin manifest descriptions as admin-facing localized `{ zh, en }` text without developer contract names or implementation details.
+
 ## 0.1.0-rc.15
 
 ### Patch Changes
