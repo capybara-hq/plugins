@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-slack
 
+## 0.1.0-rc.20
+
+### Patch Changes
+
+- aaa1c37: Rename the `/env` slash command to `/device` to match the kernel's device command. Existing Slack apps need to update their App Manifest to replace `/env` with `/device`.
+
 ## 0.1.0-rc.19
 
 ### Patch Changes
