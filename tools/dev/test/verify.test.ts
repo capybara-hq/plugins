@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Plan, Workspace } from "@capybara-hq/ci/affected";
@@ -9,6 +9,7 @@ import {
   baseChecks,
   changedFiles,
   changesetWarning,
+  cleanStaleTsBuildInfo,
   fastSteps,
   safePlan,
   tryChangedFiles,
@@ -209,5 +210,68 @@ describe("tryChangedFiles / safePlan", () => {
     });
     expect(plan.all).toBe(true);
     expect(plan.reason).toBe("could not compute the plan: boom");
+  });
+});
+
+describe("cleanStaleTsBuildInfo", () => {
+  let dir = "";
+  afterEach(() => {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+    dir = "";
+  });
+
+  function setupWorkspace(): string {
+    dir = realpathSync(mkdtempSync(join(tmpdir(), "cap-verify-buildinfo-")));
+    writeFileSync(join(dir, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+    writeFileSync(join(dir, "pnpm-workspace.yaml"), "packages:\n  - plugins/*\n");
+    return dir;
+  }
+
+  function touch(root: string, rel: string) {
+    const full = join(root, rel);
+    mkdirSync(join(full, ".."), { recursive: true });
+    writeFileSync(full, "{}");
+    return full;
+  }
+
+  it("removes stale tsbuildinfo files on first run, preserves them when unchanged, and cleans again on lockfile or workspace change", () => {
+    const root = setupWorkspace();
+    const collab = touch(root, "plugins/collab/test/tsconfig.tsbuildinfo");
+    const distInfo = touch(root, "plugins/todo/dist/tsconfig.tsbuildinfo");
+    const depInfo = touch(root, "node_modules/pkg/tsconfig.tsbuildinfo");
+
+    const first = cleanStaleTsBuildInfo(root);
+    expect(first).toEqual({
+      cleaned: true,
+      removed: [
+        "plugins/collab/test/tsconfig.tsbuildinfo",
+        "plugins/todo/dist/tsconfig.tsbuildinfo",
+      ],
+    });
+    expect(existsSync(collab)).toBe(false);
+    expect(existsSync(distInfo)).toBe(false);
+    expect(existsSync(depInfo)).toBe(true);
+
+    const rebuilt = touch(root, "plugins/collab/test/tsconfig.tsbuildinfo");
+    const second = cleanStaleTsBuildInfo(root);
+    expect(second).toEqual({ cleaned: false, removed: [] });
+    expect(existsSync(rebuilt)).toBe(true);
+
+    writeFileSync(join(root, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n# bumped\n");
+    const afterLockBump = cleanStaleTsBuildInfo(root);
+    expect(afterLockBump).toEqual({
+      cleaned: true,
+      removed: ["plugins/collab/test/tsconfig.tsbuildinfo"],
+    });
+    expect(existsSync(rebuilt)).toBe(false);
+
+    const rebuiltAgain = touch(root, "plugins/collab/test/tsconfig.tsbuildinfo");
+    writeFileSync(join(root, "pnpm-workspace.yaml"), "packages:\n  - plugins/*\n  - tools/*\n");
+    const afterWorkspaceChange = cleanStaleTsBuildInfo(root);
+    expect(afterWorkspaceChange).toEqual({
+      cleaned: true,
+      removed: ["plugins/collab/test/tsconfig.tsbuildinfo"],
+    });
+    expect(existsSync(rebuiltAgain)).toBe(false);
   });
 });
