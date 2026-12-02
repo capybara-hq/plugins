@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-device-local
 
+## 0.1.0-rc.18
+
+### Patch Changes
+
+- 86d3a45: Forward negotiated project reach ceilings and require the device to acknowledge the exact ceiling and generation before admitting more work.
+
 ## 0.1.0-rc.17
 
 ### Patch Changes
