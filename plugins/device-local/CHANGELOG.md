@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-device-local
 
+## 0.1.0-rc.19
+
+### Patch Changes
+
+- d4c1961: Fence a negotiated device generation when its response frame is malformed.
+
 ## 0.1.0-rc.18
 
 ### Patch Changes
