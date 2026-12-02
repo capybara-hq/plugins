@@ -16,6 +16,7 @@ import {
   fakeLog,
   LIMITS,
   memoryStore,
+  OWNER_CEILING,
   ROOTS,
   rejection,
   SUPPORT,
@@ -442,6 +443,75 @@ describe("device-local services", () => {
       hosts: ["example.com"],
       loopbackPorts: [],
     });
+  });
+
+  it("checks the reach proof for file retries and an already-running service", async () => {
+    const { m, dial, provider, store, connections } = setup();
+    helloWith(connections, ["projectReach"]);
+    await store.commitBinding(
+      {
+        deviceId: DEVICE,
+        instanceId: DEVICE,
+        generation: HANDLE.generation,
+        bindingId: "b-1",
+        previousGeneration: null,
+        status: "awaiting-device",
+      },
+      null,
+    );
+    await store.installBinding(
+      DEVICE,
+      HANDLE.generation,
+      "b-1",
+      {
+        ownerCeiling: OWNER_CEILING,
+        permissionSupport: SUPPORT,
+        runtimeIdentity: {
+          runtimeHash: "a".repeat(64),
+          helperHash: "b".repeat(64),
+          imageFingerprint: "c".repeat(64),
+          instanceGeneration: HANDLE.generation,
+        },
+      },
+      { machineId: "machine-1", connectionId: "connection-1" },
+    );
+    const projectReach = { ceiling: "workspace", instanceGeneration: HANDLE.generation } as const;
+    dial.state.answer = ({ body }) => {
+      const answer = m.answer(body as Body);
+      return answer.ok ? { ...answer, projectReach } : answer;
+    };
+    await expect(
+      provider.ensureService?.(HANDLE, SPEC, signal(), { projectReach }),
+    ).resolves.toMatchObject({ state: "running" });
+    expect(m.requests).toHaveLength(2);
+    for (const request of m.requests) expect(request.projectReach).toEqual(projectReach);
+
+    dial.state.answer = ({ body }) => m.answer(body as Body);
+    await expect(
+      provider.ensureService?.(HANDLE, SPEC, signal(), { ifRunning: true, projectReach }),
+    ).rejects.toThrow("did not confirm");
+    expect(m.requests.at(-1)).toMatchObject({ ifRunning: true, projectReach });
+    const sent = m.requests.length;
+    await expect(
+      provider.serviceRequest?.(HANDLE, SPEC.name, new Uint8Array(), {
+        signal: signal(),
+        timeoutMs: 100,
+      }),
+    ).rejects.toThrow("did not confirm");
+    await expect(
+      provider.serviceRequest?.(
+        { ...HANDLE, generation: "0" } as LocalDeviceHandle,
+        SPEC.name,
+        new Uint8Array(),
+        {
+          signal: signal(),
+          timeoutMs: 100,
+        },
+      ),
+    ).rejects.toThrow("no longer holds this instance generation");
+    expect(m.requests).toHaveLength(sent);
+    await provider.stopService?.(HANDLE, SPEC.name, signal());
+    expect(m.requests.at(-1)).toMatchObject({ op: "service.stop" });
   });
 
   it("omits loopbackPorts for a machine without the feature", async () => {

@@ -22,7 +22,8 @@ import {
 import { sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { pgRows, revisionOf, storeOver } from "../src/index.js";
-import { LIMITS, OWNER_CEILING, ROOTS, SUPPORT } from "./fakes.js";
+import { createProjectReachGate } from "../src/project-reach.js";
+import { fakeLog, LIMITS, OWNER_CEILING, ROOTS, SUPPORT } from "./fakes.js";
 
 /**
  * device-local in one in-process kernel (api, worker and gateway roles): a fake machine speaking
@@ -375,6 +376,149 @@ describe("the PG store (the plugin's migrated schema)", () => {
 
     await store.forget("pg-dev");
     expect(await store.state("pg-dev")).toEqual({ connection: null, binding: null });
+  });
+
+  it("fences admissions in another PG-backed provider and keeps the fence through rebind", async () => {
+    const first = storeOver(pgRows(raw.withSchema("plugin_device_local")));
+    const second = storeOver(pgRows(raw.withSchema("plugin_device_local")));
+    const row = { ...binding("300", null), deviceId: "pg-reach", instanceId: "pg-reach" };
+    const h = { id: row.deviceId, generation: row.generation };
+    const via = { machineId: "reach-machine", connectionId: "first" };
+    await first.commitBinding(row, null);
+    await first.change(h.id, () => ({
+      result: undefined,
+      connection: {
+        ...via,
+        deviceId: h.id,
+        orgId: null,
+        machineEpoch: 1,
+        mode: "os",
+        roots: ROOTS,
+        home: null,
+        sessionIsolation: false,
+        features: ["projectReach"],
+        permissionSupport: SUPPORT,
+        ownerReport: null,
+        sharedProjectRoots: [],
+        instanceGeneration: h.generation,
+        runtimeIdentity: null,
+      },
+    }));
+    await first.installBinding(h.id, h.generation, row.bindingId, installed(h.generation, 1), via);
+    let now = 1_000;
+    const gate = createProjectReachGate(first, fakeLog(), () => now);
+    const anotherGate = createProjectReachGate(second, fakeLog(), () => now);
+    const paths = { ceiling: "paths", instanceGeneration: h.generation } as const;
+    let startedDone!: () => void;
+    const started = new Promise<void>((resolve) => {
+      startedDone = resolve;
+    });
+    let disconnectedDone!: () => void;
+    const disconnected = new Promise<void>((resolve) => {
+      disconnectedDone = resolve;
+    });
+    const abandoned = gate(
+      h,
+      paths,
+      async () => {
+        startedDone();
+        await disconnected;
+        throw new Error("the old holder lost the relay");
+      },
+      10,
+    );
+    const lost = expect(abandoned).rejects.toThrow("old holder lost the relay");
+    let takeoverStartedDone!: () => void;
+    const takeoverStarted = new Promise<void>((resolve) => {
+      takeoverStartedDone = resolve;
+    });
+    let takeoverReplyDone!: () => void;
+    const takeoverReply = new Promise<void>((resolve) => {
+      takeoverReplyDone = resolve;
+    });
+    try {
+      await started;
+      await expect(anotherGate(h, paths, async () => "sent")).rejects.toThrow("still confirming");
+      await expect(anotherGate(h, undefined, async () => "status")).resolves.toBe("status");
+      now = 1_010;
+      const takeover = anotherGate(h, paths, async (authority, reply) => {
+        takeoverStartedDone();
+        await takeoverReply;
+        reply?.(authority);
+        return "verified";
+      });
+      const verified = expect(takeover).resolves.toBe("verified");
+      await takeoverStarted;
+      disconnectedDone();
+      await lost;
+      // A late rejection from the previous holder cannot release the successor's reservation.
+      await expect(gate(h, paths, async () => "sent")).rejects.toThrow("still confirming");
+      takeoverReplyDone();
+      await verified;
+      expect((await first.binding(h.id))?.projectReachChecks).toEqual({ paths: "verified" });
+    } finally {
+      disconnectedDone();
+      takeoverReplyDone();
+    }
+    const authority = { ceiling: "workspace", instanceGeneration: h.generation } as const;
+    let reserved!: () => void;
+    const admitted = new Promise<void>((resolve) => {
+      reserved = resolve;
+    });
+    let sendReply!: () => void;
+    const respond = new Promise<void>((resolve) => {
+      sendReply = resolve;
+    });
+    const relay = gate(h, authority, async (_authority, reply) => {
+      reserved();
+      await respond;
+      reply?.(undefined);
+    });
+    const rejected = expect(relay).rejects.toThrow("did not confirm");
+    try {
+      await admitted;
+      await expect(anotherGate(h, authority, async () => "sent")).rejects.toThrow(
+        "still confirming",
+      );
+    } finally {
+      sendReply();
+    }
+    await rejected;
+    expect(await second.binding(h.id)).toMatchObject({ projectReachProof: "failed" });
+
+    const reconnected = { ...via, connectionId: "second" };
+    await second.change(h.id, ({ connection }) => ({
+      result: undefined,
+      ...(connection && { connection: { ...connection, ...reconnected } }),
+    }));
+    await second.installBinding(
+      h.id,
+      h.generation,
+      row.bindingId,
+      installed(h.generation, 2),
+      reconnected,
+    );
+    await expect(anotherGate(h, undefined, async () => "sent")).rejects.toThrow("did not confirm");
+    // A rolling replica on the old version can advance the binding without knowing the proof
+    // columns. The prior generation's proof must not become evidence for its replacement.
+    const next = { ...row, generation: "301", bindingId: "b-301", previousGeneration: "300" };
+    await sql`UPDATE plugin_device_local.bindings
+      SET generation = ${next.generation}, binding_id = ${next.bindingId},
+          previous_generation = ${next.previousGeneration}, status = 'awaiting-device',
+          runtime_identity = NULL, permission_support = NULL, owner_ceiling = NULL
+      WHERE device_id = ${h.id}`.execute(raw);
+    expect((await second.binding(h.id))?.projectReachProof).toBeUndefined();
+    await second.installBinding(
+      h.id,
+      next.generation,
+      next.bindingId,
+      installed(next.generation, 3),
+      reconnected,
+    );
+    await expect(
+      anotherGate({ ...h, generation: "301" }, undefined, async () => "sent"),
+    ).resolves.toBe("sent");
+    await first.forget(h.id);
   });
 
   it("stores the generation's limits and fence token, refusing a stale update atomically", async () => {

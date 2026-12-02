@@ -14,6 +14,7 @@ import {
   parseSandboxPermissionSupport,
 } from "@capybara-hq/plugin-sdk/device-protocol";
 import { type OwnerFacts, ownerFactsOf } from "./owner-report.js";
+import { FAILED_REACH_PROOF } from "./project-reach.js";
 import type { Binding, Connection, DeviceLocalStore } from "./store.js";
 
 /** Support that admits nothing, naming why (the kernel shows the reason). */
@@ -96,6 +97,7 @@ function revisionFacts(c: Connection | null, b: Binding | null) {
       generation: b.generation,
       status: b.status,
       unattested: b.unattested === true,
+      ...(b.projectReachProof === "failed" && { projectReachFailed: true }),
       runtime: b.installed && {
         runtimeHash: b.installed.runtimeIdentity.runtimeHash,
         helperHash: b.installed.runtimeIdentity.helperHash,
@@ -327,12 +329,24 @@ export function deviceReportOf(c: Connection | null, b: Binding | null): DeviceR
       reset: false,
     };
   const owner = ownerFactsOf(c.ownerReport);
+  const limits = limitsOf(c, owner);
+  if (b?.verifiedProjectReach && b.projectReachProof !== "failed" && !b.unattested)
+    limits.push({
+      label: { en: "Last verified project reach ceiling", zh: "上次验证的项目范围上限" },
+      value: REACH_VALUE[b.verifiedProjectReach],
+    });
   return {
     revision,
-    description: describe(c, owner),
+    description:
+      b?.projectReachProof === "failed"
+        ? {
+            en: FAILED_REACH_PROOF,
+            zh: "设备未确认项目范围上限。请升级设备程序并重新创建设备实例。",
+          }
+        : describe(c, owner),
     // the base of an auto-mode project's relative path on the owner's own system (OS mode)
     home: c.mode === "os" ? c.home : null,
-    limits: limitsOf(c, owner),
+    limits,
     // the files are the machine owner's directory: the provider never resets them
     reset: false,
     changeHint: localChangeHint(c.deviceId),
@@ -364,6 +378,8 @@ export function supportOf(
     return closedSupport("The instance's binding on the machine is not complete yet; retry");
   if (!c)
     return closedSupport("The machine has not said hello yet; connect it with capybara-device");
+  if (b.generation === generation && b.projectReachProof === "failed")
+    return closedSupport(FAILED_REACH_PROOF);
   const owner = ownerFactsOf(c.ownerReport);
   const { limitedBy: _attested, ...attested } = b.installed.permissionSupport;
   // loopback ports follow the hello feature only: a machine's own claim is never reported

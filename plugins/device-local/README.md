@@ -74,11 +74,24 @@ generation under another runtime identity is refused (`local.invalid_hello`,
   narrowing as read-only limits, `reset: false` and `changeHint`: only the computer's owner changes
   the limits, on that computer, with `capybara-device ceiling set -c <device id> …` (the
   connection's real id). Its revision is a hash of everything it is made
-  of plus the machine epoch (moved when the machine is revoked or replaced), the instance
+  of that can change authority plus the machine epoch (moved when the machine is revoked or replaced), the instance
   generation, its runtime identity and its stored support; times and connection ids are left out,
   so a reconnect with the same facts keeps it. After a hello or event moved the revision the
   provider calls `ctx.devices.reportChanged`; after a create or resume the kernel reads the report
   again itself.
+- **Negotiated project reach.** A scoped operation or service ensure can carry a
+  generation-bound ceiling. A device that advertises reach enforcement receives it for that
+  operation. At the default `machine` ceiling, a program can serve work under its owner's
+  boundary. With a narrower ceiling, a program that lacks the feature can serve work if its
+  owner's reported reach is already within the ceiling. Otherwise it must be upgraded.
+  The binding records the last verified ceiling and the report shows it alongside the owner's
+  reach. On all replicas, the first request for a generation and ceiling reserves that pair until
+  the reply or the reservation's deadline. Once verified, requests for the same pair can run
+  concurrently, and each successful reply must still echo the exact authority. A missing or
+  mismatched proof on success, or a malformed reply, fences the generation, changes its report
+  revision, and appears as unavailable permission support. A typed device failure, abort or
+  timeout releases the reservation. Reconnection and owner changes leave the fence in place.
+  Stopping and revoking existing work remain available.
 - **Shared project directories.** The machine's policy summary (hello and `policy` event) may carry
   `sharedProjectRoots`: this connection's project directories another connection on the same
   computer also uses, only those the owner listed in this connection's `projectPaths`, never naming
@@ -131,8 +144,10 @@ choosing this provider.
 ## Tests
 
 `test/e2e.test.ts` runs the published `capybara-device` (installed from npm into a temporary
-directory: rc.51 unless `CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION` names another) against a kernel
+directory: rc.52 unless `CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION` names another) against a kernel
 with this plugin, only with `CAPYBARA_TEST_DEVICE_LOCAL_E2E=1` (Docker for the test containers):
 sign-in through the code flow, a `Bash` call, a restart that keeps the binding and one under a
 changed runtime that is rebound, another machine replacing the first, and device deletion. Each
-program runs under a temporary `HOME` and `XDG_CONFIG_HOME`.
+program runs under a temporary `HOME` and `XDG_CONFIG_HOME`. Set
+`CAPYBARA_TEST_DEVICE_LOCAL_E2E_REACH=workspace` to supply a negotiated ceiling at the provider
+boundary, or set it to `machine` with device rc.51 to test the default ceiling on an older device.

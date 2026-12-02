@@ -2,6 +2,10 @@ import {
   type DeviceServiceNetwork,
   type DialInChannel,
   FileSystemGoneError,
+  isDeviceRequestNotSent,
+  isDialInAnswerTimeoutError,
+  type ProjectReachAuthority,
+  parseProjectReachAuthority,
   SandboxGoneError,
   SandboxOperationOutcomeUnknownError,
   SandboxPermissionUnsupportedError,
@@ -14,6 +18,7 @@ import {
   type BackgroundReadOutputRequest,
   type BindInstanceRequest,
   type DeviceOperation,
+  type DeviceRequestBody,
   type DeviceResponseBody,
   parseDeviceFrame,
   parseOperationResult,
@@ -40,12 +45,21 @@ export const EXEC_DEADLINE_MARGIN_MS = 5000;
 /** How long the machine may take for one operation other than a command. */
 export const OP_DEADLINE_MS = 30_000;
 
+/** A success proof, or undefined when the answer is malformed or lacks a proof. */
+export type ReachReply = (proof: ProjectReachAuthority | undefined) => void;
+
+interface CallOptions {
+  deadlineMs: number;
+  signal: AbortSignal;
+  reachReply?: ReachReply | undefined;
+}
+
 /** One protocol 6 operation on the device's machine, resolving its validated result. */
 export type MachineCall = (
   deviceId: string,
   op: DeviceOperation,
   args: Record<string, unknown>,
-  opts: { deadlineMs: number; signal: AbortSignal },
+  opts: CallOptions,
 ) => Promise<unknown>;
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -55,6 +69,32 @@ const invalidAnswer = (op: string, e: unknown): ToolError =>
   new ToolError(
     `The connected machine sent an invalid answer to ${op} (${errMsg(e)}); update capybara-device on that machine and retry`,
   );
+
+async function relayRequest(
+  dialIn: Pick<DialInChannel, "request">,
+  deviceId: string,
+  body: unknown,
+  opts: CallOptions,
+): Promise<unknown> {
+  opts.signal.throwIfAborted();
+  try {
+    return await dialIn.request(deviceId, body, {
+      timeoutMs: opts.deadlineMs,
+      signal: opts.signal,
+    });
+  } catch (error) {
+    if (
+      opts.reachReply &&
+      !isDeviceRequestNotSent(error) &&
+      (opts.signal.aborted || isDialInAnswerTimeoutError(error))
+    )
+      throw new SandboxOperationOutcomeUnknownError(
+        "The device operation was interrupted before its result was received.",
+        { cause: error },
+      );
+    throw error;
+  }
+}
 
 /**
  * Runs one operation on the device's machine through `ctx.dialIn` and returns its validated
@@ -67,23 +107,25 @@ const invalidAnswer = (op: string, e: unknown): ToolError =>
  */
 export function machineCall(dialIn: Pick<DialInChannel, "request">): MachineCall {
   return async (deviceId, op, args, opts) => {
-    const body = parseDeviceFrame({ op, args }, "req");
-    const raw = await dialIn.request(deviceId, body, {
-      timeoutMs: opts.deadlineMs,
-      signal: opts.signal,
-    });
+    const body: DeviceRequestBody = parseDeviceFrame({ op, args }, "req");
+    const raw = await relayRequest(dialIn, deviceId, body, opts);
     let res: DeviceResponseBody;
     try {
       res = parseDeviceFrame(raw, "res");
     } catch (e) {
+      opts.reachReply?.(undefined);
       throw invalidAnswer(op, e);
     }
     if (!res.ok) throw failureOf(res.error, op);
+    let result: unknown;
     try {
-      return parseOperationResult(op, res.result, requestOf(op, body.args));
+      result = parseOperationResult(op, res.result, requestOf(op, body.args));
     } catch (e) {
+      opts.reachReply?.(undefined);
       throw invalidAnswer(op, e);
     }
+    opts.reachReply?.(res.projectReach);
+    return result;
   };
 }
 
@@ -149,6 +191,7 @@ export type ServiceBody =
       op: "service.ensure";
       spec: { name: string };
       network: DeviceServiceNetwork;
+      projectReach?: ProjectReachAuthority;
       ifRunning: true;
     }
   | {
@@ -163,6 +206,7 @@ export type ServiceBody =
       /** `sha256:` + hex over the files ({@link deviceServiceFilesDigest}); sent with or without `files`. */
       filesDigest?: string;
       network: DeviceServiceNetwork;
+      projectReach?: ProjectReachAuthority;
     }
   | { op: "service.stop"; name: string }
   | { op: "service.status"; name: string }
@@ -217,23 +261,42 @@ function serviceFailure(error: { kind?: unknown; message?: unknown }, op: string
  * answer. Channel errors (`DeviceOfflineError`, aborts, timeouts) reach the caller unchanged; a
  * typed failure maps by {@link serviceFailure}; an answer that is no `{ ok }` body is a `ToolError`.
  */
-export async function serviceCall(
+export async function serviceCall<T = unknown>(
   dialIn: Pick<DialInChannel, "request">,
   deviceId: string,
   body: ServiceBody,
-  opts: { deadlineMs: number; signal: AbortSignal },
-): Promise<unknown> {
-  const raw = await dialIn.request(deviceId, body, {
-    timeoutMs: opts.deadlineMs,
-    signal: opts.signal,
-  });
-  const res = raw as { ok?: unknown; result?: unknown; error?: unknown } | null;
-  if (typeof res !== "object" || res === null || typeof res.ok !== "boolean")
+  opts: CallOptions,
+  parseResult?: (result: unknown) => T,
+): Promise<T> {
+  const raw = await relayRequest(dialIn, deviceId, body, opts);
+  const res = raw as {
+    ok?: unknown;
+    result?: unknown;
+    error?: unknown;
+    projectReach?: unknown;
+  } | null;
+  if (typeof res !== "object" || res === null || typeof res.ok !== "boolean") {
+    opts.reachReply?.(undefined);
     throw invalidAnswer(body.op, "not a response body");
+  }
   if (!res.ok) {
-    const e = res.error;
-    if (typeof e !== "object" || e === null) throw invalidAnswer(body.op, "no error body");
+    const e = res.error as { kind?: unknown; message?: unknown } | null;
+    if (!e || typeof e.kind !== "string" || typeof e.message !== "string") {
+      opts.reachReply?.(undefined);
+      throw invalidAnswer(body.op, "invalid error body");
+    }
     throw serviceFailure(e, body.op);
   }
-  return res.result;
+  try {
+    const result = parseResult ? parseResult(res.result) : (res.result as T);
+    if (opts.reachReply) {
+      opts.reachReply(
+        res.projectReach === undefined ? undefined : parseProjectReachAuthority(res.projectReach),
+      );
+    }
+    return result;
+  } catch (error) {
+    opts.reachReply?.(undefined);
+    throw error;
+  }
 }

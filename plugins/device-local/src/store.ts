@@ -1,4 +1,5 @@
 import {
+  type DeviceProjectReach,
   type SandboxLimits,
   type SandboxPermissionSupport,
   type SandboxRoots,
@@ -56,6 +57,14 @@ export interface Binding {
    * written before tokens were stored (nothing to compare).
    */
   fenceToken?: number;
+  /** A malformed or unverified success fences the generation until it is replaced. */
+  projectReachProof?: "failed";
+  /** First-proof reservations and verified ceilings for this generation. */
+  projectReachChecks?: Partial<
+    Record<DeviceProjectReach, "verified" | { holder: string; expiresAt: number }>
+  >;
+  /** The latest ceiling acknowledged for this binding, independent of the owner's ceiling. */
+  verifiedProjectReach?: DeviceProjectReach;
 }
 
 /**
