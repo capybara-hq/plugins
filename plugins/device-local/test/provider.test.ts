@@ -1266,6 +1266,29 @@ describe("negotiated project reach", () => {
     await expect(op?.exec(args)).rejects.toSatisfy(isSandboxPermissionUnsupportedError);
   });
 
+  it("fences a negotiated generation when the response frame fails parsing", async () => {
+    const s = setup();
+    const h = await created(s);
+    await advertiseReach(s, h, ["projectReach"]);
+    const projectReach = { ceiling: "workspace", instanceGeneration: h.generation } as const;
+    const op = await s.provider.operation?.(h, scopeOf({ projectReach }), signal());
+    const args = { command: "true", timeoutMs: 100, maxOutputBytes: 20, signal: signal() };
+    s.dial.state.answer = () => ({
+      ok: true,
+      result: EXEC_RESULT,
+      projectReach: { ...projectReach, instanceGeneration: null },
+    });
+    await expect(op?.exec(args)).rejects.toSatisfy(isSandboxOperationOutcomeUnknownError);
+    const second = createDeviceLocalProvider(
+      { dialIn: s.dial.channel, log: fakeLog().log },
+      s.store,
+    );
+    await expect(second.operation?.(h, scopeOf(), signal())).rejects.toSatisfy(
+      isSandboxPermissionUnsupportedError,
+    );
+    expect(s.dial.ops()).toEqual(["exec"]);
+  });
+
   it.each(["missing", "wrong-generation", "wrong-ceiling", "matching"] as const)(
     "requires a %s success acknowledgment before admitting another operation",
     async (reply) => {
