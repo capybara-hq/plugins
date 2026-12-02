@@ -65,10 +65,12 @@ export type MachineCall = (
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** An answer the machine sent that is not valid protocol 6: never passed on. */
-const invalidAnswer = (op: string, e: unknown): ToolError =>
-  new ToolError(
-    `The connected machine sent an invalid answer to ${op} (${errMsg(e)}); update capybara-device on that machine and retry`,
+function invalidAnswer(op: string, error: unknown, reachReply?: ReachReply): ToolError {
+  reachReply?.(undefined);
+  return new ToolError(
+    `The connected machine sent an invalid answer to ${op} (${errMsg(error)}); update capybara-device on that machine and retry`,
   );
+}
 
 async function relayRequest(
   dialIn: Pick<DialInChannel, "request">,
@@ -113,16 +115,14 @@ export function machineCall(dialIn: Pick<DialInChannel, "request">): MachineCall
     try {
       res = parseDeviceFrame(raw, "res");
     } catch (e) {
-      opts.reachReply?.(undefined);
-      throw invalidAnswer(op, e);
+      throw invalidAnswer(op, e, opts.reachReply);
     }
-    if (!res.ok) throw failureOf(res.error, op);
+    if (!res.ok) throw failureOf(res.error, op, opts.reachReply);
     let result: unknown;
     try {
       result = parseOperationResult(op, res.result, requestOf(op, body.args));
     } catch (e) {
-      opts.reachReply?.(undefined);
-      throw invalidAnswer(op, e);
+      throw invalidAnswer(op, e, opts.reachReply);
     }
     opts.reachReply?.(res.projectReach);
     return result;
@@ -147,11 +147,13 @@ function requestOf(
 export function failureOf(
   error: Extract<DeviceResponseBody, { ok: false }>["error"],
   op: string,
+  reachReply?: ReachReply,
 ): Error {
   const { kind, message } = error;
   if (kind === "project_refused") {
     // the parser requires the code on this kind; without it the answer is not valid protocol 6
-    if (error.refusal === undefined) return invalidAnswer(op, "a project refusal without a code");
+    if (error.refusal === undefined)
+      return invalidAnswer(op, "a project refusal without a code", reachReply);
     return projectRefusalError(error.refusal);
   }
   switch (kind) {
@@ -276,14 +278,12 @@ export async function serviceCall<T = unknown>(
     projectReach?: unknown;
   } | null;
   if (typeof res !== "object" || res === null || typeof res.ok !== "boolean") {
-    opts.reachReply?.(undefined);
-    throw invalidAnswer(body.op, "not a response body");
+    throw invalidAnswer(body.op, "not a response body", opts.reachReply);
   }
   if (!res.ok) {
     const e = res.error as { kind?: unknown; message?: unknown } | null;
     if (!e || typeof e.kind !== "string" || typeof e.message !== "string") {
-      opts.reachReply?.(undefined);
-      throw invalidAnswer(body.op, "invalid error body");
+      throw invalidAnswer(body.op, "invalid error body", opts.reachReply);
     }
     throw serviceFailure(e, body.op);
   }
