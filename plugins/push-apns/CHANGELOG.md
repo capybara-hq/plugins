@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-push-apns
 
+## 0.1.0-rc.3
+
+### Patch Changes
+
+- 5d596bf: Publish the remaining official plugins through npm trusted publishing.
+
 ## 0.1.0-rc.2
 
 ### Patch Changes

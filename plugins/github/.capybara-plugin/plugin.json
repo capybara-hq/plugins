@@ -6,7 +6,7 @@
     "zh": "GitHub",
     "en": "GitHub"
   },
-  "version": "0.1.0-rc.5",
+  "version": "0.1.0-rc.6",
   "publisher": "Capybara",
   "description": {
     "zh": "让智能体以成员本人身份处理 GitHub 仓库、议题、拉取请求与工作流。",

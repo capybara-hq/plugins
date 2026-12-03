@@ -1,6 +1,6 @@
 {
   "name": "@capybara-hq/plugin-push-apns",
-  "version": "0.1.0-rc.2",
+  "version": "0.1.0-rc.3",
   "description": "Apple Push Notification service (push-provider@1: token-based HTTP/2 delivery to iOS apps)",
   "license": "Apache-2.0",
   "repository": {
