@@ -12,20 +12,25 @@ import { dispatchAction } from "../../src/ui/actions.js";
 export function noticeCtx(db: CollabDb, agents: Record<string, { id: string; name: string }[]>) {
   const posts: InboxPost[] = [];
   const openKeys = new Set<string>();
+  const effectKeys: (string | undefined)[] = [];
+  const controls: { beforePost?: (post: InboxPost) => void | Promise<void> } = {};
   const invalidations: { orgId?: string; contribution: string }[] = [];
   /** The subject conversations `bySubject` returns, by item id. */
   const conversations = new Map<string, SubjectConversation[]>();
+  // The kernel returns an existing open item for the same recipient and dedupe key.
+  async function recordPost(p: InboxPost, options?: { idempotencyKey: string }) {
+    await controls.beforePost?.(p);
+    effectKeys.push(options?.idempotencyKey);
+    const key = `${p.orgId}/${p.accountId}/${p.dedupeKey}`;
+    if (!p.dedupeKey || !openKeys.has(key)) posts.push(p);
+    if (p.dedupeKey) openKeys.add(key);
+    return { itemId: `inbox-${posts.length}` };
+  }
   const ctx = {
     db,
     log: { info() {}, warn() {}, error() {} },
     inbox: {
-      // The kernel's dedupe: an open item with the same key is returned, not posted again.
-      async post(p: InboxPost) {
-        const key = `${p.orgId}/${p.accountId}/${p.dedupeKey}`;
-        if (!p.dedupeKey || !openKeys.has(key)) posts.push(p);
-        if (p.dedupeKey) openKeys.add(key);
-        return { itemId: `inbox-${posts.length}` };
-      },
+      post: recordPost,
       async resolve() {},
     },
     agents: {
@@ -51,6 +56,9 @@ export function noticeCtx(db: CollabDb, agents: Record<string, { id: string; nam
   return {
     ctx,
     posts,
+    effectKeys,
+    controls,
+    recordPost,
     invalidations,
     conversations,
     /** Clicks an inbox action's UI action as `accountId`. */

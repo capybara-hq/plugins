@@ -89,3 +89,105 @@ describe("collab migration", { timeout: 180_000 }, () => {
     }
   });
 });
+
+const guard = "0005_require_drained_event_outbox.sql";
+const contract = "0006_drop_legacy_delivery.sql";
+
+function cutoverSql(name: string) {
+  return readFileSync(new URL(`./fixtures/cutover/${name}`, import.meta.url), "utf8");
+}
+
+async function runCutoverMigration(db: ReturnType<typeof pluginDb>["db"], name: string) {
+  await db.transaction().execute(async (tx) => {
+    await sql`SET LOCAL search_path TO plugin_collab, public`.execute(tx);
+    await sql`SET LOCAL capybara.scope TO 'platform'`.execute(tx);
+    await sql.raw(cutoverSql(name)).execute(tx);
+  });
+}
+
+it("rolls back the drain guard for pending and failed rows across organizations", async () => {
+  const pgc = await startTestPostgres();
+  containers.push(pgc);
+  await migrate(pgc.url);
+  const { db, destroy } = pluginDb(pgc.url);
+  try {
+    const row = (orgId: string) => ({
+      org_id: orgId,
+      type: "item.created",
+      subject: JSON.stringify({ kind: "item", id: "item", title: "Example" }),
+      actor: JSON.stringify({ accountId: "account" }),
+      dedupe_key: "creation",
+    });
+    const deliveredAt = new Date();
+    await db
+      .insertInto("event_outbox")
+      .values([
+        { ...row("delivered-org"), emitted_at: deliveredAt },
+        row("pending-org"),
+        { ...row("failed-org"), emitted_at: deliveredAt, failed_at: deliveredAt },
+      ])
+      .execute();
+
+    const constraint = () =>
+      sql<{ convalidated: boolean }>`
+      SELECT convalidated FROM pg_catalog.pg_constraint
+      WHERE conrelid = 'plugin_collab.event_outbox'::regclass AND conname = 'event_outbox_drained'
+    `.execute(db);
+
+    await expect(runCutoverMigration(db, guard)).rejects.toThrow(/event_outbox_drained/);
+    expect((await constraint()).rows).toEqual([]);
+    await db
+      .updateTable("event_outbox")
+      .where("org_id", "=", "pending-org")
+      .set({ emitted_at: deliveredAt })
+      .execute();
+    // Even a failed row with a delivery timestamp blocks activation.
+    await expect(runCutoverMigration(db, guard)).rejects.toThrow(/event_outbox_drained/);
+    expect((await constraint()).rows).toEqual([]);
+
+    await db
+      .updateTable("event_outbox")
+      .where("org_id", "=", "failed-org")
+      .set({ failed_at: null })
+      .execute();
+    await runCutoverMigration(db, guard);
+    expect((await constraint()).rows).toEqual([{ convalidated: true }]);
+    await expect(db.insertInto("event_outbox").values(row("old-writer")).execute()).rejects.toThrow(
+      /event_outbox_drained/,
+    );
+    expect(await db.selectFrom("event_outbox").select("org_id").execute()).toHaveLength(3);
+  } finally {
+    await destroy();
+  }
+});
+
+it("accepts the empty outbox on a fresh install and contracts retired storage separately", async () => {
+  const pgc = await startTestPostgres();
+  containers.push(pgc);
+  await migrate(pgc.url);
+  const { db, destroy } = pluginDb(pgc.url);
+  try {
+    await runCutoverMigration(db, guard);
+    expect(await db.selectFrom("event_outbox").select("id").execute()).toEqual([]);
+    await runCutoverMigration(db, contract);
+
+    const { rows } = await sql<{ table_name: string; column_name: string }>`
+      SELECT table_name, column_name FROM information_schema.columns
+      WHERE table_schema = ${SCHEMA} AND table_name IN ('activity', 'decisions', 'event_outbox')
+    `.execute(db);
+    expect(rows.some((r) => r.table_name === "event_outbox")).toBe(false);
+    const retired = [
+      "notified_at",
+      "watcher_recipients",
+      "reminded_at",
+      "escalated_at",
+      "inbox_by_account",
+    ];
+    expect(rows.filter((r) => retired.includes(r.column_name))).toEqual([]);
+    expect(rows.filter((r) => r.table_name === "decisions").map((r) => r.column_name)).toEqual(
+      expect.arrayContaining(["inbox_item_ids", "stale_inbox_item_ids", "address_gen", "state"]),
+    );
+  } finally {
+    await destroy();
+  }
+});

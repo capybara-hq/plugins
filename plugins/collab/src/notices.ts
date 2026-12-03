@@ -88,34 +88,38 @@ export async function notifyAssigned(
   const payload: StopPayload | undefined = item.executingAgentId
     ? { itemId: item.id, agentId: item.executingAgentId }
     : undefined;
-  await ctx.inbox.post({
-    orgId,
-    accountId: item.responsibleAccountId,
-    kind: "collab.assigned",
-    title: both(
-      `${item.key} 已指派给你：${item.title}`,
-      `${item.key} assigned to you: ${item.title}`,
-      TITLE_MAX,
-    ),
-    body: item.executingAgentId
-      ? {
-          zh: `${agentName ?? "你的智能体"}正在处理。`,
-          en: `${agentName ?? "Your agent"} is working on it.`,
-        }
-      : "",
-    link: itemLink(item.key),
-    actions: payload
-      ? [
-          {
-            id: "stop",
-            label: { zh: "停止智能体", en: "Stop agent" },
-            style: "danger",
-            uiAction: { contribution: PROJECTS, actionId: STOP_AGENT_ACTION, payload },
-          },
-        ]
-      : [],
-    dedupeKey: `collab.assigned-${item.id}-${item.assignmentId}`,
-  });
+  const dedupeKey = `collab.assigned-${item.id}-${item.assignmentId}`;
+  await ctx.inbox.post(
+    {
+      orgId,
+      accountId: item.responsibleAccountId,
+      kind: "collab.assigned",
+      title: both(
+        `${item.key} 已指派给你：${item.title}`,
+        `${item.key} assigned to you: ${item.title}`,
+        TITLE_MAX,
+      ),
+      body: item.executingAgentId
+        ? {
+            zh: `${agentName ?? "你的智能体"}正在处理。`,
+            en: `${agentName ?? "Your agent"} is working on it.`,
+          }
+        : "",
+      link: itemLink(item.key),
+      actions: payload
+        ? [
+            {
+              id: "stop",
+              label: { zh: "停止智能体", en: "Stop agent" },
+              style: "danger",
+              uiAction: { contribution: PROJECTS, actionId: STOP_AGENT_ACTION, payload },
+            },
+          ]
+        : [],
+      dedupeKey,
+    },
+    { idempotencyKey: `${item.responsibleAccountId}:${dedupeKey}` },
+  );
 }
 
 /** Asks the project owner to pick who gets an item whose default assignment matched no one or several. */
@@ -132,22 +136,26 @@ async function notifyHandoffUnresolved(
       }
     : { zh: "配置的成员已不在项目中", en: "The configured member is no longer in the project" };
   const status = detail.status ?? "?";
-  await ctx.inbox.post({
-    orgId,
-    accountId: row.ownerAccountId,
-    kind: "collab.handoff",
-    title: both(
-      `请选择 ${row.key} 的负责人：${row.title}`,
-      `Pick who gets ${row.key}: ${row.title}`,
-      TITLE_MAX,
-    ),
-    body: {
-      zh: `${who.zh}，因此 ${row.key} 进入“${status}”时保留了原来的指派。请在事项页面指派。`,
-      en: `${who.en}, so ${row.key} kept its assignment when it entered "${status}". Assign it on the item page.`,
+  const dedupeKey = `collab.handoff-${row.itemId}-${row.activityId}`;
+  await ctx.inbox.post(
+    {
+      orgId,
+      accountId: row.ownerAccountId,
+      kind: "collab.handoff",
+      title: both(
+        `请选择 ${row.key} 的负责人：${row.title}`,
+        `Pick who gets ${row.key}: ${row.title}`,
+        TITLE_MAX,
+      ),
+      body: {
+        zh: `${who.zh}，因此 ${row.key} 进入“${status}”时保留了原来的指派。请在事项页面指派。`,
+        en: `${who.en}, so ${row.key} kept its assignment when it entered "${status}". Assign it on the item page.`,
+      },
+      link: itemLink(row.key),
+      dedupeKey,
     },
-    link: itemLink(row.key),
-    dedupeKey: `collab.handoff-${row.itemId}-${row.activityId}`,
-  });
+    { idempotencyKey: `${row.ownerAccountId}:${dedupeKey}` },
+  );
 }
 
 interface Pair {
@@ -274,19 +282,23 @@ async function postOne(
         if (!pending) continue;
         if (await isWatching(db, orgId, row.itemId, accountId)) {
           try {
-            await ctx.inbox.post({
-              orgId,
-              accountId,
-              kind: "collab.watched",
-              title: both(
-                `关注的事项 ${key}：${row.title}`,
-                `Item you follow ${key}: ${row.title}`,
-                TITLE_MAX,
-              ),
-              body: WATCHER_COPY[row.kind],
-              link: itemLink(key),
-              dedupeKey: `collab.watched-${row.activityId}`,
-            });
+            const dedupeKey = `collab.watched-${row.activityId}`;
+            await ctx.inbox.post(
+              {
+                orgId,
+                accountId,
+                kind: "collab.watched",
+                title: both(
+                  `关注的事项 ${key}：${row.title}`,
+                  `Item you follow ${key}: ${row.title}`,
+                  TITLE_MAX,
+                ),
+                body: WATCHER_COPY[row.kind],
+                link: itemLink(key),
+                dedupeKey,
+              },
+              { idempotencyKey: `${accountId}:${dedupeKey}` },
+            );
           } catch (err) {
             // The kernel also checks org membership. An invalid item is a permanent refusal.
             if (!(err instanceof InboxError) || err.code !== "invalid_item") throw err;

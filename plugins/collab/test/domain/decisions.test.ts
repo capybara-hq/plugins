@@ -43,6 +43,7 @@ const DEC_TRANSITION = "item_transition";
 interface Posted extends InboxPost {
   itemId: string;
   resolved: boolean;
+  effectKey: string | undefined;
 }
 
 /** A stand-in ctx: real database; queue, inbox, people, agents and triggers recorded in memory. */
@@ -65,7 +66,7 @@ function fakeCtx(db: CollabDb) {
       },
     },
     inbox: {
-      post: async (p: InboxPost) => {
+      post: async (p: InboxPost, options?: { idempotencyKey: string }) => {
         if (refuse.code) throw Object.assign(new Error("refused"), { code: refuse.code });
         const open = inbox.find(
           (i) => !i.resolved && i.accountId === p.accountId && i.dedupeKey === p.dedupeKey,
@@ -73,7 +74,7 @@ function fakeCtx(db: CollabDb) {
         if (open) return { itemId: open.itemId };
         n += 1;
         const itemId = `inbox-${n}`;
-        inbox.push({ ...p, itemId, resolved: false });
+        inbox.push({ ...p, itemId, resolved: false, effectKey: options?.idempotencyKey });
         return { itemId };
       },
       resolve: async ({ itemId }: { orgId: string; itemId: string }) => {
@@ -427,6 +428,11 @@ describe("decisions and gates", () => {
       `collab.decision:${ENGINEER.accountId}`,
       `collab.decision.reminder:${ENGINEER.accountId}`,
       `collab.decision.escalated:${OWNER.accountId}`,
+    ]);
+    expect(f.inbox.map((post) => post.effectKey)).toEqual([
+      `${ENGINEER.accountId}:${id}`,
+      `${ENGINEER.accountId}:${id}-remind`,
+      `${OWNER.accountId}:${id}-escalate`,
     ]);
     expect(f.inbox[1]?.title).toEqual({
       zh: expect.stringMatching(/^提醒：请决策 /),

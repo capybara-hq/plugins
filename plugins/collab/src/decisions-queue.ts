@@ -279,12 +279,15 @@ export async function runDecisionJob(ctx: DecisionsCtx, job: DecisionJob): Promi
   let failure: unknown;
   for (const { account, post } of posts) {
     try {
-      const { itemId } = await ctx.inbox.post({
-        orgId: job.orgId,
-        link: `/p/collab/${PROJECTS}?item=${itemKey(project.key, item.number)}`,
-        dedupeKey,
-        ...post,
-      });
+      const { itemId } = await ctx.inbox.post(
+        {
+          orgId: job.orgId,
+          link: `/p/collab/${PROJECTS}?item=${itemKey(project.key, item.number)}`,
+          dedupeKey,
+          ...post,
+        },
+        { idempotencyKey: `${post.accountId}:${dedupeKey}` },
+      );
       posted.push({ account, id: itemId });
     } catch (err) {
       if (!permanentInboxRefusal(err)) {

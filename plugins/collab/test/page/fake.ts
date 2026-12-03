@@ -33,9 +33,10 @@ export function pageCtx(db: CollabDb, agents: Record<string, { id: string; name:
   const ctx = {
     ...base.ctx,
     inbox: {
-      post: async (p: Parameters<ExtensionContext["inbox"]["post"]>[0]) => {
+      post: async (...args: Parameters<typeof base.recordPost>) => {
+        const [p] = args;
         if (failures.postsTo.delete(p.accountId)) throw new Error("inbox unavailable");
-        return base.ctx.inbox.post(p);
+        return base.recordPost(...args);
       },
       resolve: async (r: { orgId: string; itemId: string }) => {
         resolved.push(r.itemId);

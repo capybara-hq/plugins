@@ -94,6 +94,7 @@ it("posts bilingual watcher notices for comments, status and an answer without a
     { zh: "事项状态已变更。", en: "The item status changed." },
     { zh: "事项上的决策已答复。", en: "A decision on the item was answered." },
   ]);
+  expect(fake.effectKeys).toEqual(posts.map((post) => `${ENGINEER.accountId}:${post.dedupeKey}`));
   for (const post of posts) {
     expect(post).toMatchObject({
       accountId: ENGINEER.accountId,
@@ -109,18 +110,15 @@ it("checks subscriptions at delivery and dedupes a notice after a partial failur
   const fake = noticeCtx(db, AGENTS);
   await setItemWatching(db, org, ENGINEER, item.id, true);
   await setItemWatching(db, org, QA, item.id, true);
-  const post = fake.ctx.inbox.post.bind(fake.ctx.inbox);
-  fake.ctx.inbox.post = async (input) => {
+  fake.controls.beforePost = async (input) => {
     if (input.accountId === ENGINEER.accountId) throw new Error("temporary inbox failure");
-    return post(input);
   };
   await notifying(fake.ctx, org, () => comment(db, org, OWNER, item.id, "New comment"));
   expect(fake.posts).toHaveLength(1);
   await removeMember(db, org, OWNER, project.id, ENGINEER.accountId);
   const retried: string[] = [];
-  fake.ctx.inbox.post = async (input) => {
+  fake.controls.beforePost = async (input) => {
     retried.push(input.accountId);
-    return post(input);
   };
   await db
     .updateTable("activity")
@@ -131,6 +129,7 @@ it("checks subscriptions at delivery and dedupes a notice after a partial failur
   await drainOrg(fake.ctx, { orgId: org, step: 0 });
   expect(retried).toEqual([]);
   expect(fake.posts.map((notice) => notice.accountId)).toEqual([QA.accountId]);
+  expect(fake.effectKeys).toEqual([`${QA.accountId}:${fake.posts[0]?.dedupeKey}`]);
   expect(
     (await activityOf(item.id)).find((a) => a.kind === "commented")?.notified_at,
   ).toBeInstanceOf(Date);
@@ -142,10 +141,8 @@ it("rechecks a later recipient after an earlier inbox post changes their subscri
   const fake = noticeCtx(db, AGENTS);
   await setItemWatching(db, org, ENGINEER, item.id, true);
   await setItemWatching(db, org, QA, item.id, true);
-  const post = fake.ctx.inbox.post.bind(fake.ctx.inbox);
-  fake.ctx.inbox.post = async (input) => {
+  fake.controls.beforePost = async (input) => {
     if (input.accountId === ENGINEER.accountId) await setItemWatching(db, org, QA, item.id, false);
-    return post(input);
   };
   await notifying(fake.ctx, org, () => comment(db, org, OWNER, item.id, "New comment"));
   expect(fake.posts.map((notice) => notice.accountId)).toEqual([ENGINEER.accountId]);
@@ -215,6 +212,7 @@ describe("assignment notices", () => {
       },
     ]);
     expect(post?.dedupeKey).toMatch(new RegExp(`^collab\\.assigned-${item.id}-`));
+    expect(fake.effectKeys).toEqual([`${ENGINEER.accountId}:${post?.dedupeKey}`]);
   });
 
   it("self-assignment and taking the agent off post nothing", async () => {
@@ -282,6 +280,7 @@ describe("assignment notices", () => {
       zh: expect.stringContaining("具备职能“qa”"),
       en: expect.stringContaining('function "qa"'),
     });
+    expect(fake.effectKeys).toEqual([`${OWNER.accountId}:${fake.posts[0]?.dedupeKey}`]);
     expect((await activityOf(item.id)).map((a) => a.kind)).toContain("handoff_unresolved");
   });
 

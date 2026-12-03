@@ -32,6 +32,7 @@ type Job = { name: string; data: DrainJob; opts?: { delayMs?: number; jobId?: st
 function fakeCtx() {
   const emitted: TriggerEvent[] = [];
   const keys = new Set<string>();
+  const effectKeys: (string | undefined)[] = [];
   const jobs: Job[] = [];
   const warnings: string[] = [];
   const handlers = new Map<string, (data: DrainJob) => Promise<void>>();
@@ -50,7 +51,8 @@ function fakeCtx() {
       error() {},
     },
     triggers: {
-      async emit(e: TriggerEvent) {
+      async emit(e: TriggerEvent, options?: { idempotencyKey: string }) {
+        effectKeys.push(options?.idempotencyKey);
         if (state.failing) throw new Error("kernel unavailable");
         const kind = e.cause ? (Object.keys(e.cause)[0] ?? "none") : "none";
         const refusal = state.refuse(kind, e);
@@ -99,7 +101,7 @@ function fakeCtx() {
     if (!handler || !job) throw new Error("no drain job");
     return handler(job.data);
   };
-  return { ctx, emitted, jobs, warnings, state, runJob };
+  return { ctx, emitted, effectKeys, jobs, warnings, state, runJob };
 }
 
 const agentActor = (handle: string): Actor => ({
@@ -364,7 +366,7 @@ describe("collab emitter", () => {
 
   it("emitter retries with the same dedupeKey", async () => {
     const org = "org-emit-7";
-    const { ctx, emitted, jobs, runJob } = fakeCtx();
+    const { ctx, emitted, effectKeys, jobs, runJob } = fakeCtx();
     const project = await teamProject(db, org, "DD");
     const item = await emitting(ctx, org, () =>
       createItem(db, org, OWNER, { projectId: project.id, type: "task", title: "once" }),
@@ -380,6 +382,7 @@ describe("collab emitter", () => {
       .execute();
     await runJob(jobs[0]);
     expect(emitted).toHaveLength(1);
+    expect(effectKeys).toEqual([row.dedupe_key, row.dedupe_key]);
     expect((await outboxOf(db, org, item.id))[0]?.emitted_at).not.toBeNull();
   });
 

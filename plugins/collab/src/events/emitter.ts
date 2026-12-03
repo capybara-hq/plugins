@@ -301,7 +301,9 @@ async function emitRow(
   const causes = causesOf(row);
   for (const [i, cause] of causes.entries()) {
     try {
-      await ctx.triggers.emit(cause ? { ...event, cause } : event);
+      await ctx.triggers.emit(cause ? { ...event, cause } : event, {
+        idempotencyKey: row.dedupe_key,
+      });
     } catch (err) {
       const code = refusalOf(err);
       if (code === "invalid_event" && i < causes.length - 1) {
