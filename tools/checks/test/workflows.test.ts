@@ -119,6 +119,12 @@ describe("release.yml", () => {
       expect(job.permissions).toEqual({ contents: "read", "id-token": "write" });
     });
 
+    it("uses OIDC without a token fallback and always requests npm provenance", () => {
+      expect(JSON.stringify(wf).match(/NPM_TOKEN|NODE_AUTH_TOKEN/g)).toBeNull();
+      const step = job.steps.find((s) => s.id === "publish");
+      expect(step?.run).toMatch(/^args=\(--provenance(?: |\))/m);
+    });
+
     it("checks out exactly github.sha without persisted credentials", () => {
       const co = job.steps.find((s) => s.uses?.startsWith("actions/checkout@"));
       expect(co?.with).toMatchObject({
@@ -137,9 +143,12 @@ describe("release.yml", () => {
       expect(pkg.scripts.release).toBe("pnpm build:ui && capybara-plugin release");
     });
 
-    it("refuses a real manual publish from any ref but main", () => {
-      const guard = job.steps.find((s) => s.name === "Check the ref of a manual publish");
-      expect(guard?.if).toContain("github.ref != 'refs/heads/main'");
+    it("refuses a real manual publish from any ref but main before checkout", () => {
+      const [guard] = job.steps;
+      expect(guard?.name).toBe("Check the ref of a manual publish");
+      expect(guard?.if).toBe(
+        "github.event_name == 'workflow_dispatch' && !inputs.dry_run && github.ref != 'refs/heads/main'",
+      );
       expect(guard?.run).toContain("exit 1");
     });
   });

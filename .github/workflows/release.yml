@@ -32,14 +32,12 @@ name: Release
 # package.json changes. tools/checks/test/workflows.test.ts asserts this layout.
 #
 # Least privilege: version-pr can write contents and PRs but has no id-token and no npm token;
-# publish can only read contents, gets id-token (provenance / trusted publishing) and the npm token.
+# publish reads contents and uses id-token for npm trusted publishing and provenance.
 #
-# Secrets:
-# - NPM_TOKEN: a granular npm access token with read and write access to the @capybara-hq packages.
-#   Required for the first publish, because npm trusted publishing is configured per existing
-#   package. Later each package may use npm trusted publishing (OIDC) with this repository and
-#   workflow file `release.yml`, and the secret can go. Provenance needs a public repository whose
-#   URL matches each package's `repository` field (`capybara-plugin check`, plugin-release-metadata).
+# Configure npm trusted publishing for capybara-hq/plugins and release.yml.
+# Provenance requires public packages with matching repository metadata.
+#
+# Other credentials:
 # - RELEASE_PR_TOKEN (optional, recommended): a fine-grained PAT or GitHub App token with contents and
 #   pull-requests write on this repository. A Version Packages PR opened or pushed with GITHUB_TOKEN
 #   does not trigger ci.yml, so `ci-ok` never reports; without this secret, trigger CI by hand (close
@@ -114,8 +112,16 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      id-token: write # npm provenance (and trusted publishing)
+      id-token: write # npm trusted publishing and provenance
     steps:
+      # A manual publish must come from main (provenance records the ref); a dry run may use any ref.
+      - name: Check the ref of a manual publish
+        if: github.event_name == 'workflow_dispatch' && !inputs.dry_run && github.ref != 'refs/heads/main'
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          echo "::error::publish from main only (got $REF); use dry_run on other refs"
+          exit 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
@@ -130,27 +136,14 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build:ui
 
-      # A manual publish must come from main (provenance records the ref); a dry run may use any ref.
-      - name: Check the ref of a manual publish
-        if: github.event_name == 'workflow_dispatch' && !inputs.dry_run && github.ref != 'refs/heads/main'
-        env:
-          REF: ${{ github.ref }}
-        run: |
-          echo "::error::publish from main only (got $REF); use dry_run on other refs"
-          exit 1
-
       # `pnpm release` is `capybara-plugin release`: every public plugin whose version is not on npm
       # yet, as its plugin tgz, after checking every pack against .capybara-plugin/marketplace.json.
       - name: Publish to npm
         id: publish
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           EVENT: ${{ github.event_name }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "::notice::NPM_TOKEN is not set: relying on npm trusted publishing (OIDC)"
-          fi
           args=(--provenance --out artifacts/release)
           if [ "$EVENT" = "push" ]; then
             args+=(--auto)

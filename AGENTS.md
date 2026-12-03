@@ -198,6 +198,12 @@ workers and other tests' child processes run plain Node. This is temporary, unti
   checking every pack against its `marketplace.json` entry (a mismatch publishes nothing). It refuses
   while nothing is on npm (the first release is a manual dispatch) and refuses to promote an rc to a
   stable version on push (promotion is a manual dispatch). Prereleases go to the dist-tag `next`.
+- **Official publishing policy (2026-12-03):** protected `main` publishes automatically with
+  GitHub Actions OIDC and mandatory npm provenance. Each official package needs a working npm
+  trusted publisher bound to `capybara-hq/plugins` and `release.yml` before it joins automatic
+  releases. When a second maintainer exists, require two reviewers on official code and Version
+  Packages PRs. The core release runbook covers enrollment, evidence verification and retiring
+  token-based publishing access.
 - **Changesets are in pre mode** with the tag `rc` (`.changeset/pre.json`) while the release is a
   candidate: a changeset versions `0.1.0-rc.N` to `0.1.0-rc.N+1`. Promotion to `0.1.0` is a reviewed
   PR running `pnpm changeset pre exit` and `pnpm version-packages`, then a manual release.
