@@ -582,37 +582,40 @@ it("binds a platform-only connection and refuses sibling-org reads and writes wi
       ALTER TABLE plugin_device_local.connections FORCE ROW LEVEL SECURITY`.execute(raw);
 
     const device = crypto.randomUUID();
-    const scope = (kind: string, org: string) =>
+    const inScope = <T>(kind: string, org: string, run: (db: typeof pool) => Promise<T>) =>
       pool.transaction().execute(async (tx) => {
         await sql`SELECT set_config('capybara.rls', 'enforce', true),
           set_config('capybara.scope', ${kind}, true),
           set_config('capybara.org_id', ${org}, true)`.execute(tx);
-        if (kind === "platform") {
-          await sql`INSERT INTO plugin_device_local.connections
-            (device_id, org_id, machine_id, connection_id, mode, roots, session_isolation,
-             features, permission_support)
-            VALUES (${device}, NULL, 'machine', 'connection', 'os', '[]', false, '{}', '{}')`.execute(
-            tx,
-          );
-        }
-        const { rows } = await sql`SELECT org_id FROM plugin_device_local.connections
-          WHERE device_id = ${device}`.execute(tx);
-        if (kind === "platform") {
-          expect(rows).toEqual([{ org_id: null }]);
-          await sql`UPDATE plugin_device_local.connections SET org_id = 'org-a'
-            WHERE device_id = ${device} AND org_id IS NULL`.execute(tx);
-        }
-        if (org === "org-b") {
-          const update = await sql`UPDATE plugin_device_local.connections SET org_id = 'org-b'
-            WHERE device_id = ${device}`.execute(tx);
-          expect(update.numAffectedRows).toBe(0n);
-        }
-        return rows;
+        return run(tx.withSchema("plugin_device_local"));
       });
-    await scope("platform", "");
-    expect(await scope("org", "org-a")).toEqual([{ org_id: "org-a" }]);
-    expect(await scope("org", "org-b")).toEqual([]);
-    expect(await scope("", "")).toEqual([]);
+    const connection = (db: typeof pool) =>
+      db.selectFrom("connections").select("org_id").where("device_id", "=", device).execute();
+
+    await inScope("platform", "", async (db) => {
+      await sql`INSERT INTO plugin_device_local.connections
+        (device_id, org_id, machine_id, connection_id, mode, roots, session_isolation,
+         features, permission_support)
+        VALUES (${device}, NULL, 'machine', 'connection', 'os',
+          ${JSON.stringify(ROOTS)}::jsonb, false, '{}', ${JSON.stringify(SUPPORT)}::jsonb)`.execute(
+        db,
+      );
+      expect(await connection(db)).toEqual([{ org_id: null }]);
+    });
+    expect(await inScope("org", "org-a", connection)).toEqual([]);
+
+    await inScope("platform", "", async (db) => {
+      expect((await pgRows(db).connectionOf(device, "org-a"))?.orgId).toBe("org-a");
+    });
+    expect(await inScope("org", "org-a", connection)).toEqual([{ org_id: "org-a" }]);
+    await inScope("org", "org-b", async (db) => {
+      expect(await pgRows(db).connectionOf(device, "org-b")).toBeNull();
+      const update = await sql`UPDATE plugin_device_local.connections SET org_id = 'org-b'
+        WHERE device_id = ${device}`.execute(db);
+      expect(update.numAffectedRows).toBe(0n);
+      expect(await connection(db)).toEqual([]);
+    });
+    expect(await inScope("", "", connection)).toEqual([]);
   } finally {
     await pool.destroy();
     await sql`ALTER TABLE plugin_device_local.connections NO FORCE ROW LEVEL SECURITY;
