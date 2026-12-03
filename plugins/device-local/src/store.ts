@@ -74,8 +74,8 @@ export interface Binding {
 export interface Connection {
   deviceId: string;
   /**
-   * The device's org, learned from the kernel's first `report` call (a hello names no org); null
-   * until then. Reads for another org find nothing.
+   * The organization authenticated by the kernel for the hello. Older unowned rows can be null.
+   * Reads for another organization find nothing.
    */
   orgId: string | null;
   /** The kernel's id of the signed-in machine (its credential) whose hello was accepted. */
@@ -221,6 +221,9 @@ export interface DeviceLocalStore {
   /** See {@link DeviceRows.forget}. */
   forget(deviceId: string): Promise<void>;
 }
+
+/** The device key already belongs to a different organization. */
+export class ConnectionOrganizationMismatch extends Error {}
 
 /** Throws {@link StaleFenceError} when `held` is higher than `token` (equal: the same holder). */
 function assertFresh(deviceId: string, held: number | undefined, token: number, op: string): void {

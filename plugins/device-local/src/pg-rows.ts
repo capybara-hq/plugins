@@ -7,7 +7,14 @@ import {
 } from "@capybara-hq/plugin-sdk/device-protocol";
 import { type Kysely, sql, type Transaction } from "kysely";
 import { storedOwnerReportOf } from "./owner-report.js";
-import type { Binding, Connection, DeviceRows, DeviceState, InstalledBinding } from "./store.js";
+import {
+  type Binding,
+  type Connection,
+  ConnectionOrganizationMismatch,
+  type DeviceRows,
+  type DeviceState,
+  type InstalledBinding,
+} from "./store.js";
 
 // biome-ignore lint/suspicious/noExplicitAny: ctx.db is an untyped Kysely switched to the schema
 type Db = Kysely<any> | Transaction<any>;
@@ -227,18 +234,25 @@ async function writeConnection(db: Db, c: Connection): Promise<void> {
     runtime_identity: c.runtimeIdentity === null ? null : JSON.stringify(c.runtimeIdentity),
     updated_at: sql`now()`,
   };
-  const { device_id: _key, org_id: _org, ...update } = values;
-  await db
+  const { device_id: _key, org_id: orgId, ...update } = values;
+  const candidate = db
+    .updateTable("connections")
+    .set({ ...update, org_id: sql`coalesce(connections.org_id, ${orgId})` })
+    .where("device_id", "=", c.deviceId);
+  const scoped =
+    orgId === null
+      ? candidate
+      : candidate.where((eb) => eb.or([eb("org_id", "is", null), eb("org_id", "=", orgId)]));
+  if (await scoped.returning("device_id").executeTakeFirst()) return;
+
+  // Under RLS a foreign row is invisible to UPDATE but still occupies the device key.
+  const inserted = await db
     .insertInto("connections")
     .values(values)
-    .onConflict((oc) =>
-      oc.column("device_id").doUpdateSet({
-        ...update,
-        // the org is learned once (connectionOf) and never moves
-        org_id: sql`coalesce(connections.org_id, excluded.org_id)`,
-      }),
-    )
-    .execute();
+    .onConflict((oc) => oc.column("device_id").doNothing())
+    .returning("device_id")
+    .executeTakeFirst();
+  if (!inserted) throw new ConnectionOrganizationMismatch("The device key is already assigned");
 }
 
 async function writeBinding(db: Db, b: Binding): Promise<void> {

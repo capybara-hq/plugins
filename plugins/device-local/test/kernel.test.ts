@@ -9,6 +9,7 @@ import {
   type KernelSchemaDb,
   kernelDb,
   login,
+  prepareRlsTestDb,
   signInFakeMachine,
   startTestKernel,
   startTestPostgres,
@@ -40,23 +41,25 @@ let rd: TestContainer;
 let raw: ReturnType<typeof createDb>;
 let db: KernelSchemaDb;
 let k: TestKernel;
+let extensionsUrl: string;
 
 beforeAll(async () => {
   [pgc, rd] = await Promise.all([startTestPostgres(), startTestRedis()]);
   raw = createDb(pgc.url, 3);
   db = kernelDb(raw);
-  k = await startTestKernel(
-    testKernelConfig(
-      { pg: pgc.url, redis: rd.url },
-      {
-        extensions: [DEVICE_LOCAL],
-        roles: ["api", "worker", "gateway"],
-        // the device sign-in hands out a connect URL derived from it (the test dials the port)
-        http: { port: 0, publicUrl: "https://cap.example.com/" },
-      },
-    ),
-    { resolveFrom: PLUGIN_DIR },
+  const config = testKernelConfig(
+    { pg: pgc.url, redis: rd.url },
+    {
+      db: { url: pgc.url, rls: "enforce" },
+      extensions: [DEVICE_LOCAL],
+      roles: ["api", "worker", "gateway"],
+      http: { port: 0, publicUrl: "https://cap.example.com/" },
+    },
   );
+  const runtime = await prepareRlsTestDb(config.db);
+  if (!runtime.extensionsUrl) throw new Error("Extension role missing");
+  extensionsUrl = runtime.extensionsUrl;
+  k = await startTestKernel({ ...config, db: runtime }, { resolveFrom: PLUGIN_DIR });
 }, 120_000);
 
 afterAll(async () => {
@@ -182,7 +185,7 @@ describe("device-local in a kernel", () => {
       );
       expect(second.report?.description.zh).toContain("本机所有者让每个调用都留在沙箱内");
 
-      // the plugin's row learned the device's org from the kernel's report call
+      // The first hello records the authenticated organization.
       const row = await sql<{ org_id: string | null }>`
         SELECT org_id FROM plugin_device_local.connections WHERE device_id = ${signedIn.deviceId}
       `.execute(raw);
@@ -216,37 +219,72 @@ describe("device-local in a kernel", () => {
     expect(rows.rows).toEqual([]);
   });
 
-  it("a sibling org cannot see the connection row", async () => {
-    const signedIn = await signInFakeMachine(k, {
-      orgId,
-      session: cookie,
-      provider: "device-local",
-      protocol: DEVICE_DIAL_IN_PROTOCOL,
-      name: "sibling",
-    });
-    const machine = await FakeDialInMachine.connect({
-      url: `ws://127.0.0.1:${k.port}/device/connect`,
-      credential: signedIn.credential,
-      protocol: DEVICE_DIAL_IN_PROTOCOL,
-      hello: unboundHello(),
-    });
+  it("binds the authenticated organization on first hello with RLS enforced", async () => {
+    const otherOrg = await createOrg(owner, "Sibling");
+    await enable(owner, otherOrg);
+    const rolePool = createDb(extensionsUrl, 1);
+    const connect = (credential: string) =>
+      FakeDialInMachine.connect({
+        url: `ws://127.0.0.1:${k.port}/device/connect`,
+        credential,
+        protocol: DEVICE_DIAL_IN_PROTOCOL,
+        hello: unboundHello(),
+      });
+    const readAsOrg = (scope: string, deviceId: string) =>
+      rolePool.transaction().execute(async (tx) => {
+        await sql`select set_config('capybara.rls', 'enforce', true),
+          set_config('capybara.scope', 'org', true),
+          set_config('capybara.org_id', ${scope}, true)`.execute(tx);
+        return (
+          await sql`select org_id from plugin_device_local.connections where device_id = ${deviceId}`.execute(
+            tx,
+          )
+        ).rows;
+      });
+
+    let machine: Awaited<ReturnType<typeof connect>> | undefined;
     try {
-      await waitFor(async () => ((await view(signedIn.deviceId)).body.report ? true : null));
-      // another org of the same person, with device-local on: the device is not its
-      const otherOrg = await createOrg(owner, "Sibling");
-      await enable(owner, otherOrg);
-      const r = await owner({
+      await sql`ALTER TABLE plugin_device_local.connections ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE plugin_device_local.connections FORCE ROW LEVEL SECURITY`.execute(raw);
+      const signIn = (name: string) =>
+        signInFakeMachine(k, {
+          orgId,
+          session: cookie,
+          provider: "device-local",
+          protocol: DEVICE_DIAL_IN_PROTOCOL,
+          name,
+        });
+      const signedIn = await signIn("first under RLS");
+      machine = await connect(signedIn.credential);
+      // No report or other device operation is needed to claim the row.
+      expect(await readAsOrg(orgId, signedIn.deviceId)).toEqual([{ org_id: orgId }]);
+      expect(await readAsOrg(otherOrg, signedIn.deviceId)).toEqual([]);
+      const sibling = await owner({
         method: "GET",
         url: `/api/v1/orgs/${otherOrg}/devices/${signedIn.deviceId}`,
       });
-      expect(r.statusCode).toBe(404);
-      // the plugin's row names the device's own org only
-      const rows = await sql<{ org_id: string }>`
-        SELECT org_id FROM plugin_device_local.connections WHERE device_id = ${signedIn.deviceId}
-      `.execute(raw);
-      expect(rows.rows).toEqual([{ org_id: orgId }]);
+      expect(sibling.statusCode, sibling.body).toBe(404);
+
+      const conflict = await signIn("wrong stored organization");
+      // An inconsistent fixture row is invisible to the hello's org scope but still owns the key.
+      await sql`insert into plugin_device_local.connections
+        (device_id, org_id, machine_id, connection_id, mode, roots, session_isolation, features, permission_support)
+        values (${conflict.deviceId}, ${otherOrg}, 'old-machine', 'old-connection', 'os',
+          ${JSON.stringify(ROOTS)}::jsonb, false, '{}', ${JSON.stringify(SUPPORT)}::jsonb)`.execute(
+        raw,
+      );
+      await expect(connect(conflict.credential)).rejects.toThrow(/local.organization_mismatch/);
+      expect(await readAsOrg(orgId, conflict.deviceId)).toEqual([]);
+      expect(await readAsOrg(otherOrg, conflict.deviceId)).toEqual([{ org_id: otherOrg }]);
+      const { rows } =
+        await sql`select machine_id, connection_id from plugin_device_local.connections
+        where device_id = ${conflict.deviceId}`.execute(raw);
+      expect(rows).toEqual([{ machine_id: "old-machine", connection_id: "old-connection" }]);
     } finally {
-      await machine.close();
+      await machine?.close();
+      await rolePool.destroy();
+      await sql`ALTER TABLE plugin_device_local.connections NO FORCE ROW LEVEL SECURITY;
+        ALTER TABLE plugin_device_local.connections DISABLE ROW LEVEL SECURITY`.execute(raw);
     }
   });
 });

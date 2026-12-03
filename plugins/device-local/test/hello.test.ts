@@ -218,6 +218,27 @@ describe("hello validation", () => {
     }
   });
 
+  it("refuses a hello that claims another organization", async () => {
+    const s = setup();
+    const refused = await s.say({ ...hello(null), orgId: "org-2" });
+    expect(refused).toMatchObject({ ok: false, code: "local.organization_mismatch" });
+    expect(s.connections.size).toBe(0);
+  });
+
+  it("refuses to replace a connection recorded in another organization", async () => {
+    const s = setup();
+    expect(await s.say(hello(null))).toEqual({ ok: true });
+    const stored = s.connections.get(DEVICE);
+    expect(stored?.orgId).toBe(ORG);
+    const refused = await s.handler.onHello(DEVICE, hello(null), signal(), {
+      ...s.conn,
+      orgId: "org-2",
+      machineId: "foreign-machine",
+    });
+    expect(refused).toMatchObject({ ok: false, code: "local.organization_mismatch" });
+    expect(s.connections.get(DEVICE)).toEqual(stored);
+  });
+
   it("a device id that is not one of the kernel's is refused", async () => {
     const s = setup();
     const r = await s.handler.onHello("../etc", hello(null), signal(), s.conn);
