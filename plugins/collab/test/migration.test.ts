@@ -196,10 +196,10 @@ it("rolls back the drain guard for pending and failed rows across organizations"
     await sql`
       INSERT INTO plugin_collab.decisions
         (org_id, item_id, kind, asker, addressee_account_id, question,
-        inbox_item_ids, inbox_by_account, escalated_at)
+        inbox_item_ids, inbox_by_account, notified_at, reminded_at, escalated_at)
       VALUES ('pending-org', ${item.id}, 'question', '{"accountId":"owner"}',
         'owner', 'Proceed?', ARRAY['legacy-notify', 'legacy-remind', 'unmapped'],
-        '{"owner":{"notify":"legacy-notify","remind":"legacy-remind"}}', now())
+        '{"owner":{"notify":"legacy-notify","remind":"legacy-remind"}}', now(), now(), now())
     `.execute(db);
     await migrate(pgc.url);
     expect((await journal()).rows.map((row) => row.name)).toEqual(
@@ -249,11 +249,72 @@ it("contracts a journaled 0006 deployment with settled events and retains live d
         db,
       ),
     ).rejects.toThrow(/event_outbox_drained/);
+    const project = await db
+      .insertInto("projects")
+      .values({ org_id: "old-org", key: "OPS", name: "Operations", owner_account_id: "owner" })
+      .returning("id")
+      .executeTakeFirstOrThrow();
+    const item = await db
+      .insertInto("items")
+      .values({
+        org_id: "old-org",
+        project_id: project.id,
+        number: 1,
+        type: "task",
+        title: "Decision",
+        status_key: "todo",
+        requester_account_id: "owner",
+      })
+      .returning("id")
+      .executeTakeFirstOrThrow();
+    await sql`
+      INSERT INTO plugin_collab.activity (org_id, item_id, actor, kind, watcher_recipients)
+      VALUES ('old-org', ${item.id}, '{"accountId":"owner"}', 'commented', ARRAY['watcher'])
+    `.execute(db);
+    const retained = () =>
+      sql`
+      SELECT to_regclass('plugin_collab.event_outbox') AS outbox,
+        EXISTS(SELECT 1 FROM plugin_collab._migrations WHERE name = ${contract}) AS contracted
+    `.execute(db);
+    await expect(migrate(pgc.url)).rejects.toThrow(/collab_legacy_watcher_notices_drained/);
+    expect((await retained()).rows).toEqual([
+      { outbox: "plugin_collab.event_outbox", contracted: false },
+    ]);
+    await sql`UPDATE plugin_collab.activity SET notified_at = now() WHERE item_id = ${item.id}`.execute(
+      db,
+    );
+
+    // A durable release's activity has no watcher snapshot even for kinds once owing a notice.
+    await sql`
+      INSERT INTO plugin_collab.activity (org_id, item_id, actor, kind)
+      VALUES ('old-org', ${item.id}, '{"accountId":"owner"}', 'assigned')
+    `.execute(db);
+    await sql`
+      INSERT INTO plugin_collab.decisions
+        (org_id, item_id, kind, asker, addressee_account_id, question, reminded_at)
+      VALUES ('old-org', ${item.id}, 'question', '{"accountId":"owner"}', 'owner', 'Proceed?', now())
+    `.execute(db);
+    await expect(migrate(pgc.url)).rejects.toThrow(/collab_legacy_decision_followups_drained/);
+    await sql`UPDATE plugin_collab.decisions SET notified_at = now(), reminded_at = NULL WHERE item_id = ${item.id}`.execute(
+      db,
+    );
+    await expect(migrate(pgc.url)).rejects.toThrow(/collab_legacy_decision_followups_drained/);
+    expect((await retained()).rows).toEqual([
+      { outbox: "plugin_collab.event_outbox", contracted: false },
+    ]);
+    await sql`UPDATE plugin_collab.decisions SET reminded_at = now() WHERE item_id = ${item.id}`.execute(
+      db,
+    );
     await migrate(pgc.url);
     const journal = await sql<{ name: string }>`
       SELECT name FROM plugin_collab._migrations WHERE name = ${contract}
     `.execute(db);
     expect(journal.rows).toEqual([{ name: contract }]);
+    expect(await db.selectFrom("decisions").select("state").execute()).toEqual([{ state: "open" }]);
+    expect(await db.selectFrom("activity").select("kind").orderBy("kind").execute()).toEqual([
+      { kind: "assigned" },
+      { kind: "commented" },
+    ]);
 
     const { rows } = await sql<{ table_name: string; column_name: string }>`
       SELECT table_name, column_name FROM information_schema.columns
