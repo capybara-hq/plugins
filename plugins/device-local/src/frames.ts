@@ -1,4 +1,6 @@
 import {
+  DEVICE_SERVICE_ID_RE,
+  DeviceAccessError,
   type DeviceServiceNetwork,
   type DialInChannel,
   FileSystemGoneError,
@@ -209,10 +211,18 @@ export type ServiceBody =
       filesDigest?: string;
       network: DeviceServiceNetwork;
       projectReach?: ProjectReachAuthority;
+      /**
+       * A host service (outside the device sandbox, as the machine's user): started only on files
+       * the machine's owner allowed, else answered `consent_needed`. Sent without `env` or
+       * `projectReach`.
+       */
+      host?: true;
     }
   | { op: "service.stop"; name: string }
   | { op: "service.status"; name: string }
-  | { op: "service.request"; name: string; body: string; timeoutMs: number };
+  | { op: "service.request"; name: string; body: string; timeoutMs: number }
+  /** The kernel stored the host service event `seq` (`ctx.devices.serviceEvent`): the machine drops it. */
+  | { op: "service.event.ack"; name: string; seq: number };
 
 /** A machine's `invalid` or `files_needed` answer to a service op, with its kind. */
 export class ServiceOpRefusedError extends ToolError {
@@ -228,9 +238,24 @@ export class ServiceOpRefusedError extends ToolError {
 export const OLD_SERVICE_NAME_REFUSAL = /Invalid device service name\b/;
 
 /** A machine's typed failure of a service op as the SDK error the kernel knows. */
-function serviceFailure(error: { kind?: unknown; message?: unknown }, op: string): Error {
+function serviceFailure(
+  error: { kind?: unknown; message?: unknown; key?: unknown },
+  op: string,
+): Error {
   const message = typeof error.message === "string" ? error.message : "no message";
   switch (error.kind) {
+    case "consent_needed": {
+      // the kernel words its own refusal from the code; the key is the machine's, shown only when
+      // it is a service id
+      const key =
+        typeof error.key === "string" && DEVICE_SERVICE_ID_RE.test(error.key)
+          ? ` ${error.key}`
+          : "";
+      return new DeviceAccessError(
+        "host_consent_missing",
+        `The machine's owner has not allowed this host service; allow it on the machine: capybara-device services allow${key}`,
+      );
+    }
     case "unsupported":
       return new SandboxPermissionUnsupportedError(
         `${message} (update capybara-device on that machine to use device services)`,
@@ -281,7 +306,7 @@ export async function serviceCall<T = unknown>(
     throw invalidAnswer(body.op, "not a response body", opts.reachReply);
   }
   if (!res.ok) {
-    const e = res.error as { kind?: unknown; message?: unknown } | null;
+    const e = res.error as { kind?: unknown; message?: unknown; key?: unknown } | null;
     if (!e || typeof e.kind !== "string" || typeof e.message !== "string") {
       throw invalidAnswer(body.op, "invalid error body", opts.reachReply);
     }

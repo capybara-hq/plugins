@@ -237,7 +237,11 @@ describe("a binding answer of a replaced machine", () => {
       return answer;
     });
     handler = createDialInHandler(
-      { devices: { reportChanged: async () => {} }, log: fakeLog().log },
+      {
+        devices: { reportChanged: async () => {}, serviceEvent: async () => {} },
+        dialIn: fakeDialIn().channel,
+        log: fakeLog().log,
+      },
       s.store,
     );
     const m1 = { orgId: ORG, machineId: "machine-1", connectionId: "connection-1" };
