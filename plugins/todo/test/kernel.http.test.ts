@@ -12,11 +12,13 @@ import {
   login,
   postMessage,
   prepareRlsTestDb,
+  registerTestExtensionNames,
   startTestKernel,
   startTestPostgres,
   startTestRedis,
   type TestContainer,
   type TestKernel,
+  testExtensionDbUrl,
   testKernelConfig,
   waitForTerminal,
 } from "@capybara-hq/testing";
@@ -51,6 +53,7 @@ beforeAll(async () => {
       roles: ["api", "worker"],
     },
   );
+  await registerTestExtensionNames(["todo", "model-fake"]);
   k = await startTestKernel(
     { ...config, db: await prepareRlsTestDb(config.db) },
     { resolveFrom: PLUGIN_DIR },
@@ -229,6 +232,20 @@ describe("todo in a kernel", () => {
         payload: { text: 'tool:plugin__todo__write:{"todos":[]}' },
       });
       expect(foreignWrite.statusCode, foreignWrite.body).toBe(404);
+    }
+    const todoDb = createDb(await testExtensionDbUrl(pgc.url, "todo"), 1);
+    try {
+      const visible = await todoDb.transaction().execute(async (tx) => {
+        await sql`select set_config('capybara.rls', 'enforce', true),
+          set_config('capybara.scope', 'org', true),
+          set_config('capybara.org_id', ${b.org}, true)`.execute(tx);
+        const result = await sql<{ org_id: string }>`select distinct org_id
+          from plugin_todo.snapshots where org_id in (${a.org}, ${b.org})`.execute(tx);
+        return result.rows;
+      });
+      expect(visible).toEqual([{ org_id: b.org }]);
+    } finally {
+      await todoDb.destroy();
     }
     const deleted = await a.req({
       method: "DELETE",

@@ -176,7 +176,8 @@ function connectionOf(r: Row | undefined): Connection | null {
     typeof roots.tmp !== "string" ||
     (r.mode !== "os" && r.mode !== "docker") ||
     typeof r.machine_id !== "string" ||
-    typeof r.connection_id !== "string"
+    typeof r.connection_id !== "string" ||
+    typeof r.org_id !== "string"
   )
     return null;
   let permissionSupport = UNREADABLE_SUPPORT;
@@ -188,7 +189,7 @@ function connectionOf(r: Row | undefined): Connection | null {
   const features = Array.isArray(r.features) ? r.features : [];
   return {
     deviceId: String(r.device_id),
-    orgId: typeof r.org_id === "string" ? r.org_id : null,
+    orgId: r.org_id,
     machineId: r.machine_id,
     connectionId: r.connection_id,
     machineEpoch: Number(r.machine_epoch),
@@ -235,15 +236,14 @@ async function writeConnection(db: Db, c: Connection): Promise<void> {
     updated_at: sql`now()`,
   };
   const { device_id: _key, org_id: orgId, ...update } = values;
-  const candidate = db
+  const existing = await db
     .updateTable("connections")
-    .set({ ...update, org_id: sql`coalesce(connections.org_id, ${orgId})` })
-    .where("device_id", "=", c.deviceId);
-  const scoped =
-    orgId === null
-      ? candidate
-      : candidate.where((eb) => eb.or([eb("org_id", "is", null), eb("org_id", "=", orgId)]));
-  if (await scoped.returning("device_id").executeTakeFirst()) return;
+    .set(update)
+    .where("device_id", "=", c.deviceId)
+    .where("org_id", "=", orgId)
+    .returning("device_id")
+    .executeTakeFirst();
+  if (existing) return;
 
   // Under RLS a foreign row is invisible to UPDATE but still occupies the device key.
   const inserted = await db
@@ -308,12 +308,6 @@ export function pgRows(db: Kysely<any>): DeviceRows {
         return c.result;
       }),
     async connectionOf(deviceId, orgId) {
-      await db
-        .updateTable("connections")
-        .set({ org_id: orgId })
-        .where("device_id", "=", deviceId)
-        .where("org_id", "is", null)
-        .execute();
       const r = await db
         .selectFrom("connections")
         .selectAll()

@@ -87,7 +87,7 @@ export function decideHello(
   now: string,
 ): HelloRefusal | DeviceChange<OwnerReportOutcome> {
   const stored = s.connection;
-  if (stored && stored.orgId !== null && stored.orgId !== conn.orgId) return organizationMismatch();
+  if (stored && stored.orgId !== conn.orgId) return organizationMismatch();
   const gen = hello.instanceGeneration;
   if (gen !== null && !GENERATION.test(gen))
     return refuse(
@@ -240,6 +240,11 @@ export function createDialInHandler(
     return out;
   };
 
+  const logRefusal = (deviceId: string, refusal: HelloRefusal) => {
+    ctx.log.info("refused a machine's hello", { deviceId, code: refusal.code });
+    return refusal;
+  };
+
   return {
     async onHello(deviceId, body, signal, conn) {
       signal.throwIfAborted();
@@ -251,7 +256,7 @@ export function createDialInHandler(
           "The connection has no authenticated organization or machine information",
         );
       if (typeof body === "object" && body !== null && "orgId" in body && body.orgId !== conn.orgId)
-        return organizationMismatch();
+        return logRefusal(deviceId, organizationMismatch());
       let hello: DeviceHello;
       try {
         hello = parseDeviceFrame(body, "hello");
@@ -264,10 +269,7 @@ export function createDialInHandler(
           throw error;
         },
       );
-      if (typeof out === "object" && out !== null && "ok" in out) {
-        ctx.log.info("refused a machine's hello", { deviceId, code: out.code });
-        return out;
-      }
+      if (typeof out === "object" && out !== null && "ok" in out) return logRefusal(deviceId, out);
       return { ok: true };
     },
 

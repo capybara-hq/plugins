@@ -14,6 +14,7 @@ import {
   login,
   postMessage,
   prepareRlsTestDb,
+  registerTestExtensionNames,
   startTestKernel,
   startTestPostgres,
   startTestRedis,
@@ -62,6 +63,7 @@ beforeAll(async () => {
       },
     },
   );
+  await registerTestExtensionNames(["memory", "model-fake", "request-spy"]);
   k = await startTestKernel(
     { ...config, db: await prepareRlsTestDb(config.db) },
     { resolveFrom: PLUGIN_DIR },

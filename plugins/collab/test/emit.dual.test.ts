@@ -5,13 +5,12 @@ import {
   createLocalAccount,
   type Harness,
   kernelDb,
-  prepareRlsTestDb,
+  registerTestExtensionNames,
   replicaOf,
   startTestPostgres,
   startTestRedis,
   TEST_PASSWORD,
   type TestContainer,
-  testKernelConfig,
   waitFor,
 } from "@capybara-hq/testing";
 import { sql } from "kysely";
@@ -39,39 +38,9 @@ afterAll(async () => {
 
 type Json = Record<string, unknown>;
 
-/** Provision the released split-role handoff in the disposable database before replicas start. */
-async function prepareDatabase(url: string) {
-  const config = testKernelConfig(
-    { pg: url, redis: rdc.url },
-    { db: { url, rls: "enforce" }, extensions: [] },
-  );
-  await prepareRlsTestDb(config.db);
-  const admin = createDb(url, 1);
-  try {
-    await sql`
-      create schema plugin_collab authorization capybara_extensions;
-      create table plugin_collab._capybara_effect_handoff (
-        id uuid primary key,
-        created_at timestamptz not null default pg_catalog.now(),
-        attempts integer not null default 0,
-        last_error text,
-        parked_at timestamptz,
-        next_attempt_at timestamptz not null default pg_catalog.now(),
-        envelope jsonb not null check (pg_catalog.octet_length(envelope::text) <= 131500)
-      );
-      grant insert (id, envelope) on plugin_collab._capybara_effect_handoff to capybara_extensions;
-      grant usage on schema plugin_collab to capybara_runtime;
-      grant select, delete on plugin_collab._capybara_effect_handoff to capybara_runtime;
-      grant update (attempts, last_error, next_attempt_at, parked_at)
-        on plugin_collab._capybara_effect_handoff to capybara_runtime
-    `.execute(admin);
-  } finally {
-    await admin.destroy();
-  }
-}
-
 describe("collab durable effects (dual replica)", () => {
   it("delivers each organization's committed events and notices after the writer dies", async () => {
+    await registerTestExtensionNames(["collab", "model-fake"]);
     h = await createDualReplicaHarness({
       resolveFrom: PLUGIN_DIR,
       extensions: [MODEL_FAKE, COLLAB],
@@ -80,7 +49,6 @@ describe("collab durable effects (dual replica)", () => {
       // Hold worker startup until after the writes commit and their API replica is gone.
       roles: [["api"], ["api"]],
       config: { auth: { cookieSecure: false }, db: { rls: "enforce" } },
-      beforeStart: prepareDatabase,
     });
     const harness = h;
     raw = createDb(harness.dbUrl, 3);
@@ -265,7 +233,8 @@ describe("collab durable effects (dual replica)", () => {
         { org_id: b.orgId, effect_key: b.trigger },
       ]),
     );
-    expect((await sql`select to_regclass('plugin_collab.event_outbox') as name`.execute(collab)).rows)
-      .toEqual([{ name: null }]);
+    expect(
+      (await sql`select to_regclass('plugin_collab.event_outbox') as name`.execute(collab)).rows,
+    ).toEqual([{ name: null }]);
   }, 240_000);
 });

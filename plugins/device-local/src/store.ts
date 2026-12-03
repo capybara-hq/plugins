@@ -73,11 +73,8 @@ export interface Binding {
  */
 export interface Connection {
   deviceId: string;
-  /**
-   * The organization authenticated by the kernel for the hello. Older unowned rows can be null.
-   * Reads for another organization find nothing.
-   */
-  orgId: string | null;
+  /** The organization authenticated by the kernel for the hello. */
+  orgId: string;
   /** The kernel's id of the signed-in machine (its credential) whose hello was accepted. */
   machineId: string;
   /** The connection that hello arrived on (frames of any other connection are dropped). */
@@ -155,7 +152,7 @@ export interface DeviceRows {
    * A throwing `fn` writes nothing and rejects with its error.
    */
   change<T>(deviceId: string, fn: (s: DeviceState) => DeviceChange<T>): Promise<T>;
-  /** The connection of `deviceId` in `orgId`, claiming a row whose org is not known yet. */
+  /** The connection of `deviceId` in `orgId`. */
   connectionOf(deviceId: string, orgId: string): Promise<Connection | null>;
   /** Deletes both rows (the device is deleted). */
   forget(deviceId: string): Promise<void>;

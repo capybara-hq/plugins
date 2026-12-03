@@ -10,6 +10,7 @@ import {
   kernelDb,
   login,
   prepareRlsTestDb,
+  registerTestExtensionNames,
   signInFakeMachine,
   startTestKernel,
   startTestPostgres,
@@ -17,6 +18,7 @@ import {
   TEST_PASSWORD,
   type TestContainer,
   type TestKernel,
+  testExtensionDbUrl,
   testKernelConfig,
   waitFor,
 } from "@capybara-hq/testing";
@@ -41,7 +43,6 @@ let rd: TestContainer;
 let raw: ReturnType<typeof createDb>;
 let db: KernelSchemaDb;
 let k: TestKernel;
-let extensionsUrl: string;
 
 beforeAll(async () => {
   [pgc, rd] = await Promise.all([startTestPostgres(), startTestRedis()]);
@@ -56,9 +57,8 @@ beforeAll(async () => {
       http: { port: 0, publicUrl: "https://cap.example.com/" },
     },
   );
+  await registerTestExtensionNames(["device-local"]);
   const runtime = await prepareRlsTestDb(config.db);
-  if (!runtime.extensionsUrl) throw new Error("Extension role missing");
-  extensionsUrl = runtime.extensionsUrl;
   k = await startTestKernel({ ...config, db: runtime }, { resolveFrom: PLUGIN_DIR });
 }, 120_000);
 
@@ -222,7 +222,7 @@ describe("device-local in a kernel", () => {
   it("binds the authenticated organization on first hello with RLS enforced", async () => {
     const otherOrg = await createOrg(owner, "Sibling");
     await enable(owner, otherOrg);
-    const rolePool = createDb(extensionsUrl, 1);
+    const rolePool = createDb(await testExtensionDbUrl(pgc.url, "device-local"), 1);
     const connect = (credential: string) =>
       FakeDialInMachine.connect({
         url: `ws://127.0.0.1:${k.port}/device/connect`,
@@ -256,7 +256,7 @@ describe("device-local in a kernel", () => {
         });
       const signedIn = await signIn("first under RLS");
       machine = await connect(signedIn.credential);
-      // No report or other device operation is needed to claim the row.
+      // The first hello records the authenticated org.
       expect(await readAsOrg(orgId, signedIn.deviceId)).toEqual([{ org_id: orgId }]);
       expect(await readAsOrg(otherOrg, signedIn.deviceId)).toEqual([]);
       const sibling = await owner({
@@ -306,7 +306,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
     ownerCeiling: { ...OWNER_CEILING, sequence, revision: `owner-${sequence}` },
   });
 
-  it("keeps the conditional binding writes, the owner report rule and the org claim", async () => {
+  it("keeps the conditional binding writes, the owner report rule and the org binding", async () => {
     const store = storeOver(pgRows(raw.withSchema("plugin_device_local")));
     expect(await store.binding("pg-dev")).toBeNull();
     // only one of two creates racing from the same previous generation commits
@@ -342,7 +342,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
       result: null,
       connection: {
         deviceId: "pg-dev",
-        orgId: null,
+        orgId: "org-a",
         machineId: "machine-1",
         connectionId: "connection-1",
         machineEpoch: 0,
@@ -403,13 +403,15 @@ describe("the PG store (the plugin's migrated schema)", () => {
     expect(revisionOf(after.connection, after.binding)).not.toBe(
       revisionOf(before.connection, before.binding),
     );
-    // the org is claimed once; another org reads nothing
+    // the connection remains visible only in its own org
     expect((await store.connectionOf("pg-dev", "org-a"))?.orgId).toBe("org-a");
     expect(await store.connectionOf("pg-dev", "org-b")).toBeNull();
-    await store.change("pg-dev", (s) => ({
-      result: null,
-      ...(s.connection && { connection: { ...s.connection, orgId: null } }),
-    }));
+    await expect(
+      store.change("pg-dev", (s) => ({
+        result: null,
+        ...(s.connection && { connection: { ...s.connection, orgId: "org-b" } }),
+      })),
+    ).rejects.toThrow("The device key is already assigned");
     expect((await store.state("pg-dev")).connection?.orgId).toBe("org-a");
 
     await store.forget("pg-dev");
@@ -428,7 +430,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
       connection: {
         ...via,
         deviceId: h.id,
-        orgId: null,
+        orgId: "org-a",
         machineEpoch: 1,
         mode: "os",
         roots: ROOTS,
@@ -595,7 +597,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
   });
 });
 
-it("binds a platform-only connection and refuses sibling-org reads and writes with RLS enforced", async () => {
+it("requires an org on every connection and refuses sibling-org reads and writes with RLS enforced", async () => {
   const role = `device_policy_${crypto.randomUUID().replaceAll("-", "")}`;
   const password = crypto.randomUUID();
   const address = new URL(pgc.url);
@@ -630,21 +632,20 @@ it("binds a platform-only connection and refuses sibling-org reads and writes wi
     const connection = (db: typeof pool) =>
       db.selectFrom("connections").select("org_id").where("device_id", "=", device).execute();
 
-    await inScope("platform", "", async (db) => {
-      await sql`INSERT INTO plugin_device_local.connections
+    const insert = (db: typeof pool, org: string | null) =>
+      sql`INSERT INTO plugin_device_local.connections
         (device_id, org_id, machine_id, connection_id, mode, roots, session_isolation,
          features, permission_support)
-        VALUES (${device}, NULL, 'machine', 'connection', 'os',
+        VALUES (${device}, ${org}, 'machine', 'connection', 'os',
           ${JSON.stringify(ROOTS)}::jsonb, false, '{}', ${JSON.stringify(SUPPORT)}::jsonb)`.execute(
         db,
       );
-      expect(await connection(db)).toEqual([{ org_id: null }]);
-    });
-    expect(await inScope("org", "org-a", connection)).toEqual([]);
 
-    await inScope("platform", "", async (db) => {
-      expect((await pgRows(db).connectionOf(device, "org-a"))?.orgId).toBe("org-a");
+    await expect(inScope("platform", "", (db) => insert(db, null))).rejects.toMatchObject({
+      code: "23502",
+      column: "org_id",
     });
+    await inScope("org", "org-a", (db) => insert(db, "org-a"));
     expect(await inScope("org", "org-a", connection)).toEqual([{ org_id: "org-a" }]);
     await inScope("org", "org-b", async (db) => {
       expect(await pgRows(db).connectionOf(device, "org-b")).toBeNull();
