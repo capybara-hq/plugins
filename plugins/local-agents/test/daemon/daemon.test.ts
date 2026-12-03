@@ -182,18 +182,41 @@ describe("daemon", () => {
     await start("c-del", "bye");
     await d.events.next(turnEnded("c-del"));
     const sessions = join(d.stateDir, "sessions");
-    expect(readdirSync(sessions)).toContain("c-del");
+    expect(readdirSync(sessions)).toContain(Buffer.from("c-del").toString("base64url"));
     const reply = await rawRequest(
       d.socketPath,
       new TextDecoder().decode(encodeConversationDeleted("c-del")),
     );
     expect(reply).toEqual({ ok: true });
-    expect(existsSync(join(sessions, "c-del"))).toBe(false);
+    expect(existsSync(join(sessions, Buffer.from("c-del").toString("base64url")))).toBe(false);
     // handling it twice is harmless, and a later send finds no session
     expect(
       await rawRequest(d.socketPath, new TextDecoder().decode(encodeConversationDeleted("c-del"))),
     ).toEqual({ ok: true });
     expect(await send("c-del", "x", "c-del-m9")).toMatchObject({ ok: false });
+  });
+
+  it("a start that failed is not reported ok on retry", async () => {
+    registry.failNextStart = true;
+    expect(await start("c-fail", "first")).toEqual({
+      ok: false,
+      error: "The fake agent could not start.",
+    });
+    expect(
+      existsSync(join(d.stateDir, "sessions", Buffer.from("c-fail").toString("base64url"))),
+    ).toBe(false);
+    expect(await start("c-fail", "first")).toEqual({ ok: true });
+    await d.events.next(
+      (b) =>
+        b.conversationId === "c-fail" &&
+        (b.events ?? []).some((e) => e.type === "external_message"),
+    );
+    const texts = d.events.bodies
+      .filter((b) => b.conversationId === "c-fail")
+      .flatMap((b) => b.events ?? [])
+      .filter((e) => e.type === "external_message")
+      .map((e) => e.payload.text);
+    expect(texts).toEqual(["echo: first"]);
   });
 
   it("rejects malformed requests", async () => {

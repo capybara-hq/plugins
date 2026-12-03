@@ -4,6 +4,7 @@
 
 import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
+import { join } from "node:path";
 import {
   encodeServiceMessage,
   isRollCheck,
@@ -13,7 +14,7 @@ import {
 import { EventEmitter } from "./events.js";
 import { FakeRegistry } from "./fake-driver.js";
 import { type AgentRegistry, type AgentReply, type AgentRequest, isAgentKind } from "./protocol.js";
-import { SessionManager, SessionStore } from "./sessions.js";
+import { MAX_CONVERSATION_ID, SessionManager, SessionStore } from "./sessions.js";
 
 export interface DaemonOptions {
   /** The unix socket to listen on (`CAPYBARA_SERVICE_SOCKET`). */
@@ -42,6 +43,8 @@ const DEC = new TextDecoder();
 const fail = (error: string): AgentReply => ({ ok: false, error });
 
 const str = (x: unknown): x is string => typeof x === "string" && x !== "";
+/** A conversation id: its bytes name its session directory, so its length is bounded. */
+const convId = (x: unknown): x is string => str(x) && x.length <= MAX_CONVERSATION_ID;
 
 /** Reads a request body into a typed request, or the reason it is not one. */
 export function parseRequest(raw: Uint8Array): AgentRequest | string {
@@ -59,7 +62,7 @@ export function parseRequest(raw: Uint8Array): AgentRequest | string {
     case "usage":
       return isAgentKind(r.kind) ? { op: "usage", kind: r.kind } : "usage needs a known kind.";
     case "start":
-      if (!str(r.conversationId) || !isAgentKind(r.kind) || !str(r.messageId))
+      if (!convId(r.conversationId) || !isAgentKind(r.kind) || !str(r.messageId))
         return "start needs conversationId, kind and messageId.";
       if (typeof r.text !== "string") return "start needs text.";
       if (r.cwd !== null && !str(r.cwd)) return "start needs cwd (a path, or null for free mode).";
@@ -75,7 +78,7 @@ export function parseRequest(raw: Uint8Array): AgentRequest | string {
         messageId: r.messageId,
       };
     case "send":
-      if (!str(r.conversationId) || !str(r.messageId) || typeof r.text !== "string")
+      if (!convId(r.conversationId) || !str(r.messageId) || typeof r.text !== "string")
         return "send needs conversationId, messageId and text.";
       return {
         op: "send",
@@ -85,7 +88,7 @@ export function parseRequest(raw: Uint8Array): AgentRequest | string {
         interrupt: r.interrupt === true,
       };
     case "answer":
-      if (!str(r.conversationId) || !str(r.requestId) || !str(r.optionId))
+      if (!convId(r.conversationId) || !str(r.requestId) || !str(r.optionId))
         return "answer needs conversationId, requestId and optionId.";
       return {
         op: "answer",
@@ -95,7 +98,7 @@ export function parseRequest(raw: Uint8Array): AgentRequest | string {
       };
     case "stop":
     case "delete":
-      return str(r.conversationId)
+      return convId(r.conversationId)
         ? { op: r.op, conversationId: r.conversationId }
         : `${r.op} needs conversationId.`;
     default:
@@ -106,12 +109,13 @@ export function parseRequest(raw: Uint8Array): AgentRequest | string {
 export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   const log = opts.log ?? ((m: string) => process.stderr.write(`local-agents daemon: ${m}\n`));
   const registry = opts.registry ?? new FakeRegistry();
+  mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
   const emitter = new EventEmitter({
     socketPath: opts.eventSocketPath,
+    outboxFile: join(opts.stateDir, "outbox.jsonl"),
     ...(opts.eventRetryMs !== undefined && { retryMs: opts.eventRetryMs }),
     log,
   });
-  mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
   const sessions = new SessionManager({
     store: new SessionStore(opts.stateDir),
     emitter,
@@ -119,6 +123,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     ...(opts.home !== undefined && { home: opts.home }),
     log,
   });
+  // queued events of an earlier process go out in the background: the daemon listens either way
+  await emitter.init();
   await sessions.recover();
 
   async function handle(req: AgentRequest): Promise<AgentReply> {

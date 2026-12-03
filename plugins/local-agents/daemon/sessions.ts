@@ -7,8 +7,11 @@ import { appendFile, mkdir, readdir, readFile, rename, rm, writeFile } from "nod
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExternalConversationState, ExternalEvent } from "@capybara-hq/plugin-sdk";
-import { deltaBodies, type EventEmitter, safeId, toExternalEvents } from "./events.js";
+import { deltaBodies, type EventEmitter, toExternalEvents } from "./events.js";
 import type { AgentKind, AgentRegistry, AgentRequest, Driver, DriverEvent } from "./protocol.js";
+
+/** The longest conversation id a session is kept for (it names a directory). */
+export const MAX_CONVERSATION_ID = 160;
 
 /** The last message ids a session remembers, so a retried call is a no-op. */
 const HANDLED_MAX = 100;
@@ -44,8 +47,11 @@ export class SessionStore {
     this.root = join(stateDir, "sessions");
   }
 
+  /** One directory per id: the id's bytes in base64url, so no two ids share one. */
   dir(conversationId: string): string {
-    return join(this.root, safeId(conversationId, 200));
+    if (conversationId.length > MAX_CONVERSATION_ID)
+      throw new Error("The conversation id is too long.");
+    return join(this.root, Buffer.from(conversationId).toString("base64url"));
   }
 
   async write(meta: SessionMeta): Promise<void> {
@@ -166,10 +172,22 @@ export class SessionManager {
     }
   }
 
-  private async start(req: Extract<AgentRequest, { op: "start" }>): Promise<void> {
+  /** A start in flight, so a duplicate call joins it instead of making a second driver. */
+  private readonly starting = new Map<string, Promise<void>>();
+
+  private start(req: Extract<AgentRequest, { op: "start" }>): Promise<void> {
+    const joined = this.starting.get(req.conversationId);
+    if (joined !== undefined) return joined;
+    const run = this.startOnce(req).finally(() => this.starting.delete(req.conversationId));
+    this.starting.set(req.conversationId, run);
+    return run;
+  }
+
+  private async startOnce(req: Extract<AgentRequest, { op: "start" }>): Promise<void> {
     const existing =
       this.live.get(req.conversationId)?.meta ?? (await this.store.read(req.conversationId));
     if (existing !== undefined) {
+      // the id is recorded only once the driver accepted the start: a retry after success is a no-op
       if (existing.handled.includes(req.messageId)) return;
       throw new Error("This conversation already started; send a message instead.");
     }
@@ -181,7 +199,7 @@ export class SessionManager {
       ...(req.effort !== undefined && { effort: req.effort }),
       ...(req.mode !== undefined && { mode: req.mode }),
       running: true,
-      handled: [req.messageId],
+      handled: [],
     };
     const live = this.open(
       meta,
@@ -201,9 +219,22 @@ export class SessionManager {
           messageId: req.messageId,
         });
       } catch (e) {
-        await this.failTurn(live, e);
+        // the session never began: forget it, so a retry of the same start starts again
+        live.deleted = true;
+        this.live.delete(meta.conversationId);
+        await live.driver.stop().catch(() => undefined);
+        await this.store.remove(meta.conversationId);
+        await this.emitExternal(meta.conversationId, [
+          {
+            type: "external_turn",
+            payload: { state: "failed", error: e instanceof Error ? e.message : String(e) },
+          },
+        ]);
+        await this.emitState(meta.conversationId, "idle");
         throw e;
       }
+      meta.handled = [req.messageId];
+      await this.store.write(meta);
     });
   }
 
@@ -258,27 +289,37 @@ export class SessionManager {
   }
 
   /** The live session of a stored conversation, resumed from its driver session when needed. */
-  private async ensure(conversationId: string): Promise<Live> {
+  private readonly resuming = new Map<string, Promise<Live>>();
+
+  private ensure(conversationId: string): Promise<Live> {
     const known = this.live.get(conversationId);
-    if (known !== undefined) return known;
+    if (known !== undefined) return Promise.resolve(known);
+    // concurrent calls share one resume, and none sees the driver before it is resumed
+    const joined = this.resuming.get(conversationId);
+    if (joined !== undefined) return joined;
+    const run = this.resume(conversationId).finally(() => this.resuming.delete(conversationId));
+    this.resuming.set(conversationId, run);
+    return run;
+  }
+
+  private async resume(conversationId: string): Promise<Live> {
     const meta = await this.store.read(conversationId);
     if (meta === undefined) throw new Error(NOT_FOUND_MESSAGE);
-    // another call may have resumed it meanwhile
-    const again = this.live.get(conversationId);
-    if (again !== undefined) return again;
-    const live = this.open(
+    const live: Live = {
       meta,
-      this.registry.create(meta.kind, (e) => this.onDriverEvent(live, e)),
-    );
+      driver: this.registry.create(meta.kind, (e) => this.onDriverEvent(live, e)),
+      chain: Promise.resolve(),
+      deleted: false,
+    };
     const resumed =
       meta.driverSessionId === undefined ? false : await live.driver.resume(meta.driverSessionId);
     if (!resumed) {
-      this.live.delete(conversationId);
       await this.emitExternal(conversationId, [
         { type: "external_turn", payload: { state: "failed", error: RESUME_FAILED_MESSAGE } },
       ]);
       throw new Error(RESUME_FAILED_MESSAGE);
     }
+    this.live.set(conversationId, live);
     return live;
   }
 

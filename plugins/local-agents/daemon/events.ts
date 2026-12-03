@@ -4,6 +4,7 @@
 // | { conversationId, delta }`, kept within EXTERNAL_EVENT_LIMITS: long text is split into
 // continuation messages, long output is trimmed.
 
+import { appendFile, readFile, writeFile } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import {
   DEVICE_SERVICE_EVENT_MAX_BODY,
@@ -117,6 +118,19 @@ function messageEvents(messageId: string, text: string): ExternalEvent[] {
   }
 }
 
+/** The options of a request: at most the limit, with every id once after `safeId`. */
+function uniqueOptions<T extends { id: string }>(options: T[]): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const o of options) {
+    const id = safeId(o.id, EXTERNAL_EVENT_LIMITS.optionIdChars);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(o);
+  }
+  return out.slice(0, EXTERNAL_EVENT_LIMITS.options);
+}
+
 /** The external events of one driver event (none for session and delta events). */
 export function toExternalEvents(e: DriverEvent): ExternalEvent[] {
   switch (e.type) {
@@ -145,7 +159,7 @@ export function toExternalEvents(e: DriverEvent): ExternalEvent[] {
             requestId: safeId(e.requestId, 128),
             title: trimTitle(e.title),
             ...(detail !== undefined && { detail }),
-            options: e.options.slice(0, EXTERNAL_EVENT_LIMITS.options).map((o) => ({
+            options: uniqueOptions(e.options).map((o) => ({
               id: safeId(o.id, EXTERNAL_EVENT_LIMITS.optionIdChars),
               label: {
                 zh: clip(o.label.zh, EXTERNAL_EVENT_LIMITS.titleChars),
@@ -208,62 +222,129 @@ export function deltaBodies(conversationId: string, messageId: string, text: str
 export interface EventEmitterOptions {
   /** The device's event socket; undefined when the service runs without one (events are dropped). */
   socketPath: string | undefined;
-  /** How long a failed connection waits before the next attempt (default 500 ms). */
+  /** The file queued bodies are kept in until the device has them (survives a restart). */
+  outboxFile: string;
+  /** The first wait after a failed connection (default 500 ms); it doubles up to 20 times that. */
   retryMs?: number;
   log?: (message: string) => void;
 }
 
+/** Bodies kept for delivery at most; the oldest go first when the device stays away. */
+const OUTBOX_MAX = 10_000;
+
 /**
- * Sends event frames in order over one connection to the device. A frame that cannot be written
- * waits in memory and goes out on the next connection; the device keeps what it received until
- * the kernel has it.
+ * Sends event frames in order over one connection to the device, from a durable queue: `emit`
+ * returns once the body is on disk, and a background loop delivers it, backing off while the
+ * device's event socket is unreachable. Delivery is at least once (a restart resends what was
+ * not yet written out); the events carry ids the kernel dedupes by. Partial text (deltas) is
+ * lossy by nature and is dropped while no connection is up.
  */
 export class EventEmitter {
   private socket: Socket | undefined;
   private connecting: Promise<Socket | undefined> | undefined;
-  private readonly queue: Uint8Array[] = [];
+  private pending: EventBody[] = [];
+  private writes: Promise<void> = Promise.resolve();
   private seq = 0;
-  private draining: Promise<void> | undefined;
+  private delivering = false;
   private closed = false;
+  private wake: (() => void) | undefined;
 
   constructor(private readonly opts: EventEmitterOptions) {}
 
-  /** Queues one body; resolves once the queue is written (or dropped for lack of a socket). */
-  emit(body: EventBody): Promise<void> {
-    if (this.opts.socketPath === undefined || this.closed) return Promise.resolve();
-    this.queue.push(
-      encodeServiceEventFrame({ seq: ++this.seq, body: ENC.encode(JSON.stringify(body)) }),
-    );
-    return this.drain();
+  /** Loads what an earlier process left queued and starts delivering it (never waits for it). */
+  async init(): Promise<void> {
+    if (this.opts.socketPath === undefined) return;
+    try {
+      const text = await readFile(this.opts.outboxFile, "utf8");
+      for (const line of text.split("\n")) {
+        if (line === "") continue;
+        try {
+          this.pending.push(JSON.parse(line) as EventBody);
+        } catch {
+          // a torn last line is lost, never fatal
+        }
+      }
+    } catch {
+      // no outbox yet
+    }
+    this.kick();
   }
 
-  /** The events of `conversationId` as frames within the limits. */
+  /** Queues one body durably; resolves once it is on disk, never when it is delivered. */
+  emit(body: EventBody): Promise<void> {
+    if (this.opts.socketPath === undefined || this.closed) return Promise.resolve();
+    if ("delta" in body && (this.socket === undefined || this.socket.destroyed))
+      return Promise.resolve();
+    const step = this.writes.then(async () => {
+      await appendFile(this.opts.outboxFile, `${JSON.stringify(body)}\n`, { mode: 0o600 });
+      this.pending.push(body);
+      if (this.pending.length > OUTBOX_MAX) {
+        this.pending.splice(0, this.pending.length - OUTBOX_MAX);
+        this.opts.log?.("event outbox is full: the oldest events were dropped");
+      }
+      this.kick();
+    });
+    this.writes = step.catch((e: unknown) => this.opts.log?.(`event outbox: ${String(e)}`));
+    return step.catch(() => undefined);
+  }
+
+  /** The events of `conversationId` as bodies within the limits. */
   async emitEvents(conversationId: string, events: ExternalEvent[]): Promise<void> {
     for (const batch of batchEvents(events)) await this.emit({ conversationId, events: batch });
   }
 
-  private drain(): Promise<void> {
-    this.draining ??= this.run().finally(() => {
-      this.draining = undefined;
+  private kick(): void {
+    this.wake?.();
+    if (this.delivering || this.closed || this.pending.length === 0) return;
+    this.delivering = true;
+    void this.deliver().finally(() => {
+      this.delivering = false;
     });
-    return this.draining;
   }
 
-  private async run(): Promise<void> {
-    while (this.queue.length > 0 && !this.closed) {
+  private async deliver(): Promise<void> {
+    const base = this.opts.retryMs ?? 500;
+    let wait = base;
+    while (this.pending.length > 0 && !this.closed) {
       const sock = await this.connect();
       if (sock === undefined) {
-        await new Promise((r) => setTimeout(r, this.opts.retryMs ?? 500).unref());
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, wait);
+          t.unref();
+          this.wake = () => {
+            clearTimeout(t);
+            resolve();
+          };
+        });
+        this.wake = undefined;
+        wait = Math.min(wait * 2, base * 20);
         continue;
       }
-      const frame = this.queue[0];
-      if (frame === undefined) break;
+      wait = base;
+      const body = this.pending[0];
+      if (body === undefined) break;
+      const frame = encodeServiceEventFrame({
+        seq: ++this.seq,
+        body: ENC.encode(JSON.stringify(body)),
+      });
       const written = await new Promise<boolean>((resolve) =>
         sock.write(frame, (err) => resolve(err == null)),
       );
-      if (written) this.queue.shift();
-      else this.drop(sock);
+      if (!written) {
+        this.drop(sock);
+        continue;
+      }
+      this.pending.shift();
+      if (this.pending.length === 0) this.compact();
     }
+  }
+
+  /** Empties the outbox file once everything in it was delivered. */
+  private compact(): void {
+    this.writes = this.writes.then(async () => {
+      if (this.pending.length === 0) await writeFile(this.opts.outboxFile, "", { mode: 0o600 });
+    });
+    this.writes = this.writes.catch((e: unknown) => this.opts.log?.(`event outbox: ${String(e)}`));
   }
 
   private connect(): Promise<Socket | undefined> {
@@ -293,12 +374,25 @@ export class EventEmitter {
     sock.destroy();
   }
 
-  /** Writes what is queued (for a limited time) and closes the connection. */
-  async close(drainMs = 2000): Promise<void> {
-    if (this.queue.length > 0) {
-      await Promise.race([this.drain(), new Promise((r) => setTimeout(r, drainMs).unref())]);
+  /** Gives delivery a moment to catch up, then stops; what is left stays in the outbox file. */
+  async close(drainMs = 1000): Promise<void> {
+    await this.writes;
+    if (this.delivering && this.pending.length > 0) {
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, drainMs);
+        t.unref();
+        const poll = setInterval(() => {
+          if (this.pending.length === 0) {
+            clearTimeout(t);
+            resolve();
+          }
+        }, 10);
+        poll.unref();
+        setTimeout(() => clearInterval(poll), drainMs + 50).unref();
+      });
     }
     this.closed = true;
+    this.wake?.();
     this.socket?.end();
     this.socket = undefined;
   }

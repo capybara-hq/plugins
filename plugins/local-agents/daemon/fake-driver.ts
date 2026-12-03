@@ -38,6 +38,8 @@ export function fakeDetection(kind: AgentKind): AgentDetection {
 export class FakeRegistry implements AgentRegistry {
   /** Drivers made, in order (tests inspect what they were asked to do). */
   readonly drivers: FakeDriver[] = [];
+  /** The next `start` of a driver throws (once). */
+  failNextStart = false;
   private gate: { promise: Promise<void>; open: () => void };
 
   constructor(private readonly opts: { resumable?: boolean } = {}) {
@@ -101,6 +103,10 @@ export class FakeDriver implements Driver {
   ) {}
 
   async start(opts: DriverStartOptions): Promise<void> {
+    if (this.registry.failNextStart) {
+      this.registry.failNextStart = false;
+      throw new Error("The fake agent could not start.");
+    }
     this.cwd = opts.cwd;
     this.sessionId = `fake-${opts.conversationId}`;
     this.sink({ type: "session", sessionId: this.sessionId });
