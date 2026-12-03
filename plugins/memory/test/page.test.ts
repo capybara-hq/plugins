@@ -1,7 +1,7 @@
 import {
   type ExtensionContext,
-  type UiActionArgs,
   type UiActionResult,
+  type UiOrgActionArgs,
   type UiOrgRenderArgs,
   type UiRole,
   type UiView,
@@ -85,7 +85,12 @@ async function act(
   actionId: string,
   payload: Record<string, unknown>,
 ): Promise<UiActionResult> {
-  const args: UiActionArgs = { ...renderArgs(accountId, role), actionId, payload };
+  const args: UiOrgActionArgs = {
+    ...renderArgs(accountId, role),
+    actionId,
+    payload,
+    person: { kind: "device-person" },
+  };
   const r = await pageAction(deps(), args);
   if ("view" in r) expect(validateUiView(r.view, { component: true })).toEqual([]);
   return r;
