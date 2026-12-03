@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ToolSpec } from "@capybara-hq/plugin-sdk";
 import { type SqlBool, sql } from "kysely";
-import { decisionHooks, queueDeadline } from "../decisions-queue.js";
+import { decisionEffects } from "../decisions-queue.js";
 import { askDecision, type DecisionOption } from "../domain/decisions.js";
 import { CollabError } from "../domain/errors.js";
 import type { DecisionState } from "../store/types.js";
@@ -166,13 +166,7 @@ export function registerDecisionTools(deps: ToolDeps): void {
         : undefined;
       const deadlineHours =
         typeof input.deadlineHours === "number" ? input.deadlineHours : undefined;
-      // Intent first: the decision's jobs are queued before it is written (a rolled-back write
-      // leaves them nothing to do).
       const id = randomUUID();
-      const follow = decisionHooks(ctx, call.orgId);
-      if (deadlineHours !== undefined && deadlineHours > 0 && deadlineHours <= 720) {
-        await queueDeadline(ctx, call.orgId, id, deadlineHours);
-      }
       const decision = await writing(deps, call, (actor) =>
         askDecision(
           db,
@@ -187,10 +181,9 @@ export function registerDecisionTools(deps: ToolDeps): void {
             addressee,
             deadlineHours,
           },
-          { id, guard: stillAssignedGuard(deps, call), decisions: follow.hooks },
+          { id, guard: stillAssignedGuard(deps, call), decisions: decisionEffects },
         ),
       );
-      await follow.flush();
       const names = await namesOf(deps, call.orgId, [decision.addressee_account_id]);
       const who = names.get(decision.addressee_account_id) ?? decision.addressee_account_id;
       const key = keyOf(project.key, item);

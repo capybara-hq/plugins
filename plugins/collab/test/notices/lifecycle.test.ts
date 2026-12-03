@@ -5,7 +5,7 @@ import { createItem } from "../../src/domain/items.js";
 import { onRunLifecycle } from "../../src/lifecycle.js";
 import type { CollabDb } from "../../src/store/db.js";
 import type { Item } from "../../src/store/types.js";
-import { domainDb, ENGINEER, OWNER, outboxOf, teamProject } from "../domain/setup.js";
+import { domainDb, ENGINEER, eventsOf, OWNER, teamProject } from "../domain/setup.js";
 import { noticeCtx } from "./fake.js";
 
 let db: CollabDb;
@@ -210,7 +210,7 @@ describe("run state", () => {
     ).map((a) => a.kind);
     expect(kinds.filter((k) => k === "agent_declined")).toHaveLength(1);
     expect(kinds.filter((k) => k === "assigned")).toHaveLength(2);
-    const types = (await outboxOf(db, org, item.id)).map((r) => r.type);
+    const types = (await eventsOf(db, org, item.id)).map((r) => r.type);
     expect(types).toContain("item.unassigned");
   });
 
@@ -258,9 +258,9 @@ describe("run state", () => {
       responsibleAccountId: ENGINEER.accountId,
       executingAgentId: "agent-eng",
     });
-    const keys = (await outboxOf(db, org, first.id))
+    const keys = (await eventsOf(db, org, first.id))
       .filter((r) => r.type === "item.assigned")
-      .map((r) => r.dedupe_key);
+      .map((r) => r.dedupeKey);
     expect(keys).toEqual([
       `item.assigned-${first.id}-${first.version}`,
       `item.assigned-${first.id}-${again.version}`,

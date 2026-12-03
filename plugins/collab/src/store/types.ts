@@ -12,9 +12,8 @@ export type Actor =
       agentId: string;
       conversationId: string;
       /**
-       * The kernel's cause handle of the tool call behind the write (`ctx.triggers.causeOf`), kept
-       * only on the outbox rows the write owes so their events keep the call's chain depth and
-       * self-trigger check; never stored in the item's history.
+       * Kernel-issued cause of the tool call behind the write. Staged events retain its chain
+       * depth and self-trigger check. The item's history stores only the actor identity.
        */
       causeHandle?: string;
     };
@@ -145,8 +144,6 @@ export interface ActivityTable {
   actor: Json<Actor>;
   kind: string;
   detail: JsonDefault<Record<string, unknown>>;
-  notified_at: Generated<Date | null>;
-  watcher_recipients: Generated<string[] | null>;
   created_at: Generated<Date>;
 }
 
@@ -161,6 +158,11 @@ export interface ArtifactsTable {
   author: Json<Actor>;
   created_at: Generated<Date>;
 }
+
+export type DecisionInboxPost = {
+  accountId: string;
+  step: "notify" | "remind" | "escalate";
+} & ({ postKey: string } | { itemId: string });
 
 export interface DecisionsTable {
   id: Generated<string>;
@@ -182,29 +184,10 @@ export interface DecisionsTable {
   stale_inbox_item_ids: Generated<string[]>;
   inbox_item_ids: Generated<string[]>;
   addressees: Generated<string[]>;
-  inbox_by_account: JsonDefault<Record<string, Partial<Record<"notify" | "remind", string>>>>;
-  notified_at: Date | null;
-  reminded_at: Date | null;
-  escalated_at: Date | null;
+  inbox_posts: JsonDefault<DecisionInboxPost[]>;
+  inbox_escalated: Generated<boolean>;
   created_at: Generated<Date>;
   answered_at: Date | null;
-}
-
-export interface EventOutboxTable {
-  id: Generated<string>;
-  org_id: string;
-  type: string;
-  subject: Json<unknown>;
-  facts: JsonDefault<Record<string, unknown>>;
-  detail: JsonDefault<Record<string, unknown>>;
-  dedupe_key: string;
-  audience: Json<unknown> | null;
-  actor: Json<Actor>;
-  cause_handle: string | null;
-  emitted_at: Date | null;
-  failed_at: Date | null;
-  attempts: Generated<number>;
-  created_at: Generated<Date>;
 }
 
 /** The tables of the `plugin_collab` schema (`ctx.db` is already scoped to it). */
@@ -221,7 +204,6 @@ export interface CollabDatabase {
   activity: ActivityTable;
   artifacts: ArtifactsTable;
   decisions: DecisionsTable;
-  event_outbox: EventOutboxTable;
 }
 
 export type Project = Selectable<ProjectsTable>;
@@ -233,4 +215,3 @@ export type Comment = Selectable<CommentsTable>;
 export type ItemLink = Selectable<ItemLinksTable>;
 export type Artifact = Selectable<ArtifactsTable>;
 export type Decision = Selectable<DecisionsTable>;
-export type OutboxRow = Selectable<EventOutboxTable>;

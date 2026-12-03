@@ -9,7 +9,7 @@ import {
   updateItem,
 } from "../../src/domain/items.js";
 import type { CollabDb } from "../../src/store/db.js";
-import { domainDb, ENGINEER, GUEST, OWNER, OWNER_AGENT, outboxOf, teamProject } from "./setup.js";
+import { domainDb, ENGINEER, eventsOf, GUEST, OWNER, OWNER_AGENT, teamProject } from "./setup.js";
 
 let db: CollabDb;
 let close: () => Promise<void>;
@@ -117,22 +117,22 @@ describe("collab items", () => {
     });
     expect([v1.version, v2.version]).toEqual([1, 2]);
 
-    const rows = await outboxOf(db, org, a.id);
+    const rows = await eventsOf(db, org, a.id);
     expect(rows.map((r) => r.type)).toEqual([
-      "item.assigned",
       "item.created",
+      "item.assigned",
       "item.updated",
       "item.commented",
       "item.updated",
       "item.updated",
       "item.updated",
     ]);
-    expect(new Set(rows.map((r) => r.dedupe_key)).size).toBe(rows.length);
-    expect(rows[0]?.audience).toEqual({ accountId: OWNER.accountId, agentId: "agent-pm" });
-    expect(rows[1]?.actor).toEqual(OWNER_AGENT);
+    expect(new Set(rows.map((r) => r.dedupeKey)).size).toBe(rows.length);
+    expect(rows[1]?.audience).toEqual({ accountId: OWNER.accountId, agentId: "agent-pm" });
+    expect(rows[0]?.cause).toEqual({ accountId: OWNER_AGENT.accountId });
     // No relative url in the subject: the kernel takes only absolute http(s) urls.
-    expect(rows[1]?.subject).toEqual({ kind: "item", id: a.id, title: "WR-1 first" });
-    expect(rows[1]?.facts).toMatchObject({ projectKey: "WR", itemType: "task", status: "todo" });
+    expect(rows[0]?.subject).toEqual({ kind: "item", id: a.id, title: "WR-1 first" });
+    expect(rows[0]?.facts).toMatchObject({ projectKey: "WR", itemType: "task", status: "todo" });
 
     const activity = await db
       .selectFrom("activity")
@@ -156,7 +156,7 @@ describe("collab items", () => {
       .executeTakeFirstOrThrow();
     // Comments, links and artifacts leave the version alone.
     expect(final.version).toBe(2);
-    const keys = rows.map((r) => r.dedupe_key);
+    const keys = rows.map((r) => r.dedupeKey);
     const linked = await db
       .selectFrom("activity")
       .select("id")
@@ -178,8 +178,8 @@ describe("collab items", () => {
     const c = await comment(db, org, ENGINEER, item.id, "first!");
     const updated = await updateItem(db, org, OWNER, item.id, item.version, { title: "renamed" });
     expect(updated.version).toBe(item.version + 1);
-    const rows = await outboxOf(db, org, item.id);
-    expect(rows.map((r) => r.dedupe_key)).toContain(`item.commented-${c.id}`);
+    const rows = await eventsOf(db, org, item.id);
+    expect(rows.map((r) => r.dedupeKey)).toContain(`item.commented-${c.id}`);
   });
 
   it("refuses input over the caps and unsafe artifact references", async () => {
@@ -242,7 +242,7 @@ describe("collab items", () => {
     expect(moved.version).toBe(created.version + 1);
     const cleared = await updateItem(db, org, OWNER, moved.id, moved.version, { dueDate: null });
     expect(cleared.due_date).toBeNull();
-    const outbox = await outboxOf(db, org, created.id);
+    const outbox = await eventsOf(db, org, created.id);
     expect(outbox.map((r) => (r.facts as { dueDate?: string }).dueDate)).toEqual([
       "2026-12-31",
       "2027-01-15",

@@ -1,13 +1,15 @@
 import type {
   ExtensionContext,
+  ExtensionOutboxEffect,
   JsonValue,
+  StagedEffectOptions,
   UiActionResult,
   UiOrgActionArgs,
   UiRole,
 } from "@capybara-hq/plugin-sdk";
 import type { QueryName } from "../../src/page/contract.js";
 import { runQuery } from "../../src/page/queries.js";
-import type { CollabDb } from "../../src/store/db.js";
+import { type CollabDb, collabDb } from "../../src/store/db.js";
 import { dispatchAction } from "../../src/ui/actions.js";
 import { noticeCtx } from "../notices/fake.js";
 
@@ -28,17 +30,28 @@ export function pageCtx(db: CollabDb, agents: Record<string, { id: string; name:
   const agentReads: string[] = [];
   /** Inbox items resolved, in order. */
   const resolved: string[] = [];
+  const resolutions: { accountId: string; postKey: string }[] = [];
   /** Kernel failures to inject: one inbox post per listed account fails once; people reads fail. */
   const failures = { postsTo: new Set<string>(), people: false };
   const ctx = {
     ...base.ctx,
     inbox: {
-      post: async (p: Parameters<ExtensionContext["inbox"]["post"]>[0]) => {
+      post: async (...args: Parameters<typeof base.recordPost>) => {
+        const [p] = args;
         if (failures.postsTo.delete(p.accountId)) throw new Error("inbox unavailable");
-        return base.ctx.inbox.post(p);
+        return base.recordPost(...args);
       },
       resolve: async (r: { orgId: string; itemId: string }) => {
         resolved.push(r.itemId);
+      },
+    },
+    outbox: {
+      async add(effect: ExtensionOutboxEffect, options: StagedEffectOptions) {
+        if (!options.tx) throw new Error("Expected an outbox effect in the mutation transaction");
+        if (effect.kind === "inbox.resolve") {
+          resolutions.push({ accountId: effect.accountId, postKey: effect.postKey });
+        }
+        return { status: "staged", idempotencyKey: options.idempotencyKey };
       },
     },
     agents: {
@@ -65,6 +78,7 @@ export function pageCtx(db: CollabDb, agents: Record<string, { id: string; name:
     ctx,
     agentReads,
     resolved,
+    resolutions,
     failures,
     /** Runs a query of a component as `accountId`. */
     query<T = unknown>(
@@ -92,7 +106,7 @@ export function pageCtx(db: CollabDb, agents: Record<string, { id: string; name:
       payload: unknown,
       role: UiRole = "member",
     ): Promise<ToastResult> {
-      return dispatchAction({ ctx, db }, {
+      return dispatchAction({ ctx, db: collabDb(db, ctx) }, {
         scope: "org",
         orgId,
         accountId,

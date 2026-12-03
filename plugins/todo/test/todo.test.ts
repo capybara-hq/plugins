@@ -8,13 +8,14 @@ import type {
 import {
   CARD_BADGE_MAX,
   CARD_TEXT_MAX,
+  ToolError,
   validateUiContributions,
   validateUiView,
 } from "@capybara-hq/plugin-sdk";
 import { createDualReplicaHarness, type Harness, startTestPostgres } from "@capybara-hq/testing";
 import { Kysely, PostgresDialect } from "kysely";
 import pg from "pg";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import todo, {
   readSnapshot,
   readTodos,
@@ -31,22 +32,7 @@ import todo, {
 const PLUGIN = fileURLToPath(new URL("../src/index.ts", import.meta.url));
 
 let pgc: Awaited<ReturnType<typeof startTestPostgres>>;
-const harnesses: Harness[] = [];
 const pools: Kysely<never>[] = [];
-
-beforeAll(async () => {
-  pgc = await startTestPostgres();
-});
-
-afterEach(async () => {
-  // 先关连接池再停 harness（后者会删库，池里的连接会被服务端终止）
-  await Promise.all(pools.splice(0).map((p) => p.destroy()));
-  await Promise.all(harnesses.splice(0).map((h) => h.stop()));
-});
-
-afterAll(async () => {
-  await pgc?.stop();
-});
 
 /** 一个「副本」的 db：独立连接池指向同一个 plugin_todo schema（与真实副本里的 ctx.db 等价）。 */
 function replicaDb(h: Harness): ExtensionContext["db"] {
@@ -72,8 +58,7 @@ const noUi = { invalidate: async () => {} };
 const text = (r: Awaited<ReturnType<ToolHandler>>): string =>
   "content" in r && r.content[0]?.type === "text" ? r.content[0].text : "";
 
-// 双副本用例在用例里起两个副本子进程：全量并行跑时 5s 的本地默认值不够
-describe("todo 插件", { timeout: 60_000 }, () => {
+describe("todo", () => {
   it("registers write (allow, plugin__todo__write) and three places: panel, section, inline card", () => {
     const registered: { spec: ToolSpec; handler: ToolHandler }[] = [];
     const views: string[] = [];
@@ -231,11 +216,50 @@ describe("todo 插件", { timeout: 60_000 }, () => {
     expect(lines.length).toBeGreaterThan(10);
   });
 
+  it("rejects invalid todos before touching the database or invalidating UI", async () => {
+    const get = vi.fn(() => {
+      throw new Error("Validation accessed the database");
+    });
+    const db = new Proxy({} as ExtensionContext["db"], { get });
+    const invalidate = vi.fn(async () => {});
+    const result = writeHandler(db, { invalidate })(
+      { todos: [{ content: "x", status: "bogus", activeForm: "y" }] },
+      call("c"),
+    );
+
+    await expect(result).rejects.toBeInstanceOf(ToolError);
+    await expect(result).rejects.toThrow(/Invalid todos/);
+    expect(get).not.toHaveBeenCalled();
+    expect(invalidate).not.toHaveBeenCalled();
+  });
+});
+
+describe("todo persistence across replicas", () => {
+  let harness: Harness;
+  let a: ExtensionContext["db"];
+  let b: ExtensionContext["db"];
+
+  beforeAll(async () => {
+    pgc = await startTestPostgres();
+    harness = await createDualReplicaHarness({ extensions: [PLUGIN], pgUrl: pgc.url });
+    a = replicaDb(harness);
+    b = replicaDb(harness);
+  });
+
+  afterAll(async () => {
+    // Close pools before the harness drops its database.
+    try {
+      await Promise.all(pools.map((pool) => pool.destroy()));
+    } finally {
+      try {
+        await harness?.stop();
+      } finally {
+        await pgc?.stop();
+      }
+    }
+  });
+
   it("双副本：副本 A 写、副本 B 读一致；B 覆盖写后 A 读到新清单；会话互相隔离", async () => {
-    const h = await createDualReplicaHarness({ extensions: [PLUGIN], pgUrl: pgc.url });
-    harnesses.push(h);
-    const a = replicaDb(h);
-    const b = replicaDb(h);
     const invalidated: unknown[] = [];
     const ui = { invalidate: async (t: unknown) => void invalidated.push(t) };
     const writeA = writeHandler(a, ui);
@@ -292,9 +316,6 @@ describe("todo 插件", { timeout: 60_000 }, () => {
   });
 
   it(`keeps the last ${SNAPSHOTS_PER_CONVERSATION} snapshots per conversation, with the org (final review m4)`, async () => {
-    const h = await createDualReplicaHarness({ extensions: [PLUGIN], pgUrl: pgc.url });
-    harnesses.push(h);
-    const a = replicaDb(h);
     const write = writeHandler(a, noUi);
     const keys: string[] = [];
     for (let i = 0; i < SNAPSHOTS_PER_CONVERSATION + 3; i++) {
@@ -308,6 +329,7 @@ describe("todo 插件", { timeout: 60_000 }, () => {
     const rows = (await (a as unknown as Kysely<Record<string, Record<string, unknown>>>)
       .selectFrom("snapshots")
       .select(["id", "org_id", "conversation_id"])
+      .where("conversation_id", "in", ["capped", "other"])
       .execute()) as { id: string; org_id: string; conversation_id: string }[];
     const capped = rows.filter((r) => r.conversation_id === "capped");
     expect(capped).toHaveLength(SNAPSHOTS_PER_CONVERSATION);
@@ -325,10 +347,6 @@ describe("todo 插件", { timeout: 60_000 }, () => {
   });
 
   it("并发写同一会话：整表覆盖，最终是某一次完整的清单", async () => {
-    const h = await createDualReplicaHarness({ extensions: [PLUGIN], pgUrl: pgc.url });
-    harnesses.push(h);
-    const a = replicaDb(h);
-    const b = replicaDb(h);
     const mk = (n: number) => [
       { content: `task ${n}`, status: "pending" as const, activeForm: `Doing ${n}` },
     ];
@@ -338,18 +356,5 @@ describe("todo 插件", { timeout: 60_000 }, () => {
     ]);
     const final = await readTodos(a, "c");
     expect([mk(1), mk(2)]).toContainEqual(final);
-  });
-
-  it("参数不合法 -> ToolError，写入不发生", async () => {
-    const h = await createDualReplicaHarness({ extensions: [PLUGIN], pgUrl: pgc.url });
-    harnesses.push(h);
-    const a = replicaDb(h);
-    await expect(
-      writeHandler(a, noUi)(
-        { todos: [{ content: "x", status: "bogus", activeForm: "y" }] },
-        call("c"),
-      ),
-    ).rejects.toThrow(/Invalid todos/);
-    expect(await readTodos(a, "c")).toEqual([]);
   });
 });

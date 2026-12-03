@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { startTestPostgres, type TestContainer } from "@capybara-hq/testing";
-import { sql } from "kysely";
+import { type Generated, type Kysely, sql } from "kysely";
 import { afterAll, describe, expect, it } from "vitest";
+import type { CollabDatabase } from "../src/store/types.js";
 import { migrate, pluginDb, SCHEMA } from "./helpers.js";
 
 const TABLES = [
@@ -17,7 +19,6 @@ const TABLES = [
   "activity",
   "artifacts",
   "decisions",
-  "event_outbox",
 ];
 
 const containers: TestContainer[] = [];
@@ -67,20 +68,8 @@ describe("collab migration", { timeout: 180_000 }, () => {
               VALUES ('o1', 'P', 'Q', 'a1')`.execute(db),
         ).rejects.toThrow(/duplicate key/);
 
-        const outbox = (org: string) =>
-          sql`INSERT INTO event_outbox (org_id, type, subject, dedupe_key, actor)
-              VALUES (${org}, 'item.created', '{}'::jsonb, 'k1', '{"accountId":"a"}'::jsonb)`.execute(
-            db,
-          );
-        await outbox("o1");
-        await outbox("o2");
-        await expect(outbox("o1")).rejects.toThrow(/duplicate key/);
-
-        // The kernel applies a migration once; running the same SQL again is a no-op.
-        for (const name of ["0001_init.sql", "0002_item_watchers.sql", "0003_item_due_date.sql"]) {
-          const text = readFileSync(new URL(`../migrations/${name}`, import.meta.url), "utf8");
-          await sql.raw(text).execute(db);
-        }
+        // Restarting uses the journal; migrations 0001–0006 remain immutable.
+        await migrate(pgc.url);
         const count = await sql<{ n: string }>`SELECT count(*) AS n FROM items`.execute(db);
         expect(count.rows[0]?.n).toBe("1");
       });
@@ -88,4 +77,268 @@ describe("collab migration", { timeout: 180_000 }, () => {
       await destroy();
     }
   });
+});
+
+const guard = "0005_require_drained_event_outbox.sql";
+const contract = "0007_drop_legacy_delivery.sql";
+
+function cutoverSql(name: string) {
+  return readFileSync(new URL(`../migrations/${name}`, import.meta.url), "utf8");
+}
+
+async function runCutoverMigration(
+  db: ReturnType<typeof pluginDb>["db"],
+  name: string,
+  journal = false,
+) {
+  await db.transaction().execute(async (tx) => {
+    await sql`SET LOCAL search_path TO plugin_collab, public`.execute(tx);
+    await sql`SET LOCAL capybara.scope TO 'platform'`.execute(tx);
+    const source = cutoverSql(name);
+    await sql.raw(source).execute(tx);
+    if (journal) {
+      const checksum = createHash("sha256").update(source).digest("hex");
+      await sql`INSERT INTO _migrations (name, checksum) VALUES (${name}, ${checksum})`.execute(tx);
+    }
+  });
+}
+
+type LegacyOutbox = {
+  id: Generated<string>;
+  org_id: string;
+  type: string;
+  subject: string;
+  actor: string;
+  dedupe_key: string;
+  emitted_at: Generated<Date | null>;
+  failed_at: Generated<Date | null>;
+};
+
+it("rolls back the drain guard for pending and failed rows across organizations", async () => {
+  const pgc = await startTestPostgres();
+  containers.push(pgc);
+  const { db, destroy } = pluginDb(pgc.url);
+  const old = db as unknown as Kysely<CollabDatabase & { event_outbox: LegacyOutbox }>;
+  try {
+    await sql`CREATE SCHEMA plugin_collab`.execute(db);
+    for (const name of [
+      "0001_init.sql",
+      "0002_item_watchers.sql",
+      "0003_item_due_date.sql",
+      "0004_org_scope.sql",
+    ])
+      await runCutoverMigration(db, name);
+    const row = (orgId: string) => ({
+      org_id: orgId,
+      type: "item.created",
+      subject: JSON.stringify({ kind: "item", id: "item", title: "Example" }),
+      actor: JSON.stringify({ accountId: "account" }),
+      dedupe_key: "creation",
+    });
+    const deliveredAt = new Date();
+    await old
+      .insertInto("event_outbox")
+      .values([
+        { ...row("delivered-org"), emitted_at: deliveredAt },
+        row("pending-org"),
+        { ...row("failed-org"), emitted_at: deliveredAt, failed_at: deliveredAt },
+      ])
+      .execute();
+
+    const constraint = () =>
+      sql<{ convalidated: boolean }>`
+      SELECT convalidated FROM pg_catalog.pg_constraint
+      WHERE conrelid = 'plugin_collab.event_outbox'::regclass AND conname = 'event_outbox_drained'
+    `.execute(db);
+
+    await expect(migrate(pgc.url)).rejects.toThrow(/event_outbox_drained/);
+    const journal = () =>
+      sql<{ name: string }>`SELECT name FROM plugin_collab._migrations`.execute(db);
+    expect((await journal()).rows.map((row) => row.name)).not.toContain(guard);
+    expect((await constraint()).rows).toEqual([]);
+    await old
+      .updateTable("event_outbox")
+      .where("org_id", "=", "pending-org")
+      .set({ emitted_at: deliveredAt })
+      .execute();
+    // Even a failed row with a delivery timestamp blocks activation.
+    await expect(runCutoverMigration(db, guard)).rejects.toThrow(/event_outbox_drained/);
+    expect((await constraint()).rows).toEqual([]);
+
+    await old
+      .updateTable("event_outbox")
+      .where("org_id", "=", "failed-org")
+      .set({ failed_at: null })
+      .execute();
+    const project = await db
+      .insertInto("projects")
+      .values({
+        org_id: "pending-org",
+        key: "OPS",
+        name: "Operations",
+        owner_account_id: "owner",
+      })
+      .returning("id")
+      .executeTakeFirstOrThrow();
+    const item = await db
+      .insertInto("items")
+      .values({
+        org_id: "pending-org",
+        project_id: project.id,
+        number: 1,
+        type: "task",
+        title: "Decision",
+        status_key: "todo",
+        requester_account_id: "owner",
+      })
+      .returning("id")
+      .executeTakeFirstOrThrow();
+    await sql`
+      INSERT INTO plugin_collab.decisions
+        (org_id, item_id, kind, asker, addressee_account_id, question,
+        inbox_item_ids, inbox_by_account, notified_at, reminded_at, escalated_at)
+      VALUES ('pending-org', ${item.id}, 'question', '{"accountId":"owner"}',
+        'owner', 'Proceed?', ARRAY['legacy-notify', 'legacy-remind', 'unmapped'],
+        '{"owner":{"notify":"legacy-notify","remind":"legacy-remind"}}', now(), now(), now())
+    `.execute(db);
+    await migrate(pgc.url);
+    expect((await journal()).rows.map((row) => row.name)).toEqual(
+      expect.arrayContaining([guard, "0006_decision_inbox_posts.sql", contract]),
+    );
+    expect(
+      (await sql`SELECT to_regclass('plugin_collab.event_outbox') AS name`.execute(db)).rows,
+    ).toEqual([{ name: null }]);
+    const decision = await db.selectFrom("decisions").selectAll().executeTakeFirstOrThrow();
+    expect(decision.inbox_posts).toEqual([
+      { accountId: "owner", itemId: "legacy-notify", step: "notify" },
+      { accountId: "owner", itemId: "legacy-remind", step: "remind" },
+    ]);
+    expect(decision.inbox_item_ids).toEqual(["legacy-notify", "legacy-remind", "unmapped"]);
+    expect(decision.inbox_escalated).toBe(true);
+  } finally {
+    await destroy();
+  }
+});
+
+it("contracts a journaled 0006 deployment with settled events and retains live decision state", async () => {
+  const pgc = await startTestPostgres();
+  containers.push(pgc);
+  const { db, destroy } = pluginDb(pgc.url);
+  try {
+    await sql`CREATE SCHEMA plugin_collab`.execute(db);
+    await sql`CREATE TABLE plugin_collab._migrations (
+      name text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now()
+    )`.execute(db);
+    for (const name of [
+      "0001_init.sql",
+      "0002_item_watchers.sql",
+      "0003_item_due_date.sql",
+      "0004_org_scope.sql",
+      guard,
+      "0006_decision_inbox_posts.sql",
+    ]) {
+      await runCutoverMigration(db, name, true);
+    }
+    await sql`INSERT INTO plugin_collab.event_outbox (org_id, type, subject, dedupe_key, actor, emitted_at)
+      VALUES ('old-org', 'item.created', '{}'::jsonb, 'delivered', '{"accountId":"a"}'::jsonb, now())`.execute(
+      db,
+    );
+    await expect(
+      sql`INSERT INTO plugin_collab.event_outbox (org_id, type, subject, dedupe_key, actor)
+      VALUES ('old-org', 'item.created', '{}'::jsonb, 'pending', '{"accountId":"a"}'::jsonb)`.execute(
+        db,
+      ),
+    ).rejects.toThrow(/event_outbox_drained/);
+    const project = await db
+      .insertInto("projects")
+      .values({ org_id: "old-org", key: "OPS", name: "Operations", owner_account_id: "owner" })
+      .returning("id")
+      .executeTakeFirstOrThrow();
+    const item = await db
+      .insertInto("items")
+      .values({
+        org_id: "old-org",
+        project_id: project.id,
+        number: 1,
+        type: "task",
+        title: "Decision",
+        status_key: "todo",
+        requester_account_id: "owner",
+      })
+      .returning("id")
+      .executeTakeFirstOrThrow();
+    await sql`
+      INSERT INTO plugin_collab.activity (org_id, item_id, actor, kind, watcher_recipients)
+      VALUES ('old-org', ${item.id}, '{"accountId":"owner"}', 'commented', ARRAY['watcher'])
+    `.execute(db);
+    const retained = () =>
+      sql`
+      SELECT to_regclass('plugin_collab.event_outbox') AS outbox,
+        EXISTS(SELECT 1 FROM plugin_collab._migrations WHERE name = ${contract}) AS contracted
+    `.execute(db);
+    await expect(migrate(pgc.url)).rejects.toThrow(/collab_legacy_watcher_notices_drained/);
+    expect((await retained()).rows).toEqual([
+      { outbox: "plugin_collab.event_outbox", contracted: false },
+    ]);
+    await sql`UPDATE plugin_collab.activity SET notified_at = now() WHERE item_id = ${item.id}`.execute(
+      db,
+    );
+
+    // A durable release's activity has no watcher snapshot even for kinds once owing a notice.
+    await sql`
+      INSERT INTO plugin_collab.activity (org_id, item_id, actor, kind)
+      VALUES ('old-org', ${item.id}, '{"accountId":"owner"}', 'assigned')
+    `.execute(db);
+    await sql`
+      INSERT INTO plugin_collab.decisions
+        (org_id, item_id, kind, asker, addressee_account_id, question, reminded_at)
+      VALUES ('old-org', ${item.id}, 'question', '{"accountId":"owner"}', 'owner', 'Proceed?', now())
+    `.execute(db);
+    await expect(migrate(pgc.url)).rejects.toThrow(/collab_legacy_decision_followups_drained/);
+    await sql`UPDATE plugin_collab.decisions SET notified_at = now(), reminded_at = NULL WHERE item_id = ${item.id}`.execute(
+      db,
+    );
+    await expect(migrate(pgc.url)).rejects.toThrow(/collab_legacy_decision_followups_drained/);
+    expect((await retained()).rows).toEqual([
+      { outbox: "plugin_collab.event_outbox", contracted: false },
+    ]);
+    await sql`UPDATE plugin_collab.decisions SET reminded_at = now() WHERE item_id = ${item.id}`.execute(
+      db,
+    );
+    await migrate(pgc.url);
+    const journal = await sql<{ name: string }>`
+      SELECT name FROM plugin_collab._migrations WHERE name = ${contract}
+    `.execute(db);
+    expect(journal.rows).toEqual([{ name: contract }]);
+    expect(await db.selectFrom("decisions").select("state").execute()).toEqual([{ state: "open" }]);
+    expect(await db.selectFrom("activity").select("kind").orderBy("kind").execute()).toEqual([
+      { kind: "assigned" },
+      { kind: "commented" },
+    ]);
+
+    const { rows } = await sql<{ table_name: string; column_name: string }>`
+      SELECT table_name, column_name FROM information_schema.columns
+      WHERE table_schema = ${SCHEMA} AND table_name IN ('activity', 'decisions', 'event_outbox')
+    `.execute(db);
+    expect(rows.some((r) => r.table_name === "event_outbox")).toBe(false);
+    const retired = [
+      "notified_at",
+      "watcher_recipients",
+      "reminded_at",
+      "escalated_at",
+      "inbox_by_account",
+    ];
+    expect(rows.filter((r) => retired.includes(r.column_name))).toEqual([]);
+    expect(rows.filter((r) => r.table_name === "decisions").map((r) => r.column_name)).toEqual(
+      expect.arrayContaining([
+        "inbox_item_ids",
+        "stale_inbox_item_ids",
+        "inbox_posts",
+        "address_gen",
+        "state",
+      ]),
+    );
+  } finally {
+    await destroy();
+  }
 });

@@ -1,5 +1,18 @@
 # @capybara-hq/plugin-collab
 
+## 0.1.0-rc.11
+
+### Patch Changes
+
+- 4e2550d: Remove the drained Collab event outbox and retired delivery columns. Preserve decision history
+  and stored inbox item IDs.
+
+## 0.1.0-rc.10
+
+### Patch Changes
+
+- fa789ce: Stage Collab events, inbox notices, decision resolutions, and timers with their mutations using durable extension effects. Preserve pending timer payloads and refuse cutover while the legacy event outbox still has outstanding work.
+
 ## 0.1.0-rc.9
 
 ### Patch Changes

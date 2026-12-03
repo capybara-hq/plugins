@@ -4,7 +4,7 @@ import {
   ToolError,
   type ToolSpec,
 } from "@capybara-hq/plugin-sdk";
-import { decisionHooks } from "../decisions-queue.js";
+import { decisionEffects } from "../decisions-queue.js";
 import { assign, validateAssignee } from "../domain/assignment.js";
 import { dueDateOf } from "../domain/due.js";
 import { CollabError } from "../domain/errors.js";
@@ -896,14 +896,12 @@ export function registerItemTools(deps: ToolDeps): void {
       const { item, project } = await itemByKey(db, call.orgId, person, str(input, "key"));
       await assertStillAssigned(deps, call, item);
       const to = str(input, "to");
-      const follow = decisionHooks(ctx, call.orgId);
       const out = await writing(deps, call, (actor) =>
         transition(db, call.orgId, actor, item.id, int(input, "version"), to, {
           agentAllowed: agentAllowedFor(deps, call.orgId),
-          decisions: follow.hooks,
+          decisions: decisionEffects,
         }),
       );
-      await follow.flush();
       const key = keyOf(project.key, item);
       const statuses = await statusesForType(db, call.orgId, project.id, item.type);
       if ("gate" in out) {
@@ -973,7 +971,6 @@ export function registerItemTools(deps: ToolDeps): void {
         }
       }
       const chosen = target;
-      const follow = decisionHooks(ctx, call.orgId);
       const after = await writing(deps, call, (actor) =>
         assign(
           db,
@@ -982,10 +979,9 @@ export function registerItemTools(deps: ToolDeps): void {
           item.id,
           version,
           { responsibleAccountId: chosen.accountId, executingAgentId: chosen.agentId },
-          follow.hooks,
+          decisionEffects,
         ),
       );
-      await follow.flush();
       const phrase = await targetPhrase(deps, call.orgId, chosen);
       const same = after.version === item.version ? " It already was." : "";
       return result(

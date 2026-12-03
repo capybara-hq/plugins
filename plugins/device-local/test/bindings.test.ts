@@ -26,6 +26,7 @@ import {
 } from "./fakes.js";
 
 const DEVICE = "dev-1";
+const ORG = "org-1";
 
 /** Bindings over a fake channel to a machine binding by the chain rules (or `answer`). */
 function setup(answer?: (req: SentRequest, bind: () => Answer) => Answer | Promise<Answer>) {
@@ -225,7 +226,7 @@ describe("a binding answer of a replaced machine", () => {
   it("a late answer from the replaced machine neither re-attests nor reports for the new one", async () => {
     let replaceMidway = false;
     let handler: ReturnType<typeof createDialInHandler> | undefined;
-    const m2 = { machineId: "machine-2", connectionId: "connection-2" };
+    const m2 = { orgId: ORG, machineId: "machine-2", connectionId: "connection-2" };
     const s = setup(async (_req, bind) => {
       const answer = bind();
       // machine-1 answered; machine-2's hello is accepted before the answer is installed
@@ -239,7 +240,7 @@ describe("a binding answer of a replaced machine", () => {
       { devices: { reportChanged: async () => {} }, log: fakeLog().log },
       s.store,
     );
-    const m1 = { machineId: "machine-1", connectionId: "connection-1" };
+    const m1 = { orgId: ORG, machineId: "machine-1", connectionId: "connection-1" };
     await handler.onHello(DEVICE, unboundHello(7, "m1"), signal(), m1);
     await s.bindings.bindNew(DEVICE, signal());
     replaceMidway = true;

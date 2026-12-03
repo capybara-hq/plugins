@@ -87,7 +87,8 @@ Package names are always `@capybara-hq/plugin-<name>`; `repository.url` is
   [writing-object-store-providers](.agents/skills/writing-object-store-providers/SKILL.md); reference
   `plugins/object-store-s3`.
 - Migrations (`plugins/<name>/migrations/NNNN_<snake_desc>.sql`, schema `plugin_<name>`,
-  `IF [NOT] EXISTS`, expand-only, applied files immutable):
+  `IF [NOT] EXISTS`, applied files immutable): expand during version overlap, then contract in a
+  later reviewed release after all old readers, writers and workers have drained.
   [writing-migrations](.agents/skills/writing-migrations/SKILL.md).
 - Language: English for docs, code comments, identifiers and commit messages. Older comments and
   test titles are partly Chinese; when you touch a file, write new comments in English and translate
@@ -197,6 +198,12 @@ workers and other tests' child processes run plain Node. This is temporary, unti
   checking every pack against its `marketplace.json` entry (a mismatch publishes nothing). It refuses
   while nothing is on npm (the first release is a manual dispatch) and refuses to promote an rc to a
   stable version on push (promotion is a manual dispatch). Prereleases go to the dist-tag `next`.
+- **Official publishing policy (2026-12-03):** protected `main` publishes automatically with
+  GitHub Actions OIDC and mandatory npm provenance. Each official package needs a working npm
+  trusted publisher bound to `capybara-hq/plugins` and `release.yml` before it joins automatic
+  releases. When a second maintainer exists, require two reviewers on official code and Version
+  Packages PRs. The core release runbook covers enrollment, evidence verification and retiring
+  token-based publishing access.
 - **Changesets are in pre mode** with the tag `rc` (`.changeset/pre.json`) while the release is a
   candidate: a changeset versions `0.1.0-rc.N` to `0.1.0-rc.N+1`. Promotion to `0.1.0` is a reviewed
   PR running `pnpm changeset pre exit` and `pnpm version-packages`, then a manual release.

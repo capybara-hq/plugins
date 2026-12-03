@@ -3,7 +3,7 @@ import { CollabError } from "../../src/domain/errors.js";
 import { createItem } from "../../src/domain/items.js";
 import { addMember, removeMember, setFunction } from "../../src/domain/projects.js";
 import type { CollabDb } from "../../src/store/db.js";
-import { domainDb, ENGINEER, OWNER, outboxOf, QA, teamProject } from "./setup.js";
+import { domainDb, ENGINEER, eventsOf, OWNER, QA, teamProject } from "./setup.js";
 
 let db: CollabDb;
 let close: () => Promise<void>;
@@ -85,7 +85,7 @@ describe("collab projects", () => {
       null,
     ]);
     expect(after.version).toBe(open.version + 1);
-    const rows = await outboxOf(db, org, open.id);
+    const rows = await eventsOf(db, org, open.id);
     expect(rows.map((r) => [r.type, r.audience])).toContainEqual([
       "item.unassigned",
       { accountId: ENGINEER.accountId, agentId: "agent-eng" },

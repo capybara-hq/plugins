@@ -1,8 +1,8 @@
 import type { UiActionResult } from "@capybara-hq/plugin-sdk";
-import { decisionHooks, INBOX_ANSWER } from "../decisions-queue.js";
+import { decisionEffects, INBOX_ANSWER } from "../decisions-queue.js";
 import { type AnswerResult, answerDecision, type DecisionAnswer } from "../domain/decisions.js";
 import { ARCHIVED_TOAST, CollabError } from "../domain/errors.js";
-import { invalidateItems, notifying } from "../notify.js";
+import { invalidateItems } from "../notify.js";
 import { agentAllowedFor } from "../tools/common.js";
 import { type ActionDeps, payloadFields, registerAction } from "../ui/actions.js";
 
@@ -95,15 +95,11 @@ export async function answerAsPerson(
   opts: { quietSuccess?: boolean } = {},
 ): Promise<UiActionResult> {
   for (let attempt = 1; ; attempt++) {
-    const follow = decisionHooks(ctx, call.orgId);
     try {
-      const out = await notifying(ctx, call.orgId, () =>
-        answerDecision(db, call.orgId, call.accountId, decisionId, answer, {
-          agentAllowed: agentAllowedFor({ ctx, db }, call.orgId),
-          decisions: follow.hooks,
-        }),
-      );
-      await follow.flush();
+      const out = await answerDecision(db, call.orgId, call.accountId, decisionId, answer, {
+        agentAllowed: agentAllowedFor({ ctx, db }, call.orgId),
+        decisions: decisionEffects,
+      });
       if (out.outcome !== "closed") await invalidateItems(ctx, call.orgId);
       if (opts.quietSuccess && out.outcome === "answered") return {};
       return outcomeToast(out);

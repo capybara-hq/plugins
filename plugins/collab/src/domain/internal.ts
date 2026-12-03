@@ -1,4 +1,5 @@
 import { sql, type Updateable } from "kysely";
+import { stageActivityNotices } from "../notices.js";
 import type { CollabDb } from "../store/db.js";
 import type { Actor, Item, ItemsTable, Project } from "../store/types.js";
 import { CollabError } from "./errors.js";
@@ -12,7 +13,7 @@ export function isAgent(
 
 /**
  * The actor as the item's history stores it (activity, comments, decisions, artifacts): without
- * the cause handle, which belongs to the outbox rows only.
+ * the cause handle, which is used only when staging an event.
  */
 export function actorJson(actor: Actor): string {
   if (!isAgent(actor)) return JSON.stringify({ accountId: actor.accountId });
@@ -144,9 +145,6 @@ export async function addActivity(
   kind: string,
   detail: Record<string, unknown> = {},
 ): Promise<string> {
-  const recipients = isWatcherActivity(kind)
-    ? (await watcherIds(tx, orgId, itemId)).filter((accountId) => accountId !== actor.accountId)
-    : [];
   const row = await tx
     .insertInto("activity")
     .values({
@@ -155,9 +153,9 @@ export async function addActivity(
       actor: actorJson(actor),
       kind,
       detail: JSON.stringify(detail),
-      ...(recipients.length > 0 && { watcher_recipients: recipients }),
     })
     .returning("id")
     .executeTakeFirstOrThrow();
+  await stageActivityNotices(tx, orgId, itemId, row.id, actor, kind, detail);
   return row.id;
 }
