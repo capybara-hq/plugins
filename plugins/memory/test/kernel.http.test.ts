@@ -13,6 +13,7 @@ import {
   kernelDb,
   login,
   postMessage,
+  prepareRlsTestDb,
   startTestKernel,
   startTestPostgres,
   startTestRedis,
@@ -50,20 +51,36 @@ let raw: ReturnType<typeof createDb>;
 
 beforeAll(async () => {
   [pgc, rd] = await Promise.all([startTestPostgres(), startTestRedis()]);
-  k = await startTestKernel(
-    testKernelConfig(
-      { pg: pgc.url, redis: rd.url },
-      {
-        extensions: [MODEL_FAKE, MEMORY, SPY],
-        roles: ["api", "worker"],
-        extensionConfig: {
-          "model-fake": { models: [{ id: "fake-1" }, { id: "fake-embed", kind: "embedding" }] },
-        },
+  const config = testKernelConfig(
+    { pg: pgc.url, redis: rd.url },
+    {
+      db: { url: pgc.url, rls: "enforce" },
+      extensions: [MODEL_FAKE, MEMORY, SPY],
+      roles: ["api", "worker"],
+      extensionConfig: {
+        "model-fake": { models: [{ id: "fake-1" }, { id: "fake-embed", kind: "embedding" }] },
       },
-    ),
+    },
+  );
+  k = await startTestKernel(
+    { ...config, db: await prepareRlsTestDb(config.db) },
     { resolveFrom: PLUGIN_DIR },
   );
   raw = createDb(pgc.url, 3);
+  const { rows } = await sql<{ tablename: string }>`
+    select tablename from pg_catalog.pg_policies
+    where schemaname = 'plugin_memory' and policyname = 'org_scope' order by tablename
+  `.execute(raw);
+  expect(rows.map(({ tablename }) => tablename)).toEqual([
+    "admin_access_log",
+    "memories",
+    "owners",
+  ]);
+  for (const { tablename } of rows) {
+    const table = sql.table(`plugin_memory.${tablename}`);
+    await sql`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`.execute(raw);
+    await sql`ALTER TABLE ${table} FORCE ROW LEVEL SECURITY`.execute(raw);
+  }
 }, 120_000);
 
 afterAll(async () => {
@@ -73,6 +90,7 @@ afterAll(async () => {
 });
 
 interface Row {
+  id: string;
   path: string;
   account_id: string;
   agent_id: string;
@@ -81,7 +99,7 @@ interface Row {
 
 async function memories(orgId: string): Promise<Row[]> {
   const { rows } = await sql<Row>`
-    SELECT path, account_id, agent_id, embedding_model FROM plugin_memory.memories
+    SELECT id, path, account_id, agent_id, embedding_model FROM plugin_memory.memories
     WHERE org_id = ${orgId} ORDER BY path`.execute(raw);
   return rows;
 }
@@ -274,5 +292,120 @@ describe("memory in a kernel", () => {
       "the agent's memories deleted",
     );
     expect(await memories(orgId)).toMatchObject([{ path: "project/x.md", agent_id: other }]);
+  }, 120_000);
+
+  it("embeds, recalls and cleans memories independently in two organizations", async () => {
+    const db = kernelDb(raw);
+    const tenant = async (name: string) => {
+      await createLocalAccount(db, name);
+      const req = await login(k, name);
+      const org = await createOrg(req, name);
+      await enableModelProviders(req, org, ["model-fake"]);
+      await enable(req, org, "memory");
+      await enable(req, org, "request-spy");
+      const agent = await createAgent(req, org, { disabledTools: [] });
+      return { req, org, agent, name };
+    };
+    const [a, b] = await Promise.all([tenant("memory-alpha"), tenant("memory-beta")]);
+    for (const scope of [a, b]) {
+      const conversation = await createConversation(scope.req, scope.org, scope.agent);
+      const result = await run(
+        scope.req,
+        scope.org,
+        conversation,
+        1,
+        tool("write", { path: "project/scope", description: scope.name, body: scope.name }),
+      );
+      expect(result).toMatchObject({ isError: false });
+      expect(await memories(scope.org)).toMatchObject([
+        { path: "project/scope.md", embedding_model: null },
+      ]);
+      const mapped = await scope.req({
+        method: "PUT",
+        url: `/api/v1/orgs/${scope.org}/model-purposes/memory.embed`,
+        payload: { target: { model: { provider: "model-fake", model: "fake-embed" } } },
+      });
+      expect(mapped.statusCode, mapped.body).toBe(200);
+    }
+    for (const [scope, sibling] of [
+      [a, b],
+      [b, a],
+    ] as const) {
+      const conversation = await createConversation(scope.req, scope.org, scope.agent);
+      const found = await run(
+        scope.req,
+        scope.org,
+        conversation,
+        1,
+        tool("search", { query: scope.name }),
+      );
+      expect(found?.content).toContain(scope.name);
+      expect(found?.content).not.toContain(sibling.name);
+      const context = requestsOf(conversation)[0]?.system.find((entry) =>
+        entry.includes(CONTEXT_OPEN),
+      );
+      expect(context).toContain(scope.name);
+      expect(context).not.toContain(sibling.name);
+      await waitFor(
+        async () => (await memories(scope.org))[0]?.embedding_model === "model-fake/fake-embed",
+        20_000,
+        `the ${scope.name} embedding queue`,
+      );
+    }
+    const [own] = await memories(a.org);
+    const [foreign] = await memories(b.org);
+    if (!own || !foreign) throw new Error("Fixture memory missing");
+    // Seed edges whose referenced memories belong to different organizations. The graph must
+    // require both visible parents before exposing an edge.
+    await sql`insert into plugin_memory.memory_links (memory_id, to_path)
+      values (${foreign.id}, ${own.path})`.execute(raw);
+    await sql`insert into plugin_memory.memory_neighbors (memory_id, neighbor_id, score)
+      values (${own.id}, ${foreign.id}, 0.9)`.execute(raw);
+    const graph = await a.req({
+      method: "GET",
+      url: `/api/v1/orgs/${a.org}/ui/views/memory/overview?locale=en`,
+    });
+    expect(graph.statusCode, graph.body).toBe(200);
+    expect(graph.json()).toMatchObject({
+      view: { data: { nodes: [{ id: own.id }], edges: [] } },
+    });
+    for (const actionId of ["open", "delete"]) {
+      const response = await a.req({
+        method: "POST",
+        url: `/api/v1/orgs/${a.org}/ui/actions/memory/overview`,
+        payload: { actionId, payload: { agentId: a.agent, memoryId: foreign.id }, locale: "en" },
+      });
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json()).toMatchObject({ toast: { en: "This memory no longer exists." } });
+    }
+    expect(await memories(b.org)).toMatchObject([{ id: foreign.id }]);
+
+    const cleaned = async (scope: typeof a) => {
+      await waitFor(
+        async () =>
+          (await memories(scope.org)).length === 0 && (await owners(scope.org)).length === 0,
+        20_000,
+        `the ${scope.name} cleanup hook`,
+      );
+    };
+    const deletedOrg = await b.req({ method: "DELETE", url: `/api/v1/orgs/${b.org}` });
+    expect(deletedOrg.statusCode, deletedOrg.body).toBe(204);
+    await cleaned(b);
+    const { rows: dangling } = await sql`
+      select memory_id from plugin_memory.memory_links where memory_id = ${foreign.id}
+      union all
+      select memory_id from plugin_memory.memory_neighbors where neighbor_id = ${foreign.id}
+    `.execute(raw);
+    expect(dangling).toEqual([]);
+    expect(await memories(a.org)).toMatchObject([
+      { path: "project/scope.md", embedding_model: "model-fake/fake-embed" },
+    ]);
+    expect(await owners(a.org)).toHaveLength(1);
+    const deletedAgent = await a.req({
+      method: "DELETE",
+      url: `/api/v1/orgs/${a.org}/agents/${a.agent}`,
+    });
+    expect(deletedAgent.statusCode, deletedAgent.body).toBeLessThan(300);
+    await cleaned(a);
   }, 120_000);
 });

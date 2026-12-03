@@ -11,6 +11,7 @@ import {
   kernelDb,
   login,
   postMessage,
+  prepareRlsTestDb,
   startTestKernel,
   startTestPostgres,
   startTestRedis,
@@ -42,17 +43,19 @@ let raw: ReturnType<typeof createDb>;
 
 beforeAll(async () => {
   [pgc, rd] = await Promise.all([startTestPostgres(), startTestRedis()]);
+  const config = testKernelConfig(
+    { pg: pgc.url, redis: rd.url },
+    {
+      db: { url: pgc.url, rls: "enforce" },
+      extensions: [MODEL_FAKE, TODO],
+      roles: ["api", "worker"],
+    },
+  );
   k = await startTestKernel(
-    testKernelConfig(
-      { pg: pgc.url, redis: rd.url },
-      { extensions: [MODEL_FAKE, TODO], roles: ["api", "worker"] },
-    ),
+    { ...config, db: await prepareRlsTestDb(config.db) },
     { resolveFrom: PLUGIN_DIR },
   );
   raw = createDb(pgc.url, 3);
-}, 120_000);
-
-it("ships the organization policy with row-level security disabled", async () => {
   const policy = await sql`
     SELECT p.policyname, c.relrowsecurity, c.relforcerowsecurity
     FROM pg_catalog.pg_policies p
@@ -61,7 +64,9 @@ it("ships the organization policy with row-level security disabled", async () =>
   expect(policy.rows).toEqual([
     { policyname: "org_scope", relrowsecurity: false, relforcerowsecurity: false },
   ]);
-});
+  await sql`ALTER TABLE plugin_todo.snapshots ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE plugin_todo.snapshots FORCE ROW LEVEL SECURITY`.execute(raw);
+}, 120_000);
 
 afterAll(async () => {
   await k?.close();
@@ -150,4 +155,90 @@ describe("todo in a kernel", () => {
     expect(card.statusCode, card.body).toBe(200);
     expect((card.json() as { view: { badge: string } }).view.badge).toBe("1/3");
   }, 60_000);
+
+  it("keeps each organization's current and historical lists behind its conversation", async () => {
+    const db = kernelDb(raw);
+    const tenant = async (name: string) => {
+      await createLocalAccount(db, name);
+      const req = await login(k, name);
+      const org = await createOrg(req, name);
+      await enableModelProviders(req, org, ["model-fake"]);
+      const enabled = await req({
+        method: "PUT",
+        url: `/api/v1/orgs/${org}/extensions/todo`,
+        payload: { enabled: true },
+      });
+      expect(enabled.statusCode, enabled.body).toBe(200);
+      const agent = await createAgent(req, org, { disabledTools: [] });
+      return { req, org, conversation: await createConversation(req, org, agent), name };
+    };
+    const [a, b] = await Promise.all([tenant("todo-alpha"), tenant("todo-beta")]);
+    const saved = async (scope: typeof a, version: number) => {
+      const label = `${scope.name} list ${version}`;
+      const todos = [{ content: label, status: "pending", activeForm: label }];
+      await postMessage(
+        scope.req,
+        scope.org,
+        scope.conversation,
+        `tool:plugin__todo__write:${JSON.stringify({ todos })}`,
+      );
+      await waitForTerminal(db, scope.conversation, version, 20_000);
+      const results = (await eventsOf(db, scope.conversation)).filter(
+        (event): event is Extract<ConversationEvent, { type: "tool_result" }> =>
+          event.type === "tool_result",
+      );
+      const payload = results.at(-1)?.payload;
+      expect(payload).toMatchObject({ isError: false, card: { key: expect.any(String) } });
+      return new URLSearchParams({ callId: payload?.callId ?? "", key: payload?.card?.key ?? "" });
+    };
+    const view = (
+      scope: typeof a,
+      contribution: string,
+      conversation: string,
+      card = new URLSearchParams(),
+    ) => {
+      const query = new URLSearchParams(card);
+      query.set("conversationId", conversation);
+      return scope.req({
+        method: "GET",
+        url: `/api/v1/orgs/${scope.org}/ui/views/todo/${contribution}?${query}`,
+      });
+    };
+
+    const aCard = await saved(a, 1);
+    const bCard = await saved(b, 1);
+    await saved(a, 2);
+    for (const [scope, sibling, card, siblingCard, version] of [
+      [a, b, aCard, bCard, 2],
+      [b, a, bCard, aCard, 1],
+    ] as const) {
+      const current = await view(scope, "tasks-panel", scope.conversation);
+      expect(current.statusCode, current.body).toBe(200);
+      expect(current.body).toContain(`${scope.name} list ${version}`);
+      expect(current.body).not.toContain(sibling.name);
+      const saved = await view(scope, "tasks-card", scope.conversation, card);
+      expect(saved.statusCode, saved.body).toBe(200);
+      expect(saved.body).toContain(`${scope.name} list 1`);
+      const foreign = await view(scope, "tasks-panel", sibling.conversation);
+      expect(foreign.statusCode, foreign.body).toBe(404);
+      const foreignCard = await view(scope, "tasks-card", scope.conversation, siblingCard);
+      expect(foreignCard.statusCode, foreignCard.body).toBe(404);
+      const foreignWrite = await scope.req({
+        method: "POST",
+        url: `/api/v1/orgs/${scope.org}/conversations/${sibling.conversation}/messages`,
+        payload: { text: 'tool:plugin__todo__write:{"todos":[]}' },
+      });
+      expect(foreignWrite.statusCode, foreignWrite.body).toBe(404);
+    }
+    const deleted = await a.req({
+      method: "DELETE",
+      url: `/api/v1/orgs/${a.org}/conversations/${a.conversation}`,
+    });
+    expect(deleted.statusCode, deleted.body).toBe(204);
+    const retired = await view(a, "tasks-card", a.conversation, aCard);
+    expect(retired.statusCode, retired.body).toBe(404);
+    const live = await view(b, "tasks-card", b.conversation, bCard);
+    expect(live.statusCode, live.body).toBe(200);
+    expect(live.body).toContain(`${b.name} list 1`);
+  }, 120_000);
 });
