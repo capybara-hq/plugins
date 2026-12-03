@@ -108,6 +108,7 @@ function setup() {
     },
   };
   const dial = fakeDialIn();
+  const lifecycle = new AbortController();
   const handler = createDialInHandler(
     {
       devices: {
@@ -116,6 +117,7 @@ function setup() {
       },
       dialIn: dial.channel,
       log,
+      signal: lifecycle.signal,
     },
     store,
     () => "2026-11-22T00:00:00.000Z",
@@ -192,6 +194,7 @@ function setup() {
     devices,
     events,
     dial,
+    lifecycle,
     handler,
     install,
     handle,
@@ -466,6 +469,8 @@ describe("host service events", () => {
     await relayed;
     expect(s.events).toEqual([{ deviceId: DEVICE, service: "agents.claude", seq: 7, body: BODY }]);
     expect(acks(s)).toEqual([{ op: "service.event.ack", name: "agents.claude", seq: 7 }]);
+    // the ack ends with the plugin instance (its lifecycle signal), bounded by the op deadline
+    expect(s.dial.sent[0]?.signal).toBe(s.lifecycle.signal);
     expect(s.warnings).toEqual([]);
     // a service event is no owner report: nothing about the device changed
     expect(s.changed).toEqual([DEVICE]);

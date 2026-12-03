@@ -236,6 +236,8 @@ export function createDialInHandler(
     devices: Pick<DevicesCtx, "reportChanged" | "serviceEvent">;
     dialIn: Pick<DialInChannel, "request">;
     log: ExtensionContext["log"];
+    /** The plugin instance's lifecycle signal (`ctx.signal`): ends an ack in flight on revoke. */
+    signal?: AbortSignal;
   },
   store: DeviceLocalStore,
   now: () => string = () => new Date().toISOString(),
@@ -316,8 +318,8 @@ export function createDialInHandler(
         ctx.dialIn,
         deviceId,
         { op: "service.event.ack", name, seq },
-        // the channel bounds the wait by the deadline; nothing cancels an ack
-        { deadlineMs: OP_DEADLINE_MS, signal: new AbortController().signal },
+        // the channel bounds the wait by the deadline; only the instance's revoke cuts it short
+        { deadlineMs: OP_DEADLINE_MS, signal: ctx.signal ?? new AbortController().signal },
       );
     } catch (e) {
       ctx.log.warn("could not acknowledge a stored host service event; the machine resends it", {

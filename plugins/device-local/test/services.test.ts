@@ -562,12 +562,32 @@ describe("device-local services", () => {
       const e = await rejection(
         provider.ensureService?.(HANDLE, { ...SPEC, host: true }, signal()) as Promise<unknown>,
       );
+      // the kernel's code for a device that cannot run host services, passed on as is
+      expect(e).toBeInstanceOf(DeviceAccessError);
       expect(e).toMatchObject({
-        name: "SandboxPermissionUnsupportedError",
-        message: expect.stringMatching(/host services/),
+        name: "DeviceAccessError",
+        code: "capability_missing",
+        message: expect.stringMatching(/update capybara-device/),
       });
     }
     expect(m.requests).toEqual([]);
+  });
+
+  it("an ifRunning ensure of a host spec sends the name only, whatever the machine announced", async () => {
+    const { m, provider, connections } = setup();
+    helloWith(connections, ["networkReport"]);
+    const status = await provider.ensureService?.(HANDLE, { ...SPEC, host: true }, signal(), {
+      ifRunning: true,
+    });
+    expect(status?.state).toBe("stopped");
+    expect(m.requests).toEqual([
+      {
+        op: "service.ensure",
+        spec: { name: "tx.echo" },
+        network: { kind: "allowlist", hosts: ["example.com"] },
+        ifRunning: true,
+      },
+    ]);
   });
 
   it("maps consent_needed to host_consent_missing", async () => {

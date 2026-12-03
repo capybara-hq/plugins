@@ -3,6 +3,7 @@
 ---
 
 Forward host device services: `ensureService` sends `host: true` (no `env`, no project reach) to a
-machine that announced `hostServices`, a `consent_needed` answer becomes a `DeviceAccessError`
-`host_consent_missing`, and host service events reach the kernel through
-`ctx.devices.serviceEvent`, acknowledged to the machine only once stored.
+machine that announced `hostServices` (any other gets a `DeviceAccessError` `capability_missing`),
+a `consent_needed` answer becomes a `DeviceAccessError` `host_consent_missing`, and host service
+events reach the kernel through `ctx.devices.serviceEvent`, acknowledged to the machine only once
+stored.

@@ -1,4 +1,5 @@
 import {
+  DeviceAccessError,
   DeviceOfflineError,
   type DeviceProvider,
   type DeviceServiceNetwork,
@@ -618,7 +619,8 @@ export function createDeviceLocalProvider(
      * with the running service's and restarts it on a change (from the spec it launched).
      * `ifRunning` starts nothing: a stopped service answers `stopped`.
      *
-     * A host spec (`spec.host`) goes only to a machine that announced `hostServices`, with
+     * A host spec (`spec.host`) goes only to a machine that announced `hostServices` (else
+     * `DeviceAccessError` `capability_missing`, nothing sent), with
      * `host: true` on the body, no `env` and no project reach: the kernel's host gate decided
      * before the call, and the machine starts it only on files its owner allowed (else
      * `consent_needed`, a `DeviceAccessError` `host_consent_missing`).
@@ -629,8 +631,11 @@ export function createDeviceLocalProvider(
       const features = (await store.state(l.id)).connection?.features ?? [];
       const host = spec.host === true && !o?.ifRunning;
       if (host && !features.includes("hostServices"))
-        throw new SandboxPermissionUnsupportedError(
-          "The connected machine cannot run host services: they need capybara-device in os mode on macOS; update capybara-device on that machine and sign in again",
+        // the kernel's own code for a device that cannot run host services: it passes the
+        // refusal on as is and drops the placement it wrote for this start
+        throw new DeviceAccessError(
+          "capability_missing",
+          "This machine's capybara-device does not support host services; host services need capybara-device 0.1.0-rc.56 or later on macOS: update capybara-device on that machine, then retry",
         );
       // the granted loopback ports, the whole set (empty closes them all), only to a machine that
       // announced it applies them: an older capybara-device answers `invalid` to the unknown key
