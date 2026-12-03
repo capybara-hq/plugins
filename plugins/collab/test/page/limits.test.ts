@@ -297,10 +297,10 @@ describe("fix round 1 actions", () => {
     expect(asked).toEqual(["acct-eng", "acct-new"]);
     const withIds = await db
       .selectFrom("decisions")
-      .select("inbox_item_ids")
+      .select("inbox_posts")
       .where("id", "=", gate.id)
       .executeTakeFirstOrThrow();
-    expect(withIds.inbox_item_ids).toHaveLength(2);
+    expect(withIds.inbox_posts).toHaveLength(2);
     // The owner is not a confirmer of a function gate.
     expect(
       (await fake.act(org, OWNER.accountId, "gate.confirm", { decisionId: gate.id, approve: true }))

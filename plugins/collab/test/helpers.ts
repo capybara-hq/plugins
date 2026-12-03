@@ -1,6 +1,6 @@
 import { fileURLToPath } from "node:url";
-import type { ExtensionContext } from "@capybara-hq/plugin-sdk";
 import { createDb, startTestKernel, startTestRedis, testKernelConfig } from "@capybara-hq/testing";
+import type { CollabDb } from "../src/store/db.js";
 
 const PLUGIN_DIR = fileURLToPath(new URL("../", import.meta.url));
 const COLLAB = fileURLToPath(new URL("../src/index.ts", import.meta.url));
@@ -28,9 +28,9 @@ export async function migrate(pgUrl: string): Promise<void> {
 
 /** A pool on `pgUrl` whose queries run in `plugin_collab` (what the kernel hands the extension as `ctx.db`). */
 export function pluginDb(pgUrl: string): {
-  db: ExtensionContext["db"];
+  db: CollabDb;
   destroy: () => Promise<void>;
 } {
-  const raw = createDb(pgUrl, 4) as unknown as ExtensionContext["db"];
+  const raw = createDb(pgUrl, 4) as unknown as CollabDb;
   return { db: raw.withSchema(SCHEMA), destroy: () => raw.destroy() };
 }

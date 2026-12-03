@@ -1,13 +1,11 @@
 import type { UiOrgActionArgs } from "@capybara-hq/plugin-sdk";
-import { sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { assign } from "../../src/domain/assignment.js";
 import { answerDecision, askDecision } from "../../src/domain/decisions.js";
 import { comment, createItem, transition } from "../../src/domain/items.js";
-import { addMember, removeMember } from "../../src/domain/projects.js";
+import { addMember } from "../../src/domain/projects.js";
 import { setItemWatching } from "../../src/domain/watchers.js";
-import { drainOrg } from "../../src/events/emitter.js";
-import { notifying } from "../../src/notify.js";
+import { inboxEffectKey } from "../../src/notices.js";
 import type { CollabDb } from "../../src/store/db.js";
 import { dispatchAction } from "../../src/ui/actions.js";
 import {
@@ -60,10 +58,8 @@ it("posts bilingual watcher notices for comments, status and an answer without a
   const fake = noticeCtx(db, AGENTS);
   await setItemWatching(db, org, ENGINEER, item.id, true);
   await setItemWatching(db, org, OWNER, item.id, true);
-  await notifying(fake.ctx, org, () => comment(db, org, OWNER, item.id, "New comment"));
-  await notifying(fake.ctx, org, () =>
-    transition(db, org, OWNER, item.id, item.version, "in_progress"),
-  );
+  await comment(fake.db, org, OWNER, item.id, "New comment");
+  await transition(fake.db, org, OWNER, item.id, item.version, "in_progress");
   const decision = await askDecision(
     db,
     org,
@@ -76,15 +72,13 @@ it("posts bilingual watcher notices for comments, status and an answer without a
     },
     { decisions: NO_DECISION_JOBS },
   );
-  await notifying(fake.ctx, org, () =>
-    answerDecision(
-      db,
-      org,
-      OWNER.accountId,
-      decision.id,
-      { text: "private answer" },
-      { decisions: NO_DECISION_JOBS },
-    ),
+  await answerDecision(
+    fake.db,
+    org,
+    OWNER.accountId,
+    decision.id,
+    { text: "private answer" },
+    { decisions: NO_DECISION_JOBS },
   );
 
   const posts = fake.posts.filter((post) => post.kind === "collab.watched");
@@ -94,7 +88,9 @@ it("posts bilingual watcher notices for comments, status and an answer without a
     { zh: "事项状态已变更。", en: "The item status changed." },
     { zh: "事项上的决策已答复。", en: "A decision on the item was answered." },
   ]);
-  expect(fake.effectKeys).toEqual(posts.map((post) => `${ENGINEER.accountId}:${post.dedupeKey}`));
+  expect(fake.effectKeys).toEqual(
+    posts.map((post) => inboxEffectKey(ENGINEER.accountId, post.dedupeKey ?? "")),
+  );
   for (const post of posts) {
     expect(post).toMatchObject({
       accountId: ENGINEER.accountId,
@@ -104,78 +100,21 @@ it("posts bilingual watcher notices for comments, status and an answer without a
   }
 });
 
-it("checks subscriptions at delivery and dedupes a notice after a partial failure", async () => {
-  const org = "watch-retry";
-  const { project, item } = await task(org, "WR");
+it("a failed watcher effect rolls back the comment and its activity", async () => {
+  const org = "watch-rollback";
+  const { item } = await task(org, "WR");
   const fake = noticeCtx(db, AGENTS);
   await setItemWatching(db, org, ENGINEER, item.id, true);
-  await setItemWatching(db, org, QA, item.id, true);
-  fake.controls.beforePost = async (input) => {
-    if (input.accountId === ENGINEER.accountId) throw new Error("temporary inbox failure");
+  fake.controls.beforePost = () => {
+    throw new Error("inbox unavailable");
   };
-  await notifying(fake.ctx, org, () => comment(db, org, OWNER, item.id, "New comment"));
-  expect(fake.posts).toHaveLength(1);
-  await removeMember(db, org, OWNER, project.id, ENGINEER.accountId);
-  const retried: string[] = [];
-  fake.controls.beforePost = async (input) => {
-    retried.push(input.accountId);
-  };
-  await db
-    .updateTable("activity")
-    .set({ created_at: sql`now() - interval '2 minutes'` })
-    .where("org_id", "=", org)
-    .where("kind", "=", "commented")
-    .execute();
-  await drainOrg(fake.ctx, { orgId: org, step: 0 });
-  expect(retried).toEqual([]);
-  expect(fake.posts.map((notice) => notice.accountId)).toEqual([QA.accountId]);
-  expect(fake.effectKeys).toEqual([`${QA.accountId}:${fake.posts[0]?.dedupeKey}`]);
+  await expect(comment(fake.db, org, OWNER, item.id, "New comment")).rejects.toThrow(
+    "inbox unavailable",
+  );
+  expect((await activityOf(item.id)).map((activity) => activity.kind)).toEqual(["created"]);
   expect(
-    (await activityOf(item.id)).find((a) => a.kind === "commented")?.notified_at,
-  ).toBeInstanceOf(Date);
-});
-
-it("rechecks a later recipient after an earlier inbox post changes their subscription", async () => {
-  const org = "watch-unfollow-during-post";
-  const { item } = await task(org, "WUD");
-  const fake = noticeCtx(db, AGENTS);
-  await setItemWatching(db, org, ENGINEER, item.id, true);
-  await setItemWatching(db, org, QA, item.id, true);
-  fake.controls.beforePost = async (input) => {
-    if (input.accountId === ENGINEER.accountId) await setItemWatching(db, org, QA, item.id, false);
-  };
-  await notifying(fake.ctx, org, () => comment(db, org, OWNER, item.id, "New comment"));
-  expect(fake.posts.map((notice) => notice.accountId)).toEqual([ENGINEER.accountId]);
-});
-
-it("schedules another org drain when a watcher notice pass fills its batch", async () => {
-  const org = "watch-notice-batch";
-  const { item } = await task(org, "WB");
-  const fake = noticeCtx(db, AGENTS);
-  let queued = 0;
-  fake.ctx.queue.add = async () => {
-    queued++;
-  };
-  await setItemWatching(db, org, ENGINEER, item.id, true);
-  await db
-    .insertInto("activity")
-    .values(
-      Array.from({ length: 201 }, () => ({
-        org_id: org,
-        item_id: item.id,
-        actor: JSON.stringify(OWNER),
-        kind: "commented",
-        watcher_recipients: [ENGINEER.accountId],
-        created_at: sql<Date>`now() - interval '2 minutes'`,
-      })),
-    )
-    .execute();
-  await drainOrg(fake.ctx, { orgId: org, step: 0 });
-  expect(fake.posts).toHaveLength(200);
-  expect(queued).toBe(1);
-  await drainOrg(fake.ctx, { orgId: org, step: 0 });
-  expect(fake.posts).toHaveLength(201);
-  expect(queued).toBe(1);
+    await db.selectFrom("comments").select("id").where("item_id", "=", item.id).execute(),
+  ).toEqual([]);
 });
 
 describe("assignment notices", () => {
@@ -183,12 +122,10 @@ describe("assignment notices", () => {
     const org = "org-notice-1";
     const { item } = await task(org, "NOA");
     const fake = noticeCtx(db, AGENTS);
-    await notifying(fake.ctx, org, () =>
-      assign(db, org, OWNER_AGENT, item.id, item.version, {
-        responsibleAccountId: ENGINEER.accountId,
-        executingAgentId: "agent-eng",
-      }),
-    );
+    await assign(fake.db, org, OWNER_AGENT, item.id, item.version, {
+      responsibleAccountId: ENGINEER.accountId,
+      executingAgentId: "agent-eng",
+    });
     expect(fake.posts).toHaveLength(1);
     const post = fake.posts[0];
     expect(post).toMatchObject({
@@ -212,7 +149,7 @@ describe("assignment notices", () => {
       },
     ]);
     expect(post?.dedupeKey).toMatch(new RegExp(`^collab\\.assigned-${item.id}-`));
-    expect(fake.effectKeys).toEqual([`${ENGINEER.accountId}:${post?.dedupeKey}`]);
+    expect(fake.effectKeys).toEqual([inboxEffectKey(ENGINEER.accountId, post?.dedupeKey ?? "")]);
   });
 
   it("self-assignment and taking the agent off post nothing", async () => {
@@ -220,19 +157,15 @@ describe("assignment notices", () => {
     const { item } = await task(org, "NOB");
     const fake = noticeCtx(db, AGENTS);
     // The engineer takes the item for themselves.
-    const mine = await notifying(fake.ctx, org, () =>
-      assign(db, org, ENGINEER, item.id, item.version, {
-        responsibleAccountId: ENGINEER.accountId,
-        executingAgentId: "agent-eng",
-      }),
-    );
+    const mine = await assign(fake.db, org, ENGINEER, item.id, item.version, {
+      responsibleAccountId: ENGINEER.accountId,
+      executingAgentId: "agent-eng",
+    });
     // The owner takes the agent off: the engineer keeps it, nobody is told.
-    await notifying(fake.ctx, org, () =>
-      assign(db, org, OWNER, item.id, mine.version, {
-        responsibleAccountId: ENGINEER.accountId,
-        executingAgentId: null,
-      }),
-    );
+    await assign(fake.db, org, OWNER, item.id, mine.version, {
+      responsibleAccountId: ENGINEER.accountId,
+      executingAgentId: null,
+    });
     expect(fake.posts).toHaveLength(0);
   });
 
@@ -242,9 +175,7 @@ describe("assignment notices", () => {
     const fake = noticeCtx(db, AGENTS);
     const moved = await transition(db, org, OWNER, item.id, item.version, "in_progress");
     if (!("item" in moved)) throw new Error("gated");
-    await notifying(fake.ctx, org, () =>
-      transition(db, org, OWNER, item.id, moved.item.version, "testing"),
-    );
+    await transition(fake.db, org, OWNER, item.id, moved.item.version, "testing");
     expect(fake.posts.map((p) => [p.accountId, p.kind, p.body])).toEqual([
       [
         QA.accountId,
@@ -264,9 +195,7 @@ describe("assignment notices", () => {
     const fake = noticeCtx(db, AGENTS);
     const moved = await transition(db, org, ENGINEER, item.id, item.version, "in_progress");
     if (!("item" in moved)) throw new Error("gated");
-    const done = await notifying(fake.ctx, org, () =>
-      transition(db, org, ENGINEER, item.id, moved.item.version, "testing"),
-    );
+    const done = await transition(fake.db, org, ENGINEER, item.id, moved.item.version, "testing");
     if (!("item" in done)) throw new Error("gated");
     expect(done.item.responsible_account_id).toBe(item.responsible_account_id);
     expect(fake.posts).toHaveLength(1);
@@ -280,7 +209,9 @@ describe("assignment notices", () => {
       zh: expect.stringContaining("具备职能“qa”"),
       en: expect.stringContaining('function "qa"'),
     });
-    expect(fake.effectKeys).toEqual([`${OWNER.accountId}:${fake.posts[0]?.dedupeKey}`]);
+    expect(fake.effectKeys).toEqual([
+      inboxEffectKey(OWNER.accountId, fake.posts[0]?.dedupeKey ?? ""),
+    ]);
     expect((await activityOf(item.id)).map((a) => a.kind)).toContain("handoff_unresolved");
   });
 
@@ -288,12 +219,10 @@ describe("assignment notices", () => {
     const org = "org-notice-5";
     const { item } = await task(org, "NOE");
     const fake = noticeCtx(db, AGENTS);
-    await notifying(fake.ctx, org, () =>
-      assign(db, org, OWNER, item.id, item.version, {
-        responsibleAccountId: ENGINEER.accountId,
-        executingAgentId: "agent-eng",
-      }),
-    );
+    await assign(fake.db, org, OWNER, item.id, item.version, {
+      responsibleAccountId: ENGINEER.accountId,
+      executingAgentId: "agent-eng",
+    });
     const post = fake.posts[0];
     if (!post) throw new Error("no notice");
 
@@ -332,12 +261,10 @@ describe("assignment notices", () => {
     const org = "org-notice-6";
     const { item } = await task(org, "NOF");
     const fake = noticeCtx(db, AGENTS);
-    const first = await notifying(fake.ctx, org, () =>
-      assign(db, org, OWNER, item.id, item.version, {
-        responsibleAccountId: ENGINEER.accountId,
-        executingAgentId: "agent-eng",
-      }),
-    );
+    const first = await assign(fake.db, org, OWNER, item.id, item.version, {
+      responsibleAccountId: ENGINEER.accountId,
+      executingAgentId: "agent-eng",
+    });
     await assign(db, org, OWNER, item.id, first.version, {
       responsibleAccountId: QA.accountId,
       executingAgentId: "agent-qa",
@@ -354,49 +281,6 @@ describe("assignment notices", () => {
     expect(after.executing_agent_id).toBe("agent-qa");
   });
 
-  it("the request path marks the notice; a crash after the commit leaves it to the drain job", async () => {
-    const org = "org-notice-7";
-    const { item } = await task(org, "NOG");
-    const fake = noticeCtx(db, AGENTS);
-    const first = await notifying(fake.ctx, org, () =>
-      assign(db, org, OWNER, item.id, item.version, {
-        responsibleAccountId: ENGINEER.accountId,
-        executingAgentId: "agent-eng",
-      }),
-    );
-    const owed = () =>
-      db
-        .selectFrom("activity")
-        .select(["id", "notified_at"])
-        .where("item_id", "=", item.id)
-        .where("kind", "=", "assigned")
-        .orderBy("created_at")
-        .execute();
-    expect((await owed()).every((a) => a.notified_at !== null)).toBe(true);
-
-    // The write commits, then the replica dies before its notice: nothing is posted.
-    await assign(db, org, OWNER, item.id, first.version, {
-      responsibleAccountId: QA.accountId,
-      executingAgentId: "agent-qa",
-    });
-    expect(fake.posts).toHaveLength(1);
-    // The drain job leaves fresh entries to their request path...
-    await drainOrg(fake.ctx, { orgId: org, step: 0 });
-    expect(fake.posts).toHaveLength(1);
-    // ...and posts them once they are a minute old.
-    await sql`UPDATE plugin_collab.activity SET created_at = now() - interval '2 minutes' WHERE item_id = ${item.id}`.execute(
-      db,
-    );
-    await drainOrg(fake.ctx, { orgId: org, step: 0 });
-    expect(fake.posts.map((p) => [p.accountId, p.kind])).toEqual([
-      [ENGINEER.accountId, "collab.assigned"],
-      [QA.accountId, "collab.assigned"],
-    ]);
-    expect((await owed()).every((a) => a.notified_at !== null)).toBe(true);
-    await drainOrg(fake.ctx, { orgId: org, step: 0 });
-    expect(fake.posts).toHaveLength(2);
-  });
-
   it("creating an item whose first status matches several members asks the owner", async () => {
     const org = "org-notice-8";
     const project = await teamProject(db, org, "NOH");
@@ -405,9 +289,11 @@ describe("assignment notices", () => {
       functionLabel: "engineering",
     });
     const fake = noticeCtx(db, AGENTS);
-    const item = await notifying(fake.ctx, org, () =>
-      createItem(db, org, ENGINEER, { projectId: project.id, type: "bug", title: "Crash" }),
-    );
+    const item = await createItem(fake.db, org, ENGINEER, {
+      projectId: project.id,
+      type: "bug",
+      title: "Crash",
+    });
     expect(item.responsible_account_id).toBeNull();
     expect(fake.posts.map((p) => [p.accountId, p.kind, p.title])).toEqual([
       [

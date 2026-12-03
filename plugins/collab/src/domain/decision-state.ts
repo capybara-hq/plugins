@@ -1,21 +1,20 @@
-import { outboxFor } from "../events/outbox.js";
+import { stageEvent } from "../events/effects.js";
 import type { CollabDb } from "../store/db.js";
 import type { Actor, Decision, Item, Project } from "../store/types.js";
 import { addActivity, isAgent, loadProject } from "./internal.js";
 import { type GateRule, gateOf, statusesForType } from "./workflow.js";
 
-/**
- * The jobs a write owes when it opens, re-addresses or closes decisions (`decisions-queue.ts`
- * builds them from `ctx`). Each runs inside the write's transaction, before the change: intent
- * first, so a crash after the commit still notifies, and a rollback leaves the jobs nothing to do.
- */
+/** Decision side effects staged in the same transaction as their state changes. */
 export interface DecisionHooks {
-  /** A decision is about to be created: notify its addressee, expire it after 30 days. */
-  created(decisionId: string): Promise<void>;
-  /** The decision moves to another addressee (`gen` = its new address generation). */
-  readdressed(decisionId: string, gen: number): Promise<void>;
-  /** The decision closed (answered, canceled, expired): resolve its inbox items. */
-  closed(decisionId: string): Promise<void>;
+  created(tx: CollabDb, decision: Decision, item: Item, project: Project): Promise<void>;
+  readdressed(
+    tx: CollabDb,
+    before: Decision,
+    decision: Decision,
+    item: Item,
+    project: Project,
+  ): Promise<void>;
+  closed(tx: CollabDb, decision: Decision): Promise<void>;
 }
 
 /**
@@ -24,7 +23,7 @@ export interface DecisionHooks {
  */
 export function requireHooks(hooks: DecisionHooks | undefined, what: string): DecisionHooks {
   if (!hooks)
-    throw new Error(`collab: ${what} needs decision hooks (decisionHooks in decisions-queue.ts)`);
+    throw new Error(`collab: ${what} needs decision hooks (decisionEffects in decisions-queue.ts)`);
   return hooks;
 }
 
@@ -161,7 +160,6 @@ export async function closeDecision(
   hooks: DecisionHooks | undefined,
 ): Promise<boolean> {
   const jobs = requireHooks(hooks, "closing a decision");
-  await jobs.closed(decision.id);
   const row = await tx
     .updateTable("decisions")
     .set({ state })
@@ -171,6 +169,7 @@ export async function closeDecision(
     .returning("id")
     .executeTakeFirst();
   if (!row) return false;
+  await jobs.closed(tx, decision);
   await addActivity(tx, orgId, decision.item_id, actor, `decision_${state}`, {
     decisionId: decision.id,
     reason,
@@ -264,32 +263,37 @@ export async function readdressOpen(
     if (addressee === decision.addressee_account_id && sameSet(recipients, [...known].sort())) {
       continue;
     }
-    // Recipients who left have their items resolved (stale); those who stay keep theirs; the
-    // new generation's notify job posts to the newcomers.
-    const byAccount = { ...decision.inbox_by_account };
-    const leaving: string[] = [];
-    for (const [account, items] of Object.entries(byAccount)) {
-      if (recipients.includes(account)) continue;
-      leaving.push(...Object.values(items).filter((id): id is string => Boolean(id)));
-      delete byAccount[account];
-    }
+    // Keep the posts of recipients who stay. Legacy item IDs for departing recipients
+    // remain available for direct resolution.
+    const leaving = decision.inbox_posts.flatMap((post) =>
+      "itemId" in post && !recipients.includes(post.accountId) ? [post.itemId] : [],
+    );
     const gen = decision.address_gen + 1;
-    await requireHooks(hooks, "re-addressing a decision").readdressed(decision.id, gen);
-    await tx
+    const updated = await tx
       .updateTable("decisions")
       .set({
         addressee_account_id: addressee,
         addressees: recipients,
-        inbox_by_account: JSON.stringify(byAccount),
+        inbox_posts: JSON.stringify(
+          decision.inbox_posts.filter(
+            (post) => post.step === "escalate" || recipients.includes(post.accountId),
+          ),
+        ),
         address_gen: gen,
         stale_inbox_item_ids: [...decision.stale_inbox_item_ids, ...leaving],
         inbox_item_ids: decision.inbox_item_ids.filter((id) => !leaving.includes(id)),
-        notified_at: null,
-        reminded_at: null,
       })
       .where("org_id", "=", orgId)
       .where("id", "=", decision.id)
-      .execute();
+      .returningAll()
+      .executeTakeFirstOrThrow();
+    await requireHooks(hooks, "re-addressing a decision").readdressed(
+      tx,
+      decision,
+      updated,
+      item,
+      project,
+    );
     await addActivity(
       tx,
       orgId,
@@ -332,7 +336,7 @@ export async function reportToAsker(
     item.responsible_account_id === asker.accountId &&
     item.executing_agent_id === asker.agentId;
   if (answered && holds && isAgent(asker)) {
-    await outboxFor(tx, orgId, "decision.answered", item, {
+    await stageEvent(tx, orgId, "decision.answered", item, {
       ...base,
       audience: { accountId: asker.accountId, agentId: asker.agentId },
       decisionId: decision.id,
@@ -342,7 +346,7 @@ export async function reportToAsker(
   }
   // An expiry is told only to an asking pair that still holds the item.
   if (!answered && !holds) return;
-  await outboxFor(tx, orgId, "item.updated", item, {
+  await stageEvent(tx, orgId, "item.updated", item, {
     ...base,
     changedFields: ["decisions"],
     dedupeKey: `item.updated-decision-${decision.id}`,

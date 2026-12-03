@@ -1,6 +1,8 @@
 import type {
   ExtensionContext,
+  ExtensionOutboxEffect,
   InboxPost,
+  StagedEffectOptions,
   ToolCallContext,
   ToolHandler,
   ToolResult,
@@ -12,7 +14,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   DECISIONS_QUEUE,
   type DecisionJob,
-  decisionHooks,
+  decisionEffects,
   INBOX_ANSWER,
   registerDecisionQueue,
   runDecisionJob,
@@ -21,24 +23,34 @@ import "../../src/decisions/actions.js";
 import { type AskDecisionInput, askDecision } from "../../src/domain/decisions.js";
 import { createItem, transition } from "../../src/domain/items.js";
 import { addMember, removeMember } from "../../src/domain/projects.js";
-import type { CollabDb } from "../../src/store/db.js";
+import { inboxEffectKey } from "../../src/notices.js";
+import { type CollabDb, collabDb } from "../../src/store/db.js";
 import type { Actor, Decision, Item, Project } from "../../src/store/types.js";
 import { registerTools } from "../../src/tools/index.js";
 import { dispatchAction } from "../../src/ui/actions.js";
 import {
   domainDb,
   ENGINEER,
+  eventsOf,
   NO_DECISION_JOBS,
   OWNER,
   OWNER_AGENT,
-  outboxOf,
   QA,
+  recordEvent,
   teamProject,
 } from "./setup.js";
 
 const ORG = "org-decisions";
 const DEC_ASK = "decision_ask";
 const DEC_TRANSITION = "item_transition";
+
+function deferred() {
+  let resolve: () => void = () => {};
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 
 interface Posted extends InboxPost {
   itemId: string;
@@ -48,12 +60,14 @@ interface Posted extends InboxPost {
 
 /** A stand-in ctx: real database; queue, inbox, people, agents and triggers recorded in memory. */
 function fakeCtx(db: CollabDb) {
-  const jobs: { name: string; data: unknown; opts?: { delayMs?: number; jobId?: string } }[] = [];
+  const jobs: { data: unknown; runAt: string | undefined; key: string }[] = [];
+  const legacyResolved: string[] = [];
   const handlers = new Map<string, (data: unknown) => Promise<void>>();
   const inbox: Posted[] = [];
   const tools = new Map<string, { spec: ToolSpec; handler: ToolHandler }>();
   let n = 0;
   const refuse: { code?: string } = {};
+  const controls: { beforePost?: (post: InboxPost) => Promise<void> } = {};
   const ctx = {
     db,
     log: { info() {}, warn() {}, error() {} },
@@ -61,23 +75,37 @@ function fakeCtx(db: CollabDb) {
       define: (name: string, handler: (data: unknown) => Promise<void>) => {
         handlers.set(name, handler);
       },
-      add: async (name: string, data: unknown, opts?: { delayMs?: number; jobId?: string }) => {
-        jobs.push({ name, data, ...(opts ? { opts } : {}) });
+    },
+    outbox: {
+      add: async (effect: ExtensionOutboxEffect, options: StagedEffectOptions) => {
+        if (!options.tx) throw new Error("expected a transaction");
+        if (effect.kind === "queue") {
+          jobs.push({ data: effect.data, runAt: effect.runAt, key: options.idempotencyKey });
+        } else {
+          const item = inbox.find(
+            (p) => p.accountId === effect.accountId && p.dedupeKey === effect.postKey,
+          );
+          if (item) item.resolved = true;
+        }
+        return { status: "staged", idempotencyKey: options.idempotencyKey };
       },
     },
     inbox: {
-      post: async (p: InboxPost, options?: { idempotencyKey: string }) => {
+      post: async (p: InboxPost, options: StagedEffectOptions) => {
+        if (!options.tx) throw new Error("expected a transaction");
+        await controls.beforePost?.(p);
         if (refuse.code) throw Object.assign(new Error("refused"), { code: refuse.code });
         const open = inbox.find(
           (i) => !i.resolved && i.accountId === p.accountId && i.dedupeKey === p.dedupeKey,
         );
-        if (open) return { itemId: open.itemId };
+        if (open) return { status: "staged", idempotencyKey: options.idempotencyKey };
         n += 1;
         const itemId = `inbox-${n}`;
-        inbox.push({ ...p, itemId, resolved: false, effectKey: options?.idempotencyKey });
-        return { itemId };
+        inbox.push({ ...p, itemId, resolved: false, effectKey: options.idempotencyKey });
+        return { status: "staged", idempotencyKey: options.idempotencyKey };
       },
       resolve: async ({ itemId }: { orgId: string; itemId: string }) => {
+        legacyResolved.push(itemId);
         const it = inbox.find((i) => i.itemId === itemId);
         if (it) it.resolved = true;
       },
@@ -95,7 +123,7 @@ function fakeCtx(db: CollabDb) {
     },
     conversations: { bySubject: async () => [] },
     triggers: {
-      emit: async () => ({ eventId: "e", duplicate: false }),
+      emit: recordEvent,
       causeOf: async () => "handle",
     },
     tools: {
@@ -107,9 +135,11 @@ function fakeCtx(db: CollabDb) {
   return {
     ctx,
     refuse,
+    controls,
     jobs,
     /** The decision hooks of one write, as the tools and actions build them. */
-    follow: () => decisionHooks(ctx, ORG),
+    db: collabDb(db, ctx),
+    legacyResolved,
     inbox,
     tools,
     /** Runs a queued job's handler, like the queue would (at least once). */
@@ -135,7 +165,7 @@ function fakeCtx(db: CollabDb) {
     },
     /** A person clicks an inbox button. */
     click: (accountId: string, payload: unknown): Promise<UiActionResult> =>
-      dispatchAction({ ctx, db }, {
+      dispatchAction({ ctx, db: collabDb(db, ctx) }, {
         scope: "org",
         orgId: ORG,
         accountId,
@@ -212,8 +242,7 @@ describe("decisions and gates", () => {
       "Asked Name of acct-owner. Stop work that depends on this answer; the answer will arrive in this conversation.",
     );
     const id = decisionIdIn(text);
-    // Intent first: the notify job is queued (deterministic id), and the item is posted at once.
-    expect(f.jobs.map((j) => j.opts?.jobId)).toContain(`collab-decision-notify-${id}`);
+    expect(f.jobs.map((j) => j.key)).toEqual([`collab-decision-expire-${id}`]);
     const [posted] = f.inbox;
     expect(posted).toMatchObject({
       accountId: OWNER.accountId,
@@ -235,23 +264,22 @@ describe("decisions and gates", () => {
       { zh: "PDF", en: "PDF" },
       { zh: "CSV", en: "CSV" },
     ]);
-    expect((await decisionOf(db, id)).inbox_item_ids).toEqual([posted?.itemId]);
-    // The notify job finds the item already posted: nothing more.
-    await f.run({ orgId: ORG, decisionId: id, step: "notify" });
-    expect(f.inbox).toHaveLength(1);
+    expect((await decisionOf(db, id)).inbox_posts).toEqual([
+      { accountId: OWNER.accountId, postKey: id, step: "notify" },
+    ]);
 
     const answer = posted?.actions?.[1]?.uiAction.payload;
     expect(await f.click(OWNER.accountId, answer)).toEqual({
       toast: { zh: "已答复。", en: "Answered." },
     });
-    const rows = (await outboxOf(db, ORG, item.id)).filter((r) => r.type === "decision.answered");
+    const rows = (await eventsOf(db, ORG, item.id)).filter((r) => r.type === "decision.answered");
     expect(rows).toHaveLength(1);
     expect(rows[0]?.audience).toEqual({
       accountId: OWNER.accountId,
       agentId: OWNER_AGENT.agentId,
     });
-    expect(rows[0]?.dedupe_key).toBe(`decision.answered-${item.id}-${id}`);
-    expect(JSON.stringify(rows[0]?.detail)).toContain('Answer: \\"CSV\\" (csv)');
+    expect(rows[0]?.dedupeKey).toBe(`decision.answered-${item.id}-${id}`);
+    expect(JSON.stringify(rows[0]?.summary)).toContain('Answer: \\"CSV\\" (csv)');
     expect(f.inbox.every((i) => i.resolved)).toBe(true);
     expect((await decisionOf(db, id)).state).toBe("answered");
   });
@@ -300,7 +328,7 @@ describe("decisions and gates", () => {
     });
     const after = await decisionOf(db, decision.id);
     expect(after.answer).toMatchObject({ optionId: "yes", accountId: OWNER.accountId });
-    const rows = (await outboxOf(db, ORG, item.id)).filter((r) => r.type === "decision.answered");
+    const rows = (await eventsOf(db, ORG, item.id)).filter((r) => r.type === "decision.answered");
     expect(rows).toHaveLength(1);
   });
 
@@ -314,9 +342,9 @@ describe("decisions and gates", () => {
       blocking: false,
     });
     await f.click(OWNER.accountId, { decisionId: decision.id, optionId: "ok" });
-    const rows = await outboxOf(db, ORG, item.id);
+    const rows = await eventsOf(db, ORG, item.id);
     expect(rows.filter((r) => r.type === "decision.answered")).toHaveLength(0);
-    expect(rows.find((r) => r.dedupe_key === `item.updated-decision-${decision.id}`)).toBeDefined();
+    expect(rows.find((r) => r.dedupeKey === `item.updated-decision-${decision.id}`)).toBeDefined();
   });
 
   /** A requirement in review held by the owner and the PM agent. */
@@ -347,8 +375,7 @@ describe("decisions and gates", () => {
         version: item.version,
       });
       const id = decisionIdIn(textOf(out));
-      // The gate's notify job was queued inside the write; the owner (confirmer) got the item.
-      expect(f.jobs.map((j) => j.opts?.jobId)).toContain(`collab-decision-notify-${id}`);
+      expect(f.jobs.map((j) => j.key)).toContain(`collab-decision-expire-${id}`);
       const posted = f.inbox.find((i) => i.dedupeKey === id);
       expect(posted).toMatchObject({ accountId: OWNER.accountId, kind: "collab.decision" });
       expect(posted?.actions?.map((a) => a.id)).toEqual(["approve", "reject"]);
@@ -372,14 +399,14 @@ describe("decisions and gates", () => {
         .selectAll()
         .where("id", "=", item.id)
         .executeTakeFirstOrThrow();
-      const rows = await outboxOf(db, ORG, item.id);
+      const rows = await eventsOf(db, ORG, item.id);
       if (choice === "approve") {
         expect(now.status_key).toBe("ready");
         // Entering ready handed the item to engineering: the asking pair is gone, so the answer
         // is an item update and the old pair gets item.unassigned.
         expect(now.responsible_account_id).toBe(ENGINEER.accountId);
         expect(rows.some((r) => r.type === "item.unassigned")).toBe(true);
-        expect(rows.some((r) => r.dedupe_key === `item.updated-decision-${id}`)).toBe(true);
+        expect(rows.some((r) => r.dedupeKey === `item.updated-decision-${id}`)).toBe(true);
       } else {
         expect(now.status_key).toBe("review");
         expect(now.version).toBe(item.version + 1); // only the gate request bumped it
@@ -413,10 +440,18 @@ describe("decisions and gates", () => {
       deadlineHours: 2,
     });
     const id = decisionIdIn(textOf(out));
-    const byId = new Map(f.jobs.map((j) => [j.opts?.jobId, j]));
-    expect(byId.get(`collab-decision-remind-${id}`)?.opts?.delayMs).toBe(2 * 3600 * 1000);
-    expect(byId.get(`collab-decision-escalate-${id}`)?.opts?.delayMs).toBe(26 * 3600 * 1000);
-    expect([...byId.keys()].every((k) => !k?.includes(":"))).toBe(true);
+    const byId = new Map(f.jobs.map((j) => [j.key, j]));
+    const deadline = new Date((await decisionOf(db, id)).deadline_at ?? 0).getTime();
+    expect(Date.parse(byId.get(`collab-decision-remind-${id}`)?.runAt ?? "")).toBe(deadline);
+    expect(Date.parse(byId.get(`collab-decision-escalate-${id}`)?.runAt ?? "")).toBe(
+      deadline + 24 * 3600 * 1000,
+    );
+    expect([...byId.keys()].every((k) => !k.includes(":"))).toBe(true);
+    expect(byId.get(`collab-decision-remind-${id}`)?.data).toEqual({
+      orgId: ORG,
+      decisionId: id,
+      step: "remind",
+    });
 
     // At least once: each step runs twice and posts once.
     await f.run({ orgId: ORG, decisionId: id, step: "remind" });
@@ -430,9 +465,9 @@ describe("decisions and gates", () => {
       `collab.decision.escalated:${OWNER.accountId}`,
     ]);
     expect(f.inbox.map((post) => post.effectKey)).toEqual([
-      `${ENGINEER.accountId}:${id}`,
-      `${ENGINEER.accountId}:${id}-remind`,
-      `${OWNER.accountId}:${id}-escalate`,
+      inboxEffectKey(ENGINEER.accountId, id),
+      inboxEffectKey(ENGINEER.accountId, `${id}-remind`),
+      inboxEffectKey(OWNER.accountId, `${id}-escalate`),
     ]);
     expect(f.inbox[1]?.title).toEqual({
       zh: expect.stringMatching(/^提醒：请决策 /),
@@ -444,9 +479,9 @@ describe("decisions and gates", () => {
     });
     expect(f.inbox[2]?.actions).toBeUndefined();
     const d = await decisionOf(db, id);
-    expect(d.reminded_at).not.toBeNull();
-    expect(d.escalated_at).not.toBeNull();
-    expect(d.inbox_item_ids).toHaveLength(3);
+    expect(d.inbox_posts.some((post) => post.step === "remind")).toBe(true);
+    expect(d.inbox_escalated).toBe(true);
+    expect(d.inbox_posts).toHaveLength(3);
 
     // The reminder's button answers too; every item of the decision is resolved.
     const payload = f.inbox[1]?.actions?.[0]?.uiAction.payload;
@@ -473,7 +508,7 @@ describe("decisions and gates", () => {
     await f.run({
       orgId: ORG,
       decisionId: "00000000-0000-4000-8000-000000000000",
-      step: "notify",
+      step: "remind",
     });
     expect(f.inbox).toHaveLength(0);
   });
@@ -520,14 +555,10 @@ describe("decisions and gates", () => {
       .selectAll()
       .where("id", "=", item.id)
       .executeTakeFirstOrThrow();
-    const follow = f.follow();
-    await transition(db, ORG, OWNER, item.id, fresh.version, "ready", { decisions: follow.hooks });
-    // A repeatable job: its id carries the minute bucket, and it runs after that minute's writes.
-    const resolveJob = f.jobs.find((j) =>
-      j.opts?.jobId?.startsWith(`collab-decision-resolve-${id}-b`),
-    );
-    expect(resolveJob?.opts?.delayMs).toBeGreaterThanOrEqual(60_000);
-    await follow.flush();
+
+    await transition(f.db, ORG, OWNER, item.id, fresh.version, "ready", {
+      decisions: decisionEffects,
+    });
     expect((await decisionOf(db, id)).state).toBe("canceled");
     expect(f.inbox.find((i) => i.dedupeKey === id)?.resolved).toBe(true);
     // A move without hooks that would cancel a gate refuses (a programming error).
@@ -570,24 +601,20 @@ describe("decisions and gates", () => {
       expect(await f.click(OWNER.accountId, { decisionId: id, optionId: "pg" })).toMatchObject({
         toast: { en: "Only the person asked can answer this decision." },
       });
-      const follow = f.follow();
+
       if (how === "removed") {
-        await removeMember(db, ORG, OWNER, team.id, ENGINEER.accountId, follow.hooks);
+        await removeMember(f.db, ORG, OWNER, team.id, ENGINEER.accountId, decisionEffects);
       } else {
         await addMember(
-          db,
+          f.db,
           ORG,
           OWNER,
           team.id,
           ENGINEER.accountId,
           { role: "guest" },
-          follow.hooks,
+          decisionEffects,
         );
       }
-      expect(
-        f.jobs.some((j) => j.opts?.jobId?.startsWith(`collab-decision-notify-${id}-1-b`)),
-      ).toBe(true);
-      await follow.flush();
       const d = await decisionOf(db, id);
       expect(d.addressee_account_id).toBe(OWNER.accountId);
       expect(d.address_gen).toBe(1);
@@ -625,6 +652,7 @@ describe("decisions and gates", () => {
       .execute();
     await f.run({ orgId: ORG, decisionId: decision.id, step: "remind" });
     expect(f.inbox.map((i) => `${i.kind}:${i.accountId}`)).toEqual([
+      `collab.decision:${OWNER.accountId}`,
       `collab.decision.reminder:${OWNER.accountId}`,
     ]);
     expect((await decisionOf(db, decision.id)).addressee_account_id).toBe(OWNER.accountId);
@@ -674,8 +702,10 @@ describe("decisions and gates", () => {
       blocking: false,
     });
     const id = decisionIdIn(textOf(out));
-    const job = f.jobs.find((j) => j.opts?.jobId === `collab-decision-expire-${id}`);
-    expect(job?.opts?.delayMs).toBe(30 * 24 * 3600 * 1000);
+    const job = f.jobs.find((j) => j.key === `collab-decision-expire-${id}`);
+    expect(Date.parse(job?.runAt ?? "")).toBe(
+      new Date((await decisionOf(db, id)).created_at).getTime() + 30 * 24 * 3600 * 1000,
+    );
     // Too early: nothing happens.
     await f.run({ orgId: ORG, decisionId: id, step: "expire" });
     expect((await decisionOf(db, id)).state).toBe("open");
@@ -694,8 +724,8 @@ describe("decisions and gates", () => {
       .where("kind", "=", "decision_expired")
       .execute();
     expect(activity).toHaveLength(1);
-    const rows = await outboxOf(db, ORG, item.id);
-    expect(rows.filter((r) => r.dedupe_key === `item.updated-decision-${id}`)).toHaveLength(1);
+    const rows = await eventsOf(db, ORG, item.id);
+    expect(rows.filter((r) => r.dedupeKey === `item.updated-decision-${id}`)).toHaveLength(1);
     expect(f.inbox.every((i) => i.resolved)).toBe(true);
     expect(await f.click(OWNER.accountId, { decisionId: id, optionId: "yes" })).toMatchObject({
       toast: { en: "This decision expired." },
@@ -716,11 +746,11 @@ describe("decisions and gates", () => {
     });
     const id = decisionIdIn(textOf(out));
     expect(f.inbox.find((i) => i.dedupeKey === id)?.resolved).toBe(false);
-    const follow = f.follow();
-    await transition(db, ORG, OWNER, item.id, item.version, "canceled", {
-      decisions: follow.hooks,
+
+    await transition(f.db, ORG, OWNER, item.id, item.version, "canceled", {
+      decisions: decisionEffects,
     });
-    await follow.flush();
+
     expect((await decisionOf(db, id)).state).toBe("canceled");
     expect(f.inbox.find((i) => i.dedupeKey === id)?.resolved).toBe(true);
     const activity = await db
@@ -731,11 +761,11 @@ describe("decisions and gates", () => {
       .execute();
     expect(activity).toHaveLength(1);
     expect(activity[0]?.detail).toMatchObject({ decisionId: id, reason: "closed" });
-    const rows = (await outboxOf(db, ORG, item.id)).filter(
-      (r) => r.dedupe_key === `item.updated-decision-${id}`,
+    const rows = (await eventsOf(db, ORG, item.id)).filter(
+      (r) => r.dedupeKey === `item.updated-decision-${id}`,
     );
     expect(rows).toHaveLength(1);
-    expect(JSON.stringify(rows[0]?.detail)).toContain(`was canceled: ${keyOf(item)} was closed.`);
+    expect(JSON.stringify(rows[0]?.summary)).toContain(`was canceled: ${keyOf(item)} was closed.`);
     expect(await f.click(OWNER.accountId, { decisionId: id, optionId: "yes" })).toMatchObject({
       toast: { en: "The item moved on." },
     });
@@ -750,10 +780,10 @@ describe("decisions and gates", () => {
       type: "requirement",
       title: `Parent ${seq}`,
     });
-    const follow = f.follow();
+
     for (const to of ["drafting", "review", "ready", "in_progress"]) {
-      const out = await transition(db, ORG, OWNER, parent.id, parent.version, to, {
-        decisions: follow.hooks,
+      const out = await transition(f.db, ORG, OWNER, parent.id, parent.version, to, {
+        decisions: decisionEffects,
       });
       if (!("item" in out)) throw new Error("expected a move");
       parent = out.item;
@@ -765,13 +795,13 @@ describe("decisions and gates", () => {
       parentId: parent.id,
     });
     for (const to of ["in_progress", "testing", "done"]) {
-      const out = await transition(db, ORG, OWNER, child.id, child.version, to, {
-        decisions: follow.hooks,
+      const out = await transition(f.db, ORG, OWNER, child.id, child.version, to, {
+        decisions: decisionEffects,
       });
       if (!("item" in out)) throw new Error("expected a move");
       child = out.item;
     }
-    await follow.flush();
+
     const now = await db
       .selectFrom("items")
       .selectAll()
@@ -803,31 +833,6 @@ describe("decisions and gates", () => {
       .where("id", "=", parent.id)
       .executeTakeFirstOrThrow();
     expect(done.status_key).toBe("done");
-  });
-
-  it("a permanent inbox refusal marks the step done instead of retrying", async () => {
-    const f = fakeCtx(db);
-    const item = await ownersTask();
-    const decision = await ask(OWNER_AGENT, {
-      itemId: item.id,
-      question: "Refused?",
-      options: [],
-      blocking: false,
-    });
-    f.refuse.code = "org_disabled";
-    await f.run({ orgId: ORG, decisionId: decision.id, step: "notify", gen: 0 });
-    expect((await decisionOf(db, decision.id)).notified_at).not.toBeNull();
-    f.refuse.code = "unavailable";
-    const other = await ask(OWNER_AGENT, {
-      itemId: item.id,
-      question: "Transient?",
-      options: [],
-      blocking: false,
-    });
-    await expect(
-      f.run({ orgId: ORG, decisionId: other.id, step: "notify", gen: 0 }),
-    ).rejects.toThrow();
-    expect((await decisionOf(db, other.id)).notified_at).toBeNull();
   });
 
   /** A team project whose task workflow gates in_progress on the responsible person. */
@@ -892,9 +897,17 @@ describe("decisions and gates", () => {
   it("demoting a member to guest hands their items to the owner and re-addresses their gates", async () => {
     const f = fakeCtx(db);
     const { team, item, gate } = await responsibleGated("DRH");
-    const follow = f.follow();
-    await addMember(db, ORG, OWNER, team.id, ENGINEER.accountId, { role: "guest" }, follow.hooks);
-    await follow.flush();
+
+    await addMember(
+      f.db,
+      ORG,
+      OWNER,
+      team.id,
+      ENGINEER.accountId,
+      { role: "guest" },
+      decisionEffects,
+    );
+
     const now = await db
       .selectFrom("items")
       .selectAll()
@@ -902,7 +915,7 @@ describe("decisions and gates", () => {
       .executeTakeFirstOrThrow();
     expect(now.responsible_account_id).toBe(OWNER.accountId);
     expect(now.executing_agent_id).toBeNull();
-    const rows = await outboxOf(db, ORG, item.id);
+    const rows = await eventsOf(db, ORG, item.id);
     expect(rows.some((r) => r.type === "item.unassigned")).toBe(true);
     const activity = await db
       .selectFrom("activity")
@@ -912,9 +925,11 @@ describe("decisions and gates", () => {
       .execute();
     expect(activity.length).toBeGreaterThan(0);
     expect((await decisionOf(db, gate.id)).addressee_account_id).toBe(OWNER.accountId);
-    expect(f.inbox.find((i) => i.accountId === OWNER.accountId)?.actions?.map((a) => a.id)).toEqual(
-      ["approve", "reject"],
-    );
+    expect(
+      f.inbox
+        .find((i) => i.accountId === OWNER.accountId && i.kind === "collab.decision")
+        ?.actions?.map((a) => a.id),
+    ).toEqual(["approve", "reject"]);
     expect(
       await f.click(OWNER.accountId, { decisionId: gate.id, optionId: "approve" }),
     ).toMatchObject({
@@ -922,7 +937,34 @@ describe("decisions and gates", () => {
     });
   });
 
-  it("the resolve step retries a transient inbox failure and drops a permanent one", async () => {
+  it("closing while a reminder is staging resolves its recipient and post key", async () => {
+    const f = fakeCtx(db);
+    const item = await ownersTask();
+    const decision = await ask(OWNER_AGENT, {
+      itemId: item.id,
+      question: "Still open?",
+      options: [{ id: "y", label: "Y" }],
+      blocking: false,
+    });
+    const staged = deferred();
+    const proceed = deferred();
+    f.controls.beforePost = async (post) => {
+      if (post.kind === "collab.decision.reminder") {
+        staged.resolve();
+        await proceed.promise;
+      }
+    };
+    const remind = f.run({ orgId: ORG, decisionId: decision.id, step: "remind" });
+    await staged.promise;
+    const answer = f.click(OWNER.accountId, { decisionId: decision.id, optionId: "y" });
+    proceed.resolve();
+    const [, outcome] = await Promise.all([remind, answer]);
+    expect(outcome).toMatchObject({ toast: { en: "Answered." } });
+    expect(f.inbox).toMatchObject([{ dedupeKey: `${decision.id}-remind`, resolved: true }]);
+    expect(f.legacyResolved).toEqual([]);
+  });
+
+  it("resolves a legacy stored inbox item by ID after a decision closes", async () => {
     const f = fakeCtx(db);
     const item = await ownersTask();
     const decision = await ask(OWNER_AGENT, {
@@ -931,23 +973,17 @@ describe("decisions and gates", () => {
       options: [{ id: "y", label: "Y" }],
       blocking: false,
     });
-    await f.run({ orgId: ORG, decisionId: decision.id, step: "notify", gen: 0 });
     await db
       .updateTable("decisions")
-      .set({ state: "canceled" })
+      .set({ inbox_item_ids: ["old-item-id"] })
       .where("id", "=", decision.id)
       .execute();
-    const resolve = f.ctx.inbox.resolve;
-    f.ctx.inbox.resolve = async () => {
-      throw Object.assign(new Error("down"), { code: "unavailable" });
-    };
-    await expect(f.run({ orgId: ORG, decisionId: decision.id, step: "resolve" })).rejects.toThrow(
-      "down",
-    );
-    f.ctx.inbox.resolve = async () => {
-      throw Object.assign(new Error("gone"), { code: "not_found" });
-    };
-    await f.run({ orgId: ORG, decisionId: decision.id, step: "resolve" });
-    f.ctx.inbox.resolve = resolve;
+    expect(
+      await f.click(OWNER.accountId, { decisionId: decision.id, optionId: "y" }),
+    ).toMatchObject({
+      toast: { en: "Answered." },
+    });
+    expect((await decisionOf(db, decision.id)).state).toBe("answered");
+    expect(f.legacyResolved).toEqual(["old-item-id"]);
   });
 });

@@ -88,7 +88,7 @@ describe("gate recipients follow the confirmer set", () => {
     expect(noticesTo(fake, ENGINEER.accountId)).toHaveLength(1);
     // Each recipient's item carries the step's plain key (the SDK dedupes per account).
     expect(noticesTo(fake, NEW)[0]?.dedupeKey).toBe(`${gate.id}-${gate.address_gen}`);
-    const engItem = gate.inbox_by_account[ENGINEER.accountId]?.notify;
+    const engItem = gate.inbox_posts.find((post) => post.accountId === ENGINEER.accountId);
     expect(engItem).toBeTruthy();
 
     // The first engineer loses the label: their item is resolved, the newcomer keeps theirs.
@@ -99,10 +99,9 @@ describe("gate recipients follow the confirmer set", () => {
     });
     gate = await decisionOf(item.id);
     expect(gate.addressees).toEqual([NEW]);
-    expect(fake.resolved).toContain(engItem);
-    expect(gate.inbox_item_ids).not.toContain(engItem);
-    const newItem = gate.inbox_by_account[NEW]?.notify;
-    expect(fake.resolved).not.toContain(newItem);
+    expect(fake.resolutions).toContainEqual({ accountId: ENGINEER.accountId, postKey: gate.id });
+    expect(gate.inbox_posts).not.toContainEqual(engItem);
+    expect(fake.resolutions.some((effect) => effect.accountId === NEW)).toBe(false);
 
     // Label back: asked again; then the first answer resolves every recipient's item.
     await fake.act(org, OWNER.accountId, "member.function", {
@@ -112,15 +111,20 @@ describe("gate recipients follow the confirmer set", () => {
     });
     gate = await decisionOf(item.id);
     expect(gate.addressees).toEqual([ENGINEER.accountId, NEW]);
-    const ids = Object.values(gate.inbox_by_account).map((x) => x.notify);
-    expect(ids).toHaveLength(2);
+    const posts = gate.inbox_posts;
+    expect(posts).toHaveLength(2);
     expect(
       await fake.act(org, NEW, "gate.confirm", { decisionId: gate.id, approve: true }),
     ).not.toHaveProperty("toast");
-    for (const id of ids) expect(fake.resolved).toContain(id);
+    expect(fake.resolved).toEqual([]);
+    for (const post of posts) {
+      expect(fake.resolutions).toContainEqual(
+        expect.objectContaining({ accountId: post.accountId }),
+      );
+    }
   });
 
-  it("a transient inbox failure mid-fanout keeps the posted items; the retry asks only the rest", async () => {
+  it("a staging failure mid-fanout rolls back the gate and its item version", async () => {
     const org = "org-addr-retry";
     const fake = pageCtx(db, agents());
     const { project, item } = await functionGate(org, "ADR", fake);
@@ -131,21 +135,31 @@ describe("gate recipients follow the confirmer set", () => {
       functionLabel: "engineering",
     });
     fake.failures.postsTo.add(NEW);
+    const open = () =>
+      db.selectFrom("decisions").selectAll().where("item_id", "=", item.id).execute();
+    await expect(
+      fake.act(org, QA.accountId, "item.move", {
+        itemId: item.id,
+        version: item.version,
+        to: "ready",
+      }),
+    ).rejects.toThrow("inbox unavailable");
+    expect(await open()).toEqual([]);
+    const latest = await db
+      .selectFrom("items")
+      .select("version")
+      .where("id", "=", item.id)
+      .executeTakeFirstOrThrow();
+    expect(latest.version).toBe(item.version);
     await fake.act(org, QA.accountId, "item.move", {
       itemId: item.id,
       version: item.version,
       to: "ready",
     });
-    let gate = await decisionOf(item.id);
-    expect(gate.notified_at).toBeNull();
-    expect(Object.keys(gate.inbox_by_account)).toEqual([ENGINEER.accountId]);
-    expect(gate.inbox_item_ids).toHaveLength(1);
-    await runDecisionJob(fake.ctx, { orgId: org, decisionId: gate.id, step: "notify", gen: 0 });
-    gate = await decisionOf(item.id);
-    expect(gate.notified_at).not.toBeNull();
-    expect(gate.inbox_item_ids).toHaveLength(2);
-    expect(noticesTo(fake, ENGINEER.accountId)).toHaveLength(1);
-    expect(noticesTo(fake, NEW)).toHaveLength(1);
+    expect((await decisionOf(item.id)).inbox_posts.map((post) => post.accountId)).toEqual([
+      ENGINEER.accountId,
+      NEW,
+    ]);
   });
 
   it("escalation names every confirmer and is skipped when the owner confirms", async () => {
@@ -181,7 +195,7 @@ describe("gate recipients follow the confirmer set", () => {
     });
     await db
       .updateTable("decisions")
-      .set({ escalated_at: null })
+      .set({ inbox_escalated: false })
       .where("id", "=", gate.id)
       .execute();
     const before = fake.posts.length;

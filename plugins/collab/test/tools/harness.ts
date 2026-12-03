@@ -83,6 +83,8 @@ export function toolHarness(db: CollabDb, agents: UsableAgents, people: People):
       },
     },
     queue: { define() {}, add: async () => {} },
+    inbox: { post: async () => ({ status: "staged" }), resolve: async () => {} },
+    outbox: { add: async () => ({ status: "staged" }) },
     log: { info() {}, warn() {}, error() {} },
   } as unknown as ExtensionContext;
   registerTools(ctx);

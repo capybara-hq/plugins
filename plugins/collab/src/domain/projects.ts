@@ -1,4 +1,4 @@
-import type { CollabDb } from "../store/db.js";
+import { type CollabDb, mutate } from "../store/db.js";
 import type { Actor, Project, ProjectMember, ProjectRole } from "../store/types.js";
 import { requireRole } from "./access.js";
 import { recordAssignment } from "./assignment.js";
@@ -33,7 +33,7 @@ export async function createProject(
   const name = input.name.trim();
   if (!name) throw new CollabError("invalid_input", "The project name must not be empty.");
   try {
-    return await db.transaction().execute(async (tx) => {
+    return await mutate(db, async (tx) => {
       const project = await tx
         .insertInto("projects")
         .values({
@@ -84,7 +84,7 @@ export async function addMember(
   /** Needed when a role or label change moves open decisions to another person. */
   decisions?: DecisionHooks,
 ): Promise<ProjectMember> {
-  return db.transaction().execute(async (tx) => {
+  return mutate(db, async (tx) => {
     await requireRole(tx, orgId, actor.accountId, projectId, "owner");
     const project = await loadProject(tx, orgId, projectId);
     if (accountId === project.owner_account_id && input.role !== "owner") {
@@ -182,7 +182,7 @@ export async function removeMember(
   /** Needed when the person had open decisions to answer (they go to the project owner). */
   decisions?: DecisionHooks,
 ): Promise<void> {
-  await db.transaction().execute(async (tx) => {
+  await mutate(db, async (tx) => {
     await requireRole(tx, orgId, actor.accountId, projectId, "owner");
     const project = await loadProject(tx, orgId, projectId);
     if (accountId === project.owner_account_id) {
@@ -214,7 +214,7 @@ export async function setFunction(
   /** Needed when a label change moves open function-gate decisions to another person. */
   decisions?: DecisionHooks,
 ): Promise<ProjectMember> {
-  return db.transaction().execute(async (tx) => {
+  return mutate(db, async (tx) => {
     const self = accountId === actor.accountId;
     const need = input.functionLabel !== undefined || !self ? "owner" : "write";
     await requireRole(tx, orgId, actor.accountId, projectId, need);

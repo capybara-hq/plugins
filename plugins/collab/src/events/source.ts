@@ -1,7 +1,7 @@
 import type { TriggerSource, TriggerSubject } from "@capybara-hq/plugin-sdk";
 import type { CollabDb } from "../store/db.js";
 import { EVENT_DECLARATIONS } from "./declarations.js";
-import { itemKey } from "./outbox.js";
+import { itemKey } from "./effects.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 

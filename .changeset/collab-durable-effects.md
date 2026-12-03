@@ -2,4 +2,4 @@
 "@capybara-hq/plugin-collab": patch
 ---
 
-Preserve Collab event and inbox dedupe identities when switching to durable extension effects.
+Stage Collab events, inbox notices, decision resolutions, and timers with their mutations using durable extension effects. Preserve pending timer payloads and refuse cutover while the legacy event outbox still has outstanding work.

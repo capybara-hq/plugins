@@ -1,6 +1,6 @@
 import type { UiActionResult, UiOrgActionArgs } from "@capybara-hq/plugin-sdk";
 import { answerAsPerson } from "../decisions/actions.js";
-import { decisionHooks } from "../decisions-queue.js";
+import { decisionEffects } from "../decisions-queue.js";
 import { isArchived, requireRole } from "../domain/access.js";
 import { assign, assignIn } from "../domain/assignment.js";
 import { type DecisionHooks, readdressOpen } from "../domain/decision-state.js";
@@ -15,7 +15,8 @@ import { comment, createItem, transition, updateItemIn } from "../domain/items.j
 import { addMember, createProject, removeMember, setFunction } from "../domain/projects.js";
 import { setItemWatching } from "../domain/watchers.js";
 import type { DefaultAssignmentRule, GateRule } from "../domain/workflow.js";
-import { invalidateItems, notifying } from "../notify.js";
+import { invalidateItems } from "../notify.js";
+import { mutate } from "../store/db.js";
 import type { ProjectRole } from "../store/types.js";
 import { agentAllowedFor } from "../tools/common.js";
 import {
@@ -110,19 +111,13 @@ function refusingProject(
   return refusing(body, overrides, PROJECT_QUERIES);
 }
 
-/**
- * A UI write as the clicking person: the decision jobs it owes are queued inside it, its events
- * and assignment notices go out after the commit (`notifying`), then the decision follow-ups run
- * (`flush`) and the open pages of the org refresh.
- */
+/** Writes as the clicking person, then invalidates open pages. */
 async function writing<T>(
   deps: ActionDeps,
   orgId: string,
   write: (hooks: DecisionHooks) => Promise<T>,
 ): Promise<T> {
-  const follow = decisionHooks(deps.ctx, orgId);
-  const out = await notifying(deps.ctx, orgId, () => write(follow.hooks));
-  await follow.flush();
+  const out = await write(decisionEffects);
   await invalidateItems(deps.ctx, orgId);
   return out;
 }
@@ -393,7 +388,7 @@ async function itemUpdate(deps: ActionDeps, args: UiOrgActionArgs): Promise<UiAc
       }
       // One transaction: a refused assignment leaves the fields unsaved too.
       await writing(deps, args.orgId, (hooks) =>
-        deps.db.transaction().execute(async (tx) => {
+        mutate(deps.db, async (tx) => {
           const actor = { accountId: args.accountId };
           const updated = await updateItemIn(tx, args.orgId, actor, itemId, version, {
             ...(title !== undefined ? { title } : {}),
@@ -767,7 +762,7 @@ async function settingsSave(deps: ActionDeps, args: UiOrgActionArgs): Promise<Ui
     const invalidTarget = await invalidRuleTarget(deps, args.orgId, projectId, statuses);
     if (invalidTarget) return { toast: invalidTarget, invalidate: [...PROJECT_QUERIES] };
     await writing(deps, args.orgId, (hooks) =>
-      deps.db.transaction().execute(async (tx) => {
+      mutate(deps.db, async (tx) => {
         await requireRole(tx, args.orgId, args.accountId, projectId, "owner", {
           allowArchived: unarchive,
         });

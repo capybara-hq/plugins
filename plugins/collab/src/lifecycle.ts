@@ -3,13 +3,12 @@ import { sql } from "kysely";
 import { recordAssignment } from "./domain/assignment.js";
 import { addActivity, loadProject, writeItem } from "./domain/internal.js";
 import { statusesForType } from "./domain/workflow.js";
-import { type EmitterCtx, emitting } from "./events/emitter.js";
 import { invalidateItems } from "./notify.js";
-import { type CollabDb, collabDb } from "./store/db.js";
+import { type CollabDb, collabDb, type EffectContext, mutate } from "./store/db.js";
 import type { AgentState, Item } from "./store/types.js";
 
 /** What the lifecycle handler uses of `ctx`. */
-export type LifecycleCtx = EmitterCtx & Pick<ExtensionContext, "conversations" | "ui">;
+export type LifecycleCtx = EffectContext & Pick<ExtensionContext, "db" | "conversations" | "ui">;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -55,8 +54,8 @@ function stateOf(conversationState: "idle" | "running" | "waiting"): AgentState 
 }
 
 async function runPhase(ctx: LifecycleCtx, p: RunLifecyclePayload): Promise<boolean> {
-  const db = collabDb(ctx.db);
-  return db.transaction().execute(async (tx) => {
+  const db = collabDb(ctx.db, ctx);
+  return mutate(db, async (tx) => {
     const item = await lockItem(tx, p.orgId, p.subject);
     if (!item?.responsible_account_id || item.executing_agent_id !== p.agentId) return false;
     const conversations = await ctx.conversations.bySubject({
@@ -106,47 +105,45 @@ function assignedVersionOf(dedupeKey: string | undefined, itemId: string): numbe
 }
 
 async function offerDeclined(ctx: LifecycleCtx, p: RunLifecyclePayload): Promise<boolean> {
-  const db = collabDb(ctx.db);
+  const db = collabDb(ctx.db, ctx);
   const reason = p.reason ?? "declined";
-  return emitting(ctx, p.orgId, () =>
-    db.transaction().execute(async (tx) => {
-      const item = await lockItem(tx, p.orgId, p.subject);
-      if (
-        !item ||
-        item.responsible_account_id !== p.accountId ||
-        item.executing_agent_id !== p.agentId
-      ) {
-        return false;
-      }
-      // A decline of an older offer to the same pair (reassigned since) is stale.
-      const offered = assignedVersionOf(p.dedupeKey, item.id);
-      if (offered !== null && offered < item.assigned_version) return false;
-      // The person's rule speaks for them: the decline is recorded as theirs.
-      const actor = { accountId: p.accountId };
-      if (reason === "undelivered") {
-        await addActivity(tx, p.orgId, item.id, actor, "agent_declined", {
-          accountId: p.accountId,
-          agentId: p.agentId,
-          reason,
-        });
-        // The agent cannot run for this person: take it off, the person keeps the item.
-        const after = await writeItem(tx, p.orgId, item, { executing_agent_id: null });
-        const project = await loadProject(tx, p.orgId, item.project_id);
-        const statuses = await statusesForType(tx, p.orgId, item.project_id, item.type);
-        await recordAssignment(tx, p.orgId, actor, item, after, {
-          projectKey: project.key,
-          statusCategory: statuses.find((s) => s.key === item.status_key)?.category ?? "todo",
-        });
-        return true;
-      }
-      if (item.agent_state === "declined") return false;
+  return mutate(db, async (tx) => {
+    const item = await lockItem(tx, p.orgId, p.subject);
+    if (
+      !item ||
+      item.responsible_account_id !== p.accountId ||
+      item.executing_agent_id !== p.agentId
+    ) {
+      return false;
+    }
+    // A decline of an older offer to the same pair (reassigned since) is stale.
+    const offered = assignedVersionOf(p.dedupeKey, item.id);
+    if (offered !== null && offered < item.assigned_version) return false;
+    // The person's rule speaks for them: the decline is recorded as theirs.
+    const actor = { accountId: p.accountId };
+    if (reason === "undelivered") {
       await addActivity(tx, p.orgId, item.id, actor, "agent_declined", {
         accountId: p.accountId,
         agentId: p.agentId,
         reason,
       });
-      await setAgentState(tx, item, "declined", item.agent_conversation_id);
+      // The agent cannot run for this person: take it off, the person keeps the item.
+      const after = await writeItem(tx, p.orgId, item, { executing_agent_id: null });
+      const project = await loadProject(tx, p.orgId, item.project_id);
+      const statuses = await statusesForType(tx, p.orgId, item.project_id, item.type);
+      await recordAssignment(tx, p.orgId, actor, item, after, {
+        projectKey: project.key,
+        statusCategory: statuses.find((s) => s.key === item.status_key)?.category ?? "todo",
+      });
       return true;
-    }),
-  );
+    }
+    if (item.agent_state === "declined") return false;
+    await addActivity(tx, p.orgId, item.id, actor, "agent_declined", {
+      accountId: p.accountId,
+      agentId: p.agentId,
+      reason,
+    });
+    await setAgentState(tx, item, "declined", item.agent_conversation_id);
+    return true;
+  });
 }

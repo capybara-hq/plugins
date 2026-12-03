@@ -10,7 +10,6 @@ import {
 import { registerDecisionQueue } from "./decisions-queue.js";
 // Registers the inbox.answer UI action (before registerUiActions runs).
 import "./decisions/actions.js";
-import { registerDrainQueue } from "./events/emitter.js";
 import { registerLifecycle } from "./lifecycle.js";
 // Registers the inbox.stop-agent UI action (before registerUiActions runs).
 import "./notify.js";
@@ -75,7 +74,6 @@ export default defineExtension({
   migrations: "../migrations",
   setup(ctx) {
     registerTools(ctx);
-    registerDrainQueue(ctx);
     registerDecisionQueue(ctx);
     registerUiActions(ctx);
     registerQueries(ctx);

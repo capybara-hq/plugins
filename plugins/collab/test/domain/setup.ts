@@ -1,7 +1,9 @@
+import type { StagedEffectOptions, TriggerEvent } from "@capybara-hq/plugin-sdk";
 import { startTestPostgres, type TestContainer } from "@capybara-hq/testing";
+import { sql } from "kysely";
 import type { DecisionHooks } from "../../src/domain/decision-state.js";
 import { addMember, createProject } from "../../src/domain/projects.js";
-import { type CollabDb, collabDb } from "../../src/store/db.js";
+import { type CollabDb, collabDb, type EffectContext } from "../../src/store/db.js";
 import type { Project } from "../../src/store/types.js";
 import { migrate, pluginDb } from "../helpers.js";
 
@@ -10,8 +12,19 @@ export async function domainDb(): Promise<{ db: CollabDb; close: () => Promise<v
   const pgc: TestContainer = await startTestPostgres();
   await migrate(pgc.url);
   const { db, destroy } = pluginDb(pgc.url);
+  await sql`CREATE TABLE plugin_collab.test_events (
+    id bigint GENERATED ALWAYS AS IDENTITY, event jsonb NOT NULL
+  )`.execute(db);
+  const ctx = {
+    agents: { usableBy: async () => [] },
+    log: { info() {}, warn() {}, error() {} },
+    people: { get: async () => [] },
+    triggers: { emit: recordEvent },
+    inbox: { post: async () => ({ status: "staged" }) },
+    outbox: { add: async () => ({ status: "staged" }) },
+  } as unknown as EffectContext;
   return {
-    db: collabDb(db),
+    db: collabDb(db, ctx),
     close: async () => {
       await destroy();
       await pgc.stop();
@@ -54,14 +67,25 @@ export async function teamProject(db: CollabDb, orgId: string, key: string): Pro
   return project;
 }
 
-/** The outbox rows of an item, oldest first (rows of one transaction share a time: then by type). */
-export async function outboxOf(db: CollabDb, orgId: string, itemId: string) {
-  const rows = await db
-    .selectFrom("event_outbox")
-    .selectAll()
-    .where("org_id", "=", orgId)
-    .orderBy("created_at")
-    .orderBy("type")
-    .execute();
-  return rows.filter((r) => (r.subject as { id: string }).id === itemId);
+export async function recordEvent(event: TriggerEvent, options: StagedEffectOptions) {
+  if (!options.tx || options.idempotencyKey !== event.dedupeKey) {
+    throw new Error("Expected a keyed trigger effect in the mutation transaction");
+  }
+  await sql`INSERT INTO plugin_collab.test_events (event) VALUES (${JSON.stringify(event)}::jsonb)`.execute(
+    options.tx as unknown as CollabDb,
+  );
+  return { status: "staged" as const, idempotencyKey: options.idempotencyKey };
+}
+
+export async function eventsOf(
+  db: CollabDb,
+  orgId: string,
+  itemId: string,
+): Promise<TriggerEvent[]> {
+  const { rows } = await sql<{ event: TriggerEvent }>`
+    SELECT event FROM plugin_collab.test_events
+    WHERE event->>'orgId' = ${orgId} AND event->'subject'->>'id' = ${itemId}
+    ORDER BY id
+  `.execute(db);
+  return rows.map((row) => row.event);
 }

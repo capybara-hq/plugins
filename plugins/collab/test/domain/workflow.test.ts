@@ -9,10 +9,10 @@ import type { Actor, Item, StatusesTable } from "../../src/store/types.js";
 import {
   domainDb,
   ENGINEER,
+  eventsOf,
   NO_DECISION_JOBS,
   OWNER,
   OWNER_AGENT,
-  outboxOf,
   QA,
   teamProject,
 } from "./setup.js";
@@ -137,7 +137,7 @@ describe("collab workflows", () => {
       .where("id", "=", req.id)
       .executeTakeFirstOrThrow();
     expect(after.status_key).toBe("review");
-    expect((await outboxOf(db, org, req.id)).at(-1)?.type).toBe("gate.requested");
+    expect((await eventsOf(db, org, req.id)).at(-1)?.type).toBe("gate.requested");
     // Asking again returns the same open decision.
     const again = await transition(db, org, OWNER_AGENT, req.id, after.version, "ready");
     expect("gate" in again && again.gate.id).toBe(result.gate.id);
@@ -160,10 +160,10 @@ describe("collab workflows", () => {
     expect(ready.status_key).toBe("ready");
     expect(ready.responsible_account_id).toBe(ENGINEER.accountId);
     expect(ready.executing_agent_id).toBe("agent-eng");
-    const types = (await outboxOf(db, org, ready.id)).slice(-3).map((r) => [r.type, r.audience]);
+    const types = (await eventsOf(db, org, ready.id)).slice(-3).map((r) => [r.type, r.audience]);
     expect(types).toEqual([
+      ["item.status_changed", undefined],
       ["item.assigned", { accountId: ENGINEER.accountId, agentId: "agent-eng" }],
-      ["item.status_changed", null],
       ["item.unassigned", { accountId: OWNER.accountId, agentId: "agent-pm" }],
     ]);
   });

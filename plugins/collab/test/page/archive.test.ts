@@ -2,7 +2,15 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createItem, transition } from "../../src/domain/items.js";
 import "../../src/page/actions.js";
 import type { CollabDb } from "../../src/store/db.js";
-import { domainDb, ENGINEER, NO_DECISION_JOBS, OWNER, QA, teamProject } from "../domain/setup.js";
+import {
+  domainDb,
+  ENGINEER,
+  eventsOf,
+  NO_DECISION_JOBS,
+  OWNER,
+  QA,
+  teamProject,
+} from "../domain/setup.js";
 import { errorOf, toolHarness } from "../tools/harness.js";
 import { pageCtx } from "./fake.js";
 
@@ -98,8 +106,8 @@ describe("workflow changes and archived projects", () => {
     // Archiving cancels the open request at once and resolves its inbox items.
     const canceled = await decisionRow(item.id);
     expect(canceled.state).toBe("canceled");
-    for (const id of canceled.inbox_item_ids) expect(fake.resolved).toContain(id);
-    expect(canceled.inbox_item_ids.length).toBeGreaterThan(0);
+    expect(fake.resolutions).toContainEqual({ accountId: OWNER.accountId, postKey: gate.id });
+    expect(canceled.inbox_posts).toHaveLength(1);
 
     const refusedEn = "The project is archived and read-only.";
     const writes: [string, string, object][] = [
@@ -189,14 +197,11 @@ describe("workflow changes and archived projects", () => {
       approve: true,
     });
     const told = async (decisionId: string) =>
-      db
-        .selectFrom("event_outbox")
-        .select(["type", "detail"])
-        .where("org_id", "=", org)
-        .where("dedupe_key", "=", `item.updated-decision-${decisionId}`)
-        .executeTakeFirst();
-    expect(JSON.stringify((await told(asked.gate.id))?.detail)).toContain(
-      'The confirmation request to move ARP-1 to \\"Ready\\" was canceled: the workflow no longer allows that move.',
+      (await eventsOf(db, org, item.id)).find(
+        (event) => event.dedupeKey === `item.updated-decision-${decisionId}`,
+      );
+    expect((await told(asked.gate.id))?.summary).toContain(
+      'The confirmation request to move ARP-1 to "Ready" was canceled: the workflow no longer allows that move.',
     );
 
     // A question from the same pair, then the project is archived.
@@ -215,7 +220,7 @@ describe("workflow changes and archived projects", () => {
       projectId: project.id,
       archived: true,
     });
-    expect(JSON.stringify((await told(again.gate.id))?.detail)).toContain(
+    expect((await told(again.gate.id))?.summary).toContain(
       "was canceled: the project was archived and is read-only.",
     );
   });
