@@ -43,6 +43,16 @@ describe("collab migration", { timeout: 180_000 }, () => {
           expect(cols, t).toContain("org_id");
         }
 
+        const policies = await sql`
+          SELECT p.tablename, c.relrowsecurity
+          FROM pg_catalog.pg_policies p
+          JOIN pg_catalog.pg_class c ON c.oid = to_regclass(format('%I.%I', p.schemaname, p.tablename))
+          WHERE p.schemaname = ${SCHEMA} AND p.policyname = 'org_scope'
+          ORDER BY p.tablename`.execute(db);
+        expect(policies.rows).toEqual(
+          [...TABLES].sort().map((tablename) => ({ tablename, relrowsecurity: false })),
+        );
+
         const project = await sql<{ id: string }>`
           INSERT INTO projects (org_id, key, name, owner_account_id) VALUES ('o1', 'P', 'P', 'a1')
           RETURNING id`.execute(db);

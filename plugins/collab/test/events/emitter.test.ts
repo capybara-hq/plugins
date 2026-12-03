@@ -383,8 +383,9 @@ describe("collab emitter", () => {
     expect((await outboxOf(db, org, item.id))[0]?.emitted_at).not.toBeNull();
   });
 
-  it("the drain job prunes settled rows past their keep time", async () => {
+  it("the drain job prunes expired rows only in its organization", async () => {
     const org = "org-emit-8";
+    const sibling = "org-emit-8-sibling";
     const { jobs, runJob, ctx } = fakeCtx();
     const row = (key: string, settled: Record<string, unknown>) => ({
       org_id: org,
@@ -401,6 +402,8 @@ describe("collab emitter", () => {
         row("emitted-new", { emitted_at: sql`now() - interval '1 day'` }),
         row("failed-old", { failed_at: sql`now() - interval '31 days'` }),
         row("failed-new", { failed_at: sql`now() - interval '2 days'` }),
+        row("emitted-old", { org_id: sibling, emitted_at: sql`now() - interval '8 days'` }),
+        row("failed-old", { org_id: sibling, failed_at: sql`now() - interval '31 days'` }),
       ])
       .execute();
     await emitting(ctx, org, async () => null);
@@ -412,6 +415,13 @@ describe("collab emitter", () => {
       .orderBy("dedupe_key")
       .execute();
     expect(left.map((r) => r.dedupe_key)).toEqual(["emitted-new", "failed-new"]);
+    const siblingRows = await db
+      .selectFrom("event_outbox")
+      .select("dedupe_key")
+      .where("org_id", "=", sibling)
+      .orderBy("dedupe_key")
+      .execute();
+    expect(siblingRows.map((r) => r.dedupe_key)).toEqual(["emitted-old", "failed-old"]);
   });
 
   it("a drain whose next step cannot be queued throws for the queue's retry", async () => {

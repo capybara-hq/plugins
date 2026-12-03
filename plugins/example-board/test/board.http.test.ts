@@ -55,6 +55,24 @@ beforeAll(async () => {
     { resolveFrom: PLUGIN_DIR },
   );
 }, 120_000);
+it("ships the organization policy with row-level security disabled", async () => {
+  const policy = await raw
+    .selectFrom("pg_catalog.pg_policies")
+    .select("policyname")
+    .where("schemaname", "=", "plugin_example_board")
+    .where("tablename", "=", "cards")
+    .execute();
+  expect(policy).toEqual([{ policyname: "org_scope" }]);
+  const flags = await raw
+    .selectFrom("pg_catalog.pg_class as c")
+    .innerJoin("pg_catalog.pg_namespace as n", "n.oid", "c.relnamespace")
+    .select(["c.relrowsecurity", "c.relforcerowsecurity"])
+    .where("n.nspname", "=", "plugin_example_board")
+    .where("c.relname", "=", "cards")
+    .execute();
+  expect(flags).toEqual([{ relrowsecurity: false, relforcerowsecurity: false }]);
+});
+
 afterAll(async () => {
   await k?.close();
   redis?.disconnect();

@@ -28,6 +28,18 @@ async function columns(pgUrl: string): Promise<Map<string, string>> {
         ON a.attrelid = (quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass
        AND a.attname = c.column_name
       WHERE c.table_schema = ${SCHEMA}`.execute(db);
+    const policies = await sql`
+      SELECT p.tablename, c.relrowsecurity
+      FROM pg_catalog.pg_policies p
+      JOIN pg_catalog.pg_class c ON c.oid = to_regclass(format('%I.%I', p.schemaname, p.tablename))
+      WHERE p.schemaname = ${SCHEMA} AND p.policyname = 'org_scope'
+      ORDER BY p.tablename`.execute(db);
+    expect(policies.rows).toEqual(
+      ["admin_access_log", "memories", "owners"].map((tablename) => ({
+        tablename,
+        relrowsecurity: false,
+      })),
+    );
     return new Map(rows.map((r) => [`${r.table_name}.${r.column_name}`, r.type]));
   } finally {
     await destroy();
@@ -43,6 +55,14 @@ describe("memory migration", { timeout: 180_000 }, () => {
     await migrate(pgc.url);
     const cols = await columns(pgc.url);
     expect(cols.get("memories.embedding")).toBe("vector");
+    const { db, destroy } = pluginDb(pgc.url);
+    try {
+      const { rows } = await sql`select extnamespace::regnamespace::text as schema
+        from pg_catalog.pg_extension where extname = 'vector'`.execute(db);
+      expect(rows).toEqual([{ schema: "public" }]);
+    } finally {
+      await destroy();
+    }
     expect(cols.get("memories.tokens")).toBe("tsvector");
     for (const t of TABLES) {
       expect(
