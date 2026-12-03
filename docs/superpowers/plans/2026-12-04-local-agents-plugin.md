@@ -32,6 +32,14 @@ The collaboration MCP and peer tools are plan 4.
 - The end-to-end smoke tests all three CLIs with the maintainer's real accounts.
 - Usage limits are in this plan (moved from plan 5): per device and agent, the weekly and 5-hour
   windows with reset times, shown on the plugin page.
+- Usage refresh rate (2026-12-04): passive reads (opening the new conversation page or the plugin
+  page, i.e. `targets()` and the page's `usage` query) use the cached usage and refresh it in the
+  background only when it is older than 10 minutes; the page's "refresh usage" button always
+  refreshes, whatever the cache age.
+- The new conversation page shows a short remaining-usage hint next to each local agent (e.g.
+  "每周剩 8%"). The SDK's `TargetDeviceOptions` has no field for it yet: core adds an optional
+  `hint?: LocalizedName` per device in plan 4 (released with it); until then the plugin computes
+  the hint and keeps it ready to set.
 - Adding an agent is validated: not installed, not logged in, too old and device offline refuse
   the add with the fix; consent missing or a platform/org outside-sandbox cap add it as pending
   with the step to take, and it becomes ready by itself once resolved.
@@ -190,7 +198,7 @@ design re-exports, and records the pick.
 
 **Interfaces:**
 - Consumes: Task 5 store and detect; `UiOrgQueryArgs.person` / `UiOrgActionArgs.person`.
-- Produces: queries `devices` (personal devices with detect results and readiness steps) and `usage` (per device and added agent, cached in a plugin table row for 5 minutes, `refresh` bypasses the cache), and actions `add`, `remove`, `setDefaults` (validated against detect), all scoped to the acting person.
+- Produces: queries `devices` (personal devices with detect results and readiness steps) and `usage` (per device and added agent, cached in a plugin table row; a page load refreshes in the background only when the cache is older than 10 minutes; the `refreshUsage` action always refreshes), and actions `add`, `remove`, `setDefaults` (validated against detect), all scoped to the acting person.
   - `add` runs `detect` first: not installed / not logged in / below the minimum version / device offline → refused with the fix (install command, `claude` login, upgrade hint, reconnect); consent missing (`capybara-device services allow local-agents.agents`) or a platform/org outside-sandbox cap → added as `pending` with the step; `targets()` reports pending agents `ready: false` with that step and they turn ready when detect succeeds.
 
 - [ ] **Step 1: Failing tests** (`test/page.test.ts` with the plugin-client testing host): lists devices and detected agents; add refused for not installed / not logged in / too old / offline with the fix text; add as pending when consent is missing; usage windows shown, cached and refreshed; add / remove / set defaults; a consent-missing device shows the allow command; platform scope refused.
