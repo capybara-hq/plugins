@@ -556,3 +556,68 @@ describe("the PG store (the plugin's migrated schema)", () => {
     await store.forget("pg-dev");
   });
 });
+
+it("binds a platform-only connection and refuses sibling-org reads and writes with RLS enforced", async () => {
+  const role = `device_policy_${crypto.randomUUID().replaceAll("-", "")}`;
+  const password = crypto.randomUUID();
+  const address = new URL(pgc.url);
+  address.username = role;
+  address.password = password;
+  await sql`CREATE ROLE ${sql.id(role)} LOGIN PASSWORD ${sql.lit(password)}`.execute(raw);
+  const pool = createDb(address.toString(), 1);
+  try {
+    const { rows: policies } = await sql`
+      SELECT p.policyname, c.relrowsecurity, c.relforcerowsecurity
+      FROM pg_catalog.pg_policies p
+      JOIN pg_catalog.pg_class c ON c.oid = to_regclass(format('%I.%I', p.schemaname, p.tablename))
+      WHERE p.schemaname = 'plugin_device_local' AND p.tablename = 'connections'`.execute(raw);
+    expect(policies).toEqual([
+      { policyname: "org_scope", relrowsecurity: false, relforcerowsecurity: false },
+    ]);
+    await sql`GRANT USAGE ON SCHEMA plugin_device_local TO ${sql.id(role)}`.execute(raw);
+    await sql`GRANT SELECT, INSERT, UPDATE ON plugin_device_local.connections TO ${sql.id(role)}`.execute(
+      raw,
+    );
+    await sql`ALTER TABLE plugin_device_local.connections ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE plugin_device_local.connections FORCE ROW LEVEL SECURITY`.execute(raw);
+
+    const device = crypto.randomUUID();
+    const scope = (kind: string, org: string) =>
+      pool.transaction().execute(async (tx) => {
+        await sql`SELECT set_config('capybara.rls', 'enforce', true),
+          set_config('capybara.scope', ${kind}, true),
+          set_config('capybara.org_id', ${org}, true)`.execute(tx);
+        if (kind === "platform") {
+          await sql`INSERT INTO plugin_device_local.connections
+            (device_id, org_id, machine_id, connection_id, mode, roots, session_isolation,
+             features, permission_support)
+            VALUES (${device}, NULL, 'machine', 'connection', 'os', '[]', false, '{}', '{}')`.execute(
+            tx,
+          );
+        }
+        const { rows } = await sql`SELECT org_id FROM plugin_device_local.connections
+          WHERE device_id = ${device}`.execute(tx);
+        if (kind === "platform") {
+          expect(rows).toEqual([{ org_id: null }]);
+          await sql`UPDATE plugin_device_local.connections SET org_id = 'org-a'
+            WHERE device_id = ${device} AND org_id IS NULL`.execute(tx);
+        }
+        if (org === "org-b") {
+          const update = await sql`UPDATE plugin_device_local.connections SET org_id = 'org-b'
+            WHERE device_id = ${device}`.execute(tx);
+          expect(update.numAffectedRows).toBe(0n);
+        }
+        return rows;
+      });
+    await scope("platform", "");
+    expect(await scope("org", "org-a")).toEqual([{ org_id: "org-a" }]);
+    expect(await scope("org", "org-b")).toEqual([]);
+    expect(await scope("", "")).toEqual([]);
+  } finally {
+    await pool.destroy();
+    await sql`ALTER TABLE plugin_device_local.connections NO FORCE ROW LEVEL SECURITY;
+      ALTER TABLE plugin_device_local.connections DISABLE ROW LEVEL SECURITY`.execute(raw);
+    await sql`DROP OWNED BY ${sql.id(role)}`.execute(raw);
+    await sql`DROP ROLE ${sql.id(role)}`.execute(raw);
+  }
+});

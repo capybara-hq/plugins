@@ -19,6 +19,7 @@ import {
   testKernelConfig,
   waitForTerminal,
 } from "@capybara-hq/testing";
+import { sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 /**
@@ -50,6 +51,17 @@ beforeAll(async () => {
   );
   raw = createDb(pgc.url, 3);
 }, 120_000);
+
+it("ships the organization policy with row-level security disabled", async () => {
+  const policy = await sql`
+    SELECT p.policyname, c.relrowsecurity, c.relforcerowsecurity
+    FROM pg_catalog.pg_policies p
+    JOIN pg_catalog.pg_class c ON c.oid = to_regclass(format('%I.%I', p.schemaname, p.tablename))
+    WHERE p.schemaname = 'plugin_todo' AND p.tablename = 'snapshots'`.execute(raw);
+  expect(policy.rows).toEqual([
+    { policyname: "org_scope", relrowsecurity: false, relforcerowsecurity: false },
+  ]);
+});
 
 afterAll(async () => {
   await k?.close();
