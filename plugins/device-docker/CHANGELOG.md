@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-device-docker
 
+## 0.1.0-rc.37
+
+### Patch Changes
+
+- 5d596bf: Publish the remaining official plugins through npm trusted publishing.
+
 ## 0.1.0-rc.36
 
 ### Patch Changes

@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-browser
 
+## 0.1.0-rc.26
+
+### Patch Changes
+
+- 5d596bf: Publish the remaining official plugins through npm trusted publishing.
+
 ## 0.1.0-rc.25
 
 ### Patch Changes

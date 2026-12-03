@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-github
 
+## 0.1.0-rc.6
+
+### Patch Changes
+
+- 5d596bf: Publish the remaining official plugins through npm trusted publishing.
+
 ## 0.1.0-rc.5
 
 ### Patch Changes

@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-theme-cyberpunk
 
+## 0.1.0-rc.21
+
+### Patch Changes
+
+- 5d596bf: Publish the remaining official plugins through npm trusted publishing.
+
 ## 0.1.0-rc.20
 
 ### Patch Changes
