@@ -11,8 +11,8 @@ import {
   parseConversationDeleted,
   ServiceMessageDecoder,
 } from "@capybara-hq/plugin-sdk";
+import { RealRegistry } from "./drivers/registry.js";
 import { EventEmitter } from "./events.js";
-import { FakeRegistry } from "./fake-driver.js";
 import { type AgentRegistry, type AgentReply, type AgentRequest, isAgentKind } from "./protocol.js";
 import { MAX_CONVERSATION_ID, SessionManager, SessionStore } from "./sessions.js";
 
@@ -23,7 +23,7 @@ export interface DaemonOptions {
   stateDir: string;
   /** The device's event socket (`CAPYBARA_SERVICE_EVENT_SOCKET`); events are dropped without it. */
   eventSocketPath?: string | undefined;
-  /** The agents' detection, usage and drivers (default: the scripted fake agent). */
+  /** The agents' detection, usage and drivers (default: the CLIs installed on this machine). */
   registry?: AgentRegistry;
   /** The directory free mode runs in (default the person's home directory). */
   home?: string;
@@ -108,7 +108,8 @@ export function parseRequest(raw: Uint8Array): AgentRequest | string {
 
 export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   const log = opts.log ?? ((m: string) => process.stderr.write(`local-agents daemon: ${m}\n`));
-  const registry = opts.registry ?? new FakeRegistry();
+  const registry =
+    opts.registry ?? new RealRegistry(opts.home !== undefined ? { home: opts.home } : {});
   mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
   const emitter = new EventEmitter({
     socketPath: opts.eventSocketPath,
@@ -223,6 +224,9 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
         server.close(() => r());
         for (const s of sockets) s.destroy();
       });
+      // every agent process tree ends with the daemon
+      await sessions.close();
+      await registry.close?.();
       await emitter.close();
       if (existsSync(opts.socketPath)) {
         try {

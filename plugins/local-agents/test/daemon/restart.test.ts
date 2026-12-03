@@ -91,6 +91,9 @@ describe("restart", () => {
     });
     await d.events.next(turnEnded("r2"));
     expect(await rawRequest(d.socketPath, '{"capybara":"roll-check"}')).toEqual({ busy: false });
+    // the daemon still writes its outbox: it stops before its state directory goes
+    await d.stop();
+    current = undefined;
     removeDir(stateDir);
   });
 });

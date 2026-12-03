@@ -111,6 +111,11 @@ interface Live {
   /** Driver events and the calls that change a session run one after another. */
   chain: Promise<unknown>;
   deleted: boolean;
+  /**
+   * Turns asked for and not yet ended (a send queued behind a running turn, or one that
+   * interrupts it, makes two): the session is idle only when none is left.
+   */
+  turns: number;
 }
 
 export interface SessionManagerOptions {
@@ -136,6 +141,24 @@ export class SessionManager {
     this.registry = opts.registry;
     this.home = opts.home ?? homedir();
     this.log = opts.log ?? (() => undefined);
+  }
+
+  /** Set when the daemon exits: nothing more is written. */
+  private closed = false;
+
+  /**
+   * The daemon exits: every agent process ends and what the drivers still report is dropped (a
+   * turn that was running is reported as interrupted by the next daemon's `recover`).
+   */
+  async close(): Promise<void> {
+    this.closed = true;
+    const lives = [...this.live.values()];
+    await Promise.all(
+      lives.map((l) =>
+        l.driver.stop().catch((e: unknown) => this.log(`stop on close: ${String(e)}`)),
+      ),
+    );
+    await Promise.all(lives.map((l) => l.chain.catch(() => undefined)));
   }
 
   /** The reason a restart now would lose a running turn, or undefined. */
@@ -207,6 +230,7 @@ export class SessionManager {
     );
     await this.store.write(meta);
     await this.emitState(meta.conversationId, "running");
+    live.turns = 1;
     await this.exclusive(live, async () => {
       try {
         await live.driver.start({
@@ -244,6 +268,7 @@ export class SessionManager {
       if (live.meta.handled.includes(req.messageId)) return;
       live.meta.handled = [...live.meta.handled, req.messageId].slice(-HANDLED_MAX);
       live.meta.running = true;
+      live.turns += 1;
       await this.store.write(live.meta);
       await this.emitState(live.meta.conversationId, "running");
       try {
@@ -272,7 +297,8 @@ export class SessionManager {
     await live.driver.stop();
     await this.exclusive(live, async () => {
       if (!live.meta.running) return;
-      // the driver did not report an end: the turn is over once it is stopped
+      // a stopped driver reports nothing more: the turns are over once it is stopped
+      live.turns = 1;
       await this.endTurn(live, { type: "turn", state: "ended" });
     });
   }
@@ -310,9 +336,18 @@ export class SessionManager {
       driver: this.registry.create(meta.kind, (e) => this.onDriverEvent(live, e)),
       chain: Promise.resolve(),
       deleted: false,
+      turns: 0,
     };
     const resumed =
-      meta.driverSessionId === undefined ? false : await live.driver.resume(meta.driverSessionId);
+      meta.driverSessionId === undefined
+        ? false
+        : await live.driver.resume(meta.driverSessionId, {
+            conversationId,
+            cwd: meta.cwd ?? this.home,
+            ...(meta.model !== undefined && { model: meta.model }),
+            ...(meta.effort !== undefined && { effort: meta.effort }),
+            ...(meta.mode !== undefined && { mode: meta.mode }),
+          });
     if (!resumed) {
       await this.emitExternal(conversationId, [
         { type: "external_turn", payload: { state: "failed", error: RESUME_FAILED_MESSAGE } },
@@ -324,7 +359,7 @@ export class SessionManager {
   }
 
   private open(meta: SessionMeta, driver: Driver): Live {
-    const live: Live = { meta, driver, chain: Promise.resolve(), deleted: false };
+    const live: Live = { meta, driver, chain: Promise.resolve(), deleted: false, turns: 0 };
     this.live.set(meta.conversationId, live);
     return live;
   }
@@ -338,7 +373,7 @@ export class SessionManager {
 
   private onDriverEvent(live: Live, e: DriverEvent): void {
     void this.exclusive(live, async () => {
-      if (live.deleted) return;
+      if (live.deleted || this.closed) return;
       switch (e.type) {
         case "session":
           live.meta.driverSessionId = e.sessionId;
@@ -363,6 +398,9 @@ export class SessionManager {
 
   private async endTurn(live: Live, e: Extract<DriverEvent, { type: "turn" }>): Promise<void> {
     await this.emitExternal(live.meta.conversationId, toExternalEvents(e));
+    live.turns = Math.max(0, live.turns - 1);
+    // another turn asked for meanwhile still runs
+    if (live.turns > 0) return;
     live.meta.running = false;
     await this.store.write(live.meta);
     await this.emitState(live.meta.conversationId, "idle");

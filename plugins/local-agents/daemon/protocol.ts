@@ -18,28 +18,35 @@ export interface AgentDetection {
   kind: AgentKind;
   installed: boolean;
   version?: string;
+  /** The oldest version the driver works with (major.minor). */
+  minVersion: string;
+  /** True when the installed version is older than `minVersion`. */
+  outdated: boolean;
   /** Null when the agent cannot tell. */
   loggedIn: boolean | null;
+  /** Why the agent is not usable, or what could not be checked. */
   reason?: string;
   models: ChoiceOption[];
   efforts: string[];
+  /** The agent's permission modes (the last one of each kind skips every prompt). */
   modes: ChoiceOption[];
 }
 
-/** One usage window of an agent (the weekly and the 5-hour limits). */
+/** One usage window of an agent, as the agent itself reports it. */
 export interface UsageWindow {
-  window: "5h" | "weekly";
-  /** 0 to 100, null when unknown. */
-  usedPercent: number | null;
-  /** ISO time the window resets, null when unknown. */
+  /** Stable per agent (`5h`, `weekly`, or the agent's own bucket id). */
+  id: string;
+  label: string;
+  /** 0 to 100. */
+  usedPercent: number;
+  /** ISO time the window resets, null when the agent does not say. */
   resetsAt: string | null;
 }
 
-export interface UsageReport {
-  kind: AgentKind;
-  windows: UsageWindow[];
-  reason?: string;
-}
+/** The agent's own usage limits, or why there are none to show. */
+export type UsageReport =
+  | { windows: UsageWindow[]; plan?: string; account?: string }
+  | { unsupported: true; reason: string };
 
 export type AgentRequest =
   | { op: "detect" }
@@ -94,27 +101,37 @@ export type DriverEvent =
     }
   | { type: "turn"; state: "ended" | "failed"; error?: string };
 
-/** What a driver needs to start a conversation. */
-export interface DriverStartOptions {
+/** What a driver needs to run a conversation's agent process. */
+export interface DriverSessionOptions {
   conversationId: string;
   /** The working directory, already resolved (free mode is the home directory). */
   cwd: string;
   model?: string;
   effort?: string;
   mode?: string;
+}
+
+/** What a driver needs to start a conversation. */
+export interface DriverStartOptions extends DriverSessionOptions {
   text: string;
   messageId: string;
 }
 
-/** One agent process of one conversation (Task 4 implements the real ones). */
+/**
+ * One agent process of one conversation. Every `start` and every `send` that resolves ends in
+ * exactly one `turn` event (a send queued behind a running turn too); a call that throws reports
+ * none. After `stop` no event comes.
+ */
 export interface Driver {
   /** Starts the first turn; returns once it runs (its events come through the sink). */
   start(opts: DriverStartOptions): Promise<void>;
+  /** Queues a turn after the running one, or with `interrupt` cancels that one first. */
   send(text: string, interrupt: boolean): Promise<void>;
   answer(requestId: string, optionId: string): Promise<void>;
+  /** Ends the agent process (its whole process tree); a later `send` picks the session up. */
   stop(): Promise<void>;
   /** Reattaches to a stored driver session; false when it cannot be resumed. */
-  resume(sessionId: string): Promise<boolean>;
+  resume(sessionId: string, opts: DriverSessionOptions): Promise<boolean>;
 }
 
 export type DriverSink = (e: DriverEvent) => void;
@@ -124,6 +141,8 @@ export interface AgentRegistry {
   detect(): Promise<AgentDetection[]>;
   usage(kind: AgentKind): Promise<UsageReport>;
   create(kind: AgentKind, sink: DriverSink): Driver;
+  /** Ends every agent process (the daemon exits). */
+  close?(): Promise<void>;
 }
 
 export const isAgentKind = (x: unknown): x is AgentKind =>

@@ -56,7 +56,7 @@ describe("daemon", () => {
       AgentReply,
       { usage: unknown }
     >;
-    expect(u.usage.windows.map((w) => w.window)).toEqual(["5h", "weekly"]);
+    expect("windows" in u.usage && u.usage.windows.map((w) => w.id)).toEqual(["5h", "weekly"]);
   });
 
   it("start and send with the fake driver emit message, activity and turn events in order", async () => {

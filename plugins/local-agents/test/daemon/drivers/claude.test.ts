@@ -1,0 +1,170 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { ClaudeDriver, claudeArgs } from "../../../daemon/drivers/claude.js";
+import { alive, type FakeMachine, fakeMachine, isRequest, Recorder, until } from "./helpers.js";
+
+let machine: FakeMachine | undefined;
+let driver: ClaudeDriver | undefined;
+
+afterEach(async () => {
+  await driver?.stop();
+  driver = undefined;
+  machine?.remove();
+  machine = undefined;
+});
+
+const open = (env: Record<string, string> = {}) => {
+  machine = fakeMachine(["claude"], env);
+  const rec = new Recorder();
+  driver = new ClaudeDriver({ env: machine.env }, rec.sink);
+  return { rec, d: driver, m: machine };
+};
+
+const startOpts = (cwd: string, text: string) => ({
+  conversationId: "c1",
+  cwd,
+  text,
+  messageId: "m1",
+  model: "sonnet",
+  effort: "high",
+  mode: "acceptEdits",
+});
+
+describe("claude driver", () => {
+  it("starts with the stream-json flags and reports the session, partial text, message and turn end", async () => {
+    const { rec, d, m } = open();
+    await d.start(startOpts(m.dir, "hello"));
+    expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
+    const session = rec.events.find((e) => e.type === "session");
+    expect(session).toMatchObject({ type: "session" });
+    expect(rec.events.filter((e) => e.type === "delta").at(-1)).toMatchObject({
+      text: "echo: hello",
+    });
+    expect(rec.messages()).toEqual(["echo: hello"]);
+    const [start] = m.starts();
+    expect(start?.cwd).toBe(m.dir);
+    expect(start?.argv).toEqual(
+      expect.arrayContaining([
+        "--input-format",
+        "stream-json",
+        "--permission-prompt-tool",
+        "stdio",
+      ]),
+    );
+    expect(start?.argv.join(" ")).toContain(
+      "--model sonnet --effort high --permission-mode acceptEdits",
+    );
+    expect(start?.argv.join(" ")).toContain(
+      `--session-id ${(session as { sessionId: string }).sessionId}`,
+    );
+  });
+
+  it("turns a permission prompt into a request and the answer resumes the turn", async () => {
+    const { rec, d, m } = open();
+    await d.start(startOpts(m.dir, "ask please"));
+    const req = await rec.next(isRequest);
+    expect(req.title).toBe("Allow Bash?");
+    expect(req.detail).toContain("rm -rf build");
+    expect(req.options.map((o) => o.id)).toEqual(["allow", "allow-session", "deny"]);
+    await d.answer(req.requestId, "allow-session");
+    expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
+    expect(rec.messages()).toEqual(["answered: allow for the session"]);
+    expect(
+      rec.events.filter((e) => e.type === "activity").map((e) => (e as { status: string }).status),
+    ).toEqual(["running", "done"]);
+    // a second answer to the same request changes nothing
+    await d.answer(req.requestId, "deny");
+  });
+
+  it("an interrupt cancels the running turn, then sends; a plain send waits its turn", async () => {
+    const { rec, d, m } = open();
+    await d.start(startOpts(m.dir, "hold on"));
+    await d.send("queued", false);
+    await d.send("now", true);
+    expect(await rec.turn(3)).toEqual({ type: "turn", state: "ended" });
+    expect(rec.turns().map((t) => t.state)).toEqual(["ended", "ended", "ended"]);
+    // the interrupting message runs before the one queued earlier
+    expect(rec.messages()).toEqual(["echo: now", "echo: queued"]);
+  });
+
+  it("resumes a stored session by its id in a new process", async () => {
+    const { rec, d, m } = open();
+    await d.start(startOpts(m.dir, "one"));
+    await rec.turn(1);
+    const sessionId = (rec.events.find((e) => e.type === "session") as { sessionId: string })
+      .sessionId;
+    await d.stop();
+
+    const rec2 = new Recorder();
+    driver = new ClaudeDriver({ env: m.env }, rec2.sink);
+    expect(await driver.resume(sessionId, { conversationId: "c1", cwd: m.dir })).toBe(true);
+    await driver.send("two", false);
+    expect(await rec2.turn(1)).toEqual({ type: "turn", state: "ended" });
+    expect(rec2.messages()).toEqual(["echo: two"]);
+    expect(m.starts().at(-1)?.argv.join(" ")).toContain(`--resume ${sessionId}`);
+  });
+
+  it("a session the CLI does not know fails the turn with the CLI's message", async () => {
+    const { rec, d, m } = open();
+    expect(
+      await d.resume("0f7f1d1e-0000-4000-8000-000000000000", { conversationId: "c1", cwd: m.dir }),
+    ).toBe(true);
+    await d.send("two", false);
+    const t = await rec.turn(1);
+    expect(t.state).toBe("failed");
+    expect(t.error).toContain("No conversation found with session ID");
+  });
+
+  it("not logged in: the turn fails with the CLI's message", async () => {
+    const { rec, d, m } = open({ FAKE_LOGGED_OUT: "1" });
+    await d.start(startOpts(m.dir, "hello"));
+    const t = await rec.turn(1);
+    expect(t).toEqual({
+      type: "turn",
+      state: "failed",
+      error: "Not logged in · Please run /login",
+    });
+  });
+
+  it("a missing binary refuses the start, and a resume says no", async () => {
+    machine = fakeMachine([]);
+    const rec = new Recorder();
+    driver = new ClaudeDriver({ env: machine.env }, rec.sink);
+    await expect(driver.start(startOpts(machine.dir, "hi"))).rejects.toThrow(
+      "Claude Code is not installed on this computer: no `claude` on the login PATH.",
+    );
+    expect(await driver.resume("x", { conversationId: "c1", cwd: machine.dir })).toBe(false);
+    expect(rec.events).toEqual([]);
+  });
+
+  it("stop ends the agent's whole process tree and reports nothing more", async () => {
+    const { rec, d, m } = open();
+    const pidFile = join(m.dir, "child.pid");
+    m.env.FAKE_CHILD_PID_FILE = pidFile;
+    await d.start(startOpts(m.dir, "hold"));
+    await until(() => {
+      try {
+        return readFileSync(pidFile, "utf8") !== "";
+      } catch {
+        return false;
+      }
+    });
+    const child = Number(readFileSync(pidFile, "utf8"));
+    expect(alive(child)).toBe(true);
+    const before = rec.events.length;
+    await d.stop();
+    await until(() => !alive(child));
+    expect(rec.events.length).toBe(before);
+  });
+
+  it("refuses values that could pass as flags and unknown modes", () => {
+    expect(() => claudeArgs({ model: "--dangerously-skip-permissions" }, "s", false)).toThrow(
+      "is not valid",
+    );
+    expect(() => claudeArgs({ mode: "yolo" }, "s", false)).toThrow("no permission mode");
+    expect(claudeArgs({ mode: "bypassPermissions" }, "s", true)).toEqual(
+      expect.arrayContaining(["--dangerously-skip-permissions", "--resume", "s"]),
+    );
+  });
+});

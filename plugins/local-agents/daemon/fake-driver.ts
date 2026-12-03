@@ -1,6 +1,5 @@
-// A scripted agent for tests and for the daemon until the real drivers (Claude Code, Codex,
-// Antigravity) are wired in behind the same `Driver` interface. What a turn does follows the
-// message text:
+// A scripted agent for the daemon's own tests, behind the same `Driver` interface as the real
+// drivers (daemon/drivers). What a turn does follows the message text:
 //   `hold ...`     the turn waits until `release()` of the registry
 //   `long:<n> ...` the assistant message is `<n>` characters
 //   `output:<n>`   a tool activity whose detail is `<n>` characters
@@ -13,6 +12,7 @@ import type {
   AgentKind,
   AgentRegistry,
   Driver,
+  DriverSessionOptions,
   DriverSink,
   DriverStartOptions,
   UsageReport,
@@ -28,6 +28,8 @@ export function fakeDetection(kind: AgentKind): AgentDetection {
     kind,
     installed: true,
     version: "0.0.0-fake",
+    minVersion: "0.0",
+    outdated: false,
     loggedIn: true,
     models: FAKE_MODELS,
     efforts: ["low", "high"],
@@ -65,12 +67,18 @@ export class FakeRegistry implements AgentRegistry {
   }
 
   async usage(kind: AgentKind): Promise<UsageReport> {
+    void kind;
     return {
-      kind,
       windows: [
-        { window: "5h", usedPercent: 12, resetsAt: "2026-12-04T15:00:00.000Z" },
-        { window: "weekly", usedPercent: 40, resetsAt: "2026-12-08T00:00:00.000Z" },
+        { id: "5h", label: "5-hour limit", usedPercent: 12, resetsAt: "2026-12-04T15:00:00.000Z" },
+        {
+          id: "weekly",
+          label: "Weekly limit",
+          usedPercent: 40,
+          resetsAt: "2026-12-08T00:00:00.000Z",
+        },
       ],
+      plan: "fake",
     };
   }
 
@@ -127,9 +135,10 @@ export class FakeDriver implements Driver {
     this.pendingAnswer?.("stopped");
   }
 
-  async resume(sessionId: string): Promise<boolean> {
+  async resume(sessionId: string, opts: DriverSessionOptions): Promise<boolean> {
     if (!this.registry.resumable) return false;
     this.sessionId = sessionId;
+    this.cwd = opts.cwd;
     return true;
   }
 
