@@ -24,6 +24,18 @@ and `@capybara-hq/plugin-client` from npm `next`.
 conversations, core #1296) are merged and released as the npm prerelease this plan pins in Task 1.
 The collaboration MCP and peer tools are plan 4.
 
+## Maintainer decisions (2026-12-04)
+
+- Local agents appear on the new conversation page only after the person adds them per device on
+  the plugin page (no auto-listing of detected agents).
+- Free mode (no project chosen) runs the agent in the person's home directory (`~`).
+- The end-to-end smoke tests all three CLIs with the maintainer's real accounts.
+- Usage limits are in this plan (moved from plan 5): per device and agent, the weekly and 5-hour
+  windows with reset times, shown on the plugin page.
+- Adding an agent is validated: not installed, not logged in, too old and device offline refuse
+  the add with the fix; consent missing or a platform/org outside-sandbox cap add it as pending
+  with the step to take, and it becomes ready by itself once resolved.
+
 ## Global Constraints
 
 - SDK, kernel, testing, plugin-tools and model-fake come only from npm (`next`); one SDK instance
@@ -115,7 +127,7 @@ The collaboration MCP and peer tools are plan 4.
 - Produces:
   - Manifest: `provides: ["conversation-target@1"]`, permissions as in Global Constraints plus `client: true`, `ui: { components: ["agents"] }`, `migrations` (Task 5).
   - `serviceSpecLoader(): () => Promise<DeviceServiceSpec>` (host spec, files from `ui/service/`).
-  - Daemon request protocol (JSON bodies, one reply each): `detect` → `{ agents: { kind: "claude"|"codex"|"agy"; installed: boolean; version?: string; loggedIn: boolean | null; reason?: string; models: {id,label}[]; efforts: string[]; modes: {id,label}[] }[] }`; `start { conversationId, kind, cwd: string | null, model?, effort?, mode?, text, messageId }`; `send { conversationId, text, messageId, interrupt }`; `answer { conversationId, requestId, optionId }`; `stop { conversationId }`; `delete { conversationId }`; plus the kernel's roll check (`busy` while any turn runs) and conversation-deleted notice (→ `delete`).
+  - Daemon request protocol (JSON bodies, one reply each): `usage { kind }` → Task 4's normalized usage; `detect` → `{ agents: { kind: "claude"|"codex"|"agy"; installed: boolean; version?: string; loggedIn: boolean | null; reason?: string; models: {id,label}[]; efforts: string[]; modes: {id,label}[] }[] }`; `start { conversationId, kind, cwd: string | null` (null = free mode → the person's home directory), model?, effort?, mode?, text, messageId }`; `send { conversationId, text, messageId, interrupt }`; `answer { conversationId, requestId, optionId }`; `stop { conversationId }`; `delete { conversationId }`; plus the kernel's roll check (`busy` while any turn runs) and conversation-deleted notice (→ `delete`).
   - `SessionStore`: per conversation a directory under the state dir with `meta.json` (kind, cwd, driver session id, options) and `events.jsonl` (append-only).
   - `EventEmitter` over `DEVICE_SERVICE_EVENT_SOCKET_ENV` sending frames whose body is JSON `{ conversationId, events: ExternalEvent[] } | { conversationId, state } | { conversationId, delta: { messageId, text } }`, each kept within the limits (long text split into continuation messages with ids `<id>-<n>`; tool output trimmed with "… (N more characters on the device)").
   - A `Driver` interface `{ start(opts): Promise<void>; send(text, interrupt): Promise<void>; answer(requestId, optionId): Promise<void>; stop(): Promise<void>; resume(sessionId): Promise<boolean> }` emitting normalized driver events; Task 4 implements it; this task ships a `fake` driver used by tests.
@@ -137,6 +149,7 @@ The collaboration MCP and peer tools are plan 4.
   - `claude`: `claude --input-format stream-json --output-format stream-json --verbose [--model] [--permission-mode] [--resume <id>]` with `--permission-prompt-tool` pointing at a tiny stdio MCP the daemon serves that turns permission prompts into `external_request`s and waits for `answer`; effort through the model/thinking option Claude exposes.
   - `codex`: `codex app-server` JSON-RPC: new thread / resume thread, user turn with model, effort, approval policy and sandbox mapped from the mode, approval requests → `external_request`, item deltas → `streamExternalText`.
   - `agy`: `agy acp` ACP client: `initialize`, `session/new` / `session/load`, `session/prompt`, `session/update` → messages / activity / deltas, `session/request_permission` → `external_request`, `session/cancel` for interrupt.
+  - `usage(kind)`: the CLI's own usage limits, normalized to `{ windows: { id: string; label: string; usedPercent: number; resetsAt: string | null }[]; plan?: string; account?: string } | { unsupported: true; reason: string }` — `agy`: `agy -p "/usage"` (allow at least 20 s; it takes 4–8 s); `codex`: the app-server's rate-limit / account response; `claude`: verify what the installed CLI exposes for weekly / 5-hour limits; never invent numbers, report `unsupported` otherwise. Test with the fake executables.
   - `detect`: `which`-style lookup on the login `PATH`, `--version`, a cheap logged-in probe where the CLI offers one (else `loggedIn: null`), and each kind's models / efforts / modes (static lists per CLI version where the CLI cannot be queried; modes map to the CLI's permission modes incl. yolo / bypass).
 
 - [ ] **Step 1: Failing tests** per driver against its fake executable: start → message + turn end; permission request → `external_request` and `answer` resumes; interrupt cancels then sends; resume by session id; binary missing → detect `installed: false`; not logged in → failed turn with the CLI's message.
@@ -166,7 +179,8 @@ The collaboration MCP and peer tools are plan 4.
 ### Task 6: The local agents page
 
 Gate: before dispatching, the controller shows the maintainer text mockups (device list with
-detected agents, add / remove, defaults, readiness steps incl. the `capybara-device services allow
+detected agents, add / remove with validation messages, defaults, usage windows with reset times,
+readiness steps incl. the `capybara-device services allow
 local-agents.agents` command) at expanded, medium and compact widths, built from plugin-client
 design re-exports, and records the pick.
 
@@ -176,9 +190,10 @@ design re-exports, and records the pick.
 
 **Interfaces:**
 - Consumes: Task 5 store and detect; `UiOrgQueryArgs.person` / `UiOrgActionArgs.person`.
-- Produces: queries `devices` (personal devices with detect results and readiness steps) and actions `add`, `remove`, `setDefaults` (validated against detect), all scoped to the acting person.
+- Produces: queries `devices` (personal devices with detect results and readiness steps) and `usage` (per device and added agent, cached in a plugin table row for 5 minutes, `refresh` bypasses the cache), and actions `add`, `remove`, `setDefaults` (validated against detect), all scoped to the acting person.
+  - `add` runs `detect` first: not installed / not logged in / below the minimum version / device offline → refused with the fix (install command, `claude` login, upgrade hint, reconnect); consent missing (`capybara-device services allow local-agents.agents`) or a platform/org outside-sandbox cap → added as `pending` with the step; `targets()` reports pending agents `ready: false` with that step and they turn ready when detect succeeds.
 
-- [ ] **Step 1: Failing tests** (`test/page.test.ts` with the plugin-client testing host): lists devices and detected agents; add / remove / set defaults; a consent-missing device shows the allow command; platform scope refused.
+- [ ] **Step 1: Failing tests** (`test/page.test.ts` with the plugin-client testing host): lists devices and detected agents; add refused for not installed / not logged in / too old / offline with the fix text; add as pending when consent is missing; usage windows shown, cached and refreshed; add / remove / set defaults; a consent-missing device shows the allow command; platform scope refused.
 - [ ] **Step 2: Run** `pnpm exec vitest run plugins/local-agents/test/page.test.ts` → FAIL.
 - [ ] **Step 3: Implement** with design re-exports only.
 - [ ] **Step 4: Run** the tests, `pnpm check` (incl. icons, i18n) → PASS.
