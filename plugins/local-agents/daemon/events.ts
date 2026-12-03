@@ -4,7 +4,7 @@
 // | { conversationId, delta }`, kept within EXTERNAL_EVENT_LIMITS: long text is split into
 // continuation messages, long output is trimmed.
 
-import { appendFile, readFile, writeFile } from "node:fs/promises";
+import { appendFile, readFile, rename, writeFile } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import {
   DEVICE_SERVICE_EVENT_MAX_BODY,
@@ -24,9 +24,13 @@ export const DETAIL_MAX_BYTES = 16 * 1024;
 /** Bytes of one frame body kept free for the envelope around the events. */
 const ENVELOPE_BYTES = 4096;
 
+/**
+ * What goes out in one frame. `id` is the body's number in the outbox (stable across restarts):
+ * a body resent after a crash has the same one, so a receiver can drop the repeat.
+ */
 export type EventBody =
-  | { conversationId: string; events: ExternalEvent[] }
-  | { conversationId: string; state: ExternalConversationState }
+  | { conversationId: string; id?: number; events: ExternalEvent[] }
+  | { conversationId: string; id?: number; state: ExternalConversationState }
   | { conversationId: string; delta: { messageId: string; text: string } };
 
 /** An id the SDK accepts: invalid characters become `_`, room is left for `-<n>` suffixes. */
@@ -222,44 +226,90 @@ export function deltaBodies(conversationId: string, messageId: string, text: str
 export interface EventEmitterOptions {
   /** The device's event socket; undefined when the service runs without one (events are dropped). */
   socketPath: string | undefined;
-  /** The file queued bodies are kept in until the device has them (survives a restart). */
+  /**
+   * The file queued bodies are kept in until the device has them (survives a restart). The
+   * delivered cursor is kept next to it, in `<outboxFile>.cursor`.
+   */
   outboxFile: string;
   /** The first wait after a failed connection (default 500 ms); it doubles up to 20 times that. */
   retryMs?: number;
+  /** Bodies kept for delivery at most; the oldest go first (default {@link OUTBOX_MAX}). */
+  outboxMax?: number;
+  /** Test seam: awaited just before a queued body is written to the socket. */
+  beforeWrite?: (body: EventBody) => Promise<void>;
   log?: (message: string) => void;
 }
 
 /** Bodies kept for delivery at most; the oldest go first when the device stays away. */
-const OUTBOX_MAX = 10_000;
+export const OUTBOX_MAX = 10_000;
+
+/** Delivered lines kept in the outbox file before it is rewritten without them. */
+const COMPACT_AFTER = 1000;
+
+interface Entry {
+  n: number;
+  body: EventBody;
+}
 
 /**
  * Sends event frames in order over one connection to the device, from a durable queue: `emit`
  * returns once the body is on disk, and a background loop delivers it, backing off while the
- * device's event socket is unreachable. Delivery is at least once (a restart resends what was
- * not yet written out); the events carry ids the kernel dedupes by. Partial text (deltas) is
- * lossy by nature and is dropped while no connection is up.
+ * device's event socket is unreachable.
+ *
+ * Every queued body gets a number `n` (kept across restarts) that goes out as its `id`, so a
+ * resend after a crash is recognizable. A cursor file holds the last delivered `n`: a restart
+ * resends only what follows it (at most the one frame whose cursor write was lost). The file is
+ * rewritten without delivered lines once it holds a thousand of them, and the queue is capped.
+ *
+ * Partial text (deltas) is a live hint: sent at once when the connection is up and nothing is
+ * queued, otherwise dropped, and never written to the outbox.
  */
 export class EventEmitter {
   private socket: Socket | undefined;
   private connecting: Promise<Socket | undefined> | undefined;
-  private pending: EventBody[] = [];
+  private pending: Entry[] = [];
   private writes: Promise<void> = Promise.resolve();
   private seq = 0;
+  private nextN = 1;
+  /** Lines in the outbox file, delivered ones included. */
+  private fileLines = 0;
+  private deliveredSinceCompact = 0;
+  private capLogged = false;
   private delivering = false;
   private closed = false;
   private wake: (() => void) | undefined;
 
   constructor(private readonly opts: EventEmitterOptions) {}
 
-  /** Loads what an earlier process left queued and starts delivering it (never waits for it). */
+  private get max(): number {
+    return this.opts.outboxMax ?? OUTBOX_MAX;
+  }
+
+  private get cursorFile(): string {
+    return `${this.opts.outboxFile}.cursor`;
+  }
+
+  /** Loads what an earlier process left undelivered and starts delivering it (never waits for it). */
   async init(): Promise<void> {
     if (this.opts.socketPath === undefined) return;
+    let cursor = 0;
+    try {
+      const n = Number.parseInt(await readFile(this.cursorFile, "utf8"), 10);
+      if (Number.isSafeInteger(n) && n > 0) cursor = n;
+    } catch {
+      // no cursor yet: nothing was delivered
+    }
+    let last = cursor;
     try {
       const text = await readFile(this.opts.outboxFile, "utf8");
       for (const line of text.split("\n")) {
         if (line === "") continue;
+        this.fileLines += 1;
         try {
-          this.pending.push(JSON.parse(line) as EventBody);
+          const entry = JSON.parse(line) as Entry;
+          if (!Number.isSafeInteger(entry.n)) continue;
+          last = Math.max(last, entry.n);
+          if (entry.n > cursor) this.pending.push(entry);
         } catch {
           // a torn last line is lost, never fatal
         }
@@ -267,21 +317,43 @@ export class EventEmitter {
     } catch {
       // no outbox yet
     }
+    this.nextN = last + 1;
+    this.enforceCap();
+    this.compactIfNeeded();
+    await this.writes;
     this.kick();
+  }
+
+  /** Drops the oldest queued bodies over the cap, saying so once per outage. */
+  private enforceCap(): void {
+    const over = this.pending.length - this.max;
+    if (over <= 0) return;
+    this.pending.splice(0, over);
+    if (!this.capLogged) {
+      this.capLogged = true;
+      this.opts.log?.(
+        "event outbox is full: the oldest events are dropped until the device is back",
+      );
+    }
   }
 
   /** Queues one body durably; resolves once it is on disk, never when it is delivered. */
   emit(body: EventBody): Promise<void> {
     if (this.opts.socketPath === undefined || this.closed) return Promise.resolve();
-    if ("delta" in body && (this.socket === undefined || this.socket.destroyed))
+    if ("delta" in body) {
+      const sock = this.socket;
+      if (sock !== undefined && !sock.destroyed && this.pending.length === 0)
+        sock.write(frame(++this.seq, body));
       return Promise.resolve();
+    }
+    const n = this.nextN++;
+    const entry: Entry = { n, body: { ...body, id: n } as EventBody };
     const step = this.writes.then(async () => {
-      await appendFile(this.opts.outboxFile, `${JSON.stringify(body)}\n`, { mode: 0o600 });
-      this.pending.push(body);
-      if (this.pending.length > OUTBOX_MAX) {
-        this.pending.splice(0, this.pending.length - OUTBOX_MAX);
-        this.opts.log?.("event outbox is full: the oldest events were dropped");
-      }
+      await appendFile(this.opts.outboxFile, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+      this.fileLines += 1;
+      this.pending.push(entry);
+      this.enforceCap();
+      this.compactIfNeeded();
       this.kick();
     });
     this.writes = step.catch((e: unknown) => this.opts.log?.(`event outbox: ${String(e)}`));
@@ -299,6 +371,8 @@ export class EventEmitter {
     this.delivering = true;
     void this.deliver().finally(() => {
       this.delivering = false;
+      // a body queued as the loop ended is not left waiting for the next emit
+      if (this.pending.length > 0) this.kick();
     });
   }
 
@@ -321,30 +395,54 @@ export class EventEmitter {
         continue;
       }
       wait = base;
-      const body = this.pending[0];
-      if (body === undefined) break;
-      const frame = encodeServiceEventFrame({
-        seq: ++this.seq,
-        body: ENC.encode(JSON.stringify(body)),
-      });
+      const entry = this.pending[0];
+      if (entry === undefined) break;
+      await this.opts.beforeWrite?.(entry.body);
       const written = await new Promise<boolean>((resolve) =>
-        sock.write(frame, (err) => resolve(err == null)),
+        sock.write(frame(++this.seq, entry.body), (err) => resolve(err == null)),
       );
       if (!written) {
         this.drop(sock);
         continue;
       }
-      this.pending.shift();
-      if (this.pending.length === 0) this.compact();
+      // the cap may have dropped it (and others) while it was being written: remove by identity
+      const at = this.pending.indexOf(entry);
+      if (at >= 0) this.pending.splice(at, 1);
+      this.deliveredSinceCompact += 1;
+      this.saveCursor(entry.n);
+      if (this.pending.length === 0) this.capLogged = false;
+      this.compactIfNeeded();
     }
   }
 
-  /** Empties the outbox file once everything in it was delivered. */
-  private compact(): void {
-    this.writes = this.writes.then(async () => {
-      if (this.pending.length === 0) await writeFile(this.opts.outboxFile, "", { mode: 0o600 });
+  private saveCursor(n: number): void {
+    this.chain(() => writeFile(this.cursorFile, String(n), { mode: 0o600 }));
+  }
+
+  /** Rewrites the outbox file without delivered or dropped lines when that is worth it. */
+  private compactIfNeeded(): void {
+    const stale = this.fileLines - this.pending.length;
+    if (stale <= 0) return;
+    if (
+      this.pending.length > 0 &&
+      this.deliveredSinceCompact < COMPACT_AFTER &&
+      this.fileLines <= 2 * this.max
+    )
+      return;
+    this.deliveredSinceCompact = 0;
+    this.chain(async () => {
+      const lines = this.pending.map((e) => `${JSON.stringify(e)}\n`).join("");
+      const tmp = `${this.opts.outboxFile}.tmp`;
+      await writeFile(tmp, lines, { mode: 0o600 });
+      await rename(tmp, this.opts.outboxFile);
+      this.fileLines = this.pending.length;
     });
-    this.writes = this.writes.catch((e: unknown) => this.opts.log?.(`event outbox: ${String(e)}`));
+  }
+
+  private chain(fn: () => Promise<void>): void {
+    this.writes = this.writes
+      .then(fn)
+      .catch((e: unknown) => this.opts.log?.(`event outbox: ${String(e)}`));
   }
 
   private connect(): Promise<Socket | undefined> {
@@ -384,6 +482,7 @@ export class EventEmitter {
         const poll = setInterval(() => {
           if (this.pending.length === 0) {
             clearTimeout(t);
+            clearInterval(poll);
             resolve();
           }
         }, 10);
@@ -395,5 +494,10 @@ export class EventEmitter {
     this.wake?.();
     this.socket?.end();
     this.socket = undefined;
+    await this.writes;
   }
+}
+
+function frame(seq: number, body: EventBody): Uint8Array {
+  return encodeServiceEventFrame({ seq, body: ENC.encode(JSON.stringify(body)) });
 }
