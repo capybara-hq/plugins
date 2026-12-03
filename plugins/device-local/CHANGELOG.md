@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-device-local
 
+## 0.1.0-rc.20
+
+### Patch Changes
+
+- c0a2e4e: Add dark PostgreSQL tenant policies to the existing tables with an organization ID.
+
 ## 0.1.0-rc.19
 
 ### Patch Changes

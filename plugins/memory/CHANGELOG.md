@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-memory
 
+## 0.1.0-rc.10
+
+### Patch Changes
+
+- c0a2e4e: Add dark PostgreSQL tenant policies to the existing tables with an organization ID.
+
 ## 0.1.0-rc.9
 
 ### Patch Changes
