@@ -17,6 +17,7 @@ export const PLUGIN_GLYPHS: Readonly<Record<string, GlyphKey>> = {
   "connector-mcp": "connector",
   "connector-openapi": "connector",
   "file-preview": "storage",
+  "local-agents": "connector",
   memory: "memory",
   "object-store-s3": "storage",
   "openai-compatible": "model",

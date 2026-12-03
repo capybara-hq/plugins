@@ -1,0 +1,230 @@
+// The local agents daemon: a host service listening on its unix socket. A request connection
+// carries one JSON body and gets one reply, then ends. The kernel's own bodies come first: the
+// roll check (busy while a turn runs) and the conversation-deleted notice.
+
+import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
+import { createServer, type Server, type Socket } from "node:net";
+import {
+  encodeServiceMessage,
+  isRollCheck,
+  parseConversationDeleted,
+  ServiceMessageDecoder,
+} from "@capybara-hq/plugin-sdk";
+import { EventEmitter } from "./events.js";
+import { FakeRegistry } from "./fake-driver.js";
+import { type AgentRegistry, type AgentReply, type AgentRequest, isAgentKind } from "./protocol.js";
+import { SessionManager, SessionStore } from "./sessions.js";
+
+export interface DaemonOptions {
+  /** The unix socket to listen on (`CAPYBARA_SERVICE_SOCKET`). */
+  socketPath: string;
+  /** The service state directory (`CAPYBARA_SERVICE_STATE`): the sessions live here. */
+  stateDir: string;
+  /** The device's event socket (`CAPYBARA_SERVICE_EVENT_SOCKET`); events are dropped without it. */
+  eventSocketPath?: string | undefined;
+  /** The agents' detection, usage and drivers (default: the scripted fake agent). */
+  registry?: AgentRegistry;
+  /** The directory free mode runs in (default the person's home directory). */
+  home?: string;
+  /** How long a lost event connection waits before it is tried again. */
+  eventRetryMs?: number;
+  log?: (message: string) => void;
+}
+
+export interface Daemon {
+  sessions: SessionManager;
+  close(): Promise<void>;
+}
+
+const ENC = new TextEncoder();
+const DEC = new TextDecoder();
+
+const fail = (error: string): AgentReply => ({ ok: false, error });
+
+const str = (x: unknown): x is string => typeof x === "string" && x !== "";
+
+/** Reads a request body into a typed request, or the reason it is not one. */
+export function parseRequest(raw: Uint8Array): AgentRequest | string {
+  let x: unknown;
+  try {
+    x = JSON.parse(DEC.decode(raw));
+  } catch {
+    return "The request is not JSON.";
+  }
+  if (typeof x !== "object" || x === null) return "The request must be a JSON object.";
+  const r = x as Record<string, unknown>;
+  switch (r.op) {
+    case "detect":
+      return { op: "detect" };
+    case "usage":
+      return isAgentKind(r.kind) ? { op: "usage", kind: r.kind } : "usage needs a known kind.";
+    case "start":
+      if (!str(r.conversationId) || !isAgentKind(r.kind) || !str(r.messageId))
+        return "start needs conversationId, kind and messageId.";
+      if (typeof r.text !== "string") return "start needs text.";
+      if (r.cwd !== null && !str(r.cwd)) return "start needs cwd (a path, or null for free mode).";
+      return {
+        op: "start",
+        conversationId: r.conversationId,
+        kind: r.kind,
+        cwd: r.cwd as string | null,
+        ...(str(r.model) && { model: r.model }),
+        ...(str(r.effort) && { effort: r.effort }),
+        ...(str(r.mode) && { mode: r.mode }),
+        text: r.text,
+        messageId: r.messageId,
+      };
+    case "send":
+      if (!str(r.conversationId) || !str(r.messageId) || typeof r.text !== "string")
+        return "send needs conversationId, messageId and text.";
+      return {
+        op: "send",
+        conversationId: r.conversationId,
+        text: r.text,
+        messageId: r.messageId,
+        interrupt: r.interrupt === true,
+      };
+    case "answer":
+      if (!str(r.conversationId) || !str(r.requestId) || !str(r.optionId))
+        return "answer needs conversationId, requestId and optionId.";
+      return {
+        op: "answer",
+        conversationId: r.conversationId,
+        requestId: r.requestId,
+        optionId: r.optionId,
+      };
+    case "stop":
+    case "delete":
+      return str(r.conversationId)
+        ? { op: r.op, conversationId: r.conversationId }
+        : `${r.op} needs conversationId.`;
+    default:
+      return "Unknown request.";
+  }
+}
+
+export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
+  const log = opts.log ?? ((m: string) => process.stderr.write(`local-agents daemon: ${m}\n`));
+  const registry = opts.registry ?? new FakeRegistry();
+  const emitter = new EventEmitter({
+    socketPath: opts.eventSocketPath,
+    ...(opts.eventRetryMs !== undefined && { retryMs: opts.eventRetryMs }),
+    log,
+  });
+  mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
+  const sessions = new SessionManager({
+    store: new SessionStore(opts.stateDir),
+    emitter,
+    registry,
+    ...(opts.home !== undefined && { home: opts.home }),
+    log,
+  });
+  await sessions.recover();
+
+  async function handle(req: AgentRequest): Promise<AgentReply> {
+    switch (req.op) {
+      case "detect":
+        return { ok: true, agents: await registry.detect() };
+      case "usage":
+        return { ok: true, usage: await registry.usage(req.kind) };
+      default:
+        await sessions.handle(req);
+        return { ok: true };
+    }
+  }
+
+  const sockets = new Set<Socket>();
+  const write = (sock: Socket, value: unknown): void => {
+    if (!sock.destroyed) sock.write(encodeServiceMessage(ENC.encode(JSON.stringify(value))));
+  };
+
+  function onConnection(sock: Socket): void {
+    sockets.add(sock);
+    sock.on("close", () => sockets.delete(sock));
+    sock.on("error", () => sock.destroy());
+    const decoder = new ServiceMessageDecoder();
+    let kind: "request" | "stream" | undefined;
+    let handled = false;
+    sock.on("data", (chunk: Buffer) => {
+      let messages: Uint8Array[];
+      try {
+        messages = decoder.push(chunk);
+      } catch {
+        sock.destroy();
+        return;
+      }
+      for (const raw of messages) {
+        if (kind === undefined) {
+          try {
+            const first = JSON.parse(DEC.decode(raw)) as { kind?: unknown };
+            if (first.kind !== "request" && first.kind !== "stream") throw new Error("kind");
+            kind = first.kind;
+          } catch {
+            sock.destroy();
+          }
+          // this service has no streams: a stream connection is closed
+          if (kind === "stream") sock.end();
+          continue;
+        }
+        if (kind !== "request" || handled) continue;
+        handled = true;
+        const deleted = parseConversationDeleted(raw);
+        if (deleted !== null) {
+          sessions
+            .handle({ op: "delete", conversationId: deleted.conversationId })
+            .then(() => write(sock, { ok: true }))
+            .catch((e: unknown) => write(sock, fail(String(e))))
+            .finally(() => sock.end());
+          continue;
+        }
+        if (isRollCheck(raw)) {
+          const reason = sessions.busyReason();
+          write(sock, reason === undefined ? { busy: false } : { busy: true, reason });
+          sock.end();
+          continue;
+        }
+        const req = parseRequest(raw);
+        const reply =
+          typeof req === "string"
+            ? Promise.resolve(fail(req))
+            : handle(req).catch((e: unknown) => fail(e instanceof Error ? e.message : String(e)));
+        void reply.then((r) => {
+          write(sock, r);
+          sock.end();
+        });
+      }
+    });
+  }
+
+  if (existsSync(opts.socketPath)) unlinkSync(opts.socketPath);
+  const server: Server = createServer(onConnection);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(opts.socketPath, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+  chmodSync(opts.socketPath, 0o600);
+
+  let closing = false;
+  return {
+    sessions,
+    async close() {
+      if (closing) return;
+      closing = true;
+      await new Promise<void>((r) => {
+        server.close(() => r());
+        for (const s of sockets) s.destroy();
+      });
+      await emitter.close();
+      if (existsSync(opts.socketPath)) {
+        try {
+          unlinkSync(opts.socketPath);
+        } catch {
+          // already gone
+        }
+      }
+    },
+  };
+}

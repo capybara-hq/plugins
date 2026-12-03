@@ -1,0 +1,349 @@
+// Sessions: one per conversation, each with a directory under the state directory (`meta.json`
+// and the append-only `events.jsonl`) and, while it is in use, a driver process. The manager turns
+// what a driver reports into external events in order, keeps the running flag the roll check reads,
+// and picks up after a restart of the daemon.
+
+import { appendFile, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { ExternalConversationState, ExternalEvent } from "@capybara-hq/plugin-sdk";
+import { deltaBodies, type EventEmitter, safeId, toExternalEvents } from "./events.js";
+import type { AgentKind, AgentRegistry, AgentRequest, Driver, DriverEvent } from "./protocol.js";
+
+/** The last message ids a session remembers, so a retried call is a no-op. */
+const HANDLED_MAX = 100;
+
+export const RESTART_INTERRUPTED_MESSAGE =
+  "The local agent service restarted while this turn was running, so the turn was interrupted.";
+export const NOT_FOUND_MESSAGE =
+  "This conversation has no session on this device (it was deleted or never started).";
+export const RESUME_FAILED_MESSAGE =
+  "The agent could not pick its session up again after a restart. Start a new conversation.";
+
+export interface SessionMeta {
+  conversationId: string;
+  kind: AgentKind;
+  /** The project path, or null in free mode (the person's home directory). */
+  cwd: string | null;
+  model?: string;
+  effort?: string;
+  mode?: string;
+  /** The agent's own session id, set once the driver reports it. */
+  driverSessionId?: string;
+  /** A turn is running (written before the driver is called, cleared when the turn ends). */
+  running: boolean;
+  /** The last message ids handled, newest last. */
+  handled: string[];
+}
+
+/** The sessions on disk: `<state>/sessions/<conversation>/{meta.json,events.jsonl}`. */
+export class SessionStore {
+  private readonly root: string;
+
+  constructor(stateDir: string) {
+    this.root = join(stateDir, "sessions");
+  }
+
+  dir(conversationId: string): string {
+    return join(this.root, safeId(conversationId, 200));
+  }
+
+  async write(meta: SessionMeta): Promise<void> {
+    const dir = this.dir(meta.conversationId);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const tmp = join(dir, "meta.json.tmp");
+    await writeFile(tmp, JSON.stringify(meta), { mode: 0o600 });
+    await rename(tmp, join(dir, "meta.json"));
+  }
+
+  async read(conversationId: string): Promise<SessionMeta | undefined> {
+    try {
+      return JSON.parse(
+        await readFile(join(this.dir(conversationId), "meta.json"), "utf8"),
+      ) as SessionMeta;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async list(): Promise<SessionMeta[]> {
+    let names: string[];
+    try {
+      names = await readdir(this.root);
+    } catch {
+      return [];
+    }
+    const metas: SessionMeta[] = [];
+    for (const name of names) {
+      try {
+        metas.push(
+          JSON.parse(await readFile(join(this.root, name, "meta.json"), "utf8")) as SessionMeta,
+        );
+      } catch {
+        // a directory without a readable meta is not a session
+      }
+    }
+    return metas;
+  }
+
+  async appendEvents(conversationId: string, events: ExternalEvent[]): Promise<void> {
+    if (events.length === 0) return;
+    const file = join(this.dir(conversationId), "events.jsonl");
+    await appendFile(file, `${events.map((e) => JSON.stringify(e)).join("\n")}\n`, {
+      mode: 0o600,
+    });
+  }
+
+  async remove(conversationId: string): Promise<void> {
+    await rm(this.dir(conversationId), { recursive: true, force: true });
+  }
+}
+
+interface Live {
+  meta: SessionMeta;
+  driver: Driver;
+  /** Driver events and the calls that change a session run one after another. */
+  chain: Promise<unknown>;
+  deleted: boolean;
+}
+
+export interface SessionManagerOptions {
+  store: SessionStore;
+  emitter: EventEmitter;
+  registry: AgentRegistry;
+  /** The home directory free mode runs in (default the person's own). */
+  home?: string;
+  log?: (message: string) => void;
+}
+
+export class SessionManager {
+  private readonly live = new Map<string, Live>();
+  private readonly store: SessionStore;
+  private readonly emitter: EventEmitter;
+  private readonly registry: AgentRegistry;
+  private readonly home: string;
+  private readonly log: (message: string) => void;
+
+  constructor(opts: SessionManagerOptions) {
+    this.store = opts.store;
+    this.emitter = opts.emitter;
+    this.registry = opts.registry;
+    this.home = opts.home ?? homedir();
+    this.log = opts.log ?? (() => undefined);
+  }
+
+  /** The reason a restart now would lose a running turn, or undefined. */
+  busyReason(): string | undefined {
+    const n = [...this.live.values()].filter((s) => s.meta.running).length;
+    return n === 0 ? undefined : `${n} agent turn${n === 1 ? " is" : "s are"} running`;
+  }
+
+  /** After a restart: a turn that was running is over (its process died with the daemon). */
+  async recover(): Promise<void> {
+    for (const meta of await this.store.list()) {
+      if (!meta.running) continue;
+      meta.running = false;
+      await this.store.write(meta);
+      await this.emitExternal(meta.conversationId, [
+        { type: "external_turn", payload: { state: "failed", error: RESTART_INTERRUPTED_MESSAGE } },
+      ]);
+      await this.emitState(meta.conversationId, "idle");
+    }
+  }
+
+  async handle(req: Extract<AgentRequest, { conversationId: string }>): Promise<void> {
+    switch (req.op) {
+      case "start":
+        return this.start(req);
+      case "send":
+        return this.send(req);
+      case "answer":
+        return this.answer(req);
+      case "stop":
+        return this.stop(req.conversationId);
+      case "delete":
+        return this.delete(req.conversationId);
+    }
+  }
+
+  private async start(req: Extract<AgentRequest, { op: "start" }>): Promise<void> {
+    const existing =
+      this.live.get(req.conversationId)?.meta ?? (await this.store.read(req.conversationId));
+    if (existing !== undefined) {
+      if (existing.handled.includes(req.messageId)) return;
+      throw new Error("This conversation already started; send a message instead.");
+    }
+    const meta: SessionMeta = {
+      conversationId: req.conversationId,
+      kind: req.kind,
+      cwd: req.cwd,
+      ...(req.model !== undefined && { model: req.model }),
+      ...(req.effort !== undefined && { effort: req.effort }),
+      ...(req.mode !== undefined && { mode: req.mode }),
+      running: true,
+      handled: [req.messageId],
+    };
+    const live = this.open(
+      meta,
+      this.registry.create(req.kind, (e) => this.onDriverEvent(live, e)),
+    );
+    await this.store.write(meta);
+    await this.emitState(meta.conversationId, "running");
+    await this.exclusive(live, async () => {
+      try {
+        await live.driver.start({
+          conversationId: meta.conversationId,
+          cwd: req.cwd ?? this.home,
+          ...(req.model !== undefined && { model: req.model }),
+          ...(req.effort !== undefined && { effort: req.effort }),
+          ...(req.mode !== undefined && { mode: req.mode }),
+          text: req.text,
+          messageId: req.messageId,
+        });
+      } catch (e) {
+        await this.failTurn(live, e);
+        throw e;
+      }
+    });
+  }
+
+  private async send(req: Extract<AgentRequest, { op: "send" }>): Promise<void> {
+    const live = await this.ensure(req.conversationId);
+    await this.exclusive(live, async () => {
+      if (live.meta.handled.includes(req.messageId)) return;
+      live.meta.handled = [...live.meta.handled, req.messageId].slice(-HANDLED_MAX);
+      live.meta.running = true;
+      await this.store.write(live.meta);
+      await this.emitState(live.meta.conversationId, "running");
+      try {
+        await live.driver.send(req.text, req.interrupt);
+      } catch (e) {
+        await this.failTurn(live, e);
+        throw e;
+      }
+    });
+  }
+
+  private async answer(req: Extract<AgentRequest, { op: "answer" }>): Promise<void> {
+    const live = await this.ensure(req.conversationId);
+    await this.exclusive(live, async () => {
+      await this.emitState(live.meta.conversationId, "running");
+      await live.driver.answer(req.requestId, req.optionId);
+    });
+  }
+
+  private async stop(conversationId: string): Promise<void> {
+    const live = this.live.get(conversationId);
+    if (live === undefined) {
+      if ((await this.store.read(conversationId)) === undefined) throw new Error(NOT_FOUND_MESSAGE);
+      return; // stored but not running: nothing to stop
+    }
+    await live.driver.stop();
+    await this.exclusive(live, async () => {
+      if (!live.meta.running) return;
+      // the driver did not report an end: the turn is over once it is stopped
+      await this.endTurn(live, { type: "turn", state: "ended" });
+    });
+  }
+
+  private async delete(conversationId: string): Promise<void> {
+    const live = this.live.get(conversationId);
+    if (live !== undefined) {
+      live.deleted = true;
+      this.live.delete(conversationId);
+      await live.driver.stop().catch((e: unknown) => this.log(`stop on delete: ${String(e)}`));
+      await live.chain.catch(() => undefined);
+    }
+    await this.store.remove(conversationId);
+  }
+
+  /** The live session of a stored conversation, resumed from its driver session when needed. */
+  private async ensure(conversationId: string): Promise<Live> {
+    const known = this.live.get(conversationId);
+    if (known !== undefined) return known;
+    const meta = await this.store.read(conversationId);
+    if (meta === undefined) throw new Error(NOT_FOUND_MESSAGE);
+    // another call may have resumed it meanwhile
+    const again = this.live.get(conversationId);
+    if (again !== undefined) return again;
+    const live = this.open(
+      meta,
+      this.registry.create(meta.kind, (e) => this.onDriverEvent(live, e)),
+    );
+    const resumed =
+      meta.driverSessionId === undefined ? false : await live.driver.resume(meta.driverSessionId);
+    if (!resumed) {
+      this.live.delete(conversationId);
+      await this.emitExternal(conversationId, [
+        { type: "external_turn", payload: { state: "failed", error: RESUME_FAILED_MESSAGE } },
+      ]);
+      throw new Error(RESUME_FAILED_MESSAGE);
+    }
+    return live;
+  }
+
+  private open(meta: SessionMeta, driver: Driver): Live {
+    const live: Live = { meta, driver, chain: Promise.resolve(), deleted: false };
+    this.live.set(meta.conversationId, live);
+    return live;
+  }
+
+  /** Runs `fn` after the calls and driver events queued before it. */
+  private exclusive<T>(live: Live, fn: () => Promise<T>): Promise<T> {
+    const run = live.chain.then(fn, fn);
+    live.chain = run.catch(() => undefined);
+    return run;
+  }
+
+  private onDriverEvent(live: Live, e: DriverEvent): void {
+    void this.exclusive(live, async () => {
+      if (live.deleted) return;
+      switch (e.type) {
+        case "session":
+          live.meta.driverSessionId = e.sessionId;
+          await this.store.write(live.meta);
+          return;
+        case "delta":
+          for (const body of deltaBodies(live.meta.conversationId, e.messageId, e.text))
+            await this.emitter.emit(body);
+          return;
+        case "turn":
+          await this.endTurn(live, e);
+          return;
+        case "request":
+          await this.emitExternal(live.meta.conversationId, toExternalEvents(e));
+          await this.emitState(live.meta.conversationId, "waiting");
+          return;
+        default:
+          await this.emitExternal(live.meta.conversationId, toExternalEvents(e));
+      }
+    }).catch((err: unknown) => this.log(`driver event: ${String(err)}`));
+  }
+
+  private async endTurn(live: Live, e: Extract<DriverEvent, { type: "turn" }>): Promise<void> {
+    await this.emitExternal(live.meta.conversationId, toExternalEvents(e));
+    live.meta.running = false;
+    await this.store.write(live.meta);
+    await this.emitState(live.meta.conversationId, "idle");
+  }
+
+  private async failTurn(live: Live, cause: unknown): Promise<void> {
+    await this.endTurn(live, {
+      type: "turn",
+      state: "failed",
+      error: cause instanceof Error ? cause.message : String(cause),
+    });
+  }
+
+  private async emitExternal(conversationId: string, events: ExternalEvent[]): Promise<void> {
+    if (events.length === 0) return;
+    await this.store.appendEvents(conversationId, events).catch((e: unknown) => {
+      this.log(`events.jsonl: ${String(e)}`);
+    });
+    await this.emitter.emitEvents(conversationId, events);
+  }
+
+  private emitState(conversationId: string, state: ExternalConversationState): Promise<void> {
+    return this.emitter.emit({ conversationId, state });
+  }
+}

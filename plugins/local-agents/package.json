@@ -1,0 +1,39 @@
+{
+  "name": "@capybara-hq/plugin-local-agents",
+  "version": "0.1.0-rc.0",
+  "description": "Coding agents installed on the person's own computer (Claude Code, Codex, Antigravity) as conversation targets, run by a host service on the device",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/capybara-hq/plugins.git",
+    "directory": "plugins/local-agents"
+  },
+  "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/local-agents#readme",
+  "type": "module",
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "@capybara-hq/source": "./src/index.ts",
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js",
+      "default": "./dist/src/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "ui"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "build:daemon": "tsx daemon/build.ts",
+    "build:ui": "tsx build-ui.ts"
+  },
+  "dependencies": {
+    "@capybara-hq/plugin-sdk": "^0.1.0-rc.100"
+  },
+  "devDependencies": {
+    "@capybara-hq/testing": "^0.1.0-rc.56",
+    "esbuild": "^0.28.2"
+  }
+}

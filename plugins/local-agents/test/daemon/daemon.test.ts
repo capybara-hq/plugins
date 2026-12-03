@@ -1,0 +1,204 @@
+import { existsSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import {
+  EXTERNAL_EVENT_ID_RE,
+  EXTERNAL_EVENT_LIMITS,
+  encodeConversationDeleted,
+  parseExternalEvents,
+} from "@capybara-hq/plugin-sdk";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { FakeRegistry } from "../../daemon/fake-driver.js";
+import type { AgentReply } from "../../daemon/protocol.js";
+import {
+  type Body,
+  eventTypes,
+  rawRequest,
+  removeDir,
+  startTestDaemon,
+  type TestDaemon,
+  turnEnded,
+} from "./helpers.js";
+
+let d: TestDaemon;
+const registry = new FakeRegistry();
+
+beforeAll(async () => {
+  d = await startTestDaemon({ registry, home: "/home/fake" });
+});
+
+afterAll(async () => {
+  await d?.stop();
+  if (d) removeDir(d.stateDir);
+});
+
+const start = (conversationId: string, text: string, cwd: string | null = "/work/p") =>
+  rawRequest(d.socketPath, {
+    op: "start",
+    conversationId,
+    kind: "claude",
+    cwd,
+    text,
+    messageId: `${conversationId}-m1`,
+  });
+const send = (conversationId: string, text: string, messageId: string, interrupt = false) =>
+  rawRequest(d.socketPath, { op: "send", conversationId, text, messageId, interrupt });
+const rollCheck = () =>
+  rawRequest<{ busy: boolean; reason?: string }>(d.socketPath, '{"capybara":"roll-check"}');
+
+describe("daemon", () => {
+  it("detect lists the three kinds", async () => {
+    const r = (await rawRequest(d.socketPath, { op: "detect" })) as Extract<
+      AgentReply,
+      { agents: unknown }
+    >;
+    expect(r.agents.map((a) => a.kind)).toEqual(["claude", "codex", "agy"]);
+    const u = (await rawRequest(d.socketPath, { op: "usage", kind: "codex" })) as Extract<
+      AgentReply,
+      { usage: unknown }
+    >;
+    expect(u.usage.windows.map((w) => w.window)).toEqual(["5h", "weekly"]);
+  });
+
+  it("start and send with the fake driver emit message, activity and turn events in order", async () => {
+    expect(await start("c-order", "hello")).toEqual({ ok: true });
+    await d.events.next(turnEnded("c-order"));
+    expect(eventTypes(d.events, "c-order")).toEqual([
+      "external_activity",
+      "external_activity",
+      "external_message",
+      "external_turn",
+    ]);
+    const states = d.events.bodies
+      .filter((b) => b.conversationId === "c-order" && b.state !== undefined)
+      .map((b) => b.state);
+    expect(states).toEqual(["running", "idle"]);
+    expect(registry.drivers.at(-1)?.cwd).toBe("/work/p");
+
+    const before = d.events.bodies.length;
+    expect(await send("c-order", "again", "c-order-m2")).toEqual({ ok: true });
+    await d.events.next(
+      (b) =>
+        b.conversationId === "c-order" &&
+        b.state === "idle" &&
+        d.events.bodies.indexOf(b) >= before,
+    );
+    const texts = d.events.bodies
+      .flatMap((b) => (b.conversationId === "c-order" ? (b.events ?? []) : []))
+      .filter((e) => e.type === "external_message")
+      .map((e) => e.payload.text);
+    expect(texts).toEqual(["echo: hello", "echo: again"]);
+    // a retried message id does nothing
+    expect(await send("c-order", "again", "c-order-m2")).toEqual({ ok: true });
+    expect(registry.drivers.at(-1)?.sent).toEqual(["hello", "again"]);
+  });
+
+  it("free mode runs in the home directory", async () => {
+    await start("c-free", "hi", null);
+    await d.events.next(turnEnded("c-free"));
+    expect(registry.drivers.at(-1)?.cwd).toBe("/home/fake");
+  });
+
+  it("two sessions never mix events", async () => {
+    await Promise.all([start("c-a", "from a"), start("c-b", "from b")]);
+    await Promise.all([d.events.next(turnEnded("c-a")), d.events.next(turnEnded("c-b"))]);
+    const messages = (id: string) =>
+      d.events.bodies
+        .filter((b) => b.conversationId === id)
+        .flatMap((b) => b.events ?? [])
+        .filter((e) => e.type === "external_message")
+        .map((e) => e.payload.text);
+    expect(messages("c-a")).toEqual(["echo: from a"]);
+    expect(messages("c-b")).toEqual(["echo: from b"]);
+  });
+
+  it("long text is split and long output trimmed within the limits", async () => {
+    const size = EXTERNAL_EVENT_LIMITS.textBytes * 2 + 100;
+    await start("c-long", `long:${size}`);
+    await d.events.next(turnEnded("c-long"));
+    await start("c-out", "output:200000");
+    await d.events.next(turnEnded("c-out"));
+    const bodies = d.events.bodies.filter((b) => b.conversationId === "c-long");
+    const messages = bodies
+      .flatMap((b) => b.events ?? [])
+      .filter((e) => e.type === "external_message");
+    expect(messages.map((e) => e.payload.messageId)).toEqual([
+      "fake-c-long-t1-m",
+      "fake-c-long-t1-m-1",
+      "fake-c-long-t1-m-2",
+    ]);
+    expect(messages.map((e) => e.payload.text).join("")).toBe("y".repeat(size));
+    const out = d.events.bodies
+      .filter((b) => b.conversationId === "c-out")
+      .flatMap((b) => b.events ?? [])
+      .find((e) => e.type === "external_activity" && e.payload.detail !== undefined);
+    const detail = String(out?.payload.detail);
+    expect(new TextEncoder().encode(detail).length).toBeLessThanOrEqual(
+      EXTERNAL_EVENT_LIMITS.textBytes,
+    );
+    expect(detail).toMatch(/… \(\d+ more characters on the device\)$/);
+    // every frame passes the SDK's own checks
+    const all: Body[] = d.events.bodies.filter((b) => b.events !== undefined);
+    for (const b of all) {
+      expect(() => parseExternalEvents(b.events)).not.toThrow();
+      for (const e of b.events ?? []) {
+        for (const k of ["messageId", "activityId", "requestId"])
+          if (typeof e.payload[k] === "string") expect(e.payload[k]).toMatch(EXTERNAL_EVENT_ID_RE);
+      }
+    }
+  });
+
+  it("a permission request waits for the answer", async () => {
+    await start("c-ask", "ask me");
+    const req = await d.events.next((b) => b.conversationId === "c-ask" && b.state === "waiting");
+    expect(req.state).toBe("waiting");
+    const requestId = d.events.bodies
+      .flatMap((b) => (b.conversationId === "c-ask" ? (b.events ?? []) : []))
+      .find((e) => e.type === "external_request")?.payload.requestId as string;
+    expect(
+      await rawRequest(d.socketPath, {
+        op: "answer",
+        conversationId: "c-ask",
+        requestId,
+        optionId: "allow",
+      }),
+    ).toEqual({ ok: true });
+    await d.events.next(turnEnded("c-ask"));
+    expect(eventTypes(d.events, "c-ask").at(-1)).toBe("external_turn");
+  });
+
+  it("the roll check is busy while a turn runs", async () => {
+    expect(await rollCheck()).toEqual({ busy: false });
+    await start("c-busy", "hold this");
+    expect(await rollCheck()).toMatchObject({
+      busy: true,
+      reason: expect.stringMatching(/running/),
+    });
+    registry.release();
+    await d.events.next(turnEnded("c-busy"));
+    expect(await rollCheck()).toEqual({ busy: false });
+  });
+
+  it("the conversation-deleted notice removes the session directory", async () => {
+    await start("c-del", "bye");
+    await d.events.next(turnEnded("c-del"));
+    const sessions = join(d.stateDir, "sessions");
+    expect(readdirSync(sessions)).toContain("c-del");
+    const reply = await rawRequest(
+      d.socketPath,
+      new TextDecoder().decode(encodeConversationDeleted("c-del")),
+    );
+    expect(reply).toEqual({ ok: true });
+    expect(existsSync(join(sessions, "c-del"))).toBe(false);
+    // handling it twice is harmless, and a later send finds no session
+    expect(
+      await rawRequest(d.socketPath, new TextDecoder().decode(encodeConversationDeleted("c-del"))),
+    ).toEqual({ ok: true });
+    expect(await send("c-del", "x", "c-del-m9")).toMatchObject({ ok: false });
+  });
+
+  it("rejects malformed requests", async () => {
+    expect(await rawRequest(d.socketPath, { op: "start" })).toMatchObject({ ok: false });
+    expect(await rawRequest(d.socketPath, { op: "nope" })).toMatchObject({ ok: false });
+    expect(await rawRequest(d.socketPath, "not json")).toMatchObject({ ok: false });
+  });
+});
