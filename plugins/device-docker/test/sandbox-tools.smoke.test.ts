@@ -130,7 +130,7 @@ describe.skipIf(!dockerAvailable)(
     beforeEach(async () => {
       await truncateTables(
         db,
-        "capybara.sandboxes, capybara.tool_outputs, capybara.conversation_events, capybara.runs, capybara.conversations, capybara.agent_versions, capybara.agent_members, capybara.agents, capybara.memberships, capybara.orgs, capybara.sessions, capybara.local_passwords, capybara.identities, capybara.accounts",
+        "capybara.devices, capybara.tool_outputs, capybara.conversation_events, capybara.runs, capybara.conversations, capybara.agent_versions, capybara.agent_members, capybara.agents, capybara.memberships, capybara.orgs, capybara.sessions, capybara.local_passwords, capybara.identities, capybara.accounts",
       );
       await createLocalAccount(db, "owner", "O");
       owner = await session(k, "owner");
