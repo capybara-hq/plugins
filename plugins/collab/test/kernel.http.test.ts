@@ -277,8 +277,12 @@ describe("collab in a kernel", () => {
       state: "answered",
       answer: { optionId: "approve", by: { id: ownerId } },
     });
-    // the clicked inbox item is resolved
-    expect((await inbox(owner)).some((e) => e.item?.id === notice.item?.id)).toBe(false);
+    // The relay resolves the clicked item after the decision transaction commits.
+    await waitFor(
+      async () => !(await inbox(owner)).some((e) => e.item?.id === notice.item?.id),
+      20_000,
+      "the answered decision to disappear from the inbox",
+    );
     // the engineer is told it is theirs (the assignment notice, with a stop button)
     const assigned = await waitFor(
       async () => (await inbox(eng.req)).find((e) => e.item?.kind === "collab.assigned"),

@@ -23,8 +23,8 @@ export function clipBytes(text: string, maxBytes: number): string {
 }
 
 /**
- * What a summary can say about the change, beyond the item itself. Stored on the outbox row
- * (`detail`, with the item key and title); names are resolved only when the event is emitted.
+ * What a summary can say about the change, beyond the item itself. Combined with the item key, title
+ * and display names before the event is staged.
  */
 export interface SummaryDetail {
   fromStatus?: string;
@@ -39,7 +39,7 @@ export interface SummaryDetail {
   answer?: string;
 }
 
-/** The stored form: the summary's subject plus the detail, excerpts already cut. */
+/** The summary's subject and detail, with free-text excerpts already clipped. */
 export interface StoredDetail extends SummaryDetail {
   key: string;
   title: string;
@@ -61,7 +61,7 @@ export function excerpt(text: string): string {
   return out;
 }
 
-/** `detail` as the outbox row keeps it: free text cut to its excerpt length at write time. */
+/** Summary detail with free text cut to its excerpt length. */
 export function storedDetail(key: string, title: string, detail: SummaryDetail): StoredDetail {
   const out: StoredDetail = { ...detail, key, title };
   if (detail.comment !== undefined) out.comment = excerpt(detail.comment);
@@ -132,6 +132,7 @@ export function summarize(type: string, detail: StoredDetail, names: SummaryName
       parts.push(`${subject} was updated by ${by}.`);
   }
   if (detail.changedFields?.length) parts.push(`Changed: ${detail.changedFields.join(", ")}.`);
+  if (detail.answer && type !== "decision.answered") parts.push(excerpt(detail.answer));
   if (detail.comment) parts.push(`Comment: ${excerpt(detail.comment)}`);
   if (detail.description) {
     parts.push(`Description: ${excerpt(detail.description)}`);

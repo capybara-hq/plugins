@@ -1,5 +1,5 @@
-import { outboxFor } from "../events/outbox.js";
-import type { CollabDb } from "../store/db.js";
+import { stageEvent } from "../events/effects.js";
+import { type CollabDb, mutate } from "../store/db.js";
 import type { Actor, Item, Status } from "../store/types.js";
 import { requireRole } from "./access.js";
 import { type DecisionHooks, readdressOpen } from "./decision-state.js";
@@ -106,14 +106,14 @@ export async function recordAssignment(
   await addActivity(tx, orgId, after.id, actor, "assigned", { from, to });
   const base = { actor, projectKey: ctx.projectKey, statusCategory: ctx.statusCategory };
   if (to.accountId && to.agentId) {
-    await outboxFor(tx, orgId, "item.assigned", after, {
+    await stageEvent(tx, orgId, "item.assigned", after, {
       ...base,
       changedFields: ["responsible", "agent"],
       audience: { accountId: to.accountId, agentId: to.agentId },
       detail: { responsibleAccountId: to.accountId, executingAgentId: to.agentId },
     });
   } else {
-    await outboxFor(tx, orgId, "item.updated", after, {
+    await stageEvent(tx, orgId, "item.updated", after, {
       ...base,
       changedFields: from.accountId === to.accountId ? ["agent"] : ["responsible", "agent"],
     });
@@ -123,7 +123,7 @@ export async function recordAssignment(
     from.agentId &&
     (from.agentId !== to.agentId || from.accountId !== to.accountId)
   ) {
-    await outboxFor(tx, orgId, "item.unassigned", after, {
+    await stageEvent(tx, orgId, "item.unassigned", after, {
       ...base,
       audience: { accountId: from.accountId, agentId: from.agentId },
       detail: { responsibleAccountId: from.accountId, executingAgentId: from.agentId },
@@ -145,9 +145,7 @@ export async function assign(
   /** Needed when the new responsible person changes a gate's confirmer (see readdressOpen). */
   decisions?: DecisionHooks,
 ): Promise<Item> {
-  return db
-    .transaction()
-    .execute((tx) => assignIn(tx, orgId, actor, itemId, version, target, decisions));
+  return mutate(db, (tx) => assignIn(tx, orgId, actor, itemId, version, target, decisions));
 }
 
 /** {@link assign} inside the caller's transaction. */

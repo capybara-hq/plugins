@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { sql } from "kysely";
-import type { CollabDb } from "../store/db.js";
+import { type CollabDb, mutate } from "../store/db.js";
 import type { Actor, Decision, Item } from "../store/types.js";
 import { isArchived, requireRole } from "./access.js";
 import {
@@ -187,7 +187,7 @@ export async function askDecision(
       `The deadline is a number of hours above 0 and at most ${MAX_DEADLINE_HOURS}.`,
     );
   }
-  return db.transaction().execute(async (tx) => {
+  return mutate(db, async (tx) => {
     const item = await lockItem(tx, orgId, input.itemId);
     await requireRole(tx, orgId, actor.accountId, item.project_id, "write");
     if (opts.guard) await opts.guard(tx, item);
@@ -214,7 +214,6 @@ export async function askDecision(
       );
     }
     const id = opts.id ?? randomUUID();
-    await requireHooks(opts.decisions, "asking a decision").created(id);
     const decision = await tx
       .insertInto("decisions")
       .values({
@@ -234,6 +233,7 @@ export async function askDecision(
       })
       .returningAll()
       .executeTakeFirstOrThrow();
+    await requireHooks(opts.decisions, "asking a decision").created(tx, decision, item, project);
     await addActivity(tx, orgId, item.id, actor, "decision_asked", {
       decisionId: decision.id,
       addressee,
@@ -287,7 +287,7 @@ export async function answerDecision(
       `The answer must be at most ${MAX_ANSWER_CHARS} characters.`,
     );
   }
-  return db.transaction().execute(async (tx) => {
+  return mutate(db, async (tx) => {
     const found = await tx
       .selectFrom("decisions")
       .select("item_id")
@@ -392,8 +392,7 @@ export async function answerDecision(
       );
       after = "item" in moved ? moved.item : item;
     }
-    // Queued once every step that can refuse has passed, so a rolled-back answer owes nothing.
-    await hooks.closed(decisionId);
+    await hooks.closed(tx, decision);
     await addActivity(tx, orgId, item.id, actor, "decision_answered", {
       decisionId,
       ...(answer.optionId !== undefined ? { optionId: answer.optionId } : {}),
@@ -471,7 +470,7 @@ export async function expireDecision(
   decisionId: string,
   hooks: DecisionHooks,
 ): Promise<Decision | null> {
-  return db.transaction().execute(async (tx) => {
+  return mutate(db, async (tx) => {
     const found = await tx
       .selectFrom("decisions")
       .select(["item_id", "state"])

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { sql, type Updateable } from "kysely";
-import { outboxFor } from "../events/outbox.js";
-import type { CollabDb } from "../store/db.js";
+import { stageEvent } from "../events/effects.js";
+import { type CollabDb, mutate } from "../store/db.js";
 import type {
   Actor,
   Artifact,
@@ -246,7 +246,7 @@ export async function createItem(
   input: CreateItemInput,
   opts: MoveOptions = {},
 ): Promise<Item> {
-  return db.transaction().execute(async (tx) => {
+  return mutate(db, async (tx) => {
     await requireRole(tx, orgId, actor.accountId, input.projectId, "write");
     const project = await loadProject(tx, orgId, input.projectId);
     const title = checkTitle(input.title);
@@ -313,12 +313,12 @@ export async function createItem(
       await noteUnresolvedHandoff(tx, orgId, item.id, actor, status);
     }
     const base = { actor, projectKey: project.key, statusCategory: status.category };
-    await outboxFor(tx, orgId, "item.created", item, {
+    await stageEvent(tx, orgId, "item.created", item, {
       ...base,
       detail: { description: item.description },
     });
     if (item.responsible_account_id && item.executing_agent_id) {
-      await outboxFor(tx, orgId, "item.assigned", item, {
+      await stageEvent(tx, orgId, "item.assigned", item, {
         ...base,
         audience: { accountId: item.responsible_account_id, agentId: item.executing_agent_id },
         detail: {
@@ -340,7 +340,7 @@ export async function updateItem(
   version: number,
   patch: ItemPatch,
 ): Promise<Item> {
-  return db.transaction().execute((tx) => updateItemIn(tx, orgId, actor, itemId, version, patch));
+  return mutate(db, (tx) => updateItemIn(tx, orgId, actor, itemId, version, patch));
 }
 
 /** {@link updateItem} inside the caller's transaction. */
@@ -395,7 +395,7 @@ export async function updateItemIn(
   await addActivity(tx, orgId, item.id, actor, "updated", { changedFields: changed });
   const project = await loadProject(tx, orgId, item.project_id);
   const statuses = await statusesForType(tx, orgId, item.project_id, item.type);
-  await outboxFor(tx, orgId, "item.updated", after, {
+  await stageEvent(tx, orgId, "item.updated", after, {
     actor,
     projectKey: project.key,
     statusCategory: categoryOf(statuses, after.status_key),
@@ -439,13 +439,16 @@ async function moveItem(
   if (handoff?.droppedAgentId) await noteDroppedAgent(tx, orgId, item.id, actor, handoff);
   const base = { actor, projectKey: project.key, statusCategory: to.category };
   const fromName = statuses.find((s) => s.key === item.status_key)?.name_en ?? item.status_key;
-  await outboxFor(tx, orgId, "item.status_changed", after, {
+  await stageEvent(tx, orgId, "item.status_changed", after, {
     ...base,
     changedFields: ["status"],
     detail: { fromStatus: fromName, toStatus: to.name_en },
   });
   if (isClosed(to.category) && !isClosed(fromCategory)) {
-    await outboxFor(tx, orgId, "item.closed", after, { ...base, detail: { toStatus: to.name_en } });
+    await stageEvent(tx, orgId, "item.closed", after, {
+      ...base,
+      detail: { toStatus: to.name_en },
+    });
   }
   await recordAssignment(tx, orgId, actor, item, after, base);
   await cancelStaleGates(tx, orgId, actor, after, opts.decisions);
@@ -540,9 +543,7 @@ export async function transition(
   toStatus: string,
   opts: MoveOptions = {},
 ): Promise<{ item: Item } | { gate: Decision }> {
-  return db
-    .transaction()
-    .execute((tx) => transitionIn(tx, orgId, actor, itemId, version, toStatus, opts));
+  return mutate(db, (tx) => transitionIn(tx, orgId, actor, itemId, version, toStatus, opts));
 }
 
 /** {@link transition} inside the caller's transaction (a gate decision's approval uses it). */
@@ -606,7 +607,6 @@ async function requestGate(
   const after = await writeItem(tx, orgId, item, {});
   const key = `${project.key}-${item.number}`;
   const id = randomUUID();
-  await requireHooks(opts.decisions, "a gate request").created(id);
   const decision = await tx
     .insertInto("decisions")
     .values({
@@ -631,12 +631,13 @@ async function requestGate(
     })
     .returningAll()
     .executeTakeFirstOrThrow();
+  await requireHooks(opts.decisions, "a gate request").created(tx, decision, after, project);
   await addActivity(tx, orgId, item.id, actor, "gate_requested", {
     to: to.key,
     decisionId: decision.id,
     addressee: addressing.addressee,
   });
-  await outboxFor(tx, orgId, "gate.requested", after, {
+  await stageEvent(tx, orgId, "gate.requested", after, {
     actor,
     projectKey: project.key,
     statusCategory: categoryOf(statuses, item.status_key),
@@ -707,7 +708,7 @@ export async function comment(
       `A comment must be at most ${MAX_COMMENT_CHARS} characters.`,
     );
   }
-  return db.transaction().execute(async (tx) => {
+  return mutate(db, async (tx) => {
     const { item, base } = await additionContext(tx, orgId, actor, itemId, opts.guard);
     const row = await tx
       .insertInto("comments")
@@ -715,7 +716,7 @@ export async function comment(
       .returningAll()
       .executeTakeFirstOrThrow();
     await addActivity(tx, orgId, item.id, actor, "commented", { commentId: row.id });
-    await outboxFor(tx, orgId, "item.commented", item, {
+    await stageEvent(tx, orgId, "item.commented", item, {
       ...base,
       dedupeKey: `item.commented-${row.id}`,
       detail: { comment: body },
@@ -735,7 +736,7 @@ export async function link(
   if (input.fromId === input.toId) {
     throw new CollabError("invalid_input", "An item cannot be linked to itself.");
   }
-  await db.transaction().execute(async (tx) => {
+  await mutate(db, async (tx) => {
     const { item: from, base } = await additionContext(tx, orgId, actor, input.fromId, opts.guard);
     const to = await loadItem(tx, orgId, input.toId);
     if (!(await canSee(tx, orgId, actor.accountId, to.project_id))) {
@@ -752,7 +753,7 @@ export async function link(
       to: to.id,
       kind: input.kind,
     });
-    await outboxFor(tx, orgId, "item.updated", from, {
+    await stageEvent(tx, orgId, "item.updated", from, {
       ...base,
       changedFields: ["links"],
       dedupeKey: `item.updated-link-${activityId}`,
@@ -774,7 +775,7 @@ export async function attachArtifact(
 ): Promise<Artifact> {
   if (!input.name.trim()) throw new CollabError("invalid_input", "The artifact needs a name.");
   checkArtifactUrl(input.url);
-  return db.transaction().execute(async (tx) => {
+  return mutate(db, async (tx) => {
     // The item lock (additionContext) also gives concurrent attachments of one name distinct
     // versions; the item's own version stays.
     const { item, base } = await additionContext(tx, orgId, actor, itemId, opts.guard);
@@ -803,7 +804,7 @@ export async function attachArtifact(
       name: row.name,
       version: row.version,
     });
-    await outboxFor(tx, orgId, "item.updated", item, {
+    await stageEvent(tx, orgId, "item.updated", item, {
       ...base,
       changedFields: ["artifacts"],
       dedupeKey: `item.updated-artifact-${row.id}`,

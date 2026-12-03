@@ -1,23 +1,13 @@
-import { type ExtensionContext, InboxError } from "@capybara-hq/plugin-sdk";
-import { sql } from "kysely";
+import { createHash } from "node:crypto";
+import type { InboxPost } from "@capybara-hq/plugin-sdk";
 import { PROJECTS } from "./constants.js";
-import { isWatcherActivity, isWatching } from "./domain/internal.js";
-import { itemKey } from "./events/outbox.js";
-import { collabDb } from "./store/db.js";
+import { isWatcherActivity, watcherIds } from "./domain/internal.js";
+import { itemKey } from "./events/effects.js";
+import { type CollabDb, effectsOf } from "./store/db.js";
 import type { Actor } from "./store/types.js";
-
-/** What the notices use of `ctx`. */
-export type NotifyCtx = Pick<ExtensionContext, "db" | "log" | "inbox" | "agents">;
 
 /** The inbox action that takes the agent off an item (`projects` component). */
 export const STOP_AGENT_ACTION = "inbox.stop-agent";
-
-/**
- * Activity kinds that may owe a notice: an assignment, an unresolved handoff, and a creation
- * that gave the item a responsible person (`detail.to`).
- */
-// capybara:allow-module-state read-only constant
-const OWING_KINDS = ["assigned", "handoff_unresolved", "created"] as const;
 
 // capybara:allow-module-state read-only constant
 const WATCHER_COPY = {
@@ -69,13 +59,14 @@ function itemLink(key: string): string {
  * that stops the agent. Skipped when they assigned it themselves (in person or through their own
  * agent).
  */
-export async function notifyAssigned(
-  ctx: NotifyCtx,
+async function stageAssignment(
+  tx: CollabDb,
   orgId: string,
   item: NoticeItem,
   byActor: Actor,
 ): Promise<void> {
   if (byActor.accountId === item.responsibleAccountId) return;
+  const { ctx } = effectsOf(tx);
   let agentName: string | undefined;
   if (item.executingAgentId) {
     try {
@@ -88,7 +79,8 @@ export async function notifyAssigned(
   const payload: StopPayload | undefined = item.executingAgentId
     ? { itemId: item.id, agentId: item.executingAgentId }
     : undefined;
-  await ctx.inbox.post({
+  const dedupeKey = `collab.assigned-${item.id}-${item.assignmentId}`;
+  await stageInboxPost(tx, {
     orgId,
     accountId: item.responsibleAccountId,
     kind: "collab.assigned",
@@ -114,13 +106,13 @@ export async function notifyAssigned(
           },
         ]
       : [],
-    dedupeKey: `collab.assigned-${item.id}-${item.assignmentId}`,
+    dedupeKey,
   });
 }
 
 /** Asks the project owner to pick who gets an item whose default assignment matched no one or several. */
-async function notifyHandoffUnresolved(
-  ctx: NotifyCtx,
+async function stageHandoff(
+  tx: CollabDb,
   orgId: string,
   row: { activityId: string; itemId: string; key: string; title: string; ownerAccountId: string },
   detail: { status?: string; functionLabel?: string },
@@ -132,7 +124,8 @@ async function notifyHandoffUnresolved(
       }
     : { zh: "配置的成员已不在项目中", en: "The configured member is no longer in the project" };
   const status = detail.status ?? "?";
-  await ctx.inbox.post({
+  const dedupeKey = `collab.handoff-${row.itemId}-${row.activityId}`;
+  await stageInboxPost(tx, {
     orgId,
     accountId: row.ownerAccountId,
     kind: "collab.handoff",
@@ -146,7 +139,25 @@ async function notifyHandoffUnresolved(
       en: `${who.en}, so ${row.key} kept its assignment when it entered "${status}". Assign it on the item page.`,
     },
     link: itemLink(row.key),
-    dedupeKey: `collab.handoff-${row.itemId}-${row.activityId}`,
+    dedupeKey,
+  });
+}
+
+/** Stable per recipient and intent, including when account IDs reach their maximum length. */
+export function inboxEffectKey(accountId: string, postKey: string): string {
+  return createHash("sha256")
+    .update(JSON.stringify([accountId, postKey]))
+    .digest("hex");
+}
+
+export async function stageInboxPost(
+  db: CollabDb,
+  post: InboxPost & { dedupeKey: string },
+): Promise<void> {
+  const { ctx, tx } = effectsOf(db);
+  await ctx.inbox.post(post, {
+    tx,
+    idempotencyKey: inboxEffectKey(post.accountId, post.dedupeKey),
   });
 }
 
@@ -155,241 +166,75 @@ interface Pair {
   agentId: string | null;
 }
 
-/** Which unnotified entries a pass takes: those of a write (`since`), or older ones (`olderThan`). */
-type NoticeWindow = { since: Date } | { olderThan: "sweep" };
+/** Stage notices against the same snapshot that records the activity. */
+export async function stageActivityNotices(
+  tx: CollabDb,
+  orgId: string,
+  itemId: string,
+  activityId: string,
+  actor: Actor,
+  kind: string,
+  detail: Record<string, unknown>,
+): Promise<void> {
+  const watcherActivity = isWatcherActivity(kind);
+  const recipients = watcherActivity
+    ? (await watcherIds(tx, orgId, itemId)).filter((accountId) => accountId !== actor.accountId)
+    : [];
+  const from = detail.from as Pair | undefined;
+  const to = detail.to as Pair | undefined;
+  const assignment =
+    (kind === "created" || kind === "assigned") &&
+    to?.accountId &&
+    (from?.accountId !== to.accountId || (to.agentId && from?.agentId !== to.agentId));
+  if (recipients.length === 0 && kind !== "handoff_unresolved" && !assignment) return;
 
-/** A notice not posted within a day is given up (marked without posting). */
-const NOTICE_MAX_AGE = sql<Date>`now() - interval '1 day'`;
-/** The drain's sweep leaves an entry this long to its write's own request path. */
-const SWEEP_AFTER = sql<Date>`now() - interval '1 minute'`;
-const NOTICE_BATCH = 200;
-
-/**
- * Posts the notices owed by unnotified `assigned` / `handoff_unresolved` / `created` entries in `window`,
- * marking each once it is decided (posted, or not owed). Per item only the assignment that is
- * still current is announced, and only when it gave the item to a new person or a new agent
- * (taking the agent off tells nobody). Intent first: the entry is written in the assignment's
- * transaction, so a notice that fails or is cut off by a crash stays owed and the org's drain job
- * (`sweepNotices`) posts it. Inbox dedupe keeps a repeated post to one notice.
- */
-interface NoticePass {
-  failed: number;
-  full: boolean;
-}
-
-async function postOwed(ctx: NotifyCtx, orgId: string, window: NoticeWindow): Promise<NoticePass> {
-  const db = collabDb(ctx.db);
-  let query = db
-    .selectFrom("activity as a")
-    .innerJoin("items as i", (j) =>
-      j.onRef("i.id", "=", "a.item_id").onRef("i.org_id", "=", "a.org_id"),
-    )
+  const row = await tx
+    .selectFrom("items as i")
     .innerJoin("projects as p", (j) =>
       j.onRef("p.id", "=", "i.project_id").onRef("p.org_id", "=", "i.org_id"),
     )
-    .select([
-      "a.id as activityId",
-      "a.kind",
-      "a.actor",
-      "a.detail",
-      "a.watcher_recipients",
-      "i.id as itemId",
-      "i.number",
-      "i.title",
-      "i.responsible_account_id",
-      "i.executing_agent_id",
-      "p.key as projectKey",
-      "p.owner_account_id",
-    ])
-    .where("a.org_id", "=", orgId)
-    .where((eb) =>
-      eb.or([eb("a.kind", "in", OWING_KINDS), eb("a.watcher_recipients", "is not", null)]),
-    )
-    .where("a.notified_at", "is", null);
-  query =
-    "since" in window
-      ? query.where("a.created_at", ">=", window.since)
-      : query.where("a.created_at", "<", SWEEP_AFTER).where("a.created_at", ">=", NOTICE_MAX_AGE);
-  const rows = await query.orderBy("a.created_at").limit(NOTICE_BATCH).execute();
-  const announced = new Set<string>();
-  let failed = 0;
-  for (const row of rows) {
-    try {
-      await postOne(ctx, orgId, row, announced);
-    } catch (err) {
-      failed++;
-      ctx.log.warn("collab could not post a notice; the drain job retries it", {
-        orgId,
-        activityId: row.activityId,
-        err,
-      });
-      continue;
-    }
-    await db
-      .updateTable("activity")
-      .set({ notified_at: sql`now()` })
-      .where("org_id", "=", orgId)
-      .where("id", "=", row.activityId)
-      .where("notified_at", "is", null)
-      .execute();
-  }
-  return { failed, full: rows.length === NOTICE_BATCH };
-}
-
-interface OwedRow {
-  activityId: string;
-  kind: string;
-  actor: unknown;
-  detail: unknown;
-  watcher_recipients: string[] | null;
-  itemId: string;
-  number: number;
-  title: string;
-  responsible_account_id: string | null;
-  executing_agent_id: string | null;
-  projectKey: string;
-  owner_account_id: string;
-}
-
-/** Posts the notice one entry owes, if any (`announced`: items already announced in this pass). */
-async function postOne(
-  ctx: NotifyCtx,
-  orgId: string,
-  row: OwedRow,
-  announced: Set<string>,
-): Promise<void> {
+    .select(["i.number", "i.title", "p.key as projectKey", "p.owner_account_id"])
+    .where("i.org_id", "=", orgId)
+    .where("i.id", "=", itemId)
+    .executeTakeFirstOrThrow();
   const key = itemKey(row.projectKey, row.number);
-  if (isWatcherActivity(row.kind) && row.watcher_recipients !== null) {
-    const db = collabDb(ctx.db);
-    const failures: unknown[] = [];
-    for (const accountId of row.watcher_recipients) {
-      try {
-        const pending = await db
-          .selectFrom("activity")
-          .select("id")
-          .where("org_id", "=", orgId)
-          .where("id", "=", row.activityId)
-          .where(sql<boolean>`${accountId} = ANY(watcher_recipients)`)
-          .executeTakeFirst();
-        if (!pending) continue;
-        if (await isWatching(db, orgId, row.itemId, accountId)) {
-          try {
-            await ctx.inbox.post({
-              orgId,
-              accountId,
-              kind: "collab.watched",
-              title: both(
-                `关注的事项 ${key}：${row.title}`,
-                `Item you follow ${key}: ${row.title}`,
-                TITLE_MAX,
-              ),
-              body: WATCHER_COPY[row.kind],
-              link: itemLink(key),
-              dedupeKey: `collab.watched-${row.activityId}`,
-            });
-          } catch (err) {
-            // The kernel also checks org membership. An invalid item is a permanent refusal.
-            if (!(err instanceof InboxError) || err.code !== "invalid_item") throw err;
-            ctx.log.warn("collab watcher notice refused", {
-              orgId,
-              activityId: row.activityId,
-              err,
-            });
-          }
-        }
-        // A later retry only visits recipients this pass did not settle.
-        await db
-          .updateTable("activity")
-          .set({
-            watcher_recipients: sql<string[]>`array_remove(watcher_recipients, ${accountId})`,
-          })
-          .where("org_id", "=", orgId)
-          .where("id", "=", row.activityId)
-          .execute();
-      } catch (err) {
-        failures.push(err);
-      }
+
+  if (watcherActivity) {
+    for (const accountId of recipients) {
+      await stageInboxPost(tx, {
+        orgId,
+        accountId,
+        kind: "collab.watched",
+        title: both(
+          `关注的事项 ${key}：${row.title}`,
+          `Item you follow ${key}: ${row.title}`,
+          TITLE_MAX,
+        ),
+        body: WATCHER_COPY[kind],
+        link: itemLink(key),
+        dedupeKey: `collab.watched-${activityId}`,
+      });
     }
-    if (failures.length > 0) throw new AggregateError(failures, "Could not post watcher notices.");
-    return;
-  }
-  if (row.kind === "handoff_unresolved") {
-    await notifyHandoffUnresolved(
-      ctx,
+  } else if (kind === "handoff_unresolved") {
+    await stageHandoff(
+      tx,
+      orgId,
+      { activityId, itemId, key, title: row.title, ownerAccountId: row.owner_account_id },
+      detail,
+    );
+  } else if (assignment && to?.accountId) {
+    await stageAssignment(
+      tx,
       orgId,
       {
-        activityId: row.activityId,
-        itemId: row.itemId,
+        id: itemId,
         key,
         title: row.title,
-        ownerAccountId: row.owner_account_id,
+        responsibleAccountId: to.accountId,
+        executingAgentId: to.agentId,
+        assignmentId: activityId,
       },
-      row.detail as { status?: string; functionLabel?: string },
+      actor,
     );
-    return;
   }
-  // A creation with an initial responsible person reads as an assignment from nobody.
-  const { from, to } =
-    row.kind === "created"
-      ? {
-          from: { accountId: null, agentId: null },
-          to: (row.detail as { to?: Pair }).to ?? { accountId: null, agentId: null },
-        }
-      : (row.detail as { from: Pair; to: Pair });
-  if (announced.has(row.itemId) || !to.accountId) return;
-  if (to.accountId !== row.responsible_account_id || to.agentId !== row.executing_agent_id) return;
-  const newPerson = from.accountId !== to.accountId;
-  const newAgent = to.agentId !== null && from.agentId !== to.agentId;
-  if (!newPerson && !newAgent) return;
-  announced.add(row.itemId);
-  await notifyAssigned(
-    ctx,
-    orgId,
-    {
-      id: row.itemId,
-      key,
-      title: row.title,
-      responsibleAccountId: to.accountId,
-      executingAgentId: to.agentId,
-      assignmentId: row.activityId,
-    },
-    row.actor as Actor,
-  );
-}
-
-/** The request path: posts the notices of the entries recorded since `since` (its own write's). */
-export async function notifyRecordedSince(
-  ctx: NotifyCtx,
-  orgId: string,
-  since: Date,
-): Promise<void> {
-  await postOwed(ctx, orgId, { since });
-}
-
-/**
- * The drain job's pass: gives up notices owed for more than a day, then posts the ones still owed
- * after a minute (their request path failed or never ran).
- */
-export async function sweepNotices(ctx: NotifyCtx, orgId: string): Promise<NoticePass> {
-  const db = collabDb(ctx.db);
-  await db
-    .updateTable("activity")
-    .set({ notified_at: sql`now()` })
-    .where("org_id", "=", orgId)
-    .where(
-      "id",
-      "in",
-      db
-        .selectFrom("activity")
-        .select("id")
-        .where("org_id", "=", orgId)
-        .where((eb) =>
-          eb.or([eb("kind", "in", OWING_KINDS), eb("watcher_recipients", "is not", null)]),
-        )
-        .where("notified_at", "is", null)
-        .where("created_at", "<", NOTICE_MAX_AGE)
-        .limit(500),
-    )
-    .execute();
-  return postOwed(ctx, orgId, { olderThan: "sweep" });
 }

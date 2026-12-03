@@ -87,7 +87,8 @@ Package names are always `@capybara-hq/plugin-<name>`; `repository.url` is
   [writing-object-store-providers](.agents/skills/writing-object-store-providers/SKILL.md); reference
   `plugins/object-store-s3`.
 - Migrations (`plugins/<name>/migrations/NNNN_<snake_desc>.sql`, schema `plugin_<name>`,
-  `IF [NOT] EXISTS`, expand-only, applied files immutable):
+  `IF [NOT] EXISTS`, applied files immutable): expand during version overlap, then contract in a
+  later reviewed release after all old readers, writers and workers have drained.
   [writing-migrations](.agents/skills/writing-migrations/SKILL.md).
 - Language: English for docs, code comments, identifiers and commit messages. Older comments and
   test titles are partly Chinese; when you touch a file, write new comments in English and translate

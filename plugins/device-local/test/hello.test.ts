@@ -156,7 +156,7 @@ function setup() {
     return isSandboxGoneError(e);
   };
   /** The connection hellos, frames and closes arrive on (the kernel's machine and connection). */
-  const conn = { machineId: "machine-1", connectionId: "connection-1" };
+  const conn = { orgId: ORG, machineId: "machine-1", connectionId: "connection-1" };
   const say = (body: unknown) => handler.onHello(DEVICE, body, signal(), { ...conn });
   const frame = (body: unknown) => handler.onFrame?.(DEVICE, body, { ...conn });
   const close = (reason: "offline" | "replaced" | "revoked" | "deleted") =>
@@ -579,6 +579,7 @@ describe("machine replacement", () => {
     await s.close("offline");
     // a late close of an older machine
     await s.handler.onClose?.(DEVICE, "revoked", {
+      orgId: ORG,
       machineId: "machine-0",
       connectionId: "connection-0",
     });
@@ -594,8 +595,13 @@ describe("machine replacement", () => {
     await s.say(hello(null, { ownerCeiling: ceiling({ sequence: 1 }) }));
     const revision = await s.revision();
     const off = policy(ceiling({ sequence: 2, revision: "owner-2", outsideSandbox: false }));
-    await s.handler.onFrame?.(DEVICE, off, { machineId: "machine-1", connectionId: "old" });
     await s.handler.onFrame?.(DEVICE, off, {
+      orgId: ORG,
+      machineId: "machine-1",
+      connectionId: "old",
+    });
+    await s.handler.onFrame?.(DEVICE, off, {
+      orgId: ORG,
       machineId: "machine-0",
       connectionId: "connection-1",
     });

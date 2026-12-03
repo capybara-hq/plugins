@@ -10,7 +10,6 @@ import { canSee } from "../domain/access.js";
 import type { AgentAllowed } from "../domain/assignment.js";
 import { CollabError } from "../domain/errors.js";
 import type { AdditionGuard } from "../domain/items.js";
-import { notifying } from "../notify.js";
 import type { CollabDb } from "../store/db.js";
 import type { Actor, Item, Project } from "../store/types.js";
 import { toolError } from "./format.js";
@@ -42,19 +41,14 @@ function actorOf(call: ToolCallContext): Actor {
   return { accountId: personOf(call), agentId: call.agentId, conversationId: call.conversationId };
 }
 
-/**
- * Runs a domain write as the call's actor, then emits the events it owes and posts the inbox
- * notices of the assignments it made (`notifying`). The actor carries the
- * kernel's cause handle of this call, so those events keep the call's chain depth and
- * self-trigger check (also when the org's `collab-drain` job emits them later).
- */
+/** Bind the tool call's kernel-issued cause to the events staged by the write. */
 export async function writing<T>(
   deps: ToolDeps,
   call: ToolCallContext,
   write: (actor: Actor) => Promise<T>,
 ): Promise<T> {
   const actor: Actor = { ...actorOf(call), causeHandle: await deps.ctx.triggers.causeOf(call) };
-  return notifying(deps.ctx, call.orgId, () => write(actor));
+  return write(actor);
 }
 
 /** Wraps a handler so domain refusals reach the model as actionable `ToolError`s. */

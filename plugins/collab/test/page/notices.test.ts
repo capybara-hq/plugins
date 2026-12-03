@@ -7,7 +7,6 @@ import type {
 } from "@capybara-hq/plugin-sdk";
 import { sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { sweepNotices } from "../../src/notices.js";
 import "../../src/page/actions.js";
 import type { CollabDb } from "../../src/store/db.js";
 import { registerTools } from "../../src/tools/index.js";
@@ -60,7 +59,6 @@ describe("assignment notices on creation", () => {
       .where("kind", "=", "created")
       .executeTakeFirstOrThrow();
     expect(fake.posts[0]?.dedupeKey).toBe(`collab.assigned-${item.id}-${created.id}`);
-    expect(created.notified_at).not.toBeNull();
     // Self-assigned and unassigned creations owe nothing (decided, never posted).
     await fake.act(org, ENGINEER.accountId, "item.create", {
       projectId: project.id,
@@ -74,37 +72,6 @@ describe("assignment notices on creation", () => {
       title: "Nobody's",
     });
     expect(fake.posts).toHaveLength(1);
-    const owed = await db
-      .selectFrom("activity")
-      .select("id")
-      .where("org_id", "=", org)
-      .where("notified_at", "is", null)
-      .execute();
-    expect(owed).toEqual([]);
-  });
-
-  it("a creation whose request-path notice was lost is posted by the drain's sweep once", async () => {
-    const org = "org-notice-create-sweep";
-    const project = await teamProject(db, org, "NCS");
-    const fake = pageCtx(db, AGENTS);
-    await fake.act(org, OWNER.accountId, "item.create", {
-      projectId: project.id,
-      type: "task",
-      title: "Lost",
-      responsibleAccountId: QA.accountId,
-    });
-    expect(fake.posts).toHaveLength(1);
-    // Simulate the crash: owed again, and old enough for the sweep.
-    await db
-      .updateTable("activity")
-      .set({ notified_at: null, created_at: sql`now() - interval '5 minutes'` })
-      .where("org_id", "=", org)
-      .execute();
-    const again = pageCtx(db, AGENTS);
-    expect(await sweepNotices(again.ctx, org)).toEqual({ failed: 0, full: false });
-    expect(again.posts.map((p) => p.accountId)).toEqual([QA.accountId]);
-    expect(await sweepNotices(again.ctx, org)).toEqual({ failed: 0, full: false });
-    expect(again.posts).toHaveLength(1);
   });
 
   it("creating an item for someone else through the tool tells them", async () => {

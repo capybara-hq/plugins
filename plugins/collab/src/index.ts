@@ -10,7 +10,6 @@ import {
 import { registerDecisionQueue } from "./decisions-queue.js";
 // Registers the inbox.answer UI action (before registerUiActions runs).
 import "./decisions/actions.js";
-import { registerDrainQueue } from "./events/emitter.js";
 import { registerLifecycle } from "./lifecycle.js";
 // Registers the inbox.stop-agent UI action (before registerUiActions runs).
 import "./notify.js";
@@ -30,7 +29,7 @@ import { registerUiActions } from "./ui/actions.js";
 export default defineExtension({
   name: "collab",
   version: "0.1.0-rc.9",
-  sdk: "^0.1.0-rc.89",
+  sdk: "^0.1.0-rc.99",
   provides: [TRIGGER_SOURCE_EXTENSION_POINT],
   ui: [
     {
@@ -75,7 +74,6 @@ export default defineExtension({
   migrations: "../migrations",
   setup(ctx) {
     registerTools(ctx);
-    registerDrainQueue(ctx);
     registerDecisionQueue(ctx);
     registerUiActions(ctx);
     registerQueries(ctx);
