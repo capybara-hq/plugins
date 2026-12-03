@@ -48,9 +48,9 @@ END
 $$;
 ```
 
-## Expand -> contract (two-step column drop)
+## Expand during overlap, contract after drain
 
-Extension migrations are **expand-only** within a release: during a rolling upgrade, old and new versions of the extension run at the same time on different replicas, so you **cannot both stop using a column and drop it in one version**.
+During a rolling upgrade, old and new extension versions run on different replicas. Expand the schema while both versions use it. Ship removal in a later release.
 
 Version N (expand): add the new column, change the code to read and write it; the old column is no longer used but is kept.
 
@@ -59,7 +59,11 @@ Version N (expand): add the new column, change the code to read and write it; th
 ALTER TABLE events ADD COLUMN IF NOT EXISTS label text;
 ```
 
-Version N+1 (contract): after confirming that no running version still reads or writes the old column, drop it.
+A later release (contract): fence all versions that can still read or write the old state. Drain
+or transfer pending jobs and outbox work. Add a SQL guard when pending work can be identified
+from its data, including on direct upgrades that skip the expansion release. Document any
+explicitly discarded work in the destructive exemption. Record the drain and fencing evidence
+in the contract PR before release.
 
 ```sql
 -- 0003_drop_old_name.sql

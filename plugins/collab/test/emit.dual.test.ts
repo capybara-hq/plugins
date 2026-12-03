@@ -130,6 +130,8 @@ describe("collab durable effects (dual replica)", () => {
       WHERE org_id = ${orgId} AND plugin = 'collab' AND kind = 'trigger' AND effect_key = ${key}
     `.execute(outbox);
     expect(receipt.rows).toEqual([{ effect_key: key }]);
-    expect(await outbox.selectFrom("event_outbox").select("id").execute()).toEqual([]);
+    expect(
+      (await sql`SELECT to_regclass('plugin_collab.event_outbox') AS name`.execute(outbox)).rows,
+    ).toEqual([{ name: null }]);
   }, 240_000);
 });
