@@ -81,7 +81,9 @@ describe("plugin manifest", () => {
   it("provides channel@1, declares network and setup check permissions, connection schema validates tokens", () => {
     expect(plugin.name).toBe("slack");
     expect(plugin.provides).toEqual(["channel@1", "identity-source@1", "directory@1"]);
-    expect(plugin.permissions).toEqual({
+    expect(plugin.permissions).toMatchObject({
+      kv: true,
+      fullAccess: { rawEgress: { purpose: { zh: expect.any(String), en: expect.any(String) } } },
       network: ["slack.com", "wss-primary.slack.com", "files.slack.com"],
       setupChecks: ["bot-token", "bot-scopes", "app-token"],
     });
