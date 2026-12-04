@@ -25,7 +25,7 @@ beforeAll(async () => {
 afterAll(() => server.stop());
 
 const provider = (
-  imageModels = ["gpt-image-1-mini"],
+  imageModels = ["gpt-image-2.6-flare"],
   log?: { warn: (msg: string, meta?: Record<string, unknown>) => void },
 ): ModelProvider =>
   createOpenAIProvider({
@@ -46,7 +46,7 @@ const provider = (
   });
 
 const request = (over: Partial<ImageGenerateRequest> = {}): ImageGenerateRequest => ({
-  model: "gpt-image-1-mini",
+  model: "gpt-image-2.6-flare",
   prompt: "a red square",
   size: { width: 1024, height: 1024 },
   n: 1,
@@ -68,15 +68,20 @@ const rejection = async (promise: Promise<unknown>) => {
 
 describe("image models listing", () => {
   it("lists image models with kind and imageGeneration, beside the chat models", async () => {
-    const models = await provider(["gpt-image-1.5", "gpt-image-2"]).listModels();
-    expect(models.map((m) => m.id)).toEqual(["gpt-5.5", "gpt-image-1.5", "gpt-image-2"]);
-    const classic = models.find((m) => m.id === "gpt-image-1.5");
-    expect(classic?.kind).toBe("image_generation");
-    expect(classic?.imageGeneration).toEqual({
+    const models = await provider(["gpt-image-2.6-flare", "gpt-image-2"]).listModels();
+    expect(models.map((m) => m.id)).toEqual(["gpt-5.5", "gpt-image-2.6-flare", "gpt-image-2"]);
+    const flare = models.find((m) => m.id === "gpt-image-2.6-flare");
+    expect(flare?.kind).toBe("image_generation");
+    expect(flare?.imageGeneration).toEqual({
       sizes: [
         { width: 1024, height: 1024 },
         { width: 1536, height: 1024 },
         { width: 1024, height: 1536 },
+        { width: 1920, height: 1920 },
+        { width: 2048, height: 1152 },
+        { width: 1152, height: 2048 },
+        { width: 2560, height: 1440 },
+        { width: 1440, height: 2560 },
       ],
       defaultSize: { width: 1024, height: 1024 },
       maxImages: 10,
@@ -89,21 +94,34 @@ describe("image models listing", () => {
   });
 
   it("declares valid facts for every known model", async () => {
-    const all = await provider(["gpt-image-1.5", "gpt-image-1-mini", "gpt-image-2"]).listModels();
+    const all = await provider([
+      "gpt-image-2",
+      "gpt-image-2.5-sunburst",
+      "gpt-image-2.5-flare",
+      "gpt-image-2.6-sunburst",
+      "gpt-image-2.6-flare",
+    ]).listModels();
     for (const m of all.filter((x) => x.kind === "image_generation")) {
       expect(isValidImageGenerationInfo(m.imageGeneration)).toBe(true);
     }
   });
 
-  it("ignores an image model id the plugin has no facts for, with one warning", async () => {
+  it("ignores retired and unknown image model ids, with one warning", async () => {
     const warn = vi.fn();
-    const p = provider(["gpt-image-1", "gpt-image-2", "gpt-image-0"], { warn });
+    const p = provider(
+      ["gpt-image-1", "gpt-image-1.5", "gpt-image-1-mini", "gpt-image-2.6-flare", "gpt-image-0"],
+      { warn },
+    );
     const ids = (await p.listModels()).map((m) => m.id);
-    expect(ids).toEqual(["gpt-5.5", "gpt-image-2"]);
+    expect(ids).toEqual(["gpt-5.5", "gpt-image-2.6-flare"]);
     expect(warn).toHaveBeenCalledTimes(1);
-    expect(String(warn.mock.calls[0]?.[0])).toMatch(/gpt-image-1, gpt-image-0/);
-    const e = await rejection(call(p, request({ model: "gpt-image-1" })));
-    expect((e as { kind: string }).kind).toBe("invalid_request");
+    expect(String(warn.mock.calls[0]?.[0])).toMatch(
+      /gpt-image-1, gpt-image-1\.5, gpt-image-1-mini, gpt-image-0/,
+    );
+    for (const retired of ["gpt-image-1", "gpt-image-1.5", "gpt-image-1-mini"]) {
+      const e = await rejection(call(p, request({ model: retired })));
+      expect((e as { kind: string }).kind).toBe("invalid_request");
+    }
   });
 
   it("the deployment config accepts a retired image model id", () => {
@@ -113,7 +131,7 @@ describe("image models listing", () => {
       models: [
         { id: "gpt-5.5", contextWindow: 1000, maxOutputTokens: 100, reasoning: true, vision: true },
       ],
-      imageModels: ["gpt-image-1", "gpt-image-2"],
+      imageModels: ["gpt-image-1", "gpt-image-1-mini", "gpt-image-2.6-flare"],
     });
     expect(parsed.success).toBe(true);
   });
@@ -131,8 +149,14 @@ describe("image models listing", () => {
     expect(again?.imageGeneration?.sizes).not.toContainEqual({ width: 16, height: 16 });
   });
 
-  it("gpt-image-2 / 2.5 sizes follow the documented rule (/16, ratio <= 3:1, <= 2560x1440 pixels)", async () => {
-    const ids = ["gpt-image-2", "gpt-image-2.5-sunburst", "gpt-image-2.5-flare"];
+  it("gpt-image-2 / 2.5 / 2.6 sizes follow the documented rule (/16, ratio <= 3:1, <= 2560x1440 pixels)", async () => {
+    const ids = [
+      "gpt-image-2",
+      "gpt-image-2.5-sunburst",
+      "gpt-image-2.5-flare",
+      "gpt-image-2.6-sunburst",
+      "gpt-image-2.6-flare",
+    ];
     for (const m of await provider(ids).listModels()) {
       if (m.kind !== "image_generation") continue;
       for (const s of m.imageGeneration?.sizes ?? []) {
@@ -158,14 +182,14 @@ describe("generate (no references)", () => {
     expect(sent?.path).toBe("/v1/images/generations");
     expect(sent?.headers.authorization).toBe("Bearer sk-fixture");
     expect(sent?.body).toEqual({
-      model: "gpt-image-1-mini",
+      model: "gpt-image-2.6-flare",
       prompt: "a red square",
       n: 2,
       size: "1536x1024",
       output_format: "png",
     });
     expect(res.images).toHaveLength(2);
-    const info = (await provider().listModels()).find((m) => m.id === "gpt-image-1-mini");
+    const info = (await provider().listModels()).find((m) => m.id === "gpt-image-2.6-flare");
     expect(
       validateImageGenerateResult(
         request({ n: 2, size: { width: 1536, height: 1024 } }),
@@ -204,7 +228,7 @@ describe("generate with reference images", () => {
     expect(sent?.headers["content-type"]).toMatch(/^multipart\/form-data/);
     const body = String(sent?.body);
     expect(body.match(/name="image\[\]"/g)).toHaveLength(2);
-    expect(body).toMatch(/name="model"\r\n\r\ngpt-image-1-mini/);
+    expect(body).toMatch(/name="model"\r\n\r\ngpt-image-2\.6-flare/);
     expect(body).toMatch(/name="prompt"\r\n\r\na red square/);
     expect(body).toMatch(/name="size"\r\n\r\n1024x1024/);
     expect(body).toMatch(/name="n"\r\n\r\n1/);

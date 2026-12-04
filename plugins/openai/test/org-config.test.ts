@@ -81,7 +81,7 @@ describe("openai: org-overridable config", () => {
       apiKey: "sk-platform",
       baseUrl: `${server.url}/v1`,
       models: [],
-      imageModels: ["gpt-image-1-mini"],
+      imageModels: ["gpt-image-2.6-flare"],
       netFetch: async (url) => {
         seen.push(String(url));
         const host = new URL(String(url)).hostname;
@@ -95,11 +95,11 @@ describe("openai: org-overridable config", () => {
       apiKey: "sk-org",
       baseUrl: "https://10.0.0.1",
       models: [model("org-model")],
-      imageModels: ["gpt-image-1-mini"],
+      imageModels: ["gpt-image-2.6-flare"],
     };
     const opts = { signal, config, orgId: "org-1" };
     const imageReq = {
-      model: "gpt-image-1-mini",
+      model: "gpt-image-2.6-flare",
       prompt: "a red square",
       size: { width: 1024, height: 1024 },
       n: 1,
@@ -132,10 +132,10 @@ describe("openai: org-overridable config", () => {
       organization: "org_acme",
       models: [model("org-model")],
       reasoningSummary: "off",
-      imageModels: ["gpt-image-1-mini"],
+      imageModels: ["gpt-image-2.6-flare"],
     };
     const listed = await p.listModels({ config, orgId: "org-1" });
-    expect(listed.map((m) => m.id)).toEqual(["org-model", "gpt-image-1-mini"]);
+    expect(listed.map((m) => m.id)).toEqual(["org-model", "gpt-image-2.6-flare"]);
     // reasoningSummary "off": no `thinking` parameter is declared
     expect(listed[0]?.parameters.map((x) => x.key)).toEqual(["effort"]);
 
@@ -149,7 +149,7 @@ describe("openai: org-overridable config", () => {
 
     const img = await p.generateImage?.(
       {
-        model: "gpt-image-1-mini",
+        model: "gpt-image-2.6-flare",
         prompt: "a red square",
         size: { width: 1024, height: 1024 },
         n: 1,

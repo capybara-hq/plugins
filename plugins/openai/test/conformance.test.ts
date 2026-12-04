@@ -52,13 +52,13 @@ describeModelProviderConformance("openai (fixtures)", async () => {
       apiKey: "sk-fixture",
       baseUrl: `${server.url}/v1`,
       models: [gpt("gpt-5.5", { documents: true })],
-      imageModels: ["gpt-image-1-mini"],
+      imageModels: ["gpt-image-2.6-flare"],
     }),
     model: "gpt-5.5",
     expect: {
       thinking: true,
       caching: true,
-      imageGeneration: { model: "gpt-image-1-mini" },
+      imageGeneration: { model: "gpt-image-2.6-flare" },
     },
     teardown: () => server.stop(),
   };

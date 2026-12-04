@@ -8,22 +8,18 @@ import {
 import OpenAI, { toFile } from "openai";
 import { toModelError } from "./errors.js";
 
-// capybara:allow-module-state a read-only table of documented sizes
-const STANDARD_SIZES = [
-  { width: 1024, height: 1024 },
-  { width: 1536, height: 1024 },
-  { width: 1024, height: 1536 },
-];
-
 /**
- * gpt-image-2 and later accept any WxH with both sides divisible by 16, ratio at most 3:1, up to
- * 3840x2160, with anything above 2560x1440 pixels experimental. The contract wants a fixed list, so
- * these are a few sizes that follow that rule and stay at or below 2560x1440 pixels (3,686,400):
- * 1920x1920 is the square of exactly that count; 2048x2048 is above it and left out.
+ * gpt-image-2 and later accept the standard sizes (1024x1024, 1536x1024, 1024x1536) and any WxH
+ * with both sides divisible by 16, ratio at most 3:1, up to 3840x2160, with anything above
+ * 2560x1440 pixels experimental. The contract wants a fixed list, so these are a few sizes that
+ * follow that rule and stay at or below 2560x1440 pixels (3,686,400): 1920x1920 is the square of
+ * exactly that count; 2048x2048 is above it and left out.
  */
 // capybara:allow-module-state a read-only table of documented sizes
 const FLEXIBLE_SIZES = [
-  ...STANDARD_SIZES,
+  { width: 1024, height: 1024 },
+  { width: 1536, height: 1024 },
+  { width: 1024, height: 1536 },
   { width: 1920, height: 1920 },
   { width: 2048, height: 1152 },
   { width: 1152, height: 2048 },
@@ -32,23 +28,24 @@ const FLEXIBLE_SIZES = [
 ];
 
 /**
- * Image models whose facts come from OpenAI's docs (checked 2026-11-18; gpt-image-1 was shut down on
- * 2026-10-23). `/v1/models` carries no capability metadata, so the deployment names the ids it wants
+ * Image models whose facts come from OpenAI's docs (checked 2026-12-05; gpt-image-1 was shut down on
+ * 2026-10-23, gpt-image-1.5 and gpt-image-1-mini on 2026-12-01, and gpt-image-2 is scheduled for
+ * 2027-02-10). `/v1/models` carries no capability metadata, so the deployment names the ids it wants
  * (`imageModels`) and the facts come from this table. n is 1..10 and edits take 1..16 images on every
  * one; output is requested as png.
  */
 // capybara:allow-module-state a read-only table of documented model facts
 const KNOWN_IMAGE_MODELS: Record<string, ModelImageGenerationInfo> = Object.fromEntries(
   [
-    ["gpt-image-1.5", STANDARD_SIZES],
-    ["gpt-image-1-mini", STANDARD_SIZES],
-    ["gpt-image-2", FLEXIBLE_SIZES],
-    ["gpt-image-2.5-sunburst", FLEXIBLE_SIZES],
-    ["gpt-image-2.5-flare", FLEXIBLE_SIZES],
-  ].map(([id, sizes]) => [
-    id as string,
+    "gpt-image-2",
+    "gpt-image-2.5-sunburst",
+    "gpt-image-2.5-flare",
+    "gpt-image-2.6-sunburst",
+    "gpt-image-2.6-flare",
+  ].map((id) => [
+    id,
     {
-      sizes: sizes as typeof STANDARD_SIZES,
+      sizes: FLEXIBLE_SIZES,
       defaultSize: { width: 1024, height: 1024 },
       maxImages: 10,
       maxReferenceImages: 16,
