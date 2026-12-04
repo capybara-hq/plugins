@@ -6,6 +6,11 @@ export const TelegramDeployment = platformOnly(
   z.object({
     apiUrl: ui(z.string().url().default("https://api.telegram.org"), {
       label: { zh: "API 地址", en: "API URL" },
+    }).meta({
+      purpose: {
+        zh: "指定机器人发送消息、上传文件并接收更新的 Telegram Bot API 地址。",
+        en: "Selects the Telegram Bot API endpoint for sending messages, uploading files, and receiving updates.",
+      },
     }),
   }),
 );
