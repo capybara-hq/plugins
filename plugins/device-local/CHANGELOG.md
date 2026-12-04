@@ -1,5 +1,14 @@
 # @capybara-hq/plugin-device-local
 
+## 0.1.0-rc.24
+
+### Patch Changes
+
+- 9e196c8: Backfill and require Device Local binding ownership. Enable and force RLS on connections and
+  bindings after verifying the policy inventory. Deploy the authenticated first-hello release
+  and the owned-binding writer, drain older gateways and workers, and resolve orphan bindings
+  before upgrading to this release.
+
 ## 0.1.0-rc.23
 
 ### Patch Changes
