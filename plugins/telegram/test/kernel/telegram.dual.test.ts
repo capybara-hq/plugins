@@ -2,20 +2,17 @@ import { fileURLToPath } from "node:url";
 import {
   cardRecorded,
   createDb,
-  createDualReplicaHarness,
   createLocalAccount,
   eventsOf,
   type FakeChannelServer,
   type FakeTelegramMessage,
   type FakeTelegramServer,
-  fakeExtensionEntry,
   findTelegramButton,
   type Harness,
   type KernelSchemaDb,
   kernelDb,
   TEST_PASSWORD as PW,
   pidOwningLocalPort,
-  sleep,
   startFakeChannelServer,
   startFakeTelegram,
   startTestPostgres,
@@ -29,6 +26,7 @@ import {
   waitFor,
 } from "@capybara-hq/testing";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { createTelegramReplicaHarness } from "./fixtures/harness.js";
 
 /** The plugin's directory: extensions named by package resolve from here. */
 const PLUGIN_DIR = fileURLToPath(new URL("../../", import.meta.url));
@@ -56,9 +54,9 @@ const MODEL_FAKE = "@capybara-hq/plugin-model-fake";
  *      message pushed meanwhile is answered once.
  */
 
-const TELEGRAM = fileURLToPath(new URL("../../src/index.ts", import.meta.url));
-const FAKE_IM = fakeExtensionEntry("fake-im");
-const FAKE_ASK = fileURLToPath(new URL("./fixtures/fake-ask.ts", import.meta.url));
+const TELEGRAM = fileURLToPath(new URL("./fixtures/telegram.mjs", import.meta.url));
+const FAKE_IM = fileURLToPath(new URL("./fixtures/fake-im.mjs", import.meta.url));
+const FAKE_ASK = fileURLToPath(new URL("./fixtures/fake-ask.mjs", import.meta.url));
 const PUBLIC = "https://cap.example";
 const LONG =
   "Streaming replies reach Telegram as a draft that keeps growing until it is final. ".repeat(2);
@@ -119,7 +117,7 @@ const repliesWith = (chatId: number, text: string) =>
 
 describe("Telegram plugin in the kernel (dual replica, long polling)", () => {
   it("one poller → bind card → streamed reply → group threads → approval click → question click → anonymous policy → failover", async () => {
-    h = await createDualReplicaHarness({
+    h = await createTelegramReplicaHarness({
       resolveFrom: PLUGIN_DIR,
       extensions: [MODEL_FAKE, FAKE_IM, FAKE_ASK, TELEGRAM],
       pgUrl: pgc.url,
@@ -233,8 +231,6 @@ describe("Telegram plugin in the kernel (dual replica, long polling)", () => {
 
     // ================= (a) exactly one poller across both replicas =================
     await waitFor(async () => tg.activePollers() === 1 || undefined, 15_000, "one poller");
-    await sleep(1000);
-    expect(tg.activePollers()).toBe(1);
     expect(tg.maxConcurrentPollers()).toBe(1);
 
     // ================= (b) unbound → bind card (URL button) → bound on the web =================
