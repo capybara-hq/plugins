@@ -16,7 +16,7 @@ import { createTarget } from "./target.js";
 export default defineExtension({
   name: "local-agents",
   version: "0.1.0-rc.1",
-  sdk: "^0.1.0-rc.101",
+  sdk: "^0.1.0-rc.102",
   // the literal: the plugin check reads it to allow ctx.conversations for a target provider
   provides: ["conversation-target@1"],
   ui: [
@@ -32,7 +32,18 @@ export default defineExtension({
   permissions: {
     client: true,
     ui: { components: [PAGE] },
-    deviceAccess: { services: [SERVICE], hostServices: [SERVICE] },
+    deviceAccess: {
+      services: [SERVICE],
+      hostServices: [
+        {
+          value: SERVICE,
+          purpose: {
+            zh: "在本人电脑上沙箱之外运行本地智能体程序，读写其项目文件并执行命令",
+            en: "Runs the local agent programs outside the sandbox on the person's own computer, where they read and write project files and run commands",
+          },
+        },
+      ],
+    },
   },
   migrations: "../migrations",
   setup(ctx) {
