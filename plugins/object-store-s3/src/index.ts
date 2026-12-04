@@ -15,6 +15,7 @@ import { createPresignedPost } from "@aws-sdk/s3-presigned-post";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import {
   defineExtension,
+  type ExtensionNet,
   OBJECT_STORE_EXTENSION_POINT,
   type ObjectHead,
   type ObjectStore,
@@ -24,31 +25,115 @@ import {
   ui,
 } from "@capybara-hq/plugin-sdk";
 import { z } from "zod";
+import { s3RequestHandler } from "./request-handler.js";
 
 /** 部署级配置：一个部署一个桶（键前缀由内核加）。 */
 const DeploymentConfig = platformOnly(
   z.object({
     /** S3 兼容服务的地址（如 MinIO `http://minio:9000`）；不填用 AWS S3 的区域端点。 */
-    endpoint: ui(z.string().url().optional(), { label: { zh: "服务地址", en: "Endpoint" } }),
-    region: ui(z.string().min(1), { label: { zh: "区域", en: "Region" } }),
-    bucket: ui(z.string().min(1), { label: { zh: "存储桶", en: "Bucket" } }),
-    accessKeyId: ui(secret(z.string().min(1)), {
-      label: { zh: "访问密钥 ID", en: "Access key ID" },
-    }),
-    secretAccessKey: ui(secret(z.string().min(1)), {
-      label: { zh: "访问密钥", en: "Secret access key" },
-    }),
+    endpoint: ui(
+      z
+        .string()
+        .url()
+        .optional()
+        .meta({
+          purpose: {
+            zh: "指定平台读写存储桶时连接的 S3 兼容服务地址。",
+            en: "Choose the S3-compatible endpoint the platform connects to for bucket operations.",
+          },
+        }),
+      { label: { zh: "服务地址", en: "Endpoint" } },
+    ),
+    region: ui(
+      z
+        .string()
+        .min(1)
+        .meta({
+          purpose: {
+            zh: "选择平台向 S3 发送请求时使用的区域和签名范围。",
+            en: "Choose the region and signing scope for the platform’s S3 requests.",
+          },
+        }),
+      { label: { zh: "区域", en: "Region" } },
+    ),
+    bucket: ui(
+      z
+        .string()
+        .min(1)
+        .meta({
+          purpose: {
+            zh: "指定保存平台文件的存储桶。",
+            en: "Choose the bucket that stores platform files.",
+          },
+        }),
+      { label: { zh: "存储桶", en: "Bucket" } },
+    ),
+    accessKeyId: ui(
+      secret(
+        z
+          .string()
+          .min(1)
+          .meta({
+            purpose: {
+              zh: "标识负责读写配置存储桶和生成签名链接的存储账号。",
+              en: "Identify the storage credential used for bucket operations and presigned URLs.",
+            },
+          }),
+      ),
+      {
+        label: { zh: "访问密钥 ID", en: "Access key ID" },
+      },
+    ),
+    secretAccessKey: ui(
+      secret(
+        z
+          .string()
+          .min(1)
+          .meta({
+            purpose: {
+              zh: "使用密钥为存储桶请求及临时上传、下载链接签名。",
+              en: "Use the secret key to sign bucket requests and temporary upload and download links.",
+            },
+          }),
+      ),
+      {
+        label: { zh: "访问密钥", en: "Secret access key" },
+      },
+    ),
     /** 路径风格访问（`<endpoint>/<bucket>/<key>`）；MinIO、Ceph 等一般要开。 */
-    forcePathStyle: ui(z.boolean().default(false), {
-      label: { zh: "路径风格访问", en: "Path-style access" },
-    }),
+    forcePathStyle: ui(
+      z
+        .boolean()
+        .default(false)
+        .meta({
+          purpose: {
+            zh: "按存储服务的要求，将桶名放在请求路径或主机名中。",
+            en: "Put the bucket name in the request path or hostname as required by the storage service.",
+          },
+        }),
+      {
+        label: { zh: "路径风格访问", en: "Path-style access" },
+      },
+    ),
     /**
      * 浏览器可达的地址：预签名 URL 用它签名（主机名参与签名，不能事后替换）。
      * 内核经内网地址 `endpoint` 访问存储、浏览器经公网地址直传时填写；不填用 `endpoint`。
      */
-    publicEndpoint: ui(z.string().url().optional(), {
-      label: { zh: "公网地址", en: "Public endpoint" },
-    }),
+    publicEndpoint: ui(
+      z
+        .string()
+        .url()
+        .optional()
+        .meta({
+          purpose: {
+            zh: "为浏览器直传和下载签发用户可以访问的存储链接。",
+            en: "Sign browser upload and download links using the storage endpoint that users can reach.",
+          },
+        }),
+      {
+        label: { zh: "公网地址", en: "Public endpoint" },
+      },
+    ),
   }),
 );
 
@@ -113,13 +198,19 @@ const toNode = (body: ReadableStream<Uint8Array>): Readable =>
   Readable.fromWeb(body as unknown as NodeWebReadableStream<Uint8Array>);
 
 /** 按部署配置构造 S3 兼容的 ObjectStore（插件 setup 与测试共用）。 */
-export function createS3ObjectStore(input: S3StoreConfig): ObjectStore {
+export function createS3ObjectStore(
+  input: S3StoreConfig,
+  net: Pick<ExtensionNet, "fetch">,
+): ObjectStore {
   const cfg = DeploymentConfig.parse(input);
   const credentials = { accessKeyId: cfg.accessKeyId, secretAccessKey: cfg.secretAccessKey };
   const clientFor = (endpoint: string | undefined) =>
     new S3Client({
       region: cfg.region,
       credentials,
+      requestHandler: s3RequestHandler(net),
+      // Fetch streams the request directly and cannot perform a 100-continue handshake.
+      expectContinueHeader: false,
       forcePathStyle: cfg.forcePathStyle,
       ...(endpoint !== undefined && { endpoint }),
       // 只在服务端要求时才算校验和：很多 S3 兼容服务不支持新版默认的 CRC 校验头
@@ -348,10 +439,23 @@ function abortFrom(signal: AbortSignal): AbortController {
 export default defineExtension({
   name: "object-store-s3",
   version: "0.1.0-rc.14",
-  sdk: "^0.1.0-rc.64",
-  provides: [OBJECT_STORE_EXTENSION_POINT],
+  sdk: "^0.1.0-rc.102",
+  // The object store contract currently requires server full access.
+  provides: [
+    {
+      value: OBJECT_STORE_EXTENSION_POINT,
+      purpose: {
+        zh: "用配置的 S3 兼容存储桶保存平台文件，读取和删除对象，并生成短期上传和下载链接。",
+        en: "Store platform files in the configured S3-compatible bucket, read and delete objects, and issue short-lived upload and download links.",
+      },
+    },
+  ],
+  permissions: {},
   config: { deployment: DeploymentConfig },
   setup(ctx) {
-    ctx.provide(OBJECT_STORE_EXTENSION_POINT, createS3ObjectStore(ctx.config as S3StoreConfig));
+    ctx.provide(
+      OBJECT_STORE_EXTENSION_POINT,
+      createS3ObjectStore(ctx.config as S3StoreConfig, ctx.net),
+    );
   },
 });
