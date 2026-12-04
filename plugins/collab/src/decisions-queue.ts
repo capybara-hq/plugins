@@ -1,4 +1,5 @@
 import type { ExtensionContext, InboxAction } from "@capybara-hq/plugin-sdk";
+import { sql } from "kysely";
 import { PROJECTS } from "./constants.js";
 import { type DecisionHooks, readdressOpen } from "./domain/decision-state.js";
 import {
@@ -179,6 +180,16 @@ export const decisionEffects: DecisionHooks = {
 
 /** Timer handlers lock the item and then the decision, just like an answer or reassignment. */
 export async function runDecisionJob(ctx: DecisionsCtx, job: DecisionJob): Promise<void> {
+  const {
+    rows: [scope],
+  } = await sql<{ mismatched: boolean }>`
+    SELECT pg_catalog.current_setting('capybara.rls', true) = 'enforce'
+      AND pg_catalog.current_setting('capybara.org_id', true) IS DISTINCT FROM ${job.orgId}
+      AS mismatched
+  `.execute(ctx.db);
+  if (scope?.mismatched)
+    throw new Error("Collab decision job has missing or mismatched organization scope");
+
   const db = collabDb(ctx.db, ctx);
   const { step } = job;
   if (step === "expire") {
