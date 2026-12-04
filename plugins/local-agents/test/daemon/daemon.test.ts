@@ -364,6 +364,40 @@ describe("daemon: live text, stale answers and lost replies", () => {
     expect(registry.drivers.at(-1)?.sent).toEqual(["first", "second"]);
   });
 
+  it("a start with another message, sent while the first start is in flight, queues behind it", async () => {
+    let open: () => void = () => undefined;
+    registry.startGate = new Promise<void>((r) => {
+      open = r;
+    });
+    const startOf = (text: string, messageId: string) =>
+      rawRequest(d.socketPath, {
+        op: "start",
+        conversationId: "c-race",
+        kind: "claude",
+        cwd: "/work/p",
+        text,
+        messageId,
+      });
+    const first = startOf("first", "c-race-m1");
+    // the same start retried joins it; the next message waits for it
+    const retry = startOf("first", "c-race-m1");
+    const second = startOf("second", "c-race-m2");
+    await new Promise((r) => setTimeout(r, 50));
+    registry.startGate = undefined;
+    open();
+    expect(await Promise.all([first, retry, second])).toEqual([
+      { ok: true },
+      { ok: true },
+      { ok: true },
+    ]);
+    await d.events.next(
+      (b) =>
+        b.conversationId === "c-race" &&
+        (b.events ?? []).some((e) => e.payload.text === "echo: second"),
+    );
+    expect(registry.drivers.at(-1)?.sent).toEqual(["first", "second"]);
+  });
+
   it("deleting a conversation that has no session is no error", async () => {
     expect(await rawRequest(d.socketPath, { op: "delete", conversationId: "c-none" })).toEqual({
       ok: true,

@@ -43,6 +43,8 @@ export class FakeRegistry implements AgentRegistry {
   readonly drivers: FakeDriver[] = [];
   /** The next `start` of a driver throws (once). */
   failNextStart = false;
+  /** Every `start` waits for this before it begins (a slow agent start). */
+  startGate: Promise<void> | undefined;
   private gate: { promise: Promise<void>; open: () => void };
 
   constructor(private readonly opts: { resumable?: boolean } = {}) {
@@ -112,6 +114,7 @@ export class FakeDriver implements Driver {
   ) {}
 
   async start(opts: DriverStartOptions): Promise<void> {
+    if (this.registry.startGate !== undefined) await this.registry.startGate;
     if (this.registry.failNextStart) {
       this.registry.failNextStart = false;
       throw new Error("The fake agent could not start.");

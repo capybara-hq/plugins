@@ -228,14 +228,21 @@ export class SessionManager {
     }
   }
 
-  /** A start in flight, so a duplicate call joins it instead of making a second driver. */
-  private readonly starting = new Map<string, Promise<void>>();
+  /**
+   * A start in flight: a retry of it (same message id) joins it instead of making a second
+   * driver; a start with another message id waits for it, then is that conversation's next
+   * message (or its start, when the one in flight failed).
+   */
+  private readonly starting = new Map<string, { messageId: string; run: Promise<void> }>();
 
   private start(req: Extract<AgentRequest, { op: "start" }>): Promise<void> {
     const joined = this.starting.get(req.conversationId);
-    if (joined !== undefined) return joined;
+    if (joined !== undefined) {
+      if (joined.messageId === req.messageId) return joined.run;
+      return joined.run.catch(() => undefined).then(() => this.start(req));
+    }
     const run = this.startOnce(req).finally(() => this.starting.delete(req.conversationId));
-    this.starting.set(req.conversationId, run);
+    this.starting.set(req.conversationId, { messageId: req.messageId, run });
     return run;
   }
 
