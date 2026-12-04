@@ -81,7 +81,9 @@ describe("device-docker manifest", () => {
     const c = DeploymentConfig.parse({ endpoint: "tcp://sandbox-proxy:2375" });
     expect(c).toEqual({
       endpoint: "tcp://sandbox-proxy:2375",
-      runtime: "runc",
+      // gVisor by default: model code from every org must not share the host kernel; runc is an
+      // explicit opt-out
+      runtime: "runsc",
       network: "capybara-sandbox",
       refuseOpenNetwork: false,
     });
@@ -367,7 +369,7 @@ describe("device report (stub Docker API, no Docker needed)", () => {
     expect(r).toMatchObject({ reset: true, home: null, limits: [] });
     expect(r.description.en).toMatch(/Docker container/);
     expect(r.description.zh).toMatch(/Docker 容器/);
-    expect(r.revision).toBe(`${plugin.version}:runc:none`);
+    expect(r.revision).toBe(`${plugin.version}:runsc:none`);
     // who changes the limits: the super admin's settings and the device's network setting
     expect(r.changeHint).toEqual({
       en: "CPU, memory and disk come from the platform's sandbox limits (a super admin's deployment settings); the network is this device's network setting, within the organization's and the platform's limits. The container is the whole sandbox: nothing runs outside it.",
@@ -383,20 +385,20 @@ describe("device report (stub Docker API, no Docker needed)", () => {
       { label: { en: "CPU", zh: "CPU" }, value: { en: "1.5" } },
       { label: { en: "Memory", zh: "内存" }, value: { en: "2048 MB" } },
     ]);
-    expect(r.revision).toBe(`${plugin.version}:runc:${ID}:1.5-2048--`);
+    expect(r.revision).toBe(`${plugin.version}:runsc:${ID}:1.5-2048--`);
     const sized = createDockerSandbox(
-      providerConfig(DeploymentConfig.parse({ endpoint, volumeDriver: "sized", runtime: "runsc" })),
+      providerConfig(DeploymentConfig.parse({ endpoint, volumeDriver: "sized", runtime: "runc" })),
     );
     const s = await sized.report(ref({ id: ID }), sig());
     expect(s.limits.map((l) => l.value.en)).toEqual(["1.5", "2048 MB", "4096 MB"]);
-    expect(s.revision).toBe(`${plugin.version}:runsc:${ID}:1.5-2048-4096`);
+    expect(s.revision).toBe(`${plugin.version}:runc:${ID}:1.5-2048-4096`);
   });
 
   it("a gone container reports no limits", async () => {
     const sbx = createDockerSandbox(providerConfig(DeploymentConfig.parse({ endpoint })));
     const r = await sbx.report(ref({ id: "cap-device-gone" }), sig());
     expect(r.limits).toEqual([]);
-    expect(r.revision).toBe(`${plugin.version}:runc:cap-device-gone`);
+    expect(r.revision).toBe(`${plugin.version}:runsc:cap-device-gone`);
   });
 
   it("parses volume sizes and formats limit lines", () => {
@@ -406,5 +408,52 @@ describe("device report (stub Docker API, no Docker needed)", () => {
     expect(parseSizeMb(undefined)).toBeNull();
     expect(parseSizeMb("lots")).toBeNull();
     expect(reportLimitLines({ cpu: null, memoryMb: null, diskMb: null })).toEqual([]);
+  });
+});
+
+describe("an unregistered container runtime (stub Docker API, no Docker needed)", () => {
+  const NAME = "cap-device-00000000-0000-4000-8000-000000000003";
+  let server: Server;
+  let endpoint = "";
+  beforeAll(async () => {
+    server = createServer((req, res) => {
+      const path = (req.url ?? "").replace(/^\/v[\d.]+/, "").split("?")[0] ?? "";
+      req.resume();
+      res.setHeader("content-type", "application/json");
+      // the file system's volumes exist, labelled with their role
+      if (req.method === "GET" && path.startsWith("/volumes/")) {
+        const role = path.endsWith("-skills") ? "skills" : "workspace";
+        res.end(JSON.stringify({ Labels: { "dev.capybara.sandbox.role": role } }));
+        return;
+      }
+      // what the Docker daemon answers for a runtime it has not registered
+      if (req.method === "POST" && path === "/containers/create") {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ message: "unknown or invalid runtime name: runsc" }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ message: "No such object" }));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    endpoint = `tcp://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+  afterAll(async () => {
+    await new Promise((r) => server.close(r));
+  });
+
+  it("create names the runtime setting and the runc opt-out", async () => {
+    const sbx = createDockerSandbox(providerConfig(DeploymentConfig.parse({ endpoint })));
+    await expect(
+      sbx.create({
+        fence: FENCE,
+        name: NAME,
+        limits: { ...ALLOWLIST },
+        fileSystem: { id: NAME },
+        signal: AbortSignal.timeout(5000),
+      }),
+    ).rejects.toThrow(
+      /container runtime "runsc" is not registered in the Docker daemon.*extensionConfig\."device-docker"\.runtime to "runc"/s,
+    );
   });
 });

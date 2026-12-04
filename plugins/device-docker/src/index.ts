@@ -44,9 +44,16 @@ export const DeploymentConfig = platformOnly(
           en: "Selects the Docker proxy endpoint the platform uses to manage device sandboxes.",
         },
       }),
-      /** Container runtime: runc (default) or gVisor's runsc (registered in the Docker daemon). */
-      runtime: ui(z.enum(["runc", "runsc"]).default("runc"), {
+      /**
+       * Container runtime: gVisor's runsc (default; it must be registered in the Docker daemon),
+       * or runc as an explicit opt-out, under which every device shares the host kernel.
+       */
+      runtime: ui(z.enum(["runc", "runsc"]).default("runsc"), {
         label: { zh: "容器运行时", en: "Container runtime" },
+        help: {
+          zh: "默认 runsc（gVisor），需先在 Docker 守护进程中注册；runc 让所有设备共用宿主机内核，一个内核漏洞即可跨组织，只在单组织或可信部署中选择。",
+          en: "Default runsc (gVisor), which must be registered in the Docker daemon first. Under runc every device shares the host kernel, so one kernel exploit crosses organizations: choose it only for a single-organization or trusted deployment.",
+        },
       }).meta({
         purpose: {
           zh: "指定 Docker 使用 runc 或 gVisor 来运行设备容器。",

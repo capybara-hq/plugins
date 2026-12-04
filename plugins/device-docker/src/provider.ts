@@ -58,6 +58,19 @@ import {
   serviceStateDir,
 } from "./services.js";
 
+/**
+ * The error when the Docker daemon has not registered the configured runtime: how to register
+ * gVisor, or the explicit runc opt-out and what it costs.
+ */
+export function unregisteredRuntimeMessage(runtime: "runc" | "runsc"): string {
+  return (
+    `device-docker: the container runtime "${runtime}" is not registered in the Docker daemon. ` +
+    "Install gVisor and register runsc in the daemon (https://gvisor.dev/docs/user_guide/install/), " +
+    `or set extensionConfig."device-docker".runtime to "runc" to opt out: under runc every ` +
+    "device shares the host kernel, so one kernel exploit crosses organizations."
+  );
+}
+
 /** The images published with a given device-docker version (the plugins repo's image workflow). */
 export function publishedImages(version: string): { sandbox: string; egress: string } {
   return {
@@ -119,6 +132,7 @@ export interface InstancePlan {
 export interface DockerSandboxConfig {
   /** Docker socket proxy address: `tcp://host:port` or `unix:///path`. */
   endpoint: string;
+  /** The container runtime: gVisor's runsc (the deployment config's default) or runc (opt-out). */
   runtime: "runc" | "runsc";
   /**
    * The shared sandbox network: every egress proxy joins it for its outbound leg. Created as a
@@ -1035,7 +1049,11 @@ export function createDockerSandbox(
     await api.json("POST", "/images/create", { query: { fromImage: image }, signal });
   };
 
-  /** 建容器；镜像不在本地时拉取一次再建。 */
+  /**
+   * Creates a container, pulling its image once when the daemon does not have it. A runtime the
+   * daemon has not registered (runsc, the default, before gVisor is installed) is an error naming
+   * the setting and the runc opt-out.
+   */
   const createContainer = async (
     name: string,
     body: Record<string, unknown>,
@@ -1045,6 +1063,9 @@ export function createDockerSandbox(
     try {
       await go();
     } catch (e) {
+      if (isStatus(e, 400) && /unknown or invalid runtime name/i.test((e as Error).message)) {
+        throw new Error(unregisteredRuntimeMessage(cfg.runtime), { cause: e });
+      }
       if (!(isStatus(e, 404) && /no such image/i.test((e as Error).message))) throw e;
       await pull(String(body.Image), signal);
       await go();

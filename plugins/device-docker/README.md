@@ -1,6 +1,6 @@
 # @capybara-hq/plugin-device-docker
 
-The Docker implementation of the device sandbox (`device-provider@1`), with a runtime of either runc or gVisor's runsc. Each device
+The Docker implementation of the device sandbox (`device-provider@1`), with gVisor's runsc as its runtime (runc only as an explicit opt-out). Each device
 (`cap-device-<device id>`) has a **file system**, its two Docker volumes, which lives until the device is deleted, and an **instance**, the container
 (with its egress proxy and internal network), which is suspended when idle, destroyed after long disuse and recreated on the next use with the same files.
 The plugin **reaches Docker only through the endpoint** (the socket proxy in capybara-hq/core's [`docker/sandbox-proxy`](https://github.com/capybara-hq/core/tree/main/docker/sandbox-proxy)) and does not mount `docker.sock` itself.
@@ -18,7 +18,7 @@ short `device-connection` guide (`guides/connect.md`): name it and create it.
 | Key | Default | Description |
 |---|---|---|
 | `endpoint` | (required) | Socket proxy address: `tcp://sandbox-proxy:2375` or `unix:///path` |
-| `runtime` | `runc` | `runc` or `runsc` (runsc must be registered in the Docker daemon first) |
+| `runtime` | `runsc` | `runsc` (gVisor; it must be registered in the Docker daemon first, see [Isolation and limits](#isolation-and-limits)) or `runc`, an explicit opt-out under which every device shares the host kernel. On a daemon without runsc, `create` fails with an English error naming `extensionConfig."device-docker".runtime` and the runc opt-out |
 | `network` | `capybara-sandbox` | Name of the shared sandbox network every egress proxy joins for its outbound leg; it must start with `cap` (the socket proxy only allows such networks); if it does not exist the plugin creates it as a bridge with `enable_icc=false` (containers cannot reach each other) |
 | `egressProxyImage` | `ghcr.io/capybara-hq/capybara-sandbox-egress:<plugin version>` | Egress proxy image (`egress-proxy/Dockerfile`); set it to use your own build (the offline route below) |
 | `volumeDriver` | (unset, uses local) | Driver for the workspace volume; when set, `DriverOpts.size=<diskMb>M` is passed (at `createFileSystem`) |
@@ -134,6 +134,14 @@ internal network `<name>-net` and the egress proxy's config volume `<name>-egres
 
 ## Isolation and limits
 
+- **Runtime**: devices run under gVisor's `runsc` by default, so model code from every organization talks to gVisor's user-space
+  kernel rather than the host kernel. Register it in the Docker daemon before the first device is made
+  ([install guide](https://gvisor.dev/docs/user_guide/install/): `runsc install` and a daemon restart; `docker info` then lists
+  `runsc` under Runtimes). A daemon without it answers `create` with
+  `unknown or invalid runtime name`, which the plugin turns into an error naming the setting. `runtime: "runc"` is an explicit
+  opt-out for a single-organization or otherwise trusted deployment (and for Docker Desktop, which has no runsc): under runc every
+  device shares the host kernel, so one kernel exploit crosses organizations. The runtime applies to instances created afterwards;
+  an existing instance keeps its runtime until it is recreated.
 - Commands and file operations run as non-root (uid 1000); the container's main processes (`Init`'s tini and `sleep infinity`) run as root
   (`User: 0:0`, with all capabilities dropped too): the sandbox user cannot signal them, and `kill 1`, `pkill sleep` and `kill -9 -1` cannot stop
   the container. Every exec specifies the user explicitly; a manual `docker exec` without `-u` runs as root (with no capabilities).
