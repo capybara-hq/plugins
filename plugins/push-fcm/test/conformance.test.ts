@@ -8,6 +8,7 @@ describePushProviderConformance({
   async make() {
     const fake = await startFakeFcm();
     const provider = makeFcmProvider({
+      fetch,
       config: { serviceAccount: fake.serviceAccount, applicationIds: ["com.example.app"] },
       kv: memoryKv(),
       endpoints: { tokenUrl: fake.tokenUrl, apiBase: fake.apiBase },

@@ -16,7 +16,7 @@ afterEach(async () => {
 });
 
 async function run(config: unknown): Promise<SetupCheckResult> {
-  const check = credentialsCheck({ tokenUrl: fake.tokenUrl, apiBase: fake.apiBase });
+  const check = credentialsCheck(fetch, { tokenUrl: fake.tokenUrl, apiBase: fake.apiBase });
   expect(check.place).toBe("extension-deployment");
   const args: SetupCheckArgs = {
     orgId: null,
@@ -85,7 +85,7 @@ describe("setup check fcm-credentials", () => {
   });
 
   it("unknown when the kernel aborts it", async () => {
-    const check = credentialsCheck({ tokenUrl: fake.tokenUrl, apiBase: fake.apiBase });
+    const check = credentialsCheck(fetch, { tokenUrl: fake.tokenUrl, apiBase: fake.apiBase });
     const ac = new AbortController();
     ac.abort();
     const r = await check.run({

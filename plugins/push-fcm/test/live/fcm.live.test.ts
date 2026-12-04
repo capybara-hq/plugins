@@ -52,7 +52,7 @@ describe.skipIf(!READY)("FCM live", () => {
   });
 
   it("live: the credentials check passes", async () => {
-    const r = await credentialsCheck().run({
+    const r = await credentialsCheck(fetch).run({
       orgId: null,
       config: config(),
       locale: "en",
@@ -64,7 +64,7 @@ describe.skipIf(!READY)("FCM live", () => {
   });
 
   it("live: a push reaches the device and a made-up token is unregistered", async () => {
-    const provider = makeFcmProvider({ config: config(), kv: memoryKv() });
+    const provider = makeFcmProvider({ fetch, config: config(), kv: memoryKv() });
     const regs: PushTarget[] = [
       { id: "real", platform: "android", appId: APP_ID as string, token: TOKEN as string },
       { id: "fake", platform: "android", appId: APP_ID as string, token: "made-up-token" },

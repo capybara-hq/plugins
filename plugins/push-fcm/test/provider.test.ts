@@ -45,6 +45,7 @@ afterEach(async () => {
 
 function provider(serviceAccount = fake.serviceAccount) {
   return makeFcmProvider({
+    fetch,
     config: { serviceAccount, applicationIds: ["com.example.app", "com.example.beta"] },
     kv,
     endpoints: { tokenUrl: fake.tokenUrl, apiBase: fake.apiBase },
