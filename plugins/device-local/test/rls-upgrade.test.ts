@@ -7,100 +7,259 @@ import {
   testMigrationUrl,
 } from "@capybara-hq/testing";
 import { sql } from "kysely";
-import { expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
+
+const migrations = new URL("../migrations/", import.meta.url);
+const migrationFiles = readdirSync(migrations)
+  .filter((file) => file.endsWith(".sql"))
+  .sort();
+
+const RLS_OFF = [
+  { relname: "bindings", relrowsecurity: false, relforcerowsecurity: false },
+  { relname: "connections", relrowsecurity: false, relforcerowsecurity: false },
+];
+
+const RLS_ON = [
+  { relname: "bindings", relrowsecurity: true, relforcerowsecurity: true },
+  { relname: "connections", relrowsecurity: true, relforcerowsecurity: true },
+];
+
+let pg: Awaited<ReturnType<typeof startTestPostgres>>;
+let admin: ReturnType<typeof createDb>;
+let ownerDb: ReturnType<typeof createDb>;
+
+beforeAll(async () => {
+  pg = await startTestPostgres();
+  admin = createDb(pg.url, 1);
+  const { db: configDb } = testKernelConfig(
+    { pg: pg.url, redis: "redis://127.0.0.1:6379" },
+    { db: { url: pg.url, rls: "enforce" }, extensions: [] },
+  );
+  await prepareRlsTestDb(configDb);
+  ownerDb = createDb(await testMigrationUrl(pg.url), 1);
+});
+
+beforeEach(async () => {
+  await sql`DROP SCHEMA IF EXISTS plugin_device_local CASCADE`.execute(admin);
+  await sql`CREATE SCHEMA plugin_device_local AUTHORIZATION capybara_owner`.execute(admin);
+});
+
+afterAll(async () => {
+  await ownerDb?.destroy();
+  await admin?.destroy();
+  await pg?.stop();
+});
+
+async function apply(number: number) {
+  const name = migrationFiles[number - 1];
+  if (!name?.startsWith(String(number).padStart(4, "0"))) {
+    throw new Error(`Missing migration ${number}`);
+  }
+  await ownerDb.transaction().execute(async (tx) => {
+    await sql`SET LOCAL search_path TO plugin_device_local, public`.execute(tx);
+    await sql.raw(readFileSync(new URL(name, migrations), "utf8")).execute(tx);
+  });
+}
+
+async function runOwnerSql(statement: string) {
+  await ownerDb.transaction().execute(async (tx) => {
+    await sql`SET LOCAL search_path TO plugin_device_local, public`.execute(tx);
+    await sql.raw(statement).execute(tx);
+  });
+}
+
+async function rlsFlags() {
+  const { rows } = await sql<{
+    relname: string;
+    relrowsecurity: boolean;
+    relforcerowsecurity: boolean;
+  }>`
+    SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'plugin_device_local'
+      AND c.relname IN ('bindings', 'connections')
+    ORDER BY c.relname
+  `.execute(admin);
+  return rows;
+}
 
 it("backfills binding ownership and refuses orphan and mismatched bindings", async () => {
-  const pg = await startTestPostgres();
-  const admin = createDb(pg.url, 1);
-  let owner: ReturnType<typeof createDb> | undefined;
-  try {
-    const { db: configDb } = testKernelConfig(
-      { pg: pg.url, redis: "redis://127.0.0.1:6379" },
-      { db: { url: pg.url, rls: "enforce" }, extensions: [] },
-    );
-    await prepareRlsTestDb(configDb);
-    await sql`CREATE SCHEMA plugin_device_local AUTHORIZATION capybara_owner`.execute(admin);
-    const ownerDb = createDb(await testMigrationUrl(pg.url), 1);
-    owner = ownerDb;
-    const migrations = new URL("../migrations/", import.meta.url);
-    const files = readdirSync(migrations)
-      .filter((file) => file.endsWith(".sql"))
-      .sort();
-    const apply = async (number: number) => {
-      const name = files[number - 1];
-      if (!name?.startsWith(String(number).padStart(4, "0"))) {
-        throw new Error(`Missing migration ${number}`);
-      }
-      await ownerDb.transaction().execute(async (tx) => {
-        await sql`SET LOCAL search_path TO plugin_device_local, public`.execute(tx);
-        await sql.raw(readFileSync(new URL(name, migrations), "utf8")).execute(tx);
-      });
-    };
-    for (let number = 1; number <= 7; number++) await apply(number);
-    const db = ownerDb.withSchema("plugin_device_local");
-    await db
-      .insertInto("connections")
-      .values(
-        ["normal", "mismatched"].map((device_id) => ({
-          device_id,
-          org_id: "a",
-          machine_id: "m",
-          connection_id: "c",
-          mode: "os",
-          roots: "{}",
-          session_isolation: false,
-          features: [],
-          permission_support: "{}",
-        })),
-      )
-      .execute();
-    const binding = (device_id: string) => ({
-      device_id,
-      instance_id: device_id,
-      generation: "10",
-      binding_id: "binding",
-      status: "awaiting-device",
-    });
-    await db
+  for (let number = 1; number <= 7; number++) await apply(number);
+  const db = ownerDb.withSchema("plugin_device_local");
+  await db
+    .insertInto("connections")
+    .values(
+      ["normal", "mismatched"].map((device_id) => ({
+        device_id,
+        org_id: "a",
+        machine_id: "m",
+        connection_id: "c",
+        mode: "os",
+        roots: "{}",
+        session_isolation: false,
+        features: [],
+        permission_support: "{}",
+      })),
+    )
+    .execute();
+  const binding = (device_id: string) => ({
+    device_id,
+    instance_id: device_id,
+    generation: "10",
+    binding_id: "binding",
+    status: "awaiting-device",
+  });
+  await db
+    .insertInto("bindings")
+    .values([binding("normal"), binding("orphan")])
+    .execute();
+  // Recreate a bad row imported with foreign-key enforcement disabled.
+  await admin.transaction().execute(async (tx) => {
+    await sql`SET LOCAL session_replication_role = replica`.execute(tx);
+    await tx
+      .withSchema("plugin_device_local")
       .insertInto("bindings")
-      .values([binding("normal"), binding("orphan")])
+      .values({ ...binding("mismatched"), org_id: "b" })
       .execute();
-    // Recreate a bad row imported with foreign-key enforcement disabled.
-    await admin.transaction().execute(async (tx) => {
-      await sql`SET LOCAL session_replication_role = replica`.execute(tx);
-      await tx
-        .withSchema("plugin_device_local")
-        .insertInto("bindings")
-        .values({ ...binding("mismatched"), org_id: "b" })
-        .execute();
-    });
+  });
 
-    await expect(apply(8)).rejects.toThrow(/1 orphan bindings.*verified connection/);
-    await db.deleteFrom("bindings").where("device_id", "=", "orphan").execute();
-    await expect(apply(8)).rejects.toThrow(/1 mismatched bindings.*authenticated connection/);
-    expect(
-      await db.selectFrom("bindings").select("org_id").where("device_id", "=", "normal").execute(),
-    ).toEqual([{ org_id: null }]);
-    await db
-      .updateTable("bindings")
-      .set({ org_id: "a" })
-      .where("device_id", "=", "mismatched")
-      .execute();
-    await apply(8);
-    await apply(9);
-    expect(
-      await db
-        .selectFrom("bindings")
-        .select(["device_id", "org_id"])
-        .orderBy("device_id")
-        .execute(),
-    ).toEqual([
-      { device_id: "mismatched", org_id: "a" },
-      { device_id: "normal", org_id: "a" },
-    ]);
-  } finally {
-    await owner?.destroy();
-    await admin.destroy();
-    await pg.stop();
+  await expect(apply(8)).rejects.toThrow(/1 orphan bindings.*verified connection/);
+  await db.deleteFrom("bindings").where("device_id", "=", "orphan").execute();
+  await expect(apply(8)).rejects.toThrow(/1 mismatched bindings.*authenticated connection/);
+  expect(
+    await db.selectFrom("bindings").select("org_id").where("device_id", "=", "normal").execute(),
+  ).toEqual([{ org_id: null }]);
+  await db
+    .updateTable("bindings")
+    .set({ org_id: "a" })
+    .where("device_id", "=", "mismatched")
+    .execute();
+  await apply(8);
+  expect(await rlsFlags()).toEqual(RLS_OFF);
+  await apply(9);
+  expect(await rlsFlags()).toEqual(RLS_ON);
+  expect(
+    await db.selectFrom("bindings").select(["device_id", "org_id"]).orderBy("device_id").execute(),
+  ).toEqual([
+    { device_id: "mismatched", org_id: "a" },
+    { device_id: "normal", org_id: "a" },
+  ]);
+});
+
+it("refuses 0009 RLS activation when the schema, policy, ownership, or nullability drifts", async () => {
+  const policyMessage =
+    /Device Local RLS requires owned, non-null org_id tables with the canonical org_scope policy/;
+  const inventoryMessage =
+    /Device Local RLS table inventory mismatch\. Expected \{bindings,connections\}, got \{bindings,connections,extra_org_table\}/;
+
+  for (let number = 1; number <= 8; number++) await apply(number);
+
+  const cases: Array<{
+    label: string;
+    drift: () => Promise<void>;
+    revert: () => Promise<void>;
+    expected: RegExp;
+  }> = [
+    {
+      label: "non-canonical USING policy expression",
+      drift: () =>
+        runOwnerSql(
+          "DROP POLICY org_scope ON connections; CREATE POLICY org_scope ON connections USING (true) WITH CHECK (rls_admits(org_id))",
+        ),
+      revert: () =>
+        runOwnerSql(
+          "DROP POLICY org_scope ON connections; CREATE POLICY org_scope ON connections USING (rls_admits(org_id)) WITH CHECK (rls_admits(org_id))",
+        ),
+      expected: policyMessage,
+    },
+    {
+      label: "non-canonical WITH CHECK policy expression",
+      drift: () =>
+        runOwnerSql(
+          "DROP POLICY org_scope ON bindings; CREATE POLICY org_scope ON bindings USING (rls_admits(org_id)) WITH CHECK (true)",
+        ),
+      revert: () =>
+        runOwnerSql(
+          "DROP POLICY org_scope ON bindings; CREATE POLICY org_scope ON bindings USING (rls_admits(org_id)) WITH CHECK (rls_admits(org_id))",
+        ),
+      expected: policyMessage,
+    },
+    {
+      label: "non-ALL policy command",
+      drift: () =>
+        runOwnerSql(
+          "DROP POLICY org_scope ON connections; CREATE POLICY org_scope ON connections FOR UPDATE USING (rls_admits(org_id)) WITH CHECK (rls_admits(org_id))",
+        ),
+      revert: () =>
+        runOwnerSql(
+          "DROP POLICY org_scope ON connections; CREATE POLICY org_scope ON connections USING (rls_admits(org_id)) WITH CHECK (rls_admits(org_id))",
+        ),
+      expected: policyMessage,
+    },
+    {
+      label: "restrictive org_scope policy",
+      drift: () =>
+        runOwnerSql(
+          "DROP POLICY org_scope ON connections; CREATE POLICY org_scope ON connections AS RESTRICTIVE USING (rls_admits(org_id)) WITH CHECK (rls_admits(org_id))",
+        ),
+      revert: () =>
+        runOwnerSql(
+          "DROP POLICY org_scope ON connections; CREATE POLICY org_scope ON connections USING (rls_admits(org_id)) WITH CHECK (rls_admits(org_id))",
+        ),
+      expected: policyMessage,
+    },
+    {
+      label: "extra policy",
+      drift: () => runOwnerSql("CREATE POLICY unexpected ON connections USING (true)"),
+      revert: () => runOwnerSql("DROP POLICY IF EXISTS unexpected ON connections"),
+      expected: policyMessage,
+    },
+    {
+      label: "foreign table owner",
+      drift: async () => {
+        // Grant the foreign role to capybara_owner so LOCK TABLE succeeds and 0009's ownership check fires.
+        await sql`CREATE ROLE foreign_device_local_owner`.execute(admin);
+        await sql`GRANT foreign_device_local_owner TO capybara_owner`.execute(admin);
+        await sql`ALTER TABLE plugin_device_local.connections OWNER TO foreign_device_local_owner`.execute(
+          admin,
+        );
+      },
+      revert: async () => {
+        await sql`ALTER TABLE plugin_device_local.connections OWNER TO capybara_owner`.execute(
+          admin,
+        );
+        await sql`REVOKE foreign_device_local_owner FROM capybara_owner`.execute(admin);
+        await sql`DROP ROLE IF EXISTS foreign_device_local_owner`.execute(admin);
+      },
+      expected: policyMessage,
+    },
+    {
+      label: "extra table with org_id",
+      drift: () =>
+        runOwnerSql("CREATE TABLE extra_org_table (id text PRIMARY KEY, org_id text NOT NULL)"),
+      revert: () => runOwnerSql("DROP TABLE IF EXISTS extra_org_table"),
+      expected: inventoryMessage,
+    },
+    {
+      label: "nullable org_id",
+      drift: () => runOwnerSql("ALTER TABLE connections ALTER COLUMN org_id DROP NOT NULL"),
+      revert: () => runOwnerSql("ALTER TABLE connections ALTER COLUMN org_id SET NOT NULL"),
+      expected: policyMessage,
+    },
+  ];
+
+  for (const testCase of cases) {
+    await testCase.drift();
+    try {
+      await expect(apply(9), testCase.label).rejects.toThrow(testCase.expected);
+      expect(await rlsFlags(), testCase.label).toEqual(RLS_OFF);
+    } finally {
+      await testCase.revert();
+    }
   }
+
+  expect(await rlsFlags()).toEqual(RLS_OFF);
+  await apply(9);
+  expect(await rlsFlags()).toEqual(RLS_ON);
 });
