@@ -306,9 +306,20 @@ describe("the PG store (the plugin's migrated schema)", () => {
     ownerCeiling: { ...OWNER_CEILING, sequence, revision: `owner-${sequence}` },
   });
 
+  const seedVia = { machineId: "seed-machine", connectionId: "seed-connection" };
+  const seedConnection = (deviceId: string) =>
+    sql`INSERT INTO plugin_device_local.connections
+      (device_id, org_id, machine_id, connection_id, mode, roots, session_isolation,
+        features, permission_support)
+      VALUES (${deviceId}, 'org-a', ${seedVia.machineId}, ${seedVia.connectionId}, 'os',
+        ${JSON.stringify(ROOTS)}::jsonb, false, '{}', ${JSON.stringify(SUPPORT)}::jsonb)`.execute(
+      raw,
+    );
+
   it("keeps the conditional binding writes, the owner report rule and the org binding", async () => {
     const store = storeOver(pgRows(raw.withSchema("plugin_device_local")));
     expect(await store.binding("pg-dev")).toBeNull();
+    await seedConnection("pg-dev");
     // only one of two creates racing from the same previous generation commits
     const raced = await Promise.all([
       store.commitBinding(binding("100", null), null),
@@ -318,7 +329,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
     const committed = await store.binding("pg-dev");
     expect(committed?.status).toBe("awaiting-device");
     // an answer for another binding id never installs
-    expect(await store.installBinding("pg-dev", "100", "nope", installed("100", 1), null)).toBe(
+    expect(await store.installBinding("pg-dev", "100", "nope", installed("100", 1), seedVia)).toBe(
       false,
     );
     expect(
@@ -327,7 +338,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
         "100",
         String(committed?.bindingId),
         installed("100", 1),
-        null,
+        seedVia,
       ),
     ).toBe(true);
     expect(await store.binding("pg-dev")).toMatchObject({
@@ -424,7 +435,6 @@ describe("the PG store (the plugin's migrated schema)", () => {
     const row = { ...binding("300", null), deviceId: "pg-reach", instanceId: "pg-reach" };
     const h = { id: row.deviceId, generation: row.generation };
     const via = { machineId: "reach-machine", connectionId: "first" };
-    await first.commitBinding(row, null);
     await first.change(h.id, () => ({
       result: undefined,
       connection: {
@@ -444,6 +454,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
         runtimeIdentity: null,
       },
     }));
+    await first.commitBinding(row, null);
     await first.installBinding(h.id, h.generation, row.bindingId, installed(h.generation, 1), via);
     let now = 1_000;
     const gate = createProjectReachGate(first, fakeLog(), () => now);
@@ -563,6 +574,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
 
   it("stores the generation's limits and fence token, refusing a stale update atomically", async () => {
     const store = storeOver(pgRows(raw.withSchema("plugin_device_local")));
+    await seedConnection("pg-dev");
     const wider = {
       ...LIMITS,
       network: { kind: "allowlist" as const, hosts: ["example.com", "example.org"] },
