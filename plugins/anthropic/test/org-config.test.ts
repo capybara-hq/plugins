@@ -137,19 +137,23 @@ describe("anthropic org-overridable config", () => {
     expect(server.requests.at(-1)?.headers["x-api-key"]).toBe("sk-org");
   });
 
-  it("ctx.net scopes only an org's own baseUrl to the org", async () => {
+  it("routes platform and organization endpoints through ctx.net with the call scope", async () => {
     const net = recordingNet();
     const p = setupWith({ config: { apiKey: "sk-platform", baseUrl: server.url }, net });
-    // The platform endpoint uses platform scope even when an org follows it with a trailing slash.
+    await p.listModels();
+    expect(net.calls).toContainEqual({
+      url: `${server.url}/v1/models/claude-haiku-5-5`,
+      orgId: undefined,
+    });
+    // Use a different model so the organization call also reaches the broker.
+    net.calls.length = 0;
     await p.listModels({
       orgId: "org-1",
-      config: { apiKey: "sk-org", baseUrl: `${server.url}/`, models: ["claude-haiku-5-5"] },
+      config: { apiKey: "sk-org", baseUrl: `${server.url}/`, models: ["claude-sonnet-5"] },
     });
-    expect(net.calls).toEqual([
-      { url: `${server.url}/v1/models/claude-haiku-5-5`, orgId: undefined },
-    ]);
+    expect(net.calls).toEqual([{ url: `${server.url}/v1/models/claude-sonnet-5`, orgId: "org-1" }]);
     net.calls.length = 0;
-    // An org's own endpoint uses its org ID.
+    // The organization’s own endpoint uses the same broker.
     const own = server.url.replace("127.0.0.1", "localhost");
     await p.listModels({
       orgId: "org-2",

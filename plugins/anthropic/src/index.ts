@@ -48,16 +48,8 @@ export interface AnthropicProviderOptions {
   models?: string[] | undefined;
   /** Platform-only: a value, or a getter reading `ctx.config` at call time. */
   serverFallbacks: ServerFallbacks | (() => ServerFallbacks);
-  /**
-   * The guarded client an org's own base URL goes through (`ctx.net`), so an org admin cannot point
-   * the provider at an address the platform does not allow for the org. Unit tests inject one.
-   */
+  /** The platform HTTP client for all Anthropic requests. */
   net: Pick<ExtensionNet, "fetch">;
-  /**
-   * The platform's base URL at the time of the call (`ctx.config` read when used); defaults to
-   * `baseUrl`. A per-call base URL equal to it keeps the global `fetch`.
-   */
-  platformBaseUrl?: (() => string | undefined) | undefined;
   /** listModels 跳过取不到的模型时记 warn。 */
   log?: Pick<Logger, "warn"> | undefined;
 }
@@ -162,18 +154,64 @@ function mapModelInfo(m: Anthropic.ModelInfo): ModelInfo {
 
 /** Deployment config. Key, endpoint and models are org-overridable; `serverFallbacks` is not. */
 const DeploymentConfig = z.object({
-  apiKey: ui(secret(z.string().min(1)), { label: { zh: "API 密钥", en: "API key" } }),
-  baseUrl: ui(z.url().default(ANTHROPIC_DEFAULT_BASE_URL), {
-    label: { zh: "接口地址", en: "API URL" },
-  }),
-  models: ui(z.array(z.string().min(1)).default(defaultModels), {
-    label: { zh: "可用模型", en: "Models" },
-  }),
+  apiKey: ui(
+    secret(
+      z
+        .string()
+        .min(1)
+        .meta({
+          purpose: {
+            zh: "使用配置的 Anthropic API 密钥验证模型查询和对话请求。",
+            en: "Authenticate model lookups and conversation requests with the configured Anthropic API key.",
+          },
+        }),
+    ),
+    { label: { zh: "API 密钥", en: "API key" } },
+  ),
+  baseUrl: ui(
+    z
+      .url()
+      .default(ANTHROPIC_DEFAULT_BASE_URL)
+      .meta({
+        purpose: {
+          zh: "指定 Claude 模型查询和对话请求发送到的接口地址。",
+          en: "Choose the API URL that receives Claude model lookups and conversation requests.",
+        },
+      }),
+    {
+      label: { zh: "接口地址", en: "API URL" },
+    },
+  ),
+  models: ui(
+    z
+      .array(z.string().min(1))
+      .default(defaultModels)
+      .meta({
+        purpose: {
+          zh: "指定平台向智能体提供的 Claude 模型。",
+          en: "Choose which Claude models the platform makes available to agents.",
+        },
+      }),
+    {
+      label: { zh: "可用模型", en: "Models" },
+    },
+  ),
   // Platform operational switch: whether requests opt into the server-side fallback beta
   serverFallbacks: platformOnly(
-    ui(z.enum(["default", "off"]).default("default"), {
-      label: { zh: "服务端回退", en: "Server fallbacks" },
-    }),
+    ui(
+      z
+        .enum(["default", "off"])
+        .default("default")
+        .meta({
+          purpose: {
+            zh: "让超级管理员控制是否向 Anthropic 请求服务端回退。",
+            en: "Let a super admin control whether requests opt in to Anthropic’s server-side fallbacks.",
+          },
+        }),
+      {
+        label: { zh: "服务端回退", en: "Server fallbacks" },
+      },
+    ),
   ),
 });
 
@@ -228,8 +266,6 @@ function resolve(defaults: AnthropicProviderOptions, opts: ModelCallOptions | un
   if (apiKey === undefined || apiKey === "") {
     throw new ModelError("auth", "Anthropic: no API key is configured");
   }
-  const platform =
-    (defaults.platformBaseUrl ?? (() => defaults.baseUrl))() ?? ANTHROPIC_DEFAULT_BASE_URL;
   const client = new Anthropic({
     apiKey,
     // Never read ANTHROPIC_AUTH_TOKEN: no bearer token of the host goes to another endpoint
@@ -237,9 +273,8 @@ function resolve(defaults: AnthropicProviderOptions, opts: ModelCallOptions | un
     // Never send host-configured custom headers to any endpoint
     defaultHeaders: blockedEnvHeaders(),
     baseURL: baseUrl,
-    // The platform's endpoint keeps the global fetch; an org's own one goes through ctx.net
-    fetch: configUrlFetch(defaults.net, { url: baseUrl, platform, orgId: opts?.orgId }),
-    // 重试由内核的降级梯子统一处理
+    fetch: configUrlFetch(defaults.net, { url: baseUrl, orgId: opts?.orgId }),
+    // The kernel handles retries through the fallback ladder.
     maxRetries: 0,
   });
   return { client, baseUrl, models };
@@ -326,10 +361,28 @@ export function createAnthropicProvider(opts: AnthropicProviderOptions): ModelPr
 export default defineExtension({
   name: "anthropic",
   version: "0.1.0-rc.14",
-  sdk: "^0.1.0-rc.64",
-  provides: [MODEL_PROVIDER_EXTENSION_POINT_V2],
-  // Default host; the platform's baseUrl is display-only here, an org's own one goes through ctx.net
-  permissions: { network: ["api.anthropic.com"] },
+  sdk: "^0.1.0-rc.102",
+  // The model provider contract currently requires server full access.
+  provides: [
+    {
+      value: MODEL_PROVIDER_EXTENSION_POINT_V2,
+      purpose: {
+        zh: "为智能体提供 Claude 模型，将对话内容和工具结果交给模型，并流式返回回复。",
+        en: "Provide Claude models to agents by sending conversation content and tool results and streaming the replies.",
+      },
+    },
+  ],
+  permissions: {
+    network: [
+      {
+        value: "api.anthropic.com",
+        purpose: {
+          zh: "连接 Anthropic 的默认接口，获取 Claude 模型能力并流式接收回复。",
+          en: "Connect to Anthropic’s default API to look up Claude model capabilities and stream replies.",
+        },
+      },
+    ],
+  },
   config: { deployment: DeploymentConfig },
   setup(ctx) {
     // Lenient: the platform's config may lack the (overridable) key. ctx.config is read when used,
@@ -348,7 +401,6 @@ export default defineExtension({
         models: cfg?.models,
         serverFallbacks: () => platform()?.serverFallbacks ?? "default",
         net: ctx.net,
-        platformBaseUrl: () => platform()?.baseUrl,
         log: ctx.log,
       }),
     );
