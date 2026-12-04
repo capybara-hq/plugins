@@ -58,9 +58,7 @@ describe("device-docker manifest", () => {
       zh: expect.any(String),
       en: expect.any(String),
     });
-    // the kernel checks this range against the installed SDK version; device-provider@1 is the
-    // rc.51 SDK's
-    expect(plugin.sdk).toBe("^0.1.0-rc.64");
+    expect(plugin.sdk).toBe("^0.1.0-rc.102");
   });
 
   it("declares networkAllowlist and ships the device-connection guide in both languages", () => {
