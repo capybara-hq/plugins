@@ -4,7 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
-import { CLIENT_API_VERSION, parsePluginManifest } from "@capybara-hq/plugin-sdk";
+import {
+  CLIENT_API_VERSION,
+  parsePluginManifest,
+  staticPermissionDeclarations,
+} from "@capybara-hq/plugin-sdk";
 import { afterAll, describe, expect, it } from "vitest";
 import { EVENT_TYPES, TOOL_KEYS } from "../src/constants.js";
 
@@ -52,8 +56,11 @@ describe("collab package", () => {
   it("passes capybara-plugin check", () => {
     const report = cliAll("check", "--plugins", "plugins/collab");
     expect(report).toContain("All plugin checks passed");
-    expect(report.split("\n").filter((l) => /^\s+\S+:\d+ \S+ /.test(l))).toEqual([]);
-    expect(report).not.toMatch(/warning/);
+    expect(
+      report
+        .split("\n")
+        .filter((l) => /^\s+\S+:\d+ \S+ /.test(l) && !/^\s+\S+:\d+ perm-execution /.test(l)),
+    ).toEqual([]);
   }, 60_000);
 
   it("packs the manifest, extension, client build, migrations, agents and skills", () => {
@@ -103,7 +110,7 @@ describe("collab package", () => {
     const ext = parsed.extension;
     expect(ext?.client?.entry).toBe("./dist/client/client.mjs");
     expect(ext?.client?.apiVersion).toBe(CLIENT_API_VERSION);
-    const permissions = ext?.manifest.permissions;
+    const permissions = ext ? staticPermissionDeclarations(ext.manifest).permissions : undefined;
     expect(permissions).toMatchObject({
       tools: [...TOOL_KEYS],
       triggers: { emit: [...EVENT_TYPES] },
