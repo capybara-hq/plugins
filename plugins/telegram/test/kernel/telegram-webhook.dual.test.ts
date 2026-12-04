@@ -1,7 +1,6 @@
 import { fileURLToPath } from "node:url";
 import {
   createDb,
-  createDualReplicaHarness,
   createLocalAccount,
   eventsOf,
   type FakeTelegramMessage,
@@ -16,6 +15,7 @@ import {
   waitFor,
 } from "@capybara-hq/testing";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createTelegramReplicaHarness } from "./fixtures/harness.js";
 
 /** The plugin's directory: extensions named by package resolve from here. */
 const PLUGIN_DIR = fileURLToPath(new URL("../../", import.meta.url));
@@ -30,7 +30,7 @@ const MODEL_FAKE = "@capybara-hq/plugin-model-fake";
  * of the same update starts no second run; a wrong secret is refused.
  */
 
-const TELEGRAM = fileURLToPath(new URL("../../src/index.ts", import.meta.url));
+const TELEGRAM = fileURLToPath(new URL("./fixtures/telegram.mjs", import.meta.url));
 const WEBHOOK_SECRET = "dual-telegram-webhook-secret-7c3e";
 const ALICE: TgUser = { id: 7101, first_name: "Alice" };
 
@@ -40,7 +40,7 @@ let raw: ReturnType<typeof createDb>;
 
 beforeAll(async () => {
   tg = await startFakeTelegram();
-  h = await createDualReplicaHarness({
+  h = await createTelegramReplicaHarness({
     resolveFrom: PLUGIN_DIR,
     extensions: [MODEL_FAKE, TELEGRAM],
     roles: [["api", "worker"], ["gateway"]],

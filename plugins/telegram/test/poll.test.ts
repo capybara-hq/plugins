@@ -95,12 +95,29 @@ const failedWith = async (done: Promise<{ ok: boolean; error?: Error }>) => {
 
 describe("long polling", () => {
   it("delivers pushed messages in order and confirms past them", async () => {
-    const c = connect({});
+    const delivered = Promise.withResolvers<void>();
+    const c = connect({
+      async onEvent(event) {
+        if (idOf(event) === "42:2") delivered.resolve();
+      },
+    });
     tg.push(telegramPrivateMessage(user, "one", { messageId: 1 }));
     const last = tg.push(telegramPrivateMessage(user, "two", { messageId: 2 }));
-    await vi.waitFor(() => expect(tg.confirmedOffset()).toBe(last + 1));
-    expect(c.events.map(idOf)).toEqual(["42:1", "42:2"]);
-    c.ac.abort();
+    try {
+      // Start the offset check after delivery so it measures confirmation, not cold connection setup.
+      await Promise.race([
+        delivered.promise,
+        c.done.then((result) => {
+          if (!result.ok) throw result.error;
+          throw new Error("Telegram stopped before delivering the second update");
+        }),
+      ]);
+      await vi.waitFor(() => expect(tg.confirmedOffset()).toBe(last + 1));
+      expect(c.events.map(idOf)).toEqual(["42:1", "42:2"]);
+    } finally {
+      c.ac.abort();
+      await c.done;
+    }
     expect((await c.done).ok).toBe(true);
   });
 
