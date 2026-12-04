@@ -23,7 +23,8 @@
   "files": [
     "dist",
     "ui",
-    "migrations"
+    "migrations",
+    "README.md"
   ],
   "scripts": {
     "build": "tsc -b",

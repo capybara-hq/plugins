@@ -1,5 +1,29 @@
 ---
-"@capybara-hq/plugin-local-agents": minor
+"@capybara-hq/plugin-local-agents": patch
 ---
 
-Add the local-agents plugin: the host service `agents` with its session daemon (sessions per conversation, external event frames within the limits, roll check, conversation-deleted cleanup), the conversation-target provider, and the Local agents page where a person adds Claude Code, Codex and Antigravity per personal device (validated against detect, pending until consent and the outside-sandbox ceiling allow it), sets their defaults and sees their usage windows.
+Add the local-agents plugin: Claude Code, Codex and Antigravity installed on the person's own Mac
+as conversation targets (`conversation-target@1`), run by the host device service `agents`
+(capybara-device 0.1.0-rc.56 or later on macOS, allowed on the machine with
+`capybara-device services allow local-agents.agents -c <device id>`).
+
+- The session daemon keeps one session per conversation and drives each agent's own CLI
+  (`claude` stream-json, `codex app-server`, `agy acp`) in the agent's own permission mode, with
+  free mode in the home directory. Agents are found on the login PATH and never through a shell,
+  and they get no `CAPYBARA_*` variables. Each agent's process tree is ended on stop, with what an
+  exited agent or probe left behind.
+- Events reach the conversation through a durable outbox (an epoch and an id per body, so a
+  resend after a crash is dropped): completed messages split within the limits, tool activity,
+  permission requests (answered by the person, never by the plugin) and turn ends. Partial text
+  is coalesced (at most one live frame every 300 ms per message) and never stored on the way. The
+  daemon is the one writer of the conversation's state. An answer no agent waits for any more is
+  refused and leaves a notice. A start whose reply was lost is taken as the next message, and a
+  restart reports the interrupted turn and resumes idle sessions.
+- The conversation target lists only the agents a person added, from the cache (no call waits
+  for a service start or a probe), keeps every call within 45 s and the kernel's abort, and owes
+  a deleted conversation's removal to the device until it is done.
+- The Local agents page (本地智能体) shows each personal device's agents with version, login and
+  usage windows (weekly and 5-hour, refreshed in the background past 10 minutes or on demand).
+  Adds are checked against what the device reports, and stay pending with the step to take while
+  consent or the outside-sandbox ceiling holds them back. The page also sets each agent's default
+  model, effort and mode.
