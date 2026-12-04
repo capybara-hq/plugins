@@ -8,7 +8,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { AgentKind, UsageReport } from "../daemon/protocol.js";
 import { CALL_BUDGET_MS } from "../src/device-link.js";
 import { createMirror, usageHint } from "../src/mirror.js";
-import { ANSWER_NOT_TAKEN_TITLE, createTarget, OFFLINE_TEXT } from "../src/target.js";
+import { ANSWER_NOT_DELIVERED_TITLE, createTarget, OFFLINE_TEXT } from "../src/target.js";
 import {
   BOX,
   detection,
@@ -436,13 +436,24 @@ describe("bounded calls, one writer of state, owed deletions", () => {
     expect(c.mirrored).toEqual([]);
   });
 
-  it("an answer no agent waits for leaves a notice, never a failed turn or a state", async () => {
+  it("an answer after its request was closed writes nothing: no failed turn, state or notice", async () => {
     await started();
     c.answer(() => ({
       ok: false,
       error: "The agent no longer waits for this answer.",
       code: "request_closed",
     }));
+    await target().answer(answerArgs());
+    expect(c.mirrored).toEqual([]);
+    // any other refusal of an answer (an unknown option) is only logged too
+    c.answer(() => ({ ok: false, error: 'Unknown option "x".' }));
+    await target().answer(answerArgs({ optionId: "x" }));
+    expect(c.mirrored).toEqual([]);
+  });
+
+  it("an answer the device refuses to take leaves a notice, never a failed turn", async () => {
+    await started();
+    c.failEnsure(new DeviceAccessError("host_consent_missing", "allow it"));
     await target().answer(answerArgs());
     expect(c.mirrored).toEqual([
       {
@@ -454,19 +465,14 @@ describe("bounded calls, one writer of state, owed deletions", () => {
             type: "external_activity",
             payload: {
               activityId: "answer-req-1",
-              title: ANSWER_NOT_TAKEN_TITLE,
-              detail: "The agent no longer waits for this answer.",
+              title: ANSWER_NOT_DELIVERED_TITLE,
+              detail: "allow it",
               status: "failed",
             },
           },
         ],
       },
     ]);
-    // any other refusal of an answer (an unknown option) is only logged
-    c.mirrored.length = 0;
-    c.answer(() => ({ ok: false, error: 'Unknown option "x".' }));
-    await target().answer(answerArgs({ optionId: "x" }));
-    expect(c.mirrored).toEqual([]);
   });
 
   it("an answer for an offline device throws for the kernel to deliver again", async () => {

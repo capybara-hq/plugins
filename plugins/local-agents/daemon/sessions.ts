@@ -6,7 +6,11 @@
 import { appendFile, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { ExternalConversationState, ExternalEvent } from "@capybara-hq/plugin-sdk";
+import type {
+  ExternalConversationState,
+  ExternalEvent,
+  ExternalRequestCloseReason,
+} from "@capybara-hq/plugin-sdk";
 import { DeltaCoalescer, type EventEmitter, toExternalEvents } from "./events.js";
 import type { AgentKind, AgentRegistry, AgentRequest, Driver, DriverEvent } from "./protocol.js";
 
@@ -15,6 +19,17 @@ export const MAX_CONVERSATION_ID = 160;
 
 /** The last message ids a session remembers, so a retried call is a no-op. */
 const HANDLED_MAX = 100;
+
+/** Open requests a session keeps at most (a turn rarely has more than one). */
+const OPEN_REQUESTS_MAX = 50;
+
+/** The `external_request_closed` events of `ids`. */
+function closeEvents(ids: string[], reason: ExternalRequestCloseReason): ExternalEvent[] {
+  return ids.map((requestId) => ({
+    type: "external_request_closed",
+    payload: { requestId, reason },
+  }));
+}
 
 export const RESTART_INTERRUPTED_MESSAGE =
   "The local agent service restarted while this turn was running, so the turn was interrupted.";
@@ -39,6 +54,11 @@ export interface SessionMeta {
   running: boolean;
   /** The last message ids handled, newest last. */
   handled: string[];
+  /**
+   * The ids of the requests sent to the conversation and not yet answered or closed (as sent,
+   * after `safeId`): closed with `external_request_closed` once nobody can answer them.
+   */
+  openRequests?: string[];
 }
 
 /**
@@ -200,17 +220,52 @@ export class SessionManager {
     return n === 0 ? undefined : `${n} agent turn${n === 1 ? " is" : "s are"} running`;
   }
 
-  /** After a restart: a turn that was running is over (its process died with the daemon). */
+  /**
+   * After a restart: a turn that was running is over (its process died with the daemon), and the
+   * requests it left open are closed as expired (no process holds them any more).
+   */
   async recover(): Promise<void> {
     for (const meta of await this.store.list()) {
-      if (!meta.running) continue;
+      const open = meta.openRequests ?? [];
+      if (!meta.running && open.length === 0) continue;
+      const wasRunning = meta.running;
       meta.running = false;
+      meta.openRequests = [];
       await this.store.write(meta);
       await this.emitExternal(meta.conversationId, [
-        { type: "external_turn", payload: { state: "failed", error: RESTART_INTERRUPTED_MESSAGE } },
+        ...closeEvents(open, "expired"),
+        ...(wasRunning
+          ? [
+              {
+                type: "external_turn",
+                payload: { state: "failed", error: RESTART_INTERRUPTED_MESSAGE },
+              } as const,
+            ]
+          : []),
       ]);
-      await this.emitState(meta.conversationId, "idle");
+      if (wasRunning) await this.emitState(meta.conversationId, "idle");
     }
+  }
+
+  /**
+   * Closes the session's open requests with `reason` (nobody can answer them any more): the
+   * kernel resolves their inbox items and refuses later answers.
+   */
+  private async closeRequests(
+    live: Live,
+    reason: ExternalRequestCloseReason,
+    open = this.takeOpen(live),
+  ): Promise<void> {
+    if (open.length === 0) return;
+    await this.store.write(live.meta);
+    await this.emitExternal(live.meta.conversationId, closeEvents(open, reason));
+  }
+
+  /** Takes the session's open requests out of its record (they are closed by the caller). */
+  private takeOpen(live: Live): string[] {
+    const open = live.meta.openRequests ?? [];
+    live.meta.openRequests = [];
+    return open;
   }
 
   async handle(req: Extract<AgentRequest, { conversationId: string }>): Promise<void> {
@@ -318,6 +373,8 @@ export class SessionManager {
       live.meta.running = true;
       live.turns += 1;
       await this.store.write(live.meta);
+      // an interrupt ends the running turn: what it asked is answered by the new message
+      if (req.interrupt) await this.closeRequests(live, "superseded");
       await this.emitState(live.meta.conversationId, "running");
       try {
         await live.driver.send(req.text, req.interrupt);
@@ -344,6 +401,11 @@ export class SessionManager {
     await this.exclusive(live, async () => {
       if (live.deleted) throw requestClosed();
       if (!(await live.driver.answer(req.requestId, req.optionId))) throw requestClosed();
+      const open = live.meta.openRequests ?? [];
+      if (open.includes(req.requestId)) {
+        live.meta.openRequests = open.filter((id) => id !== req.requestId);
+        await this.store.write(live.meta);
+      }
       await this.emitState(live.meta.conversationId, "running");
     });
   }
@@ -354,9 +416,12 @@ export class SessionManager {
       if ((await this.store.read(conversationId)) === undefined) throw new Error(NOT_FOUND_MESSAGE);
       return; // stored but not running: nothing to stop
     }
+    // taken before the driver stops: a turn end it may still report closes nothing as expired
+    const open = this.takeOpen(live);
     await live.driver.stop();
     this.deltas.drop(conversationId);
     await this.exclusive(live, async () => {
+      await this.closeRequests(live, "cancelled", open);
       if (!live.meta.running) return;
       // a stopped driver reports nothing more: the turns are over once it is stopped
       live.turns = 1;
@@ -453,10 +518,20 @@ export class SessionManager {
         case "turn":
           await this.endTurn(live, e);
           return;
-        case "request":
-          await this.emitExternal(live.meta.conversationId, toExternalEvents(e));
+        case "request": {
+          const events = toExternalEvents(e);
+          const ids = events.flatMap((x) =>
+            x.type === "external_request" ? [x.payload.requestId] : [],
+          );
+          const open = live.meta.openRequests ?? [];
+          live.meta.openRequests = [...open.filter((id) => !ids.includes(id)), ...ids].slice(
+            -OPEN_REQUESTS_MAX,
+          );
+          await this.store.write(live.meta);
+          await this.emitExternal(live.meta.conversationId, events);
           await this.emitState(live.meta.conversationId, "waiting");
           return;
+        }
         default:
           await this.emitExternal(live.meta.conversationId, toExternalEvents(e));
       }
@@ -465,6 +540,8 @@ export class SessionManager {
 
   private async endTurn(live: Live, e: Extract<DriverEvent, { type: "turn" }>): Promise<void> {
     this.deltas.drop(live.meta.conversationId);
+    // a request lives only in its turn: one still open when the turn ends can never be answered
+    await this.closeRequests(live, "expired");
     await this.emitExternal(live.meta.conversationId, toExternalEvents(e));
     live.turns = Math.max(0, live.turns - 1);
     // another turn asked for meanwhile still runs

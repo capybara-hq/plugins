@@ -51,8 +51,8 @@ import type {
 
 export const OFFLINE_TEXT = "The device is offline.";
 
-/** The title of the notice an answer that reached no waiting agent leaves in the conversation. */
-export const ANSWER_NOT_TAKEN_TITLE = "The agent no longer waits for this answer";
+/** The title of the notice an answer the device could not be reached with leaves. */
+export const ANSWER_NOT_DELIVERED_TITLE = "Your answer did not reach the agent";
 
 /** The targets in the order the page lists them, with their labels. */
 // capybara:allow-module-state read-only list of the targets, never written
@@ -195,10 +195,10 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
   };
 
   /**
-   * A notice in the conversation for an answer the agent never took: an activity, never a failed
-   * turn (the agent's turn, if any, is not the answer's to end).
+   * A notice in the conversation for an answer the device refused to take (consent, the host
+   * gate): an activity, never a failed turn (the agent's turn is not the answer's to end).
    */
-  const answerNotTaken = async (
+  const answerNotDelivered = async (
     a: { orgId: string; conversationId: string; requestId: string },
     detail: string,
   ) => {
@@ -210,7 +210,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
           type: "external_activity",
           payload: {
             activityId: `answer-${a.requestId}`.slice(0, 128),
-            title: ANSWER_NOT_TAKEN_TITLE,
+            title: ANSWER_NOT_DELIVERED_TITLE,
             detail,
             status: "failed",
           },
@@ -440,9 +440,11 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     },
 
     /**
-     * Relays the person's answer. It never ends a turn: an answer that reaches no waiting agent
-     * (the turn was stopped or is over) leaves a notice, and a device that is offline throws, so
-     * the kernel delivers the answer again once it is back (the agent still waits there).
+     * Relays the person's answer. It never ends a turn or writes a state. The daemon closes a
+     * request nobody can answer any more (`external_request_closed`, so the kernel refuses later
+     * answers); an answer that crossed that close is refused by the daemon and only logged. A
+     * device that is offline throws, so the kernel delivers the answer again once it is back (the
+     * agent still waits there); one that refuses the service leaves a notice.
      */
     async answer(a) {
       const b = budgetOf(a);
@@ -456,7 +458,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
           conversationId: a.conversationId,
           error: blocked.why,
         });
-        return answerNotTaken(a, blocked.why);
+        return answerNotDelivered(a, blocked.why);
       }
       const reply = await ask(
         a,
@@ -471,12 +473,11 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       );
       b.signal.throwIfAborted();
       if (reply.ok) return;
-      log.warn("local-agents: the device did not take an answer", {
-        orgId: a.orgId,
-        conversationId: a.conversationId,
-        error: reply.error,
-      });
-      if (reply.code === "request_closed") await answerNotTaken(a, reply.error);
+      // a request closed meanwhile (its close is on its way to the kernel): nothing to do
+      const fields = { orgId: a.orgId, conversationId: a.conversationId, error: reply.error };
+      if (reply.code === "request_closed")
+        log.info("local-agents: an answer came after its request was closed", fields);
+      else log.warn("local-agents: the device did not take an answer", fields);
     },
 
     async stop(a) {

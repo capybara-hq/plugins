@@ -64,8 +64,8 @@ const stepAllow = (deviceId: string): Step => ({
 /** The device program is too old for host services, or the machine is not a Mac. */
 const STEP_UPDATE_DEVICE: Step = {
   text: text(
-    "这台设备上的 capybara-device 不支持本地智能体：需要 macOS 上的 capybara-device 0.1.0-rc.56 或更新版本。请在这台电脑上更新 capybara-device，然后重新连接。",
-    "This device's capybara-device cannot run local agents: they need capybara-device 0.1.0-rc.56 or later on macOS. Update capybara-device on that computer, then connect it again.",
+    "这台设备上的 capybara-device 不支持本地智能体：需要 macOS 上的 capybara-device 0.1.0-rc.57 或更新版本。请在这台电脑上更新 capybara-device，然后重新连接。",
+    "This device's capybara-device cannot run local agents: they need capybara-device 0.1.0-rc.57 or later on macOS. Update capybara-device on that computer, then connect it again.",
   ),
 };
 

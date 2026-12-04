@@ -262,6 +262,11 @@ describe("daemon: live text, stale answers and lost replies", () => {
       .flatMap((b) => (b.conversationId === conversationId ? (b.events ?? []) : []))
       .filter((e) => e.type === "external_request")
       .at(-1)?.payload.requestId as string;
+  const closesOf = (conversationId: string) =>
+    d.events.bodies
+      .flatMap((b) => (b.conversationId === conversationId ? (b.events ?? []) : []))
+      .filter((e) => e.type === "external_request_closed")
+      .map((e) => e.payload);
   const statesOf = (conversationId: string) =>
     d.events.bodies
       .filter((b) => b.conversationId === conversationId && b.state !== undefined)
@@ -306,6 +311,13 @@ describe("daemon: live text, stale answers and lost replies", () => {
       ok: true,
     });
     await d.events.next(turnEnded("c-stale"));
+    // the stop closed the open request as cancelled
+    await d.events.next(
+      (b) =>
+        b.conversationId === "c-stale" &&
+        (b.events ?? []).some((e) => e.type === "external_request_closed"),
+    );
+    expect(closesOf("c-stale")).toEqual([{ requestId, reason: "cancelled" }]);
     const before = statesOf("c-stale");
     expect(
       await rawRequest(d.socketPath, {
@@ -325,6 +337,48 @@ describe("daemon: live text, stale answers and lost replies", () => {
     const after = statesOf("c-stale").slice(before.length);
     expect(after[0]).toBe("running");
     expect(before.at(-1)).toBe("idle");
+  });
+
+  it("an interrupt closes the open request as superseded, and a late answer changes nothing", async () => {
+    await start("c-int", "ask first");
+    await d.events.next((b) => b.conversationId === "c-int" && b.state === "waiting");
+    const requestId = requestOf("c-int");
+    expect(await send("c-int", "instead", "c-int-m2", true)).toEqual({ ok: true });
+    await d.events.next(
+      (b) =>
+        b.conversationId === "c-int" &&
+        (b.events ?? []).some((e) => e.payload.text === "echo: instead"),
+    );
+    await d.events.next(turnEnded("c-int"));
+    expect(closesOf("c-int")).toEqual([{ requestId, reason: "superseded" }]);
+    const states = statesOf("c-int").length;
+    expect(
+      await rawRequest(d.socketPath, {
+        op: "answer",
+        conversationId: "c-int",
+        requestId,
+        optionId: "allow",
+      }),
+    ).toMatchObject({ ok: false, code: "request_closed" });
+    expect(statesOf("c-int")).toHaveLength(states);
+    // an answered request is not closed again
+    expect(closesOf("c-int")).toHaveLength(1);
+  });
+
+  it("an answered request is never closed", async () => {
+    await start("c-ans", "ask once");
+    await d.events.next((b) => b.conversationId === "c-ans" && b.state === "waiting");
+    const requestId = requestOf("c-ans");
+    expect(
+      await rawRequest(d.socketPath, {
+        op: "answer",
+        conversationId: "c-ans",
+        requestId,
+        optionId: "allow",
+      }),
+    ).toEqual({ ok: true });
+    await d.events.next(turnEnded("c-ans"));
+    expect(closesOf("c-ans")).toEqual([]);
   });
 
   it("an answer to a request that was answered already is refused as closed", async () => {

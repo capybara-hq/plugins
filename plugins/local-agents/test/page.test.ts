@@ -225,7 +225,7 @@ describe("devices", () => {
     expect((await stepFor("host_consent_missing", "allow it"))?.command).toBe(allowCommand(MAC));
     expect((await stepFor("host_gate_closed", "gate"))?.text.en).toContain("outside the sandbox");
     const old = await stepFor("capability_missing", "update capybara-device");
-    expect(old?.text.en).toContain("capybara-device 0.1.0-rc.56 or later on macOS");
+    expect(old?.text.en).toContain("capybara-device 0.1.0-rc.57 or later on macOS");
     expect(old?.text.en).not.toContain("outside the sandbox");
     expect((await stepFor("no_device", "The device is gone."))?.text.en).toBe(
       "The device is gone.",

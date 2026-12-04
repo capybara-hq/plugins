@@ -4,7 +4,7 @@
 
 Add the local-agents plugin: Claude Code, Codex and Antigravity installed on the person's own Mac
 as conversation targets (`conversation-target@1`), run by the host device service `agents`
-(capybara-device 0.1.0-rc.56 or later on macOS, allowed on the machine with
+(capybara-device 0.1.0-rc.57 or later on macOS, allowed on the machine with
 `capybara-device services allow local-agents.agents -c <device id>`).
 
 - The session daemon keeps one session per conversation and drives each agent's own CLI
@@ -16,8 +16,9 @@ as conversation targets (`conversation-target@1`), run by the host device servic
   resend after a crash is dropped): completed messages split within the limits, tool activity,
   permission requests (answered by the person, never by the plugin) and turn ends. Partial text
   is coalesced (at most one live frame every 300 ms per message) and never stored on the way. The
-  daemon is the one writer of the conversation's state. An answer no agent waits for any more is
-  refused and leaves a notice. A start whose reply was lost is taken as the next message, and a
+  daemon is the one writer of the conversation's state. A request nobody can answer any more is
+  closed (`external_request_closed`: `cancelled` on stop, `superseded` on an interrupt, `expired`
+  at a turn's end or after a restart), and a late answer is refused without changing anything. A start whose reply was lost is taken as the next message, and a
   restart reports the interrupted turn and resumes idle sessions.
 - The conversation target lists only the agents a person added, from the cache (no call waits
   for a service start or a probe), keeps every call within 45 s and the kernel's abort, and owes

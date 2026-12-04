@@ -22,7 +22,10 @@ the web or the mobile app, while it runs on their Mac with their own login (loca
   daemon) and sent only while nothing durable waits, so it never delays real events.
 - **Permission requests go to the person.** A request the agent raises becomes a card in the
   conversation and an inbox item. The person's answer goes back to the agent. The plugin never
-  decides one itself.
+  decides one itself. A request nobody can answer any more is closed
+  (`external_request_closed`): `cancelled` when the turn is stopped, `superseded` when a new
+  message interrupts it, and `expired` when the turn ended without the answer or the service
+  restarted. The kernel then resolves the inbox item and refuses later answers.
 - **The Local agents page** (本地智能体). For each personal device, the person sees what is
   installed, adds agents (the add is checked against what the device reports), sets their default
   model, effort and mode, and sees each agent's usage windows (weekly and 5-hour, with reset
@@ -31,8 +34,10 @@ the web or the mobile app, while it runs on their Mac with their own login (loca
 
 ## Requirements
 
-- **capybara-device 0.1.0-rc.56 or later, on macOS**, connected to the deployment with
-  `device-local`. Older versions, and other systems, cannot run host services; the page says so.
+- **capybara-device 0.1.0-rc.57 or later, on macOS**, connected to the deployment with
+  `device-local`. Versions before 0.1.0-rc.56, and other systems, cannot run host services; the
+  page says so. 0.1.0-rc.56 runs them, but it sends its stored events without a window and can
+  wedge the device after a long outage, so use 0.1.0-rc.57 or later.
 - **The owner's consent on the machine**, once per version of the service's files. The page shows
   the command:
 
