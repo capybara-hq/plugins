@@ -6,6 +6,8 @@ ALTER TABLE todos VALIDATE CONSTRAINT todos_org_required;
 LOCK TABLE snapshots, todos IN ACCESS EXCLUSIVE MODE;
 
 ALTER TABLE todos ALTER COLUMN org_id SET NOT NULL;
+-- capybara:allow-destructive org_id is now enforced by NOT NULL
+ALTER TABLE todos DROP CONSTRAINT IF EXISTS todos_org_required;
 
 -- capybara:allow-destructive inventory assertion only; the deployment must match the reviewed RLS targets
 DO $$

@@ -236,10 +236,14 @@ describe("todo in a kernel", () => {
     }
     const todoDb = createDb(await testExtensionDbUrl(pgc.url, "todo"), 1);
     try {
-      const visible = await todoDb.transaction().execute(async (tx) => {
-        await sql`select set_config('capybara.rls', 'enforce', true),
-          set_config('capybara.scope', 'org', true),
-          set_config('capybara.org_id', ${b.org}, true)`.execute(tx);
+      const inScope = <T>(org: string, run: (tx: typeof todoDb) => Promise<T>) =>
+        todoDb.transaction().execute(async (tx) => {
+          await sql`SELECT set_config('capybara.rls', 'enforce', true),
+            set_config('capybara.scope', ${org ? "org" : ""}, true),
+            set_config('capybara.org_id', ${org}, true)`.execute(tx);
+          return run(tx);
+        });
+      const visible = await inScope(b.org, async (tx) => {
         const snapshots = await sql`SELECT DISTINCT org_id FROM plugin_todo.snapshots
           WHERE org_id IN (${a.org}, ${b.org})`.execute(tx);
         const current = await sql`SELECT org_id FROM plugin_todo.todos
@@ -257,6 +261,22 @@ describe("todo in a kernel", () => {
         current: [{ org_id: b.org }],
         updated: 0n,
       });
+      const unscoped = await inScope("", (tx) =>
+        sql`
+        SELECT org_id FROM plugin_todo.todos
+        UNION ALL
+        SELECT org_id FROM plugin_todo.snapshots
+      `.execute(tx),
+      );
+      expect(unscoped.rows).toEqual([]);
+      await expect(
+        inScope(a.org, (tx) =>
+          sql`
+        INSERT INTO plugin_todo.todos (conversation_id, items, org_id)
+        VALUES ('denied', '[]', ${b.org})
+      `.execute(tx),
+        ),
+      ).rejects.toMatchObject({ code: "42501" });
     } finally {
       await todoDb.destroy();
     }
