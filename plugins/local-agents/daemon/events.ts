@@ -2,7 +2,8 @@
 // `DEVICE_SERVICE_EVENT_SOCKET_ENV`). The device numbers the events it relays, so the `seq` here is
 // only the daemon's own count. Every body is `{ conversationId, events } | { conversationId, state }
 // | { conversationId, delta }`, kept within EXTERNAL_EVENT_LIMITS: long text is split into
-// continuation messages, long output is trimmed.
+// continuation messages, long output is trimmed. A background probe's result goes out as
+// `{ detect } | { usage }` (no conversation).
 
 import { appendFile, readFile, rename, writeFile } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
@@ -13,7 +14,7 @@ import {
   type ExternalEvent,
   encodeServiceEventFrame,
 } from "@capybara-hq/plugin-sdk";
-import type { DriverEvent } from "./protocol.js";
+import type { DeviceReportBody, DriverEvent } from "./protocol.js";
 
 const ENC = new TextEncoder();
 const bytes = (s: string): number => ENC.encode(s).length;
@@ -31,7 +32,9 @@ const ENVELOPE_BYTES = 4096;
 export type EventBody =
   | { conversationId: string; id?: number; events: ExternalEvent[] }
   | { conversationId: string; id?: number; state: ExternalConversationState }
-  | { conversationId: string; delta: { messageId: string; text: string } };
+  | { conversationId: string; delta: { messageId: string; text: string } }
+  /** A background probe's result: the machine's, not a conversation's. */
+  | (DeviceReportBody & { id?: number });
 
 /** An id the SDK accepts: invalid characters become `_`, room is left for `-<n>` suffixes. */
 export function safeId(id: string, max = 120): string {

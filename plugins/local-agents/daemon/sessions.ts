@@ -39,6 +39,20 @@ export interface SessionMeta {
   handled: string[];
 }
 
+/**
+ * Marks `e` as already reported: the daemon emitted it as an `external_turn` `failed` of the
+ * conversation, and its reply says so (`reported`), so the caller does not report it again.
+ */
+export function reported(e: unknown): Error {
+  const err = e instanceof Error ? e : new Error(String(e));
+  (err as { reported?: boolean }).reported = true;
+  return err;
+}
+
+/** Whether {@link reported} marked `e`. */
+export const isReported = (e: unknown): boolean =>
+  e instanceof Error && (e as { reported?: boolean }).reported === true;
+
 /** The sessions on disk: `<state>/sessions/<conversation>/{meta.json,events.jsonl}`. */
 export class SessionStore {
   private readonly root: string;
@@ -255,7 +269,7 @@ export class SessionManager {
           },
         ]);
         await this.emitState(meta.conversationId, "idle");
-        throw e;
+        throw reported(e);
       }
       meta.handled = [req.messageId];
       await this.store.write(meta);
@@ -275,7 +289,7 @@ export class SessionManager {
         await live.driver.send(req.text, req.interrupt);
       } catch (e) {
         await this.failTurn(live, e);
-        throw e;
+        throw reported(e);
       }
     });
   }
@@ -352,7 +366,7 @@ export class SessionManager {
       await this.emitExternal(conversationId, [
         { type: "external_turn", payload: { state: "failed", error: RESUME_FAILED_MESSAGE } },
       ]);
-      throw new Error(RESUME_FAILED_MESSAGE);
+      throw reported(new Error(RESUME_FAILED_MESSAGE));
     }
     this.live.set(conversationId, live);
     return live;

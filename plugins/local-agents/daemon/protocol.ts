@@ -49,8 +49,13 @@ export type UsageReport =
   | { unsupported: true; reason: string };
 
 export type AgentRequest =
-  | { op: "detect" }
-  | { op: "usage"; kind: AgentKind }
+  /**
+   * `background`: answer `{ ok: true }` at once and emit the result later as a device event body
+   * (`{ detect }` / `{ usage }`, {@link DeviceReportBody}): a caller that must not wait for a slow
+   * probe (the new conversation page) refreshes its cache this way.
+   */
+  | { op: "detect"; background?: boolean }
+  | { op: "usage"; kind: AgentKind; background?: boolean }
   | {
       op: "start";
       conversationId: string;
@@ -78,7 +83,16 @@ export type AgentReply =
   | { ok: true }
   | { ok: true; agents: AgentDetection[] }
   | { ok: true; usage: UsageReport }
-  | { ok: false; error: string };
+  /**
+   * `reported`: the daemon already emitted the failure as an `external_turn` `failed` of the
+   * conversation, so the caller must not report it a second time.
+   */
+  | { ok: false; error: string; reported?: true };
+
+/** What a background `detect` or `usage` emits once it is done (no conversation of its own). */
+export type DeviceReportBody =
+  | { detect: AgentDetection[] }
+  | { usage: { kind: AgentKind; report: UsageReport } };
 
 /** What a driver reports, before the daemon turns it into external events. */
 export type DriverEvent =

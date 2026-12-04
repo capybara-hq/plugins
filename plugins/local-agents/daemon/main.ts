@@ -13,8 +13,14 @@ import {
 } from "@capybara-hq/plugin-sdk";
 import { RealRegistry } from "./drivers/registry.js";
 import { EventEmitter } from "./events.js";
-import { type AgentRegistry, type AgentReply, type AgentRequest, isAgentKind } from "./protocol.js";
-import { MAX_CONVERSATION_ID, SessionManager, SessionStore } from "./sessions.js";
+import {
+  type AgentRegistry,
+  type AgentReply,
+  type AgentRequest,
+  type DeviceReportBody,
+  isAgentKind,
+} from "./protocol.js";
+import { isReported, MAX_CONVERSATION_ID, SessionManager, SessionStore } from "./sessions.js";
 
 export interface DaemonOptions {
   /** The unix socket to listen on (`CAPYBARA_SERVICE_SOCKET`). */
@@ -40,7 +46,11 @@ export interface Daemon {
 const ENC = new TextEncoder();
 const DEC = new TextDecoder();
 
-const fail = (error: string): AgentReply => ({ ok: false, error });
+const fail = (error: string, wasReported = false): AgentReply => ({
+  ok: false,
+  error,
+  ...(wasReported && { reported: true as const }),
+});
 
 const str = (x: unknown): x is string => typeof x === "string" && x !== "";
 /** A conversation id: its bytes name its session directory, so its length is bounded. */
@@ -58,9 +68,11 @@ export function parseRequest(raw: Uint8Array): AgentRequest | string {
   const r = x as Record<string, unknown>;
   switch (r.op) {
     case "detect":
-      return { op: "detect" };
+      return { op: "detect", ...(r.background === true && { background: true }) };
     case "usage":
-      return isAgentKind(r.kind) ? { op: "usage", kind: r.kind } : "usage needs a known kind.";
+      return isAgentKind(r.kind)
+        ? { op: "usage", kind: r.kind, ...(r.background === true && { background: true }) }
+        : "usage needs a known kind.";
     case "start":
       if (!convId(r.conversationId) || !isAgentKind(r.kind) || !str(r.messageId))
         return "start needs conversationId, kind and messageId.";
@@ -128,11 +140,33 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   await emitter.init();
   await sessions.recover();
 
+  /** Background probes in flight, by what they measure: a second ask joins the running one. */
+  const probes = new Map<string, Promise<void>>();
+  const inBackground = (key: string, run: () => Promise<DeviceReportBody>): void => {
+    if (probes.has(key)) return;
+    const p = run()
+      .then((body) => emitter.emit(body))
+      .catch((e: unknown) => log(`background ${key}: ${String(e)}`))
+      .finally(() => probes.delete(key));
+    probes.set(key, p);
+  };
+
   async function handle(req: AgentRequest): Promise<AgentReply> {
     switch (req.op) {
       case "detect":
+        if (req.background === true) {
+          inBackground("detect", async () => ({ detect: await registry.detect() }));
+          return { ok: true };
+        }
         return { ok: true, agents: await registry.detect() };
       case "usage":
+        if (req.background === true) {
+          const kind = req.kind;
+          inBackground(`usage-${kind}`, async () => ({
+            usage: { kind, report: await registry.usage(kind) },
+          }));
+          return { ok: true };
+        }
         return { ok: true, usage: await registry.usage(req.kind) };
       default:
         await sessions.handle(req);
@@ -194,7 +228,9 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
         const reply =
           typeof req === "string"
             ? Promise.resolve(fail(req))
-            : handle(req).catch((e: unknown) => fail(e instanceof Error ? e.message : String(e)));
+            : handle(req).catch((e: unknown) =>
+                fail(e instanceof Error ? e.message : String(e), isReported(e)),
+              );
         void reply.then((r) => {
           write(sock, r);
           sock.end();

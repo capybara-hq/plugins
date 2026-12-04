@@ -60,7 +60,7 @@ describe("restart", () => {
       messageId: "r1-m3",
       interrupt: false,
     });
-    expect(reply).toEqual({ ok: false, error: RESUME_FAILED_MESSAGE });
+    expect(reply).toEqual({ ok: false, error: RESUME_FAILED_MESSAGE, reported: true });
     const failed = d.events.bodies
       .flatMap((b) => b.events ?? [])
       .find((e) => e.type === "external_turn");

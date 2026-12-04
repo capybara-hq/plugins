@@ -59,6 +59,32 @@ describe("daemon", () => {
     expect("windows" in u.usage && u.usage.windows.map((w) => w.id)).toEqual(["5h", "weekly"]);
   });
 
+  it("a background detect or usage answers at once and emits its result as a device body", async () => {
+    expect(await rawRequest(d.socketPath, { op: "detect", background: true })).toEqual({
+      ok: true,
+    });
+    const detected = (await d.events.next((b) => "detect" in b)) as unknown as {
+      detect: { kind: string }[];
+      id: number;
+    };
+    expect(detected.detect.map((a) => a.kind)).toEqual(["claude", "codex", "agy"]);
+    expect(typeof detected.id).toBe("number");
+    expect(
+      await rawRequest(d.socketPath, { op: "usage", kind: "codex", background: true }),
+    ).toEqual({ ok: true });
+    const usage = (await d.events.next((b) => "usage" in b)) as unknown as {
+      usage: { kind: string; report: { windows: unknown[] } };
+    };
+    expect(usage.usage.kind).toBe("codex");
+    expect(usage.usage.report.windows).toHaveLength(2);
+  });
+
+  it("a refusal the daemon did not report as a turn carries no reported mark", async () => {
+    const r = await send("c-never-started", "hi", "c-never-started-m1");
+    expect(r).toMatchObject({ ok: false });
+    expect("reported" in r).toBe(false);
+  });
+
   it("start and send with the fake driver emit message, activity and turn events in order", async () => {
     expect(await start("c-order", "hello")).toEqual({ ok: true });
     await d.events.next(turnEnded("c-order"));
@@ -198,9 +224,11 @@ describe("daemon", () => {
 
   it("a start that failed is not reported ok on retry", async () => {
     registry.failNextStart = true;
+    // the daemon reported the failure as a turn itself: the reply says so
     expect(await start("c-fail", "first")).toEqual({
       ok: false,
       error: "The fake agent could not start.",
+      reported: true,
     });
     expect(
       existsSync(join(d.stateDir, "sessions", Buffer.from("c-fail").toString("base64url"))),

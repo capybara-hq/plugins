@@ -1,0 +1,215 @@
+import {
+  DEVICE_PROVIDER_EXTENSION_POINT,
+  DeviceAccessError,
+  type DeviceProvider,
+  type DeviceReport,
+  type DeviceServiceStatus,
+  defineExtension,
+  deviceServiceFilesDigest,
+  type SandboxHandle,
+  type SandboxPermissionSupport,
+} from "@capybara-hq/plugin-sdk";
+
+/**
+ * Test-only `device-provider@1` over the dial-in channel for the local agents kernel test (core's
+ * `fake-dial-in` test fixture is not published, and a plugin test loads no other plugin). A
+ * machine connecting with {@link PROTOCOL} serves the device: every operation is relayed through
+ * `ctx.dialIn.request` as `{ op, args }`, the device service ops as `capybara-device` takes them
+ * (`service.ensure`, `service.stop`, `service.status`, `service.request`), so a
+ * `FakeDialInMachine` answers them with `fakeHostServiceHandler` from `@capybara-hq/testing`. A
+ * `consent_needed` answer is `DeviceAccessError("host_consent_missing")`. The machine's
+ * `{ op: "service.event", name, seq, body }` frames go to `ctx.devices.serviceEvent` and are
+ * acked (`service.event.ack`) once stored. The hello body is `{ revision, outsideSandbox }`, kept
+ * in `ctx.kv` for the report and the permission support.
+ */
+const PROTOCOL = "fake-dial-in/1";
+const NAME_PREFIX = "cap-device-";
+const TIMEOUT_MS = 30_000;
+
+interface Hello {
+  revision: string;
+  outsideSandbox: boolean;
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+const deviceIdOfName = (name: string): string =>
+  name.startsWith(NAME_PREFIX) ? name.slice(NAME_PREFIX.length) : name;
+
+const b64 = (b: Uint8Array): string => Buffer.from(b).toString("base64");
+
+export default defineExtension({
+  name: "fake-dial-in",
+  version: "0.1.0",
+  sdk: "^0.1.0-rc.0",
+  provides: [DEVICE_PROVIDER_EXTENSION_POINT],
+  permissions: { dialIn: { protocol: PROTOCOL } },
+  setup(ctx) {
+    const readHello = async (deviceId: string): Promise<Hello | null> => {
+      const raw = await ctx.kv.get(`hello:${deviceId}`);
+      return raw === null ? null : (JSON.parse(raw) as Hello);
+    };
+    const relay = (deviceId: string, op: string, args: unknown, signal: AbortSignal) =>
+      ctx.dialIn.request(deviceId, { op, args }, { timeoutMs: TIMEOUT_MS, signal });
+    const relayHandle = (h: SandboxHandle, op: string, signal: AbortSignal, args: unknown = {}) =>
+      relay(h.id, op, args, signal);
+
+    const serviceCall = async (
+      deviceId: string,
+      body: Record<string, unknown>,
+      signal: AbortSignal,
+    ): Promise<unknown> => {
+      const answer = await ctx.dialIn.request(deviceId, body, { timeoutMs: TIMEOUT_MS, signal });
+      if (!isRecord(answer)) throw new Error("the machine sent no service answer");
+      if (answer.ok === true) return answer.result;
+      const error = isRecord(answer.error) ? answer.error : {};
+      const message = typeof error.message === "string" ? error.message : "refused";
+      if (error.kind === "consent_needed")
+        throw new DeviceAccessError("host_consent_missing", message);
+      throw new Error(message);
+    };
+
+    const unsupported = async (): Promise<never> => {
+      throw new Error("not supported by the fake-dial-in test provider");
+    };
+
+    const provider: DeviceProvider = {
+      concurrentExec: true,
+      networkAllowlist: true,
+      async report(device): Promise<DeviceReport> {
+        const hello = await readHello(device.deviceId);
+        return {
+          revision: hello?.revision ?? "0",
+          description: { en: "Fake dial-in device" },
+          home: null,
+          limits: [],
+          reset: false,
+        };
+      },
+      async permissionSupport(h): Promise<SandboxPermissionSupport> {
+        const hello = await readHello(h.id);
+        return {
+          version: 2,
+          boundary: "operation",
+          restricted: { filesystem: true, network: true, native: true, concurrentScopes: true },
+          network: { openPublic: false, allowlist: true, perOperationHosts: true },
+          outsideSandbox: hello?.outsideSandbox ?? false,
+          background: false,
+        };
+      },
+      dialIn: {
+        async onHello(deviceId, hello) {
+          const body = isRecord(hello) ? hello : {};
+          await ctx.kv.set(
+            `hello:${deviceId}`,
+            JSON.stringify({
+              revision: typeof body.revision === "string" ? body.revision : "0",
+              outsideSandbox: body.outsideSandbox === true,
+            } satisfies Hello),
+            { ttlSeconds: 3600 },
+          );
+          await ctx.devices.reportChanged(deviceId);
+          return { ok: true };
+        },
+        async onFrame(deviceId, frame) {
+          if (!isRecord(frame) || frame.op !== "service.event") return;
+          const name = String(frame.name);
+          const seq = Number(frame.seq);
+          await ctx.devices.serviceEvent({
+            deviceId,
+            service: name,
+            seq,
+            body: new Uint8Array(Buffer.from(String(frame.body), "base64")),
+          });
+          await ctx.dialIn.request(
+            deviceId,
+            { op: "service.event.ack", name, seq },
+            { timeoutMs: TIMEOUT_MS, signal: ctx.signal },
+          );
+        },
+        onClose() {},
+      },
+      async createFileSystem({ name, signal }) {
+        const id = deviceIdOfName(name);
+        await relay(id, "createFileSystem", { name }, signal);
+        return { id };
+      },
+      async destroyFileSystem(fs, signal) {
+        await relay(fs.id, "destroyFileSystem", {}, signal);
+      },
+      async destroyFileSystemByName(name, signal) {
+        await relay(deviceIdOfName(name), "destroyFileSystemByName", { name }, signal);
+      },
+      async create({ name, signal }) {
+        const id = deviceIdOfName(name);
+        await relay(id, "create", { name }, signal);
+        return { id };
+      },
+      async resume(h, signal) {
+        return (await relayHandle(h, "resume", signal)) === "gone" ? "gone" : "resumed";
+      },
+      async suspend(h, signal) {
+        await relayHandle(h, "suspend", signal);
+      },
+      async destroy(h, signal) {
+        await relayHandle(h, "destroy", signal);
+      },
+      async destroyByName(name, signal) {
+        await relay(deviceIdOfName(name), "destroyByName", { name }, signal);
+      },
+      async killAll(h, signal) {
+        await relayHandle(h, "killAll", signal);
+      },
+      async killTagged(h, tags, signal) {
+        await relayHandle(h, "killTagged", signal, { tags });
+      },
+      exec: unsupported,
+      readFile: unsupported,
+      writeFile: unsupported,
+      stat: unsupported,
+      list: unsupported,
+      scan: unsupported,
+      async ensureService(h, spec, signal, opts) {
+        if (opts?.ifRunning === true)
+          return (await serviceCall(
+            h.id,
+            { op: "service.ensure", spec: { name: spec.name }, ifRunning: true },
+            signal,
+          )) as DeviceServiceStatus;
+        const files: Record<string, string> = {};
+        for (const [path, data] of Object.entries(spec.files)) files[path] = b64(data);
+        return (await serviceCall(
+          h.id,
+          {
+            op: "service.ensure",
+            spec: { name: spec.name, entry: spec.entry, args: spec.args, files },
+            filesDigest: deviceServiceFilesDigest(spec.files),
+            ...(spec.host === true && { host: true }),
+          },
+          signal,
+        )) as DeviceServiceStatus;
+      },
+      async stopService(h, name, signal) {
+        await serviceCall(h.id, { op: "service.stop", name }, signal);
+      },
+      async serviceStatus(h, name, signal) {
+        return (await serviceCall(
+          h.id,
+          { op: "service.status", name },
+          signal,
+        )) as DeviceServiceStatus;
+      },
+      async serviceRequest(h, name, body, opts) {
+        const result = (await serviceCall(
+          h.id,
+          { op: "service.request", name, body: b64(body), timeoutMs: opts.timeoutMs },
+          opts.signal,
+        )) as { body?: unknown } | null;
+        if (typeof result?.body !== "string") throw new Error("the machine sent no answer body");
+        return new Uint8Array(Buffer.from(result.body, "base64"));
+      },
+    };
+    ctx.provide(DEVICE_PROVIDER_EXTENSION_POINT, provider);
+  },
+});
