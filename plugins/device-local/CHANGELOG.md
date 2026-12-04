@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-device-local
 
+## 0.1.0-rc.22
+
+### Patch Changes
+
+- 05f513c: Bind the first device connection to the authenticated organization and refuse conflicting ownership.
+
 ## 0.1.0-rc.21
 
 ### Patch Changes
