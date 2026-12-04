@@ -638,13 +638,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
 });
 
 it("requires an org on every connection and refuses sibling-org reads and writes with RLS enforced", async () => {
-  const role = `device_policy_${crypto.randomUUID().replaceAll("-", "")}`;
-  const password = crypto.randomUUID();
-  const address = new URL(pgc.url);
-  address.username = role;
-  address.password = password;
-  await sql`CREATE ROLE ${sql.id(role)} LOGIN PASSWORD ${sql.lit(password)}`.execute(raw);
-  const pool = createDb(address.toString(), 1);
+  const pool = createDb(await testExtensionDbUrl(pgc.url, "device-local"), 1);
   try {
     const { rows: policies } = await sql`
       SELECT p.tablename, p.policyname, c.relrowsecurity, c.relforcerowsecurity
@@ -666,14 +660,6 @@ it("requires an org on every connection and refuses sibling-org reads and writes
         relforcerowsecurity: true,
       },
     ]);
-    await sql`GRANT USAGE ON SCHEMA plugin_device_local TO ${sql.id(role)}`.execute(raw);
-    await sql`GRANT SELECT, INSERT, UPDATE ON plugin_device_local.connections TO ${sql.id(role)}`.execute(
-      raw,
-    );
-    await sql`GRANT SELECT, INSERT, UPDATE ON plugin_device_local.bindings TO ${sql.id(role)}`.execute(
-      raw,
-    );
-
     const device = crypto.randomUUID();
     const inScope = <T>(kind: string, org: string, run: (db: typeof pool) => Promise<T>) =>
       pool.transaction().execute(async (tx) => {
@@ -723,7 +709,5 @@ it("requires an org on every connection and refuses sibling-org reads and writes
     expect(await inScope("", "", connection)).toEqual([]);
   } finally {
     await pool.destroy();
-    await sql`DROP OWNED BY ${sql.id(role)}`.execute(raw);
-    await sql`DROP ROLE ${sql.id(role)}`.execute(raw);
   }
 });
