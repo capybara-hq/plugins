@@ -361,22 +361,32 @@ describe("memory in a kernel", () => {
       VALUES (${foreign.id}, ${foreign.id}, 0.9, ${b.org})`.execute(raw);
     const memoryDb = createDb(await testExtensionDbUrl(pgc.url, "memory"), 1);
     try {
-      const probe = (org: string) =>
+      const inScope = <T>(org: string, run: (tx: typeof memoryDb) => Promise<T>) =>
         memoryDb.transaction().execute(async (tx) => {
           await sql`SELECT set_config('capybara.rls', 'enforce', true),
-          set_config('capybara.scope', 'org', true), set_config('capybara.org_id', ${org}, true)`.execute(
-            tx,
-          );
-          return (
-            await sql`
-          SELECT 'link' AS kind FROM plugin_memory.memory_links WHERE memory_id = ${foreign.id}
-          UNION ALL
-          SELECT 'neighbor' AS kind FROM plugin_memory.memory_neighbors WHERE neighbor_id = ${foreign.id}
-        `.execute(tx)
-          ).rows;
+            set_config('capybara.scope', ${org ? "org" : ""}, true),
+            set_config('capybara.org_id', ${org}, true)`.execute(tx);
+          return run(tx);
         });
-      expect(await probe(a.org)).toEqual([]);
-      expect(await probe(b.org)).toEqual([{ kind: "link" }, { kind: "neighbor" }]);
+      const probe = async (tx: typeof memoryDb) =>
+        (
+          await sql`
+        SELECT 'link' AS kind FROM plugin_memory.memory_links WHERE memory_id = ${foreign.id}
+        UNION ALL
+        SELECT 'neighbor' AS kind FROM plugin_memory.memory_neighbors WHERE neighbor_id = ${foreign.id}
+      `.execute(tx)
+        ).rows;
+      expect(await inScope(a.org, probe)).toEqual([]);
+      expect(await inScope(b.org, probe)).toEqual([{ kind: "link" }, { kind: "neighbor" }]);
+      expect(await inScope("", probe)).toEqual([]);
+      await expect(
+        inScope(a.org, (tx) =>
+          sql`
+        INSERT INTO plugin_memory.memory_links (memory_id, to_path, org_id)
+        VALUES (${foreign.id}, 'denied', ${b.org})
+      `.execute(tx),
+        ),
+      ).rejects.toMatchObject({ code: "42501" });
     } finally {
       await memoryDb.destroy();
     }

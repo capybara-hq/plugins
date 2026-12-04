@@ -7,7 +7,11 @@ ALTER TABLE memory_neighbors VALIDATE CONSTRAINT memory_neighbors_org_required;
 LOCK TABLE admin_access_log, memories, memory_links, memory_neighbors, owners IN ACCESS EXCLUSIVE MODE;
 
 ALTER TABLE memory_links ALTER COLUMN org_id SET NOT NULL;
+-- capybara:allow-destructive org_id is now enforced by NOT NULL
+ALTER TABLE memory_links DROP CONSTRAINT IF EXISTS memory_links_org_required;
 ALTER TABLE memory_neighbors ALTER COLUMN org_id SET NOT NULL;
+-- capybara:allow-destructive org_id is now enforced by NOT NULL
+ALTER TABLE memory_neighbors DROP CONSTRAINT IF EXISTS memory_neighbors_org_required;
 
 -- capybara:allow-destructive inventory assertion only; the deployment must match the reviewed RLS targets
 DO $$
