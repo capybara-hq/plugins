@@ -211,6 +211,20 @@ workers and other tests' child processes run plain Node. This is temporary, unti
   order (core libraries, then these plugins, then core's bootstrap pins and images); core's runbook
   is `docs/deploy/release.md` in core.
 
+### Bootstrap a new plugin package
+
+Before merging a Version Packages PR that includes a new npm package, a maintainer runs
+`npm login` and then `~/capybara-ops/npm-bootstrap-package.sh <package-suffix> plugins`.
+For example, use `plugin-local-agents` as the suffix for `@capybara-hq/plugin-local-agents`.
+The script creates a public `0.0.1-stage` placeholder under the `stage` tag and enrolls trusted
+publishing. Verify that the binding allows `npm publish` from `capybara-hq/plugins` and
+`release.yml`. The normal Release workflow publishes the reviewed plugin and its provenance
+under the release dist-tag. [npm trusted publishing settings](https://docs.npmjs.com/trusted-publishers/)
+
+If a publish fails, the release command attempts the other packages and reports all failed
+versions at the end. After resolving the failures, dispatch Release on `main` with
+`dry_run: false`. Versions already on npm are skipped.
+
 ## Live API tests
 
 - Tests that hit real services run only when their `CAPYBARA_TEST_*` variables are set (each skill
