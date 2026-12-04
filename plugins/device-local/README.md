@@ -52,6 +52,8 @@ generation under another runtime identity is refused (`local.invalid_hello`,
 `plugin_device_local`: `connections` (the last accepted hello and the owner report) and `bindings`
 (the current instance generation and what the machine attested when it installed it).
 
+- **Organization.** The first accepted hello records the organization authenticated by the kernel
+  for the device credential. A conflicting stored organization causes `local.organization_mismatch`.
 - **Owner report.** The owner's ceiling arrives with the hello, a `policy` event and each binding
   answer, under one rule: a higher sequence is recorded, the same report again changes nothing, a
   stale one is ignored, a conflicting one blocks the facts (run as narrowly as possible) until a

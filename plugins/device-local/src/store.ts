@@ -73,11 +73,8 @@ export interface Binding {
  */
 export interface Connection {
   deviceId: string;
-  /**
-   * The device's org, learned from the kernel's first `report` call (a hello names no org); null
-   * until then. Reads for another org find nothing.
-   */
-  orgId: string | null;
+  /** The organization authenticated by the kernel for the hello. */
+  orgId: string;
   /** The kernel's id of the signed-in machine (its credential) whose hello was accepted. */
   machineId: string;
   /** The connection that hello arrived on (frames of any other connection are dropped). */
@@ -155,7 +152,7 @@ export interface DeviceRows {
    * A throwing `fn` writes nothing and rejects with its error.
    */
   change<T>(deviceId: string, fn: (s: DeviceState) => DeviceChange<T>): Promise<T>;
-  /** The connection of `deviceId` in `orgId`, claiming a row whose org is not known yet. */
+  /** The connection of `deviceId` in `orgId`. */
   connectionOf(deviceId: string, orgId: string): Promise<Connection | null>;
   /** Deletes both rows (the device is deleted). */
   forget(deviceId: string): Promise<void>;
@@ -221,6 +218,9 @@ export interface DeviceLocalStore {
   /** See {@link DeviceRows.forget}. */
   forget(deviceId: string): Promise<void>;
 }
+
+/** The device key already belongs to a different organization. */
+export class ConnectionOrganizationMismatch extends Error {}
 
 /** Throws {@link StaleFenceError} when `held` is higher than `token` (equal: the same holder). */
 function assertFresh(deviceId: string, held: number | undefined, token: number, op: string): void {

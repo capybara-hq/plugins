@@ -7,6 +7,7 @@ import {
   createOrg,
   defaultFakeOpenApiSpec,
   enableModelProviders,
+  enableOrgExtension,
   eventsOf,
   type FakeOpenApiServer,
   joinOrg,
@@ -92,11 +93,7 @@ beforeEach(async () => {
   req = await session(k, "owner");
   orgId = await createOrg(req);
   await enableModelProviders(req, orgId, ["model-fake"]);
-  // Connectors can be created only of kinds whose extension the org has switched on
-  await db
-    .insertInto("component_org_switches")
-    .values({ kind: "extension", component_id: "connector-openapi", org_id: orgId, enabled: true })
-    .execute();
+  await enableOrgExtension(req, orgId, "connector-openapi");
 });
 
 const countRows = async (table: "connectors" | "connector_tools" | "secrets" | "audit_events") =>

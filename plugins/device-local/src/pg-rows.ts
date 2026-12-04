@@ -7,7 +7,14 @@ import {
 } from "@capybara-hq/plugin-sdk/device-protocol";
 import { type Kysely, sql, type Transaction } from "kysely";
 import { storedOwnerReportOf } from "./owner-report.js";
-import type { Binding, Connection, DeviceRows, DeviceState, InstalledBinding } from "./store.js";
+import {
+  type Binding,
+  type Connection,
+  ConnectionOrganizationMismatch,
+  type DeviceRows,
+  type DeviceState,
+  type InstalledBinding,
+} from "./store.js";
 
 // biome-ignore lint/suspicious/noExplicitAny: ctx.db is an untyped Kysely switched to the schema
 type Db = Kysely<any> | Transaction<any>;
@@ -189,7 +196,8 @@ function connectionOf(r: Row | undefined): Connection | null {
     typeof roots.tmp !== "string" ||
     (r.mode !== "os" && r.mode !== "docker") ||
     typeof r.machine_id !== "string" ||
-    typeof r.connection_id !== "string"
+    typeof r.connection_id !== "string" ||
+    typeof r.org_id !== "string"
   )
     return null;
   let permissionSupport = UNREADABLE_SUPPORT;
@@ -200,7 +208,7 @@ function connectionOf(r: Row | undefined): Connection | null {
   }
   return {
     deviceId: String(r.device_id),
-    orgId: typeof r.org_id === "string" ? r.org_id : null,
+    orgId: r.org_id,
     machineId: r.machine_id,
     connectionId: r.connection_id,
     machineEpoch: Number(r.machine_epoch),
@@ -246,18 +254,24 @@ async function writeConnection(db: Db, c: Connection): Promise<void> {
     runtime_identity: c.runtimeIdentity === null ? null : JSON.stringify(c.runtimeIdentity),
     updated_at: sql`now()`,
   };
-  const { device_id: _key, org_id: _org, ...update } = values;
-  await db
+  const { device_id: _key, org_id: orgId, ...update } = values;
+  const existing = await db
+    .updateTable("connections")
+    .set(update)
+    .where("device_id", "=", c.deviceId)
+    .where("org_id", "=", orgId)
+    .returning("device_id")
+    .executeTakeFirst();
+  if (existing) return;
+
+  // Under RLS a foreign row is invisible to UPDATE but still occupies the device key.
+  const inserted = await db
     .insertInto("connections")
     .values(values)
-    .onConflict((oc) =>
-      oc.column("device_id").doUpdateSet({
-        ...update,
-        // the org is learned once (connectionOf) and never moves
-        org_id: sql`coalesce(connections.org_id, excluded.org_id)`,
-      }),
-    )
-    .execute();
+    .onConflict((oc) => oc.column("device_id").doNothing())
+    .returning("device_id")
+    .executeTakeFirst();
+  if (!inserted) throw new ConnectionOrganizationMismatch("The device key is already assigned");
 }
 
 async function writeBinding(db: Db, b: Binding): Promise<void> {
@@ -313,12 +327,6 @@ export function pgRows(db: Kysely<any>): DeviceRows {
         return c.result;
       }),
     async connectionOf(deviceId, orgId) {
-      await db
-        .updateTable("connections")
-        .set({ org_id: orgId })
-        .where("device_id", "=", deviceId)
-        .where("org_id", "is", null)
-        .execute();
       const r = await db
         .selectFrom("connections")
         .selectAll()
