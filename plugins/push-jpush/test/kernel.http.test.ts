@@ -18,18 +18,18 @@ import {
   waitFor,
   waitForTerminal,
 } from "@capybara-hq/testing";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { type FakeJPush, startFakeJPush } from "./fake-jpush.js";
 
 /**
  * push-jpush through a real kernel (one in-process kernel, model-fake finishing a run): a person
  * posts a JPush registration, a run of theirs finishes, and exactly one push reaches JPush (a local
- * fake). The plugin always calls `https://api.jpush.cn`; this file routes that host to the fake by
- * wrapping the process's global fetch, so no test address appears in the admin config schema.
+ * fake). The test fixture points the extension at the local fake while keeping the API URL out
+ * of the deployment configuration schema.
  */
 
 const PLUGIN_DIR = fileURLToPath(new URL("../", import.meta.url));
-const PUSH_JPUSH = fileURLToPath(new URL("../src/index.ts", import.meta.url));
+const PUSH_JPUSH = fileURLToPath(new URL("./fixtures/local-jpush.ts", import.meta.url));
 const MODEL_FAKE = "@capybara-hq/plugin-model-fake";
 const TOKEN = "1a0018970af5e4a8a8b";
 
@@ -41,13 +41,7 @@ let raw: ReturnType<typeof createDb>;
 
 beforeAll(async () => {
   fake = await startFakeJPush();
-  const realFetch = globalThis.fetch;
-  vi.stubGlobal("fetch", (input: string | URL | Request, init?: RequestInit) => {
-    const url = input instanceof Request ? input.url : String(input);
-    return url.startsWith("https://api.jpush.cn/")
-      ? realFetch(fake.url + url.slice("https://api.jpush.cn".length), init)
-      : realFetch(input, init);
-  });
+  process.env.CAPYBARA_PUSH_JPUSH_FAKE_BASE = fake.url;
   [pgc, rd] = await Promise.all([startTestPostgres(), startTestRedis()]);
   k = await startTestKernel(
     testKernelConfig(
@@ -74,7 +68,7 @@ afterAll(async () => {
   await k?.close();
   await raw?.destroy();
   await Promise.all([pgc?.stop(), rd?.stop(), fake?.stop()]);
-  vi.unstubAllGlobals();
+  delete process.env.CAPYBARA_PUSH_JPUSH_FAKE_BASE;
 });
 
 describe("push-jpush in a kernel", () => {

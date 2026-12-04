@@ -23,7 +23,7 @@ beforeEach(() => {
   fake.arrangeCid(undefined as never);
 });
 
-const check = () => createCredentialsCheck({ baseUrl: fake.url });
+const check = () => createCredentialsCheck({ baseUrl: fake.url, fetch });
 const args = (config: unknown): SetupCheckArgs => ({
   orgId: null,
   config,
