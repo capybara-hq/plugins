@@ -17,6 +17,7 @@ import {
   type DeviceRows,
   storeOver,
 } from "../src/index.js";
+import { ConnectionOrganizationMismatch } from "../src/store.js";
 
 /** What a fake machine answers one request with: the protocol 6 response body, or a throw. */
 export type Answer = { ok: true; result: unknown } | { ok: false; error: unknown } | unknown;
@@ -87,12 +88,15 @@ export function fakeDialIn(
   return { channel, sent, streams, state, ops: () => sent.map((r) => r.op) };
 }
 
-/** A silent `ctx.log` that keeps what was warned. */
+/** A silent `ctx.log` that records info and warning messages. */
 export function fakeLog() {
   const warnings: { msg: string; fields: unknown }[] = [];
+  const infos: typeof warnings = [];
   const log = {
     debug() {},
-    info() {},
+    info(msg: string, fields?: unknown) {
+      infos.push({ msg, fields });
+    },
     warn(msg: string, fields?: unknown) {
       warnings.push({ msg, fields });
     },
@@ -101,7 +105,7 @@ export function fakeLog() {
       return log;
     },
   };
-  return { log: log as never, warnings };
+  return { log: log as never, infos, warnings };
 }
 
 /**
@@ -119,18 +123,16 @@ export function memoryRows() {
     async change(deviceId, fn) {
       const c = fn(await api.read(deviceId));
       if (c.connection) {
-        const org = connections.get(deviceId)?.orgId ?? null;
-        connections.set(deviceId, {
-          ...structuredClone(c.connection),
-          orgId: org ?? c.connection.orgId,
-        });
+        const previous = connections.get(deviceId);
+        if (previous && previous.orgId !== c.connection.orgId)
+          throw new ConnectionOrganizationMismatch("The device key is already assigned");
+        connections.set(deviceId, structuredClone(c.connection));
       }
       if (c.binding) rows.set(deviceId, structuredClone(c.binding));
       return c.result;
     },
     async connectionOf(deviceId, orgId) {
       const c = connections.get(deviceId);
-      if (c && c.orgId === null) c.orgId = orgId;
       return c?.orgId === orgId ? structuredClone(c) : null;
     },
     async forget(deviceId) {

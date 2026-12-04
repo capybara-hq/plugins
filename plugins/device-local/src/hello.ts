@@ -11,7 +11,14 @@ import {
 } from "@capybara-hq/plugin-sdk/device-protocol";
 import { applyOwnerReport, type OwnerReportOutcome } from "./owner-report.js";
 import { reportMoved, sharedRootsOf } from "./report.js";
-import type { Binding, Connection, DeviceChange, DeviceLocalStore, DeviceState } from "./store.js";
+import {
+  type Binding,
+  type Connection,
+  ConnectionOrganizationMismatch,
+  type DeviceChange,
+  type DeviceLocalStore,
+  type DeviceState,
+} from "./store.js";
 
 /** A hello refusal: the kernel closes the connection with `code: message` (shown to the owner). */
 export interface HelloRefusal {
@@ -19,6 +26,7 @@ export interface HelloRefusal {
   code:
     | "local.invalid_hello"
     | "local.identity_mismatch"
+    | "local.organization_mismatch"
     | "local.stale_owner_report"
     | "local.owner_report_conflict";
   message: string;
@@ -40,6 +48,12 @@ const refuse = (code: HelloRefusal["code"], message: string): HelloRefusal => ({
   code,
   message: message.slice(0, MAX_MESSAGE_CHARS),
 });
+
+const organizationMismatch = () =>
+  refuse(
+    "local.organization_mismatch",
+    "The device connection does not match its authenticated organization. Ask an administrator to check the device before reconnecting.",
+  );
 
 const sameRuntime = (a: DeviceRuntimeIdentity, b: DeviceRuntimeIdentity): boolean =>
   a.runtimeHash === b.runtimeHash &&
@@ -72,6 +86,8 @@ export function decideHello(
   conn: DialInConnectionInfo,
   now: string,
 ): HelloRefusal | DeviceChange<OwnerReportOutcome> {
+  const stored = s.connection;
+  if (stored && stored.orgId !== conn.orgId) return organizationMismatch();
   const gen = hello.instanceGeneration;
   if (gen !== null && !GENERATION.test(gen))
     return refuse(
@@ -86,7 +102,6 @@ export function decideHello(
       "local.identity_mismatch",
       "The machine names an instance generation this deployment never bound; sign in again",
     );
-  const stored = s.connection;
   const sameMachine = stored !== null && stored.machineId === conn.machineId;
   const installed = b?.status === "installed" ? b.installed : undefined;
   // no stored record (an unreadable one) cannot tell another machine apart: only the runtime check
@@ -128,7 +143,7 @@ export function decideHello(
 
   const connection: Connection = {
     deviceId,
-    orgId: stored?.orgId ?? null,
+    orgId: conn.orgId,
     machineId: conn.machineId,
     connectionId: conn.connectionId,
     machineEpoch: epoch,
@@ -160,11 +175,13 @@ export function decideHello(
   return { result: applied.outcome, connection, ...(binding && { binding }) };
 }
 
-/** A connection the kernel named: a machine id and a connection id. */
+/** A connection and its organization, authenticated by the kernel. */
 const validConnection = (conn: unknown): conn is DialInConnectionInfo => {
   const c = conn as Partial<DialInConnectionInfo> | null | undefined;
   return (
-    typeof c?.machineId === "string" &&
+    typeof c?.orgId === "string" &&
+    c.orgId.length > 0 &&
+    typeof c.machineId === "string" &&
     c.machineId.length > 0 &&
     typeof c.connectionId === "string" &&
     c.connectionId.length > 0
@@ -223,24 +240,36 @@ export function createDialInHandler(
     return out;
   };
 
+  const logRefusal = (deviceId: string, refusal: HelloRefusal) => {
+    ctx.log.info("refused a machine's hello", { deviceId, code: refusal.code });
+    return refusal;
+  };
+
   return {
     async onHello(deviceId, body, signal, conn) {
       signal.throwIfAborted();
       if (typeof deviceId !== "string" || !DEVICE_ID.test(deviceId))
         return refuse("local.invalid_hello", "The device id is not one this provider serves");
       if (!validConnection(conn))
-        return refuse("local.invalid_hello", "The connection names no machine");
+        return refuse(
+          "local.invalid_hello",
+          "The connection has no authenticated organization or machine information",
+        );
+      if (typeof body === "object" && body !== null && "orgId" in body && body.orgId !== conn.orgId)
+        return logRefusal(deviceId, organizationMismatch());
       let hello: DeviceHello;
       try {
         hello = parseDeviceFrame(body, "hello");
       } catch (e) {
         return refuse("local.invalid_hello", `Invalid hello: ${errMsg(e)}`);
       }
-      const out = await change(deviceId, (s) => decideHello(s, deviceId, hello, conn, now()));
-      if (typeof out === "object" && out !== null && "ok" in out) {
-        ctx.log.info("refused a machine's hello", { deviceId, code: out.code });
-        return out;
-      }
+      const out = await change(deviceId, (s) => decideHello(s, deviceId, hello, conn, now())).catch(
+        (error: unknown) => {
+          if (error instanceof ConnectionOrganizationMismatch) return organizationMismatch();
+          throw error;
+        },
+      );
+      if (typeof out === "object" && out !== null && "ok" in out) return logRefusal(deviceId, out);
       return { ok: true };
     },
 

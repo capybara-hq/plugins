@@ -91,7 +91,7 @@ const sharedLine = async (store: Parameters<typeof reportFor>[0]) =>
 function setup() {
   const { store, rows, connections } = memoryStore();
   const changed: string[] = [];
-  const { log, warnings } = fakeLog();
+  const { log, infos, warnings } = fakeLog();
   const devices = {
     async reportChanged(id: string) {
       changed.push(id);
@@ -167,6 +167,7 @@ function setup() {
     connections,
     changed,
     warnings,
+    infos,
     handler,
     install,
     handle,
@@ -216,6 +217,31 @@ describe("hello validation", () => {
       expect(await s.say(hello(null, { home }))).toEqual({ ok: true });
       expect(s.connections.get(DEVICE)?.home).toBeNull();
     }
+  });
+
+  it("refuses a hello that claims another organization", async () => {
+    const s = setup();
+    const refused = await s.say({ ...hello(null), orgId: "org-2" });
+    expect(refused).toMatchObject({ ok: false, code: "local.organization_mismatch" });
+    expect(s.infos).toContainEqual({
+      msg: "refused a machine's hello",
+      fields: { deviceId: DEVICE, code: "local.organization_mismatch" },
+    });
+    expect(s.connections.size).toBe(0);
+  });
+
+  it("refuses to replace a connection recorded in another organization", async () => {
+    const s = setup();
+    expect(await s.say(hello(null))).toEqual({ ok: true });
+    const stored = s.connections.get(DEVICE);
+    expect(stored?.orgId).toBe(ORG);
+    const refused = await s.handler.onHello(DEVICE, hello(null), signal(), {
+      ...s.conn,
+      orgId: "org-2",
+      machineId: "foreign-machine",
+    });
+    expect(refused).toMatchObject({ ok: false, code: "local.organization_mismatch" });
+    expect(s.connections.get(DEVICE)).toEqual(stored);
   });
 
   it("a device id that is not one of the kernel's is refused", async () => {
