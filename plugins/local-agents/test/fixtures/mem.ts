@@ -13,6 +13,7 @@ import type {
   ConversationRow,
   DeviceState,
   Owner,
+  PendingDelete,
   Store,
   UsageRow,
 } from "../../src/store.js";
@@ -31,6 +32,7 @@ export class MemStore implements Store {
   usageRows: (UsageRow & Owner)[] = [];
   claims = new Map<string, number>();
   rows = new Map<string, ConversationRow>();
+  deletes = new Map<string, PendingDelete & { orgId: string; conversationId: string }>();
   clock = () => Date.now();
 
   async addedAgents(o: Owner) {
@@ -89,6 +91,9 @@ export class MemStore implements Store {
     this.claims.set(k, this.clock());
     return true;
   }
+  async releaseClaim(o: Owner, deviceId: string, what: string) {
+    this.claims.delete(`${this.key(o, deviceId)}/${what}`);
+  }
   private state(o: Owner, deviceId: string): DeviceState & Owner {
     const k = this.key(o, deviceId);
     const s = this.states.get(k) ?? {
@@ -146,6 +151,23 @@ export class MemStore implements Store {
   async removeConversation(orgId: string, id: string) {
     this.rows.delete(`${orgId}/${id}`);
   }
+  async owePendingDelete(o: Owner, deviceId: string, conversationId: string) {
+    const k = `${o.orgId}/${conversationId}`;
+    if (!this.deletes.has(k))
+      this.deletes.set(k, { orgId: o.orgId, conversationId, accountId: o.accountId, deviceId });
+  }
+  async pendingDelete(orgId: string, conversationId: string) {
+    const d = this.deletes.get(`${orgId}/${conversationId}`);
+    return d === undefined ? undefined : { accountId: d.accountId, deviceId: d.deviceId };
+  }
+  async pendingDeletes(o: Owner, deviceId: string) {
+    return [...this.deletes.values()]
+      .filter((d) => d.orgId === o.orgId && d.accountId === o.accountId && d.deviceId === deviceId)
+      .map((d) => d.conversationId);
+  }
+  async clearPendingDelete(orgId: string, conversationId: string) {
+    this.deletes.delete(`${orgId}/${conversationId}`);
+  }
 }
 
 // ---- a fake ctx ----
@@ -176,6 +198,8 @@ export function fakeCtx() {
   const mirrored: Mirrored[] = [];
   const logs: { level: string; msg: string; fields?: Record<string, unknown> }[] = [];
   let ensureError: unknown;
+  let ensureWait: Promise<unknown> | undefined;
+  const requestOpts: { op: unknown; timeoutMs: number; ifRunning: boolean }[] = [];
   let reply: (body: Record<string, unknown>) => AgentReply | Promise<AgentReply> = () => ({
     ok: true,
   });
@@ -194,13 +218,22 @@ export function fakeCtx() {
     async ensureHostService(at: unknown, spec: DeviceServiceSpec) {
       const { person, deviceId } = at as { person: unknown; deviceId: string };
       ensured.push({ person, deviceId, spec });
+      if (ensureWait !== undefined) await ensureWait;
       if (ensureError !== undefined) throw ensureError;
       return { name: "agents", state: "running" as const, startedAt: "t" } as never;
     },
-    async hostRequest(at: unknown, req: { service: string; body: Uint8Array }) {
+    async hostRequest(
+      at: unknown,
+      req: { service: string; body: Uint8Array; timeoutMs: number; ifRunning?: boolean },
+    ) {
       const { person, deviceId } = at as { person: unknown; deviceId: string };
       const body = JSON.parse(dec.decode(req.body)) as Record<string, unknown>;
       requests.push({ person, deviceId, body });
+      requestOpts.push({
+        op: body.op,
+        timeoutMs: req.timeoutMs,
+        ifRunning: req.ifRunning === true,
+      });
       return enc.encode(JSON.stringify(await reply(body)));
     },
   };
@@ -229,8 +262,13 @@ export function fakeCtx() {
     log,
     deviceAccess,
     conversations,
+    requestOpts,
     failEnsure: (e: unknown) => {
       ensureError = e;
+    },
+    /** Every ensure waits for `p` (undefined: none waits). */
+    holdEnsure: (p: Promise<unknown> | undefined) => {
+      ensureWait = p;
     },
     answer: (fn: typeof reply) => {
       reply = fn;

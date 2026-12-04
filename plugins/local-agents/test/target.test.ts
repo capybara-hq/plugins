@@ -6,8 +6,9 @@ import {
 } from "@capybara-hq/plugin-sdk";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { AgentKind, UsageReport } from "../daemon/protocol.js";
+import { CALL_BUDGET_MS } from "../src/device-link.js";
 import { createMirror, usageHint } from "../src/mirror.js";
-import { createTarget, OFFLINE_TEXT } from "../src/target.js";
+import { ANSWER_NOT_TAKEN_TITLE, createTarget, OFFLINE_TEXT } from "../src/target.js";
 import {
   BOX,
   detection,
@@ -41,7 +42,7 @@ beforeEach(() => {
   c = fakeCtx();
 });
 
-const target = () =>
+const target = (backgroundWaitMs?: number) =>
   createTarget({
     store,
     deviceAccess: c.deviceAccess,
@@ -49,6 +50,7 @@ const target = () =>
     spec: async () => SPEC,
     log: c.log,
     now: () => new Date(now),
+    ...(backgroundWaitMs !== undefined && { backgroundWaitMs }),
   });
 
 const mirror = () => createMirror({ store, conversations: c.conversations, log: c.log });
@@ -344,6 +346,166 @@ describe("conversation calls", () => {
       interrupt: false,
     });
     expect(c.requests.filter((r) => r.body.op === "send")).toEqual([]);
+  });
+});
+
+describe("bounded calls, one writer of state, owed deletions", () => {
+  const owner = { orgId: ORG, accountId: ME };
+  const started = async (id = "conv-1") => {
+    add("claude");
+    await store.recordConversation({
+      orgId: ORG,
+      conversationId: id,
+      accountId: ME,
+      deviceId: MAC,
+      kind: "claude",
+      options: { cwd: null },
+    });
+    await store.markStarted(ORG, id);
+  };
+  const answerArgs = (over: Record<string, unknown> = {}) => ({
+    ...call(),
+    conversationId: "conv-1",
+    deviceId: MAC as string | null,
+    requestId: "req-1",
+    optionId: "allow",
+    ...over,
+  });
+
+  it("targets() answers from the cache while the service is still starting, then asks again", async () => {
+    add("claude");
+    let started: () => void = () => undefined;
+    c.holdEnsure(
+      new Promise<void>((r) => {
+        started = r;
+      }),
+    );
+    const list = await target(20).targets(call());
+    // nothing is known yet and nothing waited for the start
+    expect(list[0]?.devices[0]?.ready).toBeNull();
+    expect(c.requests).toEqual([]);
+    // the start finishes after the call answered: its claims are given up, nothing is asked
+    // with the call's handle, and the next read asks the probes
+    started();
+    c.holdEnsure(undefined);
+    await new Promise((r) => setTimeout(r, 0));
+    await target().targets(call());
+    expect(c.requests.map((r) => r.body.op)).toEqual(["detect", "usage"]);
+  });
+
+  it("a handle bound to another device skips that device quietly and keeps its claims free", async () => {
+    add("claude");
+    c.failEnsure(new DeviceAccessError("invalid_request", "not this device"));
+    await target().targets(call());
+    expect(c.logs.filter((l) => l.level === "warn")).toEqual([]);
+    c.failEnsure(undefined);
+    await target().targets(call());
+    expect(c.requests.map((r) => r.body.op)).toEqual(["detect", "usage"]);
+  });
+
+  it("asks the daemon within the call budget, below the kernel's", async () => {
+    await started();
+    await target().send({
+      ...call(),
+      conversationId: "conv-1",
+      deviceId: MAC,
+      text: "x",
+      messageId: "m2",
+      interrupt: false,
+    });
+    expect(c.requestOpts.at(-1)?.timeoutMs).toBeLessThanOrEqual(CALL_BUDGET_MS);
+    expect(CALL_BUDGET_MS).toBeLessThan(60_000);
+  });
+
+  it("an aborted call stops without asking the daemon or writing to the conversation", async () => {
+    await started();
+    const ac = new AbortController();
+    ac.abort(new Error("the kernel gave up"));
+    await expect(
+      target().send({
+        ...call(),
+        signal: ac.signal,
+        conversationId: "conv-1",
+        deviceId: MAC,
+        text: "x",
+        messageId: "m2",
+        interrupt: false,
+      }),
+    ).rejects.toThrow(/gave up/);
+    expect(c.requests).toEqual([]);
+    expect(c.mirrored).toEqual([]);
+  });
+
+  it("an answer no agent waits for leaves a notice, never a failed turn or a state", async () => {
+    await started();
+    c.answer(() => ({
+      ok: false,
+      error: "The agent no longer waits for this answer.",
+      code: "request_closed",
+    }));
+    await target().answer(answerArgs());
+    expect(c.mirrored).toEqual([
+      {
+        kind: "append",
+        orgId: ORG,
+        conversationId: "conv-1",
+        events: [
+          {
+            type: "external_activity",
+            payload: {
+              activityId: "answer-req-1",
+              title: ANSWER_NOT_TAKEN_TITLE,
+              detail: "The agent no longer waits for this answer.",
+              status: "failed",
+            },
+          },
+        ],
+      },
+    ]);
+    // any other refusal of an answer (an unknown option) is only logged
+    c.mirrored.length = 0;
+    c.answer(() => ({ ok: false, error: 'Unknown option "x".' }));
+    await target().answer(answerArgs({ optionId: "x" }));
+    expect(c.mirrored).toEqual([]);
+  });
+
+  it("an answer for an offline device throws for the kernel to deliver again", async () => {
+    await started();
+    (c.devices[0] as PersonalDeviceView).online = false;
+    await expect(target().answer(answerArgs())).rejects.toThrow(OFFLINE_TEXT);
+    expect(c.mirrored).toEqual([]);
+  });
+
+  it("a deletion while the device is offline stays owed, is redelivered, and reaches the device later", async () => {
+    await started();
+    (c.devices[0] as PersonalDeviceView).online = false;
+    const del = () => target().deleted({ ...call(), conversationId: "conv-1", deviceId: MAC });
+    await expect(del()).rejects.toThrow(/offline/);
+    expect(await store.conversation(ORG, "conv-1")).toBeUndefined();
+    expect(await store.pendingDeletes(owner, MAC)).toEqual(["conv-1"]);
+    // the kernel delivers it again: the owed row still names the device
+    await expect(del()).rejects.toThrow(/offline/);
+    // back online: the next contact (the new conversation page) delivers it
+    (c.devices[0] as PersonalDeviceView).online = true;
+    await target().targets(call());
+    expect(c.requests.map((r) => r.body)).toContainEqual({
+      op: "delete",
+      conversationId: "conv-1",
+    });
+    expect(await store.pendingDeletes(owner, MAC)).toEqual([]);
+  });
+
+  it("a deletion the daemon refuses throws and stays owed; one it takes is cleared", async () => {
+    await started();
+    const del = () => target().deleted({ ...call(), conversationId: "conv-1", deviceId: MAC });
+    c.answer(() => ({ ok: false, error: "disk full" }));
+    await expect(del()).rejects.toThrow(/disk full/);
+    expect(await store.pendingDeletes(owner, MAC)).toEqual(["conv-1"]);
+    c.answer(() => ({ ok: true }));
+    await del();
+    expect(await store.pendingDeletes(owner, MAC)).toEqual([]);
+    // the service is started for it (a stopped service keeps the session on disk)
+    expect(c.requestOpts.filter((o) => o.op === "delete").every((o) => !o.ifRunning)).toBe(true);
   });
 });
 

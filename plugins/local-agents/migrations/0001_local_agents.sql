@@ -70,6 +70,20 @@ CREATE TABLE IF NOT EXISTS conversations (
   PRIMARY KEY (org_id, conversation_id)
 );
 
+-- Deleted conversations whose session (meta and mirrored transcript) the person's device has
+-- not removed yet: the device was offline or its service could not be reached when the kernel's
+-- `deleted` call came. Delivered on the next contact with that device, then removed.
+CREATE TABLE IF NOT EXISTS pending_deletes (
+  org_id text NOT NULL,
+  conversation_id text NOT NULL,
+  account_id text NOT NULL,
+  device_id text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (org_id, conversation_id)
+);
+CREATE INDEX IF NOT EXISTS pending_deletes_by_device
+  ON pending_deletes (org_id, account_id, device_id, created_at);
+
 -- Use the local predicate in both single-URL and split-role deployments.
 -- Ship the policies dark. A later rollout enables and forces row-level security.
 CREATE OR REPLACE FUNCTION rls_admits(row_org text) RETURNS boolean
@@ -93,3 +107,6 @@ CREATE POLICY org_scope ON refresh_claims USING (rls_admits(org_id)) WITH CHECK 
 
 DROP POLICY IF EXISTS org_scope ON conversations;
 CREATE POLICY org_scope ON conversations USING (rls_admits(org_id)) WITH CHECK (rls_admits(org_id));
+
+DROP POLICY IF EXISTS org_scope ON pending_deletes;
+CREATE POLICY org_scope ON pending_deletes USING (rls_admits(org_id)) WITH CHECK (rls_admits(org_id));

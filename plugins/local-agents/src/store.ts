@@ -1,7 +1,7 @@
 // The plugin's rows in `plugin_local_agents` (migrations/0001_local_agents.sql): the agents a
 // person added per device, what each device's daemon last reported (detect, usage, why it could
-// not be reached), the background refresh claims, and the external conversations this plugin
-// serves. Every read and write names the org and the account. Nothing is kept in memory: every
+// not be reached), the background refresh claims, the external conversations this plugin
+// serves, and the deletions still owed to a device. Every read and write names the org and the account. Nothing is kept in memory: every
 // replica reads the same rows.
 
 import type { LocalizedName } from "@capybara-hq/plugin-sdk";
@@ -74,6 +74,12 @@ export interface Owner {
   accountId: string;
 }
 
+/** A deleted conversation whose session the device has not removed yet. */
+export interface PendingDelete {
+  accountId: string;
+  deviceId: string;
+}
+
 export interface Store {
   addedAgents(o: Owner): Promise<AddedAgent[]>;
   addedAgent(o: Owner, deviceId: string, kind: AgentKind): Promise<AddedAgent | undefined>;
@@ -94,6 +100,8 @@ export interface Store {
    * true when this call holds it.
    */
   claimRefresh(o: Owner, deviceId: string, what: string, guardMs: number): Promise<boolean>;
+  /** Gives a claim up (the refresh it guarded did not happen), so the next read may ask again. */
+  releaseClaim(o: Owner, deviceId: string, what: string): Promise<void>;
   saveDetect(o: Owner, deviceId: string, detect: AgentDetection[], freshMs: number): Promise<void>;
   saveBlocked(o: Owner, deviceId: string, blocked: Blocked | null): Promise<void>;
   saveUsage(
@@ -120,7 +128,17 @@ export interface Store {
     frameId: number,
   ): Promise<void>;
   removeConversation(orgId: string, conversationId: string): Promise<void>;
+  /** Records that the device still owes the removal of the conversation's session. */
+  owePendingDelete(o: Owner, deviceId: string, conversationId: string): Promise<void>;
+  /** The owed deletion of a conversation, if any. */
+  pendingDelete(orgId: string, conversationId: string): Promise<PendingDelete | undefined>;
+  /** The conversations whose deletion the person's device still owes (oldest first, bounded). */
+  pendingDeletes(o: Owner, deviceId: string): Promise<string[]>;
+  clearPendingDelete(orgId: string, conversationId: string): Promise<void>;
 }
+
+/** Owed deletions one device contact delivers at most. */
+export const PENDING_DELETES_PER_CONTACT = 20;
 
 const json = (v: unknown) => sql`${JSON.stringify(v)}::jsonb`;
 
@@ -277,6 +295,16 @@ export function pgStore(db: Kysely<any>): Store {
       return r.length > 0;
     },
 
+    async releaseClaim(o, deviceId, what) {
+      await db
+        .deleteFrom("refresh_claims")
+        .where("org_id", "=", o.orgId)
+        .where("account_id", "=", o.accountId)
+        .where("device_id", "=", deviceId)
+        .where("what", "=", what)
+        .execute();
+    },
+
     async saveDetect(o, deviceId, detect, freshMs) {
       const expires = sql<Date>`now() + make_interval(secs => ${freshMs / 1000})`;
       await db
@@ -383,6 +411,52 @@ export function pgStore(db: Kysely<any>): Store {
     async removeConversation(orgId, conversationId) {
       await db
         .deleteFrom("conversations")
+        .where("org_id", "=", orgId)
+        .where("conversation_id", "=", conversationId)
+        .execute();
+    },
+
+    async owePendingDelete(o, deviceId, conversationId) {
+      await db
+        .insertInto("pending_deletes")
+        .values({
+          org_id: o.orgId,
+          conversation_id: conversationId,
+          account_id: o.accountId,
+          device_id: deviceId,
+        })
+        .onConflict((oc) => oc.columns(["org_id", "conversation_id"]).doNothing())
+        .execute();
+    },
+
+    async pendingDelete(orgId, conversationId) {
+      const r = await db
+        .selectFrom("pending_deletes")
+        .select(["account_id", "device_id"])
+        .where("org_id", "=", orgId)
+        .where("conversation_id", "=", conversationId)
+        .executeTakeFirst();
+      return r === undefined
+        ? undefined
+        : { accountId: String(r.account_id), deviceId: String(r.device_id) };
+    },
+
+    async pendingDeletes(o, deviceId) {
+      const rows = await db
+        .selectFrom("pending_deletes")
+        .select("conversation_id")
+        .where("org_id", "=", o.orgId)
+        .where("account_id", "=", o.accountId)
+        .where("device_id", "=", deviceId)
+        .orderBy("created_at")
+        .limit(PENDING_DELETES_PER_CONTACT)
+        .execute();
+      return rows.map((r) => String(r.conversation_id));
+    },
+
+    async clearPendingDelete(orgId, conversationId) {
+      await db
+        .deleteFrom("pending_deletes")
         .where("org_id", "=", orgId)
         .where("conversation_id", "=", conversationId)
         .execute();
