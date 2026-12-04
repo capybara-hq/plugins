@@ -360,6 +360,7 @@ async function openSession(
   args: ConnectorOpenArgs,
   log: Logger,
 ): Promise<ConnectorSession> {
+  // The SDK uses the same fetch for JSON-RPC and its optional SSE GET stream.
   const transport = new StreamableHTTPClientTransport(new URL(endpoint.url), {
     fetch: authedFetch(net, endpoint, args, log),
   });
