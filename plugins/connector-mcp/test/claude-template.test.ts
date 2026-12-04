@@ -3,6 +3,7 @@ import {
   createDb,
   createLocalAccount,
   createOrg,
+  enableOrgExtension,
   type FakeGitServer,
   type FakeMcpServer,
   fakeExtensionEntry,
@@ -104,11 +105,7 @@ beforeAll(async () => {
   await db.updateTable("accounts").set({ is_super_admin: true }).where("id", "=", rootId).execute();
   admin = await login(k, "root");
   orgId = await createOrg(admin);
-  // connector-mcp is loaded from config, not the catalog: the org switches it on itself
-  await db
-    .insertInto("extension_org_configs")
-    .values({ plugin: "connector-mcp", org_id: orgId, enabled: true })
-    .execute();
+  await enableOrgExtension(admin, orgId, "connector-mcp");
 }, 120_000);
 
 afterAll(async () => {
