@@ -335,7 +335,25 @@ export default defineExtension({
   version: "0.1.0-rc.20",
   sdk: "^0.1.0-rc.0",
   provides: [],
-  migrations: "../migrations",
+  migrations: {
+    path: "../migrations",
+    tables: [
+      {
+        value: "todos",
+        purpose: {
+          zh: "在插件自有数据表中保存每个对话当前的待办清单",
+          en: "Stores the current per-conversation todo list in the plugin's own table",
+        },
+      },
+      {
+        value: "snapshots",
+        purpose: {
+          zh: "在插件自有数据表中保存每次更新待办清单时的历史快照，用于渲染工具结果卡片",
+          en: "Stores per-call snapshots of each conversation's todo list so inline tool-result cards show the list at that point",
+        },
+      },
+    ],
+  },
   ui: [
     { id: "tasks-panel", title, slot: "conversation.panel", kind: "view", icon: "list-checks" },
     {
@@ -354,8 +372,40 @@ export default defineExtension({
     },
   ],
   permissions: {
-    tools: ["write"],
-    ui: { views: ["tasks-panel", "tasks-section", "tasks-card"] },
+    tools: [
+      {
+        value: "write",
+        purpose: {
+          zh: "允许智能体在对话中创建并更新当前对话的待办清单",
+          en: "Lets agents create and update the current conversation's todo list",
+        },
+      },
+    ],
+    ui: {
+      views: [
+        {
+          value: "tasks-panel",
+          purpose: {
+            zh: "在对话右侧面板展示完整的待办清单与完成进度",
+            en: "Displays the full todo checklist and progress badge in the conversation side panel",
+          },
+        },
+        {
+          value: "tasks-section",
+          purpose: {
+            zh: "在对话属性面板展示待办清单区块，并可跳转定位到具体待办项",
+            en: "Displays the todos section in the conversation properties panel with links to each item",
+          },
+        },
+        {
+          value: "tasks-card",
+          purpose: {
+            zh: "在每次待办更新的工具结果下方展示该次更新时的待办清单卡片",
+            en: "Displays an inline checklist card under each todo update showing the list at that call",
+          },
+        },
+      ],
+    },
   },
   setup(ctx) {
     ctx.tools.register(
