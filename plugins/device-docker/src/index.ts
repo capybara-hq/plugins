@@ -139,12 +139,26 @@ export function providerConfig(
 const plugin = defineExtension({
   name: "device-docker",
   version: "0.1.0-rc.37",
-  // device-provider@1 (report, networkAllowlist, scopes with projectRoot / writeRoots) is the
-  // rc.51 SDK's.
-  sdk: "^0.1.0-rc.64",
-  provides: [DEVICE_PROVIDER_EXTENSION_POINT],
-  // Only the deployment config and the Docker endpoint: no platform capability to declare
-  permissions: {},
+  sdk: "^0.1.0-rc.102",
+  provides: [
+    {
+      value: DEVICE_PROVIDER_EXTENSION_POINT,
+      purpose: {
+        zh: "为智能体设备创建和运行 Docker 沙箱，保留设备文件，并连接设备服务。",
+        en: "Creates and runs Docker sandboxes for agent devices, preserves their files, and connects to device services.",
+      },
+    },
+  ],
+  permissions: {
+    fullAccess: {
+      rawEgress: {
+        purpose: {
+          zh: "通过平台配置的 Docker 代理直接调用 Docker Engine，以管理沙箱容器、数据卷和网络并接收命令输出。",
+          en: "Calls Docker Engine directly through the configured Docker proxy to manage sandbox containers, volumes, and networks and stream command output.",
+        },
+      },
+    },
+  },
   config: { deployment: DeploymentConfig },
   setup(ctx) {
     ctx.provide(

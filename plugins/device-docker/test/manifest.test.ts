@@ -50,11 +50,14 @@ describe("decodeOutput", () => {
 
 /** The manifest and the deployment config (no Docker needed). */
 describe("device-docker manifest", () => {
-  it("provides device-provider@1 and declares no platform permissions", () => {
+  it("provides device-provider@1 and declares direct Docker Engine access", () => {
     expect(plugin.name).toBe("device-docker");
     expect(DEVICE_PROVIDER_EXTENSION_POINT).toBe("device-provider@1");
     expect(plugin.provides).toEqual([DEVICE_PROVIDER_EXTENSION_POINT]);
-    expect(plugin.permissions).toEqual({});
+    expect(plugin.permissions?.fullAccess?.rawEgress?.purpose).toMatchObject({
+      zh: expect.any(String),
+      en: expect.any(String),
+    });
     // the kernel checks this range against the installed SDK version; device-provider@1 is the
     // rc.51 SDK's
     expect(plugin.sdk).toBe("^0.1.0-rc.64");
