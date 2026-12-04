@@ -365,6 +365,45 @@ describe("daemon: live text, stale answers and lost replies", () => {
     expect(closesOf("c-int")).toHaveLength(1);
   });
 
+  it("an interrupted turn ending late closes only its own requests, never the new turn's", async () => {
+    await start("c-late", "ask-slow-end first");
+    await d.events.next((b) => b.conversationId === "c-late" && b.state === "waiting");
+    const oldRequest = requestOf("c-late");
+    // the interrupting message's turn raises its own request before the old turn's end arrives
+    expect(await send("c-late", "ask second", "c-late-m2", true)).toEqual({ ok: true });
+    await d.events.next(
+      (b) =>
+        b.conversationId === "c-late" &&
+        (b.events ?? []).some(
+          (e) => e.type === "external_request" && e.payload.requestId !== oldRequest,
+        ),
+    );
+    const newRequest = requestOf("c-late");
+    expect(newRequest).not.toBe(oldRequest);
+    registry.release();
+    await d.events.next(
+      (b) =>
+        b.conversationId === "c-late" &&
+        (b.events ?? []).some((e) => e.payload.text === "answered: interrupted"),
+    );
+    await d.events.next(
+      (b) =>
+        b.conversationId === "c-late" && (b.events ?? []).some((e) => e.type === "external_turn"),
+    );
+    // only the old request was closed (superseded by the interrupt); the new one is answerable
+    expect(closesOf("c-late")).toEqual([{ requestId: oldRequest, reason: "superseded" }]);
+    expect(
+      await rawRequest(d.socketPath, {
+        op: "answer",
+        conversationId: "c-late",
+        requestId: newRequest,
+        optionId: "allow",
+      }),
+    ).toEqual({ ok: true });
+    await d.events.next(turnEnded("c-late"));
+    expect(closesOf("c-late")).toHaveLength(1);
+  });
+
   it("an answered request is never closed", async () => {
     await start("c-ans", "ask once");
     await d.events.next((b) => b.conversationId === "c-ans" && b.state === "waiting");

@@ -20,6 +20,12 @@ export const MAX_CONVERSATION_ID = 160;
 /** The last message ids a session remembers, so a retried call is a no-op. */
 const HANDLED_MAX = 100;
 
+/** A request sent and not yet answered or closed, with the turn of this process that raised it. */
+export interface OpenRequest {
+  requestId: string;
+  turn: number;
+}
+
 /** Open requests a session keeps at most (a turn rarely has more than one). */
 const OPEN_REQUESTS_MAX = 50;
 
@@ -58,7 +64,7 @@ export interface SessionMeta {
    * The ids of the requests sent to the conversation and not yet answered or closed (as sent,
    * after `safeId`): closed with `external_request_closed` once nobody can answer them.
    */
-  openRequests?: string[];
+  openRequests?: OpenRequest[];
 }
 
 /**
@@ -163,6 +169,14 @@ interface Live {
    * interrupts it, makes two): the session is idle only when none is left.
    */
   turns: number;
+  /**
+   * The turns of this process, numbered from 1: how many were asked for, how many ended, and the
+   * one new requests belong to (an interrupting message's turn at once; a queued one once the
+   * turns before it ended). Turn ends arrive in the order the turns were asked for.
+   */
+  asked: number;
+  ended: number;
+  current: number;
 }
 
 export interface SessionManagerOptions {
@@ -233,7 +247,10 @@ export class SessionManager {
       meta.openRequests = [];
       await this.store.write(meta);
       await this.emitExternal(meta.conversationId, [
-        ...closeEvents(open, "expired"),
+        ...closeEvents(
+          open.map((r) => r.requestId),
+          "expired",
+        ),
         ...(wasRunning
           ? [
               {
@@ -261,11 +278,14 @@ export class SessionManager {
     await this.emitExternal(live.meta.conversationId, closeEvents(open, reason));
   }
 
-  /** Takes the session's open requests out of its record (they are closed by the caller). */
-  private takeOpen(live: Live): string[] {
+  /**
+   * Takes the session's open requests out of its record (the caller closes them): every one, or
+   * only those raised by turns up to `upTo`.
+   */
+  private takeOpen(live: Live, upTo = Number.POSITIVE_INFINITY): string[] {
     const open = live.meta.openRequests ?? [];
-    live.meta.openRequests = [];
-    return open;
+    live.meta.openRequests = open.filter((r) => r.turn > upTo);
+    return open.filter((r) => r.turn <= upTo).map((r) => r.requestId);
   }
 
   async handle(req: Extract<AgentRequest, { conversationId: string }>): Promise<void> {
@@ -334,6 +354,8 @@ export class SessionManager {
     await this.store.write(meta);
     await this.emitState(meta.conversationId, "running");
     live.turns = 1;
+    live.asked = 1;
+    live.current = 1;
     await this.exclusive(live, async () => {
       try {
         await live.driver.start({
@@ -371,7 +393,11 @@ export class SessionManager {
       if (live.meta.handled.includes(req.messageId)) return;
       live.meta.handled = [...live.meta.handled, req.messageId].slice(-HANDLED_MAX);
       live.meta.running = true;
+      const idle = live.turns === 0;
       live.turns += 1;
+      live.asked += 1;
+      // an interrupting message's turn, or one with nothing before it, runs now
+      if (req.interrupt || idle) live.current = live.asked;
       await this.store.write(live.meta);
       // an interrupt ends the running turn: what it asked is answered by the new message
       if (req.interrupt) await this.closeRequests(live, "superseded");
@@ -402,8 +428,8 @@ export class SessionManager {
       if (live.deleted) throw requestClosed();
       if (!(await live.driver.answer(req.requestId, req.optionId))) throw requestClosed();
       const open = live.meta.openRequests ?? [];
-      if (open.includes(req.requestId)) {
-        live.meta.openRequests = open.filter((id) => id !== req.requestId);
+      if (open.some((r) => r.requestId === req.requestId)) {
+        live.meta.openRequests = open.filter((r) => r.requestId !== req.requestId);
         await this.store.write(live.meta);
       }
       await this.emitState(live.meta.conversationId, "running");
@@ -425,6 +451,7 @@ export class SessionManager {
       if (!live.meta.running) return;
       // a stopped driver reports nothing more: the turns are over once it is stopped
       live.turns = 1;
+      live.ended = live.asked - 1;
       await this.endTurn(live, { type: "turn", state: "ended" });
     });
   }
@@ -465,6 +492,9 @@ export class SessionManager {
       chain: Promise.resolve(),
       deleted: false,
       turns: 0,
+      asked: 0,
+      ended: 0,
+      current: 0,
     };
     const resumed =
       meta.driverSessionId === undefined
@@ -487,7 +517,16 @@ export class SessionManager {
   }
 
   private open(meta: SessionMeta, driver: Driver): Live {
-    const live: Live = { meta, driver, chain: Promise.resolve(), deleted: false, turns: 0 };
+    const live: Live = {
+      meta,
+      driver,
+      chain: Promise.resolve(),
+      deleted: false,
+      turns: 0,
+      asked: 0,
+      ended: 0,
+      current: 0,
+    };
     this.live.set(meta.conversationId, live);
     return live;
   }
@@ -524,9 +563,10 @@ export class SessionManager {
             x.type === "external_request" ? [x.payload.requestId] : [],
           );
           const open = live.meta.openRequests ?? [];
-          live.meta.openRequests = [...open.filter((id) => !ids.includes(id)), ...ids].slice(
-            -OPEN_REQUESTS_MAX,
-          );
+          live.meta.openRequests = [
+            ...open.filter((r) => !ids.includes(r.requestId)),
+            ...ids.map((requestId) => ({ requestId, turn: live.current })),
+          ].slice(-OPEN_REQUESTS_MAX);
           await this.store.write(live.meta);
           await this.emitExternal(live.meta.conversationId, events);
           await this.emitState(live.meta.conversationId, "waiting");
@@ -540,8 +580,11 @@ export class SessionManager {
 
   private async endTurn(live: Live, e: Extract<DriverEvent, { type: "turn" }>): Promise<void> {
     this.deltas.drop(live.meta.conversationId);
-    // a request lives only in its turn: one still open when the turn ends can never be answered
-    await this.closeRequests(live, "expired");
+    // a request lives only in its turn: one the ending turn left open can never be answered;
+    // a later turn's (one that interrupted it) stays open
+    const ending = ++live.ended;
+    if (live.current <= ending) live.current = ending + 1;
+    await this.closeRequests(live, "expired", this.takeOpen(live, ending));
     await this.emitExternal(live.meta.conversationId, toExternalEvents(e));
     live.turns = Math.max(0, live.turns - 1);
     // another turn asked for meanwhile still runs

@@ -3,7 +3,8 @@
 //   `hold ...`     the turn waits until `release()` of the registry
 //   `long:<n> ...` the assistant message is `<n>` characters
 //   `output:<n>`   a tool activity whose detail is `<n>` characters
-//   `ask ...`      a permission request; the turn ends when it is answered
+//   `ask ...`      a permission request; the turn ends when it is answered (`ask-slow-end`:
+//                  and only after `release()`)
 //   `fail ...`     the turn fails
 //   `stream:<n>:<ms>` `<n>` partial texts, one every `<ms>` ms, then the whole message
 // Any other text is answered with `echo: <text>`.
@@ -202,6 +203,8 @@ export class FakeDriver implements Driver {
       });
       const picked = await choice;
       this.pendingAnswer = undefined;
+      // `ask-slow-end`: the turn's end waits for `release()` (an interrupted turn ending late)
+      if (text.startsWith("ask-slow-end")) await this.registry.waitForRelease();
       this.sink({
         type: "message",
         messageId: `${id}-m`,
