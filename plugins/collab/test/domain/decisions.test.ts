@@ -692,6 +692,20 @@ describe("decisions and gates", () => {
     await ask(OWNER, { itemId: item.id, question: "Mine?", options: [], blocking: false });
   });
 
+  it("refuses decision timers with missing or sibling org scope before looking up a decision", async () => {
+    await db.transaction().execute(async (tx) => {
+      await sql`SET LOCAL capybara.rls = 'enforce'`.execute(tx);
+      const ctx = fakeCtx(tx).ctx;
+      const job = { orgId: ORG, decisionId: crypto.randomUUID(), step: "expire" as const };
+      for (const scope of ["", "sibling"]) {
+        await sql`SELECT set_config('capybara.org_id', ${scope}, true)`.execute(tx);
+        await expect(runDecisionJob(ctx, job)).rejects.toThrow(
+          /missing or mismatched organization scope/,
+        );
+      }
+    });
+  });
+
   it("a decision open for 30 days expires once", async () => {
     const f = fakeCtx(db);
     const item = await ownersTask();
