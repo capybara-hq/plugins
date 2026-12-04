@@ -180,8 +180,8 @@ beforeEach(async () => {
   await enableModelProviders(req, orgId, ["model-fake"]);
   // Connectors can be created only of kinds whose extension the org has switched on
   await db
-    .insertInto("extension_org_configs")
-    .values({ plugin: "connector-mcp", org_id: orgId, enabled: true })
+    .insertInto("component_org_switches")
+    .values({ kind: "extension", component_id: "connector-mcp", org_id: orgId, enabled: true })
     .execute();
 });
 

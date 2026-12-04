@@ -8,4 +8,5 @@ a `consent_needed` answer becomes a `DeviceAccessError` `host_consent_missing`, 
 events reach the kernel through `ctx.devices.serviceEvent`, acknowledged to the machine only once
 stored. A stored connection keeps every feature the protocol defines (`hostServices` was dropped
 when the row was read back, so every host start was refused as `capability_missing`), and the
-package depends on the SDK prerelease that has these calls (`^0.1.0-rc.100`).
+package depends on the SDK prerelease that has these calls (`^0.1.0-rc.101`). The e2e test
+runs capybara-device 0.1.0-rc.57 by default.

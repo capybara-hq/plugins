@@ -106,8 +106,8 @@ beforeAll(async () => {
   orgId = await createOrg(admin);
   // connector-mcp is loaded from config, not the catalog: the org switches it on itself
   await db
-    .insertInto("extension_org_configs")
-    .values({ plugin: "connector-mcp", org_id: orgId, enabled: true })
+    .insertInto("component_org_switches")
+    .values({ kind: "extension", component_id: "connector-mcp", org_id: orgId, enabled: true })
     .execute();
 }, 120_000);
 

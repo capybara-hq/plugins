@@ -32,12 +32,12 @@
     "build:ui": "tsx build-ui.ts"
   },
   "dependencies": {
-    "@capybara-hq/plugin-sdk": "^0.1.0-rc.100",
+    "@capybara-hq/plugin-sdk": "^0.1.0-rc.101",
     "kysely": "^0.29.8"
   },
   "devDependencies": {
     "@capybara-hq/plugin-client": "^0.1.0-rc.13",
-    "@capybara-hq/testing": "^0.1.0-rc.56",
+    "@capybara-hq/testing": "^0.1.0-rc.59",
     "@types/react": "^19.3.0",
     "esbuild": "^0.28.2",
     "jsdom": "^30.1.3",
