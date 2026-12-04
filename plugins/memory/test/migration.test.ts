@@ -29,7 +29,7 @@ async function columns(pgUrl: string): Promise<Map<string, string>> {
        AND a.attname = c.column_name
       WHERE c.table_schema = ${SCHEMA}`.execute(db);
     const policies = await sql`
-      SELECT p.tablename, c.relrowsecurity
+      SELECT p.tablename, c.relrowsecurity, c.relforcerowsecurity
       FROM pg_catalog.pg_policies p
       JOIN pg_catalog.pg_class c ON c.oid = to_regclass(format('%I.%I', p.schemaname, p.tablename))
       WHERE p.schemaname = ${SCHEMA} AND p.policyname = 'org_scope'
@@ -38,7 +38,8 @@ async function columns(pgUrl: string): Promise<Map<string, string>> {
       ["admin_access_log", "memories", "memory_links", "memory_neighbors", "owners"].map(
         (tablename) => ({
           tablename,
-          relrowsecurity: false,
+          relrowsecurity: true,
+          relforcerowsecurity: true,
         }),
       ),
     );

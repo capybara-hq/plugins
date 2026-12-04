@@ -289,6 +289,16 @@ export async function embedMemory(
  * org's current model. Idempotent. A provider failure throws, so the queue retries the job.
  */
 export async function runEmbedJob(ctx: MemoryDeps, job: EmbedJob): Promise<void> {
+  const {
+    rows: [scope],
+  } = await sql<{ mismatched: boolean }>`
+    SELECT pg_catalog.current_setting('capybara.rls', true) = 'enforce'
+      AND pg_catalog.current_setting('capybara.org_id', true) IS DISTINCT FROM ${job.orgId}
+      AS mismatched
+  `.execute(ctx.db);
+  if (scope?.mismatched)
+    throw new Error("Memory embedding job has missing or mismatched organization scope");
+
   const owner: Owner = { orgId: job.orgId, agentId: job.agentId, accountId: job.accountId };
   const [row] = await getByIds(ctx.db, owner, [job.memoryId]);
   if (row === undefined) return;
