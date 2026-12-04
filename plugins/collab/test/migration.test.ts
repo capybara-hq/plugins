@@ -45,13 +45,17 @@ describe("collab migration", { timeout: 180_000 }, () => {
         }
 
         const policies = await sql`
-          SELECT p.tablename, c.relrowsecurity
+          SELECT p.tablename, c.relrowsecurity, c.relforcerowsecurity
           FROM pg_catalog.pg_policies p
           JOIN pg_catalog.pg_class c ON c.oid = to_regclass(format('%I.%I', p.schemaname, p.tablename))
           WHERE p.schemaname = ${SCHEMA} AND p.policyname = 'org_scope'
           ORDER BY p.tablename`.execute(db);
         expect(policies.rows).toEqual(
-          [...TABLES].sort().map((tablename) => ({ tablename, relrowsecurity: false })),
+          [...TABLES].sort().map((tablename) => ({
+            tablename,
+            relrowsecurity: true,
+            relforcerowsecurity: true,
+          })),
         );
 
         const project = await sql<{ id: string }>`
