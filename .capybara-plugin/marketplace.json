@@ -580,7 +580,7 @@
     },
     {
       "name": "memory",
-      "version": "0.1.0-rc.12",
+      "version": "0.1.0-rc.13",
       "summary": {
         "en": "Let agents remember each member across conversations, with search and a memory page.",
         "zh": "让智能体跨对话记住每位成员的偏好与信息，并支持检索管理。"
@@ -628,8 +628,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-memory",
-          "version": "0.1.0-rc.12",
-          "integrity": "sha512-5kPlGr38bIgrwLM6ho1+XDpcwopo70x5ou70+2sqPIAXOZlJANriz8+Cnu0uH8oYbjgIC73Va8GfkawqK/AVSA=="
+          "version": "0.1.0-rc.13",
+          "integrity": "sha512-h+jvLFpJSZjs4+IbJiKcH5asiIrOYwYYSuVVtho0jl6/2XXiXKI21QBy3Lg5EXkwDYCZSh1L0E4+l7XQ1bTZXQ=="
         }
       }
     },
