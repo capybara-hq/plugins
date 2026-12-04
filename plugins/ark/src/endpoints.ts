@@ -44,6 +44,7 @@ export async function listEndpoints(
   controlPlaneUrl: string,
   region: string,
   management: Management,
+  http: typeof fetch,
   now: () => Date = () => new Date(),
 ): Promise<ArkEndpoint[]> {
   const url = new URL(controlPlaneUrl);
@@ -68,7 +69,7 @@ export async function listEndpoints(
     for (const [k, v] of Object.entries(query)) target.searchParams.set(k, v);
     let res: Response;
     try {
-      res = await fetch(target, {
+      res = await http(target, {
         method: "POST",
         headers: { ...signed.headers, accept: "application/json" },
         body,

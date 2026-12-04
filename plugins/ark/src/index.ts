@@ -1,5 +1,7 @@
 import {
+  configUrlFetch,
   defineExtension,
+  type ExtensionNet,
   type Logger,
   MODEL_PROVIDER_EXTENSION_POINT_V2,
   ModelError,
@@ -40,19 +42,69 @@ const controlPlane = (region: Region) => `https://ark.${region}.volcengineapi.co
  * override, so a platform AK/SK never signs a request for an org's config.
  */
 const DeploymentConfig = z.object({
-  apiKey: ui(secret(z.string().min(1)), { label: { zh: "API 密钥", en: "API key" } }),
-  region: ui(z.enum(REGIONS).default(DEFAULT_REGION), { label: { zh: "地域", en: "Region" } }),
+  apiKey: ui(
+    secret(
+      z
+        .string()
+        .min(1)
+        .meta({
+          purpose: {
+            zh: "用火山方舟推理密钥验证模型列表查询、对话、向量和图像生成请求。",
+            en: "Use the Ark inference API key to authenticate model discovery, chat, embedding, and image requests.",
+          },
+        }),
+    ),
+    { label: { zh: "API 密钥", en: "API key" } },
+  ),
+  region: ui(
+    z
+      .enum(REGIONS)
+      .default(DEFAULT_REGION)
+      .meta({
+        purpose: {
+          zh: "选择处理模型推理和管理请求的火山方舟地域。",
+          en: "Choose the Ark region that handles model inference and management requests.",
+        },
+      }),
+    { label: { zh: "地域", en: "Region" } },
+  ),
   management: ui(
     z
       .object({
         // secret too: a new org copy then starts without either field (the kernel removes the
         // secret leaves of a copy), not with the platform's AK and no SK
-        accessKeyId: ui(secret(z.string().min(1)), {
-          label: { zh: "Access Key ID", en: "Access key ID" },
-        }),
-        secretAccessKey: ui(secret(z.string().min(1)), {
-          label: { zh: "Secret Access Key", en: "Secret access key" },
-        }),
+        accessKeyId: ui(
+          secret(
+            z
+              .string()
+              .min(1)
+              .meta({
+                purpose: {
+                  zh: "在火山方舟管理请求中标识用于查询推理接入点的账号密钥。",
+                  en: "Identify the account credential used to list inference endpoints in the Ark management API.",
+                },
+              }),
+          ),
+          {
+            label: { zh: "Access Key ID", en: "Access key ID" },
+          },
+        ),
+        secretAccessKey: ui(
+          secret(
+            z
+              .string()
+              .min(1)
+              .meta({
+                purpose: {
+                  zh: "为查询火山方舟推理接入点的管理请求签名。",
+                  en: "Sign Ark management requests that list the account’s inference endpoints.",
+                },
+              }),
+          ),
+          {
+            label: { zh: "Secret Access Key", en: "Secret access key" },
+          },
+        ),
       })
       .optional(),
     {
@@ -69,6 +121,7 @@ const DeploymentConfig = z.object({
 const CallConfig = DeploymentConfig.partial({ apiKey: true });
 
 export interface ArkDefaults {
+  net: Pick<ExtensionNet, "fetch">;
   apiKey?: string | undefined;
   region?: Region | undefined;
   management?: Management | undefined;
@@ -133,7 +186,8 @@ export function createArkProvider(defaults: ArkDefaults): ModelProvider {
   return {
     async listModels(opts) {
       const { apiKey, baseUrl, region, management } = resolve(defaults, opts?.config);
-      const catalog = await listArkModels(baseUrl, apiKey);
+      const http = configUrlFetch(defaults.net, { url: baseUrl, orgId: opts?.orgId });
+      const catalog = await listArkModels(baseUrl, apiKey, http);
       if (management === undefined) return catalog.models;
       const warn = (msg: string, fields?: Record<string, unknown>) =>
         defaults.log?.warn(msg, { ...fields, ...(opts?.orgId ? { orgId: opts.orgId } : {}) });
@@ -142,6 +196,7 @@ export function createArkProvider(defaults: ArkDefaults): ModelProvider {
           defaults.controlPlaneUrl ?? controlPlane(region),
           region,
           management,
+          http,
           defaults.now,
         );
         return withEndpoints(catalog, endpoints, warn);
@@ -161,6 +216,7 @@ export function createArkProvider(defaults: ArkDefaults): ModelProvider {
         client = isolatedOpenAI({
           baseURL: baseUrl,
           apiKey,
+          fetch: configUrlFetch(defaults.net, { url: baseUrl, orgId: opts.orgId }),
           // Retries belong to the kernel's degradation ladder
           maxRetries: 0,
         });
@@ -177,11 +233,13 @@ export function createArkProvider(defaults: ArkDefaults): ModelProvider {
     },
     async embed(req, opts) {
       const { apiKey, baseUrl } = resolve(defaults, opts.config);
-      return embedTexts(baseUrl, apiKey, req, opts.signal);
+      const http = configUrlFetch(defaults.net, { url: baseUrl, orgId: opts.orgId });
+      return embedTexts(baseUrl, apiKey, req, opts.signal, http);
     },
     async generateImage(req, opts) {
       const { apiKey, baseUrl } = resolve(defaults, opts.config);
-      return generateImages(baseUrl, apiKey, req, opts.signal);
+      const http = configUrlFetch(defaults.net, { url: baseUrl, orgId: opts.orgId });
+      return generateImages(baseUrl, apiKey, req, opts.signal, http);
     },
   };
 }
@@ -190,15 +248,33 @@ export function createArkProvider(defaults: ArkDefaults): ModelProvider {
 export default defineExtension({
   name: "ark",
   version: "0.1.0-rc.17",
-  sdk: "^0.1.0-rc.64",
-  provides: [MODEL_PROVIDER_EXTENSION_POINT_V2],
-  // The two regions' data and control planes (display only, the platform does not intercept)
+  sdk: "^0.1.0-rc.102",
+  // The model provider contract currently requires server full access.
+  provides: [
+    {
+      value: MODEL_PROVIDER_EXTENSION_POINT_V2,
+      purpose: {
+        zh: "为智能体提供火山方舟模型，流式处理对话、生成文本向量和图片。",
+        en: "Provide Volcengine Ark models to agents for streaming chat, text embeddings, and image generation.",
+      },
+    },
+  ],
   permissions: {
     network: [
-      "ark.cn-beijing.volces.com",
-      "ark.cn-shanghai.volces.com",
-      "ark.cn-beijing.volcengineapi.com",
-      "ark.cn-shanghai.volcengineapi.com",
+      {
+        covers: ["ark.cn-beijing.volces.com", "ark.cn-shanghai.volces.com"],
+        purpose: {
+          zh: "连接所选地域的火山方舟推理接口，列出模型并发送对话、向量和图像请求。",
+          en: "Connect to the selected region’s Ark inference API to list models and send chat, embedding, and image requests.",
+        },
+      },
+      {
+        covers: ["ark.cn-beijing.volcengineapi.com", "ark.cn-shanghai.volcengineapi.com"],
+        purpose: {
+          zh: "连接所选地域的火山方舟管理接口，列出账号配置的推理接入点。",
+          en: "Connect to the selected region’s Ark management API to list the account’s configured inference endpoints.",
+        },
+      },
     ],
   },
   config: { deployment: DeploymentConfig },
@@ -212,6 +288,7 @@ export default defineExtension({
         region: cfg.success ? cfg.data.region : undefined,
         management: cfg.success ? cfg.data.management : undefined,
         log: ctx.log,
+        net: ctx.net,
       }),
     );
   },

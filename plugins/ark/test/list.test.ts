@@ -32,7 +32,7 @@ describe("ark listModels", () => {
     await server?.stop();
   });
   const provider = () =>
-    createArkProvider({ apiKey: "ark-default", baseUrl: `${server.url}/api/v3` });
+    createArkProvider({ net: { fetch }, apiKey: "ark-default", baseUrl: `${server.url}/api/v3` });
 
   it("lists the data plane's /models with the inference key", async () => {
     next = () => ({ status: 200, json: MODELS_BODY });
@@ -229,7 +229,7 @@ describe("ark listModels", () => {
   });
 
   it("is auth without any key", async () => {
-    const err = await createArkProvider({ baseUrl: `${server.url}/api/v3` })
+    const err = await createArkProvider({ net: { fetch }, baseUrl: `${server.url}/api/v3` })
       .listModels()
       .catch((e: unknown) => e);
     expect(isModelError(err) && err.kind).toBe("auth");
@@ -252,8 +252,15 @@ describe("ark listModels with management keys (inference endpoints)", () => {
     await data?.stop();
     await control?.stop();
   });
+  const scopes: (string | undefined)[] = [];
   const provider = (management: typeof MGMT | null = MGMT) =>
     createArkProvider({
+      net: {
+        fetch: (url, init, opts) => {
+          scopes.push(opts?.orgId);
+          return fetch(url, init);
+        },
+      },
       apiKey: "ark-default",
       baseUrl: `${data.url}/api/v3`,
       controlPlaneUrl: control.url,
@@ -346,6 +353,7 @@ describe("ark listModels with management keys (inference endpoints)", () => {
   it("never signs with the setup AK/SK for an org config; an org's own keys sign its calls", async () => {
     controlNext = () => endpointsPage([], 0);
     const before = control.requests.length;
+    const previousScopes = scopes.length;
     await provider().listModels({
       orgId: "o1",
       config: { apiKey: "ark-org", region: "cn-shanghai" },
@@ -357,6 +365,7 @@ describe("ark listModels with management keys (inference endpoints)", () => {
       config: { apiKey: "ark-org", region: "cn-shanghai", management: org },
     });
     expect(control.requests.length).toBe(before + 1);
+    expect(scopes.slice(previousScopes)).toEqual(["o1", "o1", "o1"]);
     expect(control.requests.at(-1)?.headers.authorization).toContain("Credential=AKLTORG/");
     expectSigned(control.requests.at(-1), org, "cn-shanghai");
   });
