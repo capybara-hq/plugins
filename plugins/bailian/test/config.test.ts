@@ -66,7 +66,11 @@ describe("base URL", () => {
 describe("empty fields", () => {
   it("an empty apiKey in an org config is auth, with the setup key present and nothing sent", async () => {
     const server = await startFakeModelServer(bailianRoutes());
-    const provider = createBailianProvider({ apiKey: "sk-platform", baseUrl: server.url });
+    const provider = createBailianProvider({
+      net: { fetch },
+      apiKey: "sk-platform",
+      baseUrl: server.url,
+    });
     for (const apiKey of ["", "  "]) {
       const err = await provider
         .listModels({ orgId: "o1", config: { apiKey, region: "cn-beijing" } })
@@ -78,12 +82,12 @@ describe("empty fields", () => {
   });
 
   it("an empty workspaceId is absent", () => {
-    expect(resolveTarget({}, { apiKey: "k", region: "cn-beijing", workspaceId: "" }).baseUrl).toBe(
-      "https://dashscope.aliyuncs.com",
-    );
+    expect(
+      resolveTarget({}, { apiKey: "k", region: "cn-beijing", workspaceId: "" }, { fetch }).baseUrl,
+    ).toBe("https://dashscope.aliyuncs.com");
     let err: unknown;
     try {
-      resolveTarget({}, { apiKey: "k", region: "eu-central-1", workspaceId: "" });
+      resolveTarget({}, { apiKey: "k", region: "eu-central-1", workspaceId: "" }, { fetch });
     } catch (e) {
       err = e;
     }
@@ -115,7 +119,7 @@ describe("error bodies", () => {
 describe("per-call config", () => {
   it("no key anywhere is auth before any request", async () => {
     const server = await startFakeModelServer(bailianRoutes());
-    const provider = createBailianProvider({ baseUrl: server.url });
+    const provider = createBailianProvider({ net: { fetch }, baseUrl: server.url });
     expect(kindOf(await provider.listModels().catch((e: unknown) => e))).toBe("auth");
     expect(
       kindOf(await drain(provider.stream(req, { signal: new AbortController().signal }))),
@@ -133,7 +137,11 @@ describe("per-call config", () => {
 
   it("an org config without a key is auth even when the setup has a key; nothing is sent", async () => {
     const server = await startFakeModelServer(bailianRoutes());
-    const provider = createBailianProvider({ apiKey: "sk-platform", baseUrl: server.url });
+    const provider = createBailianProvider({
+      net: { fetch },
+      apiKey: "sk-platform",
+      baseUrl: server.url,
+    });
     const org = { region: "ap-southeast-1", workspaceId: "org-ws" };
     expect(
       kindOf(await provider.listModels({ orgId: "o1", config: org }).catch((e: unknown) => e)),
@@ -158,7 +166,11 @@ describe("per-call config", () => {
 
   it("the org's key is the one sent", async () => {
     const server = await startFakeModelServer(bailianRoutes());
-    const provider = createBailianProvider({ apiKey: "sk-platform", baseUrl: server.url });
+    const provider = createBailianProvider({
+      net: { fetch },
+      apiKey: "sk-platform",
+      baseUrl: server.url,
+    });
     const config = { apiKey: "sk-org", region: "cn-beijing" };
     await provider.listModels({ orgId: "o1", config });
     expect(
@@ -178,6 +190,7 @@ describe("per-call config", () => {
   it("the org's region without a workspace is the documented error, not the setup's workspace", async () => {
     const server = await startFakeModelServer(bailianRoutes());
     const provider = createBailianProvider({
+      net: { fetch },
       apiKey: "sk-platform",
       region: "cn-hongkong",
       workspaceId: "platform-ws",
@@ -191,7 +204,7 @@ describe("per-call config", () => {
   });
 
   it("an invalid config is invalid_request", async () => {
-    const provider = createBailianProvider({ apiKey: "sk-platform" });
+    const provider = createBailianProvider({ net: { fetch }, apiKey: "sk-platform" });
     for (const config of [
       { apiKey: "sk-org", region: "mars-1" },
       // a workspace id that would change the host

@@ -12,7 +12,11 @@ async function embedWith(
   req: EmbedRequest,
 ) {
   const server = await startFakeModelServer((r) => response(r.body as Record<string, unknown>));
-  const provider = createBailianProvider({ apiKey: "sk-fixture", baseUrl: server.url });
+  const provider = createBailianProvider({
+    net: { fetch },
+    apiKey: "sk-fixture",
+    baseUrl: server.url,
+  });
   try {
     const res = await provider.embed?.(req, { signal: new AbortController().signal });
     return { res, requests: server.requests };

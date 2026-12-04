@@ -1,5 +1,6 @@
 import {
   defineExtension,
+  type ExtensionNet,
   type Logger,
   MODEL_PROVIDER_EXTENSION_POINT_V2,
   ModelError,
@@ -83,12 +84,12 @@ async function endpointFor(
  * per organization.
  */
 export function createBailianProvider(
-  defaults: BailianDefaults,
+  defaults: BailianDefaults & { net: Pick<ExtensionNet, "fetch"> },
   deps: BailianDeps = {},
 ): ModelProvider {
   return {
     async listModels(opts) {
-      const t = resolveTarget(defaults, opts?.config);
+      const t = resolveTarget(defaults, opts?.config, defaults.net, opts?.orgId);
       try {
         return await listBailianModels(t, deps.log);
       } catch (e) {
@@ -100,7 +101,7 @@ export function createBailianProvider(
       let endpoint: Endpoint;
       try {
         if (opts.signal.aborted) throw new ModelError("aborted", "Request aborted");
-        t = resolveTarget(defaults, opts.config);
+        t = resolveTarget(defaults, opts.config, defaults.net, opts.orgId);
         endpoint = await endpointFor(t, req.model, deps, opts.signal);
       } catch (e) {
         throw toModelError(e, opts.signal);
@@ -110,7 +111,11 @@ export function createBailianProvider(
     async embed(req, opts) {
       try {
         if (opts.signal.aborted) throw new ModelError("aborted", "Request aborted");
-        return await embedTexts(resolveTarget(defaults, opts.config), req, opts.signal);
+        return await embedTexts(
+          resolveTarget(defaults, opts.config, defaults.net, opts.orgId),
+          req,
+          opts.signal,
+        );
       } catch (e) {
         throw toModelError(e, opts.signal);
       }
@@ -118,11 +123,15 @@ export function createBailianProvider(
     async generateImage(req, opts) {
       try {
         if (opts.signal.aborted) throw new ModelError("aborted", "Request aborted");
-        return await generateBailianImage(resolveTarget(defaults, opts.config), req, {
-          signal: opts.signal,
-          poll: deps.imagePoll ?? { initialMs: IMAGE_POLL_INITIAL_MS, maxMs: IMAGE_POLL_MAX_MS },
-          downloadOrigins: defaults.downloadOrigins ?? [],
-        });
+        return await generateBailianImage(
+          resolveTarget(defaults, opts.config, defaults.net, opts.orgId),
+          req,
+          {
+            signal: opts.signal,
+            poll: deps.imagePoll ?? { initialMs: IMAGE_POLL_INITIAL_MS, maxMs: IMAGE_POLL_MAX_MS },
+            downloadOrigins: defaults.downloadOrigins ?? [],
+          },
+        );
       } catch (e) {
         throw toModelError(e, opts.signal);
       }
@@ -134,31 +143,49 @@ export function createBailianProvider(
 export default defineExtension({
   name: "bailian",
   version: "0.1.0-rc.17",
-  sdk: "^0.1.0-rc.64",
-  provides: [MODEL_PROVIDER_EXTENSION_POINT_V2],
+  sdk: "^0.1.0-rc.102",
+  // The model provider contract currently requires server full access.
+  provides: [
+    {
+      value: MODEL_PROVIDER_EXTENSION_POINT_V2,
+      purpose: {
+        zh: "为智能体提供百炼模型，流式处理对话、生成文本向量和图片。",
+        en: "Provide Bailian models to agents for streaming chat, text embeddings, and image generation.",
+      },
+    },
+  ],
   permissions: {
-    // Display only (the platform does not intercept). Workspace hosts
-    // ({workspaceId}.{region}.maas.aliyuncs.com) cannot be listed exactly (no wildcards): the
-    // regional parents and the shared domains stand for them.
     network: [
-      "dashscope.aliyuncs.com",
-      "dashscope-us.aliyuncs.com",
-      "cn-beijing.maas.aliyuncs.com",
-      "ap-southeast-1.maas.aliyuncs.com",
-      "cn-hongkong.maas.aliyuncs.com",
-      "ap-northeast-1.maas.aliyuncs.com",
-      "eu-central-1.maas.aliyuncs.com",
-      // Result images of image generation: signed links on the OSS result buckets
-      // ({bucket}.oss-{region}.aliyuncs.com, live: dashscope-*.oss-cn-beijing.aliyuncs.com,
-      // dashscope-*.oss-accelerate.aliyuncs.com). The code downloads from any https host under
-      // aliyuncs.com (no redirects); the OSS endpoints of the supported regions stand for them.
-      "oss-cn-beijing.aliyuncs.com",
-      "oss-us-east-1.aliyuncs.com",
-      "oss-ap-southeast-1.aliyuncs.com",
-      "oss-cn-hongkong.aliyuncs.com",
-      "oss-ap-northeast-1.aliyuncs.com",
-      "oss-eu-central-1.aliyuncs.com",
-      "oss-accelerate.aliyuncs.com",
+      {
+        covers: [
+          "dashscope.aliyuncs.com",
+          "dashscope-us.aliyuncs.com",
+          "cn-beijing.maas.aliyuncs.com",
+          "ap-southeast-1.maas.aliyuncs.com",
+          "cn-hongkong.maas.aliyuncs.com",
+          "ap-northeast-1.maas.aliyuncs.com",
+          "eu-central-1.maas.aliyuncs.com",
+        ],
+        purpose: {
+          zh: "连接百炼的共享接口或指定业务空间的地域接口，查询模型并发送推理请求。",
+          en: "Connect to the shared Bailian API or the configured workspace’s regional API to list models and send inference requests.",
+        },
+      },
+      {
+        covers: [
+          "oss-cn-beijing.aliyuncs.com",
+          "oss-us-east-1.aliyuncs.com",
+          "oss-ap-southeast-1.aliyuncs.com",
+          "oss-cn-hongkong.aliyuncs.com",
+          "oss-ap-northeast-1.aliyuncs.com",
+          "oss-eu-central-1.aliyuncs.com",
+          "oss-accelerate.aliyuncs.com",
+        ],
+        purpose: {
+          zh: "通过百炼返回的签名链接从阿里云对象存储下载生成的图片。",
+          en: "Download generated images from Alibaba Cloud object storage using the signed URLs returned by Bailian.",
+        },
+      },
     ],
   },
   config: { deployment: DeploymentConfig },
@@ -168,9 +195,14 @@ export default defineExtension({
     ctx.provide(
       MODEL_PROVIDER_EXTENSION_POINT_V2,
       createBailianProvider(
-        cfg.success
-          ? { apiKey: cfg.data.apiKey, region: cfg.data.region, workspaceId: cfg.data.workspaceId }
-          : {},
+        {
+          net: ctx.net,
+          ...(cfg.success && {
+            apiKey: cfg.data.apiKey,
+            region: cfg.data.region,
+            workspaceId: cfg.data.workspaceId,
+          }),
+        },
         { kv: ctx.kv, log: ctx.log },
       ),
     );
