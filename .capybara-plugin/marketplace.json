@@ -1159,7 +1159,7 @@
     },
     {
       "name": "local-agents",
-      "version": "0.1.0-rc.1",
+      "version": "0.1.0-rc.2",
       "summary": {
         "en": "Use Claude Code, Codex and Antigravity on your own computer as conversation targets.",
         "zh": "在自己的电脑上使用 Claude Code、Codex、Antigravity，作为会话的对话对象。"
@@ -1173,7 +1173,7 @@
       "permissions": {
         "keys": [
           "permissions.client",
-          "permissions.deviceaccess.host:agents",
+          "permissions.deviceaccess.host:[object Object]",
           "permissions.deviceaccess:agents",
           "provides:conversation-target@1",
           "table:added_agents",
@@ -1186,7 +1186,7 @@
         ],
         "sensitive": [
           "permissions.client",
-          "permissions.deviceaccess.host:agents",
+          "permissions.deviceaccess.host:[object Object]",
           "permissions.deviceaccess:agents",
           "provides:conversation-target@1",
           "ui.component:agents"
@@ -1195,8 +1195,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-local-agents",
-          "version": "0.1.0-rc.1",
-          "integrity": "sha512-4r9ivSgCOmNIzm7Pu87P0CaY9udueTbLP2LKimwBzlmZu9GyXtMm1P6SniSYa0pol66FprCl1vjrgqfCHJyQ2Q=="
+          "version": "0.1.0-rc.2",
+          "integrity": "sha512-JO9i21Sjw20+dvNhOn+RG4Tx/lRomdk7Se16kFV0zfarthmi6XyvxCiHIosI2Yqi429fsNYZK3ZdJexGE9eV1g=="
         }
       }
     }
