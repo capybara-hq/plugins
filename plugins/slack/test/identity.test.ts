@@ -1,5 +1,5 @@
 import { type FakeSlackServer, startFakeSlack } from "@capybara-hq/testing";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createSlackIdentitySource } from "../src/identity.js";
 
 let slack: FakeSlackServer;
@@ -133,6 +133,38 @@ describe("Sign in with Slack: callback", () => {
     expect(slack.calls.slice(before).some((c) => c.method === "openid.connect.userInfo")).toBe(
       true,
     );
+  });
+
+  it("uses the injected fetch for JWKS and reuses the cached keys during cooldown", async () => {
+    const transport = vi.fn((url: string, init?: RequestInit) => fetch(url, init));
+    const identity = createSlackIdentitySource(transport);
+    const callback = (query: Record<string, string>) =>
+      identity.callback({
+        config: config(),
+        redirectUri: REDIRECT,
+        query,
+        nonce: "nonce-abc",
+        signal: signal(),
+      });
+    const jwksUrl = `${slack.url}/openid/connect/keys`;
+
+    await expect(callback(await authorize("U1"))).resolves.toMatchObject({ externalId: "U1" });
+    await expect(callback(await authorize("U2"))).resolves.toMatchObject({ externalId: "U2" });
+
+    const unknownKey = await authorize("U1");
+    slack.tamperNextIdToken({}, { kid: "unknown-kid" });
+    await expect(callback(unknownKey)).rejects.toThrow(/key/i);
+
+    expect(transport.mock.calls.filter(([url]) => url === jwksUrl)).toEqual([
+      [
+        jwksUrl,
+        expect.objectContaining({
+          method: "GET",
+          redirect: "manual",
+          signal: expect.any(AbortSignal),
+        }),
+      ],
+    ]);
   });
 
   it("unverified email stays unverified", async () => {
