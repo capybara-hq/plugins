@@ -117,7 +117,7 @@ const sleep = (ms: number, signal: AbortSignal) =>
 export default defineExtension({
   name: "example-board",
   version: "0.1.0-rc.4",
-  sdk: "^0.1.0-rc.0",
+  sdk: "^0.1.0-rc.102",
   provides: [],
   migrations: "../migrations",
   ui: [
@@ -141,15 +141,94 @@ export default defineExtension({
   ],
   permissions: {
     http: [
-      { method: "GET", path: "/ui/board", access: "public" },
-      { method: "GET", path: "/ui/board-conv", access: "public" },
-      { method: "GET", path: "/ui/board.js", access: "public" },
-      { method: "GET", path: "/ui/cards", access: "embed" },
-      { method: "POST", path: "/ui/cards", access: "embed" },
-      { method: "POST", path: "/ui/cards/:id", access: "embed" },
-      { method: "GET", path: "/ui/events", access: "embed" },
+      {
+        method: "GET",
+        path: "/ui/board",
+        access: "public",
+        purpose: {
+          zh: "公开提供组织看板的页面外壳，让浏览器可以加载嵌入页面。",
+          en: "Serves the organization board's public page shell so the browser can load the embed.",
+        },
+      },
+      {
+        method: "GET",
+        path: "/ui/board-conv",
+        access: "public",
+        purpose: {
+          zh: "公开提供对话侧栏看板的页面外壳，让浏览器可以加载嵌入页面。",
+          en: "Serves the conversation board's public page shell so the browser can load the side-panel embed.",
+        },
+      },
+      {
+        method: "GET",
+        path: "/ui/board.js",
+        access: "public",
+        purpose: {
+          zh: "公开提供看板浏览器脚本，用于渲染页面和使用嵌入令牌调用看板接口。",
+          en: "Serves the public browser script that renders the board and calls its data routes with an embed token.",
+        },
+      },
+      {
+        method: "GET",
+        path: "/ui/cards",
+        access: "embed",
+        purpose: {
+          zh: "让持有嵌入令牌的看板读取令牌所对应的组织或对话卡片。",
+          en: "Lets a board with an embed token read the organization or conversation cards in that token's scope.",
+        },
+      },
+      {
+        method: "POST",
+        path: "/ui/cards",
+        access: "embed",
+        purpose: {
+          zh: "让看板成员在嵌入令牌对应的组织或对话中添加卡片。",
+          en: "Lets board users add a card in the organization or conversation identified by their embed token.",
+        },
+      },
+      {
+        method: "POST",
+        path: "/ui/cards/:id",
+        access: "embed",
+        purpose: {
+          zh: "让看板成员移动嵌入令牌范围内的卡片并保存新的状态。",
+          en: "Lets board users move a card within their embed token's scope and saves its new status.",
+        },
+      },
+      {
+        method: "GET",
+        path: "/ui/events",
+        access: "embed",
+        purpose: {
+          zh: "将令牌范围内的卡片变更实时发送到打开的看板。",
+          en: "Streams card changes within the token's scope to the open board.",
+        },
+      },
     ],
-    ui: { embeds: ["board", "board-conv"] },
+    ui: {
+      embeds: [
+        {
+          value: "board",
+          purpose: {
+            zh: "在组织的扩展菜单中嵌入看板，供成员查看和更新组织卡片。",
+            en: "Embeds a board in the organization's Extensions menu so members can view and update organization cards.",
+          },
+        },
+        {
+          value: "board-conv",
+          purpose: {
+            zh: "在对话侧栏嵌入看板，供成员查看和更新当前对话的卡片。",
+            en: "Embeds a board in the conversation side panel so members can view and update cards for the current conversation.",
+          },
+        },
+      ],
+    },
+    bus: {
+      purpose: {
+        zh: "在平台副本之间传递卡片变更，让不同成员打开的看板实时更新。",
+        en: "Shares card changes across platform replicas to update boards that different members have open.",
+      },
+    },
   },
   setup(ctx) {
     const publish = (orgId: string, change: CardChange) =>
