@@ -35,7 +35,7 @@ describe("envdStart", () => {
     const conn = new AbortController();
     const events: unknown[] = [];
     const done = envdStart(
-      target,
+      { ...target, fetch },
       "sandbox",
       { cmd: "sleep", args: ["20"] },
       (e) => {

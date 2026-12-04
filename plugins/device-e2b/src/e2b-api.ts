@@ -46,7 +46,7 @@
  *   目标再 chown 给指定用户（不防符号链接），所以本插件只往 root 专用的中转目录上传，再以沙箱用户在沙箱里搬运。
  */
 
-import { OPEN_PUBLIC_DENIED_CIDRS } from "@capybara-hq/plugin-sdk";
+import { type ExtensionNet, OPEN_PUBLIC_DENIED_CIDRS } from "@capybara-hq/plugin-sdk";
 
 /** envd 端口。 */
 export const ENVD_PORT = 49983;
@@ -172,8 +172,8 @@ export interface E2BApi {
   ): Promise<{ status: number; data: T; headers: Headers }>;
 }
 
-/** 控制面 REST 客户端。 */
-export function createE2BApi(apiUrl: string, apiKey: string): E2BApi {
+/** REST client for the E2B control plane. */
+export function createE2BApi(apiUrl: string, apiKey: string, fetch: ExtensionNet["fetch"]): E2BApi {
   const base = apiUrl.replace(/\/+$/, "");
   return {
     async json(method, path, opts) {
@@ -184,7 +184,7 @@ export function createE2BApi(apiUrl: string, apiKey: string): E2BApi {
       }
       let res: Response;
       try {
-        res = await fetch(url, {
+        res = await fetch(url.href, {
           method,
           headers: {
             "X-API-KEY": apiKey,
@@ -212,6 +212,7 @@ export function createE2BApi(apiUrl: string, apiKey: string): E2BApi {
 export interface EnvdTarget {
   /** envd 基址（不带结尾斜杠）。 */
   url: string;
+  fetch: ExtensionNet["fetch"];
   sandboxId: string;
   /** envd 访问令牌（建沙箱时要求 secure；拿不到时提供方拒绝连接，不会发出不带令牌的请求）。 */
   accessToken: string;
@@ -270,7 +271,7 @@ export async function envdUpload(
   form.append("file", new Blob([new Uint8Array(data)]), path.split("/").pop() ?? "file");
   let res: Response;
   try {
-    res = await fetch(url, {
+    res = await t.fetch(url.href, {
       method: "POST",
       headers: envdHeaders(t),
       body: form,
@@ -288,7 +289,7 @@ export async function envdUpload(
 export async function envdKill(t: EnvdTarget, pid: number, signal: AbortSignal): Promise<void> {
   let res: Response;
   try {
-    res = await fetch(`${t.url}/process.Process/SendSignal`, {
+    res = await t.fetch(`${t.url}/process.Process/SendSignal`, {
       method: "POST",
       headers: envdHeaders(t, {
         "content-type": "application/json",
@@ -325,7 +326,7 @@ export async function envdStart(
 ): Promise<void> {
   let res: Response;
   try {
-    res = await fetch(`${t.url}/process.Process/Start`, {
+    res = await t.fetch(`${t.url}/process.Process/Start`, {
       method: "POST",
       headers: envdHeaders(t, {
         "content-type": "application/connect+json",
@@ -393,7 +394,7 @@ async function envdUnary(
 ): Promise<void> {
   let res: Response;
   try {
-    res = await fetch(`${t.url}/process.Process/${method}`, {
+    res = await t.fetch(`${t.url}/process.Process/${method}`, {
       method: "POST",
       headers: envdHeaders(t, {
         "content-type": "application/json",

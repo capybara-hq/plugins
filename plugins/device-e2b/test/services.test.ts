@@ -127,7 +127,7 @@ describe.skipIf(!READY)("device-e2b services (live)", { timeout: 240_000 }, () =
     const log = { info: console.info, warn: console.warn, error: console.error };
     sbx = createE2BSandbox(
       providerConfig(cfg),
-      { log },
+      { fetch, log },
       { onServiceManagerStdin: (svc, bytes) => sent.push({ name: svc, bytes }) },
     );
     fs = await sbx.createFileSystem({ name, limits, signal: AbortSignal.timeout(BUILD_MS) });

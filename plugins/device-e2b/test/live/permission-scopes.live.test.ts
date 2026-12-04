@@ -182,10 +182,10 @@ describe.skipIf(!READY)("device-e2b permission scopes (live)", { timeout: 300_00
     const log = { info: () => undefined, warn: console.warn, error: console.error };
     sbx = createE2BSandbox(
       providerConfig(cfg),
-      { log },
+      { fetch, log },
       { loseBackgroundAck: (taskId) => lostAck.has(taskId) },
     );
-    api = createE2BApi(cfg.apiUrl ?? `https://api.${cfg.domain}`, cfg.apiKey);
+    api = createE2BApi(cfg.apiUrl ?? `https://api.${cfg.domain}`, cfg.apiKey, fetch);
     console.info(`[e2b-live] owned VM name ${name}; template ${cfg.template ?? "(alias)"}`);
     const fileSystem = await sbx.createFileSystem({ name, limits, signal: sig() });
     ownedId = fileSystem.id;
@@ -724,6 +724,7 @@ describe.skipIf(!READY)("device-e2b permission scopes (live)", { timeout: 300_00
     const t: EnvdTarget = {
       url: `https://49983-${ownedId}.${domain}`,
       sandboxId: ownedId as string,
+      fetch,
       accessToken: info.envdAccessToken,
     };
     let out = "";

@@ -4,6 +4,7 @@ import {
   type DeviceReport,
   type DeviceServiceStatus,
   type ExecResult,
+  type ExtensionNet,
   FileSystemGoneError,
   type Logger,
   SANDBOX_TAG_RE,
@@ -689,10 +690,10 @@ function updateNetworkOf(policy: NetworkPolicy): NetworkUpdate {
 export function createE2BSandbox(
   cfg: E2BSandboxConfig,
   /** `signal`: the extension's lifetime (`ctx.signal`); a template build in flight stops with it. */
-  deps: { log: Logger; signal?: AbortSignal },
+  deps: { fetch: ExtensionNet["fetch"]; log: Logger; signal?: AbortSignal },
   test: E2BSandboxTestOptions = {},
 ): DeviceProvider {
-  const api = createE2BApi(cfg.apiUrl ?? `https://api.${cfg.domain}`, cfg.apiKey);
+  const api = createE2BApi(cfg.apiUrl ?? `https://api.${cfg.domain}`, cfg.apiKey, deps.fetch);
   const enc = encodeURIComponent;
   const systemPath = test.systemPath ?? SYSTEM_PATH;
 
@@ -722,6 +723,7 @@ export function createE2BSandbox(
       url: test.envdUrl ?? `https://${ENVD_PORT}-${info.sandboxID}.${domain}`,
       sandboxId: info.sandboxID,
       accessToken: info.envdAccessToken,
+      fetch: deps.fetch,
     };
   };
 

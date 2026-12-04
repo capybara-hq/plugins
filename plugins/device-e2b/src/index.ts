@@ -105,17 +105,23 @@ export function providerConfig(
 const plugin = defineExtension({
   name: "device-e2b",
   version: "0.1.0-rc.37",
-  // device-provider@1 (report, networkAllowlist, scopes with projectRoot / writeRoots) is the
-  // rc.51 SDK's.
-  sdk: "^0.1.0-rc.64",
-  provides: [DEVICE_PROVIDER_EXTENSION_POINT],
-  // Only the deployment config and E2B's API: no platform capability to declare
+  sdk: "^0.1.0-rc.102",
+  provides: [
+    {
+      value: DEVICE_PROVIDER_EXTENSION_POINT,
+      purpose: {
+        zh: "通过 E2B 管理智能体设备的虚拟机和持久文件，并在虚拟机中执行命令、传输文件和连接设备服务。",
+        en: "Uses E2B to manage agent devices' virtual machines and persistent files, run commands, transfer files, and connect to device services.",
+      },
+    },
+  ],
   permissions: {},
   config: { deployment: DeploymentConfig },
   setup(ctx) {
     ctx.provide(
       DEVICE_PROVIDER_EXTENSION_POINT,
       createE2BSandbox(providerConfig(ctx.config as z.output<typeof DeploymentConfig>), {
+        fetch: ctx.net.fetch,
         log: ctx.log,
         signal: ctx.signal,
       }),

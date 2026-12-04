@@ -60,7 +60,7 @@ describe("device-e2b manifest", () => {
     for (const domainAllowlist of [true, false]) {
       const sbx = createE2BSandbox(
         providerConfig(DeploymentConfig.parse({ apiKey: "k", domainAllowlist })),
-        { log: silent },
+        { fetch, log: silent },
       );
       expect(sbx.networkAllowlist).toBe(true);
     }
@@ -78,6 +78,7 @@ describe("device-e2b manifest", () => {
   it("report describes the microVM, names the metadata residual and offers reset", async () => {
     const sig = AbortSignal.timeout(5000);
     const sbx = createE2BSandbox(providerConfig(DeploymentConfig.parse({ apiKey: "k" })), {
+      fetch,
       log: silent,
     });
     const alias = templateAlias(publishedImage(plugin.version));
@@ -93,7 +94,7 @@ describe("device-e2b manifest", () => {
     expect(parseDeviceReport(none)).toEqual(none);
     const own = createE2BSandbox(
       providerConfig(DeploymentConfig.parse({ apiKey: "k", template: "my-template" })),
-      { log: silent },
+      { fetch, log: silent },
     );
     const withHandle = await own.report(
       { deviceId: "d1", orgId: "o1", handle: { id: "sbx1" } },

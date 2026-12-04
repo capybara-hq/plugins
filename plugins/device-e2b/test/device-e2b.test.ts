@@ -182,7 +182,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
     };
     return createE2BSandbox(
       { ...cfg, apiUrl: server.url, ...over },
-      { log },
+      { fetch, log },
       { envdUrl: server.url, systemPath },
     );
   };
@@ -646,7 +646,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       try {
         const s = createE2BSandbox(
           { ...cfg, apiUrl: proxy.url, template: undefined },
-          { log: console },
+          { fetch, log: console },
           { envdUrl: p.url, systemPath },
         );
         const e = await s
@@ -676,7 +676,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       try {
         const s = createE2BSandbox(
           { ...cfg, apiUrl: proxy.url, template: undefined },
-          { log: console },
+          { fetch, log: console },
           { envdUrl: p.url, systemPath },
         );
         await expect(
@@ -710,7 +710,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       const life = new AbortController();
       const s = createE2BSandbox(
         { ...cfg, apiUrl: p.url, template: undefined },
-        { log: console, signal: life.signal },
+        { fetch, log: console, signal: life.signal },
         { envdUrl: p.url, systemPath },
       );
       const started = s
@@ -1477,7 +1477,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       const s = fake.sandboxes.get(h.id);
       if (!s) throw new Error("no sandbox");
       const conn = new AbortController();
-      const t = { url: fake.url, sandboxId: h.id, accessToken: s.envdAccessToken };
+      const t = { fetch, url: fake.url, sandboxId: h.id, accessToken: s.envdAccessToken };
       const ctl = `/tmp/.capybara-exec-${randomUUID()}`;
       await envdStart(
         t,
