@@ -284,7 +284,7 @@
     },
     {
       "name": "todo",
-      "version": "0.1.0-rc.19",
+      "version": "0.1.0-rc.20",
       "summary": {
         "en": "Give agents a per-conversation todo list tool.",
         "zh": "为智能体提供按对话管理的待办清单工具。"
@@ -309,8 +309,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-todo",
-          "version": "0.1.0-rc.19",
-          "integrity": "sha512-t772gQ6kL4230SgBXvx19QK/uSdFfoM57LgoCECuyg9wDxDgpOVPrIqdKj01f8cGrepHFiszO0Ojm1GodJRJeA=="
+          "version": "0.1.0-rc.20",
+          "integrity": "sha512-OFq4pWVKjHK53v3LKjohotTTEhcMZhtnIbvzi4Jj+4S3I1sss3QmpR3merV6zvqGKFyCjISujL2ywKxLZwmWwA=="
         }
       }
     },
