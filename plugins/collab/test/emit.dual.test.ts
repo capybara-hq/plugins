@@ -54,30 +54,29 @@ describe("collab durable effects (dual replica)", () => {
     raw = createDb(harness.dbUrl, 3);
     const db = kernelDb(raw);
     const collab = raw.withSchema("plugin_collab");
-    const { rows: policies } = await sql<{ tablename: string }>`
-      select tablename from pg_catalog.pg_policies
-      where schemaname = 'plugin_collab' and policyname = 'org_scope'
-      order by tablename
+    const { rows: policies } = await sql`
+      SELECT p.tablename, c.relrowsecurity, c.relforcerowsecurity
+      FROM pg_catalog.pg_policies p
+      JOIN pg_catalog.pg_class c ON c.oid = to_regclass(format('%I.%I', p.schemaname, p.tablename))
+      WHERE p.schemaname = 'plugin_collab' AND p.policyname = 'org_scope'
+      ORDER BY p.tablename
     `.execute(raw);
-    expect(policies.map(({ tablename }) => tablename)).toEqual([
-      "activity",
-      "artifacts",
-      "comments",
-      "decisions",
-      "item_links",
-      "item_types",
-      "item_watchers",
-      "items",
-      "project_members",
-      "projects",
-      "statuses",
-      "workflows",
-    ]);
-    for (const { tablename } of policies) {
-      const table = sql.table(`plugin_collab.${tablename}`);
-      await sql`alter table ${table} enable row level security`.execute(raw);
-      await sql`alter table ${table} force row level security`.execute(raw);
-    }
+    expect(policies).toEqual(
+      [
+        "activity",
+        "artifacts",
+        "comments",
+        "decisions",
+        "item_links",
+        "item_types",
+        "item_watchers",
+        "items",
+        "project_members",
+        "projects",
+        "statuses",
+        "workflows",
+      ].map((tablename) => ({ tablename, relrowsecurity: true, relforcerowsecurity: true })),
+    );
 
     let cookie = "";
     const at = async (i: 0 | 1, method: string, path: string, body?: unknown) => {

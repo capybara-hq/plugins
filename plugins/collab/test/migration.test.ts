@@ -45,13 +45,17 @@ describe("collab migration", { timeout: 180_000 }, () => {
         }
 
         const policies = await sql`
-          SELECT p.tablename, c.relrowsecurity
+          SELECT p.tablename, c.relrowsecurity, c.relforcerowsecurity
           FROM pg_catalog.pg_policies p
           JOIN pg_catalog.pg_class c ON c.oid = to_regclass(format('%I.%I', p.schemaname, p.tablename))
           WHERE p.schemaname = ${SCHEMA} AND p.policyname = 'org_scope'
           ORDER BY p.tablename`.execute(db);
         expect(policies.rows).toEqual(
-          [...TABLES].sort().map((tablename) => ({ tablename, relrowsecurity: false })),
+          [...TABLES].sort().map((tablename) => ({
+            tablename,
+            relrowsecurity: true,
+            relforcerowsecurity: true,
+          })),
         );
 
         const project = await sql<{ id: string }>`
@@ -338,6 +342,60 @@ it("contracts a journaled 0006 deployment with settled events and retains live d
         "state",
       ]),
     );
+  } finally {
+    await destroy();
+  }
+});
+
+it("refuses activation when the post-contract policy or ownership drifts", async () => {
+  const pgc = await startTestPostgres();
+  containers.push(pgc);
+  const { db, destroy } = pluginDb(pgc.url);
+  try {
+    await sql`CREATE SCHEMA plugin_collab`.execute(db);
+    for (const name of [
+      "0001_init.sql",
+      "0002_item_watchers.sql",
+      "0003_item_due_date.sql",
+      "0004_org_scope.sql",
+      guard,
+      "0006_decision_inbox_posts.sql",
+      contract,
+    ])
+      await runCutoverMigration(db, name);
+    const activation = cutoverSql("0008_enable_org_rls.sql");
+    const expected = /canonical org_scope policy/;
+    const cases = [
+      [
+        "DROP POLICY org_scope ON projects; CREATE POLICY org_scope ON projects FOR UPDATE USING (rls_admits(org_id)) WITH CHECK (rls_admits(org_id))",
+        expected,
+      ],
+      [
+        "DROP POLICY org_scope ON projects; CREATE POLICY org_scope ON projects AS RESTRICTIVE USING (rls_admits(org_id)) WITH CHECK (rls_admits(org_id))",
+        expected,
+      ],
+      ["CREATE POLICY unexpected ON projects USING (true)", expected],
+      ["ALTER TABLE projects ALTER COLUMN org_id DROP NOT NULL", expected],
+      [
+        "CREATE ROLE foreign_collab_owner; ALTER TABLE projects OWNER TO foreign_collab_owner",
+        expected,
+      ],
+      [
+        "CREATE TABLE event_outbox (org_id text)",
+        /event_outbox is still present.*Drain it.*0007_drop_legacy_delivery\.sql.*rc\.11/,
+      ],
+    ] as const;
+    for (const [drift, message] of cases) {
+      await expect(
+        db.transaction().execute(async (tx) => {
+          await sql`SET LOCAL search_path TO plugin_collab, public`.execute(tx);
+          await sql.raw(drift).execute(tx);
+          await sql.raw(activation).execute(tx);
+        }),
+        drift,
+      ).rejects.toThrow(message);
+    }
+    await runCutoverMigration(db, "0008_enable_org_rls.sql");
   } finally {
     await destroy();
   }
