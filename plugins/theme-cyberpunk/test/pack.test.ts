@@ -52,9 +52,13 @@ describe("theme-cyberpunk package", () => {
     const report = cliAll("check", "--plugins", "plugins/theme-cyberpunk");
     expect(report).toContain("[Themes] passed");
     expect(report).toContain("All plugin checks passed");
-    // check prints its findings, warnings included, on stderr: none at all
-    expect(report.split("\n").filter((l) => /^\s+\S+:\d+ \S+ /.test(l))).toEqual([]);
-    expect(report).not.toMatch(/warning/);
+    // check prints its findings, warnings included, on stderr: only the informational execution
+    // summary is allowed (no missing purposes, no client-css-selector or ui-part-unknown)
+    expect(
+      report
+        .split("\n")
+        .filter((l) => /^\s+\S+:\d+ \S+ /.test(l) && !/^\s+\S+:\d+ perm-execution /.test(l)),
+    ).toEqual([]);
   }, 60_000);
 
   it("packs the theme, fonts, logo, favicon, app icons, avatar, font licenses and the client build", () => {
@@ -106,7 +110,9 @@ describe("theme-cyberpunk package", () => {
     expect(client?.entry).toBe("./dist/client/client.mjs");
     expect(client?.styles).toEqual(["./dist/client/styles/cyberpunk.css"]);
     expect(client?.apiVersion).toBe(CLIENT_API_VERSION);
-    expect(parsed.extension?.manifest.permissions?.client).toBe(true);
+    expect(parsed.extension?.manifest.permissions?.client).toEqual({
+      purpose: { zh: expect.any(String), en: expect.any(String) },
+    });
     // the stylesheet is stored wrapped in the extensions layer
     expect(files.get("package/dist/client/styles/cyberpunk.css")?.toString("utf8")).toMatch(
       /^@layer extensions \{/,

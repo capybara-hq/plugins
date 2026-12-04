@@ -60,8 +60,51 @@ export default defineExtension({
     },
   ],
   permissions: {
-    client: true,
-    ui: { components: ["run-hud", "scanlines", "boot", "brand", "hero"] },
+    client: {
+      purpose: {
+        zh: "在浏览器中加载赛博朋克主题的界面组件、视觉样式与可选合成音效",
+        en: "Loads the cyberpunk theme's browser components, visual styles, and optional synthesized sound effects",
+      },
+    },
+    ui: {
+      components: [
+        {
+          value: "run-hud",
+          purpose: {
+            zh: "在对话属性面板中显示当前智能体运行状态、工具调用与审批计数",
+            en: "Displays live agent run state, tool calls, and approval counts in the conversation properties panel",
+          },
+        },
+        {
+          value: "scanlines",
+          purpose: {
+            zh: "在启用赛博朋克主题时于工作区叠加扫描线视觉效果",
+            en: "Renders the scanline visual overlay over the workspace while the cyberpunk theme is active",
+          },
+        },
+        {
+          value: "boot",
+          purpose: {
+            zh: "在启用赛博朋克主题时显示赛博朋克风格启动画面浮层",
+            en: "Displays the cyberpunk boot screen overlay while the cyberpunk theme is active",
+          },
+        },
+        {
+          value: "brand",
+          purpose: {
+            zh: "在侧边栏品牌位置渲染赛博朋克故障风字标",
+            en: "Renders the cyberpunk glitch wordmark in the sidebar brand slot",
+          },
+        },
+        {
+          value: "hero",
+          purpose: {
+            zh: "在空白对话页渲染赛博朋克风格欢迎区",
+            en: "Renders the cyberpunk welcome hero on the empty conversation screen",
+          },
+        },
+      ],
+    },
   },
   setup(ctx) {
     ctx.ui.view("run-hud", async (args) => ({ blocks: [], data: { ...hudData(args) } }));
