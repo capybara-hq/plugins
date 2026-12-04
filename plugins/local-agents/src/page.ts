@@ -43,17 +43,30 @@ import { AGENT_TARGETS, isKind, labelOf } from "./target.js";
 /** The daemon's answer to a probe the person waits for (agy's usage takes 4–8 s). */
 const PROBE_TIMEOUT_MS = 30_000;
 
-/** The command that gives the extension its consent to use the device's `agents` service. */
-export const ALLOW_COMMAND = `capybara-device services allow local-agents.${SERVICE}`;
+/**
+ * The command that gives the extension its consent to use the device's `agents` service, naming
+ * the device's connection (`-c <device id>`): a machine with several connections needs it, and
+ * it is harmless with one.
+ */
+export const allowCommand = (deviceId: string): string =>
+  `capybara-device services allow local-agents.${SERVICE} -c ${deviceId}`;
 
 const text = (zh: string, en: string): Text => ({ zh, en });
 
-const STEP_ALLOW: Step = {
+const stepAllow = (deviceId: string): Step => ({
   text: text(
     "在这台电脑上运行下面的命令，允许本地智能体使用它。",
     "Run this command on the device to allow local agents to use it.",
   ),
-  command: ALLOW_COMMAND,
+  command: allowCommand(deviceId),
+});
+
+/** The device program is too old for host services, or the machine is not a Mac. */
+const STEP_UPDATE_DEVICE: Step = {
+  text: text(
+    "这台设备上的 capybara-device 不支持本地智能体：需要 macOS 上的 capybara-device 0.1.0-rc.56 或更新版本。请在这台电脑上更新 capybara-device，然后重新连接。",
+    "This device's capybara-device cannot run local agents: they need capybara-device 0.1.0-rc.56 or later on macOS. Update capybara-device on that computer, then connect it again.",
+  ),
 };
 
 const STEP_OUTSIDE_SANDBOX: Step = {
@@ -151,11 +164,26 @@ export interface PageDeps {
   spec: () => Promise<DeviceServiceSpec>;
   log: Logger;
   now?: () => Date;
+  /** How long a query waits for background work (refresh.ts), shorter in tests. */
+  backgroundWaitMs?: number;
 }
 
-/** The step a refusal of the device link turns into (consent, or the outside-sandbox ceiling). */
-function stepOfBlocked(b: Blocked): Step {
-  return b.code === "host_consent_missing" ? STEP_ALLOW : STEP_OUTSIDE_SANDBOX;
+/**
+ * The step a refusal of the device link turns into: consent (the allow command), the host gate
+ * (the outside-sandbox ceiling, for an admin), an old or non-macOS capybara-device (update it),
+ * and anything else the refusal's own message.
+ */
+export function stepOfBlocked(b: Blocked, deviceId: string): Step {
+  switch (b.code) {
+    case "host_consent_missing":
+      return stepAllow(deviceId);
+    case "host_gate_closed":
+      return STEP_OUTSIDE_SANDBOX;
+    case "capability_missing":
+      return STEP_UPDATE_DEVICE;
+    default:
+      return { text: text(`设备拒绝了请求：${b.message}`, b.message) };
+  }
 }
 
 /** A refusal that holds the agents back until the person acts (the add is kept as pending). */
@@ -181,14 +209,24 @@ export function createPage(deps: PageDeps) {
   const { store, deviceAccess, log } = deps;
   const now = deps.now ?? (() => new Date());
   const request = daemonRequest(deviceAccess);
-  const refresher = createRefresher({ store, deviceAccess, spec: deps.spec, log, now });
+  const refresher = createRefresher({
+    store,
+    deviceAccess,
+    spec: deps.spec,
+    log,
+    now,
+    ...(deps.backgroundWaitMs !== undefined && { waitMs: deps.backgroundWaitMs }),
+  });
 
   const ownerOf = (a: { orgId: string; accountId: string }): Owner => ({
     orgId: a.orgId,
     accountId: a.accountId,
   });
 
-  /** Everything a query reads, after asking for the probes that are due. */
+  /**
+   * Everything a query reads, after starting the background work that is due (waited for at most
+   * a short bounded time: a query answers from the cache, never after a service start).
+   */
   async function load(a: UiOrgQueryArgs) {
     const owner = ownerOf(a);
     const [devices, added] = await Promise.all([
@@ -243,9 +281,11 @@ export function createPage(deps: PageDeps) {
     };
     if (detect?.version !== undefined) view.version = detect.version;
     if (added === undefined) return view;
-    if (blocked !== null) return { ...view, status: "pending", step: stepOfBlocked(blocked) };
+    if (blocked !== null)
+      return { ...view, status: "pending", step: stepOfBlocked(blocked, device.deviceId) };
     if (device.outsideSandbox === false)
       return { ...view, status: "pending", step: STEP_OUTSIDE_SANDBOX };
+    // nothing known yet (the gate, or what is installed): checking, with no step to take
     if (detect === undefined) return { ...view, status: "unknown" };
     const fix = fixFor(kind, detect);
     if (fix !== undefined) return { ...view, status: "pending", step: fix };
@@ -274,7 +314,7 @@ export function createPage(deps: PageDeps) {
           ),
         ),
       };
-      if (d.online && blocked !== null) view.step = stepOfBlocked(blocked);
+      if (d.online && blocked !== null) view.step = stepOfBlocked(blocked, d.deviceId);
       else if (d.online && d.outsideSandbox === false) view.step = STEP_OUTSIDE_SANDBOX;
       return view;
     });
@@ -353,7 +393,15 @@ export function createPage(deps: PageDeps) {
         await store.addAgent(owner, deviceId, kind);
         return DONE;
       }
-      if (refused !== null) return refuse(NOT_YOUR_DEVICE);
+      // refused with its own fix: an old or non-macOS capybara-device, or the refusal's message
+      if (refused !== null) {
+        const step = stepOfBlocked(refused, deviceId);
+        return refuse(
+          refused.code === "capability_missing"
+            ? { zh: step.text.zh, en: `${step.text.en} (${refused.message})` }
+            : stepText(step),
+        );
+      }
       log.warn("local-agents: the device's service did not start for an add", {
         orgId: a.orgId,
         deviceId,

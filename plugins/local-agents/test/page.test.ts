@@ -7,7 +7,7 @@ import {
 } from "@capybara-hq/plugin-sdk";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { AgentDetection, AgentKind, UsageReport } from "../daemon/protocol.js";
-import { ALLOW_COMMAND, createPage, registerPage } from "../src/page.js";
+import { allowCommand, createPage, registerPage } from "../src/page.js";
 import type { DevicesResult, UsageResult } from "../src/page-types.js";
 import {
   BOX,
@@ -33,8 +33,10 @@ beforeEach(() => {
   now = Date.parse("2026-12-04T10:00:00Z");
   store.clock = () => now;
   c = fakeCtx();
+  waitMs = undefined;
 });
 
+let waitMs: number | undefined;
 const page = () =>
   createPage({
     store,
@@ -42,6 +44,7 @@ const page = () =>
     spec: async () => SPEC,
     log: c.log,
     now: () => new Date(now),
+    ...(waitMs !== undefined && { backgroundWaitMs: waitMs }),
   });
 
 const base = (accountId = ME) => ({
@@ -145,11 +148,13 @@ describe("devices", () => {
     now += 2 * 60_000;
     c.failEnsure(new DeviceAccessError("host_consent_missing", "allow it"));
     const blocked = (await devices()).devices[0];
-    expect(blocked?.step?.command).toBe(ALLOW_COMMAND);
-    expect(ALLOW_COMMAND).toBe("capybara-device services allow local-agents.agents");
+    // the command names the device's connection: a machine with several needs it
+    expect(blocked?.step?.command).toBe(
+      "capybara-device services allow local-agents.agents -c dev-mac",
+    );
     expect(blocked?.agents[0]).toMatchObject({
       status: "pending",
-      step: { command: ALLOW_COMMAND },
+      step: { command: allowCommand(MAC) },
     });
     c.failEnsure(undefined);
     now += 31_000;
@@ -190,6 +195,41 @@ describe("devices", () => {
     expect(c.requests.map((r) => r.body)).toEqual([{ op: "detect", background: true }]);
     expect(c.requests[0]?.person).toBe(who);
     expect(c.requests[0]?.deviceId).toBe(MAC);
+  });
+
+  it("answers the first load of a device that never ran the service without waiting for its start", async () => {
+    waitMs = 20;
+    await store.addAgent(OWNER, MAC, "claude");
+    let started: () => void = () => undefined;
+    c.holdEnsure(
+      new Promise<void>((r) => {
+        started = r;
+      }),
+    );
+    const r = await devices();
+    // nothing known yet: checking, no step, and the page reads again soon
+    expect(r.refreshing).toBe(true);
+    expect(r.devices[0]?.step).toBeUndefined();
+    expect(r.devices[0]?.agents[0]?.status).toBe("unknown");
+    started();
+  });
+
+  it("names the right step for each refusal: consent, gate, an old capybara-device, or its own message", async () => {
+    await store.addAgent(OWNER, MAC, "claude");
+    const stepFor = async (code: string, message: string) => {
+      await store.saveBlocked(OWNER, MAC, null);
+      store.claims.clear();
+      c.failEnsure(new DeviceAccessError(code as never, message));
+      return (await devices()).devices[0]?.step;
+    };
+    expect((await stepFor("host_consent_missing", "allow it"))?.command).toBe(allowCommand(MAC));
+    expect((await stepFor("host_gate_closed", "gate"))?.text.en).toContain("outside the sandbox");
+    const old = await stepFor("capability_missing", "update capybara-device");
+    expect(old?.text.en).toContain("capybara-device 0.1.0-rc.56 or later on macOS");
+    expect(old?.text.en).not.toContain("outside the sandbox");
+    expect((await stepFor("no_device", "The device is gone."))?.text.en).toBe(
+      "The device is gone.",
+    );
   });
 
   it("lists nothing for a person with no devices", async () => {
@@ -252,6 +292,20 @@ describe("add", () => {
     expect(await store.addedAgents(OWNER)).toEqual([]);
   });
 
+  it("refuses an add on an old or non-macOS capybara-device with the update, not a device refusal", async () => {
+    c.failEnsure(
+      new DeviceAccessError(
+        "capability_missing",
+        "This machine's capybara-device does not support host services",
+      ),
+    );
+    const t = toastText(await add("claude"));
+    expect(t?.en).toContain("Update capybara-device");
+    expect(t?.en).toContain("does not support host services");
+    expect(t?.en).not.toContain("not one of your personal devices");
+    expect(await store.addedAgents(OWNER)).toEqual([]);
+  });
+
   it("refuses a device that is not the person's", async () => {
     expect(toastText(await add("claude", BOX))?.en).toContain("not one of your personal devices");
     expect(c.requests).toEqual([]);
@@ -262,7 +316,7 @@ describe("add", () => {
     expect(await add("claude")).toEqual({ invalidate: ["devices", "usage"] });
     expect((await store.addedAgents(OWNER)).map((a) => a.kind)).toEqual(["claude"]);
     const d = (await devices()).devices[0];
-    expect(d?.step?.command).toBe(ALLOW_COMMAND);
+    expect(d?.step?.command).toBe(allowCommand(MAC));
     expect(d?.agents[0]?.status).toBe("pending");
   });
 
