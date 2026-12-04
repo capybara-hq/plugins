@@ -119,7 +119,18 @@ export default defineExtension({
   version: "0.1.0-rc.4",
   sdk: "^0.1.0-rc.102",
   provides: [],
-  migrations: "../migrations",
+  migrations: {
+    path: "../migrations",
+    tables: [
+      {
+        value: "cards",
+        purpose: {
+          zh: "保存看板卡片的标题、状态和所属组织或对话，以便成员稍后查看和更新。",
+          en: "Stores card titles, status, and organization or conversation scope so board members can view and update them later.",
+        },
+      },
+    ],
+  },
   ui: [
     {
       id: "board",
