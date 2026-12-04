@@ -69,7 +69,9 @@ it("upgrades rc.8 graph rows and refuses a cross-org neighbor", async () => {
 
     await apply(3);
     await apply(4);
-    await expect(apply(5)).rejects.toThrow(/unowned or cross-org edges/);
+    await expect(apply(5)).rejects.toThrow(
+      /0 unowned links and 1 unowned or cross-org neighbors.*plugin_memory\.memories/,
+    );
     expect(await db.selectFrom("memory_links").select("org_id").execute()).toEqual([
       { org_id: null },
     ]);

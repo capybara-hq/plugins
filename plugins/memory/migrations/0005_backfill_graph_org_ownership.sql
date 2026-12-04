@@ -14,10 +14,15 @@ WHERE n.memory_id = source.id AND n.neighbor_id = target.id
 
 -- capybara:allow-destructive assertion only; do not assign a cross-org or unowned edge
 DO $$
+DECLARE
+  unowned_links bigint;
+  unresolved_neighbors bigint;
 BEGIN
-  IF EXISTS (SELECT 1 FROM memory_links WHERE org_id IS NULL)
-     OR EXISTS (SELECT 1 FROM memory_neighbors WHERE org_id IS NULL) THEN
-    RAISE EXCEPTION 'Memory graph has unowned or cross-org edges. Repair ownership before enabling RLS';
+  SELECT count(*) INTO unowned_links FROM memory_links WHERE org_id IS NULL;
+  SELECT count(*) INTO unresolved_neighbors FROM memory_neighbors WHERE org_id IS NULL;
+  IF unowned_links > 0 OR unresolved_neighbors > 0 THEN
+    RAISE EXCEPTION 'Memory graph has % unowned links and % unowned or cross-org neighbors. Verify the source memory and both neighbor endpoints against plugin_memory.memories (id, org_id), then repair the edges before enabling RLS',
+      unowned_links, unresolved_neighbors;
   END IF;
 END
 $$;
