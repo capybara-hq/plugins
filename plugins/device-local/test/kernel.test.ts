@@ -684,13 +684,79 @@ it("requires an org on every connection and refuses sibling-org reads and writes
       code: "23502",
       column: "org_id",
     });
+    await expect(inScope("org", "org-a", (db) => insert(db, "org-b"))).rejects.toMatchObject({
+      code: "42501",
+    });
     const binding = (db: typeof pool) =>
       db.selectFrom("bindings").select("org_id").where("device_id", "=", device).execute();
-    await inScope("org", "org-a", async (db) => {
-      await insert(db, "org-a");
-      await sql`INSERT INTO plugin_device_local.bindings
+    await inScope("org", "org-a", (db) => insert(db, "org-a"));
+    await expect(
+      inScope("org", "org-b", (db) =>
+        sql`
+      INSERT INTO plugin_device_local.bindings
         (device_id, org_id, instance_id, generation, binding_id, status)
-        VALUES (${device}, 'org-a', 'instance', 'gen', 'binding', 'awaiting-device')`.execute(db);
+      VALUES (${device}, 'org-a', 'instance', 'gen', 'binding', 'awaiting-device')
+    `.execute(db),
+      ),
+    ).rejects.toMatchObject({ code: "42501" });
+
+    // Pin the real plugin connection. The store opens its own write transactions on it.
+    const ownStore = <T>(
+      run: (store: ReturnType<typeof storeOver>, db: typeof pool) => Promise<T>,
+    ) =>
+      pool.connection().execute(async (conn) => {
+        await sql`SELECT set_config('capybara.rls', 'enforce', false),
+          set_config('capybara.scope', 'org', false),
+          set_config('capybara.org_id', 'org-a', false)`.execute(conn);
+        const db = conn.withSchema("plugin_device_local");
+        try {
+          return await run(storeOver(pgRows(db)), db);
+        } finally {
+          await sql`RESET capybara.rls; RESET capybara.scope; RESET capybara.org_id`.execute(conn);
+        }
+      });
+    await ownStore(async (store, db) => {
+      expect(
+        await store.commitBinding(
+          {
+            deviceId: device,
+            instanceId: device,
+            generation: "gen",
+            bindingId: "binding",
+            previousGeneration: null,
+            status: "awaiting-device",
+            limits: LIMITS,
+            fenceToken: 1,
+          },
+          null,
+          1,
+        ),
+      ).toBe(true);
+      expect(
+        await store.installBinding(
+          device,
+          "gen",
+          "binding",
+          {
+            runtimeIdentity: {
+              runtimeHash: "a".repeat(64),
+              helperHash: "b".repeat(64),
+              imageFingerprint: "c".repeat(64),
+              instanceGeneration: "gen",
+            },
+            permissionSupport: SUPPORT,
+            ownerCeiling: OWNER_CEILING,
+          },
+          { machineId: "machine", connectionId: "connection" },
+        ),
+      ).toBe(true);
+      await db
+        .updateTable("connections")
+        .set({ roots: "{}" })
+        .where("device_id", "=", device)
+        .execute();
+      expect((await store.state(device)).connection).toBeNull();
+      expect(await store.updateLimits(device, "gen", LIMITS, 2, LIMITS)).toBe("updated");
     });
     expect(await inScope("org", "org-a", connection)).toEqual([{ org_id: "org-a" }]);
     expect(await inScope("org", "org-a", binding)).toEqual([{ org_id: "org-a" }]);
@@ -707,6 +773,9 @@ it("requires an org on every connection and refuses sibling-org reads and writes
     });
     expect(await inScope("", "", binding)).toEqual([]);
     expect(await inScope("", "", connection)).toEqual([]);
+    await ownStore((store) => store.forget(device));
+    expect(await inScope("org", "org-a", binding)).toEqual([]);
+    expect(await inScope("org", "org-a", connection)).toEqual([]);
   } finally {
     await pool.destroy();
   }

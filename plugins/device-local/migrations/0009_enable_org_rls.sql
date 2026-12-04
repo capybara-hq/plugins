@@ -6,6 +6,8 @@ ALTER TABLE bindings VALIDATE CONSTRAINT bindings_org_required;
 LOCK TABLE bindings, connections IN ACCESS EXCLUSIVE MODE;
 
 ALTER TABLE bindings ALTER COLUMN org_id SET NOT NULL;
+-- capybara:allow-destructive org_id is now enforced by NOT NULL
+ALTER TABLE bindings DROP CONSTRAINT IF EXISTS bindings_org_required;
 
 -- capybara:allow-destructive inventory assertion only; the deployment must match the reviewed RLS targets
 DO $$

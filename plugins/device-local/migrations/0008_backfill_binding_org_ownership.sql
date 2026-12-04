@@ -8,9 +8,22 @@ WHERE b.device_id = c.device_id AND b.org_id IS NULL;
 
 -- capybara:allow-destructive assertion only; an orphan binding has no verified organization
 DO $$
+DECLARE
+  orphaned bigint;
+  mismatched bigint;
 BEGIN
-  IF EXISTS (SELECT 1 FROM bindings WHERE org_id IS NULL) THEN
-    RAISE EXCEPTION 'Device Local has orphan bindings. Repair ownership before enabling RLS';
+  SELECT count(*) INTO orphaned
+  FROM bindings b LEFT JOIN connections c USING (device_id)
+  WHERE c.device_id IS NULL;
+  IF orphaned > 0 THEN
+    RAISE EXCEPTION 'Device Local has % orphan bindings. Restore a verified connection or retire the device through the supported workflow before enabling RLS', orphaned;
+  END IF;
+
+  SELECT count(*) INTO mismatched
+  FROM bindings b JOIN connections c USING (device_id)
+  WHERE b.org_id IS DISTINCT FROM c.org_id;
+  IF mismatched > 0 THEN
+    RAISE EXCEPTION 'Device Local has % mismatched bindings. Verify each device owner against its authenticated connection and repair the binding org before enabling RLS', mismatched;
   END IF;
 END
 $$;
