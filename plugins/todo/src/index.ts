@@ -124,7 +124,7 @@ export async function writeTodos(
           items: eb.ref("excluded.items"),
           updated_at: new Date(),
         }))
-        .where((eb) => eb.or([eb("todos.org_id", "=", orgId), eb("todos.org_id", "is", null)])),
+        .where("todos.org_id", "=", orgId),
     )
     .returning("conversation_id")
     .executeTakeFirst();
@@ -132,12 +132,12 @@ export async function writeTodos(
     throw new ToolError("Check that the conversation is available before updating its todo list.");
 }
 
-/** Read the authorized conversation list. Legacy rows remain visible until backfilled. */
+/** Read the conversation list for the authorized organization. */
 export async function readTodos(db: Db, orgId: string, conversationId: string): Promise<Todo[]> {
   const row = await db
     .selectFrom("todos")
     .select("items")
-    .where((eb) => eb.or([eb("org_id", "=", orgId), eb("org_id", "is", null)]))
+    .where("org_id", "=", orgId)
     .where("conversation_id", "=", conversationId)
     .executeTakeFirst();
   return row === undefined ? [] : (row.items as Todo[]);

@@ -64,27 +64,22 @@ beforeAll(async () => {
     SELECT p.tablename, p.policyname, c.relrowsecurity, c.relforcerowsecurity
     FROM pg_catalog.pg_policies p
     JOIN pg_catalog.pg_class c ON c.oid = to_regclass(format('%I.%I', p.schemaname, p.tablename))
-    WHERE p.schemaname = 'plugin_todo' AND p.policyname = 'org_scope' ORDER BY p.tablename`.execute(
-    raw,
-  );
+    WHERE p.schemaname = 'plugin_todo' AND p.policyname = 'org_scope'
+    ORDER BY p.tablename`.execute(raw);
   expect(policy.rows).toEqual([
     {
       tablename: "snapshots",
       policyname: "org_scope",
-      relrowsecurity: false,
-      relforcerowsecurity: false,
+      relrowsecurity: true,
+      relforcerowsecurity: true,
     },
     {
       tablename: "todos",
       policyname: "org_scope",
-      relrowsecurity: false,
-      relforcerowsecurity: false,
+      relrowsecurity: true,
+      relforcerowsecurity: true,
     },
   ]);
-  await sql`ALTER TABLE plugin_todo.snapshots ENABLE ROW LEVEL SECURITY;
-    ALTER TABLE plugin_todo.snapshots FORCE ROW LEVEL SECURITY;
-    ALTER TABLE plugin_todo.todos ENABLE ROW LEVEL SECURITY;
-    ALTER TABLE plugin_todo.todos FORCE ROW LEVEL SECURITY`.execute(raw);
 }, 120_000);
 
 afterAll(async () => {
@@ -245,11 +240,23 @@ describe("todo in a kernel", () => {
         await sql`select set_config('capybara.rls', 'enforce', true),
           set_config('capybara.scope', 'org', true),
           set_config('capybara.org_id', ${b.org}, true)`.execute(tx);
-        const result = await sql<{ org_id: string }>`select distinct org_id
-          from plugin_todo.snapshots where org_id in (${a.org}, ${b.org})`.execute(tx);
-        return result.rows;
+        const snapshots = await sql`SELECT DISTINCT org_id FROM plugin_todo.snapshots
+          WHERE org_id IN (${a.org}, ${b.org})`.execute(tx);
+        const current = await sql`SELECT org_id FROM plugin_todo.todos
+          WHERE conversation_id IN (${a.conversation}, ${b.conversation})`.execute(tx);
+        const update = await sql`UPDATE plugin_todo.todos SET items = '[]'
+          WHERE conversation_id = ${a.conversation}`.execute(tx);
+        return {
+          snapshots: snapshots.rows,
+          current: current.rows,
+          updated: update.numAffectedRows,
+        };
       });
-      expect(visible).toEqual([{ org_id: b.org }]);
+      expect(visible).toEqual({
+        snapshots: [{ org_id: b.org }],
+        current: [{ org_id: b.org }],
+        updated: 0n,
+      });
     } finally {
       await todoDb.destroy();
     }
