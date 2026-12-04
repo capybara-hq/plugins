@@ -1,9 +1,10 @@
-import type { Directory, DirectoryMember } from "@capybara-hq/plugin-sdk";
+import type { Directory, DirectoryMember, ExtensionNet } from "@capybara-hq/plugin-sdk";
 import { directoryCredsOf, workspaceTokenProblem } from "./config.js";
 
 export interface SlackDirectoryOptions {
   /** Web API 根地址（默认 https://slack.com/api/；测试指向假 Slack）。 */
   apiUrl: string;
+  fetch: ExtensionNet["fetch"];
   /** 每页人数（`users.list` 的 `limit`；默认 200，Slack 建议不超过 200）。 */
   pageSize?: number;
   /** 单次请求超时（默认 15 秒）。 */
@@ -73,7 +74,7 @@ export function createSlackDirectory(opts: SlackDirectoryOptions): Directory {
       signal.throwIfAborted();
       let res: Response;
       try {
-        res = await fetch(new URL(method, opts.apiUrl), {
+        res = await opts.fetch(new URL(method, opts.apiUrl).href, {
           method: "POST",
           headers: {
             "content-type": "application/x-www-form-urlencoded",

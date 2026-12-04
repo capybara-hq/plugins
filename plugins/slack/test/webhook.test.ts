@@ -156,12 +156,12 @@ describe("Slack webhook inbound", () => {
       },
     );
     const kv = memoryKv();
-    const ch = createSlackChannel({ apiUrl: slack.apiUrl, log, kv });
+    const ch = createSlackChannel({ fetch, apiUrl: slack.apiUrl, log, kv });
     const events = await connect(ch);
     await slack.waitForAck(slack.push({ type: "events_api", payload: body }));
     const viaSocket = await waitFor(() => events[0], 5000, "socket event");
 
-    const fresh = createSlackChannel({ apiUrl: slack.apiUrl, log, kv: memoryKv() });
+    const fresh = createSlackChannel({ fetch, apiUrl: slack.apiUrl, log, kv: memoryKv() });
     const before = authTests();
     const r = await handle(fresh, request(JSON.stringify(body)));
     expect(r.kind).toBe("events");
@@ -190,7 +190,7 @@ describe("Slack webhook inbound", () => {
       actionId: "cap_a_deny",
       value: encodeActionValue({ k: "a", id: "card-1", action: "deny" }),
     });
-    const ch = createSlackChannel({ apiUrl: slack.apiUrl, log, kv: memoryKv() });
+    const ch = createSlackChannel({ fetch, apiUrl: slack.apiUrl, log, kv: memoryKv() });
     const events = await connect(ch);
     await slack.waitForAck(slack.pushInteractive(payload));
     const viaSocket = await waitFor(() => events[0], 5000, "socket event");
@@ -220,7 +220,7 @@ describe("Slack webhook inbound", () => {
     const noApp = { botToken: slack.botToken, signingSecret: SIGNING_SECRET };
     expect(SlackConnection.parse(noApp)).not.toHaveProperty("appToken");
     expect(SlackConnection.safeParse({ ...noApp, appToken: "xoxb-1" }).success).toBe(false);
-    const ch = createSlackChannel({ apiUrl: slack.apiUrl, log });
+    const ch = createSlackChannel({ fetch, apiUrl: slack.apiUrl, log });
     const before = slack.calls.length;
     await expect(
       ch.connect({
@@ -239,7 +239,7 @@ describe("Slack webhook inbound", () => {
   });
 
   it("url_verification → responds with the original challenge", async () => {
-    const ch = createSlackChannel({ apiUrl: slack.apiUrl, log });
+    const ch = createSlackChannel({ fetch, apiUrl: slack.apiUrl, log });
     const challenge = "3eZbrw1aBm2rZgRNFdxV2595E9CY3gmdALWMmHkvFXO7tYXAYM8P";
     const r = await handle(
       ch,
@@ -251,7 +251,7 @@ describe("Slack webhook inbound", () => {
   });
 
   it("rejects 401: timestamp 301 s off, one byte changed, wrong secret, no signingSecret", async () => {
-    const ch = createSlackChannel({ apiUrl: slack.apiUrl, log });
+    const ch = createSlackChannel({ fetch, apiUrl: slack.apiUrl, log });
     const body = JSON.stringify(slackEventCallback(slackDmEvent("U1", "x"), { teamId: "T1" }));
     const now = Math.floor(Date.now() / 1000);
     for (const req of [
@@ -268,7 +268,7 @@ describe("Slack webhook inbound", () => {
   });
 
   it("malformed signed body → 400; other callback types and foreign buttons are acked", async () => {
-    const ch = createSlackChannel({ apiUrl: slack.apiUrl, log });
+    const ch = createSlackChannel({ fetch, apiUrl: slack.apiUrl, log });
     expect(await handle(ch, request("{not json"))).toEqual({ kind: "reject", status: 400 });
     const rate = await handle(ch, request(JSON.stringify({ type: "app_rate_limited" })));
     expect(rate).toMatchObject({ kind: "events", events: [], ack: { status: 200 } });

@@ -81,6 +81,7 @@ type SlackConnectionConfig = z.infer<typeof SlackConnection>;
 export interface SlackChannelOptions {
   /** Web API 根地址（默认 https://slack.com/api/；测试指向假 Slack）。 */
   apiUrl: string;
+  fetch: ExtensionContext["net"]["fetch"];
   log: Logger;
   /** 单次 Web API 请求超时（默认 15 秒）。 */
   requestTimeoutMs?: number;
@@ -240,24 +241,26 @@ export function createSlackChannel(opts: SlackChannelOptions): Channel {
     getLevel: () => LogLevel.INFO,
     setName() {},
   };
+  const transport: FetchFunction = (url, init) => opts.fetch(String(url), init);
   const clientOptions = {
     slackApiUrl: apiUrl,
     retryConfig: { retries: 0 },
     rejectRateLimitedCalls: true,
     timeout,
+    fetch: transport,
   };
   const web = (token: string, signal?: AbortSignal) => {
-    const fetchWithSignal: FetchFunction | undefined = signal
+    const fetchWithSignal: FetchFunction = signal
       ? (url, init) =>
-          fetch(url, {
+          transport(url, {
             ...init,
             signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal,
           })
-      : undefined;
+      : transport;
     return new WebClient(token, {
       ...clientOptions,
       logger: slackLogger,
-      ...(fetchWithSignal !== undefined && { fetch: fetchWithSignal }),
+      fetch: fetchWithSignal,
     });
   };
   const parse = (config: unknown): SlackConnectionConfig => SlackConnection.parse(config);
@@ -775,7 +778,7 @@ export function createSlackChannel(opts: SlackChannelOptions): Channel {
       }
       let res: Response;
       try {
-        res = await fetch(url, {
+        res = await opts.fetch(url, {
           method: "POST",
           headers: { "content-type": "application/octet-stream" },
           body: file.data,

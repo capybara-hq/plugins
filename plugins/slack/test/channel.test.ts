@@ -36,7 +36,7 @@ afterAll(async () => {
   await slack?.stop();
 });
 
-const channel = () => createSlackChannel({ apiUrl: slack.apiUrl, log, reconnectBaseMs: 20 });
+const channel = () => createSlackChannel({ fetch, apiUrl: slack.apiUrl, log, reconnectBaseMs: 20 });
 const config = () => ({ appToken: slack.appToken, botToken: slack.botToken });
 const signal = () => new AbortController().signal;
 const waitFor = async <T>(fn: () => T | undefined, ms = 5000, what = "condition"): Promise<T> => {
@@ -142,7 +142,7 @@ describe("verify", () => {
   it("rejects an enterprise (E…) or org-wide install token like the directory does", async () => {
     const grid = await startFakeSlack({ teamId: "E1", botUserId: "UBOT" });
     try {
-      const ch = createSlackChannel({ apiUrl: grid.apiUrl, log });
+      const ch = createSlackChannel({ fetch, apiUrl: grid.apiUrl, log });
       await expect(
         ch.verify({
           config: { appToken: grid.appToken, botToken: grid.botToken },
@@ -332,7 +332,7 @@ describe("sendFile", () => {
       log?: typeof log;
     } = {},
   ) =>
-    createSlackChannel({ apiUrl: slack.apiUrl, log: opts.log ?? log }).sendFile?.({
+    createSlackChannel({ fetch, apiUrl: slack.apiUrl, log: opts.log ?? log }).sendFile?.({
       config: config(),
       target: opts.target ?? thread,
       file: {

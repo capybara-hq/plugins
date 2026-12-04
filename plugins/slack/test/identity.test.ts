@@ -39,7 +39,7 @@ const config = () => ({
   clientId: "cli-123",
   clientSecret: "shh-secret-42",
 });
-const source = () => createSlackIdentitySource();
+const source = () => createSlackIdentitySource(fetch);
 const signal = () => AbortSignal.timeout(10_000);
 
 /** 发起授权并让假 Slack 以 `as` 登录，返回回调查询参数。 */

@@ -4,7 +4,7 @@ import { createSlackIdentitySource, SLACK_TENANT } from "../src/identity.js";
 
 describe("Slack identity source tenant", () => {
   it("is declared on the source", () => {
-    expect(createSlackIdentitySource().tenant).toBe(SLACK_TENANT);
+    expect(createSlackIdentitySource(fetch).tenant).toBe(SLACK_TENANT);
     expect(SLACK_TENANT.placeholder).toBe("T0123ABCD");
   });
 

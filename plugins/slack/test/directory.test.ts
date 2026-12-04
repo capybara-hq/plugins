@@ -32,7 +32,7 @@ const cfg = (s: FakeSlackServer = slack, teamId = "T1") => ({
   directory: { teamId, botToken: s.botToken },
 });
 const dir = (s: FakeSlackServer = slack, o: { maxRateLimitWaitMs?: number } = {}) =>
-  createSlackDirectory({ apiUrl: s.apiUrl, pageSize: 2, ...o });
+  createSlackDirectory({ fetch, apiUrl: s.apiUrl, pageSize: 2, ...o });
 const signal = () => AbortSignal.timeout(15_000);
 
 describe("Slack directory@1", () => {

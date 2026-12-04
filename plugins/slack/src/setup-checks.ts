@@ -1,4 +1,5 @@
 import type {
+  ExtensionNet,
   SetupCheckArgs,
   SetupCheckDefinition,
   SetupCheckResult,
@@ -32,6 +33,7 @@ export const REQUIRED_BOT_SCOPES = [
 ] as const;
 
 export interface SlackSetupCheckOptions {
+  fetch: ExtensionNet["fetch"];
   /** The Web API root, read at each run (deployment config `apiUrl`, hot). */
   apiUrl: () => string;
 }
@@ -49,6 +51,7 @@ type CallResult =
 const ERROR_CODE_RE = /^[a-z][a-z0-9_.]{0,63}$/;
 
 async function slackCall(
+  fetch: ExtensionNet["fetch"],
   apiUrl: string,
   method: string,
   token: string,
@@ -56,7 +59,7 @@ async function slackCall(
 ): Promise<CallResult> {
   let res: Response;
   try {
-    res = await fetch(new URL(method, apiUrl), {
+    res = await fetch(new URL(method, apiUrl).href, {
       method: "POST",
       headers: {
         "content-type": "application/x-www-form-urlencoded",
@@ -231,7 +234,7 @@ export function botTokenCheck(opts: SlackSetupCheckOptions): SetupCheckDefinitio
       const t = tokens(args);
       if (t === undefined) return NOT_A_CONNECTION;
       if (t.botToken === undefined) return NO_BOT_TOKEN;
-      const r = await slackCall(opts.apiUrl(), "auth.test", t.botToken, args.signal);
+      const r = await slackCall(opts.fetch, opts.apiUrl(), "auth.test", t.botToken, args.signal);
       if (r.kind !== "ok") {
         return (r.kind === "error" && botTokenRefused(r.code)) || notAnswered(r);
       }
@@ -287,7 +290,7 @@ export function botScopesCheck(opts: SlackSetupCheckOptions): SetupCheckDefiniti
           en: "No bot token is set yet, so the scopes cannot be read.",
           zh: "还没有填写机器人令牌，无法读取权限。",
         });
-      const r = await slackCall(opts.apiUrl(), "auth.test", t.botToken, args.signal);
+      const r = await slackCall(opts.fetch, opts.apiUrl(), "auth.test", t.botToken, args.signal);
       if (r.kind !== "ok") {
         if (r.kind === "error" && (REFUSED.has(r.code) || r.code === "not_allowed_token_type"))
           return unknown({
@@ -356,7 +359,13 @@ export function appTokenCheck(opts: SlackSetupCheckOptions): SetupCheckDefinitio
           },
           APP_TOKEN_FIX,
         );
-      const r = await slackCall(opts.apiUrl(), "apps.connections.open", t.appToken, args.signal);
+      const r = await slackCall(
+        opts.fetch,
+        opts.apiUrl(),
+        "apps.connections.open",
+        t.appToken,
+        args.signal,
+      );
       if (r.kind === "ok")
         return {
           status: "ok",
