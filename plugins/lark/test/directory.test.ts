@@ -40,7 +40,7 @@ const cfg = (s: FakeLarkServer = lark) => ({
 const dir = (
   s: FakeLarkServer = lark,
   o: { maxRateLimitWaitMs?: number; loginApp?: { appId: string; appSecret: string } } = {},
-) => createLarkDirectory({ apiUrl: s.url, pageSize: 2, ...o });
+) => createLarkDirectory({ fetch, apiUrl: s.url, pageSize: 2, ...o });
 const signal = () => AbortSignal.timeout(15_000);
 
 async function listAll(d = dir(), config: unknown = cfg()) {

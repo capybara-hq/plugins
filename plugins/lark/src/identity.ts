@@ -1,4 +1,5 @@
 import type {
+  ExtensionNet,
   ExternalIdentity,
   IdentitySource,
   IdentitySourceTenant,
@@ -73,13 +74,13 @@ export const LARK_TENANT: IdentitySourceTenant = {
  *   合并账号，这里不放宽。邮箱取 `email`，没有时取 `enterprise_email`。
  * 错误消息只带步骤与错误码，不带 client secret、授权码或令牌。
  */
-export function createLarkIdentitySource(): IdentitySource {
+export function createLarkIdentitySource(fetch: ExtensionNet["fetch"]): IdentitySource {
   /** 每个开放平台根地址一个客户端（tenant token 缓存；纯性能缓存，随实例存在）。 */
   const apis = new Map<string, LarkApi>();
   const apiOf = (base: string) => {
     let a = apis.get(base);
     if (!a) {
-      a = createLarkApi({ baseUrl: base, timeoutMs: REQUEST_TIMEOUT_MS });
+      a = createLarkApi({ baseUrl: base, fetch, timeoutMs: REQUEST_TIMEOUT_MS });
       apis.set(base, a);
     }
     return a;

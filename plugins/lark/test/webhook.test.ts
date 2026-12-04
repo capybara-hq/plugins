@@ -69,6 +69,7 @@ const config = (o: Secrets = { encryptKey: ENCRYPT_KEY, verificationToken: TOKEN
 });
 const channel = (kv?: ReturnType<typeof memoryKv>) =>
   createLarkChannel({
+    fetch,
     apiUrl: lark.url,
     log,
     reconnectBaseMs: 20,

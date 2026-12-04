@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { Directory, DirectoryMember } from "@capybara-hq/plugin-sdk";
+import type { Directory, DirectoryMember, ExtensionNet } from "@capybara-hq/plugin-sdk";
 import { createLarkApi, type LarkCredentials } from "./api.js";
 import { getWithBackoff, type RateLimitBudget } from "./backoff.js";
 import { directoryAppOf } from "./config.js";
@@ -8,6 +8,7 @@ import { assertSameApp, tenantKeyOf } from "./tenant.js";
 export interface LarkDirectoryOptions {
   /** 开放平台根地址（默认 https://open.larksuite.com；测试指向假 Lark）。 */
   apiUrl: string;
+  fetch: ExtensionNet["fetch"];
   /** 部署级网页登录的应用（配了时核对同一租户的通讯录用的是同一个应用）。 */
   loginApp?: LarkCredentials;
   /** 每页人数（`find_by_department` 的 `page_size`；默认 50，Lark 上限 50）。 */
@@ -135,7 +136,11 @@ function decodeCursor(s: string): Cursor {
  * 错误消息只带步骤与错误码，不带 App Secret 或 token。
  */
 export function createLarkDirectory(opts: LarkDirectoryOptions): Directory {
-  const api = createLarkApi({ baseUrl: opts.apiUrl, timeoutMs: opts.requestTimeoutMs ?? 15_000 });
+  const api = createLarkApi({
+    baseUrl: opts.apiUrl,
+    fetch: opts.fetch,
+    timeoutMs: opts.requestTimeoutMs ?? 15_000,
+  });
   const pageSize = Math.min(50, Math.max(1, opts.pageSize ?? 50));
   const maxRetries = opts.maxRateLimitRetries ?? 3;
   const maxWait = opts.maxRateLimitWaitMs ?? 30_000;

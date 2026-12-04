@@ -4,7 +4,7 @@ import { createLarkIdentitySource, LARK_TENANT } from "../src/identity.js";
 
 describe("Lark identity source tenant", () => {
   it("is declared on the source, labelled as the tenant key", () => {
-    expect(createLarkIdentitySource().tenant).toBe(LARK_TENANT);
+    expect(createLarkIdentitySource(fetch).tenant).toBe(LARK_TENANT);
     expect(LARK_TENANT.label.en).toBe("Lark tenant key");
   });
 

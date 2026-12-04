@@ -45,6 +45,7 @@ afterAll(async () => {
 
 const channel = (o: { reconnectBaseMs?: number } = {}) =>
   createLarkChannel({
+    fetch,
     apiUrl: lark.url,
     log,
     reconnectBaseMs: o.reconnectBaseMs ?? 20,
@@ -152,14 +153,15 @@ describe("verify", () => {
   });
 
   it("a different app than the deployment login app in the same tenant → refused", async () => {
-    const guarded = createLarkChannel({ apiUrl: lark.url, log, loginApp: LOGIN_APP });
+    const guarded = createLarkChannel({ fetch, apiUrl: lark.url, log, loginApp: LOGIN_APP });
     await expect(guarded.verify({ config: config(), signal: signal() })).rejects.toThrow(
       /same Lark app/,
     );
-    const same = createLarkChannel({ apiUrl: lark.url, log, loginApp: config() });
+    const same = createLarkChannel({ fetch, apiUrl: lark.url, log, loginApp: config() });
     expect((await same.verify({ config: config(), signal: signal() })).tenantId).toBe("t1");
     // 登录应用凭据无效（查不到它的租户）时不拦机器人
     const broken = createLarkChannel({
+      fetch,
       apiUrl: lark.url,
       log,
       loginApp: { appId: "cli_00000000000000ff", appSecret: "x" },
@@ -174,7 +176,7 @@ describe("verify", () => {
     expect(Date.now() - started).toBeGreaterThanOrEqual(900);
     // 本应用的企业信息查询正常、登录应用的那次 503：不放行（只有凭据错误 10014 / 10015 才放行）
     lark.failNext("tenant", { status: 503, code: 5000 }, 1, 1);
-    const guarded = createLarkChannel({ apiUrl: lark.url, log, loginApp: LOGIN_APP });
+    const guarded = createLarkChannel({ fetch, apiUrl: lark.url, log, loginApp: LOGIN_APP });
     await expect(guarded.verify({ config: config(), signal: signal() })).rejects.toThrow(
       /code 5000/,
     );
@@ -764,7 +766,7 @@ describe("connect (long connection)", () => {
 
   it("re-checks the same-app rule at connect: different app in the login tenant → throws", async () => {
     const before = lark.endpointCalls();
-    const err = await createLarkChannel({ apiUrl: lark.url, log, loginApp: LOGIN_APP })
+    const err = await createLarkChannel({ fetch, apiUrl: lark.url, log, loginApp: LOGIN_APP })
       .connect({ connectionId: "c", config: config(), signal: signal(), onEvent: async () => {} })
       .catch((e: Error) => e);
     expect((err as Error).message).toMatch(/same Lark app/);

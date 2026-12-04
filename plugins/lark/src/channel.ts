@@ -46,6 +46,7 @@ type LarkConnectionConfig = z.infer<typeof LarkConnection>;
 export interface LarkChannelOptions {
   /** 开放平台根地址（默认 https://open.larksuite.com；测试指向假 Lark）。 */
   apiUrl: string;
+  fetch: ExtensionContext["net"]["fetch"];
   log: Logger;
   /** 部署级网页登录的应用（配了时 verify 核对同一租户的机器人用的是同一个应用）。 */
   loginApp?: LarkCredentials;
@@ -102,10 +103,10 @@ const chatKind = (t: ChannelTarget): ChatKind => (t.chatType === "dm" ? "d" : "g
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /**
- * 给 SDK `WSClient` 取长连接接入点用的 HTTP 实现（代替它默认的 axios：带上本轮连接的 AbortSignal，错误里
- * 不带请求体——请求体里有 AppSecret）。`WSClient` 只用 `request`，按 axios 拦截器的约定返回响应体。
+ * The SDK uses request to discover the WebSocket endpoint. Return the response body as its axios
+ * interceptor does, and keep the connection attempt's signal and timeout.
  */
-function wsHttp(signal: AbortSignal): HttpInstance {
+function wsHttp(fetch: LarkChannelOptions["fetch"], signal: AbortSignal): HttpInstance {
   const request = async (o: {
     url?: string;
     method?: string;
@@ -205,7 +206,11 @@ function safeFileName(name: string): string {
 
 export function createLarkChannel(opts: LarkChannelOptions): Channel {
   const { log } = opts;
-  const api = createLarkApi({ baseUrl: opts.apiUrl, timeoutMs: opts.requestTimeoutMs ?? 15_000 });
+  const api = createLarkApi({
+    baseUrl: opts.apiUrl,
+    fetch: opts.fetch,
+    timeoutMs: opts.requestTimeoutMs ?? 15_000,
+  });
   const domain = opts.apiUrl.replace(/\/+$/, "");
   const reconnectBase = opts.reconnectBaseMs ?? 1000;
   const statusPoll = opts.statusPollMs ?? 1000;
@@ -452,7 +457,7 @@ export function createLarkChannel(opts: LarkChannelOptions): Channel {
           autoReconnect: false,
           logger: sdkLogger,
           loggerLevel: LoggerLevel.warn,
-          httpInstance: wsHttp(loopSignal),
+          httpInstance: wsHttp(opts.fetch, loopSignal),
           handshakeTimeoutMs: 10_000,
           wsConfig: { pingTimeout: 30 },
           source: "capybara",
