@@ -96,6 +96,7 @@ describe("the extension registers its checks", () => {
       config: {},
       log: { info() {}, warn() {}, error() {}, debug() {} },
       kv: {},
+      net: { fetch },
       provide() {},
       setup: {
         check(id: string, def: SetupCheckDefinition) {
