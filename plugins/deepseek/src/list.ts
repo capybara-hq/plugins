@@ -113,15 +113,12 @@ function mapModel(raw: RawModel & { id: string }): ModelInfo {
   };
 }
 
-/**
- * `GET {baseUrl}/models`; the models the endpoint lists, as ModelInfo. `fetchImpl` is `ctx.net`'s
- * guarded fetch for an org's own base URL, the global `fetch` otherwise.
- */
+/** Read the endpoint's available models using the platform HTTP client. */
 export async function listDeepSeekModels(
   baseUrl: string,
   apiKey: string,
+  fetchImpl: typeof fetch,
   log?: Pick<Logger, "warn">,
-  fetchImpl: (url: string, init: RequestInit) => Promise<Response> = fetch,
 ): Promise<ModelInfo[]> {
   let res: Response;
   try {
