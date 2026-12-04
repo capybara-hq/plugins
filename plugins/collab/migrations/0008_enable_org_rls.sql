@@ -13,7 +13,7 @@ DECLARE
   actual text[];
 BEGIN
   IF pg_catalog.to_regclass(format('%I.event_outbox', current_schema())) IS NOT NULL THEN
-    RAISE EXCEPTION 'Collab RLS requires the legacy delivery contract before activation';
+    RAISE EXCEPTION 'Collab event_outbox is still present. Drain it, then apply 0007_drop_legacy_delivery.sql (Collab rc.11) before enabling RLS';
   END IF;
 
   SELECT array_agg(c.relname::text ORDER BY c.relname::text)

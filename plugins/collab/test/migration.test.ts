@@ -380,7 +380,10 @@ it("refuses activation when the post-contract policy or ownership drifts", async
         "CREATE ROLE foreign_collab_owner; ALTER TABLE projects OWNER TO foreign_collab_owner",
         expected,
       ],
-      ["CREATE TABLE event_outbox (org_id text)", /legacy delivery contract/],
+      [
+        "CREATE TABLE event_outbox (org_id text)",
+        /event_outbox is still present.*Drain it.*0007_drop_legacy_delivery\.sql.*rc\.11/,
+      ],
     ] as const;
     for (const [drift, message] of cases) {
       await expect(
