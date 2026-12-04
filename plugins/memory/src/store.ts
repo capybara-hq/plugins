@@ -186,13 +186,13 @@ async function lockOwner(trx: Db, owner: Owner): Promise<void> {
   await sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`.execute(trx);
 }
 
-async function replaceLinks(trx: Db, memoryId: string, body: string): Promise<void> {
+async function replaceLinks(trx: Db, orgId: string, memoryId: string, body: string): Promise<void> {
   await trx.deleteFrom("memory_links").where("memory_id", "=", memoryId).execute();
   const links = parseLinks(body);
   if (links.length === 0) return;
   await trx
     .insertInto("memory_links")
-    .values(links.map((to_path) => ({ memory_id: memoryId, to_path })))
+    .values(links.map((to_path) => ({ org_id: orgId, memory_id: memoryId, to_path })))
     .onConflict((oc) => oc.doNothing())
     .execute();
 }
@@ -283,7 +283,7 @@ export async function put(
         })
         .returning("id")
         .executeTakeFirstOrThrow();
-      await replaceLinks(trx, id, input.body);
+      await replaceLinks(trx, owner.orgId, id, input.body);
       const row = await selectOwned(trx, owner).where("id", "=", id).executeTakeFirstOrThrow();
       return { row: toRow(row), created: true };
     }
@@ -300,7 +300,7 @@ export async function put(
       .where("id", "=", existing.id)
       .execute();
     await dropDerived(trx, existing.id);
-    await replaceLinks(trx, existing.id, input.body);
+    await replaceLinks(trx, owner.orgId, existing.id, input.body);
     const row = await selectOwned(trx, owner)
       .where("id", "=", existing.id)
       .executeTakeFirstOrThrow();
@@ -350,7 +350,7 @@ export async function edit(
       .where("id", "=", row.id)
       .execute();
     await dropDerived(trx, row.id);
-    await replaceLinks(trx, row.id, nextBody);
+    await replaceLinks(trx, owner.orgId, row.id, nextBody);
     const updated = await selectOwned(trx, owner)
       .where("id", "=", row.id)
       .executeTakeFirstOrThrow();
