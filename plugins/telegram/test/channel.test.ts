@@ -47,7 +47,8 @@ const log = {
 };
 const config = { botToken: "111:plain" };
 const signal = () => new AbortController().signal;
-const make = (kv?: Kv) => createTelegramChannel({ apiUrl: tg.apiUrl, log, ...(kv && { kv }) });
+const make = (kv?: Kv) =>
+  createTelegramChannel({ fetch, apiUrl: tg.apiUrl, log, ...(kv && { kv }) });
 const dm = { chatId: "42", chatType: "dm" as const };
 const approval = {
   kind: "approval" as const,
@@ -496,7 +497,7 @@ describe("sendFile", () => {
   });
 
   it("a network failure is retryable and never names the token", async () => {
-    const dead = createTelegramChannel({ apiUrl: "http://127.0.0.1:1", log });
+    const dead = createTelegramChannel({ fetch, apiUrl: "http://127.0.0.1:1", log });
     const e = await sendErr(fileSender(dead)({ ...base, target: dm, file: pdf }));
     expect(e.retryable).toBe(true);
     const printed = `${String(e)} ${JSON.stringify(e)} ${String(e.cause ?? "")} ${e.stack ?? ""}`;

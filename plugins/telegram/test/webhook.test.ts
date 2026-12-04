@@ -161,7 +161,7 @@ describe("Channel.webhook", () => {
     headers = telegramWebhookHeaders(SECRET),
     signal = new AbortController().signal,
   ) => {
-    const channel = createTelegramChannel({ apiUrl: tg.apiUrl, log, ...(kv && { kv }) });
+    const channel = createTelegramChannel({ fetch, apiUrl: tg.apiUrl, log, ...(kv && { kv }) });
     if (!channel.webhook) throw new Error("no webhook");
     return channel.webhook.handle({
       connectionId: "conn1",
@@ -290,7 +290,7 @@ describe("Channel.webhook", () => {
 
     const polled: InboundEvent[] = [];
     const ac = new AbortController();
-    const channel = createTelegramChannel({ apiUrl: tg.apiUrl, log, kv, pollTimeoutSec: 1 });
+    const channel = createTelegramChannel({ fetch, apiUrl: tg.apiUrl, log, kv, pollTimeoutSec: 1 });
     const done = channel.connect({
       connectionId: "conn1",
       config: { botToken: TOKEN },

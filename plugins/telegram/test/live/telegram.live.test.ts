@@ -73,7 +73,7 @@ const stamp = new Date().toISOString();
 
 describe.skipIf(!READY)("Telegram live", () => {
   const { kv, sets } = memoryKv();
-  const channel = createTelegramChannel({ apiUrl: API, log, kv });
+  const channel = createTelegramChannel({ fetch, apiUrl: API, log, kv });
 
   it("live: verify returns the bot and a tenant that is never the sender tenant", async () => {
     const v = await channel.verify({ config: config(), signal: timeout(20_000) });
