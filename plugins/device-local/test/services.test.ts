@@ -553,6 +553,20 @@ describe("device-local services", () => {
     ]);
   });
 
+  it("starts a host service on a stored connection that announced hostServices", async () => {
+    const { m, provider, store, connections } = setup();
+    helloWith(connections, ["networkReport", "projects", "hostServices"]);
+    // the stored connection is read back and written again, as every later change does
+    const stored = (await store.state(DEVICE)).connection;
+    expect(stored?.features).toEqual(["networkReport", "projects", "hostServices"]);
+    connections.clear();
+    await store.change(DEVICE, () => ({ result: null, ...(stored && { connection: stored }) }));
+    expect((await store.state(DEVICE)).connection?.features).toContain("hostServices");
+    const status = await provider.ensureService?.(HANDLE, { ...SPEC, host: true }, signal());
+    expect(status?.state).toBe("running");
+    expect(m.requests[0]).toMatchObject({ op: "service.ensure", host: true });
+  });
+
   it("refuses a host start on a machine that did not announce hostServices, sending nothing", async () => {
     const { m, provider, connections } = setup();
     const hellos: (Connection["features"] | undefined)[] = [undefined, ["networkReport"]];

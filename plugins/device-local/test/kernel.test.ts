@@ -351,7 +351,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
         roots: ROOTS,
         home: "/home/me",
         sessionIsolation: false,
-        features: ["projects", "loopbackPorts"],
+        features: ["projects", "loopbackPorts", "hostServices"],
         permissionSupport: SUPPORT,
         ownerReport: {
           report: { ...OWNER_CEILING, sequence: 2, revision: "owner-2" },
@@ -376,7 +376,8 @@ describe("the PG store (the plugin's migrated schema)", () => {
       connectionId: "connection-1",
       mode: "os",
       roots: ROOTS,
-      features: ["projects", "loopbackPorts"],
+      // every known feature survives the round trip (hostServices gates host starts)
+      features: ["projects", "loopbackPorts", "hostServices"],
       sharedProjectRoots: ["/home/me/a", "/home/me/b"],
     });
     // an answer sent through another machine than the recorded one is never installed

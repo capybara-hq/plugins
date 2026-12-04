@@ -14,13 +14,33 @@ type Db = Kysely<any> | Transaction<any>;
 type Row = Record<string, unknown>;
 
 const HASH = /^[a-f0-9]{64}$/;
-// capybara:allow-module-state a frozen list of the protocol's known features, never written
-const FEATURES: readonly DeviceFeature[] = Object.freeze([
-  "networkReport",
-  "projects",
-  "loopbackPorts",
-  "projectReach",
-]);
+/**
+ * Every feature the protocol defines, once: a feature the SDK adds fails the type check here
+ * until it is listed, so a stored connection never loses a feature its hello announced.
+ */
+// capybara:allow-module-state a frozen record of the protocol's known features, never written
+const KNOWN_FEATURES: Readonly<Record<DeviceFeature, true>> = Object.freeze({
+  networkReport: true,
+  projects: true,
+  loopbackPorts: true,
+  projectReach: true,
+  hostServices: true,
+});
+
+/**
+ * The known features of a stored `features` column, in the order stored, each once; anything
+ * else (a feature an older plugin version stored that the protocol no longer has) is dropped.
+ */
+export function storedFeatures(raw: unknown): DeviceFeature[] {
+  if (!Array.isArray(raw)) return [];
+  const out: DeviceFeature[] = [];
+  for (const f of raw)
+    if (typeof f === "string" && Object.hasOwn(KNOWN_FEATURES, f)) {
+      const feature = f as DeviceFeature;
+      if (!out.includes(feature)) out.push(feature);
+    }
+  return out;
+}
 
 /** Values a json column gives back: pg parses jsonb itself, a string is parsed here. */
 const json = (v: unknown): unknown => (typeof v === "string" ? JSON.parse(v) : v);
@@ -178,7 +198,6 @@ function connectionOf(r: Row | undefined): Connection | null {
   } catch {
     // kept closed
   }
-  const features = Array.isArray(r.features) ? r.features : [];
   return {
     deviceId: String(r.device_id),
     orgId: typeof r.org_id === "string" ? r.org_id : null,
@@ -189,7 +208,7 @@ function connectionOf(r: Row | undefined): Connection | null {
     roots: { workspace: roots.workspace, skills: roots.skills, tmp: roots.tmp },
     home: typeof r.home === "string" ? r.home : null,
     sessionIsolation: r.session_isolation === true,
-    features: FEATURES.filter((f) => features.includes(f)),
+    features: storedFeatures(r.features),
     permissionSupport,
     ownerReport: storedOwnerReportOf(json(r.owner_report)),
     sharedProjectRoots: Array.isArray(r.shared_project_roots)
