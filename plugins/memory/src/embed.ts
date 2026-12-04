@@ -211,12 +211,13 @@ async function updateNeighbors(
       .insertInto("memory_neighbors")
       .values(
         near.flatMap((n) => [
-          { memory_id: memoryId, neighbor_id: n.id, score: n.score },
-          { memory_id: n.id, neighbor_id: memoryId, score: n.score },
+          { org_id: owner.orgId, memory_id: memoryId, neighbor_id: n.id, score: n.score },
+          { org_id: owner.orgId, memory_id: n.id, neighbor_id: memoryId, score: n.score },
         ]),
       )
       .onConflict((oc) =>
         oc.columns(["memory_id", "neighbor_id"]).doUpdateSet((eb) => ({
+          org_id: eb.ref("excluded.org_id"),
           score: eb.ref("excluded.score"),
         })),
       )

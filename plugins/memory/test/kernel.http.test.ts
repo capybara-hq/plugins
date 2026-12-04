@@ -7,6 +7,7 @@ import {
   createLocalAccount,
   createOrg,
   enableModelProviders,
+  enableOrgExtension,
   eventsOf,
   joinOrg,
   type KernelRequest,
@@ -69,15 +70,22 @@ beforeAll(async () => {
     { resolveFrom: PLUGIN_DIR },
   );
   raw = createDb(pgc.url, 3);
-  const { rows } = await sql<{ tablename: string }>`
-    select tablename from pg_catalog.pg_policies
-    where schemaname = 'plugin_memory' and policyname = 'org_scope' order by tablename
+  const { rows } = await sql<{
+    tablename: string;
+    relrowsecurity: boolean;
+    relforcerowsecurity: boolean;
+  }>`
+    SELECT p.tablename, c.relrowsecurity, c.relforcerowsecurity
+    FROM pg_catalog.pg_policies p
+    JOIN pg_catalog.pg_class c ON c.oid = to_regclass(format('%I.%I', p.schemaname, p.tablename))
+    WHERE p.schemaname = 'plugin_memory' AND p.policyname = 'org_scope'
+    ORDER BY p.tablename
   `.execute(raw);
-  expect(rows.map(({ tablename }) => tablename)).toEqual([
-    "admin_access_log",
-    "memories",
-    "owners",
-  ]);
+  expect(rows).toEqual(
+    ["admin_access_log", "memories", "memory_links", "memory_neighbors", "owners"].map(
+      (tablename) => ({ tablename, relrowsecurity: false, relforcerowsecurity: false }),
+    ),
+  );
   for (const { tablename } of rows) {
     const table = sql.table(`plugin_memory.${tablename}`);
     await sql`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`.execute(raw);
@@ -137,15 +145,6 @@ const tool = (name: string, input: unknown) =>
 
 const requestsOf = (convId: string) => spiedRequests().filter((r) => r.conversationId === convId);
 
-async function enable(req: KernelRequest, orgId: string, plugin: string): Promise<void> {
-  const res = await req({
-    method: "PUT",
-    url: `/api/v1/orgs/${orgId}/extensions/${plugin}`,
-    payload: { enabled: true },
-  });
-  expect(res.statusCode, res.body).toBe(200);
-}
-
 describe("memory in a kernel", () => {
   it("indexes a memory into the next conversation, never in a group, embeds once mapped, and cleans up", async () => {
     const db = kernelDb(raw);
@@ -154,8 +153,8 @@ describe("memory in a kernel", () => {
     const orgId = await createOrg(owner);
     await enableModelProviders(owner, orgId, ["model-fake"]);
     // memory is optional: off until the org switches it on
-    await enable(owner, orgId, "memory");
-    await enable(owner, orgId, "request-spy");
+    await enableOrgExtension(owner, orgId, "memory");
+    await enableOrgExtension(owner, orgId, "request-spy");
     const agentId = await createAgent(owner, orgId, { disabledTools: [] });
 
     // run 1: the model writes a memory (no embedding model mapped yet: saved without a vector)
@@ -303,8 +302,8 @@ describe("memory in a kernel", () => {
       const req = await login(k, name);
       const org = await createOrg(req, name);
       await enableModelProviders(req, org, ["model-fake"]);
-      await enable(req, org, "memory");
-      await enable(req, org, "request-spy");
+      await enableOrgExtension(req, org, "memory");
+      await enableOrgExtension(req, org, "request-spy");
       const agent = await createAgent(req, org, { disabledTools: [] });
       return { req, org, agent, name };
     };

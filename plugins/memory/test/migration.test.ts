@@ -35,10 +35,12 @@ async function columns(pgUrl: string): Promise<Map<string, string>> {
       WHERE p.schemaname = ${SCHEMA} AND p.policyname = 'org_scope'
       ORDER BY p.tablename`.execute(db);
     expect(policies.rows).toEqual(
-      ["admin_access_log", "memories", "owners"].map((tablename) => ({
-        tablename,
-        relrowsecurity: false,
-      })),
+      ["admin_access_log", "memories", "memory_links", "memory_neighbors", "owners"].map(
+        (tablename) => ({
+          tablename,
+          relrowsecurity: false,
+        }),
+      ),
     );
     return new Map(rows.map((r) => [`${r.table_name}.${r.column_name}`, r.type]));
   } finally {
