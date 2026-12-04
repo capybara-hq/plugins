@@ -171,7 +171,7 @@ describe.skipIf(!dockerAvailable)("M5 第二段双副本验收（沙箱 + 产物
     });
     raw = createDb(h.dbUrl, 3);
     db = kernelDb(raw);
-    maint = new Queue(MAINTENANCE_QUEUE_NAME, { connection: new Redis(rdc.url) });
+    maint = new Queue(MAINTENANCE_QUEUE_NAME, { connection: redis });
 
     await createLocalAccount(db, "owner", "O");
     const login = await at(0, "POST", "/api/v1/auth/login", { login: "owner", password: PW });
@@ -204,7 +204,7 @@ describe.skipIf(!dockerAvailable)("M5 第二段双副本验收（沙箱 + 产物
     }
     await docker("network", "rm", network).catch(() => undefined);
     await maint?.close();
-    redis?.disconnect();
+    await redis?.quit();
     await raw?.destroy();
     await Promise.all([pgc?.stop(), rdc?.stop(), s3?.stop(), proxy?.stop()]);
     await images?.remove();
