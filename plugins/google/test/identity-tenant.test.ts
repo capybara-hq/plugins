@@ -5,7 +5,7 @@ import { createGoogleIdentitySource, GOOGLE_TENANT } from "../src/identity.js";
 
 describe("Google identity source tenant", () => {
   it("is declared on the source", () => {
-    expect(createGoogleIdentitySource().tenant).toBe(GOOGLE_TENANT);
+    expect(createGoogleIdentitySource(fetch).tenant).toBe(GOOGLE_TENANT);
     expect(GOOGLE_TENANT.placeholder).toBe("example.com");
   });
 

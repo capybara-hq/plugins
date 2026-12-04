@@ -1,4 +1,5 @@
 import type {
+  ExtensionNet,
   SetupCheckArgs,
   SetupCheckDefinition,
   SetupCheckResult,
@@ -58,7 +59,7 @@ function load(args: SetupCheckArgs): Loaded {
 }
 
 /** `google-discovery`: Google's published OpenID configuration still names the plugin's endpoints. */
-export function discoveryCheck(): SetupCheckDefinition {
+export function discoveryCheck(http: ExtensionNet["fetch"]): SetupCheckDefinition {
   return {
     place: "extension-deployment",
     async run(args): Promise<SetupCheckResult> {
@@ -67,7 +68,7 @@ export function discoveryCheck(): SetupCheckDefinition {
       const { endpoints } = loaded;
       let res: Response;
       try {
-        res = await fetch(endpoints.discoveryUrl, {
+        res = await http(endpoints.discoveryUrl, {
           headers: { accept: "application/json" },
           redirect: "manual",
           signal: args.signal,
@@ -145,7 +146,7 @@ const RECOPY_FIX = {
  * is wrong (failing); anything else is unknown, a 2xx included (its body is dropped unread, nothing
  * is stored). The secret authenticates the request as login does and never reaches the result.
  */
-export function clientCheck(): SetupCheckDefinition {
+export function clientCheck(http: ExtensionNet["fetch"]): SetupCheckDefinition {
   return {
     place: "extension-deployment",
     async run(args): Promise<SetupCheckResult> {
@@ -174,7 +175,7 @@ export function clientCheck(): SetupCheckDefinition {
       }
       let res: Response;
       try {
-        res = await fetch(endpoints.tokenUrl, {
+        res = await http(endpoints.tokenUrl, {
           method: "POST",
           headers: {
             "content-type": "application/x-www-form-urlencoded",

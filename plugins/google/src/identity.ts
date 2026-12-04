@@ -1,10 +1,17 @@
 import { timingSafeEqual } from "node:crypto";
 import type {
+  ExtensionNet,
   ExternalIdentity,
   IdentitySource,
   IdentitySourceTenant,
 } from "@capybara-hq/plugin-sdk";
-import { createRemoteJWKSet, type JWTPayload, type JWTVerifyGetKey, jwtVerify } from "jose";
+import {
+  createRemoteJWKSet,
+  customFetch,
+  type JWTPayload,
+  type JWTVerifyGetKey,
+  jwtVerify,
+} from "jose";
 import { CONSUMER_TENANT, hostedDomainGate, toExternalIdentity } from "./claims.js";
 import { loginConfig } from "./config.js";
 import { readJsonCapped } from "./http.js";
@@ -65,10 +72,11 @@ async function exchangeCode(
   tokenUrl: string,
   form: Record<string, string>,
   signal: AbortSignal,
+  http: ExtensionNet["fetch"],
 ): Promise<string> {
   let res: Response;
   try {
-    res = await fetch(tokenUrl, {
+    res = await http(tokenUrl, {
       method: "POST",
       headers: {
         "content-type": "application/x-www-form-urlencoded",
@@ -113,7 +121,7 @@ async function exchangeCode(
  *   claim and the identity mapping (claims.ts). No userinfo call: the ID token carries everything.
  * - Nothing from Google is stored; errors carry codes only.
  */
-export function createGoogleIdentitySource(): IdentitySource {
+export function createGoogleIdentitySource(http: ExtensionNet["fetch"]): IdentitySource {
   /**
    * One remote key set per JWKS URL: jose caches the keys (10 minutes) and refetches on an unknown
    * `kid` (after its 30-second cooldown), so Google's key rotation needs no restart. A read-only
@@ -123,7 +131,10 @@ export function createGoogleIdentitySource(): IdentitySource {
   const keySet = (url: string) => {
     let set = jwks.get(url);
     if (set === undefined) {
-      set = createRemoteJWKSet(new URL(url), { timeoutDuration: JWKS_TIMEOUT_MS });
+      set = createRemoteJWKSet(new URL(url), {
+        timeoutDuration: JWKS_TIMEOUT_MS,
+        [customFetch]: http,
+      });
       jwks.set(url, set);
     }
     return set;
@@ -179,6 +190,7 @@ export function createGoogleIdentitySource(): IdentitySource {
           ...(codeVerifier !== undefined && { code_verifier: codeVerifier }),
         },
         signal,
+        http,
       );
 
       let claims: JWTPayload;

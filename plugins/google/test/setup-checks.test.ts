@@ -108,12 +108,12 @@ async function run(
 
 describe("google-discovery", () => {
   it("ok when Google's endpoints match", async () => {
-    expect((await run(discoveryCheck())).status).toBe("ok");
+    expect((await run(discoveryCheck(fetch))).status).toBe("ok");
   });
 
   it("accepts the accounts.google.com issuer form", async () => {
     discovery = { status: 200, body: { ...goodDiscovery(), issuer: "accounts.google.com" } };
-    expect((await run(discoveryCheck())).status).toBe("ok");
+    expect((await run(discoveryCheck(fetch))).status).toBe("ok");
   });
 
   it("failing, naming the field, when token_endpoint changed", async () => {
@@ -121,7 +121,7 @@ describe("google-discovery", () => {
       status: 200,
       body: { ...goodDiscovery(), token_endpoint: "https://oauth2.googleapis.com/token2" },
     };
-    const r = await run(discoveryCheck());
+    const r = await run(discoveryCheck(fetch));
     expect(r.status).toBe("failing");
     expect(r.reason?.en).toContain("token_endpoint");
     expect(r.reason?.en).not.toContain("token2");
@@ -130,7 +130,7 @@ describe("google-discovery", () => {
 
   it("failing on an unknown issuer", async () => {
     discovery = { status: 200, body: { ...goodDiscovery(), issuer: "https://evil.example" } };
-    const r = await run(discoveryCheck());
+    const r = await run(discoveryCheck(fetch));
     expect(r.status).toBe("failing");
     expect(r.reason?.en).toContain("issuer");
   });
@@ -143,17 +143,19 @@ describe("google-discovery", () => {
     ["a dropped connection", "close"],
   ] as const)("unknown on %s", async (_name, a) => {
     discovery = a as Answer;
-    expect((await run(discoveryCheck())).status).toBe("unknown");
+    expect((await run(discoveryCheck(fetch))).status).toBe("unknown");
   });
 
   it("unknown when aborted, without hanging", async () => {
     const ac = new AbortController();
     ac.abort();
-    expect((await run(discoveryCheck(), config(), { signal: ac.signal })).status).toBe("unknown");
+    expect((await run(discoveryCheck(fetch), config(), { signal: ac.signal })).status).toBe(
+      "unknown",
+    );
   });
 
   it("unknown outside the platform page", async () => {
-    const r = await run(discoveryCheck(), config(), {
+    const r = await run(discoveryCheck(fetch), config(), {
       target: {
         kind: "connector",
         connectorId: "c",
@@ -168,7 +170,7 @@ describe("google-discovery", () => {
 
 describe("google-client", () => {
   it("ok on invalid_grant; the probe sends the fixed code with client_secret_post", async () => {
-    const r = await run(clientCheck());
+    const r = await run(clientCheck(fetch));
     expect(r.status).toBe("ok");
     expect(tokenRequests).toHaveLength(1);
     expect(Object.fromEntries(tokenRequests[0] ?? [])).toEqual({
@@ -182,7 +184,10 @@ describe("google-client", () => {
   });
 
   it("trims a pasted client id and secret before probing", async () => {
-    await run(clientCheck(), config({ clientId: ` ${CLIENT_ID}\n`, clientSecret: `${SECRET} ` }));
+    await run(
+      clientCheck(fetch),
+      config({ clientId: ` ${CLIENT_ID}\n`, clientSecret: `${SECRET} ` }),
+    );
     expect(tokenRequests[0]?.get("client_id")).toBe(CLIENT_ID);
     expect(tokenRequests[0]?.get("client_secret")).toBe(SECRET);
   });
@@ -193,26 +198,26 @@ describe("google-client", () => {
     ["a bare 401", { status: 401, raw: MARKER }],
   ] as const)("failing on %s with the re-copy fix", async (_name, a) => {
     token = a as Answer;
-    const r = await run(clientCheck());
+    const r = await run(clientCheck(fetch));
     expect(r.status).toBe("failing");
     expect(r.fix?.en).toContain("Copy the client ID and secret again");
   });
 
   it("failing without a client id, before any request", async () => {
-    const r = await run(clientCheck(), config({ clientId: undefined }));
+    const r = await run(clientCheck(fetch), config({ clientId: undefined }));
     expect(r.status).toBe("failing");
     expect(r.reason?.en).toBe("No client ID is saved.");
     expect(tokenRequests).toHaveLength(0);
   });
 
   it("failing without a secret, before any request", async () => {
-    const r = await run(clientCheck(), config({ clientSecret: undefined }));
+    const r = await run(clientCheck(fetch), config({ clientSecret: undefined }));
     expect(r.status).toBe("failing");
     expect(tokenRequests).toHaveLength(0);
   });
 
   it("failing on an invalid config, naming fields only", async () => {
-    const r = await run(clientCheck(), config({ allowedDomains: ["gmail.com"] }));
+    const r = await run(clientCheck(fetch), config({ allowedDomains: ["gmail.com"] }));
     expect(r.status).toBe("failing");
     expect(r.reason?.en).toContain("allowedDomains");
     expect(r.reason?.zh).toContain("allowedDomains");
@@ -235,12 +240,12 @@ describe("google-client", () => {
     ["a dropped connection", "close"],
   ] as const)("unknown on %s", async (_name, a) => {
     token = a as Answer;
-    expect((await run(clientCheck())).status).toBe("unknown");
+    expect((await run(clientCheck(fetch))).status).toBe("unknown");
   });
 
   it("unknown when aborted, without hanging", async () => {
     const ac = new AbortController();
     ac.abort();
-    expect((await run(clientCheck(), config(), { signal: ac.signal })).status).toBe("unknown");
+    expect((await run(clientCheck(fetch), config(), { signal: ac.signal })).status).toBe("unknown");
   });
 });

@@ -44,15 +44,15 @@ describe.skipIf(!READY)("Sign in with Google live", () => {
   const config = () => ({ clientId: CLIENT_ID, clientSecret: CLIENT_SECRET });
 
   it("google-discovery: Google still publishes the plugin's endpoints", async () => {
-    const r = await run(discoveryCheck(), config());
+    const r = await run(discoveryCheck(fetch), config());
     expect(r.status, r.reason?.en).toBe("ok");
   });
 
   it("google-client: Google accepts the client; a changed secret is refused", async () => {
-    expect((await run(clientCheck(), config())).status).toBe("ok");
+    expect((await run(clientCheck(fetch), config())).status).toBe("ok");
     const secret = CLIENT_SECRET as string;
     const altered = `${secret.slice(0, -1)}${secret.endsWith("x") ? "y" : "x"}`;
-    expect((await run(clientCheck(), { ...config(), clientSecret: altered })).status).toBe(
+    expect((await run(clientCheck(fetch), { ...config(), clientSecret: altered })).status).toBe(
       "failing",
     );
   });
