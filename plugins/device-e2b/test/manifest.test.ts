@@ -51,9 +51,7 @@ describe("device-e2b manifest", () => {
     expect(DEVICE_PROVIDER_EXTENSION_POINT).toBe("device-provider@1");
     expect(plugin.provides).toEqual([DEVICE_PROVIDER_EXTENSION_POINT]);
     expect(plugin.permissions).toEqual({});
-    // the kernel checks this range against the installed SDK version; device-provider@1 is the
-    // rc.51 SDK's
-    expect(plugin.sdk).toBe("^0.1.0-rc.64");
+    expect(plugin.sdk).toBe("^0.1.0-rc.102");
   });
 
   it("declares networkAllowlist (also without domainAllowlist) and ships the device-connection guide", () => {
