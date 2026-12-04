@@ -5,6 +5,7 @@ import {
   createLocalAccount,
   createOrg,
   enableModelProviders,
+  enableOrgExtension,
   eventsOf,
   joinOrg,
   type KernelRequest,
@@ -91,12 +92,7 @@ describe("collab in a kernel", () => {
     const orgId = await createOrg(owner);
     const eng = await joinOrg(k, owner, orgId, "eng");
     await enableModelProviders(owner, orgId, ["model-fake"]);
-    const enabled = await owner({
-      method: "PUT",
-      url: `/api/v1/orgs/${orgId}/extensions/collab`,
-      payload: { enabled: true },
-    });
-    expect(enabled.statusCode, enabled.body).toBe(200);
+    await enableOrgExtension(owner, orgId, "collab");
     // one subject's events coalesce into one automation run after a window (default 30 s)
     const settings = await owner({
       method: "PATCH",
