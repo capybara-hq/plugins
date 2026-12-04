@@ -75,6 +75,18 @@ describe.each(schemas)("search on an $name schema", { timeout: 180_000 }, ({ sta
     return row;
   };
 
+  it("refuses embedding jobs with missing or sibling org scope before looking up a memory", async () => {
+    await db.transaction().execute(async (tx) => {
+      await sql`SET LOCAL capybara.rls = 'enforce'`.execute(tx);
+      for (const scope of ["", "sibling"]) {
+        await sql`SELECT set_config('capybara.org_id', ${scope}, true)`.execute(tx);
+        await expect(
+          runEmbedJob({ ...deps(), db: tx }, { ...A, memoryId: crypto.randomUUID() }),
+        ).rejects.toThrow(/missing or mismatched organization scope/);
+      }
+    });
+  });
+
   it("finds Chinese text with no spaces by a word inside it, with no model mapped", async () => {
     await write(A, "feedback/reply-in-chinese.md", "回复一律用中文", "Language for replies");
     await write(A, "user/role.md", "Backend engineer on the payments team", "Role");

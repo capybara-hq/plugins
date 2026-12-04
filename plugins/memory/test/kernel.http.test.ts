@@ -21,6 +21,7 @@ import {
   startTestRedis,
   type TestContainer,
   type TestKernel,
+  testExtensionDbUrl,
   testKernelConfig,
   waitFor,
   waitForTerminal,
@@ -70,11 +71,7 @@ beforeAll(async () => {
     { resolveFrom: PLUGIN_DIR },
   );
   raw = createDb(pgc.url, 3);
-  const { rows } = await sql<{
-    tablename: string;
-    relrowsecurity: boolean;
-    relforcerowsecurity: boolean;
-  }>`
+  const { rows } = await sql`
     SELECT p.tablename, c.relrowsecurity, c.relforcerowsecurity
     FROM pg_catalog.pg_policies p
     JOIN pg_catalog.pg_class c ON c.oid = to_regclass(format('%I.%I', p.schemaname, p.tablename))
@@ -83,14 +80,9 @@ beforeAll(async () => {
   `.execute(raw);
   expect(rows).toEqual(
     ["admin_access_log", "memories", "memory_links", "memory_neighbors", "owners"].map(
-      (tablename) => ({ tablename, relrowsecurity: false, relforcerowsecurity: false }),
+      (tablename) => ({ tablename, relrowsecurity: true, relforcerowsecurity: true }),
     ),
   );
-  for (const { tablename } of rows) {
-    const table = sql.table(`plugin_memory.${tablename}`);
-    await sql`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`.execute(raw);
-    await sql`ALTER TABLE ${table} FORCE ROW LEVEL SECURITY`.execute(raw);
-  }
 }, 120_000);
 
 afterAll(async () => {
@@ -356,12 +348,48 @@ describe("memory in a kernel", () => {
     const [own] = await memories(a.org);
     const [foreign] = await memories(b.org);
     if (!own || !foreign) throw new Error("Fixture memory missing");
-    // Seed edges whose referenced memories belong to different organizations. The graph must
-    // require both visible parents before exposing an edge.
-    await sql`insert into plugin_memory.memory_links (memory_id, to_path)
-      values (${foreign.id}, ${own.path})`.execute(raw);
-    await sql`insert into plugin_memory.memory_neighbors (memory_id, neighbor_id, score)
-      values (${own.id}, ${foreign.id}, 0.9)`.execute(raw);
+    await sql`INSERT INTO plugin_memory.memory_links (memory_id, to_path, org_id)
+      VALUES (${foreign.id}, ${own.path}, ${b.org})`.execute(raw);
+    // The composite FK refuses a cross-org neighbor even in a privileged session.
+    await expect(
+      sql`INSERT INTO plugin_memory.memory_neighbors (memory_id, neighbor_id, score, org_id)
+      VALUES (${own.id}, ${foreign.id}, 0.9, ${a.org})`.execute(raw),
+    ).rejects.toMatchObject({
+      code: "23503",
+    });
+    await sql`INSERT INTO plugin_memory.memory_neighbors (memory_id, neighbor_id, score, org_id)
+      VALUES (${foreign.id}, ${foreign.id}, 0.9, ${b.org})`.execute(raw);
+    const memoryDb = createDb(await testExtensionDbUrl(pgc.url, "memory"), 1);
+    try {
+      const inScope = <T>(org: string, run: (tx: typeof memoryDb) => Promise<T>) =>
+        memoryDb.transaction().execute(async (tx) => {
+          await sql`SELECT set_config('capybara.rls', 'enforce', true),
+            set_config('capybara.scope', ${org ? "org" : ""}, true),
+            set_config('capybara.org_id', ${org}, true)`.execute(tx);
+          return run(tx);
+        });
+      const probe = async (tx: typeof memoryDb) =>
+        (
+          await sql`
+        SELECT 'link' AS kind FROM plugin_memory.memory_links WHERE memory_id = ${foreign.id}
+        UNION ALL
+        SELECT 'neighbor' AS kind FROM plugin_memory.memory_neighbors WHERE neighbor_id = ${foreign.id}
+      `.execute(tx)
+        ).rows;
+      expect(await inScope(a.org, probe)).toEqual([]);
+      expect(await inScope(b.org, probe)).toEqual([{ kind: "link" }, { kind: "neighbor" }]);
+      expect(await inScope("", probe)).toEqual([]);
+      await expect(
+        inScope(a.org, (tx) =>
+          sql`
+        INSERT INTO plugin_memory.memory_links (memory_id, to_path, org_id)
+        VALUES (${foreign.id}, 'denied', ${b.org})
+      `.execute(tx),
+        ),
+      ).rejects.toMatchObject({ code: "42501" });
+    } finally {
+      await memoryDb.destroy();
+    }
     const graph = await a.req({
       method: "GET",
       url: `/api/v1/orgs/${a.org}/ui/views/memory/overview?locale=en`,
