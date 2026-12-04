@@ -1,14 +1,18 @@
-import type {
-  DevicesCtx,
-  DialInConnectionInfo,
-  DialInHandler,
-  ExtensionContext,
+import {
+  DEVICE_SERVICE_EVENT_MAX_BODY,
+  DEVICE_SERVICE_ID_RE,
+  type DevicesCtx,
+  type DialInChannel,
+  type DialInConnectionInfo,
+  type DialInHandler,
+  type ExtensionContext,
 } from "@capybara-hq/plugin-sdk";
 import {
   type DeviceHello,
   type DeviceRuntimeIdentity,
   parseDeviceFrame,
 } from "@capybara-hq/plugin-sdk/device-protocol";
+import { OP_DEADLINE_MS, serviceCall } from "./frames.js";
 import { applyOwnerReport, type OwnerReportOutcome } from "./owner-report.js";
 import { reportMoved, sharedRootsOf } from "./report.js";
 import {
@@ -188,20 +192,70 @@ const validConnection = (conn: unknown): conn is DialInConnectionInfo => {
   );
 };
 
+/** A host service event as a machine relays it (`{ op: "service.event", name, seq, body }`). */
+export interface ServiceEventFrame {
+  /** The service id, `<extension>.<service>`. */
+  name: string;
+  /** The machine's numbering: from 1, rising by 1 per device and service. */
+  seq: number;
+  body: Uint8Array;
+}
+
+/** The longest base64 text of an event body ({@link DEVICE_SERVICE_EVENT_MAX_BODY} bytes). */
+const MAX_EVENT_BODY_B64 = Math.ceil(DEVICE_SERVICE_EVENT_MAX_BODY / 3) * 4;
+const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+/**
+ * Strictly parses a machine's `service.event` body (the machine is not trusted): exactly `op`,
+ * `name` (a service id), `seq` (a positive safe integer) and `body` (standard padded base64 of at
+ * most {@link DEVICE_SERVICE_EVENT_MAX_BODY} bytes). Throws a `TypeError` naming what is wrong.
+ */
+export function parseServiceEventFrame(frame: unknown): ServiceEventFrame {
+  if (typeof frame !== "object" || frame === null || Array.isArray(frame))
+    throw new TypeError("a service event must be an object");
+  const f = frame as Record<string, unknown>;
+  const extra = Object.keys(f).filter((k) => !["op", "name", "seq", "body"].includes(k));
+  if (extra.length > 0)
+    throw new TypeError(`a service event has unknown keys: ${extra.join(", ")}`);
+  if (f.op !== "service.event")
+    throw new TypeError('a service event\'s op must be "service.event"');
+  if (typeof f.name !== "string" || !DEVICE_SERVICE_ID_RE.test(f.name))
+    throw new TypeError("a service event's name must be a service id <extension>.<service>");
+  if (typeof f.seq !== "number" || !Number.isSafeInteger(f.seq) || f.seq < 1)
+    throw new TypeError("a service event's seq must be a positive safe integer");
+  if (typeof f.body !== "string" || f.body.length > MAX_EVENT_BODY_B64 || !BASE64.test(f.body))
+    throw new TypeError(
+      `a service event's body must be standard base64 of at most ${DEVICE_SERVICE_EVENT_MAX_BODY} bytes`,
+    );
+  const body = new Uint8Array(Buffer.from(f.body, "base64"));
+  if (body.byteLength > DEVICE_SERVICE_EVENT_MAX_BODY)
+    throw new TypeError(
+      `a service event's body must be at most ${DEVICE_SERVICE_EVENT_MAX_BODY} bytes`,
+    );
+  return { name: f.name, seq: f.seq, body };
+}
+
 /** Whether `conn` is the connection whose hello the stored record holds. */
 const isRecorded = (c: Connection, conn: DialInConnectionInfo | undefined): boolean =>
   c.machineId === conn?.machineId && c.connectionId === conn?.connectionId;
 
 /**
  * The provider's dial-in handler for `capybara-device/6`. The machine is not trusted: every hello
- * and event body is parsed strictly (`parseDeviceFrame`) and checked against the stored binding
- * before anything is stored. When the device's report revision moved, the kernel is told
- * (`ctx.devices.reportChanged`) after the write committed; it reads the report and the permission
- * support from the stored rows (no machine round trip: the connection is not ready yet during a
- * hello).
+ * and event body is parsed strictly (`parseDeviceFrame`, {@link parseServiceEventFrame}) and
+ * checked against the stored binding before anything is stored. When the device's report revision
+ * moved, the kernel is told (`ctx.devices.reportChanged`) after the write committed; it reads the
+ * report and the permission support from the stored rows (no machine round trip: the connection
+ * is not ready yet during a hello). A host service event goes to `ctx.devices.serviceEvent` and is
+ * acknowledged to the machine (`ctx.dialIn`) only once the kernel stored it.
  */
 export function createDialInHandler(
-  ctx: { devices: Pick<DevicesCtx, "reportChanged">; log: ExtensionContext["log"] },
+  ctx: {
+    devices: Pick<DevicesCtx, "reportChanged" | "serviceEvent">;
+    dialIn: Pick<DialInChannel, "request">;
+    log: ExtensionContext["log"];
+    /** The plugin instance's lifecycle signal (`ctx.signal`): ends an ack in flight on revoke. */
+    signal?: AbortSignal;
+  },
   store: DeviceLocalStore,
   now: () => string = () => new Date().toISOString(),
 ): DialInHandler {
@@ -238,6 +292,60 @@ export function createDialInHandler(
     });
     if (moved) await tell(deviceId);
     return out;
+  };
+
+  /**
+   * A host service event: stored by the kernel (`ctx.devices.serviceEvent`), then acknowledged to
+   * the machine (`service.event.ack`), which drops it only then. A malformed event, one of any
+   * connection but the recorded one, and one the kernel did not store (a rejection) are never
+   * acknowledged: the machine keeps the event and resends it. A failed ack is only logged: the
+   * kernel stores each seq once, so the resend it causes is harmless.
+   */
+  const relayServiceEvent = async (
+    deviceId: string,
+    frame: unknown,
+    conn: DialInConnectionInfo,
+  ): Promise<void> => {
+    let event: ServiceEventFrame;
+    try {
+      event = parseServiceEventFrame(frame);
+    } catch (e) {
+      ctx.log.warn("dropped an invalid service event from a machine", {
+        deviceId,
+        error: errMsg(e),
+      });
+      return;
+    }
+    const { connection } = await store.state(deviceId);
+    if (!connection || !isRecorded(connection, conn)) return;
+    const { name, seq, body } = event;
+    try {
+      await ctx.devices.serviceEvent({ deviceId, service: name, seq, body });
+    } catch (e) {
+      ctx.log.warn("the kernel did not store a host service event; the machine resends it", {
+        deviceId,
+        service: name,
+        seq,
+        error: errMsg(e),
+      });
+      return;
+    }
+    try {
+      await serviceCall(
+        ctx.dialIn,
+        deviceId,
+        { op: "service.event.ack", name, seq },
+        // the channel bounds the wait by the deadline; only the instance's revoke cuts it short
+        { deadlineMs: OP_DEADLINE_MS, signal: ctx.signal ?? new AbortController().signal },
+      );
+    } catch (e) {
+      ctx.log.warn("could not acknowledge a stored host service event; the machine resends it", {
+        deviceId,
+        service: name,
+        seq,
+        error: errMsg(e),
+      });
+    }
   };
 
   const logRefusal = (deviceId: string, refusal: HelloRefusal) => {
@@ -283,6 +391,8 @@ export function createDialInHandler(
      * recorded last.
      */
     async onFrame(deviceId, frame, conn) {
+      if ((frame as { op?: unknown } | null)?.op === "service.event")
+        return await relayServiceEvent(deviceId, frame, conn);
       let event: ReturnType<typeof parseDeviceFrame<"event">>;
       try {
         event = parseDeviceFrame(frame, "event");

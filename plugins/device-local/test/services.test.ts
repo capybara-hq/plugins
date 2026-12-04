@@ -1,5 +1,6 @@
 import {
   DEVICE_SERVICE_FILES_DIGEST_VECTOR,
+  DeviceAccessError,
   DeviceOfflineError,
   type DeviceStream,
   deviceServiceFilesDigest,
@@ -529,6 +530,99 @@ describe("device-local services", () => {
     m.requests.length = 0;
     await provider.ensureService?.(HANDLE, SPEC, signal(), { loopbackPorts: [5173] });
     expect(m.requests[0]?.network).toEqual({ kind: "allowlist", hosts: ["example.com"] });
+  });
+
+  it("forwards host on ensure and sends no env", async () => {
+    const { m, provider, connections } = setup();
+    helloWith(connections, ["networkReport", "projects", "projectReach", "hostServices"]);
+    const host = { ...SPEC, host: true as const };
+    // a host start carries no project reach: the kernel's host gate decided before the call
+    const projectReach = { ceiling: "workspace", instanceGeneration: HANDLE.generation } as const;
+    const status = await provider.ensureService?.(HANDLE, host, signal(), { projectReach });
+    expect(status?.state).toBe("running");
+    const sent = {
+      op: "service.ensure",
+      spec: { name: "tx.echo", entry: "echo.mjs", args: ["--x"] },
+      filesDigest: deviceServiceFilesDigest(SPEC.files),
+      network: { kind: "allowlist", hosts: ["example.com"] },
+      host: true,
+    };
+    expect(m.requests).toEqual([
+      sent,
+      { ...sent, spec: { ...sent.spec, files: { "echo.mjs": "AQID" } } },
+    ]);
+  });
+
+  it("starts a host service on a stored connection that announced hostServices", async () => {
+    const { m, provider, store, connections } = setup();
+    helloWith(connections, ["networkReport", "projects", "hostServices"]);
+    // the stored connection is read back and written again, as every later change does
+    const stored = (await store.state(DEVICE)).connection;
+    expect(stored?.features).toEqual(["networkReport", "projects", "hostServices"]);
+    connections.clear();
+    await store.change(DEVICE, () => ({ result: null, ...(stored && { connection: stored }) }));
+    expect((await store.state(DEVICE)).connection?.features).toContain("hostServices");
+    const status = await provider.ensureService?.(HANDLE, { ...SPEC, host: true }, signal());
+    expect(status?.state).toBe("running");
+    expect(m.requests[0]).toMatchObject({ op: "service.ensure", host: true });
+  });
+
+  it("refuses a host start on a machine that did not announce hostServices, sending nothing", async () => {
+    const { m, provider, connections } = setup();
+    const hellos: (Connection["features"] | undefined)[] = [undefined, ["networkReport"]];
+    for (const features of hellos) {
+      connections.clear();
+      if (features) helloWith(connections, features);
+      const e = await rejection(
+        provider.ensureService?.(HANDLE, { ...SPEC, host: true }, signal()) as Promise<unknown>,
+      );
+      // the kernel's code for a device that cannot run host services, passed on as is
+      expect(e).toBeInstanceOf(DeviceAccessError);
+      expect(e).toMatchObject({
+        name: "DeviceAccessError",
+        code: "capability_missing",
+        message: expect.stringMatching(/update capybara-device/),
+      });
+    }
+    expect(m.requests).toEqual([]);
+  });
+
+  it("an ifRunning ensure of a host spec sends the name only, whatever the machine announced", async () => {
+    const { m, provider, connections } = setup();
+    helloWith(connections, ["networkReport"]);
+    const status = await provider.ensureService?.(HANDLE, { ...SPEC, host: true }, signal(), {
+      ifRunning: true,
+    });
+    expect(status?.state).toBe("stopped");
+    expect(m.requests).toEqual([
+      {
+        op: "service.ensure",
+        spec: { name: "tx.echo" },
+        network: { kind: "allowlist", hosts: ["example.com"] },
+        ifRunning: true,
+      },
+    ]);
+  });
+
+  it("maps consent_needed to host_consent_missing", async () => {
+    const { dial, provider, connections } = setup();
+    helloWith(connections, ["hostServices"]);
+    dial.state.answer = () => ({
+      ok: false,
+      error: {
+        kind: "consent_needed",
+        message: "the owner has not allowed these files",
+        key: "tx.echo",
+        digest: deviceServiceFilesDigest(SPEC.files),
+      },
+    });
+    const e = await rejection(
+      provider.ensureService?.(HANDLE, { ...SPEC, host: true }, signal()) as Promise<unknown>,
+    );
+    expect(e).toBeInstanceOf(DeviceAccessError);
+    expect(e).toMatchObject({ name: "DeviceAccessError", code: "host_consent_missing" });
+    // refused, never retried with the files
+    expect(dial.sent).toHaveLength(1);
   });
 
   it("passes the device service conformance", async () => {

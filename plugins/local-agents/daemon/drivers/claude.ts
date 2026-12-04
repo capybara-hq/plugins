@@ -1,0 +1,503 @@
+// Claude Code, driven through its stream-json mode (verified against `claude` 2.1.325):
+//   claude --print --input-format stream-json --output-format stream-json --verbose
+//          --include-partial-messages --permission-prompt-tool stdio
+//          [--model M] [--effort E] [--permission-mode P | --dangerously-skip-permissions]
+//          (--session-id ID | --resume ID)
+// One user message per stdin line; the output lines are `system` (init), `stream_event` (partial
+// text), `assistant` / `user` (messages, tool calls and results) and `result` (turn end). With
+// `--permission-prompt-tool stdio` a permission prompt arrives as a `can_use_tool` control request
+// on stdout and is answered with a control response on stdin; an interrupt is a control request.
+// Usage: the `get_usage` control request (plan limits, no model call).
+
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { safeId } from "../events.js";
+import type { ChoiceOption, DriverSink, UsageReport, UsageWindow } from "../protocol.js";
+import { BaseDriver, type DriverContext, errorText, newNonce } from "./base.js";
+import {
+  isoTime,
+  killTree,
+  percent,
+  readLines,
+  spawnAgent,
+  spawned,
+  summarize,
+  tail,
+  withTimeout,
+} from "./process.js";
+
+export const CLAUDE_MIN_VERSION = "2.1";
+
+/** Claude Code's permission modes (`--permission-mode`); the last skips every prompt. */
+export const CLAUDE_MODES: ChoiceOption[] = [
+  // `manual` (not `default`): the asking mode among `--permission-mode`'s choices in 2.1.325
+  { id: "manual", label: "Ask before acting" },
+  { id: "acceptEdits", label: "Accept edits" },
+  { id: "auto", label: "Auto (a classifier approves most actions without asking)" },
+  { id: "plan", label: "Plan only" },
+  { id: "bypassPermissions", label: "Bypass permissions (yolo)" },
+];
+
+/** A value passed after a flag: never something the CLI could read as a flag of its own. */
+const SAFE_VALUE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,127}$/;
+
+export function checkValue(what: string, value: string): string {
+  if (!SAFE_VALUE.test(value)) throw new Error(`The ${what} "${value.slice(0, 40)}" is not valid.`);
+  return value;
+}
+
+/** The arguments of a conversation's Claude Code process. */
+export function claudeArgs(
+  o: { model?: string; effort?: string; mode?: string },
+  sessionId: string,
+  resume: boolean,
+): string[] {
+  const args = [
+    "--print",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--permission-prompt-tool",
+    "stdio",
+  ];
+  if (o.model !== undefined) args.push("--model", checkValue("model", o.model));
+  if (o.effort !== undefined) args.push("--effort", checkValue("effort", o.effort));
+  if (o.mode !== undefined) {
+    if (!CLAUDE_MODES.some((m) => m.id === o.mode))
+      throw new Error(`Claude Code has no permission mode "${o.mode}".`);
+    if (o.mode === "bypassPermissions") args.push("--dangerously-skip-permissions");
+    else args.push("--permission-mode", o.mode);
+  }
+  args.push(resume ? "--resume" : "--session-id", checkValue("session id", sessionId));
+  return args;
+}
+
+type Json = Record<string, unknown>;
+const obj = (x: unknown): Json | undefined =>
+  typeof x === "object" && x !== null && !Array.isArray(x) ? (x as Json) : undefined;
+const str = (x: unknown): string | undefined => (typeof x === "string" ? x : undefined);
+
+/** Partial text sent for live display stops past this (the final text still arrives). */
+const DELTA_MAX_CHARS = 16 * 1024;
+
+interface OpenRequest {
+  controlId: string;
+  input: Json;
+  suggestions: unknown[];
+}
+
+function toolResultText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content))
+    return content
+      .map((c) => (obj(c)?.type === "text" ? (str(obj(c)?.text) ?? "") : ""))
+      .filter((t) => t !== "")
+      .join("\n");
+  return "";
+}
+
+export class ClaudeDriver extends BaseDriver {
+  private readonly requests = new Map<string, OpenRequest>();
+  private readonly partial = new Map<string, string>();
+  /** Content blocks seen per assistant message id (a block's index in the message). */
+  private readonly blocks = new Map<string, number>();
+  private readonly tools = new Map<string, string>();
+  private currentMessage: string | undefined;
+  private interrupting = false;
+  private controlSeq = 0;
+
+  constructor(ctx: DriverContext, sink: DriverSink) {
+    super("claude", ctx, sink);
+  }
+
+  protected async reattach(): Promise<boolean> {
+    // Claude Code takes the session up when the next message starts it with --resume
+    this.binary();
+    return true;
+  }
+
+  protected async beginTurn(text: string): Promise<void> {
+    const proc = this.proc ?? (await this.launch());
+    this.interrupting = false;
+    proc.stdin.write(
+      `${JSON.stringify({
+        type: "user",
+        message: { role: "user", content: [{ type: "text", text }] },
+        parent_tool_use_id: null,
+        session_id: this.sessionId,
+      })}\n`,
+    );
+  }
+
+  protected async cancelTurn(): Promise<void> {
+    this.interrupting = true;
+    this.control({ subtype: "interrupt" });
+  }
+
+  protected onProcessGone(): void {
+    this.requests.clear();
+    this.partial.clear();
+    this.tools.clear();
+  }
+
+  protected onTurnEnded(): void {
+    this.requests.clear();
+    this.partial.clear();
+    this.blocks.clear();
+    this.tools.clear();
+  }
+
+  async answer(requestId: string, optionId: string): Promise<boolean> {
+    const r = this.requests.get(requestId);
+    if (r === undefined) return false; // answered already, or its turn is over
+    let response: Json;
+    if (optionId === "allow") response = { behavior: "allow", updatedInput: r.input };
+    else if (optionId === "allow-session")
+      response = {
+        behavior: "allow",
+        updatedInput: r.input,
+        updatedPermissions: r.suggestions.map((s) => ({
+          ...(obj(s) ?? {}),
+          destination: "session",
+        })),
+      };
+    else if (optionId === "deny")
+      response = { behavior: "deny", message: "The person denied this request." };
+    else throw new Error(`Unknown option "${optionId}".`);
+    this.requests.delete(requestId);
+    this.write({
+      type: "control_response",
+      response: { subtype: "success", request_id: r.controlId, response },
+    });
+    return true;
+  }
+
+  private write(body: Json): void {
+    const proc = this.proc;
+    if (proc !== undefined && !proc.stdin.destroyed) proc.stdin.write(`${JSON.stringify(body)}\n`);
+  }
+
+  private control(request: Json): void {
+    this.controlSeq += 1;
+    this.write({ type: "control_request", request_id: `cap-${this.controlSeq}`, request });
+  }
+
+  private async launch(): Promise<ChildProcessWithoutNullStreams> {
+    const opts = this.opts;
+    if (opts === undefined) throw new Error("This conversation has not started.");
+    const file = this.binary();
+    const resume = this.sessionId !== undefined;
+    const sessionId = this.sessionId ?? randomUUID();
+    const args = claudeArgs(opts, sessionId, resume);
+    const proc = spawnAgent(file, args, { cwd: opts.cwd, env: this.ctx.env });
+    const epoch = this.epoch;
+    this.nonce = newNonce();
+    const stderr = tail(proc.stderr);
+    try {
+      await spawned(proc);
+    } catch (e) {
+      throw new Error(`Claude Code could not start: ${errorText(e)}`);
+    }
+    await this.keepIfCurrent(epoch, proc);
+    this.proc = proc;
+    if (!resume) {
+      this.sessionId = sessionId;
+      this.emit({ type: "session", sessionId });
+    }
+    readLines(proc.stdout, (line) => this.onLine(line, epoch));
+    proc.once("close", (code, signal) => {
+      this.processExited(epoch, stderr() || `it exited (${signal ?? `code ${code}`}).`);
+    });
+    return proc;
+  }
+
+  private onLine(line: string, epoch: number): void {
+    if (epoch !== this.epoch) return;
+    let m: Json | undefined;
+    try {
+      // a line that is not a JSON object (`null`, a number, a list) is not a protocol line
+      m = obj(JSON.parse(line));
+    } catch {
+      return;
+    }
+    if (m === undefined) return;
+    switch (m.type) {
+      case "system": {
+        const id = str(m.session_id);
+        if (m.subtype === "init" && id !== undefined && id !== this.sessionId) {
+          this.sessionId = id;
+          this.emit({ type: "session", sessionId: id });
+        }
+        return;
+      }
+      case "stream_event":
+        if (m.parent_tool_use_id == null) this.onStreamEvent(obj(m.event));
+        return;
+      case "assistant":
+        if (m.parent_tool_use_id == null) this.onAssistant(obj(m.message));
+        return;
+      case "user":
+        if (m.parent_tool_use_id == null) this.onToolResults(obj(m.message));
+        return;
+      case "result":
+        this.onResult(m);
+        return;
+      case "control_request":
+        this.onControlRequest(str(m.request_id), obj(m.request));
+        return;
+      case "control_cancel_request": {
+        const id = str(m.request_id);
+        for (const [k, r] of this.requests) if (r.controlId === id) this.requests.delete(k);
+        return;
+      }
+      default:
+    }
+  }
+
+  private onStreamEvent(e: Json | undefined): void {
+    if (e === undefined) return;
+    if (e.type === "message_start") {
+      this.currentMessage = str(obj(e.message)?.id);
+      return;
+    }
+    const delta = obj(e.delta);
+    if (e.type !== "content_block_delta" || delta?.type !== "text_delta") return;
+    if (this.currentMessage === undefined || typeof e.index !== "number") return;
+    const id = `${this.currentMessage}-${e.index}`;
+    const before = this.partial.get(id) ?? "";
+    // past the live-display limit nothing more is kept (the final message carries the text)
+    if (before.length > DELTA_MAX_CHARS) return;
+    const text = before + (str(delta.text) ?? "");
+    this.partial.set(id, text);
+    if (text.length <= DELTA_MAX_CHARS) this.emit({ type: "delta", messageId: id, text });
+  }
+
+  private onAssistant(message: Json | undefined): void {
+    const id = str(message?.id);
+    const content = message?.content;
+    if (id === undefined || !Array.isArray(content)) return;
+    for (const raw of content) {
+      const block = obj(raw);
+      const index = this.blocks.get(id) ?? 0;
+      this.blocks.set(id, index + 1);
+      if (block === undefined) continue;
+      if (block.type === "text") {
+        const text = str(block.text) ?? "";
+        if (text.trim() !== "") this.emit({ type: "message", messageId: `${id}-${index}`, text });
+      } else if (block.type === "tool_use") {
+        const toolId = str(block.id);
+        if (toolId === undefined) continue;
+        const name = str(block.name) ?? "Tool";
+        const what = summarize(block.input, 120);
+        const title = what === "" ? name : `${name}: ${what}`;
+        this.tools.set(toolId, title);
+        this.emit({
+          type: "activity",
+          activityId: toolId,
+          title,
+          detail: summarize(block.input, 4000),
+          status: "running",
+        });
+      }
+    }
+  }
+
+  private onToolResults(message: Json | undefined): void {
+    const content = message?.content;
+    if (!Array.isArray(content)) return;
+    for (const raw of content) {
+      const block = obj(raw);
+      if (block?.type !== "tool_result") continue;
+      const toolId = str(block.tool_use_id);
+      if (toolId === undefined) continue;
+      const title = this.tools.get(toolId) ?? "Tool";
+      this.tools.delete(toolId);
+      this.emit({
+        type: "activity",
+        activityId: toolId,
+        title,
+        detail: toolResultText(block.content),
+        status: block.is_error === true ? "failed" : "done",
+      });
+    }
+  }
+
+  private onResult(m: Json): void {
+    if (this.interrupting) {
+      this.interrupting = false;
+      this.endTurn("ended");
+      return;
+    }
+    if (m.is_error === true || (typeof m.subtype === "string" && m.subtype !== "success")) {
+      const errors = Array.isArray(m.errors) ? m.errors.filter((x) => typeof x === "string") : [];
+      const why =
+        str(m.result) || errors.join("\n") || `Claude Code ended the turn (${String(m.subtype)}).`;
+      this.endTurn("failed", why);
+      return;
+    }
+    this.endTurn("ended");
+  }
+
+  private onControlRequest(controlId: string | undefined, request: Json | undefined): void {
+    if (controlId === undefined) return;
+    if (request?.subtype !== "can_use_tool") {
+      this.write({
+        type: "control_response",
+        response: {
+          subtype: "error",
+          request_id: controlId,
+          error: `Capybara does not handle ${String(request?.subtype)} requests.`,
+        },
+      });
+      return;
+    }
+    const tool = str(request.tool_name) ?? "a tool";
+    const input = obj(request.input) ?? {};
+    const suggestions = Array.isArray(request.permission_suggestions)
+      ? request.permission_suggestions
+      : [];
+    const requestId = safeId(`perm-${this.nonce}-${controlId}`, 128);
+    this.requests.set(requestId, { controlId, input, suggestions });
+    const reason = str(request.decision_reason);
+    const what = summarize(input, 4000);
+    this.emit({
+      type: "request",
+      requestId,
+      title: str(request.title) ?? `Allow ${tool}?`,
+      detail: [str(request.description), reason, what]
+        .filter((x) => x !== undefined && x !== "")
+        .join("\n\n"),
+      options: [
+        { id: "allow", label: { zh: "允许", en: "Allow" } },
+        ...(suggestions.length > 0
+          ? [{ id: "allow-session", label: { zh: "本会话内都允许", en: "Allow for this session" } }]
+          : []),
+        { id: "deny", label: { zh: "拒绝", en: "Deny" } },
+      ],
+    });
+  }
+}
+
+/** Arguments of a short Claude Code process that only answers control requests. */
+const PROBE_ARGS = [
+  "--print",
+  "--input-format",
+  "stream-json",
+  "--output-format",
+  "stream-json",
+  "--verbose",
+  "--strict-mcp-config",
+  "--settings",
+  JSON.stringify({ disableAllHooks: true }),
+  "--no-session-persistence",
+];
+
+/**
+ * Starts Claude Code without a prompt, sends control requests and collects their responses (no
+ * model call, no hooks, no MCP servers, nothing saved).
+ */
+export async function claudeControl(
+  file: string,
+  requests: Json[],
+  opts: { env: Record<string, string | undefined>; cwd: string; timeoutMs: number },
+): Promise<Json[]> {
+  const proc = spawnAgent(file, PROBE_ARGS, { cwd: opts.cwd, env: opts.env });
+  const stderr = tail(proc.stderr);
+  const answers: (Json | undefined)[] = requests.map(() => undefined);
+  try {
+    return await withTimeout(
+      new Promise<Json[]>((resolve, reject) => {
+        readLines(proc.stdout, (line) => {
+          let m: Json | undefined;
+          try {
+            m = obj(JSON.parse(line));
+          } catch {
+            return;
+          }
+          if (m === undefined) return;
+          const r = obj(m.response);
+          if (m.type !== "control_response" || r === undefined) return;
+          const i = Number(/^probe-(\d+)$/.exec(str(r.request_id) ?? "")?.[1]);
+          if (!Number.isInteger(i) || i < 0 || i >= answers.length) return;
+          if (r.subtype !== "success") {
+            reject(new Error(str(r.error) ?? "Claude Code refused the request."));
+            return;
+          }
+          answers[i] = obj(r.response) ?? {};
+          if (answers.every((a) => a !== undefined)) resolve(answers as Json[]);
+        });
+        proc.once("error", reject);
+        proc.once("close", (code) =>
+          reject(new Error(stderr() || `Claude Code exited (code ${code}) before it answered.`)),
+        );
+        requests.forEach((request, i) => {
+          proc.stdin.write(
+            `${JSON.stringify({ type: "control_request", request_id: `probe-${i}`, request })}\n`,
+          );
+        });
+      }),
+      opts.timeoutMs,
+      "Claude Code did not answer within the time limit.",
+    );
+  } finally {
+    proc.stdin.end();
+    await killTree(proc, 1000);
+  }
+}
+
+/** The models and effort levels the installed Claude Code offers (its `initialize` response). */
+export function claudeModels(init: Json): { models: ChoiceOption[]; efforts: string[] } {
+  const models: ChoiceOption[] = [];
+  const efforts = new Set<string>();
+  for (const raw of Array.isArray(init.models) ? init.models : []) {
+    const m = obj(raw);
+    const id = str(m?.value);
+    if (m === undefined || id === undefined) continue;
+    models.push({ id, label: str(m.displayName) ?? id });
+    if (Array.isArray(m.supportedEffortLevels))
+      for (const e of m.supportedEffortLevels) if (typeof e === "string") efforts.add(e);
+  }
+  return { models, efforts: [...efforts] };
+}
+
+const CLAUDE_WINDOWS: [key: string, id: string, label: string][] = [
+  ["five_hour", "5h", "5-hour limit"],
+  ["seven_day", "weekly", "Weekly limit"],
+  ["seven_day_opus", "weekly-opus", "Weekly limit (Opus)"],
+  ["seven_day_sonnet", "weekly-sonnet", "Weekly limit (Sonnet)"],
+];
+
+/** Claude Code's plan limits from its `get_usage` (and `initialize` for the account). */
+export function claudeUsageReport(init: Json, usage: Json): UsageReport {
+  const limits = obj(usage.rate_limits);
+  if (usage.rate_limits_available !== true || limits === undefined)
+    return {
+      unsupported: true,
+      reason:
+        "Claude Code reports no plan limits for this login (an API key or a cloud provider has none).",
+    };
+  const windows: UsageWindow[] = [];
+  for (const [key, id, label] of CLAUDE_WINDOWS) {
+    const w = obj(limits[key]);
+    if (w === undefined || typeof w.utilization !== "number") continue;
+    windows.push({
+      id,
+      label,
+      usedPercent: percent(w.utilization),
+      resetsAt: isoTime(w.resets_at),
+    });
+  }
+  if (windows.length === 0)
+    return { unsupported: true, reason: "Claude Code reported no usage windows for this login." };
+  const account = obj(init.account);
+  const plan = str(usage.subscription_type) ?? str(account?.subscriptionType);
+  const email = str(account?.email);
+  return {
+    windows,
+    ...(plan !== undefined && { plan }),
+    ...(email !== undefined && { account: email }),
+  };
+}

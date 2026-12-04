@@ -1,0 +1,292 @@
+import type {
+  DevicePersonHandle,
+  DeviceServiceSpec,
+  ExternalEvent,
+  LocalizedName,
+  PersonalDeviceView,
+} from "@capybara-hq/plugin-sdk";
+import type { AgentDetection, AgentKind, AgentReply, UsageReport } from "../../daemon/protocol.js";
+import type {
+  AddedAgent,
+  AgentDefaults,
+  Blocked,
+  ConversationRow,
+  DeviceState,
+  Owner,
+  PendingDelete,
+  Store,
+  UsageRow,
+} from "../../src/store.js";
+
+export const ORG = "org-1";
+export const ME = "acc-me";
+export const OTHER = "acc-other";
+export const MAC = "dev-mac";
+export const BOX = "dev-box";
+
+// ---- an in-memory store with the semantics of the pg one ----
+
+export class MemStore implements Store {
+  added: (AddedAgent & Owner)[] = [];
+  states = new Map<string, DeviceState & Owner>();
+  usageRows: (UsageRow & Owner)[] = [];
+  claims = new Map<string, number>();
+  rows = new Map<string, ConversationRow>();
+  deletes = new Map<string, PendingDelete & { orgId: string; conversationId: string }>();
+  clock = () => Date.now();
+
+  async addedAgents(o: Owner) {
+    return this.added
+      .filter((a) => a.orgId === o.orgId && a.accountId === o.accountId)
+      .map(({ deviceId, kind, defaults }) => ({ deviceId, kind, defaults }));
+  }
+  async addedAgent(o: Owner, deviceId: string, kind: AgentKind) {
+    return (await this.addedAgents(o)).find((a) => a.deviceId === deviceId && a.kind === kind);
+  }
+  async addAgent(o: Owner, deviceId: string, kind: AgentKind) {
+    if (!(await this.addedAgent(o, deviceId, kind)))
+      this.added.push({ ...o, deviceId, kind, defaults: {} });
+  }
+  async removeAgent(o: Owner, deviceId: string, kind: AgentKind) {
+    this.added = this.added.filter(
+      (a) =>
+        !(
+          a.orgId === o.orgId &&
+          a.accountId === o.accountId &&
+          a.deviceId === deviceId &&
+          a.kind === kind
+        ),
+    );
+  }
+  async setDefaults(o: Owner, deviceId: string, kind: AgentKind, defaults: AgentDefaults) {
+    const a = this.added.find(
+      (x) =>
+        x.orgId === o.orgId &&
+        x.accountId === o.accountId &&
+        x.deviceId === deviceId &&
+        x.kind === kind,
+    );
+    if (a === undefined) return false;
+    a.defaults = defaults;
+    return true;
+  }
+  private key(o: Owner, deviceId: string) {
+    return `${o.orgId}/${o.accountId}/${deviceId}`;
+  }
+  async deviceStates(o: Owner, ids: string[]) {
+    return ids.flatMap((id) => {
+      const s = this.states.get(this.key(o, id));
+      return s === undefined ? [] : [s];
+    });
+  }
+  async usage(o: Owner, ids: string[]) {
+    return this.usageRows.filter(
+      (u) => u.orgId === o.orgId && u.accountId === o.accountId && ids.includes(u.deviceId),
+    );
+  }
+  async claimRefresh(o: Owner, deviceId: string, what: string, guardMs: number) {
+    const k = `${this.key(o, deviceId)}/${what}`;
+    const at = this.claims.get(k);
+    if (at !== undefined && at >= this.clock() - guardMs) return false;
+    this.claims.set(k, this.clock());
+    return true;
+  }
+  async releaseClaim(o: Owner, deviceId: string, what: string) {
+    this.claims.delete(`${this.key(o, deviceId)}/${what}`);
+  }
+  private state(o: Owner, deviceId: string): DeviceState & Owner {
+    const k = this.key(o, deviceId);
+    const s = this.states.get(k) ?? {
+      ...o,
+      deviceId,
+      detect: null,
+      detectExpiresAt: null,
+      blocked: null,
+    };
+    this.states.set(k, s);
+    return s;
+  }
+  async saveDetect(o: Owner, deviceId: string, detect: AgentDetection[], freshMs: number) {
+    const s = this.state(o, deviceId);
+    s.detect = detect;
+    s.detectExpiresAt = new Date(this.clock() + freshMs);
+  }
+  async saveBlocked(o: Owner, deviceId: string, blocked: Blocked | null) {
+    this.state(o, deviceId).blocked = blocked;
+  }
+  async saveUsage(
+    o: Owner,
+    deviceId: string,
+    kind: AgentKind,
+    report: UsageReport,
+    hint: LocalizedName | null,
+  ) {
+    this.usageRows = this.usageRows.filter(
+      (u) => !(u.orgId === o.orgId && u.deviceId === deviceId && u.kind === kind),
+    );
+    this.usageRows.push({ ...o, deviceId, kind, report, hint, fetchedAt: new Date(this.clock()) });
+  }
+  async conversation(orgId: string, id: string) {
+    const r = this.rows.get(`${orgId}/${id}`);
+    return r === undefined ? undefined : { ...r };
+  }
+  async recordConversation(row: Omit<ConversationRow, "started" | "frameEpoch" | "lastFrameId">) {
+    const k = `${row.orgId}/${row.conversationId}`;
+    if (!this.rows.has(k))
+      this.rows.set(k, { ...row, started: false, frameEpoch: null, lastFrameId: null });
+    return { ...(this.rows.get(k) as ConversationRow) };
+  }
+  async markStarted(orgId: string, id: string) {
+    const r = this.rows.get(`${orgId}/${id}`);
+    if (r) r.started = true;
+  }
+  async advanceFrame(orgId: string, id: string, epoch: string, frameId: number) {
+    const r = this.rows.get(`${orgId}/${id}`);
+    if (!r) return;
+    if (r.frameEpoch !== epoch || r.lastFrameId === null || r.lastFrameId < frameId) {
+      r.frameEpoch = epoch;
+      r.lastFrameId = frameId;
+    }
+  }
+  async removeConversation(orgId: string, id: string) {
+    this.rows.delete(`${orgId}/${id}`);
+  }
+  async owePendingDelete(o: Owner, deviceId: string, conversationId: string) {
+    const k = `${o.orgId}/${conversationId}`;
+    if (!this.deletes.has(k))
+      this.deletes.set(k, { orgId: o.orgId, conversationId, accountId: o.accountId, deviceId });
+  }
+  async pendingDelete(orgId: string, conversationId: string) {
+    const d = this.deletes.get(`${orgId}/${conversationId}`);
+    return d === undefined ? undefined : { accountId: d.accountId, deviceId: d.deviceId };
+  }
+  async pendingDeletes(o: Owner, deviceId: string) {
+    return [...this.deletes.values()]
+      .filter((d) => d.orgId === o.orgId && d.accountId === o.accountId && d.deviceId === deviceId)
+      .map((d) => d.conversationId);
+  }
+  async clearPendingDelete(orgId: string, conversationId: string) {
+    this.deletes.delete(`${orgId}/${conversationId}`);
+  }
+}
+
+// ---- a fake ctx ----
+
+export const SPEC: DeviceServiceSpec = {
+  name: "agents",
+  runtime: "node",
+  entry: "daemon.mjs",
+  args: [],
+  files: { "daemon.mjs": new Uint8Array([1]) },
+  host: true,
+};
+
+export type Mirrored =
+  | { kind: "append"; orgId: string; conversationId: string; events: ExternalEvent[] }
+  | { kind: "state"; orgId: string; conversationId: string; state: string }
+  | { kind: "text"; orgId: string; conversationId: string; messageId: string; text: string };
+
+export const enc = new TextEncoder();
+export const dec = new TextDecoder();
+
+export function fakeCtx() {
+  const devices: PersonalDeviceView[] = [
+    { deviceId: MAC, name: "Mac", online: true, hostServices: null, outsideSandbox: true },
+  ];
+  const ensured: { person: unknown; deviceId: string; spec: DeviceServiceSpec }[] = [];
+  const requests: { person: unknown; deviceId: string; body: Record<string, unknown> }[] = [];
+  const mirrored: Mirrored[] = [];
+  const logs: { level: string; msg: string; fields?: Record<string, unknown> }[] = [];
+  let ensureError: unknown;
+  let ensureWait: Promise<unknown> | undefined;
+  const requestOpts: { op: unknown; timeoutMs: number; ifRunning: boolean }[] = [];
+  let reply: (body: Record<string, unknown>) => AgentReply | Promise<AgentReply> = () => ({
+    ok: true,
+  });
+  const log = {
+    info: (msg: string, fields?: Record<string, unknown>) =>
+      logs.push({ level: "info", msg, ...(fields && { fields }) }),
+    warn: (msg: string, fields?: Record<string, unknown>) =>
+      logs.push({ level: "warn", msg, ...(fields && { fields }) }),
+    error: (msg: string, fields?: Record<string, unknown>) =>
+      logs.push({ level: "error", msg, ...(fields && { fields }) }),
+  };
+  const deviceAccess = {
+    async personalDevices(args: { orgId: string; accountId: string }) {
+      return args.accountId === ME && args.orgId === ORG ? devices : [];
+    },
+    async ensureHostService(at: unknown, spec: DeviceServiceSpec) {
+      const { person, deviceId } = at as { person: unknown; deviceId: string };
+      ensured.push({ person, deviceId, spec });
+      if (ensureWait !== undefined) await ensureWait;
+      if (ensureError !== undefined) throw ensureError;
+      return { name: "agents", state: "running" as const, startedAt: "t" } as never;
+    },
+    async hostRequest(
+      at: unknown,
+      req: { service: string; body: Uint8Array; timeoutMs: number; ifRunning?: boolean },
+    ) {
+      const { person, deviceId } = at as { person: unknown; deviceId: string };
+      const body = JSON.parse(dec.decode(req.body)) as Record<string, unknown>;
+      requests.push({ person, deviceId, body });
+      requestOpts.push({
+        op: body.op,
+        timeoutMs: req.timeoutMs,
+        ifRunning: req.ifRunning === true,
+      });
+      return enc.encode(JSON.stringify(await reply(body)));
+    },
+  };
+  const conversations = {
+    async appendExternal(a: { orgId: string; conversationId: string; events: ExternalEvent[] }) {
+      mirrored.push({ kind: "append", ...a });
+    },
+    async setExternalState(a: { orgId: string; conversationId: string; state: string }) {
+      mirrored.push({ kind: "state", ...a });
+    },
+    streamExternalText(a: {
+      orgId: string;
+      conversationId: string;
+      messageId: string;
+      text: string;
+    }) {
+      mirrored.push({ kind: "text", ...a });
+    },
+  };
+  return {
+    devices,
+    ensured,
+    requests,
+    mirrored,
+    logs,
+    log,
+    deviceAccess,
+    conversations,
+    requestOpts,
+    failEnsure: (e: unknown) => {
+      ensureError = e;
+    },
+    /** Every ensure waits for `p` (undefined: none waits). */
+    holdEnsure: (p: Promise<unknown> | undefined) => {
+      ensureWait = p;
+    },
+    answer: (fn: typeof reply) => {
+      reply = fn;
+    },
+  };
+}
+
+export const person = (): DevicePersonHandle => Object.freeze({ kind: "device-person" as const });
+
+export const detection = (kind: AgentKind, over: Partial<AgentDetection> = {}): AgentDetection => ({
+  kind,
+  installed: true,
+  version: "2.0.0",
+  minVersion: "1.0",
+  outdated: false,
+  loggedIn: true,
+  models: [{ id: `${kind}-big`, label: `${kind} big` }],
+  efforts: ["low", "high"],
+  modes: [{ id: "default", label: "Default" }],
+  ...over,
+});

@@ -1,0 +1,297 @@
+// @vitest-environment jsdom
+
+import { type FakeHost, renderWithFakeHost } from "@capybara-hq/plugin-client/testing";
+import { act, createElement, type ReactNode } from "react";
+import { afterEach, describe, expect, it } from "vitest";
+import { AgentsPage, bar } from "../src/client/page.js";
+import extension from "../src/client.js";
+import type { DevicesResult, UsageResult } from "../src/page-types.js";
+
+let host: FakeHost | undefined;
+afterEach(() => {
+  host?.unmount();
+  host = undefined;
+});
+
+const flush = () =>
+  act(async () => {
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+  });
+const text = () => document.body.textContent ?? "";
+
+type Design = Record<string, (props: Record<string, unknown>) => ReactNode>;
+
+/** The fake host's Button is a span: make it a clickable button and show item titles and actions. */
+function richer() {
+  const g = (globalThis as Record<string, unknown>).__CAPYBARA_CLIENT_HOST__ as { design: Design };
+  const stub = g.design;
+  const wrapped: Design = { ...stub };
+  wrapped.Button = (p) =>
+    createElement(
+      "button",
+      { type: "button", onClick: p.onClick as () => void, "data-fake-design": "Button" },
+      p.children as ReactNode,
+    );
+  wrapped.ItemListItem = (p) =>
+    createElement(
+      "div",
+      { "data-fake-design": "ItemListItem" },
+      String(p.title),
+      String(p.code ?? ""),
+      p.marks as ReactNode,
+      (p.meta ?? null) as ReactNode,
+      p.actions as ReactNode,
+      p.children as ReactNode,
+    );
+  wrapped.DetailPage = (p) =>
+    createElement(
+      "div",
+      { "data-fake-design": "DetailPage" },
+      String((p.header as { title: string }).title),
+      p.children as ReactNode,
+    );
+  g.design = wrapped;
+}
+
+const DEVICES: DevicesResult = {
+  refreshing: false,
+  devices: [
+    {
+      deviceId: "dev-mac",
+      name: "Mac",
+      online: true,
+      agents: [
+        {
+          kind: "claude",
+          label: "Claude Code",
+          status: "ready",
+          version: "2.1.3",
+          found: true,
+          defaults: {},
+          models: [],
+          efforts: [],
+          modes: [],
+        },
+        {
+          kind: "codex",
+          label: "Codex",
+          status: "pending",
+          found: true,
+          version: "0.180.0",
+          step: {
+            text: { zh: "在终端运行 `codex login` 登录后再试。", en: "Run `codex login`." },
+            command: "codex login",
+          },
+          defaults: {},
+          models: [],
+          efforts: [],
+          modes: [],
+        },
+        {
+          kind: "agy",
+          label: "Antigravity",
+          status: "not_added",
+          found: false,
+          defaults: {},
+          models: [],
+          efforts: [],
+          modes: [],
+        },
+      ],
+    },
+    { deviceId: "dev-box", name: "Box", online: false, agents: [] },
+  ],
+};
+
+const USAGE: UsageResult = {
+  refreshing: false,
+  usage: [
+    {
+      deviceId: "dev-mac",
+      kind: "claude",
+      fetchedAt: "2026-12-04T10:00:00.000Z",
+      plan: "Max",
+      account: "me@example.com",
+      windows: [
+        { id: "5h", label: "5 hours", leftPercent: 60, resetsAt: "2026-12-04T15:00:00.000Z" },
+        { id: "weekly", label: "Week", leftPercent: 7, resetsAt: null },
+      ],
+    },
+  ],
+};
+
+type Call = { id: string; payload: unknown };
+const calls: Call[] = [];
+
+function mount(
+  over: {
+    locale?: "zh" | "en";
+    usage?: UsageResult;
+    devices?: DevicesResult;
+    answer?: (id: string) => { toast?: string; invalidate?: string[] };
+  } = {},
+) {
+  calls.length = 0;
+  host = renderWithFakeHost(createElement(AgentsPage), {
+    slot: "org.page",
+    plugin: "local-agents",
+    contribution: "agents",
+    locale: over.locale ?? "en",
+    queries: { devices: () => over.devices ?? DEVICES, usage: () => over.usage ?? USAGE },
+    onAction: async (id, input) => {
+      calls.push({ id, payload: input?.payload });
+      return over.answer?.(id) ?? { invalidate: ["devices", "usage"] };
+    },
+  });
+  richer();
+  host.rerender();
+}
+
+describe("the local agents page", () => {
+  it("registers the agents page component", () => {
+    expect(Object.keys(extension.components ?? {})).toEqual(["agents"]);
+  });
+
+  it("shows each device, its agents' status, and detect for the one not added", async () => {
+    mount();
+    await flush();
+    expect(text()).toContain("Local agents");
+    expect(text()).toContain("Mac");
+    expect(text()).toContain("Online");
+    expect(text()).toContain("Claude Code");
+    expect(text()).toContain("2.1.3");
+    expect(text()).toContain("Ready");
+    expect(text()).toContain("Pending");
+    expect(text()).toContain("Not added");
+    expect(text()).toContain("Not found");
+  });
+
+  it("shows the pending step with its command and a copy action", async () => {
+    mount();
+    await flush();
+    expect(text()).toContain("Run `codex login`.");
+    expect(text()).toContain("codex login");
+    expect([...document.querySelectorAll("button")].some((b) => b.textContent === "Copy")).toBe(
+      true,
+    );
+  });
+
+  it("shows usage expanded with percent left, resets, a warning under 10% and the account", async () => {
+    mount();
+    await flush();
+    expect(text()).toContain("60% left");
+    expect(text()).toContain("7% left");
+    expect(text()).toContain("Low");
+    expect(text()).toContain("Resets");
+    expect(text()).toContain("Max · me@example.com");
+    expect(text()).toContain("██████░░░░");
+  });
+
+  it("says usage is not available for an agent without a report", async () => {
+    mount({ usage: { refreshing: false, usage: [] } });
+    await flush();
+    expect(text()).toContain("Usage not available");
+  });
+
+  it("shows an offline device with the one message", async () => {
+    mount();
+    await flush();
+    expect(text()).toContain("Box");
+    expect(text()).toContain("The device is offline; connect it to add agents or see usage.");
+  });
+
+  it("says it in zh without the Latin word for agent", async () => {
+    mount({ locale: "zh" });
+    await flush();
+    expect(text()).toContain("本地智能体");
+    expect(text()).toContain("剩余 60%");
+    expect(text()).toContain("未找到");
+    expect(text()).not.toMatch(/\bagents?\b/i);
+    expect(text()).not.toContain("企业");
+  });
+});
+
+const button = (label: string) => {
+  const b = [...document.querySelectorAll("button")].find((x) => x.textContent === label);
+  if (b === undefined) throw new Error(`no button "${label}"`);
+  return b;
+};
+const click = async (el: Element) => {
+  await act(async () => {
+    (el as HTMLElement).click();
+  });
+  await flush();
+};
+
+describe("the page's actions", () => {
+  it("adds an agent on its device", async () => {
+    mount();
+    await flush();
+    await click(button("Add"));
+    expect(calls).toEqual([{ id: "add", payload: { deviceId: "dev-mac", kind: "agy" } }]);
+  });
+
+  it("shows a refusal inline under the row, with the fix", async () => {
+    mount({ answer: () => ({ toast: "Run `claude` in a terminal to log in, then try again." }) });
+    await flush();
+    await click(button("Add"));
+    expect(text()).toContain("Run `claude` in a terminal to log in, then try again.");
+  });
+
+  it("removes an added agent", async () => {
+    mount();
+    await flush();
+    await click(button("Remove"));
+    expect(calls[0]).toEqual({ id: "remove", payload: { deviceId: "dev-mac", kind: "claude" } });
+  });
+
+  it("refreshes one device's usage and all of it", async () => {
+    mount();
+    await flush();
+    await click(button("Refresh usage"));
+    expect(calls.at(-1)).toEqual({ id: "refreshUsage", payload: { deviceId: "dev-mac" } });
+  });
+
+  it("opens the defaults form with the yolo mode labelled as asking no permissions", async () => {
+    const claude = (DEVICES.devices[0]?.agents ?? [])[0];
+    if (claude === undefined) throw new Error("fixture");
+    const devices: DevicesResult = {
+      refreshing: false,
+      devices: [
+        {
+          ...(DEVICES.devices[0] as DevicesResult["devices"][number]),
+          agents: [
+            {
+              ...claude,
+              defaults: { model: "opus" },
+              models: [{ id: "opus", label: "Opus" }],
+              efforts: ["low", "high"],
+              modes: [
+                { id: "manual", label: "Ask before acting", noPrompts: false },
+                { id: "bypassPermissions", label: "Bypass permissions (yolo)", noPrompts: true },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    mount({ devices });
+    await flush();
+    await click(button("Defaults"));
+    expect(text()).toContain("Bypass permissions (yolo) — asks no permissions");
+    expect(text()).not.toContain("Ask before acting — asks no permissions");
+    await click(button("Save"));
+    expect(calls.at(-1)).toEqual({
+      id: "setDefaults",
+      payload: { deviceId: "dev-mac", kind: "claude", model: "opus", effort: "", mode: "" },
+    });
+  });
+});
+
+describe("bar", () => {
+  it("fills the cells in proportion to what is left", () => {
+    expect(bar(100)).toBe("██████████");
+    expect(bar(0)).toBe("░░░░░░░░░░");
+    expect(bar(7)).toBe("█░░░░░░░░░");
+  });
+});

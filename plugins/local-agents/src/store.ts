@@ -1,0 +1,465 @@
+// The plugin's rows in `plugin_local_agents` (migrations/0001_local_agents.sql): the agents a
+// person added per device, what each device's daemon last reported (detect, usage, why it could
+// not be reached), the background refresh claims, the external conversations this plugin
+// serves, and the deletions still owed to a device. Every read and write names the org and the account. Nothing is kept in memory: every
+// replica reads the same rows.
+
+import type { LocalizedName } from "@capybara-hq/plugin-sdk";
+import { type Kysely, sql } from "kysely";
+import type { AgentDetection, AgentKind, UsageReport } from "../daemon/protocol.js";
+
+/** The options a person set as an added agent's defaults (the plugin page writes them). */
+export interface AgentDefaults {
+  model?: string;
+  effort?: string;
+  mode?: string;
+}
+
+export interface AddedAgent {
+  deviceId: string;
+  kind: AgentKind;
+  defaults: AgentDefaults;
+}
+
+/** Why the device's service could not be reached: the `DeviceAccessError` code and message. */
+export interface Blocked {
+  code: string;
+  message: string;
+}
+
+export interface DeviceState {
+  deviceId: string;
+  /** The agents the daemon last detected, null before any report. */
+  detect: AgentDetection[] | null;
+  /** When `detect` stops being fresh. */
+  detectExpiresAt: Date | null;
+  blocked: Blocked | null;
+}
+
+export interface UsageRow {
+  deviceId: string;
+  kind: AgentKind;
+  report: UsageReport;
+  /** The short remaining-usage hint for the new conversation page, null when there is none. */
+  hint: LocalizedName | null;
+  fetchedAt: Date;
+}
+
+/** How the daemon starts the conversation's agent. `cwd` null: free mode (the home directory). */
+export interface ConversationOptions {
+  cwd: string | null;
+  model?: string;
+  effort?: string;
+  mode?: string;
+}
+
+export interface ConversationRow {
+  orgId: string;
+  conversationId: string;
+  accountId: string;
+  deviceId: string;
+  kind: AgentKind;
+  options: ConversationOptions;
+  /** The daemon took the start. */
+  started: boolean;
+  /** The daemon epoch of the last event body mirrored into it, null before the first. */
+  frameEpoch: string | null;
+  /** The id of that body within its epoch, null before the first. */
+  lastFrameId: number | null;
+}
+
+/** Who a row belongs to. */
+export interface Owner {
+  orgId: string;
+  accountId: string;
+}
+
+/** A deleted conversation whose session the device has not removed yet. */
+export interface PendingDelete {
+  accountId: string;
+  deviceId: string;
+}
+
+export interface Store {
+  addedAgents(o: Owner): Promise<AddedAgent[]>;
+  addedAgent(o: Owner, deviceId: string, kind: AgentKind): Promise<AddedAgent | undefined>;
+  /** Adds the agent on the device (a no-op when it is there); the defaults of a new row are empty. */
+  addAgent(o: Owner, deviceId: string, kind: AgentKind): Promise<void>;
+  removeAgent(o: Owner, deviceId: string, kind: AgentKind): Promise<void>;
+  /** Replaces the defaults of an added agent; false when it is not added. */
+  setDefaults(
+    o: Owner,
+    deviceId: string,
+    kind: AgentKind,
+    defaults: AgentDefaults,
+  ): Promise<boolean>;
+  deviceStates(o: Owner, deviceIds: string[]): Promise<DeviceState[]>;
+  usage(o: Owner, deviceIds: string[]): Promise<UsageRow[]>;
+  /**
+   * Claims the refresh `what` of the device unless another claim is younger than `guardMs`;
+   * true when this call holds it.
+   */
+  claimRefresh(o: Owner, deviceId: string, what: string, guardMs: number): Promise<boolean>;
+  /** Gives a claim up (the refresh it guarded did not happen), so the next read may ask again. */
+  releaseClaim(o: Owner, deviceId: string, what: string): Promise<void>;
+  saveDetect(o: Owner, deviceId: string, detect: AgentDetection[], freshMs: number): Promise<void>;
+  saveBlocked(o: Owner, deviceId: string, blocked: Blocked | null): Promise<void>;
+  saveUsage(
+    o: Owner,
+    deviceId: string,
+    kind: AgentKind,
+    report: UsageReport,
+    hint: LocalizedName | null,
+  ): Promise<void>;
+  conversation(orgId: string, conversationId: string): Promise<ConversationRow | undefined>;
+  /** Writes the row unless the conversation has one; returns the row as stored. */
+  recordConversation(
+    row: Omit<ConversationRow, "started" | "frameEpoch" | "lastFrameId">,
+  ): Promise<ConversationRow>;
+  markStarted(orgId: string, conversationId: string): Promise<void>;
+  /**
+   * Records `(epoch, frameId)` as the last body mirrored: within the same epoch only upwards, in
+   * another epoch always.
+   */
+  advanceFrame(
+    orgId: string,
+    conversationId: string,
+    epoch: string,
+    frameId: number,
+  ): Promise<void>;
+  removeConversation(orgId: string, conversationId: string): Promise<void>;
+  /** Records that the device still owes the removal of the conversation's session. */
+  owePendingDelete(o: Owner, deviceId: string, conversationId: string): Promise<void>;
+  /** The owed deletion of a conversation, if any. */
+  pendingDelete(orgId: string, conversationId: string): Promise<PendingDelete | undefined>;
+  /** The conversations whose deletion the person's device still owes (oldest first, bounded). */
+  pendingDeletes(o: Owner, deviceId: string): Promise<string[]>;
+  clearPendingDelete(orgId: string, conversationId: string): Promise<void>;
+}
+
+/** Owed deletions one device contact delivers at most. */
+export const PENDING_DELETES_PER_CONTACT = 20;
+
+const json = (v: unknown) => sql`${JSON.stringify(v)}::jsonb`;
+
+const asDate = (v: unknown): Date | null =>
+  v === null || v === undefined ? null : v instanceof Date ? v : new Date(String(v));
+
+function defaultsOf(v: unknown): AgentDefaults {
+  const d = (typeof v === "object" && v !== null ? v : {}) as Record<string, unknown>;
+  const out: AgentDefaults = {};
+  for (const k of ["model", "effort", "mode"] as const)
+    if (typeof d[k] === "string" && d[k] !== "") out[k] = d[k];
+  return out;
+}
+
+function conversationOf(r: Record<string, unknown>): ConversationRow {
+  const o = (r.options ?? {}) as Record<string, unknown>;
+  return {
+    orgId: String(r.org_id),
+    conversationId: String(r.conversation_id),
+    accountId: String(r.account_id),
+    deviceId: String(r.device_id),
+    kind: r.kind as AgentKind,
+    options: {
+      cwd: typeof o.cwd === "string" ? o.cwd : null,
+      ...defaultsOf(o),
+    },
+    started: r.started === true,
+    frameEpoch:
+      r.frame_epoch === null || r.frame_epoch === undefined ? null : String(r.frame_epoch),
+    lastFrameId: r.last_frame_id === null ? null : Number(r.last_frame_id),
+  };
+}
+
+/** The store over the plugin's schema (`ctx.db`). */
+// biome-ignore lint/suspicious/noExplicitAny: ctx.db is an untyped Kysely switched to the schema
+export function pgStore(db: Kysely<any>): Store {
+  return {
+    async addedAgents(o) {
+      const rows = await db
+        .selectFrom("added_agents")
+        .select(["device_id", "kind", "defaults"])
+        .where("org_id", "=", o.orgId)
+        .where("account_id", "=", o.accountId)
+        .orderBy("created_at")
+        .execute();
+      return rows.map((r) => ({
+        deviceId: String(r.device_id),
+        kind: r.kind as AgentKind,
+        defaults: defaultsOf(r.defaults),
+      }));
+    },
+
+    async addedAgent(o, deviceId, kind) {
+      const r = await db
+        .selectFrom("added_agents")
+        .select(["device_id", "kind", "defaults"])
+        .where("org_id", "=", o.orgId)
+        .where("account_id", "=", o.accountId)
+        .where("device_id", "=", deviceId)
+        .where("kind", "=", kind)
+        .executeTakeFirst();
+      return r === undefined ? undefined : { deviceId, kind, defaults: defaultsOf(r.defaults) };
+    },
+
+    async addAgent(o, deviceId, kind) {
+      await db
+        .insertInto("added_agents")
+        .values({ org_id: o.orgId, account_id: o.accountId, device_id: deviceId, kind })
+        .onConflict((oc) => oc.columns(["org_id", "account_id", "device_id", "kind"]).doNothing())
+        .execute();
+    },
+
+    async removeAgent(o, deviceId, kind) {
+      await db
+        .deleteFrom("added_agents")
+        .where("org_id", "=", o.orgId)
+        .where("account_id", "=", o.accountId)
+        .where("device_id", "=", deviceId)
+        .where("kind", "=", kind)
+        .execute();
+    },
+
+    async setDefaults(o, deviceId, kind, defaults) {
+      const r = await db
+        .updateTable("added_agents")
+        .set({ defaults: json(defaults) })
+        .where("org_id", "=", o.orgId)
+        .where("account_id", "=", o.accountId)
+        .where("device_id", "=", deviceId)
+        .where("kind", "=", kind)
+        .returning("kind")
+        .execute();
+      return r.length > 0;
+    },
+
+    async deviceStates(o, deviceIds) {
+      if (deviceIds.length === 0) return [];
+      const rows = await db
+        .selectFrom("device_state")
+        .select(["device_id", "detect", "detect_expires_at", "blocked"])
+        .where("org_id", "=", o.orgId)
+        .where("account_id", "=", o.accountId)
+        .where("device_id", "in", deviceIds)
+        .execute();
+      return rows.map((r) => ({
+        deviceId: String(r.device_id),
+        detect: Array.isArray(r.detect) ? (r.detect as AgentDetection[]) : null,
+        detectExpiresAt: asDate(r.detect_expires_at),
+        blocked: (r.blocked as Blocked | null) ?? null,
+      }));
+    },
+
+    async usage(o, deviceIds) {
+      if (deviceIds.length === 0) return [];
+      const rows = await db
+        .selectFrom("agent_usage")
+        .select(["device_id", "kind", "report", "hint", "fetched_at"])
+        .where("org_id", "=", o.orgId)
+        .where("account_id", "=", o.accountId)
+        .where("device_id", "in", deviceIds)
+        .execute();
+      return rows.map((r) => ({
+        deviceId: String(r.device_id),
+        kind: r.kind as AgentKind,
+        report: r.report as UsageReport,
+        hint: (r.hint as LocalizedName | null) ?? null,
+        fetchedAt: asDate(r.fetched_at) ?? new Date(0),
+      }));
+    },
+
+    async claimRefresh(o, deviceId, what, guardMs) {
+      // a row comes back only when inserted, or updated because the old claim is past its guard
+      const r = await db
+        .insertInto("refresh_claims")
+        .values({
+          org_id: o.orgId,
+          account_id: o.accountId,
+          device_id: deviceId,
+          what,
+          claimed_at: sql`now()`,
+        })
+        .onConflict((oc) =>
+          oc
+            .columns(["org_id", "account_id", "device_id", "what"])
+            .doUpdateSet({ claimed_at: sql`now()` })
+            .where(
+              "refresh_claims.claimed_at",
+              "<",
+              sql<Date>`now() - make_interval(secs => ${guardMs / 1000})`,
+            ),
+        )
+        .returning("what")
+        .execute();
+      return r.length > 0;
+    },
+
+    async releaseClaim(o, deviceId, what) {
+      await db
+        .deleteFrom("refresh_claims")
+        .where("org_id", "=", o.orgId)
+        .where("account_id", "=", o.accountId)
+        .where("device_id", "=", deviceId)
+        .where("what", "=", what)
+        .execute();
+    },
+
+    async saveDetect(o, deviceId, detect, freshMs) {
+      const expires = sql<Date>`now() + make_interval(secs => ${freshMs / 1000})`;
+      await db
+        .insertInto("device_state")
+        .values({
+          org_id: o.orgId,
+          account_id: o.accountId,
+          device_id: deviceId,
+          detect: json(detect),
+          detect_expires_at: expires,
+        })
+        .onConflict((oc) =>
+          oc.columns(["org_id", "account_id", "device_id"]).doUpdateSet({
+            detect: json(detect),
+            detect_expires_at: expires,
+            updated_at: sql`now()`,
+          }),
+        )
+        .execute();
+    },
+
+    async saveBlocked(o, deviceId, blocked) {
+      const value = blocked === null ? null : json(blocked);
+      await db
+        .insertInto("device_state")
+        .values({ org_id: o.orgId, account_id: o.accountId, device_id: deviceId, blocked: value })
+        .onConflict((oc) =>
+          oc
+            .columns(["org_id", "account_id", "device_id"])
+            .doUpdateSet({ blocked: value, updated_at: sql`now()` }),
+        )
+        .execute();
+    },
+
+    async saveUsage(o, deviceId, kind, report, hint) {
+      const values = {
+        report: json(report),
+        hint: hint === null ? null : json(hint),
+        fetched_at: sql`now()`,
+      };
+      await db
+        .insertInto("agent_usage")
+        .values({ org_id: o.orgId, account_id: o.accountId, device_id: deviceId, kind, ...values })
+        .onConflict((oc) =>
+          oc.columns(["org_id", "account_id", "device_id", "kind"]).doUpdateSet(values),
+        )
+        .execute();
+    },
+
+    async conversation(orgId, conversationId) {
+      const r = await db
+        .selectFrom("conversations")
+        .selectAll()
+        .where("org_id", "=", orgId)
+        .where("conversation_id", "=", conversationId)
+        .executeTakeFirst();
+      return r === undefined ? undefined : conversationOf(r);
+    },
+
+    async recordConversation(row) {
+      await db
+        .insertInto("conversations")
+        .values({
+          org_id: row.orgId,
+          conversation_id: row.conversationId,
+          account_id: row.accountId,
+          device_id: row.deviceId,
+          kind: row.kind,
+          options: json(row.options),
+        })
+        .onConflict((oc) => oc.columns(["org_id", "conversation_id"]).doNothing())
+        .execute();
+      const stored = await this.conversation(row.orgId, row.conversationId);
+      if (stored === undefined) throw new Error("the conversation row was not written");
+      return stored;
+    },
+
+    async markStarted(orgId, conversationId) {
+      await db
+        .updateTable("conversations")
+        .set({ started: true })
+        .where("org_id", "=", orgId)
+        .where("conversation_id", "=", conversationId)
+        .execute();
+    },
+
+    async advanceFrame(orgId, conversationId, epoch, frameId) {
+      await db
+        .updateTable("conversations")
+        .set({ frame_epoch: epoch, last_frame_id: frameId })
+        .where("org_id", "=", orgId)
+        .where("conversation_id", "=", conversationId)
+        .where((eb) =>
+          eb.or([
+            eb("frame_epoch", "is", null),
+            eb("frame_epoch", "!=", epoch),
+            eb("last_frame_id", "is", null),
+            eb("last_frame_id", "<", frameId),
+          ]),
+        )
+        .execute();
+    },
+
+    async removeConversation(orgId, conversationId) {
+      await db
+        .deleteFrom("conversations")
+        .where("org_id", "=", orgId)
+        .where("conversation_id", "=", conversationId)
+        .execute();
+    },
+
+    async owePendingDelete(o, deviceId, conversationId) {
+      await db
+        .insertInto("pending_deletes")
+        .values({
+          org_id: o.orgId,
+          conversation_id: conversationId,
+          account_id: o.accountId,
+          device_id: deviceId,
+        })
+        .onConflict((oc) => oc.columns(["org_id", "conversation_id"]).doNothing())
+        .execute();
+    },
+
+    async pendingDelete(orgId, conversationId) {
+      const r = await db
+        .selectFrom("pending_deletes")
+        .select(["account_id", "device_id"])
+        .where("org_id", "=", orgId)
+        .where("conversation_id", "=", conversationId)
+        .executeTakeFirst();
+      return r === undefined
+        ? undefined
+        : { accountId: String(r.account_id), deviceId: String(r.device_id) };
+    },
+
+    async pendingDeletes(o, deviceId) {
+      const rows = await db
+        .selectFrom("pending_deletes")
+        .select("conversation_id")
+        .where("org_id", "=", o.orgId)
+        .where("account_id", "=", o.accountId)
+        .where("device_id", "=", deviceId)
+        .orderBy("created_at")
+        .limit(PENDING_DELETES_PER_CONTACT)
+        .execute();
+      return rows.map((r) => String(r.conversation_id));
+    },
+
+    async clearPendingDelete(orgId, conversationId) {
+      await db
+        .deleteFrom("pending_deletes")
+        .where("org_id", "=", orgId)
+        .where("conversation_id", "=", conversationId)
+        .execute();
+    },
+  };
+}

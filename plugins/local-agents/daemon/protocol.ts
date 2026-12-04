@@ -1,0 +1,169 @@
+// The daemon's request protocol (spec 2026-12-01-local-agents-design, Part 4): one JSON body per
+// request connection, one JSON reply. The kernel's own bodies (roll check, conversation-deleted
+// notice) are handled before any of these.
+
+import type { LocalizedName } from "@capybara-hq/plugin-sdk";
+
+/** The agents the daemon can drive. */
+export const AGENT_KINDS = ["claude", "codex", "agy"] as const;
+export type AgentKind = (typeof AGENT_KINDS)[number];
+
+export interface ChoiceOption {
+  id: string;
+  label: string;
+}
+
+/** What `detect` reports of one agent on this machine. */
+export interface AgentDetection {
+  kind: AgentKind;
+  installed: boolean;
+  version?: string;
+  /** The oldest version the driver works with (major.minor). */
+  minVersion: string;
+  /** True when the installed version is older than `minVersion`. */
+  outdated: boolean;
+  /** Null when the agent cannot tell. */
+  loggedIn: boolean | null;
+  /** Why the agent is not usable, or what could not be checked. */
+  reason?: string;
+  models: ChoiceOption[];
+  efforts: string[];
+  /** The agent's permission modes (the last one of each kind skips every prompt). */
+  modes: ChoiceOption[];
+}
+
+/** One usage window of an agent, as the agent itself reports it. */
+export interface UsageWindow {
+  /** Stable per agent (`5h`, `weekly`, or the agent's own bucket id). */
+  id: string;
+  label: string;
+  /** 0 to 100. */
+  usedPercent: number;
+  /** ISO time the window resets, null when the agent does not say. */
+  resetsAt: string | null;
+}
+
+/** The agent's own usage limits, or why there are none to show. */
+export type UsageReport =
+  | { windows: UsageWindow[]; plan?: string; account?: string }
+  | { unsupported: true; reason: string };
+
+export type AgentRequest =
+  /**
+   * `background`: answer `{ ok: true }` at once and emit the result later as a device event body
+   * (`{ detect }` / `{ usage }`, {@link DeviceReportBody}): a caller that must not wait for a slow
+   * probe (the new conversation page) refreshes its cache this way.
+   */
+  | { op: "detect"; background?: boolean }
+  | { op: "usage"; kind: AgentKind; background?: boolean }
+  | {
+      op: "start";
+      conversationId: string;
+      kind: AgentKind;
+      /** Null is free mode: the person's home directory. */
+      cwd: string | null;
+      model?: string;
+      effort?: string;
+      mode?: string;
+      text: string;
+      messageId: string;
+    }
+  | {
+      op: "send";
+      conversationId: string;
+      text: string;
+      messageId: string;
+      interrupt: boolean;
+    }
+  | { op: "answer"; conversationId: string; requestId: string; optionId: string }
+  | { op: "stop"; conversationId: string }
+  | { op: "delete"; conversationId: string };
+
+export type AgentReply =
+  | { ok: true }
+  | { ok: true; agents: AgentDetection[] }
+  | { ok: true; usage: UsageReport }
+  /**
+   * `reported`: the daemon already emitted the failure as an `external_turn` `failed` of the
+   * conversation, so the caller must not report it a second time. `code` names a refusal the
+   * caller handles on its own: `request_closed`, an answer to a request no agent waits for any
+   * more (its turn was stopped, interrupted or ended, or the service restarted); nothing changed.
+   */
+  | { ok: false; error: string; reported?: true; code?: "request_closed" };
+
+/** What a background `detect` or `usage` emits once it is done (no conversation of its own). */
+export type DeviceReportBody =
+  | { detect: AgentDetection[] }
+  | { usage: { kind: AgentKind; report: UsageReport } };
+
+/** What a driver reports, before the daemon turns it into external events. */
+export type DriverEvent =
+  | { type: "session"; sessionId: string }
+  | { type: "message"; messageId: string; text: string }
+  | { type: "delta"; messageId: string; text: string }
+  | {
+      type: "activity";
+      activityId: string;
+      title: string;
+      detail?: string;
+      status: "running" | "done" | "failed";
+    }
+  | {
+      type: "request";
+      requestId: string;
+      title: string;
+      detail?: string;
+      options: { id: string; label: LocalizedName }[];
+    }
+  | { type: "turn"; state: "ended" | "failed"; error?: string };
+
+/** What a driver needs to run a conversation's agent process. */
+export interface DriverSessionOptions {
+  conversationId: string;
+  /** The working directory, already resolved (free mode is the home directory). */
+  cwd: string;
+  model?: string;
+  effort?: string;
+  mode?: string;
+}
+
+/** What a driver needs to start a conversation. */
+export interface DriverStartOptions extends DriverSessionOptions {
+  text: string;
+  messageId: string;
+}
+
+/**
+ * One agent process of one conversation. Every `start` and every `send` that resolves ends in
+ * exactly one `turn` event (a send queued behind a running turn too); a call that throws reports
+ * none. After `stop` no event comes.
+ */
+export interface Driver {
+  /** Starts the first turn; returns once it runs (its events come through the sink). */
+  start(opts: DriverStartOptions): Promise<void>;
+  /** Queues a turn after the running one, or with `interrupt` cancels that one first. */
+  send(text: string, interrupt: boolean): Promise<void>;
+  /**
+   * Answers an open request of the running turn; false when the agent holds no such request
+   * (answered already, or its turn is over), and nothing is sent to the agent then.
+   */
+  answer(requestId: string, optionId: string): Promise<boolean>;
+  /** Ends the agent process (its whole process tree); a later `send` picks the session up. */
+  stop(): Promise<void>;
+  /** Reattaches to a stored driver session; false when it cannot be resumed. */
+  resume(sessionId: string, opts: DriverSessionOptions): Promise<boolean>;
+}
+
+export type DriverSink = (e: DriverEvent) => void;
+
+/** Detects, measures and creates the drivers of the agents on this machine. */
+export interface AgentRegistry {
+  detect(): Promise<AgentDetection[]>;
+  usage(kind: AgentKind): Promise<UsageReport>;
+  create(kind: AgentKind, sink: DriverSink): Driver;
+  /** Ends every agent process (the daemon exits). */
+  close?(): Promise<void>;
+}
+
+export const isAgentKind = (x: unknown): x is AgentKind =>
+  typeof x === "string" && (AGENT_KINDS as readonly string[]).includes(x);

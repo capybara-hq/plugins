@@ -62,6 +62,12 @@
       "path": "plugins/lark"
     },
     {
+      "path": "plugins/local-agents"
+    },
+    {
+      "path": "plugins/local-agents/test"
+    },
+    {
       "path": "plugins/memory"
     },
     {

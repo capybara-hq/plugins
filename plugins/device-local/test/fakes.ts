@@ -17,6 +17,7 @@ import {
   type DeviceRows,
   storeOver,
 } from "../src/index.js";
+import { storedFeatures } from "../src/pg-rows.js";
 import { ConnectionOrganizationMismatch } from "../src/store.js";
 
 /** What a fake machine answers one request with: the protocol 6 response body, or a throw. */
@@ -116,9 +117,12 @@ export function memoryRows() {
   const rows = new Map<string, Binding>();
   const connections = new Map<string, Connection>();
   const copy = <T>(v: T | undefined): T | null => (v === undefined ? null : structuredClone(v));
+  // a connection read back keeps the known features only, as the PG rows' column does
+  const readBack = (c: Connection | undefined): Connection | null =>
+    c === undefined ? null : { ...structuredClone(c), features: storedFeatures(c.features) };
   const api: DeviceRows = {
     async read(deviceId) {
-      return { connection: copy(connections.get(deviceId)), binding: copy(rows.get(deviceId)) };
+      return { connection: readBack(connections.get(deviceId)), binding: copy(rows.get(deviceId)) };
     },
     async change(deviceId, fn) {
       const c = fn(await api.read(deviceId));
@@ -133,7 +137,7 @@ export function memoryRows() {
     },
     async connectionOf(deviceId, orgId) {
       const c = connections.get(deviceId);
-      return c?.orgId === orgId ? structuredClone(c) : null;
+      return c?.orgId === orgId ? readBack(c) : null;
     },
     async forget(deviceId) {
       rows.delete(deviceId);

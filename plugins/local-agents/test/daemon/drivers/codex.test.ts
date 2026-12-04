@@ -1,0 +1,236 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { CodexDriver, codexPolicy, codexUsageReport } from "../../../daemon/drivers/codex.js";
+import { alive, type FakeMachine, fakeMachine, isRequest, Recorder, until } from "./helpers.js";
+
+let machine: FakeMachine | undefined;
+let driver: CodexDriver | undefined;
+
+afterEach(async () => {
+  await driver?.stop();
+  driver = undefined;
+  machine?.remove();
+  machine = undefined;
+});
+
+const open = (env: Record<string, string> = {}) => {
+  machine = fakeMachine(["codex"], env);
+  const rec = new Recorder();
+  driver = new CodexDriver({ env: machine.env }, rec.sink);
+  return { rec, d: driver, m: machine };
+};
+
+const startOpts = (cwd: string, text: string, mode = "default") => ({
+  conversationId: "c1",
+  cwd,
+  text,
+  messageId: "m1",
+  model: "gpt-fake",
+  effort: "high",
+  mode,
+});
+
+describe("codex driver", () => {
+  it("starts a thread and reports the session, partial text, message and turn end", async () => {
+    const { rec, d, m } = open();
+    await d.start(startOpts(m.dir, "hello"));
+    expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
+    expect(rec.events[0]).toMatchObject({ type: "session" });
+    expect(rec.events.filter((e) => e.type === "delta").at(-1)).toMatchObject({
+      text: "echo: hello",
+    });
+    expect(rec.messages()).toEqual(["echo: hello"]);
+    expect(m.starts()).toEqual([
+      { name: "codex", argv: ["app-server"], cwd: m.dir, capybaraEnv: [] },
+    ]);
+  });
+
+  it("turns an approval request into a request and the answer resumes the turn", async () => {
+    const { rec, d, m } = open();
+    await d.start(startOpts(m.dir, "ask please"));
+    const req = await rec.next(isRequest);
+    expect(req.title).toBe("Allow this command?");
+    expect(req.detail).toContain("rm -rf build");
+    expect(req.options.map((o) => o.id)).toEqual(["accept", "accept-session", "decline"]);
+    await d.answer(req.requestId, "accept-session");
+    expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
+    expect(rec.messages()).toEqual(["answered: acceptForSession"]);
+    expect(rec.events.filter((e) => e.type === "activity")).toMatchObject([
+      { status: "running", title: "Run: rm -rf build" },
+      { status: "done", detail: "done" },
+    ]);
+  });
+
+  it("an interrupt cancels the running turn, then sends; a plain send waits its turn", async () => {
+    const { rec, d, m } = open();
+    await d.start(startOpts(m.dir, "hold on"));
+    await d.send("queued", false);
+    await d.send("now", true);
+    await rec.turn(3);
+    expect(rec.turns().map((t) => t.state)).toEqual(["ended", "ended", "ended"]);
+    expect(rec.messages()).toEqual(["echo: now", "echo: queued"]);
+  });
+
+  it("resumes a stored thread by its id in a new process, and refuses one it does not know", async () => {
+    const { rec, d, m } = open();
+    await d.start(startOpts(m.dir, "one"));
+    await rec.turn(1);
+    const sessionId = (rec.events[0] as { sessionId: string }).sessionId;
+    await d.stop();
+
+    const rec2 = new Recorder();
+    driver = new CodexDriver({ env: m.env }, rec2.sink);
+    expect(await driver.resume(sessionId, { conversationId: "c1", cwd: m.dir })).toBe(true);
+    await driver.send("two", false);
+    await rec2.turn(1);
+    expect(rec2.messages()).toEqual(["echo: two"]);
+
+    const rec3 = new Recorder();
+    const other = new CodexDriver({ env: m.env }, rec3.sink);
+    expect(await other.resume("thr_unknown", { conversationId: "c2", cwd: m.dir })).toBe(false);
+    expect(rec3.events).toEqual([]);
+  });
+
+  it("not logged in: the turn fails with the CLI's message", async () => {
+    const { rec, d, m } = open({ FAKE_LOGGED_OUT: "1" });
+    await d.start(startOpts(m.dir, "hello"));
+    expect(await rec.turn(1)).toEqual({
+      type: "turn",
+      state: "failed",
+      error: "Not logged in. Run `codex login`.",
+    });
+  });
+
+  it("a missing binary refuses the start", async () => {
+    machine = fakeMachine([]);
+    const rec = new Recorder();
+    driver = new CodexDriver({ env: machine.env }, rec.sink);
+    await expect(driver.start(startOpts(machine.dir, "hi"))).rejects.toThrow(
+      "Codex is not installed on this computer: no `codex` on the login PATH.",
+    );
+    expect(rec.events).toEqual([]);
+  });
+
+  it("stop ends the app server's whole process tree", async () => {
+    const { d, m } = open();
+    const pidFile = join(m.dir, "child.pid");
+    m.env.FAKE_CHILD_PID_FILE = pidFile;
+    await d.start(startOpts(m.dir, "hold"));
+    const child = Number(readFileSync(pidFile, "utf8"));
+    expect(alive(child)).toBe(true);
+    await d.stop();
+    await until(() => !alive(child));
+  });
+
+  it("asks again after a restart of the app server with new request and item ids", async () => {
+    const { rec, d, m } = open();
+    await d.start(startOpts(m.dir, "ask one"));
+    const first = await rec.next(isRequest);
+    await d.answer(first.requestId, "accept");
+    await rec.turn(1);
+    const firstMessage = rec.events.find((e) => e.type === "message");
+    await d.stop();
+    const from = rec.events.length;
+    await d.send("ask two", false);
+    const second = await rec.next(isRequest, from);
+    expect(second.requestId).not.toBe(first.requestId);
+    await d.answer(second.requestId, "decline");
+    await rec.turn(2);
+    const secondMessage = rec.events.slice(from).find((e) => e.type === "message");
+    expect(secondMessage).toBeDefined();
+    expect((secondMessage as { messageId: string }).messageId).not.toBe(
+      (firstMessage as { messageId: string }).messageId,
+    );
+  });
+
+  it("shows a permissions request and answers with the person's grant", async () => {
+    const { rec, d, m } = open();
+    await d.start(startOpts(m.dir, "perm please"));
+    const req = await rec.next(isRequest);
+    expect(req.title).toBe("Allow these extra permissions?");
+    expect(req.detail).toContain("needs the network");
+    expect(req.options.map((o) => o.id)).toEqual(["grant-turn", "grant-session", "deny"]);
+    await d.answer(req.requestId, "grant-session");
+    await rec.turn(1);
+    expect(rec.messages()).toEqual([
+      `answered: ${JSON.stringify({ permissions: { network: { enabled: true } }, scope: "session" })}`,
+    ]);
+  });
+
+  it("shows a request kind it does not know with allow and deny", async () => {
+    const { rec, d, m } = open();
+    await d.start(startOpts(m.dir, "other"));
+    const req = await rec.next(isRequest);
+    expect(req.title).toBe("Codex asks: item/future/requestSomething");
+    expect(req.options.map((o) => o.id)).toEqual(["accept", "decline"]);
+    await d.answer(req.requestId, "decline");
+    await rec.turn(1);
+    expect(rec.messages()).toEqual([`answered: ${JSON.stringify({ decision: "decline" })}`]);
+  });
+
+  it("lines that are not protocol objects are skipped", async () => {
+    const { rec, d, m } = open({ FAKE_GARBAGE: "1" });
+    await d.start(startOpts(m.dir, "other"));
+    const req = await rec.next(isRequest);
+    await d.answer(req.requestId, "accept");
+    expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
+  });
+
+  it("maps modes to an approval policy and a sandbox", () => {
+    expect(codexPolicy(undefined)).toEqual({});
+    expect(codexPolicy("full-access")).toEqual({
+      approvalPolicy: "never",
+      sandbox: "danger-full-access",
+    });
+    expect(() => codexPolicy("bypassPermissions")).toThrow("no permission mode");
+  });
+
+  it("normalizes the rate limits, scoped limits included", () => {
+    const w = (usedPercent: number, windowDurationMins: number) => ({
+      usedPercent,
+      windowDurationMins,
+      resetsAt: 1796888296,
+    });
+    expect(
+      codexUsageReport(
+        { account: { type: "chatgpt", email: "p@example.com", planType: "prolite" } },
+        {
+          rateLimits: { limitId: "codex", primary: w(40, 10080), secondary: null },
+          rateLimitsByLimitId: {
+            codex: {
+              limitId: "codex",
+              primary: w(40, 10080),
+              secondary: null,
+              planType: "prolite",
+            },
+            other: { limitId: "other", limitName: "Spark", primary: w(5, 300), secondary: null },
+          },
+        },
+      ),
+    ).toEqual({
+      windows: [
+        {
+          id: "weekly",
+          label: "Weekly limit",
+          usedPercent: 40,
+          resetsAt: "2026-12-10T07:38:16.000Z",
+        },
+        {
+          id: "other-5h",
+          label: "5-hour limit (Spark)",
+          usedPercent: 5,
+          resetsAt: "2026-12-10T07:38:16.000Z",
+        },
+      ],
+      plan: "prolite",
+      account: "p@example.com",
+    });
+    expect(codexUsageReport(undefined, { rateLimits: { primary: null, secondary: null } })).toEqual(
+      {
+        unsupported: true,
+        reason: "Codex reported no usage limits for this login.",
+      },
+    );
+  });
+});

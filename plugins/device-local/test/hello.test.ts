@@ -1,4 +1,8 @@
-import { isSandboxGoneError, type SandboxPermissionSupport } from "@capybara-hq/plugin-sdk";
+import {
+  DEVICE_SERVICE_EVENT_MAX_BODY,
+  isSandboxGoneError,
+  type SandboxPermissionSupport,
+} from "@capybara-hq/plugin-sdk";
 import type { DeviceOwnerCeiling } from "@capybara-hq/plugin-sdk/device-protocol";
 import { describe, expect, it } from "vitest";
 import {
@@ -92,12 +96,32 @@ function setup() {
   const { store, rows, connections } = memoryStore();
   const changed: string[] = [];
   const { log, infos, warnings } = fakeLog();
+  type ServiceEvent = { deviceId: string; service: string; seq: number; body: Uint8Array };
+  const events: ServiceEvent[] = [];
   const devices = {
     async reportChanged(id: string) {
       changed.push(id);
     },
+    /** What the kernel does with a reported service event (default: stores it). */
+    serviceEvent: async (e: ServiceEvent) => {
+      events.push(e);
+    },
   };
-  const handler = createDialInHandler({ devices, log }, store, () => "2026-11-22T00:00:00.000Z");
+  const dial = fakeDialIn();
+  const lifecycle = new AbortController();
+  const handler = createDialInHandler(
+    {
+      devices: {
+        reportChanged: (id) => devices.reportChanged(id),
+        serviceEvent: (e) => devices.serviceEvent(e),
+      },
+      dialIn: dial.channel,
+      log,
+      signal: lifecycle.signal,
+    },
+    store,
+    () => "2026-11-22T00:00:00.000Z",
+  );
   /** Commits and installs `generation` as a create's binding answer would. */
   const install = async (
     generation: string,
@@ -167,6 +191,10 @@ function setup() {
     connections,
     changed,
     warnings,
+    devices,
+    events,
+    dial,
+    lifecycle,
     infos,
     handler,
     install,
@@ -280,6 +308,13 @@ describe("hello validation", () => {
   it("keeps loopbackPorts in the stored hello features", async () => {
     const s = setup();
     const features = ["networkReport", "projects", "loopbackPorts"];
+    expect(await s.say(hello(null, { features }))).toEqual({ ok: true });
+    expect(s.connections.get(DEVICE)?.features).toEqual(features);
+  });
+
+  it("keeps hostServices in the stored hello features", async () => {
+    const s = setup();
+    const features = ["networkReport", "projects", "hostServices"];
     expect(await s.say(hello(null, { features }))).toEqual({ ok: true });
     expect(s.connections.get(DEVICE)?.features).toEqual(features);
   });
@@ -425,6 +460,103 @@ describe("owner policy events", () => {
       await s.frame(frame);
     expect(s.warnings).toHaveLength(4);
     expect(s.changed).toEqual([DEVICE]);
+  });
+});
+
+describe("host service events", () => {
+  const BODY = new Uint8Array([1, 2, 3, 250]);
+  const event = (over: Record<string, unknown> = {}) => ({
+    op: "service.event",
+    name: "agents.claude",
+    seq: 1,
+    body: Buffer.from(BODY).toString("base64"),
+    ...over,
+  });
+  const acks = (s: ReturnType<typeof setup>) => s.dial.sent.map((r) => r.body);
+
+  it("relays a service event and acks after it is stored", async () => {
+    const s = setup();
+    await s.say(hello(null));
+    let store!: () => void;
+    const stored = new Promise<void>((resolve) => {
+      store = resolve;
+    });
+    let called = false;
+    s.devices.serviceEvent = async (e) => {
+      called = true;
+      await stored;
+      s.events.push(e);
+    };
+    const relayed = s.frame(event({ seq: 7 }));
+    while (!called) await new Promise((resolve) => setImmediate(resolve));
+    // not acked while the kernel has not stored it
+    expect(acks(s)).toEqual([]);
+    store();
+    await relayed;
+    expect(s.events).toEqual([{ deviceId: DEVICE, service: "agents.claude", seq: 7, body: BODY }]);
+    expect(acks(s)).toEqual([{ op: "service.event.ack", name: "agents.claude", seq: 7 }]);
+    // the ack ends with the plugin instance (its lifecycle signal), bounded by the op deadline
+    expect(s.dial.sent[0]?.signal).toBe(s.lifecycle.signal);
+    expect(s.warnings).toEqual([]);
+    // a service event is no owner report: nothing about the device changed
+    expect(s.changed).toEqual([DEVICE]);
+  });
+
+  it("does not ack when serviceEvent rejects", async () => {
+    const s = setup();
+    await s.say(hello(null));
+    s.devices.serviceEvent = async () => {
+      throw new Error("database down");
+    };
+    await s.frame(event());
+    expect(acks(s)).toEqual([]);
+    expect(s.warnings).toHaveLength(1);
+  });
+
+  it("an ack the machine does not take is logged; the event stays stored", async () => {
+    const s = setup();
+    await s.say(hello(null));
+    s.dial.state.answer = () => {
+      throw new Error("socket closed");
+    };
+    await s.frame(event());
+    expect(s.events).toHaveLength(1);
+    expect(acks(s)).toHaveLength(1);
+    expect(s.warnings).toHaveLength(1);
+  });
+
+  it("drops a malformed service event with a warning: nothing is stored or acked", async () => {
+    const s = setup();
+    await s.say(hello(null));
+    const malformed = [
+      event({ name: "claude" }),
+      event({ name: 7 }),
+      event({ seq: 0 }),
+      event({ seq: 1.5 }),
+      event({ seq: "1" }),
+      event({ body: "not base64!" }),
+      event({ body: "AQID====" }),
+      event({ body: 3 }),
+      event({ extra: true }),
+      event({ body: Buffer.alloc(DEVICE_SERVICE_EVENT_MAX_BODY + 1).toString("base64") }),
+    ];
+    for (const frame of malformed) await s.frame(frame);
+    expect(s.events).toEqual([]);
+    expect(acks(s)).toEqual([]);
+    expect(s.warnings).toHaveLength(malformed.length);
+  });
+
+  it("drops a service event from any connection but the recorded one", async () => {
+    const s = setup();
+    await s.frame(event());
+    await s.say(hello(null));
+    await s.handler.onFrame?.(DEVICE, event(), {
+      orgId: ORG,
+      machineId: "machine-1",
+      connectionId: "old",
+    });
+    expect(s.events).toEqual([]);
+    expect(acks(s)).toEqual([]);
   });
 });
 

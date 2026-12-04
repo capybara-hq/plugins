@@ -1,0 +1,241 @@
+#!/usr/bin/env node
+// A fake `codex` (codex-cli 0.171): `--version` and `app-server` (JSON-RPC lines without a
+// `jsonrpc` member: initialize, account, rate limits, models, threads, turns and approvals). See
+// common.mjs.
+
+import {
+  deferred,
+  garbage,
+  knownSessions,
+  loggedOut,
+  logStart,
+  readJsonLines,
+  rememberSession,
+  send,
+  startChild,
+} from "./common.mjs";
+
+const argv = process.argv.slice(2);
+if (argv[0] === "--version") {
+  process.stdout.write("codex-cli 0.171.0-alpha.13.2\n");
+  process.exit(0);
+}
+if (argv[0] !== "app-server") {
+  process.stderr.write("fake codex: only the app server is faked\n");
+  process.exit(2);
+}
+logStart("codex");
+startChild();
+garbage();
+
+let threadN = 0;
+let turnN = 0;
+let itemN = 0;
+let serverN = 0;
+const serverRequests = new Map();
+let current; // { turnId, interrupted }
+
+const reply = (id, result) => send({ id, result });
+const fail = (id, message) => send({ id, error: { code: -32600, message } });
+const notify = (method, params) => send({ method, params });
+
+function completed(threadId, turnId, status, error = null) {
+  notify("turn/completed", { threadId, turn: { id: turnId, status, error, items: [] } });
+}
+
+async function runTurn(threadId, turnId, text) {
+  if (loggedOut) {
+    notify("error", {
+      threadId,
+      turnId,
+      willRetry: false,
+      error: { message: "Not logged in. Run `codex login`." },
+    });
+    completed(threadId, turnId, "failed", { message: "Not logged in. Run `codex login`." });
+    return;
+  }
+  if (text.startsWith("hold")) {
+    current = { turnId, interrupted: deferred() };
+    await current.interrupted.promise;
+    current = undefined;
+    completed(threadId, turnId, "interrupted");
+    return;
+  }
+  if (text.startsWith("perm") || text.startsWith("other")) {
+    const id = `srv_${++serverN}`;
+    const answer = deferred();
+    serverRequests.set(id, answer);
+    if (text.startsWith("perm"))
+      send({
+        id,
+        method: "item/permissions/requestApproval",
+        params: {
+          threadId,
+          turnId,
+          itemId: "perm_1",
+          cwd: "/p",
+          reason: "needs the network",
+          permissions: { network: { enabled: true }, fileSystem: null },
+        },
+      });
+    else send({ id, method: "item/future/requestSomething", params: { threadId, what: "x" } });
+    const result = await answer.promise;
+    garbage();
+    notify("item/completed", {
+      threadId,
+      turnId,
+      item: {
+        type: "agentMessage",
+        id: `msg_${++itemN}`,
+        text: `answered: ${JSON.stringify(result)}`,
+      },
+    });
+    completed(threadId, turnId, "completed");
+    return;
+  }
+  if (text.startsWith("ask")) {
+    const id = `srv_${++serverN}`;
+    const answer = deferred();
+    serverRequests.set(id, answer);
+    send({
+      id,
+      method: "item/commandExecution/requestApproval",
+      params: {
+        threadId,
+        turnId,
+        itemId: "cmd_1",
+        command: "rm -rf build",
+        cwd: "/p",
+        reason: "cleanup",
+      },
+    });
+    const { decision } = await answer.promise;
+    const cmd = {
+      type: "commandExecution",
+      id: "cmd_1",
+      command: "rm -rf build",
+      status: "inProgress",
+    };
+    notify("item/started", { threadId, turnId, item: cmd });
+    notify("item/completed", {
+      threadId,
+      turnId,
+      item: {
+        ...cmd,
+        status: decision === "decline" ? "declined" : "completed",
+        exitCode: 0,
+        aggregatedOutput: "done",
+      },
+    });
+    notify("item/completed", {
+      threadId,
+      turnId,
+      item: { type: "agentMessage", id: `msg_${++itemN}`, text: `answered: ${decision}` },
+    });
+    completed(threadId, turnId, "completed");
+    return;
+  }
+  const id = `msg_${++itemN}`;
+  notify("item/agentMessage/delta", { threadId, turnId, itemId: id, delta: "echo: " });
+  notify("item/agentMessage/delta", { threadId, turnId, itemId: id, delta: text });
+  notify("item/completed", {
+    threadId,
+    turnId,
+    item: { type: "agentMessage", id, text: `echo: ${text}` },
+  });
+  completed(threadId, turnId, "completed");
+}
+
+readJsonLines((m) => {
+  if (m.method === undefined) {
+    // a response to one of our requests
+    const p = serverRequests.get(m.id);
+    serverRequests.delete(m.id);
+    p?.resolve(m.result);
+    return;
+  }
+  const p = m.params ?? {};
+  switch (m.method) {
+    case "initialize":
+      reply(m.id, {
+        userAgent: "fake",
+        codexHome: "/nowhere",
+        platformFamily: "unix",
+        platformOs: "macos",
+      });
+      return;
+    case "initialized":
+      return;
+    case "account/read":
+      reply(
+        m.id,
+        loggedOut
+          ? { account: null, userId: null, requiresOpenaiAuth: true }
+          : {
+              account: {
+                type: "chatgpt",
+                email: "person@example.com",
+                planType: "pro",
+                workspaceName: null,
+              },
+              userId: "u",
+              requiresOpenaiAuth: true,
+            },
+      );
+      return;
+    case "account/rateLimits/read": {
+      const snapshot = {
+        limitId: "codex",
+        limitName: null,
+        primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: 1796900000 },
+        secondary: { usedPercent: 40, windowDurationMins: 10080, resetsAt: 1797400000 },
+        planType: "pro",
+      };
+      reply(m.id, { rateLimits: snapshot, rateLimitsByLimitId: { codex: snapshot } });
+      return;
+    }
+    case "model/list":
+      reply(m.id, {
+        data: [
+          {
+            id: "gpt-fake",
+            model: "gpt-fake",
+            displayName: "GPT Fake",
+            hidden: false,
+            supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }],
+          },
+          {
+            id: "gpt-hidden",
+            model: "gpt-hidden",
+            displayName: "Hidden",
+            hidden: true,
+            supportedReasoningEfforts: [],
+          },
+        ],
+        nextCursor: null,
+      });
+      return;
+    case "thread/start": {
+      const id = `thr_${process.pid}_${++threadN}`;
+      rememberSession(id);
+      reply(m.id, { thread: { id }, model: p.model ?? "gpt-fake", cwd: p.cwd });
+      return;
+    }
+    case "thread/resume":
+      if (!knownSessions().includes(p.threadId)) fail(m.id, `thread not found: ${p.threadId}`);
+      else reply(m.id, { thread: { id: p.threadId } });
+      return;
+    case "turn/start": {
+      const turnId = `turn_${++turnN}`;
+      reply(m.id, { turn: { id: turnId, status: "inProgress", items: [] } });
+      void runTurn(p.threadId, turnId, p.input.map((i) => i.text).join(""));
+      return;
+    }
+    case "turn/interrupt":
+      reply(m.id, {});
+      if (current?.turnId === p.turnId) current.interrupted.resolve();
+      return;
+    default:
+      send({ id: m.id, error: { code: -32601, message: `unknown method ${m.method}` } });
+  }
+});

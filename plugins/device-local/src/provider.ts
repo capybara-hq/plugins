@@ -1,4 +1,5 @@
 import {
+  DeviceAccessError,
   DeviceOfflineError,
   type DeviceProvider,
   type DeviceServiceNetwork,
@@ -617,13 +618,28 @@ export function createDeviceLocalProvider(
      * enforces now (the binding's limits, which `update` replaces), which the machine compares
      * with the running service's and restarts it on a change (from the spec it launched).
      * `ifRunning` starts nothing: a stopped service answers `stopped`.
+     *
+     * A host spec (`spec.host`) goes only to a machine that announced `hostServices` (else
+     * `DeviceAccessError` `capability_missing`, nothing sent), with
+     * `host: true` on the body, no `env` and no project reach: the kernel's host gate decided
+     * before the call, and the machine starts it only on files its owner allowed (else
+     * `consent_needed`, a `DeviceAccessError` `host_consent_missing`).
      */
     async ensureService(h, spec, signal, o) {
       const l = requireLocal(h);
       const inForce = (await limitsInForce(l)).network;
+      const features = (await store.state(l.id)).connection?.features ?? [];
+      const host = spec.host === true && !o?.ifRunning;
+      if (host && !features.includes("hostServices"))
+        // the kernel's own code for a device that cannot run host services: it passes the
+        // refusal on as is and drops the placement it wrote for this start
+        throw new DeviceAccessError(
+          "capability_missing",
+          "This machine's capybara-device does not support host services; host services need capybara-device 0.1.0-rc.56 or later on macOS: update capybara-device on that machine, then retry",
+        );
       // the granted loopback ports, the whole set (empty closes them all), only to a machine that
       // announced it applies them: an older capybara-device answers `invalid` to the unknown key
-      const loopback = (await store.state(l.id)).connection?.features.includes("loopbackPorts");
+      const loopback = features.includes("loopbackPorts");
       const network: DeviceServiceNetwork = {
         kind: inForce.kind,
         hosts: [...inForce.hosts],
@@ -632,7 +648,7 @@ export function createDeviceLocalProvider(
       const ensure = (body: Extract<Parameters<typeof serviceCall>[2], { op: "service.ensure" }>) =>
         admit(
           l,
-          o?.projectReach,
+          host ? undefined : o?.projectReach,
           (projectReach, reachReply) =>
             serviceCall(
               ctx.dialIn,
@@ -661,9 +677,11 @@ export function createDeviceLocalProvider(
             entry: spec.entry,
             args: spec.args,
             ...(files && { files }),
-            ...(spec.env && { env: spec.env }),
+            // a host service runs with the machine user's login environment
+            ...(spec.env && !host && { env: spec.env }),
           },
           filesDigest,
+          ...(host && { host: true as const }),
         });
       // The digest goes first, so a machine that holds these files starts without them crossing
       // the relay (`files_needed` asks for them); an older machine, which does not know the digest

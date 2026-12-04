@@ -219,6 +219,45 @@ describe("device-local in a kernel", () => {
     expect(rows.rows).toEqual([]);
   });
 
+  it("relays a host service event to the kernel and acks it once the kernel took it", async () => {
+    const signedIn = await signInFakeMachine(k, {
+      orgId,
+      session: cookie,
+      provider: "device-local",
+      protocol: DEVICE_DIAL_IN_PROTOCOL,
+      name: "events",
+    });
+    const machine = await FakeDialInMachine.connect({
+      url: `ws://127.0.0.1:${k.port}/device/connect`,
+      credential: signedIn.credential,
+      protocol: DEVICE_DIAL_IN_PROTOCOL,
+      hello: { ...unboundHello(), features: ["networkReport", "projects", "hostServices"] },
+    });
+    machine.onRequest(() => ({ ok: true, result: null }));
+    try {
+      await waitFor(async () => ((await view(signedIn.deviceId)).body.report ? true : null));
+      // no host service of the kind was placed on the device: the kernel drops the event (logged)
+      // and resolves, so the machine may forget it
+      await machine.send({
+        op: "service.event",
+        name: "agents.claude",
+        seq: 1,
+        body: Buffer.from('{"kind":"turn"}').toString("base64"),
+      });
+      const ack = await waitFor(async () =>
+        machine.requests.find((r) => (r as { op?: unknown }).op === "service.event.ack"),
+      );
+      expect(ack).toEqual({ op: "service.event.ack", name: "agents.claude", seq: 1 });
+      // nothing was stored for a service that never ran there as a host service
+      const stored = await sql`
+        SELECT 1 FROM capybara.device_service_events WHERE device_id = ${signedIn.deviceId}
+      `.execute(raw);
+      expect(stored.rows).toEqual([]);
+    } finally {
+      await machine.close();
+    }
+  });
+
   it("binds the authenticated organization on first hello with RLS enforced", async () => {
     const otherOrg = await createOrg(owner, "Sibling");
     await enable(owner, otherOrg);
@@ -350,7 +389,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
         roots: ROOTS,
         home: "/home/me",
         sessionIsolation: false,
-        features: ["projects", "loopbackPorts"],
+        features: ["projects", "loopbackPorts", "hostServices"],
         permissionSupport: SUPPORT,
         ownerReport: {
           report: { ...OWNER_CEILING, sequence: 2, revision: "owner-2" },
@@ -375,7 +414,8 @@ describe("the PG store (the plugin's migrated schema)", () => {
       connectionId: "connection-1",
       mode: "os",
       roots: ROOTS,
-      features: ["projects", "loopbackPorts"],
+      // every known feature survives the round trip (hostServices gates host starts)
+      features: ["projects", "loopbackPorts", "hostServices"],
       sharedProjectRoots: ["/home/me/a", "/home/me/b"],
     });
     // an answer sent through another machine than the recorded one is never installed
