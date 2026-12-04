@@ -106,25 +106,38 @@ export function todosCardText(todos: Todo[]): string {
   return `${full.slice(0, cut > 0 ? cut : room)}\n- …`;
 }
 
-/** 整表覆盖写入一个会话的清单（单条 upsert，多副本并发下最后写入者胜出）。 */
-export async function writeTodos(db: Db, conversationId: string, todos: Todo[]): Promise<void> {
-  await db
+/** Replace the conversation list in one upsert, with the last writer winning. */
+export async function writeTodos(
+  db: Db,
+  orgId: string,
+  conversationId: string,
+  todos: Todo[],
+): Promise<void> {
+  const written = await db
     .insertInto("todos")
-    .values({ conversation_id: conversationId, items: JSON.stringify(todos) })
+    .values({ org_id: orgId, conversation_id: conversationId, items: JSON.stringify(todos) })
     .onConflict((oc) =>
-      oc.column("conversation_id").doUpdateSet((eb) => ({
-        items: eb.ref("excluded.items"),
-        updated_at: new Date(),
-      })),
+      oc
+        .column("conversation_id")
+        .doUpdateSet((eb) => ({
+          org_id: eb.ref("excluded.org_id"),
+          items: eb.ref("excluded.items"),
+          updated_at: new Date(),
+        }))
+        .where((eb) => eb.or([eb("todos.org_id", "=", orgId), eb("todos.org_id", "is", null)])),
     )
-    .execute();
+    .returning("conversation_id")
+    .executeTakeFirst();
+  if (written === undefined)
+    throw new ToolError("Check that the conversation is available before updating its todo list.");
 }
 
-/** 读一个会话的当前清单；没写过返回空表。 */
-export async function readTodos(db: Db, conversationId: string): Promise<Todo[]> {
+/** Read the authorized conversation list. Legacy rows remain visible until backfilled. */
+export async function readTodos(db: Db, orgId: string, conversationId: string): Promise<Todo[]> {
   const row = await db
     .selectFrom("todos")
     .select("items")
+    .where((eb) => eb.or([eb("org_id", "=", orgId), eb("org_id", "is", null)]))
     .where("conversation_id", "=", conversationId)
     .executeTakeFirst();
   return row === undefined ? [] : (row.items as Todo[]);
@@ -278,7 +291,7 @@ export function writeHandler(db: Db, ui: Pick<ExtensionContext["ui"], "invalidat
       );
     }
     const todos = parsed.data.todos;
-    await writeTodos(db, ctx.conversationId, todos);
+    await writeTodos(db, ctx.orgId, ctx.conversationId, todos);
     const snapshot = await writeSnapshot(db, ctx.orgId, ctx.conversationId, todos);
     for (const contribution of TASKS_ALL) {
       await ui
@@ -349,22 +362,24 @@ export default defineExtension({
       SPEC,
       writeHandler(ctx.db, { invalidate: (target) => ctx.ui.invalidate(target) }),
     );
-    const todosOf = (conversationId: string | undefined) =>
-      conversationId === undefined ? Promise.resolve([]) : readTodos(ctx.db, conversationId);
-    ctx.ui.view("tasks-panel", async ({ conversationId }) =>
-      tasksView(await todosOf(conversationId)),
+    const todosOf = (orgId: string | undefined, conversationId: string | undefined) =>
+      orgId === undefined || conversationId === undefined
+        ? Promise.resolve([])
+        : readTodos(ctx.db, orgId, conversationId);
+    ctx.ui.view("tasks-panel", async ({ orgId, conversationId }) =>
+      tasksView(await todosOf(orgId, conversationId)),
     );
-    ctx.ui.view("tasks-section", async ({ conversationId }) =>
-      tasksSectionView(await todosOf(conversationId)),
+    ctx.ui.view("tasks-section", async ({ orgId, conversationId }) =>
+      tasksSectionView(await todosOf(orgId, conversationId)),
     );
     // the card shows the list as of its call (the snapshot its key names); old cards without a
     // key, or a snapshot that is gone, fall back to the current list
-    ctx.ui.view("tasks-card", async ({ conversationId, card }) => {
+    ctx.ui.view("tasks-card", async ({ orgId, conversationId, card }) => {
       const at =
-        conversationId !== undefined && card?.key !== undefined
+        orgId !== undefined && conversationId !== undefined && card?.key !== undefined
           ? await readSnapshot(ctx.db, conversationId, card.key)
           : null;
-      return tasksCardView(at ?? (await todosOf(conversationId)));
+      return tasksCardView(at ?? (await todosOf(orgId, conversationId)));
     });
   },
 });

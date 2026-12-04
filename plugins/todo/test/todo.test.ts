@@ -296,23 +296,34 @@ describe("todo persistence across replicas", () => {
         contribution,
       })),
     );
-    expect(await readTodos(b, "conv-1")).toEqual(first);
+    expect(await readTodos(b, "org", "conv-1")).toEqual(first);
 
     const second = [
       { content: "Plan", status: "completed", activeForm: "Planning" },
       { content: "Build", status: "in_progress", activeForm: "Building" },
     ];
     const r2 = await writeB({ todos: second }, call("conv-1"));
-    expect(await readTodos(a, "conv-1")).toEqual(second);
+    expect(await readTodos(a, "org", "conv-1")).toEqual(second);
     // the first card keeps showing the list as of its call
     expect(await readSnapshot(a, "conv-1", key1)).toEqual(first);
     const key2 = ("card" in r2 ? r2.card?.key : undefined) as string;
     expect(key2).not.toBe(key1);
     expect(await readSnapshot(a, "conv-1", key2)).toEqual(second);
 
-    expect(await readTodos(a, "conv-2")).toEqual([]);
+    expect(await readTodos(a, "org", "conv-2")).toEqual([]);
     await writeA({ todos: [] }, call("conv-1"));
-    expect(await readTodos(b, "conv-1")).toEqual([]);
+    expect(await readTodos(b, "org", "conv-1")).toEqual([]);
+  });
+
+  it("refuses to read or overwrite the current list from a sibling org", async () => {
+    const write = writeHandler(a, noUi);
+    const original = [{ content: "Keep", status: "pending", activeForm: "Keeping" }];
+    await write({ todos: original }, call("owned"));
+    expect(await readTodos(b, "sibling", "owned")).toEqual([]);
+    await expect(write({ todos: [] }, { ...call("owned"), orgId: "sibling" })).rejects.toThrow(
+      /Check that the conversation is available/,
+    );
+    expect(await readTodos(b, "org", "owned")).toEqual(original);
   });
 
   it(`keeps the last ${SNAPSHOTS_PER_CONVERSATION} snapshots per conversation, with the org (final review m4)`, async () => {
@@ -354,7 +365,7 @@ describe("todo persistence across replicas", () => {
       writeHandler(a, noUi)({ todos: mk(1) }, call("c")),
       writeHandler(b, noUi)({ todos: mk(2) }, call("c")),
     ]);
-    const final = await readTodos(a, "c");
+    const final = await readTodos(a, "org", "c");
     expect([mk(1), mk(2)]).toContainEqual(final);
   });
 });

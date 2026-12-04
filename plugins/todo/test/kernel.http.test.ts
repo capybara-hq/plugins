@@ -7,6 +7,7 @@ import {
   createLocalAccount,
   createOrg,
   enableModelProviders,
+  enableOrgExtension,
   eventsOf,
   kernelDb,
   login,
@@ -60,15 +61,30 @@ beforeAll(async () => {
   );
   raw = createDb(pgc.url, 3);
   const policy = await sql`
-    SELECT p.policyname, c.relrowsecurity, c.relforcerowsecurity
+    SELECT p.tablename, p.policyname, c.relrowsecurity, c.relforcerowsecurity
     FROM pg_catalog.pg_policies p
     JOIN pg_catalog.pg_class c ON c.oid = to_regclass(format('%I.%I', p.schemaname, p.tablename))
-    WHERE p.schemaname = 'plugin_todo' AND p.tablename = 'snapshots'`.execute(raw);
+    WHERE p.schemaname = 'plugin_todo' AND p.policyname = 'org_scope' ORDER BY p.tablename`.execute(
+    raw,
+  );
   expect(policy.rows).toEqual([
-    { policyname: "org_scope", relrowsecurity: false, relforcerowsecurity: false },
+    {
+      tablename: "snapshots",
+      policyname: "org_scope",
+      relrowsecurity: false,
+      relforcerowsecurity: false,
+    },
+    {
+      tablename: "todos",
+      policyname: "org_scope",
+      relrowsecurity: false,
+      relforcerowsecurity: false,
+    },
   ]);
   await sql`ALTER TABLE plugin_todo.snapshots ENABLE ROW LEVEL SECURITY;
-    ALTER TABLE plugin_todo.snapshots FORCE ROW LEVEL SECURITY`.execute(raw);
+    ALTER TABLE plugin_todo.snapshots FORCE ROW LEVEL SECURITY;
+    ALTER TABLE plugin_todo.todos ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE plugin_todo.todos FORCE ROW LEVEL SECURITY`.execute(raw);
 }, 120_000);
 
 afterAll(async () => {
@@ -84,12 +100,7 @@ describe("todo in a kernel", () => {
     const owner = await login(k, "owner");
     const orgId = await createOrg(owner);
     await enableModelProviders(owner, orgId, ["model-fake"]);
-    const enabled = await owner({
-      method: "PUT",
-      url: `/api/v1/orgs/${orgId}/extensions/todo`,
-      payload: { enabled: true },
-    });
-    expect(enabled.statusCode, enabled.body).toBe(200);
+    await enableOrgExtension(owner, orgId, "todo");
     const agentId = await createAgent(owner, orgId, {
       disabledTools: [],
     });
@@ -166,12 +177,7 @@ describe("todo in a kernel", () => {
       const req = await login(k, name);
       const org = await createOrg(req, name);
       await enableModelProviders(req, org, ["model-fake"]);
-      const enabled = await req({
-        method: "PUT",
-        url: `/api/v1/orgs/${org}/extensions/todo`,
-        payload: { enabled: true },
-      });
-      expect(enabled.statusCode, enabled.body).toBe(200);
+      await enableOrgExtension(req, org, "todo");
       const agent = await createAgent(req, org, { disabledTools: [] });
       return { req, org, conversation: await createConversation(req, org, agent), name };
     };
