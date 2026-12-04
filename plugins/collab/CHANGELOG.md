@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-collab
 
+## 0.1.0-rc.12
+
+### Patch Changes
+
+- a0e11e1: Use the core prerelease with host services and conversation targets (SDK `^0.1.0-rc.101`).
+
 ## 0.1.0-rc.11
 
 ### Patch Changes

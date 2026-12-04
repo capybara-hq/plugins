@@ -284,7 +284,7 @@
     },
     {
       "name": "todo",
-      "version": "0.1.0-rc.18",
+      "version": "0.1.0-rc.19",
       "summary": {
         "en": "Give agents a per-conversation todo list tool.",
         "zh": "为智能体提供按对话管理的待办清单工具。"
@@ -309,8 +309,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-todo",
-          "version": "0.1.0-rc.18",
-          "integrity": "sha512-KpIBNLiQAOM8/rRpdVwbUKMVpPwT2MZ1ygjWqTqShtD2xSKEyTJ9yo1buSADPrWTeQfqDx/YRu5+sQ/QYm5cOA=="
+          "version": "0.1.0-rc.19",
+          "integrity": "sha512-t772gQ6kL4230SgBXvx19QK/uSdFfoM57LgoCECuyg9wDxDgpOVPrIqdKj01f8cGrepHFiszO0Ojm1GodJRJeA=="
         }
       }
     },
@@ -580,7 +580,7 @@
     },
     {
       "name": "memory",
-      "version": "0.1.0-rc.11",
+      "version": "0.1.0-rc.12",
       "summary": {
         "en": "Let agents remember each member across conversations, with search and a memory page.",
         "zh": "让智能体跨对话记住每位成员的偏好与信息，并支持检索管理。"
@@ -628,8 +628,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-memory",
-          "version": "0.1.0-rc.11",
-          "integrity": "sha512-8TSJ75vuWzdTkda4wIG3G0dMDx4PxAoqVwZyNc9BrOycDdJg7vQIA3rK3t+95ZJS9IJYwLbmSLOFljayu8pymA=="
+          "version": "0.1.0-rc.12",
+          "integrity": "sha512-5kPlGr38bIgrwLM6ho1+XDpcwopo70x5ou70+2sqPIAXOZlJANriz8+Cnu0uH8oYbjgIC73Va8GfkawqK/AVSA=="
         }
       }
     },
@@ -903,7 +903,7 @@
     },
     {
       "name": "device-local",
-      "version": "0.1.0-rc.22",
+      "version": "0.1.0-rc.23",
       "summary": {
         "en": "Let members connect their own computers as local devices for agents.",
         "zh": "让成员将自己的电脑接入平台，作为智能体的本机工作设备。"
@@ -926,8 +926,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-local",
-          "version": "0.1.0-rc.22",
-          "integrity": "sha512-c/QkMSftc5+3bI/Usb4l+3dMrumREzVss/MdinXo1e4Vcsm4AkWk9+9OteeF8V1rysXbbl+/+W4PeNXRm3Yt7Q=="
+          "version": "0.1.0-rc.23",
+          "integrity": "sha512-F3roD/2R6/kXTBVw9OJRuO1gP4gjkrEVo5mdjcEbT1kQV0mNs6HeApUJ5PNPKsMekQql3qUKKIrcUfOclQW4+A=="
         }
       }
     },
@@ -1065,7 +1065,7 @@
     },
     {
       "name": "collab",
-      "version": "0.1.0-rc.11",
+      "version": "0.1.0-rc.12",
       "summary": {
         "en": "Manage projects, requirements, tasks, bugs, and decisions with people and agents together.",
         "zh": "让人与智能体共同管理项目、需求、任务、缺陷与决策产物。"
@@ -1152,14 +1152,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-collab",
-          "version": "0.1.0-rc.11",
-          "integrity": "sha512-3QXiPR6CVvJazCvdVVG1m9MLObxjcr+Iuoo+iB50/ZWly/Z1/PwFGIUa2Iwf2jzUwEO9DMuOoARpfRJT57QhBg=="
+          "version": "0.1.0-rc.12",
+          "integrity": "sha512-Fa28hyxSBh1/AdHM3muZ7LeEFeGnDpoeqWfmGYc2MDY1QBzJrwnRZWYAnJfQZjOzbwLWlAMVyTt4oCJPHiE00A=="
         }
       }
     },
     {
       "name": "local-agents",
-      "version": "0.1.0-rc.0",
+      "version": "0.1.0-rc.1",
       "summary": {
         "en": "Use Claude Code, Codex and Antigravity on your own computer as conversation targets.",
         "zh": "在自己的电脑上使用 Claude Code、Codex、Antigravity，作为会话的对话对象。"
@@ -1195,8 +1195,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-local-agents",
-          "version": "0.1.0-rc.0",
-          "integrity": "sha512-kBOPzKMxdBVb4GmBneqv/3cyVumUSPBG0JZbd89aG5KDuCnNsPswMiOqIT6/Oak+OS6FLMB0l5/Fqxk4Qxht1g=="
+          "version": "0.1.0-rc.1",
+          "integrity": "sha512-4r9ivSgCOmNIzm7Pu87P0CaY9udueTbLP2LKimwBzlmZu9GyXtMm1P6SniSYa0pol66FprCl1vjrgqfCHJyQ2Q=="
         }
       }
     }
