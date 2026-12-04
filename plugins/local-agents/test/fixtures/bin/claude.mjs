@@ -4,6 +4,7 @@
 
 import {
   deferred,
+  garbage,
   knownSessions,
   loggedOut,
   logStart,
@@ -32,8 +33,19 @@ if (!argv.includes("--print") || flag("--input-format") !== "stream-json") {
   process.exit(2);
 }
 
+// the choices `claude --help` (2.1.325) lists for --permission-mode
+const MODES = ["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"];
+const mode = flag("--permission-mode");
+if (mode !== undefined && !MODES.includes(mode)) {
+  process.stderr.write(
+    `error: option '--permission-mode <mode>' argument '${mode}' is invalid. Allowed choices are ${MODES.join(", ")}.\n`,
+  );
+  process.exit(1);
+}
+
 logStart("claude");
 startChild();
+garbage();
 
 let sessionId = flag("--session-id");
 const resume = flag("--resume");

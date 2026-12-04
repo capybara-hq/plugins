@@ -9,7 +9,7 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { safeId } from "../events.js";
 import type { ChoiceOption, DriverSink, UsageReport, UsageWindow } from "../protocol.js";
-import { BaseDriver, type DriverContext, errorText } from "./base.js";
+import { BaseDriver, type DriverContext, errorText, newNonce } from "./base.js";
 import { checkValue } from "./claude.js";
 import {
   type Env,
@@ -54,6 +54,7 @@ const CLIENT_INFO = { name: "capybara-local-agents", title: "Capybara", version:
 
 const INIT_TIMEOUT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 60_000;
+const INTERRUPT_REQUEST_TIMEOUT_MS = 5_000;
 
 type Json = Record<string, unknown>;
 const obj = (x: unknown): Json | undefined =>
@@ -62,16 +63,168 @@ const str = (x: unknown): string | undefined => (typeof x === "string" ? x : und
 
 const DELTA_MAX_CHARS = 16 * 1024;
 
-const APPROVAL_OPTIONS = [
-  { id: "accept", label: { zh: "允许", en: "Allow" } },
-  { id: "accept-session", label: { zh: "本会话内都允许", en: "Allow for this session" } },
-  { id: "decline", label: { zh: "拒绝", en: "Deny" } },
-];
-const DECISIONS: Record<string, string> = {
-  accept: "accept",
-  "accept-session": "acceptForSession",
-  decline: "decline",
-};
+type Label = { zh: string; en: string };
+const ALLOW: Label = { zh: "允许", en: "Allow" };
+const ALLOW_SESSION: Label = { zh: "本会话内都允许", en: "Allow for this session" };
+const DENY: Label = { zh: "拒绝", en: "Deny" };
+
+/** One server request as the person sees it: each option carries the result it answers with. */
+export interface CodexAsk {
+  title: string;
+  detail: string;
+  options: { id: string; label: Label; result: unknown }[];
+}
+
+const join = (...parts: (string | undefined | null | false)[]): string =>
+  parts.filter((x): x is string => typeof x === "string" && x !== "").join("\n\n");
+
+/**
+ * The server requests that are callbacks of the protocol, not decisions for a person: a tool
+ * Capybara registers (none), a ChatGPT token Capybara holds (none), an attestation it signs
+ * (none). They are refused; every other request goes to the person.
+ */
+const NOT_FOR_A_PERSON = new Set([
+  "item/tool/call",
+  "account/chatgptAuthTokens/refresh",
+  "attestation/generate",
+]);
+
+/**
+ * What the person is asked for a Codex server request (codex-cli 0.171 `ServerRequest`), or
+ * undefined for a protocol callback. A request kind this table does not know is still shown, with
+ * allow / deny answered as `decision: accept | decline`.
+ */
+export function codexAsk(method: string, params: Json): CodexAsk | undefined {
+  if (NOT_FOR_A_PERSON.has(method)) return undefined;
+  const reason = str(params.reason);
+  switch (method) {
+    case "item/commandExecution/requestApproval":
+      return {
+        title: "Allow this command?",
+        detail: join(reason, str(params.command), str(params.cwd) && `in ${str(params.cwd)}`),
+        options: [
+          { id: "accept", label: ALLOW, result: { decision: "accept" } },
+          { id: "accept-session", label: ALLOW_SESSION, result: { decision: "acceptForSession" } },
+          { id: "decline", label: DENY, result: { decision: "decline" } },
+        ],
+      };
+    case "item/fileChange/requestApproval":
+      return {
+        title: "Allow these file changes?",
+        detail: join(
+          reason,
+          str(params.grantRoot) && `write access under ${str(params.grantRoot)}`,
+        ),
+        options: [
+          { id: "accept", label: ALLOW, result: { decision: "accept" } },
+          { id: "accept-session", label: ALLOW_SESSION, result: { decision: "acceptForSession" } },
+          { id: "decline", label: DENY, result: { decision: "decline" } },
+        ],
+      };
+    case "item/permissions/requestApproval": {
+      // grant exactly what was asked (its non-null parts), for the turn or the session
+      const asked = obj(params.permissions) ?? {};
+      const granted = Object.fromEntries(Object.entries(asked).filter(([, v]) => v != null));
+      return {
+        title: "Allow these extra permissions?",
+        detail: join(reason, summarize(granted, 4000), str(params.cwd) && `in ${str(params.cwd)}`),
+        options: [
+          { id: "grant-turn", label: ALLOW, result: { permissions: granted, scope: "turn" } },
+          {
+            id: "grant-session",
+            label: ALLOW_SESSION,
+            result: { permissions: granted, scope: "session" },
+          },
+          { id: "deny", label: DENY, result: { permissions: {}, scope: "turn" } },
+        ],
+      };
+    }
+    case "execCommandApproval":
+    case "applyPatchApproval":
+      return {
+        title:
+          method === "execCommandApproval" ? "Allow this command?" : "Allow these file changes?",
+        detail: join(
+          reason,
+          Array.isArray(params.command) ? params.command.join(" ") : undefined,
+          params.fileChanges !== undefined
+            ? Object.keys(obj(params.fileChanges) ?? {}).join("\n")
+            : undefined,
+        ),
+        options: [
+          { id: "approve", label: ALLOW, result: { decision: "approved" } },
+          {
+            id: "approve-session",
+            label: ALLOW_SESSION,
+            result: { decision: "approved_for_session" },
+          },
+          {
+            id: "deny",
+            label: DENY,
+            result: { decision: { denied: { rejection: "The person denied this request." } } },
+          },
+        ],
+      };
+    case "item/tool/requestUserInput": {
+      // buttons answer one question with options; the others stay unanswered
+      const questions = (Array.isArray(params.questions) ? params.questions : [])
+        .map(obj)
+        .filter((q): q is Json => q !== undefined);
+      const q = questions.find((x) => Array.isArray(x.options) && x.options.length > 0);
+      const qid = str(q?.id) ?? "";
+      const choices = (Array.isArray(q?.options) ? q.options : [])
+        .map((o) => str(obj(o)?.label))
+        .filter((l): l is string => l !== undefined)
+        .slice(0, 7);
+      return {
+        title: str(q?.header) ?? "Codex asks a question",
+        detail: join(...questions.map((x) => str(x.question))),
+        options: [
+          ...choices.map((label, i) => ({
+            id: `choice-${i}`,
+            label: { zh: label, en: label },
+            result: { answers: { [qid]: { answers: [label] } } },
+          })),
+          { id: "skip", label: { zh: "不回答", en: "Skip" }, result: { answers: {} } },
+        ],
+      };
+    }
+    case "mcpServer/elicitation/request": {
+      const url = params.mode === "url" ? str(params.url) : undefined;
+      return {
+        title: `${str(params.serverName) ?? "An MCP server"} asks for input`,
+        detail: join(str(params.message), url),
+        options: [
+          // a form cannot be filled with buttons: only a URL step can be confirmed as done
+          ...(url !== undefined
+            ? [
+                {
+                  id: "accept",
+                  label: { zh: "已完成", en: "Done" },
+                  result: { action: "accept", content: null, _meta: null },
+                },
+              ]
+            : []),
+          { id: "decline", label: DENY, result: { action: "decline", content: null, _meta: null } },
+          {
+            id: "cancel",
+            label: { zh: "取消", en: "Cancel" },
+            result: { action: "cancel", content: null, _meta: null },
+          },
+        ],
+      };
+    }
+    default:
+      return {
+        title: `Codex asks: ${method}`,
+        detail: summarize(params, 4000),
+        options: [
+          { id: "accept", label: ALLOW, result: { decision: "accept" } },
+          { id: "decline", label: DENY, result: { decision: "decline" } },
+        ],
+      };
+  }
+}
 
 /** Starts `codex app-server` and initializes it. */
 async function openAppServer(
@@ -147,7 +300,10 @@ function completedDetail(item: Json): string | undefined {
 export class CodexDriver extends BaseDriver {
   private peer: JsonRpcPeer | undefined;
   private turnId: string | undefined;
-  private readonly requests = new Map<string, number | string>();
+  private readonly requests = new Map<
+    string,
+    { rpcId: number | string; peer: JsonRpcPeer; results: Map<string, unknown> }
+  >();
   private readonly partial = new Map<string, string>();
   private readonly titles = new Map<string, string>();
   private lastError: string | undefined;
@@ -176,7 +332,7 @@ export class CodexDriver extends BaseDriver {
       },
       this.ms(REQUEST_TIMEOUT_MS),
     );
-    this.turnId = str(obj(r.turn)?.id) ?? this.turnId;
+    this.turnId = str(obj(obj(r)?.turn)?.id) ?? this.turnId;
   }
 
   protected async cancelTurn(): Promise<void> {
@@ -184,7 +340,8 @@ export class CodexDriver extends BaseDriver {
     await this.peer.request(
       "turn/interrupt",
       { threadId: this.sessionId, turnId: this.turnId },
-      this.ms(REQUEST_TIMEOUT_MS),
+      // the base driver waits for the turn's end (and kills the process) after this
+      this.ms(INTERRUPT_REQUEST_TIMEOUT_MS),
     );
   }
 
@@ -192,21 +349,28 @@ export class CodexDriver extends BaseDriver {
     this.peer = undefined;
     this.requests.clear();
     this.partial.clear();
+    this.titles.clear();
   }
 
   protected onTurnEnded(): void {
     this.requests.clear();
     this.partial.clear();
+    this.titles.clear();
     this.turnId = undefined;
   }
 
   async answer(requestId: string, optionId: string): Promise<void> {
-    const id = this.requests.get(requestId);
-    if (id === undefined) return; // answered already, or its turn is over
-    const decision = DECISIONS[optionId];
-    if (decision === undefined) throw new Error(`Unknown option "${optionId}".`);
+    const r = this.requests.get(requestId);
+    if (r === undefined) return; // answered already, or its turn is over
+    if (!r.results.has(optionId)) throw new Error(`Unknown option "${optionId}".`);
     this.requests.delete(requestId);
-    this.peer?.respond(id, { decision });
+    r.peer.respond(r.rpcId, r.results.get(optionId));
+  }
+
+  /** An item's event id: the process's nonce first (item ids may repeat across processes). */
+  private itemId(raw: unknown): string | undefined {
+    const id = str(raw);
+    return id === undefined ? undefined : safeId(`${this.nonce}-${id}`, 128);
   }
 
   private async launch(): Promise<JsonRpcPeer> {
@@ -215,6 +379,7 @@ export class CodexDriver extends BaseDriver {
     const policy = codexPolicy(opts.mode);
     const file = this.binary();
     const epoch = this.epoch;
+    this.nonce = newNonce();
     // a process that dies while it is opened fails the open, not the turn
     let opened = false;
     const { proc, peer } = await openAppServer(
@@ -263,16 +428,18 @@ export class CodexDriver extends BaseDriver {
     if (epoch !== this.epoch) return;
     switch (method) {
       case "item/agentMessage/delta": {
-        const id = str(params.itemId);
+        const id = this.itemId(params.itemId);
         if (id === undefined) return;
-        const text = (this.partial.get(id) ?? "") + (str(params.delta) ?? "");
+        const before = this.partial.get(id) ?? "";
+        if (before.length > DELTA_MAX_CHARS) return;
+        const text = before + (str(params.delta) ?? "");
         this.partial.set(id, text);
         if (text.length <= DELTA_MAX_CHARS) this.emit({ type: "delta", messageId: id, text });
         return;
       }
       case "item/started": {
         const item = obj(params.item);
-        const id = str(item?.id);
+        const id = this.itemId(item?.id);
         const a = item === undefined ? undefined : itemActivity(item);
         if (id === undefined || a === undefined) return;
         this.titles.set(id, a.title);
@@ -287,7 +454,7 @@ export class CodexDriver extends BaseDriver {
       }
       case "item/completed": {
         const item = obj(params.item);
-        const id = str(item?.id);
+        const id = this.itemId(item?.id);
         if (item === undefined || id === undefined) return;
         if (item.type === "agentMessage") {
           this.partial.delete(id);
@@ -338,23 +505,23 @@ export class CodexDriver extends BaseDriver {
       peer.respondError(id, -32000, "The conversation moved on.");
       return;
     }
-    const command = method === "item/commandExecution/requestApproval";
-    if (!command && method !== "item/fileChange/requestApproval") {
+    const ask = codexAsk(method, params);
+    if (ask === undefined) {
       peer.respondError(id, -32601, `Capybara does not handle ${method}.`);
       return;
     }
-    const requestId = safeId(`approval-${String(id)}`, 128);
-    this.requests.set(requestId, id);
-    const reason = str(params.reason);
-    const what = command
-      ? [str(params.command), str(params.cwd) && `in ${str(params.cwd)}`].filter(Boolean).join("\n")
-      : str(params.grantRoot) && `write access under ${str(params.grantRoot)}`;
+    const requestId = safeId(`a${this.nonce}-${String(id)}`, 128);
+    this.requests.set(requestId, {
+      rpcId: id,
+      peer,
+      results: new Map(ask.options.map((o) => [o.id, o.result])),
+    });
     this.emit({
       type: "request",
       requestId,
-      title: command ? "Allow this command?" : "Allow these file changes?",
-      detail: [reason, what].filter((x) => typeof x === "string" && x !== "").join("\n\n"),
-      options: APPROVAL_OPTIONS,
+      title: ask.title,
+      detail: ask.detail,
+      options: ask.options.map(({ id: optionId, label }) => ({ id: optionId, label })),
     });
   }
 }

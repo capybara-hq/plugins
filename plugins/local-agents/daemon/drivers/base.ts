@@ -3,6 +3,7 @@
 // on the next message after it stopped or died, and nothing reported after `stop`.
 
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import type {
   AgentKind,
   Driver,
@@ -11,7 +12,7 @@ import type {
   DriverSink,
   DriverStartOptions,
 } from "../protocol.js";
-import { type Env, findExecutable, killTree } from "./process.js";
+import { type Env, findExecutable, killTree, lastLine } from "./process.js";
 
 export const AGENT_LABELS: Record<AgentKind, string> = {
   claude: "Claude Code",
@@ -35,12 +36,21 @@ export interface DriverContext {
   timeoutScale?: number;
 }
 
+/** 8 random characters for an agent process's event ids. */
+export const newNonce = (): string => randomBytes(4).toString("hex");
+
 export const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 export abstract class BaseDriver implements Driver {
   protected opts: DriverSessionOptions | undefined;
   protected sessionId: string | undefined;
   protected proc: ChildProcessWithoutNullStreams | undefined;
+  /**
+   * Set anew for every agent process: event ids built from the protocol's own counters (request
+   * numbers, message sequence) start with it, so a later process never repeats an id the kernel
+   * already holds for this conversation (it drops repeats).
+   */
+  protected nonce = newNonce();
   /** A turn runs in the agent. */
   protected busy = false;
   /** Messages waiting for the running turn to end. */
@@ -101,7 +111,7 @@ export abstract class BaseDriver implements Driver {
     this.proc = undefined;
     this.onProcessGone();
     // the running turn fails; a queued one starts a new process (and fails only if that does)
-    this.endTurn("failed", `${AGENT_LABELS[this.kind]} stopped: ${why}`, epoch);
+    this.endTurn("failed", `${AGENT_LABELS[this.kind]} stopped: ${lastLine(why)}`, epoch);
   }
 
   async start(opts: DriverStartOptions): Promise<void> {

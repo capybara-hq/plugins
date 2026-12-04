@@ -4,6 +4,7 @@
 
 import {
   deferred,
+  garbage,
   knownSessions,
   loggedOut,
   logStart,
@@ -82,6 +83,7 @@ if (argv[0] !== "acp") {
 }
 logStart("agy");
 startChild();
+garbage();
 
 let sessionN = 0;
 let serverN = 0;
@@ -149,6 +151,7 @@ async function prompt(id, sessionId, text) {
     reply(id, { stopReason: "end_turn" });
     return;
   }
+  garbage();
   update(sessionId, {
     sessionUpdate: "agent_thought_chunk",
     content: { type: "text", text: "hmm" },
@@ -161,7 +164,7 @@ async function prompt(id, sessionId, text) {
   reply(id, { stopReason: "end_turn" });
 }
 
-const MODES = ["default", "accept-edits", "auto", "plan"];
+const MODES = (process.env.FAKE_AGY_MODES ?? "default,accept-edits,auto,plan").split(",");
 
 readJsonLines((m) => {
   if (m.method === undefined) {

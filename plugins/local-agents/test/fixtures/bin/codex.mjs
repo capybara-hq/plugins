@@ -5,6 +5,7 @@
 
 import {
   deferred,
+  garbage,
   knownSessions,
   loggedOut,
   logStart,
@@ -25,6 +26,7 @@ if (argv[0] !== "app-server") {
 }
 logStart("codex");
 startChild();
+garbage();
 
 let threadN = 0;
 let turnN = 0;
@@ -57,6 +59,38 @@ async function runTurn(threadId, turnId, text) {
     await current.interrupted.promise;
     current = undefined;
     completed(threadId, turnId, "interrupted");
+    return;
+  }
+  if (text.startsWith("perm") || text.startsWith("other")) {
+    const id = `srv_${++serverN}`;
+    const answer = deferred();
+    serverRequests.set(id, answer);
+    if (text.startsWith("perm"))
+      send({
+        id,
+        method: "item/permissions/requestApproval",
+        params: {
+          threadId,
+          turnId,
+          itemId: "perm_1",
+          cwd: "/p",
+          reason: "needs the network",
+          permissions: { network: { enabled: true }, fileSystem: null },
+        },
+      });
+    else send({ id, method: "item/future/requestSomething", params: { threadId, what: "x" } });
+    const result = await answer.promise;
+    garbage();
+    notify("item/completed", {
+      threadId,
+      turnId,
+      item: {
+        type: "agentMessage",
+        id: `msg_${++itemN}`,
+        text: `answered: ${JSON.stringify(result)}`,
+      },
+    });
+    completed(threadId, turnId, "completed");
     return;
   }
   if (text.startsWith("ask")) {

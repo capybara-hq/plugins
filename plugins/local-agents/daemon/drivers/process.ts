@@ -1,8 +1,10 @@
-// How the daemon runs the agents' CLIs: found on the login PATH (never through a shell), started
-// as the leader of their own process group so a stop ends everything they started, every wait
-// bounded. Also the line and JSON-RPC plumbing the drivers share.
+// How the daemon runs the agents' CLIs: found on the login PATH (never through a shell), kept in
+// the daemon's own process group (the device ends a host service by signalling that group, so an
+// agent and everything it started go with the daemon however it ends), and stopped one at a time
+// by signalling the agent's process tree. Every wait is bounded. Also the line and JSON-RPC
+// plumbing the drivers share.
 
-import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, spawn, spawnSync } from "node:child_process";
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
 
@@ -39,16 +41,43 @@ export function findExecutable(name: string, env: Env): string | undefined {
 const running = new Set<ChildProcessWithoutNullStreams>();
 let exitHookInstalled = false;
 
-function signalGroup(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
-  if (child.pid === undefined) return;
-  try {
-    process.kill(-child.pid, signal);
-  } catch {
-    // the group is gone already
+/** `pid` and its descendants, from one `ps` listing (parents before children). */
+export function treePids(pid: number): number[] {
+  const r = spawnSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8", timeout: 5000 });
+  const children = new Map<number, number[]>();
+  for (const line of (r.stdout ?? "").split("\n")) {
+    const [c, p] = line.trim().split(/\s+/).map(Number);
+    if (c === undefined || p === undefined || !Number.isInteger(c) || !Number.isInteger(p))
+      continue;
+    children.set(p, [...(children.get(p) ?? []), c]);
   }
+  const out = [pid];
+  for (let i = 0; i < out.length; i++) {
+    for (const c of children.get(out[i] as number) ?? []) if (!out.includes(c)) out.push(c);
+  }
+  return out;
 }
 
-/** Starts `file` with `args` (no shell) as a process group leader with piped stdio. */
+const signal = (pids: number[], sig: NodeJS.Signals): void => {
+  for (const p of pids) {
+    try {
+      process.kill(p, sig);
+    } catch {
+      // gone already
+    }
+  }
+};
+
+export const pidAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/** Starts `file` with `args` (no shell) in the daemon's process group, with piped stdio. */
 export function spawnAgent(
   file: string,
   args: string[],
@@ -58,14 +87,16 @@ export function spawnAgent(
     exitHookInstalled = true;
     // the daemon going away takes every agent process tree with it
     process.on("exit", () => {
-      for (const child of running) signalGroup(child, "SIGKILL");
+      for (const child of running)
+        if (child.pid !== undefined) signal(treePids(child.pid), "SIGKILL");
     });
   }
   const child = spawn(file, args, {
     cwd: opts.cwd,
     env: opts.env as NodeJS.ProcessEnv,
     stdio: ["pipe", "pipe", "pipe"],
-    detached: true,
+    // never a group of its own: the device's group kill must reach every agent
+    detached: false,
     shell: false,
   });
   running.add(child);
@@ -93,28 +124,30 @@ const exited = (child: ChildProcessWithoutNullStreams): boolean =>
   child.exitCode !== null || child.signalCode !== null;
 
 /**
- * Ends a process and everything in its process group: SIGTERM, then SIGKILL after `graceMs`
- * (and SIGKILL to the group once the leader is gone, for children that ignored SIGTERM).
+ * Ends a process and its descendants: SIGTERM to the tree, then SIGKILL after `graceMs` to what
+ * is left of it (and to what it started meanwhile). The grace stays under the device's own 2 s
+ * between its SIGTERM and SIGKILL of the daemon's group.
  */
 export async function killTree(
   child: ChildProcessWithoutNullStreams,
-  graceMs = 2000,
+  graceMs = 1000,
 ): Promise<void> {
-  if (child.pid === undefined) return;
-  if (!exited(child)) {
-    const gone = new Promise<void>((r) => child.once("exit", () => r()));
-    signalGroup(child, "SIGTERM");
-    let timer: NodeJS.Timeout | undefined;
-    await Promise.race([gone, new Promise<void>((r) => (timer = setTimeout(r, graceMs)))]);
-    clearTimeout(timer);
-  }
-  signalGroup(child, "SIGKILL");
+  const pid = child.pid;
+  if (pid === undefined) return;
   running.delete(child);
+  if (exited(child)) return;
+  let pids = treePids(pid);
+  signal(pids, "SIGTERM");
+  const deadline = Date.now() + graceMs;
+  while (Date.now() < deadline && pids.some(pidAlive)) await new Promise((r) => setTimeout(r, 25));
+  const left = pids.filter(pidAlive);
+  pids = [...new Set([...left, ...left.flatMap((p) => treePids(p))])];
+  signal(pids, "SIGKILL");
 }
 
 /** Ends every agent process this daemon started. */
 export async function killAllAgents(): Promise<void> {
-  await Promise.all([...running].map((c) => killTree(c, 1000)));
+  await Promise.all([...running].map((c) => killTree(c, 500)));
 }
 
 /** Calls `onLine` with every line of a stream (lines over `maxBytes` are dropped). */
@@ -143,9 +176,21 @@ export function readLines(
       buf = "";
       skipping = false;
       rest = rest.slice(nl + 1);
-      if (!wasSkipping && line.trim() !== "") onLine(line);
+      if (wasSkipping || line.trim() === "") continue;
+      try {
+        onLine(line);
+      } catch {
+        // a line the driver could not handle never takes the daemon down
+      }
     }
   });
+}
+
+/** The last non-empty line of a CLI's output, cut to `max` characters (for a turn's error). */
+export function lastLine(text: string, max = 500): string {
+  const lines = text.split("\n").map((l) => l.trim());
+  const line = lines.filter((l) => l !== "").at(-1) ?? text.trim();
+  return line.length <= max ? line : `${line.slice(0, max - 1)}…`;
 }
 
 /** Keeps the last `max` characters written to a stream (an agent's stderr, for error messages). */
@@ -189,7 +234,11 @@ export async function runCommand(
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
-    void killTree(child, 500);
+    // a descendant still holding the pipes must not keep the command pending
+    void killTree(child, 500).then(() => {
+      child.stdout.destroy();
+      child.stderr.destroy();
+    });
   }, opts.timeoutMs);
   try {
     const code = await new Promise<number | null>((resolve, reject) => {
@@ -207,8 +256,6 @@ export async function runCommand(
     };
   } finally {
     clearTimeout(timer);
-    // a command that left children behind in its group
-    if (child.pid !== undefined) void killTree(child, 0);
   }
 }
 

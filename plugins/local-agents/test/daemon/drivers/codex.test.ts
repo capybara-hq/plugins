@@ -123,6 +123,60 @@ describe("codex driver", () => {
     await until(() => !alive(child));
   });
 
+  it("asks again after a restart of the app server with new request and item ids", async () => {
+    const { rec, d, m } = open();
+    await d.start(startOpts(m.dir, "ask one"));
+    const first = await rec.next(isRequest);
+    await d.answer(first.requestId, "accept");
+    await rec.turn(1);
+    const firstMessage = rec.events.find((e) => e.type === "message");
+    await d.stop();
+    const from = rec.events.length;
+    await d.send("ask two", false);
+    const second = await rec.next(isRequest, from);
+    expect(second.requestId).not.toBe(first.requestId);
+    await d.answer(second.requestId, "decline");
+    await rec.turn(2);
+    const secondMessage = rec.events.slice(from).find((e) => e.type === "message");
+    expect(secondMessage).toBeDefined();
+    expect((secondMessage as { messageId: string }).messageId).not.toBe(
+      (firstMessage as { messageId: string }).messageId,
+    );
+  });
+
+  it("shows a permissions request and answers with the person's grant", async () => {
+    const { rec, d, m } = open();
+    await d.start(startOpts(m.dir, "perm please"));
+    const req = await rec.next(isRequest);
+    expect(req.title).toBe("Allow these extra permissions?");
+    expect(req.detail).toContain("needs the network");
+    expect(req.options.map((o) => o.id)).toEqual(["grant-turn", "grant-session", "deny"]);
+    await d.answer(req.requestId, "grant-session");
+    await rec.turn(1);
+    expect(rec.messages()).toEqual([
+      `answered: ${JSON.stringify({ permissions: { network: { enabled: true } }, scope: "session" })}`,
+    ]);
+  });
+
+  it("shows a request kind it does not know with allow and deny", async () => {
+    const { rec, d, m } = open();
+    await d.start(startOpts(m.dir, "other"));
+    const req = await rec.next(isRequest);
+    expect(req.title).toBe("Codex asks: item/future/requestSomething");
+    expect(req.options.map((o) => o.id)).toEqual(["accept", "decline"]);
+    await d.answer(req.requestId, "decline");
+    await rec.turn(1);
+    expect(rec.messages()).toEqual([`answered: ${JSON.stringify({ decision: "decline" })}`]);
+  });
+
+  it("lines that are not protocol objects are skipped", async () => {
+    const { rec, d, m } = open({ FAKE_GARBAGE: "1" });
+    await d.start(startOpts(m.dir, "other"));
+    const req = await rec.next(isRequest);
+    await d.answer(req.requestId, "accept");
+    expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
+  });
+
   it("maps modes to an approval policy and a sandbox", () => {
     expect(codexPolicy(undefined)).toEqual({});
     expect(codexPolicy("full-access")).toEqual({

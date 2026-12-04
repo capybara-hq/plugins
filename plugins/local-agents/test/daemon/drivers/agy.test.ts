@@ -102,6 +102,47 @@ describe("agy driver", () => {
     expect(await other.resume("agy_unknown", { conversationId: "c2", cwd: m.dir })).toBe(false);
   });
 
+  it("a new process uses new request and message ids", async () => {
+    const { rec, d, m } = open();
+    await d.start(startOpts(m.dir, "ask one"));
+    const first = await rec.next(isRequest);
+    await d.answer(first.requestId, "proceed_once");
+    await rec.turn(1);
+    const sessionId = (rec.events[0] as { sessionId: string }).sessionId;
+    await d.stop();
+
+    // a new driver (as after a daemon restart) resumes the session
+    const rec2 = new Recorder();
+    driver = new AgyDriver({ env: m.env }, rec2.sink);
+    expect(await driver.resume(sessionId, { conversationId: "c1", cwd: m.dir })).toBe(true);
+    await driver.send("ask two", false);
+    const second = await rec2.next(isRequest);
+    expect(second.requestId).not.toBe(first.requestId);
+    await driver.answer(second.requestId, "cancel");
+    await rec2.turn(1);
+    const ids = (r: Recorder) =>
+      r.events.flatMap((e) =>
+        e.type === "message" || e.type === "activity"
+          ? [e.type === "message" ? e.messageId : e.activityId]
+          : [],
+      );
+    for (const id of ids(rec2)) expect(ids(rec)).not.toContain(id);
+  });
+
+  it("refuses a mode the session does not offer", async () => {
+    const { d, m } = open({ FAKE_AGY_MODES: "default,accept-edits,plan" });
+    await expect(d.start(startOpts(m.dir, "hello", "auto"))).rejects.toThrow(
+      'this session does not offer the mode "auto" (it offers default, accept-edits, plan).',
+    );
+  });
+
+  it("lines that are not protocol objects are skipped", async () => {
+    const { rec, d, m } = open({ FAKE_GARBAGE: "1" });
+    await d.start(startOpts(m.dir, "hello"));
+    expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
+    expect(rec.messages()).toEqual(["echo: hello"]);
+  });
+
   it("not logged in: the turn fails with the CLI's message", async () => {
     const { rec, d, m } = open({ FAKE_LOGGED_OUT: "1" });
     await d.start(startOpts(m.dir, "hello"));

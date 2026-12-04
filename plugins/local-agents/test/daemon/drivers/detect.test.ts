@@ -35,7 +35,7 @@ describe("detect", () => {
       efforts: ["low", "medium", "high", "max"],
     });
     expect(byKind(agents, "claude")?.modes.map((m) => m.id)).toEqual([
-      "default",
+      "manual",
       "acceptEdits",
       "auto",
       "plan",

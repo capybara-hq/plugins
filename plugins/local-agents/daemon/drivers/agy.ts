@@ -10,7 +10,7 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { safeId } from "../events.js";
 import type { ChoiceOption, DriverSink, UsageReport, UsageWindow } from "../protocol.js";
-import { BaseDriver, type DriverContext, errorText } from "./base.js";
+import { BaseDriver, type DriverContext, errorText, newNonce } from "./base.js";
 import { checkValue } from "./claude.js";
 import {
   type Env,
@@ -31,7 +31,7 @@ export const AGY_MIN_VERSION = "1.5";
 export const AGY_MODES: ChoiceOption[] = [
   { id: "default", label: "Ask before acting" },
   { id: "accept-edits", label: "Accept edits" },
-  { id: "auto", label: "Auto" },
+  { id: "auto", label: "Auto (edits and sandboxed commands run without asking)" },
   { id: "plan", label: "Plan only" },
   { id: "yolo", label: "Skip every permission prompt (yolo)" },
 ];
@@ -111,7 +111,7 @@ export class AgyDriver extends BaseDriver {
         (r) => {
           if (epoch !== this.epoch) return;
           this.flushMessage();
-          if (r.stopReason === "refusal")
+          if (obj(r)?.stopReason === "refusal")
             this.endTurn("failed", "Antigravity refused this request.", epoch);
           else this.endTurn("ended", undefined, epoch);
         },
@@ -135,11 +135,13 @@ export class AgyDriver extends BaseDriver {
   protected onProcessGone(): void {
     this.peer = undefined;
     this.requests.clear();
+    this.titles.clear();
     this.message = undefined;
   }
 
   protected onTurnEnded(): void {
     this.requests.clear();
+    this.titles.clear();
     this.message = undefined;
   }
 
@@ -159,6 +161,7 @@ export class AgyDriver extends BaseDriver {
       throw new Error(`Antigravity has no mode "${opts.mode}".`);
     const file = this.binary();
     const epoch = this.epoch;
+    this.nonce = newNonce();
     const args = ["acp", ...(opts.mode === "yolo" ? ["--dangerously-skip-permissions"] : [])];
     const proc: ChildProcessWithoutNullStreams = spawnAgent(file, args, {
       cwd: opts.cwd,
@@ -195,26 +198,30 @@ export class AgyDriver extends BaseDriver {
       );
       const caps = obj(init.agentCapabilities);
       const sessionArgs = { cwd: opts.cwd, mcpServers: [] };
+      let opened: unknown;
       if (this.sessionId !== undefined) {
         if (obj(obj(caps?.sessionCapabilities)?.resume) !== undefined)
-          await call("session/resume", { sessionId: this.sessionId, ...sessionArgs });
+          opened = await call("session/resume", { sessionId: this.sessionId, ...sessionArgs });
         else if (caps?.loadSession === true) {
           this.loading = true;
           try {
-            await call("session/load", { sessionId: this.sessionId, ...sessionArgs });
+            opened = await call("session/load", { sessionId: this.sessionId, ...sessionArgs });
           } finally {
             this.loading = false;
           }
         } else throw new Error("this version cannot pick a session up again.");
       } else {
-        const r = await call<Json>("session/new", sessionArgs);
-        const id = str(r.sessionId);
+        opened = await call<Json>("session/new", sessionArgs);
+        const id = str(obj(opened)?.sessionId);
         if (id === undefined) throw new Error("it started no session.");
         this.sessionId = id;
         this.emit({ type: "session", sessionId: id }, epoch);
       }
-      if (opts.mode !== undefined && opts.mode !== "yolo")
-        await call("session/set_mode", { sessionId: this.sessionId, modeId: opts.mode });
+      if (opts.mode !== undefined && opts.mode !== "yolo") {
+        const modeId = pickMode(opts.mode, obj(obj(opened)?.modes));
+        if (modeId !== undefined)
+          await call("session/set_mode", { sessionId: this.sessionId, modeId });
+      }
       if (opts.model !== undefined)
         await call("session/set_model", {
           sessionId: this.sessionId,
@@ -230,6 +237,12 @@ export class AgyDriver extends BaseDriver {
     this.proc = proc;
     this.peer = peer;
     return peer;
+  }
+
+  /** A tool call's event id: the process's nonce first (ids may repeat across processes). */
+  private toolId(raw: unknown): string | undefined {
+    const id = str(raw);
+    return id === undefined ? undefined : safeId(`${this.nonce}-${id}`, 128);
   }
 
   private flushMessage(): void {
@@ -249,7 +262,7 @@ export class AgyDriver extends BaseDriver {
         if (content?.type !== "text") return;
         if (this.message === undefined) {
           this.messageSeq += 1;
-          this.message = { id: `${this.sessionId}-m${this.messageSeq}`, text: "" };
+          this.message = { id: `${this.nonce}-m${this.messageSeq}`, text: "" };
         }
         this.message.text += str(content.text) ?? "";
         if (this.message.text.length <= DELTA_MAX_CHARS)
@@ -258,7 +271,7 @@ export class AgyDriver extends BaseDriver {
       }
       case "tool_call": {
         this.flushMessage();
-        const id = str(u.toolCallId);
+        const id = this.toolId(u.toolCallId);
         if (id === undefined) return;
         const title = str(u.title) ?? str(u.kind) ?? "Tool";
         this.titles.set(id, title);
@@ -273,7 +286,7 @@ export class AgyDriver extends BaseDriver {
         return;
       }
       case "tool_call_update": {
-        const id = str(u.toolCallId);
+        const id = this.toolId(u.toolCallId);
         const status = activityStatus(u.status);
         if (id === undefined || status === "running") return;
         const title = str(u.title) ?? this.titles.get(id) ?? "Tool";
@@ -320,7 +333,7 @@ export class AgyDriver extends BaseDriver {
       peer.respond(id, { outcome: { outcome: "cancelled" } });
       return;
     }
-    const requestId = safeId(`perm-${String(id)}`, 128);
+    const requestId = safeId(`p${this.nonce}-${String(id)}`, 128);
     this.requests.set(requestId, { rpcId: id, peer, options });
     const call = obj(params.toolCall);
     this.emit({
@@ -331,6 +344,24 @@ export class AgyDriver extends BaseDriver {
       options: shown,
     });
   }
+}
+
+/**
+ * The mode id to set, checked against the modes the session advertises (`modes.availableModes`):
+ * undefined when the session is in it already; an error naming the offered modes when it is not
+ * offered. A session that advertises no modes is asked anyway, except for `default`.
+ */
+export function pickMode(mode: string, modes: Json | undefined): string | undefined {
+  const offered = (Array.isArray(modes?.availableModes) ? modes.availableModes : [])
+    .map((m) => str(obj(m)?.id))
+    .filter((m): m is string => m !== undefined);
+  if (str(modes?.currentModeId) === mode) return undefined;
+  if (offered.length === 0) return mode === "default" ? undefined : mode;
+  if (!offered.includes(mode))
+    throw new Error(
+      `this session does not offer the mode "${mode}" (it offers ${offered.join(", ")}).`,
+    );
+  return mode;
 }
 
 const AUTH_RE = /authentication required|not logged in|please (sign|log) ?in|login required/i;

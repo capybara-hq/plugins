@@ -13,7 +13,7 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { safeId } from "../events.js";
 import type { ChoiceOption, DriverSink, UsageReport, UsageWindow } from "../protocol.js";
-import { BaseDriver, type DriverContext, errorText } from "./base.js";
+import { BaseDriver, type DriverContext, errorText, newNonce } from "./base.js";
 import {
   isoTime,
   killTree,
@@ -30,9 +30,10 @@ export const CLAUDE_MIN_VERSION = "2.1";
 
 /** Claude Code's permission modes (`--permission-mode`); the last skips every prompt. */
 export const CLAUDE_MODES: ChoiceOption[] = [
-  { id: "default", label: "Ask before acting" },
+  // `manual` (not `default`): the asking mode among `--permission-mode`'s choices in 2.1.325
+  { id: "manual", label: "Ask before acting" },
   { id: "acceptEdits", label: "Accept edits" },
-  { id: "auto", label: "Auto" },
+  { id: "auto", label: "Auto (a classifier approves most actions without asking)" },
   { id: "plan", label: "Plan only" },
   { id: "bypassPermissions", label: "Bypass permissions (yolo)" },
 ];
@@ -139,12 +140,14 @@ export class ClaudeDriver extends BaseDriver {
   protected onProcessGone(): void {
     this.requests.clear();
     this.partial.clear();
+    this.tools.clear();
   }
 
   protected onTurnEnded(): void {
     this.requests.clear();
     this.partial.clear();
     this.blocks.clear();
+    this.tools.clear();
   }
 
   async answer(requestId: string, optionId: string): Promise<void> {
@@ -190,6 +193,7 @@ export class ClaudeDriver extends BaseDriver {
     const args = claudeArgs(opts, sessionId, resume);
     const proc = spawnAgent(file, args, { cwd: opts.cwd, env: this.ctx.env });
     const epoch = this.epoch;
+    this.nonce = newNonce();
     const stderr = tail(proc.stderr);
     try {
       await spawned(proc);
@@ -211,12 +215,14 @@ export class ClaudeDriver extends BaseDriver {
 
   private onLine(line: string, epoch: number): void {
     if (epoch !== this.epoch) return;
-    let m: Json;
+    let m: Json | undefined;
     try {
-      m = JSON.parse(line) as Json;
+      // a line that is not a JSON object (`null`, a number, a list) is not a protocol line
+      m = obj(JSON.parse(line));
     } catch {
       return;
     }
+    if (m === undefined) return;
     switch (m.type) {
       case "system": {
         const id = str(m.session_id);
@@ -260,7 +266,10 @@ export class ClaudeDriver extends BaseDriver {
     if (e.type !== "content_block_delta" || delta?.type !== "text_delta") return;
     if (this.currentMessage === undefined || typeof e.index !== "number") return;
     const id = `${this.currentMessage}-${e.index}`;
-    const text = (this.partial.get(id) ?? "") + (str(delta.text) ?? "");
+    const before = this.partial.get(id) ?? "";
+    // past the live-display limit nothing more is kept (the final message carries the text)
+    if (before.length > DELTA_MAX_CHARS) return;
+    const text = before + (str(delta.text) ?? "");
     this.partial.set(id, text);
     if (text.length <= DELTA_MAX_CHARS) this.emit({ type: "delta", messageId: id, text });
   }
@@ -349,15 +358,17 @@ export class ClaudeDriver extends BaseDriver {
     const suggestions = Array.isArray(request.permission_suggestions)
       ? request.permission_suggestions
       : [];
-    const requestId = safeId(`perm-${controlId}`, 128);
+    const requestId = safeId(`perm-${this.nonce}-${controlId}`, 128);
     this.requests.set(requestId, { controlId, input, suggestions });
     const reason = str(request.decision_reason);
     const what = summarize(input, 4000);
     this.emit({
       type: "request",
       requestId,
-      title: `Allow ${tool}?`,
-      detail: [reason, what].filter((x) => x !== undefined && x !== "").join("\n\n"),
+      title: str(request.title) ?? `Allow ${tool}?`,
+      detail: [str(request.description), reason, what]
+        .filter((x) => x !== undefined && x !== "")
+        .join("\n\n"),
       options: [
         { id: "allow", label: { zh: "允许", en: "Allow" } },
         ...(suggestions.length > 0
@@ -399,12 +410,13 @@ export async function claudeControl(
     return await withTimeout(
       new Promise<Json[]>((resolve, reject) => {
         readLines(proc.stdout, (line) => {
-          let m: Json;
+          let m: Json | undefined;
           try {
-            m = JSON.parse(line) as Json;
+            m = obj(JSON.parse(line));
           } catch {
             return;
           }
+          if (m === undefined) return;
           const r = obj(m.response);
           if (m.type !== "control_response" || r === undefined) return;
           const i = Number(/^probe-(\d+)$/.exec(str(r.request_id) ?? "")?.[1]);

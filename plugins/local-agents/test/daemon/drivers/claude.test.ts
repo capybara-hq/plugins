@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { ClaudeDriver, claudeArgs } from "../../../daemon/drivers/claude.js";
+import { CLAUDE_MODES, ClaudeDriver, claudeArgs } from "../../../daemon/drivers/claude.js";
 import { alive, type FakeMachine, fakeMachine, isRequest, Recorder, until } from "./helpers.js";
 
 let machine: FakeMachine | undefined;
@@ -156,6 +156,44 @@ describe("claude driver", () => {
     await d.stop();
     await until(() => !alive(child));
     expect(rec.events.length).toBe(before);
+  });
+
+  it("asks again after a restart of the agent process with a new request id", async () => {
+    const { rec, d, m } = open();
+    await d.start(startOpts(m.dir, "ask one"));
+    const first = await rec.next(isRequest);
+    await d.answer(first.requestId, "allow");
+    await rec.turn(1);
+    await d.stop();
+    const from = rec.events.length;
+    await d.send("ask two", false);
+    const second = await rec.next(isRequest, from);
+    expect(second.requestId).not.toBe(first.requestId);
+    await d.answer(second.requestId, "deny");
+    expect(await rec.turn(2)).toEqual({ type: "turn", state: "ended" });
+    expect(m.starts().at(-1)?.argv).toContain("--resume");
+  });
+
+  it("lines that are not protocol objects are skipped", async () => {
+    const { rec, d, m } = open({ FAKE_GARBAGE: "1" });
+    await d.start(startOpts(m.dir, "hello"));
+    expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
+    expect(rec.messages()).toEqual(["echo: hello"]);
+  });
+
+  it("every mode is a choice the installed CLI accepts, and the asking mode runs", async () => {
+    // `claude --help` (2.1.325): --permission-mode choices
+    const choices = ["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"];
+    for (const mode of CLAUDE_MODES.map((x) => x.id)) {
+      const args = claudeArgs({ mode }, "s", false);
+      const i = args.indexOf("--permission-mode");
+      if (mode === "bypassPermissions") expect(args).toContain("--dangerously-skip-permissions");
+      else expect(choices).toContain(args[i + 1]);
+    }
+    const { rec, d, m } = open();
+    await d.start({ ...startOpts(m.dir, "hello"), mode: "manual" });
+    expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
+    expect(m.starts()[0]?.argv.join(" ")).toContain("--permission-mode manual");
   });
 
   it("refuses values that could pass as flags and unknown modes", () => {

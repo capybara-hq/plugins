@@ -4,6 +4,8 @@
 //   FAKE_LOGGED_OUT=1   the CLI behaves as not logged in
 //   FAKE_CHILD_PID_FILE the CLI starts a long-lived child and writes its pid there
 //   FAKE_VERSION        what `claude --version` reports
+//   FAKE_AGY_MODES      the modes the fake agy advertises (comma list)
+//   FAKE_GARBAGE=1      the CLI writes lines that are not protocol objects (null, numbers, lists…)
 // What a turn does follows its text: `hold` waits for an interrupt, `ask` asks for permission,
 // anything else is echoed.
 
@@ -79,4 +81,12 @@ export function deferred() {
     resolve = r;
   });
   return { promise, resolve };
+}
+
+/** Lines a broken CLI could write: none is a protocol object. */
+export function garbage() {
+  if (process.env.FAKE_GARBAGE !== "1") return;
+  for (const line of ["null", "42", '"text"', "[]", "not json", '{"type":null}', '{"id":null}'])
+    process.stdout.write(`${line}\n`);
+  process.stdout.write(`${JSON.stringify({ method: "x", params: null })}\n`);
 }
