@@ -38,10 +38,20 @@ export const DeploymentConfig = platformOnly(
           message: "endpoint must be tcp://host:port or unix:///path",
         }),
         { label: { zh: "Docker 代理地址", en: "Docker proxy endpoint" } },
-      ),
+      ).meta({
+        purpose: {
+          zh: "指定平台管理设备沙箱时使用的 Docker 代理地址。",
+          en: "Selects the Docker proxy endpoint the platform uses to manage device sandboxes.",
+        },
+      }),
       /** Container runtime: runc (default) or gVisor's runsc (registered in the Docker daemon). */
       runtime: ui(z.enum(["runc", "runsc"]).default("runc"), {
         label: { zh: "容器运行时", en: "Container runtime" },
+      }).meta({
+        purpose: {
+          zh: "指定 Docker 使用 runc 或 gVisor 来运行设备容器。",
+          en: "Selects runc or gVisor as the runtime for Docker device containers.",
+        },
       }),
       /**
        * The shared sandbox network: every egress proxy joins it for its outbound leg; created as a
@@ -56,7 +66,12 @@ export const DeploymentConfig = platformOnly(
           })
           .default("capybara-sandbox"),
         { label: { zh: "沙箱网络", en: "Sandbox network" } },
-      ),
+      ).meta({
+        purpose: {
+          zh: "指定设备出站代理用于连接外部地址的 Docker 网络。",
+          en: "Selects the Docker network the device egress proxies use to reach external addresses.",
+        },
+      }),
       /**
        * Egress proxy image (plugins/device-docker/egress-proxy/Dockerfile). Unset: the image
        * published with this plugin's version, `ghcr.io/capybara-hq/capybara-sandbox-egress:<version>`.
@@ -68,10 +83,20 @@ export const DeploymentConfig = platformOnly(
           en: "Empty: the image published with this plugin's version, ghcr.io/capybara-hq/capybara-sandbox-egress:<plugin version>. Set it to your own build for an offline deployment.",
         },
         placeholder: "ghcr.io/capybara-hq/capybara-sandbox-egress:<plugin version>",
+      }).meta({
+        purpose: {
+          zh: "指定为设备执行网络访问规则的出站代理容器镜像。",
+          en: "Selects the container image that enforces network access rules for device egress.",
+        },
       }),
       /** Driver of the workspace volume (only a driver with a `size` option limits disk); unset = local. */
       volumeDriver: ui(z.string().min(1).optional(), {
         label: { zh: "卷驱动", en: "Volume driver" },
+      }).meta({
+        purpose: {
+          zh: "选择用于保存工作区文件并应用存储配额的 Docker 卷驱动。",
+          en: "Selects the Docker volume driver that stores workspace files and applies the disk quota.",
+        },
       }),
       /**
        * The deployment's own addresses (its public or corporate ranges, IPv4 / IPv6 CIDRs) the
@@ -95,7 +120,12 @@ export const DeploymentConfig = platformOnly(
             en: "The deployment's own public or corporate ranges (CIDRs such as 203.0.113.0/24); the egress proxy refuses them in every mode, on top of the private, loopback, link-local, CGNAT and cloud metadata addresses it always refuses.",
           },
         },
-      ),
+      ).meta({
+        purpose: {
+          zh: "配置设备出站代理在所有网络模式下都拒绝连接的额外地址段。",
+          en: "Adds address ranges the device egress proxy blocks in every network mode.",
+        },
+      }),
       /**
        * Refuse the open public network (default `false`): locked-down deployments refuse every
        * `create` / `update` whose effective network is `open-public`, with an error naming this
@@ -107,6 +137,11 @@ export const DeploymentConfig = platformOnly(
         help: {
           zh: "开启后，有效网络为开放（任意公网主机、挡住内网与本机地址）的设备无法创建或更新，错误会指出本设置；适合只允许白名单的部署。",
           en: "When on, a device whose effective network is open-public (any public host, private and loopback addresses refused) cannot be created or updated; the error names this setting. For deployments that only allow the allowlist.",
+        },
+      }).meta({
+        purpose: {
+          zh: "要求设备使用域名白名单等受限网络，拒绝开放公网访问模式。",
+          en: "Requires restricted device network policies by refusing open public access mode.",
         },
       }),
     })
