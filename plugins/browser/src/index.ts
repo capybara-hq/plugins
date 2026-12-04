@@ -14,7 +14,7 @@ import { registerBrowserTools } from "./tools.js";
 export default defineExtension({
   name: "browser",
   version: "0.1.0-rc.26",
-  sdk: "^0.1.0-rc.94",
+  sdk: "^0.1.0-rc.102",
   provides: [],
   ui: [
     {
@@ -28,47 +28,183 @@ export default defineExtension({
   ],
   permissions: {
     tools: [
-      "browser_navigate",
-      "browser_tabs",
-      "browser_snapshot",
-      "browser_console",
-      "browser_network",
-      "browser_pdf",
-      "browser_viewport",
-      "browser_permissions",
-      "browser_evaluate",
-      "browser_storage",
-      "browser_drag",
-      "browser_drag_at",
-      "browser_fill_form",
-      "browser_screenshot",
-      "browser_click",
-      "browser_type",
-      "browser_select",
-      "browser_press",
-      "browser_scroll",
-      "browser_hover",
-      "browser_upload",
-      "browser_click_at",
-      "browser_type_at",
-      "browser_wait",
-      "browser_handoff",
-      "browser_dialog",
+      {
+        covers: ["browser_navigate", "browser_tabs", "browser_viewport", "browser_permissions"],
+        purpose: {
+          zh: "允许智能体在设备浏览器中打开网页、切换标签页、调整视口大小与站点权限",
+          en: "Lets agents navigate pages, manage tabs, resize the viewport, and configure browser site permissions",
+        },
+      },
+      {
+        covers: [
+          "browser_snapshot",
+          "browser_screenshot",
+          "browser_pdf",
+          "browser_console",
+          "browser_network",
+          "browser_evaluate",
+          "browser_storage",
+        ],
+        purpose: {
+          zh: "允许智能体读取页面结构、截图、导出 PDF、查看控制台和网络记录，以及读取页面存储或执行脚本",
+          en: "Lets agents inspect page snapshots, take screenshots, export PDFs, read console logs, network traffic, and storage, and evaluate page scripts",
+        },
+      },
+      {
+        covers: [
+          "browser_click",
+          "browser_click_at",
+          "browser_type",
+          "browser_type_at",
+          "browser_select",
+          "browser_press",
+          "browser_scroll",
+          "browser_hover",
+          "browser_drag",
+          "browser_drag_at",
+          "browser_fill_form",
+          "browser_upload",
+          "browser_wait",
+        ],
+        purpose: {
+          zh: "允许智能体在网页中点击、输入、填写表单、拖拽、悬停、按键、滚动、上传文件及等待页面状态",
+          en: "Lets agents click, type, fill forms, drag, hover, press keys, scroll, upload files, and wait for page conditions",
+        },
+      },
+      {
+        covers: ["browser_handoff", "browser_dialog"],
+        purpose: {
+          zh: "允许智能体在遇到登录验证或浏览器弹窗时请求人工接管或处理页面对话框",
+          en: "Lets agents request human takeover for login or verification steps and handle browser dialogs",
+        },
+      },
     ],
     http: [
-      { method: "GET", path: "/ui/browser", access: "public" },
-      { method: "GET", path: "/ui/panel.js", access: "public" },
-      { method: "POST", path: "/ui/stream-ticket", access: "embed" },
-      { method: "POST", path: "/ui/network-hosts", access: "embed" },
-      { method: "POST", path: "/ui/handoff-answer", access: "embed" },
-      { method: "GET", path: "/ui/loopback-ports", access: "embed" },
-      { method: "POST", path: "/ui/loopback-ports", access: "embed" },
-      { method: "POST", path: "/ui/loopback-ports/revoke", access: "embed" },
-      { method: "GET", path: "/ui/site-grants", access: "embed" },
-      { method: "POST", path: "/ui/site-grants/revoke", access: "embed" },
+      {
+        method: "GET",
+        path: "/ui/browser",
+        access: "public",
+        purpose: {
+          zh: "返回浏览器实时查看与人工接管嵌入式面板的静态 HTML 壳页面",
+          en: "Serves the static HTML shell for the embedded live browser panel",
+        },
+      },
+      {
+        method: "GET",
+        path: "/ui/panel.js",
+        access: "public",
+        purpose: {
+          zh: "返回浏览器嵌入式面板所需的前端脚本资源",
+          en: "Serves the static JavaScript bundle for the embedded browser panel",
+        },
+      },
+      {
+        method: "POST",
+        path: "/ui/stream-ticket",
+        access: "embed",
+        purpose: {
+          zh: "为当前对话的嵌入式浏览器面板签发实时画面与交互连接票据",
+          en: "Mints a live viewer stream ticket for the conversation's embedded browser panel",
+        },
+      },
+      {
+        method: "POST",
+        path: "/ui/network-hosts",
+        access: "embed",
+        purpose: {
+          zh: "允许成员从浏览器面板临时放行被拦截的网站域名，以便浏览器继续访问",
+          en: "Lets members allow blocked destination hosts from the browser panel for the current conversation",
+        },
+      },
+      {
+        method: "POST",
+        path: "/ui/handoff-answer",
+        access: "embed",
+        purpose: {
+          zh: "接收成员在浏览器面板中对智能体人工接管请求的完成或取消反馈",
+          en: "Submits the member's completion or cancellation response for an agent browser handoff request",
+        },
+      },
+      {
+        method: "GET",
+        path: "/ui/loopback-ports",
+        access: "embed",
+        purpose: {
+          zh: "在浏览器面板中查询当前对话已授权访问的设备本地回环端口列表",
+          en: "Lists loopback ports currently granted to the browser service for the conversation",
+        },
+      },
+      {
+        method: "POST",
+        path: "/ui/loopback-ports",
+        access: "embed",
+        purpose: {
+          zh: "允许成员从浏览器面板为当前对话授权访问指定的设备本地回环端口",
+          en: "Grants the browser service access to a specific local loopback port on the device",
+        },
+      },
+      {
+        method: "POST",
+        path: "/ui/loopback-ports/revoke",
+        access: "embed",
+        purpose: {
+          zh: "允许成员从浏览器面板撤销已授权的设备本地回环端口访问权限",
+          en: "Revokes a previously granted local loopback port from the browser service",
+        },
+      },
+      {
+        method: "GET",
+        path: "/ui/site-grants",
+        access: "embed",
+        purpose: {
+          zh: "在浏览器面板中列出当前已批准的网站敏感操作授权记录",
+          en: "Lists currently approved sensitive site action grants in the browser panel",
+        },
+      },
+      {
+        method: "POST",
+        path: "/ui/site-grants/revoke",
+        access: "embed",
+        purpose: {
+          zh: "允许成员从浏览器面板撤销已批准的网站操作授权",
+          en: "Revokes a previously approved site action grant from the browser panel",
+        },
+      },
     ],
-    ui: { embeds: ["browser"] },
-    deviceAccess: { services: ["browser"], loopbackPorts: true, siteAccess: true },
+    ui: {
+      embeds: [
+        {
+          value: "browser",
+          purpose: {
+            zh: "在对话右侧面板嵌入浏览器实时画面与人工接管控制界面",
+            en: "Embeds the live browser view and manual takeover controls in the conversation side panel",
+          },
+        },
+      ],
+    },
+    deviceAccess: {
+      services: [
+        {
+          value: "browser",
+          purpose: {
+            zh: "在对话关联的设备中启动并连接浏览器守护服务，供智能体工具操作和面板实时查看",
+            en: "Starts and connects to the browser daemon service inside the conversation's device for agent tools and live viewing",
+          },
+        },
+      ],
+      loopbackPorts: {
+        purpose: {
+          zh: "允许成员按需授权浏览器访问设备上的本地开发服务回环端口",
+          en: "Allows members to grant the browser service access to specific local loopback ports on the device",
+        },
+      },
+      siteAccess: {
+        purpose: {
+          zh: "允许在浏览器对外部网站执行受保护操作前向成员请求并管理站点操作授权",
+          en: "Allows requesting and managing member approvals before performing sensitive actions on external websites",
+        },
+      },
+    },
   },
   setup(ctx) {
     // arrow wrappers: never depend on how the kernel binds ctx.deviceAccess's methods
