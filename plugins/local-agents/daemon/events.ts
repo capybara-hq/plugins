@@ -5,6 +5,7 @@
 // continuation messages, long output is trimmed. A background probe's result goes out as
 // `{ detect } | { usage }` (no conversation).
 
+import { randomBytes } from "node:crypto";
 import { appendFile, readFile, rename, writeFile } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import {
@@ -27,14 +28,19 @@ const ENVELOPE_BYTES = 4096;
 
 /**
  * What goes out in one frame. `id` is the body's number in the outbox (stable across restarts):
- * a body resent after a crash has the same one, so a receiver can drop the repeat.
+ * a body resent after a crash has the same one, so a receiver can drop the repeat. `epoch` names
+ * the numbering: ids only grow within one epoch, and a new state directory (or a cursor that
+ * cannot be read) starts a new epoch, so a receiver compares ids only within the same epoch.
  */
 export type EventBody =
-  | { conversationId: string; id?: number; events: ExternalEvent[] }
-  | { conversationId: string; id?: number; state: ExternalConversationState }
+  | { conversationId: string; id?: number; epoch?: string; events: ExternalEvent[] }
+  | { conversationId: string; id?: number; epoch?: string; state: ExternalConversationState }
   | { conversationId: string; delta: { messageId: string; text: string } }
   /** A background probe's result: the machine's, not a conversation's. */
-  | (DeviceReportBody & { id?: number });
+  | (DeviceReportBody & { id?: number; epoch?: string });
+
+/** An epoch as kept in `<outboxFile>.epoch`. */
+const EPOCH_RE = /^[A-Za-z0-9_-]{8,64}$/;
 
 /** An id the SDK accepts: invalid characters become `_`, room is left for `-<n>` suffixes. */
 export function safeId(id: string, max = 120): string {
@@ -231,7 +237,8 @@ export interface EventEmitterOptions {
   socketPath: string | undefined;
   /**
    * The file queued bodies are kept in until the device has them (survives a restart). The
-   * delivered cursor is kept next to it, in `<outboxFile>.cursor`.
+   * delivered cursor is kept next to it, in `<outboxFile>.cursor`, and the numbering's epoch in
+   * `<outboxFile>.epoch`.
    */
   outboxFile: string;
   /** The first wait after a failed connection (default 500 ms); it doubles up to 20 times that. */
@@ -259,8 +266,10 @@ interface Entry {
  * returns once the body is on disk, and a background loop delivers it, backing off while the
  * device's event socket is unreachable.
  *
- * Every queued body gets a number `n` (kept across restarts) that goes out as its `id`, so a
- * resend after a crash is recognizable. A cursor file holds the last delivered `n`: a restart
+ * Every queued body gets a number `n` (kept across restarts) that goes out as its `id`, with the
+ * numbering's `epoch`, so a resend after a crash is recognizable. The epoch is made when the state
+ * directory has none, and made again when the cursor file cannot be read (the numbering may then
+ * restart). A cursor file (written whole: tmp + rename) holds the last delivered `n`: a restart
  * resends only what follows it (at most the one frame whose cursor write was lost). The file is
  * rewritten without delivered lines once it holds a thousand of them, and the queue is capped.
  *
@@ -274,6 +283,7 @@ export class EventEmitter {
   private writes: Promise<void> = Promise.resolve();
   private seq = 0;
   private nextN = 1;
+  private epoch = "";
   /** Lines in the outbox file, delivered ones included. */
   private fileLines = 0;
   private deliveredSinceCompact = 0;
@@ -292,16 +302,55 @@ export class EventEmitter {
     return `${this.opts.outboxFile}.cursor`;
   }
 
+  private get epochFile(): string {
+    return `${this.opts.outboxFile}.epoch`;
+  }
+
+  /** The numbering's epoch (empty before `init`). */
+  get currentEpoch(): string {
+    return this.epoch;
+  }
+
+  /** The kept epoch, or a new one (kept) when there is none or the numbering cannot be trusted. */
+  private async loadEpoch(renew: boolean): Promise<void> {
+    if (!renew) {
+      try {
+        const kept = (await readFile(this.epochFile, "utf8")).trim();
+        if (EPOCH_RE.test(kept)) {
+          this.epoch = kept;
+          return;
+        }
+      } catch {
+        // none yet: a new state directory
+      }
+    }
+    this.epoch = randomBytes(12).toString("base64url");
+    const tmp = `${this.epochFile}.tmp`;
+    try {
+      await writeFile(tmp, this.epoch, { mode: 0o600 });
+      await rename(tmp, this.epochFile);
+    } catch (e) {
+      // the next start makes another epoch: receivers then accept its ids anyway
+      this.opts.log?.(`event epoch not kept: ${String(e)}`);
+    }
+  }
+
   /** Loads what an earlier process left undelivered and starts delivering it (never waits for it). */
   async init(): Promise<void> {
     if (this.opts.socketPath === undefined) return;
     let cursor = 0;
+    let cursorBroken = false;
     try {
-      const n = Number.parseInt(await readFile(this.cursorFile, "utf8"), 10);
-      if (Number.isSafeInteger(n) && n > 0) cursor = n;
+      const raw = (await readFile(this.cursorFile, "utf8")).trim();
+      const n = Number(raw);
+      if (/^[0-9]+$/.test(raw) && Number.isSafeInteger(n) && n > 0) cursor = n;
+      else cursorBroken = true;
     } catch {
       // no cursor yet: nothing was delivered
     }
+    // an unreadable cursor may restart the numbering: a new epoch keeps receivers from taking
+    // the new ids for repeats
+    await this.loadEpoch(cursorBroken);
     let last = cursor;
     try {
       const text = await readFile(this.opts.outboxFile, "utf8");
@@ -350,7 +399,7 @@ export class EventEmitter {
       return Promise.resolve();
     }
     const n = this.nextN++;
-    const entry: Entry = { n, body: { ...body, id: n } as EventBody };
+    const entry: Entry = { n, body: { ...body, id: n, epoch: this.epoch } as EventBody };
     const step = this.writes.then(async () => {
       await appendFile(this.opts.outboxFile, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
       this.fileLines += 1;
@@ -419,7 +468,12 @@ export class EventEmitter {
   }
 
   private saveCursor(n: number): void {
-    this.chain(() => writeFile(this.cursorFile, String(n), { mode: 0o600 }));
+    // written whole: a crash never leaves a torn cursor behind
+    this.chain(async () => {
+      const tmp = `${this.cursorFile}.tmp`;
+      await writeFile(tmp, String(n), { mode: 0o600 });
+      await rename(tmp, this.cursorFile);
+    });
   }
 
   /** Rewrites the outbox file without delivered or dropped lines when that is worth it. */

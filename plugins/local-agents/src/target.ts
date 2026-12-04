@@ -184,11 +184,17 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       conversationId: a.conversationId,
       events: [{ type: "external_turn", payload: { state: "failed", error } }],
     });
-    await conversations.setExternalState({
-      orgId: a.orgId,
-      conversationId: a.conversationId,
-      state: "idle",
-    });
+    // the turn event already carries the outcome: a lost state write must not make the kernel
+    // retry the call (and append the failed turn again)
+    await conversations
+      .setExternalState({ orgId: a.orgId, conversationId: a.conversationId, state: "idle" })
+      .catch((e: unknown) =>
+        log.warn("local-agents: the state after a failed turn was not set", {
+          orgId: a.orgId,
+          conversationId: a.conversationId,
+          err: e instanceof Error ? e.message : String(e),
+        }),
+      );
   };
 
   /** A daemon refusal it did not report itself becomes a failed turn; a reported one is logged. */
@@ -309,7 +315,12 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       asks.map((ask) =>
         request(scope, ask, SHORT_TIMEOUT_MS).then(
           (r) => {
-            if (!r.ok) log.warn("local-agents: a background probe was refused", { error: r.error });
+            if (!r.ok)
+              log.warn("local-agents: a background probe was refused", {
+                orgId: a.orgId,
+                deviceId: device.deviceId,
+                error: r.error,
+              });
           },
           (e: unknown) =>
             log.warn("local-agents: a background probe was not asked", {
@@ -492,7 +503,9 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
 
     async deleted(a) {
       const row = await store.conversation(a.orgId, a.conversationId);
+      // the kernel's conversation id is authoritative: its row goes whoever holds it
       await store.removeConversation(a.orgId, a.conversationId);
+      // the device is told only when it is the call's own person's and device
       if (row === undefined || row.accountId !== a.accountId || row.deviceId !== a.deviceId) return;
       // best effort: the kernel's conversation-deleted notice reaches the device's services too
       try {

@@ -31,7 +31,64 @@ function emitter(d: string, socketPath: string, extra: Partial<EventEmitterOptio
   });
 }
 
+type Numbered = { conversationId: string; id?: number; epoch?: string };
+
 describe("event outbox", () => {
+  it("keeps one epoch across restarts with growing ids, and a new state directory gets a new epoch", async () => {
+    const d = dir();
+    const sink = await startEventSink(d);
+    const a = emitter(d, sink.socketPath);
+    await a.init();
+    await a.emit(st("e1"));
+    await sink.next((b) => b.conversationId === "e1");
+    await a.close();
+    const b = emitter(d, sink.socketPath);
+    await b.init();
+    await b.emit(st("e2"));
+    await sink.next((x) => x.conversationId === "e2");
+    await b.close();
+    const [first, second] = sink.bodies as Numbered[];
+    expect(first?.epoch).toMatch(/^[A-Za-z0-9_-]{8,64}$/);
+    expect(second?.epoch).toBe(first?.epoch);
+    expect((second?.id ?? 0) > (first?.id ?? 0)).toBe(true);
+
+    // a wiped state directory: the ids start again, under a new epoch
+    const fresh = dir();
+    const c = emitter(fresh, sink.socketPath);
+    await c.init();
+    await c.emit(st("e3"));
+    const third = (await sink.next((x) => x.conversationId === "e3")) as Numbered;
+    expect(third.id).toBe(1);
+    expect(third.epoch).not.toBe(first?.epoch);
+    await c.close();
+    await sink.close();
+  });
+
+  it("writes the cursor whole, and an unreadable cursor starts a new epoch so ids never go back within one", async () => {
+    const d = dir();
+    const sink = await startEventSink(d);
+    const a = emitter(d, sink.socketPath, { outboxMax: 1 });
+    await a.init();
+    for (const c of ["t1", "t2", "t3"]) await a.emit(st(c));
+    await sink.next((b) => b.conversationId === "t3");
+    await a.close();
+    expect(readFileSync(join(d, "outbox.jsonl.cursor"), "utf8")).toBe("3");
+    const before = sink.bodies.at(-1) as Numbered;
+
+    // a torn cursor (as a non-atomic write could leave) after the outbox was compacted empty
+    writeFileSync(join(d, "outbox.jsonl.cursor"), "");
+    writeFileSync(join(d, "outbox.jsonl"), "");
+    const b = emitter(d, sink.socketPath);
+    await b.init();
+    await b.emit(st("t4"));
+    const after = (await sink.next((x) => x.conversationId === "t4")) as Numbered;
+    // within an epoch ids only grow: a restarted numbering comes with a new epoch
+    expect(after.epoch === before.epoch ? (after.id ?? 0) > (before.id ?? 0) : true).toBe(true);
+    expect(after.epoch).not.toBe(before.epoch);
+    await b.close();
+    await sink.close();
+  });
+
   it("the cap dropping the body being written never loses another one", async () => {
     const d = dir();
     const sink = await startEventSink(d);

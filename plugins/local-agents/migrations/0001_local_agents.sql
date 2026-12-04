@@ -54,7 +54,8 @@ CREATE TABLE IF NOT EXISTS refresh_claims (
 -- The external conversations this plugin serves: whose they are and on which device (a device
 -- event is mirrored only into a conversation of the device's own person), how the daemon starts
 -- it (`options`: { cwd, model?, effort?, mode? }), whether the daemon took the start, and the
--- last event body id mirrored (a body the daemon sends again after a crash is dropped).
+-- last event body mirrored as (daemon epoch, id): a body the daemon sends again after a crash
+-- (same epoch, id not above) is dropped; a body of another epoch (a new state directory) is not.
 CREATE TABLE IF NOT EXISTS conversations (
   org_id text NOT NULL,
   conversation_id text NOT NULL,
@@ -63,6 +64,7 @@ CREATE TABLE IF NOT EXISTS conversations (
   kind text NOT NULL,
   options jsonb NOT NULL DEFAULT '{}'::jsonb,
   started boolean NOT NULL DEFAULT false,
+  frame_epoch text,
   last_frame_id bigint,
   created_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (org_id, conversation_id)

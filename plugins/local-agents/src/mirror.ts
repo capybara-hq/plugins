@@ -5,9 +5,10 @@
 //   only one this plugin started for the event's own org, person and device (the device is the
 //   person's machine, not trusted to name someone else's conversation); events go to
 //   `appendExternal`, the state to `setExternalState`, partial text to `streamExternalText`. A
-//   body the daemon sends again after a crash carries the same `id` and is dropped: the last id
-//   mirrored is kept on the conversation's row (ids only grow per daemon and are delivered in
-//   order).
+//   body the daemon sends again after a crash carries the same `epoch` and `id` and is dropped:
+//   the last (epoch, id) mirrored is kept on the conversation's row. Ids only grow within one
+//   daemon epoch and are delivered in order; a body of another epoch (the daemon's state
+//   directory is new, or its cursor could not be read) is always mirrored.
 // - `{ detect }` / `{ usage }`: a background probe's result, stored as the device's cache.
 
 import type {
@@ -181,12 +182,14 @@ export function createMirror(deps: MirrorDeps): (e: ServiceEvent) => Promise<voi
     }
     if ("usage" in body) {
       const u = body.usage;
-      const report = record(u) && isKind(u.kind) ? parseUsageReport(u.report) : null;
-      if (report === null || !record(u) || !isKind(u.kind)) {
+      const kind = record(u) && isKind(u.kind) ? u.kind : undefined;
+      const report =
+        kind === undefined ? null : parseUsageReport((u as { report?: unknown }).report);
+      if (kind === undefined || report === null) {
         log.warn("local-agents: a malformed usage report was dropped", where);
         return;
       }
-      await store.saveUsage(owner, e.deviceId, u.kind, report, usageHint(report));
+      await store.saveUsage(owner, e.deviceId, kind, report, usageHint(report));
       return;
     }
 
@@ -229,10 +232,18 @@ export function createMirror(deps: MirrorDeps): (e: ServiceEvent) => Promise<voi
       typeof body.id === "number" && Number.isSafeInteger(body.id) && body.id > 0
         ? body.id
         : undefined;
-    if (id !== undefined && row.lastFrameId !== null && id <= row.lastFrameId) {
+    // a daemon from before epochs, or a body without one, counts as the empty epoch
+    const epoch = typeof body.epoch === "string" ? body.epoch : "";
+    if (
+      id !== undefined &&
+      row.lastFrameId !== null &&
+      (row.frameEpoch ?? "") === epoch &&
+      id <= row.lastFrameId
+    ) {
       log.info("local-agents: a device event mirrored before was dropped", {
         ...where,
         conversationId,
+        epoch,
         id,
       });
       return;
@@ -262,6 +273,6 @@ export function createMirror(deps: MirrorDeps): (e: ServiceEvent) => Promise<voi
         err: err instanceof Error ? err.message : String(err),
       });
     }
-    if (id !== undefined) await store.advanceFrame(e.orgId, conversationId, id);
+    if (id !== undefined) await store.advanceFrame(e.orgId, conversationId, epoch, id);
   };
 }

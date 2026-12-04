@@ -62,7 +62,9 @@ export interface ConversationRow {
   options: ConversationOptions;
   /** The daemon took the start. */
   started: boolean;
-  /** The last event body id mirrored into it, null before the first. */
+  /** The daemon epoch of the last event body mirrored into it, null before the first. */
+  frameEpoch: string | null;
+  /** The id of that body within its epoch, null before the first. */
   lastFrameId: number | null;
 }
 
@@ -94,11 +96,19 @@ export interface Store {
   conversation(orgId: string, conversationId: string): Promise<ConversationRow | undefined>;
   /** Writes the row unless the conversation has one; returns the row as stored. */
   recordConversation(
-    row: Omit<ConversationRow, "started" | "lastFrameId">,
+    row: Omit<ConversationRow, "started" | "frameEpoch" | "lastFrameId">,
   ): Promise<ConversationRow>;
   markStarted(orgId: string, conversationId: string): Promise<void>;
-  /** Moves the last mirrored body id up to `frameId` (never down). */
-  advanceFrame(orgId: string, conversationId: string, frameId: number): Promise<void>;
+  /**
+   * Records `(epoch, frameId)` as the last body mirrored: within the same epoch only upwards, in
+   * another epoch always.
+   */
+  advanceFrame(
+    orgId: string,
+    conversationId: string,
+    epoch: string,
+    frameId: number,
+  ): Promise<void>;
   removeConversation(orgId: string, conversationId: string): Promise<void>;
 }
 
@@ -128,6 +138,8 @@ function conversationOf(r: Record<string, unknown>): ConversationRow {
       ...defaultsOf(o),
     },
     started: r.started === true,
+    frameEpoch:
+      r.frame_epoch === null || r.frame_epoch === undefined ? null : String(r.frame_epoch),
     lastFrameId: r.last_frame_id === null ? null : Number(r.last_frame_id),
   };
 }
@@ -310,13 +322,20 @@ export function pgStore(db: Kysely<any>): Store {
         .execute();
     },
 
-    async advanceFrame(orgId, conversationId, frameId) {
+    async advanceFrame(orgId, conversationId, epoch, frameId) {
       await db
         .updateTable("conversations")
-        .set({ last_frame_id: frameId })
+        .set({ frame_epoch: epoch, last_frame_id: frameId })
         .where("org_id", "=", orgId)
         .where("conversation_id", "=", conversationId)
-        .where((eb) => eb.or([eb("last_frame_id", "is", null), eb("last_frame_id", "<", frameId)]))
+        .where((eb) =>
+          eb.or([
+            eb("frame_epoch", "is", null),
+            eb("frame_epoch", "!=", epoch),
+            eb("last_frame_id", "is", null),
+            eb("last_frame_id", "<", frameId),
+          ]),
+        )
         .execute();
     },
 

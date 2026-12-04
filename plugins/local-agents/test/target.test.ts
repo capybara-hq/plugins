@@ -102,18 +102,23 @@ class MemStore implements Store {
     const r = this.rows.get(`${orgId}/${id}`);
     return r === undefined ? undefined : { ...r };
   }
-  async recordConversation(row: Omit<ConversationRow, "started" | "lastFrameId">) {
+  async recordConversation(row: Omit<ConversationRow, "started" | "frameEpoch" | "lastFrameId">) {
     const k = `${row.orgId}/${row.conversationId}`;
-    if (!this.rows.has(k)) this.rows.set(k, { ...row, started: false, lastFrameId: null });
+    if (!this.rows.has(k))
+      this.rows.set(k, { ...row, started: false, frameEpoch: null, lastFrameId: null });
     return { ...(this.rows.get(k) as ConversationRow) };
   }
   async markStarted(orgId: string, id: string) {
     const r = this.rows.get(`${orgId}/${id}`);
     if (r) r.started = true;
   }
-  async advanceFrame(orgId: string, id: string, frameId: number) {
+  async advanceFrame(orgId: string, id: string, epoch: string, frameId: number) {
     const r = this.rows.get(`${orgId}/${id}`);
-    if (r && (r.lastFrameId === null || r.lastFrameId < frameId)) r.lastFrameId = frameId;
+    if (!r) return;
+    if (r.frameEpoch !== epoch || r.lastFrameId === null || r.lastFrameId < frameId) {
+      r.frameEpoch = epoch;
+      r.lastFrameId = frameId;
+    }
   }
   async removeConversation(orgId: string, id: string) {
     this.rows.delete(`${orgId}/${id}`);
@@ -573,15 +578,48 @@ describe("the mirror of device events", () => {
     ]);
   });
 
-  it("drops a body the daemon sent again after a crash (same id), from the stored id", async () => {
+  it("drops a body the daemon sent again after a crash (same epoch and id), from the stored pair", async () => {
     await startConv();
     const turn: ExternalEvent = { type: "external_turn", payload: { state: "ended" } };
-    await mirror()(event({ conversationId: "conv-1", id: 7, events: [turn] }));
-    // another replica, no memory shared: the stored id decides
-    await mirror()(event({ conversationId: "conv-1", id: 7, events: [turn] }));
-    await mirror()(event({ conversationId: "conv-1", id: 5, events: [turn] }));
+    await mirror()(
+      event({ conversationId: "conv-1", epoch: "ep-aaaaaaaa", id: 7, events: [turn] }),
+    );
+    // another replica, no memory shared: the stored pair decides
+    await mirror()(
+      event({ conversationId: "conv-1", epoch: "ep-aaaaaaaa", id: 7, events: [turn] }),
+    );
+    await mirror()(
+      event({ conversationId: "conv-1", epoch: "ep-aaaaaaaa", id: 5, events: [turn] }),
+    );
     expect(c.mirrored).toHaveLength(1);
-    expect((await store.conversation(ORG, "conv-1"))?.lastFrameId).toBe(7);
+    const row = await store.conversation(ORG, "conv-1");
+    expect([row?.frameEpoch, row?.lastFrameId]).toEqual(["ep-aaaaaaaa", 7]);
+  });
+
+  it("mirrors the bodies of a new daemon epoch whatever their ids, the resume failure included", async () => {
+    await startConv();
+    const m = mirror();
+    await m(event({ conversationId: "conv-1", epoch: "ep-old00000", id: 40, state: "idle" }));
+    // the daemon's state directory was wiped: its ids start again under a new epoch
+    const failed: ExternalEvent = {
+      type: "external_turn",
+      payload: {
+        state: "failed",
+        error:
+          "The agent could not pick its session up again after a restart. Start a new conversation.",
+      },
+    };
+    await m(event({ conversationId: "conv-1", epoch: "ep-new00000", id: 1, events: [failed] }));
+    await m(event({ conversationId: "conv-1", epoch: "ep-new00000", id: 2, state: "idle" }));
+    expect(c.mirrored.slice(1)).toEqual([
+      { kind: "append", orgId: ORG, conversationId: "conv-1", events: [failed] },
+      { kind: "state", orgId: ORG, conversationId: "conv-1", state: "idle" },
+    ]);
+    const row = await store.conversation(ORG, "conv-1");
+    expect([row?.frameEpoch, row?.lastFrameId]).toEqual(["ep-new00000", 2]);
+    // and within the new epoch a repeat is still dropped
+    await m(event({ conversationId: "conv-1", epoch: "ep-new00000", id: 2, state: "idle" }));
+    expect(c.mirrored).toHaveLength(3);
   });
 
   it("drops an event for an unknown conversation with a log", async () => {

@@ -123,7 +123,7 @@ async function connectMachine(credential: string, deviceId: string) {
       op: "service.event",
       name: SERVICE_ID,
       seq: ++seq,
-      body: b64json({ ...body, id: ++frameId }),
+      body: b64json({ ...body, epoch: "ep-kernel-test", id: ++frameId }),
     });
   const host = fakeHostServiceHandler(deviceId, "local-agents", () => ({}));
   machine.onRequest(async (body) => {
@@ -266,6 +266,14 @@ describe("local-agents in a kernel", () => {
       cwd: null,
       text: "hello there",
     });
+    // the last body mirrored is kept as (epoch, id) on the plugin's row
+    await waitFor(async () => {
+      const r = await sql<{ frame_epoch: string | null; last_frame_id: string | null }>`
+        SELECT frame_epoch, last_frame_id FROM plugin_local_agents.conversations
+        WHERE org_id = ${orgId} AND conversation_id = ${conversationId}`.execute(raw);
+      const row = r.rows[0];
+      return row?.frame_epoch === "ep-kernel-test" && Number(row.last_frame_id) >= 3;
+    }, 30_000);
     await waitFor(async () => {
       const row = await db
         .selectFrom("conversations")
