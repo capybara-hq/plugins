@@ -274,10 +274,17 @@ async function writeConnection(db: Db, c: Connection): Promise<void> {
   if (!inserted) throw new ConnectionOrganizationMismatch("The device key is already assigned");
 }
 
-async function writeBinding(db: Db, b: Binding, orgId: string): Promise<void> {
+async function writeBinding(db: Db, b: Binding): Promise<void> {
+  const connection = await db
+    .selectFrom("connections")
+    .select("org_id")
+    .where("device_id", "=", b.deviceId)
+    .executeTakeFirst();
+  if (typeof connection?.org_id !== "string")
+    throw new Error("A binding requires an authenticated connection");
   const values = {
     device_id: b.deviceId,
-    org_id: orgId,
+    org_id: connection.org_id,
     instance_id: b.instanceId,
     generation: b.generation,
     binding_id: b.bindingId,
@@ -325,12 +332,7 @@ export function pgRows(db: Kysely<any>): DeviceRows {
         const state = await readIn(trx, deviceId);
         const c = fn(state);
         if (c.connection) await writeConnection(trx, c.connection);
-        if (c.binding) {
-          const connection = c.connection ?? state.connection;
-          if (connection === null)
-            throw new Error("A binding requires an authenticated connection");
-          await writeBinding(trx, c.binding, connection.orgId);
-        }
+        if (c.binding) await writeBinding(trx, c.binding);
         return c.result;
       }),
     async connectionOf(deviceId, orgId) {

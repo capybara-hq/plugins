@@ -1,0 +1,63 @@
+SET LOCAL lock_timeout = '2s';
+SET LOCAL statement_timeout = '60s';
+
+ALTER TABLE bindings VALIDATE CONSTRAINT bindings_org_required;
+
+LOCK TABLE bindings, connections IN ACCESS EXCLUSIVE MODE;
+
+ALTER TABLE bindings ALTER COLUMN org_id SET NOT NULL;
+-- capybara:allow-destructive org_id is now enforced by NOT NULL
+ALTER TABLE bindings DROP CONSTRAINT IF EXISTS bindings_org_required;
+
+-- capybara:allow-destructive inventory assertion only; the deployment must match the reviewed RLS targets
+DO $$
+DECLARE
+  expected text[] := ARRAY['bindings', 'connections'];
+  actual text[];
+BEGIN
+  SELECT array_agg(c.relname::text ORDER BY c.relname::text)
+  INTO actual
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+  WHERE c.relnamespace = current_schema()::regnamespace
+    AND c.relkind IN ('r', 'p')
+    AND a.attname = 'org_id'
+    AND a.attnum > 0
+    AND NOT a.attisdropped;
+
+  IF actual IS DISTINCT FROM expected THEN
+    RAISE EXCEPTION 'Device Local RLS table inventory mismatch. Expected %, got %', expected, actual;
+  END IF;
+
+  IF EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attname = 'org_id'
+      AND a.attnum > 0 AND NOT a.attisdropped
+    LEFT JOIN pg_catalog.pg_policy p ON p.polrelid = c.oid AND p.polname = 'org_scope'
+    WHERE c.relnamespace = current_schema()::regnamespace
+      AND c.relkind IN ('r', 'p')
+      AND c.relname = ANY(expected)
+      AND (
+        c.relowner <> current_user::regrole
+        OR NOT a.attnotnull
+        OR p.oid IS NULL
+        OR p.polcmd <> '*'
+        OR NOT p.polpermissive
+        OR p.polroles <> ARRAY[0::oid]
+        OR pg_catalog.pg_get_expr(p.polqual, c.oid) IS DISTINCT FROM 'rls_admits(org_id)'
+        OR pg_catalog.pg_get_expr(p.polwithcheck, c.oid) IS DISTINCT FROM 'rls_admits(org_id)'
+        OR EXISTS (
+          SELECT 1 FROM pg_catalog.pg_policy other
+          WHERE other.polrelid = c.oid AND other.polname <> 'org_scope'
+        )
+      )
+  ) THEN
+    RAISE EXCEPTION 'Device Local RLS requires owned, non-null org_id tables with the canonical org_scope policy';
+  END IF;
+
+END
+$$;
+
+ALTER TABLE connections ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+ALTER TABLE bindings ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;

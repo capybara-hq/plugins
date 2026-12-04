@@ -275,8 +275,6 @@ describe("device-local in a kernel", () => {
 
     let machine: Awaited<ReturnType<typeof connect>> | undefined;
     try {
-      await sql`ALTER TABLE plugin_device_local.connections ENABLE ROW LEVEL SECURITY;
-        ALTER TABLE plugin_device_local.connections FORCE ROW LEVEL SECURITY`.execute(raw);
       const signIn = (name: string) =>
         signInFakeMachine(k, {
           orgId,
@@ -314,8 +312,6 @@ describe("device-local in a kernel", () => {
     } finally {
       await machine?.close();
       await rolePool.destroy();
-      await sql`ALTER TABLE plugin_device_local.connections NO FORCE ROW LEVEL SECURITY;
-        ALTER TABLE plugin_device_local.connections DISABLE ROW LEVEL SECURITY`.execute(raw);
     }
   });
 });
@@ -642,13 +638,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
 });
 
 it("requires an org on every connection and refuses sibling-org reads and writes with RLS enforced", async () => {
-  const role = `device_policy_${crypto.randomUUID().replaceAll("-", "")}`;
-  const password = crypto.randomUUID();
-  const address = new URL(pgc.url);
-  address.username = role;
-  address.password = password;
-  await sql`CREATE ROLE ${sql.id(role)} LOGIN PASSWORD ${sql.lit(password)}`.execute(raw);
-  const pool = createDb(address.toString(), 1);
+  const pool = createDb(await testExtensionDbUrl(pgc.url, "device-local"), 1);
   try {
     const { rows: policies } = await sql`
       SELECT p.tablename, p.policyname, c.relrowsecurity, c.relforcerowsecurity
@@ -660,23 +650,16 @@ it("requires an org on every connection and refuses sibling-org reads and writes
       {
         tablename: "bindings",
         policyname: "org_scope",
-        relrowsecurity: false,
-        relforcerowsecurity: false,
+        relrowsecurity: true,
+        relforcerowsecurity: true,
       },
       {
         tablename: "connections",
         policyname: "org_scope",
-        relrowsecurity: false,
-        relforcerowsecurity: false,
+        relrowsecurity: true,
+        relforcerowsecurity: true,
       },
     ]);
-    await sql`GRANT USAGE ON SCHEMA plugin_device_local TO ${sql.id(role)}`.execute(raw);
-    await sql`GRANT SELECT, INSERT, UPDATE ON plugin_device_local.connections TO ${sql.id(role)}`.execute(
-      raw,
-    );
-    await sql`ALTER TABLE plugin_device_local.connections ENABLE ROW LEVEL SECURITY;
-      ALTER TABLE plugin_device_local.connections FORCE ROW LEVEL SECURITY`.execute(raw);
-
     const device = crypto.randomUUID();
     const inScope = <T>(kind: string, org: string, run: (db: typeof pool) => Promise<T>) =>
       pool.transaction().execute(async (tx) => {
@@ -701,21 +684,99 @@ it("requires an org on every connection and refuses sibling-org reads and writes
       code: "23502",
       column: "org_id",
     });
+    await expect(inScope("org", "org-a", (db) => insert(db, "org-b"))).rejects.toMatchObject({
+      code: "42501",
+    });
+    const binding = (db: typeof pool) =>
+      db.selectFrom("bindings").select("org_id").where("device_id", "=", device).execute();
     await inScope("org", "org-a", (db) => insert(db, "org-a"));
+    await expect(
+      inScope("org", "org-b", (db) =>
+        sql`
+      INSERT INTO plugin_device_local.bindings
+        (device_id, org_id, instance_id, generation, binding_id, status)
+      VALUES (${device}, 'org-a', 'instance', 'gen', 'binding', 'awaiting-device')
+    `.execute(db),
+      ),
+    ).rejects.toMatchObject({ code: "42501" });
+
+    // Pin the real plugin connection. The store opens its own write transactions on it.
+    const ownStore = <T>(
+      run: (store: ReturnType<typeof storeOver>, db: typeof pool) => Promise<T>,
+    ) =>
+      pool.connection().execute(async (conn) => {
+        await sql`SELECT set_config('capybara.rls', 'enforce', false),
+          set_config('capybara.scope', 'org', false),
+          set_config('capybara.org_id', 'org-a', false)`.execute(conn);
+        const db = conn.withSchema("plugin_device_local");
+        try {
+          return await run(storeOver(pgRows(db)), db);
+        } finally {
+          await sql`RESET capybara.rls; RESET capybara.scope; RESET capybara.org_id`.execute(conn);
+        }
+      });
+    await ownStore(async (store, db) => {
+      expect(
+        await store.commitBinding(
+          {
+            deviceId: device,
+            instanceId: device,
+            generation: "gen",
+            bindingId: "binding",
+            previousGeneration: null,
+            status: "awaiting-device",
+            limits: LIMITS,
+            fenceToken: 1,
+          },
+          null,
+          1,
+        ),
+      ).toBe(true);
+      expect(
+        await store.installBinding(
+          device,
+          "gen",
+          "binding",
+          {
+            runtimeIdentity: {
+              runtimeHash: "a".repeat(64),
+              helperHash: "b".repeat(64),
+              imageFingerprint: "c".repeat(64),
+              instanceGeneration: "gen",
+            },
+            permissionSupport: SUPPORT,
+            ownerCeiling: OWNER_CEILING,
+          },
+          { machineId: "machine", connectionId: "connection" },
+        ),
+      ).toBe(true);
+      await db
+        .updateTable("connections")
+        .set({ roots: "{}" })
+        .where("device_id", "=", device)
+        .execute();
+      expect((await store.state(device)).connection).toBeNull();
+      expect(await store.updateLimits(device, "gen", LIMITS, 2, LIMITS)).toBe("updated");
+    });
     expect(await inScope("org", "org-a", connection)).toEqual([{ org_id: "org-a" }]);
+    expect(await inScope("org", "org-a", binding)).toEqual([{ org_id: "org-a" }]);
     await inScope("org", "org-b", async (db) => {
       expect(await pgRows(db).connectionOf(device, "org-b")).toBeNull();
       const update = await sql`UPDATE plugin_device_local.connections SET org_id = 'org-b'
         WHERE device_id = ${device}`.execute(db);
       expect(update.numAffectedRows).toBe(0n);
       expect(await connection(db)).toEqual([]);
+      expect(await binding(db)).toEqual([]);
+      const bindingUpdate = await sql`UPDATE plugin_device_local.bindings SET generation = 'wrong'
+        WHERE device_id = ${device}`.execute(db);
+      expect(bindingUpdate.numAffectedRows).toBe(0n);
     });
+    expect(await inScope("", "", binding)).toEqual([]);
     expect(await inScope("", "", connection)).toEqual([]);
+    await ownStore((store) => store.forget(device));
+    expect(await inScope("org", "org-a", binding)).toEqual([]);
+    expect(await inScope("org", "org-a", connection)).toEqual([]);
   } finally {
     await pool.destroy();
-    await sql`ALTER TABLE plugin_device_local.connections NO FORCE ROW LEVEL SECURITY;
-      ALTER TABLE plugin_device_local.connections DISABLE ROW LEVEL SECURITY`.execute(raw);
-    await sql`DROP OWNED BY ${sql.id(role)}`.execute(raw);
-    await sql`DROP ROLE ${sql.id(role)}`.execute(raw);
   }
 });
