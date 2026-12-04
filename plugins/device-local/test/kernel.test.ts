@@ -4,6 +4,7 @@ import {
   createDb,
   createLocalAccount,
   createOrg,
+  enableOrgExtension,
   FakeDialInMachine,
   type KernelRequest,
   type KernelSchemaDb,
@@ -81,15 +82,6 @@ async function sessionCookie(name: string): Promise<string> {
   return (Array.isArray(set) ? set : [String(set)]).map((c) => c.split(";")[0]).join("; ");
 }
 
-const enable = async (req: KernelRequest, orgId: string) => {
-  const r = await req({
-    method: "PUT",
-    url: `/api/v1/orgs/${orgId}/extensions/device-local`,
-    payload: { enabled: true },
-  });
-  expect(r.statusCode, r.body).toBe(200);
-};
-
 /** An unbound program's hello body (it just signed in: no instance generation yet). */
 const unboundHello = (ownerCeiling = { ...OWNER_CEILING, outsideSandbox: true }) => ({
   mode: "os",
@@ -129,7 +121,7 @@ describe("device-local in a kernel", () => {
     owner = await login(k, "owner");
     cookie = await sessionCookie("owner");
     orgId = await createOrg(owner);
-    await enable(owner, orgId);
+    await enableOrgExtension(owner, orgId, "device-local");
   });
 
   const view = async (deviceId: string, req = owner) => {
@@ -260,7 +252,7 @@ describe("device-local in a kernel", () => {
 
   it("binds the authenticated organization on first hello with RLS enforced", async () => {
     const otherOrg = await createOrg(owner, "Sibling");
-    await enable(owner, otherOrg);
+    await enableOrgExtension(owner, otherOrg, "device-local");
     const rolePool = createDb(await testExtensionDbUrl(pgc.url, "device-local"), 1);
     const connect = (credential: string) =>
       FakeDialInMachine.connect({
@@ -345,9 +337,20 @@ describe("the PG store (the plugin's migrated schema)", () => {
     ownerCeiling: { ...OWNER_CEILING, sequence, revision: `owner-${sequence}` },
   });
 
+  const seedVia = { machineId: "seed-machine", connectionId: "seed-connection" };
+  const seedConnection = (deviceId: string) =>
+    sql`INSERT INTO plugin_device_local.connections
+      (device_id, org_id, machine_id, connection_id, mode, roots, session_isolation,
+        features, permission_support)
+      VALUES (${deviceId}, 'org-a', ${seedVia.machineId}, ${seedVia.connectionId}, 'os',
+        ${JSON.stringify(ROOTS)}::jsonb, false, '{}', ${JSON.stringify(SUPPORT)}::jsonb)`.execute(
+      raw,
+    );
+
   it("keeps the conditional binding writes, the owner report rule and the org binding", async () => {
     const store = storeOver(pgRows(raw.withSchema("plugin_device_local")));
     expect(await store.binding("pg-dev")).toBeNull();
+    await seedConnection("pg-dev");
     // only one of two creates racing from the same previous generation commits
     const raced = await Promise.all([
       store.commitBinding(binding("100", null), null),
@@ -357,7 +360,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
     const committed = await store.binding("pg-dev");
     expect(committed?.status).toBe("awaiting-device");
     // an answer for another binding id never installs
-    expect(await store.installBinding("pg-dev", "100", "nope", installed("100", 1), null)).toBe(
+    expect(await store.installBinding("pg-dev", "100", "nope", installed("100", 1), seedVia)).toBe(
       false,
     );
     expect(
@@ -366,7 +369,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
         "100",
         String(committed?.bindingId),
         installed("100", 1),
-        null,
+        seedVia,
       ),
     ).toBe(true);
     expect(await store.binding("pg-dev")).toMatchObject({
@@ -464,7 +467,6 @@ describe("the PG store (the plugin's migrated schema)", () => {
     const row = { ...binding("300", null), deviceId: "pg-reach", instanceId: "pg-reach" };
     const h = { id: row.deviceId, generation: row.generation };
     const via = { machineId: "reach-machine", connectionId: "first" };
-    await first.commitBinding(row, null);
     await first.change(h.id, () => ({
       result: undefined,
       connection: {
@@ -484,6 +486,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
         runtimeIdentity: null,
       },
     }));
+    await first.commitBinding(row, null);
     await first.installBinding(h.id, h.generation, row.bindingId, installed(h.generation, 1), via);
     let now = 1_000;
     const gate = createProjectReachGate(first, fakeLog(), () => now);
@@ -603,6 +606,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
 
   it("stores the generation's limits and fence token, refusing a stale update atomically", async () => {
     const store = storeOver(pgRows(raw.withSchema("plugin_device_local")));
+    await seedConnection("pg-dev");
     const wider = {
       ...LIMITS,
       network: { kind: "allowlist" as const, hosts: ["example.com", "example.org"] },
@@ -647,12 +651,24 @@ it("requires an org on every connection and refuses sibling-org reads and writes
   const pool = createDb(address.toString(), 1);
   try {
     const { rows: policies } = await sql`
-      SELECT p.policyname, c.relrowsecurity, c.relforcerowsecurity
+      SELECT p.tablename, p.policyname, c.relrowsecurity, c.relforcerowsecurity
       FROM pg_catalog.pg_policies p
       JOIN pg_catalog.pg_class c ON c.oid = to_regclass(format('%I.%I', p.schemaname, p.tablename))
-      WHERE p.schemaname = 'plugin_device_local' AND p.tablename = 'connections'`.execute(raw);
+      WHERE p.schemaname = 'plugin_device_local' AND p.policyname = 'org_scope'
+      ORDER BY p.tablename`.execute(raw);
     expect(policies).toEqual([
-      { policyname: "org_scope", relrowsecurity: false, relforcerowsecurity: false },
+      {
+        tablename: "bindings",
+        policyname: "org_scope",
+        relrowsecurity: false,
+        relforcerowsecurity: false,
+      },
+      {
+        tablename: "connections",
+        policyname: "org_scope",
+        relrowsecurity: false,
+        relforcerowsecurity: false,
+      },
     ]);
     await sql`GRANT USAGE ON SCHEMA plugin_device_local TO ${sql.id(role)}`.execute(raw);
     await sql`GRANT SELECT, INSERT, UPDATE ON plugin_device_local.connections TO ${sql.id(role)}`.execute(
