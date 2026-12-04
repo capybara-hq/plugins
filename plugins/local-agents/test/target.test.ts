@@ -1,221 +1,26 @@
 import {
   type ConversationTargetCall,
   DeviceAccessError,
-  type DevicePersonHandle,
-  type DeviceServiceSpec,
   type ExternalEvent,
-  type LocalizedName,
   type PersonalDeviceView,
 } from "@capybara-hq/plugin-sdk";
 import { beforeEach, describe, expect, it } from "vitest";
-import type { AgentDetection, AgentKind, AgentReply, UsageReport } from "../daemon/protocol.js";
+import type { AgentKind, UsageReport } from "../daemon/protocol.js";
 import { createMirror, usageHint } from "../src/mirror.js";
-import type {
-  AddedAgent,
-  Blocked,
-  ConversationRow,
-  DeviceState,
-  Owner,
-  Store,
-  UsageRow,
-} from "../src/store.js";
 import { createTarget, OFFLINE_TEXT } from "../src/target.js";
-
-const ORG = "org-1";
-const ME = "acc-me";
-const OTHER = "acc-other";
-const MAC = "dev-mac";
-const BOX = "dev-box";
-
-// ---- an in-memory store with the semantics of the pg one ----
-
-class MemStore implements Store {
-  added: (AddedAgent & Owner)[] = [];
-  states = new Map<string, DeviceState & Owner>();
-  usageRows: (UsageRow & Owner)[] = [];
-  claims = new Map<string, number>();
-  rows = new Map<string, ConversationRow>();
-  clock = () => Date.now();
-
-  async addedAgents(o: Owner) {
-    return this.added
-      .filter((a) => a.orgId === o.orgId && a.accountId === o.accountId)
-      .map(({ deviceId, kind, defaults }) => ({ deviceId, kind, defaults }));
-  }
-  async addedAgent(o: Owner, deviceId: string, kind: AgentKind) {
-    return (await this.addedAgents(o)).find((a) => a.deviceId === deviceId && a.kind === kind);
-  }
-  private key(o: Owner, deviceId: string) {
-    return `${o.orgId}/${o.accountId}/${deviceId}`;
-  }
-  async deviceStates(o: Owner, ids: string[]) {
-    return ids.flatMap((id) => {
-      const s = this.states.get(this.key(o, id));
-      return s === undefined ? [] : [s];
-    });
-  }
-  async usage(o: Owner, ids: string[]) {
-    return this.usageRows.filter(
-      (u) => u.orgId === o.orgId && u.accountId === o.accountId && ids.includes(u.deviceId),
-    );
-  }
-  async claimRefresh(o: Owner, deviceId: string, what: string, guardMs: number) {
-    const k = `${this.key(o, deviceId)}/${what}`;
-    const at = this.claims.get(k);
-    if (at !== undefined && at >= this.clock() - guardMs) return false;
-    this.claims.set(k, this.clock());
-    return true;
-  }
-  private state(o: Owner, deviceId: string): DeviceState & Owner {
-    const k = this.key(o, deviceId);
-    const s = this.states.get(k) ?? {
-      ...o,
-      deviceId,
-      detect: null,
-      detectExpiresAt: null,
-      blocked: null,
-    };
-    this.states.set(k, s);
-    return s;
-  }
-  async saveDetect(o: Owner, deviceId: string, detect: AgentDetection[], freshMs: number) {
-    const s = this.state(o, deviceId);
-    s.detect = detect;
-    s.detectExpiresAt = new Date(this.clock() + freshMs);
-  }
-  async saveBlocked(o: Owner, deviceId: string, blocked: Blocked | null) {
-    this.state(o, deviceId).blocked = blocked;
-  }
-  async saveUsage(
-    o: Owner,
-    deviceId: string,
-    kind: AgentKind,
-    report: UsageReport,
-    hint: LocalizedName | null,
-  ) {
-    this.usageRows = this.usageRows.filter(
-      (u) => !(u.orgId === o.orgId && u.deviceId === deviceId && u.kind === kind),
-    );
-    this.usageRows.push({ ...o, deviceId, kind, report, hint, fetchedAt: new Date(this.clock()) });
-  }
-  async conversation(orgId: string, id: string) {
-    const r = this.rows.get(`${orgId}/${id}`);
-    return r === undefined ? undefined : { ...r };
-  }
-  async recordConversation(row: Omit<ConversationRow, "started" | "frameEpoch" | "lastFrameId">) {
-    const k = `${row.orgId}/${row.conversationId}`;
-    if (!this.rows.has(k))
-      this.rows.set(k, { ...row, started: false, frameEpoch: null, lastFrameId: null });
-    return { ...(this.rows.get(k) as ConversationRow) };
-  }
-  async markStarted(orgId: string, id: string) {
-    const r = this.rows.get(`${orgId}/${id}`);
-    if (r) r.started = true;
-  }
-  async advanceFrame(orgId: string, id: string, epoch: string, frameId: number) {
-    const r = this.rows.get(`${orgId}/${id}`);
-    if (!r) return;
-    if (r.frameEpoch !== epoch || r.lastFrameId === null || r.lastFrameId < frameId) {
-      r.frameEpoch = epoch;
-      r.lastFrameId = frameId;
-    }
-  }
-  async removeConversation(orgId: string, id: string) {
-    this.rows.delete(`${orgId}/${id}`);
-  }
-}
-
-// ---- a fake ctx ----
-
-const SPEC: DeviceServiceSpec = {
-  name: "agents",
-  runtime: "node",
-  entry: "daemon.mjs",
-  args: [],
-  files: { "daemon.mjs": new Uint8Array([1]) },
-  host: true,
-};
-
-type Mirrored =
-  | { kind: "append"; orgId: string; conversationId: string; events: ExternalEvent[] }
-  | { kind: "state"; orgId: string; conversationId: string; state: string }
-  | { kind: "text"; orgId: string; conversationId: string; messageId: string; text: string };
-
-const enc = new TextEncoder();
-const dec = new TextDecoder();
-
-function fakeCtx() {
-  const devices: PersonalDeviceView[] = [
-    { deviceId: MAC, name: "Mac", online: true, hostServices: null, outsideSandbox: true },
-  ];
-  const ensured: { person: unknown; deviceId: string; spec: DeviceServiceSpec }[] = [];
-  const requests: { person: unknown; deviceId: string; body: Record<string, unknown> }[] = [];
-  const mirrored: Mirrored[] = [];
-  const logs: { level: string; msg: string; fields?: Record<string, unknown> }[] = [];
-  let ensureError: unknown;
-  let reply: (body: Record<string, unknown>) => AgentReply | Promise<AgentReply> = () => ({
-    ok: true,
-  });
-  const log = {
-    info: (msg: string, fields?: Record<string, unknown>) =>
-      logs.push({ level: "info", msg, ...(fields && { fields }) }),
-    warn: (msg: string, fields?: Record<string, unknown>) =>
-      logs.push({ level: "warn", msg, ...(fields && { fields }) }),
-    error: (msg: string, fields?: Record<string, unknown>) =>
-      logs.push({ level: "error", msg, ...(fields && { fields }) }),
-  };
-  const deviceAccess = {
-    async personalDevices(args: { orgId: string; accountId: string }) {
-      return args.accountId === ME && args.orgId === ORG ? devices : [];
-    },
-    async ensureHostService(at: unknown, spec: DeviceServiceSpec) {
-      const { person, deviceId } = at as { person: unknown; deviceId: string };
-      ensured.push({ person, deviceId, spec });
-      if (ensureError !== undefined) throw ensureError;
-      return { name: "agents", state: "running" as const, startedAt: "t" } as never;
-    },
-    async hostRequest(at: unknown, req: { service: string; body: Uint8Array }) {
-      const { person, deviceId } = at as { person: unknown; deviceId: string };
-      const body = JSON.parse(dec.decode(req.body)) as Record<string, unknown>;
-      requests.push({ person, deviceId, body });
-      return enc.encode(JSON.stringify(await reply(body)));
-    },
-  };
-  const conversations = {
-    async appendExternal(a: { orgId: string; conversationId: string; events: ExternalEvent[] }) {
-      mirrored.push({ kind: "append", ...a });
-    },
-    async setExternalState(a: { orgId: string; conversationId: string; state: string }) {
-      mirrored.push({ kind: "state", ...a });
-    },
-    streamExternalText(a: {
-      orgId: string;
-      conversationId: string;
-      messageId: string;
-      text: string;
-    }) {
-      mirrored.push({ kind: "text", ...a });
-    },
-  };
-  return {
-    devices,
-    ensured,
-    requests,
-    mirrored,
-    logs,
-    log,
-    deviceAccess,
-    conversations,
-    failEnsure: (e: unknown) => {
-      ensureError = e;
-    },
-    answer: (fn: typeof reply) => {
-      reply = fn;
-    },
-  };
-}
-
-const person = (): DevicePersonHandle => Object.freeze({ kind: "device-person" as const });
+import {
+  BOX,
+  detection,
+  enc,
+  fakeCtx,
+  MAC,
+  ME,
+  MemStore,
+  ORG,
+  OTHER,
+  person,
+  SPEC,
+} from "./fixtures/mem.js";
 
 const call = (p = person()): ConversationTargetCall => ({
   orgId: ORG,
@@ -223,19 +28,6 @@ const call = (p = person()): ConversationTargetCall => ({
   person: p,
   config: {},
   signal: new AbortController().signal,
-});
-
-const detection = (kind: AgentKind, over: Partial<AgentDetection> = {}): AgentDetection => ({
-  kind,
-  installed: true,
-  version: "2.0.0",
-  minVersion: "1.0",
-  outdated: false,
-  loggedIn: true,
-  models: [{ id: `${kind}-big`, label: `${kind} big` }],
-  efforts: ["low", "high"],
-  modes: [{ id: "default", label: "Default" }],
-  ...over,
 });
 
 let store: MemStore;
@@ -356,6 +148,15 @@ describe("targets", () => {
     now += 9 * 60_000;
     await target().targets(call());
     expect(c.requests.map((r) => r.body.op)).toEqual(["detect", "detect", "usage"]);
+  });
+
+  it("lists an agent as not ready while an outside-sandbox ceiling holds the device back", async () => {
+    add("claude");
+    await store.saveDetect({ orgId: ORG, accountId: ME }, MAC, [detection("claude")], 60_000);
+    (c.devices[0] as PersonalDeviceView).outsideSandbox = false;
+    expect((await target().targets(call()))[0]?.devices[0]?.ready).toBe(false);
+    (c.devices[0] as PersonalDeviceView).outsideSandbox = true;
+    expect((await target().targets(call()))[0]?.devices[0]?.ready).toBe(true);
   });
 
   it("lists an agent pending on consent as not ready and keeps the step, ready once allowed", async () => {

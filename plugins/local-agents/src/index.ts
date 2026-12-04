@@ -1,5 +1,7 @@
 import { CONVERSATION_TARGET_EXTENSION_POINT, defineExtension } from "@capybara-hq/plugin-sdk";
 import { createMirror } from "./mirror.js";
+import { registerPage } from "./page.js";
+import { PAGE } from "./page-types.js";
 import { SERVICE, serviceSpecLoader } from "./service.js";
 import { pgStore } from "./store.js";
 import { createTarget } from "./target.js";
@@ -17,19 +19,33 @@ export default defineExtension({
   sdk: "^0.1.0-rc.100",
   // the literal: the plugin check reads it to allow ctx.conversations for a target provider
   provides: ["conversation-target@1"],
+  ui: [
+    {
+      id: PAGE,
+      title: { zh: "本地智能体", en: "Local agents" },
+      slot: "org.page",
+      kind: "component",
+      frame: "page",
+      nav: "primary",
+    },
+  ],
   permissions: {
+    client: true,
+    ui: { components: [PAGE] },
     deviceAccess: { services: [SERVICE], hostServices: [SERVICE] },
   },
   migrations: "../migrations",
   setup(ctx) {
     const store = pgStore(ctx.db);
+    const spec = serviceSpecLoader();
+    registerPage(ctx, store, spec);
     ctx.provide(
       CONVERSATION_TARGET_EXTENSION_POINT,
       createTarget({
         store,
         deviceAccess: ctx.deviceAccess,
         conversations: ctx.conversations,
-        spec: serviceSpecLoader(),
+        spec,
         log: ctx.log,
       }),
     );

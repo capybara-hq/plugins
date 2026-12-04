@@ -1,0 +1,100 @@
+// The contract between the local agents page's server half (page.ts: `ctx.ui.query` and
+// `ctx.ui.action`) and its client (client/). Types only: the client imports nothing else of the
+// server.
+
+import type { AgentKind } from "../daemon/protocol.js";
+
+/** The `org.page` component id (manifest `ui` and `permissions.ui.components`). */
+export const PAGE = "agents";
+
+/** The queries of the page. */
+export const QUERY_DEVICES = "devices";
+export const QUERY_USAGE = "usage";
+
+/** The actions of the page. */
+export const ACTION_ADD = "add";
+export const ACTION_REMOVE = "remove";
+export const ACTION_SET_DEFAULTS = "setDefaults";
+export const ACTION_REFRESH_USAGE = "refreshUsage";
+
+export interface Text {
+  zh: string;
+  en: string;
+}
+
+/** What the person must do next, as a sentence and (when there is one) the command to run. */
+export interface Step {
+  text: Text;
+  command?: string;
+}
+
+export interface ChoiceView {
+  id: string;
+  label: string;
+}
+
+export interface AgentDefaultsView {
+  model?: string;
+  effort?: string;
+  mode?: string;
+}
+
+/**
+ * One agent on one device. `ready`: added and usable; `pending`: added, waiting for `step`
+ * (it turns ready by itself once the step is done); `not_added`: not added yet; `unknown`:
+ * added, the device has not reported yet.
+ */
+export interface AgentView {
+  kind: AgentKind;
+  label: string;
+  status: "ready" | "pending" | "not_added" | "unknown";
+  /** The version the device reported, when the agent is installed. */
+  version?: string;
+  /** Whether detect found the agent on the device (not added agents show it), null: not known. */
+  found: boolean | null;
+  step?: Step;
+  defaults: AgentDefaultsView;
+  models: ChoiceView[];
+  efforts: string[];
+  /** The permission modes; `noPrompts` marks the one that asks no permissions. */
+  modes: (ChoiceView & { noPrompts: boolean })[];
+}
+
+export interface DeviceView {
+  deviceId: string;
+  name: string;
+  online: boolean;
+  /** A step that holds back every agent of the device (consent missing, outside the sandbox). */
+  step?: Step;
+  agents: AgentView[];
+}
+
+export interface DevicesResult {
+  devices: DeviceView[];
+  /** A background probe was asked: the result is newer in a few seconds. */
+  refreshing: boolean;
+}
+
+export interface UsageWindowView {
+  id: string;
+  label: string;
+  leftPercent: number;
+  resetsAt: string | null;
+}
+
+/** An added agent's usage: windows, or `unsupported` with the reason. */
+export interface UsageView {
+  deviceId: string;
+  kind: AgentKind;
+  windows?: UsageWindowView[];
+  plan?: string;
+  /** The login email: shown only on this page. */
+  account?: string;
+  unsupported?: string;
+  fetchedAt: string;
+}
+
+export interface UsageResult {
+  usage: UsageView[];
+  refreshing: boolean;
+}

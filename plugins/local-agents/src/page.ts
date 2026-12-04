@@ -1,0 +1,547 @@
+// The local agents page (`org.page` component "agents"): the server half. Queries read the
+// caches the daemon's device events fill (store, mirror.ts) and ask for background refreshes;
+// actions add, remove and configure the person's agents per personal device. Everything is
+// scoped to the acting person: the org and account come from the kernel's call args, the device
+// calls go through the kernel's person handle (`{ person, deviceId }`), and a device that is not
+// one of the person's personal devices is refused before anything is asked of it.
+
+import type {
+  DeviceAccessCtx,
+  DeviceServiceSpec,
+  ExtensionContext,
+  JsonValue,
+  Logger,
+  PersonalDeviceView,
+  UiActionResult,
+  UiOrgActionArgs,
+  UiOrgQueryArgs,
+} from "@capybara-hq/plugin-sdk";
+import type { AgentDetection, AgentKind, UsageReport } from "../daemon/protocol.js";
+import { daemonRequest, refusalOf } from "./device-link.js";
+import { DETECT_FRESH_MS, parseDetections, parseUsageReport, usageHint } from "./mirror.js";
+import {
+  ACTION_ADD,
+  ACTION_REFRESH_USAGE,
+  ACTION_REMOVE,
+  ACTION_SET_DEFAULTS,
+  type AgentView,
+  type DevicesResult,
+  type DeviceView,
+  PAGE,
+  QUERY_DEVICES,
+  QUERY_USAGE,
+  type Step,
+  type Text,
+  type UsageResult,
+  type UsageView,
+} from "./page-types.js";
+import { createRefresher } from "./refresh.js";
+import { SERVICE } from "./service.js";
+import type { AgentDefaults, Blocked, Owner, Store } from "./store.js";
+import { AGENT_TARGETS, isKind, labelOf } from "./target.js";
+
+/** The daemon's answer to a probe the person waits for (agy's usage takes 4–8 s). */
+const PROBE_TIMEOUT_MS = 30_000;
+
+/** The command that gives the extension its consent to use the device's `agents` service. */
+export const ALLOW_COMMAND = `capybara-device services allow local-agents.${SERVICE}`;
+
+const text = (zh: string, en: string): Text => ({ zh, en });
+
+const STEP_ALLOW: Step = {
+  text: text(
+    "在这台电脑上运行下面的命令，允许本地智能体使用它。",
+    "Run this command on the device to allow local agents to use it.",
+  ),
+  command: ALLOW_COMMAND,
+};
+
+const STEP_OUTSIDE_SANDBOX: Step = {
+  text: text(
+    "平台或组织不允许这台设备在沙箱外运行。请联系管理员放开，之后会自动就绪。",
+    "The platform or your organization does not allow this device to run outside the sandbox. Ask an admin to allow it; the agents turn ready by themselves afterwards.",
+  ),
+};
+
+const OFFLINE: Text = text(
+  "设备已离线，请先让它连接上线，再添加。",
+  "The device is offline. Connect it, then add the agent.",
+);
+
+const NOT_YOUR_DEVICE: Text = text(
+  "这不是你的个人设备。",
+  "This is not one of your personal devices.",
+);
+
+const UNREACHABLE: Text = text(
+  "暂时连不上这台设备，请稍后再试。",
+  "The device could not be reached. Try again in a moment.",
+);
+
+const INSTALL: Record<AgentKind, Step> = {
+  claude: {
+    text: text(
+      "这台电脑上没有找到 Claude Code。安装后再添加：",
+      "Claude Code was not found on this device. Install it, then add it again:",
+    ),
+    command: "npm install -g @anthropic-ai/claude-code",
+  },
+  codex: {
+    text: text(
+      "这台电脑上没有找到 Codex。安装后再添加：",
+      "Codex was not found on this device. Install it, then add it again:",
+    ),
+    command: "npm install -g @openai/codex",
+  },
+  agy: {
+    text: text(
+      "这台电脑上没有找到 Antigravity（agy）。请安装它，并确认 agy 在终端的 PATH 中，然后再添加。",
+      "Antigravity (agy) was not found on this device. Install it and make sure agy is on the terminal's PATH, then add it again.",
+    ),
+  },
+};
+
+const LOGIN_COMMAND: Record<AgentKind, string> = {
+  claude: "claude",
+  codex: "codex login",
+  agy: "agy",
+};
+
+const UPGRADE_COMMAND: Partial<Record<AgentKind, string>> = {
+  claude: "claude update",
+  codex: "npm install -g @openai/codex@latest",
+};
+
+/** What must be fixed on the device before the agent can run, from its detect result. */
+export function fixFor(kind: AgentKind, d: AgentDetection): Step | undefined {
+  const label = labelOf(kind);
+  if (!d.installed) return INSTALL[kind];
+  if (d.outdated) {
+    const upgrade = UPGRADE_COMMAND[kind];
+    return {
+      text: text(
+        `${label} ${d.version ?? ""} 低于最低版本 ${d.minVersion}，请升级后再试。`.replace(
+          "  ",
+          " ",
+        ),
+        `${label} ${d.version ?? ""} is older than the minimum ${d.minVersion}. Upgrade it, then try again.`.replace(
+          "  ",
+          " ",
+        ),
+      ),
+      ...(upgrade !== undefined && { command: upgrade }),
+    };
+  }
+  if (d.loggedIn === false) {
+    const command = LOGIN_COMMAND[kind];
+    return {
+      text: text(
+        `${label} 还没有登录。在终端运行 \`${command}\` 登录后再试。`,
+        `${label} is not logged in. Run \`${command}\` in a terminal to log in, then try again.`,
+      ),
+      command,
+    };
+  }
+  return undefined;
+}
+
+export interface PageDeps {
+  store: Store;
+  deviceAccess: Pick<DeviceAccessCtx, "personalDevices" | "ensureHostService" | "hostRequest">;
+  spec: () => Promise<DeviceServiceSpec>;
+  log: Logger;
+  now?: () => Date;
+}
+
+/** The step a refusal of the device link turns into (consent, or the outside-sandbox ceiling). */
+function stepOfBlocked(b: Blocked): Step {
+  return b.code === "host_consent_missing" ? STEP_ALLOW : STEP_OUTSIDE_SANDBOX;
+}
+
+/** A refusal that holds the agents back until the person acts (the add is kept as pending). */
+const isPending = (code: string) => code === "host_consent_missing" || code === "host_gate_closed";
+
+/** An action refused with the fix: the host shows the toast, and nothing is invalidated. */
+const refuse = (t: Text): UiActionResult => ({ toast: t });
+const stepText = (s: Step): Text => ({
+  zh: s.command === undefined ? s.text.zh : `${s.text.zh} ${s.command}`,
+  en: s.command === undefined ? s.text.en : `${s.text.en} ${s.command}`,
+});
+const DONE: UiActionResult = { invalidate: [QUERY_DEVICES, QUERY_USAGE] };
+
+const record = (x: unknown): x is Record<string, unknown> =>
+  typeof x === "object" && x !== null && !Array.isArray(x);
+
+/** The string fields of an action payload; undefined when the payload is not an object. */
+function fields(payload: unknown): Record<string, unknown> | undefined {
+  return record(payload) ? payload : undefined;
+}
+
+export function createPage(deps: PageDeps) {
+  const { store, deviceAccess, log } = deps;
+  const now = deps.now ?? (() => new Date());
+  const request = daemonRequest(deviceAccess);
+  const refresher = createRefresher({ store, deviceAccess, spec: deps.spec, log, now });
+
+  const ownerOf = (a: { orgId: string; accountId: string }): Owner => ({
+    orgId: a.orgId,
+    accountId: a.accountId,
+  });
+
+  /** Everything a query reads, after asking for the probes that are due. */
+  async function load(a: UiOrgQueryArgs) {
+    const owner = ownerOf(a);
+    const [devices, added] = await Promise.all([
+      deviceAccess.personalDevices(owner),
+      store.addedAgents(owner),
+    ]);
+    const ids = devices.map((d) => d.deviceId);
+    const [states0, usage] = await Promise.all([
+      store.deviceStates(owner, ids),
+      store.usage(owner, ids),
+    ]);
+    let asked = false;
+    const blockedBy = new Map<string, Blocked | null>();
+    await Promise.all(
+      devices.map(async (d) => {
+        const kinds = added.filter((x) => x.deviceId === d.deviceId).map((x) => x.kind);
+        const r = await refresher.refreshIfDue(
+          a,
+          d,
+          states0.find((s) => s.deviceId === d.deviceId),
+          kinds,
+          usage,
+        );
+        blockedBy.set(d.deviceId, r.blocked);
+        asked ||= r.asked;
+      }),
+    );
+    return { owner, devices, added, states: states0, usage, blockedBy, asked };
+  }
+
+  function agentView(
+    kind: AgentKind,
+    device: PersonalDeviceView,
+    added: { defaults: AgentDefaults } | undefined,
+    detect: AgentDetection | undefined,
+    blocked: Blocked | null,
+  ): AgentView {
+    const modes = (detect?.modes ?? []).map((m, i, all) => ({
+      id: m.id,
+      label: m.label,
+      noPrompts: i === all.length - 1 && all.length > 1,
+    }));
+    const view: AgentView = {
+      kind,
+      label: labelOf(kind),
+      status: "not_added",
+      found: detect === undefined ? null : detect.installed,
+      defaults: added?.defaults ?? {},
+      models: detect?.models ?? [],
+      efforts: detect?.efforts ?? [],
+      modes,
+    };
+    if (detect?.version !== undefined) view.version = detect.version;
+    if (added === undefined) return view;
+    if (blocked !== null) return { ...view, status: "pending", step: stepOfBlocked(blocked) };
+    if (device.outsideSandbox === false)
+      return { ...view, status: "pending", step: STEP_OUTSIDE_SANDBOX };
+    if (detect === undefined) return { ...view, status: "unknown" };
+    const fix = fixFor(kind, detect);
+    if (fix !== undefined) return { ...view, status: "pending", step: fix };
+    return { ...view, status: detect.loggedIn === true ? "ready" : "unknown" };
+  }
+
+  async function devicesQuery(a: UiOrgQueryArgs): Promise<DevicesResult> {
+    const { devices, added, states, blockedBy, asked } = await load(a);
+    const out: DeviceView[] = devices.map((d) => {
+      const state = states.find((s) => s.deviceId === d.deviceId);
+      const blocked = blockedBy.get(d.deviceId) ?? null;
+      const mine = added.filter((x) => x.deviceId === d.deviceId);
+      // an offline device shows one message; what was added there stays removable
+      const kinds = d.online ? AGENT_TARGETS.map((t) => t.kind) : mine.map((x) => x.kind);
+      const view: DeviceView = {
+        deviceId: d.deviceId,
+        name: d.name,
+        online: d.online,
+        agents: kinds.map((kind) =>
+          agentView(
+            kind,
+            d,
+            mine.find((x) => x.kind === kind),
+            d.online ? state?.detect?.find((x) => x.kind === kind) : undefined,
+            d.online ? blocked : null,
+          ),
+        ),
+      };
+      if (d.online && blocked !== null) view.step = stepOfBlocked(blocked);
+      else if (d.online && d.outsideSandbox === false) view.step = STEP_OUTSIDE_SANDBOX;
+      return view;
+    });
+    return { devices: out, refreshing: asked };
+  }
+
+  async function usageQuery(a: UiOrgQueryArgs): Promise<UsageResult> {
+    const { devices, added, usage, asked } = await load(a);
+    const online = new Set(devices.filter((d) => d.online).map((d) => d.deviceId));
+    const out: UsageView[] = [];
+    for (const x of added) {
+      if (!online.has(x.deviceId)) continue;
+      const row = usage.find((u) => u.deviceId === x.deviceId && u.kind === x.kind);
+      if (row === undefined) continue;
+      const base = { deviceId: x.deviceId, kind: x.kind, fetchedAt: row.fetchedAt.toISOString() };
+      if ("unsupported" in row.report) out.push({ ...base, unsupported: row.report.reason });
+      else
+        out.push({
+          ...base,
+          windows: row.report.windows.map((w) => ({
+            id: w.id,
+            label: w.label,
+            leftPercent: Math.max(0, Math.min(100, Math.round(100 - w.usedPercent))),
+            resetsAt: w.resetsAt,
+          })),
+          ...(row.report.plan !== undefined && { plan: row.report.plan }),
+          ...(row.report.account !== undefined && { account: row.report.account }),
+        });
+    }
+    return { usage: out, refreshing: asked };
+  }
+
+  // ---- actions ----
+
+  /** The person's device, or undefined when it is not one of their personal devices. */
+  const deviceOf = async (a: UiOrgActionArgs, deviceId: string) =>
+    (await deviceAccess.personalDevices(ownerOf(a))).find((d) => d.deviceId === deviceId);
+
+  /** Asks the daemon for its detect result now and keeps it as the device's cache. */
+  async function detectNow(
+    a: UiOrgActionArgs,
+    deviceId: string,
+  ): Promise<AgentDetection[] | string> {
+    const reply = await request({ person: a.person, deviceId }, { op: "detect" }, PROBE_TIMEOUT_MS);
+    if (!reply.ok) return reply.error;
+    const agents = "agents" in reply ? parseDetections(reply.agents) : null;
+    if (agents === null) return "The device sent no detect result.";
+    await store.saveDetect(ownerOf(a), deviceId, agents, DETECT_FRESH_MS);
+    return agents;
+  }
+
+  async function add(
+    a: UiOrgActionArgs,
+    deviceId: string,
+    kind: AgentKind,
+  ): Promise<UiActionResult> {
+    const owner = ownerOf(a);
+    const device = await deviceOf(a, deviceId);
+    if (device === undefined) return refuse(NOT_YOUR_DEVICE);
+    if ((await store.addedAgent(owner, deviceId, kind)) !== undefined) return DONE;
+    if (!device.online) return refuse(OFFLINE);
+    // a ceiling nobody on this page can lift: kept as pending until it goes
+    if (device.outsideSandbox === false) {
+      await store.addAgent(owner, deviceId, kind);
+      return DONE;
+    }
+    const scope = { person: a.person, deviceId };
+    try {
+      await deviceAccess.ensureHostService(scope, await deps.spec());
+      await store.saveBlocked(owner, deviceId, null);
+    } catch (e) {
+      const refused = refusalOf(e);
+      if (refused !== null && isPending(refused.code)) {
+        // consent or the host gate: added as pending with the step; ready once resolved
+        await store.saveBlocked(owner, deviceId, refused);
+        await store.addAgent(owner, deviceId, kind);
+        return DONE;
+      }
+      if (refused !== null) return refuse(NOT_YOUR_DEVICE);
+      log.warn("local-agents: the device's service did not start for an add", {
+        orgId: a.orgId,
+        deviceId,
+        err: e instanceof Error ? e.message : String(e),
+      });
+      return refuse(UNREACHABLE);
+    }
+    let detected: AgentDetection[] | string;
+    try {
+      detected = await detectNow(a, deviceId);
+    } catch (e) {
+      log.warn("local-agents: detect failed for an add", {
+        orgId: a.orgId,
+        deviceId,
+        err: e instanceof Error ? e.message : String(e),
+      });
+      return refuse(UNREACHABLE);
+    }
+    if (typeof detected === "string") return refuse(text(`设备返回：${detected}`, detected));
+    const d = detected.find((x) => x.kind === kind);
+    if (d === undefined) return refuse(INSTALL[kind].text);
+    const fix = fixFor(kind, d);
+    if (fix !== undefined) return refuse(stepText(fix));
+    await store.addAgent(owner, deviceId, kind);
+    return DONE;
+  }
+
+  async function setDefaults(
+    a: UiOrgActionArgs,
+    deviceId: string,
+    kind: AgentKind,
+    p: Record<string, unknown>,
+  ): Promise<UiActionResult> {
+    const owner = ownerOf(a);
+    if ((await store.addedAgent(owner, deviceId, kind)) === undefined)
+      return refuse(text("先添加这个智能体。", "Add this agent first."));
+    const state = (await store.deviceStates(owner, [deviceId]))[0];
+    const d = state?.detect?.find((x) => x.kind === kind);
+    if (d === undefined)
+      return refuse(
+        text(
+          "设备还没有上报这个智能体的选项，请稍后再试。",
+          "The device has not reported this agent's options yet. Try again in a moment.",
+        ),
+      );
+    const allowed = {
+      model: d.models.map((m) => m.id),
+      effort: d.efforts,
+      mode: d.modes.map((m) => m.id),
+    };
+    const defaults: AgentDefaults = {};
+    for (const key of ["model", "effort", "mode"] as const) {
+      const v = p[key];
+      if (v === undefined || v === null || v === "") continue;
+      if (typeof v !== "string" || !allowed[key].includes(v))
+        return refuse(
+          text(
+            "这个选项不在设备报告的范围内，请刷新页面后重试。",
+            `That ${key} is not one the device offers. Reload the page and try again.`,
+          ),
+        );
+      defaults[key] = v;
+    }
+    await store.setDefaults(owner, deviceId, kind, defaults);
+    return DONE;
+  }
+
+  /** Refreshes detect and the usage of the device's added agents now (the buttons always do). */
+  async function refreshDevice(a: UiOrgActionArgs, device: PersonalDeviceView): Promise<void> {
+    const owner = ownerOf(a);
+    const scope = { person: a.person, deviceId: device.deviceId };
+    try {
+      await deviceAccess.ensureHostService(scope, await deps.spec());
+      await store.saveBlocked(owner, device.deviceId, null);
+    } catch (e) {
+      const refused = refusalOf(e);
+      if (refused !== null) {
+        await store.saveBlocked(owner, device.deviceId, refused);
+        return;
+      }
+      throw e;
+    }
+    const kinds = (await store.addedAgents(owner))
+      .filter((x) => x.deviceId === device.deviceId)
+      .map((x) => x.kind);
+    await Promise.all([
+      detectNow(a, device.deviceId),
+      ...kinds.map(async (kind) => {
+        const reply = await request(scope, { op: "usage", kind }, PROBE_TIMEOUT_MS);
+        if (!reply.ok) {
+          log.warn("local-agents: the device refused a usage probe", {
+            orgId: a.orgId,
+            deviceId: device.deviceId,
+            kind,
+            error: reply.error,
+          });
+          return;
+        }
+        const report: UsageReport = ("usage" in reply ? parseUsageReport(reply.usage) : null) ?? {
+          unsupported: true,
+          reason: "The device sent no usage report.",
+        };
+        await store.saveUsage(owner, device.deviceId, kind, report, usageHint(report));
+      }),
+    ]);
+  }
+
+  async function refreshUsage(a: UiOrgActionArgs, deviceId: unknown): Promise<UiActionResult> {
+    const devices = await deviceAccess.personalDevices(ownerOf(a));
+    const targets =
+      typeof deviceId === "string" ? devices.filter((d) => d.deviceId === deviceId) : devices;
+    if (typeof deviceId === "string" && targets.length === 0) return refuse(NOT_YOUR_DEVICE);
+    const online = targets.filter((d) => d.online);
+    if (typeof deviceId === "string" && online.length === 0)
+      return refuse(
+        text(
+          "设备已离线，连接上线后才能刷新用量。",
+          "The device is offline. Connect it to refresh usage.",
+        ),
+      );
+    const results = await Promise.allSettled(online.map((d) => refreshDevice(a, d)));
+    for (const r of results)
+      if (r.status === "rejected")
+        log.warn("local-agents: a usage refresh failed", {
+          orgId: a.orgId,
+          err: r.reason instanceof Error ? r.reason.message : String(r.reason),
+        });
+    return DONE;
+  }
+
+  return {
+    query(a: UiOrgQueryArgs): Promise<JsonValue> {
+      switch (a.query) {
+        case QUERY_DEVICES:
+          return devicesQuery(a) as unknown as Promise<JsonValue>;
+        case QUERY_USAGE:
+          return usageQuery(a) as unknown as Promise<JsonValue>;
+        default:
+          throw new Error(`local-agents: unknown query ${a.query}`);
+      }
+    },
+
+    async action(a: UiOrgActionArgs): Promise<UiActionResult> {
+      const p = fields(a.payload);
+      const malformed = refuse(
+        text(
+          "无法完成这个操作，请刷新页面后重试。",
+          "This could not be done. Reload the page and try again.",
+        ),
+      );
+      if (a.actionId === ACTION_REFRESH_USAGE) return refreshUsage(a, p?.deviceId);
+      if (
+        p === undefined ||
+        typeof p.deviceId !== "string" ||
+        p.deviceId === "" ||
+        typeof p.kind !== "string" ||
+        !isKind(p.kind)
+      )
+        return malformed;
+      const { deviceId, kind } = p as { deviceId: string; kind: AgentKind };
+      switch (a.actionId) {
+        case ACTION_ADD:
+          return add(a, deviceId, kind);
+        case ACTION_REMOVE:
+          await store.removeAgent(ownerOf(a), deviceId, kind);
+          return DONE;
+        case ACTION_SET_DEFAULTS:
+          return setDefaults(a, deviceId, kind, p);
+        default:
+          throw new Error(`local-agents: unknown action ${a.actionId}`);
+      }
+    },
+  };
+}
+
+/** Registers the page's `ctx.ui.query` and `ctx.ui.action` handlers (in `setup`). */
+export function registerPage(
+  ctx: ExtensionContext,
+  store: Store,
+  spec: () => Promise<DeviceServiceSpec>,
+): void {
+  const page = createPage({ store, deviceAccess: ctx.deviceAccess, spec, log: ctx.log });
+  ctx.ui.query(PAGE, async (args) => {
+    if (args.scope === "platform") throw new Error("local-agents: the page is org-scoped");
+    return page.query(args);
+  });
+  ctx.ui.action(PAGE, async (args) => {
+    if (args.scope === "platform") throw new Error("local-agents: the page is org-scoped");
+    return page.action(args);
+  });
+}

@@ -16,7 +16,6 @@ import type {
   ConversationTargetCall,
   ConversationTargetInfo,
   DeviceAccessCtx,
-  DevicePersonScope,
   DeviceServiceSpec,
   LocalizedName,
   Logger,
@@ -24,30 +23,20 @@ import type {
   TargetDeviceOptions,
   TargetOption,
 } from "@capybara-hq/plugin-sdk";
-import type { AgentDetection, AgentKind, AgentReply, AgentRequest } from "../daemon/protocol.js";
-import { SERVICE } from "./service.js";
+import type { AgentDetection, AgentKind, AgentReply } from "../daemon/protocol.js";
+import { daemonRequest, refusalOf, SHORT_TIMEOUT_MS } from "./device-link.js";
+import { createRefresher } from "./refresh.js";
 import type {
   AddedAgent,
   Blocked,
   ConversationOptions,
   ConversationRow,
   DeviceState,
-  Owner,
   Store,
-  UsageRow,
 } from "./store.js";
-
-/** A usage report older than this is refreshed in the background by a passive read. */
-export const USAGE_REFRESH_MS = 10 * 60_000;
-/** How long one asked-for detect may run before another replica or call asks again. */
-const DETECT_CLAIM_GUARD_MS = 30_000;
-/** How long one asked-for usage probe may run before it is asked again (agy takes 4–8 s). */
-const USAGE_CLAIM_GUARD_MS = 60_000;
 
 /** The daemon's answer to a start, send or answer: the agent runs once it returns. */
 const TURN_TIMEOUT_MS = 60_000;
-/** A stop, a delete or a background probe's acknowledgement. */
-const SHORT_TIMEOUT_MS = 15_000;
 
 export const OFFLINE_TEXT = "The device is offline.";
 
@@ -59,33 +48,10 @@ export const AGENT_TARGETS: readonly { kind: AgentKind; label: LocalizedName }[]
   { kind: "agy", label: { zh: "Antigravity", en: "Antigravity" } },
 ];
 
-const labelOf = (kind: AgentKind): string =>
+export const labelOf = (kind: AgentKind): string =>
   AGENT_TARGETS.find((t) => t.kind === kind)?.label.en ?? kind;
 
-const isKind = (x: string): x is AgentKind => AGENT_TARGETS.some((t) => t.kind === x);
-
-/**
- * Refusals of `ctx.deviceAccess` a retry cannot fix (by name and code, so a second SDK copy's
- * error matches): the person must act first. Anything else (the machine did not answer) is thrown
- * for the kernel to retry.
- */
-// capybara:allow-module-state read-only list of refusal codes, never written
-const REFUSALS: readonly string[] = [
-  "host_consent_missing",
-  "host_gate_closed",
-  "not_personal_device",
-  "capability_missing",
-  "no_device",
-  "host_not_declared",
-];
-
-function refusalOf(e: unknown): Blocked | null {
-  if (typeof e !== "object" || e === null) return null;
-  const { name, code, message } = e as { name?: unknown; code?: unknown; message?: unknown };
-  if (name !== "DeviceAccessError" || typeof code !== "string" || !REFUSALS.includes(code))
-    return null;
-  return { code, message: typeof message === "string" ? message : code };
-}
+export const isKind = (x: string): x is AgentKind => AGENT_TARGETS.some((t) => t.kind === x);
 
 const isNotRunning = (e: unknown): boolean =>
   typeof e === "object" &&
@@ -103,16 +69,13 @@ export interface TargetDeps {
   now?: () => Date;
 }
 
-const ENC = new TextEncoder();
-const DEC = new TextDecoder();
-
 const option = (o: { id: string; label: string }): TargetOption => ({
   id: o.id,
   label: { zh: o.label, en: o.label },
 });
 
 /** Whether the agent is ready on an online, reachable device, from its detect result. */
-function readiness(d: AgentDetection | undefined): boolean | null {
+export function readiness(d: AgentDetection | undefined): boolean | null {
   if (d === undefined) return null;
   if (!d.installed || d.outdated || d.loggedIn === false) return false;
   return d.loggedIn === true ? true : null;
@@ -122,32 +85,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
   const { store, deviceAccess, conversations, log } = deps;
   const now = deps.now ?? (() => new Date());
 
-  const request = async (
-    at: DevicePersonScope,
-    body: AgentRequest,
-    timeoutMs: number,
-    ifRunning = false,
-  ): Promise<AgentReply> => {
-    const raw = await deviceAccess.hostRequest(at, {
-      service: SERVICE,
-      body: ENC.encode(JSON.stringify(body)),
-      timeoutMs,
-      ...(ifRunning && { ifRunning: true }),
-    });
-    let reply: unknown;
-    try {
-      reply = JSON.parse(DEC.decode(raw));
-    } catch {
-      throw new Error("The local agents service sent an answer that is not JSON.");
-    }
-    if (
-      typeof reply !== "object" ||
-      reply === null ||
-      typeof (reply as AgentReply).ok !== "boolean"
-    )
-      throw new Error("The local agents service sent an answer without ok.");
-    return reply as AgentReply;
-  };
+  const request = daemonRequest(deviceAccess);
 
   /** The person's device, or undefined when it is not one of their personal devices. */
   const deviceOf = async (a: ConversationTargetCall, deviceId: string) =>
@@ -261,78 +199,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
 
   // ---- targets ----
 
-  /**
-   * Asks the device's daemon for the probes that are due (each claimed across replicas), after
-   * making sure its service runs; returns why the service cannot be reached, as now known.
-   */
-  const refreshIfDue = async (
-    a: ConversationTargetCall,
-    device: PersonalDeviceView,
-    state: DeviceState | undefined,
-    kinds: AgentKind[],
-    usage: UsageRow[],
-  ): Promise<Blocked | null> => {
-    const owner: Owner = { orgId: a.orgId, accountId: a.accountId };
-    const blocked = state?.blocked ?? null;
-    if (!device.online) return blocked;
-    const at = now().getTime();
-    const detectDue =
-      state?.detectExpiresAt == null || state.detectExpiresAt.getTime() <= at || blocked !== null;
-    const usageDue = kinds.filter((k) => {
-      const u = usage.find((r) => r.deviceId === device.deviceId && r.kind === k);
-      return u === undefined || at - u.fetchedAt.getTime() > USAGE_REFRESH_MS;
-    });
-    const asks: AgentRequest[] = [];
-    if (
-      detectDue &&
-      (await store.claimRefresh(owner, device.deviceId, "detect", DETECT_CLAIM_GUARD_MS))
-    )
-      asks.push({ op: "detect", background: true });
-    for (const kind of usageDue)
-      if (await store.claimRefresh(owner, device.deviceId, `usage-${kind}`, USAGE_CLAIM_GUARD_MS))
-        asks.push({ op: "usage", kind, background: true });
-    if (asks.length === 0) return blocked;
-
-    const scope = { person: a.person, deviceId: device.deviceId };
-    try {
-      await deviceAccess.ensureHostService(scope, await deps.spec());
-    } catch (e) {
-      const refused = refusalOf(e);
-      if (refused === null) {
-        log.warn("local-agents: the device's service did not start", {
-          orgId: a.orgId,
-          deviceId: device.deviceId,
-          err: e instanceof Error ? e.message : String(e),
-        });
-        return blocked;
-      }
-      if (blocked?.code !== refused.code || blocked.message !== refused.message)
-        await store.saveBlocked(owner, device.deviceId, refused);
-      return refused;
-    }
-    if (blocked !== null) await store.saveBlocked(owner, device.deviceId, null);
-    await Promise.all(
-      asks.map((ask) =>
-        request(scope, ask, SHORT_TIMEOUT_MS).then(
-          (r) => {
-            if (!r.ok)
-              log.warn("local-agents: a background probe was refused", {
-                orgId: a.orgId,
-                deviceId: device.deviceId,
-                error: r.error,
-              });
-          },
-          (e: unknown) =>
-            log.warn("local-agents: a background probe was not asked", {
-              orgId: a.orgId,
-              deviceId: device.deviceId,
-              err: e instanceof Error ? e.message : String(e),
-            }),
-        ),
-      ),
-    );
-    return null;
-  };
+  const refresher = createRefresher({ store, deviceAccess, spec: deps.spec, log, now });
 
   const deviceOptions = (
     added: AddedAgent,
@@ -341,7 +208,12 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     blocked: Blocked | null,
   ): TargetDeviceOptions => {
     const d = state?.detect?.find((x) => x.kind === added.kind);
-    const ready = !device.online ? null : blocked !== null ? false : readiness(d);
+    // an outside-sandbox ceiling the person cannot lift keeps the agent from running
+    const ready = !device.online
+      ? null
+      : blocked !== null || device.outsideSandbox === false
+        ? false
+        : readiness(d);
     return {
       deviceId: device.deviceId,
       ready,
@@ -374,7 +246,15 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
           const state = states.find((s) => s.deviceId === id);
           blockedBy.set(
             id,
-            await refreshIfDue(a, devices.get(id) as PersonalDeviceView, state, kinds, usage),
+            (
+              await refresher.refreshIfDue(
+                a,
+                devices.get(id) as PersonalDeviceView,
+                state,
+                kinds,
+                usage,
+              )
+            ).blocked,
           );
         }),
       );

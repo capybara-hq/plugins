@@ -77,6 +77,16 @@ export interface Owner {
 export interface Store {
   addedAgents(o: Owner): Promise<AddedAgent[]>;
   addedAgent(o: Owner, deviceId: string, kind: AgentKind): Promise<AddedAgent | undefined>;
+  /** Adds the agent on the device (a no-op when it is there); the defaults of a new row are empty. */
+  addAgent(o: Owner, deviceId: string, kind: AgentKind): Promise<void>;
+  removeAgent(o: Owner, deviceId: string, kind: AgentKind): Promise<void>;
+  /** Replaces the defaults of an added agent; false when it is not added. */
+  setDefaults(
+    o: Owner,
+    deviceId: string,
+    kind: AgentKind,
+    defaults: AgentDefaults,
+  ): Promise<boolean>;
   deviceStates(o: Owner, deviceIds: string[]): Promise<DeviceState[]>;
   usage(o: Owner, deviceIds: string[]): Promise<UsageRow[]>;
   /**
@@ -173,6 +183,37 @@ export function pgStore(db: Kysely<any>): Store {
         .where("kind", "=", kind)
         .executeTakeFirst();
       return r === undefined ? undefined : { deviceId, kind, defaults: defaultsOf(r.defaults) };
+    },
+
+    async addAgent(o, deviceId, kind) {
+      await db
+        .insertInto("added_agents")
+        .values({ org_id: o.orgId, account_id: o.accountId, device_id: deviceId, kind })
+        .onConflict((oc) => oc.columns(["org_id", "account_id", "device_id", "kind"]).doNothing())
+        .execute();
+    },
+
+    async removeAgent(o, deviceId, kind) {
+      await db
+        .deleteFrom("added_agents")
+        .where("org_id", "=", o.orgId)
+        .where("account_id", "=", o.accountId)
+        .where("device_id", "=", deviceId)
+        .where("kind", "=", kind)
+        .execute();
+    },
+
+    async setDefaults(o, deviceId, kind, defaults) {
+      const r = await db
+        .updateTable("added_agents")
+        .set({ defaults: json(defaults) })
+        .where("org_id", "=", o.orgId)
+        .where("account_id", "=", o.accountId)
+        .where("device_id", "=", deviceId)
+        .where("kind", "=", kind)
+        .returning("kind")
+        .execute();
+      return r.length > 0;
     },
 
     async deviceStates(o, deviceIds) {
