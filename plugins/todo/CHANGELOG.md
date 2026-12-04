@@ -1,5 +1,13 @@
 # @capybara-hq/plugin-todo
 
+## 0.1.0-rc.19
+
+### Patch Changes
+
+- e5b0187: Record the authenticated organization on current todo lists and install their dark row
+  security policy. Existing lists remain readable through their authorized conversation
+  during the rollout.
+
 ## 0.1.0-rc.18
 
 ### Patch Changes
