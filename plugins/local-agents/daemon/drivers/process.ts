@@ -95,8 +95,8 @@ export function treePids(pid: number): number[] {
 const descendants = new Map<ChildProcessWithoutNullStreams, Set<number>>();
 /** How often the descendants of the running processes are recorded (one `ps` for all). */
 export const TRACK_EVERY_MS = 1000;
-/** The first record after a spawn comes sooner: a short probe may start a child and exit. */
-const FIRST_TRACK_MS = 150;
+/** The first records after a spawn come sooner: a short probe may start a child and exit. */
+const EARLY_TRACK_MS = [50, 150, 300, 600];
 let tracker: NodeJS.Timeout | undefined;
 let recording: Promise<void> | undefined;
 
@@ -129,7 +129,10 @@ function track(child: ChildProcessWithoutNullStreams): void {
     }, TRACK_EVERY_MS);
     tracker.unref();
   }
-  setTimeout(() => void recordTrees(), FIRST_TRACK_MS).unref();
+  for (const ms of EARLY_TRACK_MS)
+    setTimeout(() => {
+      if (!exited(child)) void recordTrees();
+    }, ms).unref();
 }
 
 /**

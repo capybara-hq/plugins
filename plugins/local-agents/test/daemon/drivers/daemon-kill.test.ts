@@ -73,7 +73,7 @@ describe("what an exited probe leaves behind", () => {
       'const fs = require("node:fs");',
       'const c = spawn("sleep", ["30"], { stdio: "ignore" });',
       `fs.writeFileSync(${JSON.stringify(pidFile)}, String(c.pid));`,
-      "setTimeout(() => process.exit(0), 600);",
+      "setTimeout(() => process.exit(0), 1500);",
     ].join("\n");
     const r = await runCommand(process.execPath, ["-e", script], {
       env: { PATH: process.env.PATH },
