@@ -5,6 +5,7 @@
 //   `output:<n>`   a tool activity whose detail is `<n>` characters
 //   `ask ...`      a permission request; the turn ends when it is answered
 //   `fail ...`     the turn fails
+//   `stream:<n>:<ms>` `<n>` partial texts, one every `<ms>` ms, then the whole message
 // Any other text is answered with `echo: <text>`.
 
 import type {
@@ -122,17 +123,27 @@ export class FakeDriver implements Driver {
   }
 
   async send(text: string, interrupt: boolean): Promise<void> {
-    if (interrupt) this.pendingAnswer?.("interrupted");
+    if (interrupt) {
+      const pending = this.pendingAnswer;
+      this.pendingAnswer = undefined;
+      pending?.("interrupted");
+    }
     void this.runTurn(text);
   }
 
-  async answer(requestId: string, optionId: string): Promise<void> {
+  async answer(requestId: string, optionId: string): Promise<boolean> {
     void requestId;
-    this.pendingAnswer?.(optionId);
+    const pending = this.pendingAnswer;
+    if (pending === undefined) return false;
+    this.pendingAnswer = undefined;
+    pending(optionId);
+    return true;
   }
 
   async stop(): Promise<void> {
-    this.pendingAnswer?.("stopped");
+    const pending = this.pendingAnswer;
+    this.pendingAnswer = undefined;
+    pending?.("stopped");
   }
 
   async resume(sessionId: string, opts: DriverSessionOptions): Promise<boolean> {
@@ -193,6 +204,15 @@ export class FakeDriver implements Driver {
         messageId: `${id}-m`,
         text: `answered: ${picked}`,
       });
+    } else if (/^stream:\d+:\d+/.test(text)) {
+      const [, n, every] = /^stream:(\d+):(\d+)/.exec(text) as RegExpExecArray;
+      let so = "";
+      for (let i = 0; i < Number(n); i++) {
+        so += `c${i} `;
+        this.sink({ type: "delta", messageId: `${id}-m`, text: so });
+        await new Promise((r) => setTimeout(r, Number(every)));
+      }
+      this.sink({ type: "message", messageId: `${id}-m`, text: so });
     } else if (text.startsWith("fail")) {
       this.sink({ type: "turn", state: "failed", error: "The fake agent failed." });
       return;

@@ -223,13 +223,88 @@ export function batchEvents(events: ExternalEvent[]): ExternalEvent[][] {
   return batches;
 }
 
-/** The delta bodies of a partial text: the text cut into pieces that fit one frame each. */
-export function deltaBodies(conversationId: string, messageId: string, text: string): EventBody[] {
-  const id = safeId(messageId, 128);
-  return splitText(text, 16 * 1024).map((piece) => ({
+/** UTF-8 bytes of partial text one live frame carries at most (its head; the rest comes whole). */
+export const DELTA_MAX_BYTES = 16 * 1024;
+
+/** The live body of a partial text: the message's text so far, its head when it is long. */
+export function deltaBody(conversationId: string, messageId: string, text: string): EventBody {
+  return {
     conversationId,
-    delta: { messageId: id, text: piece },
-  }));
+    delta: { messageId: safeId(messageId, 128), text: headBytes(text, DELTA_MAX_BYTES) },
+  };
+}
+
+/** The least time between two live frames of one message. */
+export const DELTA_INTERVAL_MS = 300;
+
+/**
+ * Coalesces a message's partial text: the first goes out at once, later ones at most once per
+ * {@link DELTA_INTERVAL_MS} per message, and only the latest text is sent (each carries the text so
+ * far, so a skipped one loses nothing). What still waits is dropped once the message is complete
+ * or the conversation's turn is over: the whole text arrives durably then, and a late partial
+ * text would show older text after it.
+ */
+export class DeltaCoalescer {
+  private readonly open = new Map<
+    string,
+    {
+      conversationId: string;
+      messageId: string;
+      text: string;
+      sentAt: number;
+      timer: NodeJS.Timeout | undefined;
+    }
+  >();
+
+  constructor(
+    private readonly send: (body: EventBody) => void,
+    private readonly intervalMs = DELTA_INTERVAL_MS,
+  ) {}
+
+  private static key(conversationId: string, messageId: string): string {
+    return `${conversationId}\u0000${messageId}`;
+  }
+
+  offer(conversationId: string, messageId: string, text: string): void {
+    const key = DeltaCoalescer.key(conversationId, messageId);
+    let m = this.open.get(key);
+    if (m === undefined) {
+      m = { conversationId, messageId, text, sentAt: Number.NEGATIVE_INFINITY, timer: undefined };
+      this.open.set(key, m);
+    }
+    m.text = text;
+    if (m.timer !== undefined) return;
+    const wait = m.sentAt + this.intervalMs - Date.now();
+    if (wait <= 0) {
+      this.flush(key);
+      return;
+    }
+    m.timer = setTimeout(() => this.flush(key), wait);
+    m.timer.unref();
+  }
+
+  private flush(key: string): void {
+    const m = this.open.get(key);
+    if (m === undefined) return;
+    m.timer = undefined;
+    m.sentAt = Date.now();
+    this.send(deltaBody(m.conversationId, m.messageId, m.text));
+  }
+
+  /** Forgets the message (or, without one, every message of the conversation). */
+  drop(conversationId: string, messageId?: string): void {
+    for (const [key, m] of this.open) {
+      if (m.conversationId !== conversationId) continue;
+      if (messageId !== undefined && m.messageId !== messageId) continue;
+      clearTimeout(m.timer);
+      this.open.delete(key);
+    }
+  }
+
+  close(): void {
+    for (const m of this.open.values()) clearTimeout(m.timer);
+    this.open.clear();
+  }
 }
 
 export interface EventEmitterOptions {
@@ -253,6 +328,13 @@ export interface EventEmitterOptions {
 /** Bodies kept for delivery at most; the oldest go first when the device stays away. */
 export const OUTBOX_MAX = 10_000;
 
+/**
+ * Live frames (partial text) per second the whole daemon sends at most, across conversations:
+ * every frame the device relays is stored on its way, so live text must stay a trickle beside
+ * the durable events.
+ */
+export const LIVE_FRAMES_PER_SECOND = 6;
+
 /** Delivered lines kept in the outbox file before it is rewritten without them. */
 const COMPACT_AFTER = 1000;
 
@@ -273,8 +355,10 @@ interface Entry {
  * resends only what follows it (at most the one frame whose cursor write was lost). The file is
  * rewritten without delivered lines once it holds a thousand of them, and the queue is capped.
  *
- * Partial text (deltas) is a live hint: sent at once when the connection is up and nothing is
- * queued, otherwise dropped, and never written to the outbox.
+ * Partial text (deltas, {@link emitLive}) is a live hint, best effort: never written to the
+ * outbox, sent only when the connection is up, no durable body is queued or being queued, the
+ * socket is not backed up, and the daemon-wide budget ({@link LIVE_FRAMES_PER_SECOND}) has room;
+ * otherwise dropped. So it never delays, reorders or crowds out a durable body.
  */
 export class EventEmitter {
   private socket: Socket | undefined;
@@ -291,6 +375,13 @@ export class EventEmitter {
   private delivering = false;
   private closed = false;
   private wake: (() => void) | undefined;
+  /** Durable bodies emitted and not yet in `pending` (their outbox write is under way). */
+  private appending = 0;
+  /** The live budget: frames left in the current second, and when that second began. */
+  private liveLeft = LIVE_FRAMES_PER_SECOND;
+  private liveWindow = 0;
+  /** Live frames sent and dropped (tests and logs). */
+  readonly live = { sent: 0, dropped: 0 };
 
   constructor(private readonly opts: EventEmitterOptions) {}
 
@@ -393,23 +484,56 @@ export class EventEmitter {
   emit(body: EventBody): Promise<void> {
     if (this.opts.socketPath === undefined || this.closed) return Promise.resolve();
     if ("delta" in body) {
-      const sock = this.socket;
-      if (sock !== undefined && !sock.destroyed && this.pending.length === 0)
-        sock.write(frame(++this.seq, body));
+      this.emitLive(body);
       return Promise.resolve();
     }
     const n = this.nextN++;
     const entry: Entry = { n, body: { ...body, id: n, epoch: this.epoch } as EventBody };
+    this.appending += 1;
     const step = this.writes.then(async () => {
-      await appendFile(this.opts.outboxFile, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
-      this.fileLines += 1;
-      this.pending.push(entry);
+      try {
+        await appendFile(this.opts.outboxFile, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+        this.fileLines += 1;
+        this.pending.push(entry);
+      } finally {
+        this.appending -= 1;
+      }
       this.enforceCap();
       this.compactIfNeeded();
       this.kick();
     });
     this.writes = step.catch((e: unknown) => this.opts.log?.(`event outbox: ${String(e)}`));
     return step.catch(() => undefined);
+  }
+
+  /**
+   * Sends a live body (partial text) now, or drops it: never queued, never written to disk, and
+   * only while nothing durable waits (see the class comment). True when it was written.
+   */
+  emitLive(body: EventBody): boolean {
+    const sock = this.socket;
+    const now = Date.now();
+    if (now - this.liveWindow >= 1000) {
+      this.liveWindow = now;
+      this.liveLeft = LIVE_FRAMES_PER_SECOND;
+    }
+    if (
+      this.opts.socketPath === undefined ||
+      this.closed ||
+      sock === undefined ||
+      sock.destroyed ||
+      sock.writableNeedDrain ||
+      this.pending.length > 0 ||
+      this.appending > 0 ||
+      this.liveLeft <= 0
+    ) {
+      this.live.dropped += 1;
+      return false;
+    }
+    this.liveLeft -= 1;
+    this.live.sent += 1;
+    sock.write(frame(++this.seq, body));
+    return true;
   }
 
   /** The events of `conversationId` as bodies within the limits. */

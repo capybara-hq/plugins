@@ -145,13 +145,14 @@ export class AgyDriver extends BaseDriver {
     this.message = undefined;
   }
 
-  async answer(requestId: string, optionId: string): Promise<void> {
+  async answer(requestId: string, optionId: string): Promise<boolean> {
     const r = this.requests.get(requestId);
-    if (r === undefined) return; // answered already, or its turn is over
+    if (r === undefined) return false; // answered already, or its turn is over
     const agentOption = r.options.get(optionId);
     if (agentOption === undefined) throw new Error(`Unknown option "${optionId}".`);
     this.requests.delete(requestId);
     r.peer.respond(r.rpcId, { outcome: { outcome: "selected", optionId: agentOption } });
+    return true;
   }
 
   private async launch(): Promise<JsonRpcPeer> {

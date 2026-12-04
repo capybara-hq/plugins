@@ -2,7 +2,11 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { EventEmitter, type EventEmitterOptions } from "../../daemon/events.js";
+import {
+  EventEmitter,
+  type EventEmitterOptions,
+  LIVE_FRAMES_PER_SECOND,
+} from "../../daemon/events.js";
 import { removeDir, startEventSink } from "./helpers.js";
 
 const dirs: string[] = [];
@@ -172,6 +176,43 @@ describe("event outbox", () => {
     expect(sink2.bodies.some((x) => x.delta !== undefined)).toBe(false);
     await b.close();
     await sink2.close();
+  });
+
+  it("live frames go out only while nothing durable waits, within the daemon-wide budget", async () => {
+    const d = dir();
+    const sink = await startEventSink(d);
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    let hold = false;
+    const e = emitter(d, sink.socketPath, {
+      beforeWrite: async () => {
+        if (hold) await held;
+      },
+    });
+    await e.init();
+    await e.emit(st("l1"));
+    await sink.next((b) => b.conversationId === "l1");
+    const live = (n: number) => ({
+      conversationId: "l1",
+      delta: { messageId: "m", text: `t${n}` },
+    });
+    // a durable body is on its way: live text waits for nothing and is dropped
+    hold = true;
+    const queued = e.emit(st("l2"));
+    await queued;
+    expect(e.emitLive(live(0))).toBe(false);
+    hold = false;
+    release();
+    await sink.next((b) => b.conversationId === "l2");
+    // a burst: only the budget's worth goes out
+    let sent = 0;
+    for (let i = 1; i <= LIVE_FRAMES_PER_SECOND * 3; i++) if (e.emitLive(live(i))) sent += 1;
+    expect(sent).toBeLessThanOrEqual(LIVE_FRAMES_PER_SECOND);
+    expect(sent).toBeGreaterThan(0);
+    await e.close();
+    await sink.close();
   });
 
   it("the cap applies when the outbox is reloaded, and the file shrinks", async () => {

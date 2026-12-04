@@ -3,7 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { FakeRegistry } from "../../daemon/fake-driver.js";
-import { RESTART_INTERRUPTED_MESSAGE, RESUME_FAILED_MESSAGE } from "../../daemon/sessions.js";
+import {
+  REQUEST_CLOSED_MESSAGE,
+  RESTART_INTERRUPTED_MESSAGE,
+  RESUME_FAILED_MESSAGE,
+} from "../../daemon/sessions.js";
 import { rawRequest, removeDir, startTestDaemon, type TestDaemon, turnEnded } from "./helpers.js";
 
 const stateDir = mkdtempSync(join(tmpdir(), "cla-restart-"));
@@ -80,7 +84,8 @@ describe("restart", () => {
     });
     await d.stop(); // the turn never ended: the process went away with it
 
-    d = await boot(new FakeRegistry());
+    const after = new FakeRegistry();
+    d = await boot(after);
     const failed = await d.events.next((b) =>
       (b.events ?? []).some((e) => e.type === "external_turn"),
     );
@@ -91,6 +96,19 @@ describe("restart", () => {
     });
     await d.events.next(turnEnded("r2"));
     expect(await rawRequest(d.socketPath, '{"capybara":"roll-check"}')).toEqual({ busy: false });
+    // a request of the interrupted turn died with its process: an answer is refused, and no
+    // agent is started just to take it
+    const states = d.events.bodies.filter((b) => b.state !== undefined).length;
+    expect(
+      await rawRequest(d.socketPath, {
+        op: "answer",
+        conversationId: "r2",
+        requestId: "r2-t1-r",
+        optionId: "allow",
+      }),
+    ).toEqual({ ok: false, error: REQUEST_CLOSED_MESSAGE, code: "request_closed" });
+    expect(after.drivers).toHaveLength(0);
+    expect(d.events.bodies.filter((b) => b.state !== undefined)).toHaveLength(states);
     // the daemon still writes its outbox: it stops before its state directory goes
     await d.stop();
     current = undefined;

@@ -209,7 +209,7 @@ export abstract class BaseDriver implements Driver {
     throw new Error(`${AGENT_LABELS[this.kind]} was stopped while it started.`);
   }
 
-  abstract answer(requestId: string, optionId: string): Promise<void>;
+  abstract answer(requestId: string, optionId: string): Promise<boolean>;
 
   /** Starts the agent process when there is none, then sends `text` as a new turn. */
   protected abstract beginTurn(text: string): Promise<void>;

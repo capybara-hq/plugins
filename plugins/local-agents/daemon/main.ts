@@ -20,7 +20,13 @@ import {
   type DeviceReportBody,
   isAgentKind,
 } from "./protocol.js";
-import { isReported, MAX_CONVERSATION_ID, SessionManager, SessionStore } from "./sessions.js";
+import {
+  isReported,
+  isRequestClosed,
+  MAX_CONVERSATION_ID,
+  SessionManager,
+  SessionStore,
+} from "./sessions.js";
 
 export interface DaemonOptions {
   /** The unix socket to listen on (`CAPYBARA_SERVICE_SOCKET`). */
@@ -46,10 +52,11 @@ export interface Daemon {
 const ENC = new TextEncoder();
 const DEC = new TextDecoder();
 
-const fail = (error: string, wasReported = false): AgentReply => ({
+const fail = (error: string, wasReported = false, closed = false): AgentReply => ({
   ok: false,
   error,
   ...(wasReported && { reported: true as const }),
+  ...(closed && { code: "request_closed" as const }),
 });
 
 const str = (x: unknown): x is string => typeof x === "string" && x !== "";
@@ -209,6 +216,9 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
         }
         if (kind !== "request" || handled) continue;
         handled = true;
+        // the kernel's conversation-deleted notice: sent to sandbox services; a host service gets
+        // none (the plugin's `delete` request removes a session), so this only keeps the daemon
+        // correct if one ever comes
         const deleted = parseConversationDeleted(raw);
         if (deleted !== null) {
           sessions
@@ -229,7 +239,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
           typeof req === "string"
             ? Promise.resolve(fail(req))
             : handle(req).catch((e: unknown) =>
-                fail(e instanceof Error ? e.message : String(e), isReported(e)),
+                fail(e instanceof Error ? e.message : String(e), isReported(e), isRequestClosed(e)),
               );
         void reply.then((r) => {
           write(sock, r);

@@ -150,9 +150,9 @@ export class ClaudeDriver extends BaseDriver {
     this.tools.clear();
   }
 
-  async answer(requestId: string, optionId: string): Promise<void> {
+  async answer(requestId: string, optionId: string): Promise<boolean> {
     const r = this.requests.get(requestId);
-    if (r === undefined) return; // answered already, or its turn is over
+    if (r === undefined) return false; // answered already, or its turn is over
     let response: Json;
     if (optionId === "allow") response = { behavior: "allow", updatedInput: r.input };
     else if (optionId === "allow-session")
@@ -172,6 +172,7 @@ export class ClaudeDriver extends BaseDriver {
       type: "control_response",
       response: { subtype: "success", request_id: r.controlId, response },
     });
+    return true;
   }
 
   private write(body: Json): void {

@@ -1,4 +1,4 @@
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   EXTERNAL_EVENT_ID_RE,
@@ -7,8 +7,10 @@ import {
   parseExternalEvents,
 } from "@capybara-hq/plugin-sdk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { DELTA_INTERVAL_MS } from "../../daemon/events.js";
 import { FakeRegistry } from "../../daemon/fake-driver.js";
 import type { AgentReply } from "../../daemon/protocol.js";
+import { REQUEST_CLOSED_MESSAGE } from "../../daemon/sessions.js";
 import {
   type Body,
   eventTypes,
@@ -251,5 +253,120 @@ describe("daemon", () => {
     expect(await rawRequest(d.socketPath, { op: "start" })).toMatchObject({ ok: false });
     expect(await rawRequest(d.socketPath, { op: "nope" })).toMatchObject({ ok: false });
     expect(await rawRequest(d.socketPath, "not json")).toMatchObject({ ok: false });
+  });
+});
+
+describe("daemon: live text, stale answers and lost replies", () => {
+  const requestOf = (conversationId: string) =>
+    d.events.bodies
+      .flatMap((b) => (b.conversationId === conversationId ? (b.events ?? []) : []))
+      .filter((e) => e.type === "external_request")
+      .at(-1)?.payload.requestId as string;
+  const statesOf = (conversationId: string) =>
+    d.events.bodies
+      .filter((b) => b.conversationId === conversationId && b.state !== undefined)
+      .map((b) => b.state);
+
+  it("a 1000-chunk stream sends a bounded number of live frames and persists none", async () => {
+    const began = Date.now();
+    expect(await start("c-stream", "stream:1000:1")).toEqual({ ok: true });
+    await d.events.next(turnEnded("c-stream"));
+    const elapsed = Date.now() - began;
+    const deltas = d.events.bodies.filter(
+      (b) => b.conversationId === "c-stream" && b.delta !== undefined,
+    );
+    // at most one per interval of the message (plus the first), never one per chunk
+    expect(deltas.length).toBeGreaterThan(0);
+    expect(deltas.length).toBeLessThanOrEqual(Math.ceil(elapsed / DELTA_INTERVAL_MS) + 1);
+    expect(deltas.length).toBeLessThan(50);
+    // each carries the text so far, and none comes after the whole message
+    const last = d.events.bodies.findLastIndex(
+      (b) => b.conversationId === "c-stream" && b.delta !== undefined,
+    );
+    const message = d.events.bodies.findIndex(
+      (b) =>
+        b.conversationId === "c-stream" &&
+        (b.events ?? []).some((e) => e.type === "external_message"),
+    );
+    expect(last).toBeLessThan(message);
+    expect(eventTypes(d.events, "c-stream").slice(-2)).toEqual([
+      "external_message",
+      "external_turn",
+    ]);
+    // nothing of the partial text reached the durable outbox
+    const outbox = readFileSync(join(d.stateDir, "outbox.jsonl"), "utf8");
+    expect(outbox).not.toContain('"delta"');
+  });
+
+  it("an answer after a stop is refused as closed and leaves the state idle", async () => {
+    await start("c-stale", "ask first");
+    await d.events.next((b) => b.conversationId === "c-stale" && b.state === "waiting");
+    const requestId = requestOf("c-stale");
+    expect(await rawRequest(d.socketPath, { op: "stop", conversationId: "c-stale" })).toEqual({
+      ok: true,
+    });
+    await d.events.next(turnEnded("c-stale"));
+    const before = statesOf("c-stale");
+    expect(
+      await rawRequest(d.socketPath, {
+        op: "answer",
+        conversationId: "c-stale",
+        requestId,
+        optionId: "allow",
+      }),
+    ).toEqual({ ok: false, error: REQUEST_CLOSED_MESSAGE, code: "request_closed" });
+    // a later message still goes through, and the stale answer wrote no state
+    expect(await send("c-stale", "after", "c-stale-m2")).toEqual({ ok: true });
+    await d.events.next(
+      (b) =>
+        b.conversationId === "c-stale" &&
+        (b.events ?? []).some((e) => e.payload.text === "echo: after"),
+    );
+    const after = statesOf("c-stale").slice(before.length);
+    expect(after[0]).toBe("running");
+    expect(before.at(-1)).toBe("idle");
+  });
+
+  it("an answer to a request that was answered already is refused as closed", async () => {
+    await start("c-twice", "ask twice");
+    await d.events.next((b) => b.conversationId === "c-twice" && b.state === "waiting");
+    const requestId = requestOf("c-twice");
+    const answer = () =>
+      rawRequest(d.socketPath, {
+        op: "answer",
+        conversationId: "c-twice",
+        requestId,
+        optionId: "allow",
+      });
+    expect(await answer()).toEqual({ ok: true });
+    await d.events.next(turnEnded("c-twice"));
+    expect(await answer()).toMatchObject({ ok: false, code: "request_closed" });
+  });
+
+  it("a start whose reply was lost is taken as the next message by a later start", async () => {
+    expect(await start("c-lost", "first")).toEqual({ ok: true });
+    await d.events.next(turnEnded("c-lost"));
+    // the plugin never learned the start was taken: it starts again with the next message
+    const again = await rawRequest(d.socketPath, {
+      op: "start",
+      conversationId: "c-lost",
+      kind: "claude",
+      cwd: "/work/p",
+      text: "second",
+      messageId: "c-lost-m2",
+    });
+    expect(again).toEqual({ ok: true });
+    await d.events.next(
+      (b) =>
+        b.conversationId === "c-lost" &&
+        (b.events ?? []).some((e) => e.payload.text === "echo: second"),
+    );
+    expect(registry.drivers.at(-1)?.sent).toEqual(["first", "second"]);
+  });
+
+  it("deleting a conversation that has no session is no error", async () => {
+    expect(await rawRequest(d.socketPath, { op: "delete", conversationId: "c-none" })).toEqual({
+      ok: true,
+    });
   });
 });

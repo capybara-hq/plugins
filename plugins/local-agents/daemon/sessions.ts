@@ -7,7 +7,7 @@ import { appendFile, mkdir, readdir, readFile, rename, rm, writeFile } from "nod
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExternalConversationState, ExternalEvent } from "@capybara-hq/plugin-sdk";
-import { deltaBodies, type EventEmitter, toExternalEvents } from "./events.js";
+import { DeltaCoalescer, type EventEmitter, toExternalEvents } from "./events.js";
 import type { AgentKind, AgentRegistry, AgentRequest, Driver, DriverEvent } from "./protocol.js";
 
 /** The longest conversation id a session is kept for (it names a directory). */
@@ -22,6 +22,8 @@ export const NOT_FOUND_MESSAGE =
   "This conversation has no session on this device (it was deleted or never started).";
 export const RESUME_FAILED_MESSAGE =
   "The agent could not pick its session up again after a restart. Start a new conversation.";
+export const REQUEST_CLOSED_MESSAGE =
+  "The agent no longer waits for this answer: its turn was stopped, interrupted or ended before the answer arrived.";
 
 export interface SessionMeta {
   conversationId: string;
@@ -52,6 +54,17 @@ export function reported(e: unknown): Error {
 /** Whether {@link reported} marked `e`. */
 export const isReported = (e: unknown): boolean =>
   e instanceof Error && (e as { reported?: boolean }).reported === true;
+
+/** An answer to a request no agent holds any more: refused, and nothing changed. */
+export function requestClosed(): Error {
+  const err = new Error(REQUEST_CLOSED_MESSAGE);
+  (err as { code?: string }).code = "request_closed";
+  return err;
+}
+
+/** Whether `e` is a {@link requestClosed} refusal. */
+export const isRequestClosed = (e: unknown): boolean =>
+  e instanceof Error && (e as { code?: unknown }).code === "request_closed";
 
 /** The sessions on disk: `<state>/sessions/<conversation>/{meta.json,events.jsonl}`. */
 export class SessionStore {
@@ -148,6 +161,8 @@ export class SessionManager {
   private readonly registry: AgentRegistry;
   private readonly home: string;
   private readonly log: (message: string) => void;
+  /** Partial text, coalesced and sent live (never through the durable outbox). */
+  private readonly deltas: DeltaCoalescer;
 
   constructor(opts: SessionManagerOptions) {
     this.store = opts.store;
@@ -155,6 +170,9 @@ export class SessionManager {
     this.registry = opts.registry;
     this.home = opts.home ?? homedir();
     this.log = opts.log ?? (() => undefined);
+    this.deltas = new DeltaCoalescer((body) => {
+      this.emitter.emitLive(body);
+    });
   }
 
   /** Set when the daemon exits: nothing more is written. */
@@ -166,6 +184,7 @@ export class SessionManager {
    */
   async close(): Promise<void> {
     this.closed = true;
+    this.deltas.close();
     const lives = [...this.live.values()];
     await Promise.all(
       lives.map((l) =>
@@ -226,7 +245,15 @@ export class SessionManager {
     if (existing !== undefined) {
       // the id is recorded only once the driver accepted the start: a retry after success is a no-op
       if (existing.handled.includes(req.messageId)) return;
-      throw new Error("This conversation already started; send a message instead.");
+      // an earlier start was taken but its caller never learned it (the reply was lost): this
+      // start carries the conversation's next message
+      return this.send({
+        op: "send",
+        conversationId: req.conversationId,
+        text: req.text,
+        messageId: req.messageId,
+        interrupt: false,
+      });
     }
     const meta: SessionMeta = {
       conversationId: req.conversationId,
@@ -294,11 +321,23 @@ export class SessionManager {
     });
   }
 
+  /**
+   * Passes the person's answer to the agent that asked. A request lives only in its running agent
+   * process: a session that is not running here (stopped, restarted) holds none, so it is never
+   * resumed for an answer. An answer no agent waits for is refused ({@link requestClosed}) and
+   * changes nothing; the state goes back to `running` only when the agent took the answer.
+   */
   private async answer(req: Extract<AgentRequest, { op: "answer" }>): Promise<void> {
-    const live = await this.ensure(req.conversationId);
+    const live = this.live.get(req.conversationId);
+    if (live === undefined) {
+      if ((await this.store.read(req.conversationId)) === undefined)
+        throw new Error(NOT_FOUND_MESSAGE);
+      throw requestClosed();
+    }
     await this.exclusive(live, async () => {
+      if (live.deleted) throw requestClosed();
+      if (!(await live.driver.answer(req.requestId, req.optionId))) throw requestClosed();
       await this.emitState(live.meta.conversationId, "running");
-      await live.driver.answer(req.requestId, req.optionId);
     });
   }
 
@@ -309,6 +348,7 @@ export class SessionManager {
       return; // stored but not running: nothing to stop
     }
     await live.driver.stop();
+    this.deltas.drop(conversationId);
     await this.exclusive(live, async () => {
       if (!live.meta.running) return;
       // a stopped driver reports nothing more: the turns are over once it is stopped
@@ -317,7 +357,9 @@ export class SessionManager {
     });
   }
 
+  /** Ends the session and removes its directory; a session that is not there is no error. */
   private async delete(conversationId: string): Promise<void> {
+    this.deltas.drop(conversationId);
     const live = this.live.get(conversationId);
     if (live !== undefined) {
       live.deleted = true;
@@ -386,16 +428,20 @@ export class SessionManager {
   }
 
   private onDriverEvent(live: Live, e: DriverEvent): void {
+    if (e.type === "delta") {
+      // live text, best effort: coalesced and never queued behind (or ahead of) durable events
+      if (!live.deleted && !this.closed)
+        this.deltas.offer(live.meta.conversationId, e.messageId, e.text);
+      return;
+    }
+    // the whole text goes out durably now: what still waits of its partial text is stale
+    if (e.type === "message") this.deltas.drop(live.meta.conversationId, e.messageId);
     void this.exclusive(live, async () => {
       if (live.deleted || this.closed) return;
       switch (e.type) {
         case "session":
           live.meta.driverSessionId = e.sessionId;
           await this.store.write(live.meta);
-          return;
-        case "delta":
-          for (const body of deltaBodies(live.meta.conversationId, e.messageId, e.text))
-            await this.emitter.emit(body);
           return;
         case "turn":
           await this.endTurn(live, e);
@@ -411,6 +457,7 @@ export class SessionManager {
   }
 
   private async endTurn(live: Live, e: Extract<DriverEvent, { type: "turn" }>): Promise<void> {
+    this.deltas.drop(live.meta.conversationId);
     await this.emitExternal(live.meta.conversationId, toExternalEvents(e));
     live.turns = Math.max(0, live.turns - 1);
     // another turn asked for meanwhile still runs

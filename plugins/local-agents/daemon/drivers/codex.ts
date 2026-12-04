@@ -359,12 +359,13 @@ export class CodexDriver extends BaseDriver {
     this.turnId = undefined;
   }
 
-  async answer(requestId: string, optionId: string): Promise<void> {
+  async answer(requestId: string, optionId: string): Promise<boolean> {
     const r = this.requests.get(requestId);
-    if (r === undefined) return; // answered already, or its turn is over
+    if (r === undefined) return false; // answered already, or its turn is over
     if (!r.results.has(optionId)) throw new Error(`Unknown option "${optionId}".`);
     this.requests.delete(requestId);
     r.peer.respond(r.rpcId, r.results.get(optionId));
+    return true;
   }
 
   /** An item's event id: the process's nonce first (item ids may repeat across processes). */

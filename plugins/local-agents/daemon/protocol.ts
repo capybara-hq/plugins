@@ -85,9 +85,11 @@ export type AgentReply =
   | { ok: true; usage: UsageReport }
   /**
    * `reported`: the daemon already emitted the failure as an `external_turn` `failed` of the
-   * conversation, so the caller must not report it a second time.
+   * conversation, so the caller must not report it a second time. `code` names a refusal the
+   * caller handles on its own: `request_closed`, an answer to a request no agent waits for any
+   * more (its turn was stopped, interrupted or ended, or the service restarted); nothing changed.
    */
-  | { ok: false; error: string; reported?: true };
+  | { ok: false; error: string; reported?: true; code?: "request_closed" };
 
 /** What a background `detect` or `usage` emits once it is done (no conversation of its own). */
 export type DeviceReportBody =
@@ -141,7 +143,11 @@ export interface Driver {
   start(opts: DriverStartOptions): Promise<void>;
   /** Queues a turn after the running one, or with `interrupt` cancels that one first. */
   send(text: string, interrupt: boolean): Promise<void>;
-  answer(requestId: string, optionId: string): Promise<void>;
+  /**
+   * Answers an open request of the running turn; false when the agent holds no such request
+   * (answered already, or its turn is over), and nothing is sent to the agent then.
+   */
+  answer(requestId: string, optionId: string): Promise<boolean>;
   /** Ends the agent process (its whole process tree); a later `send` picks the session up. */
   stop(): Promise<void>;
   /** Reattaches to a stored driver session; false when it cannot be resumed. */
