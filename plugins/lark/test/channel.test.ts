@@ -96,7 +96,9 @@ describe("plugin manifest", () => {
   it("provides channel@1 + identity-source@1 + directory@1; network permissions; region lark only", () => {
     expect(plugin.name).toBe("lark");
     expect(plugin.provides).toEqual(["channel@1", "identity-source@1", "directory@1"]);
-    expect(plugin.permissions).toEqual({
+    expect(plugin.permissions).toMatchObject({
+      kv: true,
+      fullAccess: { rawEgress: { purpose: { zh: expect.any(String), en: expect.any(String) } } },
       network: ["open.larksuite.com", "accounts.larksuite.com"],
     });
     const dep = plugin.config?.deployment;
