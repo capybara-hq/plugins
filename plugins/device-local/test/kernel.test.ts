@@ -4,6 +4,7 @@ import {
   createDb,
   createLocalAccount,
   createOrg,
+  enableOrgExtension,
   FakeDialInMachine,
   type KernelRequest,
   type KernelSchemaDb,
@@ -81,15 +82,6 @@ async function sessionCookie(name: string): Promise<string> {
   return (Array.isArray(set) ? set : [String(set)]).map((c) => c.split(";")[0]).join("; ");
 }
 
-const enable = async (req: KernelRequest, orgId: string) => {
-  const r = await req({
-    method: "PUT",
-    url: `/api/v1/orgs/${orgId}/extensions/device-local`,
-    payload: { enabled: true },
-  });
-  expect(r.statusCode, r.body).toBe(200);
-};
-
 /** An unbound program's hello body (it just signed in: no instance generation yet). */
 const unboundHello = (ownerCeiling = { ...OWNER_CEILING, outsideSandbox: true }) => ({
   mode: "os",
@@ -129,7 +121,7 @@ describe("device-local in a kernel", () => {
     owner = await login(k, "owner");
     cookie = await sessionCookie("owner");
     orgId = await createOrg(owner);
-    await enable(owner, orgId);
+    await enableOrgExtension(owner, orgId, "device-local");
   });
 
   const view = async (deviceId: string, req = owner) => {
@@ -221,7 +213,7 @@ describe("device-local in a kernel", () => {
 
   it("binds the authenticated organization on first hello with RLS enforced", async () => {
     const otherOrg = await createOrg(owner, "Sibling");
-    await enable(owner, otherOrg);
+    await enableOrgExtension(owner, otherOrg, "device-local");
     const rolePool = createDb(await testExtensionDbUrl(pgc.url, "device-local"), 1);
     const connect = (credential: string) =>
       FakeDialInMachine.connect({
@@ -619,12 +611,24 @@ it("requires an org on every connection and refuses sibling-org reads and writes
   const pool = createDb(address.toString(), 1);
   try {
     const { rows: policies } = await sql`
-      SELECT p.policyname, c.relrowsecurity, c.relforcerowsecurity
+      SELECT p.tablename, p.policyname, c.relrowsecurity, c.relforcerowsecurity
       FROM pg_catalog.pg_policies p
       JOIN pg_catalog.pg_class c ON c.oid = to_regclass(format('%I.%I', p.schemaname, p.tablename))
-      WHERE p.schemaname = 'plugin_device_local' AND p.tablename = 'connections'`.execute(raw);
+      WHERE p.schemaname = 'plugin_device_local' AND p.policyname = 'org_scope'
+      ORDER BY p.tablename`.execute(raw);
     expect(policies).toEqual([
-      { policyname: "org_scope", relrowsecurity: false, relforcerowsecurity: false },
+      {
+        tablename: "bindings",
+        policyname: "org_scope",
+        relrowsecurity: false,
+        relforcerowsecurity: false,
+      },
+      {
+        tablename: "connections",
+        policyname: "org_scope",
+        relrowsecurity: false,
+        relforcerowsecurity: false,
+      },
     ]);
     await sql`GRANT USAGE ON SCHEMA plugin_device_local TO ${sql.id(role)}`.execute(raw);
     await sql`GRANT SELECT, INSERT, UPDATE ON plugin_device_local.connections TO ${sql.id(role)}`.execute(
