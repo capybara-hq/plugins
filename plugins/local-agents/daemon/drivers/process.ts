@@ -47,16 +47,30 @@ export function findExecutable(name: string, env: Env): string | undefined {
 const running = new Set<ChildProcessWithoutNullStreams>();
 let exitHookInstalled = false;
 
-/** One `ps` listing: each process's parent. */
-type ProcessTable = Map<number, number>;
+/** One process in a `ps` listing: its parent and its start time (as `ps` prints it). */
+interface ProcessInfo {
+  ppid: number;
+  start: string;
+}
+
+/** One `ps` listing, by pid. */
+type ProcessTable = Map<number, ProcessInfo>;
+
+/**
+ * pid, ppid and start time (`lstart`, to the second) of every process. The start time tells a
+ * process from a later one that reuses its pid: a pid is only ever signalled while its start time
+ * is the one recorded when it was seen as a descendant.
+ */
+const PS_ARGS = ["-A", "-o", "pid=,ppid=,lstart="];
+/** A fixed locale and zone, so a start time prints the same in every listing. */
+const PS_ENV = { ...process.env, LC_ALL: "C", TZ: "UTC" };
 
 function parseTable(stdout: string): ProcessTable {
   const table: ProcessTable = new Map();
   for (const line of stdout.split("\n")) {
-    const [c, p] = line.trim().split(/\s+/).map(Number);
-    if (c === undefined || p === undefined || !Number.isInteger(c) || !Number.isInteger(p))
-      continue;
-    table.set(c, p);
+    const m = /^\s*(\d+)\s+(\d+)\s+(\S.*\S)\s*$/.exec(line);
+    if (m === null) continue;
+    table.set(Number(m[1]), { ppid: Number(m[2]), start: (m[3] as string).replace(/\s+/g, " ") });
   }
   return table;
 }
@@ -64,16 +78,23 @@ function parseTable(stdout: string): ProcessTable {
 /** The process table, without blocking the daemon (bounded: an empty table after 5 s). */
 function processTable(): Promise<ProcessTable> {
   return new Promise((resolve) => {
-    execFile("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8", timeout: 5000 }, (_e, out) =>
+    execFile("ps", PS_ARGS, { encoding: "utf8", timeout: 5000, env: PS_ENV }, (_e, out) =>
       resolve(parseTable(typeof out === "string" ? out : "")),
     );
   });
 }
 
+/** The process table, blocking (only for the exit hook, which cannot wait). */
+function processTableSync(): ProcessTable {
+  const r = spawnSync("ps", PS_ARGS, { encoding: "utf8", timeout: 5000, env: PS_ENV });
+  return parseTable(r.stdout ?? "");
+}
+
 /** `pid` and its descendants in `table` (parents before children). */
 function treeIn(table: ProcessTable, pid: number): number[] {
+  if (!table.has(pid)) return [];
   const children = new Map<number, number[]>();
-  for (const [c, p] of table) children.set(p, [...(children.get(p) ?? []), c]);
+  for (const [c, { ppid }] of table) children.set(ppid, [...(children.get(ppid) ?? []), c]);
   const out = [pid];
   for (let i = 0; i < out.length; i++) {
     for (const c of children.get(out[i] as number) ?? []) if (!out.includes(c)) out.push(c);
@@ -81,18 +102,31 @@ function treeIn(table: ProcessTable, pid: number): number[] {
   return out;
 }
 
+/** Processes proven to be ours: pid and the start time they had when seen as ours. */
+type Proven = Map<number, string>;
+
+/** `pid`'s tree in `table`, each with its start time (all of it proven by that one listing). */
+function provenTree(table: ProcessTable, pid: number): Proven {
+  const out: Proven = new Map();
+  for (const p of treeIn(table, pid)) out.set(p, (table.get(p) as ProcessInfo).start);
+  return out;
+}
+
 /** `pid` and its descendants, from one `ps` listing (parents before children). */
 export function treePids(pid: number): number[] {
-  const r = spawnSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8", timeout: 5000 });
-  return treeIn(parseTable(r.stdout ?? ""), pid);
+  return treeIn(processTableSync(), pid);
 }
 
 /**
- * The descendants seen of each process this daemon started (never the process itself), kept
- * until it is ended or swept: once a process exits, its children belong to launchd and only this
- * record still names them.
+ * The descendants seen of each process this daemon started (never the process itself), by pid
+ * with their start time, kept until the process is ended or swept: once a process exits, its
+ * children belong to launchd and only this record still names them. Every recording pass drops
+ * the pids that are gone (or whose start time changed), so the record names only processes seen
+ * alive as descendants at most a second ago.
  */
-const descendants = new Map<ChildProcessWithoutNullStreams, Set<number>>();
+const descendants = new Map<ChildProcessWithoutNullStreams, Proven>();
+/** The start time of each tracked process itself, once a listing showed it. */
+const leaderStarts = new Map<ChildProcessWithoutNullStreams, string>();
 /** How often the descendants of the running processes are recorded (one `ps` for all). */
 export const TRACK_EVERY_MS = 1000;
 /** The first records after a spawn come sooner: a short probe may start a child and exit. */
@@ -100,15 +134,20 @@ const EARLY_TRACK_MS = [50, 150, 300, 600];
 let tracker: NodeJS.Timeout | undefined;
 let recording: Promise<void> | undefined;
 
-/** Records the current descendants of every running tracked process. */
+/** Brings the record of every running tracked process up to date with one listing. */
 function recordTrees(): Promise<void> {
   recording ??= (async () => {
-    const live = [...descendants.entries()].filter(([c]) => c.pid !== undefined && !exited(c));
-    if (live.length === 0) return;
+    if (descendants.size === 0) return;
     const table = await processTable();
-    for (const [child, known] of live) {
-      if (exited(child)) continue;
-      for (const p of treeIn(table, child.pid as number).slice(1)) known.add(p);
+    if (table.size === 0) return; // ps failed: keep what is known, prune nothing
+    for (const [child, known] of descendants) {
+      // gone, or reused by another process since: no longer ours
+      for (const [p, start] of known) if (table.get(p)?.start !== start) known.delete(p);
+      if (child.pid === undefined || exited(child)) continue;
+      const own = table.get(child.pid)?.start;
+      if (own !== undefined && !leaderStarts.has(child)) leaderStarts.set(child, own);
+      for (const [p, start] of provenTree(table, child.pid))
+        if (p !== child.pid) known.set(p, start);
     }
   })().finally(() => {
     recording = undefined;
@@ -117,7 +156,7 @@ function recordTrees(): Promise<void> {
 }
 
 function track(child: ChildProcessWithoutNullStreams): void {
-  descendants.set(child, new Set());
+  descendants.set(child, new Map());
   if (tracker === undefined) {
     tracker = setInterval(() => {
       if (descendants.size === 0) {
@@ -136,17 +175,46 @@ function track(child: ChildProcessWithoutNullStreams): void {
 }
 
 /**
- * The recorded descendants of `child` that still run as orphans of it: alive, and their parent
- * is launchd (pid 1), `child` itself or another recorded descendant (a pid reused by an unrelated
- * process since has another parent and is left alone).
+ * The recorded descendants of `child` still running as the very processes recorded (same start
+ * time), with what they started since. Nothing else is ever named: a pid reused by an unrelated
+ * process has another start time.
  */
-function orphansIn(table: ProcessTable, child: ChildProcessWithoutNullStreams): number[] {
-  const known = descendants.get(child) ?? new Set<number>();
-  const parents = new Set<number>([1, ...(child.pid !== undefined ? [child.pid] : []), ...known]);
-  return [...known].filter((p) => {
-    const parent = table.get(p);
-    return parent !== undefined && parents.has(parent);
-  });
+function recordedIn(table: ProcessTable, child: ChildProcessWithoutNullStreams): Proven {
+  const out: Proven = new Map();
+  for (const [p, start] of descendants.get(child) ?? new Map<number, string>()) {
+    if (table.get(p)?.start !== start) continue;
+    for (const [q, s] of provenTree(table, p)) out.set(q, s);
+  }
+  return out;
+}
+
+/** Test seams: the record of a process, and a recording pass. */
+export const processRecordForTests = {
+  recorded: (child: ChildProcessWithoutNullStreams): Proven =>
+    new Map(descendants.get(child) ?? []),
+  record: (child: ChildProcessWithoutNullStreams, pid: number, start: string): void => {
+    descendants.get(child)?.set(pid, start);
+  },
+  recordNow: (): Promise<void> => recordTrees(),
+  startOf: async (pid: number): Promise<string | undefined> =>
+    (await processTable()).get(pid)?.start,
+  exitHook: (): void => killRecordedSync(),
+};
+
+/**
+ * The exit hook's kill, synchronous: every live agent's tree and every recorded descendant that
+ * is still the process recorded, SIGKILL (proven by one listing).
+ */
+function killRecordedSync(): void {
+  const table = processTableSync();
+  const pids = new Set<number>();
+  for (const child of running) {
+    if (child.pid === undefined || exited(child)) continue;
+    for (const p of treeIn(table, child.pid)) pids.add(p);
+  }
+  for (const child of descendants.keys())
+    for (const p of recordedIn(table, child).keys()) pids.add(p);
+  signal([...pids], "SIGKILL");
 }
 
 const signal = (pids: number[], sig: NodeJS.Signals): void => {
@@ -177,11 +245,7 @@ export function spawnAgent(
   if (!exitHookInstalled) {
     exitHookInstalled = true;
     // the daemon going away takes every agent process tree with it
-    process.on("exit", () => {
-      for (const child of running)
-        if (child.pid !== undefined) signal(treePids(child.pid), "SIGKILL");
-      for (const known of descendants.values()) signal([...known], "SIGKILL");
-    });
+    process.on("exit", () => killRecordedSync());
   }
   const child = spawn(file, args, {
     cwd: opts.cwd,
@@ -223,32 +287,40 @@ export function spawned(child: ChildProcessWithoutNullStreams): Promise<void> {
 const exited = (child: ChildProcessWithoutNullStreams): boolean =>
   child.exitCode !== null || child.signalCode !== null;
 
-/** Signals `pids` SIGTERM, then SIGKILL after `graceMs` to what is left (and what it started). */
-async function endPids(pids: number[], graceMs: number): Promise<void> {
-  if (pids.length === 0) return;
-  signal(pids, "SIGTERM");
+/**
+ * Signals the proven processes SIGTERM, then SIGKILL after `graceMs` to those still running as
+ * the same processes (start time checked again) and what they started meanwhile.
+ */
+async function endPids(pids: Proven, graceMs: number): Promise<void> {
+  if (pids.size === 0) return;
+  signal([...pids.keys()], "SIGTERM");
   const deadline = Date.now() + graceMs;
-  while (Date.now() < deadline && pids.some(pidAlive)) await new Promise((r) => setTimeout(r, 25));
-  const left = pids.filter(pidAlive);
-  if (left.length === 0) return;
+  while (Date.now() < deadline && [...pids.keys()].some(pidAlive))
+    await new Promise((r) => setTimeout(r, 25));
+  if (![...pids.keys()].some(pidAlive)) return;
   const table = await processTable();
-  signal([...new Set([...left, ...left.flatMap((p) => treeIn(table, p))])], "SIGKILL");
+  const left = new Set<number>();
+  for (const [p, start] of pids)
+    if (table.get(p)?.start === start) for (const q of treeIn(table, p)) left.add(q);
+  signal([...left], "SIGKILL");
 }
 
 /** Ends what an exited process left running (its recorded descendants), then forgets it. */
 async function sweep(child: ChildProcessWithoutNullStreams, graceMs = 500): Promise<void> {
   if (!descendants.has(child)) return;
   const table = await processTable();
-  const orphans = orphansIn(table, child);
+  const left = recordedIn(table, child);
   descendants.delete(child);
-  await endPids(orphans, graceMs);
+  leaderStarts.delete(child);
+  await endPids(left, graceMs);
 }
 
 /**
- * Ends a process and its descendants: SIGTERM to the tree (with every descendant recorded while
- * it ran), then SIGKILL after `graceMs` to what is left of it (and to what it started meanwhile).
- * A process that already exited still has what it left behind ended. The grace stays under the
- * device's own 2 s between its SIGTERM and SIGKILL of the daemon's group.
+ * Ends a process and its descendants: SIGTERM to its live tree and to every recorded descendant
+ * that is still the process recorded, then SIGKILL after `graceMs` to what is left of them (and
+ * to what they started meanwhile). A process that already exited still has what it left behind
+ * ended. Only processes proven to be its descendants are ever signalled. The grace stays under
+ * the device's own 2 s between its SIGTERM and SIGKILL of the daemon's group.
  */
 export async function killTree(
   child: ChildProcessWithoutNullStreams,
@@ -259,8 +331,13 @@ export async function killTree(
   running.delete(child);
   if (exited(child)) return sweep(child, graceMs);
   const table = await processTable();
-  const pids = [...new Set([...treeIn(table, pid), ...orphansIn(table, child)])];
+  // the child is not reaped yet (no exit seen), so its pid is still its own; its start time, once
+  // recorded, must match too
+  const own = leaderStarts.get(child);
+  const live = own === undefined || table.get(pid)?.start === own;
+  const pids = new Map([...(live ? provenTree(table, pid) : []), ...recordedIn(table, child)]);
   descendants.delete(child);
+  leaderStarts.delete(child);
   await endPids(pids, graceMs);
 }
 

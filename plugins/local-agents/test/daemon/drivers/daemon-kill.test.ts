@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildDaemon } from "../../../daemon/build.js";
-import { runCommand } from "../../../daemon/drivers/process.js";
+import {
+  killTree,
+  processRecordForTests as rec,
+  runCommand,
+  spawnAgent,
+} from "../../../daemon/drivers/process.js";
 import { rawRequest } from "../helpers.js";
 import { alive, type FakeMachine, fakeMachine, until } from "./helpers.js";
 
@@ -83,5 +88,84 @@ describe("what an exited probe leaves behind", () => {
     expect(r.code).toBe(0);
     const orphan = Number(readFileSync(pidFile, "utf8"));
     await until(() => !alive(orphan));
+  });
+});
+
+describe("only processes proven to be an agent's descendants are signalled", () => {
+  const strays: number[] = [];
+  afterEach(() => {
+    for (const p of strays.splice(0))
+      try {
+        process.kill(p, "SIGKILL");
+      } catch {
+        // gone
+      }
+  });
+
+  /** A process that is no descendant of any agent, orphaned to launchd like a leftover. */
+  const unrelated = async (): Promise<number> => {
+    const sh = spawn("sh", ["-c", "sleep 30 >/dev/null 2>&1 & echo $!"], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    let out = "";
+    sh.stdout.on("data", (c: Buffer) => {
+      out += c.toString();
+    });
+    await new Promise((r) => sh.once("close", r));
+    const pid = Number(out.trim());
+    strays.push(pid);
+    return pid;
+  };
+  const agent = () =>
+    spawnAgent(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      cwd: tmpdir(),
+      env: { PATH: process.env.PATH },
+    });
+  const REUSED = "Thu Jan 1 00:00:00 1970";
+
+  it("a stop never signals a recorded pid whose start time is another process's", async () => {
+    const stray = await unrelated();
+    const a = agent();
+    await until(() => a.pid !== undefined);
+    // the record says this pid was the agent's child, but under an earlier start time: reused
+    rec.record(a, stray, REUSED);
+    await killTree(a, 100);
+    expect(alive(stray)).toBe(true);
+    // the control: the same pid recorded with its own start time is signalled
+    const b = agent();
+    await until(() => b.pid !== undefined);
+    rec.record(b, stray, (await rec.startOf(stray)) as string);
+    await killTree(b, 100);
+    await until(() => !alive(stray));
+  });
+
+  it("the exit hook never signals a reused pid either", async () => {
+    const stray = await unrelated();
+    const a = agent();
+    await until(() => a.pid !== undefined);
+    rec.record(a, stray, REUSED);
+    rec.exitHook();
+    await until(() => a.exitCode !== null || a.signalCode !== null);
+    expect(alive(stray)).toBe(true);
+  });
+
+  it("a recording pass drops pids that are gone or started anew", async () => {
+    const a = agent();
+    await until(() => a.pid !== undefined);
+    const stray = await unrelated();
+    const start = (await rec.startOf(stray)) as string;
+    rec.record(a, stray, start);
+    rec.record(a, 999_999, start);
+    rec.record(a, process.pid, REUSED);
+    await rec.recordNow();
+    const kept = rec.recorded(a);
+    expect(kept.has(999_999)).toBe(false);
+    expect(kept.has(process.pid)).toBe(false);
+    expect(kept.get(stray)).toBe(start);
+    process.kill(stray, "SIGKILL");
+    await until(() => !alive(stray));
+    await rec.recordNow();
+    expect(rec.recorded(a).has(stray)).toBe(false);
+    await killTree(a, 100);
   });
 });
