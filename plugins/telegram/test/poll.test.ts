@@ -95,10 +95,13 @@ const failedWith = async (done: Promise<{ ok: boolean; error?: Error }>) => {
 
 describe("long polling", () => {
   it("delivers pushed messages in order and confirms past them", async () => {
-    const delivered = Promise.withResolvers<void>();
+    let resolveDelivery: () => void;
+    const delivered = new Promise<void>((resolve) => {
+      resolveDelivery = resolve;
+    });
     const c = connect({
       async onEvent(event) {
-        if (idOf(event) === "42:2") delivered.resolve();
+        if (idOf(event) === "42:2") resolveDelivery();
       },
     });
     tg.push(telegramPrivateMessage(user, "one", { messageId: 1 }));
@@ -106,7 +109,7 @@ describe("long polling", () => {
     try {
       // Start the offset check after delivery so it measures confirmation, not cold connection setup.
       await Promise.race([
-        delivered.promise,
+        delivered,
         c.done.then((result) => {
           if (!result.ok) throw result.error;
           throw new Error("Telegram stopped before delivering the second update");
