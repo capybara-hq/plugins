@@ -124,6 +124,8 @@ export interface ArkDefaults {
   net: Pick<ExtensionNet, "fetch">;
   apiKey?: string | undefined;
   region?: Region | undefined;
+  /** The platform region, read at call time for network scoping. */
+  platformRegion?: (() => Region | undefined) | undefined;
   management?: Management | undefined;
   /** The data plane base URL instead of the region's (tests: a fake server). Never from config. */
   baseUrl?: string | undefined;
@@ -183,22 +185,29 @@ function resolve(defaults: ArkDefaults, config: unknown): Resolved {
  * because the key and region can differ per org.
  */
 export function createArkProvider(defaults: ArkDefaults): ModelProvider {
+  const platformRegion = () =>
+    (defaults.platformRegion ?? (() => defaults.region))() ?? DEFAULT_REGION;
+  const platformDataPlane = () => defaults.baseUrl ?? dataPlane(platformRegion());
   return {
     async listModels(opts) {
       const { apiKey, baseUrl, region, management } = resolve(defaults, opts?.config);
-      const http = configUrlFetch(defaults.net, { url: baseUrl, orgId: opts?.orgId });
+      const http = configUrlFetch(defaults.net, {
+        url: baseUrl,
+        platform: platformDataPlane(),
+        orgId: opts?.orgId,
+      });
       const catalog = await listArkModels(baseUrl, apiKey, http);
       if (management === undefined) return catalog.models;
       const warn = (msg: string, fields?: Record<string, unknown>) =>
         defaults.log?.warn(msg, { ...fields, ...(opts?.orgId ? { orgId: opts.orgId } : {}) });
       try {
-        const endpoints = await listEndpoints(
-          defaults.controlPlaneUrl ?? controlPlane(region),
-          region,
-          management,
-          http,
-          defaults.now,
-        );
+        const url = defaults.controlPlaneUrl ?? controlPlane(region);
+        const controlHttp = configUrlFetch(defaults.net, {
+          url,
+          platform: defaults.controlPlaneUrl ?? controlPlane(platformRegion()),
+          orgId: opts?.orgId,
+        });
+        const endpoints = await listEndpoints(url, region, management, controlHttp, defaults.now);
         return withEndpoints(catalog, endpoints, warn);
       } catch (e) {
         // The models stay usable without the endpoints
@@ -216,7 +225,11 @@ export function createArkProvider(defaults: ArkDefaults): ModelProvider {
         client = isolatedOpenAI({
           baseURL: baseUrl,
           apiKey,
-          fetch: configUrlFetch(defaults.net, { url: baseUrl, orgId: opts.orgId }),
+          fetch: configUrlFetch(defaults.net, {
+            url: baseUrl,
+            platform: platformDataPlane(),
+            orgId: opts.orgId,
+          }),
           // Retries belong to the kernel's degradation ladder
           maxRetries: 0,
         });
@@ -233,12 +246,20 @@ export function createArkProvider(defaults: ArkDefaults): ModelProvider {
     },
     async embed(req, opts) {
       const { apiKey, baseUrl } = resolve(defaults, opts.config);
-      const http = configUrlFetch(defaults.net, { url: baseUrl, orgId: opts.orgId });
+      const http = configUrlFetch(defaults.net, {
+        url: baseUrl,
+        platform: platformDataPlane(),
+        orgId: opts.orgId,
+      });
       return embedTexts(baseUrl, apiKey, req, opts.signal, http);
     },
     async generateImage(req, opts) {
       const { apiKey, baseUrl } = resolve(defaults, opts.config);
-      const http = configUrlFetch(defaults.net, { url: baseUrl, orgId: opts.orgId });
+      const http = configUrlFetch(defaults.net, {
+        url: baseUrl,
+        platform: platformDataPlane(),
+        orgId: opts.orgId,
+      });
       return generateImages(baseUrl, apiKey, req, opts.signal, http);
     },
   };
@@ -248,7 +269,7 @@ export function createArkProvider(defaults: ArkDefaults): ModelProvider {
 export default defineExtension({
   name: "ark",
   version: "0.1.0-rc.17",
-  sdk: "^0.1.0-rc.102",
+  sdk: "^0.1.0-rc.104",
   // The model provider contract currently requires server full access.
   provides: [
     {
@@ -280,13 +301,18 @@ export default defineExtension({
   config: { deployment: DeploymentConfig },
   setup(ctx) {
     // Lenient: the platform's config may lack the (overridable) key
-    const cfg = CallConfig.safeParse(ctx.config ?? {});
+    const platform = () => {
+      const cfg = CallConfig.safeParse(ctx.config ?? {});
+      return cfg.success ? cfg.data : undefined;
+    };
+    const cfg = platform();
     ctx.provide(
       MODEL_PROVIDER_EXTENSION_POINT_V2,
       createArkProvider({
-        apiKey: cfg.success ? cfg.data.apiKey : undefined,
-        region: cfg.success ? cfg.data.region : undefined,
-        management: cfg.success ? cfg.data.management : undefined,
+        apiKey: cfg?.apiKey,
+        region: cfg?.region,
+        management: cfg?.management,
+        platformRegion: () => platform()?.region,
         log: ctx.log,
         net: ctx.net,
       }),

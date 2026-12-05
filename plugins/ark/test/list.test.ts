@@ -365,7 +365,7 @@ describe("ark listModels with management keys (inference endpoints)", () => {
       config: { apiKey: "ark-org", region: "cn-shanghai", management: org },
     });
     expect(control.requests.length).toBe(before + 1);
-    expect(scopes.slice(previousScopes)).toEqual(["o1", "o1", "o1"]);
+    expect(scopes.slice(previousScopes)).toEqual([undefined, undefined, undefined]);
     expect(control.requests.at(-1)?.headers.authorization).toContain("Credential=AKLTORG/");
     expectSigned(control.requests.at(-1), org, "cn-shanghai");
   });
