@@ -119,16 +119,23 @@ describe("endpointSchema", () => {
 });
 
 describe("ctx.net", () => {
-  it("sends every request through ctx.net.fetch with the session's orgId", async () => {
+  it("sends both JSON-RPC and SSE requests through ctx.net.fetch with the session organization", async () => {
     const server = await fake({
       tools: [{ name: "t", description: "d", handler: () => ({ content: [] }) }],
     });
-    const net = plainNet();
-    const s = await open(server, { net });
+    const calls: { method: string | undefined; orgId: string | undefined }[] = [];
+    const s = await open(server, {
+      net: (url, init, opts) => {
+        calls.push({ method: init?.method, orgId: opts?.orgId });
+        return fetch(url, init);
+      },
+    });
     await s.listTools();
     await s.callTool("t", {}, new AbortController().signal);
-    expect(net.orgIds.length).toBeGreaterThan(0);
-    expect(new Set(net.orgIds)).toEqual(new Set([ORG]));
+    await expect
+      .poll(() => calls.map((call) => call.method))
+      .toEqual(expect.arrayContaining(["POST", "GET"]));
+    expect(new Set(calls.map((call) => call.orgId))).toEqual(new Set([ORG]));
   });
 
   it("a refused private address -> ToolError naming the host, without the URL's path or query", async () => {
