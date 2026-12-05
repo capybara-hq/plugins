@@ -10,7 +10,7 @@
   "plugins": [
     {
       "name": "anthropic",
-      "version": "0.1.0-rc.15",
+      "version": "0.1.0-rc.16",
       "summary": {
         "en": "Use Anthropic's Claude models.",
         "zh": "接入 Anthropic 的 Claude 模型。"
@@ -27,16 +27,20 @@
           "config.deployment:baseUrl",
           "config.deployment:models",
           "config.deployment:serverFallbacks",
+          "permissions.net.privateendpoints:llm-gateway",
           "permissions.network:api.anthropic.com",
           "provides:model-provider@2"
         ],
-        "sensitive": ["config.deployment.secret:apiKey"]
+        "sensitive": [
+          "config.deployment.secret:apiKey",
+          "permissions.net.privateendpoints:llm-gateway"
+        ]
       },
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-anthropic",
-          "version": "0.1.0-rc.15",
-          "integrity": "sha512-phITTMaDGAu6TkbYTpaq/gxeN2C0Dg6qsTSHGiG44/voHm+C5luSv4RGtfqheC/ny1AyZtHzI0LhnomeULGorw=="
+          "version": "0.1.0-rc.16",
+          "integrity": "sha512-qSg2g9DcFjk0ieocSzuIRVBpj/T7YUZ+9NyigyFYgRTT6C1yujTpn9a+8Hr+mEr2PCchFcE3EtDf2viThCrQKQ=="
         }
       }
     },
@@ -139,7 +143,7 @@
     },
     {
       "name": "object-store-s3",
-      "version": "0.1.0-rc.15",
+      "version": "0.1.0-rc.16",
       "summary": {
         "en": "Store platform files and attachments on any S3-compatible object storage service.",
         "zh": "为平台接入兼容 S3 的对象存储，用于保存文件与附件。"
@@ -159,25 +163,27 @@
           "config.deployment:forcePathStyle",
           "config.deployment:publicEndpoint",
           "config.deployment:region",
+          "permissions.net.privateendpoints:object-store",
           "provides:object-store@1"
         ],
         "sensitive": [
           "config.deployment.secret:accessKeyId",
           "config.deployment.secret:secretAccessKey",
+          "permissions.net.privateendpoints:object-store",
           "provides:object-store@1"
         ]
       },
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-object-store-s3",
-          "version": "0.1.0-rc.15",
-          "integrity": "sha512-eEdpPtW1pk1RebqG8SVZ55uG+307cTDRqlzLDQ8kKkw4JQQztEiFZNIJ6OFQrCHG4iWNg9zEdZyTnFO0tH5xsQ=="
+          "version": "0.1.0-rc.16",
+          "integrity": "sha512-Ak9qoM//ede78bqY/ApsJpprja/bntWYRM3bWRiYyTQ7YO7Yf1EKx8sylYfvQUYq6ceDyEd9uy6YqvNmZmKOQg=="
         }
       }
     },
     {
       "name": "openai",
-      "version": "0.1.0-rc.18",
+      "version": "0.1.0-rc.19",
       "summary": {
         "en": "Use OpenAI models.",
         "zh": "接入 OpenAI 模型。"
@@ -196,22 +202,26 @@
           "config.deployment:models",
           "config.deployment:organization",
           "config.deployment:reasoningSummary",
+          "permissions.net.privateendpoints:llm-gateway",
           "permissions.network:api.openai.com",
           "provides:model-provider@2"
         ],
-        "sensitive": ["config.deployment.secret:apiKey"]
+        "sensitive": [
+          "config.deployment.secret:apiKey",
+          "permissions.net.privateendpoints:llm-gateway"
+        ]
       },
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-openai",
-          "version": "0.1.0-rc.18",
-          "integrity": "sha512-JzKAJhhJN6eBJ8ht7wn/D3tBjZ6zoHzReBb5r6/Gh+uDVqZeAkKGmFvY5MdMRwVcpanL9MQOha6qhra//EwmIg=="
+          "version": "0.1.0-rc.19",
+          "integrity": "sha512-Pclv5TyToyFDc4AXxpXc3Ncr/0V37P3toEGceGIQyyYPNevgyePb8LyqkwdmS40zsGKZVvKgGYr/0tZhW3RSVA=="
         }
       }
     },
     {
       "name": "openai-compatible",
-      "version": "0.1.0-rc.19",
+      "version": "0.1.0-rc.20",
       "summary": {
         "en": "Use OpenAI-compatible model services such as vLLM and Qwen.",
         "zh": "接入兼容 OpenAI 接口的模型服务（如 vLLM、千问等）。"
@@ -226,15 +236,19 @@
         "keys": [
           "config.deployment.secret:apiKeys",
           "config.deployment:endpoints",
+          "permissions.net.privateendpoints:llm-gateway",
           "provides:model-provider@2"
         ],
-        "sensitive": ["config.deployment.secret:apiKeys"]
+        "sensitive": [
+          "config.deployment.secret:apiKeys",
+          "permissions.net.privateendpoints:llm-gateway"
+        ]
       },
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-openai-compatible",
-          "version": "0.1.0-rc.19",
-          "integrity": "sha512-jehBq0muKH4YVdqlMYWSILW1uV5XfEI0cXHMfMV5PRLg6EtE0IQhvUNStmk8jXQS1eBnCgRYsqS2DmHf5/E25A=="
+          "version": "0.1.0-rc.20",
+          "integrity": "sha512-kbHAfw7Clp8L4yKXme2MfT8T2UwvXmq29J3e9Pu9R/pBC4BDfuy1DBdj4s7MPZDJfcVqr3SAO4Z3qGo24QYb1g=="
         }
       }
     },
@@ -322,7 +336,7 @@
     },
     {
       "name": "jina",
-      "version": "0.1.0-rc.13",
+      "version": "0.1.0-rc.14",
       "summary": {
         "en": "Let agents search the web and read pages (Jina).",
         "zh": "让智能体搜索网页、读取网页内容（Jina）。"
@@ -338,24 +352,28 @@
           "config.deployment.secret:apiKey",
           "config.deployment:readerUrl",
           "config.deployment:searchUrl",
+          "permissions.net.privateendpoints:web-gateway",
           "permissions.network:r.jina.ai",
           "permissions.network:s.jina.ai",
           "provides:web-fetch@1",
           "provides:web-search@1"
         ],
-        "sensitive": ["config.deployment.secret:apiKey"]
+        "sensitive": [
+          "config.deployment.secret:apiKey",
+          "permissions.net.privateendpoints:web-gateway"
+        ]
       },
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-jina",
-          "version": "0.1.0-rc.13",
-          "integrity": "sha512-Bz33lbFvlVFuV+Ei31/tLDaRgs5JD5lpo0XCK7SOxywrXFUzLc+UiP6JToyHtPeFt79lA6qdAjMegWNRbwgGMQ=="
+          "version": "0.1.0-rc.14",
+          "integrity": "sha512-xR0rs4sKFZcS+9WabhnZdsOfzPmthX5jUlWxgkQTnQcyvKcu1bzPDXjP4Z+d1TMSx6AEhqfK/pLTnr619Yphog=="
         }
       }
     },
     {
       "name": "ark",
-      "version": "0.1.0-rc.18",
+      "version": "0.1.0-rc.19",
       "summary": {
         "en": "Use Volcengine Ark chat, embedding, and image generation models.",
         "zh": "接入火山方舟的对话、嵌入与图片生成模型。"
@@ -372,6 +390,7 @@
           "config.deployment.secret:management.accessKeyId",
           "config.deployment.secret:management.secretAccessKey",
           "config.deployment:region",
+          "permissions.net.privateendpoints:llm-gateway",
           "permissions.network:ark.cn-beijing.volcengineapi.com",
           "permissions.network:ark.cn-beijing.volces.com",
           "permissions.network:ark.cn-shanghai.volcengineapi.com",
@@ -381,20 +400,21 @@
         "sensitive": [
           "config.deployment.secret:apiKey",
           "config.deployment.secret:management.accessKeyId",
-          "config.deployment.secret:management.secretAccessKey"
+          "config.deployment.secret:management.secretAccessKey",
+          "permissions.net.privateendpoints:llm-gateway"
         ]
       },
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-ark",
-          "version": "0.1.0-rc.18",
-          "integrity": "sha512-rEPWrGUYXkhSCU7JQqae2JZ6Ry/eit0qofsDeL1em+qXeZ9ZyWskAyHH0hjSzu8UdEPcAsS8S9RTpT6H3AAI3g=="
+          "version": "0.1.0-rc.19",
+          "integrity": "sha512-Y2JGVZ9gNuB8UoMbk36IvC18TOLnaC798Zga954vdYM4Em1678TWJLk2eGWToKWxYR19+m3usPtiLYh3YPLUVA=="
         }
       }
     },
     {
       "name": "bailian",
-      "version": "0.1.0-rc.18",
+      "version": "0.1.0-rc.19",
       "summary": {
         "en": "Use Alibaba Cloud Model Studio (Bailian) chat, embedding, and image generation models.",
         "zh": "接入阿里云百炼的对话、嵌入与图片生成模型。"
@@ -410,6 +430,7 @@
           "config.deployment.secret:apiKey",
           "config.deployment:region",
           "config.deployment:workspaceId",
+          "permissions.net.privateendpoints:llm-gateway",
           "permissions.network:ap-northeast-1.maas.aliyuncs.com",
           "permissions.network:ap-southeast-1.maas.aliyuncs.com",
           "permissions.network:cn-beijing.maas.aliyuncs.com",
@@ -426,19 +447,22 @@
           "permissions.network:oss-us-east-1.aliyuncs.com",
           "provides:model-provider@2"
         ],
-        "sensitive": ["config.deployment.secret:apiKey"]
+        "sensitive": [
+          "config.deployment.secret:apiKey",
+          "permissions.net.privateendpoints:llm-gateway"
+        ]
       },
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-bailian",
-          "version": "0.1.0-rc.18",
-          "integrity": "sha512-ymmEJ5P71DGaJEmGnU02xwGr22FetnMzA9gfLIub1krLO+K5vVEjdiTjVHVklRZ9No+EEOo4OuCkNlnHeQ7AxQ=="
+          "version": "0.1.0-rc.19",
+          "integrity": "sha512-/At3vmKnlkNM7p3g1RkDfpqUeN5Nt4r2UjQId10p4laYR60tvKU0SBqIB/WJMYbDFfP4rb4GhWyBctx1oBwV+w=="
         }
       }
     },
     {
       "name": "deepseek",
-      "version": "0.1.0-rc.17",
+      "version": "0.1.0-rc.18",
       "summary": {
         "en": "Use DeepSeek chat models.",
         "zh": "接入 DeepSeek 对话模型。"
@@ -453,22 +477,26 @@
         "keys": [
           "config.deployment.secret:apiKey",
           "config.deployment:baseUrl",
+          "permissions.net.privateendpoints:llm-gateway",
           "permissions.network:api.deepseek.com",
           "provides:model-provider@2"
         ],
-        "sensitive": ["config.deployment.secret:apiKey"]
+        "sensitive": [
+          "config.deployment.secret:apiKey",
+          "permissions.net.privateendpoints:llm-gateway"
+        ]
       },
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-deepseek",
-          "version": "0.1.0-rc.17",
-          "integrity": "sha512-BAGMUNCg40kfEa5+bl0Bh8aZMQ6KY+0RqZEVCvzSXHo635vuK4byYPXFbWicQc04JZPs4fAyQKlj6ZJKRNwerQ=="
+          "version": "0.1.0-rc.18",
+          "integrity": "sha512-GGq9eaByfSqn6lPFOPXJDSw9OqyFIUlhmENgyTPGiNxxsDnHBeketc7kF2M3zozYSce/fx+Dr7xG6ZbMdq0jUA=="
         }
       }
     },
     {
       "name": "telegram",
-      "version": "0.1.0-rc.18",
+      "version": "0.1.0-rc.19",
       "summary": {
         "en": "Connect a Telegram bot so members can chat with agents.",
         "zh": "接入 Telegram 机器人，在对话中与智能体互动。"
@@ -483,16 +511,17 @@
         "keys": [
           "config.deployment:apiUrl",
           "permissions.kv",
+          "permissions.net.privateendpoints:telegram-api",
           "permissions.network:api.telegram.org",
           "provides:channel@1"
         ],
-        "sensitive": ["provides:channel@1"]
+        "sensitive": ["permissions.net.privateendpoints:telegram-api", "provides:channel@1"]
       },
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-telegram",
-          "version": "0.1.0-rc.18",
-          "integrity": "sha512-2NGG2BMxcknRp5q7fAnqkxSAdE0Z/8hTMX4YUhk+Qi2Rnxq5DgaNF+ri0LOkK8PLtcnZnaWrLK93Uk3xpQcjKA=="
+          "version": "0.1.0-rc.19",
+          "integrity": "sha512-LvFdHmk2s1umkdh45NVaKUPgIQkbs/usllYR5BaN2tlGWVP42dGytS66ThhymZDdM3J/oqWbGh3kn8fi93a1tA=="
         }
       }
     },
@@ -850,7 +879,7 @@
     },
     {
       "name": "device-docker",
-      "version": "0.1.0-rc.38",
+      "version": "0.1.0-rc.39",
       "summary": {
         "en": "Give agents isolated workspaces running in Docker containers.",
         "zh": "在 Docker 容器里为智能体提供隔离的工作环境。"
@@ -878,14 +907,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-docker",
-          "version": "0.1.0-rc.38",
-          "integrity": "sha512-BU6HQNC2zsckdp35efcUK13uUBShGVAEazyG74adT9BMFyU2JeLvG6z/N2dmSNH/KouCEX/UBYtX8brgSjDsWA=="
+          "version": "0.1.0-rc.39",
+          "integrity": "sha512-cJJNPTCcSAD650R4g7E9dT/AIMe4dR97V54NRxpwXrAvpjkCkmWl0NdCr818yi50EhPv2Uamzn+JXfYor7NcWg=="
         }
       }
     },
     {
       "name": "device-e2b",
-      "version": "0.1.0-rc.38",
+      "version": "0.1.0-rc.39",
       "summary": {
         "en": "Give agents isolated workspaces in E2B cloud or self-hosted sandboxes.",
         "zh": "在 E2B 云端或自托管沙箱中为智能体提供隔离的工作环境。"
@@ -904,15 +933,20 @@
           "config.deployment:domainAllowlist",
           "config.deployment:template",
           "config.deployment:timeoutSeconds",
+          "permissions.net.privateendpoints:e2b",
           "provides:device-provider@1"
         ],
-        "sensitive": ["config.deployment.secret:apiKey", "provides:device-provider@1"]
+        "sensitive": [
+          "config.deployment.secret:apiKey",
+          "permissions.net.privateendpoints:e2b",
+          "provides:device-provider@1"
+        ]
       },
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-e2b",
-          "version": "0.1.0-rc.38",
-          "integrity": "sha512-jZPO3HhyhzglPahKD/qzTEepN2Luj5javl3fWb41Rb0F9RHtEVz5zfghSAnu7bDExHzSx+/LgNpdZUE2Gcv0+Q=="
+          "version": "0.1.0-rc.39",
+          "integrity": "sha512-gmAKDAsFUwBO1A/Z+DYb/9PAdkg9yFYZMcis1J2p6on/geF88SwcQo3zLLkZnuO0QIYCZ9dFEGjxzF07BY/dvA=="
         }
       }
     },
@@ -1174,7 +1208,7 @@
     },
     {
       "name": "local-agents",
-      "version": "0.1.0-rc.2",
+      "version": "0.1.0-rc.3",
       "summary": {
         "en": "Use Claude Code, Codex and Antigravity on your own computer as conversation targets.",
         "zh": "在自己的电脑上使用 Claude Code、Codex、Antigravity，作为会话的对话对象。"
@@ -1188,7 +1222,7 @@
       "permissions": {
         "keys": [
           "permissions.client",
-          "permissions.deviceaccess.host:[object Object]",
+          "permissions.deviceaccess.host:agents",
           "permissions.deviceaccess:agents",
           "provides:conversation-target@1",
           "table:added_agents",
@@ -1201,7 +1235,7 @@
         ],
         "sensitive": [
           "permissions.client",
-          "permissions.deviceaccess.host:[object Object]",
+          "permissions.deviceaccess.host:agents",
           "permissions.deviceaccess:agents",
           "provides:conversation-target@1",
           "ui.component:agents"
@@ -1210,8 +1244,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-local-agents",
-          "version": "0.1.0-rc.2",
-          "integrity": "sha512-JO9i21Sjw20+dvNhOn+RG4Tx/lRomdk7Se16kFV0zfarthmi6XyvxCiHIosI2Yqi429fsNYZK3ZdJexGE9eV1g=="
+          "version": "0.1.0-rc.3",
+          "integrity": "sha512-VaQ8jhKIupXEqVogK516owt46FY9bPl72JSFAwvkd0FOvc3yd7fN7Po3GljwP709vOF/pF0QhotKyxUvFsO0QQ=="
         }
       }
     }
