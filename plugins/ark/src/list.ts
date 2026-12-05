@@ -224,10 +224,14 @@ export const nameVersionKey = (name: string, version: string) => `${name}\u0000$
  * not in it: they come from the control plane's ListEndpoints when management keys are set
  * (see `withEndpoints`).
  */
-export async function listArkModels(baseUrl: string, apiKey: string): Promise<ArkCatalog> {
+export async function listArkModels(
+  baseUrl: string,
+  apiKey: string,
+  http: typeof fetch,
+): Promise<ArkCatalog> {
   let res: Response;
   try {
-    res = await fetch(`${baseUrl}/models`, {
+    res = await http(`${baseUrl}/models`, {
       headers: { authorization: `Bearer ${apiKey}`, accept: "application/json" },
       signal: AbortSignal.timeout(LIST_TIMEOUT_MS),
     });

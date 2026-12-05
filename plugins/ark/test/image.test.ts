@@ -31,7 +31,11 @@ describeModelProviderConformance("ark (fixtures, image generation)", async () =>
   const server = await startFakeModelServer(arkRoutes());
   return {
     plugin: "ark",
-    provider: createArkProvider({ apiKey: "ark-fixture", baseUrl: `${server.url}/api/v3` }),
+    provider: createArkProvider({
+      net: { fetch },
+      apiKey: "ark-fixture",
+      baseUrl: `${server.url}/api/v3`,
+    }),
     model: SEED,
     expect: { thinking: true, caching: false, imageGeneration: { model: SEEDREAM } },
     teardown: () => server.stop(),
@@ -51,7 +55,7 @@ describe("ark: image generation", () => {
     await server?.stop();
   });
   const provider = () =>
-    createArkProvider({ apiKey: "ark-fixture", baseUrl: `${server.url}/api/v3` });
+    createArkProvider({ net: { fetch }, apiKey: "ark-fixture", baseUrl: `${server.url}/api/v3` });
   const req = (over: Partial<ImageGenerateRequest> = {}): ImageGenerateRequest => ({
     model: SEEDREAM,
     prompt: "a small red square",
@@ -340,7 +344,11 @@ describe("ark: image generation", () => {
   it("an org config without a key is auth with no request", async () => {
     route = fixtures;
     const before = server.requests.length;
-    const p = createArkProvider({ apiKey: "setup-key", baseUrl: `${server.url}/api/v3` });
+    const p = createArkProvider({
+      net: { fetch },
+      apiKey: "setup-key",
+      baseUrl: `${server.url}/api/v3`,
+    });
     try {
       await p.generateImage?.(req(), { signal: signal(), config: { region: "cn-beijing" } });
       throw new Error("expected auth");
@@ -381,6 +389,7 @@ if (!LIVE_KEY)
 describe.skipIf(!LIVE_KEY)("live", { timeout: 900_000 }, () => {
   it("live: generates one small image on an activated Seedream model", async (ctx) => {
     const provider = createArkProvider({
+      net: { fetch },
       apiKey: LIVE_KEY ?? "",
       ...(LIVE_REGION === "cn-beijing" || LIVE_REGION === "cn-shanghai"
         ? { region: LIVE_REGION }

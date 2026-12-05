@@ -31,6 +31,7 @@ export async function embedTexts(
   apiKey: string,
   req: EmbedRequest,
   signal: AbortSignal,
+  http: typeof fetch,
 ): Promise<EmbedResult> {
   const info = embeddingInfo(req.model);
   if (info === undefined) {
@@ -56,7 +57,7 @@ export async function embedTexts(
     };
     let res: Response;
     try {
-      res = await fetch(`${baseUrl}/embeddings/multimodal`, {
+      res = await http(`${baseUrl}/embeddings/multimodal`, {
         method: "POST",
         headers: {
           authorization: `Bearer ${apiKey}`,

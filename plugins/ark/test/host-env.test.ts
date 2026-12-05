@@ -41,7 +41,11 @@ const req: ModelRequest = {
 describe("ark: host environment", () => {
   it("an org's chat request carries no OPENAI_* host value", async () => {
     for (const [k, v] of Object.entries(HOST_ENV)) vi.stubEnv(k, v);
-    const p = createArkProvider({ apiKey: "ark-platform", baseUrl: `${server.url}/api/v3` });
+    const p = createArkProvider({
+      net: { fetch },
+      apiKey: "ark-platform",
+      baseUrl: `${server.url}/api/v3`,
+    });
     const before = server.requests.length;
     for await (const _ of p.stream(req, {
       signal: new AbortController().signal,

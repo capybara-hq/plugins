@@ -34,7 +34,11 @@ describeModelProviderConformance("ark (fixtures, seed)", async () => {
   const server = await startFakeModelServer(arkRoutes());
   return {
     plugin: PLUGIN,
-    provider: createArkProvider({ apiKey: "ark-fixture", baseUrl: `${server.url}/api/v3` }),
+    provider: createArkProvider({
+      net: { fetch },
+      apiKey: "ark-fixture",
+      baseUrl: `${server.url}/api/v3`,
+    }),
     model: SEED,
     expect: {
       thinking: true,
@@ -49,7 +53,11 @@ describeModelProviderConformance("ark (fixtures, deepseek)", async () => {
   const server = await startFakeModelServer(arkRoutes());
   return {
     plugin: PLUGIN,
-    provider: createArkProvider({ apiKey: "ark-fixture", baseUrl: `${server.url}/api/v3` }),
+    provider: createArkProvider({
+      net: { fetch },
+      apiKey: "ark-fixture",
+      baseUrl: `${server.url}/api/v3`,
+    }),
     model: DEEPSEEK,
     expect: { thinking: true, caching: true },
     teardown: () => server.stop(),
@@ -103,7 +111,7 @@ describe("ark: stream edge cases and errors", () => {
   let server: FakeModelServer;
   let next: () => FakeResponse;
   const provider = () =>
-    createArkProvider({ apiKey: "ark-fixture", baseUrl: `${server.url}/api/v3` });
+    createArkProvider({ net: { fetch }, apiKey: "ark-fixture", baseUrl: `${server.url}/api/v3` });
   const usage = usageOf({ total: 5, output: 1 });
 
   beforeAll(async () => {
@@ -176,6 +184,7 @@ describe("ark: stream edge cases and errors", () => {
   it("completes with zero usage and a warning when no usage chunk arrives", async () => {
     const warnings: string[] = [];
     const p = createArkProvider({
+      net: { fetch },
       apiKey: "ark-fixture",
       baseUrl: `${server.url}/api/v3`,
       log: { warn: (msg) => warnings.push(msg) },
@@ -358,7 +367,9 @@ describe("ark: stream edge cases and errors", () => {
   describe("per-call config", () => {
     it("no key in opts.config nor defaults -> auth before any request", async () => {
       const before = server.requests.length;
-      const e = await streamError(createArkProvider({ baseUrl: `${server.url}/api/v3` }));
+      const e = await streamError(
+        createArkProvider({ net: { fetch }, baseUrl: `${server.url}/api/v3` }),
+      );
       expect(kindOf(e)).toBe("auth");
       expect(server.requests.length).toBe(before);
     });
@@ -391,7 +402,7 @@ describe("ark: embed", () => {
   let server: FakeModelServer;
   let next: (body: unknown) => FakeResponse;
   const provider = () =>
-    createArkProvider({ apiKey: "ark-fixture", baseUrl: `${server.url}/api/v3` });
+    createArkProvider({ net: { fetch }, apiKey: "ark-fixture", baseUrl: `${server.url}/api/v3` });
   const info = {
     dimensions: [1024, 2048],
     defaultDimensions: 2048,
@@ -553,6 +564,7 @@ const nextCandidate = (e: unknown) =>
 
 async function pickLive(): Promise<LivePick> {
   const provider = createArkProvider({
+    net: { fetch },
     apiKey: LIVE_KEY ?? "",
     ...(LIVE_REGION === "cn-beijing" || LIVE_REGION === "cn-shanghai"
       ? { region: LIVE_REGION }
@@ -745,6 +757,7 @@ describe.skipIf(!live?.chat)("live", { timeout: 120_000 }, () => {
       const warnings: string[] = [];
       const region = LIVE_REGION === "cn-shanghai" ? "cn-shanghai" : "cn-beijing";
       const provider = createArkProvider({
+        net: { fetch },
         apiKey: LIVE_KEY ?? "",
         region,
         management: { accessKeyId: LIVE_AK ?? "", secretAccessKey: LIVE_SK ?? "" },

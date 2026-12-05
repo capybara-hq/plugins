@@ -38,10 +38,11 @@ async function generateOne(
   apiKey: string,
   body: Record<string, unknown>,
   signal: AbortSignal,
+  http: typeof fetch,
 ): Promise<{ mediaType: ImageMediaType; data: string; outputTokens: number }> {
   let res: Response;
   try {
-    res = await fetch(`${baseUrl}/images/generations`, {
+    res = await http(`${baseUrl}/images/generations`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${apiKey}`,
@@ -106,6 +107,7 @@ export async function generateImages(
   apiKey: string,
   req: ImageGenerateRequest,
   signal: AbortSignal,
+  http: typeof fetch,
 ): Promise<ImageGenerateResult> {
   const info = imageGenerationInfo(req.model);
   if (info === undefined) {
@@ -133,7 +135,7 @@ export async function generateImages(
     watermark: false,
   };
   if (signal.aborted) throw new ModelError("aborted", "Request aborted");
-  const one = await generateOne(baseUrl, apiKey, body, signal);
+  const one = await generateOne(baseUrl, apiKey, body, signal, http);
   const images: ImageGenerateResult["images"] = [{ mediaType: one.mediaType, data: one.data }];
   const outputTokens = one.outputTokens;
   return {
