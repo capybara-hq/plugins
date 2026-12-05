@@ -93,7 +93,8 @@ const sendErr = async (p: Promise<unknown>) => {
 };
 
 describe("send with a table", () => {
-  const make = (kv?: Kv) => createTelegramChannel({ apiUrl: stubUrl, log, ...(kv && { kv }) });
+  const make = (kv?: Kv) =>
+    createTelegramChannel({ fetch, apiUrl: stubUrl, log, ...(kv && { kv }) });
 
   it("sends one rich message with the table as HTML", async () => {
     const r = await make().send({ ...base, target: dm, message: { text: TABLE } });
@@ -190,7 +191,7 @@ describe("send with a table", () => {
 });
 
 describe("update with a table", () => {
-  const make = () => createTelegramChannel({ apiUrl: stubUrl, log });
+  const make = () => createTelegramChannel({ fetch, apiUrl: stubUrl, log });
 
   it("edits the message into a rich message", async () => {
     await make().update({ ...base, target: dm, messageId: "42:7", message: { text: TABLE } });
@@ -244,7 +245,7 @@ describe("against the core fake Telegram server (no rich methods)", () => {
   });
 
   it("a 404 for sendRichMessage falls back to the plain list; the edit falls back too", async () => {
-    const channel = createTelegramChannel({ apiUrl: tg.apiUrl, log });
+    const channel = createTelegramChannel({ fetch, apiUrl: tg.apiUrl, log });
     const r = await channel.send({ ...base, target: dm, message: { text: TABLE } });
     expect(tg.calls.map((c) => c.method)).toEqual(["sendRichMessage", "sendMessage"]);
     expect(tg.messages[0]?.text).toContain("• <b>a</b> — 1");

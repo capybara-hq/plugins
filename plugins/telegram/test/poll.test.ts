@@ -61,6 +61,7 @@ function connect(o: {
   const ac = new AbortController();
   const events: InboundEvent[] = [];
   const channel = createTelegramChannel({
+    fetch,
     apiUrl: tg.apiUrl,
     log,
     backoffBaseMs: 10,

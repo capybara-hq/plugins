@@ -29,20 +29,20 @@ const printed = (e: TelegramApiError) =>
 
 describe("telegramApi", () => {
   it("returns the result of a successful call", async () => {
-    const api = telegramApi({ apiUrl: fake.apiUrl, token: fake.bot.token });
+    const api = telegramApi({ fetch, apiUrl: fake.apiUrl, token: fake.bot.token });
     const me = await api.call<{ id: number; username: string }>("getMe");
     expect(me).toMatchObject({ id: fake.bot.id, username: fake.bot.username });
   });
 
   it("POSTs the params as JSON", async () => {
-    const api = telegramApi({ apiUrl: fake.apiUrl, token: fake.bot.token });
+    const api = telegramApi({ fetch, apiUrl: fake.apiUrl, token: fake.bot.token });
     await api.call("sendMessage", { chat_id: 42, text: "hi" });
     expect(fake.messages[0]).toMatchObject({ chatId: 42, text: "hi" });
   });
 
   it("a 401 throws with the method, code and description, never the token", async () => {
     const token = "999:not-a-known-token";
-    const api = telegramApi({ apiUrl: fake.apiUrl, token });
+    const api = telegramApi({ fetch, apiUrl: fake.apiUrl, token });
     const e = await caught(api.call("getMe"));
     expect(e).toMatchObject({ method: "getMe", status: 401, errorCode: 401, network: false });
     expect(e.message).toBe("Telegram getMe failed: 401 Unauthorized");
@@ -55,7 +55,7 @@ describe("telegramApi", () => {
       description: "Too Many Requests: retry after 3",
       retryAfter: 3,
     });
-    const api = telegramApi({ apiUrl: fake.apiUrl, token: fake.bot.token });
+    const api = telegramApi({ fetch, apiUrl: fake.apiUrl, token: fake.bot.token });
     const e = await caught(api.call("sendMessage", { chat_id: 1, text: "x" }));
     expect(e).toMatchObject({ status: 429, errorCode: 429, retryAfterSec: 3, network: false });
     expect(e.message).toBe("Telegram sendMessage failed: 429 Too Many Requests: retry after 3");
@@ -67,7 +67,7 @@ describe("telegramApi", () => {
       description: "Bad Request: group chat was upgraded to a supergroup chat",
       migrateToChatId: -1001234,
     });
-    const api = telegramApi({ apiUrl: fake.apiUrl, token: fake.bot.token });
+    const api = telegramApi({ fetch, apiUrl: fake.apiUrl, token: fake.bot.token });
     const e = await caught(api.call("sendMessage", { chat_id: -5, text: "x" }));
     expect(e).toMatchObject({ errorCode: 400, migrateToChatId: -1001234 });
   });
@@ -76,7 +76,7 @@ describe("telegramApi", () => {
     const { apiUrl } = fake;
     const token = fake.bot.token;
     await fake.close();
-    const api = telegramApi({ apiUrl, token });
+    const api = telegramApi({ fetch, apiUrl, token });
     const e = await caught(api.call("getMe"));
     expect(e).toMatchObject({ method: "getMe", network: true });
     expect(e.message).toBe("Telegram getMe failed: network error");
@@ -87,7 +87,7 @@ describe("telegramApi", () => {
 
   it("a request over timeoutMs throws a timeout network error", async () => {
     fake.delay("getMe", 500);
-    const api = telegramApi({ apiUrl: fake.apiUrl, token: fake.bot.token, timeoutMs: 100 });
+    const api = telegramApi({ fetch, apiUrl: fake.apiUrl, token: fake.bot.token, timeoutMs: 100 });
     const e = await caught(api.call("getMe"));
     expect(e).toMatchObject({ network: true });
     expect(e.message).toBe("Telegram getMe failed: timeout");
@@ -97,7 +97,7 @@ describe("telegramApi", () => {
 
   it("an aborted caller signal rejects with the signal's reason", async () => {
     fake.delay("getMe", 500);
-    const api = telegramApi({ apiUrl: fake.apiUrl, token: fake.bot.token });
+    const api = telegramApi({ fetch, apiUrl: fake.apiUrl, token: fake.bot.token });
     const ac = new AbortController();
     const p = api.call("getMe", undefined, ac.signal);
     ac.abort(new Error("stopped"));
@@ -115,7 +115,7 @@ describe("telegramApi.upload", () => {
   };
 
   it("POSTs the fields and the file as multipart and returns the result", async () => {
-    const api = telegramApi({ apiUrl: fake.apiUrl, token: fake.bot.token });
+    const api = telegramApi({ fetch, apiUrl: fake.apiUrl, token: fake.bot.token });
     const r = await api.upload<{ message_id: number }>(
       "sendDocument",
       { chat_id: "42", reply_parameters: JSON.stringify({ message_id: 3 }) },
@@ -132,7 +132,7 @@ describe("telegramApi.upload", () => {
 
   it("an error envelope throws with the method and description, never the token", async () => {
     fake.failNext("sendDocument", { status: 413, description: "Request Entity Too Large" });
-    const api = telegramApi({ apiUrl: fake.apiUrl, token: fake.bot.token });
+    const api = telegramApi({ fetch, apiUrl: fake.apiUrl, token: fake.bot.token });
     const e = await caught(api.upload("sendDocument", { chat_id: "42" }, file));
     expect(e).toMatchObject({ method: "sendDocument", status: 413, errorCode: 413 });
     expect(e.message).toBe("Telegram sendDocument failed: 413 Request Entity Too Large");
@@ -144,7 +144,7 @@ describe("telegramApi.upload", () => {
     const { apiUrl } = fake;
     const token = fake.bot.token;
     await fake.close();
-    const api = telegramApi({ apiUrl, token });
+    const api = telegramApi({ fetch, apiUrl, token });
     const e = await caught(api.upload("sendPhoto", { chat_id: "42" }, file));
     expect(e).toMatchObject({ method: "sendPhoto", network: true });
     expect(e.message).toBe("Telegram sendPhoto failed: network error");
@@ -157,6 +157,7 @@ describe("telegramApi.upload", () => {
   it("uploads have their own timeout, longer than a call's", async () => {
     fake.delay("sendDocument", 300);
     const api = telegramApi({
+      fetch,
       apiUrl: fake.apiUrl,
       token: fake.bot.token,
       timeoutMs: 100,
@@ -164,7 +165,12 @@ describe("telegramApi.upload", () => {
     });
     await api.upload("sendDocument", { chat_id: "42" }, file);
     expect(fake.messages).toHaveLength(1);
-    const short = telegramApi({ apiUrl: fake.apiUrl, token: fake.bot.token, uploadTimeoutMs: 100 });
+    const short = telegramApi({
+      fetch,
+      apiUrl: fake.apiUrl,
+      token: fake.bot.token,
+      uploadTimeoutMs: 100,
+    });
     const e = await caught(short.upload("sendDocument", { chat_id: "42" }, file));
     expect(e.message).toBe("Telegram sendDocument failed: timeout");
     expect(printed(e)).not.toContain(fake.bot.token);
@@ -206,7 +212,7 @@ describe("telegramApi: failures after the headers", () => {
   it("a body stalled past timeoutMs → retryable timeout error", async () => {
     const srv = await rawServer(stall);
     try {
-      const api = telegramApi({ apiUrl: srv.apiUrl, token, timeoutMs: 100 });
+      const api = telegramApi({ fetch, apiUrl: srv.apiUrl, token, timeoutMs: 100 });
       const e = await caught(api.call("getMe"));
       expect(e).toMatchObject({ method: "getMe", network: true });
       expect(e.message).toBe("Telegram getMe failed: timeout");
@@ -220,7 +226,7 @@ describe("telegramApi: failures after the headers", () => {
   it("a caller abort while the body is read → rejects with the signal's reason", async () => {
     const srv = await rawServer(stall);
     try {
-      const api = telegramApi({ apiUrl: srv.apiUrl, token });
+      const api = telegramApi({ fetch, apiUrl: srv.apiUrl, token });
       const ac = new AbortController();
       const p = api.call("getMe", undefined, ac.signal);
       await srv.sent;
@@ -239,7 +245,7 @@ describe("telegramApi: failures after the headers", () => {
       res.end("<html>Bad Gateway</html>");
     });
     try {
-      const api = telegramApi({ apiUrl: srv.apiUrl, token });
+      const api = telegramApi({ fetch, apiUrl: srv.apiUrl, token });
       const e = await caught(api.call("getMe"));
       expect(e).toMatchObject({ status: 502, network: false });
       expect(e.errorCode).toBeUndefined();
@@ -257,7 +263,7 @@ describe("telegramApi: failures after the headers", () => {
       res.end("hello");
     });
     try {
-      const api = telegramApi({ apiUrl: srv.apiUrl, token });
+      const api = telegramApi({ fetch, apiUrl: srv.apiUrl, token });
       const e = await caught(api.call("getMe"));
       expect(e).toMatchObject({ status: 200, network: false });
       expect(toChannelSendError(e)).toMatchObject({ retryable: false, reason: "rejected" });

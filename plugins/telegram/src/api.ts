@@ -97,6 +97,7 @@ const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : u
 
 export function telegramApi(o: {
   apiUrl: string;
+  fetch: (url: string, init?: RequestInit) => Promise<Response>;
   token: string;
   timeoutMs?: number;
   /** One upload's timeout (default 115 s: a 50 MB document over a slow link). */
@@ -116,7 +117,7 @@ export function telegramApi(o: {
     let res: Response;
     let text: string;
     try {
-      res = await fetch(`${base}/bot${o.token}/${method}`, {
+      res = await o.fetch(`${base}/bot${o.token}/${method}`, {
         method: "POST",
         ...(init.headers && { headers: init.headers }),
         body: init.body,

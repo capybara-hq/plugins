@@ -31,6 +31,7 @@ export const FILE_LIMITS = { maxBytes: 50_000_000, imageMaxBytes: 10_000_000 } a
 export interface TelegramChannelOptions {
   /** Bot API root (default https://api.telegram.org; tests point it at the fake). */
   apiUrl: string;
+  fetch: ExtensionContext["net"]["fetch"];
   log: Logger;
   /** Plugin kv (`ctx.kv`): the long-polling offset and thread records, keyed by bot id. */
   kv?: ExtensionContext["kv"];
@@ -106,6 +107,7 @@ export function createTelegramChannel(o: TelegramChannelOptions): Channel {
     const botId = botIdOf(c.botToken);
     const api = telegramApi({
       apiUrl: o.apiUrl,
+      fetch: o.fetch,
       token: c.botToken,
       ...(o.requestTimeoutMs !== undefined && { timeoutMs: o.requestTimeoutMs }),
     });
@@ -357,12 +359,14 @@ export function createTelegramChannel(o: TelegramChannelOptions): Channel {
       const pollTimeoutSec = o.pollTimeoutSec ?? 25;
       const api = telegramApi({
         apiUrl: o.apiUrl,
+        fetch: o.fetch,
         token: c.botToken,
         ...(o.requestTimeoutMs !== undefined && { timeoutMs: o.requestTimeoutMs }),
       });
       // getUpdates holds the request for up to pollTimeoutSec: its client must wait longer.
       const pollApi = telegramApi({
         apiUrl: o.apiUrl,
+        fetch: o.fetch,
         token: c.botToken,
         timeoutMs: pollTimeoutSec * 1000 + 10_000,
       });
@@ -389,6 +393,7 @@ export function createTelegramChannel(o: TelegramChannelOptions): Channel {
         const botId = botIdOf(c.botToken);
         const api = telegramApi({
           apiUrl: o.apiUrl,
+          fetch: o.fetch,
           token: c.botToken,
           ...(o.requestTimeoutMs !== undefined && { timeoutMs: o.requestTimeoutMs }),
         });
