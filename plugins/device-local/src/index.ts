@@ -74,9 +74,43 @@ const plugin = defineExtension({
   name: "device-local",
   version: "0.1.0-rc.24",
   sdk: "^0.1.0-rc.101",
-  provides: [DEVICE_PROVIDER_EXTENSION_POINT],
-  permissions: { dialIn: { protocol: DEVICE_DIAL_IN_PROTOCOL } },
-  migrations: "../migrations",
+  provides: [
+    {
+      value: DEVICE_PROVIDER_EXTENSION_POINT,
+      purpose: {
+        zh: "向平台提供本机设备能力，将智能体的文件与命令操作中继到成员接入的个人电脑",
+        en: "Provides the local device provider so agent file and command operations can be relayed to a member's connected computer",
+      },
+    },
+  ],
+  permissions: {
+    dialIn: {
+      protocol: DEVICE_DIAL_IN_PROTOCOL,
+      purpose: {
+        zh: "接受运行 capybara-device 的个人电脑通过拨入通道连接平台并转发设备操作帧",
+        en: "Accepts dial-in connections from computers running capybara-device and relays device operation frames over that channel",
+      },
+    },
+  },
+  migrations: {
+    path: "../migrations",
+    tables: [
+      {
+        value: "connections",
+        purpose: {
+          zh: "保存每台已接入本机设备的连接握手信息、运行模式、共享根目录与所有者上报策略",
+          en: "Stores each connected local device's handshake metadata, runtime mode, shared roots, and owner-reported policy",
+        },
+      },
+      {
+        value: "bindings",
+        purpose: {
+          zh: "保存每台本机设备当前实例世代的绑定状态、权限上限与运行时校验记录",
+          en: "Stores each local device's active instance generation binding, permission ceiling, and runtime attestation records",
+        },
+      },
+    ],
+  },
   setup(ctx) {
     const store = storeOver(pgRows(ctx.db));
     const provider: DeviceProvider = {
