@@ -18,11 +18,11 @@ async function guardedFetch(url: string, init?: RequestInit, opts?: { orgId?: st
   if (new URL(url).origin === new URL(fake.url).origin) return fetch(url, init);
   throw new NetDeniedError("net.private_address", new URL(url).hostname, "private");
 }
-function run(url: string, orgId?: string) {
+function run(url: string, scope: { orgId?: string } = {}) {
   return createJinaReader({ net: { fetch: guardedFetch }, platform: config }).fetch({
     url,
     config: config(),
-    orgId,
+    ...scope,
     signal: new AbortController().signal,
   });
 }
@@ -113,7 +113,7 @@ describe("jina web-fetch", () => {
   it("the platform's readerUrl uses the guarded client without an org ID", async () => {
     guardedCalls.length = 0;
     fake.respond(ok({ content: "x" }));
-    await run("https://example.com/a", "o1");
+    await run("https://example.com/a", { orgId: "o1" });
     expect(guardedCalls).toEqual([{ url: `${fake.url}/`, orgId: undefined }]);
   });
 
