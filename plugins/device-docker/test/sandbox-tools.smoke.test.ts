@@ -91,6 +91,8 @@ describe.skipIf(!dockerAvailable)(
             extensionConfig: {
               "device-docker": {
                 endpoint: proxy.endpoint,
+                // runsc is the default; runc runs on every Docker host (runsc cases are separate)
+                runtime: "runc",
                 network,
                 egressProxyImage: images.egressImage,
               },

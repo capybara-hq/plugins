@@ -153,6 +153,7 @@ describe.skipIf(!dockerAvailable)("M5 第二段双副本验收（沙箱 + 产物
         },
         "device-docker": {
           endpoint: proxy.endpoint,
+          runtime: "runc", // CI Docker daemons need not have gVisor registered.
           network,
           egressProxyImage: images.egressImage,
         },

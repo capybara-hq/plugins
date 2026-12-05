@@ -9,7 +9,7 @@ Work happens in **devices**: one device is a file system plus a disposable insta
 
 Reference implementations:
 
-- `plugins/device-docker`: one container per device plus two named volumes (runc, or gVisor's runsc), reaching Docker only through a socket proxy; the egress allowlist is enforced by a proxy container each sandbox brings along.
+- `plugins/device-docker`: one container per device plus two named volumes (gVisor's runsc by default; runc only as an explicit opt-out, since it shares the host kernel across orgs), reaching Docker only through a socket proxy; the egress allowlist is enforced by a proxy container each sandbox brings along.
 - `plugins/device-e2b`: E2B cloud or self-hosted; the paused sandbox is the file system, pause (without memory) for suspension, connect for resume; a hand-written minimal client (the official SDK reads process environment variables and has a module-level connection pool).
 
 The two READMEs spell out the platform sources, every trade-off and the known limitations; write a new implementation at that level of detail.
