@@ -13,11 +13,12 @@ afterEach(async () => {
 
 const config = () => ({ apiKey: "k", searchUrl: fake.url });
 const env = () => ({ net: { fetch: guardedFetch }, platform: config });
-const guardedCalls: string[] = [];
-const guardedFetch = ((url: string | URL) => {
-  guardedCalls.push(String(url));
-  throw new NetDeniedError("net.private_address", new URL(String(url)).hostname, "private");
-}) as unknown as typeof fetch;
+const guardedCalls: { url: string; orgId: string | undefined }[] = [];
+async function guardedFetch(url: string, init?: RequestInit, opts?: { orgId?: string }) {
+  guardedCalls.push({ url, orgId: opts?.orgId });
+  if (new URL(url).origin === new URL(fake.url).origin) return fetch(url, init);
+  throw new NetDeniedError("net.private_address", new URL(url).hostname, "private");
+}
 function run(extra: Record<string, unknown> = {}) {
   return createJinaSearch(env()).search({
     query: "capybara",
@@ -169,15 +170,14 @@ describe("jina web-search", () => {
     }).catch((e) => e);
     expect(err).toBeInstanceOf(WebProviderError);
     expect(err.kind).toBe("invalid");
-    expect(guardedCalls).toHaveLength(1);
-    expect(guardedCalls[0]).toContain("10.0.0.5");
+    expect(guardedCalls).toEqual([{ url: "http://10.0.0.5:9/?q=capybara", orgId: "o1" }]);
   });
 
-  it("the platform's own searchUrl bypasses the guarded client", async () => {
+  it("the platform's searchUrl uses the guarded client without an org ID", async () => {
     guardedCalls.length = 0;
     fake.respond(ok([]));
     await run({ orgId: "o1" });
-    expect(guardedCalls).toHaveLength(0);
+    expect(guardedCalls).toEqual([{ url: `${fake.url}/?q=capybara`, orgId: undefined }]);
     expect(fake.requests).toHaveLength(1);
   });
 });

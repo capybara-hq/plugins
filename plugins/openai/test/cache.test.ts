@@ -5,7 +5,7 @@ import { acceptsCacheOptions } from "../src/cache.js";
 import { createOpenAIProvider, type ModelConfig } from "../src/index.js";
 import { buildRequest, type ModelTraits } from "../src/map-request.js";
 import { toComplete } from "../src/map-stream.js";
-import { refusingNetFetch } from "./fixtures.js";
+import { platformNetFetch } from "./fixtures.js";
 
 const gpt = (id: string): ModelConfig => ({
   id,
@@ -50,7 +50,7 @@ describe("acceptsCacheOptions", () => {
 describe("cache declaration", () => {
   const list = async () =>
     createOpenAIProvider({
-      netFetch: refusingNetFetch,
+      netFetch: platformNetFetch,
       apiKey: "k",
       models: [gpt("gpt-5.6-luna"), gpt("gpt-6.1-sol"), gpt("gpt-5.5"), gpt("gpt-5-nano")],
       imageModels: ["gpt-image-1-mini"],

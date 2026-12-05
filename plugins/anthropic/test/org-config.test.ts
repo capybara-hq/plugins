@@ -137,16 +137,19 @@ describe("anthropic org-overridable config", () => {
     expect(server.requests.at(-1)?.headers["x-api-key"]).toBe("sk-org");
   });
 
-  it("an org's own baseUrl goes through ctx.net; the platform's keeps the global fetch", async () => {
+  it("ctx.net scopes only an org's own baseUrl to the org", async () => {
     const net = recordingNet();
     const p = setupWith({ config: { apiKey: "sk-platform", baseUrl: server.url }, net });
-    // following the platform's endpoint (trailing slash ignored): global fetch
+    // The platform endpoint uses platform scope even when an org follows it with a trailing slash.
     await p.listModels({
       orgId: "org-1",
       config: { apiKey: "sk-org", baseUrl: `${server.url}/`, models: ["claude-haiku-5-5"] },
     });
-    expect(net.calls).toEqual([]);
-    // the org's own endpoint: ctx.net with the org's id
+    expect(net.calls).toEqual([
+      { url: `${server.url}/v1/models/claude-haiku-5-5`, orgId: undefined },
+    ]);
+    net.calls.length = 0;
+    // An org's own endpoint uses its org ID.
     const own = server.url.replace("127.0.0.1", "localhost");
     await p.listModels({
       orgId: "org-2",

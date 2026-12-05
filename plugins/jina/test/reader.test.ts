@@ -12,15 +12,17 @@ afterEach(async () => {
 });
 
 const config = () => ({ apiKey: "k", readerUrl: fake.url });
-const guardedCalls: string[] = [];
-const guardedFetch = ((url: string | URL) => {
-  guardedCalls.push(String(url));
-  throw new NetDeniedError("net.private_address", new URL(String(url)).hostname, "private");
-}) as unknown as typeof fetch;
-function run(url: string) {
+const guardedCalls: { url: string; orgId: string | undefined }[] = [];
+async function guardedFetch(url: string, init?: RequestInit, opts?: { orgId?: string }) {
+  guardedCalls.push({ url, orgId: opts?.orgId });
+  if (new URL(url).origin === new URL(fake.url).origin) return fetch(url, init);
+  throw new NetDeniedError("net.private_address", new URL(url).hostname, "private");
+}
+function run(url: string, scope: { orgId?: string } = {}) {
   return createJinaReader({ net: { fetch: guardedFetch }, platform: config }).fetch({
     url,
     config: config(),
+    ...scope,
     signal: new AbortController().signal,
   });
 }
@@ -105,14 +107,14 @@ describe("jina web-fetch", () => {
       }),
     );
     expect(err.kind).toBe("invalid");
-    expect(guardedCalls[0]).toContain("10.0.0.5");
+    expect(guardedCalls).toEqual([{ url: "http://10.0.0.5:9/", orgId: "o1" }]);
   });
 
-  it("the platform's own readerUrl bypasses the guarded client", async () => {
+  it("the platform's readerUrl uses the guarded client without an org ID", async () => {
     guardedCalls.length = 0;
     fake.respond(ok({ content: "x" }));
-    await run("https://example.com/a");
-    expect(guardedCalls).toHaveLength(0);
+    await run("https://example.com/a", { orgId: "o1" });
+    expect(guardedCalls).toEqual([{ url: `${fake.url}/`, orgId: undefined }]);
   });
 
   it("configured needs an apiKey in the config", () => {

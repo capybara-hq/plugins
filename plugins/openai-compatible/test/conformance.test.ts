@@ -48,6 +48,7 @@ for (const dialect of ["generic", "deepseek", "qwen", "ark"] as const) {
     return {
       plugin: PLUGIN,
       provider: createOpenAICompatibleProvider({
+        net: { fetch },
         endpoints: [
           {
             name: dialect,
@@ -92,6 +93,7 @@ describe.skipIf(!liveReady)("live", { timeout: 120_000 }, () => {
     async () => ({
       plugin: PLUGIN,
       provider: createOpenAICompatibleProvider({
+        net: { fetch },
         endpoints: [
           {
             name: "live",
@@ -134,6 +136,7 @@ describe.skipIf(!liveReady || (LIVE.dialect !== "qwen" && LIVE.dialect !== "ark"
   () => {
     it("the second turn reads the history from the cache (qwen) / maps cache usage (ark)", async () => {
       const provider = createOpenAICompatibleProvider({
+        net: { fetch },
         endpoints: [
           {
             name: "live",
@@ -198,6 +201,7 @@ describe.skipIf(!liveReady || (LIVE.dialect !== "qwen" && LIVE.dialect !== "ark"
 describe.skipIf(!liveReady)("live history with renamed tools", { timeout: 60_000 }, () => {
   it("accepts a history tool name absent from the tool list", async () => {
     const provider = createOpenAICompatibleProvider({
+      net: { fetch },
       endpoints: [
         {
           name: "live",
@@ -311,7 +315,11 @@ describe("openai-compatible: stream edge cases and errors", () => {
     },
   ];
   const provider = (over: Partial<EndpointConfig> = {}) =>
-    createOpenAICompatibleProvider({ endpoints: endpoints(over), apiKeys: { ds: "sk-fixture" } });
+    createOpenAICompatibleProvider({
+      net: { fetch },
+      endpoints: endpoints(over),
+      apiKeys: { ds: "sk-fixture" },
+    });
   const ds = (o: Parameters<typeof sseChat>[0]) => () => sseChat(o);
 
   beforeAll(async () => {
@@ -745,6 +753,7 @@ describe("openai-compatible: stream edge cases and errors", () => {
 
   it("connection failure -> network", async () => {
     const p = createOpenAICompatibleProvider({
+      net: { fetch },
       endpoints: [
         {
           name: "dead",
@@ -823,6 +832,7 @@ describe("openai-compatible: stream edge cases and errors", () => {
 
   it("documents is declared per configured model (default false) and only where the dialect takes PDFs", async () => {
     const p = createOpenAICompatibleProvider({
+      net: { fetch },
       endpoints: [
         {
           name: "q",
