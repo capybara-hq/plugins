@@ -13,7 +13,7 @@ export { JinaDeployment } from "./config.js";
 export default defineExtension({
   name: "jina",
   version: "0.1.0-rc.13",
-  sdk: "^0.1.0-rc.104",
+  sdk: "^0.1.0-rc.106",
   // These web provider contracts currently require server full access.
   provides: [
     {
@@ -32,6 +32,17 @@ export default defineExtension({
     },
   ],
   permissions: {
+    net: {
+      privateEndpoints: [
+        {
+          alias: "web-gateway",
+          purpose: {
+            zh: "在平台把搜索或读取接口地址配置为内网代理时，经运维方配置的 web-gateway 端点别名访问它。",
+            en: "Reach the search and reader APIs through the operator's web-gateway alias when the platform points them at an internal proxy.",
+          },
+        },
+      ],
+    },
     network: [
       {
         value: "s.jina.ai",

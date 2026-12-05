@@ -46,12 +46,14 @@ describe("exitCodeOf", () => {
 
 /** The manifest and the deployment config. */
 describe("device-e2b manifest", () => {
-  it("provides device-provider@1 and declares no platform permissions", () => {
+  it("provides device-provider@1 and declares only the e2b private endpoint alias", () => {
     expect(plugin.name).toBe("device-e2b");
     expect(DEVICE_PROVIDER_EXTENSION_POINT).toBe("device-provider@1");
     expect(plugin.provides).toEqual([DEVICE_PROVIDER_EXTENSION_POINT]);
-    expect(plugin.permissions).toEqual({});
-    expect(plugin.sdk).toBe("^0.1.0-rc.102");
+    expect(plugin.permissions).toEqual({
+      net: { privateEndpoints: [expect.objectContaining({ alias: "e2b" })] },
+    });
+    expect(plugin.sdk).toBe("^0.1.0-rc.106");
   });
 
   it("declares networkAllowlist (also without domainAllowlist) and ships the device-connection guide", () => {

@@ -135,7 +135,7 @@ export function providerConfig(
 const plugin = defineExtension({
   name: "device-e2b",
   version: "0.1.0-rc.38",
-  sdk: "^0.1.0-rc.102",
+  sdk: "^0.1.0-rc.106",
   provides: [
     {
       value: DEVICE_PROVIDER_EXTENSION_POINT,
@@ -145,7 +145,19 @@ const plugin = defineExtension({
       },
     },
   ],
-  permissions: {},
+  permissions: {
+    net: {
+      privateEndpoints: [
+        {
+          alias: "e2b",
+          purpose: {
+            zh: "在平台把 E2B 接口地址配置为自建的内网服务时，经运维方配置的 e2b 端点别名访问它。",
+            en: "Reach a self-hosted E2B API through the operator's e2b alias when the platform points its endpoint at a private address.",
+          },
+        },
+      ],
+    },
+  },
   config: { deployment: DeploymentConfig },
   setup(ctx) {
     ctx.provide(
