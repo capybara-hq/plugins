@@ -77,15 +77,9 @@ export interface OpenAIProviderOptions {
   imageModels?: string[] | undefined;
   /** Receives the warning about ignored image model ids. */
   log?: { warn(message: string): void } | undefined;
-  /**
-   * The guarded fetch an org's own base URL goes through (`ctx.net.fetch`), so an org admin cannot
-   * point the provider at an internal address the super admin did not allow for the org.
-   */
+  /** The platform HTTP client for all OpenAI requests. */
   netFetch: NetFetch;
-  /**
-   * The platform's base URL at the time of the call (`ctx.config` read when used); defaults to
-   * `baseUrl`. A per-call `baseUrl` equal to it is the platform's and keeps the global `fetch`.
-   */
+  /** Live platform endpoint used to choose which network scope applies. */
   platformBaseUrl?: (() => string | undefined) | undefined;
 }
 
@@ -188,7 +182,6 @@ export function createOpenAIProvider(opts: OpenAIProviderOptions): ModelProvider
       apiKey: cfg.apiKey,
       baseURL,
       organization: cfg.organization ?? null,
-      // The platform's endpoint keeps the global fetch, an org's own one is guarded
       fetch: configUrlFetch(
         { fetch: opts.netFetch },
         {
@@ -197,7 +190,7 @@ export function createOpenAIProvider(opts: OpenAIProviderOptions): ModelProvider
           orgId: call?.orgId,
         },
       ),
-      // 重试由内核的降级梯子统一处理
+      // The kernel handles retries through the fallback ladder.
       maxRetries: 0,
     });
     const configuredImageModels = cfg.imageModels ?? [];
@@ -248,24 +241,94 @@ export function createOpenAIProvider(opts: OpenAIProviderOptions): ModelProvider
 
 /** 部署级配置。Every field is org-overridable. */
 const DeploymentConfig = z.object({
-  apiKey: ui(secret(z.string().min(1)), { label: { zh: "API 密钥", en: "API key" } }),
-  baseUrl: ui(z.string().url().optional(), { label: { zh: "接口地址", en: "API URL" } }),
-  organization: ui(z.string().min(1).optional(), { label: { zh: "组织 ID", en: "Organization" } }),
-  models: ui(z.array(ModelConfigSchema).min(1), { label: { zh: "模型", en: "Models" } }),
+  apiKey: ui(
+    secret(
+      z
+        .string()
+        .min(1)
+        .meta({
+          purpose: {
+            zh: "用配置的 OpenAI API 密钥验证对话和图像生成请求。",
+            en: "Authenticate conversation and image generation requests with the configured OpenAI API key.",
+          },
+        }),
+    ),
+    { label: { zh: "API 密钥", en: "API key" } },
+  ),
+  baseUrl: ui(
+    z
+      .string()
+      .url()
+      .optional()
+      .meta({
+        purpose: {
+          zh: "指定接收对话和图像生成请求的 OpenAI 兼容接口。",
+          en: "Choose the OpenAI-compatible API URL that receives conversation and image generation requests.",
+        },
+      }),
+    { label: { zh: "接口地址", en: "API URL" } },
+  ),
+  organization: ui(
+    z
+      .string()
+      .min(1)
+      .optional()
+      .meta({
+        purpose: {
+          zh: "将请求归到配置的 OpenAI 组织。",
+          en: "Attribute API requests to the configured OpenAI organization.",
+        },
+      }),
+    { label: { zh: "组织 ID", en: "Organization" } },
+  ),
+  models: ui(
+    z
+      .array(ModelConfigSchema)
+      .min(1)
+      .meta({
+        purpose: {
+          zh: "指定智能体可用的对话模型及其上下文、输出和多模态能力。",
+          en: "Choose the conversation models agents can use and describe their context, output, and media capabilities.",
+        },
+      }),
+    { label: { zh: "模型", en: "Models" } },
+  ),
   /**
    * 推理摘要的部署级默认值："off" 时不发 reasoning.summary（未完成组织验证的账号请求摘要会被拒绝）。
    * agent 设置了 thinking 参数时以参数为准。
    */
-  reasoningSummary: ui(z.enum(["auto", "off"]).default("auto"), {
-    label: { zh: "推理摘要", en: "Reasoning summary" },
-  }),
+  reasoningSummary: ui(
+    z
+      .enum(["auto", "off"])
+      .default("auto")
+      .meta({
+        purpose: {
+          zh: "控制平台默认是否请求推理摘要。",
+          en: "Choose whether the platform requests reasoning summaries by default.",
+        },
+      }),
+    {
+      label: { zh: "推理摘要", en: "Reasoning summary" },
+    },
+  ),
   /**
    * Image generation model ids to offer. Any string is accepted (a retired id never breaks the
    * config); ids without facts in the plugin's table are ignored with a warning.
    */
-  imageModels: ui(z.array(z.string().min(1)).optional(), {
-    label: { zh: "图像生成模型", en: "Image generation models" },
-  }),
+  imageModels: ui(
+    z
+      .array(z.string().min(1))
+      .optional()
+      .meta({
+        purpose: {
+          zh: "选择智能体可用的 OpenAI 图像生成模型。",
+          en: "Choose which OpenAI image generation models agents can use.",
+        },
+      }),
+    {
+      label: { zh: "图像生成模型", en: "Image generation models" },
+    },
+  ),
 });
 
 /** A call's config: the platform may leave the key and models to the orgs. */
@@ -276,15 +339,36 @@ type CallConfigValue = Partial<z.infer<typeof CallConfig>>;
 export default defineExtension({
   name: "openai",
   version: "0.1.0-rc.17",
-  sdk: "^0.1.0-rc.64",
-  provides: [MODEL_PROVIDER_EXTENSION_POINT_V2],
-  // 默认端点；部署配置 baseUrl 可改指向代理（只展示，平台不拦截）
-  permissions: { network: ["api.openai.com"] },
+  sdk: "^0.1.0-rc.104",
+  // The model provider contract currently requires server full access.
+  provides: [
+    {
+      value: MODEL_PROVIDER_EXTENSION_POINT_V2,
+      purpose: {
+        zh: "为智能体提供 OpenAI 模型，处理对话和工具结果、流式返回回复并生成图片。",
+        en: "Provide OpenAI models to agents for streaming replies from conversation and tool results and generating images.",
+      },
+    },
+  ],
+  permissions: {
+    network: [
+      {
+        value: "api.openai.com",
+        purpose: {
+          zh: "连接 OpenAI 的默认接口，请求对话回复和图像生成。",
+          en: "Connect to OpenAI’s default API to stream model replies and generate images.",
+        },
+      },
+    ],
+  },
   config: { deployment: DeploymentConfig },
   setup(ctx) {
     // Lenient: the platform may leave the overridable key and models empty
-    const cfg = CallConfig.safeParse(ctx.config ?? {});
-    const d = cfg.success ? cfg.data : undefined;
+    const platform = () => {
+      const cfg = CallConfig.safeParse(ctx.config ?? {});
+      return cfg.success ? cfg.data : undefined;
+    };
+    const d = platform();
     ctx.provide(
       MODEL_PROVIDER_EXTENSION_POINT_V2,
       createOpenAIProvider({
@@ -296,11 +380,7 @@ export default defineExtension({
         imageModels: d?.imageModels,
         log: ctx.log,
         netFetch: (url, init, o) => ctx.net.fetch(url, init, o),
-        // ctx.config is read when used: a hot platform change applies at once
-        platformBaseUrl: () => {
-          const now = CallConfig.safeParse(ctx.config ?? {});
-          return now.success ? now.data.baseUrl : undefined;
-        },
+        platformBaseUrl: () => platform()?.baseUrl,
       }),
     );
   },
