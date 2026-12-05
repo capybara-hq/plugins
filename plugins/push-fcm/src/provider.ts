@@ -1,4 +1,5 @@
 import type {
+  ExtensionNet,
   PushErrorKind,
   PushMessage,
   PushProvider,
@@ -121,6 +122,7 @@ export function mapResponse(
 export interface FcmProviderOptions {
   config: FcmDeploymentConfig;
   kv: TokenKv;
+  fetch: ExtensionNet["fetch"];
   /** Test seam: the token endpoint and API origin (default Google's). */
   endpoints?: FcmEndpoints;
 }
@@ -145,7 +147,7 @@ export function makeFcmProvider(opts: FcmProviderOptions): PushProvider {
     const url = `${endpoints.apiBase}/v1/projects/${encodeURIComponent(sa.projectId)}/messages:send`;
     let res: Response;
     try {
-      res = await fetch(url, {
+      res = await opts.fetch(url, {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
         body: JSON.stringify(fcmRequestBody(r.token, message)),
@@ -181,7 +183,7 @@ export function makeFcmProvider(opts: FcmProviderOptions): PushProvider {
         // unreachable with a validated config; never echo the config
         return registrations.map((r) => failed(r.id, "auth", parsed.problem));
       }
-      const token = await accessToken(parsed, endpoints, opts.kv, signal);
+      const token = await accessToken(parsed, endpoints, opts.kv, signal, opts.fetch);
       const answers = await Promise.all(
         registrations.map((r) => sendOne(parsed, token, r, message, signal)),
       );

@@ -1,5 +1,5 @@
 import { createHash, createSign } from "node:crypto";
-import { PushError, type PushErrorKind } from "@capybara-hq/plugin-sdk";
+import { type ExtensionNet, PushError, type PushErrorKind } from "@capybara-hq/plugin-sdk";
 import type { ServiceAccount } from "./config.js";
 import { retryAfterMs } from "./retry-after.js";
 
@@ -69,6 +69,7 @@ export async function exchangeToken(
   sa: ServiceAccount,
   endpoints: FcmEndpoints,
   signal: AbortSignal,
+  fetch: ExtensionNet["fetch"],
 ): Promise<TokenExchange> {
   let assertion: string;
   try {
@@ -153,11 +154,12 @@ export async function accessToken(
   endpoints: FcmEndpoints,
   kv: TokenKv,
   signal: AbortSignal,
+  fetch: ExtensionNet["fetch"],
 ): Promise<string> {
   const key = tokenCacheKey(sa.clientEmail);
   const cached = await kv.get(key);
   if (cached !== null && cached !== "") return cached;
-  const r = await exchangeToken(sa, endpoints, signal);
+  const r = await exchangeToken(sa, endpoints, signal, fetch);
   if (!r.ok) {
     throw new PushError(`push-fcm: ${r.message}`, {
       kind: r.kind,

@@ -65,7 +65,12 @@ export const FcmDeployment = platformOnly(
           },
         },
       ),
-    ),
+    ).meta({
+      purpose: {
+        zh: "用 Firebase 服务账号签名，向 Google 换取推送访问令牌。",
+        en: "Signs with the Firebase service account to obtain a Google push access token.",
+      },
+    }),
     applicationIds: ui(z.array(z.string().min(1)).min(1), {
       label: { zh: "Android 应用 ID", en: "Android application ids" },
       help: {
@@ -73,6 +78,11 @@ export const FcmDeployment = platformOnly(
         en: "The application ids registered in this Firebase project (such as com.example.app).",
       },
       widget: "tags",
+    }).meta({
+      purpose: {
+        zh: "限定此 Firebase 项目负责接收通知的 Android 应用。",
+        en: "Identifies the Android apps this Firebase project delivers notifications to.",
+      },
     }),
   }),
 );

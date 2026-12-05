@@ -1,4 +1,4 @@
-import type { SetupCheckDefinition, SetupCheckResult } from "@capybara-hq/plugin-sdk";
+import type { ExtensionNet, SetupCheckDefinition, SetupCheckResult } from "@capybara-hq/plugin-sdk";
 import { parseServiceAccount } from "./config.js";
 import { exchangeToken, FCM_ENDPOINTS, type FcmEndpoints } from "./oauth.js";
 
@@ -10,7 +10,10 @@ import { exchangeToken, FCM_ENDPOINTS, type FcmEndpoints } from "./oauth.js";
  * `unauthorized_client`); `unknown` otherwise (outage, rate limit, abort). Results name fields and
  * OAuth error codes only, never a value of the service account.
  */
-export function credentialsCheck(endpoints: FcmEndpoints = FCM_ENDPOINTS): SetupCheckDefinition {
+export function credentialsCheck(
+  fetch: ExtensionNet["fetch"],
+  endpoints: FcmEndpoints = FCM_ENDPOINTS,
+): SetupCheckDefinition {
   return {
     place: "extension-deployment",
     async run({ target, signal }): Promise<SetupCheckResult> {
@@ -41,7 +44,7 @@ export function credentialsCheck(endpoints: FcmEndpoints = FCM_ENDPOINTS): Setup
           },
         };
       }
-      const r = await exchangeToken(sa, endpoints, signal);
+      const r = await exchangeToken(sa, endpoints, signal, fetch);
       if (r.ok) {
         return {
           status: "ok",
