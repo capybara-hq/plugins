@@ -62,27 +62,60 @@ const domain = z
  */
 export const GoogleDeployment = platformOnly(
   z.object({
-    clientId: ui(z.string().trim().min(1).optional(), {
-      label: { zh: "客户端 ID", en: "Client ID" },
-      help: {
-        zh: "Google Auth Platform → 客户端里「Web 应用」类型客户端的 ID（以 .apps.googleusercontent.com 结尾）。",
-        en: "The ID of a Web application client in Google Auth Platform → Clients (ends in .apps.googleusercontent.com).",
+    clientId: ui(
+      z
+        .string()
+        .trim()
+        .min(1)
+        .optional()
+        .meta({
+          purpose: {
+            zh: "指定平台用于 Google 登录的 OAuth 客户端。",
+            en: "Identify the OAuth client the platform uses for Google sign-in.",
+          },
+        }),
+      {
+        label: { zh: "客户端 ID", en: "Client ID" },
+        help: {
+          zh: "Google Auth Platform → 客户端里「Web 应用」类型客户端的 ID（以 .apps.googleusercontent.com 结尾）。",
+          en: "The ID of a Web application client in Google Auth Platform → Clients (ends in .apps.googleusercontent.com).",
+        },
+        placeholder: "1234567890-abc.apps.googleusercontent.com",
       },
-      placeholder: "1234567890-abc.apps.googleusercontent.com",
-    }),
-    clientSecret: ui(secret(z.string().trim().min(1)), {
-      label: { zh: "客户端密钥", en: "Client secret" },
-      help: {
-        zh: "同一个客户端的密钥；只在创建或重置时显示。",
-        en: "The secret of the same client; Google shows it only when it is created or reset.",
+    ),
+    clientSecret: ui(
+      secret(
+        z
+          .string()
+          .trim()
+          .min(1)
+          .meta({
+            purpose: {
+              zh: "向 Google 验证平台客户端，以换取登录所需的身份令牌。",
+              en: "Authenticate the platform OAuth client when exchanging a code for a sign-in ID token.",
+            },
+          }),
+      ),
+      {
+        label: { zh: "客户端密钥", en: "Client secret" },
+        help: {
+          zh: "同一个客户端的密钥；只在创建或重置时显示。",
+          en: "The secret of the same client; Google shows it only when it is created or reset.",
+        },
       },
-    }).optional(),
+    ).optional(),
     allowedDomains: ui(
       z
         .array(domain)
         .max(50)
         .transform((list) => [...new Set(list)])
-        .default([]),
+        .default([])
+        .meta({
+          purpose: {
+            zh: "设置允许登录平台的 Google Workspace 主域。",
+            en: "Specify which Google Workspace primary domains are eligible to sign in to the platform.",
+          },
+        }),
       {
         label: { zh: "允许的 Google Workspace 域", en: "Allowed Google Workspace domains" },
         help: {
@@ -93,29 +126,84 @@ export const GoogleDeployment = platformOnly(
         placeholder: "example.com",
       },
     ),
-    allowConsumerAccounts: ui(z.boolean().default(false), {
-      label: { zh: "允许个人 Google 账号", en: "Allow consumer Google accounts" },
-      help: {
-        zh: "只在「允许的域」为空时生效。打开后，不属于任何 Workspace 的 Google 账号（如 @gmail.com）也能登录；任何人都能注册这样的账号。",
-        en: "Only read when the allowed domains are empty. When on, Google accounts outside any Workspace (such as @gmail.com) can sign in too; anyone can create such an account.",
+    allowConsumerAccounts: ui(
+      z
+        .boolean()
+        .default(false)
+        .meta({
+          purpose: {
+            zh: "由超级管理员决定无域名限制时是否允许个人 Google 账号登录。",
+            en: "Let a super admin decide whether consumer Google accounts may sign in when no domain filter is set.",
+          },
+        }),
+      {
+        label: { zh: "允许个人 Google 账号", en: "Allow consumer Google accounts" },
+        help: {
+          zh: "只在「允许的域」为空时生效。打开后，不属于任何 Workspace 的 Google 账号（如 @gmail.com）也能登录；任何人都能注册这样的账号。",
+          en: "Only read when the allowed domains are empty. When on, Google accounts outside any Workspace (such as @gmail.com) can sign in too; anyone can create such an account.",
+        },
+        widget: "switch",
       },
-      widget: "switch",
-    }),
+    ),
     endpoints: ui(
       z
         .object({
-          authorizationUrl: ui(endpointUrl, {
-            label: { zh: "授权端点", en: "Authorization endpoint" },
-          }),
-          tokenUrl: ui(endpointUrl, { label: { zh: "令牌端点", en: "Token endpoint" } }),
-          jwksUrl: ui(endpointUrl, { label: { zh: "JWKS 地址", en: "JWKS URL" } }),
-          issuers: ui(z.array(z.string().min(1).max(200)).min(1).max(5), {
-            label: { zh: "签发者", en: "Issuers" },
-            widget: "tags",
-          }),
-          discoveryUrl: ui(endpointUrl, {
-            label: { zh: "OpenID 配置地址", en: "OpenID configuration URL" },
-          }),
+          authorizationUrl: ui(
+            endpointUrl.meta({
+              purpose: {
+                zh: "指定用户开始 Google 登录时跳转到的授权地址。",
+                en: "Choose the authorization URL where users begin Google sign-in.",
+              },
+            }),
+            {
+              label: { zh: "授权端点", en: "Authorization endpoint" },
+            },
+          ),
+          tokenUrl: ui(
+            endpointUrl.meta({
+              purpose: {
+                zh: "指定接收授权码和客户端凭据的令牌接口。",
+                en: "Choose the token endpoint that receives authorization codes and OAuth client credentials.",
+              },
+            }),
+            { label: { zh: "令牌端点", en: "Token endpoint" } },
+          ),
+          jwksUrl: ui(
+            endpointUrl.meta({
+              purpose: {
+                zh: "指定获取身份令牌验证公钥的地址。",
+                en: "Choose the URL that provides public keys to verify ID tokens.",
+              },
+            }),
+            { label: { zh: "JWKS 地址", en: "JWKS URL" } },
+          ),
+          issuers: ui(
+            z
+              .array(z.string().min(1).max(200))
+              .min(1)
+              .max(5)
+              .meta({
+                purpose: {
+                  zh: "指定平台验证身份令牌时接受的签发者。",
+                  en: "Specify which issuers the platform accepts when verifying ID tokens.",
+                },
+              }),
+            {
+              label: { zh: "签发者", en: "Issuers" },
+              widget: "tags",
+            },
+          ),
+          discoveryUrl: ui(
+            endpointUrl.meta({
+              purpose: {
+                zh: "指定设置检查读取 OpenID 配置的地址。",
+                en: "Choose the URL the setup check reads for published OpenID configuration.",
+              },
+            }),
+            {
+              label: { zh: "OpenID 配置地址", en: "OpenID configuration URL" },
+            },
+          ),
         })
         .partial()
         .optional(),

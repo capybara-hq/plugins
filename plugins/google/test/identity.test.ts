@@ -130,7 +130,7 @@ function serve(token: string) {
   answer = () => ({ status: 200, body: { id_token: token, access_token: "ya29.access-token" } });
 }
 
-const source = createGoogleIdentitySource();
+const source = createGoogleIdentitySource(fetch);
 
 function login(o: { cfg?: unknown; signal?: AbortSignal; query?: Record<string, string> } = {}) {
   return source.callback({
@@ -305,7 +305,7 @@ describe("callback", () => {
   });
 
   it("rotated key: a token signed with a newly published key verifies without a restart", async () => {
-    const rotating = createGoogleIdentitySource();
+    const rotating = createGoogleIdentitySource(fetch);
     const run = () =>
       rotating.callback({
         config: config(),
