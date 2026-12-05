@@ -126,7 +126,7 @@ describe("deepseek listModels", () => {
     expect(server.requests.at(-1)?.headers.authorization).toBe("Bearer sk-org");
   });
 
-  it("an org's own base URL goes through ctx.net with the org's id; the platform's keeps fetch", async () => {
+  it("ctx.net scopes only an org's own base URL to the org", async () => {
     next = () => ({ status: 200, json: MODELS_BODY });
     const net = recordingNet();
     const p = createDeepSeekProvider({
@@ -138,14 +138,14 @@ describe("deepseek listModels", () => {
     expect(net.calls).toEqual([{ url: `${server.url}/models`, orgId: "org-1" }]);
     expect(server.requests.at(-1)?.headers.authorization).toBe("Bearer sk-org");
 
-    // following the platform (its baseUrl in the per-call config): the global fetch, not ctx.net
+    // An org following the platform endpoint uses platform scope.
     const platform = recordingNet();
     await createDeepSeekProvider({
       apiKey: "sk-default",
       baseUrl: server.url,
       netFetch: platform.netFetch,
     }).listModels({ orgId: "org-1", config: { apiKey: "sk-default", baseUrl: `${server.url}/` } });
-    expect(platform.calls).toEqual([]);
+    expect(platform.calls).toEqual([{ url: `${server.url}/models`, orgId: undefined }]);
     expect(server.requests.at(-1)?.headers.authorization).toBe("Bearer sk-default");
   });
 
