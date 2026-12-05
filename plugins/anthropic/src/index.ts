@@ -50,6 +50,8 @@ export interface AnthropicProviderOptions {
   serverFallbacks: ServerFallbacks | (() => ServerFallbacks);
   /** The platform HTTP client for all Anthropic requests. */
   net: Pick<ExtensionNet, "fetch">;
+  /** Live platform endpoint used to choose which network scope applies. */
+  platformBaseUrl?: (() => string | undefined) | undefined;
   /** listModels 跳过取不到的模型时记 warn。 */
   log?: Pick<Logger, "warn"> | undefined;
 }
@@ -266,6 +268,8 @@ function resolve(defaults: AnthropicProviderOptions, opts: ModelCallOptions | un
   if (apiKey === undefined || apiKey === "") {
     throw new ModelError("auth", "Anthropic: no API key is configured");
   }
+  const platform =
+    (defaults.platformBaseUrl ?? (() => defaults.baseUrl))() ?? ANTHROPIC_DEFAULT_BASE_URL;
   const client = new Anthropic({
     apiKey,
     // Never read ANTHROPIC_AUTH_TOKEN: no bearer token of the host goes to another endpoint
@@ -273,7 +277,7 @@ function resolve(defaults: AnthropicProviderOptions, opts: ModelCallOptions | un
     // Never send host-configured custom headers to any endpoint
     defaultHeaders: blockedEnvHeaders(),
     baseURL: baseUrl,
-    fetch: configUrlFetch(defaults.net, { url: baseUrl, orgId: opts?.orgId }),
+    fetch: configUrlFetch(defaults.net, { url: baseUrl, platform, orgId: opts?.orgId }),
     // The kernel handles retries through the fallback ladder.
     maxRetries: 0,
   });
@@ -361,7 +365,7 @@ export function createAnthropicProvider(opts: AnthropicProviderOptions): ModelPr
 export default defineExtension({
   name: "anthropic",
   version: "0.1.0-rc.14",
-  sdk: "^0.1.0-rc.102",
+  sdk: "^0.1.0-rc.104",
   // The model provider contract currently requires server full access.
   provides: [
     {
@@ -401,6 +405,7 @@ export default defineExtension({
         models: cfg?.models,
         serverFallbacks: () => platform()?.serverFallbacks ?? "default",
         net: ctx.net,
+        platformBaseUrl: () => platform()?.baseUrl,
         log: ctx.log,
       }),
     );

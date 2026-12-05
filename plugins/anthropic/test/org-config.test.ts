@@ -151,7 +151,9 @@ describe("anthropic org-overridable config", () => {
       orgId: "org-1",
       config: { apiKey: "sk-org", baseUrl: `${server.url}/`, models: ["claude-sonnet-5"] },
     });
-    expect(net.calls).toEqual([{ url: `${server.url}/v1/models/claude-sonnet-5`, orgId: "org-1" }]);
+    expect(net.calls).toEqual([
+      { url: `${server.url}/v1/models/claude-sonnet-5`, orgId: undefined },
+    ]);
     net.calls.length = 0;
     // The organization’s own endpoint uses the same broker.
     const own = server.url.replace("127.0.0.1", "localhost");
