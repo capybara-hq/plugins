@@ -1,5 +1,12 @@
 # @capybara-hq/plugin-connector-openapi
 
+## 0.1.0-rc.16
+
+### Patch Changes
+
+- b8ac70c: Add an inline bilingual permission purpose to the `connector-openapi` extension manifest
+  (`provides:connector@1`).
+
 ## 0.1.0-rc.15
 
 ### Patch Changes

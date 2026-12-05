@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-anthropic
 
+## 0.1.0-rc.15
+
+### Patch Changes
+
+- 4fd563c: Explain Anthropic permission requests in Chinese and English and route all Anthropic API requests through the platform HTTP client.
+
 ## 0.1.0-rc.14
 
 ### Patch Changes

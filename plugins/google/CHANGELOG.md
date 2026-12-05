@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-google
 
+## 0.1.0-rc.7
+
+### Patch Changes
+
+- 0b2c91a: Explain Google sign-in permissions in Chinese and English and route token exchange, signing-key retrieval, and setup checks through the platform HTTP client.
+
 ## 0.1.0-rc.6
 
 ### Patch Changes

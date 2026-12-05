@@ -142,7 +142,7 @@ export function createBailianProvider(
 /** Alibaba Cloud Model Studio (Bailian) model provider plugin. */
 export default defineExtension({
   name: "bailian",
-  version: "0.1.0-rc.17",
+  version: "0.1.0-rc.18",
   sdk: "^0.1.0-rc.104",
   // The model provider contract currently requires server full access.
   provides: [

@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-telegram
 
+## 0.1.0-rc.18
+
+### Patch Changes
+
+- a728918: Explain Telegram's permissions in Chinese and English and route Bot API requests through the platform's network broker.
+
 ## 0.1.0-rc.17
 
 ### Patch Changes

@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-browser
 
+## 0.1.0-rc.27
+
+### Patch Changes
+
+- 2133732: Declare inline bilingual permission purposes for the browser tools, panel HTTP routes, embed UI, and device access capabilities.
+
 ## 0.1.0-rc.26
 
 ### Patch Changes

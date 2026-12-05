@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-slack
 
+## 0.1.0-rc.22
+
+### Patch Changes
+
+- 33cea8e: Explain Slack permissions in Chinese and English, route Web API and file upload requests through the platform's network broker, and declare direct WebSocket access for Socket Mode.
+
 ## 0.1.0-rc.21
 
 ### Patch Changes

@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-memory
 
+## 0.1.0-rc.14
+
+### Patch Changes
+
+- 7a76e55: Declare inline bilingual permission purposes for the context provider, client page, memory tools, cleanup hooks, embedding model, and database tables.
+
 ## 0.1.0-rc.13
 
 ### Patch Changes

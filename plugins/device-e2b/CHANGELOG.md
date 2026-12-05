@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-device-e2b
 
+## 0.1.0-rc.38
+
+### Patch Changes
+
+- 7988d49: Explain E2B device access in Chinese and English and route control-plane and sandbox requests through the platform's network broker.
+
 ## 0.1.0-rc.37
 
 ### Patch Changes

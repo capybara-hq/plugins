@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-bailian
 
+## 0.1.0-rc.18
+
+### Patch Changes
+
+- 7a1071c: Explain Bailian permission requests in Chinese and English and route inference and image downloads through the platform HTTP client.
+
 ## 0.1.0-rc.17
 
 ### Patch Changes

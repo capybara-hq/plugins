@@ -1,5 +1,12 @@
 # @capybara-hq/plugin-file-preview
 
+## 0.1.0-rc.8
+
+### Patch Changes
+
+- c674235: Add inline bilingual permission purposes to the `file-preview` extension manifest (`provides`,
+  public static `/ui/*` routes, and `ui.embeds`).
+
 ## 0.1.0-rc.7
 
 ### Patch Changes

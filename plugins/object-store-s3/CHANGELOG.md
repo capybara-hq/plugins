@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-object-store-s3
 
+## 0.1.0-rc.15
+
+### Patch Changes
+
+- 99c8220: Explain S3 storage permission requests in Chinese and English and use the platform HTTP client for signed storage requests.
+
 ## 0.1.0-rc.14
 
 ### Patch Changes

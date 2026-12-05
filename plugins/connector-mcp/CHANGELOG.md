@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-connector-mcp
 
+## 0.1.0-rc.16
+
+### Patch Changes
+
+- 97755bf: Explain the MCP connector permission in Chinese and English and cover brokered HTTP and SSE requests in tests.
+
 ## 0.1.0-rc.15
 
 ### Patch Changes

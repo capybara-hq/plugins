@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-todo
 
+## 0.1.0-rc.21
+
+### Patch Changes
+
+- 770616a: Declare inline bilingual permission purposes for the todo tool, database tables, and conversation views.
+
 ## 0.1.0-rc.20
 
 ### Patch Changes
