@@ -127,7 +127,7 @@ describe("device-e2b list and scan (fake E2B)", { timeout: 20_000 }, () => {
     };
     sbx = createE2BSandbox(
       cfg,
-      { log: silent },
+      { fetch, log: silent },
       { envdUrl: fake.url, listPath: `${bin}:/usr/bin:/bin`, systemPath },
     );
     h = await provision();
@@ -260,7 +260,11 @@ describe("device-e2b list and scan (fake E2B)", { timeout: 20_000 }, () => {
     });
 
     it("runs with the system PATH, never the image's (whose first entry the sandbox user can write)", async () => {
-      const plain = createE2BSandbox(cfg, { log: silent }, { envdUrl: fake.url, systemPath });
+      const plain = createE2BSandbox(
+        cfg,
+        { fetch, log: silent },
+        { envdUrl: fake.url, systemPath },
+      );
       await plain.list?.(h, "/workspace", { limit: 1, signal: sig() }).catch(() => undefined); // this machine may keep python3 / timeout elsewhere
       const start = fake.calls.filter((c) => c.path === "/process.Process/Start").at(-1);
       const proc = (start?.body as { process?: { envs?: Record<string, string>; args?: string[] } })
@@ -411,7 +415,7 @@ describe("device-e2b list and scan (fake E2B)", { timeout: 20_000 }, () => {
       try {
         const bare = createE2BSandbox(
           cfg,
-          { log: silent },
+          { fetch, log: silent },
           { envdUrl: fake.url, listPath: empty, systemPath },
         );
         const o = { signal: sig() };

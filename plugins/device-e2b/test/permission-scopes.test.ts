@@ -145,6 +145,7 @@ describe("envd stdin", () => {
     const t = {
       url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
       sandboxId: "i1",
+      fetch,
       accessToken: "tok",
     };
     try {
@@ -267,7 +268,7 @@ describe("operation factory fails closed (fake E2B)", { timeout: 20_000 }, () =>
     };
     sbx = createE2BSandbox(
       cfg,
-      { log: { info: () => undefined, warn: () => undefined, error: () => undefined } },
+      { fetch, log: { info: () => undefined, warn: () => undefined, error: () => undefined } },
       { envdUrl: fake.url, systemPath },
     );
     const name = `cap-device-${randomUUID()}`;
@@ -764,7 +765,7 @@ describe("root agent commands (fake E2B)", { timeout: 20_000 }, () => {
         timeoutSeconds: 3600,
         domainAllowlist: true,
       },
-      { log: { info: () => undefined, warn: () => undefined, error: () => undefined } },
+      { fetch, log: { info: () => undefined, warn: () => undefined, error: () => undefined } },
       { envdUrl: proxy.url, systemPath },
     );
     const name = `cap-device-${randomUUID()}`;

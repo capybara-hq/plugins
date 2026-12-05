@@ -51,16 +51,14 @@ describe("device-e2b manifest", () => {
     expect(DEVICE_PROVIDER_EXTENSION_POINT).toBe("device-provider@1");
     expect(plugin.provides).toEqual([DEVICE_PROVIDER_EXTENSION_POINT]);
     expect(plugin.permissions).toEqual({});
-    // the kernel checks this range against the installed SDK version; device-provider@1 is the
-    // rc.51 SDK's
-    expect(plugin.sdk).toBe("^0.1.0-rc.64");
+    expect(plugin.sdk).toBe("^0.1.0-rc.102");
   });
 
   it("declares networkAllowlist (also without domainAllowlist) and ships the device-connection guide", () => {
     for (const domainAllowlist of [true, false]) {
       const sbx = createE2BSandbox(
         providerConfig(DeploymentConfig.parse({ apiKey: "k", domainAllowlist })),
-        { log: silent },
+        { fetch, log: silent },
       );
       expect(sbx.networkAllowlist).toBe(true);
     }
@@ -78,6 +76,7 @@ describe("device-e2b manifest", () => {
   it("report describes the microVM, names the metadata residual and offers reset", async () => {
     const sig = AbortSignal.timeout(5000);
     const sbx = createE2BSandbox(providerConfig(DeploymentConfig.parse({ apiKey: "k" })), {
+      fetch,
       log: silent,
     });
     const alias = templateAlias(publishedImage(plugin.version));
@@ -93,7 +92,7 @@ describe("device-e2b manifest", () => {
     expect(parseDeviceReport(none)).toEqual(none);
     const own = createE2BSandbox(
       providerConfig(DeploymentConfig.parse({ apiKey: "k", template: "my-template" })),
-      { log: silent },
+      { fetch, log: silent },
     );
     const withHandle = await own.report(
       { deviceId: "d1", orgId: "o1", handle: { id: "sbx1" } },

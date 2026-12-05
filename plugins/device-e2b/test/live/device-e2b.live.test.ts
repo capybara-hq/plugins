@@ -128,8 +128,8 @@ describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
     const log = { info: console.info, warn: console.warn, error: console.error };
     const provider = providerConfig(cfg);
     alias = templateAlias(provider.defaultImage);
-    sbx = createE2BSandbox(provider, { log });
-    api = createE2BApi(cfg.apiUrl ?? `https://api.${cfg.domain}`, cfg.apiKey);
+    sbx = createE2BSandbox(provider, { fetch, log });
+    api = createE2BApi(cfg.apiUrl ?? `https://api.${cfg.domain}`, cfg.apiKey, fetch);
   });
   const name = `cap-device-live-${randomUUID()}`;
   let fs: FileSystemHandle;
