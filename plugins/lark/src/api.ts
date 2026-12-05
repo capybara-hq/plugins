@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { ExtensionNet } from "@capybara-hq/plugin-sdk";
 
 /**
  * Lark OpenAPI 的最小客户端（发 / 回 / 改消息、机器人信息、企业信息、用户资料、通讯录；`raw` 用于 OAuth 换 token 与用户信息）。
@@ -94,7 +95,11 @@ export interface LarkApi {
   token(creds: LarkCredentials, signal: AbortSignal): Promise<string>;
 }
 
-export function createLarkApi(opts: { baseUrl: string; timeoutMs?: number }): LarkApi {
+export function createLarkApi(opts: {
+  baseUrl: string;
+  fetch: ExtensionNet["fetch"];
+  timeoutMs?: number;
+}): LarkApi {
   const base = opts.baseUrl.replace(/\/+$/, "");
   const defaultTimeout = opts.timeoutMs ?? 15_000;
   const tokens = new Map<string, { token: string; expiresAt: number }>();
@@ -118,7 +123,7 @@ export function createLarkApi(opts: { baseUrl: string; timeoutMs?: number }): La
     const signal = AbortSignal.any([o.signal, budget ?? AbortSignal.timeout(defaultTimeout)]);
     let res: Response;
     try {
-      res = await fetch(url, {
+      res = await opts.fetch(url.href, {
         method: o.method ?? "GET",
         headers: {
           ...(o.body !== undefined &&

@@ -33,9 +33,62 @@ export { createLarkIdentitySource } from "./identity.js";
 export default defineExtension({
   name: "lark",
   version: "0.1.0-rc.19",
-  sdk: "^0.1.0-rc.64",
-  provides: [CHANNEL_EXTENSION_POINT, IDENTITY_SOURCE_EXTENSION_POINT, DIRECTORY_EXTENSION_POINT],
-  permissions: { network: ["open.larksuite.com", "accounts.larksuite.com"] },
+  sdk: "^0.1.0-rc.102",
+  provides: [
+    {
+      value: CHANNEL_EXTENSION_POINT,
+      purpose: {
+        zh: "让 Lark 用户在私聊和群组中与平台智能体对话，并接收回复、卡片和附件。",
+        en: "Lets Lark users talk to platform agents in private chats and groups and receive replies, cards, and attachments.",
+      },
+    },
+    {
+      value: IDENTITY_SOURCE_EXTENSION_POINT,
+      purpose: {
+        zh: "让成员使用 Lark 账号登录平台，并核对账号来自已配置的 Lark 租户。",
+        en: "Lets members sign in to the platform with a Lark account and verifies that it belongs to the configured Lark tenant.",
+      },
+    },
+    {
+      value: DIRECTORY_EXTENSION_POINT,
+      purpose: {
+        zh: "从 Lark 同步部门和成员资料，使平台能够识别发消息和登录的成员。",
+        en: "Syncs departments and member profiles from Lark so the platform can recognize people who send messages or sign in.",
+      },
+    },
+  ],
+  permissions: {
+    network: [
+      {
+        value: "open.larksuite.com",
+        purpose: {
+          zh: "请求 Lark 开放接口以发送消息和附件、查询成员、验证登录身份并取得长连接地址。",
+          en: "Calls Lark Open APIs to send messages and attachments, look up members, verify sign-in identities, and discover the long-connection endpoint.",
+        },
+      },
+      {
+        value: "accounts.larksuite.com",
+        purpose: {
+          zh: "把登录平台的成员引导到 Lark 的授权页面，让他们同意使用 Lark 账号登录。",
+          en: "Directs members to Lark's authorization page to approve signing in to the platform with their Lark account.",
+        },
+      },
+    ],
+    kv: {
+      purpose: {
+        zh: "在平台副本之间共享机器人的 Lark 用户标识，以便处理 Webhook 消息并识别机器人自己的消息。",
+        en: "Shares the bot's Lark user ID across platform replicas to handle webhook messages and identify the bot's own messages.",
+      },
+    },
+    fullAccess: {
+      rawEgress: {
+        purpose: {
+          zh: "打开 Lark 长连接所需的 WebSocket，持续接收聊天事件和卡片点击并向 Lark 确认处理结果。",
+          en: "Opens the WebSocket required by Lark long connections to receive chat events and card clicks and acknowledge their handling.",
+        },
+      },
+    },
+  },
   config: { deployment: LarkDeployment },
   setup(ctx) {
     // only the platform-only fields are read here; `directory` arrives per call as the org's effective config
@@ -44,12 +97,18 @@ export default defineExtension({
     const loginApp = loginAppOf(dep);
     ctx.provide(
       CHANNEL_EXTENSION_POINT,
-      createLarkChannel({ apiUrl, log: ctx.log, kv: ctx.kv, ...(loginApp && { loginApp }) }),
+      createLarkChannel({
+        apiUrl,
+        fetch: ctx.net.fetch,
+        log: ctx.log,
+        kv: ctx.kv,
+        ...(loginApp && { loginApp }),
+      }),
     );
-    ctx.provide(IDENTITY_SOURCE_EXTENSION_POINT, createLarkIdentitySource());
+    ctx.provide(IDENTITY_SOURCE_EXTENSION_POINT, createLarkIdentitySource(ctx.net.fetch));
     ctx.provide(
       DIRECTORY_EXTENSION_POINT,
-      createLarkDirectory({ apiUrl, ...(loginApp && { loginApp }) }),
+      createLarkDirectory({ apiUrl, fetch: ctx.net.fetch, ...(loginApp && { loginApp }) }),
     );
   },
 });

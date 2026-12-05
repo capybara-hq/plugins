@@ -37,7 +37,7 @@ const config = (o: Record<string, unknown> = {}) => ({
   appSecret: lark.appSecret,
   ...o,
 });
-const source = () => createLarkIdentitySource();
+const source = () => createLarkIdentitySource(fetch);
 const signal = () => AbortSignal.timeout(10_000);
 
 /** 发起授权并让假 Lark 以 `as` 同意，返回回调查询参数。 */

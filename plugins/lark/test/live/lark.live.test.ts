@@ -53,7 +53,7 @@ afterAll(async () => {
 });
 
 describe.skipIf(!READY)("Lark live", () => {
-  const channel = createLarkChannel({ apiUrl: API, log, loginApp: creds() });
+  const channel = createLarkChannel({ fetch, apiUrl: API, log, loginApp: creds() });
   let tenantId: string | undefined;
 
   it("live: verify returns the bot and the tenant", async () => {
@@ -104,7 +104,7 @@ describe.skipIf(!READY)("Lark live", () => {
   }, 60_000);
 
   it("live: directory lists the first page of members", async () => {
-    const dir = createLarkDirectory({ apiUrl: API, loginApp: creds() });
+    const dir = createLarkDirectory({ fetch, apiUrl: API, loginApp: creds() });
     const config = { directory: creds() };
     expect(dir.configured?.(config)).toBe(true);
     const page = await dir.listMembers({ config, signal: timeout(60_000) });
@@ -117,7 +117,7 @@ describe.skipIf(!READY)("Lark live", () => {
   }, 90_000);
 
   it("live: login builds the Lark authorize URL with PKCE", () => {
-    const idp = createLarkIdentitySource();
+    const idp = createLarkIdentitySource(fetch);
     const url = new URL(
       idp.authorizeUrl({
         config: creds(),

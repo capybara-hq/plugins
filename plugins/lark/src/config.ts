@@ -25,8 +25,18 @@ export const LarkAppId = z
  */
 export const LarkDirectory = z
   .object({
-    appId: ui(LarkAppId, { label: { zh: "应用 ID", en: "App ID" } }),
-    appSecret: ui(secret(z.string().min(1)), { label: { zh: "应用密钥", en: "App secret" } }),
+    appId: ui(LarkAppId, { label: { zh: "应用 ID", en: "App ID" } }).meta({
+      purpose: {
+        zh: "标识用于同步组织部门和成员的 Lark 应用。",
+        en: "Identifies the Lark app used to sync the organization's departments and members.",
+      },
+    }),
+    appSecret: ui(secret(z.string().min(1)), { label: { zh: "应用密钥", en: "App secret" } }).meta({
+      purpose: {
+        zh: "向 Lark 验证通讯录应用，允许平台读取已授权的部门和成员资料。",
+        en: "Authenticates the directory app to Lark so the platform can read authorized departments and member profiles.",
+      },
+    }),
   })
   .partial();
 export type LarkDirectoryConfig = z.infer<typeof LarkDirectory>;
@@ -57,18 +67,45 @@ export const LarkDeployment = z.object({
         }),
       { label: { zh: "区域", en: "Region" } },
     ),
-  ),
+  ).meta({
+    purpose: {
+      zh: "选择平台调用开放接口和引导成员登录时使用的 Lark 区域。",
+      en: "Selects the Lark region for Open API calls and member sign-in.",
+    },
+  }),
   apiUrl: platformOnly(
     ui(z.string().url().optional(), { label: { zh: "开放平台地址", en: "Open platform URL" } }),
-  ),
+  ).meta({
+    purpose: {
+      zh: "指定发送消息、读取通讯录和验证登录的 Lark 开放接口地址。",
+      en: "Selects the Lark Open API endpoint for messaging, directory reads, and sign-in verification.",
+    },
+  }),
   accountsUrl: platformOnly(
     ui(z.string().url().optional(), { label: { zh: "授权页地址", en: "Authorization page URL" } }),
-  ),
-  appId: platformOnly(ui(LarkAppId.optional(), { label: { zh: "应用 ID", en: "App ID" } })),
+  ).meta({
+    purpose: {
+      zh: "指定引导平台成员完成 Lark 登录授权的页面地址。",
+      en: "Selects the Lark authorization endpoint that platform members visit to sign in.",
+    },
+  }),
+  appId: platformOnly(ui(LarkAppId.optional(), { label: { zh: "应用 ID", en: "App ID" } })).meta({
+    purpose: {
+      zh: "标识平台使用的 Lark 登录应用，以匹配聊天、通讯录和登录身份。",
+      en: "Identifies the Lark sign-in app so chat, directory, and sign-in identities match.",
+    },
+  }),
   // the marks sit on the inner node: an outer meta would hide its secret() from the kernel
   appSecret: platformOnly(
     ui(secret(z.string().min(1)), { label: { zh: "应用密钥", en: "App secret" } }),
-  ).optional(),
+  )
+    .optional()
+    .meta({
+      purpose: {
+        zh: "向 Lark 验证平台登录应用，以交换登录授权码并核对租户。",
+        en: "Authenticates the platform's sign-in app to exchange Lark authorization codes and verify its tenant.",
+      },
+    }),
   directory: ui(LarkDirectory.optional(), {
     label: { zh: "通讯录", en: "Directory" },
     help: {
