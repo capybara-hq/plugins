@@ -46,7 +46,7 @@ const FAST_POLL: BailianDeps = { imagePoll: { initialMs: 1, maxMs: 4 } };
 async function providerWith(routes: (r: FakeRequest) => FakeResponse, deps = FAST_POLL) {
   server = await startFakeModelServer(routes);
   return createBailianProvider(
-    { apiKey: "sk-fixture", baseUrl: server.url, downloadOrigins: [images.url] },
+    { net: { fetch }, apiKey: "sk-fixture", baseUrl: server.url, downloadOrigins: [images.url] },
     deps,
   );
 }
@@ -472,7 +472,7 @@ describe("generateImage: errors", () => {
 
   it("no key is auth before any request", async () => {
     server = await startFakeModelServer(() => multimodalImages([]));
-    const provider = createBailianProvider({ baseUrl: server.url });
+    const provider = createBailianProvider({ net: { fetch }, baseUrl: server.url });
     const { error } = await generate(provider, qwenReq());
     expect(kindOf(error)).toBe("auth");
     expect(server.requests).toHaveLength(0);

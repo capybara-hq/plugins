@@ -1,4 +1,4 @@
-import { ModelError, secret, ui } from "@capybara-hq/plugin-sdk";
+import { configUrlFetch, type ExtensionNet, ModelError, secret, ui } from "@capybara-hq/plugin-sdk";
 import { z } from "zod";
 import { REGIONS, type Region } from "./tables.js";
 
@@ -10,16 +10,46 @@ import { REGIONS, type Region } from "./tables.js";
  * are never called, and an org copy brings its own key.
  */
 export const DeploymentConfig = z.object({
-  apiKey: ui(secret(z.string().min(1)), { label: { zh: "API 密钥", en: "API key" } }),
-  region: ui(z.enum(REGIONS).default("cn-beijing"), {
-    label: { zh: "地域", en: "Region" },
-  }),
+  apiKey: ui(
+    secret(
+      z
+        .string()
+        .min(1)
+        .meta({
+          purpose: {
+            zh: "用百炼 API 密钥验证模型查询、对话、向量和图像生成请求。",
+            en: "Authenticate model discovery, chat, embeddings, and image generation with the Bailian API key.",
+          },
+        }),
+    ),
+    { label: { zh: "API 密钥", en: "API key" } },
+  ),
+  region: ui(
+    z
+      .enum(REGIONS)
+      .default("cn-beijing")
+      .meta({
+        purpose: {
+          zh: "选择处理百炼模型请求的阿里云地域。",
+          en: "Choose the Alibaba Cloud region that handles Bailian model requests.",
+        },
+      }),
+    {
+      label: { zh: "地域", en: "Region" },
+    },
+  ),
   workspaceId: ui(
     // Becomes part of the host name: letters, digits and dashes only
     z
       .string()
       .regex(/^[A-Za-z0-9][A-Za-z0-9-]{0,62}$/)
-      .optional(),
+      .optional()
+      .meta({
+        purpose: {
+          zh: "确定向哪个百炼业务空间发送模型请求。",
+          en: "Select the Bailian workspace that receives model requests.",
+        },
+      }),
     {
       label: { zh: "业务空间 ID", en: "Workspace ID" },
       help: {
@@ -41,6 +71,8 @@ export const CallConfig = DeploymentConfig.partial({ apiKey: true });
  * `opts.config`.
  */
 export interface BailianDefaults {
+  /** The platform region and workspace, read at call time for network scoping. */
+  platform?: (() => Pick<BailianDefaults, "region" | "workspaceId">) | undefined;
   apiKey?: string | undefined;
   region?: Region | undefined;
   workspaceId?: string | undefined;
@@ -60,6 +92,7 @@ export interface BailianDefaults {
 export interface Target {
   apiKey: string;
   baseUrl: string;
+  http: typeof fetch;
 }
 
 /**
@@ -96,7 +129,12 @@ function withoutEmptyFields(config: unknown): unknown {
  * from an org's region or workspace. The setup defaults serve only a call without a config (the
  * conformance suite). No key is `auth`, before any request.
  */
-export function resolveTarget(defaults: BailianDefaults, config: unknown): Target {
+export function resolveTarget(
+  defaults: BailianDefaults,
+  config: unknown,
+  net: Pick<ExtensionNet, "fetch">,
+  orgId?: string,
+): Target {
   let apiKey: string | undefined;
   let region: Region;
   let workspaceId: string | undefined;
@@ -114,5 +152,17 @@ export function resolveTarget(defaults: BailianDefaults, config: unknown): Targe
     throw new ModelError("auth", "Bailian: no API key is configured");
   }
   const baseUrl = defaults.baseUrl ?? baseUrlFor(region, workspaceId);
-  return { apiKey, baseUrl: baseUrl.replace(/\/+$/, "") };
+  const platformConfig = defaults.platform?.() ?? defaults;
+  const platformRegion = platformConfig.region ?? "cn-beijing";
+  const platformWorkspace = platformConfig.workspaceId;
+  const platform =
+    defaults.baseUrl ??
+    (platformRegion === "cn-beijing" || platformRegion === "us-east-1" || platformWorkspace
+      ? baseUrlFor(platformRegion, platformWorkspace)
+      : undefined);
+  return {
+    apiKey,
+    baseUrl: baseUrl.replace(/\/+$/, ""),
+    http: configUrlFetch(net, { url: baseUrl, platform, orgId }),
+  };
 }

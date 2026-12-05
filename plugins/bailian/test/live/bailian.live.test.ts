@@ -44,6 +44,7 @@ function memoizedList(p: ModelProvider): ModelProvider {
 const provider: ModelProvider | undefined = KEY
   ? memoizedList(
       createBailianProvider({
+        net: { fetch },
         apiKey: KEY,
         region: process.env.CAPYBARA_TEST_BAILIAN_REGION as BailianDefaults["region"],
         workspaceId: process.env.CAPYBARA_TEST_BAILIAN_WORKSPACE_ID,

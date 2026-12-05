@@ -260,6 +260,7 @@ async function download(
   raw: unknown,
   info: ImageModelInfo,
   opts: ImageCallOptions,
+  http: typeof fetch,
 ): Promise<{ mediaType: ImageMediaType; data: string }> {
   let url: URL;
   try {
@@ -271,7 +272,7 @@ async function download(
   if (!vendor && !opts.downloadOrigins.includes(url.origin)) {
     throw server(`a result image is on an unexpected host (${url.hostname})`);
   }
-  const res = await fetch(url, { signal: opts.signal, redirect: "manual" });
+  const res = await http(url, { signal: opts.signal, redirect: "manual" });
   if (res.status >= 300 && res.status < 400) {
     await res.body?.cancel().catch(() => {});
     throw server(`downloading a result image was redirected (HTTP ${res.status}); not followed`);
@@ -304,7 +305,7 @@ export async function generateBailianImage(
     throw server(`expected ${req.n} images, the API returned ${urls.length}`);
   }
   const images: ImageGenerateResult["images"] = [];
-  for (const u of urls) images.push(await download(u, info, opts));
+  for (const u of urls) images.push(await download(u, info, opts, t.http));
   return {
     images,
     ...(revisedPrompt !== undefined ? { revisedPrompt } : {}),

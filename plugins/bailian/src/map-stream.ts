@@ -196,7 +196,7 @@ export async function* streamGeneration(
   const onAbort = () => ac.abort();
   signal.addEventListener("abort", onAbort, { once: true });
   try {
-    const res = await fetch(`${t.baseUrl}${GENERATION_PATH[endpoint]}`, {
+    const res = await t.http(`${t.baseUrl}${GENERATION_PATH[endpoint]}`, {
       method: "POST",
       headers: headers(t, {
         "Content-Type": "application/json",

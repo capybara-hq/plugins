@@ -32,7 +32,11 @@ for (const model of ["qwen3.8-flash", "qwen-flash", "qwen4-max"]) {
     const server = await startFakeModelServer(bailianRoutes());
     return {
       plugin: PLUGIN,
-      provider: createBailianProvider({ apiKey: "sk-fixture", baseUrl: server.url }),
+      provider: createBailianProvider({
+        net: { fetch },
+        apiKey: "sk-fixture",
+        baseUrl: server.url,
+      }),
       model,
       expect: {
         thinking: true,
@@ -53,7 +57,12 @@ for (const imageModel of ["qwen-image-2.0", "wanx2.0-t2i-turbo"]) {
     return {
       plugin: PLUGIN,
       provider: createBailianProvider(
-        { apiKey: "sk-fixture", baseUrl: server.url, downloadOrigins: [images.url] },
+        {
+          net: { fetch },
+          apiKey: "sk-fixture",
+          baseUrl: server.url,
+          downloadOrigins: [images.url],
+        },
         { imagePoll: { initialMs: 1, maxMs: 4 } },
       ),
       model: "qwen-flash",
@@ -93,7 +102,7 @@ async function withGeneration(gen: (r: FakeRequest) => FakeResponse) {
   server = await startFakeModelServer((r) =>
     r.path.startsWith("/api/v1/models") ? listResponse(r.path, fixtureModels()) : gen(r),
   );
-  return createBailianProvider({ apiKey: "sk-fixture", baseUrl: server.url });
+  return createBailianProvider({ net: { fetch }, apiKey: "sk-fixture", baseUrl: server.url });
 }
 
 async function run(provider: ModelProvider, r: ModelRequest = req(), signal?: AbortSignal) {
@@ -139,7 +148,10 @@ describe("stream", () => {
       },
     };
     server = await startFakeModelServer(bailianRoutes());
-    const provider = createBailianProvider({ apiKey: "sk-fixture", baseUrl: server.url }, { kv });
+    const provider = createBailianProvider(
+      { net: { fetch }, apiKey: "sk-fixture", baseUrl: server.url },
+      { kv },
+    );
     await run(provider, req({ model: "qwen3.8-flash" }));
     await run(provider, req({ model: "qwen3.8-flash" }));
     const lookups = server.requests.filter((r) => r.path.startsWith("/api/v1/models"));
@@ -162,7 +174,7 @@ describe("stream", () => {
       const warns: unknown[] = [];
       server = await startFakeModelServer(bailianRoutes());
       const provider = createBailianProvider(
-        { apiKey: "sk-fixture", baseUrl: server.url },
+        { net: { fetch }, apiKey: "sk-fixture", baseUrl: server.url },
         { kv, log: { warn: (...a: unknown[]) => warns.push(a) } },
       );
       const { error, done } = await run(provider, req({ model: "qwen3.8-flash" }));
@@ -458,7 +470,7 @@ describe("stream", () => {
     const s = await startFakeModelServer(() => errorJson(500, "x", "x"));
     const url = s.url;
     await s.stop();
-    const provider = createBailianProvider({ apiKey: "sk-fixture", baseUrl: url });
+    const provider = createBailianProvider({ net: { fetch }, apiKey: "sk-fixture", baseUrl: url });
     const { error } = await run(provider);
     expect(kindOf(error)).toBe("network");
   });

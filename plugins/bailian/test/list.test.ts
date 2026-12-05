@@ -8,7 +8,7 @@ async function listWith(models = fixtureModels()) {
   const server = await startFakeModelServer((req) => listResponse(req.path, models));
   const warn = vi.fn();
   const provider = createBailianProvider(
-    { apiKey: "sk-fixture", baseUrl: server.url },
+    { net: { fetch }, apiKey: "sk-fixture", baseUrl: server.url },
     { log: { warn } },
   );
   try {
@@ -194,7 +194,11 @@ describe("listModels", () => {
       status: 200,
       json: { code: "InvalidApiKey", message: "bad", success: false, output: null },
     }));
-    const provider = createBailianProvider({ apiKey: "sk-fixture", baseUrl: server.url });
+    const provider = createBailianProvider({
+      net: { fetch },
+      apiKey: "sk-fixture",
+      baseUrl: server.url,
+    });
     const err = await provider.listModels().catch((e: unknown) => e);
     await server.stop();
     expect(isModelError(err) && err.kind).toBe("auth");
@@ -205,7 +209,11 @@ describe("listModels", () => {
       status: 401,
       json: { code: "InvalidApiKey", message: "Invalid API-key provided." },
     }));
-    const provider = createBailianProvider({ apiKey: "sk-fixture", baseUrl: server.url });
+    const provider = createBailianProvider({
+      net: { fetch },
+      apiKey: "sk-fixture",
+      baseUrl: server.url,
+    });
     const err = await provider.listModels().catch((e: unknown) => e);
     await server.stop();
     expect(isModelError(err) && err.kind).toBe("auth");
