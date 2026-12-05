@@ -32,7 +32,7 @@ export { createLarkIdentitySource } from "./identity.js";
  */
 export default defineExtension({
   name: "lark",
-  version: "0.1.0-rc.20",
+  version: "0.1.0-rc.21",
   sdk: "^0.1.0-rc.105",
   provides: [
     {

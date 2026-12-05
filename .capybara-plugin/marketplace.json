@@ -92,7 +92,7 @@
     },
     {
       "name": "lark",
-      "version": "0.1.0-rc.20",
+      "version": "0.1.0-rc.21",
       "summary": {
         "en": "Connect Lark bots, web sign-in, and directory sync.",
         "zh": "接入飞书机器人、网页登录与组织通讯录同步。"
@@ -132,8 +132,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-lark",
-          "version": "0.1.0-rc.20",
-          "integrity": "sha512-vthy2NyPw3VcYNmLoGcf7RsedxSAqW1zHhfj6tACSh8zlOAGYzLVnkQfv/CAZLYw4GOh9Mbe8nR9K3K1tZT4ig=="
+          "version": "0.1.0-rc.21",
+          "integrity": "sha512-yK3A4biiTVe6H+6crMdIzZXaR551vxPwyUl1T0UuZMzbk2EPsuL+CZsKhdGHR4E/xpg27C28iUcgqex+xSdvew=="
         }
       }
     },
@@ -240,7 +240,7 @@
     },
     {
       "name": "slack",
-      "version": "0.1.0-rc.22",
+      "version": "0.1.0-rc.23",
       "summary": {
         "en": "Connect Slack bots, web sign-in, and directory sync.",
         "zh": "接入 Slack 机器人、网页登录与组织通讯录同步。"
@@ -283,8 +283,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-slack",
-          "version": "0.1.0-rc.22",
-          "integrity": "sha512-X/cCaILK5mKxeYLocfDZLGBYgcV6BAzpo/75s9o+jdWzpuT1G5uhtfT5QMQBCow5orWyrTSbl1j/XPMUimMDdQ=="
+          "version": "0.1.0-rc.23",
+          "integrity": "sha512-Osj/sCWRbw/oBWXg3boZhpFWp6Bofccmdq5eoRPaTt5TbM5epRQL3emjnMoSdOChFXX6Wm3EoT2wA3qv+XvRvw=="
         }
       }
     },
