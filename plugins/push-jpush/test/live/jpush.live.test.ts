@@ -21,7 +21,7 @@ describe.skipIf(!live)("push-jpush live", () => {
   });
 
   it("JPush accepts the credentials", async () => {
-    const r = await createCredentialsCheck().run({
+    const r = await createCredentialsCheck({ fetch }).run({
       orgId: null,
       config: config(),
       locale: "en",
@@ -34,7 +34,7 @@ describe.skipIf(!live)("push-jpush live", () => {
   });
 
   it.skipIf(registrationId === undefined)("delivers one push to the test device", async () => {
-    const results = await createJPushProvider(config()).send({
+    const results = await createJPushProvider(config(), { fetch }).send({
       registrations: [
         {
           id: "r1",

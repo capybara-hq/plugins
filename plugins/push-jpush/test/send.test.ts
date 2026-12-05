@@ -41,7 +41,7 @@ const config = (over: Partial<JPushDeploymentConfig> = {}): JPushDeploymentConfi
   ...over,
 });
 const provider = (over: Partial<JPushDeploymentConfig> = {}) =>
-  createJPushProvider(config(over), { baseUrl: fake.url });
+  createJPushProvider(config(over), { baseUrl: fake.url, fetch });
 
 async function sendOne(token: string, answer?: FakeAnswer, over = {}): Promise<PushResult> {
   if (answer) fake.arrange(token, answer);

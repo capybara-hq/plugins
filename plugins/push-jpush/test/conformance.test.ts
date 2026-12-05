@@ -13,7 +13,7 @@ describePushProviderConformance({
         masterSecret: fake.masterSecret,
         applicationIds: ["com.example.app"],
       },
-      { baseUrl: fake.url },
+      { baseUrl: fake.url, fetch },
     );
     return {
       provider,

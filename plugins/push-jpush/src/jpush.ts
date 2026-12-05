@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type {
+  ExtensionNet,
   PushErrorKind,
   PushMessage,
   PushProvider,
@@ -20,6 +21,7 @@ import { JPUSH_API, type JPushDeploymentConfig } from "./config.js";
 /** Test seam: the base URL standing in for `https://api.jpush.cn` (never in the admin config). */
 export interface JPushOptions {
   baseUrl?: string;
+  fetch: ExtensionNet["fetch"];
 }
 
 // Grouping: JPush offers no thread / group field for Android or any vendor channel (only iOS
@@ -215,6 +217,7 @@ async function postOne(
   auth: string,
   body: Record<string, unknown>,
   signal: AbortSignal,
+  fetch: ExtensionNet["fetch"],
 ): Promise<Mapped> {
   let res: Response;
   let text: string;
@@ -244,10 +247,7 @@ async function postOne(
  * an app-wide answer (auth, the API rate limit) and after an abort, the remaining registrations
  * get the same failure without a request.
  */
-export function createJPushProvider(
-  cfg: JPushDeploymentConfig,
-  opts: JPushOptions = {},
-): PushProvider {
+export function createJPushProvider(cfg: JPushDeploymentConfig, opts: JPushOptions): PushProvider {
   const apps = Object.freeze([...cfg.applicationIds]);
   const url = `${(opts.baseUrl ?? JPUSH_API).replace(/\/+$/, "")}/v3/push`;
   const auth = basicAuth(cfg.appKey, cfg.masterSecret);
@@ -270,7 +270,7 @@ export function createJPushProvider(
         if (!WELL_FORMED_ID.test(r.token)) {
           return { outcome: { status: "unregistered" }, appWide: false };
         }
-        return postOne(url, auth, pushBody(cfg, r.token, message), signal);
+        return postOne(url, auth, pushBody(cfg, r.token, message), signal, opts.fetch);
       }
     },
   };
@@ -305,7 +305,7 @@ function fixOf(code: number | undefined): { en: string; zh: string } {
  * day unused). ok on 200; failing on JPush's credential codes; unknown otherwise. The result names
  * only JPush's codes, never a part of the credentials.
  */
-export function createCredentialsCheck(opts: JPushOptions = {}): SetupCheckDefinition {
+export function createCredentialsCheck(opts: JPushOptions): SetupCheckDefinition {
   const base = (opts.baseUrl ?? JPUSH_API).replace(/\/+$/, "");
   return {
     place: "extension-deployment",
@@ -329,7 +329,7 @@ export function createCredentialsCheck(opts: JPushOptions = {}): SetupCheckDefin
       let res: Response;
       let body: string;
       try {
-        res = await fetch(`${base}/v3/push/cid?count=1`, {
+        res = await opts.fetch(`${base}/v3/push/cid?count=1`, {
           headers: { authorization: basicAuth(appKey, masterSecret) },
           redirect: "error",
           signal: args.signal,
