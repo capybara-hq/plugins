@@ -143,7 +143,7 @@ export function createBailianProvider(
 export default defineExtension({
   name: "bailian",
   version: "0.1.0-rc.17",
-  sdk: "^0.1.0-rc.102",
+  sdk: "^0.1.0-rc.104",
   // The model provider contract currently requires server full access.
   provides: [
     {
@@ -191,17 +191,20 @@ export default defineExtension({
   config: { deployment: DeploymentConfig },
   setup(ctx) {
     // Lenient: the platform's config may lack the (overridable) key
-    const cfg = CallConfig.safeParse(ctx.config ?? {});
+    const platform = (): Pick<BailianDefaults, "apiKey" | "region" | "workspaceId"> => {
+      const cfg = CallConfig.safeParse(ctx.config ?? {});
+      return cfg.success ? cfg.data : {};
+    };
+    const cfg = platform();
     ctx.provide(
       MODEL_PROVIDER_EXTENSION_POINT_V2,
       createBailianProvider(
         {
           net: ctx.net,
-          ...(cfg.success && {
-            apiKey: cfg.data.apiKey,
-            region: cfg.data.region,
-            workspaceId: cfg.data.workspaceId,
-          }),
+          apiKey: cfg.apiKey,
+          region: cfg.region,
+          workspaceId: cfg.workspaceId,
+          platform,
         },
         { kv: ctx.kv, log: ctx.log },
       ),

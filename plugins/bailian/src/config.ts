@@ -71,6 +71,8 @@ export const CallConfig = DeploymentConfig.partial({ apiKey: true });
  * `opts.config`.
  */
 export interface BailianDefaults {
+  /** The platform region and workspace, read at call time for network scoping. */
+  platform?: (() => Pick<BailianDefaults, "region" | "workspaceId">) | undefined;
   apiKey?: string | undefined;
   region?: Region | undefined;
   workspaceId?: string | undefined;
@@ -150,9 +152,17 @@ export function resolveTarget(
     throw new ModelError("auth", "Bailian: no API key is configured");
   }
   const baseUrl = defaults.baseUrl ?? baseUrlFor(region, workspaceId);
+  const platformConfig = defaults.platform?.() ?? defaults;
+  const platformRegion = platformConfig.region ?? "cn-beijing";
+  const platformWorkspace = platformConfig.workspaceId;
+  const platform =
+    defaults.baseUrl ??
+    (platformRegion === "cn-beijing" || platformRegion === "us-east-1" || platformWorkspace
+      ? baseUrlFor(platformRegion, platformWorkspace)
+      : undefined);
   return {
     apiKey,
     baseUrl: baseUrl.replace(/\/+$/, ""),
-    http: configUrlFetch(net, { url: baseUrl, orgId }),
+    http: configUrlFetch(net, { url: baseUrl, platform, orgId }),
   };
 }
