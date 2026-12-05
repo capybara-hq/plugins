@@ -152,7 +152,7 @@ describe("deepseek listModels", () => {
     });
     expect(platform.calls).toEqual([
       { url: `${server.url}/models`, orgId: undefined },
-      { url: `${server.url}/models`, orgId: "org-1" },
+      { url: `${server.url}/models`, orgId: undefined },
     ]);
     expect(server.requests.at(-1)?.headers.authorization).toBe("Bearer sk-default");
   });

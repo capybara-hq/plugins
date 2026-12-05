@@ -70,16 +70,18 @@ export interface DeepSeekDefaults {
   log?: Pick<Logger, "warn"> | undefined;
   /** The platform HTTP client for model discovery and chat requests. */
   netFetch: NetFetch;
+  /** Live platform endpoint used to choose which network scope applies. */
+  platformBaseUrl?: (() => string | undefined) | undefined;
 }
 
 interface Resolved {
   apiKey: string;
   baseUrl: string;
-  fetch: typeof fetch;
+  platform: string;
 }
 
 /**
- * The key, endpoint and fetch of this call: the org's effective config (`opts.config`) when given,
+ * The key and endpoint of this call: the org's effective config (`opts.config`) when given,
  * else the defaults the provider was built with. No key anywhere is `auth`, before any request.
  */
 function resolve(
@@ -99,10 +101,11 @@ function resolve(
   if (apiKey === undefined || apiKey === "") {
     throw new ModelError("auth", "DeepSeek: no API key is configured");
   }
+  const platform = (defaults.platformBaseUrl ?? (() => defaults.baseUrl))() ?? DEFAULT_BASE_URL;
   return {
     apiKey,
     baseUrl,
-    fetch: configUrlFetch({ fetch: defaults.netFetch }, { url: baseUrl, orgId: opts?.orgId }),
+    platform,
   };
 }
 
@@ -113,18 +116,25 @@ function resolve(
 export function createDeepSeekProvider(defaults: DeepSeekDefaults): ModelProvider {
   return {
     async listModels(opts) {
-      const { apiKey, baseUrl, fetch: f } = resolve(defaults, opts);
-      return listDeepSeekModels(baseUrl, apiKey, f, defaults.log);
+      const { apiKey, baseUrl, platform } = resolve(defaults, opts);
+      const http = configUrlFetch(
+        { fetch: defaults.netFetch },
+        { url: baseUrl, platform, orgId: opts?.orgId },
+      );
+      return listDeepSeekModels(baseUrl, apiKey, http, defaults.log);
     },
     async *stream(req, opts) {
       let client: OpenAI;
       try {
-        const { apiKey, baseUrl, fetch: f } = resolve(defaults, opts);
+        const { apiKey, baseUrl, platform } = resolve(defaults, opts);
         // No OPENAI_* env var is read (isolatedOpenAI): never send a host value to another service
         client = isolatedOpenAI({
           baseURL: baseUrl,
           apiKey,
-          fetch: f,
+          fetch: configUrlFetch(
+            { fetch: defaults.netFetch },
+            { url: baseUrl, platform, orgId: opts.orgId },
+          ),
           // Retries belong to the kernel's degradation ladder
           maxRetries: 0,
         });
@@ -140,7 +150,7 @@ export function createDeepSeekProvider(defaults: DeepSeekDefaults): ModelProvide
 export default defineExtension({
   name: "deepseek",
   version: "0.1.0-rc.16",
-  sdk: "^0.1.0-rc.102",
+  sdk: "^0.1.0-rc.104",
   // The model provider contract currently requires server full access.
   provides: [
     {
@@ -165,14 +175,19 @@ export default defineExtension({
   config: { deployment: DeploymentConfig },
   setup(ctx) {
     // Lenient: the platform's config may lack the (overridable) key
-    const cfg = CallConfig.safeParse(ctx.config ?? {});
+    const platform = () => {
+      const cfg = CallConfig.safeParse(ctx.config ?? {});
+      return cfg.success ? cfg.data : undefined;
+    };
+    const cfg = platform();
     ctx.provide(
       MODEL_PROVIDER_EXTENSION_POINT_V2,
       createDeepSeekProvider({
-        apiKey: cfg.success ? cfg.data.apiKey : undefined,
-        baseUrl: cfg.success ? cfg.data.baseUrl : undefined,
+        apiKey: cfg?.apiKey,
+        baseUrl: cfg?.baseUrl,
         log: ctx.log,
         netFetch: (url, init, opts) => ctx.net.fetch(url, init, opts),
+        platformBaseUrl: () => platform()?.baseUrl,
       }),
     );
   },
