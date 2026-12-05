@@ -13,12 +13,44 @@ export { JinaDeployment } from "./config.js";
 export default defineExtension({
   name: "jina",
   version: "0.1.0-rc.12",
-  sdk: "^0.1.0-rc.64",
-  provides: [WEB_SEARCH_EXTENSION_POINT, WEB_FETCH_EXTENSION_POINT],
-  permissions: { network: ["s.jina.ai", "r.jina.ai"] },
+  sdk: "^0.1.0-rc.104",
+  // These web provider contracts currently require server full access.
+  provides: [
+    {
+      value: WEB_SEARCH_EXTENSION_POINT,
+      purpose: {
+        zh: "把智能体的搜索词交给 Jina，并返回网页链接和摘要。",
+        en: "Send agents’ search queries to Jina and return matching web links and snippets.",
+      },
+    },
+    {
+      value: WEB_FETCH_EXTENSION_POINT,
+      purpose: {
+        zh: "把智能体请求的网页地址交给 Jina，并返回可读的 Markdown 正文。",
+        en: "Send page URLs requested by agents to Jina and return readable page content as Markdown.",
+      },
+    },
+  ],
+  permissions: {
+    network: [
+      {
+        value: "s.jina.ai",
+        purpose: {
+          zh: "连接 Jina 默认搜索接口，获取与搜索词匹配的网页链接和摘要。",
+          en: "Connect to Jina’s default search API to retrieve matching links and snippets.",
+        },
+      },
+      {
+        value: "r.jina.ai",
+        purpose: {
+          zh: "连接 Jina 默认网页读取接口，将网页内容转换为 Markdown。",
+          en: "Connect to Jina’s default reader API to convert web page content to Markdown.",
+        },
+      },
+    ],
+  },
   config: { deployment: JinaDeployment },
   setup(ctx) {
-    // `ctx.config` is the platform's value; the per-call `config` is the org's effective one.
     const env = { net: ctx.net, platform: () => ctx.config };
     ctx.provide(WEB_SEARCH_EXTENSION_POINT, createJinaSearch(env));
     ctx.provide(WEB_FETCH_EXTENSION_POINT, createJinaReader(env));

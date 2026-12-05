@@ -12,7 +12,13 @@ export const JinaDeployment = z.object({
         .string()
         .trim()
         .regex(/^[\x21-\x7e]+$/, "must be printable ASCII without spaces")
-        .optional(),
+        .optional()
+        .meta({
+          purpose: {
+            zh: "用配置的 Jina API 密钥验证网络搜索和网页读取请求。",
+            en: "Authenticate web search and page-reading requests with the configured Jina API key.",
+          },
+        }),
     ),
     {
       label: { zh: "API 密钥", en: "API key" },
@@ -22,14 +28,38 @@ export const JinaDeployment = z.object({
       },
     },
   ),
-  searchUrl: ui(z.string().url().default("https://s.jina.ai"), {
-    label: { zh: "搜索接口地址", en: "Search API URL" },
-    advanced: true,
-  }),
-  readerUrl: ui(z.string().url().default("https://r.jina.ai"), {
-    label: { zh: "读取接口地址", en: "Reader API URL" },
-    advanced: true,
-  }),
+  searchUrl: ui(
+    z
+      .string()
+      .url()
+      .default("https://s.jina.ai")
+      .meta({
+        purpose: {
+          zh: "指定接收智能体网络搜索词的接口。",
+          en: "Choose the API endpoint that receives agents’ web search queries.",
+        },
+      }),
+    {
+      label: { zh: "搜索接口地址", en: "Search API URL" },
+      advanced: true,
+    },
+  ),
+  readerUrl: ui(
+    z
+      .string()
+      .url()
+      .default("https://r.jina.ai")
+      .meta({
+        purpose: {
+          zh: "指定接收网页地址并返回网页正文的接口。",
+          en: "Choose the API endpoint that receives page URLs and returns their content.",
+        },
+      }),
+    {
+      label: { zh: "读取接口地址", en: "Reader API URL" },
+      advanced: true,
+    },
+  ),
 });
 
 export type JinaConfig = { apiKey?: string | undefined; searchUrl: string; readerUrl: string };
@@ -64,10 +94,9 @@ export function apiKeyOf(config: unknown): string {
   return apiKey;
 }
 
-/** What a provider needs from its extension: the guarded client and the platform's own config. */
+/** The brokered client and live platform configuration the provider uses for routing. */
 export type JinaEnv = {
   net: Pick<ExtensionNet, "fetch">;
-  /** The platform's config (`ctx.config`), read at call time. */
   platform: () => unknown;
 };
 
