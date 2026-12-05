@@ -26,10 +26,35 @@ const DEFAULT_BASE_URL = "https://api.deepseek.com";
  * platform then need configuration and are never called, and an org copy brings its own key.
  */
 const DeploymentConfig = z.object({
-  apiKey: ui(secret(z.string().min(1)), { label: { zh: "API 密钥", en: "API key" } }),
-  baseUrl: ui(z.string().url().default(DEFAULT_BASE_URL), {
-    label: { zh: "接口地址", en: "API URL" },
-  }),
+  apiKey: ui(
+    secret(
+      z
+        .string()
+        .min(1)
+        .meta({
+          purpose: {
+            zh: "使用配置的 DeepSeek API 密钥验证模型列表查询和对话请求。",
+            en: "Authenticate model discovery and chat requests with the configured DeepSeek API key.",
+          },
+        }),
+    ),
+    { label: { zh: "API 密钥", en: "API key" } },
+  ),
+  baseUrl: ui(
+    z
+      .string()
+      .url()
+      .default(DEFAULT_BASE_URL)
+      .meta({
+        purpose: {
+          zh: "指定接收 DeepSeek 模型列表查询和对话请求的接口。",
+          en: "Choose the API endpoint that receives DeepSeek model discovery and chat requests.",
+        },
+      }),
+    {
+      label: { zh: "接口地址", en: "API URL" },
+    },
+  ),
 });
 
 /** A call's config: the key may be absent (left to the orgs), `auth` before any request. */
@@ -43,76 +68,46 @@ export interface DeepSeekDefaults {
   baseUrl?: string | undefined;
   /** Warnings (a malformed list entry skipped); `ctx.log` in the extension. */
   log?: Pick<Logger, "warn"> | undefined;
-  /**
-   * The guarded fetch an org's own base URL goes through (`ctx.net.fetch`, with the org's id), so
-   * an org admin cannot point the provider at an internal address the super admin did not allow
-   * for the org. Unit tests inject one.
-   */
+  /** The platform HTTP client for model discovery and chat requests. */
   netFetch: NetFetch;
-  /**
-   * The platform's base URL at the time of the call (`ctx.config` read when used); defaults to
-   * `baseUrl`. A per-call `baseUrl` equal to it is the platform's (set by the super admin) and
-   * keeps the global `fetch`.
-   */
+  /** Live platform endpoint used to choose which network scope applies. */
   platformBaseUrl?: (() => string | undefined) | undefined;
 }
-
-type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 
 interface Resolved {
   apiKey: string;
   baseUrl: string;
-  /** The global `fetch` for the platform's base URL, `ctx.net.fetch` for an org's own one. */
-  fetch: FetchLike;
+  platform: string;
 }
 
 /**
- * The key, endpoint and fetch of this call: the org's effective config (`opts.config`) when given,
+ * The key and endpoint of this call: the org's effective config (`opts.config`) when given,
  * else the defaults the provider was built with. No key anywhere is `auth`, before any request.
  */
 function resolve(
   defaults: DeepSeekDefaults,
   opts: { config?: unknown; orgId?: string } | undefined,
 ): Resolved {
-  const config = opts?.config;
-  // The setup defaults serve only a call without a per-call config. An org's copy comes without the
-  // platform's secrets: mixing the two would send the platform key to the org's endpoint.
-  if (config === undefined) {
-    if (defaults.apiKey === undefined || defaults.apiKey === "") {
-      throw new ModelError("auth", "DeepSeek: no API key is configured");
+  let apiKey = defaults.apiKey;
+  let baseUrl = defaults.baseUrl ?? DEFAULT_BASE_URL;
+  // Resolve an organization's configuration as a whole so a platform key stays on its endpoint.
+  if (opts?.config !== undefined) {
+    const parsed = CallConfig.safeParse(opts.config);
+    if (!parsed.success) {
+      throw new ModelError("invalid_request", "DeepSeek: the extension config is invalid");
     }
-    return {
-      apiKey: defaults.apiKey,
-      baseUrl: defaults.baseUrl ?? DEFAULT_BASE_URL,
-      fetch: (url, init) => fetch(url, init),
-    };
+    ({ apiKey, baseUrl } = parsed.data);
   }
-  const parsed = CallConfig.safeParse(config);
-  if (!parsed.success) {
-    throw new ModelError("invalid_request", "DeepSeek: the extension config is invalid");
-  }
-  const { apiKey, baseUrl } = parsed.data;
   if (apiKey === undefined || apiKey === "") {
     throw new ModelError("auth", "DeepSeek: no API key is configured");
   }
-  // The platform's base URL keeps the global fetch; an org's own one goes through the kernel's
-  // network rules for that org (`ctx.net.fetch`).
   const platform = (defaults.platformBaseUrl ?? (() => defaults.baseUrl))() ?? DEFAULT_BASE_URL;
-  const guarded = configUrlFetch(
-    { fetch: defaults.netFetch },
-    { url: baseUrl, platform, orgId: opts?.orgId },
-  );
-  return { apiKey, baseUrl, fetch: (url, init) => guarded(url, init) };
+  return {
+    apiKey,
+    baseUrl,
+    platform,
+  };
 }
-
-/** The OpenAI SDK's fetch signature over a resolved fetch. */
-const sdkFetch =
-  (f: FetchLike) =>
-  (input: string | URL | Request, init?: RequestInit): Promise<Response> =>
-    f(
-      typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
-      init ?? {},
-    );
 
 /**
  * model-provider@2 for DeepSeek on the official `openai` SDK's Chat Completions. No process state:
@@ -121,18 +116,25 @@ const sdkFetch =
 export function createDeepSeekProvider(defaults: DeepSeekDefaults): ModelProvider {
   return {
     async listModels(opts) {
-      const { apiKey, baseUrl, fetch: f } = resolve(defaults, opts);
-      return listDeepSeekModels(baseUrl, apiKey, defaults.log, f);
+      const { apiKey, baseUrl, platform } = resolve(defaults, opts);
+      const http = configUrlFetch(
+        { fetch: defaults.netFetch },
+        { url: baseUrl, platform, orgId: opts?.orgId },
+      );
+      return listDeepSeekModels(baseUrl, apiKey, http, defaults.log);
     },
     async *stream(req, opts) {
       let client: OpenAI;
       try {
-        const { apiKey, baseUrl, fetch: f } = resolve(defaults, opts);
+        const { apiKey, baseUrl, platform } = resolve(defaults, opts);
         // No OPENAI_* env var is read (isolatedOpenAI): never send a host value to another service
         client = isolatedOpenAI({
           baseURL: baseUrl,
           apiKey,
-          fetch: sdkFetch(f),
+          fetch: configUrlFetch(
+            { fetch: defaults.netFetch },
+            { url: baseUrl, platform, orgId: opts.orgId },
+          ),
           // Retries belong to the kernel's degradation ladder
           maxRetries: 0,
         });
@@ -148,26 +150,44 @@ export function createDeepSeekProvider(defaults: DeepSeekDefaults): ModelProvide
 export default defineExtension({
   name: "deepseek",
   version: "0.1.0-rc.16",
-  sdk: "^0.1.0-rc.64",
-  provides: [MODEL_PROVIDER_EXTENSION_POINT_V2],
-  // Default host; a changed baseUrl is display-only here, the platform does not intercept
-  permissions: { network: ["api.deepseek.com"] },
+  sdk: "^0.1.0-rc.104",
+  // The model provider contract currently requires server full access.
+  provides: [
+    {
+      value: MODEL_PROVIDER_EXTENSION_POINT_V2,
+      purpose: {
+        zh: "为智能体提供 DeepSeek 模型，将对话和工具结果交给模型，并流式返回回复。",
+        en: "Provide DeepSeek models to agents by sending conversation content and tool results and streaming the replies.",
+      },
+    },
+  ],
+  permissions: {
+    network: [
+      {
+        value: "api.deepseek.com",
+        purpose: {
+          zh: "连接 DeepSeek 的默认接口，读取可用模型并发送对话请求。",
+          en: "Connect to DeepSeek’s default API to list available models and send chat requests.",
+        },
+      },
+    ],
+  },
   config: { deployment: DeploymentConfig },
   setup(ctx) {
     // Lenient: the platform's config may lack the (overridable) key
-    const cfg = CallConfig.safeParse(ctx.config ?? {});
+    const platform = () => {
+      const cfg = CallConfig.safeParse(ctx.config ?? {});
+      return cfg.success ? cfg.data : undefined;
+    };
+    const cfg = platform();
     ctx.provide(
       MODEL_PROVIDER_EXTENSION_POINT_V2,
       createDeepSeekProvider({
-        apiKey: cfg.success ? cfg.data.apiKey : undefined,
-        baseUrl: cfg.success ? cfg.data.baseUrl : undefined,
+        apiKey: cfg?.apiKey,
+        baseUrl: cfg?.baseUrl,
         log: ctx.log,
         netFetch: (url, init, opts) => ctx.net.fetch(url, init, opts),
-        // ctx.config is read when used: a hot platform change applies at once
-        platformBaseUrl: () => {
-          const now = CallConfig.safeParse(ctx.config ?? {});
-          return now.success ? now.data.baseUrl : undefined;
-        },
+        platformBaseUrl: () => platform()?.baseUrl,
       }),
     );
   },
