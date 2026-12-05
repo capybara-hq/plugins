@@ -5,7 +5,17 @@ import { z } from "zod";
 /** 部署级配置：每次递增的步长，默认 1。 */
 const DeploymentConfig = platformOnly(
   z.object({
-    step: z.number().int().positive().default(1),
+    step: z
+      .number()
+      .int()
+      .positive()
+      .default(1)
+      .meta({
+        purpose: {
+          zh: "设置每次加一时计数增加的步长",
+          en: "Sets how much the counter grows on each increment",
+        },
+      }),
   }),
 );
 
@@ -60,15 +70,65 @@ export default defineExtension({
   name: "example-counter",
   version: "0.1.0-rc.4",
   sdk: "^0.1.0-rc.64",
-  provides: ["counter@1"],
+  provides: [
+    {
+      value: "counter@1",
+      purpose: {
+        zh: "向依赖 counter@1 的扩展提供读取当前计数的能力（示例扩展点）",
+        en: "Lets extensions that require counter@1 read the current count (an example extension point)",
+      },
+    },
+  ],
   config: { deployment: DeploymentConfig },
-  migrations: "../migrations",
+  migrations: {
+    path: "../migrations",
+    tables: [
+      {
+        value: "counters",
+        purpose: {
+          zh: "保存计数器的当前值",
+          en: "Stores the counter's current value",
+        },
+      },
+      {
+        value: "events",
+        purpose: {
+          zh: "记录每一次加一；延迟任务带上任务 ID，保证同一任务只计一次",
+          en: "Records each increment; a delayed one carries its job id so the same job counts once",
+        },
+      },
+    ],
+  },
   permissions: {
     http: [
       // A deployment-wide demo: anyone may call it (public writes are rate-limited per client IP)
-      { method: "POST", path: "/inc", access: "public" },
-      { method: "GET", path: "/count", access: "public" },
-      { method: "POST", path: "/inc-later", access: "public" },
+      {
+        method: "POST",
+        path: "/inc",
+        access: "public",
+        purpose: {
+          zh: "公开的演示接口：将计数加一并返回新值",
+          en: "A public demo route that increments the counter and returns the new value",
+        },
+      },
+      {
+        method: "GET",
+        path: "/count",
+        access: "public",
+        purpose: {
+          zh: "公开的演示接口：返回当前计数",
+          en: "A public demo route that returns the current count",
+        },
+      },
+      {
+        method: "POST",
+        path: "/inc-later",
+        access: "public",
+        purpose: {
+          zh: "公开的演示接口：安排一次稍后执行的加一任务",
+          en: "A public demo route that schedules an increment to run shortly after",
+        },
+      },
     ],
   },
   setup(ctx) {
