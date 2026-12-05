@@ -16,7 +16,8 @@
   "setupGuides": [
     {
       "id": "lark-sign-in",
-      "place": "extension-deployment"
+      "place": "extension-deployment",
+      "capability": "identity-source@1"
     }
   ]
 }

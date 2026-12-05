@@ -26,7 +26,8 @@
     },
     {
       "id": "slack-sign-in",
-      "place": "extension-deployment"
+      "place": "extension-deployment",
+      "capability": "identity-source@1"
     },
     {
       "id": "slack-connector",
