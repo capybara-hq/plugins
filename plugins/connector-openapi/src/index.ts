@@ -12,7 +12,15 @@ export default defineExtension({
   name: "connector-openapi",
   version: "0.1.0-rc.15",
   sdk: "^0.1.0-rc.29",
-  provides: [CONNECTOR_EXTENSION_POINT],
+  provides: [
+    {
+      value: CONNECTOR_EXTENSION_POINT,
+      purpose: {
+        zh: "为平台提供 OpenAPI 连接器，解析 OpenAPI 3.0/3.1 文档并将外部 HTTP 接口转为智能体可调用的工具",
+        en: "Provides the OpenAPI connector so the platform can parse OpenAPI 3.0/3.1 specs and expose external HTTP API operations as tools for agents",
+      },
+    },
+  ],
   setup(ctx) {
     ctx.provide(
       CONNECTOR_EXTENSION_POINT,
