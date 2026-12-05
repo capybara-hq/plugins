@@ -78,7 +78,13 @@ const DeploymentShape = z.object({
     z
       .array(EndpointSchema)
       .min(1)
-      .refine((es) => new Set(es.map((e) => e.name)).size === es.length, "duplicate endpoint name"),
+      .refine((es) => new Set(es.map((e) => e.name)).size === es.length, "duplicate endpoint name")
+      .meta({
+        purpose: {
+          zh: "配置可供智能体使用的模型、提供这些模型的接口地址，以及发送对话时使用的协议格式。",
+          en: "Configure which models agents can use, which API hosts serve them, and how to format conversation requests for each host.",
+        },
+      }),
     { label: { zh: "端点", en: "Endpoints" } },
   ),
   /**
@@ -86,9 +92,19 @@ const DeploymentShape = z.object({
    * requests carry no Authorization header. An org copy starts as `{}`: the platform's keys never
    * reach it, so a kept platform endpoint is called without a key unless the org enters one.
    */
-  apiKeys: ui(secret(z.record(z.string(), z.string().min(1))), {
-    label: { zh: "API 密钥（按端点名）", en: "API keys (by endpoint name)" },
-  }).default({}),
+  apiKeys: ui(
+    secret(
+      z.record(z.string(), z.string().min(1)).meta({
+        purpose: {
+          zh: "仅向与密钥名称匹配的模型接口发送对应的 API 密钥，以验证对话请求。",
+          en: "Send each configured API key only to its named model endpoint to authenticate conversation requests.",
+        },
+      }),
+    ),
+    {
+      label: { zh: "API 密钥（按端点名）", en: "API keys (by endpoint name)" },
+    },
+  ).default({}),
 });
 
 /** PDF input only on dialects that take it; every `apiKeys` key names a configured endpoint. */
@@ -138,17 +154,9 @@ export interface OpenAICompatibleProviderOptions {
   endpoints?: EndpointConfig[] | undefined;
   /** Endpoint name -> API key, with `endpoints`. */
   apiKeys?: Record<string, string> | undefined;
-  /**
-   * The kernel's guarded client (`ctx.net`): an endpoint URL an org set (not one of the platform's
-   * endpoint URLs) goes through it with the org's id. Without it such a URL is refused.
-   */
+  /** The brokered HTTP client for all endpoint requests. */
   net?: Pick<ExtensionNet, "fetch"> | undefined;
-  /**
-   * The platform's config at the time of the call (`ctx.config` read when used); replaces
-   * `endpoints` / `apiKeys` when given. It serves calls without a per-call config, and its endpoint
-   * URLs are the platform's: an endpoint at one of them was set by the super admin and keeps the
-   * global `fetch`.
-   */
+  /** Live platform defaults used for endpoint routing and calls without per-call configuration. */
   platform?: (() => PlatformDefaults) | undefined;
 }
 
@@ -173,12 +181,12 @@ interface Resolved {
   apiKeys: Record<string, string>;
 }
 
-/** Without `net`, an org-set URL is refused rather than fetched unguarded. */
+/** Refuse requests when the caller did not supply the platform HTTP client. */
 const NO_NET: Pick<ExtensionNet, "fetch"> = {
   fetch: async () => {
     throw new ModelError(
       "invalid_request",
-      "OpenAI-compatible: an organization's own endpoint needs the platform's network client",
+      "OpenAI-compatible: model requests need the platform's network client",
     );
   },
 };
@@ -218,14 +226,13 @@ function makeClient(
   apiKey: string | undefined,
   orgId: string | undefined,
 ): OpenAI {
-  const platform = (platformDefaults(opts).endpoints ?? []).map((e) => e.baseUrl);
+  const platform = (platformDefaults(opts).endpoints ?? []).map((endpoint) => endpoint.baseUrl);
   // No OPENAI_* env var is read (isolatedOpenAI): never send a host value to another service
   return isolatedOpenAI({
     baseURL: cfg.baseUrl,
     // The SDK requires a credential: a keyless endpoint (an internal vLLM) gets a placeholder and
     // the Authorization header is removed below
     apiKey: apiKey ?? "unused",
-    // A platform endpoint URL keeps the global fetch; an org-set one goes through ctx.net
     fetch: configUrlFetch(opts.net ?? NO_NET, { url: cfg.baseUrl, platform, orgId }),
     ...(apiKey === undefined ? { defaultHeaders: { Authorization: null } } : {}),
     // Retries belong to the kernel's degradation ladder
@@ -309,18 +316,25 @@ function platformOf(config: unknown): PlatformDefaults {
 export default defineExtension({
   name: PROVIDER,
   version: "0.1.0-rc.18",
-  sdk: "^0.1.0-rc.64",
-  provides: [MODEL_PROVIDER_EXTENSION_POINT_V2],
-  // No network permission: every endpoint comes from config, there is no fixed host. Org-set
-  // endpoint URLs go through ctx.net
+  sdk: "^0.1.0-rc.104",
+  // The model provider contract currently requires server full access.
+  provides: [
+    {
+      value: MODEL_PROVIDER_EXTENSION_POINT_V2,
+      purpose: {
+        zh: "将智能体的对话和工具结果发送到配置的 OpenAI 兼容模型接口，并流式返回回复。",
+        en: "Send agent conversations and tool results to configured OpenAI-compatible model endpoints and stream their replies.",
+      },
+    },
+  ],
+  permissions: {},
   config: { deployment: DeploymentConfig },
   setup(ctx) {
     ctx.provide(
       MODEL_PROVIDER_EXTENSION_POINT_V2,
       createOpenAICompatibleProvider({
         net: ctx.net,
-        // ctx.config is read leniently (the platform may leave the endpoints to the orgs) and when
-        // used: a hot platform change applies at once to both the defaults and the platform URLs
+        // Read the platform defaults at call time so changes take effect without a restart.
         platform: () => platformOf(ctx.config),
       }),
     );
