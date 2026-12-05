@@ -31,8 +31,8 @@ export async function jinaRequest(
   url: string,
   init: {
     apiKey: string;
-    /** The fetch to use (default: the global one); see `jinaFetch`. */
-    fetch?: typeof fetch;
+    /** The platform HTTP client scoped to this call. */
+    fetch: typeof fetch;
     method: "GET" | "POST";
     headers?: Record<string, string>;
     body?: string;
@@ -42,7 +42,7 @@ export async function jinaRequest(
   const name = `Jina ${op}`;
   let res: Response;
   try {
-    res = await (init.fetch ?? fetch)(url, {
+    res = await init.fetch(url, {
       method: init.method,
       headers: {
         ...init.headers,

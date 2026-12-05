@@ -24,7 +24,7 @@ afterEach(async () => {
 });
 
 const call = (url: string, signal = new AbortController().signal, op: JinaOp = "search") =>
-  jinaRequest(op, url, { apiKey: "k-123", method: "GET", signal });
+  jinaRequest(op, url, { apiKey: "k-123", fetch, method: "GET", signal });
 
 describe("jinaErrorKind", () => {
   it.each(TABLE)("maps %i", (status, search, reader) => {
