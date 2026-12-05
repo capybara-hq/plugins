@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-collab
 
+## 0.1.0-rc.14
+
+### Patch Changes
+
+- d317d01: Declare inline bilingual permission purposes for the trigger source, collaboration tools, emitted events, inbox, read scopes, lifecycle hook, client UI components, and database tables.
+
 ## 0.1.0-rc.13
 
 ### Patch Changes

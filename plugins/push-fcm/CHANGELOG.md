@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-push-fcm
 
+## 0.1.0-rc.4
+
+### Patch Changes
+
+- 6d5e2e1: Explain Firebase Cloud Messaging permissions in Chinese and English and route token and push requests through the platform's network broker.
+
 ## 0.1.0-rc.3
 
 ### Patch Changes

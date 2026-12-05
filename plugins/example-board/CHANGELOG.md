@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-example-board
 
+## 0.1.0-rc.5
+
+### Patch Changes
+
+- 5bb8718: Explain the example board's routes, embeds, and update events in Chinese and English.
+
 ## 0.1.0-rc.4
 
 ### Patch Changes

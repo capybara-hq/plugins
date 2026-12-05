@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-deepseek
 
+## 0.1.0-rc.17
+
+### Patch Changes
+
+- 6689aa5: Explain DeepSeek permission requests in Chinese and English and route chat and model discovery through the platform HTTP client.
+
 ## 0.1.0-rc.16
 
 ### Patch Changes

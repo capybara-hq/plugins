@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-ark
 
+## 0.1.0-rc.18
+
+### Patch Changes
+
+- 6f56d98: Explain Ark permission requests in Chinese and English and route inference and management requests through the platform HTTP client.
+
 ## 0.1.0-rc.17
 
 ### Patch Changes

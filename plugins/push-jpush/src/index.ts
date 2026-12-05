@@ -14,7 +14,7 @@ export { createCredentialsCheck, createJPushProvider, notifyIdOf } from "./jpush
 // capybara:allow-module-state read-only manifest constants, never mutated
 const MANIFEST = Object.freeze({
   name: "push-jpush",
-  version: "0.1.0-rc.3",
+  version: "0.1.0-rc.4",
   sdk: "^0.1.0-rc.102",
 } as const);
 

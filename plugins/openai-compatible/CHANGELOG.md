@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-openai-compatible
 
+## 0.1.0-rc.19
+
+### Patch Changes
+
+- b2adc10: Explain OpenAI-compatible permission requests in Chinese and English and route model requests through the platform HTTP client.
+
 ## 0.1.0-rc.18
 
 ### Patch Changes

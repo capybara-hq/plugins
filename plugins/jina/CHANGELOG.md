@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-jina
 
+## 0.1.0-rc.13
+
+### Patch Changes
+
+- 8968973: Explain Jina permission requests in Chinese and English and route search and reader requests through the platform HTTP client.
+
 ## 0.1.0-rc.12
 
 ### Patch Changes

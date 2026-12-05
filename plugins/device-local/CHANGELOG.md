@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-device-local
 
+## 0.1.0-rc.25
+
+### Patch Changes
+
+- 91d2f1f: Declare inline bilingual permission purposes for the device provider, dial-in protocol, and database tables.
+
 ## 0.1.0-rc.24
 
 ### Patch Changes

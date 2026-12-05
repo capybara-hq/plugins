@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-push-apns
 
+## 0.1.0-rc.4
+
+### Patch Changes
+
+- 04777da: Explain Apple push permissions in Chinese and English, including the direct HTTP/2 access APNs requires.
+
 ## 0.1.0-rc.3
 
 ### Patch Changes

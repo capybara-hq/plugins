@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-push-jpush
 
+## 0.1.0-rc.4
+
+### Patch Changes
+
+- 0db7a26: Explain JPush permissions in Chinese and English and route credentials checks and push requests through the platform's network broker.
+
 ## 0.1.0-rc.3
 
 ### Patch Changes

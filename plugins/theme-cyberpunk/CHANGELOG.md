@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-theme-cyberpunk
 
+## 0.1.0-rc.22
+
+### Patch Changes
+
+- e9fe551: Declare inline bilingual permission purposes for the client bundle and UI components.
+
 ## 0.1.0-rc.21
 
 ### Patch Changes

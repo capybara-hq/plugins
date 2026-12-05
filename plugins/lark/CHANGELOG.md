@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-lark
 
+## 0.1.0-rc.20
+
+### Patch Changes
+
+- f03d4bf: Explain Lark permissions in Chinese and English, route HTTP requests through the platform's network broker, and declare the direct WebSocket access for long connections.
+
 ## 0.1.0-rc.19
 
 ### Patch Changes

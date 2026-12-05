@@ -1,6 +1,6 @@
 {
   "name": "@capybara-hq/plugin-device-docker",
-  "version": "0.1.0-rc.37",
+  "version": "0.1.0-rc.38",
   "description": "Devices as Docker containers (gVisor runsc by default, runc as an opt-out) behind a Docker socket proxy, with their files on volumes kept until the device is deleted: the public network is open by default, with loopback, private, link-local and metadata ranges refused, or a host allowlist",
   "license": "Apache-2.0",
   "repository": {
