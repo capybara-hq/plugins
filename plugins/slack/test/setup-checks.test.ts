@@ -30,7 +30,7 @@ afterAll(async () => {
   for (const s of servers) await new Promise((r) => s.close(r));
 });
 
-const opts = () => ({ apiUrl: () => slack.apiUrl });
+const opts = () => ({ fetch, apiUrl: () => slack.apiUrl });
 const target = (config: Record<string, unknown>) => ({
   kind: "channel-connection" as const,
   connectionId: "conn-1",
@@ -96,6 +96,7 @@ describe("the extension registers its checks", () => {
       config: {},
       log: { info() {}, warn() {}, error() {}, debug() {} },
       kv: {},
+      net: { fetch },
       provide() {},
       setup: {
         check(id: string, def: SetupCheckDefinition) {
@@ -227,7 +228,10 @@ describe("bot-token", () => {
   });
 
   it("an unreachable Slack is unknown", async () => {
-    const r = await run(botTokenCheck({ apiUrl: () => "http://127.0.0.1:1/api/" }), args(tokens()));
+    const r = await run(
+      botTokenCheck({ fetch, apiUrl: () => "http://127.0.0.1:1/api/" }),
+      args(tokens()),
+    );
     expect(r.status).toBe("unknown");
     expect(r.reason?.en).toContain("Could not reach Slack");
   });
@@ -236,14 +240,14 @@ describe("bot-token", () => {
 describe("bot-scopes", () => {
   it("ok when the token has every scope of the manifest (extra scopes are fine)", async () => {
     const apiUrl = await scopesServer([...REQUIRED_BOT_SCOPES, "reactions:write"].join(","));
-    const r = await run(botScopesCheck({ apiUrl: () => apiUrl }), args(tokens()));
+    const r = await run(botScopesCheck({ fetch, apiUrl: () => apiUrl }), args(tokens()));
     expect(r.status).toBe("ok");
   });
 
   it("failing naming the missing scopes, with the paste-and-reinstall fix", async () => {
     const granted = REQUIRED_BOT_SCOPES.filter((s) => s !== "users:read.email" && s !== "commands");
     const apiUrl = await scopesServer(granted.join(", "));
-    const r = await run(botScopesCheck({ apiUrl: () => apiUrl }), args(tokens()));
+    const r = await run(botScopesCheck({ fetch, apiUrl: () => apiUrl }), args(tokens()));
     expect(r.status).toBe("failing");
     expect(r.reason?.en).toBe("The app is missing the bot scopes commands, users:read.email.");
     expect(r.fix?.en).toContain("App Manifest");
@@ -254,7 +258,7 @@ describe("bot-scopes", () => {
     const apiUrl = await scopesServer(
       REQUIRED_BOT_SCOPES.filter((s) => s !== "files:write").join(","),
     );
-    const r = await run(botScopesCheck({ apiUrl: () => apiUrl }), args(tokens()));
+    const r = await run(botScopesCheck({ fetch, apiUrl: () => apiUrl }), args(tokens()));
     expect(r.status).toBe("failing");
     expect(r.reason?.en).toBe("The app is missing the bot scopes files:write.");
   });

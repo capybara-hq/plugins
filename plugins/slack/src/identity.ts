@@ -1,9 +1,10 @@
 import type {
+  ExtensionNet,
   ExternalIdentity,
   IdentitySource,
   IdentitySourceTenant,
 } from "@capybara-hq/plugin-sdk";
-import { createRemoteJWKSet, type JWTPayload, jwtVerify } from "jose";
+import { createRemoteJWKSet, customFetch, type JWTPayload, jwtVerify } from "jose";
 import { SLACK_ISSUER, SlackPlatform, type SlackPlatformConfig } from "./config.js";
 
 /** Sign in with Slack 申请的 scope（https://docs.slack.dev/authentication/sign-in-with-slack/ ，2026-10-20 查阅）。 */
@@ -49,6 +50,7 @@ function loginConfig(config: unknown): SlackPlatformConfig & {
 
 /** POST 一个 Slack Web API 方法（表单），返回 `ok: true` 的响应体；失败只带错误码 / HTTP 状态。 */
 async function slackPost(
+  fetch: ExtensionNet["fetch"],
   apiUrl: string,
   method: string,
   form: Record<string, string>,
@@ -57,7 +59,7 @@ async function slackPost(
 ): Promise<Claims> {
   let res: Response;
   try {
-    res = await fetch(new URL(method, apiUrl), {
+    res = await fetch(new URL(method, apiUrl).href, {
       method: "POST",
       headers: {
         "content-type": "application/x-www-form-urlencoded",
@@ -98,14 +100,17 @@ async function slackPost(
  * - `emailVerified` 取 Slack 的 `email_verified`（必须是 true 才算）。
  * 错误消息只带错误码，不带 client secret、授权码或令牌。
  */
-export function createSlackIdentitySource(): IdentitySource {
+export function createSlackIdentitySource(fetch: ExtensionNet["fetch"]): IdentitySource {
   /** 每个 JWKS 地址一个远程密钥集（jose 自带缓存与冷却；纯性能缓存，随实例存在）。 */
   const jwks = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
   const keySet = (openidUrl: string) => {
     const url = new URL("openid/connect/keys", openidUrl).toString();
     let set = jwks.get(url);
     if (!set) {
-      set = createRemoteJWKSet(new URL(url), { timeoutDuration: REQUEST_TIMEOUT_MS });
+      set = createRemoteJWKSet(new URL(url), {
+        timeoutDuration: REQUEST_TIMEOUT_MS,
+        [customFetch]: (url, init) => fetch(url, init),
+      });
       jwks.set(url, set);
     }
     return set;
@@ -136,6 +141,7 @@ export function createSlackIdentitySource(): IdentitySource {
       if (code === undefined || code === "") throw new Error("Slack authorization code missing");
 
       const token = await slackPost(
+        fetch,
         c.apiUrl,
         "openid.connect.token",
         {
@@ -172,7 +178,14 @@ export function createSlackIdentitySource(): IdentitySource {
       const userId = str(claims[USER_CLAIM]) ?? str(claims.sub);
       if (!teamId || !userId) throw new Error("Slack ID token rejected: no team / user id");
 
-      const info = await slackPost(c.apiUrl, "openid.connect.userInfo", {}, signal, accessToken);
+      const info = await slackPost(
+        fetch,
+        c.apiUrl,
+        "openid.connect.userInfo",
+        {},
+        signal,
+        accessToken,
+      );
       const infoUser = str(info[USER_CLAIM]) ?? str(info.sub);
       if (infoUser !== userId || str(info[TEAM_CLAIM]) !== teamId) {
         throw new Error("Slack userInfo does not match the ID token (user / team)");

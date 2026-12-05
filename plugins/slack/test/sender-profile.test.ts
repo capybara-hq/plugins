@@ -140,7 +140,7 @@ async function connect(kv: ReturnType<typeof memoryKv>) {
   const events: InboundEvent[] = [];
   const ac = new AbortController();
   const before = slack.connectionsOpened();
-  const done = createSlackChannel({ apiUrl, log, reconnectBaseMs: 20, kv }).connect({
+  const done = createSlackChannel({ fetch, apiUrl, log, reconnectBaseMs: 20, kv }).connect({
     connectionId: "conn-1",
     config: config(),
     signal: ac.signal,

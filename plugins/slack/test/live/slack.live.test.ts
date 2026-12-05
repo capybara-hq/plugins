@@ -64,7 +64,7 @@ afterAll(async () => {
 });
 
 describe.skipIf(!READY)("Slack live", () => {
-  const channel = createSlackChannel({ apiUrl: API, log });
+  const channel = createSlackChannel({ fetch, apiUrl: API, log });
 
   it("live: verify returns the bot and the workspace team", async () => {
     const v = await channel.verify({ config: config(), signal: timeout(20_000) });
@@ -124,7 +124,7 @@ describe.skipIf(!READY)("Slack live", () => {
   }, 40_000);
 
   it("live: the setup checks bot-token, bot-scopes and app-token are ok", async () => {
-    const opts = { apiUrl: () => API };
+    const opts = { fetch, apiUrl: () => API };
     for (const def of [botTokenCheck(opts), botScopesCheck(opts), appTokenCheck(opts)]) {
       const r = await def.run({
         orgId: "live",
@@ -142,7 +142,7 @@ describe.skipIf(!READY)("Slack live", () => {
   });
 
   it("live: directory lists the first page of workspace members", async () => {
-    const dir = createSlackDirectory({ apiUrl: API });
+    const dir = createSlackDirectory({ fetch, apiUrl: API });
     const config = { directory: { teamId: TEAM_ID, botToken: BOT_TOKEN } };
     expect(dir.configured?.(config)).toBe(true);
     const page = await dir.listMembers({ config, signal: timeout(60_000) });
@@ -246,7 +246,7 @@ describe.skipIf(!READY)("Slack live", () => {
   it.skipIf(!LOGIN)(
     "live: Sign in with Slack builds the authorize URL and accepts the client credentials",
     async () => {
-      const idp = createSlackIdentitySource();
+      const idp = createSlackIdentitySource(fetch);
       const deployment = {
         apiUrl: API,
         openidUrl: "https://slack.com/",

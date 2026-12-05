@@ -39,20 +39,106 @@ export {
 export default defineExtension({
   name: "slack",
   version: "0.1.0-rc.21",
-  sdk: "^0.1.0-rc.64",
-  provides: [CHANNEL_EXTENSION_POINT, IDENTITY_SOURCE_EXTENSION_POINT, DIRECTORY_EXTENSION_POINT],
+  sdk: "^0.1.0-rc.102",
+  provides: [
+    {
+      value: CHANNEL_EXTENSION_POINT,
+      purpose: {
+        zh: "让 Slack 成员在私信和频道话题里与平台智能体对话，并接收回复、按钮和附件。",
+        en: "Lets Slack members talk to platform agents in direct messages and channel threads and receive replies, buttons, and attachments.",
+      },
+    },
+    {
+      value: IDENTITY_SOURCE_EXTENSION_POINT,
+      purpose: {
+        zh: "让成员使用 Slack 账号登录平台，并验证他们所属的 Slack 工作区。",
+        en: "Lets members sign in to the platform with Slack and verifies their Slack workspace.",
+      },
+    },
+    {
+      value: DIRECTORY_EXTENSION_POINT,
+      purpose: {
+        zh: "同步 Slack 工作区成员的身份和资料，让平台识别发消息和登录的成员。",
+        en: "Syncs Slack workspace identities and profiles so the platform can recognize members who send messages or sign in.",
+      },
+    },
+  ],
   permissions: {
-    network: ["slack.com", "wss-primary.slack.com", "files.slack.com"],
-    setupChecks: ["bot-token", "bot-scopes", "app-token"],
+    network: [
+      {
+        value: "slack.com",
+        purpose: {
+          zh: "调用 Slack Web API 发送回复、查询工作区成员、验证凭据并核验 Slack 登录。",
+          en: "Calls the Slack Web API to send replies, look up workspace members, check credentials, and verify Slack sign-ins.",
+        },
+      },
+      {
+        value: "wss-primary.slack.com",
+        purpose: {
+          zh: "通过 Slack Socket Mode 接收消息、斜杠命令和按钮点击，并确认处理结果。",
+          en: "Receives messages, slash commands, and button clicks over Slack Socket Mode and acknowledges their handling.",
+        },
+      },
+      {
+        value: "files.slack.com",
+        purpose: {
+          zh: "将用户要发送的文件内容上传到 Slack 为该文件签发的上传地址。",
+          en: "Uploads file content to the upload URL Slack issues for the file being sent.",
+        },
+      },
+    ],
+    setupChecks: [
+      {
+        value: "bot-token",
+        purpose: {
+          zh: "让配置连接的管理员验证 Slack 是否接受机器人令牌。",
+          en: "Lets the administrator configuring the connection verify that Slack accepts the bot token.",
+        },
+      },
+      {
+        value: "bot-scopes",
+        purpose: {
+          zh: "让管理员检查机器人令牌是否拥有发消息、读取成员资料和上传文件所需的权限。",
+          en: "Lets administrators check that the bot token has the scopes needed to send messages, read member profiles, and upload files.",
+        },
+      },
+      {
+        value: "app-token",
+        purpose: {
+          zh: "让管理员验证 Slack 是否接受用于建立 Socket Mode 连接的应用令牌。",
+          en: "Lets administrators verify that Slack accepts the app token used to open a Socket Mode connection.",
+        },
+      },
+    ],
+    kv: {
+      purpose: {
+        zh: "缓存 Slack 成员资料，使平台副本可以显示发言者并减少重复查询。",
+        en: "Caches Slack member profiles so platform replicas can identify speakers without repeated lookups.",
+      },
+    },
+    fullAccess: {
+      rawEgress: {
+        purpose: {
+          zh: "打开 Slack Socket Mode 所需的 WebSocket，持续接收入站事件并向 Slack 确认。",
+          en: "Opens the WebSocket required by Slack Socket Mode to receive inbound events and acknowledge them to Slack.",
+        },
+      },
+    },
   },
   config: { deployment: SlackDeployment },
   setup(ctx) {
     const { apiUrl } = SlackPlatform.parse(ctx.config ?? {});
-    ctx.provide(CHANNEL_EXTENSION_POINT, createSlackChannel({ apiUrl, log: ctx.log, kv: ctx.kv }));
-    ctx.provide(IDENTITY_SOURCE_EXTENSION_POINT, createSlackIdentitySource());
-    ctx.provide(DIRECTORY_EXTENSION_POINT, createSlackDirectory({ apiUrl }));
+    ctx.provide(
+      CHANNEL_EXTENSION_POINT,
+      createSlackChannel({ apiUrl, fetch: ctx.net.fetch, log: ctx.log, kv: ctx.kv }),
+    );
+    ctx.provide(IDENTITY_SOURCE_EXTENSION_POINT, createSlackIdentitySource(ctx.net.fetch));
+    ctx.provide(DIRECTORY_EXTENSION_POINT, createSlackDirectory({ apiUrl, fetch: ctx.net.fetch }));
     // ctx.config is a getter: read the API root at each check run
-    const checks = { apiUrl: () => SlackPlatform.parse(ctx.config ?? {}).apiUrl };
+    const checks = {
+      fetch: ctx.net.fetch,
+      apiUrl: () => SlackPlatform.parse(ctx.config ?? {}).apiUrl,
+    };
     ctx.setup.check("bot-token", botTokenCheck(checks));
     ctx.setup.check("bot-scopes", botScopesCheck(checks));
     ctx.setup.check("app-token", appTokenCheck(checks));

@@ -22,7 +22,12 @@ export const SlackDirectory = z.object({
       },
       placeholder: "T0123ABCD",
     },
-  ),
+  ).meta({
+    purpose: {
+      zh: "指定要向组织同步成员资料的 Slack 工作区。",
+      en: "Identifies the Slack workspace whose members are synced into the organization.",
+    },
+  }),
   botToken: ui(secret(z.string().regex(/^xoxb-/, "must be a bot token starting with xoxb-")), {
     label: { zh: "机器人令牌", en: "Bot token" },
     help: {
@@ -30,7 +35,14 @@ export const SlackDirectory = z.object({
       en: "Optional, only for member sync. The tokens for chat go into the channel connection you create under Channels.",
     },
     placeholder: "xoxb-…",
-  }).optional(),
+  })
+    .optional()
+    .meta({
+      purpose: {
+        zh: "授权平台从指定 Slack 工作区读取成员资料，用于通讯录同步。",
+        en: "Authorizes the platform to read member profiles from the selected Slack workspace for directory sync.",
+      },
+    }),
 });
 export type SlackDirectoryConfig = z.infer<typeof SlackDirectory>;
 
@@ -48,19 +60,41 @@ export const SlackDeployment = z.object({
     ui(z.string().url().default("https://slack.com/api/"), {
       label: { zh: "API 地址", en: "API URL" },
     }),
-  ),
+  ).meta({
+    purpose: {
+      zh: "指定 Slack 消息、成员查询、凭据检查和登录的 Web API 地址。",
+      en: "Selects the Slack Web API endpoint for messages, member lookup, credential checks, and sign-in.",
+    },
+  }),
   openidUrl: platformOnly(
     ui(z.string().url().default("https://slack.com/"), {
       label: { zh: "OpenID 地址", en: "OpenID URL" },
     }),
-  ),
+  ).meta({
+    purpose: {
+      zh: "指定 Slack 登录授权页面和核验登录令牌所用的公钥地址。",
+      en: "Selects the Slack OpenID endpoint for sign-in authorization and token verification keys.",
+    },
+  }),
   clientId: platformOnly(
     ui(z.string().min(1).optional(), { label: { zh: "客户端 ID", en: "Client ID" } }),
-  ),
+  ).meta({
+    purpose: {
+      zh: "标识平台用来提供 Slack 登录的应用。",
+      en: "Identifies the app the platform uses to provide Slack sign-in.",
+    },
+  }),
   // the marks sit on the inner node: an outer meta would hide its secret() from the kernel
   clientSecret: platformOnly(
     ui(secret(z.string().min(1)), { label: { zh: "客户端密钥", en: "Client secret" } }),
-  ).optional(),
+  )
+    .optional()
+    .meta({
+      purpose: {
+        zh: "向 Slack 验证平台的登录应用，以换取登录令牌并读取会员资料。",
+        en: "Authenticates the platform's sign-in app to exchange Slack authorization codes for tokens and read the member's profile.",
+      },
+    }),
   directory: ui(SlackDirectory.partial().optional(), {
     label: { zh: "通讯录", en: "Directory" },
     help: {

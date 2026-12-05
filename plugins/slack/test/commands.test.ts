@@ -150,7 +150,10 @@ describe("slash commands over Socket Mode", () => {
     const gate = new Promise<void>((r) => {
       release = r;
     });
-    const events = await connect(createSlackChannel({ apiUrl: slack.apiUrl, log }), () => gate);
+    const events = await connect(
+      createSlackChannel({ fetch, apiUrl: slack.apiUrl, log }),
+      () => gate,
+    );
     botDmIs("DU1");
     const p = command("/new", "");
     const env = pushCommand(p);
@@ -172,7 +175,7 @@ describe("slash commands over Socket Mode", () => {
   });
 
   it("DM /device x and /capybara foo bar → '/device x' and '/foo bar'", async () => {
-    const events = await connect(createSlackChannel({ apiUrl: slack.apiUrl, log }));
+    const events = await connect(createSlackChannel({ fetch, apiUrl: slack.apiUrl, log }));
     botDmIs("DU1");
     await slack.waitForAck(pushCommand(command("/device", "x")));
     botDmIs("DU1");
@@ -190,7 +193,7 @@ describe("slash commands over Socket Mode", () => {
   });
 
   it("onEvent rejects → no ack", async () => {
-    await connect(createSlackChannel({ apiUrl: slack.apiUrl, log }), async () => {
+    await connect(createSlackChannel({ fetch, apiUrl: slack.apiUrl, log }), async () => {
       throw new Error("enqueue failed");
     });
     botDmIs("DU1");
@@ -200,7 +203,7 @@ describe("slash commands over Socket Mode", () => {
   });
 
   it("/capybara with no skill → usage reply, no event", async () => {
-    const events = await connect(createSlackChannel({ apiUrl: slack.apiUrl, log }));
+    const events = await connect(createSlackChannel({ fetch, apiUrl: slack.apiUrl, log }));
     const ack = await slack.waitForAck(pushCommand(command("/capybara", " ")));
     expect(ack.payload).toEqual({ response_type: "ephemeral", text: SLASH_REPLIES.usage });
     expect(events).toEqual([]);
@@ -208,7 +211,7 @@ describe("slash commands over Socket Mode", () => {
 
   it("a DM between two people (not the bot's) → hint, no event; the bot DM is cached in kv", async () => {
     const kv = memoryKv();
-    const events = await connect(createSlackChannel({ apiUrl: slack.apiUrl, log, kv }));
+    const events = await connect(createSlackChannel({ fetch, apiUrl: slack.apiUrl, log, kv }));
     botDmIs("DU1");
     const ack = await slack.waitForAck(pushCommand(command("/new", "", { channel: "DOTHER" })));
     expect(ack.payload).toEqual({ response_type: "ephemeral", text: SLASH_REPLIES.wrongDm });
@@ -220,7 +223,7 @@ describe("slash commands over Socket Mode", () => {
   });
 
   it("channel → a visible echo is posted and the event is that message, mentioning the bot", async () => {
-    const events = await connect(createSlackChannel({ apiUrl: slack.apiUrl, log }));
+    const events = await connect(createSlackChannel({ fetch, apiUrl: slack.apiUrl, log }));
     const env = pushCommand(command("/capybara", "fix-issue 12", { channel: "C9" }));
     const ack = await slack.waitForAck(env);
     expect(ack.payload).toEqual({});
@@ -240,7 +243,7 @@ describe("slash commands over Socket Mode", () => {
   });
 
   it("channel the bot is not in → invite hint, no event", async () => {
-    const events = await connect(createSlackChannel({ apiUrl: slack.apiUrl, log }));
+    const events = await connect(createSlackChannel({ fetch, apiUrl: slack.apiUrl, log }));
     slack.failNext("chat.postMessage", { error: "not_in_channel" });
     const ack = await slack.waitForAck(pushCommand(command("/new", "", { channel: "C8" })));
     expect(ack.payload).toEqual({ response_type: "ephemeral", text: SLASH_REPLIES.notInChannel });
@@ -278,7 +281,7 @@ async function handle(
 
 describe("slash commands over webhook", () => {
   it("DM command → the same event as Socket Mode, acked with the ephemeral echo", async () => {
-    const ch = createSlackChannel({ apiUrl: slack.apiUrl, log });
+    const ch = createSlackChannel({ fetch, apiUrl: slack.apiUrl, log });
     botDmIs("DU1");
     const p = command("/device", "staging");
     const r = await handle(ch, commandRequest(p));
@@ -303,7 +306,7 @@ describe("slash commands over webhook", () => {
   });
 
   it("a channel command redelivered with the same trigger_id reuses its echo", async () => {
-    const ch = createSlackChannel({ apiUrl: slack.apiUrl, log, kv: memoryKv() });
+    const ch = createSlackChannel({ fetch, apiUrl: slack.apiUrl, log, kv: memoryKv() });
     const p = command("/capybara", "summarize", { channel: "C7" });
     const posts = () => slack.messages.filter((m) => m.channel === "C7").length;
     const r1 = await handle(ch, commandRequest(p));
@@ -313,7 +316,7 @@ describe("slash commands over webhook", () => {
   });
 
   it("usage reply without an event; a bad signature is rejected before anything", async () => {
-    const ch = createSlackChannel({ apiUrl: slack.apiUrl, log });
+    const ch = createSlackChannel({ fetch, apiUrl: slack.apiUrl, log });
     const r = await handle(ch, commandRequest(command("/capybara", "")));
     expect(r).toEqual({
       kind: "respond",
