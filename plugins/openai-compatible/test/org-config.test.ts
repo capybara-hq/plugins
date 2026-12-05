@@ -13,8 +13,8 @@ import { chatRoutes } from "./fixtures.js";
 
 /**
  * Org-overridable `endpoints` and `apiKeys` (core#720): an org copy is resolved as a whole per
- * call; an endpoint URL the platform also has keeps the global fetch, any other URL goes through
- * the kernel's guarded client (`ctx.net.fetch`) with the org's id.
+ * call. The kernel's network client uses platform scope for a platform endpoint and org scope for
+ * an org's own endpoint.
  */
 
 type SetupCtx = Parameters<typeof plugin.setup>[0];
@@ -93,30 +93,36 @@ describe("org-overridable endpoints and apiKeys", () => {
     expect(await p.listModels()).toEqual([]);
   });
 
-  it("an org copy keeping a platform endpoint uses the global fetch with the org's key", async () => {
-    const net = vi.fn<NetFetch>(async () => {
-      throw new Error("net.fetch must not be used for a platform endpoint");
-    });
+  it("an org copy keeping a platform endpoint uses platform network scope with the org's key", async () => {
+    const net = vi.fn<NetFetch>(fetch);
     const p = setup({ endpoints: [platformEndpoint()], apiKeys: { plat: "sk-platform" } }, net);
     const before = server.requests.length;
     await drain(p, req("plat/m"), {
       orgId: ORG,
       config: { endpoints: [platformEndpoint()], apiKeys: { plat: "sk-org" } },
     });
-    expect(net).not.toHaveBeenCalled();
+    expect(net).toHaveBeenCalledExactlyOnceWith(
+      `${platformEndpoint().baseUrl}/chat/completions`,
+      expect.any(Object),
+      {},
+    );
     const sent = server.requests.slice(before).at(-1);
     expect(sent?.headers.authorization).toBe("Bearer sk-org");
   });
 
   it("a copy with apiKeys {} calls the kept endpoint without Authorization", async () => {
-    const net = vi.fn<NetFetch>();
+    const net = vi.fn<NetFetch>(fetch);
     const p = setup({ endpoints: [platformEndpoint()], apiKeys: { plat: "sk-platform" } }, net);
     const before = server.requests.length;
     await drain(p, req("plat/m"), {
       orgId: ORG,
       config: { endpoints: [platformEndpoint()], apiKeys: {} },
     });
-    expect(net).not.toHaveBeenCalled();
+    expect(net).toHaveBeenCalledExactlyOnceWith(
+      `${platformEndpoint().baseUrl}/chat/completions`,
+      expect.any(Object),
+      {},
+    );
     const sent = server.requests.slice(before).at(-1);
     expect(sent).toBeDefined();
     expect(sent?.headers.authorization).toBeUndefined();
@@ -151,7 +157,7 @@ describe("org-overridable endpoints and apiKeys", () => {
   });
 
   it("an org copy never borrows a platform key for an endpoint it lacks a key for", async () => {
-    const net = vi.fn<NetFetch>();
+    const net = vi.fn<NetFetch>(fetch);
     const p = setup({ endpoints: [platformEndpoint()], apiKeys: { plat: "sk-platform" } }, net);
     const before = server.requests.length;
     await drain(p, req("plat/m"), { orgId: ORG, config: { endpoints: [platformEndpoint()] } });
@@ -185,7 +191,8 @@ describe("org-overridable endpoints and apiKeys", () => {
   });
 
   it("a hot platform change applies to both the default endpoints and the platform URLs", async () => {
-    const net = vi.fn<NetFetch>(async () => {
+    const net = vi.fn<NetFetch>(async (url, init) => {
+      if (new URL(url).origin === server.url) return fetch(url, init);
       throw new NetDeniedError("net.private_address", "10.9.9.9", "Refused.");
     });
     const old: EndpointConfig = {
@@ -201,14 +208,18 @@ describe("org-overridable endpoints and apiKeys", () => {
     expect((await p.listModels()).map((m) => m.id)).toEqual(["plat/m"]);
     const before = server.requests.length;
     await drain(p, req("plat/m"), {});
-    expect(net).not.toHaveBeenCalled();
+    expect(net).toHaveBeenCalledExactlyOnceWith(
+      `${platformEndpoint().baseUrl}/chat/completions`,
+      expect.any(Object),
+      {},
+    );
     expect(server.requests.slice(before).at(-1)?.headers.authorization).toBe("Bearer sk-platform");
 
     // The old URL is no longer the platform's: an org copy keeping it is guarded
     const err = await drain(p, req("old/m"), { orgId: ORG, config: { endpoints: [old] } }).catch(
       (e: unknown) => e,
     );
-    expect(net).toHaveBeenCalled();
+    expect(net.mock.calls.at(-1)?.[2]).toEqual({ orgId: ORG });
     expect((err as { kind?: string }).kind).toBe("invalid_request");
   });
 });

@@ -398,7 +398,17 @@ export function openaiRoutes(): (req: FakeRequest) => FakeResponse {
   };
 }
 
-/** A guarded fetch that must not be used: calls on the platform's endpoint keep the global fetch. */
+/** For tests that should complete without making a network request. */
 export const refusingNetFetch = async (): Promise<Response> => {
-  throw new Error("ctx.net.fetch must not be used for the platform's endpoint");
+  throw new Error("Unexpected network request");
 };
+
+/** Serve platform endpoint requests through the test's network client. */
+export async function platformNetFetch(
+  url: string,
+  init?: RequestInit,
+  scope?: { orgId?: string },
+) {
+  if (scope?.orgId !== undefined) throw new Error("Expected platform network scope");
+  return fetch(url, init);
+}

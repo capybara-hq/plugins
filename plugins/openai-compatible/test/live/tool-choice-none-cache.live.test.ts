@@ -68,6 +68,7 @@ function toolTurn(nonce: string): ModelRequest {
 describe.skipIf(!ready)("live toolChoice none keeps the cache", { timeout: 180_000 }, () => {
   it(`${dialect} ${LIVE.model}: write, then a summary-shaped request with toolChoice none reads the cache`, async () => {
     const p = createOpenAICompatibleProvider({
+      net: { fetch },
       endpoints: [
         {
           name: "live",

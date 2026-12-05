@@ -2,7 +2,7 @@ import { isModelError, type ModelRequest, type ModelStreamEvent } from "@capybar
 import { type FakeModelServer, startFakeModelServer } from "@capybara-hq/testing";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import plugin, { createOpenAIProvider } from "../src/index.js";
-import { openaiRoutes, refusingNetFetch } from "./fixtures.js";
+import { openaiRoutes, platformNetFetch, refusingNetFetch } from "./fixtures.js";
 
 const model = (id: string, over: Record<string, unknown> = {}) => ({
   id,
@@ -62,7 +62,7 @@ describe("openai: org-overridable config", () => {
       apiKey: "sk-platform",
       baseUrl: `${server.url}/v1`,
       models: [model("platform-model")],
-      netFetch: refusingNetFetch,
+      netFetch: platformNetFetch,
     });
     const config = { baseUrl: `${server.url}/v1`, models: [model("org-model")] };
     for (const run of [
@@ -124,7 +124,7 @@ describe("openai: org-overridable config", () => {
       apiKey: "sk-platform",
       baseUrl: platformUrl,
       models: [model("platform-model")],
-      netFetch: refusingNetFetch,
+      netFetch: platformNetFetch,
     });
     const config = {
       apiKey: "sk-org",

@@ -50,6 +50,7 @@ describe.skipIf(!ready)(
     // refuses an empty base URL.
     const provider = () =>
       createOpenAICompatibleProvider({
+        net: { fetch },
         endpoints: [
           {
             name: "live",
