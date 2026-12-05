@@ -438,7 +438,7 @@ function abortFrom(signal: AbortSignal): AbortController {
  */
 export default defineExtension({
   name: "object-store-s3",
-  version: "0.1.0-rc.15",
+  version: "0.1.0-rc.16",
   sdk: "^0.1.0-rc.106",
   // The object store contract currently requires server full access.
   provides: [
