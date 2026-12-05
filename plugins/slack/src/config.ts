@@ -1,4 +1,11 @@
-import { platformOnly, secret, ui } from "@capybara-hq/plugin-sdk";
+import {
+  CHANNEL_EXTENSION_POINT,
+  DIRECTORY_EXTENSION_POINT,
+  IDENTITY_SOURCE_EXTENSION_POINT,
+  platformOnly,
+  secret,
+  ui,
+} from "@capybara-hq/plugin-sdk";
 import { z } from "zod";
 
 /**
@@ -59,6 +66,7 @@ export const SlackDeployment = z.object({
   apiUrl: platformOnly(
     ui(z.string().url().default("https://slack.com/api/"), {
       label: { zh: "API 地址", en: "API URL" },
+      capability: [CHANNEL_EXTENSION_POINT, DIRECTORY_EXTENSION_POINT],
     }),
   ).meta({
     purpose: {
@@ -69,6 +77,7 @@ export const SlackDeployment = z.object({
   openidUrl: platformOnly(
     ui(z.string().url().default("https://slack.com/"), {
       label: { zh: "OpenID 地址", en: "OpenID URL" },
+      capability: IDENTITY_SOURCE_EXTENSION_POINT,
     }),
   ).meta({
     purpose: {
@@ -77,7 +86,10 @@ export const SlackDeployment = z.object({
     },
   }),
   clientId: platformOnly(
-    ui(z.string().min(1).optional(), { label: { zh: "客户端 ID", en: "Client ID" } }),
+    ui(z.string().min(1).optional(), {
+      label: { zh: "客户端 ID", en: "Client ID" },
+      capability: IDENTITY_SOURCE_EXTENSION_POINT,
+    }),
   ).meta({
     purpose: {
       zh: "标识平台用来提供 Slack 登录的应用。",
@@ -86,7 +98,10 @@ export const SlackDeployment = z.object({
   }),
   // the marks sit on the inner node: an outer meta would hide its secret() from the kernel
   clientSecret: platformOnly(
-    ui(secret(z.string().min(1)), { label: { zh: "客户端密钥", en: "Client secret" } }),
+    ui(secret(z.string().min(1)), {
+      label: { zh: "客户端密钥", en: "Client secret" },
+      capability: IDENTITY_SOURCE_EXTENSION_POINT,
+    }),
   )
     .optional()
     .meta({
@@ -97,6 +112,7 @@ export const SlackDeployment = z.object({
     }),
   directory: ui(SlackDirectory.partial().optional(), {
     label: { zh: "通讯录", en: "Directory" },
+    capability: DIRECTORY_EXTENSION_POINT,
     help: {
       zh: "跟随平台的每个组织都会同步这个租户的成员",
       en: "Every organization that follows the platform syncs this tenant's members",

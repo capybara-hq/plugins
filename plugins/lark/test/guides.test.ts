@@ -25,7 +25,9 @@ describe("setup guide lark-sign-in", () => {
     const m = JSON.parse(read(".capybara-plugin/plugin.json"));
     const parsed = parsePluginManifest(m);
     expect("errors" in parsed ? parsed.errors : []).toEqual([]);
-    expect(m.setupGuides).toEqual([{ id: "lark-sign-in", place: "extension-deployment" }]);
+    expect(m.setupGuides).toEqual([
+      { id: "lark-sign-in", place: "extension-deployment", capability: "identity-source@1" },
+    ]);
   });
 
   it("is valid in both languages and uses only declared checks", () => {

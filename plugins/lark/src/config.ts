@@ -1,4 +1,11 @@
-import { platformOnly, secret, ui } from "@capybara-hq/plugin-sdk";
+import {
+  CHANNEL_EXTENSION_POINT,
+  DIRECTORY_EXTENSION_POINT,
+  IDENTITY_SOURCE_EXTENSION_POINT,
+  platformOnly,
+  secret,
+  ui,
+} from "@capybara-hq/plugin-sdk";
 import { z } from "zod";
 
 /** 各区域的开放平台域名。`feishu`（飞书，国内）先在枚举里预留，M4 只支持 `lark`（国际版）。 */
@@ -65,7 +72,14 @@ export const LarkDeployment = z.object({
         .refine((r) => r === "lark", {
           message: "region feishu is reserved; only lark is supported",
         }),
-      { label: { zh: "区域", en: "Region" } },
+      {
+        label: { zh: "区域", en: "Region" },
+        capability: [
+          CHANNEL_EXTENSION_POINT,
+          IDENTITY_SOURCE_EXTENSION_POINT,
+          DIRECTORY_EXTENSION_POINT,
+        ],
+      },
     ),
   ).meta({
     purpose: {
@@ -74,7 +88,14 @@ export const LarkDeployment = z.object({
     },
   }),
   apiUrl: platformOnly(
-    ui(z.string().url().optional(), { label: { zh: "开放平台地址", en: "Open platform URL" } }),
+    ui(z.string().url().optional(), {
+      label: { zh: "开放平台地址", en: "Open platform URL" },
+      capability: [
+        CHANNEL_EXTENSION_POINT,
+        IDENTITY_SOURCE_EXTENSION_POINT,
+        DIRECTORY_EXTENSION_POINT,
+      ],
+    }),
   ).meta({
     purpose: {
       zh: "指定发送消息、读取通讯录和验证登录的 Lark 开放接口地址。",
@@ -82,14 +103,22 @@ export const LarkDeployment = z.object({
     },
   }),
   accountsUrl: platformOnly(
-    ui(z.string().url().optional(), { label: { zh: "授权页地址", en: "Authorization page URL" } }),
+    ui(z.string().url().optional(), {
+      label: { zh: "授权页地址", en: "Authorization page URL" },
+      capability: IDENTITY_SOURCE_EXTENSION_POINT,
+    }),
   ).meta({
     purpose: {
       zh: "指定引导平台成员完成 Lark 登录授权的页面地址。",
       en: "Selects the Lark authorization endpoint that platform members visit to sign in.",
     },
   }),
-  appId: platformOnly(ui(LarkAppId.optional(), { label: { zh: "应用 ID", en: "App ID" } })).meta({
+  appId: platformOnly(
+    ui(LarkAppId.optional(), {
+      label: { zh: "应用 ID", en: "App ID" },
+      capability: IDENTITY_SOURCE_EXTENSION_POINT,
+    }),
+  ).meta({
     purpose: {
       zh: "标识平台使用的 Lark 登录应用，以匹配聊天、通讯录和登录身份。",
       en: "Identifies the Lark sign-in app so chat, directory, and sign-in identities match.",
@@ -97,7 +126,10 @@ export const LarkDeployment = z.object({
   }),
   // the marks sit on the inner node: an outer meta would hide its secret() from the kernel
   appSecret: platformOnly(
-    ui(secret(z.string().min(1)), { label: { zh: "应用密钥", en: "App secret" } }),
+    ui(secret(z.string().min(1)), {
+      label: { zh: "应用密钥", en: "App secret" },
+      capability: IDENTITY_SOURCE_EXTENSION_POINT,
+    }),
   )
     .optional()
     .meta({
@@ -108,6 +140,7 @@ export const LarkDeployment = z.object({
     }),
   directory: ui(LarkDirectory.optional(), {
     label: { zh: "通讯录", en: "Directory" },
+    capability: DIRECTORY_EXTENSION_POINT,
     help: {
       zh: "跟随平台的每个组织都会同步这个租户的成员",
       en: "Every organization that follows the platform syncs this tenant's members",
