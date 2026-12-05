@@ -53,7 +53,7 @@ describe("cache declaration", () => {
       netFetch: platformNetFetch,
       apiKey: "k",
       models: [gpt("gpt-5.6-luna"), gpt("gpt-6.1-sol"), gpt("gpt-5.5"), gpt("gpt-5-nano")],
-      imageModels: ["gpt-image-1-mini"],
+      imageModels: ["gpt-image-2.6-flare"],
     }).listModels();
 
   it("GPT-5.6+ declares an implicit 30m / 12h cache with a lifetime floor", async () => {
@@ -92,7 +92,7 @@ describe("cache declaration", () => {
   });
 
   it("image models declare no cache", async () => {
-    const image = (await list()).find((m) => m.id === "gpt-image-1-mini");
+    const image = (await list()).find((m) => m.id === "gpt-image-2.6-flare");
     expect(image).toBeDefined();
     expect(image?.cache).toBeUndefined();
   });

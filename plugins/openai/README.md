@@ -9,10 +9,11 @@ The deployment config (`apiKey`, optional `baseUrl` and `organization`, `models`
 
 - `imageModels` (optional, none by default): the GPT image model ids to offer through
   `generateImage`. The plugin knows the facts (sizes, images per call, reference images) of
-  `gpt-image-1.5`, `gpt-image-1-mini`, `gpt-image-2`, `gpt-image-2.5-sunburst` and
-  `gpt-image-2.5-flare`. Any other id (for example the retired `gpt-image-1`) is ignored with one
-  warning in the log, so a retired model never breaks the provider's config. Reference images
-  (PNG, JPEG or WebP) go to `/v1/images/edits`; prompts alone go to `/v1/images/generations`.
+  `gpt-image-2`, `gpt-image-2.5-sunburst`, `gpt-image-2.5-flare`, `gpt-image-2.6-sunburst` and
+  `gpt-image-2.6-flare`. Any other id (for example the retired `gpt-image-1`, `gpt-image-1.5` or
+  `gpt-image-1-mini`) is ignored with one warning in the log, so a retired model never breaks the
+  provider's config. Reference images (PNG, JPEG or WebP) go to `/v1/images/edits`; prompts alone go
+  to `/v1/images/generations`.
 
 ## Icon
 
