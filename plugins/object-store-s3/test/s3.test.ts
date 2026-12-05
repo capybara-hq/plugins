@@ -26,7 +26,7 @@ beforeAll(async () => {
     secretAccessKey: s3.secretKey,
     forcePathStyle: true,
   };
-  store = createS3ObjectStore(config);
+  store = createS3ObjectStore(config, { fetch });
 }, 180_000);
 afterAll(async () => {
   await s3?.stop();
@@ -131,6 +131,25 @@ describe("S3 ObjectStore（SeaweedFS）", () => {
     expect(b.size).toBe(3);
     const got = await store.get("t2/unknown");
     expect(await text(got?.body as ReadableStream<Uint8Array>)).toBe("xyz");
+  });
+
+  it("streams a multipart upload and lists its signed key prefix", async () => {
+    const chunk = new Uint8Array(5 * 1024 * 1024).fill(0x61);
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(chunk);
+        controller.enqueue(bytes("tail"));
+        controller.close();
+      },
+    });
+    const prefix = "t2/multi+part & 汉字/";
+    const key = `${prefix}object`;
+    const stored = await store.put(key, body, { contentType: "application/octet-stream" });
+    expect(stored.size).toBe(chunk.length + 4);
+    expect((await store.list(prefix)).items.map((item) => item.key)).toEqual([key]);
+    const tail = await store.get(key, { range: { start: chunk.length } });
+    expect(tail).toBeDefined();
+    if (tail) expect(await text(tail.body)).toBe("tail");
   });
 
   it("put 可被 signal 中止", async () => {
@@ -322,7 +341,10 @@ describe("S3 ObjectStore（SeaweedFS）", () => {
   });
 
   it("publicEndpoint：预签名 URL 用浏览器可达的地址", async () => {
-    const pub = createS3ObjectStore({ ...config, publicEndpoint: "https://files.example.com" });
+    const pub = createS3ObjectStore(
+      { ...config, publicEndpoint: "https://files.example.com" },
+      { fetch },
+    );
     const get = await pub.presignGet("t7/x", { ttlSeconds: 60 });
     expect(new URL(get).origin).toBe("https://files.example.com");
     const put = await pub.presignPut("t7/x", {

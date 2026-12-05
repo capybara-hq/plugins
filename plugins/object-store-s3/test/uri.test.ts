@@ -12,7 +12,7 @@ describe("uri", () => {
   };
 
   it("names the object it holds, unsigned and stable", () => {
-    const store = createS3ObjectStore(config);
+    const store = createS3ObjectStore(config, { fetch });
     expect(store.uri?.("kernel/org-1/attachments/abc")).toBe(
       "s3://capybara/kernel/org-1/attachments/abc",
     );
@@ -21,7 +21,7 @@ describe("uri", () => {
   });
 
   it("follows the configured bucket", () => {
-    const store = createS3ObjectStore({ ...config, bucket: "other" });
+    const store = createS3ObjectStore({ ...config, bucket: "other" }, { fetch });
     expect(store.uri?.("deployment/logo.svg")).toBe("s3://other/deployment/logo.svg");
   });
 });
