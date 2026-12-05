@@ -12,7 +12,7 @@ export { TelegramConnection, TelegramDeployment } from "./config.js";
 export default defineExtension({
   name: "telegram",
   version: "0.1.0-rc.18",
-  sdk: "^0.1.0-rc.102",
+  sdk: "^0.1.0-rc.106",
   provides: [
     {
       value: CHANNEL_EXTENSION_POINT,
@@ -23,6 +23,17 @@ export default defineExtension({
     },
   ],
   permissions: {
+    net: {
+      privateEndpoints: [
+        {
+          alias: "telegram-api",
+          purpose: {
+            zh: "在平台把 Telegram Bot API 地址配置为自建的内网服务时，经运维方配置的 telegram-api 端点别名访问它。",
+            en: "Reach a self-hosted Telegram Bot API server through the operator's telegram-api alias when the platform points it at a private address.",
+          },
+        },
+      ],
+    },
     network: [
       {
         value: "api.telegram.org",

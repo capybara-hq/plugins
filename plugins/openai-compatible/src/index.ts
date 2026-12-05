@@ -316,7 +316,7 @@ function platformOf(config: unknown): PlatformDefaults {
 export default defineExtension({
   name: PROVIDER,
   version: "0.1.0-rc.19",
-  sdk: "^0.1.0-rc.104",
+  sdk: "^0.1.0-rc.106",
   // The model provider contract currently requires server full access.
   provides: [
     {
@@ -327,7 +327,19 @@ export default defineExtension({
       },
     },
   ],
-  permissions: {},
+  permissions: {
+    net: {
+      privateEndpoints: [
+        {
+          alias: "llm-gateway",
+          purpose: {
+            zh: "在平台把模型接口地址配置为内网网关时，经运维方配置的 llm-gateway 端点别名访问它。",
+            en: "Reach the model API through the operator's llm-gateway alias when the platform points its base URL at a private gateway.",
+          },
+        },
+      ],
+    },
+  },
   config: { deployment: DeploymentConfig },
   setup(ctx) {
     ctx.provide(

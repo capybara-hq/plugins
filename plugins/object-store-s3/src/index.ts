@@ -439,7 +439,7 @@ function abortFrom(signal: AbortSignal): AbortController {
 export default defineExtension({
   name: "object-store-s3",
   version: "0.1.0-rc.15",
-  sdk: "^0.1.0-rc.102",
+  sdk: "^0.1.0-rc.106",
   // The object store contract currently requires server full access.
   provides: [
     {
@@ -450,7 +450,19 @@ export default defineExtension({
       },
     },
   ],
-  permissions: {},
+  permissions: {
+    net: {
+      privateEndpoints: [
+        {
+          alias: "object-store",
+          purpose: {
+            zh: "在平台把对象存储端点配置为内网地址时，经运维方配置的 object-store 端点别名访问它。",
+            en: "Reach the object storage endpoint through the operator's object-store alias when the platform points it at a private address.",
+          },
+        },
+      ],
+    },
+  },
   config: { deployment: DeploymentConfig },
   setup(ctx) {
     ctx.provide(
