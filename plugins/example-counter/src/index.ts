@@ -100,6 +100,12 @@ export default defineExtension({
     ],
   },
   permissions: {
+    queue: {
+      purpose: {
+        en: "Schedule the demo's delayed counter increments and process them once per job ID.",
+        zh: "安排演示计数器延迟加一，并按任务 ID 去重执行。",
+      },
+    },
     http: [
       // A deployment-wide demo: anyone may call it (public writes are rate-limited per client IP)
       {

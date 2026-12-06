@@ -62,6 +62,18 @@ export default defineExtension({
     },
   ],
   permissions: {
+    queue: {
+      purpose: {
+        en: "Run scheduled decision reminders, escalations, and expiration jobs across replicas.",
+        zh: "在多个副本间执行定时的决议提醒、升级通知和到期处理任务。",
+      },
+    },
+    outbox: {
+      purpose: {
+        en: "Commit scheduled decision jobs and inbox notification resolutions together with decision changes.",
+        zh: "将定时决议任务和收件箱通知的关闭操作与决议变更一并提交。",
+      },
+    },
     tools: [
       {
         covers: ["project_list", "project_create"],
