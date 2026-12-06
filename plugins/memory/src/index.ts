@@ -38,6 +38,12 @@ export default defineExtension({
     },
   ],
   permissions: {
+    queue: {
+      purpose: {
+        en: "Generate and refresh memory embeddings in background jobs, and retry failed embedding work.",
+        zh: "通过后台任务生成及更新记忆的向量，并重试失败的向量生成任务。",
+      },
+    },
     client: {
       purpose: {
         zh: "在浏览器中加载记忆管理页面组件与关系图视图",

@@ -155,6 +155,12 @@ export default defineExtension({
     },
   ],
   permissions: {
+    kv: {
+      purpose: {
+        en: "Cache whether a Bailian model uses the text or multimodal generation endpoint for 24 hours to avoid repeated model-list requests.",
+        zh: "缓存百炼模型应使用文本还是多模态生成端点的判断结果，保留 24 小时，减少重复请求模型列表。",
+      },
+    },
     net: {
       privateEndpoints: [
         {

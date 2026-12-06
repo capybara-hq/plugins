@@ -377,6 +377,12 @@ export default defineExtension({
     },
   ],
   permissions: {
+    kv: {
+      purpose: {
+        en: "Cache Anthropic model metadata by API endpoint and model ID for one hour to reduce repeated model lookups.",
+        zh: "按 API 端点和模型 ID 缓存 Anthropic 模型元数据一小时，减少重复查询。",
+      },
+    },
     net: {
       privateEndpoints: [
         {

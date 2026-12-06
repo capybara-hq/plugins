@@ -115,13 +115,15 @@ describe("collab package", () => {
       tools: [...TOOL_KEYS],
       triggers: { emit: [...EVENT_TYPES] },
       inbox: true,
+      outbox: true,
+      queue: true,
       agents: { read: true },
       conversations: { subjects: true },
       people: { read: true },
       hooks: ["run.lifecycle"],
       client: true,
     });
-    // nothing the README does not explain (no storage, network, sandbox, models...)
+    // Every permission in the package is documented in the README.
     expect(Object.keys(permissions ?? {}).sort()).toEqual(
       [
         "agents",
@@ -129,7 +131,9 @@ describe("collab package", () => {
         "conversations",
         "hooks",
         "inbox",
+        "outbox",
         "people",
+        "queue",
         "tools",
         "triggers",
         "ui",
