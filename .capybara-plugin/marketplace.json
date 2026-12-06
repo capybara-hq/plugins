@@ -10,7 +10,7 @@
   "plugins": [
     {
       "name": "anthropic",
-      "version": "0.1.0-rc.16",
+      "version": "0.1.0-rc.17",
       "summary": {
         "en": "Use Anthropic's Claude models.",
         "zh": "接入 Anthropic 的 Claude 模型。"
@@ -27,6 +27,7 @@
           "config.deployment:baseUrl",
           "config.deployment:models",
           "config.deployment:serverFallbacks",
+          "permissions.kv",
           "permissions.net.privateendpoints:llm-gateway",
           "permissions.network:api.anthropic.com",
           "provides:model-provider@2"
@@ -39,8 +40,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-anthropic",
-          "version": "0.1.0-rc.16",
-          "integrity": "sha512-qSg2g9DcFjk0ieocSzuIRVBpj/T7YUZ+9NyigyFYgRTT6C1yujTpn9a+8Hr+mEr2PCchFcE3EtDf2viThCrQKQ=="
+          "version": "0.1.0-rc.17",
+          "integrity": "sha512-z7PotZoQTlyDXOuTERcySto2lkPCayc8SviW6rEGMqY3sVAjRIGoQM6p8jdqjYNWkWoAuG+Ia+OwqoKrJRYnUw=="
         }
       }
     },
@@ -414,7 +415,7 @@
     },
     {
       "name": "bailian",
-      "version": "0.1.0-rc.19",
+      "version": "0.1.0-rc.20",
       "summary": {
         "en": "Use Alibaba Cloud Model Studio (Bailian) chat, embedding, and image generation models.",
         "zh": "接入阿里云百炼的对话、嵌入与图片生成模型。"
@@ -430,6 +431,7 @@
           "config.deployment.secret:apiKey",
           "config.deployment:region",
           "config.deployment:workspaceId",
+          "permissions.kv",
           "permissions.net.privateendpoints:llm-gateway",
           "permissions.network:ap-northeast-1.maas.aliyuncs.com",
           "permissions.network:ap-southeast-1.maas.aliyuncs.com",
@@ -455,8 +457,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-bailian",
-          "version": "0.1.0-rc.19",
-          "integrity": "sha512-/At3vmKnlkNM7p3g1RkDfpqUeN5Nt4r2UjQId10p4laYR60tvKU0SBqIB/WJMYbDFfP4rb4GhWyBctx1oBwV+w=="
+          "version": "0.1.0-rc.20",
+          "integrity": "sha512-4vwFYcHzaKgH/nIVOBQdTPEOPKyx94UiVRQOzgDR7++Xt2wBgeZ6PivgrSea5ZoljV7uqNK5C1NNimG6p2SfQQ=="
         }
       }
     },
@@ -616,7 +618,7 @@
     },
     {
       "name": "memory",
-      "version": "0.1.0-rc.14",
+      "version": "0.1.0-rc.15",
       "summary": {
         "en": "Let agents remember each member across conversations, with search and a memory page.",
         "zh": "让智能体跨对话记住每位成员的偏好与信息，并支持检索管理。"
@@ -634,6 +636,7 @@
           "permissions.hooks:org.deleted",
           "permissions.hooks:org.member_removed",
           "permissions.models:memory.embed (embedding)",
+          "permissions.queue",
           "permissions.tools:delete",
           "permissions.tools:edit",
           "permissions.tools:search",
@@ -664,8 +667,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-memory",
-          "version": "0.1.0-rc.14",
-          "integrity": "sha512-jcGZX2SlCRPno5opD4EDkj2TarcU0HPiE5O711VyDP483w/kgDB25NoAKfhA1JX+K0cEXNGAjnMyuuph2Kf/rA=="
+          "version": "0.1.0-rc.15",
+          "integrity": "sha512-WZrVZs5U5raoNb476Z5R2Ec1oI53ZOoc2xGkjeFCt7SoHF73JoRjJfQw3HtMH2SlKuhxgu5X3bZR6jfAOBbkig=="
         }
       }
     },
@@ -1114,7 +1117,7 @@
     },
     {
       "name": "collab",
-      "version": "0.1.0-rc.14",
+      "version": "0.1.0-rc.15",
       "summary": {
         "en": "Manage projects, requirements, tasks, bugs, and decisions with people and agents together.",
         "zh": "让人与智能体共同管理项目、需求、任务、缺陷与决策产物。"
@@ -1132,7 +1135,9 @@
           "permissions.conversations",
           "permissions.hooks:run.lifecycle",
           "permissions.inbox",
+          "permissions.outbox",
           "permissions.people",
+          "permissions.queue",
           "permissions.tools:artifact_attach",
           "permissions.tools:decision_ask",
           "permissions.tools:decision_list",
@@ -1201,8 +1206,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-collab",
-          "version": "0.1.0-rc.14",
-          "integrity": "sha512-3i7I1Nqn5i7YbUWxDyXV9C0Weg/tKM7jQhNUfjTHBkzZiRIKQBH/kuCDT91qagf+3B/3iLE4S1CvkTKN4Z27wA=="
+          "version": "0.1.0-rc.15",
+          "integrity": "sha512-DCJmb6Vp0ldpU/PJcx9EmJHq6XCK0Rv2qQn+o0pOWm9/2N3LB6stxO2AcnLwYhgeaQL+VAMV9udW10uYrPoGwA=="
         }
       }
     },
