@@ -65,6 +65,8 @@ New projects start with three item types (editable per status afterwards):
 | `tools` (14, below) | The agent tools. |
 | `triggers.emit` (9 event types) | Emitting item and decision events for automations and acceptance. |
 | `inbox` | Assignment and watcher notices, decisions, gate confirmations, reminders and escalations. |
+| `queue` | Runs scheduled decision reminders, escalations, and expiration jobs. |
+| `outbox` | Commits scheduled jobs and inbox notification resolutions with decision changes. |
 | `agents.read` | Checking that an agent is one the responsible person may use (`usableBy`), and agent names. |
 | `conversations.subjects` | Finding the conversations that serve an item (`bySubject`): the item's panel, the old agent's refusal, run state. |
 | `people.read` | Names and avatars, active org membership when adding project members, the people picker. |
