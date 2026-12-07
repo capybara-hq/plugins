@@ -10,7 +10,7 @@
   "plugins": [
     {
       "name": "anthropic",
-      "version": "0.1.0-rc.17",
+      "version": "0.1.0-rc.18",
       "summary": {
         "en": "Use Anthropic's Claude models.",
         "zh": "接入 Anthropic 的 Claude 模型。"
@@ -40,8 +40,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-anthropic",
-          "version": "0.1.0-rc.17",
-          "integrity": "sha512-z7PotZoQTlyDXOuTERcySto2lkPCayc8SviW6rEGMqY3sVAjRIGoQM6p8jdqjYNWkWoAuG+Ia+OwqoKrJRYnUw=="
+          "version": "0.1.0-rc.18",
+          "integrity": "sha512-GgHJIdsGQyElwsbOLoSYYZQKj9dGCRpdTe9W25lHJ232o9hq9aG7unm8EvhlxUzA89MP+tB/2YfzMYU0n1Umpg=="
         }
       }
     },
@@ -97,7 +97,7 @@
     },
     {
       "name": "lark",
-      "version": "0.1.0-rc.21",
+      "version": "0.1.0-rc.22",
       "summary": {
         "en": "Connect Lark bots, web sign-in, and directory sync.",
         "zh": "接入飞书机器人、网页登录与组织通讯录同步。"
@@ -137,8 +137,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-lark",
-          "version": "0.1.0-rc.21",
-          "integrity": "sha512-yK3A4biiTVe6H+6crMdIzZXaR551vxPwyUl1T0UuZMzbk2EPsuL+CZsKhdGHR4E/xpg27C28iUcgqex+xSdvew=="
+          "version": "0.1.0-rc.22",
+          "integrity": "sha512-LwJVF7u3hFbi19KeBNQriK5HEIuYR6kHEQruA8N4wK5+FMLDzhTyopzOtCfv+6UTRazBGHBMPsFWHif6WEBLfg=="
         }
       }
     },
@@ -255,7 +255,7 @@
     },
     {
       "name": "slack",
-      "version": "0.1.0-rc.23",
+      "version": "0.1.0-rc.24",
       "summary": {
         "en": "Connect Slack bots, web sign-in, and directory sync.",
         "zh": "接入 Slack 机器人、网页登录与组织通讯录同步。"
@@ -298,14 +298,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-slack",
-          "version": "0.1.0-rc.23",
-          "integrity": "sha512-Osj/sCWRbw/oBWXg3boZhpFWp6Bofccmdq5eoRPaTt5TbM5epRQL3emjnMoSdOChFXX6Wm3EoT2wA3qv+XvRvw=="
+          "version": "0.1.0-rc.24",
+          "integrity": "sha512-mSdiiPsFnLZPFVjRL+fV1MD+i5S0ZaEvkkK9dxS3BRWaf5jwoRD//HObkutG19rxQvJiKZTrXWK5HrH+W8nPkA=="
         }
       }
     },
     {
       "name": "todo",
-      "version": "0.1.0-rc.21",
+      "version": "0.1.0-rc.22",
       "summary": {
         "en": "Give agents a per-conversation todo list tool.",
         "zh": "为智能体提供按对话管理的待办清单工具。"
@@ -330,8 +330,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-todo",
-          "version": "0.1.0-rc.21",
-          "integrity": "sha512-pPPTHJ6cheUNS8kS11jK9lfkpZgmrmp+LuEgWvX+O3rrEcU175pf3YozQEUb6Jmx1axw8jiRUrNV9SHFa8/odg=="
+          "version": "0.1.0-rc.22",
+          "integrity": "sha512-SGmz4v0rsJ0v8ZhuBSIsi/H2BH25cWLWahtLRb3/Wadwq8xRE7WD1WhRm5g/bIpg/TJtDQ97U2o08i6wnAvg4A=="
         }
       }
     },
@@ -415,7 +415,7 @@
     },
     {
       "name": "bailian",
-      "version": "0.1.0-rc.20",
+      "version": "0.1.0-rc.21",
       "summary": {
         "en": "Use Alibaba Cloud Model Studio (Bailian) chat, embedding, and image generation models.",
         "zh": "接入阿里云百炼的对话、嵌入与图片生成模型。"
@@ -457,8 +457,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-bailian",
-          "version": "0.1.0-rc.20",
-          "integrity": "sha512-4vwFYcHzaKgH/nIVOBQdTPEOPKyx94UiVRQOzgDR7++Xt2wBgeZ6PivgrSea5ZoljV7uqNK5C1NNimG6p2SfQQ=="
+          "version": "0.1.0-rc.21",
+          "integrity": "sha512-mXk13tfhIU/ewUOdga7TQlPWA8J9HcpXfH8lDPtZ1TSbjxwKgAOTs07pEvelqPNHyLrM/RvFYE63/RRrUq8SZQ=="
         }
       }
     },
@@ -498,7 +498,7 @@
     },
     {
       "name": "telegram",
-      "version": "0.1.0-rc.19",
+      "version": "0.1.0-rc.20",
       "summary": {
         "en": "Connect a Telegram bot so members can chat with agents.",
         "zh": "接入 Telegram 机器人，在对话中与智能体互动。"
@@ -522,8 +522,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-telegram",
-          "version": "0.1.0-rc.19",
-          "integrity": "sha512-LvFdHmk2s1umkdh45NVaKUPgIQkbs/usllYR5BaN2tlGWVP42dGytS66ThhymZDdM3J/oqWbGh3kn8fi93a1tA=="
+          "version": "0.1.0-rc.20",
+          "integrity": "sha512-8aLScLGl/f3lPZIHHd7kUblL59L0Zibo9S3nc6ONCOlAfS0v4AkydtE3aeT4QTNuwCyP94OBOqR+jVsvdxvk8A=="
         }
       }
     },
@@ -728,7 +728,7 @@
     },
     {
       "name": "push-apns",
-      "version": "0.1.0-rc.4",
+      "version": "0.1.0-rc.5",
       "summary": {
         "en": "Send push notifications to iOS apps via Apple Push Notification service.",
         "zh": "通过 Apple 推送服务向 iOS 应用发送通知。"
@@ -761,14 +761,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-push-apns",
-          "version": "0.1.0-rc.4",
-          "integrity": "sha512-BFc2y4lUu0aXVFarUqfypkbqdU9hnWgvODqh1pnJh6ivFyWYfwKFFQoVdvQCMeeoYzpcpAUQ2KhlxqB80P2A9Q=="
+          "version": "0.1.0-rc.5",
+          "integrity": "sha512-z7uBkyrBbgCfnCW1hGEVhTB4kjk4VyBabbR7vaRBQQFRlnF0z1+IbgS2RaCO9qMuRgbGkTRS7LoUqn4KiJXNew=="
         }
       }
     },
     {
       "name": "push-fcm",
-      "version": "0.1.0-rc.4",
+      "version": "0.1.0-rc.5",
       "summary": {
         "en": "Send push notifications to mobile apps via Firebase Cloud Messaging.",
         "zh": "通过 Firebase 云消息服务向移动应用发送推送通知。"
@@ -794,8 +794,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-push-fcm",
-          "version": "0.1.0-rc.4",
-          "integrity": "sha512-8koEtSw3Z4OtyEArpIXtQuAlF8Ug5mY4oqbJCAS7setQ4CazvbNP0xQ4Gz858bs5a/uKc52Rh19nIYMib85HyA=="
+          "version": "0.1.0-rc.5",
+          "integrity": "sha512-q+SD/KEH5A4zoTFOq3n2YcvwLUR6Q46m3HHVydT6LBYjaqoZ5ns+MNkBn9L4FEdwE3sCwjwHblHmIm6RfC7yAg=="
         }
       }
     },
@@ -955,7 +955,7 @@
     },
     {
       "name": "device-local",
-      "version": "0.1.0-rc.25",
+      "version": "0.1.0-rc.26",
       "summary": {
         "en": "Let members connect their own computers as local devices for agents.",
         "zh": "让成员将自己的电脑接入平台，作为智能体的本机工作设备。"
@@ -978,8 +978,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-local",
-          "version": "0.1.0-rc.25",
-          "integrity": "sha512-ovAHzMqufnkq+S7eTfdybGvPtK5uq96DM2sYrWI8Ew2P6EA3vSRxaZYLFr00TiEp5ImYW7cjjTOWJoupzHIH8w=="
+          "version": "0.1.0-rc.26",
+          "integrity": "sha512-GK22CPH9fbeDSApfXqXayh4k3PFo+XXf6hfF4Qefg9IEi2JWdJFzLCf+5sw/17foViC7BnT+PWh4MH/tkkf9FA=="
         }
       }
     },
@@ -1117,7 +1117,7 @@
     },
     {
       "name": "collab",
-      "version": "0.1.0-rc.15",
+      "version": "0.1.0-rc.16",
       "summary": {
         "en": "Manage projects, requirements, tasks, bugs, and decisions with people and agents together.",
         "zh": "让人与智能体共同管理项目、需求、任务、缺陷与决策产物。"
@@ -1206,14 +1206,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-collab",
-          "version": "0.1.0-rc.15",
-          "integrity": "sha512-DCJmb6Vp0ldpU/PJcx9EmJHq6XCK0Rv2qQn+o0pOWm9/2N3LB6stxO2AcnLwYhgeaQL+VAMV9udW10uYrPoGwA=="
+          "version": "0.1.0-rc.16",
+          "integrity": "sha512-g+qSTWE46Vr6cJnIA5NERNvZTtoI0GLSJ8Fzlz4iXjA7BhgkBAEXU2bX3H8xeVs/9A84URYYQQ8y/smiEB0gcg=="
         }
       }
     },
     {
       "name": "local-agents",
-      "version": "0.1.0-rc.3",
+      "version": "0.1.0-rc.4",
       "summary": {
         "en": "Use Claude Code, Codex and Antigravity on your own computer as conversation targets.",
         "zh": "在自己的电脑上使用 Claude Code、Codex、Antigravity，作为会话的对话对象。"
@@ -1249,8 +1249,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-local-agents",
-          "version": "0.1.0-rc.3",
-          "integrity": "sha512-VaQ8jhKIupXEqVogK516owt46FY9bPl72JSFAwvkd0FOvc3yd7fN7Po3GljwP709vOF/pF0QhotKyxUvFsO0QQ=="
+          "version": "0.1.0-rc.4",
+          "integrity": "sha512-M/7/5Uv4GD3FjgQRHCNtIS4ueZ3jB971uGvrb+e3vxCAE+rzYn9GsHgzG2EfQELSMX1xtsMGTgoM5qjrdJvFZg=="
         }
       }
     }

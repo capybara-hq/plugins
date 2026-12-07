@@ -1,5 +1,12 @@
 # @capybara-hq/plugin-bailian
 
+## 0.1.0-rc.21
+
+### Patch Changes
+
+- 96560f3: Defer database and key-value handle access until a registered handler or provider is invoked, so
+  extension setup can run without an active invocation.
+
 ## 0.1.0-rc.20
 
 ### Patch Changes
