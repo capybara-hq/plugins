@@ -1,5 +1,6 @@
 import type { ServerResponse } from "node:http";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { launchChromium } from "../../daemon/chromium.js";
 import type { ViewerOut } from "../../daemon/protocol.js";
 import {
   openViewer,
@@ -47,7 +48,10 @@ host.attachShadow({ mode: "open" }).innerHTML =
 let inner: Awaited<ReturnType<typeof startFixtureServer>>;
 let fx: Awaited<ReturnType<typeof startFixtureServer>>;
 let d: TestDaemon;
+let browserContext: Awaited<ReturnType<typeof launchChromium>>;
 let holdNext: ((res: ServerResponse) => void) | undefined;
+let heldResponse: ServerResponse | undefined;
+let releaseAttachment: (() => void) | undefined;
 /** Resolves with the next /held response once its request arrived. */
 const held = () =>
   new Promise<ServerResponse>((r) => {
@@ -60,11 +64,16 @@ beforeAll(async () => {
   fx = await startFixtureServer({
     "/input": page(inner.url),
     "/other": "<title>other</title>",
+    "/early-cursor": `<!doctype html><a href="#link" style="display:block;width:200px;height:100px">Link</a>
+<script>addEventListener("mousemove", (event) => history.replaceState(null, "", "#x" + event.clientX));</script>`,
     // answered when the test releases it: a navigation provably in flight
     "/held": (_req, res) => {
       const h = holdNext;
       holdNext = undefined;
-      h?.(res);
+      if (h) {
+        heldResponse = res;
+        h(res);
+      } else res.writeHead(503).end("No test is waiting for this request");
     },
     // a page that breaks every builtin the main world offers a probe
     "/hostile": `<!doctype html><a href="#h" style="display:block;width:300px;height:80px">link</a>
@@ -75,20 +84,39 @@ document.elementFromPoint = () => null;
 Array.from = () => [];
 </script>`,
   });
-  d = await startTestDaemon();
 });
 
-afterAll(async () => {
+beforeEach(async () => {
+  d = await startTestDaemon({
+    launch: async (plan, hooks) => {
+      browserContext = await launchChromium(plan, hooks);
+      return browserContext;
+    },
+  });
+});
+
+afterEach(async () => {
+  releaseAttachment?.();
+  releaseAttachment = undefined;
+  if (heldResponse && !heldResponse.writableEnded) heldResponse.end();
+  heldResponse = undefined;
+  holdNext = undefined;
   await d?.stop();
-  await fx?.close();
-  await inner?.close();
   if (d) removeDir(d.stateDir);
 });
 
+afterAll(async () => {
+  await fx?.close();
+  await inner?.close();
+});
+
 async function viewerOn(path: string) {
-  await request(d.socketPath, { op: "navigate", url: `${fx.url}${path}` });
+  const opened = await request(d.socketPath, { op: "navigate", url: `${fx.url}${path}` });
+  if (!opened.ok) throw new Error(opened.message);
   const v = await openViewer(d.socketPath, { maxWidth: 640, maxHeight: 400 });
-  await v.next(isState);
+  // State arrives before the viewer has attached its page session. The first frame confirms
+  // attachment, so input that expects a cursor reply cannot race the resolver's setup.
+  await v.next((m) => m.t === "frame");
   return v;
 }
 
@@ -299,8 +327,49 @@ describe("browser daemon viewer input", () => {
     await v.close();
   });
 
+  it("reports the latest cursor position received before its page session attaches", async () => {
+    const opened = await request(d.socketPath, { op: "navigate", url: `${fx.url}/early-cursor` });
+    if (!opened.ok) throw new Error(opened.message);
+    let started!: () => void;
+    const attaching = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let release!: () => void;
+    const attachment = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    releaseAttachment = release;
+    const openSession = browserContext.newCDPSession.bind(browserContext);
+    const delayed = vi
+      .spyOn(browserContext, "newCDPSession")
+      .mockImplementationOnce(async (page) => {
+        started();
+        await attachment;
+        return openSession(page);
+      });
+    try {
+      const v = await openViewer(d.socketPath, { maxWidth: 640, maxHeight: 400 });
+      await v.next(isState);
+      await attaching;
+      await takeOver(v);
+      const cursor = v.after((m) => m.t === "cursor");
+      for (const x of [400, 100]) {
+        const moved = v.after(reported(`x${x}`));
+        v.send({ t: "mouse", kind: "move", x, y: 40 });
+        await moved;
+      }
+      expect(v.messages.some((m) => m.t === "frame")).toBe(false);
+      release();
+      expect(await cursor).toEqual({ t: "cursor", cursor: "pointer" });
+      await v.close();
+    } finally {
+      release();
+      delayed.mockRestore();
+    }
+  });
+
   it("pings a new viewer at once (the pacing's path round trip)", async () => {
-    const v = await viewerOn("/input");
+    const v = await openViewer(d.socketPath, { maxWidth: 640, maxHeight: 400 });
     expect(await v.next((m) => m.t === "ping")).toMatchObject({ t: "ping", id: 1 });
     await v.close();
   });

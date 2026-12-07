@@ -114,7 +114,7 @@ export class ViewerSession {
   /** Resolves cursors on the attached page (off the input chain, see {@link wantCursor}). */
   private cursorResolver: CursorResolver | undefined;
   /** The newest pointer position whose cursor is wanted; one resolution runs at a time. */
-  private cursorPoint: { x: number; y: number } | undefined;
+  private cursorPoint: { page: Page; x: number; y: number } | undefined;
   /** The resolver a resolution loop runs for (one loop per resolver, one lookup at a time). */
   private cursorLoop: CursorResolver | undefined;
   /**
@@ -412,7 +412,7 @@ export class ViewerSession {
       } catch {
         return;
       }
-      this.wantCursor(slot.x, slot.y);
+      this.wantCursor(page, slot.x, slot.y);
     });
     // input() cleared the slot for ordinary input; a move keeps it open for the next moves
     this.moveSlot = slot;
@@ -423,22 +423,30 @@ export class ViewerSession {
    * it), the newest position wins while one resolution runs, and an answer later than
    * CURSOR_TIMEOUT_MS is dropped.
    */
-  private wantCursor(x: number, y: number): void {
-    this.cursorPoint = { x, y };
+  private wantCursor(page: Page, x: number, y: number): void {
+    if (!this.driving || page !== this.shownPage()) return;
+    this.cursorPoint = { page, x, y };
+    this.resolveCursor();
+  }
+
+  /** Flushes a pending pointer position once the viewer has attached to its page. */
+  private resolveCursor(): void {
     const resolver = this.cursorResolver;
-    // one loop per resolver: a lookup stuck on a frozen page holds only that page's loop
-    if (resolver === undefined || this.cursorLoop === resolver) return;
+    const page = this.page;
+    // One loop per resolver: a lookup stuck on a frozen page holds only that page's loop.
+    if (resolver === undefined || this.cursorLoop === resolver || page !== this.shownPage()) return;
     this.cursorLoop = resolver;
     void (async () => {
       try {
         while (!this.closed && this.cursorResolver === resolver) {
           const p = this.cursorPoint;
+          if (p === undefined || p.page !== page) return;
           this.cursorPoint = undefined;
-          if (p === undefined) return;
           // one lookup at a time: the next one starts only once this one settled, so a slow
           // page never piles lookups up; an answer later than CURSOR_TIMEOUT_MS is stale
           const started = this.clock.now();
           const cursor = await resolver.at(p.x, p.y).catch(() => undefined);
+          if (this.cursorResolver !== resolver || page !== this.shownPage()) return;
           if (cursor === undefined || this.clock.now() - started > CURSOR_TIMEOUT_MS) continue;
           // a newer position asks again; an answer for this one would only flicker
           if (this.cursorPoint !== undefined) continue;
@@ -689,6 +697,9 @@ export class ViewerSession {
     const all = this.browser.tabs();
     const tree = all.filter((t) => t.root === this.root);
     this.shown = this.computeShown(tree);
+    if (this.cursorPoint && this.cursorPoint.page !== this.shownPage()) {
+      this.cursorPoint = undefined;
+    }
     this.pinShownOwner();
     // the screencast follows the shown tab and the viewport profile
     const viewport = this.viewport;
@@ -780,6 +791,7 @@ export class ViewerSession {
     this.cdp = cdp;
     cdp.on("Page.screencastFrame", (f: ScreencastFrame) => this.onFrame(cdp, f));
     this.cursorResolver = new CursorResolver(this.browser.context, page, cdp);
+    this.resolveCursor();
     // Screencast is silent on a static page: the first frame is a screenshot. A page a JS dialog
     // holds never answers a capture: bounded, the screencast starts anyway.
     let timer: unknown;
@@ -951,7 +963,7 @@ export class ViewerSession {
       return;
     }
     // a click or a scroll may change what is under the pointer
-    if (m.kind !== "down") this.wantCursor(x, y);
+    if (m.kind !== "down") this.wantCursor(page, x, y);
   }
 
   private async key(m: Extract<ViewerIn, { t: "key" }>): Promise<void> {
