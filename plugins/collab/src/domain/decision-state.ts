@@ -355,7 +355,7 @@ export async function reportToAsker(
 }
 
 /** Why an open decision was canceled without an answer (besides a gate the item moved past). */
-export type CancelReason = "disallowed" | "archived" | "closed";
+export type CancelReason = "disallowed" | "assignment_changed" | "archived" | "closed";
 
 /** What the asker is told when their decision is canceled. */
 async function cancelText(
@@ -367,21 +367,20 @@ async function cancelText(
 ): Promise<string> {
   const project = await loadProject(tx, orgId, item.project_id);
   const key = `${project.key}-${item.number}`;
-  const why =
-    reason === "archived"
-      ? "the project was archived and is read-only."
-      : reason === "closed"
-        ? `${key} was closed.`
-        : "the workflow no longer allows that move.";
+  const why = {
+    archived: "the project was archived and is read-only.",
+    closed: `${key} was closed.`,
+    disallowed:
+      "the workflow no longer allows that move. Pick one of the statuses item_get lists as allowed.",
+    assignment_changed: "the default assignment changed. Request a new confirmation.",
+  }[reason];
   if (decision.kind !== "gate") {
     return `Question: "${decision.question}" was canceled: ${why}`;
   }
   const statuses = await statusesForType(tx, orgId, item.project_id, item.type);
   const target = statuses.find((s) => s.key === decision.gate_target);
   const name = target ? target.name_en : (decision.gate_target ?? "?");
-  return `The confirmation request to move ${key} to "${name}" was canceled: ${why}${
-    reason === "disallowed" ? " Pick one of the statuses item_get lists as allowed." : ""
-  }`;
+  return `The confirmation request to move ${key} to "${name}" was canceled: ${why}`;
 }
 
 /**

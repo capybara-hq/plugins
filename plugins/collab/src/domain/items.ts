@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { sql, type Updateable } from "kysely";
 import { stageEvent } from "../events/effects.js";
-import { type CollabDb, mutate } from "../store/db.js";
+import { type CollabDb, effectsOf, mutate } from "../store/db.js";
 import type {
   Actor,
   Artifact,
@@ -191,7 +191,7 @@ export interface MoveOptions {
   /** Drops a default agent the member may not use (see {@link AgentAllowed}). */
   agentAllowed?: AgentAllowed;
   /** Checks the resolved default before applying it in this mutation. */
-  checkDefaultAssignment?: (target: DefaultAssignee, status: Status, item?: Item) => void;
+  checkDefaultAssignment?: (target: DefaultAssignee | null, status: Status, item?: Item) => void;
   /**
    * The jobs owed for decisions the write opens (a gate request), re-addresses (a reassignment
    * changed the confirmer) or cancels (a move made a gate stale). Required whenever that happens:
@@ -428,10 +428,11 @@ async function moveItem(
   if (isClosed(to.category) && !isClosed(fromCategory)) set.closed_at = new Date();
   if (!isClosed(to.category)) set.closed_at = null;
   const handoff = await resolveDefaultAssignment(tx, orgId, project.id, to, opts.agentAllowed);
-  if (handoff && assignmentDiffers(item, handoff)) {
-    opts.checkDefaultAssignment?.(handoff, to, item);
-    set.responsible_account_id = handoff.accountId;
-    set.executing_agent_id = handoff.agentId;
+  const assignment = handoff && assignmentDiffers(item, handoff) ? handoff : null;
+  opts.checkDefaultAssignment?.(assignment, to, item);
+  if (assignment) {
+    set.responsible_account_id = assignment.accountId;
+    set.executing_agent_id = assignment.agentId;
   }
   const after = await writeItem(tx, orgId, item, set);
   if (!handoff) await noteUnresolvedHandoff(tx, orgId, item.id, actor, to);
@@ -608,6 +609,25 @@ async function requestGate(
     .where("gate_from", "=", item.status_key)
     .executeTakeFirst();
   if (open) return open;
+  const target = await resolveDefaultAssignment(tx, orgId, project.id, to, opts.agentAllowed);
+  const assignment =
+    target && assignmentDiffers(item, target)
+      ? { accountId: target.accountId, agentId: target.agentId }
+      : null;
+  let handoff = "";
+  if (assignment) {
+    const { ctx } = effectsOf(tx);
+    const person = await ctx.people
+      .get({ orgId, accountIds: [assignment.accountId] })
+      .then((people) => people[0]?.name)
+      .catch(() => undefined);
+    const member = person
+      ? `${person.slice(0, 100)} (${assignment.accountId})`
+      : assignment.accountId;
+    handoff = assignment.agentId
+      ? ` This assigns the item to ${member} with agent ${assignment.agentId}.`
+      : ` This assigns the item to ${member} without an agent.`;
+  }
   const after = await writeItem(tx, orgId, item, {});
   const key = `${project.key}-${item.number}`;
   const id = randomUUID();
@@ -624,9 +644,9 @@ async function requestGate(
         addressee: addressing.addressee,
         answerers: addressing.confirmers,
       }),
-      question: `Move ${key} "${item.title}" to "${to.name_en}"?`,
+      question: `Move ${key} "${item.title}" to "${to.name_en}"?${handoff}`,
       options: JSON.stringify([
-        { id: "approve", label: "Approve" },
+        { id: "approve", label: "Approve", assignment },
         { id: "reject", label: "Reject" },
       ]),
       blocking: true,

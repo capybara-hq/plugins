@@ -90,6 +90,7 @@ interface InboxEntry {
     id: string;
     kind: string;
     title: { zh: string; en: string };
+    body: { zh: string; en: string };
     link?: string;
     actions: { id: string; label: { en: string } }[];
   };
@@ -245,6 +246,8 @@ describe("collab in a kernel", () => {
       canAnswer: true,
     });
     if (!gate) throw new Error("no open gate");
+    expect(gate.question).toContain(eng.accountId);
+    expect(gate.question).toContain(engAgent);
 
     // the gate decision waits in the owner's inbox with approve / reject buttons
     const notice = await waitFor(
@@ -257,6 +260,8 @@ describe("collab in a kernel", () => {
     );
     expect(notice.item?.title.zh).toMatch(/^请确认 WEB-1 /);
     expect(notice.item?.title.en).toMatch(/^Confirm on WEB-1 /);
+    expect(notice.item?.body.en).toContain(eng.accountId);
+    expect(notice.item?.body.en).toContain(engAgent);
     expect(notice.item?.link).toBe("/p/collab/projects?item=WEB-1");
     expect(notice.item?.actions.map((a) => a.id).sort()).toEqual(["approve", "reject"]);
 

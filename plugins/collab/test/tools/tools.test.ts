@@ -444,6 +444,36 @@ describe("collab tools", () => {
     expect(row).toEqual({ responsible_account_id: ENGINEER.accountId, executing_agent_id: null });
   });
 
+  it("does not reuse a superseded approval when a default returns to its earlier agent", async () => {
+    const org = "org-default-reverted";
+    const project = await teamProject(db, org, "REV");
+    const input = { project: "REV", type: "bug", title: "Investigate failure" };
+    const chooseAgent = (agentId: string | null) =>
+      db
+        .updateTable("project_members")
+        .set({ default_agent_id: agentId })
+        .where("org_id", "=", org)
+        .where("project_id", "=", project.id)
+        .where("account_id", "=", ENGINEER.accountId)
+        .execute();
+    const first = (await tools.run("item_create", input, pm(org))) as InputRequired;
+    expect(first.form.body).toContain("Engineer agent");
+    await chooseAgent(null);
+    const second = (await tools.run("item_create", input, {
+      ...pm(org),
+      resume: confirmed(first.state, true),
+    })) as InputRequired;
+    expect(second.form.body).toContain("without an agent");
+    await chooseAgent("agent-eng");
+    const third = (await tools.run("item_create", input, {
+      ...pm(org),
+      resume: confirmed(second.state, true),
+    })) as InputRequired;
+    expect(third.kind).toBe("input_required");
+    expect(third.form.body).toContain("Engineer agent");
+    expect(await errorOf(tools.run("item_get", { key: "REV-1" }, pm(org)))).toMatch(/not found/i);
+  });
+
   it("applies workflow defaults for the caller without confirmation", async () => {
     const org = "org-default-self";
     await teamProject(db, org, "SEL");

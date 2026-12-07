@@ -31,6 +31,12 @@ function outcomeToast(out: AnswerResult): Toast {
       "The workflow changed and this move is no longer allowed; the request was canceled.",
     );
   }
+  if (out.outcome === "assignment_changed") {
+    return toast(
+      "默认指派已更改。请发起新的确认请求。",
+      "The default assignment changed. Request a new confirmation.",
+    );
+  }
   if (out.outcome === "superseded" || out.decision.state === "canceled") {
     return toast("事项已进入其他状态。", "The item moved on.");
   }
@@ -63,6 +69,11 @@ async function refusalToast(
       return toast("找不到这个决策。", "This decision no longer exists.");
     case "version_conflict":
       return toast("事项刚被修改，请重试。", "The item changed at the same moment. Try again.");
+    case "assignment_changed":
+      return toast(
+        "请在事项页面核对指派后重新发起确认。",
+        "Review the assignments on the item page and request confirmation again.",
+      );
     case "gated":
     case "invalid_transition":
       return toast(

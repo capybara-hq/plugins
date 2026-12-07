@@ -139,8 +139,8 @@ export default defineExtension({
       {
         value: "item_transition",
         purpose: {
-          zh: "推进事项并应用目标状态的默认指派。直接流转涉及指派给其他成员时会请求确认；设有审批关卡时由项目指定人员确认。",
-          en: "Advance work and apply the destination status's default assignment. Direct moves that assign another member ask for confirmation. Gated moves ask the designated confirmer.",
+          zh: "推进事项并应用目标状态的默认指派。直接流转涉及指派给其他成员时会请求确认；设有审批关卡时由项目指定人员确认流转及将要生效的指派。",
+          en: "Advance work and apply the destination status's default assignment. Direct moves that assign another member ask for confirmation. Gated moves ask the designated confirmer to approve the move and any resulting assignment.",
         },
       },
       {

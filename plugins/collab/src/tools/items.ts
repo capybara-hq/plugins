@@ -502,6 +502,10 @@ interface DefaultHandoff {
   target: Target;
 }
 
+function sameHandoff(a: DefaultHandoff, b: DefaultHandoff): boolean {
+  return a.itemId === b.itemId && a.status === b.status;
+}
+
 interface DefaultConfirmation {
   confirm: "default_assign";
   pending: DefaultHandoff;
@@ -536,12 +540,16 @@ async function reviewDefaultAssignments<T>(
     if (call.resume.answer?.confirm !== true) {
       return { response: { ...result(declined), isError: true } };
     }
-    approved.push(...state.approved, state.pending);
+    // The kernel resumes the answered form. Keep only its approval for this handoff.
+    approved.push(
+      ...state.approved.filter((entry) => !sameHandoff(entry, state.pending)),
+      state.pending,
+    );
   }
   const person = personOf(call);
   try {
     const value = await write((target, status, item) => {
-      if (target.accountId === person) return;
+      if (!target || target.accountId === person) return;
       const itemId = item?.id ?? null;
       if (
         approved.some(
@@ -572,7 +580,7 @@ async function reviewDefaultAssignments<T>(
       response: confirmForm(describe(phrase, error), handoff.target, {
         confirm: "default_assign",
         pending: handoff,
-        approved,
+        approved: approved.filter((entry) => !sameHandoff(entry, handoff)),
       }),
     };
   }

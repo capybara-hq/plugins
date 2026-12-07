@@ -3,6 +3,7 @@ import { sql } from "kysely";
 import { type CollabDb, mutate } from "../store/db.js";
 import type { Actor, Decision, Item } from "../store/types.js";
 import { isArchived, requireRole } from "./access.js";
+import { type Assignee, assignmentDiffers, resolveDefaultAssignment } from "./assignment.js";
 import {
   cancelWithReport,
   closeDecision,
@@ -54,9 +55,16 @@ export interface DecisionAnswer {
  * click won, or it was canceled or expired: see `decision.state`); `superseded` when the item
  * moved past the gate since it was requested (the gate is canceled, nothing moves);
  * `disallowed` when an approved gate's move is no longer in the workflow (canceled likewise);
+ * `assignment_changed` when the gate no longer describes the assignment (canceled likewise);
  * `archived` when the project was archived (the decision is canceled: archived is read-only).
  */
-export type AnswerOutcome = "answered" | "closed" | "superseded" | "disallowed" | "archived";
+export type AnswerOutcome =
+  | "answered"
+  | "closed"
+  | "superseded"
+  | "disallowed"
+  | "assignment_changed"
+  | "archived";
 
 export interface AnswerResult {
   decision: Decision;
@@ -328,6 +336,16 @@ export async function answerDecision(
       await cancelWithReport(tx, orgId, actor, current, item, "archived", opts.decisions);
       return { decision: { ...current, state: "canceled" }, item, outcome: "archived" };
     }
+    const options = current.options as DecisionOption[];
+    // Older gates have no assignment in their approve option and cannot authorize a change.
+    const reviewed =
+      (
+        options.find((o) => o.id === GATE_APPROVE) as
+          | (DecisionOption & { assignment?: Assignee | null })
+          | undefined
+      )?.assignment ?? null;
+    const matchesReview = (target: Assignee | null) =>
+      reviewed?.accountId === target?.accountId && reviewed?.agentId === target?.agentId;
     // The workflow may have changed since the request: a move it no longer allows cancels the
     // gate instead of failing every later answer.
     if (
@@ -337,15 +355,34 @@ export async function answerDecision(
       item.status_key !== current.gate_target
     ) {
       const statuses = await statusesForType(tx, orgId, item.project_id, item.type);
+      let status: ReturnType<typeof checkTransition>;
       try {
-        checkTransition(statuses, item.status_key, current.gate_target);
+        status = checkTransition(statuses, item.status_key, current.gate_target);
       } catch (error) {
         if (!(error instanceof CollabError) || error.code !== "invalid_transition") throw error;
         await cancelWithReport(tx, orgId, actor, current, item, "disallowed", opts.decisions);
         return { decision: { ...current, state: "canceled" }, item, outcome: "disallowed" };
       }
+      const target = await resolveDefaultAssignment(
+        tx,
+        orgId,
+        item.project_id,
+        status,
+        opts.agentAllowed,
+      );
+      if (!matchesReview(target && assignmentDiffers(item, target) ? target : null)) {
+        await cancelWithReport(
+          tx,
+          orgId,
+          actor,
+          current,
+          item,
+          "assignment_changed",
+          opts.decisions,
+        );
+        return { decision: { ...current, state: "canceled" }, item, outcome: "assignment_changed" };
+      }
     }
-    const options = current.options as DecisionOption[];
     if (answer.optionId !== undefined && !options.some((o) => o.id === answer.optionId)) {
       throw new CollabError("invalid_input", "Pick one of the decision's options.");
     }
@@ -388,7 +425,24 @@ export async function answerDecision(
         item.id,
         item.version,
         decision.gate_target,
-        opts,
+        {
+          ...opts,
+          // Recheck the actual write, including any automatic move of another item.
+          checkDefaultAssignment(target, status, moving) {
+            const confirmed = moving?.id === item.id && status.key === decision.gate_target;
+            if (
+              confirmed ? !matchesReview(target) : target && target.accountId !== personAccountId
+            ) {
+              throw new CollabError(
+                "assignment_changed",
+                confirmed
+                  ? "The default assignment changed. Request a new confirmation."
+                  : "This move would also hand off another item. Review that assignment separately.",
+              );
+            }
+            opts.checkDefaultAssignment?.(target, status, moving);
+          },
+        },
       );
       after = "item" in moved ? moved.item : item;
     }
