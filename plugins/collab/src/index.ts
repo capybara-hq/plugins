@@ -21,7 +21,7 @@ import { registerUiActions } from "./ui/actions.js";
  */
 export default defineExtension({
   name: "collab",
-  version: "0.1.0-rc.16",
+  version: "0.1.0-rc.17",
   sdk: "^0.1.0-rc.108",
   provides: [
     {

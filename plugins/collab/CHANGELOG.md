@@ -1,5 +1,16 @@
 # @capybara-hq/plugin-collab
 
+## 0.1.0-rc.17
+
+### Patch Changes
+
+- 8120f9d: Validate `project_create`'s `key` argument against `^[A-Z][A-Z0-9]{1,9}$` directly in the tool handler and return an actionable `ToolError` when invalid, so isolated execution (where the kernel strips schema `pattern`) still enforces the project key format before writing.
+- 989ff3c: Declare which tools can run without per-call confirmation and what each permission is for.
+  The browser asks before tab management, page script execution, site data access, and site
+  permission changes. Collab asks before creating or moving an item when a workflow default
+  assigns it to another member. Memory deletion also asks. Approve the new revisions to grant
+  the declared silent tool permissions.
+
 ## 0.1.0-rc.16
 
 ### Patch Changes

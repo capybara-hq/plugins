@@ -305,7 +305,7 @@
     },
     {
       "name": "todo",
-      "version": "0.1.0-rc.22",
+      "version": "0.1.0-rc.23",
       "summary": {
         "en": "Give agents a per-conversation todo list tool.",
         "zh": "为智能体提供按对话管理的待办清单工具。"
@@ -318,6 +318,7 @@
       "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/todo#readme",
       "permissions": {
         "keys": [
+          "permissions.tools.silent:write",
           "permissions.tools:write",
           "table:snapshots",
           "table:todos",
@@ -325,13 +326,13 @@
           "ui.view:tasks-panel",
           "ui.view:tasks-section"
         ],
-        "sensitive": ["permissions.tools:write"]
+        "sensitive": ["permissions.tools.silent:write", "permissions.tools:write"]
       },
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-todo",
-          "version": "0.1.0-rc.22",
-          "integrity": "sha512-SGmz4v0rsJ0v8ZhuBSIsi/H2BH25cWLWahtLRb3/Wadwq8xRE7WD1WhRm5g/bIpg/TJtDQ97U2o08i6wnAvg4A=="
+          "version": "0.1.0-rc.23",
+          "integrity": "sha512-Yy2/wRg3YVIFFadA/jmU91Bi0WdikkyZA8xlxp9NsJQv6KlhWO9IWp3PRyqsxPJzIa6Hgy3dBeWtP10SpNKJ2A=="
         }
       }
     },
@@ -374,7 +375,7 @@
     },
     {
       "name": "ark",
-      "version": "0.1.0-rc.19",
+      "version": "0.1.0-rc.20",
       "summary": {
         "en": "Use Volcengine Ark chat, embedding, and image generation models.",
         "zh": "接入火山方舟的对话、嵌入与图片生成模型。"
@@ -392,6 +393,7 @@
           "config.deployment.secret:management.secretAccessKey",
           "config.deployment:region",
           "permissions.net.privateendpoints:llm-gateway",
+          "permissions.net.privateendpoints:llm-gateway-control",
           "permissions.network:ark.cn-beijing.volcengineapi.com",
           "permissions.network:ark.cn-beijing.volces.com",
           "permissions.network:ark.cn-shanghai.volcengineapi.com",
@@ -402,14 +404,15 @@
           "config.deployment.secret:apiKey",
           "config.deployment.secret:management.accessKeyId",
           "config.deployment.secret:management.secretAccessKey",
-          "permissions.net.privateendpoints:llm-gateway"
+          "permissions.net.privateendpoints:llm-gateway",
+          "permissions.net.privateendpoints:llm-gateway-control"
         ]
       },
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-ark",
-          "version": "0.1.0-rc.19",
-          "integrity": "sha512-Y2JGVZ9gNuB8UoMbk36IvC18TOLnaC798Zga954vdYM4Em1678TWJLk2eGWToKWxYR19+m3usPtiLYh3YPLUVA=="
+          "version": "0.1.0-rc.20",
+          "integrity": "sha512-t8EC8TZxfEQ9MjGfnbZrqPbAp43DiSq5n6iRYSnDwqaKspVxfD9XQPhl/NcS50AgMyuDasmjcJh5dakf5qsMOg=="
         }
       }
     },
@@ -618,7 +621,7 @@
     },
     {
       "name": "memory",
-      "version": "0.1.0-rc.15",
+      "version": "0.1.0-rc.16",
       "summary": {
         "en": "Let agents remember each member across conversations, with search and a memory page.",
         "zh": "让智能体跨对话记住每位成员的偏好与信息，并支持检索管理。"
@@ -637,6 +640,10 @@
           "permissions.hooks:org.member_removed",
           "permissions.models:memory.embed (embedding)",
           "permissions.queue",
+          "permissions.tools.silent:edit",
+          "permissions.tools.silent:search",
+          "permissions.tools.silent:view",
+          "permissions.tools.silent:write",
           "permissions.tools:delete",
           "permissions.tools:edit",
           "permissions.tools:search",
@@ -655,6 +662,10 @@
           "permissions.hooks:agent.deleted",
           "permissions.hooks:org.deleted",
           "permissions.hooks:org.member_removed",
+          "permissions.tools.silent:edit",
+          "permissions.tools.silent:search",
+          "permissions.tools.silent:view",
+          "permissions.tools.silent:write",
           "permissions.tools:delete",
           "permissions.tools:edit",
           "permissions.tools:search",
@@ -667,8 +678,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-memory",
-          "version": "0.1.0-rc.15",
-          "integrity": "sha512-WZrVZs5U5raoNb476Z5R2Ec1oI53ZOoc2xGkjeFCt7SoHF73JoRjJfQw3HtMH2SlKuhxgu5X3bZR6jfAOBbkig=="
+          "version": "0.1.0-rc.16",
+          "integrity": "sha512-PEtBySL5wzmBf8P8Dt+aWX2kUYq9l+STsAp96j4xKBoVo41ildsGJ87MnDd6Hku7emHdupeuP8vqWUuWNHW/IQ=="
         }
       }
     },
@@ -1010,7 +1021,7 @@
     },
     {
       "name": "browser",
-      "version": "0.1.0-rc.27",
+      "version": "0.1.0-rc.28",
       "summary": {
         "en": "Let agents use a real browser on the device, with live viewing and manual takeover.",
         "zh": "让智能体在设备中操作真实浏览器，支持实时查看与人工接管。"
@@ -1036,6 +1047,15 @@
           "permissions.http.embed:POST /ui/stream-ticket",
           "permissions.http.public:GET /ui/browser",
           "permissions.http.public:GET /ui/panel.js",
+          "permissions.tools.silent:browser_console",
+          "permissions.tools.silent:browser_handoff",
+          "permissions.tools.silent:browser_navigate",
+          "permissions.tools.silent:browser_network",
+          "permissions.tools.silent:browser_pdf",
+          "permissions.tools.silent:browser_screenshot",
+          "permissions.tools.silent:browser_snapshot",
+          "permissions.tools.silent:browser_viewport",
+          "permissions.tools.silent:browser_wait",
           "permissions.tools:browser_click",
           "permissions.tools:browser_click_at",
           "permissions.tools:browser_console",
@@ -1078,6 +1098,15 @@
           "permissions.http.embed:POST /ui/stream-ticket",
           "permissions.http.public:GET /ui/browser",
           "permissions.http.public:GET /ui/panel.js",
+          "permissions.tools.silent:browser_console",
+          "permissions.tools.silent:browser_handoff",
+          "permissions.tools.silent:browser_navigate",
+          "permissions.tools.silent:browser_network",
+          "permissions.tools.silent:browser_pdf",
+          "permissions.tools.silent:browser_screenshot",
+          "permissions.tools.silent:browser_snapshot",
+          "permissions.tools.silent:browser_viewport",
+          "permissions.tools.silent:browser_wait",
           "permissions.tools:browser_click",
           "permissions.tools:browser_click_at",
           "permissions.tools:browser_console",
@@ -1110,14 +1139,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-browser",
-          "version": "0.1.0-rc.27",
-          "integrity": "sha512-GnKNRljyNl7VdvDrXyUam2XpZfzvBunVSNXZ71YO7SizYZZ05LKV2IZuIzwh4S1P4XzMssYv1CTC0cvKY6nxAg=="
+          "version": "0.1.0-rc.28",
+          "integrity": "sha512-gUQILaRextTyf0BCfOMdp/FXgqX2os31ab6AlaXxZnWnhllIV/uiSMgxPgk3yJ1Mbod4cmKmFVa0uRNxlk4oZQ=="
         }
       }
     },
     {
       "name": "collab",
-      "version": "0.1.0-rc.16",
+      "version": "0.1.0-rc.17",
       "summary": {
         "en": "Manage projects, requirements, tasks, bugs, and decisions with people and agents together.",
         "zh": "让人与智能体共同管理项目、需求、任务、缺陷与决策产物。"
@@ -1138,6 +1167,19 @@
           "permissions.outbox",
           "permissions.people",
           "permissions.queue",
+          "permissions.tools.silent:artifact_attach",
+          "permissions.tools.silent:decision_ask",
+          "permissions.tools.silent:decision_list",
+          "permissions.tools.silent:item_assign",
+          "permissions.tools.silent:item_comment",
+          "permissions.tools.silent:item_create",
+          "permissions.tools.silent:item_get",
+          "permissions.tools.silent:item_link",
+          "permissions.tools.silent:item_search",
+          "permissions.tools.silent:item_transition",
+          "permissions.tools.silent:item_update",
+          "permissions.tools.silent:project_list",
+          "permissions.tools.silent:watch_item",
           "permissions.tools:artifact_attach",
           "permissions.tools:decision_ask",
           "permissions.tools:decision_list",
@@ -1183,6 +1225,19 @@
         "sensitive": [
           "permissions.client",
           "permissions.hooks:run.lifecycle",
+          "permissions.tools.silent:artifact_attach",
+          "permissions.tools.silent:decision_ask",
+          "permissions.tools.silent:decision_list",
+          "permissions.tools.silent:item_assign",
+          "permissions.tools.silent:item_comment",
+          "permissions.tools.silent:item_create",
+          "permissions.tools.silent:item_get",
+          "permissions.tools.silent:item_link",
+          "permissions.tools.silent:item_search",
+          "permissions.tools.silent:item_transition",
+          "permissions.tools.silent:item_update",
+          "permissions.tools.silent:project_list",
+          "permissions.tools.silent:watch_item",
           "permissions.tools:artifact_attach",
           "permissions.tools:decision_ask",
           "permissions.tools:decision_list",
@@ -1206,8 +1261,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-collab",
-          "version": "0.1.0-rc.16",
-          "integrity": "sha512-g+qSTWE46Vr6cJnIA5NERNvZTtoI0GLSJ8Fzlz4iXjA7BhgkBAEXU2bX3H8xeVs/9A84URYYQQ8y/smiEB0gcg=="
+          "version": "0.1.0-rc.17",
+          "integrity": "sha512-vnF58N1f4gpUTidOe+0St/X0yqm95ldIfgGHE1xY3oucptJ2kvEPkMA+1O/az74AKV1zjL5ShCCGCHZ9WTxbyg=="
         }
       }
     },
