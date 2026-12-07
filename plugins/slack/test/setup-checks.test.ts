@@ -95,7 +95,9 @@ describe("the extension registers its checks", () => {
     const ctx = {
       config: {},
       log: { info() {}, warn() {}, error() {}, debug() {} },
-      kv: {},
+      get kv() {
+        throw new Error("KV access during setup");
+      },
       net: { fetch },
       provide() {},
       setup: {

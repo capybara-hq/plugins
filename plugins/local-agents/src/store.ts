@@ -174,10 +174,10 @@ function conversationOf(r: Record<string, unknown>): ConversationRow {
 
 /** The store over the plugin's schema (`ctx.db`). */
 // biome-ignore lint/suspicious/noExplicitAny: ctx.db is an untyped Kysely switched to the schema
-export function pgStore(db: Kysely<any>): Store {
+export function pgStore(getDb: () => Kysely<any>): Store {
   return {
     async addedAgents(o) {
-      const rows = await db
+      const rows = await getDb()
         .selectFrom("added_agents")
         .select(["device_id", "kind", "defaults"])
         .where("org_id", "=", o.orgId)
@@ -192,7 +192,7 @@ export function pgStore(db: Kysely<any>): Store {
     },
 
     async addedAgent(o, deviceId, kind) {
-      const r = await db
+      const r = await getDb()
         .selectFrom("added_agents")
         .select(["device_id", "kind", "defaults"])
         .where("org_id", "=", o.orgId)
@@ -204,7 +204,7 @@ export function pgStore(db: Kysely<any>): Store {
     },
 
     async addAgent(o, deviceId, kind) {
-      await db
+      await getDb()
         .insertInto("added_agents")
         .values({ org_id: o.orgId, account_id: o.accountId, device_id: deviceId, kind })
         .onConflict((oc) => oc.columns(["org_id", "account_id", "device_id", "kind"]).doNothing())
@@ -212,7 +212,7 @@ export function pgStore(db: Kysely<any>): Store {
     },
 
     async removeAgent(o, deviceId, kind) {
-      await db
+      await getDb()
         .deleteFrom("added_agents")
         .where("org_id", "=", o.orgId)
         .where("account_id", "=", o.accountId)
@@ -222,7 +222,7 @@ export function pgStore(db: Kysely<any>): Store {
     },
 
     async setDefaults(o, deviceId, kind, defaults) {
-      const r = await db
+      const r = await getDb()
         .updateTable("added_agents")
         .set({ defaults: json(defaults) })
         .where("org_id", "=", o.orgId)
@@ -236,7 +236,7 @@ export function pgStore(db: Kysely<any>): Store {
 
     async deviceStates(o, deviceIds) {
       if (deviceIds.length === 0) return [];
-      const rows = await db
+      const rows = await getDb()
         .selectFrom("device_state")
         .select(["device_id", "detect", "detect_expires_at", "blocked"])
         .where("org_id", "=", o.orgId)
@@ -253,7 +253,7 @@ export function pgStore(db: Kysely<any>): Store {
 
     async usage(o, deviceIds) {
       if (deviceIds.length === 0) return [];
-      const rows = await db
+      const rows = await getDb()
         .selectFrom("agent_usage")
         .select(["device_id", "kind", "report", "hint", "fetched_at"])
         .where("org_id", "=", o.orgId)
@@ -271,7 +271,7 @@ export function pgStore(db: Kysely<any>): Store {
 
     async claimRefresh(o, deviceId, what, guardMs) {
       // a row comes back only when inserted, or updated because the old claim is past its guard
-      const r = await db
+      const r = await getDb()
         .insertInto("refresh_claims")
         .values({
           org_id: o.orgId,
@@ -296,7 +296,7 @@ export function pgStore(db: Kysely<any>): Store {
     },
 
     async releaseClaim(o, deviceId, what) {
-      await db
+      await getDb()
         .deleteFrom("refresh_claims")
         .where("org_id", "=", o.orgId)
         .where("account_id", "=", o.accountId)
@@ -307,7 +307,7 @@ export function pgStore(db: Kysely<any>): Store {
 
     async saveDetect(o, deviceId, detect, freshMs) {
       const expires = sql<Date>`now() + make_interval(secs => ${freshMs / 1000})`;
-      await db
+      await getDb()
         .insertInto("device_state")
         .values({
           org_id: o.orgId,
@@ -328,7 +328,7 @@ export function pgStore(db: Kysely<any>): Store {
 
     async saveBlocked(o, deviceId, blocked) {
       const value = blocked === null ? null : json(blocked);
-      await db
+      await getDb()
         .insertInto("device_state")
         .values({ org_id: o.orgId, account_id: o.accountId, device_id: deviceId, blocked: value })
         .onConflict((oc) =>
@@ -345,7 +345,7 @@ export function pgStore(db: Kysely<any>): Store {
         hint: hint === null ? null : json(hint),
         fetched_at: sql`now()`,
       };
-      await db
+      await getDb()
         .insertInto("agent_usage")
         .values({ org_id: o.orgId, account_id: o.accountId, device_id: deviceId, kind, ...values })
         .onConflict((oc) =>
@@ -355,7 +355,7 @@ export function pgStore(db: Kysely<any>): Store {
     },
 
     async conversation(orgId, conversationId) {
-      const r = await db
+      const r = await getDb()
         .selectFrom("conversations")
         .selectAll()
         .where("org_id", "=", orgId)
@@ -365,7 +365,7 @@ export function pgStore(db: Kysely<any>): Store {
     },
 
     async recordConversation(row) {
-      await db
+      await getDb()
         .insertInto("conversations")
         .values({
           org_id: row.orgId,
@@ -383,7 +383,7 @@ export function pgStore(db: Kysely<any>): Store {
     },
 
     async markStarted(orgId, conversationId) {
-      await db
+      await getDb()
         .updateTable("conversations")
         .set({ started: true })
         .where("org_id", "=", orgId)
@@ -392,7 +392,7 @@ export function pgStore(db: Kysely<any>): Store {
     },
 
     async advanceFrame(orgId, conversationId, epoch, frameId) {
-      await db
+      await getDb()
         .updateTable("conversations")
         .set({ frame_epoch: epoch, last_frame_id: frameId })
         .where("org_id", "=", orgId)
@@ -409,7 +409,7 @@ export function pgStore(db: Kysely<any>): Store {
     },
 
     async removeConversation(orgId, conversationId) {
-      await db
+      await getDb()
         .deleteFrom("conversations")
         .where("org_id", "=", orgId)
         .where("conversation_id", "=", conversationId)
@@ -417,7 +417,7 @@ export function pgStore(db: Kysely<any>): Store {
     },
 
     async owePendingDelete(o, deviceId, conversationId) {
-      await db
+      await getDb()
         .insertInto("pending_deletes")
         .values({
           org_id: o.orgId,
@@ -430,7 +430,7 @@ export function pgStore(db: Kysely<any>): Store {
     },
 
     async pendingDelete(orgId, conversationId) {
-      const r = await db
+      const r = await getDb()
         .selectFrom("pending_deletes")
         .select(["account_id", "device_id"])
         .where("org_id", "=", orgId)
@@ -442,7 +442,7 @@ export function pgStore(db: Kysely<any>): Store {
     },
 
     async pendingDeletes(o, deviceId) {
-      const rows = await db
+      const rows = await getDb()
         .selectFrom("pending_deletes")
         .select("conversation_id")
         .where("org_id", "=", o.orgId)
@@ -455,7 +455,7 @@ export function pgStore(db: Kysely<any>): Store {
     },
 
     async clearPendingDelete(orgId, conversationId) {
-      await db
+      await getDb()
         .deleteFrom("pending_deletes")
         .where("org_id", "=", orgId)
         .where("conversation_id", "=", conversationId)

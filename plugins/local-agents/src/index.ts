@@ -124,7 +124,7 @@ export default defineExtension({
     ],
   },
   setup(ctx) {
-    const store = pgStore(ctx.db);
+    const store = pgStore(() => ctx.db);
     const spec = serviceSpecLoader();
     registerPage(ctx, store, spec);
     ctx.provide(

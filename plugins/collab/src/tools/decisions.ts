@@ -150,10 +150,11 @@ function recommendationOf(
 
 /** Registers decision_ask and decision_list (no answer tool: only a person answers). */
 export function registerDecisionTools(deps: ToolDeps): void {
-  const { ctx, db } = deps;
+  const { ctx } = deps;
   ctx.tools.register(
     DECISION_ASK,
     guarded(async (input, call) => {
+      const { db } = deps;
       const person = personOf(call);
       const { item, project } = await itemByKey(db, call.orgId, person, str(input, "key"));
       if (typeof input.blocking !== "boolean") {
@@ -205,6 +206,7 @@ export function registerDecisionTools(deps: ToolDeps): void {
   ctx.tools.register(
     DECISION_LIST,
     guarded(async (input, call) => {
+      const { db } = deps;
       const person = personOf(call);
       const limit =
         typeof input.limit === "number"

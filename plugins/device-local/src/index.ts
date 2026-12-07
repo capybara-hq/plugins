@@ -112,7 +112,7 @@ const plugin = defineExtension({
     ],
   },
   setup(ctx) {
-    const store = storeOver(pgRows(ctx.db));
+    const store = storeOver(pgRows(() => ctx.db));
     const provider: DeviceProvider = {
       ...createDeviceLocalProvider(ctx, store),
       /** From the stored rows only; the org is learned here (a hello names none). */

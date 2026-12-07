@@ -14,13 +14,13 @@ function itemIdOf(subject: TriggerSubject): string | null {
  * The `trigger-source@1` provider: the declared event types, who may see an item (the members
  * of its project, guests included, as for reading it) and the in-app link to an item.
  */
-export function createTriggerSource(db: CollabDb): TriggerSource {
+export function createTriggerSource(getDb: () => CollabDb): TriggerSource {
   return {
     events: () => EVENT_DECLARATIONS,
     async visible({ orgId, accountIds, subject }) {
       const itemId = itemIdOf(subject);
       if (!itemId || accountIds.length === 0) return [];
-      const rows = await db
+      const rows = await getDb()
         .selectFrom("project_members as m")
         .innerJoin("items as i", "i.project_id", "m.project_id")
         .select("m.account_id")
@@ -34,7 +34,7 @@ export function createTriggerSource(db: CollabDb): TriggerSource {
     async subjectLink({ orgId, subject }) {
       const itemId = itemIdOf(subject);
       if (!itemId) return null;
-      const row = await db
+      const row = await getDb()
         .selectFrom("items as i")
         .innerJoin("projects as p", "p.id", "i.project_id")
         .select(["p.key", "i.number"])

@@ -94,11 +94,10 @@ export function payloadFields<K extends string>(
  * register actions must be imported before it runs.
  */
 export function registerUiActions(ctx: ExtensionContext): void {
-  const deps: ActionDeps = { ctx, db: collabDb(ctx.db, ctx) };
   for (const component of [PROJECTS, ITEM_PANEL, ITEM_PROPERTIES]) {
     ctx.ui.action(component, async (args) => {
       if (args.scope === "platform") throw new Error("collab: actions are org-scoped");
-      return dispatchAction(deps, args);
+      return dispatchAction({ ctx, db: collabDb(ctx.db, ctx) }, args);
     });
   }
 }

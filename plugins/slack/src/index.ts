@@ -130,7 +130,14 @@ export default defineExtension({
     const { apiUrl } = SlackPlatform.parse(ctx.config ?? {});
     ctx.provide(
       CHANNEL_EXTENSION_POINT,
-      createSlackChannel({ apiUrl, fetch: ctx.net.fetch, log: ctx.log, kv: ctx.kv }),
+      createSlackChannel({
+        apiUrl,
+        fetch: ctx.net.fetch,
+        log: ctx.log,
+        get kv() {
+          return ctx.kv;
+        },
+      }),
     );
     ctx.provide(IDENTITY_SOURCE_EXTENSION_POINT, createSlackIdentitySource(ctx.net.fetch));
     ctx.provide(DIRECTORY_EXTENSION_POINT, createSlackDirectory({ apiUrl, fetch: ctx.net.fetch }));

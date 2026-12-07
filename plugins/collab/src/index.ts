@@ -261,6 +261,9 @@ export default defineExtension({
     registerUiActions(ctx);
     registerQueries(ctx);
     registerLifecycle(ctx);
-    ctx.provide(TRIGGER_SOURCE_EXTENSION_POINT, createTriggerSource(collabDb(ctx.db)));
+    ctx.provide(
+      TRIGGER_SOURCE_EXTENSION_POINT,
+      createTriggerSource(() => collabDb(ctx.db)),
+    );
   },
 });

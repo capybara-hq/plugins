@@ -10,7 +10,12 @@ import { registerProjectTools } from "./projects.js";
  * writes.
  */
 export function registerTools(ctx: ExtensionContext): void {
-  const deps = { ctx, db: collabDb(ctx.db, ctx) };
+  const deps = {
+    ctx,
+    get db() {
+      return collabDb(ctx.db, ctx);
+    },
+  };
   registerProjectTools(deps);
   registerItemTools(deps);
   registerDecisionTools(deps);

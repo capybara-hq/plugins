@@ -680,11 +680,12 @@ function activityDetail(
 
 /** Registers the item tools. */
 export function registerItemTools(deps: ToolDeps): void {
-  const { ctx, db } = deps;
+  const { ctx } = deps;
 
   ctx.tools.register(
     WATCH_ITEM,
     guarded(async (input, call) => {
+      const { db } = deps;
       if (typeof input.watching !== "boolean")
         throw new ToolError("Pass true or false for watching.");
       const accountId = personOf(call);
@@ -703,6 +704,7 @@ export function registerItemTools(deps: ToolDeps): void {
   ctx.tools.register(
     ITEM_SEARCH,
     guarded(async (input, call) => {
+      const { db } = deps;
       const person = personOf(call);
       const limit =
         typeof input.limit === "number"
@@ -763,6 +765,7 @@ export function registerItemTools(deps: ToolDeps): void {
   ctx.tools.register(
     ITEM_GET,
     guarded(async (input, call) => {
+      const { db } = deps;
       const person = personOf(call);
       const { item, project } = await itemByKey(db, call.orgId, person, str(input, "key"));
       const key = keyOf(project.key, item);
@@ -776,6 +779,7 @@ export function registerItemTools(deps: ToolDeps): void {
   ctx.tools.register(
     ITEM_CREATE,
     guarded(async (input, call) => {
+      const { db } = deps;
       const person = personOf(call);
       const project = await projectByKey(db, call.orgId, person, str(input, "project"));
       const type = str(input, "type");
@@ -860,6 +864,7 @@ export function registerItemTools(deps: ToolDeps): void {
   ctx.tools.register(
     ITEM_UPDATE,
     guarded(async (input, call) => {
+      const { db } = deps;
       const person = personOf(call);
       const { item, project } = await itemByKey(db, call.orgId, person, str(input, "key"));
       await assertStillAssigned(deps, call, item);
@@ -892,6 +897,7 @@ export function registerItemTools(deps: ToolDeps): void {
   ctx.tools.register(
     ITEM_TRANSITION,
     guarded(async (input, call) => {
+      const { db } = deps;
       const person = personOf(call);
       const { item, project } = await itemByKey(db, call.orgId, person, str(input, "key"));
       await assertStillAssigned(deps, call, item);
@@ -939,6 +945,7 @@ export function registerItemTools(deps: ToolDeps): void {
   ctx.tools.register(
     ITEM_ASSIGN,
     guarded(async (input, call) => {
+      const { db } = deps;
       const person = personOf(call);
       const { item, project } = await itemByKey(db, call.orgId, person, str(input, "key"));
       await assertStillAssigned(deps, call, item);
@@ -994,6 +1001,7 @@ export function registerItemTools(deps: ToolDeps): void {
   ctx.tools.register(
     ITEM_COMMENT,
     guarded(async (input, call) => {
+      const { db } = deps;
       const person = personOf(call);
       const { item, project } = await itemByKey(db, call.orgId, person, str(input, "key"));
       await writing(deps, call, (actor) =>
@@ -1009,6 +1017,7 @@ export function registerItemTools(deps: ToolDeps): void {
   ctx.tools.register(
     ITEM_LINK,
     guarded(async (input, call) => {
+      const { db } = deps;
       const person = personOf(call);
       const from = await itemByKey(db, call.orgId, person, str(input, "key"));
       const to = await itemByKey(db, call.orgId, person, str(input, "to"));
@@ -1034,6 +1043,7 @@ export function registerItemTools(deps: ToolDeps): void {
   ctx.tools.register(
     ARTIFACT_ATTACH,
     guarded(async (input, call) => {
+      const { db } = deps;
       const person = personOf(call);
       const { item, project } = await itemByKey(db, call.orgId, person, str(input, "key"));
       const artifact = await writing(deps, call, (actor) =>

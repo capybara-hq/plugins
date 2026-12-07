@@ -1636,11 +1636,10 @@ export async function runQuery(
 
 /** Registers the `ctx.ui.query` handler of every component (in `setup`). */
 export function registerQueries(ctx: ExtensionContext): void {
-  const deps: QueryDeps = { ctx, db: collabDb(ctx.db) };
   for (const component of Object.keys(QUERIES)) {
     ctx.ui.query(component, async (args) => {
       if (args.scope === "platform") throw new Error("collab: queries are org-scoped");
-      return runQuery(deps, component, args);
+      return runQuery({ ctx, db: collabDb(ctx.db) }, component, args);
     });
   }
 }

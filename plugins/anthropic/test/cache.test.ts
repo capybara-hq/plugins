@@ -1,8 +1,13 @@
-import { type ModelRequest, validateModelCache } from "@capybara-hq/plugin-sdk";
+import {
+  type ExtensionContext,
+  type ModelProvider,
+  type ModelRequest,
+  validateModelCache,
+} from "@capybara-hq/plugin-sdk";
 import { startFakeModelServer } from "@capybara-hq/testing";
 import { describe, expect, it } from "vitest";
 import { MinTokens, minTokensOf } from "../src/cache.js";
-import { createAnthropicProvider } from "../src/index.js";
+import anthropic, { createAnthropicProvider } from "../src/index.js";
 import { buildRequest } from "../src/map-request.js";
 import { anthropicRoutes, sseMessage } from "./fixtures.js";
 
@@ -29,14 +34,26 @@ describe("model cache declaration", () => {
   it("declares explicit [300, 3600] with the per-model minimum", async () => {
     const server = await startFakeModelServer(anthropicRoutes());
     try {
-      const provider = createAnthropicProvider({
-        kv: memoryKv(),
+      let invoking = false;
+      const kv = memoryKv();
+      let provider: ModelProvider | undefined;
+      await anthropic.setup({
+        get kv() {
+          if (!invoking) throw new Error("KV access outside an invocation");
+          return kv;
+        },
         net: { fetch },
-        apiKey: "k",
-        baseUrl: server.url,
-        models: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
-        serverFallbacks: "default",
-      });
+        config: {
+          apiKey: "k",
+          baseUrl: server.url,
+          models: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+        },
+        provide: (_point: unknown, impl: ModelProvider) => {
+          provider = impl;
+        },
+      } as unknown as ExtensionContext);
+      if (!provider) throw new Error("The model provider was not registered");
+      invoking = true;
       const models = await provider.listModels();
       expect(models.map((m) => m.id)).toHaveLength(3);
       for (const m of models) {

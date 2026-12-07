@@ -223,7 +223,12 @@ export default defineExtension({
           workspaceId: cfg.workspaceId,
           platform,
         },
-        { kv: ctx.kv, log: ctx.log },
+        {
+          get kv() {
+            return ctx.kv;
+          },
+          log: ctx.log,
+        },
       ),
     );
   },
