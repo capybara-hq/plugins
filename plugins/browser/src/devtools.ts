@@ -227,7 +227,7 @@ const EVALUATE: ToolSpec = {
     additionalProperties: false,
   },
   keyArgs: ["expression"],
-  defaultPolicy: "allow",
+  defaultPolicy: "ask",
   timeoutMs: TOOL_TIMEOUT_MS,
 };
 
@@ -270,7 +270,7 @@ const STORAGE: ToolSpec = {
     additionalProperties: false,
   },
   keyArgs: ["action", "origin", "name"],
-  defaultPolicy: "allow",
+  defaultPolicy: "ask",
   timeoutMs: TOOL_TIMEOUT_MS,
 };
 
@@ -376,7 +376,7 @@ const PERMISSIONS: ToolSpec = {
     additionalProperties: false,
   },
   keyArgs: ["action", "origin"],
-  defaultPolicy: "allow",
+  defaultPolicy: "ask",
   timeoutMs: TOOL_TIMEOUT_MS,
 };
 

@@ -43,8 +43,30 @@ export default defineExtension({
   name: "fake-dial-in",
   version: "0.1.0",
   sdk: "^0.1.0-rc.0",
-  provides: [DEVICE_PROVIDER_EXTENSION_POINT],
-  permissions: { dialIn: { protocol: PROTOCOL } },
+  provides: [
+    {
+      value: DEVICE_PROVIDER_EXTENSION_POINT,
+      purpose: {
+        zh: "测试夹具：为本地智能体集成测试提供模拟设备。",
+        en: "Test fixture: provides a simulated device for the local agents integration test.",
+      },
+    },
+  ],
+  permissions: {
+    dialIn: {
+      protocol: PROTOCOL,
+      purpose: {
+        zh: "测试夹具：通过模拟设备连接转发设备服务请求。",
+        en: "Test fixture: relays device service requests over the simulated device connection.",
+      },
+    },
+    kv: {
+      purpose: {
+        zh: "测试夹具：缓存模拟设备上报的版本与沙箱支持信息。",
+        en: "Test fixture: caches the simulated device's revision and sandbox support.",
+      },
+    },
+  },
   setup(ctx) {
     const readHello = async (deviceId: string): Promise<Hello | null> => {
       const raw = await ctx.kv.get(`hello:${deviceId}`);

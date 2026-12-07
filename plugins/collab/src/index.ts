@@ -22,7 +22,7 @@ import { registerUiActions } from "./ui/actions.js";
 export default defineExtension({
   name: "collab",
   version: "0.1.0-rc.16",
-  sdk: "^0.1.0-rc.101",
+  sdk: "^0.1.0-rc.108",
   provides: [
     {
       value: TRIGGER_SOURCE_EXTENSION_POINT,
@@ -111,6 +111,57 @@ export default defineExtension({
         purpose: {
           zh: "允许智能体在事项推进受阻时发起人工决策请求并查询决策记录",
           en: "Lets agents request human decisions on blocked items and list existing decisions",
+        },
+      },
+    ],
+    silentTools: [
+      {
+        covers: ["project_list", "item_search", "item_get", "decision_list"],
+        purpose: {
+          zh: "查询成员有权访问的项目、事项和决议，便于智能体定位工作并查看进展，无需打断用户。",
+          en: "Read accessible projects, work items, and decisions so the agent can find work and check its state without interrupting the person.",
+        },
+      },
+      {
+        covers: ["item_create", "item_update"],
+        purpose: {
+          zh: "在成员有权写入的项目中创建和更新事项，让智能体在执行工作时同步维护进度。",
+          en: "Create and maintain work items in projects where the person can write so the agent can track work while carrying it out.",
+        },
+      },
+      {
+        value: "item_transition",
+        purpose: {
+          zh: "在工作流允许的状态之间推进事项，需要审批的流转仍由项目指定人员确认。",
+          en: "Advance work through allowed workflow statuses while leaving gated transitions to the project's designated confirmer.",
+        },
+      },
+      {
+        value: "item_assign",
+        purpose: {
+          zh: "直接记录用户自己的指派；指派给其他成员时仍会请求确认。",
+          en: "Record the person's own assignment directly. Assignments to other people still ask for confirmation.",
+        },
+      },
+      {
+        covers: ["item_comment", "item_link", "artifact_attach"],
+        purpose: {
+          zh: "在有权访问的事项中记录进展、关联关系和产出物链接，方便项目成员跟踪工作。",
+          en: "Record progress, relationships, and artifact links on accessible items so project members can follow ongoing work.",
+        },
+      },
+      {
+        value: "watch_item",
+        purpose: {
+          zh: "更新当前成员自己的事项订阅，无需更改其他人的通知设置。",
+          en: "Update the current person's own item subscription without changing anyone else's notifications.",
+        },
+      },
+      {
+        value: "decision_ask",
+        purpose: {
+          zh: "事项受阻时通过项目工作流发出决策请求，让指定人员直接回复。",
+          en: "Send a decision prompt through the project workflow when work is blocked so the designated person can answer it directly.",
         },
       },
     ],

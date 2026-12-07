@@ -18,7 +18,7 @@ import { registerTools } from "./tools.js";
 export default defineExtension({
   name: "memory",
   version: "0.1.0-rc.15",
-  sdk: "^0.1.0-rc.19",
+  sdk: "^0.1.0-rc.108",
   provides: [
     {
       value: CONTEXT_EXTENSION_POINT,
@@ -95,6 +95,22 @@ export default defineExtension({
         purpose: {
           zh: "允许智能体删除当前成员过时或不再需要的记忆条目",
           en: "Lets agents delete an outdated or unneeded memory for the current member",
+        },
+      },
+    ],
+    silentTools: [
+      {
+        covers: ["view", "search"],
+        purpose: {
+          zh: "查阅当前成员与智能体范围内的已保存信息，以在后续工作中使用历史背景，无需反复询问。",
+          en: "Recall saved context scoped to the current member and agent so ongoing work can use prior information without repeatedly asking the member.",
+        },
+      },
+      {
+        covers: ["write", "edit"],
+        purpose: {
+          zh: "在相关对话中保存或修正当前成员与智能体范围内可复用的信息，避免用户以后重复说明。",
+          en: "Save or correct reusable context for the current member and agent during relevant conversations so the member does not need to repeat it later.",
         },
       },
     ],

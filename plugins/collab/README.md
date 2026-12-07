@@ -67,6 +67,7 @@ New projects start with three item types (editable per status afterwards):
 | `inbox` | Assignment and watcher notices, decisions, gate confirmations, reminders and escalations. |
 | `queue` | Runs scheduled decision reminders, escalations, and expiration jobs. |
 | `outbox` | Commits scheduled jobs and inbox notification resolutions with decision changes. |
+| `silentTools` | Requests reviewed silent invocation for the tools marked `allow` below. |
 | `agents.read` | Checking that an agent is one the responsible person may use (`usableBy`), and agent names. |
 | `conversations.subjects` | Finding the conversations that serve an item (`bySubject`): the item's panel, the old agent's refusal, run state. |
 | `people.read` | Names and avatars, active org membership when adding project members, the people picker. |
@@ -93,6 +94,8 @@ It asks for no storage, network, sandbox, model or secret access, and has no con
 | `artifact_attach` | Attaches an http(s) link as a versioned artifact | allow |
 | `decision_ask` | Asks a person to decide, with options and a recommendation | allow |
 | `decision_list` | Decisions of an item, by state, or addressed to the person | allow |
+
+Tools marked `allow` run without a prompt once the revision review grants their silent invocation.
 
 The tools act as the **conversation's owner**; a run started by another member is refused. Writes that change the item take the `version` the agent last read and return the new one.
 

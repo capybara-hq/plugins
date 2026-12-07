@@ -14,7 +14,7 @@ import { registerBrowserTools } from "./tools.js";
 export default defineExtension({
   name: "browser",
   version: "0.1.0-rc.27",
-  sdk: "^0.1.0-rc.102",
+  sdk: "^0.1.0-rc.108",
   provides: [],
   ui: [
     {
@@ -76,6 +76,50 @@ export default defineExtension({
         purpose: {
           zh: "允许智能体在遇到登录验证或浏览器弹窗时请求人工接管或处理页面对话框",
           en: "Lets agents request human takeover for login or verification steps and handle browser dialogs",
+        },
+      },
+    ],
+    silentTools: [
+      {
+        value: "browser_navigate",
+        purpose: {
+          zh: "按用户要求在当前标签页打开或重新访问 HTTP 网页，让日常浏览无需在每次导航时确认。",
+          en: "Open and revisit HTTP pages in the active tab as the user has requested so ordinary browsing can proceed without a prompt for every navigation.",
+        },
+      },
+      {
+        covers: ["browser_snapshot", "browser_screenshot", "browser_wait"],
+        purpose: {
+          zh: "查看当前页面结构和截图或等待页面状态，以跟踪对话中的操作进度，无需修改网页。",
+          en: "Inspect the active page or wait for its state so the agent can follow the conversation's progress without changing the page.",
+        },
+      },
+      {
+        covers: ["browser_console", "browser_network"],
+        purpose: {
+          zh: "读取当前标签页已有的控制台信息和网络请求元数据，以诊断网页错误，无需发起新的站点请求。",
+          en: "Read existing console messages and request metadata from the active tab to diagnose page errors without issuing new site requests.",
+        },
+      },
+      {
+        value: "browser_pdf",
+        purpose: {
+          zh: "需要交付文档时，将当前网页的 PDF 副本保存到本对话的工作区。",
+          en: "Save a PDF copy of the active page to the conversation workspace when the agent needs to deliver a document.",
+        },
+      },
+      {
+        value: "browser_viewport",
+        purpose: {
+          zh: "调整本对话浏览器的视口以检查响应式布局，无需更改网站数据或权限。",
+          en: "Change the conversation's viewport to inspect responsive layouts without changing the website's data or permissions.",
+        },
+      },
+      {
+        value: "browser_handoff",
+        purpose: {
+          zh: "浏览器操作需要人工输入时直接打开接管提示，并等待用户完成或取消。",
+          en: "Open the takeover prompt directly when a browser step needs the person's input and wait for them to complete or cancel it.",
         },
       },
     ],

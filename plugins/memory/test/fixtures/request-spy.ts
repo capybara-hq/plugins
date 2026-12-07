@@ -23,7 +23,17 @@ export default defineExtension({
   version: "0.1.0",
   sdk: "^0.1.0-rc.19",
   provides: [],
-  permissions: { hooks: ["model.request"] },
+  permissions: {
+    hooks: [
+      {
+        value: "model.request",
+        purpose: {
+          zh: "测试夹具：记录模型请求，验证已保存记忆何时进入对话上下文。",
+          en: "Test fixture: observes model requests to verify when saved memories enter context.",
+        },
+      },
+    ],
+  },
   setup(ctx) {
     ctx.hooks.on(
       "model.request",

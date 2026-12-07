@@ -219,7 +219,7 @@ const DELETE: ToolSpec = {
     additionalProperties: false,
   },
   annotations: { destructiveHint: true },
-  defaultPolicy: "allow",
+  defaultPolicy: "ask",
   keyArgs: ["path"],
   sources: ["web", "channel_dm"],
 };
