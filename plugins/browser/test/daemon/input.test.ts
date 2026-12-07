@@ -117,7 +117,7 @@ function gate() {
 }
 
 const isFrame = (m: ViewerMsg): m is TestFrame => m.t === "frame";
-const staleInput = (m: ViewerMsg) => m.t === "notice" && m.code === "stale_input";
+const staleInput = (m: ViewerMsg) => m.t === "input-result" && m.status === "dropped";
 
 function delayAttachment() {
   const started = gate();
@@ -462,6 +462,24 @@ describe("browser daemon viewer input", () => {
     const frame = v.after(isFrame);
     attachment.release();
     await frame;
+    const pageB = browserContext()
+      .pages()
+      .find((p) => p.url().endsWith("/input?new"));
+    if (!pageB) throw new Error("Missing new page");
+    const mouseUp = vi.spyOn(pageB.mouse, "up");
+    const keyUp = vi.spyOn(pageB.keyboard, "up");
+    const mouseMove = vi.spyOn(pageB.mouse, "move");
+    for (const input of [
+      { t: "mouse", kind: "up", x: 100, y: 40 },
+      { t: "key", kind: "up", key: "j" },
+    ] as const) {
+      const rejected = v.after(staleInput);
+      v.send(input);
+      await rejected;
+    }
+    expect(mouseUp).not.toHaveBeenCalled();
+    expect(keyUp).not.toHaveBeenCalled();
+    expect(mouseMove).not.toHaveBeenCalled();
     const staleAfterAttachment = v.after(staleInput);
     v.send({ t: "key", kind: "down", key: "j", ...target });
     await staleAfterAttachment;
@@ -572,14 +590,80 @@ describe("browser daemon viewer input", () => {
     },
   );
 
+  it.each(["up", "wheel"] as const)(
+    "reports a dispatched mouse %s and a dropped queued key when control changes",
+    async (kind) => {
+      const v = await viewerOn("/input");
+      await takeOver(v);
+      const page = browserContext()
+        .pages()
+        .find((p) => p.url().endsWith("/input"));
+      if (!page) throw new Error("Missing input page");
+      if (kind === "up") {
+        const pressed = v.after(reported("held"));
+        v.send({ t: "mouse", kind: "down", x: 100, y: 40 });
+        await pressed;
+      }
+      const started = gate();
+      const finish = gate();
+      if (kind === "up") {
+        const up = page.mouse.up.bind(page.mouse);
+        vi.spyOn(page.mouse, "up").mockImplementationOnce(async (opts) => {
+          await up(opts);
+          started.release();
+          await finish.promise;
+        });
+      } else {
+        const wheel = page.mouse.wheel.bind(page.mouse);
+        vi.spyOn(page.mouse, "wheel").mockImplementationOnce(async (dx, dy) => {
+          await wheel(dx, dy);
+          started.release();
+          await finish.promise;
+        });
+      }
+      const dispatched = v.after(
+        (m) => m.t === "input-result" && m.input === "mouse" && m.kind === kind,
+      );
+      v.send({ t: "mouse", kind, x: 100, y: 40, dy: 150 });
+      await started.promise;
+      const dropped = v.after((m) => m.t === "input-result" && m.input === "key");
+      v.send({ t: "key", kind: "down", key: "j" });
+      const back = v.after((m) => isState(m) && m.control === "agent");
+      v.send({ t: "handback" });
+      await back;
+      await takeOver(v);
+      finish.release();
+      expect(await dispatched).toMatchObject({ status: "dispatched" });
+      expect(await dropped).toMatchObject({ status: "dropped" });
+      expect(page.url()).not.toMatch(/#j$/);
+      await v.close();
+    },
+  );
+
   it("removes the fixture directory after failed startup and failed stop", async () => {
     const beforeStart = inputDaemon();
-    await expect(
-      beforeStart.start(async () => {
-        throw new Error("startup failed");
+    const launch = gate();
+    const pending = beforeStart.start((opts) =>
+      startTestDaemon({
+        ...opts,
+        launch: async () => {
+          await launch.promise;
+          throw new Error("startup failed");
+        },
       }),
-    ).rejects.toThrow("startup failed");
-    await beforeStart.stop();
+    );
+    const failure = expect(pending).rejects.toThrow("startup failed");
+    const socket = join(beforeStart.stateDir, "sock");
+    try {
+      // The real daemon must have started listening before Chromium fails its ready promise.
+      await vi.waitFor(() => expect(existsSync(socket)).toBe(true));
+      launch.release();
+      await failure;
+      expect(existsSync(socket)).toBe(false);
+    } finally {
+      launch.release();
+      await beforeStart.stop();
+    }
     expect(existsSync(beforeStart.stateDir)).toBe(false);
 
     const afterStart = inputDaemon();

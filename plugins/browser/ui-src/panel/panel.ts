@@ -1008,7 +1008,7 @@ export function mountPanel(opts: PanelOptions): void {
   function sizeMessage(kind: "hello" | "resize"): void {
     const { w, h } = layout();
     sentSize = `${w}x${h}`;
-    if (kind === "resize") input.reset();
+    if (kind === "resize") input.reset(true);
     send({ t: kind, maxWidth: w, maxHeight: h });
   }
 
@@ -1207,7 +1207,9 @@ export function mountPanel(opts: PanelOptions): void {
         // conversation keeps the most tabs it may
         if (msg.code === "tab_in_use") notice("tabInUse", "");
         else if (msg.code === "tab_cap") notice("tabCap", "");
-        else if (msg.code === "stale_input") notice("staleInput", "");
+        break;
+      case "input-result":
+        if (msg.status === "dropped") notice("staleInput", "");
         break;
     }
   }

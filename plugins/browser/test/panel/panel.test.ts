@@ -519,6 +519,58 @@ describe("panel", () => {
     expect(sock.sent.at(-1)).toMatchObject({ t: "mouse", frameSeq: 8, controlEpoch: 3 });
   });
 
+  it("keeps mouse and key releases bound to the frame where their presses began", async () => {
+    const s = setup();
+    const sock = await live(s, state({ control: "user", controlEpoch: 1 }));
+    const w = s.dom.window;
+    const view = $(s, "view");
+    view.getBoundingClientRect = () => ({ left: 0, top: 0, width: 480, height: 300 }) as DOMRect;
+    const key = (type: string) =>
+      $(s, "input-sink").dispatchEvent(new w.KeyboardEvent(type, { key: "j", code: "KeyJ" }));
+    const press = () =>
+      view.dispatchEvent(new w.MouseEvent("mousedown", { clientX: 80, clientY: 40 }));
+    const release = () =>
+      w.dispatchEvent(new w.MouseEvent("mouseup", { clientX: 80, clientY: 40 }));
+
+    await display(sock, 7);
+    sock.push(
+      state({
+        control: "user",
+        controlEpoch: 1,
+        tabs: [{ id: "t2", title: "Next", url: "https://example.com/next", active: true }],
+      }),
+    );
+    press();
+    key("keydown");
+    await display(sock, 8);
+    release();
+    key("keyup");
+    expect(sock.sent.filter((m) => (m.t === "mouse" || m.t === "key") && m.kind === "up")).toEqual([
+      expect.objectContaining({ t: "mouse", frameSeq: 7 }),
+      expect.objectContaining({ t: "key", frameSeq: 7 }),
+    ]);
+
+    press();
+    key("keydown");
+    release();
+    key("keyup");
+    expect(sock.sent.slice(-2)).toEqual([
+      expect.objectContaining({ t: "mouse", kind: "up", frameSeq: 8 }),
+      expect.objectContaining({ t: "key", kind: "up", frameSeq: 8 }),
+    ]);
+  });
+
+  it("preserves the cursor through resize when the daemon still reports the same value", async () => {
+    const s = setup();
+    const sock = await live(s, state({ control: "user" }));
+    await display(sock, 7);
+    sock.push({ t: "cursor", cursor: "pointer" });
+    s.resizeStage(360, 275);
+    expect(sock.sent.at(-1)).toMatchObject({ t: "resize" });
+    await display(sock, 8);
+    expect($(s, "view").style.cursor).toBe("pointer");
+  });
+
   it("shows a press indicator at mousedown, before any frame, until the frame after release", async () => {
     vi.useFakeTimers();
     const s = setup();

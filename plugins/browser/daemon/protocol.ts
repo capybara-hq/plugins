@@ -876,4 +876,11 @@ export type ViewerOut =
    * A viewer `adopt` was refused: `tab_in_use`, the tab's owner is using it right now; `tab_cap`,
    * the viewer's conversation already owns MAX_TABS_PER_CONVERSATION tabs.
    */
-  | { t: "notice"; code: "tab_in_use" | "tab_cap" | "stale_input" };
+  | { t: "notice"; code: "tab_in_use" | "tab_cap" }
+  /** Dispatched means submitted to the browser, even if its completion cannot be observed. */
+  | {
+      t: "input-result";
+      input: ViewerPageInput["t"];
+      kind: ViewerPageInput["kind"];
+      status: "dispatched" | "dropped";
+    };

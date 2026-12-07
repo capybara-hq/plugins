@@ -205,8 +205,9 @@ A real browser in the person's device for agents (browser use spec,
   the person holds control: in the watch state a viewer may only choose its shown tab (`show`, a
   tab of its tree) and move another conversation's tab here (`tab` `adopt`); any other input is
   dropped on arrival. Mouse, key and touch messages carry the displayed frame's sequence and the
-  current control epoch. The viewer discards input for an old attachment or takeover and reports
-  stale input to the panel. A browser operation already dispatched can finish, but follow-up
+  current control epoch. Releases follow their original press, and the daemon releases only keys
+  and buttons it accepted on the current attachment. Input results report local discard or dispatch
+  to the browser. A browser operation already dispatched can finish, but follow-up
   pointer operations and cursor results still need the same control. Keys and buttons the person still holds are released when control
   returns to the agent, another tab is shown, or the viewer ends, each on the tab where it was pressed (a held button after
   moving the pointer outside the viewport, so the release completes no click), so the agent never

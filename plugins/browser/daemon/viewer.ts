@@ -35,6 +35,13 @@ import {
 import type { Clock, DaemonState } from "./state.js";
 import { FramePacer, FrameQuality } from "./viewer-pacing.js";
 
+interface PageInputDispatch {
+  page: Page;
+  epoch: number;
+  current(): boolean;
+  markDispatched(): void;
+}
+
 /**
  * Where a viewer's messages go: JSON messages and binary frames. Both return false while the
  * transport is backed up (the message is still queued, never dropped).
@@ -222,10 +229,10 @@ export class ViewerSession {
         return;
       case "mouse":
         if (m.kind === "move") this.move(m);
-        else this.pageInput(m, (page, current, epoch) => this.mouse(m, page, current, epoch));
+        else this.pageInput(m, (dispatch) => this.mouse(m, dispatch));
         return;
       case "key":
-        this.pageInput(m, (page, current) => this.key(m, page, current));
+        this.pageInput(m, (dispatch) => this.key(m, dispatch));
         return;
       case "nav":
         this.input(async () => {
@@ -265,7 +272,7 @@ export class ViewerSession {
         this.input(() => this.browser.setProfile(m.profile));
         return;
       case "touch":
-        this.pageInput(m, async (page, current) => {
+        this.pageInput(m, async ({ page, current, markDispatched }) => {
           this.concern(this.browser.tabIdOf(page));
           const vp = this.browser.viewportFor(page);
           const points: { id: number; x: number; y: number }[] = [];
@@ -276,7 +283,7 @@ export class ViewerSession {
           }
           const kind = m.kind;
           if (kind !== "start" && kind !== "move" && kind !== "end" && kind !== "cancel") return;
-          await this.browser.touch(page, kind, points, current);
+          await this.browser.touch(page, kind, points, current, markDispatched);
         });
         return;
       case "tab":
@@ -381,15 +388,15 @@ export class ViewerSession {
    * holds control: input from a viewer in the watch state (the agent drives) is dropped, both when
    * it arrives and when its turn comes.
    */
-  private input(fn: () => Promise<void>): void {
+  private input(fn: () => Promise<void>, onDropped?: () => void): void {
     if (this.state.control !== "user") return;
     // a later move starts a new slot: it must not jump ahead of this input
     this.moveSlot = undefined;
     const gen = this.inputGen;
-    const guarded = () =>
-      gen === this.inputGen && !this.closed && this.state.control === "user"
-        ? fn()
-        : Promise.resolve();
+    const guarded = async () => {
+      if (!this.closed && gen === this.inputGen && this.state.control === "user") await fn();
+      else if (!this.closed) onDropped?.();
+    };
     const run = this.inputChain.then(guarded, guarded);
     this.inputChain = run.catch(() => undefined);
   }
@@ -409,36 +416,44 @@ export class ViewerSession {
     return page;
   }
 
+  private inputResult(m: ViewerPageInput, status: "dispatched" | "dropped"): void {
+    if (status === "dispatched" && m.kind === "move") return;
+    this.send({ t: "input-result", input: m.t, kind: m.kind, status });
+  }
+
   private pageInput(
     m: ViewerPageInput & { frameSeq: number; controlEpoch: number },
-    fn: (page: Page, current: () => boolean, epoch: number) => Promise<void>,
+    fn: (dispatch: PageInputDispatch) => Promise<void>,
   ): void {
     if (!this.driving) return;
     const page = this.inputTarget(m.frameSeq);
+    const drop = () => this.inputResult(m, "dropped");
     if (page === undefined || m.controlEpoch !== this.inputGen) {
-      this.send({ t: "notice", code: "stale_input" });
+      drop();
       return;
     }
     const epoch = this.inputGen;
-    let rejected = false;
-    const reject = () => {
-      if (!rejected && this.driving) this.send({ t: "notice", code: "stale_input" });
-      rejected = true;
-    };
-    const current = () => {
-      const matches =
-        this.driving && epoch === this.inputGen && this.inputTarget(m.frameSeq) === page;
-      if (!matches) reject();
-      return matches;
-    };
+    const current = () =>
+      this.driving && epoch === this.inputGen && this.inputTarget(m.frameSeq) === page;
     this.input(async () => {
-      if (!current()) return;
-      try {
-        await fn(page, current, epoch);
-      } catch {
-        reject();
+      if (!current()) {
+        drop();
+        return;
       }
-    });
+      let dispatched = false;
+      try {
+        await fn({
+          page,
+          epoch,
+          current,
+          markDispatched: () => {
+            dispatched = true;
+          },
+        });
+      } finally {
+        this.inputResult(m, dispatched ? "dispatched" : "dropped");
+      }
+    }, drop);
   }
 
   /** A pointer move: coalesced while one waits (the newest position wins), then the cursor. */
@@ -448,7 +463,7 @@ export class ViewerSession {
     if (p === null) return;
     const target = this.inputTarget(m.frameSeq);
     if (target === undefined || m.controlEpoch !== this.inputGen) {
-      this.send({ t: "notice", code: "stale_input" });
+      this.inputResult(m, "dropped");
       return;
     }
     if (this.moveSlot !== undefined && this.inputTarget(this.moveSlot.frameSeq) === target) {
@@ -457,8 +472,9 @@ export class ViewerSession {
       return;
     }
     const slot = { ...p, frameSeq: m.frameSeq };
-    this.pageInput(m, async (page, current, epoch) => {
+    this.pageInput(m, async ({ page, current, epoch, markDispatched }) => {
       if (this.moveSlot === slot) this.moveSlot = undefined;
+      markDispatched();
       await page.mouse.move(slot.x, slot.y);
       if (current()) this.wantCursor(page, slot.x, slot.y, epoch);
     });
@@ -1006,18 +1022,18 @@ export class ViewerSession {
 
   private async mouse(
     m: Extract<ViewerIn, { t: "mouse" }>,
-    page: Page,
-    current: () => boolean,
-    epoch: number,
+    { page, current, epoch, markDispatched }: PageInputDispatch,
   ): Promise<void> {
     const p = point(m, this.viewport);
     if (p === null) return;
-    this.concern(this.browser.tabIdOf(page));
     const { x, y } = p;
     const button = m.button === "right" ? "right" : "left";
+    if (m.kind === "up" && this.heldButtons.get(button) !== page) return;
+    this.concern(this.browser.tabIdOf(page));
     await page.mouse.move(x, y);
     if (!current()) return;
     if (m.kind === "down") {
+      markDispatched();
       await page.mouse.down({ button });
       if (current()) this.heldButtons.set(button, page);
       else {
@@ -1028,8 +1044,10 @@ export class ViewerSession {
     }
     if (m.kind === "up") {
       this.heldButtons.delete(button);
+      markDispatched();
       await page.mouse.up({ button });
     } else if (m.kind === "wheel") {
+      markDispatched();
       await page.mouse.wheel(Number(m.dx) || 0, Number(m.dy) || 0);
     }
     if (current()) this.wantCursor(page, x, y, epoch);
@@ -1037,20 +1055,24 @@ export class ViewerSession {
 
   private async key(
     m: Extract<ViewerIn, { t: "key" }>,
-    page: Page,
-    current: () => boolean,
+    { page, current, markDispatched }: PageInputDispatch,
   ): Promise<void> {
+    if (m.kind === "up" && this.heldKeys.get(m.key) !== page) return;
     this.concern(this.browser.tabIdOf(page));
     if (m.kind === "char") {
       const text = m.text ?? m.key;
-      if (typeof text === "string" && text !== "")
+      if (typeof text === "string" && text !== "") {
+        markDispatched();
         await page.keyboard.insertText(clipCodePoints(text, VIEWER_TEXT_MAX_CHARS));
+      }
     } else if (m.kind === "down") {
+      markDispatched();
       await page.keyboard.down(m.key);
       if (current()) this.heldKeys.set(m.key, page);
       else await page.keyboard.up(m.key);
     } else if (m.kind === "up") {
       this.heldKeys.delete(m.key);
+      markDispatched();
       await page.keyboard.up(m.key);
     }
   }

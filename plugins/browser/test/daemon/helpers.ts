@@ -77,7 +77,18 @@ export async function startTestDaemon(
     browserCloseGraceMs: 60_000,
     ...opts,
   });
-  await daemon.ready;
+  try {
+    await daemon.ready;
+  } catch (error) {
+    try {
+      await daemon.close();
+    } catch (closeError) {
+      throw new AggregateError([error, closeError], "Test daemon startup and cleanup failed");
+    } finally {
+      if (opts.stateDir === undefined) removeDir(stateDir);
+    }
+    throw error;
+  }
   return {
     daemon,
     stateDir,

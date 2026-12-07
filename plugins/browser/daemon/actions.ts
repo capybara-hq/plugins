@@ -2845,6 +2845,7 @@ export class BrowserSession {
     kind: "start" | "move" | "end" | "cancel",
     points: { id: number; x: number; y: number }[],
     current: () => boolean,
+    markDispatched: () => void,
   ): Promise<void> {
     if (this.appliedViewport(page).mobile) {
       const cdp = await this.profileSession(page);
@@ -2857,6 +2858,7 @@ export class BrowserSession {
             : kind === "end"
               ? "touchEnd"
               : "touchCancel";
+      markDispatched();
       await cdp
         .send("Input.dispatchTouchEvent", {
           type,
@@ -2865,6 +2867,9 @@ export class BrowserSession {
         .catch(() => undefined);
       return;
     }
+    if (!current()) return;
+    // Desktop touch events enter the gesture translator even when no click is due yet.
+    markDispatched();
     for (const a of this.touchTranslator.feed(kind, points)) {
       if (!current()) return;
       await this.runTouchAction(page, a, current);
