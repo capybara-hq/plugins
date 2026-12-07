@@ -68,7 +68,7 @@ export async function applyDelayedInc(db: Db, jobId: string, step: number): Prom
  */
 export default defineExtension({
   name: "example-counter",
-  version: "0.1.0-rc.4",
+  version: "0.1.0-rc.5",
   sdk: "^0.1.0-rc.64",
   provides: [
     {

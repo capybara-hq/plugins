@@ -1,5 +1,12 @@
 # @capybara-hq/plugin-bailian
 
+## 0.1.0-rc.20
+
+### Patch Changes
+
+- 99bf4e7: Declare the model metadata caches, delayed jobs, and transactional outbox effects used by these
+  extensions, with English and Chinese purposes for permission review.
+
 ## 0.1.0-rc.19
 
 ### Patch Changes
