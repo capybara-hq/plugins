@@ -63,7 +63,9 @@ describe("todo", () => {
     const registered: { spec: ToolSpec; handler: ToolHandler }[] = [];
     const views: string[] = [];
     todo.setup({
-      db: {},
+      get db() {
+        throw new Error("Database access during setup");
+      },
       tools: {
         register: (spec: ToolSpec, handler: ToolHandler) => registered.push({ spec, handler }),
       },
@@ -222,7 +224,7 @@ describe("todo", () => {
     });
     const db = new Proxy({} as ExtensionContext["db"], { get });
     const invalidate = vi.fn(async () => {});
-    const result = writeHandler(db, { invalidate })(
+    const result = writeHandler(() => db, { invalidate })(
       { todos: [{ content: "x", status: "bogus", activeForm: "y" }] },
       call("c"),
     );
@@ -262,13 +264,27 @@ describe("todo persistence across replicas", () => {
   it("双副本：副本 A 写、副本 B 读一致；B 覆盖写后 A 读到新清单；会话互相隔离", async () => {
     const invalidated: unknown[] = [];
     const ui = { invalidate: async (t: unknown) => void invalidated.push(t) };
-    const writeA = writeHandler(a, ui);
-    const writeB = writeHandler(b, ui);
+    const handlers = new Map<string, ToolHandler>();
+    let invoking = false;
+    await todo.setup({
+      get db() {
+        if (!invoking) throw new Error("Database access outside an invocation");
+        return a;
+      },
+      tools: {
+        register: (spec: ToolSpec, handler: ToolHandler) => handlers.set(spec.name, handler),
+      },
+      ui: { ...ui, view() {} },
+    } as unknown as ExtensionContext);
+    const writeA = handlers.get("write");
+    if (!writeA) throw new Error("The write tool was not registered");
+    const writeB = writeHandler(() => b, ui);
 
     const first = [
       { content: "Plan", status: "in_progress", activeForm: "Planning" },
       { content: "Build", status: "pending", activeForm: "Building" },
     ];
+    invoking = true;
     const r1 = await writeA({ todos: first }, call("conv-1"));
     expect(text(r1)).toBe("Todo list updated (2 items):\n[>] Planning\n[ ] Build");
     // the display summary (never in the model context) and the refreshes after the write
@@ -316,7 +332,7 @@ describe("todo persistence across replicas", () => {
   });
 
   it("refuses to read or overwrite the current list from a sibling org", async () => {
-    const write = writeHandler(a, noUi);
+    const write = writeHandler(() => a, noUi);
     const original = [{ content: "Keep", status: "pending", activeForm: "Keeping" }];
     await write({ todos: original }, call("owned"));
     expect(await readTodos(b, "sibling", "owned")).toEqual([]);
@@ -327,7 +343,7 @@ describe("todo persistence across replicas", () => {
   });
 
   it(`keeps the last ${SNAPSHOTS_PER_CONVERSATION} snapshots per conversation, with the org (final review m4)`, async () => {
-    const write = writeHandler(a, noUi);
+    const write = writeHandler(() => a, noUi);
     const keys: string[] = [];
     for (let i = 0; i < SNAPSHOTS_PER_CONVERSATION + 3; i++) {
       const r = await write(
@@ -362,8 +378,8 @@ describe("todo persistence across replicas", () => {
       { content: `task ${n}`, status: "pending" as const, activeForm: `Doing ${n}` },
     ];
     await Promise.all([
-      writeHandler(a, noUi)({ todos: mk(1) }, call("c")),
-      writeHandler(b, noUi)({ todos: mk(2) }, call("c")),
+      writeHandler(() => a, noUi)({ todos: mk(1) }, call("c")),
+      writeHandler(() => b, noUi)({ todos: mk(2) }, call("c")),
     ]);
     const final = await readTodos(a, "org", "c");
     expect([mk(1), mk(2)]).toContainEqual(final);

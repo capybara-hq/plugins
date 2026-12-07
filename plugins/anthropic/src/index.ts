@@ -416,7 +416,9 @@ export default defineExtension({
     ctx.provide(
       MODEL_PROVIDER_EXTENSION_POINT_V2,
       createAnthropicProvider({
-        kv: ctx.kv,
+        get kv() {
+          return ctx.kv;
+        },
         apiKey: cfg?.apiKey,
         baseUrl: cfg?.baseUrl,
         models: cfg?.models,

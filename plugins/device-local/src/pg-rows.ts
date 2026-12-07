@@ -323,19 +323,22 @@ const lockDevice = (trx: Db, deviceId: string) =>
  * advisory lock on the device (no lock outlives its transaction, nothing is held in memory).
  */
 // biome-ignore lint/suspicious/noExplicitAny: ctx.db is an untyped Kysely switched to the schema
-export function pgRows(db: Kysely<any>): DeviceRows {
+export function pgRows(getDb: () => Kysely<any>): DeviceRows {
   return {
-    read: (deviceId) => readIn(db, deviceId),
+    read: (deviceId) => readIn(getDb(), deviceId),
     change: (deviceId, fn) =>
-      db.transaction().execute(async (trx) => {
-        await lockDevice(trx, deviceId);
-        const state = await readIn(trx, deviceId);
-        const c = fn(state);
-        if (c.connection) await writeConnection(trx, c.connection);
-        if (c.binding) await writeBinding(trx, c.binding);
-        return c.result;
-      }),
+      getDb()
+        .transaction()
+        .execute(async (trx) => {
+          await lockDevice(trx, deviceId);
+          const state = await readIn(trx, deviceId);
+          const c = fn(state);
+          if (c.connection) await writeConnection(trx, c.connection);
+          if (c.binding) await writeBinding(trx, c.binding);
+          return c.result;
+        }),
     async connectionOf(deviceId, orgId) {
+      const db = getDb();
       const r = await db
         .selectFrom("connections")
         .selectAll()
@@ -345,10 +348,12 @@ export function pgRows(db: Kysely<any>): DeviceRows {
       return connectionOf(r);
     },
     forget: (deviceId) =>
-      db.transaction().execute(async (trx) => {
-        await lockDevice(trx, deviceId);
-        await trx.deleteFrom("connections").where("device_id", "=", deviceId).execute();
-        await trx.deleteFrom("bindings").where("device_id", "=", deviceId).execute();
-      }),
+      getDb()
+        .transaction()
+        .execute(async (trx) => {
+          await lockDevice(trx, deviceId);
+          await trx.deleteFrom("connections").where("device_id", "=", deviceId).execute();
+          await trx.deleteFrom("bindings").where("device_id", "=", deviceId).execute();
+        }),
   };
 }

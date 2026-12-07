@@ -56,11 +56,12 @@ const PROJECT_CREATE: ToolSpec = {
 
 /** Registers project_list and project_create. */
 export function registerProjectTools(deps: ToolDeps): void {
-  const { ctx, db } = deps;
+  const { ctx } = deps;
 
   ctx.tools.register(
     PROJECT_LIST,
     guarded(async (input, call) => {
+      const { db } = deps;
       const person = personOf(call);
       let query = db
         .selectFrom("projects as p")
@@ -118,6 +119,7 @@ export function registerProjectTools(deps: ToolDeps): void {
   ctx.tools.register(
     PROJECT_CREATE,
     guarded(async (input, call) => {
+      const { db } = deps;
       const description = optStr(input, "description");
       const project = await writing(deps, call, (actor) =>
         createProject(db, call.orgId, actor, {

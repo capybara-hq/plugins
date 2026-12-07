@@ -70,8 +70,20 @@ export default defineExtension({
   },
   config: { deployment: ApnsDeployment },
   setup(ctx) {
-    const provider = createApnsProvider({ config: ApnsDeployment.parse(ctx.config), kv: ctx.kv });
+    const provider = createApnsProvider({
+      config: ApnsDeployment.parse(ctx.config),
+      get kv() {
+        return ctx.kv;
+      },
+    });
     ctx.provide(PUSH_PROVIDER_EXTENSION_POINT, provider);
-    ctx.setup.check("apns-credentials", apnsCredentialsCheck({ kv: ctx.kv }));
+    ctx.setup.check(
+      "apns-credentials",
+      apnsCredentialsCheck({
+        get kv() {
+          return ctx.kv;
+        },
+      }),
+    );
   },
 });

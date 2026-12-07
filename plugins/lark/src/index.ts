@@ -101,7 +101,9 @@ export default defineExtension({
         apiUrl,
         fetch: ctx.net.fetch,
         log: ctx.log,
-        kv: ctx.kv,
+        get kv() {
+          return ctx.kv;
+        },
         ...(loginApp && { loginApp }),
       }),
     );

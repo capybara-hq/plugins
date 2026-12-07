@@ -281,7 +281,10 @@ export function tasksCardView(todos: Todo[]): UiView {
  * The `plugin__todo__write` handler: after writing it refreshes every place showing the list (a
  * failed refresh does not affect the result); the result carries an inline card (`card`, UI only).
  */
-export function writeHandler(db: Db, ui: Pick<ExtensionContext["ui"], "invalidate">): ToolHandler {
+export function writeHandler(
+  getDb: () => Db,
+  ui: Pick<ExtensionContext["ui"], "invalidate">,
+): ToolHandler {
   return async (input, ctx) => {
     const parsed = WriteInput.safeParse(input);
     if (!parsed.success) {
@@ -291,6 +294,7 @@ export function writeHandler(db: Db, ui: Pick<ExtensionContext["ui"], "invalidat
       );
     }
     const todos = parsed.data.todos;
+    const db = getDb();
     await writeTodos(db, ctx.orgId, ctx.conversationId, todos);
     const snapshot = await writeSnapshot(db, ctx.orgId, ctx.conversationId, todos);
     for (const contribution of TASKS_ALL) {
@@ -410,7 +414,7 @@ export default defineExtension({
   setup(ctx) {
     ctx.tools.register(
       SPEC,
-      writeHandler(ctx.db, { invalidate: (target) => ctx.ui.invalidate(target) }),
+      writeHandler(() => ctx.db, { invalidate: (target) => ctx.ui.invalidate(target) }),
     );
     const todosOf = (orgId: string | undefined, conversationId: string | undefined) =>
       orgId === undefined || conversationId === undefined

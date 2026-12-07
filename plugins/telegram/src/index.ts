@@ -55,7 +55,14 @@ export default defineExtension({
     const { apiUrl } = TelegramDeployment.parse(ctx.config ?? {});
     ctx.provide(
       CHANNEL_EXTENSION_POINT,
-      createTelegramChannel({ apiUrl, log: ctx.log, kv: ctx.kv, fetch: ctx.net.fetch }),
+      createTelegramChannel({
+        apiUrl,
+        log: ctx.log,
+        get kv() {
+          return ctx.kv;
+        },
+        fetch: ctx.net.fetch,
+      }),
     );
   },
 });

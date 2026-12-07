@@ -344,7 +344,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
     );
 
   it("keeps the conditional binding writes, the owner report rule and the org binding", async () => {
-    const store = storeOver(pgRows(raw.withSchema("plugin_device_local")));
+    const store = storeOver(pgRows(() => raw.withSchema("plugin_device_local")));
     expect(await store.binding("pg-dev")).toBeNull();
     await seedConnection("pg-dev");
     // only one of two creates racing from the same previous generation commits
@@ -458,8 +458,8 @@ describe("the PG store (the plugin's migrated schema)", () => {
   });
 
   it("fences admissions in another PG-backed provider and keeps the fence through rebind", async () => {
-    const first = storeOver(pgRows(raw.withSchema("plugin_device_local")));
-    const second = storeOver(pgRows(raw.withSchema("plugin_device_local")));
+    const first = storeOver(pgRows(() => raw.withSchema("plugin_device_local")));
+    const second = storeOver(pgRows(() => raw.withSchema("plugin_device_local")));
     const row = { ...binding("300", null), deviceId: "pg-reach", instanceId: "pg-reach" };
     const h = { id: row.deviceId, generation: row.generation };
     const via = { machineId: "reach-machine", connectionId: "first" };
@@ -601,7 +601,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
   });
 
   it("stores the generation's limits and fence token, refusing a stale update atomically", async () => {
-    const store = storeOver(pgRows(raw.withSchema("plugin_device_local")));
+    const store = storeOver(pgRows(() => raw.withSchema("plugin_device_local")));
     await seedConnection("pg-dev");
     const wider = {
       ...LIMITS,
@@ -710,7 +710,7 @@ it("requires an org on every connection and refuses sibling-org reads and writes
           set_config('capybara.org_id', 'org-a', false)`.execute(conn);
         const db = conn.withSchema("plugin_device_local");
         try {
-          return await run(storeOver(pgRows(db)), db);
+          return await run(storeOver(pgRows(() => db)), db);
         } finally {
           await sql`RESET capybara.rls; RESET capybara.scope; RESET capybara.org_id`.execute(conn);
         }
@@ -761,7 +761,7 @@ it("requires an org on every connection and refuses sibling-org reads and writes
     expect(await inScope("org", "org-a", connection)).toEqual([{ org_id: "org-a" }]);
     expect(await inScope("org", "org-a", binding)).toEqual([{ org_id: "org-a" }]);
     await inScope("org", "org-b", async (db) => {
-      expect(await pgRows(db).connectionOf(device, "org-b")).toBeNull();
+      expect(await pgRows(() => db).connectionOf(device, "org-b")).toBeNull();
       const update = await sql`UPDATE plugin_device_local.connections SET org_id = 'org-b'
         WHERE device_id = ${device}`.execute(db);
       expect(update.numAffectedRows).toBe(0n);

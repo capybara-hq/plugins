@@ -239,7 +239,7 @@ export interface ApnsProviderOptions {
  * kernel's queue retries); a token never appears in a result message or an error.
  */
 export function createApnsProvider(opts: ApnsProviderOptions): PushProvider {
-  const { config, kv } = opts;
+  const { config } = opts;
   const net = opts.net ?? APPLE_NET;
   const now = opts.now ?? Date.now;
   const envOf = new Map<string, ApnsEnvironment>();
@@ -257,6 +257,7 @@ export function createApnsProvider(opts: ApnsProviderOptions): PushProvider {
       });
       if (signal.aborted) return registrations.map((r) => transient(r, "aborted"));
 
+      const kv = opts.kv;
       const nowMs = now();
       let jwt: string;
       try {

@@ -73,7 +73,14 @@ export function fcmExtension(endpoints: FcmEndpoints = FCM_ENDPOINTS) {
       const config = FcmDeployment.parse(ctx.config);
       ctx.provide(
         PUSH_PROVIDER_EXTENSION_POINT,
-        makeFcmProvider({ config, kv: ctx.kv, endpoints, fetch: ctx.net.fetch }),
+        makeFcmProvider({
+          config,
+          get kv() {
+            return ctx.kv;
+          },
+          endpoints,
+          fetch: ctx.net.fetch,
+        }),
       );
       ctx.setup.check("fcm-credentials", credentialsCheck(ctx.net.fetch, endpoints));
     },
