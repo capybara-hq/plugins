@@ -1,3 +1,4 @@
+import { PRIVATE_ENDPOINT_ALIAS_RE } from "@capybara-hq/plugin-sdk";
 import { describe, expect, it } from "vitest";
 import type { z } from "zod";
 import plugin from "../src/index.js";
@@ -22,5 +23,17 @@ describe("deployment config", () => {
     const r = schema.safeParse({ apiKey: "sk-test" });
     expect(r.success).toBe(true);
     expect(r.data).toMatchObject({ apiKey: "sk-test", region: "cn-beijing" });
+  });
+});
+
+describe("private endpoint aliases", () => {
+  it("declares separate data-plane and control-plane aliases with bilingual purposes", () => {
+    const endpoints = plugin.permissions?.net?.privateEndpoints ?? [];
+    expect(endpoints.map((e) => e.alias)).toEqual(["llm-gateway", "llm-gateway-control"]);
+    for (const entry of endpoints) {
+      expect(entry.alias).toMatch(PRIVATE_ENDPOINT_ALIAS_RE);
+      expect(entry.purpose?.zh?.trim().length).toBeGreaterThan(0);
+      expect(entry.purpose?.en?.trim().length).toBeGreaterThan(0);
+    }
   });
 });
