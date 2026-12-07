@@ -2846,7 +2846,7 @@ export class BrowserSession {
     points: { id: number; x: number; y: number }[],
     current: () => boolean,
     markDispatched: () => void,
-  ): Promise<void> {
+  ): Promise<"local" | undefined> {
     if (this.appliedViewport(page).mobile) {
       const cdp = await this.profileSession(page);
       if (cdp === undefined || !current()) return;
@@ -2868,20 +2868,29 @@ export class BrowserSession {
       return;
     }
     if (!current()) return;
-    // Desktop touch events enter the gesture translator even when no click is due yet.
-    markDispatched();
-    for (const a of this.touchTranslator.feed(kind, points)) {
+    const actions = this.touchTranslator.feed(kind, points);
+    if (actions.length === 0) return "local";
+    for (const action of actions) {
       if (!current()) return;
-      await this.runTouchAction(page, a, current);
+      await this.runTouchAction(page, action, current, markDispatched);
     }
   }
 
-  private async runTouchAction(page: Page, a: TouchAction, current: () => boolean): Promise<void> {
+  private async runTouchAction(
+    page: Page,
+    action: TouchAction,
+    current: () => boolean,
+    markDispatched: () => void,
+  ): Promise<void> {
     try {
-      if (a.kind === "click") await page.mouse.click(a.x, a.y);
-      else {
-        await page.mouse.move(a.x, a.y);
-        if (current()) await page.mouse.wheel(a.dx, a.dy);
+      if (action.kind === "click") {
+        markDispatched();
+        await page.mouse.click(action.x, action.y);
+      } else {
+        await page.mouse.move(action.x, action.y);
+        if (!current()) return;
+        markDispatched();
+        await page.mouse.wheel(action.dx, action.dy);
       }
     } catch {
       // the page closed or moved on under the finger

@@ -474,6 +474,33 @@ describe("panel", () => {
     expect(moves()).toHaveLength(2);
   });
 
+  it("keeps continuous input quiet after a dispatched click and names dropped discrete events", async () => {
+    const s = setup();
+    const sock = await live(s, state({ control: "user" }));
+    const notice = $(s, "notice");
+    sock.push({ t: "input-result", input: "mouse", kind: "up", status: "dispatched" });
+    sock.push({ t: "input-result", input: "mouse", kind: "move", status: "dropped" });
+    for (const kind of ["start", "move", "end", "cancel"] as const)
+      sock.push({ t: "input-result", input: "touch", kind, status: "dropped" });
+    expect(notice.hidden).toBe(true);
+
+    const cases = [
+      ["mouse", "down", "The mouse press was not sent."],
+      ["mouse", "up", "The mouse release was not sent."],
+      ["mouse", "wheel", "The scroll was not sent."],
+      ["key", "down", "The key press was not sent."],
+      ["key", "up", "The key release was not sent."],
+      ["key", "char", "The text was not sent."],
+    ] as const;
+    for (const [input, kind, message] of cases) {
+      sock.push({ t: "input-result", input, kind, status: "dropped" });
+      expect(notice.hidden).toBe(false);
+      expect(notice.textContent).toBe(message);
+    }
+    sock.push({ t: "input-result", input: "mouse", kind: "move", status: "dropped" });
+    expect(notice.textContent).toBe("The text was not sent.");
+  });
+
   it("shows the page's cursor on the picture while driving, and the default after hand back", async () => {
     const s = setup();
     const sock = await live(s, state({ control: "user" }));

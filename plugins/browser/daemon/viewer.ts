@@ -40,6 +40,7 @@ interface PageInputDispatch {
   epoch: number;
   current(): boolean;
   markDispatched(): void;
+  markLocal(): void;
 }
 
 /**
@@ -272,7 +273,7 @@ export class ViewerSession {
         this.input(() => this.browser.setProfile(m.profile));
         return;
       case "touch":
-        this.pageInput(m, async ({ page, current, markDispatched }) => {
+        this.pageInput(m, async ({ page, current, markDispatched, markLocal }) => {
           this.concern(this.browser.tabIdOf(page));
           const vp = this.browser.viewportFor(page);
           const points: { id: number; x: number; y: number }[] = [];
@@ -283,7 +284,8 @@ export class ViewerSession {
           }
           const kind = m.kind;
           if (kind !== "start" && kind !== "move" && kind !== "end" && kind !== "cancel") return;
-          await this.browser.touch(page, kind, points, current, markDispatched);
+          const result = await this.browser.touch(page, kind, points, current, markDispatched);
+          if (result === "local") markLocal();
         });
         return;
       case "tab":
@@ -417,7 +419,7 @@ export class ViewerSession {
   }
 
   private inputResult(m: ViewerPageInput, status: "dispatched" | "dropped"): void {
-    if (status === "dispatched" && m.kind === "move") return;
+    if (status === "dispatched" && m.t === "mouse" && m.kind === "move") return;
     this.send({ t: "input-result", input: m.t, kind: m.kind, status });
   }
 
@@ -425,10 +427,9 @@ export class ViewerSession {
     m: ViewerPageInput & { frameSeq: number; controlEpoch: number },
     fn: (dispatch: PageInputDispatch) => Promise<void>,
   ): void {
-    if (!this.driving) return;
     const page = this.inputTarget(m.frameSeq);
     const drop = () => this.inputResult(m, "dropped");
-    if (page === undefined || m.controlEpoch !== this.inputGen) {
+    if (!this.driving || page === undefined || m.controlEpoch !== this.inputGen) {
       drop();
       return;
     }
@@ -441,6 +442,7 @@ export class ViewerSession {
         return;
       }
       let dispatched = false;
+      let local = false;
       try {
         await fn({
           page,
@@ -449,23 +451,25 @@ export class ViewerSession {
           markDispatched: () => {
             dispatched = true;
           },
+          markLocal: () => {
+            local = true;
+          },
         });
       } finally {
-        this.inputResult(m, dispatched ? "dispatched" : "dropped");
+        if (!local) this.inputResult(m, dispatched ? "dispatched" : "dropped");
       }
     }, drop);
   }
 
   /** A pointer move: coalesced while one waits (the newest position wins), then the cursor. */
   private move(m: Extract<ViewerIn, { t: "mouse" }>): void {
-    if (!this.driving) return;
-    const p = point(m, this.viewport);
-    if (p === null) return;
     const target = this.inputTarget(m.frameSeq);
-    if (target === undefined || m.controlEpoch !== this.inputGen) {
+    if (!this.driving || target === undefined || m.controlEpoch !== this.inputGen) {
       this.inputResult(m, "dropped");
       return;
     }
+    const p = point(m, this.viewport);
+    if (p === null) return;
     if (this.moveSlot !== undefined && this.inputTarget(this.moveSlot.frameSeq) === target) {
       this.moveSlot.x = p.x;
       this.moveSlot.y = p.y;

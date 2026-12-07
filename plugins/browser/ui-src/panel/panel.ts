@@ -25,6 +25,7 @@ import type {
   ViewerIn,
   ViewerOtherTab,
   ViewerOut,
+  ViewerPageInput,
   ViewerTab,
   ViewerViewport,
 } from "../../daemon/protocol.js";
@@ -264,7 +265,7 @@ export function mountPanel(opts: PanelOptions): void {
     send(message, frameSeq = displayedFrame) {
       if (frameSeq !== undefined && lastState !== null)
         send({ ...message, frameSeq, controlEpoch: lastState.controlEpoch });
-      else if (message.t !== "mouse" || message.kind !== "move") notice("staleInput", "");
+      else showDroppedInput(message.t, message.kind);
     },
     frameSeq: () => displayedFrame,
     interactive: () => interactive(),
@@ -973,6 +974,19 @@ export function mountPanel(opts: PanelOptions): void {
     }, STRIP_MS);
   }
 
+  function showDroppedInput(input: ViewerPageInput["t"], kind: ViewerPageInput["kind"]): void {
+    if (input === "mouse") {
+      if (kind === "down") notice("droppedMousePress", "");
+      if (kind === "up") notice("droppedMouseRelease", "");
+      if (kind === "wheel") notice("droppedScroll", "");
+    }
+    if (input === "key") {
+      if (kind === "down") notice("droppedKeyPress", "");
+      if (kind === "up") notice("droppedKeyRelease", "");
+      if (kind === "char") notice("droppedText", "");
+    }
+  }
+
   /** The kernel's refusal message from an error body, if any. */
   async function refusalOf(res: Response): Promise<string> {
     const body = (await res.json().catch(() => ({}))) as { error?: { message?: unknown } };
@@ -1209,7 +1223,7 @@ export function mountPanel(opts: PanelOptions): void {
         else if (msg.code === "tab_cap") notice("tabCap", "");
         break;
       case "input-result":
-        if (msg.status === "dropped") notice("staleInput", "");
+        if (msg.status === "dropped") showDroppedInput(msg.input, msg.kind);
         break;
     }
   }

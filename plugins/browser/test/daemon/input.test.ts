@@ -236,6 +236,32 @@ describe("browser daemon viewer input", () => {
     await v.close();
   });
 
+  it("reports old takeover events received after handback as dropped", async () => {
+    const v = await viewerOn("/input");
+    const frame = await v.next(isFrame);
+    await takeOver(v);
+    const old = await v.next((m) => isState(m) && m.control === "user");
+    if (!isState(old)) throw new Error("Missing takeover state");
+    const back = v.after((m) => isState(m) && m.control === "agent");
+    v.send({ t: "handback" });
+    await back;
+
+    const start = v.messages.length;
+    const target = { frameSeq: frame.seq, controlEpoch: old.controlEpoch };
+    v.send({ t: "mouse", kind: "move", x: 25, y: 25, ...target });
+    v.send({ t: "mouse", kind: "down", x: 100, y: 40, ...target });
+    v.send({ t: "key", kind: "down", key: "j", ...target });
+    // A takeover on the same stream is an ordering barrier for the three received messages.
+    await takeOver(v);
+    expect(v.messages.slice(start).filter((m) => m.t === "input-result")).toEqual([
+      { t: "input-result", input: "mouse", kind: "move", status: "dropped" },
+      { t: "input-result", input: "mouse", kind: "down", status: "dropped" },
+      { t: "input-result", input: "key", kind: "down", status: "dropped" },
+    ]);
+    expect(v.messages.some((m) => isState(m) && /#(?:j|held)$/.test(activeUrl(m)))).toBe(false);
+    await v.close();
+  });
+
   it("drops input still queued when control returns to the agent", async () => {
     const v = await viewerOn("/input");
     await takeOver(v);
