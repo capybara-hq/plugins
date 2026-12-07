@@ -290,6 +290,13 @@ export default defineExtension({
             en: "Reach the model API through the operator's llm-gateway alias when the platform points its base URL at a private gateway.",
           },
         },
+        {
+          alias: "llm-gateway-control",
+          purpose: {
+            zh: "在平台把管理接口地址配置为内网网关时，经运维方配置的 llm-gateway-control 端点别名访问火山方舟控制面以列出推理接入点。",
+            en: "Reach the Ark control plane through the operator's llm-gateway-control alias when the platform points its control plane URL at a private gateway to list inference endpoints.",
+          },
+        },
       ],
     },
     network: [
