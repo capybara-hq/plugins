@@ -9,7 +9,7 @@ import { seedProject } from "./seed.js";
 import { statusesForType } from "./workflow.js";
 
 /** A project key: an upper-case letter, then 1 to 9 upper-case letters or digits (items are `<KEY>-<n>`). */
-const PROJECT_KEY = /^[A-Z][A-Z0-9]{1,9}$/;
+export const PROJECT_KEY = /^[A-Z][A-Z0-9]{1,9}$/;
 
 function isUniqueViolation(error: unknown): boolean {
   return (
