@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { sql, type Updateable } from "kysely";
 import { stageEvent } from "../events/effects.js";
-import { type CollabDb, mutate } from "../store/db.js";
+import { type CollabDb, effectsOf, mutate } from "../store/db.js";
 import type {
   Actor,
   Artifact,
@@ -25,7 +25,11 @@ import {
 import {
   cancelQuestionsOfClosedItem,
   cancelStaleGates,
+  cancelWithReport,
   type DecisionHooks,
+  GATE_APPROVE,
+  GATE_REJECT,
+  gateAssignmentMatches,
   gateConfirmers,
   readdressOpen,
   recipientsOf,
@@ -190,6 +194,8 @@ async function checkParent(
 export interface MoveOptions {
   /** Drops a default agent the member may not use (see {@link AgentAllowed}). */
   agentAllowed?: AgentAllowed;
+  /** Checks the resolved default before applying it in this mutation. */
+  checkDefaultAssignment?: (target: DefaultAssignee | null, status: Status, item?: Item) => void;
   /**
    * The jobs owed for decisions the write opens (a gate request), re-addresses (a reassignment
    * changed the confirmer) or cancels (a move made a gate stale). Required whenever that happens:
@@ -270,6 +276,7 @@ export async function createItem(
     } else {
       // Entering the first status applies its default assignment, like any later status.
       assignee = await resolveDefaultAssignment(tx, orgId, project.id, status, opts.agentAllowed);
+      if (assignee) opts.checkDefaultAssignment?.(assignee, status);
     }
 
     // The row lock on the project serializes concurrent creates: each gets its own number.
@@ -425,9 +432,11 @@ async function moveItem(
   if (isClosed(to.category) && !isClosed(fromCategory)) set.closed_at = new Date();
   if (!isClosed(to.category)) set.closed_at = null;
   const handoff = await resolveDefaultAssignment(tx, orgId, project.id, to, opts.agentAllowed);
-  if (handoff && assignmentDiffers(item, handoff)) {
-    set.responsible_account_id = handoff.accountId;
-    set.executing_agent_id = handoff.agentId;
+  const assignment = handoff && assignmentDiffers(item, handoff) ? handoff : null;
+  opts.checkDefaultAssignment?.(assignment, to, item);
+  if (assignment) {
+    set.responsible_account_id = assignment.accountId;
+    set.executing_agent_id = assignment.agentId;
   }
   const after = await writeItem(tx, orgId, item, set);
   if (!handoff) await noteUnresolvedHandoff(tx, orgId, item.id, actor, to);
@@ -603,8 +612,30 @@ async function requestGate(
     .where("gate_target", "=", to.key)
     .where("gate_from", "=", item.status_key)
     .executeTakeFirst();
-  if (open) return open;
+  const target = await resolveDefaultAssignment(tx, orgId, project.id, to, opts.agentAllowed);
+  const assignment =
+    target && assignmentDiffers(item, target)
+      ? { accountId: target.accountId, agentId: target.agentId }
+      : null;
+  if (open && gateAssignmentMatches(open, assignment)) return open;
   const after = await writeItem(tx, orgId, item, {});
+  if (open) {
+    await cancelWithReport(tx, orgId, actor, open, after, "assignment_changed", opts.decisions);
+  }
+  let handoff = "";
+  if (assignment) {
+    const { ctx } = effectsOf(tx);
+    const person = await ctx.people
+      .get({ orgId, accountIds: [assignment.accountId] })
+      .then((people) => people[0]?.name)
+      .catch(() => undefined);
+    const member = person
+      ? `${person.slice(0, 100)} (${assignment.accountId})`
+      : assignment.accountId;
+    handoff = assignment.agentId
+      ? ` This assigns the item to ${member} with agent ${assignment.agentId}.`
+      : ` This assigns the item to ${member} without an agent.`;
+  }
   const key = `${project.key}-${item.number}`;
   const id = randomUUID();
   const decision = await tx
@@ -620,10 +651,10 @@ async function requestGate(
         addressee: addressing.addressee,
         answerers: addressing.confirmers,
       }),
-      question: `Move ${key} "${item.title}" to "${to.name_en}"?`,
+      question: `Move ${key} "${item.title}" to "${to.name_en}"?${handoff}`,
       options: JSON.stringify([
-        { id: "approve", label: "Approve" },
-        { id: "reject", label: "Reject" },
+        { id: GATE_APPROVE, label: "Approve", assignment },
+        { id: GATE_REJECT, label: "Reject" },
       ]),
       blocking: true,
       gate_target: to.key,

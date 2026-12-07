@@ -44,6 +44,8 @@ async function functionGate(org: string, key: string, fake: ReturnType<typeof pa
       {
         type: "requirement",
         key: "ready",
+        // Keep the assignment fixed while changing who may confirm the gate.
+        defaultAssignment: { accountId: ENGINEER.accountId, agentId: "agent-eng" },
         gate: { confirmer: "function", functionLabel: "engineering" },
       },
     ],

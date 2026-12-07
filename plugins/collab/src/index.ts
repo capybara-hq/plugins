@@ -22,7 +22,7 @@ import { registerUiActions } from "./ui/actions.js";
 export default defineExtension({
   name: "collab",
   version: "0.1.0-rc.16",
-  sdk: "^0.1.0-rc.101",
+  sdk: "^0.1.0-rc.108",
   provides: [
     {
       value: TRIGGER_SOURCE_EXTENSION_POINT,
@@ -111,6 +111,64 @@ export default defineExtension({
         purpose: {
           zh: "允许智能体在事项推进受阻时发起人工决策请求并查询决策记录",
           en: "Lets agents request human decisions on blocked items and list existing decisions",
+        },
+      },
+    ],
+    silentTools: [
+      {
+        covers: ["project_list", "item_search", "item_get", "decision_list"],
+        purpose: {
+          zh: "查询成员有权访问的项目、事项和决议，便于智能体定位工作并查看进展，无需打断用户。",
+          en: "Read accessible projects, work items, and decisions so the agent can find work and check its state without interrupting the person.",
+        },
+      },
+      {
+        value: "item_create",
+        purpose: {
+          zh: "在成员可写的项目中创建事项。初始状态可能按规则指派，指派给其他成员前会请求确认。",
+          en: "Create work items in writable projects. The initial status may assign the item by default, with confirmation before assigning it to another member.",
+        },
+      },
+      {
+        value: "item_update",
+        purpose: {
+          zh: "在成员可写的项目中更新事项详情，让智能体在执行工作时同步维护进度。",
+          en: "Update work item details in writable projects so the agent can record progress as work proceeds.",
+        },
+      },
+      {
+        value: "item_transition",
+        purpose: {
+          zh: "推进事项并应用目标状态的默认指派。直接流转涉及指派给其他成员时会请求确认；设有审批关卡时由项目指定人员确认流转及将要生效的指派。",
+          en: "Advance work and apply the destination status's default assignment. Direct moves that assign another member ask for confirmation. Gated moves ask the designated confirmer to approve the move and any resulting assignment.",
+        },
+      },
+      {
+        value: "item_assign",
+        purpose: {
+          zh: "直接将事项指派给用户本人；指派给其他成员时会请求确认。",
+          en: "Assign work to the person directly. Assignments to other members ask for confirmation.",
+        },
+      },
+      {
+        covers: ["item_comment", "item_link", "artifact_attach"],
+        purpose: {
+          zh: "在有权访问的事项中记录进展、关联关系和产出物链接，方便项目成员跟踪工作。",
+          en: "Record progress, relationships, and artifact links on accessible items so project members can follow ongoing work.",
+        },
+      },
+      {
+        value: "watch_item",
+        purpose: {
+          zh: "更新当前成员自己的事项订阅，无需更改其他人的通知设置。",
+          en: "Update the current person's own item subscription without changing anyone else's notifications.",
+        },
+      },
+      {
+        value: "decision_ask",
+        purpose: {
+          zh: "向符合条件的项目成员发送需要阻塞或不阻塞事项进展的决策请求，并在其收件箱中通知他们。",
+          en: "Send blocking or nonblocking decision requests to eligible project members and notify them in their inboxes.",
         },
       },
     ],

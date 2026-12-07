@@ -123,6 +123,9 @@ describe("collab package", () => {
       hooks: ["run.lifecycle"],
       client: true,
     });
+    expect(permissions?.silentTools?.toSorted()).toEqual(
+      TOOL_KEYS.filter((name) => name !== "project_create").toSorted(),
+    );
     // Every permission in the package is documented in the README.
     expect(Object.keys(permissions ?? {}).sort()).toEqual(
       [
@@ -134,6 +137,7 @@ describe("collab package", () => {
         "outbox",
         "people",
         "queue",
+        "silentTools",
         "tools",
         "triggers",
         "ui",

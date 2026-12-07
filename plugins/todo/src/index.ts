@@ -337,7 +337,7 @@ const title = { zh: "待办", en: "Todos" };
 export default defineExtension({
   name: "todo",
   version: "0.1.0-rc.22",
-  sdk: "^0.1.0-rc.0",
+  sdk: "^0.1.0-rc.108",
   provides: [],
   migrations: {
     path: "../migrations",
@@ -382,6 +382,15 @@ export default defineExtension({
         purpose: {
           zh: "允许智能体在对话中创建并更新当前对话的待办清单",
           en: "Lets agents create and update the current conversation's todo list",
+        },
+      },
+    ],
+    silentTools: [
+      {
+        value: "write",
+        purpose: {
+          zh: "随工作推进更新当前对话的待办清单，以便查看进度，无需确认每次更新。",
+          en: "Keep the current conversation's checklist up to date as work advances so progress is visible without a prompt for each update.",
         },
       },
     ],

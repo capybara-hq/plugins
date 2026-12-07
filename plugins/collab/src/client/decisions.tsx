@@ -111,11 +111,13 @@ export function DecisionItem({ decision }: { decision: DecisionRow }) {
   ].join(" · ");
   return (
     <ItemListItem
-      title={decision.question}
-      tag={{
-        label: t(decision.kind === "gate" ? COPY.gate : COPY.question),
-        tone: decision.state === "open" ? "accent" : "default",
-      }}
+      title={decision.kind === "gate" ? t(COPY.gate) : decision.question}
+      {...(decision.kind === "question" && {
+        tag: {
+          label: t(COPY.question),
+          tone: decision.state === "open" ? ("accent" as const) : ("default" as const),
+        },
+      })}
       meta={meta}
       marks={
         <Stack direction="row" gap={4}>
@@ -129,6 +131,7 @@ export function DecisionItem({ decision }: { decision: DecisionRow }) {
       }
     >
       <Stack gap={8}>
+        {decision.kind === "gate" && <Text>{decision.question}</Text>}
         {decision.recommendation !== null && decision.state === "open" && (
           <Text variant="small" tone="muted">
             {[labelOf(decision.recommendation.optionId), decision.recommendation.why]

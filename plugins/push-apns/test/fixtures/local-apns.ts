@@ -1,4 +1,8 @@
-import { defineExtension, PUSH_PROVIDER_EXTENSION_POINT } from "@capybara-hq/plugin-sdk";
+import {
+  defineExtension,
+  extensionDefinitionOf,
+  PUSH_PROVIDER_EXTENSION_POINT,
+} from "@capybara-hq/plugin-sdk";
 import { apnsCredentialsCheck } from "../../src/check.js";
 import { ApnsDeployment } from "../../src/config.js";
 import real from "../../src/index.js";
@@ -12,7 +16,8 @@ import { FAKE_APNS_CA } from "../fake-apns.js";
  * published extension has no such switch.
  */
 export default defineExtension({
-  ...real,
+  // Keep the declared purposes when overriding setup on the normalized manifest.
+  ...extensionDefinitionOf(real),
   setup(ctx) {
     const origin = process.env.CAPYBARA_PUSH_APNS_FAKE_ORIGIN;
     if (!origin) throw new Error("CAPYBARA_PUSH_APNS_FAKE_ORIGIN is not set");

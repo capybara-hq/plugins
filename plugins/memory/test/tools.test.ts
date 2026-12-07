@@ -87,6 +87,7 @@ describe("memory tools", { timeout: 60_000 }, () => {
   it("registers view, search, write, edit and delete for web and DM conversations only", () => {
     const { registered } = tools();
     expect([...registered.keys()].sort()).toEqual(["delete", "edit", "search", "view", "write"]);
+    expect(registered.get("delete")?.spec.defaultPolicy).toBe("ask");
     for (const { spec } of registered.values()) {
       expect(spec.sources).toEqual(["web", "channel_dm"]);
       expect(spec.description.length).toBeGreaterThan(20);

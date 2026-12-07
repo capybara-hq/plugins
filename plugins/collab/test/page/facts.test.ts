@@ -111,6 +111,7 @@ describe("page data of the redesigned screens", () => {
       .where("id", "=", archived.id)
       .execute();
 
+    fake.agentReads.length = 0;
     const list = await fake.query<ProjectsListResult>(org, OWNER.accountId, "projects.list");
     expect(list.projects.map((p) => [p.key, p.archived])).toEqual([
       ["FAC", false],

@@ -1,8 +1,19 @@
 import { stageEvent } from "../events/effects.js";
 import type { CollabDb } from "../store/db.js";
 import type { Actor, Decision, Item, Project } from "../store/types.js";
+import type { Assignee } from "./assignment.js";
 import { addActivity, isAgent, loadProject } from "./internal.js";
 import { type GateRule, gateOf, statusesForType } from "./workflow.js";
+
+export const GATE_APPROVE = "approve";
+export const GATE_REJECT = "reject";
+
+/** Legacy gates without a saved assignment authorize only moves that leave the assignment alone. */
+export function gateAssignmentMatches(decision: Decision, target: Assignee | null): boolean {
+  const options = decision.options as { id: string; assignment?: Assignee | null }[];
+  const reviewed = options.find((option) => option.id === GATE_APPROVE)?.assignment;
+  return reviewed?.accountId === target?.accountId && reviewed?.agentId === target?.agentId;
+}
 
 /** Decision side effects staged in the same transaction as their state changes. */
 export interface DecisionHooks {
@@ -355,7 +366,7 @@ export async function reportToAsker(
 }
 
 /** Why an open decision was canceled without an answer (besides a gate the item moved past). */
-export type CancelReason = "disallowed" | "archived" | "closed";
+export type CancelReason = "disallowed" | "assignment_changed" | "archived" | "closed";
 
 /** What the asker is told when their decision is canceled. */
 async function cancelText(
@@ -367,21 +378,20 @@ async function cancelText(
 ): Promise<string> {
   const project = await loadProject(tx, orgId, item.project_id);
   const key = `${project.key}-${item.number}`;
-  const why =
-    reason === "archived"
-      ? "the project was archived and is read-only."
-      : reason === "closed"
-        ? `${key} was closed.`
-        : "the workflow no longer allows that move.";
+  const why = {
+    archived: "the project was archived and is read-only.",
+    closed: `${key} was closed.`,
+    disallowed:
+      "the workflow no longer allows that move. Pick one of the statuses item_get lists as allowed.",
+    assignment_changed: "the default assignment changed. Request a new confirmation.",
+  }[reason];
   if (decision.kind !== "gate") {
     return `Question: "${decision.question}" was canceled: ${why}`;
   }
   const statuses = await statusesForType(tx, orgId, item.project_id, item.type);
   const target = statuses.find((s) => s.key === decision.gate_target);
   const name = target ? target.name_en : (decision.gate_target ?? "?");
-  return `The confirmation request to move ${key} to "${name}" was canceled: ${why}${
-    reason === "disallowed" ? " Pick one of the statuses item_get lists as allowed." : ""
-  }`;
+  return `The confirmation request to move ${key} to "${name}" was canceled: ${why}`;
 }
 
 /**

@@ -83,7 +83,7 @@ const TABS: ToolSpec = {
     additionalProperties: false,
   },
   keyArgs: ["action", "tabId", "url"],
-  defaultPolicy: "allow",
+  defaultPolicy: "ask",
   // any tool may start the device first (see TOOL_TIMEOUT_MS)
   timeoutMs: TOOL_TIMEOUT_MS,
 };

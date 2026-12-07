@@ -6,6 +6,7 @@ export type CollabErrorCode =
   | "version_conflict"
   | "invalid_transition"
   | "gated"
+  | "assignment_changed"
   | "invalid_assignee"
   | "no_longer_assigned"
   | "archived"

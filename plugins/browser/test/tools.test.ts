@@ -187,15 +187,15 @@ const textOf = (r: ToolResult | InputRequired): string =>
 
 const POLICIES: Record<string, "allow" | "ask"> = {
   browser_navigate: "allow",
-  browser_tabs: "allow",
+  browser_tabs: "ask",
   browser_snapshot: "allow",
   browser_console: "allow",
   browser_network: "allow",
   browser_pdf: "allow",
   browser_viewport: "allow",
-  browser_permissions: "allow",
-  browser_evaluate: "allow",
-  browser_storage: "allow",
+  browser_permissions: "ask",
+  browser_evaluate: "ask",
+  browser_storage: "ask",
   browser_drag: "ask",
   browser_drag_at: "ask",
   browser_fill_form: "ask",
@@ -906,7 +906,7 @@ describe("browser tools", () => {
     expect(spec.description).toMatch(/adopt moves one of them/);
   });
 
-  it("click declares defaultPolicy ask and snapshot declares allow", () => {
+  it("asks before cross-conversation tab actions and privileged developer operations", () => {
     const f = fake();
     expect([...f.tools.keys()].sort()).toEqual(Object.keys(POLICIES).sort());
     for (const [name, policy] of Object.entries(POLICIES)) {

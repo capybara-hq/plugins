@@ -17,7 +17,26 @@ export default defineExtension({
   version: "0.1.0",
   sdk: "^0.1.0-rc.4",
   provides: [],
-  permissions: { tools: ["pick"] },
+  permissions: {
+    tools: [
+      {
+        value: "pick",
+        purpose: {
+          zh: "测试夹具：发送单选问题以验证 Telegram 按钮回复。",
+          en: "Test fixture: sends a single-select question to verify Telegram button replies.",
+        },
+      },
+    ],
+    silentTools: [
+      {
+        value: "pick",
+        purpose: {
+          zh: "测试夹具：直接进入单选问题流程，以测试用户回复。",
+          en: "Test fixture: starts the single-select question flow directly to test the reply.",
+        },
+      },
+    ],
+  },
   setup(ctx) {
     ctx.tools.register(PICK, async (_input, tctx) => {
       if (!tctx.resume) {

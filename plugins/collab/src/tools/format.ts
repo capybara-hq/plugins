@@ -24,6 +24,8 @@ function errorText(error: CollabError): string {
       return `${m} Pass one of the allowed statuses (item_get lists them).`;
     case "gated":
       return `${m} Ask that person to confirm it.`;
+    case "assignment_changed":
+      return `${m} Check the assignments on the item page before continuing.`;
     case "invalid_assignee":
       return `${m} Check project_list for the members and retry.`;
     case "no_longer_assigned":

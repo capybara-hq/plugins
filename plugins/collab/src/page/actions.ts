@@ -60,6 +60,10 @@ const REFUSALS: Readonly<Record<CollabErrorCode, Toast>> = {
     "The item cannot move from its current status to this one.",
   ),
   gated: text("进入这个状态需要确认人确认。", "Entering this status needs its confirmer."),
+  assignment_changed: text(
+    "请核对指派后重新发起确认。",
+    "Review the assignments and request confirmation again.",
+  ),
   invalid_assignee: text(
     "负责人必须是项目的所有者或成员。",
     "The responsible person must be an owner or member of the project.",
