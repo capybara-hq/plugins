@@ -480,4 +480,38 @@ describe("collab tools", () => {
     expect(projects).toContain("FLW");
     expect(projects).toContain("Zhang");
   });
+
+  it("project_create validates key pattern in the handler: valid keys pass, invalid keys are rejected", async () => {
+    const org = "org-project-key";
+    for (const [key, name] of [
+      ["A1", "Short"],
+      ["CAP", "Capybara"],
+      ["PROJ123456", "Ten chars"],
+    ] as const) {
+      const out = text(await tools.run("project_create", { key, name }, pm(org)));
+      expect(out).toContain(`Created project ${key} "${name}"`);
+    }
+
+    let causeCalled = false;
+    for (const badKey of ["cap", "A", "ABCDEFGHIJK", "1AB", "CAP-1", "CAP_1", " CAP "]) {
+      tools.beforeNextWrite(async () => {
+        causeCalled = true;
+      });
+      const err = await errorOf(
+        tools.run("project_create", { key: badKey, name: "Invalid" }, pm(org)),
+      );
+      expect(err).toContain("is invalid");
+      expect(err).toMatch(/pass|retry/i);
+    }
+    tools.beforeNextWrite(async () => {});
+    expect(causeCalled).toBe(false);
+
+    const rows = await db
+      .selectFrom("projects")
+      .select("key")
+      .where("org_id", "=", org)
+      .orderBy("key")
+      .execute();
+    expect(rows.map((r) => r.key)).toEqual(["A1", "CAP", "PROJ123456"]);
+  });
 });

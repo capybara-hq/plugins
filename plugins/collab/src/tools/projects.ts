@@ -1,5 +1,5 @@
-import type { ToolSpec } from "@capybara-hq/plugin-sdk";
-import { createProject } from "../domain/projects.js";
+import { ToolError, type ToolSpec } from "@capybara-hq/plugin-sdk";
+import { createProject, PROJECT_KEY } from "../domain/projects.js";
 import { guarded, namesOf, optStr, personOf, str, type ToolDeps, writing } from "./common.js";
 import { personLabel, result } from "./format.js";
 
@@ -120,11 +120,18 @@ export function registerProjectTools(deps: ToolDeps): void {
     PROJECT_CREATE,
     guarded(async (input, call) => {
       const { db } = deps;
+      const key = str(input, "key");
+      if (!PROJECT_KEY.test(key)) {
+        throw new ToolError(
+          `Project key "${key}" is invalid: pass 2 to 10 upper-case letters or digits starting with a letter (e.g. CAP) and retry.`,
+        );
+      }
+      const name = str(input, "name");
       const description = optStr(input, "description");
       const project = await writing(deps, call, (actor) =>
         createProject(db, call.orgId, actor, {
-          key: str(input, "key"),
-          name: str(input, "name"),
+          key,
+          name,
           ...(description ? { description } : {}),
         }),
       );
