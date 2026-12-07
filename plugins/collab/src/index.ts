@@ -123,24 +123,31 @@ export default defineExtension({
         },
       },
       {
-        covers: ["item_create", "item_update"],
+        value: "item_create",
         purpose: {
-          zh: "在成员有权写入的项目中创建和更新事项，让智能体在执行工作时同步维护进度。",
-          en: "Create and maintain work items in projects where the person can write so the agent can track work while carrying it out.",
+          zh: "在成员可写的项目中创建事项。初始状态可能按规则指派，指派给其他成员前会请求确认。",
+          en: "Create work items in writable projects. The initial status may assign the item by default, with confirmation before assigning it to another member.",
+        },
+      },
+      {
+        value: "item_update",
+        purpose: {
+          zh: "在成员可写的项目中更新事项详情，让智能体在执行工作时同步维护进度。",
+          en: "Update work item details in writable projects so the agent can record progress as work proceeds.",
         },
       },
       {
         value: "item_transition",
         purpose: {
-          zh: "在工作流允许的状态之间推进事项，需要审批的流转仍由项目指定人员确认。",
-          en: "Advance work through allowed workflow statuses while leaving gated transitions to the project's designated confirmer.",
+          zh: "推进事项并应用目标状态的默认指派。直接流转涉及指派给其他成员时会请求确认；设有审批关卡时由项目指定人员确认。",
+          en: "Advance work and apply the destination status's default assignment. Direct moves that assign another member ask for confirmation. Gated moves ask the designated confirmer.",
         },
       },
       {
         value: "item_assign",
         purpose: {
-          zh: "直接记录用户自己的指派；指派给其他成员时仍会请求确认。",
-          en: "Record the person's own assignment directly. Assignments to other people still ask for confirmation.",
+          zh: "直接将事项指派给用户本人；指派给其他成员时会请求确认。",
+          en: "Assign work to the person directly. Assignments to other members ask for confirmation.",
         },
       },
       {
@@ -160,8 +167,8 @@ export default defineExtension({
       {
         value: "decision_ask",
         purpose: {
-          zh: "事项受阻时通过项目工作流发出决策请求，让指定人员直接回复。",
-          en: "Send a decision prompt through the project workflow when work is blocked so the designated person can answer it directly.",
+          zh: "向符合条件的项目成员发送需要阻塞或不阻塞事项进展的决策请求，并在其收件箱中通知他们。",
+          en: "Send blocking or nonblocking decision requests to eligible project members and notify them in their inboxes.",
         },
       },
     ],

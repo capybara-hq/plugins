@@ -213,8 +213,19 @@ describe("collab tools", () => {
     const org = "org-default";
     const tools2 = toolHarness(db, { ...AGENTS, [ENGINEER.accountId]: [] }, PEOPLE);
     await teamProject(db, org, "DEF");
+    const input = { project: "DEF", type: "bug", title: "crash" };
+    const asked = (await tools2.run("item_create", input, pm(org))) as InputRequired;
+    expect(asked.kind).toBe("input_required");
+    expect(asked.form.body).toContain("Zhang without an agent");
+    expect(await errorOf(tools2.run("item_get", { key: "DEF-1" }, pm(org)))).toMatch(/not found/i);
+    const declined = await tools2.run("item_create", input, {
+      ...pm(org),
+      resume: confirmed(asked.state, false),
+    });
+    expect(text(declined)).toMatch(/not created/i);
+    expect(await errorOf(tools2.run("item_get", { key: "DEF-1" }, pm(org)))).toMatch(/not found/i);
     const out = text(
-      await tools2.run("item_create", { project: "DEF", type: "bug", title: "crash" }, pm(org)),
+      await tools2.run("item_create", input, { ...pm(org), resume: confirmed(asked.state, true) }),
     );
     expect(out).toMatch(/agent-eng/);
     const got = text(await tools2.run("item_get", { key: "DEF-1" }, pm(org)));
@@ -365,11 +376,29 @@ describe("collab tools", () => {
     let out = text(
       await tools.run("item_create", { project: "HND", type: "task", title: "Ship it" }, pm(org)),
     );
-    for (const to of ["in_progress", "testing"]) {
-      out = text(
-        await tools.run("item_transition", { key: "HND-1", version: versionIn(out), to }, pm(org)),
-      );
-    }
+    out = text(
+      await tools.run(
+        "item_transition",
+        { key: "HND-1", version: versionIn(out), to: "in_progress" },
+        pm(org),
+      ),
+    );
+    const input = { key: "HND-1", version: versionIn(out), to: "testing" };
+    const asked = (await tools.run("item_transition", input, pm(org))) as InputRequired;
+    expect(asked.kind).toBe("input_required");
+    expect(asked.form.body).toContain("Chen without an agent");
+    const declined = await tools.run("item_transition", input, {
+      ...pm(org),
+      resume: confirmed(asked.state, false),
+    });
+    expect(text(declined)).toMatch(/not moved/i);
+    expect(text(await tools.run("item_get", { key: input.key }, pm(org)))).toContain("in_progress");
+    out = text(
+      await tools.run("item_transition", input, {
+        ...pm(org),
+        resume: confirmed(asked.state, true),
+      }),
+    );
     // Testing hands the task to QA with their default agent, agent-qa, which QA can no longer use.
     expect(out).toContain("handed to Chen");
     expect(out).toMatch(/default agent agent-qa was left out/);
@@ -377,6 +406,81 @@ describe("collab tools", () => {
     expect(got).toContain("Responsible: Chen");
     expect(got).toContain("agent: none");
     expect(got).toMatch(/default_agent_dropped agent agent-qa for Chen.*can no longer use/);
+  });
+
+  it("asks again when the default agent changes while confirmation is pending", async () => {
+    const org = "org-default-changed";
+    const project = await teamProject(db, org, "CHG");
+    const input = { project: "CHG", type: "bug", title: "Investigate failure" };
+    const first = (await tools.run("item_create", input, pm(org))) as InputRequired;
+    expect(first.kind).toBe("input_required");
+    expect(first.form.body).toContain("Zhang and their agent Engineer agent");
+
+    await db
+      .updateTable("project_members")
+      .set({ default_agent_id: null })
+      .where("org_id", "=", org)
+      .where("project_id", "=", project.id)
+      .where("account_id", "=", ENGINEER.accountId)
+      .execute();
+
+    const next = (await tools.run("item_create", input, {
+      ...pm(org),
+      resume: confirmed(first.state, true),
+    })) as InputRequired;
+    expect(next.kind).toBe("input_required");
+    expect(next.form.body).toContain("Zhang without an agent");
+    expect(await errorOf(tools.run("item_get", { key: "CHG-1" }, pm(org)))).toMatch(/not found/i);
+    const created = await tools.run("item_create", input, {
+      ...pm(org),
+      resume: confirmed(next.state, true),
+    });
+    expect(text(created)).toContain("Created CHG-1");
+    const row = await db
+      .selectFrom("items")
+      .select(["responsible_account_id", "executing_agent_id"])
+      .where("org_id", "=", org)
+      .executeTakeFirstOrThrow();
+    expect(row).toEqual({ responsible_account_id: ENGINEER.accountId, executing_agent_id: null });
+  });
+
+  it("applies workflow defaults for the caller without confirmation", async () => {
+    const org = "org-default-self";
+    await teamProject(db, org, "SEL");
+    const eng = {
+      orgId: org,
+      accountId: ENGINEER.accountId,
+      ownerAccountId: ENGINEER.accountId,
+      agentId: "agent-eng",
+    };
+    const created = text(
+      await tools.run("item_create", { project: "SEL", type: "bug", title: "Bug" }, eng),
+    );
+    expect(created).toContain("Responsible: Zhang");
+    const task = text(
+      await tools.run("item_create", { project: "SEL", type: "task", title: "Task" }, pm(org)),
+    );
+    const started = text(
+      await tools.run(
+        "item_transition",
+        { key: "SEL-2", version: versionIn(task), to: "in_progress" },
+        pm(org),
+      ),
+    );
+    const qa = {
+      orgId: org,
+      accountId: QA.accountId,
+      ownerAccountId: QA.accountId,
+      agentId: "agent-qa2",
+    };
+    const tested = text(
+      await tools.run(
+        "item_transition",
+        { key: "SEL-2", version: versionIn(started), to: "testing" },
+        qa,
+      ),
+    );
+    expect(tested).toContain("handed to Chen");
   });
 
   it("item_transition into a gate reports waiting", async () => {

@@ -84,9 +84,9 @@ It asks for no storage, network, sandbox, model or secret access, and has no con
 | `project_create` | Creates a project with the default types (the person becomes owner) | ask |
 | `item_search` | Searches items by project, title words or key, status, type, "assigned to me" | allow |
 | `item_get` | One item in full, with the allowed next statuses and the `version` | allow |
-| `item_create` | Creates an item (another responsible person asks first) | allow |
+| `item_create` | Creates an item and can apply the initial status's default assignment. Asks before assigning another member. | allow |
 | `item_update` | Changes title, description, priority, due date, labels, parent, custom fields | allow |
-| `item_transition` | Moves the item to another status (a gate asks its confirmer) | allow |
+| `item_transition` | Moves the item and can apply the destination status's default assignment. Asks before assigning another member on a direct move. A gated move asks its confirmer. | allow |
 | `item_assign` | Assigns a person and agent (anyone but the person asks first) | allow |
 | `item_comment` | Comments in Markdown | allow |
 | `watch_item` | Follows or unfollows an item for the conversation owner | allow |

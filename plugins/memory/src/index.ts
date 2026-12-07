@@ -107,10 +107,17 @@ export default defineExtension({
         },
       },
       {
-        covers: ["write", "edit"],
+        value: "write",
         purpose: {
-          zh: "在相关对话中保存或修正当前成员与智能体范围内可复用的信息，避免用户以后重复说明。",
-          en: "Save or correct reusable context for the current member and agent during relevant conversations so the member does not need to repeat it later.",
+          zh: "为当前成员和智能体创建或整篇替换跨对话记忆，方便后续对话复用。",
+          en: "Create or replace an entire saved memory for the current member and agent so it can be reused across conversations.",
+        },
+      },
+      {
+        value: "edit",
+        purpose: {
+          zh: "替换或移除当前成员和智能体的记忆中唯一匹配的片段，以便局部修正。",
+          en: "Correct a saved memory for the current member and agent by replacing or removing a uniquely matching passage.",
         },
       },
     ],

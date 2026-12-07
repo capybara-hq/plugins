@@ -15,6 +15,7 @@ import {
   createItem,
   type ItemPatch,
   link,
+  type MoveOptions,
   transition,
   updateItem,
 } from "../domain/items.js";
@@ -263,8 +264,8 @@ const ITEM_TRANSITION: ToolSpec = {
   description:
     "Move a tracker item to another status of its workflow, at the version you last read.\n" +
     "item_get lists the allowed next statuses. Moving into a gated status does not move the item: " +
-    "it asks the confirming person and reports who it waits on. Entering a status may hand the " +
-    "item to another person and agent (the status's default assignment).",
+    "it asks the confirming person and reports who it waits on. A status's default assignment " +
+    "that hands work to another person asks your person to confirm before moving.",
   inputSchema: {
     type: "object",
     properties: {
@@ -450,8 +451,11 @@ async function targetPhrase(deps: ToolDeps, orgId: string, target: Target): Prom
 }
 
 /** Asks the conversation's person to confirm handing work to someone else. */
-function confirmForm(question: string, target: Target): InputRequired {
-  const state: ConfirmState = { confirm: "assign", target };
+function confirmForm(
+  question: string,
+  target: Target,
+  state: ConfirmState | DefaultConfirmation = { confirm: "assign", target },
+): InputRequired {
   return {
     kind: "input_required",
     form: {
@@ -490,6 +494,88 @@ function resumed(call: ToolCallContext): Target | null {
     );
   }
   return resume.answer.confirm === true ? state.target : null;
+}
+
+interface DefaultHandoff {
+  itemId: string | null;
+  status: string;
+  target: Target;
+}
+
+interface DefaultConfirmation {
+  confirm: "default_assign";
+  pending: DefaultHandoff;
+  approved: DefaultHandoff[];
+}
+
+/** Stops and rolls back the write before asking about an unreviewed default assignment. */
+class DefaultAssignmentNeedsConfirmation extends Error {
+  constructor(
+    readonly handoff: DefaultHandoff,
+    readonly statusName: string,
+    readonly item: Item | undefined,
+  ) {
+    super("Default assignment needs confirmation");
+  }
+}
+
+/** Checks the actual assignment in the mutation, including any parent auto-move. */
+async function reviewDefaultAssignments<T>(
+  deps: ToolDeps,
+  call: ToolCallContext,
+  describe: (phrase: string, pending: DefaultAssignmentNeedsConfirmation) => string,
+  declined: string,
+  write: (check: NonNullable<MoveOptions["checkDefaultAssignment"]>) => Promise<T>,
+): Promise<{ value: T } | { response: InputRequired | ReturnType<typeof result> }> {
+  const approved: DefaultHandoff[] = [];
+  if (call.resume) {
+    const state = call.resume.state as DefaultConfirmation | null;
+    if (state?.confirm !== "default_assign") {
+      throw new ToolError("The assignment confirmation is missing. Call the tool again to ask.");
+    }
+    if (call.resume.answer?.confirm !== true) {
+      return { response: { ...result(declined), isError: true } };
+    }
+    approved.push(...state.approved, state.pending);
+  }
+  const person = personOf(call);
+  try {
+    const value = await write((target, status, item) => {
+      if (target.accountId === person) return;
+      const itemId = item?.id ?? null;
+      if (
+        approved.some(
+          (entry) =>
+            entry.itemId === itemId &&
+            entry.status === status.key &&
+            entry.target.accountId === target.accountId &&
+            entry.target.agentId === target.agentId,
+        )
+      )
+        return;
+      throw new DefaultAssignmentNeedsConfirmation(
+        {
+          itemId,
+          status: status.key,
+          target: { accountId: target.accountId, agentId: target.agentId },
+        },
+        status.name_en,
+        item,
+      );
+    });
+    return { value };
+  } catch (error) {
+    if (!(error instanceof DefaultAssignmentNeedsConfirmation)) throw error;
+    const { handoff } = error;
+    const phrase = await targetPhrase(deps, call.orgId, handoff.target);
+    return {
+      response: confirmForm(describe(phrase, error), handoff.target, {
+        confirm: "default_assign",
+        pending: handoff,
+        approved,
+      }),
+    };
+  }
 }
 
 const droppedNote = (t: Target) =>
@@ -791,7 +877,7 @@ export function registerItemTools(deps: ToolDeps): void {
 
       let target: Target | null = null;
       const responsible = optStr(input, "responsible");
-      if (call.resume) {
+      if (call.resume && responsible) {
         target = resumed(call);
         if (!target) {
           return {
@@ -816,39 +902,49 @@ export function registerItemTools(deps: ToolDeps): void {
           "invalid_assignee",
           "An agent needs a responsible person. Pass responsible too.",
         );
-      } else {
-        // Without a responsible, the domain applies the first status's default assignment;
-        // agentAllowed drops a default agent the member can no longer use. It is not confirmed,
-        // like a transition's handoff: both are configured by the project owner, and only a
-        // responsible the agent chose asks. The recipient's acceptance rule (auto / confirm /
-        // off) and the kernel's loop guards bound the fan-out.
       }
 
       const description = optStr(input, "description");
-      const item = await writing(deps, call, (actor) =>
-        createItem(
-          db,
-          call.orgId,
-          actor,
-          {
-            projectId: project.id,
-            type,
-            title,
-            ...(description ? { description } : {}),
-            ...(parent ? { parentId: parent.id } : {}),
-            ...(target
-              ? {
-                  responsibleAccountId: target.accountId,
-                  ...(target.agentId ? { executingAgentId: target.agentId } : {}),
-                }
-              : {}),
-            ...(typeof input.priority === "number" ? { priority: input.priority } : {}),
-            ...(typeof input.dueDate === "string" ? { dueDate: input.dueDate } : {}),
-            ...(Array.isArray(input.labels) ? { labels: input.labels as string[] } : {}),
-          },
-          { agentAllowed: agentAllowedFor(deps, call.orgId) },
-        ),
-      );
+      const write = (checkDefaultAssignment?: MoveOptions["checkDefaultAssignment"]) =>
+        writing(deps, call, (actor) =>
+          createItem(
+            db,
+            call.orgId,
+            actor,
+            {
+              projectId: project.id,
+              type,
+              title,
+              ...(description ? { description } : {}),
+              ...(parent ? { parentId: parent.id } : {}),
+              ...(target
+                ? {
+                    responsibleAccountId: target.accountId,
+                    ...(target.agentId ? { executingAgentId: target.agentId } : {}),
+                  }
+                : {}),
+              ...(typeof input.priority === "number" ? { priority: input.priority } : {}),
+              ...(typeof input.dueDate === "string" ? { dueDate: input.dueDate } : {}),
+              ...(Array.isArray(input.labels) ? { labels: input.labels as string[] } : {}),
+            },
+            {
+              agentAllowed: agentAllowedFor(deps, call.orgId),
+              ...(checkDefaultAssignment && { checkDefaultAssignment }),
+            },
+          ),
+        );
+      const out = responsible
+        ? { value: await write() }
+        : await reviewDefaultAssignments(
+            deps,
+            call,
+            (phrase, pending) =>
+              `Create ${type} "${title}" in ${project.key}, with ${pending.statusName}'s default assignment to ${phrase}?`,
+            `Not created: the user did not approve the default assignment for "${title}". Ask who should take it.`,
+            write,
+          );
+      if ("response" in out) return out.response;
+      const item = out.value;
       const key = keyOf(project.key, item);
       const names = await namesOf(deps, call.orgId, [item.responsible_account_id]);
       const who = item.responsible_account_id
@@ -902,13 +998,24 @@ export function registerItemTools(deps: ToolDeps): void {
       const { item, project } = await itemByKey(db, call.orgId, person, str(input, "key"));
       await assertStillAssigned(deps, call, item);
       const to = str(input, "to");
-      const out = await writing(deps, call, (actor) =>
-        transition(db, call.orgId, actor, item.id, int(input, "version"), to, {
-          agentAllowed: agentAllowedFor(deps, call.orgId),
-          decisions: decisionEffects,
-        }),
-      );
       const key = keyOf(project.key, item);
+      const reviewed = await reviewDefaultAssignments(
+        deps,
+        call,
+        (phrase, pending) =>
+          `Move ${key}? The ${pending.statusName} status will assign ${pending.item ? keyOf(project.key, pending.item) : key} to ${phrase}.`,
+        `Not moved: the user did not approve the default assignment for ${key}. Ask who should take the work.`,
+        (checkDefaultAssignment) =>
+          writing(deps, call, (actor) =>
+            transition(db, call.orgId, actor, item.id, int(input, "version"), to, {
+              agentAllowed: agentAllowedFor(deps, call.orgId),
+              decisions: decisionEffects,
+              checkDefaultAssignment,
+            }),
+          ),
+      );
+      if ("response" in reviewed) return reviewed.response;
+      const out = reviewed.value;
       const statuses = await statusesForType(db, call.orgId, project.id, item.type);
       if ("gate" in out) {
         const now = await loadItem(db, call.orgId, item.id);

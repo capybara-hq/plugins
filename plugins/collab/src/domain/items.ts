@@ -190,6 +190,8 @@ async function checkParent(
 export interface MoveOptions {
   /** Drops a default agent the member may not use (see {@link AgentAllowed}). */
   agentAllowed?: AgentAllowed;
+  /** Checks the resolved default before applying it in this mutation. */
+  checkDefaultAssignment?: (target: DefaultAssignee, status: Status, item?: Item) => void;
   /**
    * The jobs owed for decisions the write opens (a gate request), re-addresses (a reassignment
    * changed the confirmer) or cancels (a move made a gate stale). Required whenever that happens:
@@ -270,6 +272,7 @@ export async function createItem(
     } else {
       // Entering the first status applies its default assignment, like any later status.
       assignee = await resolveDefaultAssignment(tx, orgId, project.id, status, opts.agentAllowed);
+      if (assignee) opts.checkDefaultAssignment?.(assignee, status);
     }
 
     // The row lock on the project serializes concurrent creates: each gets its own number.
@@ -426,6 +429,7 @@ async function moveItem(
   if (!isClosed(to.category)) set.closed_at = null;
   const handoff = await resolveDefaultAssignment(tx, orgId, project.id, to, opts.agentAllowed);
   if (handoff && assignmentDiffers(item, handoff)) {
+    opts.checkDefaultAssignment?.(handoff, to, item);
     set.responsible_account_id = handoff.accountId;
     set.executing_agent_id = handoff.agentId;
   }
