@@ -25,7 +25,11 @@ import {
 import {
   cancelQuestionsOfClosedItem,
   cancelStaleGates,
+  cancelWithReport,
   type DecisionHooks,
+  GATE_APPROVE,
+  GATE_REJECT,
+  gateAssignmentMatches,
   gateConfirmers,
   readdressOpen,
   recipientsOf,
@@ -608,12 +612,16 @@ async function requestGate(
     .where("gate_target", "=", to.key)
     .where("gate_from", "=", item.status_key)
     .executeTakeFirst();
-  if (open) return open;
   const target = await resolveDefaultAssignment(tx, orgId, project.id, to, opts.agentAllowed);
   const assignment =
     target && assignmentDiffers(item, target)
       ? { accountId: target.accountId, agentId: target.agentId }
       : null;
+  if (open && gateAssignmentMatches(open, assignment)) return open;
+  const after = await writeItem(tx, orgId, item, {});
+  if (open) {
+    await cancelWithReport(tx, orgId, actor, open, after, "assignment_changed", opts.decisions);
+  }
   let handoff = "";
   if (assignment) {
     const { ctx } = effectsOf(tx);
@@ -628,7 +636,6 @@ async function requestGate(
       ? ` This assigns the item to ${member} with agent ${assignment.agentId}.`
       : ` This assigns the item to ${member} without an agent.`;
   }
-  const after = await writeItem(tx, orgId, item, {});
   const key = `${project.key}-${item.number}`;
   const id = randomUUID();
   const decision = await tx
@@ -646,8 +653,8 @@ async function requestGate(
       }),
       question: `Move ${key} "${item.title}" to "${to.name_en}"?${handoff}`,
       options: JSON.stringify([
-        { id: "approve", label: "Approve", assignment },
-        { id: "reject", label: "Reject" },
+        { id: GATE_APPROVE, label: "Approve", assignment },
+        { id: GATE_REJECT, label: "Reject" },
       ]),
       blocking: true,
       gate_target: to.key,

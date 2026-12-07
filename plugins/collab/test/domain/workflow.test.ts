@@ -197,6 +197,88 @@ describe("collab workflows", () => {
     });
   });
 
+  it("cancels the gate when agent access changes at the final write check", async () => {
+    const org = "org-gate-final-check";
+    const project = await teamProject(db, org, "GFC");
+    const created = await createItem(db, org, OWNER, {
+      projectId: project.id,
+      type: "requirement",
+      title: "Review changing handoff",
+    });
+    const item = await walk(org, OWNER, created, ["drafting", "review"]);
+    const preview = await transition(db, org, OWNER_AGENT, item.id, item.version, "ready");
+    if (!("gate" in preview)) throw new Error("expected a gate");
+
+    // The agent becomes unavailable after the approval's first check.
+    let checks = 0;
+    const stale = await answerDecision(
+      db,
+      org,
+      OWNER.accountId,
+      preview.gate.id,
+      { optionId: "approve" },
+      { decisions: NO_DECISION_JOBS, agentAllowed: async () => ++checks === 1 },
+    );
+    expect(checks).toBe(2);
+    expect(stale).toMatchObject({
+      outcome: "assignment_changed",
+      decision: { id: preview.gate.id, state: "canceled", answered_at: null },
+      item: { status_key: "review", responsible_account_id: item.responsible_account_id },
+    });
+    const persisted = await db
+      .selectFrom("decisions")
+      .select(["state", "answer"])
+      .where("id", "=", preview.gate.id)
+      .executeTakeFirstOrThrow();
+    expect(persisted).toEqual({ state: "canceled", answer: null });
+
+    const refreshed = await transition(db, org, OWNER_AGENT, item.id, stale.item.version, "ready", {
+      agentAllowed: async () => false,
+    });
+    if (!("gate" in refreshed)) throw new Error("expected a replacement gate");
+    expect(refreshed.gate.id).not.toBe(preview.gate.id);
+    expect(refreshed.gate.question).toContain(ENGINEER.accountId);
+    expect(refreshed.gate.question).toContain("without an agent");
+  });
+
+  it("replaces an open gate when a fresh request resolves another assignment", async () => {
+    const org = "org-gate-refresh";
+    const project = await teamProject(db, org, "GFR");
+    const created = await createItem(db, org, OWNER, {
+      projectId: project.id,
+      type: "requirement",
+      title: "Refresh handoff",
+    });
+    const item = await walk(org, OWNER, created, ["drafting", "review"]);
+    const first = await transition(db, org, OWNER_AGENT, item.id, item.version, "ready");
+    if (!("gate" in first)) throw new Error("expected a gate");
+    const current = await db
+      .selectFrom("items")
+      .select("version")
+      .where("id", "=", item.id)
+      .executeTakeFirstOrThrow();
+    const replaced = await transition(db, org, OWNER_AGENT, item.id, current.version, "ready", {
+      agentAllowed: async () => false,
+    });
+    if (!("gate" in replaced)) throw new Error("expected a replacement gate");
+    expect(replaced.gate.id).not.toBe(first.gate.id);
+    expect(replaced.gate.question).toContain("without an agent");
+    expect(
+      await answerDecision(
+        db,
+        org,
+        OWNER.accountId,
+        first.gate.id,
+        { optionId: "approve" },
+        { decisions: NO_DECISION_JOBS },
+      ),
+    ).toMatchObject({
+      outcome: "closed",
+      decision: { state: "canceled" },
+      item: { status_key: "review" },
+    });
+  });
+
   it("entering ready reassigns to the engineering member and their agent", async () => {
     const org = "org-ready";
     const project = await teamProject(db, org, "RDY");

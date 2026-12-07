@@ -1,8 +1,19 @@
 import { stageEvent } from "../events/effects.js";
 import type { CollabDb } from "../store/db.js";
 import type { Actor, Decision, Item, Project } from "../store/types.js";
+import type { Assignee } from "./assignment.js";
 import { addActivity, isAgent, loadProject } from "./internal.js";
 import { type GateRule, gateOf, statusesForType } from "./workflow.js";
+
+export const GATE_APPROVE = "approve";
+export const GATE_REJECT = "reject";
+
+/** Legacy gates without a saved assignment authorize only moves that leave the assignment alone. */
+export function gateAssignmentMatches(decision: Decision, target: Assignee | null): boolean {
+  const options = decision.options as { id: string; assignment?: Assignee | null }[];
+  const reviewed = options.find((option) => option.id === GATE_APPROVE)?.assignment;
+  return reviewed?.accountId === target?.accountId && reviewed?.agentId === target?.agentId;
+}
 
 /** Decision side effects staged in the same transaction as their state changes. */
 export interface DecisionHooks {

@@ -3,12 +3,14 @@ import { sql } from "kysely";
 import { type CollabDb, mutate } from "../store/db.js";
 import type { Actor, Decision, Item } from "../store/types.js";
 import { isArchived, requireRole } from "./access.js";
-import { type Assignee, assignmentDiffers, resolveDefaultAssignment } from "./assignment.js";
+import { assignmentDiffers, resolveDefaultAssignment } from "./assignment.js";
 import {
   cancelWithReport,
   closeDecision,
   currentAddressee,
   type DecisionHooks,
+  GATE_APPROVE,
+  gateAssignmentMatches,
   reportToAsker,
   requireHooks,
 } from "./decision-state.js";
@@ -88,9 +90,8 @@ export const DECISION_EXPIRY_MS = 30 * 24 * 60 * 60 * 1000;
  * digit), since the inbox buttons carry it as theirs.
  */
 const OPTION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/;
-/** The options of every gate decision. */
-export const GATE_APPROVE = "approve";
-export const GATE_REJECT = "reject";
+
+export { GATE_APPROVE, GATE_REJECT } from "./decision-state.js";
 
 function checkOptions(options: DecisionOption[]): DecisionOption[] {
   if (options.length > MAX_OPTIONS) {
@@ -272,6 +273,13 @@ function answerText(decision: Decision, answer: DecisionAnswer): string {
   return parts.join(" ");
 }
 
+/** The gate itself failed its final check, so its cancellation must survive the move rollback. */
+class GateAssignmentChanged extends Error {
+  constructor(readonly itemId: string) {
+    super("The assignment reviewed by the gate changed");
+  }
+}
+
 /**
  * A person answers a decision (the UI action path; there is no answer tool, an agent never
  * answers). Only the addressee (a question; the project owner once the addressee left) or a
@@ -295,7 +303,7 @@ export async function answerDecision(
       `The answer must be at most ${MAX_ANSWER_CHARS} characters.`,
     );
   }
-  return mutate(db, async (tx) => {
+  return mutate<AnswerResult>(db, async (tx) => {
     const found = await tx
       .selectFrom("decisions")
       .select("item_id")
@@ -337,15 +345,6 @@ export async function answerDecision(
       return { decision: { ...current, state: "canceled" }, item, outcome: "archived" };
     }
     const options = current.options as DecisionOption[];
-    // Older gates have no assignment in their approve option and cannot authorize a change.
-    const reviewed =
-      (
-        options.find((o) => o.id === GATE_APPROVE) as
-          | (DecisionOption & { assignment?: Assignee | null })
-          | undefined
-      )?.assignment ?? null;
-    const matchesReview = (target: Assignee | null) =>
-      reviewed?.accountId === target?.accountId && reviewed?.agentId === target?.agentId;
     // The workflow may have changed since the request: a move it no longer allows cancels the
     // gate instead of failing every later answer.
     if (
@@ -370,7 +369,9 @@ export async function answerDecision(
         status,
         opts.agentAllowed,
       );
-      if (!matchesReview(target && assignmentDiffers(item, target) ? target : null)) {
+      if (
+        !gateAssignmentMatches(current, target && assignmentDiffers(item, target) ? target : null)
+      ) {
         await cancelWithReport(
           tx,
           orgId,
@@ -430,14 +431,13 @@ export async function answerDecision(
           // Recheck the actual write, including any automatic move of another item.
           checkDefaultAssignment(target, status, moving) {
             const confirmed = moving?.id === item.id && status.key === decision.gate_target;
-            if (
-              confirmed ? !matchesReview(target) : target && target.accountId !== personAccountId
-            ) {
+            if (confirmed && !gateAssignmentMatches(decision, target)) {
+              throw new GateAssignmentChanged(item.id);
+            }
+            if (!confirmed && target && target.accountId !== personAccountId) {
               throw new CollabError(
                 "assignment_changed",
-                confirmed
-                  ? "The default assignment changed. Request a new confirmation."
-                  : "This move would also hand off another item. Review that assignment separately.",
+                "This move would also hand off another item. Review that assignment separately.",
               );
             }
             opts.checkDefaultAssignment?.(target, status, moving);
@@ -461,6 +461,29 @@ export async function answerDecision(
       true,
     );
     return { decision, item: after, outcome: "answered" };
+  }).catch((error: unknown) => {
+    if (!(error instanceof GateAssignmentChanged)) throw error;
+    // The approval and move have rolled back. Close only the exact gate whose check failed.
+    return mutate<AnswerResult>(db, async (tx) => {
+      const item = await lockItem(tx, orgId, error.itemId);
+      const current = await tx
+        .selectFrom("decisions")
+        .selectAll()
+        .where("org_id", "=", orgId)
+        .where("id", "=", decisionId)
+        .executeTakeFirstOrThrow();
+      if (current.state !== "open") return { decision: current, item, outcome: "closed" };
+      await cancelWithReport(
+        tx,
+        orgId,
+        { accountId: personAccountId },
+        current,
+        item,
+        "assignment_changed",
+        opts.decisions,
+      );
+      return { decision: { ...current, state: "canceled" }, item, outcome: "assignment_changed" };
+    });
   });
 }
 
