@@ -29,6 +29,7 @@ import {
   type ViewerCursor,
   type ViewerIn,
   type ViewerOut,
+  type ViewerPageInput,
   type ViewerTab,
 } from "./protocol.js";
 import type { Clock, DaemonState } from "./state.js";
@@ -108,13 +109,15 @@ export class ViewerSession {
    * The newest pointer position not yet applied, while a move for it waits on the input chain:
    * later moves replace it (the newest wins) instead of queueing behind it.
    */
-  private moveSlot: { x: number; y: number } | undefined;
+  private moveSlot: { x: number; y: number; frameSeq: number } | undefined;
   /** The cursor last sent (reset when control returns to the agent). */
   private cursor: ViewerCursor | undefined;
   /** Resolves cursors on the attached page (off the input chain, see {@link wantCursor}). */
   private cursorResolver: CursorResolver | undefined;
   /** The newest pointer position whose cursor is wanted; one resolution runs at a time. */
-  private cursorPoint: { page: Page; x: number; y: number } | undefined;
+  private cursorPoint: { page: Page; x: number; y: number; controlEpoch: number } | undefined;
+  /** Sequence boundary for the current attachment. A click must refer to one of its frames. */
+  private firstTargetFrame: number | undefined;
   /** The resolver a resolution loop runs for (one loop per resolver, one lookup at a time). */
   private cursorLoop: CursorResolver | undefined;
   /**
@@ -191,6 +194,8 @@ export class ViewerSession {
     switch (m.t) {
       case "hello":
       case "resize":
+        this.firstTargetFrame = undefined;
+        this.releaseInput();
         this.setSize(m.maxWidth, m.maxHeight);
         void this.serial(async () => {
           await this.detach();
@@ -213,15 +218,14 @@ export class ViewerSession {
         this.state.takeover(this.browser.owningConversations());
         return;
       case "handback":
-        this.inputGen++;
         this.state.handback();
         return;
       case "mouse":
         if (m.kind === "move") this.move(m);
-        else this.input(() => this.mouse(m));
+        else this.pageInput(m, (page, current, epoch) => this.mouse(m, page, current, epoch));
         return;
       case "key":
-        this.input(() => this.key(m));
+        this.pageInput(m, (page, current) => this.key(m, page, current));
         return;
       case "nav":
         this.input(async () => {
@@ -261,9 +265,7 @@ export class ViewerSession {
         this.input(() => this.browser.setProfile(m.profile));
         return;
       case "touch":
-        this.input(async () => {
-          const page = this.shownPage();
-          if (page === undefined) return;
+        this.pageInput(m, async (page, current) => {
           this.concern(this.browser.tabIdOf(page));
           const vp = this.browser.viewportFor(page);
           const points: { id: number; x: number; y: number }[] = [];
@@ -274,7 +276,7 @@ export class ViewerSession {
           }
           const kind = m.kind;
           if (kind !== "start" && kind !== "move" && kind !== "end" && kind !== "cancel") return;
-          await this.browser.touch(page, kind, points);
+          await this.browser.touch(page, kind, points, current);
         });
         return;
       case "tab":
@@ -392,65 +394,103 @@ export class ViewerSession {
     this.inputChain = run.catch(() => undefined);
   }
 
+  private inputTarget(frameSeq: number): Page | undefined {
+    const page = this.page;
+    if (
+      page === undefined ||
+      page.isClosed() ||
+      page !== this.shownPage() ||
+      this.firstTargetFrame === undefined ||
+      !Number.isSafeInteger(frameSeq) ||
+      frameSeq < this.firstTargetFrame ||
+      frameSeq > this.seq
+    )
+      return undefined;
+    return page;
+  }
+
+  private pageInput(
+    m: ViewerPageInput & { frameSeq: number; controlEpoch: number },
+    fn: (page: Page, current: () => boolean, epoch: number) => Promise<void>,
+  ): void {
+    if (!this.driving) return;
+    const page = this.inputTarget(m.frameSeq);
+    if (page === undefined || m.controlEpoch !== this.inputGen) {
+      this.send({ t: "notice", code: "stale_input" });
+      return;
+    }
+    const epoch = this.inputGen;
+    let rejected = false;
+    const reject = () => {
+      if (!rejected && this.driving) this.send({ t: "notice", code: "stale_input" });
+      rejected = true;
+    };
+    const current = () => {
+      const matches =
+        this.driving && epoch === this.inputGen && this.inputTarget(m.frameSeq) === page;
+      if (!matches) reject();
+      return matches;
+    };
+    this.input(async () => {
+      if (!current()) return;
+      try {
+        await fn(page, current, epoch);
+      } catch {
+        reject();
+      }
+    });
+  }
+
   /** A pointer move: coalesced while one waits (the newest position wins), then the cursor. */
   private move(m: Extract<ViewerIn, { t: "mouse" }>): void {
-    if (this.state.control !== "user") return;
+    if (!this.driving) return;
     const p = point(m, this.viewport);
     if (p === null) return;
-    if (this.moveSlot !== undefined) {
+    const target = this.inputTarget(m.frameSeq);
+    if (target === undefined || m.controlEpoch !== this.inputGen) {
+      this.send({ t: "notice", code: "stale_input" });
+      return;
+    }
+    if (this.moveSlot !== undefined && this.inputTarget(this.moveSlot.frameSeq) === target) {
       this.moveSlot.x = p.x;
       this.moveSlot.y = p.y;
       return;
     }
-    const slot = { ...p };
-    this.input(async () => {
+    const slot = { ...p, frameSeq: m.frameSeq };
+    this.pageInput(m, async (page, current, epoch) => {
       if (this.moveSlot === slot) this.moveSlot = undefined;
-      const page = this.shownPage();
-      if (page === undefined) return;
-      try {
-        await page.mouse.move(slot.x, slot.y);
-      } catch {
-        return;
-      }
-      this.wantCursor(page, slot.x, slot.y);
+      await page.mouse.move(slot.x, slot.y);
+      if (current()) this.wantCursor(page, slot.x, slot.y, epoch);
     });
-    // input() cleared the slot for ordinary input; a move keeps it open for the next moves
+    // An ordinary input clears the slot. Later moves cannot jump ahead of that input.
     this.moveSlot = slot;
   }
 
-  /**
-   * Asks for the page's cursor at (x, y): resolved off the input chain (a click never waits for
-   * it), the newest position wins while one resolution runs, and an answer later than
-   * CURSOR_TIMEOUT_MS is dropped.
-   */
-  private wantCursor(page: Page, x: number, y: number): void {
-    if (!this.driving || page !== this.shownPage()) return;
-    this.cursorPoint = { page, x, y };
+  /** Resolves the cursor off the input chain, keeping the point until its resolver finishes. */
+  private wantCursor(page: Page, x: number, y: number, controlEpoch: number): void {
+    if (!this.driving || controlEpoch !== this.inputGen || page !== this.shownPage()) return;
+    this.cursorPoint = { page, x, y, controlEpoch };
     this.resolveCursor();
   }
 
-  /** Flushes a pending pointer position once the viewer has attached to its page. */
   private resolveCursor(): void {
     const resolver = this.cursorResolver;
     const page = this.page;
-    // One loop per resolver: a lookup stuck on a frozen page holds only that page's loop.
     if (resolver === undefined || this.cursorLoop === resolver || page !== this.shownPage()) return;
     this.cursorLoop = resolver;
     void (async () => {
       try {
-        while (!this.closed && this.cursorResolver === resolver) {
+        while (this.driving && this.cursorResolver === resolver) {
           const p = this.cursorPoint;
-          if (p === undefined || p.page !== page) return;
-          this.cursorPoint = undefined;
-          // one lookup at a time: the next one starts only once this one settled, so a slow
-          // page never piles lookups up; an answer later than CURSOR_TIMEOUT_MS is stale
+          if (p === undefined || p.page !== page || p.controlEpoch !== this.inputGen) return;
           const started = this.clock.now();
           const cursor = await resolver.at(p.x, p.y).catch(() => undefined);
+          // A replacement resolver owns the position now, even when the page stayed the same.
           if (this.cursorResolver !== resolver || page !== this.shownPage()) return;
+          if (this.cursorPoint !== p || p.controlEpoch !== this.inputGen) continue;
+          this.cursorPoint = undefined;
           if (cursor === undefined || this.clock.now() - started > CURSOR_TIMEOUT_MS) continue;
-          // a newer position asks again; an answer for this one would only flicker
-          if (this.cursorPoint !== undefined) continue;
-          if (cursor === this.cursor || this.closed || this.state.control !== "user") continue;
+          if (cursor === this.cursor || !this.driving) continue;
           this.cursor = cursor;
           this.send({ t: "cursor", cursor });
         }
@@ -480,6 +520,12 @@ export class ViewerSession {
     }
   }
 
+  /** Let go of old input before this viewer begins dispatching new input. */
+  private releaseInput(): void {
+    const release = this.releaseHeld();
+    this.inputChain = Promise.all([this.inputChain, release]).then(() => {});
+  }
+
   /** Whether input this viewer applied should stay applied (still in control, not closed). */
   private get driving(): boolean {
     return !this.closed && this.state.control === "user";
@@ -490,6 +536,8 @@ export class ViewerSession {
     if (this.closed) return;
     this.closed = true;
     this.inputGen++;
+    this.cursorPoint = undefined;
+    this.moveSlot = undefined;
     this.state.unpin(this.conv);
     if (this.pinnedOwner !== undefined) this.state.unpin(this.pinnedOwner);
     this.pinnedOwner = undefined;
@@ -532,13 +580,11 @@ export class ViewerSession {
     const control = this.state.control;
     if (control !== this.lastControl) {
       this.lastControl = control;
+      this.inputGen++;
       this.moveSlot = undefined;
       this.cursor = undefined;
       this.cursorPoint = undefined;
-      if (control === "agent") {
-        this.inputGen++;
-        void this.releaseHeld();
-      }
+      if (control === "agent") this.releaseInput();
     }
     this.queueState();
   }
@@ -696,18 +742,33 @@ export class ViewerSession {
     if (this.closed) return;
     const all = this.browser.tabs();
     const tree = all.filter((t) => t.root === this.root);
-    this.shown = this.computeShown(tree);
-    if (this.cursorPoint && this.cursorPoint.page !== this.shownPage()) {
+    const shown = this.computeShown(tree);
+    if (this.shown !== shown) {
+      this.shown = shown;
+      this.firstTargetFrame = undefined;
+      this.cursor = undefined;
       this.cursorPoint = undefined;
+      this.moveSlot = undefined;
+      this.releaseInput();
     }
     this.pinShownOwner();
     // the screencast follows the shown tab and the viewport profile
     const viewport = this.viewport;
     const vpKey = `${viewport.width}x${viewport.height}`;
-    if (this.browser.pageById(this.shown) !== this.page || vpKey !== this.streamedViewport) {
+    if (
+      this.shownPage() !== this.page ||
+      vpKey !== this.streamedViewport ||
+      (this.firstTargetFrame === undefined && this.shown !== undefined)
+    ) {
+      if (this.firstTargetFrame !== undefined) this.releaseInput();
+      this.firstTargetFrame = undefined;
       void this.serial(async () => {
         const key = `${this.viewport.width}x${this.viewport.height}`;
-        if (this.browser.pageById(this.shown) === this.page && key === this.streamedViewport)
+        if (
+          this.shownPage() === this.page &&
+          key === this.streamedViewport &&
+          this.firstTargetFrame !== undefined
+        )
           return;
         await this.detach();
         await this.attach();
@@ -747,6 +808,7 @@ export class ViewerSession {
       loading: this.browser.isLoading(this.shown),
       secure: shownTab?.url.startsWith("https:") ?? false,
       control: this.state.control,
+      controlEpoch: this.inputGen,
       ...(last === undefined ? {} : { lastClick: last }),
       handoffs: this.state.handoffs(this.root).map((h) => ({
         callId: h.callId,
@@ -787,8 +849,13 @@ export class ViewerSession {
     if (page === undefined) return;
     this.streamedViewport = `${this.viewport.width}x${this.viewport.height}`;
     const cdp = await this.browser.context.newCDPSession(page);
+    if (this.closed || page !== this.shownPage()) {
+      await cdp.detach().catch(() => undefined);
+      return;
+    }
     this.page = page;
     this.cdp = cdp;
+    this.firstTargetFrame = this.seq + 1;
     cdp.on("Page.screencastFrame", (f: ScreencastFrame) => this.onFrame(cdp, f));
     this.cursorResolver = new CursorResolver(this.browser.context, page, cdp);
     this.resolveCursor();
@@ -832,6 +899,7 @@ export class ViewerSession {
     const cdp = this.cdp;
     this.cdp = undefined;
     this.page = undefined;
+    this.firstTargetFrame = undefined;
     this.pending = undefined;
     this.encodeAck = undefined;
     this.cursorResolver?.dispose();
@@ -930,62 +998,60 @@ export class ViewerSession {
       return;
     }
     this.pending = undefined;
-    if (this.cdp !== pending.cdp) return;
+    if (this.cdp !== pending.cdp || this.firstTargetFrame === undefined) return;
     this.sendFrame(pending.jpeg, pending.width, pending.height);
     // the frame left: Chromium may encode the next one at the frame rate again
     this.scheduleEncodeAck();
   }
 
-  private async mouse(m: Extract<ViewerIn, { t: "mouse" }>): Promise<void> {
-    const page = this.shownPage();
+  private async mouse(
+    m: Extract<ViewerIn, { t: "mouse" }>,
+    page: Page,
+    current: () => boolean,
+    epoch: number,
+  ): Promise<void> {
     const p = point(m, this.viewport);
-    if (p === null || page === undefined) return;
+    if (p === null) return;
     this.concern(this.browser.tabIdOf(page));
     const { x, y } = p;
     const button = m.button === "right" ? "right" : "left";
-    try {
-      if (m.kind === "down") {
-        await page.mouse.move(x, y);
-        await page.mouse.down({ button });
-        // control went to the agent meanwhile: let go at once instead of holding it
-        if (this.driving) this.heldButtons.set(button, page);
-        else await page.mouse.up({ button });
-      } else if (m.kind === "up") {
-        this.heldButtons.delete(button);
-        await page.mouse.move(x, y);
+    await page.mouse.move(x, y);
+    if (!current()) return;
+    if (m.kind === "down") {
+      await page.mouse.down({ button });
+      if (current()) this.heldButtons.set(button, page);
+      else {
+        await page.mouse.move(-1, -1).catch(() => undefined);
         await page.mouse.up({ button });
-      } else if (m.kind === "wheel") {
-        await page.mouse.move(x, y);
-        await page.mouse.wheel(Number(m.dx) || 0, Number(m.dy) || 0);
-      } else return;
-    } catch {
-      // the page navigated or closed under the pointer
+      }
       return;
     }
-    // a click or a scroll may change what is under the pointer
-    if (m.kind !== "down") this.wantCursor(page, x, y);
+    if (m.kind === "up") {
+      this.heldButtons.delete(button);
+      await page.mouse.up({ button });
+    } else if (m.kind === "wheel") {
+      await page.mouse.wheel(Number(m.dx) || 0, Number(m.dy) || 0);
+    }
+    if (current()) this.wantCursor(page, x, y, epoch);
   }
 
-  private async key(m: Extract<ViewerIn, { t: "key" }>): Promise<void> {
-    const page = this.shownPage();
-    if (page === undefined) return;
+  private async key(
+    m: Extract<ViewerIn, { t: "key" }>,
+    page: Page,
+    current: () => boolean,
+  ): Promise<void> {
     this.concern(this.browser.tabIdOf(page));
-    try {
-      if (m.kind === "char") {
-        const text = m.text ?? m.key;
-        if (typeof text === "string" && text !== "")
-          await page.keyboard.insertText(clipCodePoints(text, VIEWER_TEXT_MAX_CHARS));
-      } else if (m.kind === "down") {
-        await page.keyboard.down(m.key);
-        // control went to the agent meanwhile: let go at once instead of holding it
-        if (this.driving) this.heldKeys.set(m.key, page);
-        else await page.keyboard.up(m.key);
-      } else if (m.kind === "up") {
-        this.heldKeys.delete(m.key);
-        await page.keyboard.up(m.key);
-      }
-    } catch {
-      // a key Playwright does not know (IME process keys, media keys): ignored
+    if (m.kind === "char") {
+      const text = m.text ?? m.key;
+      if (typeof text === "string" && text !== "")
+        await page.keyboard.insertText(clipCodePoints(text, VIEWER_TEXT_MAX_CHARS));
+    } else if (m.kind === "down") {
+      await page.keyboard.down(m.key);
+      if (current()) this.heldKeys.set(m.key, page);
+      else await page.keyboard.up(m.key);
+    } else if (m.kind === "up") {
+      this.heldKeys.delete(m.key);
+      await page.keyboard.up(m.key);
     }
   }
 }

@@ -679,9 +679,8 @@ export type ToolReply =
       tabs?: TabCount;
     };
 
-export type ViewerIn =
-  | { t: "hello"; maxWidth: number; maxHeight: number }
-  | { t: "resize"; maxWidth: number; maxHeight: number }
+/** Input directed at the page shown in a specific frame. */
+export type ViewerPageInput =
   | {
       t: "mouse";
       kind: "move" | "down" | "up" | "wheel";
@@ -692,6 +691,20 @@ export type ViewerIn =
       dy?: number;
     }
   | { t: "key"; kind: "down" | "up" | "char"; key: string; code?: string; text?: string }
+  /**
+   * Touch input in viewport coordinates (control only): dispatched as touch events in the `phone`
+   * profile; in `desktop` a tap is a click and a one-finger pan scrolls.
+   */
+  | {
+      t: "touch";
+      kind: "start" | "move" | "end" | "cancel";
+      points: { id: number; x: number; y: number }[];
+    };
+
+export type ViewerIn =
+  | { t: "hello"; maxWidth: number; maxHeight: number }
+  | { t: "resize"; maxWidth: number; maxHeight: number }
+  | (ViewerPageInput & { frameSeq: number; controlEpoch: number })
   | { t: "nav"; url?: string; action?: "back" | "forward" | "reload" }
   /**
    * Tab actions on the viewer's tree. `open` (control only): a new tab owned by the viewer's
@@ -733,16 +746,7 @@ export type ViewerIn =
    */
   | { t: "permission"; origin: string; permission: string; allow: true }
   /** Switches the viewport profile (control only); hand back restores `desktop`. */
-  | { t: "viewport"; profile: ViewportProfile }
-  /**
-   * Touch input in viewport coordinates (control only): dispatched as touch events in the `phone`
-   * profile; in `desktop` a tap is a click and a one-finger pan scrolls.
-   */
-  | {
-      t: "touch";
-      kind: "start" | "move" | "end" | "cancel";
-      points: { id: number; x: number; y: number }[];
-    };
+  | { t: "viewport"; profile: ViewportProfile };
 
 /** The largest tab icon sent to the panel (raw bytes; a larger one keeps the placeholder). */
 export const FAVICON_MAX_BYTES = 8 * 1024;
@@ -820,6 +824,7 @@ export type ViewerOut =
       /** Whether the shown tab's page is https. */
       secure: boolean;
       control: "agent" | "user";
+      controlEpoch: number;
       /**
        * The agent's latest click on the shown tab; `seq` grows with every click on any tab, so a
        * viewer flashes only new ones.
@@ -871,4 +876,4 @@ export type ViewerOut =
    * A viewer `adopt` was refused: `tab_in_use`, the tab's owner is using it right now; `tab_cap`,
    * the viewer's conversation already owns MAX_TABS_PER_CONVERSATION tabs.
    */
-  | { t: "notice"; code: "tab_in_use" | "tab_cap" };
+  | { t: "notice"; code: "tab_in_use" | "tab_cap" | "stale_input" };

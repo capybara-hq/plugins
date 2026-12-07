@@ -2,5 +2,6 @@
 "@capybara-hq/plugin-browser": patch
 ---
 
-Report the latest cursor position after the page viewer attaches, including pointer movement
-while the viewer is reconnecting to a tab or resizing during takeover.
+Keep browser input tied to the displayed frame and current takeover. Discard stale clicks,
+keys, touches, and cursor results when the tab or control changes. Preserve a pending cursor
+position when the same page reattaches.

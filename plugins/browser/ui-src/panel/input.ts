@@ -18,7 +18,7 @@ import {
   toViewerCursor,
   VIEWER_TEXT_MAX_CHARS,
   type ViewerCursor,
-  type ViewerIn,
+  type ViewerPageInput,
 } from "../../daemon/protocol.js";
 
 /** The newest pointer position is sent at most this often while it moves. */
@@ -32,7 +32,8 @@ export interface InputOptions {
   view: HTMLElement;
   /** The picture's container: the input sink and the press indicator live in it. */
   stage: HTMLElement;
-  send(m: ViewerIn): void;
+  send(m: ViewerPageInput, frameSeq?: number): void;
+  frameSeq(): number | undefined;
   /** Whether this panel drives the page now (the person holds control, not compact). */
   interactive(): boolean;
   /** Viewport coordinates of a client point over the picture (clamped to it). */
@@ -44,6 +45,8 @@ export interface InputOptions {
 export interface InputController {
   /** Interactivity may have changed: cursor, focus and indicator follow. */
   sync(): void;
+  /** Discards gestures and the cursor associated with a previous attachment or takeover. */
+  reset(): void;
   /** A frame was drawn: a press indicator from before it can go. */
   frame(): void;
   /** The page's cursor under the pointer (from the daemon). */
@@ -116,7 +119,7 @@ export function mountInput(opts: InputOptions): InputController {
   const downKeys = new Map<string, string>();
   let lastPointer = { x: 0, y: 0 };
   let moveTimer: ReturnType<typeof setTimeout> | undefined;
-  let nextMove: { x: number; y: number } | null = null;
+  let nextMove: { x: number; y: number; frameSeq: number } | null = null;
 
   const inStage = (clientX: number, clientY: number) => {
     const r = stage.getBoundingClientRect();
@@ -158,7 +161,9 @@ export function mountInput(opts: InputOptions): InputController {
 
   /** Sends the newest position now, then at most every MOVE_EVERY_MS while it keeps moving. */
   function queueMove(p: { x: number; y: number }): void {
-    nextMove = p;
+    const frameSeq = opts.frameSeq();
+    if (frameSeq === undefined) return;
+    nextMove = { ...p, frameSeq };
     if (moveTimer !== undefined) return;
     flushMove();
   }
@@ -170,7 +175,7 @@ export function mountInput(opts: InputOptions): InputController {
       moveTimer = undefined;
       return;
     }
-    if (interactive()) send({ t: "mouse", kind: "move", ...p });
+    if (interactive()) send({ t: "mouse", kind: "move", x: p.x, y: p.y }, p.frameSeq);
     moveTimer = setTimeout(flushMove, MOVE_EVERY_MS);
   }
 
@@ -286,7 +291,7 @@ export function mountInput(opts: InputOptions): InputController {
   sink.addEventListener("keyup", (e) => {
     if (!interactive() || e.key === "Escape" || composing(e) || isPasteShortcut(e)) return;
     e.preventDefault();
-    downKeys.delete(e.key);
+    if (!downKeys.delete(e.key)) return;
     send({ t: "key", kind: "up", key: e.key, code: e.code });
   });
 
@@ -338,6 +343,15 @@ export function mountInput(opts: InputOptions): InputController {
 
   return {
     sink,
+    reset() {
+      held = null;
+      downKeys.clear();
+      touches.clear();
+      nextMove = null;
+      cursor = "default";
+      hidePress();
+      applyCursor();
+    },
     sync() {
       applyCursor();
       if (!interactive()) {

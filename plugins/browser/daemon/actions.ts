@@ -2844,10 +2844,11 @@ export class BrowserSession {
     page: Page,
     kind: "start" | "move" | "end" | "cancel",
     points: { id: number; x: number; y: number }[],
+    current: () => boolean,
   ): Promise<void> {
     if (this.appliedViewport(page).mobile) {
       const cdp = await this.profileSession(page);
-      if (cdp === undefined) return;
+      if (cdp === undefined || !current()) return;
       const type =
         kind === "start"
           ? "touchStart"
@@ -2864,15 +2865,18 @@ export class BrowserSession {
         .catch(() => undefined);
       return;
     }
-    for (const a of this.touchTranslator.feed(kind, points)) await this.runTouchAction(page, a);
+    for (const a of this.touchTranslator.feed(kind, points)) {
+      if (!current()) return;
+      await this.runTouchAction(page, a, current);
+    }
   }
 
-  private async runTouchAction(page: Page, a: TouchAction): Promise<void> {
+  private async runTouchAction(page: Page, a: TouchAction, current: () => boolean): Promise<void> {
     try {
       if (a.kind === "click") await page.mouse.click(a.x, a.y);
       else {
         await page.mouse.move(a.x, a.y);
-        await page.mouse.wheel(a.dx, a.dy);
+        if (current()) await page.mouse.wheel(a.dx, a.dy);
       }
     } catch {
       // the page closed or moved on under the finger

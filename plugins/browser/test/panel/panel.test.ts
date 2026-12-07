@@ -63,6 +63,7 @@ const state = (over: Partial<Omit<StateMsg, "tabs">> & { tabs?: TabIn[] } = {}):
     loading: false,
     secure: true,
     control: "agent",
+    controlEpoch: 0,
     ...(shown === undefined ? {} : { shown }),
     ...over,
     tabs,
@@ -217,6 +218,11 @@ async function live(s: Setup, st: ViewerOut = state()): Promise<FakeSocket> {
   return sock;
 }
 
+async function display(sock: FakeSocket, seq = 1): Promise<void> {
+  sock.pushFrame(seq);
+  await vi.waitFor(() => expect(sock.sent).toContainEqual({ t: "frame-ack", seq }));
+}
+
 const $ = (s: Setup, id: string) => s.dom.window.document.getElementById(id) as HTMLElement;
 
 afterEach(() => {
@@ -283,12 +289,21 @@ describe("panel", () => {
   it("forwards a click in the canvas mapped to page coordinates", async () => {
     const s = setup();
     const sock = await live(s, state({ control: "user" }));
+    await display(sock);
     $(s, "takeover").click();
     const view = $(s, "view");
     view.getBoundingClientRect = () => ({ left: 0, top: 50, width: 480, height: 300 }) as DOMRect;
     const ev = new s.dom.window.MouseEvent("mousedown", { clientX: 240, clientY: 200, button: 0 });
     view.dispatchEvent(ev);
-    expect(sock.sent).toContainEqual({ t: "mouse", kind: "down", x: 640, y: 400, button: "left" });
+    expect(sock.sent).toContainEqual({
+      t: "mouse",
+      frameSeq: 1,
+      controlEpoch: 0,
+      kind: "down",
+      x: 640,
+      y: 400,
+      button: "left",
+    });
   });
 
   it("takeover sends takeover and asks the host for panel-mode full", async () => {
@@ -318,6 +333,7 @@ describe("panel", () => {
   it("a remounted panel with storage throwing is interactive while the person holds control", async () => {
     const s = setup({ noStorage: true });
     const sock = await live(s, state({ control: "user" }));
+    await display(sock);
     // no takeover click in this panel: a remount (expand / collapse) mid-takeover
     expect(($(s, "handback") as HTMLElement).hidden).toBe(false);
     expect($(s, "status").textContent).toBe(
@@ -328,11 +344,25 @@ describe("panel", () => {
     $(s, "input-sink").dispatchEvent(
       new s.dom.window.KeyboardEvent("keydown", { key: "a", code: "KeyA", bubbles: true }),
     );
-    expect(sock.sent).toContainEqual({ t: "key", kind: "down", key: "a", code: "KeyA" });
+    expect(sock.sent).toContainEqual({
+      t: "key",
+      frameSeq: 1,
+      controlEpoch: 0,
+      kind: "down",
+      key: "a",
+      code: "KeyA",
+    });
     view.dispatchEvent(
       new s.dom.window.MouseEvent("mousemove", { clientX: 240, clientY: 150, bubbles: true }),
     );
-    expect(sock.sent).toContainEqual({ t: "mouse", kind: "move", x: 640, y: 400 });
+    expect(sock.sent).toContainEqual({
+      t: "mouse",
+      frameSeq: 1,
+      controlEpoch: 0,
+      kind: "move",
+      x: 640,
+      y: 400,
+    });
     s.dom.window.document.dispatchEvent(
       new s.dom.window.KeyboardEvent("keydown", { key: "Escape" }),
     );
@@ -421,6 +451,8 @@ describe("panel", () => {
     const sock = s.sock();
     sock.open();
     sock.push(state({ control: "user" }));
+    sock.pushFrame(1);
+    await vi.advanceTimersByTimeAsync(0);
     const w = s.dom.window;
     const view = $(s, "view");
     view.getBoundingClientRect = () => ({ left: 0, top: 0, width: 640, height: 400 }) as DOMRect;
@@ -430,11 +462,13 @@ describe("panel", () => {
         new w.MouseEvent("mousemove", { clientX: i * 10, clientY: 10, bubbles: true }),
       );
     // the first at once, the rest wait for the interval and only the newest goes
-    expect(moves()).toEqual([{ t: "mouse", kind: "move", x: 20, y: 20 }]);
+    expect(moves()).toEqual([
+      { t: "mouse", frameSeq: 1, controlEpoch: 0, kind: "move", x: 20, y: 20 },
+    ]);
     await vi.advanceTimersByTimeAsync(33);
     expect(moves()).toEqual([
-      { t: "mouse", kind: "move", x: 20, y: 20 },
-      { t: "mouse", kind: "move", x: 100, y: 20 },
+      { t: "mouse", frameSeq: 1, controlEpoch: 0, kind: "move", x: 20, y: 20 },
+      { t: "mouse", frameSeq: 1, controlEpoch: 0, kind: "move", x: 100, y: 20 },
     ]);
     await vi.advanceTimersByTimeAsync(100);
     expect(moves()).toHaveLength(2);
@@ -454,6 +488,35 @@ describe("panel", () => {
     sock.push({ t: "cursor", cursor: "grab" });
     sock.push(state({ control: "agent" }));
     expect(view.style.cursor).toBe("default");
+  });
+
+  it("binds input to the displayed frame and resets the cursor when the control epoch changes", async () => {
+    const s = setup();
+    const sock = await live(s, state({ control: "user", controlEpoch: 1 }));
+    const w = s.dom.window;
+    const view = $(s, "view");
+    view.getBoundingClientRect = () => ({ left: 0, top: 0, width: 480, height: 300 }) as DOMRect;
+    const press = () =>
+      view.dispatchEvent(new w.MouseEvent("mousedown", { clientX: 100, clientY: 40 }));
+    press();
+    expect(sock.sent.some((m) => m.t === "mouse")).toBe(false);
+    await display(sock, 7);
+    sock.push({ t: "cursor", cursor: "grab" });
+    expect(view.style.cursor).toBe("grab");
+    sock.push(state({ control: "user", controlEpoch: 3 }));
+    expect(view.style.cursor).toBe("default");
+    sock.push(
+      state({
+        control: "user",
+        controlEpoch: 3,
+        tabs: [{ id: "t2", title: "Next", url: "https://example.com/next", active: true }],
+      }),
+    );
+    press();
+    expect(sock.sent.at(-1)).toMatchObject({ t: "mouse", frameSeq: 7, controlEpoch: 3 });
+    await display(sock, 8);
+    press();
+    expect(sock.sent.at(-1)).toMatchObject({ t: "mouse", frameSeq: 8, controlEpoch: 3 });
   });
 
   it("shows a press indicator at mousedown, before any frame, until the frame after release", async () => {
@@ -490,6 +553,7 @@ describe("panel", () => {
   it("a drag released outside the picture still sends the button up", async () => {
     const s = setup();
     const sock = await live(s, state({ control: "user" }));
+    await display(sock);
     const w = s.dom.window;
     const view = $(s, "view");
     view.getBoundingClientRect = () => ({ left: 0, top: 0, width: 480, height: 300 }) as DOMRect;
@@ -498,8 +562,23 @@ describe("panel", () => {
       new w.MouseEvent("mousemove", { clientX: 900, clientY: 10, bubbles: true }),
     );
     w.dispatchEvent(new w.MouseEvent("mouseup", { clientX: 900, clientY: 10 }));
-    expect(sock.sent).toContainEqual({ t: "mouse", kind: "move", x: 1280, y: 27 });
-    expect(sock.sent.at(-1)).toEqual({ t: "mouse", kind: "up", x: 1280, y: 27, button: "left" });
+    expect(sock.sent).toContainEqual({
+      t: "mouse",
+      frameSeq: 1,
+      controlEpoch: 0,
+      kind: "move",
+      x: 1280,
+      y: 27,
+    });
+    expect(sock.sent.at(-1)).toEqual({
+      t: "mouse",
+      frameSeq: 1,
+      controlEpoch: 0,
+      kind: "up",
+      x: 1280,
+      y: 27,
+      button: "left",
+    });
   });
 
   it("takeover moves the focus to the input sink; IME text goes once, at compositionend", async () => {
@@ -508,6 +587,7 @@ describe("panel", () => {
     const w = s.dom.window;
     $(s, "takeover").click();
     sock.push(state({ control: "user" }));
+    await display(sock);
     const sink = $(s, "input-sink") as HTMLTextAreaElement;
     expect(w.document.activeElement).toBe(sink);
     // keys the IME takes are not sent as keys
@@ -523,16 +603,26 @@ describe("panel", () => {
     sink.dispatchEvent(new w.CompositionEvent("compositionend", { data: "你" }));
     sink.dispatchEvent(new w.InputEvent("input", { inputType: "insertText" }));
     const keys = sock.sent.filter((m) => m.t === "key");
-    expect(keys).toEqual([{ t: "key", kind: "char", key: "你", text: "你" }]);
+    expect(keys).toEqual([
+      { t: "key", frameSeq: 1, controlEpoch: 0, kind: "char", key: "你", text: "你" },
+    ]);
     expect(sink.value).toBe("");
     // a printable key outside a composition goes as a key (it types its character)
     sink.dispatchEvent(new w.KeyboardEvent("keydown", { key: "a", code: "KeyA", bubbles: true }));
-    expect(sock.sent.at(-1)).toEqual({ t: "key", kind: "down", key: "a", code: "KeyA" });
+    expect(sock.sent.at(-1)).toEqual({
+      t: "key",
+      frameSeq: 1,
+      controlEpoch: 0,
+      kind: "down",
+      key: "a",
+      code: "KeyA",
+    });
   });
 
   it("releases held keys and the held button when the window loses the focus", async () => {
     const s = setup();
     const sock = await live(s, state({ control: "user" }));
+    await display(sock);
     const w = s.dom.window;
     const view = $(s, "view");
     view.getBoundingClientRect = () => ({ left: 0, top: 0, width: 480, height: 300 }) as DOMRect;
@@ -545,8 +635,8 @@ describe("panel", () => {
     );
     w.dispatchEvent(new w.Event("blur"));
     expect(sock.sent.slice(-2)).toEqual([
-      { t: "key", kind: "up", key: "Shift", code: "ShiftLeft" },
-      { t: "mouse", kind: "up", x: 640, y: 400, button: "left" },
+      { t: "key", frameSeq: 1, controlEpoch: 0, kind: "up", key: "Shift", code: "ShiftLeft" },
+      { t: "mouse", frameSeq: 1, controlEpoch: 0, kind: "up", x: 640, y: 400, button: "left" },
     ]);
     // nothing is released twice
     w.dispatchEvent(new w.Event("blur"));
@@ -593,6 +683,7 @@ describe("panel", () => {
   it("paste sends the clipboard text, not the Cmd+V keys", async () => {
     const s = setup();
     const sock = await live(s, state({ control: "user" }));
+    await display(sock);
     const w = s.dom.window;
     const sink = $(s, "input-sink");
     sink.dispatchEvent(new w.KeyboardEvent("keydown", { key: "v", metaKey: true, bubbles: true }));
@@ -604,7 +695,7 @@ describe("panel", () => {
     sink.dispatchEvent(paste);
     expect(paste.defaultPrevented).toBe(true);
     expect(sock.sent.filter((m) => m.t === "key")).toEqual([
-      { t: "key", kind: "char", key: "粘贴 text", text: "粘贴 text" },
+      { t: "key", frameSeq: 1, controlEpoch: 0, kind: "char", key: "粘贴 text", text: "粘贴 text" },
     ]);
   });
 
@@ -2195,6 +2286,7 @@ describe("page dialogs, permissions and touch takeover", () => {
       s,
       state({ control: "user", viewport: { width: 390, height: 844, mobile: true } }),
     );
+    await display(sock);
     const view = $(s, "view");
     view.getBoundingClientRect = () =>
       ({ left: 10, top: 20, width: 195, height: 422, right: 205, bottom: 442 }) as DOMRect;
@@ -2213,10 +2305,18 @@ describe("page dialogs, permissions and touch takeover", () => {
     );
     expect(sock.sent).toContainEqual({
       t: "touch",
+      frameSeq: 1,
+      controlEpoch: 0,
       kind: "start",
       points: [{ id: 7, x: 195, y: 422 }],
     });
-    expect(sock.sent).toContainEqual({ t: "touch", kind: "end", points: [] });
+    expect(sock.sent).toContainEqual({
+      t: "touch",
+      frameSeq: 1,
+      controlEpoch: 0,
+      kind: "end",
+      points: [],
+    });
     // a mouse pointer is not a touch
     view.dispatchEvent(new P("pointerdown", { pointerType: "mouse", pointerId: 1, bubbles: true }));
     expect(sock.sent.filter((m) => m.t === "touch")).toHaveLength(2);
@@ -2225,6 +2325,7 @@ describe("page dialogs, permissions and touch takeover", () => {
   it("the keyboard button focuses the sink; its text goes as char, delete and line break as keys", async () => {
     const s = setup({ width: 390, screen: 390 });
     const sock = await live(s, state({ control: "user" }));
+    await display(sock);
     $(s, "keyboard").click();
     const sink = s.dom.window.document.getElementById("input-sink") as HTMLTextAreaElement;
     expect(s.dom.window.document.activeElement).toBe(sink);
@@ -2236,11 +2337,11 @@ describe("page dialogs, permissions and touch takeover", () => {
     sink.dispatchEvent(new IE("input", { inputType: "insertLineBreak" }));
     const keys = sock.sent.filter((m) => m.t === "key");
     expect(keys).toEqual([
-      { t: "key", kind: "char", key: "hi", text: "hi" },
-      { t: "key", kind: "down", key: "Backspace", code: "Backspace" },
-      { t: "key", kind: "up", key: "Backspace", code: "Backspace" },
-      { t: "key", kind: "down", key: "Enter", code: "Enter" },
-      { t: "key", kind: "up", key: "Enter", code: "Enter" },
+      { t: "key", frameSeq: 1, controlEpoch: 0, kind: "char", key: "hi", text: "hi" },
+      { t: "key", frameSeq: 1, controlEpoch: 0, kind: "down", key: "Backspace", code: "Backspace" },
+      { t: "key", frameSeq: 1, controlEpoch: 0, kind: "up", key: "Backspace", code: "Backspace" },
+      { t: "key", frameSeq: 1, controlEpoch: 0, kind: "down", key: "Enter", code: "Enter" },
+      { t: "key", frameSeq: 1, controlEpoch: 0, kind: "up", key: "Enter", code: "Enter" },
     ]);
   });
 

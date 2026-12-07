@@ -97,13 +97,13 @@ describe("viewport profiles", () => {
     ).toBe(true);
     v.send({ t: "viewport", profile: "phone" });
     await v.after(stateWith((s) => s.viewport.width === 390 && s.viewport.mobile));
+    const frame = (await v.next((m) => m.t === "frame" && m.height > m.width)) as TestFrame;
     // input reaches y 843 in phone (the desktop clamp would stop at 799)
     v.send({ t: "mouse", kind: "down", x: 10, y: 843 });
     v.send({ t: "mouse", kind: "up", x: 10, y: 843 });
     ok(await request(d.socketPath, { op: "wait", text: "down@843", timeoutMs: 10_000 }));
     // (the page reads its metrics, pointer and user agent at the press)
     // the screencast follows: the page changed, its frames are portrait
-    const frame = (await v.next((m) => m.t === "frame" && m.height > m.width)) as TestFrame;
     expect(frame.height).toBeGreaterThan(frame.width);
     // a tab opened now gets the profile too
     v.send({ t: "tab", action: "open" });
@@ -140,6 +140,7 @@ describe("touch input", () => {
     ok(await request(d.socketPath, { op: "navigate", url: `${fx.url}/vp` }));
     const v = await openViewer(d.socketPath, { maxWidth: 640, maxHeight: 900 });
     await takeover(v);
+    await v.next((m) => m.t === "frame");
     // desktop: tap is a click
     v.send({ t: "touch", kind: "start", points: [{ id: 1, x: 100, y: 300 }] });
     v.send({ t: "touch", kind: "end", points: [] });
@@ -149,6 +150,7 @@ describe("touch input", () => {
     v.send({ t: "touch", kind: "end", points: [] });
     v.send({ t: "viewport", profile: "phone" });
     await v.after(stateWith((s) => s.viewport.width === 390));
+    await v.next((m) => m.t === "frame" && m.height > m.width);
     v.send({ t: "touch", kind: "start", points: [{ id: 3, x: 50, y: 60 }] });
     v.send({ t: "touch", kind: "end", points: [] });
     // the agent may wait during a takeover: until the page saw the touch (hand back drops input

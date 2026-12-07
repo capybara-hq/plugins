@@ -17,6 +17,7 @@ import {
   type ToolReply,
   type ViewerIn,
   type ViewerOut,
+  type ViewerPageInput,
 } from "../../daemon/protocol.js";
 
 /** A binary frame as the tests see it: the JPEG in base64 and the message's size. */
@@ -146,7 +147,7 @@ export function rawRequest(socketPath: string, req: unknown): Promise<ToolReply>
 
 export interface TestViewer {
   messages: ViewerMsg[];
-  send(m: ViewerIn): void;
+  send(m: ViewerIn | ViewerPageInput): void;
   /** Resolves with the first message (already received or later) matching `pred`. */
   next<T extends ViewerMsg>(pred: (m: ViewerMsg) => m is T): Promise<T>;
   next(pred: (m: ViewerMsg) => boolean): Promise<ViewerMsg>;
@@ -184,7 +185,13 @@ export function openViewer(
       autoAck: true,
       autoPong: true,
       closed: Promise.resolve(),
-      send: (m) => send(sock, m),
+      send(m) {
+        if ((m.t === "mouse" || m.t === "key" || m.t === "touch") && !("frameSeq" in m)) {
+          const latest = messages.findLast((message) => message.t === "frame");
+          const state = messages.findLast((message) => message.t === "state");
+          send(sock, { ...m, frameSeq: latest?.seq ?? 0, controlEpoch: state?.controlEpoch ?? 0 });
+        } else send(sock, m);
+      },
       next: ((pred: (m: ViewerMsg) => boolean) => waitFrom(0, pred)) as TestViewer["next"],
       after: (pred) => waitFrom(messages.length, pred),
       close: () =>
