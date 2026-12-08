@@ -5,6 +5,11 @@ import { z } from "zod";
 export const JPUSH_API = "https://api.jpush.cn";
 
 const label = (en: string, zh: string) => ({ label: { en, zh } });
+/** An Android application id (package name). */
+const ANDROID_APPLICATION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+/** The notify levels OPPO accepts for `oppo.notifyLevel`. */
+// capybara:allow-module-state read-only constant, never mutated
+const OPPO_NOTIFY_LEVELS: readonly number[] = Object.freeze([1, 2, 16]);
 const optionalText = (max: number) => z.string().trim().min(1).max(max).optional();
 
 /**
@@ -42,7 +47,8 @@ export const JPushDeployment = platformOnly(
             .string()
             .min(1)
             .max(255)
-            .regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, "must be an Android application id"),
+            // A refinement, not `.regex`: the isolated runtime's config subset has no `pattern`.
+            .refine((id) => ANDROID_APPLICATION_ID.test(id), "must be an Android application id"),
         )
         .min(1),
       label("Android application ids", "Android 应用 ID（包名）"),
@@ -87,7 +93,15 @@ export const JPushDeployment = platformOnly(
             },
           }),
           notifyLevel: ui(
-            z.union([z.literal(1), z.literal(2), z.literal(16)]).optional(),
+            // An integer range plus a refinement, not a union of literals: the isolated runtime's
+            // config subset has no `anyOf` / `const` and no numeric `enum`.
+            z
+              .number()
+              .int()
+              .min(1)
+              .max(16)
+              .refine((level) => OPPO_NOTIFY_LEVELS.includes(level), "must be 1, 2 or 16")
+              .optional(),
             label("Notify level", "提醒等级"),
           ).meta({
             purpose: {
