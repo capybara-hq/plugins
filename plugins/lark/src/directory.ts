@@ -1,9 +1,22 @@
 import { createHash } from "node:crypto";
-import type { Directory, DirectoryMember, ExtensionNet } from "@capybara-hq/plugin-sdk";
-import { createLarkApi, type LarkCredentials } from "./api.js";
+import type {
+  Directory,
+  DirectoryMember,
+  ExtensionNet,
+  SecretReference,
+} from "@capybara-hq/plugin-sdk";
+import { createLarkApi, type LarkAuth, type LarkCredentials } from "./api.js";
 import { getWithBackoff, type RateLimitBudget } from "./backoff.js";
-import { directoryAppOf } from "./config.js";
+import { directoryAppIdOf, directoryAppOf } from "./config.js";
 import { assertSameApp, tenantKeyOf } from "./tenant.js";
+
+/** The id of the reviewed directory app placement (`permissions.credentialPlacements`). */
+export const LARK_DIRECTORY_PLACEMENT = "directory";
+/** The id of the reviewed login app placement, for the same-tenant app check. */
+export const LARK_LOGIN_APP_PLACEMENT = "login-app";
+/** Config paths of the secrets, the keys of their presence flags in an isolated call. */
+const DIRECTORY_SECRET = "directory.appSecret";
+const LOGIN_SECRET = "appSecret";
 
 export interface LarkDirectoryOptions {
   /** 开放平台根地址（默认 https://open.larksuite.com；测试指向假 Lark）。 */
@@ -11,6 +24,16 @@ export interface LarkDirectoryOptions {
   fetch: ExtensionNet["fetch"];
   /** 部署级网页登录的应用（配了时核对同一租户的通讯录用的是同一个应用）。 */
   loginApp?: LarkCredentials;
+  /**
+   * The login app's id when only its presence is known (an isolated revision): with the login
+   * secret's presence flag, the same-tenant check claims {@link LARK_LOGIN_APP_PLACEMENT}.
+   */
+  loginAppId?: string | undefined;
+  /**
+   * Present in an isolated revision (`ctx.secrets.configReference`): claims a reviewed placement, so
+   * the kernel exchanges the app credentials and attaches the tenant token to one request.
+   */
+  configReference?: ((declaration: string) => Promise<SecretReference>) | undefined;
   /** 每页人数（`find_by_department` 的 `page_size`；默认 50，Lark 上限 50）。 */
   pageSize?: number;
   /** 单次请求超时（默认 15 秒）。 */
@@ -147,7 +170,7 @@ export function createLarkDirectory(opts: LarkDirectoryOptions): Directory {
 
   /** 带限流退避的 GET（tenant token）。 */
   const get = (
-    creds: LarkCredentials,
+    creds: LarkAuth,
     path: string,
     query: Record<string, string>,
     what: string,
@@ -157,7 +180,7 @@ export function createLarkDirectory(opts: LarkDirectoryOptions): Directory {
 
   /** 一页子部门（递归）：部门 id 列表与下一页的 page_token。 */
   async function departmentPage(
-    creds: LarkCredentials,
+    creds: LarkAuth,
     pageToken: string | undefined,
     signal: AbortSignal,
     budget: RateLimitBudget,
@@ -187,7 +210,7 @@ export function createLarkDirectory(opts: LarkDirectoryOptions): Directory {
    * 从部门页 `dp` 的第 `from` 个部门起，找下一个部门的游标（摘要接在 `h` 后面）；没有了返回 undefined。
    */
   async function nextDepartment(
-    creds: LarkCredentials,
+    creds: LarkAuth,
     tenant: string,
     start: { dp?: string; page?: { ids: string[]; next?: string }; from: number; h: string },
     signal: AbortSignal,
@@ -219,7 +242,7 @@ export function createLarkDirectory(opts: LarkDirectoryOptions): Directory {
 
   /** 重列全部部门，算出完整走一遍时最后一页游标应有的摘要。 */
   async function fullDigest(
-    creds: LarkCredentials,
+    creds: LarkAuth,
     signal: AbortSignal,
     budget: RateLimitBudget,
   ): Promise<string> {
@@ -234,13 +257,48 @@ export function createLarkDirectory(opts: LarkDirectoryOptions): Directory {
     }
   }
 
+  /**
+   * The directory app and the login app to check. In process the config holds the secrets. In an
+   * isolated revision the kernel projects only their presence flags; the provider claims the
+   * reviewed placements instead.
+   */
+  function apps(
+    config: unknown,
+    credentialPresent: Readonly<Record<string, boolean>> | undefined,
+    orgId: string | undefined,
+  ): { creds?: LarkAuth; loginApp?: LarkAuth } {
+    const plain = directoryAppOf(config);
+    const configReference = opts.configReference;
+    const brokered = (appId: string, id: string): LarkAuth => ({
+      appId,
+      claim: () => (configReference as (d: string) => Promise<SecretReference>)(id),
+      ...(orgId !== undefined && { orgId }),
+    });
+    const appId = directoryAppIdOf(config);
+    const creds: LarkAuth | undefined =
+      plain ??
+      (configReference !== undefined &&
+      appId !== undefined &&
+      credentialPresent?.[DIRECTORY_SECRET] === true
+        ? brokered(appId, LARK_DIRECTORY_PLACEMENT)
+        : undefined);
+    const loginApp: LarkAuth | undefined =
+      opts.loginApp ??
+      (configReference !== undefined &&
+      opts.loginAppId !== undefined &&
+      credentialPresent?.[LOGIN_SECRET] === true
+        ? brokered(opts.loginAppId, LARK_LOGIN_APP_PLACEMENT)
+        : undefined);
+    return { ...(creds && { creds }), ...(loginApp && { loginApp }) };
+  }
+
   return {
-    configured(config) {
-      return directoryAppOf(config) !== undefined;
+    configured(config, credentialPresent) {
+      return apps(config, credentialPresent, undefined).creds !== undefined;
     },
 
-    async listMembers({ config, cursor, signal }) {
-      const creds = directoryAppOf(config);
+    async listMembers({ config, cursor, orgId, credentialPresent, signal }) {
+      const { creds, loginApp } = apps(config, credentialPresent, orgId);
       if (creds === undefined) {
         throw new Error(
           "Lark directory is not configured: set directory.appId and directory.appSecret in the extension config",
@@ -255,7 +313,7 @@ export function createLarkDirectory(opts: LarkDirectoryOptions): Directory {
           `Lark app now belongs to tenant ${tenant}, not ${cur.t} as earlier in this sync`,
         );
       }
-      await assertSameApp(api, opts.loginApp, creds.appId, tenant, signal, budget);
+      await assertSameApp(api, loginApp, creds.appId, tenant, signal, budget);
 
       const at: Cursor = cur ?? { t: tenant, di: -1, h: ROOT_DIGEST };
       let deptId = ROOT;

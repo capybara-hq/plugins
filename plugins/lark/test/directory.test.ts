@@ -1,7 +1,11 @@
-import type { DirectoryMember } from "@capybara-hq/plugin-sdk";
+import type { DirectoryMember, ExtensionNet, SecretReference } from "@capybara-hq/plugin-sdk";
 import { type FakeLarkServer, type FakeLarkUser, startFakeLark } from "@capybara-hq/testing";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createLarkDirectory } from "../src/directory.js";
+import {
+  createLarkDirectory,
+  LARK_DIRECTORY_PLACEMENT,
+  LARK_LOGIN_APP_PLACEMENT,
+} from "../src/directory.js";
 
 const LOGIN_APP = { appId: "cli_0000000000000001", appSecret: "login-app-secret-3c4d" };
 
@@ -342,5 +346,110 @@ describe("Lark directory@1", () => {
       loginApp: { appId: LOGIN_APP.appId, appSecret: "wrong" },
     }).listMembers({ config: cfg(), signal: signal() });
     expect(ok.members.length).toBeGreaterThan(0);
+  });
+});
+
+describe("Lark directory@1 with brokered app credentials (isolated)", () => {
+  // Stands in for the kernel: exchanges the reviewed app's credentials for a tenant token and
+  // attaches it to the one request a claimed reference covers.
+  function broker(s: FakeLarkServer, apps: Record<string, { appId: string; appSecret: string }>) {
+    const claims: string[] = [];
+    const childAuth: (string | null)[] = [];
+    let n = 0;
+    const refs = new Map<string, string>();
+    const net: ExtensionNet["fetch"] = async (url, init, opts) => {
+      const ref = opts?.secretRef as unknown as string | undefined;
+      if (ref === undefined) return fetch(url, init);
+      childAuth.push(new Headers(init?.headers).get("authorization"));
+      const id = refs.get(ref);
+      refs.delete(ref);
+      const app = id === undefined ? undefined : apps[id];
+      if (app === undefined) throw new Error("unknown or reused reference");
+      expect(opts?.orgId).toBe("org-1");
+      const t = await fetch(`${s.url}/open-apis/auth/v3/tenant_access_token/internal`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ app_id: app.appId, app_secret: app.appSecret }),
+      }).then((r) => r.json() as Promise<{ tenant_access_token?: string }>);
+      const headers = new Headers(init?.headers);
+      if (t.tenant_access_token) headers.set("authorization", `Bearer ${t.tenant_access_token}`);
+      return fetch(url, { ...init, headers });
+    };
+    const configReference = async (id: string) => {
+      claims.push(id);
+      const ref = `ref-${++n}`;
+      refs.set(ref, id);
+      return ref as unknown as SecretReference;
+    };
+    return { net, configReference, claims, childAuth };
+  }
+  const isolated = (s: FakeLarkServer) => ({ directory: { appId: s.appId } });
+  const present = { "directory.appSecret": true };
+
+  async function listBrokered(d: ReturnType<typeof createLarkDirectory>, s: FakeLarkServer) {
+    const members: DirectoryMember[] = [];
+    let cursor: string | undefined;
+    let pages = 0;
+    do {
+      const r = await d.listMembers({
+        config: isolated(s),
+        credentialPresent: present,
+        orgId: "org-1",
+        ...(cursor !== undefined && { cursor }),
+        signal: signal(),
+      });
+      members.push(...r.members);
+      cursor = r.next;
+      pages++;
+    } while (cursor !== undefined && pages < 50);
+    return members;
+  }
+
+  it("lists the same members as in process, one claim per request and no token of its own", async () => {
+    const b = broker(lark, { [LARK_DIRECTORY_PLACEMENT]: cfg().directory });
+    const d = createLarkDirectory({
+      fetch: b.net,
+      apiUrl: lark.url,
+      pageSize: 2,
+      configReference: b.configReference,
+    });
+    expect(await listBrokered(d, lark)).toEqual((await listAll()).members);
+    expect(b.claims.length).toBeGreaterThan(3);
+    expect(new Set(b.claims)).toEqual(new Set([LARK_DIRECTORY_PLACEMENT]));
+    expect(b.childAuth.every((a) => a === null)).toBe(true);
+  });
+
+  it("checks the deployment login app through its own reviewed placement", async () => {
+    const b = broker(lark, {
+      [LARK_DIRECTORY_PLACEMENT]: cfg().directory,
+      [LARK_LOGIN_APP_PLACEMENT]: LOGIN_APP,
+    });
+    const d = createLarkDirectory({
+      fetch: b.net,
+      apiUrl: lark.url,
+      pageSize: 2,
+      configReference: b.configReference,
+      loginAppId: LOGIN_APP.appId,
+    });
+    await expect(
+      d.listMembers({
+        config: isolated(lark),
+        credentialPresent: { ...present, appSecret: true },
+        orgId: "org-1",
+        signal: signal(),
+      }),
+    ).rejects.toThrow(/same Lark app/);
+    expect(b.claims).toContain(LARK_LOGIN_APP_PLACEMENT);
+  });
+
+  it("configured(): the app id plus the secret's presence flag", () => {
+    const d = createLarkDirectory({
+      fetch,
+      apiUrl: lark.url,
+      configReference: async () => "" as never,
+    });
+    expect(d.configured?.(isolated(lark), present)).toBe(true);
+    expect(d.configured?.(isolated(lark), { "directory.appSecret": false })).toBe(false);
+    expect(d.configured?.({ directory: {} }, present)).toBe(false);
   });
 });

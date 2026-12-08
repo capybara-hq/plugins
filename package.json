@@ -36,8 +36,8 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.5.15",
-    "@capybara-hq/plugin-model-fake": "0.1.0-rc.113",
-    "@capybara-hq/plugin-sdk": "0.1.0-rc.111",
+    "@capybara-hq/plugin-model-fake": "0.1.0-rc.114",
+    "@capybara-hq/plugin-sdk": "0.1.0-rc.112",
     "@capybara-hq/plugin-tools": "0.1.0-rc.41",
     "@capybara-hq/testing": "0.1.0-rc.67",
     "@changesets/cli": "^3.0.3",

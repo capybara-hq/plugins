@@ -1,4 +1,4 @@
-import { type LarkApi, LarkApiError, type LarkCredentials } from "./api.js";
+import { type LarkApi, LarkApiError, type LarkAuth } from "./api.js";
 import { describeError } from "./errors.js";
 import { pause } from "./wait.js";
 
@@ -22,7 +22,7 @@ export const newBudget = (ms = DEFAULT_RATE_LIMIT_WAIT_MS): RateLimitBudget => (
  */
 export async function getWithBackoff(
   api: LarkApi,
-  creds: LarkCredentials,
+  creds: LarkAuth,
   path: string,
   o: {
     query?: Record<string, string>;

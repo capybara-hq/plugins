@@ -64,6 +64,24 @@ export default defineExtension({
     },
   ],
   permissions: {
+    // In isolation the kernel attaches the directory bot token as a Bearer token to POST requests
+    // under the platform-only Web API root; the child never reads the token.
+    credentialPlacements: [
+      {
+        id: "directory",
+        operation: "directory.listMembers",
+        scheme: "bearer",
+        field: "directory.botToken",
+        destination: { kind: "config-url", field: "apiUrl" },
+        pathPrefix: "/",
+        method: "POST",
+        placement: { kind: "bearer" },
+        purpose: {
+          zh: "隔离运行时由平台在通讯录同步请求（auth.test、users.list）上附加机器人令牌，插件本身读不到令牌。",
+          en: "In isolation, the platform attaches the bot token to directory sync requests (auth.test, users.list); the plugin never reads the token.",
+        },
+      },
+    ],
     network: [
       {
         value: "slack.com",
@@ -140,7 +158,18 @@ export default defineExtension({
       }),
     );
     ctx.provide(IDENTITY_SOURCE_EXTENSION_POINT, createSlackIdentitySource(ctx.net.fetch));
-    ctx.provide(DIRECTORY_EXTENSION_POINT, createSlackDirectory({ apiUrl, fetch: ctx.net.fetch }));
+    // Test contexts may omit `secrets`; an in-process kernel has no config references to claim.
+    const configReference = ctx.secrets?.configReference;
+    ctx.provide(
+      DIRECTORY_EXTENSION_POINT,
+      createSlackDirectory({
+        apiUrl,
+        fetch: ctx.net.fetch,
+        ...(configReference !== undefined && {
+          configReference: (id: string) => configReference.call(ctx.secrets, id),
+        }),
+      }),
+    );
     // ctx.config is a getter: read the API root at each check run
     const checks = {
       fetch: ctx.net.fetch,

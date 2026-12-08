@@ -88,7 +88,9 @@ export const LarkDeployment = z.object({
     },
   }),
   apiUrl: platformOnly(
-    ui(z.string().url().optional(), {
+    // A default (rather than none) so the reviewed credential placements, whose destination is this
+    // field, always have a URL to check.
+    ui(z.string().url().default(REGION_DOMAINS.lark), {
       label: { zh: "开放平台地址", en: "Open platform URL" },
       capability: [
         CHANNEL_EXTENSION_POINT,
@@ -166,6 +168,19 @@ export function directoryAppOf(config: unknown): { appId: string; appSecret: str
   return r.success && r.data.appId !== undefined && r.data.appSecret !== undefined
     ? { appId: r.data.appId, appSecret: r.data.appSecret }
     : undefined;
+}
+
+/**
+ * The directory's `appId` of an org's effective config, without the secret (an isolated call sees only
+ * the secret's presence flag); undefined unless set and valid.
+ */
+export function directoryAppIdOf(config: unknown): string | undefined {
+  const raw =
+    typeof config === "object" && config !== null
+      ? (config as Record<string, unknown>).directory
+      : undefined;
+  const r = LarkDirectory.partial().safeParse(raw ?? {});
+  return r.success ? r.data.appId : undefined;
 }
 
 /** 开放平台根地址（不带末尾斜杠）。 */
