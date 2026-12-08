@@ -49,6 +49,17 @@ Env example: `CAPYBARA_EXTENSION_CONFIG__PUSH_FCM__APPLICATION_IDS='["com.exampl
   `notification_count` is present only when the message has a badge.
 - **No retries** inside the plugin: the kernel's push queue retries.
 
+### Isolated revision
+
+The manifest declares one reviewed delivery endpoint (`permissions.pushDelivery` id `messages`):
+`POST https://fcm.googleapis.com/v1/projects/<project>/messages:send` with the device token at
+`/message/token` and the `google-service-account` credential from `serviceAccount`, exchanged at
+`https://oauth2.googleapis.com/token` for the `firebase.messaging` scope. The provider's
+`brokered` implementation returns the same body with placeholders and no credentials; the kernel
+exchanges and caches the access token, fills the project id and the token, sends, and hands back
+the sanitized answer, which is classified with the table below. The trusted path above stays for
+an in-process revision.
+
 ## Result mapping
 
 | FCM answer | Result |

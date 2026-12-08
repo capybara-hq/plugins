@@ -1,10 +1,13 @@
-import type {
-  ExtensionNet,
-  PushErrorKind,
-  PushMessage,
-  PushProvider,
-  PushResult,
-  PushTarget,
+import {
+  type BrokeredPushProvider,
+  type ExtensionNet,
+  PUSH_PROJECT_PLACEHOLDER,
+  PUSH_TOKEN_PLACEHOLDER,
+  type PushErrorKind,
+  type PushMessage,
+  type PushProvider,
+  type PushResult,
+  type PushTarget,
 } from "@capybara-hq/plugin-sdk";
 import { type FcmDeploymentConfig, parseServiceAccount, type ServiceAccount } from "./config.js";
 import {
@@ -119,6 +122,49 @@ export function mapResponse(
   return failed(registrationId, "transient", `FCM answered ${label}`);
 }
 
+/** The JSON body of an FCM answer, or null when it has none (or the kernel redacted it). */
+function answerBody(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+/** The reviewed FCM origin of `permissions.pushDelivery` (never a test endpoint). */
+const FCM_ORIGIN = "https://fcm.googleapis.com";
+
+/**
+ * The brokered provider of an isolated revision. It never sees the service account, an access
+ * token or a device token: `template` returns the trusted request body with the token placeholder
+ * at `/message/token` and the project placeholder in the path of the reviewed endpoint
+ * `messages`; the kernel exchanges the service account (RS256 JWT bearer), fills both and sends.
+ * `classify` maps the sanitized answer with the trusted table (the kernel owns the access token
+ * cache, so a 401 needs no cache drop here).
+ */
+export function createFcmBrokered(): BrokeredPushProvider {
+  return {
+    apps: ({ publicConfig }) => {
+      const ids = publicConfig.applicationIds;
+      return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [];
+    },
+    template: ({ message }) => ({
+      endpointId: "messages",
+      origin: FCM_ORIGIN,
+      method: "POST",
+      path: `/v1/projects/${PUSH_PROJECT_PLACEHOLDER}/messages:send`,
+      body: fcmRequestBody(PUSH_TOKEN_PLACEHOLDER, message),
+    }),
+    classify: ({ registration, response }) =>
+      mapResponse(
+        registration.id,
+        response.status,
+        answerBody(response.body),
+        response.headers.find(([name]) => name.toLowerCase() === "retry-after")?.[1] ?? null,
+      ),
+  };
+}
+
 export interface FcmProviderOptions {
   config: FcmDeploymentConfig;
   kv: TokenKv;
@@ -177,6 +223,7 @@ export function makeFcmProvider(opts: FcmProviderOptions): PushProvider {
 
   return {
     apps: () => apps,
+    brokered: createFcmBrokered(),
     async send({ registrations, message, signal }) {
       if (registrations.length === 0) return [];
       if ("problem" in parsed) {
