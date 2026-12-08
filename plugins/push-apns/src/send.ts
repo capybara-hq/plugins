@@ -1,6 +1,8 @@
 import http2 from "node:http2";
 import {
+  type BrokeredPushProvider,
   PUSH_LIMITS,
+  PUSH_TOKEN_PLACEHOLDER,
   PushError,
   type PushErrorKind,
   type PushMessage,
@@ -8,7 +10,8 @@ import {
   type PushResult,
   type PushTarget,
 } from "@capybara-hq/plugin-sdk";
-import type { ApnsDeployment, ApnsEnvironment } from "./config.js";
+import { z } from "zod";
+import { type ApnsDeployment, ApnsEnvironment } from "./config.js";
 import { ApnsKeyError, type ApnsKv, dropProviderToken, providerToken } from "./jwt.js";
 
 /** Apple's APNs hosts (HTTP/2 over TLS). */
@@ -157,13 +160,7 @@ export function apnsRequest(
       if (size <= MAX_ANSWER_BYTES) chunks.push(c);
     });
     stream.on("end", () => {
-      let reason: string | undefined;
-      try {
-        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { reason?: unknown };
-        if (typeof parsed.reason === "string") reason = parsed.reason;
-      } catch {
-        // no JSON body (200 has none)
-      }
+      const reason = answerReason(Buffer.concat(chunks).toString("utf8"));
       done(() => resolve({ status, reason, retryAfter }));
     });
     stream.on("error", (error) => done(() => reject(error)));
@@ -185,6 +182,31 @@ export function errorCode(error: unknown): string {
   return typeof code === "string" && /^[A-Z0-9_]{1,64}$/.test(code) ? code : "connection failed";
 }
 
+/**
+ * The notification headers of one request, in order, without credentials: the trusted path adds
+ * `authorization` and `content-type`; in isolation the kernel adds them.
+ */
+export function apnsNotificationHeaders(opts: {
+  bundleId: string;
+  collapseId: string;
+  nowMs: number;
+}): [string, string][] {
+  const headers: [string, string][] = [
+    ["apns-topic", opts.bundleId],
+    ["apns-push-type", "alert"],
+    ["apns-priority", "10"],
+    ["apns-expiration", String(Math.floor(opts.nowMs / 1000) + EXPIRATION_SECONDS)],
+  ];
+  // APNs refuses a collapse id over 64 bytes (BadCollapseId); the kernel's ids are shorter.
+  if (
+    opts.collapseId.length > 0 &&
+    Buffer.byteLength(opts.collapseId) <= PUSH_LIMITS.collapseIdChars
+  ) {
+    headers.push(["apns-collapse-id", opts.collapseId]);
+  }
+  return headers;
+}
+
 /** The request headers of one notification. */
 export function apnsHeaders(opts: {
   jwt: string;
@@ -192,22 +214,11 @@ export function apnsHeaders(opts: {
   collapseId: string;
   nowMs: number;
 }): Record<string, string> {
-  const headers: Record<string, string> = {
+  return {
     authorization: `bearer ${opts.jwt}`,
-    "apns-topic": opts.bundleId,
-    "apns-push-type": "alert",
-    "apns-priority": "10",
-    "apns-expiration": String(Math.floor(opts.nowMs / 1000) + EXPIRATION_SECONDS),
+    ...Object.fromEntries(apnsNotificationHeaders(opts)),
     "content-type": "application/json",
   };
-  // APNs refuses a collapse id over 64 bytes (BadCollapseId); the kernel's ids are shorter.
-  if (
-    opts.collapseId.length > 0 &&
-    Buffer.byteLength(opts.collapseId) <= PUSH_LIMITS.collapseIdChars
-  ) {
-    headers["apns-collapse-id"] = opts.collapseId;
-  }
-  return headers;
 }
 
 /** The JSON payload of one notification. */
@@ -222,6 +233,81 @@ export function apnsPayload(m: PushMessage): string {
     path: m.path,
     origin: m.origin,
   });
+}
+
+/** The `reason` of an APNs JSON answer body, when there is one. */
+function answerReason(body: string): string | undefined {
+  try {
+    const parsed = JSON.parse(body) as { reason?: unknown } | null;
+    return typeof parsed?.reason === "string" ? parsed.reason : undefined;
+  } catch {
+    // no JSON body (200 has none; a redacted body is not JSON)
+    return undefined;
+  }
+}
+
+/** The bundles of the reviewed public config (`bundles`), as the kernel projects it. */
+const PublicBundles = z.array(
+  z.object({
+    bundleId: z.string().min(1).max(PUSH_LIMITS.appIdChars),
+    environment: ApnsEnvironment,
+  }),
+);
+
+/** Bundle id → environment; the first entry of a bundle wins, as on the trusted path. */
+function environments(publicConfig: Readonly<Record<string, unknown>>) {
+  const parsed = PublicBundles.safeParse(publicConfig.bundles);
+  const envOf = new Map<string, ApnsEnvironment>();
+  for (const b of parsed.success ? parsed.data : []) {
+    if (!envOf.has(b.bundleId)) envOf.set(b.bundleId, b.environment);
+  }
+  return envOf;
+}
+
+/**
+ * The brokered provider of an isolated revision. It never sees the signing key or a device token:
+ * `template` names the reviewed endpoint of the bundle's environment (`permissions.pushDelivery`
+ * ids `production` / `sandbox`) with the token placeholder in the path, and the kernel signs the
+ * provider token, places the token and sends. `classify` maps the sanitized answer like the trusted
+ * path (the kernel owns the provider token cache, so an `ExpiredProviderToken` is only transient).
+ */
+export function createApnsBrokered(opts: { now?: () => number } = {}): BrokeredPushProvider {
+  const now = opts.now ?? Date.now;
+  return {
+    apps: ({ publicConfig }) => [...environments(publicConfig).keys()],
+    async template({ registration, message, config }) {
+      const env = environments(config.publicConfig).get(registration.appId);
+      if (env === undefined) {
+        throw new PushError(
+          `push-apns: no bundle in the deployment config covers the app id ${registration.appId}`,
+          { kind: "auth" },
+        );
+      }
+      return {
+        endpointId: env,
+        origin: APPLE_ORIGINS[env],
+        method: "POST",
+        path: `/3/device/${PUSH_TOKEN_PLACEHOLDER}`,
+        headers: apnsNotificationHeaders({
+          bundleId: registration.appId,
+          collapseId: message.collapseId,
+          nowMs: now(),
+        }),
+        body: JSON.parse(apnsPayload(message)),
+      };
+    },
+    classify({ registration, response }) {
+      const retryAfter = response.headers.find(
+        ([name]) => name.toLowerCase() === "retry-after",
+      )?.[1];
+      const { result } = mapApnsAnswer({
+        status: response.status,
+        reason: answerReason(response.body),
+        retryAfter,
+      });
+      return { registrationId: registration.id, ...result } as PushResult;
+    },
+  };
 }
 
 export interface ApnsProviderOptions {
@@ -248,6 +334,7 @@ export function createApnsProvider(opts: ApnsProviderOptions): PushProvider {
 
   return {
     apps: () => apps,
+    brokered: createApnsBrokered({ now }),
     async send({ registrations, message, signal }) {
       const transient = (r: PushTarget, why: string): PushResult => ({
         registrationId: r.id,

@@ -5,7 +5,13 @@ import { createApnsProvider } from "./send.js";
 
 export { apnsCredentialsCheck } from "./check.js";
 export { ApnsDeployment } from "./config.js";
-export { APPLE_ORIGINS, type ApnsNet, createApnsProvider, mapApnsAnswer } from "./send.js";
+export {
+  APPLE_ORIGINS,
+  type ApnsNet,
+  createApnsBrokered,
+  createApnsProvider,
+  mapApnsAnswer,
+} from "./send.js";
 
 /**
  * Apple Push Notification service (`push-provider@1`): token-based authentication with a `.p8`
@@ -59,6 +65,45 @@ export default defineExtension({
         en: "Shares the Apple push signing token across platform replicas to avoid Apple's limits on frequent token updates.",
       },
     },
+    // Reviewed delivery endpoints for an isolated revision: the kernel signs the ES256 provider
+    // token from the platform's .p8 key, places the device token in the path and sends. The
+    // trusted HTTP/2 path below (rawEgress) stays for the in-process revision.
+    pushDelivery: [
+      {
+        id: "production",
+        origin: "https://api.push.apple.com",
+        method: "POST",
+        path: "/3/device/__CAPYBARA_PUSH_TOKEN__",
+        token: { kind: "path-segment" },
+        credential: {
+          scheme: "apns-provider-token",
+          privateKeyField: "key",
+          teamIdField: "teamId",
+          keyIdField: "keyId",
+        },
+        purpose: {
+          zh: "由平台用 Apple 签名密钥签发令牌，把通知发到正式应用的设备。",
+          en: "Lets the platform sign with the Apple key and deliver notifications to devices of production apps.",
+        },
+      },
+      {
+        id: "sandbox",
+        origin: "https://api.sandbox.push.apple.com",
+        method: "POST",
+        path: "/3/device/__CAPYBARA_PUSH_TOKEN__",
+        token: { kind: "path-segment" },
+        credential: {
+          scheme: "apns-provider-token",
+          privateKeyField: "key",
+          teamIdField: "teamId",
+          keyIdField: "keyId",
+        },
+        purpose: {
+          zh: "由平台用 Apple 签名密钥签发令牌，把通知发到开发构建的设备。",
+          en: "Lets the platform sign with the Apple key and deliver notifications to devices of development builds.",
+        },
+      },
+    ],
     fullAccess: {
       rawEgress: {
         purpose: {
