@@ -1,7 +1,15 @@
 import { createHash } from "node:crypto";
+import type { ExternalIdentity, IdentitySource } from "@capybara-hq/plugin-sdk";
 import { type FakeLarkServer, startFakeLark } from "@capybara-hq/testing";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createLarkIdentitySource } from "../src/identity.js";
+
+/** The in-process source as these tests drive it: a synchronous URL and a plain identity. */
+type InProcessSource = Omit<IdentitySource, "authorizeUrl" | "callback"> & {
+  authorizeUrl(args: Parameters<IdentitySource["authorizeUrl"]>[0]): string;
+  callback(args: Parameters<IdentitySource["callback"]>[0]): Promise<ExternalIdentity>;
+};
+const inProcess = (s: IdentitySource) => s as InProcessSource;
 
 let lark: FakeLarkServer;
 const REDIRECT = "https://cap.example/api/v1/auth/sso/lark/callback";
@@ -37,7 +45,7 @@ const config = (o: Record<string, unknown> = {}) => ({
   appSecret: lark.appSecret,
   ...o,
 });
-const source = () => createLarkIdentitySource(fetch);
+const source = () => inProcess(createLarkIdentitySource(fetch));
 const signal = () => AbortSignal.timeout(10_000);
 
 /** 发起授权并让假 Lark 以 `as` 同意，返回回调查询参数。 */

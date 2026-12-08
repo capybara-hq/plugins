@@ -12,5 +12,8 @@
     "zh": "在自己的电脑上使用 Claude Code、Codex、Antigravity，作为会话的对话对象。",
     "en": "Use Claude Code, Codex and Antigravity on your own computer as conversation targets."
   },
-  "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/local-agents#readme"
+  "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/local-agents#readme",
+  "client": {
+    "realm": "inPage"
+  }
 }

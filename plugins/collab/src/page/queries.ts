@@ -1407,7 +1407,9 @@ async function peopleSearch(
     // Adding someone to a project: org members, for anyone who owns a project or may create one.
     if (call.role === "guest") return NOT_FOUND;
     const people = await deps.ctx.people.search({ orgId: call.orgId, query, limit });
-    return { people: people.map((x) => ({ id: x.id, name: x.name, avatar: x.avatar })) };
+    return {
+      people: people.map((x) => ({ id: x.id, name: x.name ?? x.id, avatar: x.avatar ?? null })),
+    };
   }
   const found = await viewerProject(deps.db, call.orgId, call.accountId, projectKey);
   if (!found) return NOT_FOUND;

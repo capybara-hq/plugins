@@ -1,6 +1,14 @@
+import type { ExternalIdentity, IdentitySource } from "@capybara-hq/plugin-sdk";
 import { type FakeSlackServer, startFakeSlack } from "@capybara-hq/testing";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createSlackIdentitySource } from "../src/identity.js";
+
+/** The in-process source as these tests drive it: a synchronous URL and a plain identity. */
+type InProcessSource = Omit<IdentitySource, "authorizeUrl" | "callback"> & {
+  authorizeUrl(args: Parameters<IdentitySource["authorizeUrl"]>[0]): string;
+  callback(args: Parameters<IdentitySource["callback"]>[0]): Promise<ExternalIdentity>;
+};
+const inProcess = (s: IdentitySource) => s as InProcessSource;
 
 let slack: FakeSlackServer;
 const REDIRECT = "https://cap.example/api/v1/auth/sso/slack/callback";
@@ -39,7 +47,7 @@ const config = () => ({
   clientId: "cli-123",
   clientSecret: "shh-secret-42",
 });
-const source = () => createSlackIdentitySource(fetch);
+const source = () => inProcess(createSlackIdentitySource(fetch));
 const signal = () => AbortSignal.timeout(10_000);
 
 /** 发起授权并让假 Slack 以 `as` 登录，返回回调查询参数。 */
@@ -137,7 +145,7 @@ describe("Sign in with Slack: callback", () => {
 
   it("uses the injected fetch for JWKS and reuses the cached keys during cooldown", async () => {
     const transport = vi.fn((url: string, init?: RequestInit) => fetch(url, init));
-    const identity = createSlackIdentitySource(transport);
+    const identity = inProcess(createSlackIdentitySource(transport));
     const callback = (query: Record<string, string>) =>
       identity.callback({
         config: config(),

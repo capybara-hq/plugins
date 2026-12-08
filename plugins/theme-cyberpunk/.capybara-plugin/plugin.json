@@ -25,5 +25,8 @@
       "shell.brand": "brand",
       "conversation.empty": "hero"
     }
+  },
+  "client": {
+    "realm": "inPage"
   }
 }

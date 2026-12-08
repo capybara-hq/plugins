@@ -30,7 +30,7 @@ export class Directory {
       const batch = missing.slice(i, i + PEOPLE_BATCH);
       try {
         for (const p of await this.ctx.people.get({ orgId: this.orgId, accountIds: batch })) {
-          this.people.set(p.id, { id: p.id, name: p.name, avatar: p.avatar });
+          this.people.set(p.id, { id: p.id, name: p.name ?? p.id, avatar: p.avatar ?? null });
         }
       } catch (err) {
         this.ctx.log.warn("collab could not read people for a page", { orgId: this.orgId, err });

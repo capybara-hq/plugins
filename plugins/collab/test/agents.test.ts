@@ -22,7 +22,9 @@ const EXPECTED = {
 } as const;
 
 function manifest() {
-  const parsed = parsePluginManifest(JSON.parse(read(".capybara-plugin/plugin.json")));
+  // The source `client` only declares the realm; the packer writes the packed client section.
+  const { client: _realm, ...source } = JSON.parse(read(".capybara-plugin/plugin.json"));
+  const parsed = parsePluginManifest(source);
   if ("errors" in parsed) throw new Error(parsed.errors.join("\n"));
   return parsed;
 }

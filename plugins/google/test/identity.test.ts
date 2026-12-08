@@ -1,9 +1,20 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { isIdentitySourceRefused } from "@capybara-hq/plugin-sdk";
+import {
+  type ExternalIdentity,
+  type IdentitySource,
+  isIdentitySourceRefused,
+} from "@capybara-hq/plugin-sdk";
 import { exportJWK, generateKeyPair, type JWK, SignJWT } from "jose";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createGoogleIdentitySource } from "../src/identity.js";
+
+/** The in-process source as these tests drive it: a synchronous URL and a plain identity. */
+type InProcessSource = Omit<IdentitySource, "authorizeUrl" | "callback"> & {
+  authorizeUrl(args: Parameters<IdentitySource["authorizeUrl"]>[0]): string;
+  callback(args: Parameters<IdentitySource["callback"]>[0]): Promise<ExternalIdentity>;
+};
+const inProcess = (s: IdentitySource) => s as InProcessSource;
 
 /**
  * A local Google: `/jwks` serves the current public keys, `/token` answers the code exchange with
@@ -130,7 +141,7 @@ function serve(token: string) {
   answer = () => ({ status: 200, body: { id_token: token, access_token: "ya29.access-token" } });
 }
 
-const source = createGoogleIdentitySource(fetch);
+const source = inProcess(createGoogleIdentitySource(fetch));
 
 function login(o: { cfg?: unknown; signal?: AbortSignal; query?: Record<string, string> } = {}) {
   return source.callback({
@@ -305,7 +316,7 @@ describe("callback", () => {
   });
 
   it("rotated key: a token signed with a newly published key verifies without a restart", async () => {
-    const rotating = createGoogleIdentitySource(fetch);
+    const rotating = inProcess(createGoogleIdentitySource(fetch));
     const run = () =>
       rotating.callback({
         config: config(),
