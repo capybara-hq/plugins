@@ -7,7 +7,7 @@ import { makeFcmProvider } from "./provider.js";
 export { credentialsCheck } from "./check.js";
 export { FcmDeployment, parseServiceAccount } from "./config.js";
 export { FCM_ENDPOINTS, type FcmEndpoints } from "./oauth.js";
-export { makeFcmProvider } from "./provider.js";
+export { createFcmBrokered, makeFcmProvider } from "./provider.js";
 
 // The manifest identity at the top level, where `capybara-plugin sync-versions` finds its version.
 // capybara:allow-module-state read-only manifest constants, never mutated
@@ -36,6 +36,31 @@ export function fcmExtension(endpoints: FcmEndpoints = FCM_ENDPOINTS) {
       },
     ],
     permissions: {
+      // The reviewed delivery endpoint of an isolated revision: the kernel exchanges the service
+      // account for an access token, places the project id and the device token and sends. The
+      // trusted path (kv token cache, ctx.net.fetch) stays for an in-process revision.
+      pushDelivery: [
+        {
+          id: "messages",
+          origin: "https://fcm.googleapis.com",
+          method: "POST",
+          path: "/v1/projects/__CAPYBARA_PUSH_PROJECT__/messages:send",
+          token: { kind: "body-field", pointer: "/message/token" },
+          credential: {
+            scheme: "google-service-account",
+            accountField: "serviceAccount",
+            exchange: {
+              origin: "https://oauth2.googleapis.com",
+              path: "/token",
+              scope: "https://www.googleapis.com/auth/firebase.messaging",
+            },
+          },
+          purpose: {
+            zh: "由平台用 Firebase 服务账号换取访问令牌，把通知发到已注册的 Android 设备。",
+            en: "Lets the platform exchange the Firebase service account for an access token and deliver notifications to registered Android devices.",
+          },
+        },
+      ],
       network: [
         {
           value: "oauth2.googleapis.com",
