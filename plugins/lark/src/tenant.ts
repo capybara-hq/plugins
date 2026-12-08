@@ -1,4 +1,4 @@
-import { type LarkApi, LarkApiError, type LarkCredentials } from "./api.js";
+import { type LarkApi, LarkApiError, type LarkAuth } from "./api.js";
 import { getWithBackoff, newBudget, type RateLimitBudget } from "./backoff.js";
 
 /**
@@ -10,7 +10,7 @@ import { getWithBackoff, newBudget, type RateLimitBudget } from "./backoff.js";
  */
 export async function tenantKeyOf(
   api: LarkApi,
-  creds: LarkCredentials,
+  creds: LarkAuth,
   signal: AbortSignal,
   budget: RateLimitBudget = newBudget(),
 ): Promise<string> {
@@ -43,7 +43,7 @@ const CREDENTIALS_INVALID: Record<number, true> = { 10014: true, 10015: true };
  */
 export async function assertSameApp(
   api: LarkApi,
-  loginApp: LarkCredentials | undefined,
+  loginApp: LarkAuth | undefined,
   appId: string,
   tenantKey: string,
   signal: AbortSignal,

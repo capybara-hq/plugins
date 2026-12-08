@@ -58,6 +58,59 @@ export default defineExtension({
     },
   ],
   permissions: {
+    // In isolation the kernel exchanges an app's credentials for a tenant_access_token and attaches it
+    // as a Bearer token to GET requests under the platform-only open platform URL; the child never
+    // reads an app secret or a tenant token.
+    credentialPlacements: [
+      {
+        id: "directory",
+        operation: "directory.listMembers",
+        scheme: "credential-exchange",
+        destination: { kind: "config-url", field: "apiUrl" },
+        pathPrefix: "/open-apis/",
+        method: "GET",
+        placement: { kind: "bearer" },
+        exchange: {
+          destination: { kind: "config-url", field: "apiUrl" },
+          path: "/open-apis/auth/v3/tenant_access_token/internal",
+          fields: [
+            { name: "app_id", configField: "directory.appId" },
+            { name: "app_secret", configField: "directory.appSecret" },
+          ],
+          tokenPath: ["tenant_access_token"],
+          expiresInPath: ["expire"],
+          successCodePath: ["code"],
+        },
+        purpose: {
+          zh: "隔离运行时由平台用通讯录应用的凭据换取租户令牌，并附加到读取企业信息、部门和成员的请求上，插件本身读不到应用密钥。",
+          en: "In isolation, the platform exchanges the directory app's credentials for a tenant token and attaches it to tenant, department and member reads; the plugin never reads the app secret.",
+        },
+      },
+      {
+        id: "login-app",
+        operation: "directory.listMembers",
+        scheme: "credential-exchange",
+        destination: { kind: "config-url", field: "apiUrl" },
+        pathPrefix: "/open-apis/tenant/v2/tenant/query",
+        method: "GET",
+        placement: { kind: "bearer" },
+        exchange: {
+          destination: { kind: "config-url", field: "apiUrl" },
+          path: "/open-apis/auth/v3/tenant_access_token/internal",
+          fields: [
+            { name: "app_id", configField: "appId" },
+            { name: "app_secret", configField: "appSecret" },
+          ],
+          tokenPath: ["tenant_access_token"],
+          expiresInPath: ["expire"],
+          successCodePath: ["code"],
+        },
+        purpose: {
+          zh: "隔离运行时由平台用登录应用的凭据换取租户令牌，只用于查询登录应用所属租户，核对通讯录与登录使用同一个应用。",
+          en: "In isolation, the platform exchanges the sign-in app's credentials for a tenant token only to read its tenant, checking that the directory and sign-in use the same app.",
+        },
+      },
+    ],
     network: [
       {
         value: "open.larksuite.com",
@@ -95,6 +148,8 @@ export default defineExtension({
     const dep = LarkPlatform.parse(ctx.config ?? {});
     const apiUrl = apiBaseOf(dep);
     const loginApp = loginAppOf(dep);
+    // Test contexts may omit `secrets`; an in-process kernel has no config references to claim.
+    const configReference = ctx.secrets?.configReference;
     ctx.provide(
       CHANNEL_EXTENSION_POINT,
       createLarkChannel({
@@ -110,7 +165,15 @@ export default defineExtension({
     ctx.provide(IDENTITY_SOURCE_EXTENSION_POINT, createLarkIdentitySource(ctx.net.fetch));
     ctx.provide(
       DIRECTORY_EXTENSION_POINT,
-      createLarkDirectory({ apiUrl, fetch: ctx.net.fetch, ...(loginApp && { loginApp }) }),
+      createLarkDirectory({
+        apiUrl,
+        fetch: ctx.net.fetch,
+        ...(loginApp && { loginApp }),
+        ...(dep.appId !== undefined && { loginAppId: dep.appId }),
+        ...(configReference !== undefined && {
+          configReference: (id: string) => configReference.call(ctx.secrets, id),
+        }),
+      }),
     );
   },
 });

@@ -142,6 +142,19 @@ export function directoryCredsOf(
     : undefined;
 }
 
+/**
+ * The directory's `teamId` of an org's effective config, without the bot token (an isolated call sees
+ * only the token's presence flag); undefined unless set and valid.
+ */
+export function directoryTeamOf(config: unknown): string | undefined {
+  const raw =
+    typeof config === "object" && config !== null
+      ? (config as Record<string, unknown>).directory
+      : undefined;
+  const r = SlackDirectory.partial().safeParse(raw ?? {});
+  return r.success ? r.data.teamId : undefined;
+}
+
 /** Slack 的 OpenID Connect 签发者（https://slack.com/.well-known/openid-configuration ，2026-10-20 查阅）。 */
 export const SLACK_ISSUER = "https://slack.com";
 

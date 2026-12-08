@@ -1,5 +1,18 @@
-import type { Directory, DirectoryMember, ExtensionNet } from "@capybara-hq/plugin-sdk";
-import { directoryCredsOf, workspaceTokenProblem } from "./config.js";
+import type {
+  Directory,
+  DirectoryMember,
+  ExtensionNet,
+  SecretReference,
+} from "@capybara-hq/plugin-sdk";
+import { directoryCredsOf, directoryTeamOf, workspaceTokenProblem } from "./config.js";
+
+/** The id of the reviewed bot token placement (`permissions.credentialPlacements`). */
+export const SLACK_DIRECTORY_PLACEMENT = "directory";
+/** The bot token's config path, the key of its presence flag in an isolated call. */
+const BOT_TOKEN_FIELD = "directory.botToken";
+
+/** The token itself (in process), or a claim of a reviewed reference per request (isolated). */
+type SlackAuth = { token: string } | { claim: () => Promise<SecretReference>; orgId?: string };
 
 export interface SlackDirectoryOptions {
   /** Web API 根地址（默认 https://slack.com/api/；测试指向假 Slack）。 */
@@ -9,6 +22,11 @@ export interface SlackDirectoryOptions {
   pageSize?: number;
   /** 单次请求超时（默认 15 秒）。 */
   requestTimeoutMs?: number;
+  /**
+   * Present in an isolated revision (`ctx.secrets.configReference`): claims the reviewed bot token
+   * placement, so the kernel attaches the token to one request.
+   */
+  configReference?: ((declaration: string) => Promise<SecretReference>) | undefined;
   /** 429 时最多重试几次（默认 3）。 */
   maxRateLimitRetries?: number;
   /**
@@ -65,7 +83,7 @@ export function createSlackDirectory(opts: SlackDirectoryOptions): Directory {
 
   async function call(
     method: string,
-    token: string,
+    auth: SlackAuth,
     form: Record<string, string>,
     signal: AbortSignal,
     budget: { leftMs: number },
@@ -74,15 +92,28 @@ export function createSlackDirectory(opts: SlackDirectoryOptions): Directory {
       signal.throwIfAborted();
       let res: Response;
       try {
-        res = await opts.fetch(new URL(method, opts.apiUrl).href, {
-          method: "POST",
-          headers: {
-            "content-type": "application/x-www-form-urlencoded",
-            authorization: `Bearer ${token}`,
+        // A reference covers exactly one request, so every attempt claims its own.
+        const secretRef = "claim" in auth ? await auth.claim() : undefined;
+        res = await opts.fetch(
+          new URL(method, opts.apiUrl).href,
+          {
+            method: "POST",
+            headers: {
+              "content-type": "application/x-www-form-urlencoded",
+              ...("token" in auth && { authorization: `Bearer ${auth.token}` }),
+            },
+            body: new URLSearchParams(form).toString(),
+            signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
           },
-          body: new URLSearchParams(form).toString(),
-          signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
-        });
+          ...(secretRef === undefined
+            ? []
+            : [
+                {
+                  secretRef,
+                  ...("orgId" in auth && auth.orgId !== undefined && { orgId: auth.orgId }),
+                },
+              ]),
+        );
       } catch (e) {
         signal.throwIfAborted();
         throw new Error(`Slack ${method} failed: network error`, { cause: e });
@@ -112,21 +143,50 @@ export function createSlackDirectory(opts: SlackDirectoryOptions): Directory {
     }
   }
 
+  /**
+   * In process the config holds the bot token. In an isolated revision the kernel projects only its
+   * presence flag; the provider claims the reviewed placement for each request instead.
+   */
+  function resolveAuth(
+    config: unknown,
+    credentialPresent: Readonly<Record<string, boolean>> | undefined,
+    orgId: string | undefined,
+  ): { teamId: string; auth: SlackAuth } | undefined {
+    const c = directoryCredsOf(config);
+    if (c !== undefined) return { teamId: c.teamId, auth: { token: c.botToken } };
+    const teamId = directoryTeamOf(config);
+    const configReference = opts.configReference;
+    if (teamId === undefined || configReference === undefined) return undefined;
+    if (credentialPresent?.[BOT_TOKEN_FIELD] !== true) return undefined;
+    return {
+      teamId,
+      auth: {
+        claim: () => configReference(SLACK_DIRECTORY_PLACEMENT),
+        ...(orgId !== undefined && { orgId }),
+      },
+    };
+  }
+
   return {
-    configured(config) {
-      return directoryCredsOf(config) !== undefined;
+    configured(config, credentialPresent) {
+      return (
+        directoryCredsOf(config) !== undefined ||
+        (opts.configReference !== undefined &&
+          credentialPresent?.[BOT_TOKEN_FIELD] === true &&
+          directoryTeamOf(config) !== undefined)
+      );
     },
 
-    async listMembers({ config, cursor, signal }) {
-      const c = directoryCredsOf(config);
-      if (c === undefined) {
+    async listMembers({ config, cursor, orgId, credentialPresent, signal }) {
+      const resolved = resolveAuth(config, credentialPresent, orgId);
+      if (resolved === undefined) {
         throw new Error(
           "Slack directory is not configured: set directory.teamId and directory.botToken in the extension config",
         );
       }
-      const teamId = c.teamId;
+      const { teamId, auth: credential } = resolved;
       const budget = { leftMs: maxWait };
-      const auth = await call("auth.test", c.botToken, {}, signal, budget);
+      const auth = await call("auth.test", credential, {}, signal, budget);
       const tokenTeam = str(auth.team_id);
       const problem = workspaceTokenProblem(auth);
       if (problem !== undefined) throw new Error(problem);
@@ -137,7 +197,7 @@ export function createSlackDirectory(opts: SlackDirectoryOptions): Directory {
       }
       const page = await call(
         "users.list",
-        c.botToken,
+        credential,
         {
           limit: String(pageSize),
           team_id: teamId,

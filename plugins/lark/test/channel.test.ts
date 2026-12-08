@@ -102,7 +102,7 @@ describe("plugin manifest", () => {
       network: ["open.larksuite.com", "accounts.larksuite.com"],
     });
     const dep = plugin.config?.deployment;
-    expect(dep?.parse({})).toEqual({ region: "lark" });
+    expect(dep?.parse({})).toEqual({ region: "lark", apiUrl: "https://open.larksuite.com" });
     expect(dep?.safeParse({ region: "feishu" }).success).toBe(false);
     expect(dep?.safeParse({ region: "mars" }).success).toBe(false);
     // 登录（部署级）：appId / appSecret 可选，appId 按 cli_ 格式校验
@@ -110,7 +110,11 @@ describe("plugin manifest", () => {
     expect(dep?.safeParse({ appId: "nope", appSecret: "s" }).success).toBe(false);
     expect(dep?.safeParse({ appId: lark.appId, appSecret: "" }).success).toBe(false);
     // directory (overridable): both fields optional (an org that only uses the bot can enable it)
-    expect(dep?.parse({ directory: {} })).toEqual({ region: "lark", directory: {} });
+    expect(dep?.parse({ directory: {} })).toEqual({
+      region: "lark",
+      apiUrl: "https://open.larksuite.com",
+      directory: {},
+    });
     expect(dep?.safeParse({ directory: { appId: lark.appId, appSecret: "s" } }).success).toBe(true);
     expect(dep?.safeParse({ directory: { appId: "nope" } }).success).toBe(false);
     expect(Object.keys(plugin.config ?? {})).toEqual(["deployment"]);

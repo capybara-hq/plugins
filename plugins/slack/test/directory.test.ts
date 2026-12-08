@@ -1,7 +1,7 @@
-import type { DirectoryMember } from "@capybara-hq/plugin-sdk";
+import type { DirectoryMember, ExtensionNet, SecretReference } from "@capybara-hq/plugin-sdk";
 import { type FakeSlackServer, startFakeSlack } from "@capybara-hq/testing";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createSlackDirectory } from "../src/directory.js";
+import { createSlackDirectory, SLACK_DIRECTORY_PLACEMENT } from "../src/directory.js";
 
 let slack: FakeSlackServer;
 let other: FakeSlackServer;
@@ -208,5 +208,70 @@ describe("Slack directory@1", () => {
     setTimeout(() => ac.abort(new Error("stop")), 200);
     await expect(p).rejects.toThrow();
     expect(Date.now() - t0).toBeLessThan(2000);
+  });
+});
+
+describe("Slack directory@1 with a brokered bot token (isolated)", () => {
+  // Stands in for the kernel: resolves a claimed reference to the bot token and attaches it.
+  function broker() {
+    const claimed: string[] = [];
+    const used: string[] = [];
+    const childAuth: (string | null)[] = [];
+    let n = 0;
+    const net: ExtensionNet["fetch"] = async (url, init, opts) => {
+      childAuth.push(new Headers(init?.headers).get("authorization"));
+      const ref = opts?.secretRef as unknown as string | undefined;
+      if (ref === undefined || !claimed.includes(ref) || used.includes(ref)) {
+        throw new Error("unexpected reference");
+      }
+      expect(opts?.orgId).toBe("org-1");
+      used.push(ref);
+      const headers = new Headers(init?.headers);
+      headers.set("authorization", `Bearer ${slack.botToken}`);
+      return fetch(url, { ...init, headers });
+    };
+    const configReference = async (id: string) => {
+      expect(id).toBe(SLACK_DIRECTORY_PLACEMENT);
+      const ref = `ref-${++n}`;
+      claimed.push(ref);
+      return ref as unknown as SecretReference;
+    };
+    return { net, configReference, claimed, used, childAuth };
+  }
+
+  it("claims one reference per request and never sends the token itself", async () => {
+    const b = broker();
+    const d = createSlackDirectory({
+      fetch: b.net,
+      apiUrl: slack.apiUrl,
+      pageSize: 2,
+      configReference: b.configReference,
+    });
+    const r = await d.listMembers({
+      config: { directory: { teamId: "T1" } },
+      credentialPresent: { "directory.botToken": true },
+      orgId: "org-1",
+      signal: signal(),
+    });
+    const inProcess = await dir().listMembers({ config: cfg(), signal: signal() });
+    expect(r).toEqual(inProcess);
+    expect(b.claimed).toEqual(["ref-1", "ref-2"]);
+    expect(b.used).toEqual(["ref-1", "ref-2"]);
+    expect(b.childAuth).toEqual([null, null]);
+  });
+
+  it("configured(): the teamId plus the token's presence flag", () => {
+    const d = createSlackDirectory({
+      fetch,
+      apiUrl: slack.apiUrl,
+      configReference: async () => "" as never,
+    });
+    expect(d.configured?.({ directory: { teamId: "T1" } }, { "directory.botToken": true })).toBe(
+      true,
+    );
+    expect(d.configured?.({ directory: { teamId: "T1" } }, { "directory.botToken": false })).toBe(
+      false,
+    );
+    expect(d.configured?.({ directory: {} }, { "directory.botToken": true })).toBe(false);
   });
 });
