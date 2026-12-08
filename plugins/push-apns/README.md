@@ -33,6 +33,12 @@ all-zero device token (APNs verifies the key, then refuses the device; nothing i
   403 `ExpiredProviderToken` transient; 429 rate limited; 5xx and connection errors transient.
   No retries inside the extension: the kernel's queue retries. Messages carry the status and the
   APNs reason code, never a device token or the key.
+- Isolated revision (`brokered`): the manifest declares two reviewed delivery endpoints
+  (`permissions.pushDelivery` ids `production` and `sandbox`, token in the path, credential
+  `apns-provider-token` from `key` / `teamId` / `keyId`). The extension builds the same request
+  without credentials or device token; the kernel signs the provider token (cached per replica, at
+  most 40 minutes), places the token, sends and returns the sanitized answer, which the extension
+  classifies with the same table. The trusted path above stays for an in-process revision.
 
 ## Known limitations
 
