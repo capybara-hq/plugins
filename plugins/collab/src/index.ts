@@ -224,6 +224,29 @@ export default defineExtension({
         zh: "读取组织成员的姓名与头像，用于展示项目成员、事项负责人、关注者与评论作者",
         en: "Reads organization members' names and avatars to display project members, item owners, watchers, and comment authors",
       },
+      fields: [
+        {
+          value: "name",
+          purpose: {
+            zh: "显示项目成员、事项负责人、关注者与评论作者的姓名，并按姓名搜索要添加的成员",
+            en: "Shows the names of project members, item owners, watchers and comment authors, and searches members to add by name",
+          },
+        },
+        {
+          value: "avatar",
+          purpose: {
+            zh: "在看板、事项详情与成员列表中显示成员头像",
+            en: "Shows member avatars on boards, item details and member lists",
+          },
+        },
+        {
+          value: "active",
+          purpose: {
+            zh: "只允许把在职成员加入项目或设为确认人、默认负责人，并按姓名搜索在职成员",
+            en: "Only adds active members to projects or as confirmers and default assignees, and searches active members by name",
+          },
+        },
+      ],
     },
     hooks: [
       {
