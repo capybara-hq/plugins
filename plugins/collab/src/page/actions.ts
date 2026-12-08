@@ -695,14 +695,14 @@ async function invalidRuleTarget(
   );
   if (named.some((id) => !members.has(id))) return memberRefused;
   if (named.length > 0) {
-    let people: { id: string; active: boolean }[];
+    let people: { id: string; active?: boolean }[];
     try {
       people = await deps.ctx.people.get({ orgId, accountIds: [...new Set(named)] });
     } catch (err) {
       deps.ctx.log.warn("collab could not read people for project settings", { orgId, err });
       return KERNEL_UNAVAILABLE;
     }
-    const active = new Set(people.filter((p) => p.active).map((p) => p.id));
+    const active = new Set(people.filter((p) => p.active !== false).map((p) => p.id));
     if (named.some((id) => !active.has(id))) return memberRefused;
   }
   for (const rule of rules) {
@@ -849,7 +849,8 @@ async function memberAdd(deps: ActionDeps, args: UiOrgActionArgs): Promise<UiAct
   return refusingProject(async () => {
     await requireRole(deps.db, args.orgId, args.accountId, projectId, "owner");
     const [person] = await deps.ctx.people.get({ orgId: args.orgId, accountIds: [accountId] });
-    if (!person?.active) {
+    // Without the reviewed active field the kernel omits `active`; only an explicit false refuses.
+    if (!person || person.active === false) {
       return {
         toast: text(
           "只能添加组织中的在职成员。",

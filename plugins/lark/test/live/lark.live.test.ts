@@ -1,8 +1,20 @@
-import type { ChannelCard, InboundEvent } from "@capybara-hq/plugin-sdk";
+import type {
+  ChannelCard,
+  ExternalIdentity,
+  IdentitySource,
+  InboundEvent,
+} from "@capybara-hq/plugin-sdk";
 import { afterAll, describe, expect, it } from "vitest";
 import { createLarkChannel } from "../../src/channel.js";
 import { createLarkDirectory } from "../../src/directory.js";
 import { createLarkIdentitySource } from "../../src/identity.js";
+
+/** The in-process source as these tests drive it: a synchronous URL and a plain identity. */
+type InProcessSource = Omit<IdentitySource, "authorizeUrl" | "callback"> & {
+  authorizeUrl(args: Parameters<IdentitySource["authorizeUrl"]>[0]): string;
+  callback(args: Parameters<IdentitySource["callback"]>[0]): Promise<ExternalIdentity>;
+};
+const inProcess = (s: IdentitySource) => s as InProcessSource;
 
 /**
  * Lark 真实平台验收（不需要人操作的部分）：
@@ -117,7 +129,7 @@ describe.skipIf(!READY)("Lark live", () => {
   }, 90_000);
 
   it("live: login builds the Lark authorize URL with PKCE", () => {
-    const idp = createLarkIdentitySource(fetch);
+    const idp = inProcess(createLarkIdentitySource(fetch));
     const url = new URL(
       idp.authorizeUrl({
         config: creds(),

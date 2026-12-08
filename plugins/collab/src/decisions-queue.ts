@@ -353,7 +353,7 @@ async function escalation(ctx: EffectContext, { decision, item, project }: Loade
   const names = new Map(waitingOn.map((id) => [id, id]));
   try {
     for (const person of await ctx.people.get({ orgId: decision.org_id, accountIds: waitingOn })) {
-      names.set(person.id, person.name);
+      names.set(person.id, person.name ?? person.id);
     }
   } catch {
     // The ids stand in for the names.

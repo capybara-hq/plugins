@@ -13,5 +13,8 @@
     "zh": "让智能体跨对话记住每位成员的偏好与信息，并支持检索管理。",
     "en": "Let agents remember each member across conversations, with search and a memory page."
   },
-  "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/memory#readme"
+  "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/memory#readme",
+  "client": {
+    "realm": "inPage"
+  }
 }

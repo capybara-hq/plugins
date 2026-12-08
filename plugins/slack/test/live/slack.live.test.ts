@@ -1,8 +1,21 @@
-import type { ChannelCard, InboundEvent } from "@capybara-hq/plugin-sdk";
+import type {
+  ChannelCard,
+  ExternalIdentity,
+  IdentitySource,
+  InboundEvent,
+} from "@capybara-hq/plugin-sdk";
 import { afterAll, describe, expect, it } from "vitest";
 import { createSlackChannel } from "../../src/channel.js";
 import { createSlackDirectory } from "../../src/directory.js";
 import { createSlackIdentitySource } from "../../src/identity.js";
+
+/** The in-process source as these tests drive it: a synchronous URL and a plain identity. */
+type InProcessSource = Omit<IdentitySource, "authorizeUrl" | "callback"> & {
+  authorizeUrl(args: Parameters<IdentitySource["authorizeUrl"]>[0]): string;
+  callback(args: Parameters<IdentitySource["callback"]>[0]): Promise<ExternalIdentity>;
+};
+const inProcess = (s: IdentitySource) => s as InProcessSource;
+
 import { appTokenCheck, botScopesCheck, botTokenCheck } from "../../src/setup-checks.js";
 
 /**
@@ -246,7 +259,7 @@ describe.skipIf(!READY)("Slack live", () => {
   it.skipIf(!LOGIN)(
     "live: Sign in with Slack builds the authorize URL and accepts the client credentials",
     async () => {
-      const idp = createSlackIdentitySource(fetch);
+      const idp = inProcess(createSlackIdentitySource(fetch));
       const deployment = {
         apiUrl: API,
         openidUrl: "https://slack.com/",

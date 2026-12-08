@@ -233,7 +233,7 @@ export async function namesOf(
   if (unique.length === 0) return names;
   try {
     for (const p of await deps.ctx.people.get({ orgId, accountIds: unique })) {
-      names.set(p.id, p.name);
+      names.set(p.id, p.name ?? p.id);
     }
   } catch (error) {
     deps.ctx.log.warn("collab could not read people names for a tool result", {
