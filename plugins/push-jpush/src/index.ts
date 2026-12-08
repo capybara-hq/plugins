@@ -3,7 +3,12 @@ import { JPUSH_API, JPushDeployment } from "./config.js";
 import { createCredentialsCheck, createJPushProvider } from "./jpush.js";
 
 export { JPUSH_API, JPushDeployment, type JPushDeploymentConfig } from "./config.js";
-export { createCredentialsCheck, createJPushProvider, notifyIdOf } from "./jpush.js";
+export {
+  createCredentialsCheck,
+  createJPushBrokered,
+  createJPushProvider,
+  notifyIdOf,
+} from "./jpush.js";
 
 /**
  * JPush push provider (`push-provider@1`) for Android phones in mainland China: JPush's own
@@ -31,6 +36,23 @@ export function jpushExtension(baseUrl = JPUSH_API) {
       },
     ],
     permissions: {
+      // The reviewed delivery endpoint of an isolated revision: the kernel adds HTTP Basic
+      // appKey:masterSecret, places the registration id and sends. The trusted path stays for an
+      // in-process revision.
+      pushDelivery: [
+        {
+          id: "push",
+          origin: "https://api.jpush.cn",
+          method: "POST",
+          path: "/v3/push",
+          token: { kind: "body-field", pointer: "/audience/registration_id/0" },
+          credential: { scheme: "basic", userField: "appKey", passwordField: "masterSecret" },
+          purpose: {
+            zh: "由平台用 AppKey 和 Master Secret 认证，经极光把通知发到已注册的 Android 设备。",
+            en: "Lets the platform authenticate with the AppKey and Master Secret and deliver notifications to registered Android devices through JPush.",
+          },
+        },
+      ],
       network: [
         {
           value: "api.jpush.cn",

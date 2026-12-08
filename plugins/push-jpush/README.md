@@ -51,6 +51,15 @@ request; a vendor quota (1012) does not stop them. No retries inside: the kernel
 Error messages carry only JPush's code and the HTTP status, never a registration id or JPush's own
 message text. Requests never follow redirects.
 
+## Isolated revision
+
+The manifest declares one reviewed delivery endpoint (`permissions.pushDelivery` id `push`):
+`POST https://api.jpush.cn/v3/push` with the registration id at `/audience/registration_id/0` and
+HTTP Basic `appKey:masterSecret`. The provider's `brokered` implementation returns the same body
+(vendor channel fields included) with the placeholder and no credentials; the kernel adds the
+credentials, places the id, sends and returns the sanitized answer, which is mapped like the
+trusted path. The trusted path stays for an in-process revision.
+
 ## Live tests
 
 The tests in `test/live` call the real JPush and run only when `CAPYBARA_TEST_JPUSH_APP_KEY` and
