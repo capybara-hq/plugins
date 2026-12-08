@@ -18,7 +18,7 @@ import {
   toViewerCursor,
   VIEWER_TEXT_MAX_CHARS,
   type ViewerCursor,
-  type ViewerIn,
+  type ViewerPageInput,
 } from "../../daemon/protocol.js";
 
 /** The newest pointer position is sent at most this often while it moves. */
@@ -32,7 +32,8 @@ export interface InputOptions {
   view: HTMLElement;
   /** The picture's container: the input sink and the press indicator live in it. */
   stage: HTMLElement;
-  send(m: ViewerIn): void;
+  send(m: ViewerPageInput, frameSeq?: number): void;
+  frameSeq(): number | undefined;
   /** Whether this panel drives the page now (the person holds control, not compact). */
   interactive(): boolean;
   /** Viewport coordinates of a client point over the picture (clamped to it). */
@@ -44,6 +45,8 @@ export interface InputOptions {
 export interface InputController {
   /** Interactivity may have changed: cursor, focus and indicator follow. */
   sync(): void;
+  /** Discards gestures and the cursor associated with a previous attachment or takeover. */
+  reset(keepCursor?: boolean): void;
   /** A frame was drawn: a press indicator from before it can go. */
   frame(): void;
   /** The page's cursor under the pointer (from the daemon). */
@@ -111,12 +114,12 @@ export function mountInput(opts: InputOptions): InputController {
   /** focus() came before control did (a takeover on its way): focus again once it arrives. */
   let focusWanted = false;
   /** The button held down in the picture (a drag reports until it is released). */
-  let held: "left" | "right" | null = null;
+  const held = new Map<"left" | "right", { frameSeq: number | undefined }>();
   /** Keys sent down and not up yet: released when the panel loses the window or the focus. */
-  const downKeys = new Map<string, string>();
+  const downKeys = new Map<string, { key: string; code: string; frameSeq: number }>();
   let lastPointer = { x: 0, y: 0 };
   let moveTimer: ReturnType<typeof setTimeout> | undefined;
-  let nextMove: { x: number; y: number } | null = null;
+  let nextMove: { x: number; y: number; frameSeq: number } | null = null;
 
   const inStage = (clientX: number, clientY: number) => {
     const r = stage.getBoundingClientRect();
@@ -158,7 +161,9 @@ export function mountInput(opts: InputOptions): InputController {
 
   /** Sends the newest position now, then at most every MOVE_EVERY_MS while it keeps moving. */
   function queueMove(p: { x: number; y: number }): void {
-    nextMove = p;
+    const frameSeq = opts.frameSeq();
+    if (frameSeq === undefined) return;
+    nextMove = { ...p, frameSeq };
     if (moveTimer !== undefined) return;
     flushMove();
   }
@@ -170,7 +175,7 @@ export function mountInput(opts: InputOptions): InputController {
       moveTimer = undefined;
       return;
     }
-    if (interactive()) send({ t: "mouse", kind: "move", ...p });
+    if (interactive()) send({ t: "mouse", kind: "move", x: p.x, y: p.y }, p.frameSeq);
     moveTimer = setTimeout(flushMove, MOVE_EVERY_MS);
   }
 
@@ -183,25 +188,34 @@ export function mountInput(opts: InputOptions): InputController {
     if (!interactive()) return;
     // keep the focus in the sink (the canvas would take it), so keys and the IME reach the page
     e.preventDefault();
+    if (e.button !== 0 && e.button !== 2) return;
     const button = e.button === 2 ? "right" : "left";
-    held = button;
+    const frameSeq = opts.frameSeq();
+    held.set(button, { frameSeq });
     dropMove();
     placeSink(e.clientX, e.clientY);
     sink.focus();
     showPress(e.clientX, e.clientY);
     lastPointer = opts.toPage(e.clientX, e.clientY);
-    send({ t: "mouse", kind: "down", ...lastPointer, button });
+    send({ t: "mouse", kind: "down", ...lastPointer, button }, frameSeq);
   });
 
   const release = (e: MouseEvent) => {
-    if (held === null) return;
-    const button = held;
-    held = null;
+    if (e.button !== 0 && e.button !== 2) return;
+    const button = e.button === 2 ? "right" : "left";
+    const initial = held.get(button);
+    if (!initial) return;
+    held.delete(button);
     if (!interactive()) return;
     dropMove();
     press.setAttribute("data-state", "up");
     pressReleased = true;
-    send({ t: "mouse", kind: "up", ...opts.toPage(e.clientX, e.clientY), button });
+    if (initial.frameSeq !== undefined) {
+      send(
+        { t: "mouse", kind: "up", ...opts.toPage(e.clientX, e.clientY), button },
+        initial.frameSeq,
+      );
+    }
   };
   // the release counts wherever it happens (a drag that leaves the picture)
   win.addEventListener("mouseup", release);
@@ -214,7 +228,7 @@ export function mountInput(opts: InputOptions): InputController {
   view.addEventListener("mousemove", moved);
   win.addEventListener("mousemove", (e) => {
     // outside the picture only while dragging
-    if (held !== null && e.target !== view) moved(e);
+    if (held.size > 0 && e.target !== view) moved(e);
   });
 
   view.addEventListener(
@@ -280,14 +294,22 @@ export function mountInput(opts: InputOptions): InputController {
   sink.addEventListener("keydown", (e) => {
     if (!interactive() || e.key === "Escape" || composing(e) || isPasteShortcut(e)) return;
     e.preventDefault();
-    downKeys.set(e.key, e.code);
-    send({ t: "key", kind: "down", key: e.key, code: e.code });
+    const id = e.code || e.key;
+    const previous = downKeys.get(id);
+    if (e.repeat && previous === undefined) return;
+    const frameSeq = previous?.frameSeq ?? opts.frameSeq();
+    const key = previous?.key ?? e.key;
+    if (frameSeq !== undefined) downKeys.set(id, { key, code: e.code, frameSeq });
+    send({ t: "key", kind: "down", key, code: e.code }, frameSeq);
   });
   sink.addEventListener("keyup", (e) => {
     if (!interactive() || e.key === "Escape" || composing(e) || isPasteShortcut(e)) return;
     e.preventDefault();
-    downKeys.delete(e.key);
-    send({ t: "key", kind: "up", key: e.key, code: e.code });
+    const id = e.code || e.key;
+    const initial = downKeys.get(id);
+    if (!initial) return;
+    downKeys.delete(id);
+    send({ t: "key", kind: "up", key: initial.key, code: initial.code }, initial.frameSeq);
   });
 
   /**
@@ -296,11 +318,15 @@ export function mountInput(opts: InputOptions): InputController {
    */
   function releaseAll(): void {
     if (interactive()) {
-      for (const [key, code] of downKeys) send({ t: "key", kind: "up", key, code });
-      if (held !== null) send({ t: "mouse", kind: "up", ...lastPointer, button: held });
+      for (const { key, code, frameSeq } of downKeys.values())
+        send({ t: "key", kind: "up", key, code }, frameSeq);
+      for (const [button, { frameSeq }] of held) {
+        if (frameSeq !== undefined)
+          send({ t: "mouse", kind: "up", ...lastPointer, button }, frameSeq);
+      }
     }
     downKeys.clear();
-    held = null;
+    held.clear();
   }
   win.addEventListener("blur", releaseAll);
   sink.addEventListener("blur", releaseAll);
@@ -338,10 +364,19 @@ export function mountInput(opts: InputOptions): InputController {
 
   return {
     sink,
+    reset(keepCursor = false) {
+      held.clear();
+      downKeys.clear();
+      touches.clear();
+      nextMove = null;
+      if (!keepCursor) cursor = "default";
+      hidePress();
+      applyCursor();
+    },
     sync() {
       applyCursor();
       if (!interactive()) {
-        held = null;
+        held.clear();
         downKeys.clear();
         nextMove = null;
         hidePress();

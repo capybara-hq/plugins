@@ -2844,10 +2844,12 @@ export class BrowserSession {
     page: Page,
     kind: "start" | "move" | "end" | "cancel",
     points: { id: number; x: number; y: number }[],
-  ): Promise<void> {
+    current: () => boolean,
+    markDispatched: () => void,
+  ): Promise<"local" | undefined> {
     if (this.appliedViewport(page).mobile) {
       const cdp = await this.profileSession(page);
-      if (cdp === undefined) return;
+      if (cdp === undefined || !current()) return;
       const type =
         kind === "start"
           ? "touchStart"
@@ -2856,6 +2858,7 @@ export class BrowserSession {
             : kind === "end"
               ? "touchEnd"
               : "touchCancel";
+      markDispatched();
       await cdp
         .send("Input.dispatchTouchEvent", {
           type,
@@ -2864,15 +2867,30 @@ export class BrowserSession {
         .catch(() => undefined);
       return;
     }
-    for (const a of this.touchTranslator.feed(kind, points)) await this.runTouchAction(page, a);
+    if (!current()) return;
+    const actions = this.touchTranslator.feed(kind, points);
+    if (actions.length === 0) return "local";
+    for (const action of actions) {
+      if (!current()) return;
+      await this.runTouchAction(page, action, current, markDispatched);
+    }
   }
 
-  private async runTouchAction(page: Page, a: TouchAction): Promise<void> {
+  private async runTouchAction(
+    page: Page,
+    action: TouchAction,
+    current: () => boolean,
+    markDispatched: () => void,
+  ): Promise<void> {
     try {
-      if (a.kind === "click") await page.mouse.click(a.x, a.y);
-      else {
-        await page.mouse.move(a.x, a.y);
-        await page.mouse.wheel(a.dx, a.dy);
+      if (action.kind === "click") {
+        markDispatched();
+        await page.mouse.click(action.x, action.y);
+      } else {
+        await page.mouse.move(action.x, action.y);
+        if (!current()) return;
+        markDispatched();
+        await page.mouse.wheel(action.dx, action.dy);
       }
     } catch {
       // the page closed or moved on under the finger

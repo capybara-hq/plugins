@@ -308,8 +308,12 @@ describe("what a viewer does", () => {
     await v.next((m) => isState(m) && m.tabs.length === 2);
     await takeOver(v);
     const sub = v.after((m) => isState(m) && m.shown === "t2");
+    const frame = v.after(
+      (m) => m.t === "frame" && v.messages.some((s) => isState(s) && s.shown === "t2"),
+    );
     v.send({ t: "show", tabId: "t2" });
     await sub;
+    await frame;
     const clicked = v.after(
       (m) => isState(m) && m.tabs.some((t) => t.id === "t2" && t.url.endsWith("#clicked")),
     );

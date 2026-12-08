@@ -25,6 +25,7 @@ import type {
   ViewerIn,
   ViewerOtherTab,
   ViewerOut,
+  ViewerPageInput,
   ViewerTab,
   ViewerViewport,
 } from "../../daemon/protocol.js";
@@ -221,6 +222,7 @@ export function mountPanel(opts: PanelOptions): void {
   let pendingHandoff: ViewerHandoff | null = null;
   let sentSize = "";
   let image: CanvasImageSource | null = null;
+  let displayedFrame: number | undefined;
   /** The layer the panel shows now (see `renderLoading`). */
   let layer: "idle" | "skeleton" | "app" = "skeleton";
   /** The idle layer shows the tree's empty state (also while a reconnect from it runs). */
@@ -260,7 +262,12 @@ export function mountPanel(opts: PanelOptions): void {
     window: win,
     view,
     stage,
-    send,
+    send(message, frameSeq = displayedFrame) {
+      if (frameSeq !== undefined && lastState !== null)
+        send({ ...message, frameSeq, controlEpoch: lastState.controlEpoch });
+      else showDroppedInput(message.t, message.kind);
+    },
+    frameSeq: () => displayedFrame,
     interactive: () => interactive(),
     toPage: (clientX, clientY) => {
       const r = view.getBoundingClientRect();
@@ -848,6 +855,12 @@ export function mountPanel(opts: PanelOptions): void {
   }
 
   function applyState(s: Extract<ViewerOut, { t: "state" }>): void {
+    if (
+      lastState?.shown !== s.shown ||
+      lastState?.controlEpoch !== s.controlEpoch ||
+      lastState?.control !== s.control
+    )
+      input.reset();
     lastState = s;
     // the banner shows the tree's newest handoff (a sub-agent's too)
     pendingHandoff = s.handoffs.at(-1) ?? null;
@@ -865,7 +878,10 @@ export function mountPanel(opts: PanelOptions): void {
     viewportChip.textContent = `${viewport.width}×${viewport.height}`;
     $("location-chip").hidden = s.locationEmulated !== true;
     // the tree lost its last tab: its next first tab starts from the idle layer, not a stale frame
-    if (tabs.length === 0) image = null;
+    if (tabs.length === 0) {
+      image = null;
+      displayedFrame = undefined;
+    }
     const was = control;
     control = s.control;
     // the take over ended elsewhere (another panel handed back, the agent resumed): leave full
@@ -958,6 +974,19 @@ export function mountPanel(opts: PanelOptions): void {
     }, STRIP_MS);
   }
 
+  function showDroppedInput(input: ViewerPageInput["t"], kind: ViewerPageInput["kind"]): void {
+    if (input === "mouse") {
+      if (kind === "down") notice("droppedMousePress", "");
+      if (kind === "up") notice("droppedMouseRelease", "");
+      if (kind === "wheel") notice("droppedScroll", "");
+    }
+    if (input === "key") {
+      if (kind === "down") notice("droppedKeyPress", "");
+      if (kind === "up") notice("droppedKeyRelease", "");
+      if (kind === "char") notice("droppedText", "");
+    }
+  }
+
   /** The kernel's refusal message from an error body, if any. */
   async function refusalOf(res: Response): Promise<string> {
     const body = (await res.json().catch(() => ({}))) as { error?: { message?: unknown } };
@@ -993,6 +1022,7 @@ export function mountPanel(opts: PanelOptions): void {
   function sizeMessage(kind: "hello" | "resize"): void {
     const { w, h } = layout();
     sentSize = `${w}x${h}`;
+    if (kind === "resize") input.reset(true);
     send({ t: kind, maxWidth: w, maxHeight: h });
   }
 
@@ -1008,19 +1038,28 @@ export function mountPanel(opts: PanelOptions): void {
   }
 
   async function onFrame(m: ViewerFrame): Promise<void> {
-    // the tree's empty state shows no page (a frame of a tab shown before is stale)
+    const connection = sock;
+    // The tree's empty state shows no page (a frame of a previously shown tab is stale).
     if (!treeEmpty()) {
       try {
-        const first = image === null;
-        image = await decode(m.jpeg);
-        if (first) renderLoading();
-        draw();
-        input.frame();
+        const decoded = await decode(m.jpeg);
+        if (
+          connection === sock &&
+          !treeEmpty() &&
+          (displayedFrame === undefined || m.seq > displayedFrame)
+        ) {
+          const first = image === null;
+          image = decoded;
+          displayedFrame = m.seq;
+          if (first) renderLoading();
+          draw();
+          input.frame();
+        }
       } catch {
         // A frame that fails to decode is skipped; the ack below keeps the stream moving.
       }
     }
-    send({ t: "frame-ack", seq: m.seq });
+    if (connection === sock) send({ t: "frame-ack", seq: m.seq });
   }
 
   // ---- connection ----
@@ -1059,6 +1098,8 @@ export function mountPanel(opts: PanelOptions): void {
     emptyTimer = undefined;
     const s = sock;
     sock = null;
+    displayedFrame = undefined;
+    input.reset();
     if (s !== null) {
       s.onclose = null;
       s.onmessage = null;
@@ -1181,12 +1222,17 @@ export function mountPanel(opts: PanelOptions): void {
         if (msg.code === "tab_in_use") notice("tabInUse", "");
         else if (msg.code === "tab_cap") notice("tabCap", "");
         break;
+      case "input-result":
+        if (msg.status === "dropped") showDroppedInput(msg.input, msg.kind);
+        break;
     }
   }
 
   function onClose(code: number): void {
     sock = null;
     lastState = null;
+    displayedFrame = undefined;
+    input.reset();
     // A grant can restart the service. Resolve the prompt before the browser reconnects.
     if (loopback !== null) void readPorts();
     if (quiet && code !== 4401 && code !== 4409 && code !== 1009) {
@@ -1236,6 +1282,7 @@ export function mountPanel(opts: PanelOptions): void {
   function handback(): void {
     // the person's latest choice wins over an allow's pending reopen (which would take over again)
     pendingNav = null;
+    input.reset();
     send({ t: "handback" });
     askMode(false);
     renderChrome();
