@@ -64,6 +64,49 @@ export default defineExtension({
     },
   ],
   permissions: {
+    // Isolated sign-in: the kernel exchanges the code with the client secret at Slack and verifies
+    // the ID token against Slack's JWKS; the team and user come from Slack's namespaced claims.
+    identityPolicy: {
+      label: { zh: "Slack", en: "Slack" },
+      tenant: {
+        label: { zh: "Slack 工作区 ID", en: "Slack workspace ID" },
+        help: {
+          zh: "以 T 开头的工作区 ID：在 Slack 里点工作区名称 →「设置」→「关于此工作区」可以看到，也出现在网页版 Slack 的地址里（app.slack.com/client/T…）。",
+          // The reviewed policy caps each help text at 160 characters.
+          en: "The workspace ID starting with T: in Slack, workspace name → Settings → About this workspace, or the web app's address (app.slack.com/client/T…).",
+        },
+        pattern: "^T[A-Z0-9]+$",
+        placeholder: "T0123ABCD",
+      },
+      authorizeUrl: "https://slack.com/openid/connect/authorize",
+      authorizeParams: { scope: "openid email profile" },
+      tokenUrl: "https://slack.com/api/openid.connect.token",
+      body: "form",
+      clientIdField: "clientId",
+      clientSecretField: "clientSecret",
+      publicFields: [],
+      // Slack's OpenID Connect flow documents no PKCE (see identity.ts).
+      pkce: false,
+      purpose: {
+        zh: "由平台用客户端密钥向 Slack 换取并验证登录身份令牌，插件只拿到验证后的工作区、成员标识与资料。",
+        en: "The platform exchanges the sign-in code with the client secret and verifies Slack's ID token; the plugin only receives the verified workspace, member ID and profile.",
+      },
+      verification: {
+        kind: "oidc",
+        issuers: ["https://slack.com"],
+        jwksUrl: "https://slack.com/openid/connect/keys",
+        algorithms: ["RS256"],
+        requiredClaims: ["https://slack.com/team_id", "https://slack.com/user_id"],
+      },
+      mapping: {
+        subject: "https://slack.com/user_id",
+        tenant: { kind: "claim", field: "https://slack.com/team_id" },
+        email: "email",
+        emailVerified: "email_verified",
+        displayName: "name",
+        avatarUrl: "picture",
+      },
+    },
     // In isolation the kernel attaches the directory bot token as a Bearer token to POST requests
     // under the platform-only Web API root; the child never reads the token.
     credentialPlacements: [
@@ -157,7 +200,15 @@ export default defineExtension({
         },
       }),
     );
-    ctx.provide(IDENTITY_SOURCE_EXTENSION_POINT, createSlackIdentitySource(ctx.net.fetch));
+    // Only an isolated revision's ctx.net can redeem a kernel identity exchange.
+    const exchangeIdentity = ctx.net?.exchangeIdentity;
+    ctx.provide(
+      IDENTITY_SOURCE_EXTENSION_POINT,
+      createSlackIdentitySource(
+        ctx.net.fetch,
+        exchangeIdentity === undefined ? undefined : (ref) => exchangeIdentity.call(ctx.net, ref),
+      ),
+    );
     // Test contexts may omit `secrets`; an in-process kernel has no config references to claim.
     const configReference = ctx.secrets?.configReference;
     ctx.provide(

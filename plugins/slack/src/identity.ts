@@ -1,6 +1,7 @@
 import type {
   ExtensionNet,
   ExternalIdentity,
+  IdentityEvidence,
   IdentitySource,
   IdentitySourceTenant,
 } from "@capybara-hq/plugin-sdk";
@@ -23,6 +24,9 @@ export const SLACK_TENANT: IdentitySourceTenant = {
   pattern: "^T[A-Z0-9]+$",
   placeholder: "T0123ABCD",
 };
+/** Slack's authorization page; the reviewed identity policy fixes it for an isolated sign-in. */
+export const SLACK_AUTHORIZE_URL = "https://slack.com/openid/connect/authorize";
+
 /** Slack 在 ID token / userInfo 里用的命名空间声明。 */
 const TEAM_CLAIM = "https://slack.com/team_id";
 const USER_CLAIM = "https://slack.com/user_id";
@@ -100,7 +104,14 @@ async function slackPost(
  * - `emailVerified` 取 Slack 的 `email_verified`（必须是 true 才算）。
  * 错误消息只带错误码，不带 client secret、授权码或令牌。
  */
-export function createSlackIdentitySource(fetch: ExtensionNet["fetch"]): IdentitySource {
+export function createSlackIdentitySource(
+  fetch: ExtensionNet["fetch"],
+  /**
+   * Present only in an isolated revision (`ctx.net.exchangeIdentity`): the kernel then runs the
+   * code exchange and the ID token verification under the reviewed identity policy.
+   */
+  exchangeIdentity?: ExtensionNet["exchangeIdentity"],
+): IdentitySource {
   /** 每个 JWKS 地址一个远程密钥集（jose 自带缓存与冷却；纯性能缓存，随实例存在）。 */
   const jwks = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
   const keySet = (openidUrl: string) => {
@@ -121,6 +132,24 @@ export function createSlackIdentitySource(fetch: ExtensionNet["fetch"]): Identit
     tenant: SLACK_TENANT,
 
     authorizeUrl({ config, redirectUri, state, nonce }) {
+      if (exchangeIdentity !== undefined) {
+        // Isolated: the config is the policy's projection (the client ID only), and the kernel
+        // accepts the reviewed authorization page with the required parameters and `scope` only.
+        const clientId = SlackPlatform.parse(config ?? {}).clientId;
+        if (clientId === undefined) {
+          throw new Error(
+            "Sign in with Slack is not configured: set clientId and clientSecret in the slack plugin deployment config",
+          );
+        }
+        const u = new URL(SLACK_AUTHORIZE_URL);
+        u.searchParams.set("response_type", "code");
+        u.searchParams.set("scope", SLACK_OIDC_SCOPES);
+        u.searchParams.set("client_id", clientId);
+        u.searchParams.set("redirect_uri", redirectUri);
+        u.searchParams.set("state", state);
+        u.searchParams.set("nonce", nonce);
+        return u.toString();
+      }
       const c = loginConfig(config);
       const u = new URL("openid/connect/authorize", c.openidUrl);
       u.searchParams.set("response_type", "code");
@@ -132,7 +161,22 @@ export function createSlackIdentitySource(fetch: ExtensionNet["fetch"]): Identit
       return u.toString();
     },
 
-    async callback({ config, redirectUri, query, nonce, signal }): Promise<ExternalIdentity> {
+    async callback({
+      config,
+      redirectUri,
+      query,
+      nonce,
+      signal,
+      exchange,
+    }): Promise<ExternalIdentity | { evidence: IdentityEvidence }> {
+      if (exchange !== undefined) {
+        // Isolated: the kernel exchanged the code and verified the ID token (signature, issuer,
+        // audience, nonce, the team and user claims); only its evidence goes back.
+        if (exchangeIdentity === undefined) throw new Error("Slack sign-in exchange unavailable");
+        const { evidence } = await exchangeIdentity(exchange);
+        signal.throwIfAborted();
+        return { evidence };
+      }
       const c = loginConfig(config);
       if (query.error !== undefined) {
         throw new Error(`Slack authorization failed: ${query.error.slice(0, 100)}`);
