@@ -7,10 +7,10 @@ Provides `web-search@1` and `web-fetch@1` through Jina's search (`s.jina.ai`) an
 
 ## Configuration
 
-All fields are deployment config that an organization may override:
+All fields are deployment config. An organization may override `apiKey` and `readerUrl`; `searchUrl` is platform-only:
 
 - `apiKey` (secret): from the Jina API dashboard at jina.ai. The platform may set a shared key; an organization that follows an empty platform key is not configured until it saves its own.
-- `searchUrl` and `readerUrl` (advanced): override the service endpoints, for tests or to go through a proxy. The defaults are the public Jina endpoints. An organization's own URL goes through the kernel's guarded client (private addresses refused).
+- `searchUrl` and `readerUrl` (advanced): override the service endpoints, for tests or to go through a proxy. The defaults are the public Jina endpoints. An organization's own reader URL goes through the kernel's guarded client (private addresses refused). The search URL is platform-only so that, when the extension runs isolated, the kernel can attach the API key to search requests itself (`permissions.credentialPlacements`): the kernel never sends a platform key to a URL an organization chose.
 
 ## Using it
 

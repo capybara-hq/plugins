@@ -32,6 +32,24 @@ export default defineExtension({
     },
   ],
   permissions: {
+    // In isolation the kernel attaches the API key as a Bearer token to GET requests under the
+    // platform-only search URL; the child never reads the key.
+    credentialPlacements: [
+      {
+        id: "search", // JINA_SEARCH_PLACEMENT; a literal, so `capybara-plugin check` reads it
+        operation: "web-search.search",
+        scheme: "bearer",
+        field: "apiKey",
+        destination: { kind: "config-url", field: "searchUrl" },
+        pathPrefix: "/",
+        method: "GET",
+        placement: { kind: "bearer" },
+        purpose: {
+          zh: "隔离运行时由平台在搜索请求上附加 Jina API 密钥，插件本身读不到密钥。",
+          en: "In isolation, the platform attaches the Jina API key to search requests; the plugin never reads the key.",
+        },
+      },
+    ],
     net: {
       privateEndpoints: [
         {
@@ -62,7 +80,7 @@ export default defineExtension({
   },
   config: { deployment: JinaDeployment },
   setup(ctx) {
-    const env = { net: ctx.net, platform: () => ctx.config };
+    const env = { net: ctx.net, platform: () => ctx.config, secrets: ctx.secrets };
     ctx.provide(WEB_SEARCH_EXTENSION_POINT, createJinaSearch(env));
     ctx.provide(WEB_FETCH_EXTENSION_POINT, createJinaReader(env));
   },
