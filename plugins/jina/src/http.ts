@@ -1,8 +1,19 @@
 import {
   isNetDeniedError,
+  type SecretReference,
   WebProviderError,
   type WebProviderErrorKind,
 } from "@capybara-hq/plugin-sdk";
+
+/** The key itself (in process), or a reviewed reference the kernel resolves (isolated). */
+export type JinaAuth = { apiKey: string } | { secretRef: SecretReference };
+
+/** A fetch that may carry a credential reference for the kernel to place. */
+export type JinaFetch = (
+  url: string,
+  init: RequestInit,
+  opts?: { secretRef: SecretReference },
+) => Promise<Response>;
 
 export type JinaOp = "search" | "reader";
 
@@ -30,9 +41,9 @@ export async function jinaRequest(
   op: JinaOp,
   url: string,
   init: {
-    apiKey: string;
+    auth: JinaAuth;
     /** The platform HTTP client scoped to this call. */
-    fetch: typeof fetch;
+    fetch: JinaFetch;
     method: "GET" | "POST";
     headers?: Record<string, string>;
     body?: string;
@@ -42,16 +53,21 @@ export async function jinaRequest(
   const name = `Jina ${op}`;
   let res: Response;
   try {
-    res = await init.fetch(url, {
-      method: init.method,
-      headers: {
-        ...init.headers,
-        Authorization: `Bearer ${init.apiKey}`,
-        Accept: "application/json",
+    const { auth } = init;
+    res = await init.fetch(
+      url,
+      {
+        method: init.method,
+        headers: {
+          ...init.headers,
+          ...("apiKey" in auth && { Authorization: `Bearer ${auth.apiKey}` }),
+          Accept: "application/json",
+        },
+        ...(init.body !== undefined && { body: init.body }),
+        signal: init.signal,
       },
-      ...(init.body !== undefined && { body: init.body }),
-      signal: init.signal,
-    });
+      ...("secretRef" in auth ? [{ secretRef: auth.secretRef }] : []),
+    );
   } catch (err) {
     if (init.signal.aborted) throw err;
     if (isNetDeniedError(err)) {

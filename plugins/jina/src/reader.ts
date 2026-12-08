@@ -19,7 +19,7 @@ export function createJinaReader(env: JinaEnv): WebFetchProvider {
         orgId,
       });
       const body = await jinaRequest("reader", joinUrl(readerUrl, "/"), {
-        apiKey,
+        auth: { apiKey },
         fetch,
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Return-Format": "markdown" },

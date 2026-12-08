@@ -1,9 +1,18 @@
-import { type ExtensionNet, secret, ui, WebProviderError } from "@capybara-hq/plugin-sdk";
+import {
+  type ExtensionContext,
+  type ExtensionNet,
+  platformOnly,
+  secret,
+  ui,
+  WebProviderError,
+} from "@capybara-hq/plugin-sdk";
 import { z } from "zod";
 
 /**
- * Deployment config. Every field is org-overridable: the platform may hold a shared API key, or leave
- * it empty so each org saves its own; an org may also point at its own endpoints (a proxy).
+ * Deployment config. The API key and the reader URL are org-overridable: the platform may hold a
+ * shared API key, or leave it empty so each org saves its own. The search URL is platform-only, so the
+ * kernel can place a platform key on it for an isolated revision (it never sends a platform secret to
+ * a URL an org chose).
  */
 export const JinaDeployment = z.object({
   apiKey: ui(
@@ -28,21 +37,23 @@ export const JinaDeployment = z.object({
       },
     },
   ),
-  searchUrl: ui(
-    z
-      .string()
-      .url()
-      .default("https://s.jina.ai")
-      .meta({
-        purpose: {
-          zh: "指定接收智能体网络搜索词的接口。",
-          en: "Choose the API endpoint that receives agents’ web search queries.",
-        },
-      }),
-    {
-      label: { zh: "搜索接口地址", en: "Search API URL" },
-      advanced: true,
-    },
+  searchUrl: platformOnly(
+    ui(
+      z
+        .string()
+        .url()
+        .default("https://s.jina.ai")
+        .meta({
+          purpose: {
+            zh: "指定接收智能体网络搜索词的接口。",
+            en: "Choose the API endpoint that receives agents’ web search queries.",
+          },
+        }),
+      {
+        label: { zh: "搜索接口地址", en: "Search API URL" },
+        advanced: true,
+      },
+    ),
   ),
   readerUrl: ui(
     z
@@ -79,10 +90,16 @@ export function parseJinaConfig(config: unknown): JinaConfig | undefined {
   };
 }
 
-/** True when the effective config holds an API key. */
-export function jinaConfigured(config: unknown): boolean {
+/**
+ * True when the effective config holds an API key: its value in process, or its presence flag when
+ * the kernel keeps the key (an isolated revision).
+ */
+export function jinaConfigured(
+  config: unknown,
+  credentialPresent?: Readonly<Record<string, boolean>>,
+): boolean {
   const apiKey = parseJinaConfig(config)?.apiKey;
-  return apiKey !== undefined && apiKey !== "";
+  return (apiKey !== undefined && apiKey !== "") || credentialPresent?.apiKey === true;
 }
 
 /** The effective config's API key; throws an `auth` error when none is configured. */
@@ -98,6 +115,11 @@ export function apiKeyOf(config: unknown): string {
 export type JinaEnv = {
   net: Pick<ExtensionNet, "fetch">;
   platform: () => unknown;
+  /** Present in an isolated revision: claims a reviewed config-backed credential. */
+  secrets?: Pick<ExtensionContext["secrets"], "configReference">;
 };
+
+/** The id of the reviewed search key placement (`permissions.credentialPlacements`). */
+export const JINA_SEARCH_PLACEMENT = "search";
 
 export const DEFAULTS = { searchUrl: "https://s.jina.ai", readerUrl: "https://r.jina.ai" };
