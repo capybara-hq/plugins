@@ -21,6 +21,14 @@ export default defineExtension({
       },
     },
   ],
+  permissions: {
+    personalCredentials: {
+      purpose: {
+        zh: "连接器模板可使用成员个人凭据：以当前成员已关联的凭据调用其选择的外部服务",
+        en: "Lets connector templates use personal credentials: calls the external service with the acting member's own linked credential",
+      },
+    },
+  },
   setup(ctx) {
     ctx.provide(
       CONNECTOR_EXTENSION_POINT,

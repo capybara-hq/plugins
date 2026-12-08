@@ -71,9 +71,12 @@ SDK rc.111 / kernel rc.160 / plugin-tools rc.41 / testing rc.67 / plugin-model-f
    tenant_key：setup guide 要写清楚去哪里找，并尽量用 setup check 核对。查不到就停下来，改走 core 的审查辅助交换。
 4. local-agents 纳入 PR 2。
 5. collab 的回退按推荐处理，放在 PR 1。
-6. PR 1 同时声明了 4 个插件的 `client.realm: "inPage"`：collab 和 theme-cyberpunk 的 pack 测试把 client-realm
-   警告当作失败，升级后不声明就无法通过。memory 和 local-agents 也一起声明。PR 2 只剩 collab 的
-   `people.fields` 和两个 connector 的 `personalCredentials`。
+6. PR 1 同时加上了两类原定放在 PR 2 的声明，因为升级之后没有它们 CI 过不了：
+   - 4 个插件的 `client.realm: "inPage"`：collab 和 theme-cyberpunk 的 pack 测试会把 client-realm 警告当作失败，
+     memory 和 local-agents 顺带一起声明；
+   - connector-mcp 和 connector-openapi 的 `personalCredentials`：没有这个声明，kernel rc.160 不再把个人凭据交给
+     provider，connector-mcp 的 claude-template 测试列出的工具数会变成 0。
+   PR 2 只剩 collab 的 `people.fields`。
 7. PR 1 同时修了 google、lark、slack 身份测试的类型。SDK 把 `authorizeUrl` 放宽成可以返回 promise，把
    `callback` 的返回值放宽成联合类型；测试里把进程内实现收窄回同步版本，插件源码不动。
 
