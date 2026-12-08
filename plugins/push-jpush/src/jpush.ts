@@ -1,15 +1,18 @@
 import { createHash } from "node:crypto";
-import type {
-  ExtensionNet,
-  PushErrorKind,
-  PushMessage,
-  PushProvider,
-  PushResult,
-  PushTarget,
-  SetupCheckDefinition,
-  SetupCheckResult,
+import {
+  type BrokeredPushProvider,
+  type ExtensionNet,
+  PUSH_TOKEN_PLACEHOLDER,
+  PushError,
+  type PushErrorKind,
+  type PushMessage,
+  type PushProvider,
+  type PushResult,
+  type PushTarget,
+  type SetupCheckDefinition,
+  type SetupCheckResult,
 } from "@capybara-hq/plugin-sdk";
-import { JPUSH_API, type JPushDeploymentConfig } from "./config.js";
+import { JPUSH_API, JPushDeployment, type JPushDeploymentConfig } from "./config.js";
 
 /**
  * JPush REST API v3 (https://docs.jiguang.cn/jpush/server/push/rest_api_v3_push, read
@@ -81,9 +84,12 @@ export function notifyIdOf(collapseId: string): number {
 const basicAuth = (appKey: string, masterSecret: string) =>
   `Basic ${Buffer.from(`${appKey}:${masterSecret}`).toString("base64")}`;
 
+/** The vendor channel fields of the deployment config (all `pushBody` reads). */
+export type JPushVendorConfig = Pick<JPushDeploymentConfig, "xiaomi" | "oppo" | "vivo" | "huawei">;
+
 /** The `/v3/push` body for one registration id. */
 export function pushBody(
-  cfg: JPushDeploymentConfig,
+  cfg: JPushVendorConfig,
   registrationId: string,
   m: PushMessage,
 ): Record<string, unknown> {
@@ -242,6 +248,64 @@ async function postOne(
   return outcomeOf(res.status, res.headers, text);
 }
 
+const VendorConfig = JPushDeployment.pick({ xiaomi: true, oppo: true, vivo: true, huawei: true });
+
+/** The vendor fields from the kernel's projection, whose public leaves are keyed by dotted path. */
+function vendorConfig(publicConfig: Readonly<Record<string, unknown>>): JPushVendorConfig {
+  const nested: Record<string, Record<string, unknown>> = {};
+  for (const [path, value] of Object.entries(publicConfig)) {
+    const [vendor, field, ...rest] = path.split(".");
+    if (vendor === undefined || field === undefined || rest.length > 0) continue;
+    if (!["xiaomi", "oppo", "vivo", "huawei"].includes(vendor)) continue;
+    nested[vendor] ??= {};
+    nested[vendor][field] = value;
+  }
+  const parsed = VendorConfig.safeParse(nested);
+  if (!parsed.success) {
+    throw new PushError(
+      "push-jpush: the vendor channel fields of the deployment config are invalid",
+      {
+        kind: "auth",
+      },
+    );
+  }
+  return parsed.data;
+}
+
+/**
+ * The brokered provider of an isolated revision. It never sees the master secret or a
+ * registration id: `template` returns the trusted `/v3/push` body for the reviewed endpoint `push`
+ * with the token placeholder at `/audience/registration_id/0`, and the kernel adds HTTP Basic
+ * `appKey:masterSecret`, places the id and sends. `classify` maps the sanitized answer like the
+ * trusted path (each delivery is its own job, so an app-wide answer stops nothing here).
+ */
+export function createJPushBrokered(): BrokeredPushProvider {
+  return {
+    apps: ({ publicConfig }) => {
+      const ids = publicConfig.applicationIds;
+      return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [];
+    },
+    async template({ message, config }) {
+      return {
+        endpointId: "push",
+        origin: JPUSH_API,
+        method: "POST",
+        path: "/v3/push",
+        body: pushBody(vendorConfig(config.publicConfig), PUSH_TOKEN_PLACEHOLDER, message),
+      };
+    },
+    classify: ({ registration, response }) =>
+      ({
+        registrationId: registration.id,
+        ...outcomeOf(
+          response.status,
+          new Headers(response.headers.map(([name, value]) => [name, value])),
+          response.body,
+        ).outcome,
+      }) as PushResult,
+  };
+}
+
 /**
  * The `push-provider@1` implementation for JPush: one request per registration, in order. After
  * an app-wide answer (auth, the API rate limit) and after an abort, the remaining registrations
@@ -253,6 +317,7 @@ export function createJPushProvider(cfg: JPushDeploymentConfig, opts: JPushOptio
   const auth = basicAuth(cfg.appKey, cfg.masterSecret);
   return {
     apps: () => apps,
+    brokered: createJPushBrokered(),
     async send({ registrations, message, signal }) {
       const results: PushResult[] = [];
       let stop: Outcome | undefined;
