@@ -72,6 +72,13 @@ new identity (accepted cost of per-domain trust).
   `accounts.google.com`, `aud` = the client, `exp` / `iat` / `sub` / `nonce` required, 60 s clock
   tolerance, at most one hour old), the nonce compared in constant time, `azp` equal to the client
   when present (required with several audiences). Then the hosted-domain gate. No userinfo call.
+- **Isolated revision** (`permissions.identityPolicy`): the kernel holds the client secret, runs
+  the code exchange and verifies the ID token against the same Google endpoints (issuer
+  `https://accounts.google.com`, RS256). It maps `hd` as the tenant (`consumer` without it), and
+  marks the email verified only with an `hd` claim or for a `gmail.com` address, as in process. The
+  plugin applies the hosted-domain gate to that identity and returns the kernel's evidence. The
+  authorize URL carries only the reviewed parameters, so there is no `hd` hint, and the
+  `endpoints` overrides do not apply.
 - **JWKS rotation**: jose caches Google's keys (10 minutes) and refetches on an unknown `kid` after
   its 30-second cooldown, so a key rotation needs no restart.
 - **Refusals**: a domain or consumer account that is not allowed throws `IdentitySourceRefused`;

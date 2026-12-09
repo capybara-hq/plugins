@@ -49,7 +49,8 @@ const domain = z
   .string()
   .trim()
   .overwrite(asciiLower)
-  .regex(HOSTNAME, "must be a domain name such as example.com")
+  // A refinement, not `.regex`: the isolated runtime's config subset has no `pattern`.
+  .refine((d) => HOSTNAME.test(d), "must be a domain name such as example.com")
   .refine((d) => !CONSUMER_DOMAINS.has(d), {
     message:
       "gmail.com accounts have no hosted domain; leave allowedDomains empty and set allowConsumerAccounts instead",
@@ -108,7 +109,7 @@ export const GoogleDeployment = platformOnly(
       z
         .array(domain)
         .max(50)
-        .transform((list) => [...new Set(list)])
+        // No `.transform` (outside the isolated config subset): readers deduplicate instead.
         .default([])
         .meta({
           purpose: {
@@ -253,6 +254,28 @@ export function endpointsOf(config: Pick<GoogleDeploymentConfig, "endpoints">): 
   };
 }
 
+/** What an isolated sign-in sees: the client ID and the reviewed public fields, never the secret. */
+export interface GoogleBrokeredConfig {
+  clientId: string;
+  allowedDomains: string[];
+  allowConsumerAccounts: boolean;
+}
+
+/** The isolated projection -> login config; throws when the client ID is missing. */
+export function brokeredLoginConfig(config: unknown): GoogleBrokeredConfig {
+  const c = parseDeployment(config);
+  if (c.clientId === undefined) {
+    throw new Error(
+      "Sign in with Google is not configured: set clientId and clientSecret in the google plugin's platform config",
+    );
+  }
+  return {
+    clientId: c.clientId,
+    allowedDomains: [...new Set(c.allowedDomains)],
+    allowConsumerAccounts: c.allowConsumerAccounts,
+  };
+}
+
 /** Deployment config -> login config; throws when the client is missing or the config invalid. */
 export function loginConfig(config: unknown): GoogleLoginConfig {
   const c = parseDeployment(config);
@@ -264,7 +287,7 @@ export function loginConfig(config: unknown): GoogleLoginConfig {
   return {
     clientId: c.clientId,
     clientSecret: c.clientSecret,
-    allowedDomains: c.allowedDomains,
+    allowedDomains: [...new Set(c.allowedDomains)],
     allowConsumerAccounts: c.allowConsumerAccounts,
     endpoints: endpointsOf(c),
   };

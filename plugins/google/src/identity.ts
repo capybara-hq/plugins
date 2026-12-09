@@ -2,6 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import type {
   ExtensionNet,
   ExternalIdentity,
+  IdentityEvidence,
   IdentitySource,
   IdentitySourceTenant,
 } from "@capybara-hq/plugin-sdk";
@@ -13,11 +14,30 @@ import {
   jwtVerify,
 } from "jose";
 import { CONSUMER_TENANT, hostedDomainGate, toExternalIdentity } from "./claims.js";
-import { loginConfig } from "./config.js";
+import {
+  brokeredLoginConfig,
+  GOOGLE_ENDPOINTS,
+  type GoogleBrokeredConfig,
+  loginConfig,
+} from "./config.js";
 import { readJsonCapped } from "./http.js";
 
 /** The scopes login requests: non-sensitive, no app verification needed. */
 export const GOOGLE_OIDC_SCOPES = "openid email profile";
+/** The account chooser, so a person signed in to several Google accounts picks one. */
+export const GOOGLE_PROMPT = "select_account";
+
+/**
+ * The hosted-domain gate on an identity the kernel verified (isolated sign-in), as in process.
+ * `emailVerified` comes from the kernel under the policy's `emailVerifiedRequireAny`, the same rule
+ * as `emailIsAuthoritative` in process.
+ */
+function gateVerified(identity: ExternalIdentity, c: GoogleBrokeredConfig): void {
+  hostedDomainGate(
+    { hd: identity.tenantId === CONSUMER_TENANT ? undefined : identity.tenantId },
+    c,
+  );
+}
 
 /**
  * The tenant of a Google sign-in, as the admin console labels and checks trusted tenants: the
@@ -121,7 +141,14 @@ async function exchangeCode(
  *   claim and the identity mapping (claims.ts). No userinfo call: the ID token carries everything.
  * - Nothing from Google is stored; errors carry codes only.
  */
-export function createGoogleIdentitySource(http: ExtensionNet["fetch"]): IdentitySource {
+export function createGoogleIdentitySource(
+  http: ExtensionNet["fetch"],
+  /**
+   * Present only in an isolated revision (`ctx.net.exchangeIdentity`): the kernel then runs the
+   * code exchange and the ID token verification under the reviewed identity policy.
+   */
+  exchangeIdentity?: ExtensionNet["exchangeIdentity"],
+): IdentitySource {
   /**
    * One remote key set per JWKS URL: jose caches the keys (10 minutes) and refetches on an unknown
    * `kid` (after its 30-second cooldown), so Google's key rotation needs no restart. A read-only
@@ -145,6 +172,24 @@ export function createGoogleIdentitySource(http: ExtensionNet["fetch"]): Identit
     tenant: GOOGLE_TENANT,
 
     authorizeUrl({ config, redirectUri, state, nonce, codeChallenge, codeChallengeMethod }) {
+      if (exchangeIdentity !== undefined) {
+        // Isolated: the kernel accepts only the required parameters and the policy's reviewed
+        // ones (scope, prompt), so the single-domain `hd` hint (a UI hint, never the gate) is left out.
+        const c = brokeredLoginConfig(config);
+        const u = new URL(GOOGLE_ENDPOINTS.authorizationUrl);
+        u.searchParams.set("response_type", "code");
+        u.searchParams.set("client_id", c.clientId);
+        u.searchParams.set("redirect_uri", redirectUri);
+        u.searchParams.set("scope", GOOGLE_OIDC_SCOPES);
+        u.searchParams.set("state", state);
+        u.searchParams.set("nonce", nonce);
+        if (codeChallenge !== undefined && codeChallengeMethod !== undefined) {
+          u.searchParams.set("code_challenge", codeChallenge);
+          u.searchParams.set("code_challenge_method", codeChallengeMethod);
+        }
+        u.searchParams.set("prompt", GOOGLE_PROMPT);
+        return u.toString();
+      }
       const c = loginConfig(config);
       const u = new URL(c.endpoints.authorizationUrl);
       u.searchParams.set("response_type", "code");
@@ -157,7 +202,7 @@ export function createGoogleIdentitySource(http: ExtensionNet["fetch"]): Identit
         u.searchParams.set("code_challenge", codeChallenge);
         u.searchParams.set("code_challenge_method", codeChallengeMethod);
       }
-      u.searchParams.set("prompt", "select_account");
+      u.searchParams.set("prompt", GOOGLE_PROMPT);
       const only = c.allowedDomains.length === 1 ? c.allowedDomains[0] : undefined;
       if (only !== undefined) u.searchParams.set("hd", only);
       return u.toString();
@@ -170,7 +215,18 @@ export function createGoogleIdentitySource(http: ExtensionNet["fetch"]): Identit
       nonce,
       signal,
       codeVerifier,
-    }): Promise<ExternalIdentity> {
+      exchange,
+    }): Promise<ExternalIdentity | { evidence: IdentityEvidence }> {
+      if (exchange !== undefined) {
+        // Isolated: the kernel exchanged the code and verified the ID token against the reviewed
+        // policy; the plugin applies its own gate to that identity and returns only the evidence.
+        if (exchangeIdentity === undefined) throw new Error("Google sign-in exchange unavailable");
+        const c = brokeredLoginConfig(config);
+        const { evidence, identity } = await exchangeIdentity(exchange);
+        signal.throwIfAborted();
+        gateVerified(identity, c);
+        return { evidence };
+      }
       const c = loginConfig(config);
       if (query.error !== undefined) {
         const shown = OAUTH_ERROR.test(query.error) ? query.error : "invalid error parameter";
