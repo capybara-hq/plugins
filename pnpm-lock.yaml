@@ -5,12 +5,12 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
-  '@capybara-hq/plugin-sdk': 0.1.0-rc.112
+  '@capybara-hq/plugin-sdk': 0.1.0-rc.113
   '@capybara-hq/plugin-client': 0.1.0-rc.14
-  '@capybara-hq/kernel': 0.1.0-rc.161
-  '@capybara-hq/plugin-tools': 0.1.0-rc.41
-  '@capybara-hq/testing': 0.1.0-rc.67
-  '@capybara-hq/plugin-model-fake': 0.1.0-rc.114
+  '@capybara-hq/kernel': 0.1.0-rc.162
+  '@capybara-hq/plugin-tools': 0.1.0-rc.42
+  '@capybara-hq/testing': 0.1.0-rc.68
+  '@capybara-hq/plugin-model-fake': 0.1.0-rc.115
 
 patchedDependencies:
   playwright-core@1.65.1:
@@ -25,17 +25,17 @@ importers:
         specifier: ^2.5.15
         version: 2.5.15
       '@capybara-hq/plugin-model-fake':
-        specifier: 0.1.0-rc.114
-        version: 0.1.0-rc.114(@capybara-hq/plugin-sdk@0.1.0-rc.112)(zod@4.6.7)
+        specifier: 0.1.0-rc.115
+        version: 0.1.0-rc.115(@capybara-hq/plugin-sdk@0.1.0-rc.113)(zod@4.6.7)
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       '@capybara-hq/plugin-tools':
-        specifier: 0.1.0-rc.41
-        version: 0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2)
+        specifier: 0.1.0-rc.42
+        version: 0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2)
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
       '@changesets/cli':
         specifier: ^3.0.3
         version: 3.0.3
@@ -67,21 +67,21 @@ importers:
         specifier: ^0.135.0
         version: 0.135.0(zod@4.6.7)
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       zod:
         specifier: ^4.6.7
         version: 4.6.7
     devDependencies:
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
 
   plugins/ark:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       openai:
         specifier: ^7.36.0
         version: 7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7)
@@ -90,14 +90,14 @@ importers:
         version: 4.6.7
     devDependencies:
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
 
   plugins/atlassian:
     devDependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       yaml:
         specifier: ^2.9.1
         version: 2.9.1
@@ -105,28 +105,28 @@ importers:
   plugins/bailian:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       zod:
         specifier: ^4.6.7
         version: 4.6.7
     devDependencies:
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
 
   plugins/browser:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
     devDependencies:
       '@capybara-hq/plugin-model-fake':
-        specifier: 0.1.0-rc.114
-        version: 0.1.0-rc.114(@capybara-hq/plugin-sdk@0.1.0-rc.112)(zod@4.6.7)
+        specifier: 0.1.0-rc.115
+        version: 0.1.0-rc.115(@capybara-hq/plugin-sdk@0.1.0-rc.113)(zod@4.6.7)
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
       esbuild:
         specifier: ^0.28.2
         version: 0.28.2
@@ -140,8 +140,8 @@ importers:
   plugins/collab:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       kysely:
         specifier: ^0.29.8
         version: 0.29.8
@@ -150,8 +150,8 @@ importers:
         specifier: 0.1.0-rc.14
         version: 0.1.0-rc.14(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
       '@types/pg':
         specifier: ^8.23.1
         version: 8.23.1
@@ -174,8 +174,8 @@ importers:
   plugins/connector-mcp:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       '@modelcontextprotocol/sdk':
         specifier: ^1.32.1
         version: 1.32.2(@cfworker/json-schema@4.1.6)(zod@4.6.7)
@@ -184,17 +184,17 @@ importers:
         version: 4.6.7
     devDependencies:
       '@capybara-hq/plugin-model-fake':
-        specifier: 0.1.0-rc.114
-        version: 0.1.0-rc.114(@capybara-hq/plugin-sdk@0.1.0-rc.112)(zod@4.6.7)
+        specifier: 0.1.0-rc.115
+        version: 0.1.0-rc.115(@capybara-hq/plugin-sdk@0.1.0-rc.113)(zod@4.6.7)
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
 
   plugins/connector-openapi:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       yaml:
         specifier: ^2.9.1
         version: 2.9.1
@@ -203,11 +203,11 @@ importers:
         version: 4.6.7
     devDependencies:
       '@capybara-hq/plugin-model-fake':
-        specifier: 0.1.0-rc.114
-        version: 0.1.0-rc.114(@capybara-hq/plugin-sdk@0.1.0-rc.112)(zod@4.6.7)
+        specifier: 0.1.0-rc.115
+        version: 0.1.0-rc.115(@capybara-hq/plugin-sdk@0.1.0-rc.113)(zod@4.6.7)
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
       kysely:
         specifier: ^0.29.8
         version: 0.29.8
@@ -215,8 +215,8 @@ importers:
   plugins/deepseek:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       openai:
         specifier: ^7.36.0
         version: 7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7)
@@ -225,24 +225,24 @@ importers:
         version: 4.6.7
     devDependencies:
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
 
   plugins/device-docker:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       zod:
         specifier: ^4.6.7
         version: 4.6.7
     devDependencies:
       '@capybara-hq/plugin-model-fake':
-        specifier: 0.1.0-rc.114
-        version: 0.1.0-rc.114(@capybara-hq/plugin-sdk@0.1.0-rc.112)(zod@4.6.7)
+        specifier: 0.1.0-rc.115
+        version: 0.1.0-rc.115(@capybara-hq/plugin-sdk@0.1.0-rc.113)(zod@4.6.7)
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
       bullmq:
         specifier: ^6.3.15
         version: 6.7.2(ioredis@6.0.0)(pg@8.23.1)
@@ -259,44 +259,44 @@ importers:
   plugins/device-e2b:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       zod:
         specifier: ^4.6.7
         version: 4.6.7
     devDependencies:
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
 
   plugins/device-local:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       kysely:
         specifier: ^0.29.8
         version: 0.29.8
     devDependencies:
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
 
   plugins/example-board:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       zod:
         specifier: ^4.6.7
         version: 4.6.7
     devDependencies:
       '@capybara-hq/plugin-model-fake':
-        specifier: 0.1.0-rc.114
-        version: 0.1.0-rc.114(@capybara-hq/plugin-sdk@0.1.0-rc.112)(zod@4.6.7)
+        specifier: 0.1.0-rc.115
+        version: 0.1.0-rc.115(@capybara-hq/plugin-sdk@0.1.0-rc.113)(zod@4.6.7)
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
       ioredis:
         specifier: ^6.0.0
         version: 6.0.0
@@ -304,15 +304,15 @@ importers:
   plugins/example-counter:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       zod:
         specifier: ^4.6.7
         version: 4.6.7
     devDependencies:
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
       '@types/pg':
         specifier: ^8.23.1
         version: 8.23.1
@@ -326,15 +326,15 @@ importers:
   plugins/file-preview:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
     devDependencies:
       '@capybara-hq/plugin-model-fake':
-        specifier: 0.1.0-rc.114
-        version: 0.1.0-rc.114(@capybara-hq/plugin-sdk@0.1.0-rc.112)(zod@4.6.7)
+        specifier: 0.1.0-rc.115
+        version: 0.1.0-rc.115(@capybara-hq/plugin-sdk@0.1.0-rc.113)(zod@4.6.7)
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
       dompurify:
         specifier: ^3.4.18
         version: 3.4.18
@@ -363,8 +363,8 @@ importers:
   plugins/github:
     devDependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       yaml:
         specifier: ^2.9.1
         version: 2.9.1
@@ -372,8 +372,8 @@ importers:
   plugins/google:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       jose:
         specifier: ^6.2.12
         version: 6.2.17
@@ -382,11 +382,11 @@ importers:
         version: 4.6.7
     devDependencies:
       '@capybara-hq/plugin-model-fake':
-        specifier: 0.1.0-rc.114
-        version: 0.1.0-rc.114(@capybara-hq/plugin-sdk@0.1.0-rc.112)(zod@4.6.7)
+        specifier: 0.1.0-rc.115
+        version: 0.1.0-rc.115(@capybara-hq/plugin-sdk@0.1.0-rc.113)(zod@4.6.7)
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
       yaml:
         specifier: ^2.9.1
         version: 2.9.1
@@ -394,24 +394,24 @@ importers:
   plugins/jina:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       zod:
         specifier: ^4.6.7
         version: 4.6.7
     devDependencies:
       '@capybara-hq/plugin-model-fake':
-        specifier: 0.1.0-rc.114
-        version: 0.1.0-rc.114(@capybara-hq/plugin-sdk@0.1.0-rc.112)(zod@4.6.7)
+        specifier: 0.1.0-rc.115
+        version: 0.1.0-rc.115(@capybara-hq/plugin-sdk@0.1.0-rc.113)(zod@4.6.7)
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
 
   plugins/lark:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       '@larksuiteoapi/node-sdk':
         specifier: ^1.76.0
         version: 1.76.0
@@ -420,17 +420,17 @@ importers:
         version: 4.6.7
     devDependencies:
       '@capybara-hq/plugin-model-fake':
-        specifier: 0.1.0-rc.114
-        version: 0.1.0-rc.114(@capybara-hq/plugin-sdk@0.1.0-rc.112)(zod@4.6.7)
+        specifier: 0.1.0-rc.115
+        version: 0.1.0-rc.115(@capybara-hq/plugin-sdk@0.1.0-rc.113)(zod@4.6.7)
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
 
   plugins/local-agents:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       kysely:
         specifier: ^0.29.8
         version: 0.29.8
@@ -439,8 +439,8 @@ importers:
         specifier: 0.1.0-rc.14
         version: 0.1.0-rc.14(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
       '@types/react':
         specifier: ^19.3.0
         version: 19.3.0
@@ -460,8 +460,8 @@ importers:
   plugins/memory:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       kysely:
         specifier: ^0.29.8
         version: 0.29.8
@@ -470,11 +470,11 @@ importers:
         specifier: 0.1.0-rc.14
         version: 0.1.0-rc.14(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@capybara-hq/plugin-model-fake':
-        specifier: 0.1.0-rc.114
-        version: 0.1.0-rc.114(@capybara-hq/plugin-sdk@0.1.0-rc.112)(zod@4.6.7)
+        specifier: 0.1.0-rc.115
+        version: 0.1.0-rc.115(@capybara-hq/plugin-sdk@0.1.0-rc.113)(zod@4.6.7)
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
       '@types/pg':
         specifier: ^8.23.1
         version: 8.23.1
@@ -509,21 +509,21 @@ importers:
         specifier: ^3.1154.0
         version: 3.1165.0
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       zod:
         specifier: ^4.6.7
         version: 4.6.7
     devDependencies:
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
 
   plugins/openai:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       openai:
         specifier: ^7.36.0
         version: 7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7)
@@ -532,14 +532,14 @@ importers:
         version: 4.6.7
     devDependencies:
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
 
   plugins/openai-compatible:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       openai:
         specifier: ^7.36.0
         version: 7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7)
@@ -548,64 +548,64 @@ importers:
         version: 4.6.7
     devDependencies:
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
 
   plugins/push-apns:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       zod:
         specifier: ^4.6.7
         version: 4.6.7
     devDependencies:
       '@capybara-hq/plugin-model-fake':
-        specifier: 0.1.0-rc.114
-        version: 0.1.0-rc.114(@capybara-hq/plugin-sdk@0.1.0-rc.112)(zod@4.6.7)
+        specifier: 0.1.0-rc.115
+        version: 0.1.0-rc.115(@capybara-hq/plugin-sdk@0.1.0-rc.113)(zod@4.6.7)
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
 
   plugins/push-fcm:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       zod:
         specifier: ^4.6.7
         version: 4.6.7
     devDependencies:
       '@capybara-hq/plugin-model-fake':
-        specifier: 0.1.0-rc.114
-        version: 0.1.0-rc.114(@capybara-hq/plugin-sdk@0.1.0-rc.112)(zod@4.6.7)
+        specifier: 0.1.0-rc.115
+        version: 0.1.0-rc.115(@capybara-hq/plugin-sdk@0.1.0-rc.113)(zod@4.6.7)
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
 
   plugins/push-jpush:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       zod:
         specifier: ^4.6.7
         version: 4.6.7
     devDependencies:
       '@capybara-hq/plugin-model-fake':
-        specifier: 0.1.0-rc.114
-        version: 0.1.0-rc.114(@capybara-hq/plugin-sdk@0.1.0-rc.112)(zod@4.6.7)
+        specifier: 0.1.0-rc.115
+        version: 0.1.0-rc.115(@capybara-hq/plugin-sdk@0.1.0-rc.113)(zod@4.6.7)
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
 
   plugins/skills-core: {}
 
   plugins/slack:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       '@slack/socket-mode':
         specifier: ^3.1.0
         version: 3.1.0(undici@8.12.4)
@@ -623,11 +623,11 @@ importers:
         version: 4.6.7
     devDependencies:
       '@capybara-hq/plugin-model-fake':
-        specifier: 0.1.0-rc.114
-        version: 0.1.0-rc.114(@capybara-hq/plugin-sdk@0.1.0-rc.112)(zod@4.6.7)
+        specifier: 0.1.0-rc.115
+        version: 0.1.0-rc.115(@capybara-hq/plugin-sdk@0.1.0-rc.113)(zod@4.6.7)
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
       ioredis:
         specifier: ^6.0.0
         version: 6.0.0
@@ -638,18 +638,18 @@ importers:
   plugins/telegram:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       zod:
         specifier: ^4.6.7
         version: 4.6.7
     devDependencies:
       '@capybara-hq/plugin-model-fake':
-        specifier: 0.1.0-rc.114
-        version: 0.1.0-rc.114(@capybara-hq/plugin-sdk@0.1.0-rc.112)(zod@4.6.7)
+        specifier: 0.1.0-rc.115
+        version: 0.1.0-rc.115(@capybara-hq/plugin-sdk@0.1.0-rc.113)(zod@4.6.7)
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
 
   plugins/theme-cyberpunk:
     devDependencies:
@@ -657,8 +657,8 @@ importers:
         specifier: 0.1.0-rc.14
         version: 0.1.0-rc.14(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       '@types/react':
         specifier: ^19.3.0
         version: 19.3.0
@@ -675,18 +675,18 @@ importers:
   plugins/todo:
     dependencies:
       '@capybara-hq/plugin-sdk':
-        specifier: 0.1.0-rc.112
-        version: 0.1.0-rc.112
+        specifier: 0.1.0-rc.113
+        version: 0.1.0-rc.113
       zod:
         specifier: ^4.6.7
         version: 4.6.7
     devDependencies:
       '@capybara-hq/plugin-model-fake':
-        specifier: 0.1.0-rc.114
-        version: 0.1.0-rc.114(@capybara-hq/plugin-sdk@0.1.0-rc.112)(zod@4.6.7)
+        specifier: 0.1.0-rc.115
+        version: 0.1.0-rc.115(@capybara-hq/plugin-sdk@0.1.0-rc.113)(zod@4.6.7)
       '@capybara-hq/testing':
-        specifier: 0.1.0-rc.67
-        version: 0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.1.0-rc.68
+        version: 0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))
       '@types/pg':
         specifier: ^8.23.1
         version: 8.23.1
@@ -906,8 +906,8 @@ packages:
     resolution: {integrity: sha512-0GEz8qJWokkUVYQYRukmkSHIFNoBH8QTreeHrAFbvz1XFYc3Y+puhMs8PQ5x8GNugiC2l5jvDBXKLbBIByeSBw==}
     hasBin: true
 
-  '@capybara-hq/kernel@0.1.0-rc.161':
-    resolution: {integrity: sha512-3EU+OoRt/AN7CKcUVFquWOOjBH4TfDXRgEp9hF0jzOPigVRIfzAkWr5pStpbT7mS0tYSZH25qc1rMrIbWsRFuw==}
+  '@capybara-hq/kernel@0.1.0-rc.162':
+    resolution: {integrity: sha512-g/o8E5gMg2/a0mx9Qy63SS5ExGBP240ckc6jzUQqwFFttqiDRgHF8CTvbOPc4GxAU05tM4QgkFvV19ZKbHr6xA==}
     engines: {node: ^24.15.0 || >=26.0.0}
 
   '@capybara-hq/plugin-client@0.1.0-rc.14':
@@ -919,26 +919,26 @@ packages:
       react-dom:
         optional: true
 
-  '@capybara-hq/plugin-model-fake@0.1.0-rc.114':
-    resolution: {integrity: sha512-f6smRWcN+u2eFpvOlkaPO4bAJdm8BFC9Au7Is+SZR0/Zyz9+4YA0qR6fs84o/VRuRCA0b3Z5N28m4pw2W8OYYg==}
+  '@capybara-hq/plugin-model-fake@0.1.0-rc.115':
+    resolution: {integrity: sha512-2H9jaYJteMnK+zBxnvXnfdxW0YPV4znyz4toRQUgUdD6P51jqrFiXrHHqq2eCOnzfElhMDaFyk3Wflx68APeMw==}
     peerDependencies:
-      '@capybara-hq/plugin-sdk': 0.1.0-rc.112
+      '@capybara-hq/plugin-sdk': 0.1.0-rc.113
       zod: ^4.6.7
 
-  '@capybara-hq/plugin-sdk@0.1.0-rc.112':
-    resolution: {integrity: sha512-lOHkaBkk2LVPKl0j0VfDai1LCBMUmwFd7Gi2BTceNrz50P6mvw+N3LTYgTQfa79tfzVU/p3jbEjgmqavSJiy4g==}
+  '@capybara-hq/plugin-sdk@0.1.0-rc.113':
+    resolution: {integrity: sha512-YpdoPrzs7BNwhWVesxiXOt6HErw8lF1UEv303Aelz/c1TTvEi1LUCyah08XJZjseW2mZmWnn14MILw8A8COodQ==}
 
-  '@capybara-hq/plugin-tools@0.1.0-rc.41':
-    resolution: {integrity: sha512-QUyLrC6Qjn84WygORjqdTDZSgFDK6Ah31QYakS7uj60w+MG3lrldHeIuOCERxxOUos7BdcEnvuLv4U3Jr29ZbA==}
+  '@capybara-hq/plugin-tools@0.1.0-rc.42':
+    resolution: {integrity: sha512-fqRb1QmA47jUhU5NlYYWoW7qI/yPqoViT/grrrgSvyVV/VTTJPXRye4MsgQdOHjrdzsbSTTVYjRTdEk29FHD8w==}
     engines: {node: '>=24'}
     hasBin: true
 
-  '@capybara-hq/testing@0.1.0-rc.67':
-    resolution: {integrity: sha512-qacqdDuecPLOMVWHEEVkGxsUyGEJjiKhCkb4vHLyrvGGx+c88ByCGASxL81j0QiF/S86aW8dqbAL4r5ekm4y2g==}
+  '@capybara-hq/testing@0.1.0-rc.68':
+    resolution: {integrity: sha512-7hBldkZG5jO59mM567hlPTbr1CXxu+G6l34Yryr3RzkNZNJgDUd8cUlX/gaXwCSAs2IQNWMwY68JZ6TGPmD+sA==}
     engines: {node: '>=24'}
     peerDependencies:
-      '@capybara-hq/plugin-sdk': 0.1.0-rc.112
-      '@capybara-hq/plugin-tools': 0.1.0-rc.41
+      '@capybara-hq/plugin-sdk': 0.1.0-rc.113
+      '@capybara-hq/plugin-tools': 0.1.0-rc.42
       vitest: ^5.0.5
     peerDependenciesMeta:
       '@capybara-hq/plugin-tools':
@@ -3378,6 +3378,7 @@ packages:
   glob@13.0.7:
     resolution: {integrity: sha512-wfsFgXQ8A3SEI9XGf7Nl3Y9l7ffSrGh7SUCT7vU/2CzYPep9kjxAn1S40F9OPKxAMGCVl7HtNlJhrCJUeUq83g==}
     engines: {node: 18 || 20 || >=22}
+    deprecated: Old versions of glob are not supported, and contain widely publicized security vulnerabilities, which have been fixed in the current version. Please update. Support for old versions may be purchased (at exorbitant rates) by contacting i@izs.me
 
   glob@7.2.3:
     resolution: {integrity: sha512-nFR0zLpU2YCaRxwoCJvL6UvCH2JFyFVIvwTLsIf21AuHlMskA1hhTdk+LlYJtOlYt9v6dvszD2BGRqBL+iQK9Q==}
@@ -5479,9 +5480,9 @@ snapshots:
     dependencies:
       css-tree: 3.2.1
 
-  '@capybara-hq/kernel@0.1.0-rc.161(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2)':
+  '@capybara-hq/kernel@0.1.0-rc.162(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2)':
     dependencies:
-      '@capybara-hq/plugin-sdk': 0.1.0-rc.112
+      '@capybara-hq/plugin-sdk': 0.1.0-rc.113
       '@fastify/cookie': 11.1.5
       '@fastify/static': 9.3.0
       '@fastify/websocket': 11.3.7
@@ -5566,12 +5567,12 @@ snapshots:
     optionalDependencies:
       react-dom: 19.3.1(react@19.3.1)
 
-  '@capybara-hq/plugin-model-fake@0.1.0-rc.114(@capybara-hq/plugin-sdk@0.1.0-rc.112)(zod@4.6.7)':
+  '@capybara-hq/plugin-model-fake@0.1.0-rc.115(@capybara-hq/plugin-sdk@0.1.0-rc.113)(zod@4.6.7)':
     dependencies:
-      '@capybara-hq/plugin-sdk': 0.1.0-rc.112
+      '@capybara-hq/plugin-sdk': 0.1.0-rc.113
       zod: 4.6.7
 
-  '@capybara-hq/plugin-sdk@0.1.0-rc.112':
+  '@capybara-hq/plugin-sdk@0.1.0-rc.113':
     dependencies:
       '@types/mdast': 4.0.4
       kysely: 0.29.8
@@ -5586,10 +5587,10 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2)':
+  '@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2)':
     dependencies:
-      '@capybara-hq/kernel': 0.1.0-rc.161(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2)
-      '@capybara-hq/plugin-sdk': 0.1.0-rc.112
+      '@capybara-hq/kernel': 0.1.0-rc.162(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2)
+      '@capybara-hq/plugin-sdk': 0.1.0-rc.113
       es-module-lexer: 2.3.2
       esbuild: 0.28.2
       libpg-query: 17.8.3
@@ -5633,13 +5634,13 @@ snapshots:
       - utf-8-validate
       - ws
 
-  '@capybara-hq/testing@0.1.0-rc.67(@capybara-hq/plugin-sdk@0.1.0-rc.112)(@capybara-hq/plugin-tools@0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))':
+  '@capybara-hq/testing@0.1.0-rc.68(@capybara-hq/plugin-sdk@0.1.0-rc.113)(@capybara-hq/plugin-tools@0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2))(@cfworker/json-schema@4.1.6)(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(vitest@5.0.5(@opentelemetry/api@1.9.1)(@types/node@26.6.5)(jsdom@30.1.3)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.23.15)(yaml@2.9.1)))':
     dependencies:
       '@aws-sdk/client-s3': 3.1165.0
       '@aws-sdk/s3-presigned-post': 3.1165.0
       '@aws-sdk/s3-request-presigner': 3.1165.0
-      '@capybara-hq/kernel': 0.1.0-rc.161(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2)
-      '@capybara-hq/plugin-sdk': 0.1.0-rc.112
+      '@capybara-hq/kernel': 0.1.0-rc.162(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2)
+      '@capybara-hq/plugin-sdk': 0.1.0-rc.113
       '@modelcontextprotocol/sdk': 1.32.2(@cfworker/json-schema@4.1.6)(zod@4.6.7)
       '@opentelemetry/api': 1.9.1
       '@opentelemetry/sdk-metrics': 2.12.0(@opentelemetry/api@1.9.1)
@@ -5654,7 +5655,7 @@ snapshots:
       ws: 8.22.2
       zod: 4.6.7
     optionalDependencies:
-      '@capybara-hq/plugin-tools': 0.1.0-rc.41(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2)
+      '@capybara-hq/plugin-tools': 0.1.0-rc.42(@grpc/grpc-js@1.14.6)(@grpc/proto-loader@0.8.1)(@types/node@26.6.5)(openai@7.36.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.22.2)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(ws@8.22.2)
     transitivePeerDependencies:
       - '@cfworker/json-schema'
       - '@fastify/multipart'
