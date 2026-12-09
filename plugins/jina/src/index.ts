@@ -12,7 +12,7 @@ export { JinaDeployment } from "./config.js";
 /** Jina web provider: `web-search@1` through `s.jina.ai` and `web-fetch@1` through `r.jina.ai`. */
 export default defineExtension({
   name: "jina",
-  version: "0.1.0-rc.14",
+  version: "0.1.0-rc.15",
   sdk: "^0.1.0-rc.106",
   // These web provider contracts currently require server full access.
   provides: [

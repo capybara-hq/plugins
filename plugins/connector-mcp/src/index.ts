@@ -10,7 +10,7 @@ import { createMcpConnector } from "./session.js";
  */
 export default defineExtension({
   name: "connector-mcp",
-  version: "0.1.0-rc.16",
+  version: "0.1.0-rc.17",
   sdk: "^0.1.0-rc.102",
   // The connector contract currently requires server full access.
   provides: [

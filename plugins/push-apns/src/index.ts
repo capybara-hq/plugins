@@ -22,7 +22,7 @@ export {
  */
 export default defineExtension({
   name: "push-apns",
-  version: "0.1.0-rc.5",
+  version: "0.1.0-rc.6",
   sdk: "^0.1.0-rc.102",
   provides: [
     {

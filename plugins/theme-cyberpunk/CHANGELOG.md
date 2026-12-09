@@ -1,5 +1,12 @@
 # @capybara-hq/plugin-theme-cyberpunk
 
+## 0.1.0-rc.23
+
+### Patch Changes
+
+- 86d0769: Declare `client.realm: "inPage"` for the browser client. The client still loads in the page under
+  browser full-access review, and core will require the declaration once these versions are pinned.
+
 ## 0.1.0-rc.22
 
 ### Patch Changes

@@ -1,5 +1,14 @@
 # @capybara-hq/plugin-push-apns
 
+## 0.1.0-rc.6
+
+### Patch Changes
+
+- f5f688e: Add brokered delivery for an isolated revision. The manifest declares the reviewed production
+  and sandbox endpoints (`permissions.pushDelivery`), and the provider's `brokered` implementation
+  builds uncredentialed templates and classifies the kernel's sanitized answers. The trusted HTTP/2
+  path is unchanged.
+
 ## 0.1.0-rc.5
 
 ### Patch Changes

@@ -1,5 +1,17 @@
 # @capybara-hq/plugin-push-jpush
 
+## 0.1.0-rc.5
+
+### Patch Changes
+
+- 4d27ffd: Add brokered delivery for an isolated revision. The manifest declares the reviewed `/v3/push`
+  endpoint with HTTP Basic credentials (`permissions.pushDelivery`), and the provider's `brokered`
+  implementation builds uncredentialed templates, including the vendor channel fields, and classifies
+  the kernel's sanitized answers. The trusted path is unchanged.
+- c07e10d: Keep the deployment config inside the isolated runtime's schema subset. Android application ids
+  are checked by a refinement rather than a `pattern`, and `oppo.notifyLevel` is an integer from 1 to
+  16 refined to 1, 2 or 16 rather than a union of literals. The accepted values are unchanged.
+
 ## 0.1.0-rc.4
 
 ### Patch Changes
