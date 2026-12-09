@@ -27,7 +27,7 @@ export { clientCheck, discoveryCheck } from "./setup-checks.js";
 // capybara:allow-module-state read-only manifest constants, never mutated
 const MANIFEST = Object.freeze({
   name: "google",
-  version: "0.1.0-rc.7",
+  version: "0.1.0-rc.8",
   sdk: "^0.1.0-rc.102",
 } as const);
 

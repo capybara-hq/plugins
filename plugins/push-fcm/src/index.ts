@@ -13,7 +13,7 @@ export { createFcmBrokered, makeFcmProvider } from "./provider.js";
 // capybara:allow-module-state read-only manifest constants, never mutated
 const MANIFEST = Object.freeze({
   name: "push-fcm",
-  version: "0.1.0-rc.5",
+  version: "0.1.0-rc.6",
   sdk: "^0.1.0-rc.102",
 } as const);
 

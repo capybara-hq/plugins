@@ -1,5 +1,13 @@
 # @capybara-hq/plugin-browser
 
+## 0.1.0-rc.29
+
+### Patch Changes
+
+- 9db2943: Keep browser input tied to the displayed frame and current takeover. Discard stale clicks,
+  keys, touches, and cursor results when the tab or control changes. Preserve a pending cursor
+  position when the same page reattaches.
+
 ## 0.1.0-rc.28
 
 ### Patch Changes

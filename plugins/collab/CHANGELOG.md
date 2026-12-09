@@ -1,5 +1,16 @@
 # @capybara-hq/plugin-collab
 
+## 0.1.0-rc.18
+
+### Patch Changes
+
+- 86d0769: Handle member profiles without reviewed name, avatar or active fields: show the member ID and the
+  default avatar, and treat a member without an active status as active.
+- 5a32e39: Declare the reviewed member fields `name`, `avatar` and `active` (`permissions.people.fields`), so
+  collab shows member names and avatars, searches members by name and adds only active members.
+- 86d0769: Declare `client.realm: "inPage"` for the browser client. The client still loads in the page under
+  browser full-access review, and core will require the declaration once these versions are pinned.
+
 ## 0.1.0-rc.17
 
 ### Patch Changes

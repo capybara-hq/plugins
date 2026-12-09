@@ -1,5 +1,12 @@
 # @capybara-hq/plugin-connector-openapi
 
+## 0.1.0-rc.17
+
+### Patch Changes
+
+- 86d0769: Declare `permissions.personalCredentials`, so templates with personal credentials keep working
+  once the kernel releases a linked personal credential only to a provider that declares it.
+
 ## 0.1.0-rc.16
 
 ### Patch Changes
