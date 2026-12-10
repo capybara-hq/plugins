@@ -17,7 +17,7 @@ short `device-connection` guide (`guides/connect.md`): name it and create it.
 
 | Key | Default | Description |
 |---|---|---|
-| `endpoint` | (required) | Socket proxy address: `tcp://sandbox-proxy:2375` or `unix:///path` |
+| `endpoint` | (required) | Address of the socket proxy (core's `docker/sandbox-proxy`), never the raw Docker socket: `tcp://host:2375` or `unix:///path`. Docker Compose deployments preconfigure `tcp://sandbox-proxy:2375`; other setups: [Run the Docker host](#run-the-docker-host) |
 | `runtime` | `runsc` | `runsc` (gVisor; it must be registered in the Docker daemon first, see [Isolation and limits](#isolation-and-limits)) or `runc`, an explicit opt-out under which every device shares the host kernel. On a daemon without runsc, `create` fails with an English error naming `extensionConfig."device-docker".runtime` and the runc opt-out |
 | `network` | `capybara-sandbox` | Name of the shared sandbox network every egress proxy joins for its outbound leg; it must start with `cap` (the socket proxy only allows such networks); if it does not exist the plugin creates it as a bridge with `enable_icc=false` (containers cannot reach each other) |
 | `egressProxyImage` | `ghcr.io/capybara-hq/capybara-sandbox-egress:<plugin version>` | Egress proxy image (`egress-proxy/Dockerfile`); set it to use your own build (the offline route below) |
@@ -73,8 +73,8 @@ plugin upgrade moves both images with it and the kernel never needs to know the 
   `docker build -t capybara-sandbox-egress:local plugins/device-docker/egress-proxy`, or
   `docker buildx build --platform linux/amd64,linux/arm64 -t <registry>/<name>:<tag> --push <directory>` for a private registry), then set the kernel config
   `sandbox.image` to the sandbox image and this plugin's `egressProxyImage` to the egress image.
-- Local development: in a [capybara-hq/core](https://github.com/capybara-hq/core) checkout, `docker compose -f docker/compose.dev.yaml --profile sandbox up -d` ([`docker/compose.dev.yaml`](https://github.com/capybara-hq/core/blob/main/docker/compose.dev.yaml)) builds both images and starts the socket proxy
-  (`127.0.0.1:2375`, **for local development only**, see the deployment requirements below). If an image is not local the plugin tries to pull it once.
+- Local development: in a [capybara-hq/core](https://github.com/capybara-hq/core) checkout, `docker compose -p capybara-dev -f docker/compose.dev.yaml --profile sandbox up -d sandbox-proxy` ([`docker/compose.dev.yaml`](https://github.com/capybara-hq/core/blob/main/docker/compose.dev.yaml)) starts the socket proxy
+  (`127.0.0.1:2375`, **for local development only**, see [Run the Docker host](#run-the-docker-host)); the `sandbox-build` profile builds both images. If an image is not local the plugin tries to pull it once.
 - **Size**: the sandbox image is about 1.5 GB unpacked (about 390 MB compressed to download), mostly the toolchain, the
   Chromium libraries and the CJK fonts.
 - **In a deployment, pre-pull both images on every Docker node** (with the image size above this matters) (`docker pull …`): if an image is not local
@@ -105,9 +105,75 @@ HAProxy (the official image, pinned by digest); the proxy runs as root (to read 
 
 **Deployment requirement**: whoever can reach the proxy can almost control Docker (the second check is only a backstop). **Never publish it on any host address**, including
 `127.0.0.1`: on Docker Desktop a container on an ordinary bridge network can reach the host loopback through `host.docker.internal`; on Linux
-the bridge gateway address can also reach ports the host listens on. In production, put it only on the internal network the kernel is on, with no port mapping, and do not attach sandboxes to that network.
+the bridge gateway address can also reach ports the host listens on. In production, put it only on the internal network the kernel is on, with no port mapping, and do not attach sandboxes to that network; on a separate Docker host, publish it only on that host's private address ([Run the Docker host](#run-the-docker-host)).
 To let the local kernel connect, the dev compose publishes it on `127.0.0.1:2375`: use that for local development only.
 Every sandbox reaches Docker through the proxy only and its egress proxy refuses loopback and private addresses.
+
+## Run the Docker host
+
+The super admin's setup guide `guides/docker-host.md` (place `extension-deployment`, shown in the
+device section of the extension's page under its fields) covers the same ground for the admin
+console; this section is the reference.
+
+**What has to run**: a Docker Engine 25 or newer on Linux; the socket proxy (HAProxy with core's
+[`docker/sandbox-proxy/haproxy.cfg`](https://github.com/capybara-hq/core/blob/main/docker/sandbox-proxy/haproxy.cfg),
+the only container that mounts `/var/run/docker.sock`, listening on 2375); and the sandbox and
+egress images of this plugin's version ([Images](#images)). The proxy has **no TLS and no
+authentication** (plain HTTP, `bind :2375`): network position is its only protection. Keep it on a
+private network that only the kernel reaches, or put your own TLS tunnel (WireGuard, stunnel, an SSH
+tunnel) in front of it; never publish it on a public address or `0.0.0.0`.
+
+Three ways to run it:
+
+1. **The bundled Docker Compose** (core's `docker/compose.yaml`): nothing to do. `sandbox-proxy`
+   runs on the internal `sandbox` network, which only the kernel roles join, without a published
+   port, and Compose sets `endpoint` to `tcp://sandbox-proxy:2375`
+   (`CAPYBARA_DEVICE_DOCKER_ENDPOINT` overrides it) and `runtime` to `runc`
+   (`CAPYBARA_DEVICE_DOCKER_RUNTIME`). Values from the environment show read-only in the admin console.
+2. **On the kernel's host, by hand**: run the proxy (`haproxy:3.2-alpine`, pinned by the digest
+   core's `docker/compose.yaml` uses, `--user root`, the socket and `haproxy.cfg` mounted) on a Docker
+   network that every kernel role (`api`, `worker`, `gateway`) joins, with no published port, and
+   set `endpoint` to `tcp://<container name>:2375`. Name that network so it does not start with
+   `cap` (the proxy admits `cap…` networks for device containers) and never attach devices to it.
+3. **On a separate Docker host**: run the proxy on that host (it must mount that host's socket) and
+   publish 2375 only on the host's **private** address, for example `-p 10.0.0.5:2375:2375` on a
+   private network, VPN or WireGuard interface; set `endpoint` to `tcp://10.0.0.5:2375`.
+   - **Every kernel role must reach it**: `worker` (tool calls), `gateway` (live views,
+     `/device/stream`) and `api` (plugin UI routes). Nothing else on that host: commands, files,
+     services and streams all go through the proxy.
+   - Allow only the kernel's hosts to connect (a cloud security group, or the `DOCKER-USER` iptables
+     chain: published Docker ports bypass `ufw`). Use a private range (`10/8`, `172.16/12`,
+     `192.168/16`, `100.64/10`): the devices' egress proxies always refuse those, so a device cannot
+     reach the proxy either.
+   - With the kernel on Docker Compose, set `CAPYBARA_DEVICE_DOCKER_ENDPOINT=tcp://10.0.0.5:2375` and
+     `CAPYBARA_SANDBOX_PROXY_SCALE=0` (no bundled proxy) in `.env`, then `docker compose up -d`
+     (core's `docs/deploy/README.md`, "Docker devices on a separate host").
+   - **Egress and host addresses change**: with a local endpoint (a UNIX socket or a loopback
+     address) the plugin adds this machine's interface addresses to the denied ranges; with a remote
+     host it cannot know them, so list the Docker host's public addresses (and your other addresses
+     reachable from it) in `deniedCidrs` (see [The Docker host's own addresses](#network-and-egress)).
+   - The runtime (gVisor) and the images belong to the Docker host: install and register `runsc`
+     and pre-pull the images there.
+
+**Runtime**: `runsc` (gVisor, the default) needs gVisor installed on the Docker host and registered
+with its daemon as `runsc` (`docker info` lists the runtimes); `runc` makes every device share the
+host kernel, for single-organization or trusted deployments only.
+
+**Images**: pre-pull both on every Docker host (`docker pull
+ghcr.io/capybara-hq/capybara-sandbox:<plugin version>` and `…-egress:<plugin version>`); offline,
+build them yourself and set the kernel's `sandbox.image` and this plugin's `egressProxyImage`
+([Images](#images)).
+
+**Local development** (a capybara-hq/core checkout): start the dev proxy, published on
+`127.0.0.1:2375` for local development only, and configure the plugin with `runc` (Docker Desktop has
+no gVisor), in the admin console or in the kernel's `.env`:
+
+```bash
+docker compose -p capybara-dev -f docker/compose.dev.yaml --profile sandbox up -d sandbox-proxy
+# .env of the kernel (pnpm dev:kernel)
+CAPYBARA_EXTENSION_CONFIG__DEVICE_DOCKER__ENDPOINT=tcp://127.0.0.1:2375
+CAPYBARA_EXTENSION_CONFIG__DEVICE_DOCKER__RUNTIME=runc
+```
 
 ## Lifecycle
 

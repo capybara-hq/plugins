@@ -17,6 +17,11 @@
     {
       "id": "connect",
       "place": "device-connection"
+    },
+    {
+      "id": "docker-host",
+      "place": "extension-deployment",
+      "capability": "device-provider@1"
     }
   ]
 }

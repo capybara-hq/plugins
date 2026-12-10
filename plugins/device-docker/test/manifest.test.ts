@@ -61,7 +61,7 @@ describe("device-docker manifest", () => {
     expect(plugin.sdk).toBe("^0.1.0-rc.102");
   });
 
-  it("declares networkAllowlist and ships the device-connection guide in both languages", () => {
+  it("declares networkAllowlist and ships the device-connection and admin guides in both languages", () => {
     const sbx = createDockerSandbox(
       providerConfig(DeploymentConfig.parse({ endpoint: "tcp://x:1" })),
     );
@@ -70,8 +70,11 @@ describe("device-docker manifest", () => {
       readFileSync(new URL("../.capybara-plugin/plugin.json", import.meta.url), "utf8"),
     ) as { name: string; setupGuides?: unknown };
     expect(manifest.name).toBe("device-docker");
-    expect(manifest.setupGuides).toEqual([{ id: "connect", place: "device-connection" }]);
-    for (const file of ["connect.md", "connect.zh.md"]) {
+    expect(manifest.setupGuides).toEqual([
+      { id: "connect", place: "device-connection" },
+      { id: "docker-host", place: "extension-deployment", capability: "device-provider@1" },
+    ]);
+    for (const file of ["connect.md", "connect.zh.md", "docker-host.md", "docker-host.zh.md"]) {
       const text = readFileSync(new URL(`../guides/${file}`, import.meta.url), "utf8");
       expect(text.startsWith("# ")).toBe(true);
     }

@@ -37,7 +37,14 @@ export const DeploymentConfig = platformOnly(
         z.string().regex(/^(tcp:\/\/(\[[^\]]+\]|[^:/]+):\d{1,5}\/?|unix:\/\/\/.+)$/, {
           message: "endpoint must be tcp://host:port or unix:///path",
         }),
-        { label: { zh: "Docker 代理地址", en: "Docker proxy endpoint" } },
+        {
+          label: { zh: "Docker 代理地址", en: "Docker proxy endpoint" },
+          help: {
+            zh: "Docker socket 代理（capybara-hq/core 的 docker/sandbox-proxy）的地址，不能填 Docker socket 本身。格式为 tcp://主机:2375 或 unix:///路径。Docker Compose 部署已预先配置为 tcp://sandbox-proxy:2375。如何运行代理（包括在单独的 Docker 主机上），见本节下方的设置指南。",
+            en: "The address of the Docker socket proxy (docker/sandbox-proxy in capybara-hq/core), never the raw Docker socket: tcp://host:2375 or unix:///path. Docker Compose deployments preconfigure tcp://sandbox-proxy:2375. How to run the proxy, also on a separate Docker host: see the setup guide below in this section.",
+          },
+          placeholder: "tcp://sandbox-proxy:2375",
+        },
       ).meta({
         purpose: {
           zh: "指定平台管理设备沙箱时使用的 Docker 代理地址。",
