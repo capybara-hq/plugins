@@ -917,7 +917,7 @@
     },
     {
       "name": "device-docker",
-      "version": "0.1.0-rc.40",
+      "version": "0.1.0-rc.41",
       "summary": {
         "en": "Give agents isolated workspaces running in Docker containers.",
         "zh": "在 Docker 容器里为智能体提供隔离的工作环境。"
@@ -945,14 +945,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-docker",
-          "version": "0.1.0-rc.40",
-          "integrity": "sha512-dm+o1o+Riui4iVT1Z/FEFjMeTE6dDj3PED95EBvfqCXCgx2rHxMgRr5HBjG9zWTQNq5cEsq+1ZA9ShDQ1oT2hA=="
+          "version": "0.1.0-rc.41",
+          "integrity": "sha512-0ZvOp2ICjK11x2llp0RMkwUJt3ctDDAvWhxg6oww99lF6Bs7VMnFw7sp8YB/LLZF0NutMgtlBWljSSg4FrhXZw=="
         }
       }
     },
     {
       "name": "device-e2b",
-      "version": "0.1.0-rc.40",
+      "version": "0.1.0-rc.41",
       "summary": {
         "en": "Give agents isolated workspaces in E2B cloud or self-hosted sandboxes.",
         "zh": "在 E2B 云端或自托管沙箱中为智能体提供隔离的工作环境。"
@@ -983,14 +983,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-e2b",
-          "version": "0.1.0-rc.40",
-          "integrity": "sha512-RcUMVK72CVQ16vh7zhReoImnA8d5gFm8h82X5oXLWY/S7ZSw1S5An/KpMQPOXalQMqptHGxJ7Zt0Nzug8oCDtw=="
+          "version": "0.1.0-rc.41",
+          "integrity": "sha512-+SHDZikE4qRUdxXFaGGacpIBWvbYF/2BLS17gRWU8kn4mpJnYIAsaVEfxzioRn/tPNhsTja8eBDC/3psXdrLOw=="
         }
       }
     },
     {
       "name": "device-local",
-      "version": "0.1.0-rc.26",
+      "version": "0.1.0-rc.27",
       "summary": {
         "en": "Let members connect their own computers as devices for agents.",
         "zh": "让成员将自己的电脑接入平台，作为智能体的工作设备。"
@@ -1003,7 +1003,7 @@
       "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/device-local#readme",
       "permissions": {
         "keys": [
-          "permissions.dialin:capybara-device/6",
+          "permissions.dialin:capybara-device/7",
           "provides:device-provider@1",
           "table:bindings",
           "table:connections"
@@ -1013,8 +1013,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-local",
-          "version": "0.1.0-rc.26",
-          "integrity": "sha512-GK22CPH9fbeDSApfXqXayh4k3PFo+XXf6hfF4Qefg9IEi2JWdJFzLCf+5sw/17foViC7BnT+PWh4MH/tkkf9FA=="
+          "version": "0.1.0-rc.27",
+          "integrity": "sha512-LA+r9jcfohwAc7P2D4A3yo3K7GW/Av4yK9TrBRF94/MquIqZgWvk5CyAti9fMyE4AoFcXZwqtjIWkazeFGU7gA=="
         }
       }
     },
@@ -1298,7 +1298,7 @@
     },
     {
       "name": "local-agents",
-      "version": "0.1.0-rc.5",
+      "version": "0.1.0-rc.6",
       "summary": {
         "en": "Use Claude Code, Codex and Antigravity on your own computer as conversation targets.",
         "zh": "在自己的电脑上使用 Claude Code、Codex、Antigravity，作为会话的对话对象。"
@@ -1334,8 +1334,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-local-agents",
-          "version": "0.1.0-rc.5",
-          "integrity": "sha512-QCakmv4Wwib5iMmu3XIcG/HCqDIkjJa69sgUnxZAIZPzMEHyXRKrpOrH/JHtxl9suz3HkVAHzuZHPIAlza1jWg=="
+          "version": "0.1.0-rc.6",
+          "integrity": "sha512-MUpkkA6UxmARH/REGi3wU2t7DX+Wpr/6/5bXQvbd2W6a5FaefRzVUvg7Tn3goQz4jECSHjh5ASTixzLFakFqjg=="
         }
       }
     }

@@ -1,5 +1,24 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.6
+
+### Patch Changes
+
+- bc68c26: Requires plugin-sdk `^0.1.0-rc.115` (the device model phase 1). A consent refusal keeps the
+  machine's reason (`DeviceAccessError.details.reason`): `never` shows `capybara-device services
+  enable`, and a question queued on a machine without a display shows the dialog step with
+  `capybara-device prompts allow <id>`.
+- 52204e1: The readiness steps follow the machine's own dialogs (plugin-sdk phase 1 device model): a missing
+  consent says to allow local agents in the dialog on the computer (`capybara-device prompts list`
+  on a computer without a display), and a machine whose owner refused host services shows
+  `capybara-device services enable`. The allow command and the outside-sandbox step are gone, and
+  the device's `hostServices` replaces `outsideSandbox`.
+- 0cb5fd8: Starting the host service waits for the owner's dialog on the machine: the plugin's start budget
+  is 110 s (a stop keeps 45 s), and a page action starts it, waits
+  about 3 s, then answers "Starting; confirm on this computer." while the start goes on in the
+  background and records its outcome. The page shows a notice and polls for up to two minutes
+  while a start is pending; a passive read does not start the service again meanwhile.
+
 ## 0.1.0-rc.5
 
 ### Patch Changes
