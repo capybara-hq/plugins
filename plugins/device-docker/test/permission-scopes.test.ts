@@ -1,5 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { createServer, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import {
   type ExecRequest,
   isSandboxGoneError,
@@ -71,6 +73,57 @@ const DECLARATIONS = {
   egressAllowlist: true,
   hostServices: false,
 } as const;
+/** The public-looking name the held-connection server is reached by (pinned in the proxy). */
+const HELD_NAME = "held.example.com";
+
+/**
+ * A server that holds connections open, for the conformance case that a narrowing call cuts them:
+ * every GET is answered with a body that never ends, a line `beat <seq> <serverMs>` every 50 ms;
+ * `open` counts the live ones per `conformance` id and `closed` when the first of them closed.
+ */
+const held = {
+  port: 0,
+  open: new Map<string, Set<ServerResponse>>(),
+  closed: new Map<string, number>(),
+  server: createServer((req, res) => {
+    const id = new URL(req.url ?? "/", "http://x").searchParams.get("conformance") ?? "";
+    const set = held.open.get(id) ?? new Set<ServerResponse>();
+    held.open.set(id, set);
+    set.add(res);
+    res.writeHead(200, { "content-type": "text/plain" });
+    let seq = 0;
+    const beat = setInterval(() => res.write(`beat ${seq++} ${Date.now()}\n`), 50);
+    const gone = () => {
+      clearInterval(beat);
+      if (set.delete(res) && !held.closed.has(id)) held.closed.set(id, Date.now());
+    };
+    res.on("close", gone);
+    req.socket.on("close", gone);
+  }),
+};
+
+/** This machine's address as the containers of `network` reach it (the host gateway). */
+async function machineAddress(image: string, network: string): Promise<string> {
+  const viaName = (
+    await docker(
+      "run",
+      "--rm",
+      "--network",
+      network,
+      "--label",
+      `${TEST_LABEL}=${RUN}`,
+      image,
+      "node",
+      "-e",
+      "require('dns').lookup('host.docker.internal',{family:4},(e,a)=>console.log(e?'':a))",
+    )
+  ).trim();
+  if (viaName !== "") return viaName;
+  return (
+    await docker("network", "inspect", network, "--format", "{{(index .IPAM.Config 0).Gateway}}")
+  ).trim();
+}
+
 const ECHO_IP = `${SUBNET}.10`;
 const sig = () => AbortSignal.timeout(300_000);
 const LIMITS: SandboxLimits = { cpu: 1, memoryMb: 512, diskMb: 512, maxCommandSeconds: 600 };
@@ -171,6 +224,11 @@ describe.skipIf(!dockerAvailable)(
         "-e",
         "require('http').createServer((q,s)=>s.end('echo-ok')).listen(8080)",
       );
+      // the held-connection server runs here, on the harness's clock; the egress proxy reaches it
+      // on a public-looking name pinned to the address the Docker network has for this machine
+      await new Promise<void>((r) => held.server.listen(0, "0.0.0.0", r));
+      held.port = (held.server.address() as AddressInfo).port;
+      const hostIp = await machineAddress(images.egressImage, netName);
       sbx = createDockerSandbox(
         {
           endpoint: proxy.endpoint,
@@ -179,11 +237,13 @@ describe.skipIf(!dockerAvailable)(
           egressProxyImage: images.egressImage,
           defaultImage: images.sandboxImage,
         },
-        { labels: { [TEST_LABEL]: RUN } },
+        { labels: { [TEST_LABEL]: RUN }, egressTestHosts: { [HELD_NAME]: hostIp } },
       );
     }, 1_800_000);
 
     afterAll(async () => {
+      for (const set of held.open.values()) for (const r of set) r.destroy();
+      held.server.close();
       await cleanupTestResources(RUN);
       await proxy?.stop();
     }, 300_000);
@@ -201,6 +261,13 @@ describe.skipIf(!dockerAvailable)(
         return { h, dispose: () => dispose(name) };
       },
       privateTarget: { host: ECHO_IP, port: 8080, token: "echo-ok" },
+      heldConnection: {
+        get url() {
+          return `http://${HELD_NAME}:${held.port}/hold`;
+        },
+        openConnections: (id) => held.open.get(id)?.size ?? 0,
+        closedAt: (id) => held.closed.get(id),
+      },
     });
 
     it("keeps the container hardening unchanged and ships no operation runtime", async () => {
