@@ -36,7 +36,8 @@ const LOW_PERCENT = 10;
 const BAR_CELLS = 10;
 /** A background probe's answer is read again after this long, at most this many times. */
 const POLL_MS = 5000;
-const POLL_MAX = 3;
+// a start waits for the owner's dialog on the machine for up to 90 s: poll for two minutes
+const POLL_MAX = 24;
 
 const STATUS: Record<AgentView["status"], { label: Copy; tone: "accent" | "warn" | "default" }> = {
   ready: { label: COPY.ready, tone: "accent" },
@@ -327,6 +328,11 @@ function DeviceSection({
           {t(COPY.offlineMessage)}
         </Text>
       )}
+      {device.starting === true && (
+        <Text variant="small" tone="muted">
+          {t(COPY.starting)}
+        </Text>
+      )}
       {device.step !== undefined && <StepBlock step={device.step} />}
       {device.agents.length > 0 && (
         <ItemList label={`${device.name} · ${t(COPY.agentsLabel)}`}>
@@ -375,6 +381,7 @@ export function AgentsPage() {
   const run: RowProps["run"] = async (id, payload) => {
     try {
       const out = await action(id, { payload });
+      setPolls(0);
       return out.invalidate === undefined ? (out.toast ?? t(COPY.actionFailed)) : null;
     } catch {
       return t(COPY.actionFailed);

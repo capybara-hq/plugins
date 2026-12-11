@@ -10,11 +10,20 @@ import type { Blocked } from "./store.js";
 export const SHORT_TIMEOUT_MS = 15_000;
 
 /**
- * The longest a conversation target call of the plugin takes, every device call included: below
- * the kernel's call budget (`tools.timeoutMs`, 60 s by default), so the plugin's own call ends
- * (and the kernel's retry starts) before the kernel abandons it.
+ * The longest a conversation target call takes when it only makes requests to a running service
+ * (a stop, a delete): below the kernel's call budget (`tools.timeoutMs`, 60 s by default), so the
+ * plugin's own call ends (and the kernel's retry starts) before the kernel abandons it.
  */
 export const CALL_BUDGET_MS = 45_000;
+
+/**
+ * The longest a start of the host service (`ensureHostService`) is given: it waits up to 90 s for
+ * the owner's consent dialog on the machine. It fits inside the kernel's 120 s person scope and
+ * the kernel's 130 s budget for the target calls that start, send, answer and delete. Target calls
+ * that may start the service budget this long; calls that only make requests to a running service
+ * keep {@link CALL_BUDGET_MS}.
+ */
+export const START_BUDGET_MS = 110_000;
 
 /**
  * Waits for `p` at most `ms` (and never past `signal`): its value, or undefined once the wait is
@@ -86,19 +95,32 @@ const DEC = new TextDecoder();
 // capybara:allow-module-state read-only list of refusal codes, never written
 const REFUSALS: readonly string[] = [
   "host_consent_missing",
-  "host_gate_closed",
   "not_personal_device",
   "capability_missing",
   "no_device",
   "host_not_declared",
 ];
 
+/** The id of a queued question as shown in a command: kept to a plain token. */
+const PROMPT_ID = /^[0-9a-f]{8}$/;
+
 export function refusalOf(e: unknown): Blocked | null {
   if (typeof e !== "object" || e === null) return null;
-  const { name, code, message } = e as { name?: unknown; code?: unknown; message?: unknown };
+  const { name, code, message, details } = e as {
+    name?: unknown;
+    code?: unknown;
+    message?: unknown;
+    details?: unknown;
+  };
   if (name !== "DeviceAccessError" || typeof code !== "string" || !REFUSALS.includes(code))
     return null;
-  return { code, message: typeof message === "string" ? message : code };
+  const out: Blocked = { code, message: typeof message === "string" ? message : code };
+  if (typeof details === "object" && details !== null) {
+    const { reason, prompt } = details as { reason?: unknown; prompt?: unknown };
+    if (typeof reason === "string") out.reason = reason;
+    if (typeof prompt === "string" && PROMPT_ID.test(prompt)) out.prompt = prompt;
+  }
+  return out;
 }
 
 /**

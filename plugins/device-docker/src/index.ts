@@ -188,7 +188,7 @@ export function providerConfig(
 const plugin = defineExtension({
   name: "device-docker",
   version: "0.1.0-rc.40",
-  sdk: "^0.1.0-rc.102",
+  sdk: "^0.1.0-rc.116",
   provides: [
     {
       value: DEVICE_PROVIDER_EXTENSION_POINT,

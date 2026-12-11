@@ -21,6 +21,7 @@ import {
   OPEN_PUBLIC_DENIED_CIDRS,
   type SandboxActor,
   type SandboxLimits,
+  type SandboxNetworkScope,
   type SandboxOperationScope,
 } from "@capybara-hq/plugin-sdk";
 import { type FakeE2BCall, type FakeE2BServer, startFakeE2B } from "@capybara-hq/testing";
@@ -977,7 +978,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       return h;
     };
     const current = { allow_internet_access: true, denyOut: OPEN_DENIED };
-    const instanceScope = (network: SandboxOperationScope["network"]): SandboxOperationScope => ({
+    const instanceScope = (network: SandboxNetworkScope): SandboxOperationScope => ({
       operationId: `op-${randomUUID()}`,
       admitBeforeMs: Date.now() + 60_000,
       deviceId: "dev-1",

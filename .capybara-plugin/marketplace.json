@@ -992,12 +992,12 @@
       "name": "device-local",
       "version": "0.1.0-rc.26",
       "summary": {
-        "en": "Let members connect their own computers as local devices for agents.",
-        "zh": "让成员将自己的电脑接入平台，作为智能体的本机工作设备。"
+        "en": "Let members connect their own computers as devices for agents.",
+        "zh": "让成员将自己的电脑接入平台，作为智能体的工作设备。"
       },
       "displayName": {
-        "zh": "本机",
-        "en": "This machine"
+        "zh": "capybara-device",
+        "en": "capybara-device"
       },
       "icon": "./plugins/device-local/icon.svg",
       "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/device-local#readme",

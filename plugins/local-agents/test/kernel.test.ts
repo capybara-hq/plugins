@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { DEVICE_DIAL_IN_PROTOCOL } from "@capybara-hq/plugin-sdk/device-protocol";
 import {
   createDb,
   createLocalAccount,
@@ -25,6 +26,7 @@ import {
 import { sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildUi } from "../build-ui.js";
+import { fakeDeviceHello } from "./fixtures/fake-dial-in/hello.js";
 
 /**
  * local-agents in one in-process kernel (api, worker and gateway roles), with a test device
@@ -38,7 +40,7 @@ import { buildUi } from "../build-ui.js";
 const PLUGIN_DIR = fileURLToPath(new URL("../", import.meta.url));
 const LOCAL_AGENTS = fileURLToPath(new URL("../src/index.ts", import.meta.url));
 const FAKE_DIAL_IN = fileURLToPath(new URL("./fixtures/fake-dial-in/index.ts", import.meta.url));
-const PROTOCOL = "fake-dial-in/1";
+const PROTOCOL = DEVICE_DIAL_IN_PROTOCOL;
 const SERVICE_ID = "local-agents.agents";
 
 let pgc: TestContainer;
@@ -113,7 +115,7 @@ async function connectMachine(credential: string, deviceId: string) {
     url: `ws://127.0.0.1:${k.port}/device/connect`,
     protocol: PROTOCOL,
     credential,
-    hello: { revision: "r1", outsideSandbox: true },
+    hello: fakeDeviceHello(true),
   });
   machines.push(machine);
   let seq = 0;

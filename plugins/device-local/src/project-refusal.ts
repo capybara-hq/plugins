@@ -9,12 +9,8 @@ export const PROJECT_REFUSAL_TEXT: Readonly<
   Record<DeviceProjectRefusal, { en: string; zh: string }>
 > = Object.freeze({
   "other-connection": Object.freeze({
-    en: "This directory belongs to another connection on this machine.",
-    zh: "这个目录属于本机上的另一个连接。",
-  }),
-  "outside-reach": Object.freeze({
-    en: "This directory is outside the project reach the machine's owner set for this device.",
-    zh: "这个目录不在本机所有者为此设备设定的项目范围内。",
+    en: "This directory belongs to another connection on this computer.",
+    zh: "这个目录属于这台电脑上的另一个连接。",
   }),
   denied: Object.freeze({
     en: "This directory holds secrets or the device program's own state.",

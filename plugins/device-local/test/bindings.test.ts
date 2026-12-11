@@ -14,11 +14,11 @@ import {
 } from "../src/index.js";
 import {
   type Answer,
+  consentOf,
   fakeBinder,
   fakeDialIn,
   fakeLog,
   memoryStore,
-  OWNER_CEILING,
   ROOTS,
   rejection,
   type SentRequest,
@@ -204,8 +204,7 @@ describe("binding a new generation", () => {
 });
 
 /** An unbound program's hello (it just signed in or restarted under a new runtime). */
-const unboundHello = (sequence: number, revision: string) => ({
-  mode: "os",
+const unboundHello = (revision: number) => ({
   roots: ROOTS,
   sessionIsolation: false,
   features: ["networkReport", "projects"],
@@ -218,7 +217,7 @@ const unboundHello = (sequence: number, revision: string) => ({
     background: false,
     unavailableReason: "The instance is not bound yet",
   },
-  ownerCeiling: { ...OWNER_CEILING, sequence, revision },
+  consent: consentOf({ revision }),
   instanceGeneration: null,
 });
 
@@ -231,7 +230,7 @@ describe("a binding answer of a replaced machine", () => {
       const answer = bind();
       // machine-1 answered; machine-2's hello is accepted before the answer is installed
       if (replaceMidway)
-        expect(await handler?.onHello(DEVICE, unboundHello(0, "m2"), signal(), m2)).toEqual({
+        expect(await handler?.onHello(DEVICE, unboundHello(0), signal(), m2)).toEqual({
           ok: true,
         });
       return answer;
@@ -245,22 +244,19 @@ describe("a binding answer of a replaced machine", () => {
       s.store,
     );
     const m1 = { orgId: ORG, machineId: "machine-1", connectionId: "connection-1" };
-    await handler.onHello(DEVICE, unboundHello(7, "m1"), signal(), m1);
+    await handler.onHello(DEVICE, unboundHello(7), signal(), m1);
     await s.bindings.bindNew(DEVICE, signal());
     replaceMidway = true;
     const e = await rejection(s.bindings.rebind(DEVICE, "5000", signal()));
     expect(e).toBeInstanceOf(InstanceBindingError);
     expect((e as Error).message).toMatch(/machine was replaced/);
-    // the old generation stays unattested, machine-2's own report stands
+    // the old generation stays unattested, machine-2's own consent stands
     const state = await s.store.state(DEVICE);
     expect(state.binding?.unattested).toBe(true);
-    expect(state.connection).toMatchObject({
-      machineId: "machine-2",
-      ownerReport: { report: { sequence: 0, revision: "m2" } },
-    });
-    // machine-2's next hello is not refused as stale
+    expect(state.connection).toMatchObject({ machineId: "machine-2", consent: { revision: 0 } });
+    // machine-2's next hello is accepted
     replaceMidway = false;
-    expect(await handler.onHello(DEVICE, unboundHello(0, "m2"), signal(), m2)).toEqual({
+    expect(await handler.onHello(DEVICE, unboundHello(0), signal(), m2)).toEqual({
       ok: true,
     });
   });

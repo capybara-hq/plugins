@@ -1,9 +1,9 @@
 import {
   DEVICE_SERVICE_EVENT_MAX_BODY,
   isSandboxGoneError,
+  type MachineConsent,
   type SandboxPermissionSupport,
 } from "@capybara-hq/plugin-sdk";
-import type { DeviceOwnerCeiling } from "@capybara-hq/plugin-sdk/device-protocol";
 import { describe, expect, it } from "vitest";
 import {
   createDeviceLocalProvider,
@@ -15,11 +15,11 @@ import {
   viaOf,
 } from "../src/index.js";
 import {
+  consentOf,
   fakeDialIn,
   fakeLog,
   LIMITS,
   memoryStore,
-  OWNER_CEILING,
   ROOTS,
   rejection,
   SUPPORT,
@@ -43,32 +43,22 @@ const UNBOUND_SUPPORT: SandboxPermissionSupport = {
   unavailableReason: "The instance is not bound yet",
 };
 
-const ceiling = (over: Partial<DeviceOwnerCeiling> = {}): DeviceOwnerCeiling => ({
-  ...OWNER_CEILING,
-  outsideSandbox: true,
-  network: "allowlist",
-  allowedDomains: ["example.com", "registry.npmjs.org"],
-  projectReach: "machine",
-  ...over,
-});
-
 /** A hello body of a program bound to `generation` (null: unbound). */
 function hello(
   generation: string | null,
-  over: { ownerCeiling?: DeviceOwnerCeiling; runtime?: Partial<typeof RUNTIME> } & Record<
+  over: { consent?: MachineConsent; runtime?: Partial<typeof RUNTIME> } & Record<
     string,
     unknown
   > = {},
 ) {
-  const { ownerCeiling = ceiling(), runtime, ...rest } = over;
+  const { consent = consentOf(), runtime, ...rest } = over;
   return {
-    mode: "os",
     roots: ROOTS,
     sessionIsolation: false,
     features: ["networkReport", "projects"],
     home: "/home/me",
     permissionSupport: generation === null ? UNBOUND_SUPPORT : OUTSIDE,
-    ownerCeiling,
+    consent,
     instanceGeneration: generation,
     ...(generation !== null && {
       runtimeIdentity: { ...RUNTIME, ...runtime, instanceGeneration: generation },
@@ -77,20 +67,8 @@ function hello(
   };
 }
 
-const policy = (ownerCeiling: DeviceOwnerCeiling, sharedProjectRoots?: string[]) => ({
-  type: "policy",
-  policy: {
-    allowedDomains: [...ownerCeiling.allowedDomains],
-    ...(sharedProjectRoots && { sharedProjectRoots }),
-  },
-  ownerCeiling,
-});
-
-/** The report's shared-directories line value in English (undefined: no such line). */
-const sharedLine = async (store: Parameters<typeof reportFor>[0]) =>
-  (await reportFor(store, { deviceId: DEVICE, orgId: ORG })).limits.find((l) =>
-    l.label.en.startsWith("Also used by another connection"),
-  )?.value.en;
+/** A `consent` event: the owner changed the consent on the machine while connected. */
+const consentEvent = (consent: MachineConsent) => ({ type: "consent", consent });
 
 function setup() {
   const { store, rows, connections } = memoryStore();
@@ -120,7 +98,6 @@ function setup() {
       signal: lifecycle.signal,
     },
     store,
-    () => "2026-11-22T00:00:00.000Z",
   );
   /** Commits and installs `generation` as a create's binding answer would. */
   const install = async (
@@ -150,7 +127,6 @@ function setup() {
         {
           runtimeIdentity: { ...RUNTIME, ...over.runtime, instanceGeneration: generation },
           permissionSupport: over.support ?? OUTSIDE,
-          ownerCeiling: ceiling(),
         },
         viaOf((await store.state(DEVICE)).connection),
       ),
@@ -216,9 +192,11 @@ describe("hello validation", () => {
       "hello",
       [],
       { ...hello(null), extra: true },
-      { ...hello(null), mode: "vm" },
-      { ...hello(null), ownerCeiling: undefined },
-      { ...hello(null), ownerCeiling: { ...ceiling(), fullAccess: true } },
+      // protocol 6 fields are unknown keys now
+      { ...hello(null), mode: "os" },
+      { ...hello(null), ownerCeiling: { version: 3, sequence: 1 } },
+      { ...hello(null), consent: undefined },
+      { ...hello(null), consent: { ...consentOf(), outsideSandbox: "always" } },
       { ...hello(null), roots: { ...ROOTS, workspace: "relative" } },
       // an unbound program cannot claim anything it would run
       { ...hello(null), permissionSupport: OUTSIDE },
@@ -293,7 +271,6 @@ describe("hello validation", () => {
     expect(await s.say(hello(null))).toEqual({ ok: true });
     expect(s.changed).toEqual([DEVICE]);
     expect(s.connections.get(DEVICE)).toMatchObject({
-      mode: "os",
       roots: ROOTS,
       home: "/home/me",
       features: ["networkReport", "projects"],
@@ -301,15 +278,52 @@ describe("hello validation", () => {
       machineId: "machine-1",
       connectionId: "connection-1",
       machineEpoch: 0,
-      ownerReport: { report: ceiling(), via: "hello" },
+      consent: consentOf(),
     });
   });
 
-  it("keeps loopbackPorts in the stored hello features", async () => {
+  it("accepts a protocol 7 hello without mode and stores no mode", async () => {
     const s = setup();
-    const features = ["networkReport", "projects", "loopbackPorts"];
-    expect(await s.say(hello(null, { features }))).toEqual({ ok: true });
-    expect(s.connections.get(DEVICE)?.features).toEqual(features);
+    const body = hello("100");
+    expect("mode" in body).toBe(false);
+    await s.install("100");
+    expect(await s.say(body)).toEqual({ ok: true });
+    expect(s.connections.get(DEVICE)).not.toHaveProperty("mode");
+  });
+
+  it("hello stores consent and reports it", async () => {
+    const s = setup();
+    await s.install("100");
+    const consent = consentOf({
+      revision: 4,
+      outsideSandbox: "never",
+      hostServices: "on",
+      services: [{ id: "agents.claude", digest: `sha256:${HASH("9")}` }],
+    });
+    expect(await s.say(hello("100", { consent }))).toEqual({ ok: true });
+    expect(s.connections.get(DEVICE)?.consent).toEqual(consent);
+    expect(s.changed).toEqual([DEVICE]);
+    // the consent is part of the report revision: another consent in the next hello moves it
+    const revision = await s.revision();
+    expect(await s.say(hello("100", { consent: { ...consent, revision: 5 } }))).toEqual({
+      ok: true,
+    });
+    expect(await s.revision()).not.toBe(revision);
+    expect(s.changed).toEqual([DEVICE, DEVICE]);
+    // and shown in the report, in both languages
+    const report = await reportFor(s.store, { deviceId: DEVICE, orgId: ORG });
+    expect(report.limits).toContainEqual({
+      label: { en: "Outside the sandbox", zh: "沙箱外运行" },
+      value: { en: "off", zh: "关闭" },
+    });
+    expect(report.limits).toContainEqual({
+      label: { en: "Host services", zh: "主机服务" },
+      value: { en: "on", zh: "开启" },
+    });
+    expect(report.limits).toContainEqual({
+      label: { en: "Approved host services", zh: "已批准的主机服务" },
+      value: { en: "1" },
+    });
   });
 
   it("keeps hostServices in the stored hello features", async () => {
@@ -327,32 +341,6 @@ describe("hello validation", () => {
     expect(await s.say(hello("100"))).toEqual({ ok: true });
     expect(s.changed).toEqual([DEVICE]);
     expect(await s.revision()).toBe(revision);
-  });
-
-  it("a hello with a stale owner ceiling sequence is refused and nothing is stored", async () => {
-    const s = setup();
-    await s.install("100");
-    expect(await s.say(hello("100", { ownerCeiling: ceiling({ sequence: 5 }) }))).toEqual({
-      ok: true,
-    });
-    const before = structuredClone(s.connections.get(DEVICE));
-    const r = await s.say(
-      hello("100", { ownerCeiling: ceiling({ sequence: 4, outsideSandbox: false }) }),
-    );
-    expect(r).toMatchObject({ ok: false, code: "local.stale_owner_report" });
-    expect(s.connections.get(DEVICE)).toEqual(before);
-    expect(s.changed).toEqual([DEVICE]);
-  });
-
-  it("a bound hello whose report conflicts under the same sequence is refused", async () => {
-    const s = setup();
-    await s.install("100");
-    await s.say(hello("100", { ownerCeiling: ceiling({ sequence: 5 }) }));
-    const r = await s.say(
-      hello("100", { ownerCeiling: ceiling({ sequence: 5, outsideSandbox: false }) }),
-    );
-    expect(r).toMatchObject({ ok: false, code: "local.owner_report_conflict" });
-    expect(s.connections.get(DEVICE)?.ownerReport?.report.outsideSandbox).toBe(true);
   });
 
   it("a hello whose runtime identity differs from the installed binding is refused with local.identity_mismatch", async () => {
@@ -404,48 +392,62 @@ describe("binding attestation", () => {
   });
 });
 
-describe("owner policy events", () => {
-  it("an owner policy event that turns outside-sandbox off changes the revision and calls reportChanged once", async () => {
+describe("consent events", () => {
+  it("a consent event goes through reportChanged and narrows the support", async () => {
     const s = setup();
     await s.install("100");
-    await s.say(hello("100", { ownerCeiling: ceiling({ sequence: 1 }) }));
+    await s.say(hello("100", { consent: consentOf({ revision: 1 }) }));
     expect((await supportFor(s.store, s.handle("100"))).outsideSandbox).toBe(true);
     const revision = await s.revision();
-    const off = ceiling({ sequence: 2, revision: "owner-2", outsideSandbox: false });
-    await s.frame(policy(off));
+    const never = consentOf({ revision: 2, outsideSandbox: "never" });
+    await s.frame(consentEvent(never));
+    expect(s.connections.get(DEVICE)?.consent).toEqual(never);
     expect(await s.revision()).not.toBe(revision);
     expect(s.changed).toEqual([DEVICE, DEVICE]);
     // the same event again is no change
-    await s.frame(policy(off));
+    await s.frame(consentEvent(never));
     expect(s.changed).toEqual([DEVICE, DEVICE]);
-    // the support narrows to what the owner allows now, naming the owner as the layer
+    // never: no call may run outside the sandbox; the open internet stays open
     const narrowed = await supportFor(s.store, s.handle("100"));
     expect(narrowed.outsideSandbox).toBe(false);
-    // the owner's allowlist network keeps the open public internet closed too
-    expect(narrowed.limitedBy).toEqual({ outsideSandbox: "owner", openPublic: "owner" });
+    expect(narrowed.network.openPublic).toBe(true);
     const report = await reportFor(s.store, { deviceId: DEVICE, orgId: ORG });
-    expect(report.description.en).toContain("the machine's owner keeps every call in the sandbox");
-    // and says who changes it and how, with this device's id
-    expect(report.changeHint?.en).toContain(
-      `capybara-device ceiling set -c ${DEVICE} --outside-sandbox on|off`,
-    );
+    expect(report.description.en).toContain("the owner keeps every call in the sandbox");
+    expect(report.changeHint).toBeUndefined();
   });
 
-  it("a stale event is ignored; a conflicting one blocks the owner facts (fail closed)", async () => {
+  it("off still offers running outside the sandbox: the machine asks its owner first", async () => {
     const s = setup();
     await s.install("100");
-    await s.say(hello("100", { ownerCeiling: ceiling({ sequence: 3 }) }));
-    await s.frame(policy(ceiling({ sequence: 2, outsideSandbox: false })));
-    expect(s.changed).toEqual([DEVICE]);
+    await s.say(hello("100", { consent: consentOf({ outsideSandbox: "off" }) }));
     expect((await supportFor(s.store, s.handle("100"))).outsideSandbox).toBe(true);
-    await s.frame(policy(ceiling({ sequence: 3, revision: "other" })));
+    const report = await reportFor(s.store, { deviceId: DEVICE, orgId: ORG });
+    expect(report.description.en).toContain("after the owner's yes on the computer");
+  });
+
+  it("an older consent revision than the stored one is ignored", async () => {
+    const s = setup();
+    await s.install("100");
+    await s.say(hello("100", { consent: consentOf({ revision: 3, outsideSandbox: "never" }) }));
+    await s.frame(consentEvent(consentOf({ revision: 2, outsideSandbox: "on" })));
+    expect(s.connections.get(DEVICE)?.consent?.outsideSandbox).toBe("never");
+    // the same revision with other contents is no newer consent either
+    await s.frame(consentEvent(consentOf({ revision: 3, outsideSandbox: "on" })));
+    expect(s.connections.get(DEVICE)?.consent?.outsideSandbox).toBe("never");
+    expect(s.changed).toEqual([DEVICE]);
+    expect((await supportFor(s.store, s.handle("100"))).outsideSandbox).toBe(false);
+  });
+
+  it("a consent from another consent file is newer whatever its revision", async () => {
+    const s = setup();
+    await s.install("100");
+    await s.say(hello("100", { consent: consentOf({ epoch: "a", revision: 9 }) }));
+    // the owner deleted the consent file: the machine starts a new epoch, counting from 1 again
+    const fresh = consentOf({ epoch: "b", revision: 1, outsideSandbox: "never" });
+    await s.frame(consentEvent(fresh));
+    expect(s.connections.get(DEVICE)?.consent).toEqual(fresh);
     expect(s.changed).toEqual([DEVICE, DEVICE]);
     expect((await supportFor(s.store, s.handle("100"))).outsideSandbox).toBe(false);
-    const report = await reportFor(s.store, { deviceId: DEVICE, orgId: ORG });
-    expect(report.description.en).toContain("as narrowly as possible");
-    // a valid current report unblocks
-    await s.frame(policy(ceiling({ sequence: 4, revision: "owner-4" })));
-    expect((await supportFor(s.store, s.handle("100"))).outsideSandbox).toBe(true);
   });
 
   it("an invalid frame is dropped with a warning and changes nothing", async () => {
@@ -454,11 +456,13 @@ describe("owner policy events", () => {
     for (const frame of [
       null,
       { type: "other" },
-      { type: "policy", ownerCeiling: { ...ceiling(), sequence: -1 } },
-      { ...policy(ceiling()), extra: 1 },
+      // the protocol 6 policy event is not read
+      { type: "policy", policy: { allowedDomains: [] }, ownerCeiling: { sequence: 1 } },
+      { type: "consent", consent: { ...consentOf(), revision: -1 } },
+      { ...consentEvent(consentOf()), extra: 1 },
     ])
       await s.frame(frame);
-    expect(s.warnings).toHaveLength(4);
+    expect(s.warnings).toHaveLength(5);
     expect(s.changed).toEqual([DEVICE]);
   });
 });
@@ -498,7 +502,7 @@ describe("host service events", () => {
     // the ack ends with the plugin instance (its lifecycle signal), bounded by the op deadline
     expect(s.dial.sent[0]?.signal).toBe(s.lifecycle.signal);
     expect(s.warnings).toEqual([]);
-    // a service event is no owner report: nothing about the device changed
+    // a service event is no consent report: nothing about the device changed
     expect(s.changed).toEqual([DEVICE]);
   });
 
@@ -560,113 +564,27 @@ describe("host service events", () => {
   });
 });
 
-describe("shared project directories", () => {
-  it("a hello's shared directories are stored sorted and shown; an older hello shows none", async () => {
-    const s = setup();
-    await s.say(
-      hello(null, {
-        policy: { allowedDomains: [], sharedProjectRoots: ["/p/b", "/p/a", "/p/b"] },
-      }),
-    );
-    expect(s.connections.get(DEVICE)?.sharedProjectRoots).toEqual(["/p/a", "/p/b"]);
-    expect(await sharedLine(s.store)).toBe("/p/a, /p/b");
-    // an older device (no field) after a restart: no line
-    await s.say(hello(null, { policy: { allowedDomains: [] } }));
-    expect(s.connections.get(DEVICE)?.sharedProjectRoots).toEqual([]);
-    expect(await sharedLine(s.store)).toBeUndefined();
-  });
-
-  it("a policy event with the same ceiling and new shared directories tells the kernel once, keeping the revision", async () => {
-    const s = setup();
-    await s.install("100");
-    const same = ceiling({ sequence: 1 });
-    await s.say(hello("100", { ownerCeiling: same }));
-    expect(s.changed).toEqual([DEVICE]);
-    const revision = await s.revision();
-    const owner = s.connections.get(DEVICE)?.ownerReport?.report;
-
-    await s.frame(policy(same, ["/p/shared"]));
-    expect(s.changed).toEqual([DEVICE, DEVICE]);
-    // the owner ceiling and the report revision (the kernel's authority epoch input) stay
-    expect(await s.revision()).toBe(revision);
-    expect(s.connections.get(DEVICE)?.ownerReport?.report).toEqual(owner);
-    expect(await sharedLine(s.store)).toBe("/p/shared");
-
-    // the same again (also reordered or duplicated) tells nothing
-    await s.frame(policy(same, ["/p/shared", "/p/shared"]));
-    expect(s.changed).toEqual([DEVICE, DEVICE]);
-
-    // gone again: told once more, the line disappears, the revision still stays
-    await s.frame(policy(same, []));
-    expect(s.changed).toEqual([DEVICE, DEVICE, DEVICE]);
-    expect(await sharedLine(s.store)).toBeUndefined();
-    expect(await s.revision()).toBe(revision);
-  });
-
-  it("a ceiling change with new shared directories tells the kernel once", async () => {
-    const s = setup();
-    await s.say(hello(null, { ownerCeiling: ceiling({ sequence: 1 }) }));
-    const revision = await s.revision();
-    await s.frame(
-      policy(ceiling({ sequence: 2, revision: "owner-2", outsideSandbox: false }), ["/p/x"]),
-    );
-    expect(s.changed).toEqual([DEVICE, DEVICE]);
-    expect(await s.revision()).not.toBe(revision);
-    expect(await sharedLine(s.store)).toBe("/p/x");
-  });
-
-  it("a stale or conflicting event never changes the shared directories; an unreadable summary or list keeps them", async () => {
-    const s = setup();
-    await s.say(hello(null, { ownerCeiling: ceiling({ sequence: 2, revision: "owner-2" }) }));
-    await s.frame(policy(ceiling({ sequence: 2, revision: "owner-2" }), ["/p/kept"]));
-    expect(await sharedLine(s.store)).toBe("/p/kept");
-    const told = s.changed.length;
-    // stale
-    await s.frame(policy(ceiling({ sequence: 1 }), ["/p/stale"]));
-    expect(await sharedLine(s.store)).toBe("/p/kept");
-    expect(s.changed.length).toBe(told);
-    // an unreadable summary (absent after parsing) keeps what was shown
-    await s.frame({ type: "policy", ownerCeiling: ceiling({ sequence: 2, revision: "owner-2" }) });
-    expect(await sharedLine(s.store)).toBe("/p/kept");
-    expect(s.changed.length).toBe(told);
-    // an unreadable list in an otherwise readable summary (dropped by the parser) keeps them too
-    const unreadable = policy(ceiling({ sequence: 2, revision: "owner-2" }));
-    for (const sharedProjectRoots of [
-      ["relative/path"],
-      Array.from({ length: 257 }, (_, i) => `/p/${i}`),
-      "/p/not-a-list",
-    ]) {
-      await s.frame({ ...unreadable, policy: { ...unreadable.policy, sharedProjectRoots } });
-      expect(await sharedLine(s.store)).toBe("/p/kept");
-      expect(s.changed.length).toBe(told);
-    }
-    // conflicting: blocks the owner facts, keeps the directories
-    await s.frame(policy(ceiling({ sequence: 2, revision: "other" }), ["/p/conflict"]));
-    expect(await sharedLine(s.store)).toBe("/p/kept");
-  });
-});
-
 describe("machine replacement", () => {
-  it("a hello from another machine gets a fresh record and moves the epoch, whatever its sequence", async () => {
-    for (const sequence of [0, 9]) {
+  it("a hello from another machine gets a fresh record and moves the epoch, whatever its consent revision", async () => {
+    for (const revision of [0, 9]) {
       const s = setup();
       await s.install("100");
-      await s.say(hello("100", { ownerCeiling: ceiling({ sequence: 7 }) }));
-      const revision = await s.revision();
+      await s.say(hello("100", { consent: consentOf({ revision: 7 }) }));
+      const before = await s.revision();
       // `capybara-device login` again, on this computer or another: a new machine id
       s.conn.machineId = "machine-2";
       s.conn.connectionId = "connection-2";
-      const fresh = ceiling({ sequence, revision: "fresh", outsideSandbox: false });
-      expect(await s.say(hello(null, { ownerCeiling: fresh }))).toEqual({ ok: true });
+      const fresh = consentOf({ revision, outsideSandbox: "off" });
+      expect(await s.say(hello(null, { consent: fresh }))).toEqual({ ok: true });
       expect(s.connections.get(DEVICE)).toMatchObject({
         machineId: "machine-2",
         connectionId: "connection-2",
         machineEpoch: 1,
-        ownerReport: { report: fresh, via: "hello" },
+        consent: fresh,
       });
       // the old credential's generation is gone
       expect(s.rows.get(DEVICE)?.unattested).toBe(true);
-      expect(await s.revision()).not.toBe(revision);
+      expect(await s.revision()).not.toBe(before);
       expect(s.changed.at(-1)).toBe(DEVICE);
     }
   });
@@ -681,28 +599,6 @@ describe("machine replacement", () => {
     });
     expect(s.rows.get(DEVICE)?.unattested).toBe(true);
     expect(await s.operationGone("100")).toBe(true);
-  });
-
-  it("the same machine's stale or conflicting report is refused, bound or not, and not recorded", async () => {
-    const s = setup();
-    await s.install("100");
-    await s.say(hello("100", { ownerCeiling: ceiling({ sequence: 5 }) }));
-    const before = structuredClone(s.connections.get(DEVICE));
-    const binding = structuredClone(s.rows.get(DEVICE));
-    const revision = await s.revision();
-    for (const generation of [null, "100"]) {
-      expect(
-        await s.say(hello(generation, { ownerCeiling: ceiling({ sequence: 4, revision: "old" }) })),
-      ).toMatchObject({ ok: false, code: "local.stale_owner_report" });
-      expect(
-        await s.say(
-          hello(generation, { ownerCeiling: ceiling({ sequence: 5, outsideSandbox: false }) }),
-        ),
-      ).toMatchObject({ ok: false, code: "local.owner_report_conflict" });
-    }
-    expect(s.connections.get(DEVICE)).toEqual(before);
-    expect(s.rows.get(DEVICE)).toEqual(binding);
-    expect(await s.revision()).toBe(revision);
   });
 
   it("replaced: a takeover by the same machine keeps the revision, another machine's hello moves it", async () => {
@@ -748,11 +644,11 @@ describe("machine replacement", () => {
     expect(s.changed).toEqual([DEVICE, DEVICE]);
   });
 
-  it("a policy event from any connection but the recorded one is dropped", async () => {
+  it("a consent event from any connection but the recorded one is dropped", async () => {
     const s = setup();
-    await s.say(hello(null, { ownerCeiling: ceiling({ sequence: 1 }) }));
+    await s.say(hello(null, { consent: consentOf({ revision: 1 }) }));
     const revision = await s.revision();
-    const off = policy(ceiling({ sequence: 2, revision: "owner-2", outsideSandbox: false }));
+    const off = consentEvent(consentOf({ revision: 2, outsideSandbox: "never" }));
     await s.handler.onFrame?.(DEVICE, off, {
       orgId: ORG,
       machineId: "machine-1",
@@ -770,39 +666,34 @@ describe("machine replacement", () => {
 });
 
 describe("report and permission support", () => {
-  it("report describes outside-sandbox off in en and zh", async () => {
+  it("report describes what the device may do in en and zh, never as local or cloud", async () => {
     const s = setup();
-    await s.say(hello(null, { ownerCeiling: ceiling({ outsideSandbox: false }) }));
+    await s.say(hello(null, { consent: consentOf({ outsideSandbox: "never" }) }));
     const r = await reportFor(s.store, { deviceId: DEVICE, orgId: ORG });
     expect(r.description).toEqual({
-      en: "Reads the whole machine except secrets and other connections; writes only in the project and workspace; the machine's owner keeps every call in the sandbox; network: 2 allowed hosts.",
-      zh: "读取本机全部文件（密钥和其他连接除外）；只在项目和工作区写入；本机所有者让每个调用都留在沙箱内；网络：允许 2 个主机。",
+      en: "Reads the computer except secrets and other connections; writes in the project (if any), workspace and temp; internet and localhost open; private addresses need approval; the owner keeps every call in the sandbox; trusted plugins ask the owner to run programs.",
+      zh: "读取整台电脑（密钥和其他连接除外）；在项目（如有）、工作区和临时目录中写入；可访问互联网和 localhost；访问内网地址需批准；电脑主人让每个调用都留在沙箱内；平台信任的插件运行程序前先征得电脑主人同意。",
     });
+    for (const text of [r.description.en, r.description.zh])
+      expect(text).not.toMatch(/\blocal\b|cloud|本机|云|企业|\bagent/i);
     expect(r.home).toBe("/home/me");
     expect(r.reset).toBe(false);
     expect(r.limits).toEqual([
-      { label: { en: "Mode", zh: "模式" }, value: { en: "os", zh: "本机系统" } },
       { label: { en: "Outside the sandbox", zh: "沙箱外运行" }, value: { en: "off", zh: "关闭" } },
-      { label: { en: "Project reach", zh: "项目范围" }, value: { en: "machine", zh: "整台机器" } },
-      { label: { en: "Network", zh: "网络" }, value: { en: "allowlist", zh: "白名单" } },
-      { label: { en: "Allowed hosts", zh: "允许的主机" }, value: { en: "2" } },
+      {
+        label: { en: "Host services", zh: "主机服务" },
+        value: { en: "asks on the computer first", zh: "先在电脑上询问" },
+      },
     ]);
   });
 
-  it("report describes outside-sandbox per call, the workspace reach and docker mode", async () => {
+  it("report describes running outside the sandbox per approved call and host services on", async () => {
     const s = setup();
-    await s.say(
-      hello(null, {
-        mode: "docker",
-        ownerCeiling: ceiling({ network: "open", projectReach: "workspace" }),
-      }),
-    );
+    await s.say(hello(null, { consent: consentOf({ outsideSandbox: "on", hostServices: "on" }) }));
     const r = await reportFor(s.store, { deviceId: DEVICE, orgId: ORG });
-    expect(r.description.en).toBe(
-      "In a Docker container: Reads and writes only the device's workspace; runs outside the sandbox only per approved call; network: the open internet.",
-    );
+    expect(r.description.en).toContain("outside the sandbox only per approved call");
+    expect(r.description.en).toContain("trusted plugins may run programs as the owner");
     expect(r.description.zh).toContain("仅在获批的单次调用中在沙箱外运行");
-    expect(r.home).toBeNull();
   });
 
   it("before any hello the report says the computer is not connected", async () => {
@@ -841,7 +732,6 @@ describe("report and permission support", () => {
       {
         runtimeIdentity: { ...RUNTIME, imageFingerprint: HASH("e"), instanceGeneration: "102" },
         permissionSupport: SUPPORT,
-        ownerCeiling: ceiling(),
       },
       viaOf((await s.store.state(DEVICE)).connection),
     );
@@ -872,21 +762,16 @@ describe("report and permission support", () => {
     // no hello stored yet: closed
     expect((await supportFor(s.store, s.handle("101"))).unavailableReason).toBeDefined();
     await s.say(hello("101"));
-    // the owner's network is an allowlist: no open public internet
-    expect(await supportFor(s.store, s.handle("101"))).toEqual({
-      ...OUTSIDE,
-      network: { ...OUTSIDE.network, openPublic: false },
-      limitedBy: { openPublic: "owner" },
-    });
-    // an open owner network keeps it
-    await s.frame(policy(ceiling({ sequence: 2, revision: "owner-2", network: "open" })));
+    // what the machine attested, the open internet included
     expect(await supportFor(s.store, s.handle("101"))).toEqual(OUTSIDE);
-    // blocked owner facts close it again
-    await s.frame(policy(ceiling({ sequence: 2, revision: "other", network: "open" })));
-    expect((await supportFor(s.store, s.handle("101"))).network.openPublic).toBe(false);
+    // a machine's own loopback claim is never reported: the device has no loopback grants
+    const claim = { ...OUTSIDE, network: { ...OUTSIDE.network, loopbackPorts: true } };
+    await s.install("102", { support: claim });
+    await s.say(hello("102", { permissionSupport: claim }));
+    expect((await supportFor(s.store, s.handle("102"))).network.loopbackPorts).toBeUndefined();
     // an older handle: the machine holds the newer generation, so its operations are gone
     expect(await s.operationGone("100")).toBe(true);
-    expect(await s.operationGone("101")).toBe(false);
+    expect(await s.operationGone("102")).toBe(false);
   });
 
   it("deleting the device forgets its rows", async () => {

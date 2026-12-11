@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,24 +36,25 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
  * flow into a device of `device-local`, connects and runs a `Bash` call of a conversation. Then the
  * cases only a real program can show: a restart keeps the binding (same runtime) or is re-probed
  * and rebound (changed runtime); another machine signing in replaces the first; deleting the
- * device ends the program; a project directory the owner listed for one connection that another
- * connection of the same computer also uses shows in the device report, and its change keeps the
- * report revision. Every program runs under a temporary HOME and XDG_CONFIG_HOME (never the
- * real `~/.config/capybara-device`). Runs only with `CAPYBARA_TEST_DEVICE_LOCAL_E2E` set (Docker for
+ * device ends the program. Every program runs under a temporary HOME (never the real
+ * `~/.capybara/device`). Runs only with `CAPYBARA_TEST_DEVICE_LOCAL_E2E` set (Docker for
  * the test containers; the program's own sandbox of the host OS).
  */
 
 const PLUGIN_DIR = fileURLToPath(new URL("../", import.meta.url));
-const REACH = process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E_REACH;
-const DEVICE_LOCAL = fileURLToPath(
-  new URL(REACH ? "./reach-device-extension.ts" : "../src/index.ts", import.meta.url),
-);
+const DEVICE_LOCAL = fileURLToPath(new URL("../src/index.ts", import.meta.url));
 const MODEL_FAKE = "@capybara-hq/plugin-model-fake";
+/**
+ * The default program under test: the first published `@capybara-hq/device` that speaks protocol
+ * 7 (rc.59 and older speak protocol 6, which this provider no longer reads). The release bump sets
+ * this one line to that version.
+ */
+const DEFAULT_DEVICE_VERSION = "0.1.0-rc.60";
 /**
  * The published program under test: `@capybara-hq/device` at this version (a plugin may not depend
  * on it, so the test installs it from npm into a temporary directory).
  */
-const DEVICE_VERSION = process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION ?? "0.1.0-rc.57";
+const DEVICE_VERSION = process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION ?? DEFAULT_DEVICE_VERSION;
 let program: string;
 let programDir: string;
 
@@ -97,25 +98,28 @@ class Machine {
     return m;
   }
 
-  get configDir(): string {
-    return join(this.home, ".config");
+  /** The program's state directory under the temporary home. */
+  get stateDir(): string {
+    return join(this.home, ".capybara", "device");
   }
 
   private env(): NodeJS.ProcessEnv {
     return {
       PATH: process.env.PATH ?? "/usr/bin:/bin",
       HOME: this.home,
-      XDG_CONFIG_HOME: this.configDir,
       LANG: "en_US.UTF-8",
     };
   }
 
-  /** Runs `capybara-device <args>` in the background, collecting stdout and stderr. */
-  run(args: string[]): ChildProcess {
+  /**
+   * Runs `capybara-device <args>` in the background, collecting stdout and stderr; `stdin: "pipe"`
+   * keeps standard input open for answers.
+   */
+  run(args: string[], stdin: "ignore" | "pipe" = "ignore"): ChildProcess {
     const proc = spawn(process.execPath, [program, ...args], {
       env: this.env(),
       cwd: this.home,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [stdin, "pipe", "pipe"],
     });
     this.proc = proc;
     const take = (b: Buffer) => {
@@ -129,17 +133,28 @@ class Machine {
 
   /**
    * `capybara-device login --url <kernel> --json`, confirmed over HTTP with the person's session:
-   * into a new device named `name`, or into the existing `deviceId`. Resolves the device id.
+   * into a new device named `name`, or into the existing `deviceId`. Protocol 7 asks once whether
+   * trusted plugins may run programs on the computer (the `host-services` question event, answered
+   * by one line on standard input): the answer is no, so host services ask on first use. Resolves
+   * the device id.
    */
   async login(session: string, orgId: string, into: { name: string } | { deviceId: string }) {
     const from = this.output.length;
-    const proc = this.run(["login", "--url", publicUrl, "--json", "--mode", "os"]);
+    const proc = this.run(["login", "--url", publicUrl, "--json"], "pipe");
     const events = () =>
       this.output
         .slice(from)
         .split("\n")
         .filter((l) => l.startsWith("{"))
         .map((l) => JSON.parse(l) as Record<string, unknown>);
+    // answer the host-services question as soon as it is asked (whenever in the flow it comes)
+    const answer = () => {
+      if (proc.stdin?.writable && events().some((e) => e.event === "question")) {
+        proc.stdin.end(`${JSON.stringify({ answer: "no" })}\n`);
+        proc.stdout?.off("data", answer);
+      }
+    };
+    proc.stdout?.on("data", answer);
     const verification = await waitFor(
       async () => events().find((e) => e.event === "verification"),
       60_000,
@@ -160,6 +175,10 @@ class Machine {
     });
     expect(confirmed.statusCode, confirmed.body).toBe(200);
     expect(await this.exited, this.output).toBe(0);
+    expect(
+      events().some((e) => e.event === "question" && e.id === "host-services"),
+      this.output,
+    ).toBe(true);
     const done = events().find((e) => e.event === "done");
     expect(done, this.output).toBeDefined();
     expect(proc.exitCode).toBe(0);
@@ -194,35 +213,6 @@ class Machine {
     }
   }
 
-  /** Runs one short `capybara-device` command to its end; fails with its output unless it exits 0. */
-  async command(args: string[]): Promise<void> {
-    const proc = spawn(process.execPath, [program, ...args], {
-      env: this.env(),
-      cwd: this.home,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let out = "";
-    proc.stdout.on("data", (b: Buffer) => {
-      out += b.toString("utf8");
-    });
-    proc.stderr.on("data", (b: Buffer) => {
-      out += b.toString("utf8");
-    });
-    const code = await new Promise<number | null>((resolve) => proc.on("exit", resolve));
-    expect(code, out).toBe(0);
-  }
-
-  /**
-   * Records `roots` as the project directories connection `deviceId` used (its `projects.json`,
-   * which the program writes for every admitted operation's project root).
-   */
-  async usedProjects(deviceId: string, roots: string[]): Promise<void> {
-    const dir = join(this.configDir, "capybara-device", "connections", deviceId);
-    await writeFile(join(dir, "projects.json"), `${JSON.stringify({ version: 1, roots })}\n`, {
-      mode: 0o600,
-    });
-  }
-
   /** The program's stored instance binding files (one per device). */
   bindingFiles(): Promise<string[]> {
     return this.stateFiles(/^instance-binding-[0-9a-f]{64}\.json$/);
@@ -247,7 +237,7 @@ class Machine {
         else if (pattern.test(e.name)) found.push(p);
       }
     };
-    await walk(join(this.configDir, "capybara-device"));
+    await walk(this.stateDir);
     return found;
   }
 
@@ -288,27 +278,11 @@ async function sessionCookie(name: string): Promise<string> {
 
 /** The plugin's binding row of `deviceId` (schema `plugin_device_local`). */
 async function bindingRow(deviceId: string) {
-  const r = await sql<{
-    generation: string;
-    unattested: boolean;
-    status: string;
-    verified_project_reach: string | null;
-  }>`
-    SELECT generation, unattested, status, verified_project_reach FROM plugin_device_local.bindings
+  const r = await sql<{ generation: string; unattested: boolean; status: string }>`
+    SELECT generation, unattested, status FROM plugin_device_local.bindings
     WHERE device_id = ${deviceId}`.execute(raw);
   return r.rows[0];
 }
-
-/** The kernel's stored report of `deviceId` (what people see on the device page). */
-async function storedReport(deviceId: string) {
-  const r = await sql<{
-    report: { revision: string; limits: { label: { en: string }; value: string }[] } | null;
-  }>`
-    SELECT report FROM capybara.devices WHERE id = ${deviceId}`.execute(raw);
-  return r.rows[0]?.report ?? null;
-}
-
-const SHARED = "Also used by another connection on this computer";
 
 async function machineEpoch(deviceId: string): Promise<number | undefined> {
   const r = await sql<{ machine_epoch: number }>`
@@ -450,11 +424,7 @@ describe.skipIf(!process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E)(
       const r = await bash("echo hi");
       expect(r.isError, `${r.content}\n${first.output}`).toBe(false);
       expect(r.content).toMatch(/(^|\n)hi\n?/);
-      expect(await bindingRow(deviceId)).toMatchObject({
-        status: "installed",
-        unattested: false,
-        verified_project_reach: REACH && REACH !== "machine" ? REACH : null,
-      });
+      expect(await bindingRow(deviceId)).toMatchObject({ status: "installed", unattested: false });
     });
 
     it("a restart keeps the binding; a restart under a changed runtime is re-probed and rebound", async () => {
@@ -518,51 +488,6 @@ describe.skipIf(!process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E)(
         30_000,
         "the device binding removed by the deletion worker",
       );
-    });
-
-    it("a listed project directory another connection also uses shows in the report; its change keeps the revision", async () => {
-      // one computer with two connections (two devices) that both used the same project directory
-      const computer = await Machine.create();
-      const a = await computer.login(session, orgId, { name: `a-${randomUUID().slice(0, 6)}` });
-      const b = await computer.login(session, orgId, { name: `b-${randomUUID().slice(0, 6)}` });
-      const project = join(computer.home, "shared-project");
-      await mkdir(project);
-      await computer.usedProjects(a, [project]);
-      await computer.usedProjects(b, [project]);
-      // the owner lists it for connection a: only then does a's deployment learn it is shared
-      await computer.command(["policy", "add", "projectPaths", project, "-c", a]);
-      await computer.start(orgId, a, owner, true);
-      const shown = await waitFor(
-        async () => {
-          const r = await storedReport(a);
-          return r?.limits.some((l) => l.label.en === SHARED) ? r : undefined;
-        },
-        30_000,
-        "the shared directory in the report",
-      ).catch((e: unknown) => {
-        throw new Error(`${String(e)}; program output: ${computer.output}`);
-      });
-      const line = shown.limits.find((l) => l.label.en === SHARED);
-      expect(line?.value).toEqual({ en: project, zh: project });
-      // the report never names the other connection
-      expect(JSON.stringify(shown)).not.toContain(b);
-
-      // the other connection stops using it while a is connected: a's next policy event carries the
-      // same owner ceiling (other connections' project lists are not part of it) and no shared
-      // directory; the line goes, the revision (the device authority epoch input) stays
-      await computer.usedProjects(b, []);
-      const gone = await waitFor(
-        async () => {
-          const r = await storedReport(a);
-          return r && !r.limits.some((l) => l.label.en === SHARED) ? r : undefined;
-        },
-        30_000,
-        "the shared directory gone from the report",
-      ).catch((e: unknown) => {
-        throw new Error(`${String(e)}; program output: ${computer.output}`);
-      });
-      expect(gone.revision).toBe(shown.revision);
-      await computer.stop();
     });
   },
 );

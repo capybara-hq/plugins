@@ -27,7 +27,7 @@ import { GenericContainer, type StartedTestContainer, Wait } from "testcontainer
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDockerSandbox, type DockerSandboxProvider } from "../src/index.js";
 import { OUTSIDE_WORKSPACE_REASON } from "../src/listing.js";
-import { operationUuid } from "../src/operations.js";
+import { type OwnerlessScope, operationUuid } from "../src/operations.js";
 import {
   OPERATION_AGENT_SHA256,
   RUNTIME_BUNDLE_VERSION,
@@ -217,8 +217,8 @@ describe.skipIf(!dockerAvailable)(
 
     const scopeFor = (
       grant: SandboxPermissionGrant,
-      overrides: Partial<SandboxOperationScope> = {},
-    ): SandboxOperationScope => ({
+      overrides: Partial<OwnerlessScope> = {},
+    ): OwnerlessScope => ({
       operationId: randomUUID(),
       admitBeforeMs: Date.now() + 600_000,
       deviceId: "device-perm",
@@ -264,7 +264,7 @@ describe.skipIf(!dockerAvailable)(
         cwd?: string;
         signal?: AbortSignal;
         timeoutMs?: number;
-        scope?: Partial<SandboxOperationScope>;
+        scope?: Partial<OwnerlessScope>;
       } = {},
     ) =>
       (await sbx.operation(h, scopeFor(grant, o.scope), sig())).exec({
@@ -646,10 +646,12 @@ describe.skipIf(!dockerAvailable)(
         { cwd: "/workspace" },
       );
       expect(r.exitCode, r.stderr).toBe(7);
-      expect(r.network?.blocked).toEqual([
-        { host: "denied.example.com", port: 443, layer: "device" },
-        { host: METADATA_NAME, port: 80, layer: "address" },
-      ]);
+      expect(r.network).toEqual({
+        blocked: [
+          { host: "denied.example.com", port: 443, layer: "device" },
+          { host: METADATA_NAME, port: 80, layer: "address" },
+        ],
+      });
       // taken once: the next failure of another operation reports only its own refusals
       const quiet = await run(h, instance({ kind: "allowlist", hosts }), "exit 3", {
         cwd: "/workspace",

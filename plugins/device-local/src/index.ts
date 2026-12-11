@@ -12,25 +12,19 @@ import { storeOver } from "./store.js";
 
 export { createInstanceBindings, InstanceBindingError, nextGeneration } from "./bindings.js";
 export {
+  capped,
   failureOf,
+  HOST_SERVICE_ENSURE_DEADLINE_MS,
+  MACHINE_MESSAGE_MAX_CHARS,
   machineCall,
   ON_MACHINE_PREFIX,
   POLICY_REFUSAL_PREFIX,
+  SERVICE_OP_DEADLINE_MS,
 } from "./frames.js";
 export { createDialInHandler, decideHello, type HelloRefusal } from "./hello.js";
-export {
-  applyOwnerReport,
-  decideOwnerReport,
-  type OwnerFacts,
-  type OwnerReportOutcome,
-  ownerFactsOf,
-  type StoredOwnerReport,
-  storedOwnerReportOf,
-} from "./owner-report.js";
 export { pgRows } from "./pg-rows.js";
 export { PROJECT_REFUSAL_TEXT, projectRefusalError } from "./project-refusal.js";
 export {
-  commandLimits,
   createDeviceLocalProvider,
   type DeviceLocalLifecycle,
   deviceIdOfName,
@@ -40,7 +34,6 @@ export {
   type LocalDeviceHandle,
   maxReadBytes,
   OP_DEADLINE_MS,
-  relayer,
 } from "./provider.js";
 export {
   closedSupport,
@@ -49,7 +42,6 @@ export {
   reportFor,
   reportMoved,
   revisionOf,
-  sharedRootsValue,
   supportFor,
   supportOf,
 } from "./report.js";
@@ -68,18 +60,19 @@ export {
 
 /**
  * `device-provider@1` over the kernel's dial-in channel: a machine signs in with `capybara-device`
- * (protocol `capybara-device/6`) and serves one device; every operation is relayed to it.
+ * (protocol `capybara-device/7`) and serves one device; every operation is relayed to it with the
+ * rules the kernel sent, and the machine reports its owner's consent.
  */
 const plugin = defineExtension({
   name: "device-local",
   version: "0.1.0-rc.26",
-  sdk: "^0.1.0-rc.101",
+  sdk: "^0.1.0-rc.116",
   provides: [
     {
       value: DEVICE_PROVIDER_EXTENSION_POINT,
       purpose: {
-        zh: "向平台提供本机设备能力，将智能体的文件与命令操作中继到成员接入的个人电脑",
-        en: "Provides the local device provider so agent file and command operations can be relayed to a member's connected computer",
+        zh: "向平台提供成员自己电脑上的设备，将智能体的文件与命令操作中继到成员接入的电脑",
+        en: "Provides devices on members' own computers, relaying agent file and command operations to the connected computer",
       },
     },
   ],
@@ -98,15 +91,15 @@ const plugin = defineExtension({
       {
         value: "connections",
         purpose: {
-          zh: "保存每台已接入本机设备的连接握手信息、运行模式、共享根目录与所有者上报策略",
-          en: "Stores each connected local device's handshake metadata, runtime mode, shared roots, and owner-reported policy",
+          zh: "保存每台已接入电脑的设备的连接握手信息、目录与电脑主人在电脑上给出的同意",
+          en: "Stores each connected computer's handshake metadata, directories, and the consent its owner gave on the computer",
         },
       },
       {
         value: "bindings",
         purpose: {
-          zh: "保存每台本机设备当前实例世代的绑定状态、权限上限与运行时校验记录",
-          en: "Stores each local device's active instance generation binding, permission ceiling, and runtime attestation records",
+          zh: "保存每台电脑上设备当前实例世代的绑定状态、权限支持与运行时校验记录",
+          en: "Stores each computer's active instance generation binding, permission support, and runtime attestation records",
         },
       },
     ],

@@ -36,10 +36,10 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.5.15",
-    "@capybara-hq/plugin-model-fake": "0.1.0-rc.117",
-    "@capybara-hq/plugin-sdk": "0.1.0-rc.115",
+    "@capybara-hq/plugin-model-fake": "0.1.0-rc.118",
+    "@capybara-hq/plugin-sdk": "0.1.0-rc.116",
     "@capybara-hq/plugin-tools": "0.1.0-rc.43",
-    "@capybara-hq/testing": "0.1.0-rc.73",
+    "@capybara-hq/testing": "0.1.0-rc.74",
     "@changesets/cli": "^3.0.3",
     "@commitlint/cli": "^21.2.3",
     "@commitlint/config-conventional": "^21.2.3",

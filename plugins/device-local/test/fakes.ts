@@ -1,15 +1,13 @@
 import type {
   DeviceStream,
   DialInChannel,
+  MachineConsent,
+  OperationRules,
   SandboxLimits,
   SandboxOperationScope,
   SandboxPermissionSupport,
 } from "@capybara-hq/plugin-sdk";
-import type {
-  BindInstanceRequest,
-  DeviceOperation,
-  DeviceOwnerCeiling,
-} from "@capybara-hq/plugin-sdk/device-protocol";
+import type { BindInstanceRequest, DeviceOperation } from "@capybara-hq/plugin-sdk/device-protocol";
 import {
   type Binding,
   type Connection,
@@ -20,7 +18,7 @@ import {
 import { storedFeatures } from "../src/pg-rows.js";
 import { ConnectionOrganizationMismatch } from "../src/store.js";
 
-/** What a fake machine answers one request with: the protocol 6 response body, or a throw. */
+/** What a fake machine answers one request with: the protocol 7 response body, or a throw. */
 export type Answer = { ok: true; result: unknown } | { ok: false; error: unknown } | unknown;
 
 /** One request the fake channel relayed: the body, the device and the options it was sent with. */
@@ -150,7 +148,7 @@ export function memoryRows() {
 /** An in-memory {@link DeviceLocalStore} with the conditional writes the real one makes. */
 export function memoryStore() {
   const { api, rows, connections } = memoryRows();
-  return { store: storeOver(api, () => "2026-11-22T00:00:00.000Z"), rows, connections };
+  return { store: storeOver(api), rows, connections };
 }
 
 export const LIMITS: SandboxLimits = {
@@ -161,9 +159,9 @@ export const LIMITS: SandboxLimits = {
 };
 
 export const ROOTS = {
-  workspace: "/home/me/capybara-device/dev-1/workspace",
-  skills: "/home/me/capybara-device/dev-1/skills",
-  tmp: "/home/me/capybara-device/dev-1/tmp",
+  workspace: "/home/me/.capybara/workspace/dev-1",
+  skills: "/home/me/.capybara/devices/dev-1/skills",
+  tmp: "/home/me/.capybara/devices/dev-1/tmp",
 };
 
 export const SUPPORT: SandboxPermissionSupport = {
@@ -175,14 +173,21 @@ export const SUPPORT: SandboxPermissionSupport = {
   background: true,
 };
 
-export const OWNER_CEILING: DeviceOwnerCeiling = {
-  version: 3,
-  sequence: 1,
-  revision: "owner-1",
-  outsideSandbox: false,
-  network: "open",
-  allowedDomains: [],
-  projectReach: "workspace",
+/** The owner's consent as a machine reports it in its hello (overrides replace top-level fields). */
+export const consentOf = (over: Partial<MachineConsent> = {}): MachineConsent => ({
+  epoch: "epoch-1",
+  revision: 1,
+  outsideSandbox: "on",
+  hostServices: "off",
+  services: [],
+  ...over,
+});
+
+/** The rules the kernel sends with an operation on a device with an owner. */
+export const RULES: OperationRules = {
+  writeRoots: [ROOTS.workspace, ROOTS.tmp],
+  privateHosts: ["db.corp:5432"],
+  publicNetwork: "open",
 };
 
 /** A scope as the kernel admits it (overrides replace top-level fields). */
@@ -200,10 +205,9 @@ export function scopeOf(
     profile: "approve-for-me",
     actor: { accountId: "owner", conversationId: "root", runId: "run" },
     tag: "operation",
-    filesystem: { kind: "scoped", projectRoot: ROOTS.workspace, writeRoots: [ROOTS.workspace] },
-    network: { kind: "allowlist", hosts: ["example.com"] },
+    rules: RULES,
     ...overrides,
-  };
+  } as SandboxOperationScope;
 }
 
 const HASH = (c: string) => c.repeat(64);
@@ -257,7 +261,6 @@ export function fakeBinder(deviceId = "dev-1") {
           bindingId: r.bindingId,
           runtimeIdentity: { ...machine.runtime, instanceGeneration: r.instanceGeneration },
           permissionSupport: SUPPORT,
-          ownerCeiling: OWNER_CEILING,
         },
       };
     },

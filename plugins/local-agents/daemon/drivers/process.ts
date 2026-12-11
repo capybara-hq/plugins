@@ -188,14 +188,21 @@ function recordedIn(table: ProcessTable, child: ChildProcessWithoutNullStreams):
   return out;
 }
 
-/** Test seams: the record of a process, and a recording pass. */
+/**
+ * Test seams: the record of a process, and a recording pass. `recordNow` runs a pass whose
+ * listing is taken after the call: a pass already in flight (the tracker's) has a listing from
+ * before it, which would not show what the caller just changed.
+ */
 export const processRecordForTests = {
   recorded: (child: ChildProcessWithoutNullStreams): Proven =>
     new Map(descendants.get(child) ?? []),
   record: (child: ChildProcessWithoutNullStreams, pid: number, start: string): void => {
     descendants.get(child)?.set(pid, start);
   },
-  recordNow: (): Promise<void> => recordTrees(),
+  recordNow: async (): Promise<void> => {
+    await recording;
+    await recordTrees();
+  },
   startOf: async (pid: number): Promise<string | undefined> =>
     (await processTable()).get(pid)?.start,
   exitHook: (): void => killRecordedSync(),

@@ -53,7 +53,7 @@ describe("device-e2b manifest", () => {
     expect(plugin.permissions).toEqual({
       net: { privateEndpoints: [expect.objectContaining({ alias: "e2b" })] },
     });
-    expect(plugin.sdk).toBe("^0.1.0-rc.106");
+    expect(plugin.sdk).toBe("^0.1.0-rc.116");
   });
 
   it("declares networkAllowlist (also without domainAllowlist) and ships the device-connection guide", () => {

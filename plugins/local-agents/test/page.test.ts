@@ -5,9 +5,10 @@ import {
   type UiOrgActionArgs,
   type UiOrgQueryArgs,
 } from "@capybara-hq/plugin-sdk";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentDetection, AgentKind, UsageReport } from "../daemon/protocol.js";
-import { allowCommand, createPage, registerPage } from "../src/page.js";
+import { CALL_BUDGET_MS, START_BUDGET_MS } from "../src/device-link.js";
+import { createPage, registerPage, START_WAIT_MS } from "../src/page.js";
 import type { DevicesResult, UsageResult } from "../src/page-types.js";
 import {
   BOX,
@@ -34,9 +35,11 @@ beforeEach(() => {
   store.clock = () => now;
   c = fakeCtx();
   waitMs = undefined;
+  startWaitMs = undefined;
 });
 
 let waitMs: number | undefined;
+let startWaitMs: number | undefined;
 const page = () =>
   createPage({
     store,
@@ -45,6 +48,7 @@ const page = () =>
     log: c.log,
     now: () => new Date(now),
     ...(waitMs !== undefined && { backgroundWaitMs: waitMs }),
+    ...(startWaitMs !== undefined && { startWaitMs }),
   });
 
 const base = (accountId = ME) => ({
@@ -142,20 +146,18 @@ describe("devices", () => {
     expect(agy?.status).toBe("pending");
   });
 
-  it("shows the allow command on a consent-missing device and turns ready once allowed", async () => {
+  it("pending shows the dialog step and turns ready once allowed", async () => {
     await store.addAgent(OWNER, MAC, "claude");
     await saveDetect([detection("claude")]);
     now += 2 * 60_000;
     c.failEnsure(new DeviceAccessError("host_consent_missing", "allow it"));
     const blocked = (await devices()).devices[0];
-    // the command names the device's connection: a machine with several needs it
-    expect(blocked?.step?.command).toBe(
-      "capybara-device services allow local-agents.agents -c dev-mac",
-    );
-    expect(blocked?.agents[0]).toMatchObject({
-      status: "pending",
-      step: { command: allowCommand(MAC) },
-    });
+    expect(blocked?.step?.text.en).toContain("Allow local agents in the dialog on this computer");
+    expect(blocked?.step?.text.en).toContain("capybara-device prompts list");
+    expect(blocked?.step?.text.zh).toContain("capybara-device prompts list");
+    expect(blocked?.step?.command).toBeUndefined();
+    expect(blocked?.agents[0]).toMatchObject({ status: "pending" });
+    expect(blocked?.agents[0]?.step?.text.en).toContain("in the dialog");
     c.failEnsure(undefined);
     now += 31_000;
     const ok = (await devices()).devices[0];
@@ -163,12 +165,13 @@ describe("devices", () => {
     expect(ok?.agents[0]?.status).toBe("ready");
   });
 
-  it("shows an outside-sandbox ceiling as the step", async () => {
+  it("never shows services enable as the step", async () => {
     await store.addAgent(OWNER, MAC, "claude");
     await saveDetect([detection("claude")]);
-    (c.devices[0] as PersonalDeviceView).outsideSandbox = false;
+    (c.devices[0] as PersonalDeviceView).hostServices = "never";
     const d = (await devices()).devices[0];
-    expect(d?.step?.text.en).toContain("outside the sandbox");
+    expect(d?.step?.text.en).toContain("capybara-device services enable");
+    expect(d?.step?.text.zh).toContain("capybara-device services enable");
     expect(d?.step?.command).toBeUndefined();
     expect(d?.agents[0]?.status).toBe("pending");
   });
@@ -214,7 +217,7 @@ describe("devices", () => {
     started();
   });
 
-  it("names the right step for each refusal: consent, gate, an old capybara-device, or its own message", async () => {
+  it("names the right step for each refusal: consent, an old capybara-device, or its own message", async () => {
     await store.addAgent(OWNER, MAC, "claude");
     const stepFor = async (code: string, message: string) => {
       await store.saveBlocked(OWNER, MAC, null);
@@ -222,14 +225,56 @@ describe("devices", () => {
       c.failEnsure(new DeviceAccessError(code as never, message));
       return (await devices()).devices[0]?.step;
     };
-    expect((await stepFor("host_consent_missing", "allow it"))?.command).toBe(allowCommand(MAC));
-    expect((await stepFor("host_gate_closed", "gate"))?.text.en).toContain("outside the sandbox");
+    expect((await stepFor("host_consent_missing", "allow it"))?.text.en).toContain("prompts list");
+    (c.devices[0] as PersonalDeviceView).hostServices = "never";
+    expect((await stepFor("host_consent_missing", "never"))?.text.en).toContain("services enable");
+    for (const state of ["off", "on"] as const) {
+      (c.devices[0] as PersonalDeviceView).hostServices = state;
+      expect((await stepFor("host_consent_missing", state))?.text.en).toContain("prompts list");
+    }
     const old = await stepFor("capability_missing", "update capybara-device");
     expect(old?.text.en).toContain("capybara-device 0.1.0-rc.57 or later on macOS");
-    expect(old?.text.en).not.toContain("outside the sandbox");
+    expect(old?.text.en).not.toContain("prompts list");
     expect((await stepFor("no_device", "The device is gone."))?.text.en).toBe(
       "The device is gone.",
     );
+  });
+
+  describe("the machine's reason for a consent refusal", () => {
+    const stepWith = async (details: { reason: string; prompt?: string }) => {
+      await store.addAgent(OWNER, MAC, "claude");
+      await store.saveBlocked(OWNER, MAC, null);
+      store.claims.clear();
+      c.failEnsure(
+        new DeviceAccessError("host_consent_missing", "refused", {
+          details: details as never,
+        }),
+      );
+      return (await devices()).devices[0]?.step;
+    };
+
+    it("never shows services enable, whatever the device last reported", async () => {
+      (c.devices[0] as PersonalDeviceView).hostServices = "on";
+      expect((await stepWith({ reason: "never" }))?.text.en).toContain("services enable");
+    });
+
+    it("a queued question shows the dialog step with the command that answers it", async () => {
+      const step = await stepWith({ reason: "not-now", prompt: "0a1b2c3d" });
+      expect(step?.text.en).toContain("in the dialog");
+      expect(step?.command).toBe("capybara-device prompts allow 0a1b2c3d");
+    });
+
+    it("keeps no question id that is not a plain token", async () => {
+      for (const prompt of ["x; rm -rf ~", "abc_DEF", "0A1B2C3D"]) {
+        const step = await stepWith({ reason: "not-now", prompt });
+        expect(step?.command, prompt).toBeUndefined();
+      }
+    });
+
+    it("timeout, declined and the other reasons show the dialog step", async () => {
+      for (const reason of ["timeout", "declined", "changed", "revoked", "full", "rate_limited"])
+        expect((await stepWith({ reason }))?.text.en).toContain("in the dialog");
+    });
   });
 
   it("lists nothing for a person with no devices", async () => {
@@ -311,20 +356,142 @@ describe("add", () => {
     expect(c.requests).toEqual([]);
   });
 
-  it("adds as pending when consent is missing, and the page shows the allow command", async () => {
+  it("adds as pending when consent is missing, and the page shows the dialog step", async () => {
     c.failEnsure(new DeviceAccessError("host_consent_missing", "allow it"));
     expect(await add("claude")).toEqual({ invalidate: ["devices", "usage"] });
     expect((await store.addedAgents(OWNER)).map((a) => a.kind)).toEqual(["claude"]);
     const d = (await devices()).devices[0];
-    expect(d?.step?.command).toBe(allowCommand(MAC));
+    expect(d?.step?.text.en).toContain("in the dialog");
     expect(d?.agents[0]?.status).toBe("pending");
   });
 
-  it("adds as pending under an outside-sandbox ceiling without asking the device", async () => {
-    (c.devices[0] as PersonalDeviceView).outsideSandbox = false;
+  it("adds as pending under a never answer without asking the device", async () => {
+    (c.devices[0] as PersonalDeviceView).hostServices = "never";
     expect(await add("claude")).toEqual({ invalidate: ["devices", "usage"] });
     expect(c.ensured).toEqual([]);
     expect((await devices()).devices[0]?.agents[0]?.status).toBe("pending");
+  });
+
+  it("asks the device when it has not reported its consent yet (hostServices null)", async () => {
+    expect((c.devices[0] as PersonalDeviceView).hostServices).toBeNull();
+    daemon([detection("claude")]);
+    expect(await add("claude")).toEqual({ invalidate: ["devices", "usage"] });
+    expect(c.ensured.length).toBe(1);
+    expect((await devices()).devices[0]?.step).toBeUndefined();
+  });
+
+  describe("a start that waits for the owner's dialog", () => {
+    let release: () => void = () => undefined;
+    const hold = () =>
+      c.holdEnsure(
+        new Promise<void>((r) => {
+          release = r;
+        }),
+      );
+    beforeEach(() => {
+      startWaitMs = 20;
+      hold();
+    });
+
+    it("answers within the short wait while the ensure is still pending", async () => {
+      const r = await add("claude");
+      expect(toastText(r)?.en).toBe("Starting; confirm on this computer.");
+      expect(toastText(r)?.zh).not.toContain("agent");
+      expect((r as { invalidate?: string[] }).invalidate).toEqual(["devices", "usage"]);
+      // added as pending, and the page reads again while the start is in flight
+      expect((await store.addedAgents(OWNER)).map((x) => x.kind)).toEqual(["claude"]);
+      expect((await devices()).refreshing).toBe(true);
+      release();
+      await vi.waitFor(async () =>
+        expect(await store.claimedWithin(OWNER, [MAC], "starting", 120_000)).toEqual([]),
+      );
+    });
+
+    it("saves a later refusal as blocked and stops polling", async () => {
+      await add("claude");
+      c.failEnsure(new DeviceAccessError("host_consent_missing", "denied"));
+      release();
+      await vi.waitFor(async () =>
+        expect((await store.deviceStates(OWNER, [MAC]))[0]?.blocked?.code).toBe(
+          "host_consent_missing",
+        ),
+      );
+      await vi.waitFor(async () =>
+        expect(await store.claimedWithin(OWNER, [MAC], "starting", 120_000)).toEqual([]),
+      );
+    });
+
+    it("clears a stored block when the start later succeeds", async () => {
+      await store.saveBlocked(OWNER, MAC, { code: "host_consent_missing", message: "old" });
+      await add("claude");
+      release();
+      await vi.waitFor(async () =>
+        expect((await store.deviceStates(OWNER, [MAC]))[0]?.blocked).toBeNull(),
+      );
+    });
+
+    it("never uses the person handle after the action returned", async () => {
+      daemon([detection("claude")]);
+      await add("claude");
+      const calls = () => c.ensured.length + c.requests.length;
+      const before = calls();
+      expect(c.ensured[0]?.person).toBeDefined();
+      release();
+      await vi.waitFor(async () =>
+        expect(await store.claimedWithin(OWNER, [MAC], "starting", 120_000)).toEqual([]),
+      );
+      expect(calls()).toBe(before);
+    });
+
+    it("a passive read during a start does not ensure again and says it is starting", async () => {
+      await add("claude");
+      const ensured = c.ensured.length;
+      c.requests.length = 0;
+      const r = await devices();
+      expect(r.refreshing).toBe(true);
+      expect(r.devices[0]?.starting).toBe(true);
+      expect(c.ensured.length).toBe(ensured);
+      expect(c.requests).toEqual([]);
+      release();
+      await vi.waitFor(async () => expect((await devices()).devices[0]?.starting).toBeUndefined());
+    });
+
+    it("two concurrent starts make exactly one ensure, and only the holder releases", async () => {
+      const [x, y] = await Promise.all([add("claude"), act("refreshUsage", { deviceId: MAC })]);
+      expect(toastText(x)?.en).toBe("Starting; confirm on this computer.");
+      expect(toastText(y)?.en).toBe("Starting; confirm on this computer.");
+      expect(c.ensured.length).toBe(1);
+      // the claim is still held by the first start
+      expect(await store.claimedWithin(OWNER, [MAC], "starting", 120_000)).toEqual([MAC]);
+      release();
+      await vi.waitFor(async () =>
+        expect(await store.claimedWithin(OWNER, [MAC], "starting", 120_000)).toEqual([]),
+      );
+    });
+
+    it("logs a late failure that is no refusal", async () => {
+      await add("claude");
+      c.failEnsure(new Error("socket hang up"));
+      release();
+      await vi.waitFor(() =>
+        expect(
+          c.logs.some((l) => l.level === "warn" && l.msg.includes("after the action ended")),
+        ).toBe(true),
+      );
+    });
+
+    it("answers a refresh button the same way", async () => {
+      const r = await act("refreshUsage", { deviceId: MAC });
+      expect(toastText(r)?.en).toBe("Starting; confirm on this computer.");
+      release();
+    });
+  });
+
+  it("budgets: the short wait is below the page action limit, starts get the dialog's time", () => {
+    expect(START_WAIT_MS).toBeLessThan(5_000);
+    expect(START_BUDGET_MS).toBeGreaterThanOrEqual(110_000);
+    expect(START_BUDGET_MS).toBeLessThan(120_000);
+    expect(CALL_BUDGET_MS).toBeLessThan(60_000);
   });
 
   it("answers a device that cannot be reached with a retry hint, not a pending add", async () => {
@@ -479,7 +646,6 @@ describe("usage", () => {
       name: "Box",
       online: false,
       hostServices: null,
-      outsideSandbox: true,
     });
     daemon([detection("codex")], { codex: report });
     await act("refreshUsage");

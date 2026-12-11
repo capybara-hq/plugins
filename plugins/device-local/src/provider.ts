@@ -9,8 +9,6 @@ import {
   type ExtensionContext,
   type FileSystemHandle,
   isDeviceOfflineError,
-  type NetworkBlockedHost,
-  type ProjectReachAuthority,
   parseSandboxBrowseScope,
   parseSandboxOperationScope,
   parseSandboxPreparationScope,
@@ -26,21 +24,21 @@ import {
   type SandboxPreparation,
   type SandboxPreparationScope,
   type SandboxRoots,
+  SandboxScopeValidationError,
   StaleFenceError,
   ToolError,
-  validateAllowHost,
 } from "@capybara-hq/plugin-sdk";
 import type { BackgroundReadOutputResult } from "@capybara-hq/plugin-sdk/device-protocol";
 import { createInstanceBindings } from "./bindings.js";
 import {
   EXEC_DEADLINE_MARGIN_MS,
+  HOST_SERVICE_ENSURE_DEADLINE_MS,
   machineCall,
   OP_DEADLINE_MS,
   SERVICE_OP_DEADLINE_MS,
   ServiceOpRefusedError,
   serviceCall,
 } from "./frames.js";
-import { assertReachAvailable, createProjectReachGate } from "./project-reach.js";
 import type { DeviceLocalStore } from "./store.js";
 
 export { EXEC_DEADLINE_MARGIN_MS, OP_DEADLINE_MS } from "./frames.js";
@@ -114,7 +112,7 @@ const sameRoots = (a: SandboxRoots, b: SandboxRoots): boolean =>
 const bytesOf = (b64: string): Uint8Array => new Uint8Array(Buffer.from(b64, "base64"));
 const b64Of = (data: Uint8Array): string => Buffer.from(data).toString("base64");
 
-/** A raw method: a protocol 6 machine runs work only under an admitted operation scope. */
+/** A raw method: a protocol 7 machine runs work only under an admitted operation scope. */
 const refuseRaw =
   (method: string) =>
   async (..._args: unknown[]): Promise<never> => {
@@ -123,44 +121,27 @@ const refuseRaw =
     );
   };
 
-const normalizeHost = (host: string): string => {
-  const h = host.toLowerCase();
-  return h.endsWith(".") ? h.slice(0, -1) : h;
-};
-
 /**
- * The provider's own layer over a machine's network report: a host the machine calls `device`
- * that is no valid host name, or a wildcard, becomes `address` (nobody can allow it from a
- * refusal). Every other report is kept as the machine gave it: whether a `device` host can be
- * granted for a call, and by whom, is the kernel's network-ask planning (it checks the per-call
- * ceiling itself), so a grantable host is never turned into an admin-only one here.
+ * The scope of a device with an owner: it must carry the operation's rules, with write roots (never
+ * the whole instance) and the public network open. Anything else is the kernel's scope error
+ * (`SandboxScopeValidationError`), refused before a request is built or sent; the protocol 7
+ * request parser would refuse it as a bare protocol error.
  */
-export function relayer(blocked: NetworkBlockedHost[]): NetworkBlockedHost[] {
-  return blocked.map((b) => {
-    if (b.layer !== "device") return b;
-    const h = normalizeHost(b.host);
-    return validateAllowHost(h).length > 0 || h.startsWith("*.") ? { ...b, layer: "address" } : b;
-  });
-}
-
-/**
- * The limits a command carries to the machine: the instance's resources, and as the outer network
- * the network the kernel admitted for this operation (its scope: the device sandbox network within
- * the org's ceiling, plus the hosts it granted for the call). The machine intersects it with its
- * owner's ceiling; the kernel's generic wire has no separate grants field, so admitted hosts travel
- * here. An escalated call (`environment`) runs outside the sandbox: its network is the instance's.
- */
-export function commandLimits(h: LocalDeviceHandle, scope: SandboxOperationScope): SandboxLimits {
-  const { cpu, memoryMb, diskMb } = h.limits;
-  const network: SandboxLimits["network"] =
-    scope.network.kind === "open-public"
-      ? { kind: "open-public", hosts: [] }
-      : scope.network.kind === "allowlist"
-        ? { kind: "allowlist", hosts: [...scope.network.hosts] }
-        : scope.network.kind === "none"
-          ? { kind: "allowlist", hosts: [] }
-          : { kind: h.limits.network.kind, hosts: [...h.limits.network.hosts] };
-  return { cpu, memoryMb, diskMb, network };
+function requireOwnerRules(scope: SandboxOperationScope): SandboxOperationScope {
+  const { rules } = scope;
+  if (rules === undefined)
+    throw new SandboxScopeValidationError(
+      "A connected machine takes the operation's rules (scope.rules), not a filesystem and network scope",
+    );
+  if (rules.writeRoots === "instance")
+    throw new SandboxScopeValidationError(
+      "A connected machine takes write roots in the operation's rules, never the whole instance",
+    );
+  if (rules.publicNetwork !== "open")
+    throw new SandboxScopeValidationError(
+      "A connected machine keeps the public network open; its rules cannot carry an allowlist",
+    );
+  return scope;
 }
 
 /** An absolute path the machine reported: a string starting with `/`, without NUL. */
@@ -212,10 +193,13 @@ export type DeviceLocalLifecycle = Omit<DeviceProvider, "report" | "permissionSu
 
 /**
  * `device-provider@1` for devices served by a machine connected with `capybara-device`: every
- * operation runs on the device's machine through `ctx.dialIn` (protocol 6). The file system is the
- * machine's device directory, which belongs to the machine's owner: `createFileSystem` touches
- * nothing and `destroyFileSystem` only forgets the device's rows (deleting the device revokes the
- * machine's credential in the kernel; the files stay on the machine).
+ * operation runs on the device's machine through `ctx.dialIn` (protocol 7), with the operation's
+ * rules (`scope.rules`) passed to the machine as the kernel sent them. The file system is the
+ * device's directories on the machine, which belong to the machine's owner: `createFileSystem`
+ * touches nothing and `destroyFileSystem` only forgets the device's rows. Deleting the device
+ * revokes the machine's credential in the kernel; the machine then deletes only its credential
+ * file, and the workspace (`~/.capybara/workspace/<device id>`) and internal directory
+ * (`~/.capybara/devices/<device id>`) stay for the owner to delete.
  *
  * Every instance generation is bound before use ({@link createInstanceBindings}): `create` binds a
  * new one, `resume` re-verifies the bound one. `suspend` and `destroy` end the generation's tracked
@@ -230,36 +214,36 @@ export function createDeviceLocalProvider(
 ): DeviceLocalLifecycle {
   const call = machineCall(ctx.dialIn);
   const bindings = createInstanceBindings(call, store, opts.now);
-  const admit = createProjectReachGate(store, ctx);
-  const scopedCall = (
+  /**
+   * Before a call on an existing instance reaches the machine: the handle is this provider's and
+   * the device has a bound generation that is the handle's (`SandboxGoneError` otherwise: the
+   * kernel recreates the instance). Nothing is sent. Only stops (`stopService`,
+   * `background.stop`) skip it, so ending work never waits for a binding.
+   */
+  const checkAdmission = async (h: SandboxHandle): Promise<LocalDeviceHandle> => {
+    const l = requireLocal(h);
+    const binding = await store.binding(l.id);
+    if (!binding)
+      throw new SandboxGoneError("The device's machine holds no instance generation for it");
+    if (binding.generation !== l.generation)
+      throw new SandboxGoneError("The device's machine no longer holds this instance generation");
+    return l;
+  };
+  /** One operation under its admitted scope, sent to the machine unchanged (its rules too). */
+  const scopedCall = async (
     h: LocalDeviceHandle,
     op: Parameters<typeof call>[1],
-    scope: { projectReach?: ProjectReachAuthority },
+    scope: SandboxOperationScope | SandboxBrowseScope | SandboxPreparationScope,
     args: Record<string, unknown>,
     opts: Parameters<typeof call>[3],
   ) => {
-    const { projectReach: requestedReach, ...scoped } = scope;
-    return admit(
-      h,
-      requestedReach,
-      (projectReach, reachReply) =>
-        call(
-          h.id,
-          op,
-          { ...args, scope: { ...scoped, ...(projectReach && { projectReach }) } },
-          { ...opts, reachReply },
-        ),
-      opts.deadlineMs,
-    );
-  };
-  const checkAdmission = (h: SandboxHandle) => {
-    const l = requireLocal(h);
-    return admit(l, undefined, async () => l);
+    await checkAdmission(h);
+    return await call(h.id, op, { ...args, scope }, opts);
   };
 
   /**
    * The machine's `create`: it drops the bound generation's tracked background work (exact stops
-   * by reference, files kept) and answers the device directory's roots. The only protocol 6
+   * by reference, files kept) and answers the device directory's roots. The only protocol 7
    * operation that ends a generation's work without stopping the program.
    */
   const machineCreate = async (
@@ -318,7 +302,6 @@ export function createDeviceLocalProvider(
       throw new SandboxGoneError(
         "The machine restarted without this instance's binding (for example after an upgrade)",
       );
-    assertReachAvailable(b);
     // the limits in force: the binding's, which `update` replaces
     return b.limits ? { ...l, limits: b.limits } : l;
   };
@@ -392,18 +375,15 @@ export function createDeviceLocalProvider(
 
   const background: SandboxBackground = {
     start: async (h, input, args) => {
-      const scope = parseSandboxOperationScope(input);
+      const scope = requireOwnerRules(parseSandboxOperationScope(input));
       const l = await assertLive(h);
       // the machine knows its bound generation: the kernel's generation never goes on the wire
       const { signal, instanceGeneration: _generation, ...rest } = args;
       signal.throwIfAborted();
-      return (await scopedCall(
-        l,
-        "backgroundStart",
-        scope,
-        { ...rest, limits: commandLimits(l, scope) },
-        { deadlineMs: args.timeoutMs + EXEC_DEADLINE_MARGIN_MS, signal },
-      )) as Awaited<ReturnType<SandboxBackground["start"]>>;
+      return (await scopedCall(l, "backgroundStart", scope, rest, {
+        deadlineMs: args.timeoutMs + EXEC_DEADLINE_MARGIN_MS,
+        signal,
+      })) as Awaited<ReturnType<SandboxBackground["start"]>>;
     },
     status: async (h, ref, signal) => {
       await checkAdmission(h);
@@ -459,25 +439,20 @@ export function createDeviceLocalProvider(
     sessionIsolation: false,
 
     operation: async (h, input, signal) => {
-      const scope = parseSandboxOperationScope(input);
+      const scope = requireOwnerRules(parseSandboxOperationScope(input));
       const l = await assertLive(h);
       const methods = native(l, scope, "", signal);
       return {
         ...methods,
         exec: async (args) => {
           const { signal: callSignal, ...rest } = args;
-          const limits = commandLimits(l, scope);
           const combined = AbortSignal.any([signal, callSignal]);
           combined.throwIfAborted();
-          const result = (await scopedCall(
-            l,
-            "exec",
-            scope,
-            { ...rest, limits },
-            { deadlineMs: args.timeoutMs + EXEC_DEADLINE_MARGIN_MS, signal: combined },
-          )) as ExecResult;
-          if (result.network?.blocked === undefined) return result;
-          return { ...result, network: { blocked: relayer(result.network.blocked) } };
+          // the machine's private-network report (`asks`, `privateAccess`) passes on as parsed
+          return (await scopedCall(l, "exec", scope, rest, {
+            deadlineMs: args.timeoutMs + EXEC_DEADLINE_MARGIN_MS,
+            signal: combined,
+          })) as ExecResult;
         },
       };
     },
@@ -542,13 +517,12 @@ export function createDeviceLocalProvider(
 
     /**
      * Applies new limits to the running generation without recreating it, a store write only:
-     * every command already carries its operation's network, and the next `ensureService` sends
-     * the stored network, on which the machine restarts a running service started with another.
-     * A network widening (every enforced host still allowed) is stored with the new resources
-     * (sent with the commands from then on) and `updated`; a narrowing or a call without a fence
-     * (an older kernel) answers `recreate`, since a running service or escalated command could
-     * still reach a removed host. A token lower
-     * than the stored one is refused with `StaleFenceError`, checked and stored in one step.
+     * every command carries its operation's rules instead, and the next `ensureService` sends the
+     * stored network, on which the machine restarts a running service started with another. A
+     * network widening (every enforced host still allowed) is stored with the new resources and
+     * `updated`; a narrowing or a call without a fence answers `recreate`, since a running
+     * service could still reach a removed host. A token lower than the stored one is refused with
+     * `StaleFenceError`, checked and stored in one step.
      */
     async update(h, limits, signal, fence) {
       signal.throwIfAborted();
@@ -565,7 +539,7 @@ export function createDeviceLocalProvider(
      * was offline then), then re-verifies the generation's binding. `gone` (the kernel recreates the
      * instance) when the handle is not this provider's, the machine's hello did not attest the
      * generation (unattested: answered at once, with no round trip), the device directory's roots
-     * changed (a new login into another directory or mode), or the generation can never be bound
+     * changed (a new login into another directory), or the generation can never be bound
      * again.
      */
     async resume(h, signal) {
@@ -604,7 +578,7 @@ export function createDeviceLocalProvider(
       signal.throwIfAborted();
     },
 
-    /** A protocol 6 machine has no broad kill: the kernel revokes exact operations instead. */
+    /** A protocol 7 machine has no broad kill: the kernel revokes exact operations instead. */
     async killAll(_h, signal) {
       signal.throwIfAborted();
     },
@@ -620,10 +594,11 @@ export function createDeviceLocalProvider(
      * `ifRunning` starts nothing: a stopped service answers `stopped`.
      *
      * A host spec (`spec.host`) goes only to a machine that announced `hostServices` (else
-     * `DeviceAccessError` `capability_missing`, nothing sent), with
-     * `host: true` on the body, no `env` and no project reach: the kernel's host gate decided
-     * before the call, and the machine starts it only on files its owner allowed (else
-     * `consent_needed`, a `DeviceAccessError` `host_consent_missing`).
+     * `DeviceAccessError` `capability_missing`, nothing sent), with `host: true` on the body and
+     * no `env`: the kernel's host gate decided before the call, and the machine starts it only on
+     * files its owner allowed (else `consent_needed`, a `DeviceAccessError`
+     * `host_consent_missing` naming what the owner does on the computer). Loopback ports the
+     * kernel names are never sent: a device with an owner reaches localhost without grants.
      */
     async ensureService(h, spec, signal, o) {
       const l = requireLocal(h);
@@ -635,30 +610,25 @@ export function createDeviceLocalProvider(
         // refusal on as is and drops the placement it wrote for this start
         throw new DeviceAccessError(
           "capability_missing",
-          "This machine's capybara-device does not support host services; host services need capybara-device 0.1.0-rc.56 or later on macOS: update capybara-device on that machine, then retry",
+          "This machine's capybara-device does not offer host services (they need macOS or Linux); update capybara-device on that machine, then retry",
         );
-      // the granted loopback ports, the whole set (empty closes them all), only to a machine that
-      // announced it applies them: an older capybara-device answers `invalid` to the unknown key
-      const loopback = features.includes("loopbackPorts");
-      const network: DeviceServiceNetwork = {
-        kind: inForce.kind,
-        hosts: [...inForce.hosts],
-        ...(loopback && { loopbackPorts: [...(o?.loopbackPorts ?? [])] }),
+      const network: DeviceServiceNetwork = { kind: inForce.kind, hosts: [...inForce.hosts] };
+      const ensure = async (
+        body: Extract<Parameters<typeof serviceCall>[2], { op: "service.ensure" }>,
+      ) => {
+        await checkAdmission(l);
+        return await serviceCall(
+          ctx.dialIn,
+          l.id,
+          body,
+          // a host start may wait for the owner's dialog on the machine
+          {
+            deadlineMs: "host" in body ? HOST_SERVICE_ENSURE_DEADLINE_MS : SERVICE_OP_DEADLINE_MS,
+            signal,
+          },
+          statusOf,
+        );
       };
-      const ensure = (body: Extract<Parameters<typeof serviceCall>[2], { op: "service.ensure" }>) =>
-        admit(
-          l,
-          host ? undefined : o?.projectReach,
-          (projectReach, reachReply) =>
-            serviceCall(
-              ctx.dialIn,
-              l.id,
-              { ...body, ...(projectReach && { projectReach }) },
-              { deadlineMs: SERVICE_OP_DEADLINE_MS, signal, reachReply },
-              statusOf,
-            ),
-          SERVICE_OP_DEADLINE_MS,
-        );
       // ifRunning finds a running service by its name: nothing to start, so no files and no retry.
       if (o?.ifRunning)
         return await ensure({

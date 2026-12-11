@@ -26,13 +26,13 @@ import {
 import { sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { pgRows, revisionOf, storeOver } from "../src/index.js";
-import { createProjectReachGate } from "../src/project-reach.js";
-import { fakeLog, LIMITS, OWNER_CEILING, ROOTS, SUPPORT } from "./fakes.js";
+import { storedConsent } from "../src/pg-rows.js";
+import { consentOf, LIMITS, ROOTS, SUPPORT } from "./fakes.js";
 
 /**
  * device-local in one in-process kernel (api, worker and gateway roles): a fake machine speaking
- * `capybara-device/6` signs in to a device of this provider, says hello and changes its owner
- * ceiling; the kernel stores the provider's report and its revision. Operations against a real
+ * `capybara-device/7` signs in to a device of this provider, says hello and changes its owner's
+ * consent; the kernel stores the provider's report and its revision. Operations against a real
  * capybara-device are the end-to-end test's.
  */
 
@@ -83,8 +83,7 @@ async function sessionCookie(name: string): Promise<string> {
 }
 
 /** An unbound program's hello body (it just signed in: no instance generation yet). */
-const unboundHello = (ownerCeiling = { ...OWNER_CEILING, outsideSandbox: true }) => ({
-  mode: "os",
+const unboundHello = (consent = consentOf()) => ({
   roots: ROOTS,
   sessionIsolation: false,
   features: ["networkReport", "projects"],
@@ -98,7 +97,7 @@ const unboundHello = (ownerCeiling = { ...OWNER_CEILING, outsideSandbox: true })
     background: false,
     unavailableReason: "The instance is not bound yet",
   },
-  ownerCeiling,
+  consent,
   instanceGeneration: null,
 });
 
@@ -129,7 +128,7 @@ describe("device-local in a kernel", () => {
     return { status: r.statusCode, body: (r.json() as { device: DeviceViewJson }).device };
   };
 
-  it("a device signed in with capybara-device/6 reads online and its report revision reaches devices.report_revision", async () => {
+  it("a device signed in with capybara-device/7 reads online and its report revision reaches devices.report_revision", async () => {
     const signedIn = await signInFakeMachine(k, {
       orgId,
       session: cookie,
@@ -158,24 +157,17 @@ describe("device-local in a kernel", () => {
         .executeTakeFirstOrThrow();
       expect(stored.revision).toBe(first.report?.revision);
 
-      // the owner turns running outside the sandbox off on the machine
+      // the owner refuses running outside the sandbox on the machine
       await machine.send({
-        type: "policy",
-        ownerCeiling: {
-          ...OWNER_CEILING,
-          sequence: 2,
-          revision: "owner-2",
-          outsideSandbox: false,
-        },
+        type: "consent",
+        consent: consentOf({ revision: 2, outsideSandbox: "never" }),
       });
       const second = await waitFor(async () => {
         const v = await view(signedIn.deviceId);
         return v.body.report?.revision !== first.report?.revision ? v.body : null;
       });
-      expect(second.report?.description.en).toContain(
-        "the machine's owner keeps every call in the sandbox",
-      );
-      expect(second.report?.description.zh).toContain("本机所有者让每个调用都留在沙箱内");
+      expect(second.report?.description.en).toContain("the owner keeps every call in the sandbox");
+      expect(second.report?.description.zh).toContain("电脑主人让每个调用都留在沙箱内");
 
       // The first hello records the authenticated organization.
       const row = await sql<{ org_id: string | null }>`
@@ -199,7 +191,7 @@ describe("device-local in a kernel", () => {
       url: `ws://127.0.0.1:${k.port}/device/connect`,
       credential: signedIn.credential,
       protocol: DEVICE_DIAL_IN_PROTOCOL,
-      hello: { ...unboundHello(), mode: "vm" },
+      hello: { ...unboundHello(), mode: "os" },
     }).then(
       () => "accepted",
       (e: unknown) => String(e),
@@ -297,11 +289,11 @@ describe("device-local in a kernel", () => {
       const conflict = await signIn("wrong stored organization");
       // An inconsistent fixture row is invisible to the hello's org scope but still owns the key.
       await sql`insert into plugin_device_local.connections
-        (device_id, org_id, machine_id, connection_id, mode, roots, session_isolation, features, permission_support)
-        values (${conflict.deviceId}, ${otherOrg}, 'old-machine', 'old-connection', 'os',
-          ${JSON.stringify(ROOTS)}::jsonb, false, '{}', ${JSON.stringify(SUPPORT)}::jsonb)`.execute(
-        raw,
-      );
+        (device_id, org_id, machine_id, connection_id, roots, session_isolation, features,
+          permission_support, consent)
+        values (${conflict.deviceId}, ${otherOrg}, 'old-machine', 'old-connection',
+          ${JSON.stringify(ROOTS)}::jsonb, false, '{}', ${JSON.stringify(SUPPORT)}::jsonb,
+          ${storedConsent("old-connection", consentOf())}::jsonb)`.execute(raw);
       await expect(connect(conflict.credential)).rejects.toThrow(/local.organization_mismatch/);
       expect(await readAsOrg(orgId, conflict.deviceId)).toEqual([]);
       expect(await readAsOrg(otherOrg, conflict.deviceId)).toEqual([{ org_id: otherOrg }]);
@@ -327,23 +319,21 @@ describe("the PG store (the plugin's migrated schema)", () => {
     previousGeneration,
     status: "awaiting-device" as const,
   });
-  const installed = (generation: string, sequence: number) => ({
+  const installed = (generation: string, support = SUPPORT) => ({
     runtimeIdentity: { ...RUNTIME, instanceGeneration: generation },
-    permissionSupport: SUPPORT,
-    ownerCeiling: { ...OWNER_CEILING, sequence, revision: `owner-${sequence}` },
+    permissionSupport: support,
   });
 
   const seedVia = { machineId: "seed-machine", connectionId: "seed-connection" };
   const seedConnection = (deviceId: string) =>
     sql`INSERT INTO plugin_device_local.connections
-      (device_id, org_id, machine_id, connection_id, mode, roots, session_isolation,
-        features, permission_support)
-      VALUES (${deviceId}, 'org-a', ${seedVia.machineId}, ${seedVia.connectionId}, 'os',
-        ${JSON.stringify(ROOTS)}::jsonb, false, '{}', ${JSON.stringify(SUPPORT)}::jsonb)`.execute(
-      raw,
-    );
+      (device_id, org_id, machine_id, connection_id, roots, session_isolation,
+        features, permission_support, consent)
+      VALUES (${deviceId}, 'org-a', ${seedVia.machineId}, ${seedVia.connectionId},
+        ${JSON.stringify(ROOTS)}::jsonb, false, '{}', ${JSON.stringify(SUPPORT)}::jsonb,
+        ${storedConsent(seedVia.connectionId, consentOf())}::jsonb)`.execute(raw);
 
-  it("keeps the conditional binding writes, the owner report rule and the org binding", async () => {
+  it("keeps the conditional binding writes, the stored consent and the org binding", async () => {
     const store = storeOver(pgRows(() => raw.withSchema("plugin_device_local")));
     expect(await store.binding("pg-dev")).toBeNull();
     await seedConnection("pg-dev");
@@ -356,7 +346,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
     const committed = await store.binding("pg-dev");
     expect(committed?.status).toBe("awaiting-device");
     // an answer for another binding id never installs
-    expect(await store.installBinding("pg-dev", "100", "nope", installed("100", 1), seedVia)).toBe(
+    expect(await store.installBinding("pg-dev", "100", "nope", installed("100"), seedVia)).toBe(
       false,
     );
     expect(
@@ -364,14 +354,14 @@ describe("the PG store (the plugin's migrated schema)", () => {
         "pg-dev",
         "100",
         String(committed?.bindingId),
-        installed("100", 1),
+        installed("100"),
         seedVia,
       ),
     ).toBe(true);
     expect(await store.binding("pg-dev")).toMatchObject({
       generation: "100",
       status: "installed",
-      installed: installed("100", 1),
+      installed: installed("100"),
     });
     expect((await store.binding("pg-dev"))?.unattested).toBeUndefined();
 
@@ -384,18 +374,16 @@ describe("the PG store (the plugin's migrated schema)", () => {
         machineId: "machine-1",
         connectionId: "connection-1",
         machineEpoch: 0,
-        mode: "os",
         roots: ROOTS,
         home: "/home/me",
         sessionIsolation: false,
-        features: ["projects", "loopbackPorts", "hostServices"],
+        features: ["projects", "hostServices"],
         permissionSupport: SUPPORT,
-        ownerReport: {
-          report: { ...OWNER_CEILING, sequence: 2, revision: "owner-2" },
-          observedAt: "2026-11-22T00:00:00.000Z",
-          via: "hello",
-        },
-        sharedProjectRoots: ["/home/me/a", "/home/me/b"],
+        consent: consentOf({
+          revision: 3,
+          hostServices: "on",
+          services: [{ id: "agents.claude", digest: `sha256:${HASH("9")}` }],
+        }),
         instanceGeneration: "100",
         runtimeIdentity: { ...RUNTIME, instanceGeneration: "100" },
       },
@@ -411,33 +399,29 @@ describe("the PG store (the plugin's migrated schema)", () => {
     expect(before.connection).toMatchObject({
       machineId: "machine-1",
       connectionId: "connection-1",
-      mode: "os",
       roots: ROOTS,
       // every known feature survives the round trip (hostServices gates host starts)
-      features: ["projects", "loopbackPorts", "hostServices"],
-      sharedProjectRoots: ["/home/me/a", "/home/me/b"],
+      features: ["projects", "hostServices"],
+      consent: consentOf({
+        revision: 3,
+        hostServices: "on",
+        services: [{ id: "agents.claude", digest: `sha256:${HASH("9")}` }],
+      }),
     });
     // an answer sent through another machine than the recorded one is never installed
     expect(
-      await store.installBinding(
-        "pg-dev",
-        "100",
-        String(committed?.bindingId),
-        installed("100", 1),
-        {
-          machineId: "machine-0",
-          connectionId: "connection-0",
-        },
-      ),
+      await store.installBinding("pg-dev", "100", String(committed?.bindingId), installed("100"), {
+        machineId: "machine-0",
+        connectionId: "connection-0",
+      }),
     ).toBe(false);
     expect((await store.state("pg-dev")).binding?.unattested).toBe(true);
-    // a stale bind answer (sequence 1 < 2) leaves the owner report, and attests the binding again
-    await store.installBinding("pg-dev", "100", String(committed?.bindingId), installed("100", 1), {
+    // a bind answer through the recorded machine attests the binding again
+    await store.installBinding("pg-dev", "100", String(committed?.bindingId), installed("100"), {
       machineId: "machine-1",
       connectionId: "connection-1",
     });
     const after = await store.state("pg-dev");
-    expect(after.connection?.ownerReport?.report.sequence).toBe(2);
     expect(after.binding?.unattested).toBeUndefined();
     expect(revisionOf(after.connection, after.binding)).not.toBe(
       revisionOf(before.connection, before.binding),
@@ -457,147 +441,64 @@ describe("the PG store (the plugin's migrated schema)", () => {
     expect(await store.state("pg-dev")).toEqual({ connection: null, binding: null });
   });
 
-  it("fences admissions in another PG-backed provider and keeps the fence through rebind", async () => {
-    const first = storeOver(pgRows(() => raw.withSchema("plugin_device_local")));
-    const second = storeOver(pgRows(() => raw.withSchema("plugin_device_local")));
-    const row = { ...binding("300", null), deviceId: "pg-reach", instanceId: "pg-reach" };
-    const h = { id: row.deviceId, generation: row.generation };
-    const via = { machineId: "reach-machine", connectionId: "first" };
-    await first.change(h.id, () => ({
-      result: undefined,
+  it("a stored consent that is missing or no longer parses reads as no hello", async () => {
+    const store = storeOver(pgRows(() => raw.withSchema("plugin_device_local")));
+    await seedConnection("pg-consent");
+    expect((await store.state("pg-consent")).connection?.consent).toEqual(consentOf());
+    await sql`UPDATE plugin_device_local.connections
+      SET consent = ${JSON.stringify({
+        connectionId: seedVia.connectionId,
+        consent: { revision: 1, outsideSandbox: "always" },
+      })}::jsonb
+      WHERE device_id = 'pg-consent'`.execute(raw);
+    expect((await store.state("pg-consent")).connection).toBeNull();
+    // a bare consent without its connection reads the same
+    await sql`UPDATE plugin_device_local.connections
+      SET consent = ${JSON.stringify(consentOf())}::jsonb
+      WHERE device_id = 'pg-consent'`.execute(raw);
+    expect((await store.state("pg-consent")).connection).toBeNull();
+    await sql`UPDATE plugin_device_local.connections SET consent = NULL
+      WHERE device_id = 'pg-consent'`.execute(raw);
+    expect((await store.state("pg-consent")).connection).toBeNull();
+    await store.forget("pg-consent");
+  });
+
+  it("a row the previous release rewrote for another connection reads as no hello", async () => {
+    const store = storeOver(pgRows(() => raw.withSchema("plugin_device_local")));
+    await seedConnection("pg-overlap");
+    expect((await store.state("pg-overlap")).connection?.connectionId).toBe(seedVia.connectionId);
+    // an old replica records a protocol 6 hello: it writes its own columns and leaves the consent
+    // the new release stored for the previous connection
+    await sql`UPDATE plugin_device_local.connections
+      SET connection_id = 'old-release-connection', mode = 'os', roots = '{}'::jsonb,
+          permission_support = ${JSON.stringify(SUPPORT)}::jsonb, owner_report = '{}'::jsonb
+      WHERE device_id = 'pg-overlap'`.execute(raw);
+    expect((await store.state("pg-overlap")).connection).toBeNull();
+    expect(await store.connectionOf("pg-overlap", "org-a")).toBeNull();
+    // the next protocol 7 hello writes the consent with its own connection again
+    await store.change("pg-overlap", () => ({
+      result: null,
       connection: {
-        ...via,
-        deviceId: h.id,
+        deviceId: "pg-overlap",
         orgId: "org-a",
+        machineId: "machine-7",
+        connectionId: "connection-7",
         machineEpoch: 1,
-        mode: "os",
         roots: ROOTS,
         home: null,
         sessionIsolation: false,
-        features: ["projectReach"],
+        features: [],
         permissionSupport: SUPPORT,
-        ownerReport: null,
-        sharedProjectRoots: [],
-        instanceGeneration: h.generation,
+        consent: consentOf({ revision: 2 }),
+        instanceGeneration: null,
         runtimeIdentity: null,
       },
     }));
-    await first.commitBinding(row, null);
-    await first.installBinding(h.id, h.generation, row.bindingId, installed(h.generation, 1), via);
-    let now = 1_000;
-    const gate = createProjectReachGate(first, fakeLog(), () => now);
-    const anotherGate = createProjectReachGate(second, fakeLog(), () => now);
-    const paths = { ceiling: "paths", instanceGeneration: h.generation } as const;
-    let startedDone!: () => void;
-    const started = new Promise<void>((resolve) => {
-      startedDone = resolve;
+    expect((await store.state("pg-overlap")).connection).toMatchObject({
+      connectionId: "connection-7",
+      consent: consentOf({ revision: 2 }),
     });
-    let disconnectedDone!: () => void;
-    const disconnected = new Promise<void>((resolve) => {
-      disconnectedDone = resolve;
-    });
-    const abandoned = gate(
-      h,
-      paths,
-      async () => {
-        startedDone();
-        await disconnected;
-        throw new Error("the old holder lost the relay");
-      },
-      10,
-    );
-    const lost = expect(abandoned).rejects.toThrow("old holder lost the relay");
-    let takeoverStartedDone!: () => void;
-    const takeoverStarted = new Promise<void>((resolve) => {
-      takeoverStartedDone = resolve;
-    });
-    let takeoverReplyDone!: () => void;
-    const takeoverReply = new Promise<void>((resolve) => {
-      takeoverReplyDone = resolve;
-    });
-    try {
-      await started;
-      await expect(anotherGate(h, paths, async () => "sent")).rejects.toThrow("still confirming");
-      await expect(anotherGate(h, undefined, async () => "status")).resolves.toBe("status");
-      now = 1_010;
-      const takeover = anotherGate(h, paths, async (authority, reply) => {
-        takeoverStartedDone();
-        await takeoverReply;
-        reply?.(authority);
-        return "verified";
-      });
-      const verified = expect(takeover).resolves.toBe("verified");
-      await takeoverStarted;
-      disconnectedDone();
-      await lost;
-      // A late rejection from the previous holder cannot release the successor's reservation.
-      await expect(gate(h, paths, async () => "sent")).rejects.toThrow("still confirming");
-      takeoverReplyDone();
-      await verified;
-      expect((await first.binding(h.id))?.projectReachChecks).toEqual({ paths: "verified" });
-    } finally {
-      disconnectedDone();
-      takeoverReplyDone();
-    }
-    const authority = { ceiling: "workspace", instanceGeneration: h.generation } as const;
-    let reserved!: () => void;
-    const admitted = new Promise<void>((resolve) => {
-      reserved = resolve;
-    });
-    let sendReply!: () => void;
-    const respond = new Promise<void>((resolve) => {
-      sendReply = resolve;
-    });
-    const relay = gate(h, authority, async (_authority, reply) => {
-      reserved();
-      await respond;
-      reply?.(undefined);
-    });
-    const rejected = expect(relay).rejects.toThrow("did not confirm");
-    try {
-      await admitted;
-      await expect(anotherGate(h, authority, async () => "sent")).rejects.toThrow(
-        "still confirming",
-      );
-    } finally {
-      sendReply();
-    }
-    await rejected;
-    expect(await second.binding(h.id)).toMatchObject({ projectReachProof: "failed" });
-
-    const reconnected = { ...via, connectionId: "second" };
-    await second.change(h.id, ({ connection }) => ({
-      result: undefined,
-      ...(connection && { connection: { ...connection, ...reconnected } }),
-    }));
-    await second.installBinding(
-      h.id,
-      h.generation,
-      row.bindingId,
-      installed(h.generation, 2),
-      reconnected,
-    );
-    await expect(anotherGate(h, undefined, async () => "sent")).rejects.toThrow("did not confirm");
-    // A rolling replica on the old version can advance the binding without knowing the proof
-    // columns. The prior generation's proof must not become evidence for its replacement.
-    const next = { ...row, generation: "301", bindingId: "b-301", previousGeneration: "300" };
-    await sql`UPDATE plugin_device_local.bindings
-      SET generation = ${next.generation}, binding_id = ${next.bindingId},
-          previous_generation = ${next.previousGeneration}, status = 'awaiting-device',
-          runtime_identity = NULL, permission_support = NULL, owner_ceiling = NULL
-      WHERE device_id = ${h.id}`.execute(raw);
-    expect((await second.binding(h.id))?.projectReachProof).toBeUndefined();
-    await second.installBinding(
-      h.id,
-      next.generation,
-      next.bindingId,
-      installed(next.generation, 3),
-      reconnected,
-    );
-    await expect(
-      anotherGate({ ...h, generation: "301" }, undefined, async () => "sent"),
-    ).resolves.toBe("sent");
-    await first.forget(h.id);
+    await store.forget("pg-overlap");
   });
 
   it("stores the generation's limits and fence token, refusing a stale update atomically", async () => {
@@ -673,12 +574,11 @@ it("requires an org on every connection and refuses sibling-org reads and writes
 
     const insert = (db: typeof pool, org: string | null) =>
       sql`INSERT INTO plugin_device_local.connections
-        (device_id, org_id, machine_id, connection_id, mode, roots, session_isolation,
-         features, permission_support)
-        VALUES (${device}, ${org}, 'machine', 'connection', 'os',
-          ${JSON.stringify(ROOTS)}::jsonb, false, '{}', ${JSON.stringify(SUPPORT)}::jsonb)`.execute(
-        db,
-      );
+        (device_id, org_id, machine_id, connection_id, roots, session_isolation,
+         features, permission_support, consent)
+        VALUES (${device}, ${org}, 'machine', 'connection',
+          ${JSON.stringify(ROOTS)}::jsonb, false, '{}', ${JSON.stringify(SUPPORT)}::jsonb,
+          ${storedConsent("connection", consentOf())}::jsonb)`.execute(db);
 
     await expect(inScope("platform", "", (db) => insert(db, null))).rejects.toMatchObject({
       code: "23502",
@@ -745,7 +645,6 @@ it("requires an org on every connection and refuses sibling-org reads and writes
               instanceGeneration: "gen",
             },
             permissionSupport: SUPPORT,
-            ownerCeiling: OWNER_CEILING,
           },
           { machineId: "machine", connectionId: "connection" },
         ),
