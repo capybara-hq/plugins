@@ -100,6 +100,8 @@ export interface Store {
    * true when this call holds it.
    */
   claimRefresh(o: Owner, deviceId: string, what: string, guardMs: number): Promise<boolean>;
+  /** The devices among `deviceIds` whose claim `what` is younger than `withinMs`. */
+  claimedWithin(o: Owner, deviceIds: string[], what: string, withinMs: number): Promise<string[]>;
   /** Gives a claim up (the refresh it guarded did not happen), so the next read may ask again. */
   releaseClaim(o: Owner, deviceId: string, what: string): Promise<void>;
   saveDetect(o: Owner, deviceId: string, detect: AgentDetection[], freshMs: number): Promise<void>;
@@ -293,6 +295,20 @@ export function pgStore(getDb: () => Kysely<any>): Store {
         .returning("what")
         .execute();
       return r.length > 0;
+    },
+
+    async claimedWithin(o, deviceIds, what, withinMs) {
+      if (deviceIds.length === 0) return [];
+      const rows = await getDb()
+        .selectFrom("refresh_claims")
+        .select("device_id")
+        .where("org_id", "=", o.orgId)
+        .where("account_id", "=", o.accountId)
+        .where("device_id", "in", deviceIds)
+        .where("what", "=", what)
+        .where("claimed_at", ">", sql<Date>`now() - make_interval(secs => ${withinMs / 1000})`)
+        .execute();
+      return rows.map((r) => r.device_id);
     },
 
     async releaseClaim(o, deviceId, what) {
