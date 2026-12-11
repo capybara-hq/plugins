@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "name": "device-local",
   "displayName": {
-    "zh": "本机",
-    "en": "This machine"
+    "zh": "capybara-device",
+    "en": "capybara-device"
   },
   "version": "0.1.0-rc.26",
   "publisher": "Capybara",

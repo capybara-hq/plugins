@@ -1,4 +1,4 @@
-# Connect this machine
+# Connect a computer with capybara-device
 
 A device on your own computer: the computer connects to the platform with the `capybara-device`
 program and serves the device, and you decide on the computer what it may do. Run these steps in a terminal on the
@@ -17,7 +17,7 @@ capybara-device login --url {{publicUrl}}
 ```
 
 The command opens a page in your browser (with `--no-browser` it prints the address and a code to
-enter on any signed-in browser). There, pick the organization, choose **This machine** and a new
+enter on any signed-in browser). There, pick the organization, choose **capybara-device** and a new
 device, or one of your connected devices to move it to this computer. Signing in again from
 another computer into the same device replaces the first one.
 
@@ -59,5 +59,5 @@ computer.
 
 ## Devices from before this provider
 
-Local devices created before this provider stay bound to the old built-in `@local` provider and are
+Devices created before this provider stay bound to the old built-in `@local` provider and are
 unavailable. Delete such a device and connect the computer again with the steps above.

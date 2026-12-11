@@ -119,9 +119,9 @@ The member guide `guides/connect.md` (place `device-connection`): `npm install -
 (it also starts the service; or `capybara-device start -c <device id>` in the foreground). Dial-in limits are the kernel's
 `CAPYBARA_DEVICES__DIAL_IN__*` settings.
 
-## Existing local devices
+## Devices from before this plugin
 
-Local devices made before this plugin stay bound to the kernel's old `@local` provider and read as
+Devices made before this plugin stay bound to the kernel's old `@local` provider and read as
 unavailable. Their owners delete them and connect the computer again with `capybara-device login`,
 choosing this provider.
 
