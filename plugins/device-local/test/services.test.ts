@@ -10,6 +10,7 @@ import { describe, expect, it } from "vitest";
 import {
   type Connection,
   createDeviceLocalProvider,
+  HostConsentMissingError,
   type LocalDeviceHandle,
 } from "../src/index.js";
 import {
@@ -548,67 +549,67 @@ describe("device-local services", () => {
     );
     // refused, never retried with the files
     expect(dial.sent).toHaveLength(1);
-    return e as DeviceAccessError & { reason?: string; prompt?: string };
+    return e as HostConsentMissingError;
   };
 
   it("consent_needed with prompt maps to host_consent_missing naming prompts allow", async () => {
     const e = await consentRefusal({ reason: "timeout", prompt: "0a1b2c3d" });
     expect(e).toBeInstanceOf(DeviceAccessError);
-    expect(e).toMatchObject({
-      name: "DeviceAccessError",
-      code: "host_consent_missing",
-      reason: "timeout",
-      prompt: "0a1b2c3d",
-    });
+    expect(e).toMatchObject({ name: "DeviceAccessError", code: "host_consent_missing" });
+    expect(e.details).toEqual({ reason: "timeout", prompt: "0a1b2c3d" });
+    expect(e).not.toHaveProperty("reason");
     expect(e.message).toContain("capybara-device prompts allow 0a1b2c3d");
     expect(e.message).toContain("tx.echo");
   });
 
   it("consent_needed with reason never names services enable", async () => {
     const e = await consentRefusal({ reason: "never" });
-    expect(e).toMatchObject({ code: "host_consent_missing", reason: "never" });
+    expect(e).toMatchObject({ code: "host_consent_missing", details: { reason: "never" } });
     expect(e.message).toContain("capybara-device services enable");
     expect(e.message).not.toContain("prompts allow");
   });
 
   it("consent_needed with reason full names services revoke", async () => {
     const e = await consentRefusal({ reason: "full" });
-    expect(e).toMatchObject({ code: "host_consent_missing", reason: "full" });
+    expect(e).toMatchObject({ code: "host_consent_missing", details: { reason: "full" } });
     expect(e.message).toContain("capybara-device services revoke");
   });
 
-  it("each known reason gets its own actionable text", async () => {
+  it("each of the eight reasons passes through unchanged in details", async () => {
+    const reasons = [
+      "never",
+      "not-now",
+      "timeout",
+      "declined",
+      "changed",
+      "revoked",
+      "full",
+      "rate_limited",
+    ];
     const texts = new Set<string>();
-    for (const reason of ["not-now", "timeout", "declined", "changed", "revoked", "rate_limited"]) {
+    for (const reason of reasons) {
       const e = await consentRefusal({ reason });
-      expect(e).toMatchObject({ code: "host_consent_missing", reason });
-      expect(e.message).toMatch(/tx\.echo/);
+      expect(e).toBeInstanceOf(HostConsentMissingError);
+      expect(e.details).toEqual({ reason });
       expect(e.message).not.toContain("services allow");
       texts.add(e.message);
     }
-    expect(texts.size).toBe(6);
+    expect(texts.size).toBe(reasons.length);
   });
 
-  it("consent_needed with an unknown reason falls back to a generic text", async () => {
-    const e = await consentRefusal({ reason: "some-future-reason" });
-    expect(e).toMatchObject({ code: "host_consent_missing" });
-    // the machine's word is never echoed into the model's text
-    expect(e.message).not.toContain("some-future-reason");
-    expect(e.message).toContain("capybara-device services list");
-  });
-
-  it("a prompt id that is no plain id is not echoed", async () => {
-    const e = await consentRefusal({ reason: "timeout", prompt: "x; rm -rf ~" });
-    expect(e.message).not.toContain("rm -rf");
-    expect(e.message).toContain("capybara-device prompts list");
-    expect(e.prompt).toBeUndefined();
-  });
-
-  it("consent_needed whose reason or prompt is not a string is an invalid answer", async () => {
-    for (const extra of [{}, { reason: 7 }, { reason: "timeout", prompt: 12 }]) {
+  it("consent_needed with an unknown reason is an invalid answer", async () => {
+    for (const extra of [
+      {},
+      { reason: "some-future-reason" },
+      { reason: "rate-limited" },
+      { reason: 7 },
+      { reason: "timeout", prompt: 12 },
+      { reason: "timeout", prompt: "x; rm -rf ~" },
+    ]) {
       const e = await consentRefusal(extra);
-      expect(e).not.toBeInstanceOf(DeviceAccessError);
+      expect(e, JSON.stringify(extra)).not.toBeInstanceOf(DeviceAccessError);
       expect((e as Error).message).toMatch(/invalid answer to service\.ensure/);
+      expect((e as Error).message).not.toContain("rm -rf");
     }
   });
 
