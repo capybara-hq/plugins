@@ -234,7 +234,7 @@ export class ServiceOpRefusedError extends ToolError {
 export const OLD_SERVICE_NAME_REFUSAL = /Invalid device service name\b/;
 
 /** A queued prompt id as capybara-device names one. */
-const PROMPT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const PROMPT_ID = /^[0-9a-f]{8}$/;
 
 /** The provider's own wording of each reason, for the error message. */
 const CONSENT_REASON_TEXT: Readonly<

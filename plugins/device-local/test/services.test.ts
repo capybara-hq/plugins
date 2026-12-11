@@ -676,6 +676,9 @@ describe("device-local services", () => {
       { reason: 7 },
       { reason: "timeout", prompt: 12 },
       { reason: "timeout", prompt: "x; rm -rf ~" },
+      // only the machine's own form: eight lowercase hex characters
+      { reason: "timeout", prompt: "abc_DEF" },
+      { reason: "timeout", prompt: "0A1B2C3D" },
     ]) {
       const e = await consentRefusal(extra);
       expect(e, JSON.stringify(extra)).not.toBeInstanceOf(DeviceAccessError);

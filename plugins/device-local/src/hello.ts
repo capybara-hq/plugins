@@ -205,7 +205,7 @@ export function parseServiceEventFrame(frame: unknown): ServiceEventFrame {
   return { name: f.name, seq: f.seq, body };
 }
 
-/** Whether two consents are the same report (revision, answers and approved services). */
+/** Whether two consents are the same report (epoch, revision, answers and approved services). */
 const sameConsent = (a: MachineConsent, b: MachineConsent): boolean =>
   a.epoch === b.epoch &&
   a.revision === b.revision &&
