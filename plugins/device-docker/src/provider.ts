@@ -510,10 +510,19 @@ export const SETSID = "/usr/bin/setsid";
  * (Ubuntu 26.04's default coreutils) kills only its child, not the child's process group (#7).
  * The wrapper looks up `timeout` and its own tools on `$4` (the system PATH) only; the command
  * itself runs with the PATH the exec was given (#106).
- * `$0` 是标记、`$1` 是 ctl、`$2` 是命令、`$3` 是沙箱里的时限（秒）、`$4` 是系统 PATH。
+ * `$0` is the marker, `$1` the control path, `$2` the command, `$3` the in-sandbox time limit (seconds), `$4` the
+ * system PATH and `$5` the records directory.
  */
 const EXEC_WRAPPER =
-  'c=$1; u=$PATH; PATH=$4; echo $$ > "$c.pid" 2>/dev/null; if [ -e "$c.kill" ]; then exit 137; fi; ' +
+  'c=$1; u=$PATH; PATH=$4; echo $$ > "$c.pid" 2>/dev/null; ' +
+  // `<tag>.ran` (in the device's records volume `$5`) stays after the command ends: the record that
+  // this tag ran, which survives the loss of the proxy's own volume. The tag is the control path
+  // without its directory and its trailing uuid.
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansions, not templates
+  "g=${c##*/.capybara-exec-}; g=${g%-????????-????-????-????-????????????}; " +
+  // (a subshell: a failed redirection of `:` would end this shell)
+  '( : > "$5/$g.ran" ) 2>/dev/null; ' +
+  'if [ -e "$c.kill" ]; then exit 137; fi; ' +
   't=$(command -v timeout) || { rm -f "$c.pid"; exit 127; }; ' +
   'PATH=$u; "$t" -s KILL "$3" /bin/bash -c "$2"; s=$?; PATH=$4; ' +
   "if [ $s -eq 124 ] || [ $s -eq 137 ]; then " +
@@ -534,6 +543,7 @@ export function execArgv(ctl: string, command: string, timeoutMs: number): strin
     command,
     String(seconds),
     SYSTEM_PATH,
+    BACKGROUND_DIR,
   ];
 }
 
@@ -1395,17 +1405,20 @@ export function createDockerSandbox(
   }
 
   /**
-   * 杀掉一条命令。杀进程用的 exec 本身失败时（如进程数已到上限，连 sh 都起不来）退而重启整个容器：
-   * 文件都在卷上，/tmp 清空、沙箱里其余进程也一并结束，这是可以接受的代价。
+   * Kills one command. When the exec that kills cannot itself start (for example the process limit
+   * is reached and not even sh starts), the whole container restarts instead: the files are on the
+   * volumes, /tmp is cleared and the other processes in the sandbox end too, an acceptable price.
    */
   const killer = (container: string, ctl: string) => () =>
-    // 杀进程不受调用方 signal 影响（它往往正是已中止的那个）
+    // the kill does not follow the caller's signal (it is usually the one that already aborted)
     killOrRestart(container, ["/bin/sh", "-c", KILL_SCRIPT, "capybara-kill", ctl]);
 
   /**
-   * 跑杀进程脚本；脚本起不来就重启容器。`signal`（给了时）与自己的超时合并：单条命令超时 / 中止后的
-   * 杀进程不传（那个 signal 往往正是已中止的）。The proxy's rules (in its own container) are not
-   * touched by the restart; the sandbox container comes back with the same environment.
+   * Runs a kill script; when the script cannot start, the container restarts. `signal` (when given)
+   * is combined with its own timeout; the kill after a single command's timeout or abort passes
+   * none (that signal is usually the one that already aborted). The proxy's rules (in its own
+   * container) are not touched by the restart; the sandbox container comes back with the same
+   * environment.
    */
   const killOrRestart = async (container: string, cmd: string[], signal?: AbortSignal) => {
     const within = (ms: number) =>

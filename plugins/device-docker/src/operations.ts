@@ -265,7 +265,7 @@ def status(req):
         pass
     if wrapper_alive(tag) or supervisor_alive(tag):
         return {"state": "running"}
-    return {"state": "none", "launched": os.path.exists(path(tag, ".start"))}
+    return {"state": "none", "launched": os.path.exists(path(tag, ".start")) or os.path.exists(path(tag, ".ran"))}
 
 
 def incomplete(b):

@@ -788,11 +788,12 @@ export function createEgressState(cfg = {}) {
 
   /**
    * Whether a background command was ever launched for `tag` (its start marker on the records
-   * volume): a tag with a marker ran, whatever the proxy's own record says (the proxy's volume may
+   * volume), or a foreground one (its `.ran` marker): a tag with a marker ran, whatever the proxy's own record says (the proxy's volume may
    * be newer than the device's files).
    */
   const readLaunched = (tag) =>
-    cfg.exitDir !== undefined && existsSync(join(cfg.exitDir, `${tag}.start`));
+    cfg.exitDir !== undefined &&
+    (existsSync(join(cfg.exitDir, `${tag}.start`)) || existsSync(join(cfg.exitDir, `${tag}.ran`)));
 
   /** Writes the record of `tag` unless there is one: its time and whether this call wrote it. */
   const registerTag = (tag) => {

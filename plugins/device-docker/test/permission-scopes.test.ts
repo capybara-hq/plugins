@@ -143,6 +143,7 @@ describe.skipIf(!dockerAvailable)(
     let images: TestImages;
     let proxy: SocketProxy;
     let sbx: DockerSandboxProvider;
+    let makeProvider: () => DockerSandboxProvider;
     const echoIp = ECHO_IP;
     const netName = `capybara-sandbox-perm-${RUN}`;
     const made: string[] = [];
@@ -229,16 +230,19 @@ describe.skipIf(!dockerAvailable)(
       await new Promise<void>((r) => held.server.listen(0, "0.0.0.0", r));
       held.port = (held.server.address() as AddressInfo).port;
       const hostIp = await machineAddress(images.egressImage, netName);
-      sbx = createDockerSandbox(
-        {
-          endpoint: proxy.endpoint,
-          runtime: "runc",
-          network: netName,
-          egressProxyImage: images.egressImage,
-          defaultImage: images.sandboxImage,
-        },
-        { labels: { [TEST_LABEL]: RUN }, egressTestHosts: { [HELD_NAME]: hostIp } },
-      );
+      // a new provider object each time: nothing in memory is shared between two of them
+      makeProvider = () =>
+        createDockerSandbox(
+          {
+            endpoint: proxy.endpoint,
+            runtime: "runc",
+            network: netName,
+            egressProxyImage: images.egressImage,
+            defaultImage: images.sandboxImage,
+          },
+          { labels: { [TEST_LABEL]: RUN }, egressTestHosts: { [HELD_NAME]: hostIp } },
+        );
+      sbx = makeProvider();
     }, 1_800_000);
 
     afterAll(async () => {
@@ -248,14 +252,10 @@ describe.skipIf(!dockerAvailable)(
       await proxy?.stop();
     }, 300_000);
 
-    // the suite reads the declarations when its cases are registered, before the provider exists
-    const lazy = new Proxy({} as DockerSandboxProvider, {
-      get: (_t, key) => (key === "declarations" ? DECLARATIONS : Reflect.get(sbx, key)),
-    });
-
     runDeviceProviderConformance({
       name: "device-docker conformance",
-      provider: () => lazy,
+      declarations: DECLARATIONS,
+      provider: () => makeProvider(),
       handle: async (provider, { rules: baseline }) => {
         const { h, name } = await newDevice(provider as DockerSandboxProvider, baseline);
         return { h, dispose: () => dispose(name) };
@@ -635,6 +635,8 @@ describe.skipIf(!dockerAvailable)(
         const { h: dev, name: devName } = await newDevice(sbx);
         try {
           const tag = randomUUID();
+          const fgTag = randomUUID();
+          await sbx.exec(dev, request("true", {}, fgTag), sig());
           await sbx.startBackground(dev, request("echo kept; exit 5", {}, tag), sig());
           await poll("the exit", async () =>
             (await sbx.backgroundStatus(dev, { tag }, sig())).state === "exited" ? true : undefined,
@@ -659,12 +661,15 @@ describe.skipIf(!dockerAvailable)(
           expect((await sbx.backgroundStatus(again, { tag: randomUUID() }, sig())).state).toBe(
             "unknown",
           );
+          // a foreground tag is known by its marker on the device's volume too, not by the proxy alone
+          expect((await sbx.backgroundStatus(again, { tag: fgTag }, sig())).state).toBe("exited");
           // and stopped: read through the proxy alone
           await sbx.suspend(again, sig());
           expect(await sbx.backgroundStatus(again, { tag }, sig())).toMatchObject({
             state: "exited",
             exitCode: 5,
           });
+          expect((await sbx.backgroundStatus(again, { tag: fgTag }, sig())).state).toBe("exited");
         } finally {
           await dispose(devName);
         }
