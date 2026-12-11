@@ -103,9 +103,11 @@ describe.skipIf(!configured)("push-apns on the isolated tier", () => {
       expect(send?.path).toBe(`/3/device/${DEVICE_TOKEN}`);
       expect(send?.headers["apns-topic"]).toBe(BUNDLE_ID);
       const authorization = String(send?.headers.authorization ?? "");
-      expect(authorization.startsWith("bearer ")).toBe(true);
+      // the authorization scheme is case-insensitive (RFC 9110); Apple documents `bearer`
+      const scheme = /^bearer (.+)$/i.exec(authorization);
+      expect(scheme).not.toBeNull();
       // signed with the .p8 key, which only the kernel holds
-      const token = verifiedEs256(authorization.slice("bearer ".length), publicKey);
+      const token = verifiedEs256(scheme?.[1] ?? "", publicKey);
       expect(token?.header).toMatchObject({ alg: "ES256", kid: KEY_ID });
       expect(token?.claims).toMatchObject({ iss: TEAM_ID });
     } finally {
