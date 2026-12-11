@@ -29,7 +29,7 @@
     "build:ui": "tsx ui-src/build.ts"
   },
   "dependencies": {
-    "@capybara-hq/plugin-sdk": "^0.1.0-rc.27"
+    "@capybara-hq/plugin-sdk": "^0.1.0-rc.117"
   },
   "devDependencies": {
     "@capybara-hq/plugin-model-fake": "^0.1.0-rc.28",

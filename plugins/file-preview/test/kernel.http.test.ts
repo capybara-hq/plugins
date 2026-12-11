@@ -83,6 +83,9 @@ describe("file-preview in a kernel", () => {
       method: "GET",
       url: "/plugins/file-preview/ui/assets/%2e%2e%2fpackage.json",
     });
-    expect(escaped.statusCode).toBe(404);
+    // the kernel refuses an encoded separator in a path parameter before the route runs (400 since
+    // kernel rc.169, the declared-route matching of plan task 3.2a); never the package file
+    expect(escaped.statusCode).toBe(400);
+    expect(escaped.body).not.toContain('"name"');
   });
 });

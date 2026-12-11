@@ -368,7 +368,7 @@ it("carries a site decision through extension setup to the exact daemon origin",
   try {
     const context = {
       deviceAccess: access,
-      http: { route() {} },
+      http: { registerRouter() {} },
       tools: {
         register: (tool, handler) => void handlers.set(tool.name, handler),
       },

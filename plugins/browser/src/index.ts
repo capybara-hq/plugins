@@ -14,7 +14,7 @@ import { registerBrowserTools } from "./tools.js";
 export default defineExtension({
   name: "browser",
   version: "0.1.0-rc.30",
-  sdk: "^0.1.0-rc.108",
+  sdk: "^0.1.0-rc.117",
   provides: [],
   ui: [
     {
@@ -146,6 +146,7 @@ export default defineExtension({
         method: "POST",
         path: "/ui/stream-ticket",
         access: "embed",
+        surfaces: ["browser"],
         purpose: {
           zh: "为当前对话的嵌入式浏览器面板签发实时画面与交互连接票据",
           en: "Mints a live viewer stream ticket for the conversation's embedded browser panel",
@@ -155,6 +156,7 @@ export default defineExtension({
         method: "POST",
         path: "/ui/network-hosts",
         access: "embed",
+        surfaces: ["browser"],
         purpose: {
           zh: "允许成员从浏览器面板临时放行被拦截的网站域名，以便浏览器继续访问",
           en: "Lets members allow blocked destination hosts from the browser panel for the current conversation",
@@ -164,6 +166,7 @@ export default defineExtension({
         method: "POST",
         path: "/ui/handoff-answer",
         access: "embed",
+        surfaces: ["browser"],
         purpose: {
           zh: "接收成员在浏览器面板中对智能体人工接管请求的完成或取消反馈",
           en: "Submits the member's completion or cancellation response for an agent browser handoff request",
@@ -173,6 +176,7 @@ export default defineExtension({
         method: "GET",
         path: "/ui/loopback-ports",
         access: "embed",
+        surfaces: ["browser"],
         purpose: {
           zh: "在浏览器面板中查询当前对话已授权访问的设备本地回环端口列表",
           en: "Lists loopback ports currently granted to the browser service for the conversation",
@@ -182,6 +186,7 @@ export default defineExtension({
         method: "POST",
         path: "/ui/loopback-ports",
         access: "embed",
+        surfaces: ["browser"],
         purpose: {
           zh: "允许成员从浏览器面板为当前对话授权访问指定的设备本地回环端口",
           en: "Grants the browser service access to a specific local loopback port on the device",
@@ -191,6 +196,7 @@ export default defineExtension({
         method: "POST",
         path: "/ui/loopback-ports/revoke",
         access: "embed",
+        surfaces: ["browser"],
         purpose: {
           zh: "允许成员从浏览器面板撤销已授权的设备本地回环端口访问权限",
           en: "Revokes a previously granted local loopback port from the browser service",
@@ -200,6 +206,7 @@ export default defineExtension({
         method: "GET",
         path: "/ui/site-grants",
         access: "embed",
+        surfaces: ["browser"],
         purpose: {
           zh: "在浏览器面板中列出当前已批准的网站敏感操作授权记录",
           en: "Lists currently approved sensitive site action grants in the browser panel",
@@ -209,6 +216,7 @@ export default defineExtension({
         method: "POST",
         path: "/ui/site-grants/revoke",
         access: "embed",
+        surfaces: ["browser"],
         purpose: {
           zh: "允许成员从浏览器面板撤销已批准的网站操作授权",
           en: "Revokes a previously approved site action grant from the browser panel",

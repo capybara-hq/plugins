@@ -63,7 +63,13 @@ function setup(over: Partial<RouteDeps["deviceAccess"]> = {}, refreshWaitMs = 0)
     loopbackRefreshWaitMs: refreshWaitMs,
   };
   registerRoutes(
-    { http: { route: (method, path, h) => void routes.set(`${method} ${path}`, h as Handler) } },
+    {
+      http: {
+        registerRouter: (handlers) => {
+          for (const [key, h] of Object.entries(handlers)) routes.set(key, h as Handler);
+        },
+      },
+    },
     deps,
   );
   const hit = (key: string, body: unknown, caller: RouteCaller) => {
@@ -422,7 +428,13 @@ describe("manifest", () => {
       ["POST", "/ui/loopback-ports"],
       ["POST", "/ui/loopback-ports/revoke"],
     ])
-      expect(ext.permissions?.http).toContainEqual({ method, path, access: "embed" });
+      expect(ext.permissions?.http).toContainEqual({
+        method,
+        path,
+        access: "embed",
+        // the browser panel is the only page that calls them (3.2c)
+        surfaces: ["browser"],
+      });
     // the web's /plugin-ui proxy passes only GET and POST
     for (const r of ext.permissions?.http ?? []) expect(["GET", "POST"]).toContain(r.method);
   });
