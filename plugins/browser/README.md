@@ -272,7 +272,8 @@ capybara-hq/core.
   5 reports per page load and 50 origin–permission pairs. The owner's next reply notes it once per
   pair; the tree's viewers get a `permission` strip, and the person in control may allow
   notifications or clipboard reading for that origin when a tab of the viewer's tree recorded
-  the request; the agent's next request waits until that grant is applied. The agent can use
+  the request; the tree's next agent request (dialog answers excepted) waits until that grant is
+  applied or has failed (the tab closed or crashed, at most 10 s). The agent can use
   `browser_permissions` to grant supported permissions and retry.
 - **Viewport and touch.** `browser_viewport` applies to the conversation's tabs, including new
   and adopted tabs. The panel follows the shown tab's viewport. The person in control can
