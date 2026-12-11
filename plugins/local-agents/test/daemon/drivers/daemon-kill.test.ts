@@ -114,6 +114,10 @@ describe("only processes proven to be an agent's descendants are signalled", () 
     await new Promise((r) => sh.once("close", r));
     const pid = Number(out.trim());
     strays.push(pid);
+    // A recording pass already in flight took its listing before this process existed, and would
+    // drop whatever the test records for it when it lands: let it end first. Every pass after it
+    // lists the process.
+    await rec.recordNow();
     return pid;
   };
   const agent = () =>
