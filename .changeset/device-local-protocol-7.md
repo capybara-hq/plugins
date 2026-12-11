@@ -11,5 +11,7 @@ project directories and loopback ports are gone. The report describes what a dev
 may do and the owner's consent, with no change hint; running outside the sandbox is supported
 unless the owner chose never. A machine's `consent_needed` answer to a host start becomes
 `host_consent_missing` naming what the owner runs on the computer (`prompts allow <id>`,
-`services enable`, `services revoke`). Migration `0010_device_protocol_7` deletes the protocol 6
-rows and drops their columns.
+`services enable`, `services revoke`). Migration `0010_device_protocol_7_expand` locks both tables,
+deletes the protocol 6 rows, adds a nullable `connections.consent` and lets `connections.mode` be
+null; the protocol 6 columns stay, unread and unwritten, until the phase 2 release drops them and
+requires the consent.

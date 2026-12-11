@@ -153,7 +153,10 @@ const UNREADABLE_SUPPORT = parseSandboxPermissionSupport({
     "The stored hello is unreadable; the machine reports it again when it reconnects",
 });
 
-/** The stored consent, or null when it does not parse (the row then reads as no hello). */
+/**
+ * The stored consent, or null when there is none (a row written before protocol 7 columns were
+ * filled) or it does not parse: the row then reads as no hello yet.
+ */
 function consentOf(v: unknown): MachineConsent | null {
   try {
     return parseMachineConsent(json(v));
