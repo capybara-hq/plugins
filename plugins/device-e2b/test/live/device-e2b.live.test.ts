@@ -1,10 +1,8 @@
 import { randomUUID } from "node:crypto";
 import {
-  type DeviceProvider,
   type FileSystemHandle,
   isFileSystemGoneError,
   type SandboxHandle,
-  type SandboxLimits,
 } from "@capybara-hq/plugin-sdk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createE2BApi, type E2BApi } from "../../src/e2b-api.js";
@@ -14,6 +12,7 @@ import {
   providerConfig,
   templateAlias,
 } from "../../src/index.js";
+import { instanceRules, limits, type ShortProvider, shortShapes } from "../call-shapes.js";
 
 /** The fence token every lifecycle call carries here (device update fencing). */
 const FENCE = { token: 1 };
@@ -105,16 +104,14 @@ const sig = () => AbortSignal.timeout(120_000);
 const BUILD_MS = 35 * 60_000;
 const actor = { accountId: "live", conversationId: "live" };
 const who = () => ({ tag: randomUUID(), actor });
-const allowlist: SandboxLimits = {
-  cpu: 1,
-  memoryMb: 2048,
-  diskMb: 5120,
-  network: { kind: "allowlist", hosts: ["pypi.org"] },
-};
+const allowlist = limits();
+/** pypi.org only: what the instance's rules allow until a test says otherwise. */
+const pypiRules = instanceRules({ publicNetwork: { allowlist: ["pypi.org"] } });
+const openRules = instanceRules({ publicNetwork: "open" });
 
 describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
   // describe 体在跳过时也会执行：配置放到 beforeAll 里解析
-  let sbx: DeviceProvider;
+  let sbx: ShortProvider;
   let api: E2BApi;
   let alias: string;
   beforeAll(() => {
@@ -128,7 +125,8 @@ describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
     const log = { info: console.info, warn: console.warn, error: console.error };
     const provider = providerConfig(cfg);
     alias = templateAlias(provider.defaultImage);
-    sbx = createE2BSandbox(provider, { fetch, log });
+    sbx = shortShapes(createE2BSandbox(provider, { fetch, log }));
+    sbx.rules = pypiRules;
     api = createE2BApi(cfg.apiUrl ?? `https://api.${cfg.domain}`, cfg.apiKey, fetch);
   });
   const name = `cap-device-live-${randomUUID()}`;
@@ -168,7 +166,14 @@ describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
     });
     expect(await stateOf(fs.id)).toBe("paused");
     expect(await sbx.createFileSystem({ name, limits: allowlist, signal: sig() })).toEqual(fs);
-    h = await sbx.create({ fence: FENCE, name, limits: allowlist, fileSystem: fs, signal: sig() });
+    h = await sbx.create({
+      fence: FENCE,
+      name,
+      limits: allowlist,
+      rules: pypiRules,
+      fileSystem: fs,
+      signal: sig(),
+    });
     expect(h.id).toBe(fs.id);
   });
 
@@ -231,21 +236,19 @@ describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
 
   it("open-public at create: a public host reachable, private / CGNAT destinations refused", async () => {
     const openName = `cap-device-live-${randomUUID()}`;
-    const open: SandboxLimits = {
-      ...allowlist,
-      network: { kind: "open-public", hosts: [] },
-    };
     try {
-      const ofs = await sbx.createFileSystem({ name: openName, limits: open, signal: sig() });
+      const ofs = await sbx.createFileSystem({ name: openName, limits: allowlist, signal: sig() });
       const oh = await sbx.create({
         fence: FENCE,
         name: openName,
-        limits: open,
+        limits: allowlist,
+        rules: openRules,
         fileSystem: ofs,
         signal: sig(),
       });
       const pub = await sbx.exec(oh, {
         ...who(),
+        rules: openRules,
         command: "curl -sS -o /dev/null -w '%{http_code}' --max-time 20 https://example.com/",
         timeoutMs: 30_000,
         maxOutputBytes: 16 * 1024,
@@ -318,21 +321,15 @@ describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
     }
   });
 
-  it("update: allowlist → open-public → allowlist", async () => {
-    const open: SandboxLimits = {
-      ...allowlist,
-      network: { kind: "open-public", hosts: [] },
-    };
-    expect(await sbx.update?.(h, open, sig(), FENCE)).toBe("updated");
+  it("rules: allowlist → open-public → allowlist, applied before each command", async () => {
+    sbx.rules = openRules;
     const pub = await run(
       "curl -sS -o /dev/null -w '%{http_code}' --max-time 20 https://example.com/",
     );
     expect(pub.stdout).toMatch(/^[23]\d\d$/);
     expect(await reaches(h, "10.0.0.1")).toBe(false);
-    console.info(
-      `[e2b-live] metadata endpoint after the open-public update: HTTP ${await mmds(h)}`,
-    );
-    expect(await sbx.update?.(h, allowlist, sig(), FENCE)).toBe("updated");
+    console.info(`[e2b-live] metadata endpoint after the open-public rules: HTTP ${await mmds(h)}`);
+    sbx.rules = pypiRules;
     const blocked = await run("curl -sS -o /dev/null --max-time 10 https://example.com/");
     expect(blocked.exitCode).not.toBe(0);
   });
@@ -418,7 +415,14 @@ describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
     await run("echo kept > /workspace/kept.txt; nohup sleep 600 >/dev/null 2>&1 &");
     await sbx.destroy(h, sig(), null);
     expect(await stateOf(fs.id)).toBe("paused");
-    h = await sbx.create({ fence: FENCE, name, limits: allowlist, fileSystem: fs, signal: sig() });
+    h = await sbx.create({
+      fence: FENCE,
+      name,
+      limits: allowlist,
+      rules: pypiRules,
+      fileSystem: fs,
+      signal: sig(),
+    });
     expect((await run("cat /workspace/kept.txt")).stdout).toBe("kept\n");
     expect((await run("pgrep -x sleep || echo none")).stdout).toBe("none\n");
   });
@@ -497,7 +501,7 @@ describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
       actor,
     });
     await new Promise((r) => setTimeout(r, 2000));
-    await sbx.killTagged?.(h, [ta], sig());
+    await sbx.kill(h, { tags: [ta] }, sig());
     expect((await gone).exitCode).not.toBe(0);
     expect((await run("pgrep -fc '^sleep 120' || true")).stdout.trim()).toBe("1");
     stop.abort();
@@ -520,7 +524,14 @@ describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
     await sbx.destroyFileSystem(fs, sig());
     expect(await sbx.resume(h, sig())).toBe("gone");
     const e = await sbx
-      .create({ fence: FENCE, name, limits: allowlist, fileSystem: fs, signal: sig() })
+      .create({
+        fence: FENCE,
+        name,
+        limits: allowlist,
+        rules: pypiRules,
+        fileSystem: fs,
+        signal: sig(),
+      })
       .catch((x: unknown) => x);
     expect(isFileSystemGoneError(e)).toBe(true);
   });

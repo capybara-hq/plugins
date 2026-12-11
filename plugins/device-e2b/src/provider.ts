@@ -1,18 +1,23 @@
 import { randomUUID } from "node:crypto";
 import {
+  classifyAddress,
+  DEVICE_BACKGROUND_TAIL_MAX_BYTES,
+  DEVICE_BACKGROUND_TAIL_MIN_BYTES,
   type DeviceProvider,
   type DeviceReport,
   type DeviceServiceStatus,
+  type ExecRequest,
   type ExecResult,
   type ExtensionNet,
   FileSystemGoneError,
   type Logger,
+  type OperationRules,
+  parseExecRequest,
   SANDBOX_TAG_RE,
   SandboxGoneError,
   type SandboxHandle,
   type SandboxLimits,
-  SandboxOperationOutcomeUnknownError,
-  validateAllowHost,
+  SandboxScopeDeniedError,
   validateSandboxPathShape,
 } from "@capybara-hq/plugin-sdk";
 import {
@@ -46,19 +51,14 @@ import {
   listLimit,
 } from "./listing.js";
 import {
-  type AgentRunOpts,
-  type AppliedNetwork,
-  createOperations,
-  type OperationTransport,
-  refusedFrame,
+  BACKGROUND_DIR,
+  BACKGROUND_SCRIPT,
+  execStatus,
+  parseKilled,
+  parseStatusAnswer,
+  parseTailAnswer,
+  UUID_RE,
 } from "./operations.js";
-import {
-  OPERATION_AGENT,
-  OPERATION_AGENT_SHA256,
-  RUNTIME_DIR,
-  runtimeChecksums,
-  runtimeFiles,
-} from "./runtime-source.js";
 import {
   DOWNLOADS_DIR_SCRIPT,
   isFilesNeeded,
@@ -123,10 +123,6 @@ export interface E2BSandboxTestOptions {
    * {@link SYSTEM_PATH} (the fake E2B runs commands on the test machine, through shims).
    */
   systemPath?: string;
-  /** Drops a background start's acknowledgement as if the transport lost it (live tests). */
-  loseBackgroundAck?: (taskId: string) => boolean;
-  /** Replaces the real `bg-start` command of a background start (live tests). */
-  backgroundStartCommand?: (taskId: string, cmd: string[]) => string[];
 }
 
 /**
@@ -179,6 +175,13 @@ const TIMEOUT_MARGIN_SECONDS = 120;
  * user's from before isolation, or anything planted) is removed first; `rm -rf` never follows a
  * link.
  */
+/**
+ * The text of a refused private address (design §6.5): E2B's private ranges are its own
+ * infrastructure.
+ */
+export const PRIVATE_ADDRESS_REFUSAL =
+  "Private addresses on this device belong to its hosting provider's infrastructure and are not reachable.";
+
 const SERVICE_SETUP_SCRIPT = `set -e
 if ! id -u ${SERVICE_USER} >/dev/null 2>&1; then
   if getent passwd ${SERVICE_UID} >/dev/null || getent group ${SERVICE_UID} >/dev/null; then
@@ -299,7 +302,10 @@ const SETSID_LAUNCH =
  * itself runs with the PATH the exec was given (#106). `$4` 是系统 PATH。
  */
 const EXEC_WRAPPER =
-  'c=$1; u=$PATH; PATH=$4; echo $$ > "$c.pid" 2>/dev/null; if [ -e "$c.kill" ]; then exit 137; fi; ' +
+  // `.ran` stays after the command ends: the record that this tag ran in this VM (it lives on the
+  // VM's disk, so it outlives a pause)
+  'c=$1; u=$PATH; PATH=$4; echo $$ > "$c.pid" 2>/dev/null; : > "$c.ran" 2>/dev/null; ' +
+  'if [ -e "$c.kill" ]; then exit 137; fi; ' +
   't=$(command -v timeout) || { rm -f "$c.pid"; exit 127; }; ' +
   'PATH=$u; "$t" -s KILL "$3" /bin/bash -c "$2"; s=$?; PATH=$4; ' +
   "if [ $s -eq 124 ] || [ $s -eq 137 ]; then " +
@@ -339,112 +345,27 @@ const KILL_TREE =
   'kill -9 -"$1" 2>/dev/null; pkill -9 -s "$1" 2>/dev/null; }; ';
 
 /**
- * 杀掉经 exec 启动、仍在运行的全部命令（接手崩溃的前任时）：按命令行找到每个包装（会话首进程），
- * 按进程组与会话 SIGKILL。模式里的 `[.]` 让它匹配不到这个脚本自己的命令行。与 device-docker 相同。
+ * Kills the running commands of the tags that are the script's arguments (`kill`), matching their
+ * control files `/tmp/.capybara-exec-<tag>-<uuid>` with the UUID's exact shape, so a tag that is a
+ * prefix of another never matches the other's commands; other commands keep running. Commands that
+ * left their session are found by their environment marker. Prints the tags that were running
+ * (one per line) and returns when the supervisors of the killed background commands have ended
+ * (at most two seconds). Exits 1 when some marked process survives (the caller then reboots).
+ * Tags are checked against `SANDBOX_TAG_RE` first.
  */
-const KILL_ALL_SCRIPT =
-  `${KILL_TREE}${KILL_MARKED}for q in $(pgrep -f -- "capybara-exec /tmp/[.]capybara-exec-"); do ` +
-  `k "$q"; kill -9 "$q" 2>/dev/null; done; km E "${EXEC_MARKER}=/tmp/[.]capybara-exec-.*"; exit 0`;
-
-/**
- * Kills the exec commands of the holders whose tags are the script's arguments (`killTagged`),
- * matching their control files `/tmp/.capybara-exec-<tag>-<uuid>` with the UUID's exact shape, so
- * a tag that is a prefix of another never matches the other's commands; other commands keep
- * running. Tags are checked against `SANDBOX_TAG_RE` first. Same as device-docker.
- */
-const KILL_TAGGED_SCRIPT =
-  `${KILL_TREE}${KILL_MARKED}u='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'; ` +
+const KILL_TAGS_SCRIPT =
+  `${KILL_TREE}${KILL_MARKED}u='${UUID_RE}'; ` +
+  'for t in "$@"; do if pgrep -f -- "capybara-exec /tmp/[.]capybara-exec-$t-$u( |\\$)" >/dev/null; ' +
+  'then echo "$t"; fi; done; ' +
   'for t in "$@"; do ' +
-  'for q in $(pgrep -f -- "capybara-exec /tmp/[.]capybara-exec-$t-$u( |$)"); do ' +
+  'for q in $(pgrep -f -- "capybara-exec /tmp/[.]capybara-exec-$t-$u( |\\$)"); do ' +
   `k "$q"; kill -9 "$q" 2>/dev/null; done; km E "${EXEC_MARKER}=/tmp/[.]capybara-exec-$t-$u"; ` +
-  "done; exit 0";
-
-/**
- * Kills the Full access foreground executions of one operation (`revokeOperation`): every exec
- * wrapper (or admission agent about to exec it) whose control path ends with the operation's
- * UUID (`$1`), then the processes that left its session, by their environment marker. Exits 1 when
- * some survive (the caller then reboots the VM).
- */
-const KILL_OPERATION_SCRIPT =
-  `${KILL_TREE}${KILL_MARKED}` +
-  'for q in $(pgrep -f -- "capybara-exec /tmp/[.]capybara-exec-[a-z0-9-]+-$1( |$)"); do ' +
-  `k "$q"; kill -9 "$q" 2>/dev/null; done; km E "${EXEC_MARKER}=/tmp/[.]capybara-exec-[a-z0-9-]+-$1"; exit 0`;
-
-/**
- * Installs the staged runtime (root): `$1` the root-only upload directory holding the files and
- * `SHA256SUMS`, `$2` the final directory. The files are checked, made root-owned 0644 in a 0755
- * directory and moved into place with one rename; a trusted directory another call installed
- * first is kept, an untrusted one (planted, altered, partial) is replaced. The installed
- * directory is checked again either way.
- */
-const STAGE_RUNTIME_SCRIPT =
-  'set -eu; umask 022; u=$1; d=$2; b=$(dirname -- "$d"); k="$u.sums"; ' +
-  'trap \'rm -rf -- "$u" "$k"\' EXIT; cp -- "$u/SHA256SUMS" "$k"; ' +
-  // trusted: a real directory whose entries (itself included) are root-owned, not group or
-  // world writable, no symlinks, and whose files match the provider's own SHA256SUMS
-  't() { [ -d "$1" ] && [ ! -L "$1" ] && ' +
-  '[ -z "$(find "$1" -maxdepth 1 \\( ! -user 0 -o -perm /022 -o -type l \\) -print -quit)" ] && ' +
-  '(cd -- "$1" && sha256sum -c --quiet "$k") >/dev/null 2>&1; }; ' +
-  'if [ -L "$b" ] || { [ -e "$b" ] && [ ! -d "$b" ]; }; then rm -f -- "$b"; fi; ' +
-  'mkdir -p -- "$b"; chown 0:0 "$b"; chmod 0755 "$b"; ' +
-  'cd -- "$u"; sha256sum -c --quiet SHA256SUMS; chown -R 0:0 .; chmod 0644 ./*; chmod 0755 .; cd /; ' +
-  // absent: one rename (a concurrent staging that won the race makes it fail harmlessly);
-  // present but untrusted (planted, altered, partial): removed, then the rename
-  'if [ ! -e "$d" ] && [ ! -L "$d" ]; then mv -T -- "$u" "$d" 2>/dev/null || true; ' +
-  'elif ! t "$d"; then rm -rf -- "$d"; mv -T -- "$u" "$d" 2>/dev/null || true; fi; ' +
-  't "$d"';
-
-/**
- * The inline check every root run of the agent goes through (`python3 -I -c` with argv: agent
- * path, expected SHA-256, then the agent's own arguments): `/`, `/opt`, the runtime base and
- * directory and the agent file must exist (else exit 3: not staged), be root-owned, not group or
- * world writable and of the right type, and the agent's bytes must match the provider's pinned
- * digest (else exit 4: untrusted). Only then does it exec the agent in the same process. The
- * whole chain being root-owned, nothing can swap it between the check and the exec.
- * `--probe-only` checks without executing (tests).
- */
-export const ROOT_AGENT_PRECHECK = [
-  "import hashlib, os, stat, sys",
-  "agent, digest, rest = sys.argv[1], sys.argv[2], sys.argv[3:]",
-  "rt = os.path.dirname(agent); base = os.path.dirname(rt)",
-  "chain = ['/', os.path.dirname(base), base, rt, agent]",
-  "try:",
-  "    infos = [os.lstat(p) for p in chain]",
-  "except OSError:",
-  "    sys.stderr.write('capybara-precheck: runtime missing\\n'); sys.exit(3)",
-  "for p, i in zip(chain, infos):",
-  "    kind = stat.S_ISREG(i.st_mode) if p == agent else stat.S_ISDIR(i.st_mode)",
-  "    if i.st_uid != 0 or i.st_mode & 0o022 or not kind:",
-  "        sys.stderr.write('capybara-precheck: untrusted runtime %s\\n' % p); sys.exit(4)",
-  "with open(agent, 'rb') as f:",
-  "    if hashlib.sha256(f.read()).hexdigest() != digest:",
-  "        sys.stderr.write('capybara-precheck: untrusted runtime digest\\n'); sys.exit(4)",
-  "if rest == ['--probe-only']:",
-  "    sys.exit(0)",
-  "os.execv(sys.executable, [sys.executable, '-I', agent] + rest)",
-].join("\n");
-
-/** The only interpreter root runs the agent with. */
-const AGENT_PYTHON = "/usr/bin/python3";
-
-/**
- * The arguments of a root agent run (`AGENT_PYTHON` plus these): the command must be exactly
- * `[AGENT_PYTHON, "-I", OPERATION_AGENT, <command>, ...]`, and it runs through
- * {@link ROOT_AGENT_PRECHECK}. Any other shape is refused: root never runs anything else here.
- */
-export function rootAgentArgs(cmd: readonly string[]): string[] {
-  if (cmd[0] !== AGENT_PYTHON || cmd[1] !== "-I" || cmd[2] !== OPERATION_AGENT || !cmd[3]) {
-    throw new Error("device-e2b: root runs only the operation agent, through its verification");
-  }
-  return [
-    "-I",
-    "-c",
-    ROOT_AGENT_PRECHECK,
-    OPERATION_AGENT,
-    OPERATION_AGENT_SHA256,
-    ...cmd.slice(3),
-  ];
-}
+  "done; " +
+  'for t in "$@"; do p=$(cat "' +
+  BACKGROUND_DIR +
+  '/$t.pid" 2>/dev/null); [ -n "$p" ] || continue; i=0; ' +
+  'while [ -d "/proc/$p" ] && ! grep -q "^State:.Z" "/proc/$p/status" 2>/dev/null && [ $i -lt 40 ]; ' +
+  "do sleep 0.05; i=$((i+1)); done; done; exit 0";
 
 /** The control file of one exec: carries the holder's tag when there is one. */
 export function execControlPath(tag?: string): string {
@@ -557,6 +478,16 @@ function untilAborted<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
  * which roots a file call may reach is the kernel's (the microVM is the boundary: a cloud
  * device's scope is the whole instance).
  */
+/** Throws {@link SandboxScopeDeniedError} when `p` is outside the rules' write roots. */
+function checkWriteRoots(p: string, rules: OperationRules): void {
+  if (rules.writeRoots === "instance") return;
+  if (!rules.writeRoots.some((r) => p === r || p.startsWith(`${r === "/" ? "" : r}/`))) {
+    throw new SandboxScopeDeniedError(
+      `${p} is outside the directories this call may write: ${rules.writeRoots.join(", ") || "(none)"}`,
+    );
+  }
+}
+
 function checkPath(p: string): void {
   const errors = validateSandboxPathShape(p);
   if (errors.length > 0)
@@ -604,7 +535,7 @@ interface SandboxInfo {
 }
 
 /**
- * What the plugin enforces for `limits.network`: no network, an allowlist, or the internet with
+ * What the plugin enforces for a call's public network: no network, an allowlist, or the internet with
  * the private, loopback, CGNAT and link-local ranges denied (`open-public`).
  */
 type NetworkPolicy =
@@ -633,33 +564,24 @@ export function appliedNetworkOf(info: {
   return null;
 }
 
-/**
- * Whether a VM's recorded policy is open-public made by an earlier version (pure): internet access
- * on, no allowlist, and a deny list that does not cover this version's {@link OPEN_PUBLIC_DENIED}.
- * Such a VM gets the current open-public policy re-applied (it only narrows).
- */
-export function outdatedOpenPublic(info: Parameters<typeof appliedNetworkOf>[0]): boolean {
-  return (
-    info.allowInternetAccess !== false &&
-    (info.network?.allowOut ?? []).length === 0 &&
-    appliedNetworkOf(info) === null
-  );
+/** The network a VM applies, as {@link appliedNetworkOf} reads it. */
+export interface AppliedNetwork {
+  mode: "none" | "allowlist" | "open-public";
+  allowHosts: string[];
 }
 
 /**
- * The SDK form of a VM's applied network (pure): no network is an empty allowlist (the SDK has no
- * `none` kind); unknown stays null.
+ * Whether the network a VM applies is the one `policy` asks for (pure): the same mode and, for an
+ * allowlist, the same hosts. An unknown applied network (null) is never the same, so it is
+ * replaced.
  */
-export function toSdkNetwork(applied: AppliedNetwork | null): SandboxLimits["network"] | null {
-  if (applied === null) return null;
-  switch (applied.mode) {
-    case "none":
-      return { kind: "allowlist", hosts: [] };
-    case "allowlist":
-      return { kind: "allowlist", hosts: [...applied.allowHosts] };
-    case "open-public":
-      return { kind: "open-public", hosts: [] };
-  }
+export function sameNetwork(applied: AppliedNetwork | null, policy: NetworkPolicy): boolean {
+  if (applied === null) return false;
+  if (policy.kind === "none") return applied.mode === "none";
+  if (policy.kind === "open-public") return applied.mode === "open-public";
+  if (applied.mode !== "allowlist") return false;
+  const want = new Set(policy.hosts);
+  return applied.allowHosts.length === want.size && applied.allowHosts.every((h) => want.has(h));
 }
 
 /** The create-body fields of a network policy (`POST /v2/sandboxes`). */
@@ -686,7 +608,7 @@ function updateNetworkOf(policy: NetworkPolicy): NetworkUpdate {
   }
 }
 
-/** The `device-provider@1` provider on E2B (shared by the plugin setup and the tests). */
+/** The `device-provider@2` provider on E2B (shared by the plugin setup and the tests). */
 export function createE2BSandbox(
   cfg: E2BSandboxConfig,
   /** `signal`: the extension's lifetime (`ctx.signal`); a template build in flight stops with it. */
@@ -1185,41 +1107,38 @@ export function createE2BSandbox(
   const stderrOf = (r: RunResult) => r.stderr.toString("utf8").trim().slice(0, 500);
 
   /**
-   * The network this plugin enforces for `limits` (README "Network policy"): an allowlist of the
-   * given hosts, no network at all, or for `open-public` the internet with `denyOut` of the
-   * private, loopback, CGNAT and link-local ranges (`OPEN_PUBLIC_DENIED`; its `hosts` add
-   * nothing). Residual: E2B serves the microVM metadata endpoint (Firecracker MMDS at
-   * 169.254.169.254) whatever `denyOut` says, under an allowlist too (verified live 2026-11-14).
-   *
-   * The microVM is the sandbox (core approval-only profiles design, decision 1): this network is
-   * the sandbox network of every operation, so the limits carry no mode. A limits object without
-   * `network` (an older kernel that sent `tier` / `egress` / `allowHosts`) is refused rather than
-   * guessed.
+   * The network this plugin enforces for the public network of `rules` (README "Network policy"):
+   * an allowlist of the given hosts, no network at all (an empty allowlist, or a deployment
+   * without domain allowlists, which degrades an allowlist to none, never to open), or for `"open"`
+   * the internet with `denyOut` of the private, loopback, CGNAT and link-local ranges
+   * (`OPEN_PUBLIC_DENIED`: private and metadata ranges stay closed in every case). Residual: E2B
+   * serves the microVM metadata endpoint (Firecracker MMDS at 169.254.169.254) whatever `denyOut`
+   * says, under an allowlist too (verified live 2026-11-14).
    */
-  const networkOf = (limits: SandboxLimits, name: string): NetworkPolicy => {
-    const runtime = limits as { network?: unknown };
-    const network = runtime.network as { kind?: unknown; hosts?: unknown } | undefined;
-    const kind = network?.kind;
-    const hosts = network?.hosts;
-    if (kind === "open-public") return { kind: "open-public" };
-    if (kind !== "allowlist" || !Array.isArray(hosts) || hosts.some((h) => typeof h !== "string")) {
-      throw new Error(
-        'device-e2b: the sandbox limits carry no valid network (expected { kind: "allowlist", hosts } or { kind: "open-public", hosts }); this plugin implements the device-provider@1 limits of the approval-only profiles kernel (limits.network, no mode). An older kernel sent tier / egress / allowHosts instead; upgrade the kernel and the sandbox plugins together, and never open the network as a fallback.',
-      );
-    }
-    for (const host of hosts) {
-      const errors = validateAllowHost(host);
-      if (errors.length > 0)
-        throw new Error(`invalid network host ${JSON.stringify(host)}: ${errors.join("; ")}`);
-    }
-    if (!cfg.domainAllowlist) {
+  const policyOf = (rules: OperationRules): NetworkPolicy => {
+    if (rules.publicNetwork === "open") return { kind: "open-public" };
+    const hosts = rules.publicNetwork.allowlist;
+    if (!cfg.domainAllowlist && hosts.length > 0) {
       deps.log.warn(
         "device-e2b: domain allowlists are disabled for this deployment (domainAllowlist is false); network allowlist degraded to none",
-        { name },
       );
       return { kind: "none" };
     }
     return hosts.length > 0 ? { kind: "allowlist", hosts: [...hosts] } : { kind: "none" };
+  };
+
+  /** Throws for rules this provider cannot apply: outside the sandbox, or directory-scoped writes. */
+  const checkRules = (rules: OperationRules, command = false) => {
+    if (rules.outsideSandbox === true) {
+      throw new SandboxScopeDeniedError(
+        "device-e2b has no owner and runs nothing outside its sandbox",
+      );
+    }
+    if (command && rules.writeRoots !== "instance") {
+      throw new SandboxScopeDeniedError(
+        "device-e2b confines no directory inside its VM: a command's write roots must be the whole instance",
+      );
+    }
   };
 
   /**
@@ -1248,41 +1167,33 @@ export function createE2BSandbox(
   };
 
   /**
-   * The network a VM applies (`GET /sandboxes/{id}`). An open-public VM made by an earlier version
-   * with a shorter deny list gets the current open-public policy re-applied first (connecting it
-   * unless `connected`), so an upgrade never leaves a device refusing every operation; a failed
-   * re-apply is an ordinary error (retried on the next use; a file reset also applies it). Not a
-   * pure read: the provider's `appliedNetwork` uses {@link sandboxInfo} alone.
+   * Puts the public network of `rules` in force on the VM (the most recent rules win, never wider):
+   * reads the network the VM applies (`GET /sandboxes/{id}`) and, when it differs, replaces it
+   * (`PUT /sandboxes/{id}/network`, which E2B applies to the running VM at once, running processes
+   * and device services included). The VM must be connected (running). A missing VM →
+   * SandboxGoneError. E2B has no private-host admission (`privateHosts` is not declared): the
+   * private ranges are in `denyOut` in every policy.
    */
-  const currentNetwork = async (
-    id: string,
-    signal: AbortSignal,
-    connected: boolean,
-  ): Promise<AppliedNetwork | null> => {
-    const info = await sandboxInfo(id, signal);
-    if (!outdatedOpenPublic(info)) return appliedNetworkOf(info);
-    if (!connected) await attach(id, signal);
+  const applyRules = async (id: string, rules: OperationRules, signal: AbortSignal) => {
+    const policy = policyOf(rules);
+    const applied = appliedNetworkOf(await sandboxInfo(id, signal));
+    if (sameNetwork(applied, policy)) return;
     try {
-      await updateNetwork(api, id, updateNetworkOf({ kind: "open-public" }), signal);
+      await updateNetwork(api, id, updateNetworkOf(policy), signal);
     } catch (e) {
       if (isE2BNotFound(e))
         throw new SandboxGoneError(`sandbox ${id} no longer exists`, { cause: e });
-      throw new Error(
-        "device-e2b: the VM's open-public network predates this plugin version and re-applying the current policy failed; the next use retries it, and resetting the device's files applies it too",
-        { cause: e },
-      );
+      throw e;
     }
-    deps.log.info("device-e2b: re-applied the current open-public network to an older VM", {
-      sandboxId: id,
-    });
-    return { mode: "open-public", allowHosts: [] };
+    deps.log.info("device-e2b: sandbox network updated", { sandboxId: id, network: policy.kind });
   };
 
   // ---------- operations (permission profiles) ----------
 
   /**
-   * The envd target of a running VM, or undefined when it is paused or gone: `GET /sandboxes/{id}`
-   * answers its state and access token without connecting (connect would resume it).
+   * The envd target of a running VM, or undefined when it is paused: `GET /sandboxes/{id}` answers
+   * its state and access token without connecting (connect would resume it). A missing VM throws
+   * SandboxGoneError.
    */
   const targetIfRunning = async (
     id: string,
@@ -1294,175 +1205,73 @@ export function createE2BSandbox(
     try {
       info = (await api.json<SandboxInfo>("GET", `/sandboxes/${enc(id)}`, { signal })).data;
     } catch (e) {
-      if (isE2BNotFound(e)) return undefined;
+      if (isE2BNotFound(e))
+        throw new SandboxGoneError(`sandbox ${id} no longer exists`, { cause: e });
       throw e;
     }
     if (info?.state !== "running") return undefined;
     return targetOf({ ...info, sandboxID: info.sandboxID ?? id });
   };
 
-  /**
-   * Stages this provider's operation runtime as root (README "Permission profiles"): the files go
-   * to a fresh directory in the root-only upload area, root checks them against `SHA256SUMS` and
-   * moves them into `RUNTIME_DIR`.
-   */
-  const stageRuntime = async (t: EnvdTarget, signal: AbortSignal) => {
-    deps.log.info("device-e2b: staging the operation runtime", {
-      sandboxId: t.sandboxId,
-      dir: RUNTIME_DIR,
-    });
-    const dir = `${UPLOAD_DIR}/${randomUUID()}`;
-    for (const f of runtimeFiles())
-      await envdUpload(t, `${dir}/${f.name}`, ROOT_USER, f.data, signal);
-    await envdUpload(t, `${dir}/SHA256SUMS`, ROOT_USER, Buffer.from(runtimeChecksums()), signal);
-    const r = await run(t, {
-      user: ROOT_USER,
-      cmd: "/bin/sh",
-      args: ["-c", STAGE_RUNTIME_SCRIPT, "capybara-stage", dir, RUNTIME_DIR],
-      cwd: "/",
-      maxOutputBytes: STDERR_ROOM,
-      timeoutMs: 60_000,
-      signal,
-    });
-    if (r.exitCode !== 0) {
-      throw new Error(`device-e2b: cannot stage the operation runtime: ${stderrOf(r)}`);
-    }
-  };
-
-  /** Python's answer when the agent file is missing (the runtime is not staged in this VM yet). */
-  const agentMissing = (o: AgentRunOpts, r: RunResult) =>
-    o.cmd.includes(OPERATION_AGENT) &&
-    r.exitCode === 2 &&
-    r.stderr.toString("utf8").includes("can't open file") &&
-    r.stdout.byteLength === 0;
-
-  /**
-   * Ends an aborted or timed-out agent command in the VM: envd SIGKILLs it by pid (the agent
-   * forks nothing on its foreground path; a background start's detached supervisor is reconciled
-   * by operations.ts). Without a pid yet, `run` kills it once the start event names it.
-   */
-  const killAgent = (t: EnvdTarget) => async (pid: number | undefined) => {
-    if (pid === undefined) return true;
-    return envdKill(t, pid, AbortSignal.timeout(15_000)).then(
-      () => true,
-      () => false,
-    );
-  };
-
-  /**
-   * An agent command whose kill was not confirmed (the kill failed, a late pid's kill failed, or
-   * the stream stayed open past the grace period) may still run: reboot the VM, as `execWith`
-   * does. On the never-resume path (`resume` false) only a VM confirmed running is rebooted; a
-   * paused one stays paused (a pause without memory already ended the command) and the result
-   * is false, which the caller reports as an unknown outcome. A pause racing the check and the
-   * reboot's own pause can still meet a resume: the reboot is a cold start either way.
-   */
-  const recoverAgent = async (id: string, resume: boolean): Promise<boolean> => {
-    try {
-      if (!resume) {
-        const live = await targetIfRunning(id, AbortSignal.timeout(30_000));
-        if (live === undefined) return false;
-      }
-      await reboot(id);
-      return true;
-    } catch (e) {
-      deps.log.warn("device-e2b: sandbox reboot failed; an agent command may still be running", {
-        sandboxId: id,
-        err: (e instanceof Error ? e.message : String(e)).slice(0, 500),
-      });
-      return false;
-    }
-  };
-
-  /**
-   * Runs one agent command; stages the runtime and retries once when its file is missing or, for
-   * a root run, when the inline verification does not trust it.
-   */
-  const runAgent = async (t: EnvdTarget, o: AgentRunOpts, resume: boolean): Promise<RunResult> => {
-    // Root runs the agent only through the inline verification (ROOT_AGENT_PRECHECK).
-    const root = o.user === "root";
-    const args = root ? rootAgentArgs(o.cmd) : o.cmd.slice(1);
-    let unconfirmed = false;
-    const once = () =>
-      run(t, {
-        user: o.user === "root" ? ROOT_USER : SANDBOX_USER,
-        cmd: o.cmd[0] as string,
-        args,
-        ...(o.env && { env: o.env }),
-        envdPath: true,
-        ...(o.stdin && { stdin: o.stdin }),
-        cwd: "/",
-        maxOutputBytes: o.maxOutputBytes,
-        ...(o.timeoutMs !== undefined && { timeoutMs: o.timeoutMs }),
-        signal: o.signal,
-        kill: killAgent(t),
-        recover: async () => {
-          unconfirmed = !(await recoverAgent(t.sandboxId, resume));
-        },
-      });
-    const checked = async () => {
-      const r = await once();
-      if (unconfirmed) {
-        throw new SandboxOperationOutcomeUnknownError(
-          "device-e2b: an interrupted agent command could not be confirmed stopped and the VM was not rebooted (it is not running); its outcome is unknown",
-        );
-      }
-      return r;
-    };
-    const r = await checked();
-    const unverified =
-      root &&
-      (r.exitCode === 3 || r.exitCode === 4) &&
-      r.stderr.toString("utf8").includes("capybara-precheck:");
-    if (!agentMissing(o, r) && !unverified) return r;
-    await stageRuntime(t, o.signal);
-    return checked();
-  };
-
   /** Envd answers 502 for a VM that was paused meanwhile: not running, never resumed here. */
   const pausedMeanwhile = (e: unknown) => isStatus(e, 502);
 
-  /**
-   * The ordinary exec: the command runs through the wrapper (`execArgs`) under `ctl`; `prefix`
-   * (the operation agent's admission check, Full access only) execs that wrapper unchanged.
-   */
-  const execWith = async (
-    h: SandboxHandle,
-    args: Omit<Parameters<DeviceProvider["exec"]>[1], "actor">,
-    ctl: string,
-    prefix: string[] = [],
-    nonce?: string,
-  ): Promise<ExecResult> => {
-    args.signal.throwIfAborted();
+  /** The environment of one command: its marker (last: a caller's variable never replaces it). */
+  const commandEnv = (ctl: string, extra: Record<string, string> | undefined) => {
     const env: Record<string, string> = { HOME: "/workspace", LANG: "C.UTF-8" };
-    for (const [k, v] of Object.entries(args.env ?? {})) {
+    for (const [k, v] of Object.entries(extra ?? {})) {
       if (!ENV_KEY_RE.test(k)) throw new Error(`invalid environment variable name: ${k}`);
       env[k] = v;
     }
-    // The admission agent removes it before exec: the command can never echo it back.
-    if (nonce !== undefined) env.CAPYBARA_ADMISSION_NONCE = nonce;
-    // set last: a caller's variable of the same name never replaces it
     env[EXEC_MARKER] = ctl;
-    const t = await attach(
-      h.id,
-      args.signal,
-      Math.ceil(args.timeoutMs / 1000) + TIMEOUT_MARGIN_SECONDS,
-    );
-    const wrapper = execArgs(ctl, args.command, args.timeoutMs, systemPath);
+    return env;
+  };
+
+  /**
+   * What a failed command may have met: a private address in its command line. E2B refuses
+   * private addresses (they belong to the hosting provider's infrastructure) silently, at the
+   * network layer, so the command only fails; this names the reason (never an ask: nothing is
+   * reported in `network`, and no host can be allowed).
+   */
+  const privateHint = (command: string): string | undefined => {
+    for (const m of command.matchAll(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g)) {
+      try {
+        const cls = classifyAddress(m[0]);
+        if (cls === "private" || cls === "cgnat") return PRIVATE_ADDRESS_REFUSAL;
+      } catch {
+        // not an address
+      }
+    }
+    return undefined;
+  };
+
+  /**
+   * One command, waited for: the VM is connected (resumed when paused), the public network of the
+   * call's rules is put in force, then the wrapper runs under `ctl` as the sandbox user.
+   */
+  const execCommand = async (
+    h: SandboxHandle,
+    given: ExecRequest,
+    signal: AbortSignal,
+  ): Promise<ExecResult> => {
+    signal.throwIfAborted();
+    const req = parseExecRequest(given);
+    checkRules(req.rules, true);
+    const ctl = execControlPath(req.tag);
+    const env = commandEnv(ctl, req.env);
+    const t = await attach(h.id, signal, Math.ceil(req.timeoutMs / 1000) + TIMEOUT_MARGIN_SECONDS);
+    await applyRules(h.id, req.rules, signal);
+    const wrapper = execArgs(ctl, req.command, req.timeoutMs, systemPath);
     const r = await run(t, {
       user: SANDBOX_USER,
-      // The admission agent checks for a literal `setsid` and execs /usr/bin/setsid itself.
-      cmd: prefix.length > 0 ? (prefix[0] as string) : "/bin/sh",
-      args:
-        prefix.length > 0
-          ? [...prefix.slice(1), "setsid", ...wrapper]
-          : ["-c", SETSID_LAUNCH, "capybara-launch", systemPath, ...wrapper],
+      cmd: "/bin/sh",
+      args: ["-c", SETSID_LAUNCH, "capybara-launch", systemPath, ...wrapper],
       env,
       envdPath: true,
-      cwd: args.cwd ?? "/workspace",
-      maxOutputBytes: args.maxOutputBytes,
-      timeoutMs: args.timeoutMs,
-      signal: args.signal,
+      cwd: req.cwd ?? "/workspace",
+      maxOutputBytes: req.maxOutputBytes,
+      timeoutMs: req.timeoutMs,
+      signal,
       kill: killer(t, ctl),
       // 重启也失败时只记日志（错误信息来自 API 正文与状态码，不含 apiKey 与访问令牌），照常返回本次结果
       recover: () =>
@@ -1476,73 +1285,191 @@ export function createE2BSandbox(
           );
         }),
     });
-    // The admission prefix refused before the command started: its only output is the refusal
-    // frame (operations.ts maps it), with exit code 125.
-    if (prefix.length > 0 && r.exitCode === 125 && r.stdout[0] === 0x52) {
-      const refused = refusedFrame(r.stdout, nonce ?? "");
-      if (refused === "cancelled") {
-        return { exitCode: null, stdout: "", stderr: "", truncated: false, timedOut: false };
-      }
-      if (refused) throw refused;
-    }
+    const hint = r.exitCode !== 0 && !r.aborted ? privateHint(req.command) : undefined;
+    const stderr = decodeOutput(r.stderr, r.truncated);
     return {
       exitCode: r.exitCode,
       stdout: decodeOutput(r.stdout, r.truncated),
-      stderr: decodeOutput(r.stderr, r.truncated),
+      stderr:
+        hint === undefined
+          ? stderr
+          : `${stderr}${stderr === "" || stderr.endsWith("\n") ? "" : "\n"}${hint}\n`,
       truncated: r.truncated,
       timedOut: r.timedOut,
     };
   };
 
-  const transport: OperationTransport = {
-    async run(h, o) {
-      const t = await attach(h.id, o.signal);
-      return runAgent(t, o, true);
-    },
-    async session(h, signal) {
-      const t = await attach(h.id, signal);
-      return (o) => runAgent(t, o, true);
-    },
-    async runIfRunning(h, o) {
-      const t = await targetIfRunning(h.id, o.signal);
-      if (t === undefined) return "not-running";
-      try {
-        return await runAgent(t, o, false);
-      } catch (e) {
-        if (pausedMeanwhile(e)) return "not-running";
-        throw e;
+  /** Runs one op of the background script in the VM, as the sandbox user. */
+  const backgroundOp = (
+    t: EnvdTarget,
+    op: "launch" | "status" | "tail",
+    request: unknown,
+    signal: AbortSignal,
+    o: { env?: Record<string, string>; cwd?: string } = {},
+  ) =>
+    run(t, {
+      user: SANDBOX_USER,
+      cmd: "/usr/bin/python3",
+      args: ["-I", "-c", BACKGROUND_SCRIPT, op],
+      envdPath: true,
+      stdin: Buffer.from(`${JSON.stringify(request)}\n`),
+      cwd: o.cwd ?? "/",
+      ...(o.env && { env: o.env }),
+      maxOutputBytes: 1024 * 1024,
+      timeoutMs: 30_000,
+      signal,
+    });
+
+  /**
+   * Starts one command in the background: the VM is connected, the rules go in force and the
+   * supervisor is launched. A tag whose `.ran` marker or exit record exists already ran in this
+   * VM: the repeated start answers its time (the marker's) and starts nothing.
+   */
+  const startCommand = async (
+    h: SandboxHandle,
+    given: ExecRequest,
+    signal: AbortSignal,
+  ): Promise<{ startedAt: string }> => {
+    signal.throwIfAborted();
+    const req = parseExecRequest(given);
+    checkRules(req.rules, true);
+    const t = await attach(h.id, signal, Math.ceil(req.timeoutMs / 1000) + TIMEOUT_MARGIN_SECONDS);
+    const status = await backgroundOp(t, "status", { tag: req.tag }, signal);
+    if (status.exitCode === 0) {
+      const answer = parseStatusAnswer(status.stdout.toString("utf8"));
+      if (answer.state !== "none" || answer.ran) {
+        return { startedAt: (await startedAtOf(t, req.tag, signal)) ?? new Date().toISOString() };
       }
-    },
-    execFull: (h, args, ctl, prefix, nonce) => execWith(h, args, ctl, prefix, nonce),
-    appliedNetwork: (h, signal) => currentNetwork(h.id, signal, false),
-    async killOperation(h, uuid, signal) {
-      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(uuid)) {
-        throw new Error("invalid operation control id");
-      }
-      // a paused VM (paused without memory) runs nothing
-      const t = await targetIfRunning(h.id, signal);
-      if (t === undefined) return;
-      const r = await run(t, {
-        user: SANDBOX_USER,
-        cmd: "/bin/sh",
-        args: ["-c", KILL_OPERATION_SCRIPT, "capybara-killop", uuid],
-        cwd: "/",
-        maxOutputBytes: STDERR_ROOM,
-        timeoutMs: 15_000,
-        signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
-      }).catch(() => null);
-      // survivors (or no answer): the last resort ends every process in the VM; the revocation
-      // then sees a new generation and reports a retry
-      if (r?.exitCode !== 0) await reboot(h.id);
-    },
-    loseBackgroundAck: test.loseBackgroundAck,
-    backgroundStartCommand: test.backgroundStartCommand,
+    }
+    await applyRules(h.id, req.rules, signal);
+    const ctl = execControlPath(req.tag);
+    const r = await backgroundOp(
+      t,
+      "launch",
+      {
+        tag: req.tag,
+        argv: [
+          "/bin/sh",
+          "-c",
+          SETSID_LAUNCH,
+          "capybara-launch",
+          systemPath,
+          ...execArgs(ctl, req.command, req.timeoutMs, systemPath),
+        ],
+        maxOut: req.maxOutputBytes,
+      },
+      signal,
+      { env: commandEnv(ctl, req.env), cwd: req.cwd ?? "/workspace" },
+    );
+    if (r.aborted) throw abortReason(signal);
+    if (r.exitCode !== 0) {
+      throw new Error(`device-e2b: starting the background command failed: ${stderrOf(r)}`);
+    }
+    return { startedAt: new Date().toISOString() };
   };
-  const operations = createOperations({
-    transport,
-    decode: decodeOutput,
-    network: { allowlist: cfg.domainAllowlist },
-  });
+
+  /** The modification time of a tag's spool or exit record (when it started), if there is one. */
+  const startedAtOf = async (t: EnvdTarget, tag: string, signal: AbortSignal) => {
+    const r = await fileOp(
+      t,
+      {
+        user: SANDBOX_USER,
+        args: [
+          "-c",
+          `stat -c %Y ${BACKGROUND_DIR}/"$1".pid 2>/dev/null || true`,
+          "capybara-started",
+          tag,
+        ],
+        maxOutputBytes: 1024,
+      },
+      signal,
+    );
+    const secs = Number.parseInt(r.stdout.toString("utf8").trim(), 10);
+    return Number.isSafeInteger(secs) ? new Date(secs * 1000).toISOString() : undefined;
+  };
+
+  const statusOf = async (h: SandboxHandle, tag: string, signal: AbortSignal) => {
+    signal.throwIfAborted();
+    if (!SANDBOX_TAG_RE.test(tag)) throw new Error("invalid sandbox tag");
+    // a paused VM runs nothing: whatever ran there has ended (its exit code went with it)
+    const t = await targetIfRunning(h.id, signal);
+    if (t === undefined) return { state: "exited", exitCode: null } as const;
+    let r: RunResult;
+    try {
+      r = await backgroundOp(t, "status", { tag }, signal);
+    } catch (e) {
+      if (pausedMeanwhile(e)) return { state: "exited", exitCode: null } as const;
+      throw e;
+    }
+    if (r.aborted) throw abortReason(signal);
+    if (r.exitCode !== 0) throw new Error(`cannot read the status of ${tag}: ${stderrOf(r)}`);
+    return execStatus(parseStatusAnswer(r.stdout.toString("utf8")));
+  };
+
+  const tailOf = async (
+    h: SandboxHandle,
+    args: { tag: string; fromByte: number; maxBytes: number },
+    signal: AbortSignal,
+  ) => {
+    signal.throwIfAborted();
+    if (!SANDBOX_TAG_RE.test(args.tag)) throw new Error("invalid sandbox tag");
+    if (!Number.isSafeInteger(args.fromByte) || args.fromByte < 0) {
+      throw new RangeError("fromByte must be a non-negative integer");
+    }
+    const empty = { stdout: "", stderr: "", nextByte: args.fromByte, truncated: false };
+    const t = await targetIfRunning(h.id, signal);
+    if (t === undefined) return empty;
+    const max = Math.min(
+      DEVICE_BACKGROUND_TAIL_MAX_BYTES,
+      Math.max(DEVICE_BACKGROUND_TAIL_MIN_BYTES, Math.trunc(args.maxBytes)),
+    );
+    let r: RunResult;
+    try {
+      r = await backgroundOp(t, "tail", { tag: args.tag, from: args.fromByte, max }, signal);
+    } catch (e) {
+      if (pausedMeanwhile(e)) return empty;
+      throw e;
+    }
+    if (r.aborted) throw abortReason(signal);
+    if (r.exitCode !== 0) throw new Error(`cannot read the output of ${args.tag}: ${stderrOf(r)}`);
+    return parseTailAnswer(r.stdout.toString("utf8"));
+  };
+
+  /**
+   * Kills the running commands of `tags` (a paused VM runs nothing) and answers the ones that were
+   * running. A process that survives the script (it exits 1) ends with a reboot of the VM.
+   */
+  const killTags = async (
+    h: SandboxHandle,
+    tags: string[],
+    signal: AbortSignal,
+  ): Promise<{ killed: string[] }> => {
+    signal.throwIfAborted();
+    for (const tag of tags) if (!SANDBOX_TAG_RE.test(tag)) throw new Error("invalid sandbox tag");
+    if (tags.length === 0) return { killed: [] };
+    const t = await targetIfRunning(h.id, signal);
+    if (t === undefined) return { killed: [] };
+    let r: RunResult;
+    try {
+      r = await fileOp(
+        t,
+        {
+          user: SANDBOX_USER,
+          args: ["-c", KILL_TAGS_SCRIPT, "capybara-kill", ...tags],
+          maxOutputBytes: 4096,
+        },
+        signal,
+      );
+    } catch (e) {
+      if (pausedMeanwhile(e)) return { killed: [] };
+      throw e;
+    }
+    if (r.exitCode === 0) return { killed: parseKilled(r.stdout.toString("utf8"), tags) };
+    // survivors (or no answer): the last resort ends every process in the VM
+    signal.throwIfAborted();
+    await reboot(h.id);
+    return { killed: [...tags] };
+  };
 
   // ---------- device services (browser use spec §5-6, src/services.ts) ----------
 
@@ -1775,15 +1702,16 @@ export function createE2BSandbox(
   // ---------- 契约 ----------
 
   return {
-    // envd runs every process.Start independently; connect on a running sandbox only extends its
-    // timeout, so concurrent auto-starts are idempotent (a 409 from a resume in flight is retried)
-    concurrentExec: true,
-    // the instance is the file system's sandbox resumed: create-time limits are those of
-    // createFileSystem; `update` is the only way to change them without a file reset
-    limitsApplyAt: "fileSystem",
-    // allowOut + denyOut 0.0.0.0/0; without domainAllowlist an allowlist degrades to no network
-    // (closed, never open), so an allowlist is always enforced
-    networkAllowlist: true,
+    // no owner, nothing outside the sandbox, no private hosts (E2B's private ranges are its own
+    // infrastructure), an allowlist through E2B's egress rules (allowOut + denyOut 0.0.0.0/0;
+    // without domainAllowlist an allowlist degrades to no network: closed, never open)
+    declarations: {
+      owner: false,
+      outsideSandbox: false,
+      privateHosts: false,
+      egressAllowlist: true,
+      hostServices: false,
+    },
 
     // The device report: what the sandbox is, no home, no limits of its own (the template fixes
     // cpu, memory and disk), and files can be reset. The revision names the plugin version, the
@@ -1794,16 +1722,12 @@ export function createE2BSandbox(
       return {
         revision: `${cfg.version ?? "unversioned"}:${template}:${device.handle?.id ?? "none"}`,
         description: {
-          en: "An E2B sandbox (microVM) whose files are kept by pausing it; the microVM is the sandbox. E2B's metadata service stays reachable (see README).",
-          zh: "E2B 沙箱（微型虚拟机），暂停时保留文件；虚拟机本身就是沙箱。E2B 元数据端点仍可达（见 README）。",
+          en: "An E2B sandbox (microVM) whose files are kept by pausing it; the microVM is the sandbox. E2B's metadata service stays reachable (see README); private addresses are not.",
+          zh: "E2B 沙箱（微型虚拟机），暂停时保留文件；虚拟机本身就是沙箱。E2B 元数据端点仍可达（见 README）；内网地址不可达。",
         },
         home: null,
         limits: [],
         reset: true,
-        changeHint: {
-          en: "CPU, memory and disk come from the E2B template in this extension's deployment config (a super admin's); the network is this device's network setting, within the organization's and the platform's limits. The microVM is the whole sandbox: nothing runs outside it.",
-          zh: "CPU、内存和磁盘来自本扩展部署配置中的 E2B 模板（由超级管理员设置）；网络是这台设备的网络设置，在组织和平台的限制之内。虚拟机就是整个沙箱，没有命令在它之外运行。",
-        },
       };
     },
 
@@ -1811,9 +1735,10 @@ export function createE2BSandbox(
       signal.throwIfAborted();
       if (!NAME_RE.test(name)) throw new Error(`invalid sandbox name: ${name}`);
       checkLimits(limits);
-      // the network is set here; `update` changes it on the running sandbox (README "Network
-      // policy"). One template for every network policy: the policy changes only the network.
-      const policy = networkOf(limits, name);
+      // The file system is made closed (no network): the rules of the first `create` set the
+      // network of the running sandbox (README "Network policy"), so nothing is ever wider than
+      // the rules the instance received.
+      const policy: NetworkPolicy = { kind: "none" };
       // made before under this name (the kernel stopped before recording the handle): return it
       const [existing] = await idsByName(name, "running,paused", signal);
       if (existing !== undefined) {
@@ -1854,54 +1779,6 @@ export function createE2BSandbox(
       return { id: r.data.sandboxID };
     },
 
-    /**
-     * The network the VM enforces now, from its recorded configuration (`GET /sandboxes/{id}`): a
-     * pure read that never connects (resumes) the VM or re-applies a policy, on a paused VM too.
-     * No network reads as an empty allowlist. A configuration this version does not recognize
-     * (an open-public VM of an earlier version with a shorter deny list) is null: it may allow
-     * more than this version's open-public, so the kernel applies the desired limits again through
-     * `update` (the fence cannot be honored here, README "Network policy"). A missing VM →
-     * SandboxGoneError.
-     */
-    async appliedNetwork(h, signal) {
-      return toSdkNetwork(appliedNetworkOf(await sandboxInfo(h.id, signal)));
-    },
-
-    /**
-     * Applies the network policy of `limits` to the running sandbox (`PUT /sandboxes/{id}/network`,
-     * which replaces the whole network configuration). E2B updates only running sandboxes (a paused
-     * one answers E2B's 404), so the sandbox is connected (resumed) first; the kernel calls `update`
-     * right after `resume` anyway. A refused policy throws before any call. A sandbox that is gone →
-     * SandboxGoneError. cpu / memory / disk are fixed by the template and never change here.
-     */
-    async update(h, limits, signal) {
-      signal.throwIfAborted();
-      checkLimits(limits);
-      const policy = networkOf(limits, h.id);
-      await attach(h.id, signal);
-      try {
-        await updateNetwork(api, h.id, updateNetworkOf(policy), signal);
-      } catch (e) {
-        if (isE2BNotFound(e)) {
-          throw new SandboxGoneError(`E2B sandbox ${h.id} no longer exists`, { cause: e });
-        }
-        // an aborted call and a credential problem (no reset would help) stay errors
-        if (signal.aborted || isStatus(e, 401) || isStatus(e, 403)) throw e;
-        // the VM keeps its old policy: "recreate" lets the kernel record it unapplied and offer
-        // a file reset, never a device left without a way forward
-        deps.log.warn("device-e2b: network update failed; answering recreate", {
-          sandboxId: h.id,
-          err: (e instanceof Error ? e.message : String(e)).slice(0, 300),
-        });
-        return "recreate";
-      }
-      deps.log.info("device-e2b: sandbox network updated", {
-        sandboxId: h.id,
-        network: policy.kind,
-      });
-      return "updated";
-    },
-
     async destroyFileSystem(fs, signal) {
       signal.throwIfAborted();
       await kill(fs.id, signal);
@@ -1911,9 +1788,10 @@ export function createE2BSandbox(
       for (const id of await idsByName(name, "running,paused", signal)) await kill(id, signal);
     },
 
-    async create({ name, fileSystem, signal }) {
+    async create({ name, rules, fileSystem, signal }) {
       signal.throwIfAborted();
       if (!NAME_RE.test(name)) throw new Error(`invalid sandbox name: ${name}`);
+      checkRules(rules);
       // the instance is the file system's sandbox resumed: image and limits were fixed when the
       // file system was created (README "Template", "Network policy")
       try {
@@ -1927,22 +1805,19 @@ export function createE2BSandbox(
         }
         throw e;
       }
+      // the baseline of the instance's network: the sandbox was made closed, these rules open
+      // what they allow
+      await applyRules(fileSystem.id, rules, signal);
       return { id: fileSystem.id };
     },
 
-    async resume(h, signal) {
+    async resume(h, { rules }, signal) {
+      checkRules(rules);
       try {
         await attach(h.id, signal);
-        // an open-public VM made by an earlier version gets the current policy re-applied
-        // (best effort: the connect just succeeded, so any failure here, even an odd 404 from the
-        // control plane, is logged and retried by the next operation's network check)
-        await currentNetwork(h.id, signal, true).catch((e: unknown) => {
-          if (signal.aborted) throw e;
-          deps.log.warn("device-e2b: could not re-apply the current network on resume", {
-            sandboxId: h.id,
-            err: (e instanceof Error ? e.message : String(e)).slice(0, 300),
-          });
-        });
+        // a paused VM comes back with the network it was paused with; the rules received now
+        // replace it (a resume never keeps a wider network than the latest rules)
+        await applyRules(h.id, rules, signal);
       } catch (e) {
         if (e instanceof SandboxGoneError) return "gone";
         throw e;
@@ -1965,43 +1840,15 @@ export function createE2BSandbox(
       for (const id of await idsByName(name, "running", signal)) await pause(id, signal, true);
     },
 
-    async killAll(h, signal) {
-      signal.throwIfAborted();
-      // connect resumes a paused sandbox (paused without memory: no process comes back); a
-      // missing one throws SandboxGoneError
-      const t = await attach(h.id, signal);
-      const r = await fileOp(
-        t,
-        {
-          user: SANDBOX_USER,
-          args: ["-c", KILL_ALL_SCRIPT, "capybara-killall"],
-          maxOutputBytes: STDERR_ROOM,
-        },
-        signal,
-      );
-      if (r.exitCode !== 0) throw new Error(`cannot stop leftover commands: ${stderrOf(r)}`);
-    },
+    exec: execCommand,
 
-    async killTagged(h, tags, signal) {
-      signal.throwIfAborted();
-      for (const t of tags) {
-        if (!SANDBOX_TAG_RE.test(t)) throw new Error("invalid sandbox tag");
-      }
-      if (tags.length === 0) return;
-      // like killAll: connect resumes a paused sandbox; a missing one throws SandboxGoneError
-      const t = await attach(h.id, signal);
-      const r = await fileOp(
-        t,
-        {
-          user: SANDBOX_USER,
-          args: ["-c", KILL_TAGGED_SCRIPT, "capybara-killtagged", ...tags],
-          maxOutputBytes: STDERR_ROOM,
-        },
-        signal,
-      );
-      if (r.exitCode !== 0)
-        throw new Error(`cannot stop crashed holders' commands: ${stderrOf(r)}`);
-    },
+    startBackground: startCommand,
+
+    backgroundStatus: (h, args, signal) => statusOf(h, args.tag, signal),
+
+    backgroundTail: tailOf,
+
+    kill: (h, args, signal) => killTags(h, args.tags, signal),
 
     /**
      * A device service: a process the manager starts detached in its own session as the service
@@ -2012,12 +1859,20 @@ export function createE2BSandbox(
      * `ifRunning` ensure after an allowlist change has nothing to re-apply. Pausing (suspend,
      * destroy) ends it with every other process.
      */
-    async ensureService(h, spec, signal, opts) {
-      if (opts?.ifRunning === true) {
+    async ensureService(h, spec, opts, signal) {
+      checkRules(opts.rules);
+      if (opts.ifRunning === true) {
+        // never starts anything: a paused VM has no network to give rules to
+        if ((await targetIfRunning(h.id, signal)) !== undefined) {
+          await applyRules(h.id, opts.rules, signal);
+        }
         return manageStatus(h, "ensure", spec.name, signal, {
           stdin: managerRequest(spec, { ifRunning: true }),
         });
       }
+      // the service runs under the VM's network: the rules go in force before it starts
+      await attach(h.id, signal);
+      await applyRules(h.id, opts.rules, signal);
       // digest first (R27): the files cross only when the state directory does not hold them
       const first = await manage(h, "ensure", spec.name, signal, {
         stdin: managerRequest(spec),
@@ -2070,15 +1925,11 @@ export function createE2BSandbox(
       return opened.stream;
     },
 
-    async exec(h, args): Promise<ExecResult> {
-      return execWith(h, args, execControlPath(args.tag));
-    },
-
-    async readFile(h, path, opts) {
-      opts.signal.throwIfAborted();
+    async readFile(h, { path, maxBytes }, signal) {
+      signal.throwIfAborted();
       checkPath(path);
-      const t = await attach(h.id, opts.signal);
-      const want = opts.maxBytes + 1;
+      const t = await attach(h.id, signal);
+      const want = maxBytes + 1;
       const r = await fileOp(
         t,
         {
@@ -2086,18 +1937,19 @@ export function createE2BSandbox(
           args: ["-c", READ_SCRIPT, "capybara-read", path, String(want)],
           maxOutputBytes: want + STDERR_ROOM,
         },
-        opts.signal,
+        signal,
       );
       if (r.exitCode === 3 || r.exitCode === 4) return null;
       if (r.exitCode !== 0) throw new Error(`cannot read ${path}: ${stderrOf(r)}`);
-      const truncated = r.stdout.byteLength > opts.maxBytes;
-      const data = truncated ? r.stdout.subarray(0, opts.maxBytes) : r.stdout;
+      const truncated = r.stdout.byteLength > maxBytes;
+      const data = truncated ? r.stdout.subarray(0, maxBytes) : r.stdout;
       return { data: new Uint8Array(data), truncated };
     },
 
-    async writeFile(h, path, data, signal) {
+    async writeFile(h, { path, bytes: data, rules }, signal) {
       signal.throwIfAborted();
       checkPath(path);
+      checkWriteRoots(path, rules);
       const t = await attach(h.id, signal);
       // envd 上传以 root 打开目标（跟随符号链接）：只传到 root 专用的中转目录，再在沙箱里搬
       const staging = `${UPLOAD_DIR}/${randomUUID()}`;
@@ -2121,7 +1973,7 @@ export function createE2BSandbox(
       if (r.exitCode !== 0) throw new Error(`cannot write ${path}: ${stderrOf(r)}`);
     },
 
-    async stat(h, path, signal) {
+    async stat(h, { path }, signal) {
       signal.throwIfAborted();
       checkPath(path);
       const t = await attach(h.id, signal);
@@ -2155,15 +2007,6 @@ export function createE2BSandbox(
       const r = await listOp(h.id, "scan", b, 0, opts.signal);
       return finishScan(b, r, NO_PYTHON);
     },
-
-    // The operation contract (operations.ts): fresh immutable scopes per invocation, on the
-    // whole instance (the microVM is the sandbox, see permissionSupport).
-    permissionSupport: operations.permissionSupport,
-    operation: operations.operation,
-    prepare: operations.prepare,
-    browse: operations.browse,
-    revokeOperation: operations.revokeOperation,
-    background: operations.background,
   };
 }
 

@@ -5,7 +5,6 @@ import { fileURLToPath } from "node:url";
 import {
   DEVICE_SCAN_SKIPPED_BASE_DIRS,
   DEVICE_SCAN_SKIPPED_DIRS,
-  type DeviceProvider,
   isProjectPathRefusedError,
   isSandboxGoneError,
   type Logger,
@@ -13,12 +12,13 @@ import {
   MAX_DEVICE_SCAN_RESULTS,
   type ProjectPathRefusedError,
   type SandboxHandle,
-  type SandboxLimits,
 } from "@capybara-hq/plugin-sdk";
 import { type FakeE2BServer, startFakeE2B } from "@capybara-hq/testing";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createE2BSandbox, type E2BSandboxConfig, publishedImage } from "../src/index.js";
 import { finishList, finishScan, LIST_PATH, OUTSIDE_WORKSPACE_REASON } from "../src/listing.js";
+import { limits, type ShortProvider, shortShapes } from "./call-shapes.js";
+import { proxyOf } from "./fake-e2b-proxy.js";
 import { fakeSystemPath } from "./system-path.js";
 
 /** The fence token every lifecycle call carries here (device update fencing). */
@@ -36,12 +36,6 @@ const systemPath = fakeSystemPath();
  */
 
 const sig = () => AbortSignal.timeout(20_000);
-const limits = (): SandboxLimits => ({
-  cpu: 1,
-  memoryMb: 2048,
-  diskMb: 5120,
-  network: { kind: "allowlist", hosts: [] },
-});
 const silent: Logger = { info: () => undefined, warn: () => undefined, error: () => undefined };
 
 const waitFor = async (cond: () => boolean, ms = 5000) => {
@@ -93,7 +87,8 @@ describe("list / scan answers", () => {
 
 describe("device-e2b list and scan (fake E2B)", { timeout: 20_000 }, () => {
   let fake: FakeE2BServer;
-  let sbx: DeviceProvider;
+  let netProxy: Awaited<ReturnType<typeof proxyOf>>;
+  let sbx: ShortProvider;
   let h: SandboxHandle;
   let cfg: E2BSandboxConfig;
   /** python3 and timeout of this machine, the PATH list / scan get here (the sandbox has them in /usr/bin). */
@@ -107,6 +102,7 @@ describe("device-e2b list and scan (fake E2B)", { timeout: 20_000 }, () => {
 
   beforeAll(async () => {
     fake = await startFakeE2B();
+    netProxy = await proxyOf(fake, () => undefined);
     bin = scratch();
     const python = execFileSync("python3", ["-c", "import sys; print(sys.executable)"], {
       encoding: "utf8",
@@ -118,17 +114,19 @@ describe("device-e2b list and scan (fake E2B)", { timeout: 20_000 }, () => {
     symlinkSync(timeout, `${bin}/timeout`);
     cfg = {
       apiKey: fake.apiKey,
-      apiUrl: fake.url,
+      apiUrl: netProxy.url,
       domain: "e2b.app",
       template: "capybara-sandbox",
       defaultImage: publishedImage("0.0.0-test.1"),
       timeoutSeconds: 3600,
       domainAllowlist: true,
     };
-    sbx = createE2BSandbox(
-      cfg,
-      { fetch, log: silent },
-      { envdUrl: fake.url, listPath: `${bin}:/usr/bin:/bin`, systemPath },
+    sbx = shortShapes(
+      createE2BSandbox(
+        cfg,
+        { fetch, log: silent },
+        { envdUrl: fake.url, listPath: `${bin}:/usr/bin:/bin`, systemPath },
+      ),
     );
     h = await provision();
   });
@@ -144,6 +142,7 @@ describe("device-e2b list and scan (fake E2B)", { timeout: 20_000 }, () => {
         actor: { accountId: "acc-1", conversationId: "conv-1" },
       })
       .catch(() => undefined);
+    await netProxy?.close();
     await fake?.close();
     if (bin) rmSync(bin, { recursive: true, force: true });
   });

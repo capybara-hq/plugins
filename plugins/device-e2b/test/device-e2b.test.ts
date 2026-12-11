@@ -9,19 +9,13 @@ import {
   statSync,
 } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
 import { dirname } from "node:path";
 import {
-  type DeviceProvider,
   isFileSystemGoneError,
   isSandboxGoneError,
   isSandboxScopeDeniedError,
   type Logger,
   OPEN_PUBLIC_DENIED_CIDRS,
-  type SandboxActor,
-  type SandboxLimits,
-  type SandboxOperationScope,
 } from "@capybara-hq/plugin-sdk";
 import { type FakeE2BCall, type FakeE2BServer, startFakeE2B } from "@capybara-hq/testing";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -35,6 +29,8 @@ import {
   publishedImage,
   templateAlias,
 } from "../src/index.js";
+import { ACTOR, instanceRules, limits, type ShortProvider, shortShapes } from "./call-shapes.js";
+import { networkUpdates, proxyOf } from "./fake-e2b-proxy.js";
 import { fakeSystemPath } from "./system-path.js";
 
 /** The fence token every lifecycle call carries here (device update fencing). */
@@ -67,18 +63,9 @@ const enc = new TextEncoder();
 const dec = new TextDecoder();
 const sig = () => AbortSignal.timeout(20_000);
 const sbxName = () => `cap-device-${randomUUID()}`;
-const limits = (
-  network: SandboxLimits["network"] = { kind: "allowlist", hosts: [] },
-): SandboxLimits => ({
-  cpu: 1,
-  memoryMb: 2048,
-  diskMb: 5120,
-  network,
-});
 /** The image the template is built from in these tests, and its alias. */
 const IMAGE = publishedImage("0.0.0-test.1");
 const ALIAS = templateAlias(IMAGE);
-const ACTOR: SandboxActor = { accountId: "acc-1", conversationId: "conv-1" };
 /** The holder tag and actor every exec carries. */
 const who = () => ({ tag: randomUUID(), actor: ACTOR });
 /** Whether a host process still exists. */
@@ -92,62 +79,9 @@ const alive = (pid: number) => {
 };
 
 /** A file system plus an instance attached to it (what the kernel does before first use). */
-const provision = async (
-  s: DeviceProvider,
-  l: SandboxLimits = limits(),
-  name: string = sbxName(),
-) => {
+const provision = async (s: ShortProvider, l = limits(), name: string = sbxName()) => {
   const fileSystem = await s.createFileSystem({ name, limits: l, signal: sig() });
   return s.create({ fence: FENCE, name, limits: l, fileSystem, signal: sig() });
-};
-
-/**
- * A proxy in front of a fake E2B: `override` may answer a request itself (to play an E2B answer
- * the fake cannot give); everything else is forwarded.
- */
-const proxyOf = async (
-  target: FakeE2BServer,
-  override: (
-    method: string,
-    path: string,
-    body: Buffer,
-  ) => { status: number; body: unknown } | undefined,
-) => {
-  const server = createServer((req, res) => {
-    void (async () => {
-      const chunks: Buffer[] = [];
-      for await (const c of req) chunks.push(c as Buffer);
-      const path = new URL(req.url ?? "/", "http://x").pathname;
-      const own = override(req.method ?? "GET", path, Buffer.concat(chunks));
-      if (own) {
-        res
-          .writeHead(own.status, { "content-type": "application/json" })
-          .end(JSON.stringify(own.body));
-        return;
-      }
-      const headers: Record<string, string> = {};
-      for (const [k, v] of Object.entries(req.headers)) {
-        if (typeof v === "string" && k !== "host" && k !== "content-length") headers[k] = v;
-      }
-      const body = Buffer.concat(chunks);
-      const r = await fetch(target.url + (req.url ?? "/"), {
-        method: req.method ?? "GET",
-        headers,
-        ...(body.byteLength > 0 && { body }),
-      });
-      const out = Buffer.from(await r.arrayBuffer());
-      const resHeaders: Record<string, string> = {};
-      r.headers.forEach((v, k) => {
-        if (k !== "content-length" && k !== "transfer-encoding") resHeaders[k] = v;
-      });
-      res.writeHead(r.status, resHeaders).end(out);
-    })().catch(() => res.destroy());
-  });
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-  return {
-    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
-    close: () => new Promise<void>((r) => server.close(() => r())),
-  };
 };
 
 /** Start 请求里的 process 字段。 */
@@ -166,9 +100,10 @@ const waitFor = async (cond: () => boolean, ms = 5000) => {
 
 describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
   let fake: FakeE2BServer;
+  let netProxy: Awaited<ReturnType<typeof proxyOf>>;
   let warns: string[];
   const warnFields: (Record<string, unknown> | undefined)[] = [];
-  let sbx: DeviceProvider;
+  let sbx: ShortProvider;
   let cfg: E2BSandboxConfig;
 
   const make = (over: Partial<E2BSandboxConfig> = {}, server: FakeE2BServer = fake) => {
@@ -180,15 +115,18 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       },
       error: () => undefined,
     };
-    return createE2BSandbox(
-      { ...cfg, apiUrl: server.url, ...over },
-      { fetch, log },
-      { envdUrl: server.url, systemPath },
+    return shortShapes(
+      createE2BSandbox(
+        { ...cfg, apiUrl: server === fake ? netProxy.url : server.url, ...over },
+        { fetch, log },
+        { envdUrl: server.url, systemPath },
+      ),
     );
   };
 
   beforeAll(async () => {
     fake = await startFakeE2B();
+    netProxy = await proxyOf(fake, () => undefined);
     cfg = {
       apiKey: fake.apiKey,
       apiUrl: fake.url,
@@ -368,8 +306,9 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
 
     it("destroyFileSystemByName kills every sandbox of the name across pages, legacy names too", async () => {
       const p = await startFakeE2B({ apiKey: fake.apiKey, pageSize: 1 });
+      const viaP = await proxyOf(p, () => undefined);
       try {
-        const s2 = make({}, p);
+        const s2 = make({ apiUrl: viaP.url }, p);
         const name = sbxName();
         const other = await s2.createFileSystem({
           name: sbxName(),
@@ -393,6 +332,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
         expect(p.sandboxes.has(legacy.id)).toBe(false);
         expect(p.sandboxes.has(other.id)).toBe(true);
       } finally {
+        await viaP.close();
         await p.close();
       }
     });
@@ -533,15 +473,149 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
         }),
       ).rejects.toThrow(/invalid E2B sandbox id/);
       await expect(
-        sbx.createFileSystem({
-          name: sbxName(),
-          limits: limits({ kind: "allowlist", hosts: ["10.0.0.1"] }),
-          signal: sig(),
-        }),
-      ).rejects.toThrow(/invalid network host/);
-      await expect(
         sbx.createFileSystem({ name: sbxName(), limits: { ...limits(), cpu: 0 }, signal: sig() }),
       ).rejects.toThrow(/positive/);
+    });
+  });
+
+  describe("rules (the network of a call)", () => {
+    const updates = networkUpdates;
+    let s: ShortProvider;
+    beforeAll(() => {
+      s = make();
+    });
+
+    const allowOnly = (...hosts: string[]) =>
+      instanceRules({ publicNetwork: { allowlist: hosts } });
+    const open = instanceRules({ publicNetwork: "open" });
+    const ALLOW_DENY = ["0.0.0.0/0", "fc00::/7", "fe80::/10", "::1/128"];
+
+    it("a file system is made closed: no network until the first instance's rules arrive", async () => {
+      const name = sbxName();
+      const fs = await s.createFileSystem({ name, limits: limits(), signal: sig() });
+      expect(fake.sandboxes.get(fs.id)?.allowInternetAccess).toBe(false);
+      expect(createdBody(fake).network).toBeUndefined();
+      expect(updates.get(fs.id)).toBeUndefined();
+    });
+
+    it("create applies the instance's baseline: an allowlist is exactly its hosts, private ranges denied", async () => {
+      const name = sbxName();
+      const fs = await s.createFileSystem({ name, limits: limits(), signal: sig() });
+      const rules = allowOnly("registry.npmjs.org", "*.githubusercontent.com");
+      await s.create({
+        fence: FENCE,
+        name,
+        limits: limits(),
+        rules,
+        fileSystem: fs,
+        signal: sig(),
+      });
+      expect(updates.get(fs.id)).toEqual([
+        {
+          allowOut: ["registry.npmjs.org", "*.githubusercontent.com"],
+          denyOut: ALLOW_DENY,
+        },
+      ]);
+    });
+
+    it("open is internet access with the SDK's closed ranges (private, CGNAT, link-local, metadata) denied", async () => {
+      const h = await provision(s);
+      s.rules = open;
+      await s.exec(h, { command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig() });
+      s.rules = instanceRules();
+      expect(updates.get(h.id)).toEqual([{ allow_internet_access: true, denyOut: OPEN_DENIED }]);
+      for (const cidr of ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"]) {
+        expect(OPEN_DENIED, cidr).toContain(cidr);
+      }
+      expect(OPEN_DENIED.some((c) => c.startsWith("169.254."))).toBe(true);
+    });
+
+    it("the most recent rules win, both ways, and an unchanged network is not sent again", async () => {
+      const h = await provision(s);
+      const run = (rules: ReturnType<typeof instanceRules>) =>
+        s.exec(h, { command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig(), rules });
+      await run(allowOnly("pypi.org"));
+      await run(allowOnly("pypi.org"));
+      await run(open);
+      await run(allowOnly("pypi.org"));
+      await run(instanceRules());
+      expect(updates.get(h.id)).toEqual([
+        { allowOut: ["pypi.org"], denyOut: ALLOW_DENY },
+        { allow_internet_access: true, denyOut: OPEN_DENIED },
+        { allowOut: ["pypi.org"], denyOut: ALLOW_DENY },
+        { allow_internet_access: false },
+      ]);
+    });
+
+    it("resume puts the received rules in force on the resumed VM", async () => {
+      const h = await provision(s);
+      await s.suspend(h, sig());
+      s.rules = allowOnly("pypi.org");
+      expect(await s.resume(h, sig())).toBe("resumed");
+      s.rules = instanceRules();
+      expect(updates.get(h.id)).toEqual([{ allowOut: ["pypi.org"], denyOut: ALLOW_DENY }]);
+    });
+
+    it("without domain allowlist support, an allowlist degrades to none, never to open", async () => {
+      const plain = make({ domainAllowlist: false });
+      const h = await provision(plain);
+      const before = updates.get(h.id)?.length ?? 0;
+      plain.rules = allowOnly("pypi.org");
+      await plain.exec(h, { command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig() });
+      // none is what the VM already has: nothing to send, and the warning says why
+      expect(updates.get(h.id)?.length ?? 0).toBe(before);
+      expect(fake.sandboxes.get(h.id)?.allowInternetAccess).toBe(false);
+      expect(warns.some((w) => /domain allowlists are disabled/.test(w))).toBe(true);
+    });
+
+    it("declares no private hosts and refuses what it cannot confine", async () => {
+      expect(s.declarations).toEqual({
+        owner: false,
+        outsideSandbox: false,
+        privateHosts: false,
+        egressAllowlist: true,
+        hostServices: false,
+      });
+      const h = await provision(s);
+      const base = { command: "true", timeoutMs: 5000, maxOutputBytes: 10 };
+      await expect(
+        s.exec(h, { ...base, signal: sig(), rules: { ...instanceRules(), outsideSandbox: true } }),
+      ).rejects.toSatisfy(isSandboxScopeDeniedError);
+      await expect(
+        s.exec(h, { ...base, signal: sig(), rules: instanceRules({ writeRoots: ["/workspace"] }) }),
+      ).rejects.toSatisfy(isSandboxScopeDeniedError);
+    });
+
+    it("a private address is refused without an ask, with the documented text", async () => {
+      const h = await provision(s);
+      // the command fails (here: on its own); it names a private address, so the result says why
+      const r = await s.exec(h, {
+        command: "echo refused >&2; exit 7 # curl http://10.0.0.1:8080/",
+        timeoutMs: 5000,
+        maxOutputBytes: 1000,
+        signal: sig(),
+      });
+      expect(r.exitCode).toBe(7);
+      expect(r.stderr).toBe(
+        "refused\nPrivate addresses on this device belong to its hosting provider's infrastructure and are not reachable.\n",
+      );
+      // neither asked nor reported as reached
+      expect(r.network).toBeUndefined();
+      // a failure that names no private address gets no hint, and a success none either
+      const other = await s.exec(h, {
+        command: "echo no >&2; exit 1 # curl http://203.0.113.9/",
+        timeoutMs: 5000,
+        maxOutputBytes: 1000,
+        signal: sig(),
+      });
+      expect(other.stderr).toBe("no\n");
+      const ok = await s.exec(h, {
+        command: "echo fine # http://10.0.0.1/",
+        timeoutMs: 5000,
+        maxOutputBytes: 1000,
+        signal: sig(),
+      });
+      expect(ok.stderr).toBe("");
     });
   });
 
@@ -725,113 +799,11 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
     });
   });
 
-  describe("network policy (set when the file system is created)", () => {
-    beforeAll(() => {
-      sbx = make();
-    });
-    const fsWith = (s: DeviceProvider, l: SandboxLimits) =>
-      s.createFileSystem({ name: sbxName(), limits: l, signal: sig() });
-
-    it("an empty allowlist means no network", async () => {
-      const fs = await fsWith(sbx, limits());
-      expect(fake.sandboxes.get(fs.id)?.allowInternetAccess).toBe(false);
-      expect(createdBody().network).toBeUndefined();
-    });
-
-    it("an allowlist allows exactly its hosts (allowOut, IPv4 and IPv6 private / loopback denied)", async () => {
-      const hosts = ["registry.npmjs.org", "*.githubusercontent.com"];
-      const fs = await fsWith(sbx, limits({ kind: "allowlist", hosts }));
-      expect(fake.sandboxes.get(fs.id)?.network).toEqual({
-        allowOut: hosts,
-        denyOut: ["0.0.0.0/0", "fc00::/7", "fe80::/10", "::1/128"],
-      });
-      expect(createdBody().allow_internet_access).toBeUndefined();
-    });
-
-    it("open-public is internet access with the SDK's closed IPv4 classes denied", async () => {
-      const fs = await fsWith(sbx, limits({ kind: "open-public", hosts: ["ignored.example"] }));
-      expect(createdBody().allow_internet_access).toBe(true);
-      // no allowOut: allowed entries take precedence over denied ones on E2B
-      expect(createdBody().network).toEqual({ denyOut: OPEN_DENIED });
-      expect(fake.sandboxes.get(fs.id)?.state).toBe("paused");
-    });
-
-    it("open-public denies every closed IPv4 class: metadata, multicast, reserved and NAT ranges too", () => {
-      for (const cidr of [
-        "10.0.0.0/8",
-        "100.64.0.0/10",
-        "127.0.0.0/8",
-        "168.63.129.16/32",
-        "169.254.0.0/16",
-        "172.16.0.0/12",
-        "192.0.0.0/24",
-        "192.168.0.0/16",
-        "198.18.0.0/15",
-        "224.0.0.0/3",
-      ]) {
-        expect(OPEN_DENIED).toContain(cidr);
-      }
-    });
-
-    it("limits carry no mode: the network alone decides (the instance is the sandbox)", async () => {
-      await fsWith(sbx, limits({ kind: "open-public", hosts: [] }));
-      expect(createdBody().allow_internet_access).toBe(true);
-      expect(createdBody().network).toEqual({ denyOut: OPEN_DENIED });
-    });
-
-    it("an older kernel's limits (tier / egress / allowHosts, no network) are refused", async () => {
-      const before = fake.calls.length;
-      const old = {
-        cpu: 1,
-        memoryMb: 2048,
-        diskMb: 5120,
-        egress: "none",
-        allowHosts: [],
-        tier: "strict",
-        devHosts: [],
-      } as unknown as SandboxLimits;
-      await expect(fsWith(sbx, old)).rejects.toThrow(/no valid network/);
-      const badKind = {
-        ...limits(),
-        network: { kind: "open", hosts: ["pypi.org"] },
-      } as unknown as SandboxLimits;
-      await expect(fsWith(sbx, badKind)).rejects.toThrow(/no valid network/);
-      expect(fake.calls.length).toBe(before);
-    });
-
-    it("validates the allowlist hosts", async () => {
-      await expect(fsWith(sbx, limits({ kind: "allowlist", hosts: ["10.0.0.1"] }))).rejects.toThrow(
-        /invalid network host/,
-      );
-      await expect(
-        fsWith(sbx, limits({ kind: "allowlist", hosts: ["not a host"] })),
-      ).rejects.toThrow(/invalid network host/);
-    });
-
-    it("one template for every network policy", async () => {
-      const allowed = await fsWith(sbx, limits({ kind: "allowlist", hosts: ["pypi.org"] }));
-      const none = await fsWith(sbx, limits());
-      expect(fake.sandboxes.get(allowed.id)?.templateID).toBe(
-        fake.sandboxes.get(none.id)?.templateID,
-      );
-    });
-
-    it("without domain allowlist support, an allowlist degrades to none with a warning", async () => {
-      const fs = await fsWith(
-        make({ domainAllowlist: false }),
-        limits({ kind: "allowlist", hosts: ["pypi.org"] }),
-      );
-      expect(fake.sandboxes.get(fs.id)?.allowInternetAccess).toBe(false);
-      expect(createdBody().network).toBeUndefined();
-      expect(warns.join("\n")).toMatch(/allowlist/);
-    });
-  });
-
   /**
    * E2B's answer for `GET /sandboxes/{id}` (the recorded state and network, as verified live
    * 2026-11-19), which the fake E2B does not serve; undefined for any other request.
    */
-  const sandboxInfo = (method: string, path: string) => {
+  const _sandboxInfo = (method: string, path: string) => {
     const get = /^\/sandboxes\/([^/]+)$/.exec(path);
     if (method !== "GET" || !get?.[1]) return undefined;
     const sb = fake.sandboxes.get(decodeURIComponent(get[1]));
@@ -848,380 +820,6 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
     };
   };
 
-  describe("appliedNetwork (a pure read of the network the VM enforces)", () => {
-    let proxy: Awaited<ReturnType<typeof proxyOf>>;
-    let s: ReturnType<typeof make>;
-    beforeAll(async () => {
-      proxy = await proxyOf(fake, (method, path) => sandboxInfo(method, path));
-      s = make({ apiUrl: proxy.url });
-    });
-    afterAll(async () => {
-      await proxy?.close();
-    });
-    /** Every call that could change the VM: connect (resume), pause, kill, network writes. */
-    const writes = (id: string) =>
-      fake.calls.filter((c) => c.method !== "GET" && c.path.includes(id)).length;
-    /** A suspended device of the given network, its handle and its write count before the read. */
-    const suspended = async (network: SandboxLimits["network"]) => {
-      const h = await provision(s, limits(network));
-      await s.suspend(h, sig());
-      return { h, before: writes(h.id) };
-    };
-
-    it("no network (an empty allowlist) reads as an empty allowlist", async () => {
-      const { h, before } = await suspended({ kind: "allowlist", hosts: [] });
-      expect(await s.appliedNetwork?.(h, sig())).toEqual({ kind: "allowlist", hosts: [] });
-      expect(writes(h.id)).toBe(before);
-      expect(fake.sandboxes.get(h.id)?.state).toBe("paused");
-    });
-
-    it("an allowlist reads as its hosts", async () => {
-      const hosts = ["registry.npmjs.org", "*.githubusercontent.com"];
-      const { h, before } = await suspended({ kind: "allowlist", hosts });
-      expect(await s.appliedNetwork?.(h, sig())).toEqual({ kind: "allowlist", hosts });
-      expect(writes(h.id)).toBe(before);
-    });
-
-    it("open-public reads as open-public", async () => {
-      const { h, before } = await suspended({ kind: "open-public", hosts: [] });
-      expect(await s.appliedNetwork?.(h, sig())).toEqual({ kind: "open-public", hosts: [] });
-      expect(writes(h.id)).toBe(before);
-    });
-
-    it("an open-public VM of an earlier version reads as unknown and is neither resumed nor re-applied", async () => {
-      const { h, before } = await suspended({ kind: "open-public", hosts: [] });
-      const sb = fake.sandboxes.get(h.id);
-      if (!sb) throw new Error("no sandbox");
-      sb.network = { denyOut: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] };
-      // null: it may allow more than this version's open-public, so the kernel applies the
-      // desired limits again through update
-      expect(await s.appliedNetwork?.(h, sig())).toBeNull();
-      expect(writes(h.id)).toBe(before);
-      expect(sb.state).toBe("paused");
-      expect(sb.network).toEqual({ denyOut: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] });
-    });
-
-    it("reads a running VM without touching it", async () => {
-      const h = await provision(s, limits({ kind: "allowlist", hosts: ["pypi.org"] }));
-      const before = writes(h.id);
-      expect(await s.appliedNetwork?.(h, sig())).toEqual({
-        kind: "allowlist",
-        hosts: ["pypi.org"],
-      });
-      expect(writes(h.id)).toBe(before);
-    });
-
-    it("a missing VM is SandboxGoneError; an aborted signal rejects before any call", async () => {
-      const h = await provision(s, limits());
-      await s.destroyFileSystem({ id: h.id }, sig());
-      const gone = await s.appliedNetwork?.(h, sig()).catch((e: unknown) => e);
-      expect(isSandboxGoneError(gone)).toBe(true);
-      const seen = fake.calls.length;
-      const ac = new AbortController();
-      ac.abort(new Error("stop"));
-      await expect(s.appliedNetwork?.(h, ac.signal)).rejects.toThrow(/stop/);
-      expect(fake.calls.length).toBe(seen);
-    });
-  });
-
-  describe("an open-public VM made with an earlier, shorter deny list", () => {
-    /** Network update bodies the stub accepted, by sandbox id. */
-    const puts = new Map<string, unknown[]>();
-    /** Sandbox ids whose next network update fails with this status. */
-    const failPut = new Map<string, number>();
-    let proxy: Awaited<ReturnType<typeof proxyOf>>;
-    let s: ReturnType<typeof make>;
-    beforeAll(async () => {
-      // E2B's answers for GET /sandboxes/{id} (the recorded policy) and PUT .../network (applied
-      // to the fake's state), as verified live 2026-11-19
-      proxy = await proxyOf(fake, (method, path, body) => {
-        const info = sandboxInfo(method, path);
-        if (info) return info;
-        const put = /^\/sandboxes\/([^/]+)\/network$/.exec(path);
-        if (method !== "PUT" || !put?.[1]) return undefined;
-        const id = decodeURIComponent(put[1]);
-        const sb = fake.sandboxes.get(id);
-        if (sb?.state !== "running")
-          return { status: 404, body: { code: 404, message: "not found" } };
-        const status = failPut.get(id);
-        if (status !== undefined) {
-          failPut.delete(id);
-          return { status, body: { code: status, message: "update failed" } };
-        }
-        const b = JSON.parse(body.toString("utf8")) as {
-          allow_internet_access?: boolean;
-          allowOut?: string[];
-          denyOut?: string[];
-        };
-        puts.set(id, [...(puts.get(id) ?? []), b]);
-        if (b.allow_internet_access === undefined) delete sb.allowInternetAccess;
-        else sb.allowInternetAccess = b.allow_internet_access;
-        sb.network = {
-          ...(b.allowOut && { allowOut: b.allowOut }),
-          ...(b.denyOut && { denyOut: b.denyOut }),
-        };
-        return { status: 204, body: undefined };
-      });
-      s = make({ apiUrl: proxy.url });
-    });
-    afterAll(async () => {
-      await proxy?.close();
-    });
-    /** An open-public VM whose recorded deny list is the earlier, shorter one. */
-    const outdated = async () => {
-      const h = await provision(s, limits({ kind: "open-public", hosts: [] }));
-      const sb = fake.sandboxes.get(h.id);
-      if (!sb) throw new Error("no sandbox");
-      sb.allowInternetAccess = true;
-      sb.network = { denyOut: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] };
-      return h;
-    };
-    const current = { allow_internet_access: true, denyOut: OPEN_DENIED };
-    const instanceScope = (network: SandboxOperationScope["network"]): SandboxOperationScope => ({
-      operationId: `op-${randomUUID()}`,
-      admitBeforeMs: Date.now() + 60_000,
-      deviceId: "dev-1",
-      rootConversationId: "conv-1",
-      profileRevision: 1,
-      ceilingRevision: "c1",
-      profile: "full-access",
-      actor: { accountId: "acc-1", conversationId: "conv-1" },
-      tag: randomUUID(),
-      filesystem: {
-        kind: "scoped",
-        projectRoot: "/workspace",
-        writeRoots: ["/", "/workspace"],
-      },
-      network,
-    });
-
-    it("resume re-applies the current open-public policy", async () => {
-      const h = await outdated();
-      await s.suspend(h, sig());
-      expect(await s.resume(h, sig())).toBe("resumed");
-      expect(puts.get(h.id)).toEqual([current]);
-    });
-
-    it("an operation re-applies it before it runs, never refusing the device for good", async () => {
-      const h = await outdated();
-      await s.suspend(h, sig());
-      const op = await s.operation?.(h, instanceScope({ kind: "open-public" }), sig());
-      // the agent cannot run in the fake: what matters is that the network check passed
-      const e = await op
-        ?.exec({ command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig() })
-        .catch((x: unknown) => x);
-      expect(isSandboxScopeDeniedError(e)).toBe(false);
-      expect(puts.get(h.id)).toEqual([current]);
-    });
-
-    it("a failed re-apply on an operation is an ordinary, retryable error that names the way out", async () => {
-      const h = await outdated();
-      failPut.set(h.id, 500);
-      const op = await s.operation?.(h, instanceScope({ kind: "open-public" }), sig());
-      const e = await op
-        ?.exec({ command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig() })
-        .catch((x: unknown) => x);
-      expect(isSandboxScopeDeniedError(e)).toBe(false);
-      expect(String((e as Error).message)).toMatch(/re-apply|reset/i);
-      // a later attempt succeeds
-      const again = await s.operation?.(h, instanceScope({ kind: "open-public" }), sig());
-      await again
-        ?.exec({ command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig() })
-        .catch(() => undefined);
-      expect(puts.get(h.id)).toEqual([current]);
-    });
-
-    it("update answers recreate when the network update fails (the kernel then offers a file reset)", async () => {
-      const h = await outdated();
-      failPut.set(h.id, 500);
-      expect(await s.update?.(h, limits({ kind: "open-public", hosts: [] }), sig(), FENCE)).toBe(
-        "recreate",
-      );
-    });
-  });
-
-  describe("update (network of a running sandbox)", () => {
-    /** Network update bodies the stub accepted, by sandbox id. */
-    const updates = new Map<string, unknown[]>();
-    /** Sandbox ids whose next network update answers E2B's 404 although connect succeeded. */
-    const vanishOnUpdate = new Set<string>();
-    /** Sandbox ids whose next network update answers this status (E2B's error format). */
-    const failUpdate = new Map<string, number>();
-    let proxy: Awaited<ReturnType<typeof proxyOf>>;
-    let s: ReturnType<typeof make>;
-    beforeAll(async () => {
-      // the fake E2B has no network route: play E2B's answer here (204 when running, E2B's
-      // 404 when paused or missing, as verified on E2B 2026-11-08)
-      proxy = await proxyOf(fake, (method, path, body) => {
-        const m = /^\/sandboxes\/([^/]+)\/network$/.exec(path);
-        if (method !== "PUT" || !m?.[1]) return undefined;
-        const id = decodeURIComponent(m[1]);
-        if (fake.sandboxes.get(id)?.state !== "running" || vanishOnUpdate.delete(id)) {
-          return { status: 404, body: { code: 404, message: `sandbox ${id} not found` } };
-        }
-        const status = failUpdate.get(id);
-        if (status !== undefined) {
-          failUpdate.delete(id);
-          return { status, body: { code: status, message: "update failed" } };
-        }
-        updates.set(id, [...(updates.get(id) ?? []), JSON.parse(body.toString("utf8"))]);
-        return { status: 204, body: undefined };
-      });
-      s = make({ apiUrl: proxy.url });
-    });
-    afterAll(async () => {
-      await proxy?.close();
-    });
-
-    it('declares limitsApplyAt "fileSystem"', () => {
-      expect(s.limitsApplyAt).toBe("fileSystem");
-    });
-
-    it("resumes a suspended sandbox first, then replaces its network", async () => {
-      const h = await provision(s, limits());
-      await s.suspend(h, sig());
-      expect(fake.sandboxes.get(h.id)?.state).toBe("paused");
-      // the stub answers 404 for a paused sandbox, so "updated" means it was resumed first
-      expect(
-        await s.update?.(h, limits({ kind: "allowlist", hosts: ["pypi.org"] }), sig(), FENCE),
-      ).toBe("updated");
-      expect(fake.sandboxes.get(h.id)?.state).toBe("running");
-      expect(
-        await s.update?.(
-          h,
-          limits({ kind: "allowlist", hosts: ["registry.npmjs.org", "*.githubusercontent.com"] }),
-          sig(),
-          FENCE,
-        ),
-      ).toBe("updated");
-      expect(await s.update?.(h, limits(), sig(), FENCE)).toBe("updated");
-      expect(await s.update?.(h, limits({ kind: "allowlist", hosts: [] }), sig(), FENCE)).toBe(
-        "updated",
-      );
-      expect(updates.get(h.id)).toEqual([
-        { allowOut: ["pypi.org"], denyOut: ["0.0.0.0/0", "fc00::/7", "fe80::/10", "::1/128"] },
-        {
-          allowOut: ["registry.npmjs.org", "*.githubusercontent.com"],
-          denyOut: ["0.0.0.0/0", "fc00::/7", "fe80::/10", "::1/128"],
-        },
-        { allow_internet_access: false },
-        { allow_internet_access: false },
-      ]);
-    });
-
-    it("open-public opens the internet with the local ranges denied, and back to an allowlist", async () => {
-      const h = await provision(s, limits());
-      expect(await s.update?.(h, limits({ kind: "open-public", hosts: [] }), sig(), FENCE)).toBe(
-        "updated",
-      );
-      expect(
-        await s.update?.(h, limits({ kind: "allowlist", hosts: ["pypi.org"] }), sig(), FENCE),
-      ).toBe("updated");
-      expect(updates.get(h.id)).toEqual([
-        { allow_internet_access: true, denyOut: OPEN_DENIED },
-        { allowOut: ["pypi.org"], denyOut: ["0.0.0.0/0", "fc00::/7", "fe80::/10", "::1/128"] },
-      ]);
-    });
-
-    it("refuses an older kernel's limits without touching the sandbox", async () => {
-      const h = await provision(s, limits());
-      const connects = () =>
-        fake.calls.filter((c) => c.path === `/v2/sandboxes/${h.id}/connect`).length;
-      const seen = connects();
-      const old = {
-        cpu: 1,
-        memoryMb: 2048,
-        diskMb: 5120,
-        egress: "open",
-        allowHosts: [],
-        tier: "open",
-        devHosts: [],
-      } as unknown as SandboxLimits;
-      await expect(s.update?.(h, old, sig(), FENCE)).rejects.toThrow(/no valid network/);
-      expect(connects()).toBe(seen);
-      expect(updates.get(h.id)).toBeUndefined();
-    });
-
-    it("refuses an unknown network kind without touching the sandbox", async () => {
-      const h = await provision(s, limits());
-      const connects = () =>
-        fake.calls.filter((c) => c.path === `/v2/sandboxes/${h.id}/connect`).length;
-      const seen = connects();
-      const badKind = {
-        ...limits(),
-        network: { kind: "open", hosts: ["pypi.org"] },
-      } as unknown as SandboxLimits;
-      await expect(s.update?.(h, badKind, sig(), FENCE)).rejects.toThrow(/no valid network/);
-      expect(connects()).toBe(seen);
-      expect(updates.get(h.id)).toBeUndefined();
-    });
-
-    it("without domain allowlist support, an allowlist update degrades to none", async () => {
-      const noDomains = make({ apiUrl: proxy.url, domainAllowlist: false });
-      const h = await provision(noDomains, limits());
-      expect(
-        await noDomains.update?.(
-          h,
-          limits({ kind: "allowlist", hosts: ["pypi.org"] }),
-          sig(),
-          FENCE,
-        ),
-      ).toBe("updated");
-      expect(updates.get(h.id)).toEqual([{ allow_internet_access: false }]);
-      expect(warns.join("\n")).toMatch(/allowlist/);
-    });
-
-    it("a sandbox that is gone → SandboxGoneError (at connect or at the network update)", async () => {
-      const a = await provision(s, limits());
-      await fake.expire(a.id);
-      const e1 = await s.update?.(a, limits(), sig(), FENCE).catch((x: unknown) => x);
-      expect(isSandboxGoneError(e1)).toBe(true);
-      const b = await provision(s, limits());
-      vanishOnUpdate.add(b.id);
-      const e2 = await s.update?.(b, limits(), sig(), FENCE).catch((x: unknown) => x);
-      expect(isSandboxGoneError(e2)).toBe(true);
-    });
-
-    it("a failed connect or an auth failure is an ordinary error; a failed update answers recreate", async () => {
-      const h = await provision(s, limits());
-      fake.failNext({ method: "POST", path: /\/connect$/ }, 500, "boom");
-      const e = await s.update?.(h, limits(), sig(), FENCE).catch((x: unknown) => x);
-      expect(e).toBeInstanceOf(Error);
-      expect(isSandboxGoneError(e)).toBe(false);
-      for (const status of [401, 403]) {
-        failUpdate.set(h.id, status);
-        const u = await s.update?.(h, limits(), sig(), FENCE).catch((x: unknown) => x);
-        expect(u).toBeInstanceOf(Error);
-        expect(String((u as Error).message)).toMatch(new RegExp(`HTTP ${status}`));
-        expect(isSandboxGoneError(u)).toBe(false);
-      }
-      // the VM keeps its old policy: the kernel records it unapplied and offers a file reset
-      for (const status of [500, 503]) {
-        failUpdate.set(h.id, status);
-        expect(await s.update?.(h, limits(), sig(), FENCE)).toBe("recreate");
-      }
-      expect(updates.get(h.id)).toBeUndefined();
-    });
-
-    it("abort: an aborted call rejects at once; an abort during resume rejects with its reason", async () => {
-      const h = await provision(s, limits());
-      await s.suspend(h, sig());
-      const before = AbortSignal.abort(new Error("stop early"));
-      await expect(s.update?.(h, limits(), before, FENCE)).rejects.toThrow(/stop early/);
-      const connects = () =>
-        fake.calls.filter((c) => c.path === `/v2/sandboxes/${h.id}/connect`).length;
-      const seen = connects();
-      fake.hangNext({ method: "POST", path: /\/connect$/ });
-      const ac = new AbortController();
-      const p = s.update?.(h, limits(), ac.signal, FENCE);
-      // the hanging connect reached the fake (so the hang is used up, not left for later tests)
-      await waitFor(() => connects() > seen);
-      ac.abort(new Error("stop now"));
-      await expect(p).rejects.toThrow(/stop now/);
-      expect(updates.get(h.id)).toBeUndefined();
-    });
-  });
-
   describe("exec", () => {
     let h: { id: string };
     beforeAll(async () => {
@@ -1229,7 +827,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       h = await provision(sbx);
     });
 
-    const run = (command: string, over: Partial<Parameters<DeviceProvider["exec"]>[1]> = {}) =>
+    const run = (command: string, over: Partial<Parameters<ShortProvider["exec"]>[1]> = {}) =>
       sbx.exec(h, {
         ...who(),
         command,
@@ -1260,7 +858,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       expect((await run("pwd", { cwd: "/tmp" })).stdout.trim()).toBe(
         realpathSync(fake.hostPath(h.id, "/tmp")),
       );
-      await expect(run("true", { env: { "A=B": "x" } })).rejects.toThrow(/environment variable/);
+      await expect(run("true", { env: { "A=B": "x" } })).rejects.toThrow(/env names/);
     });
 
     it("extends the sandbox timeout for long commands", async () => {
@@ -1550,7 +1148,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       await sbx.writeFile(h, "/skills/p/SKILL.md", new TextEncoder().encode("x"), sig());
       await sbx.readFile(h, "/workspace/p.txt", { maxBytes: 10, signal: sig() });
       await sbx.stat(h, "/workspace/p.txt", sig());
-      await sbx.killAll?.(h, sig());
+      await sbx.kill(h, { tags: [randomUUID()] }, sig());
       const starts = fake.calls
         .slice(from)
         .filter((c) => c.path === "/process.Process/Start")
@@ -1568,45 +1166,6 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       const scripts = starts.filter((p) => !p.args.includes("capybara-launch"));
       expect(scripts.length).toBeGreaterThanOrEqual(5);
       for (const p of scripts) expect(p.envs?.PATH).toBe(systemPath);
-    });
-
-    it("killAll stops every leftover exec command (also after pause), gone → SandboxGoneError", async () => {
-      await orphan("sleep 41 & sleep 42", 600_000);
-      await orphan("sleep 43", 600_000);
-      await waitFor(() => fake.running(h.id).length === 2);
-      const pids = fake.running(h.id).map((p) => p.pid);
-      await sbx.killAll?.(h, sig());
-      await waitFor(() => pids.every((pid) => !fake.alive(pid)));
-      // 进程的输出管道全部关闭（孙进程也都结束）才会从 running 里消失
-      await waitFor(() => fake.running(h.id).length === 0);
-      const kill = fake.calls.filter((c) => c.path === "/process.Process/Start").at(-1);
-      expect(kill?.user).toBe("sandbox");
-      expect(argsOf(kill as FakeE2BCall)).toContain("capybara-killall");
-
-      // a paused sandbox: killAll connects (resumes) it first; pausing without memory already
-      // ended the command
-      await orphan("sleep 44", 600_000);
-      await waitFor(() => fake.running(h.id).length === 1);
-      const pid = fake.running(h.id)[0]?.pid as number;
-      await sbx.suspend(h, sig());
-      await sbx.killAll?.(h, sig());
-      await waitFor(() => !fake.alive(pid) && fake.running(h.id).length === 0);
-      expect(fake.sandboxes.get(h.id)?.state).toBe("running");
-      // 沙箱照常可用
-      expect(
-        (
-          await sbx.exec(h, {
-            ...who(),
-            command: "echo ok",
-            timeoutMs: 5000,
-            maxOutputBytes: 100,
-            signal: sig(),
-          })
-        ).stdout,
-      ).toBe("ok\n");
-
-      await fake.expire(h.id);
-      await expect(sbx.killAll?.(h, sig())).rejects.toSatisfy(isSandboxGoneError);
     });
   });
 
@@ -1629,9 +1188,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
         actor: ACTOR,
       });
 
-    it("declares concurrent exec with killTagged; the control file carries the tag", async () => {
-      expect(sbx.concurrentExec).toBe(true);
-      expect(typeof sbx.killTagged).toBe("function");
+    it("the control file carries the tag", async () => {
       const tag = randomUUID();
       await run("true", { tag });
       const start = fake.calls.filter((c) => c.path === "/process.Process/Start").at(-1);
@@ -1650,31 +1207,31 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       expect(Date.now() - t0).toBeLessThan(3900);
     });
 
-    it("killTagged kills one tag's process tree and leaves the other running", async () => {
+    it("kill kills one tag's process tree and leaves the other running", async () => {
       const [ta, tb] = [randomUUID(), randomUUID()];
       const bStop = new AbortController();
       const a = run("sleep 51 & sleep 52", { tag: ta });
       const b = run("sleep 53; echo never", { tag: tb, signal: bStop.signal });
       await waitFor(() => fake.running(h.id).length === 2);
       const before = fake.running(h.id).map((p) => p.pid);
-      await sbx.killTagged?.(h, [ta], sig());
+      await sbx.kill(h, { tags: [ta] }, sig());
       const ra = await a;
       expect(ra.exitCode).not.toBe(0);
       await waitFor(() => fake.running(h.id).length === 1);
       expect(before.filter((p) => fake.alive(p))).toHaveLength(1);
       const kill = fake.calls.filter((c) => c.path === "/process.Process/Start").at(-1);
       expect(kill?.user).toBe("sandbox");
-      expect(argsOf(kill as FakeE2BCall)).toContain("capybara-killtagged");
+      expect(argsOf(kill as FakeE2BCall)).toContain("capybara-kill");
       bStop.abort();
       expect(await b).toMatchObject({ exitCode: null, timedOut: false });
     });
 
-    it("killTagged matches whole tags: a tag that is a prefix of another kills only its own", async () => {
+    it("kill matches whole tags: a tag that is a prefix of another kills only its own", async () => {
       const stop = new AbortController();
       const short = run("sleep 61", { tag: "deadbeef" });
       const long = run("sleep 62", { tag: "deadbeef-1", signal: stop.signal });
       await waitFor(() => fake.running(h.id).length === 2);
-      await sbx.killTagged?.(h, ["deadbeef"], sig());
+      await sbx.kill(h, { tags: ["deadbeef"] }, sig());
       expect((await short).exitCode).not.toBe(0);
       await waitFor(() => fake.running(h.id).length === 1);
       stop.abort();
@@ -1709,8 +1266,8 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       expect((await run("echo ok")).stdout).toBe("ok\n");
     });
 
-    it("killTagged and exec reject a tag outside SANDBOX_TAG_RE", async () => {
-      await expect(sbx.killTagged?.(h, ["bad tag; rm -rf /"], sig())).rejects.toThrow(/tag/);
+    it("kill and exec reject a tag outside SANDBOX_TAG_RE", async () => {
+      await expect(sbx.kill(h, { tags: ["bad tag; rm -rf /"] }, sig())).rejects.toThrow(/tag/);
       await expect(run("true", { tag: "UPPER" })).rejects.toThrow(/tag/);
     });
   });

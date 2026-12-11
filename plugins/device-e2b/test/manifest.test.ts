@@ -46,9 +46,9 @@ describe("exitCodeOf", () => {
 
 /** The manifest and the deployment config. */
 describe("device-e2b manifest", () => {
-  it("provides device-provider@1 and declares only the e2b private endpoint alias", () => {
+  it("provides device-provider@2 and declares only the e2b private endpoint alias", () => {
     expect(plugin.name).toBe("device-e2b");
-    expect(DEVICE_PROVIDER_EXTENSION_POINT).toBe("device-provider@1");
+    expect(DEVICE_PROVIDER_EXTENSION_POINT).toBe("device-provider@2");
     expect(plugin.provides).toEqual([DEVICE_PROVIDER_EXTENSION_POINT]);
     expect(plugin.permissions).toEqual({
       net: { privateEndpoints: [expect.objectContaining({ alias: "e2b" })] },
@@ -56,13 +56,19 @@ describe("device-e2b manifest", () => {
     expect(plugin.sdk).toBe("^0.1.0-rc.106");
   });
 
-  it("declares networkAllowlist (also without domainAllowlist) and ships the device-connection guide", () => {
+  it("declares its capabilities (also without domainAllowlist) and ships the device-connection guide", () => {
     for (const domainAllowlist of [true, false]) {
       const sbx = createE2BSandbox(
         providerConfig(DeploymentConfig.parse({ apiKey: "k", domainAllowlist })),
         { fetch, log: silent },
       );
-      expect(sbx.networkAllowlist).toBe(true);
+      expect(sbx.declarations).toEqual({
+        owner: false,
+        outsideSandbox: false,
+        privateHosts: false,
+        egressAllowlist: true,
+        hostServices: false,
+      });
     }
     const manifest = JSON.parse(
       readFileSync(new URL("../.capybara-plugin/plugin.json", import.meta.url), "utf8"),
@@ -87,10 +93,7 @@ describe("device-e2b manifest", () => {
     expect(none.revision).toBe(`${plugin.version}:${alias}:none`);
     expect(none.description.en).toMatch(/E2B sandbox \(microVM\).*metadata service/);
     expect(none.description.zh).toMatch(/元数据端点/);
-    expect(none.changeHint).toEqual({
-      en: "CPU, memory and disk come from the E2B template in this extension's deployment config (a super admin's); the network is this device's network setting, within the organization's and the platform's limits. The microVM is the whole sandbox: nothing runs outside it.",
-      zh: "CPU、内存和磁盘来自本扩展部署配置中的 E2B 模板（由超级管理员设置）；网络是这台设备的网络设置，在组织和平台的限制之内。虚拟机就是整个沙箱，没有命令在它之外运行。",
-    });
+    expect("changeHint" in none).toBe(false);
     expect(parseDeviceReport(none)).toEqual(none);
     const own = createE2BSandbox(
       providerConfig(DeploymentConfig.parse({ apiKey: "k", template: "my-template" })),
