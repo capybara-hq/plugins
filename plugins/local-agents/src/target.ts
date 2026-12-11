@@ -8,13 +8,14 @@
 // usage older than ten, starts a background probe whose result comes back as a device event
 // (mirror.ts), waiting for that work at most a short bounded time (refresh.ts). Readiness is
 // false with a reason (kept on the device's row for the plugin page) when the agent is not
-// installed, too old, not logged in or the service cannot be reached (consent missing), and null while the device is offline or nothing was detected yet.
+// installed, too old, not logged in or the service cannot be reached (consent missing), and null
+// while the device is offline or nothing was detected yet.
 //
 // The conversation's state has one writer, the daemon: the plugin writes a failed turn (and the
 // state `idle`) only when the call never reached the daemon (no such agent or conversation, the
 // device offline or refused) or the daemon refused it without reporting it. Every call keeps
-// within its budget (START_BUDGET_MS when it may start the service, CALL_BUDGET_MS otherwise) and stops at the kernel's abort; a call that runs out of time throws, and
-// the kernel retries it (every daemon call is idempotent: by message id, by request, by
+// within its budget (START_BUDGET_MS when it may start the service, CALL_BUDGET_MS otherwise) and
+// stops at the kernel's abort; a call that runs out of time throws, and the kernel retries it (every daemon call is idempotent: by message id, by request, by
 // conversation).
 
 import type {

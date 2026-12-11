@@ -251,6 +251,14 @@ export function createPage(deps: PageDeps) {
     const blockedBy = new Map<string, Blocked | null>();
     await Promise.all(
       devices.map(async (d) => {
+        // a start waits for the owner's dialog: another ensure now could ask the owner again
+        if (starting.includes(d.deviceId)) {
+          blockedBy.set(
+            d.deviceId,
+            states0.find((s) => s.deviceId === d.deviceId)?.blocked ?? null,
+          );
+          return;
+        }
         const kinds = added.filter((x) => x.deviceId === d.deviceId).map((x) => x.kind);
         const r = await refresher.refreshIfDue(
           a,
@@ -263,7 +271,7 @@ export function createPage(deps: PageDeps) {
         asked ||= r.asked;
       }),
     );
-    return { owner, devices, added, states: states0, usage, blockedBy, asked };
+    return { owner, devices, added, states: states0, usage, blockedBy, asked, starting };
   }
 
   function agentView(
@@ -302,7 +310,7 @@ export function createPage(deps: PageDeps) {
   }
 
   async function devicesQuery(a: UiOrgQueryArgs): Promise<DevicesResult> {
-    const { devices, added, states, blockedBy, asked } = await load(a);
+    const { devices, added, states, blockedBy, asked, starting } = await load(a);
     const out: DeviceView[] = devices.map((d) => {
       const state = states.find((s) => s.deviceId === d.deviceId);
       const blocked = blockedBy.get(d.deviceId) ?? null;
@@ -323,6 +331,7 @@ export function createPage(deps: PageDeps) {
           ),
         ),
       };
+      if (starting.includes(d.deviceId)) view.starting = true;
       if (d.online && blocked !== null) view.step = stepOfBlocked(blocked, d.hostServices);
       else if (d.online && d.hostServices === "never") view.step = STEP_SERVICES_NEVER;
       return view;
@@ -390,9 +399,11 @@ export function createPage(deps: PageDeps) {
     const owner = ownerOf(a);
     const scope = { person: a.person, deviceId };
     const spec = await deps.spec();
-    const held = await store
-      .claimRefresh(owner, deviceId, STARTING_CLAIM, STARTING_GUARD_MS)
-      .catch(() => false);
+    // another start of this device is in flight (its holder records the outcome): answer
+    // "starting" without a second ensure, which could ask the owner again
+    if (!(await store.claimRefresh(owner, deviceId, STARTING_CLAIM, STARTING_GUARD_MS)))
+      return undefined;
+    let detached = false;
     const record = (blocked: Blocked | null) =>
       store.saveBlocked(owner, deviceId, blocked).catch((e: unknown) =>
         log.warn("local-agents: the outcome of a start was not saved", {
@@ -415,10 +426,21 @@ export function createPage(deps: PageDeps) {
       return { ok: true };
     })()
       .catch((error: unknown): StartOutcome => ({ error }))
-      .finally(async () => {
-        if (held) await store.releaseClaim(owner, deviceId, STARTING_CLAIM).catch(() => undefined);
+      .then(async (out) => {
+        // only the holder releases; a late failure that is no refusal (timeout, network) is
+        // logged: nobody waits for it any more
+        if ("error" in out && detached)
+          log.warn("local-agents: a start of the device's service failed after the action ended", {
+            orgId: a.orgId,
+            deviceId,
+            err: out.error instanceof Error ? out.error.message : String(out.error),
+          });
+        await store.releaseClaim(owner, deviceId, STARTING_CLAIM).catch(() => undefined);
+        return out;
       });
-    return within(running, deps.startWaitMs ?? START_WAIT_MS, a.signal);
+    const out = await within(running, deps.startWaitMs ?? START_WAIT_MS, a.signal);
+    if (out === undefined) detached = true;
+    return out;
   }
 
   async function add(

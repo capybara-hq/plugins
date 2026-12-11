@@ -17,11 +17,11 @@ export const SHORT_TIMEOUT_MS = 15_000;
 export const CALL_BUDGET_MS = 45_000;
 
 /**
- * The longest a conversation target call takes when it may start the host service
- * (`ensureHostService`): the start waits up to 90 s for the owner's consent dialog on the machine,
- * the kernel allows a person scope 120 s and the placement lock 150 s, so the budget covers the
- * dialog plus the request that follows, and stays below the person scope's 120 s. The kernel's
- * call budget for these calls is raised to match.
+ * The longest a start of the host service (`ensureHostService`) is given: it waits up to 90 s for
+ * the owner's consent dialog on the machine. It fits inside the kernel's 120 s person scope and
+ * the kernel's 130 s budget for the target calls that start, send, answer and delete. Target calls
+ * that may start the service budget this long; calls that only make requests to a running service
+ * keep {@link CALL_BUDGET_MS}.
  */
 export const START_BUDGET_MS = 110_000;
 

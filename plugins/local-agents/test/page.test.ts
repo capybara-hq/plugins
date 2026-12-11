@@ -406,6 +406,43 @@ describe("add", () => {
       expect(calls()).toBe(before);
     });
 
+    it("a passive read during a start does not ensure again and says it is starting", async () => {
+      await add("claude");
+      const ensured = c.ensured.length;
+      c.requests.length = 0;
+      const r = await devices();
+      expect(r.refreshing).toBe(true);
+      expect(r.devices[0]?.starting).toBe(true);
+      expect(c.ensured.length).toBe(ensured);
+      expect(c.requests).toEqual([]);
+      release();
+      await vi.waitFor(async () => expect((await devices()).devices[0]?.starting).toBeUndefined());
+    });
+
+    it("two concurrent starts make exactly one ensure, and only the holder releases", async () => {
+      const [x, y] = await Promise.all([add("claude"), act("refreshUsage", { deviceId: MAC })]);
+      expect(toastText(x)?.en).toBe("Starting; confirm on this computer.");
+      expect(toastText(y)?.en).toBe("Starting; confirm on this computer.");
+      expect(c.ensured.length).toBe(1);
+      // the claim is still held by the first start
+      expect(await store.claimedWithin(OWNER, [MAC], "starting", 120_000)).toEqual([MAC]);
+      release();
+      await vi.waitFor(async () =>
+        expect(await store.claimedWithin(OWNER, [MAC], "starting", 120_000)).toEqual([]),
+      );
+    });
+
+    it("logs a late failure that is no refusal", async () => {
+      await add("claude");
+      c.failEnsure(new Error("socket hang up"));
+      release();
+      await vi.waitFor(() =>
+        expect(
+          c.logs.some((l) => l.level === "warn" && l.msg.includes("after the action ended")),
+        ).toBe(true),
+      );
+    });
+
     it("answers a refresh button the same way", async () => {
       const r = await act("refreshUsage", { deviceId: MAC });
       expect(toastText(r)?.en).toBe("Starting; confirm on this computer.");
