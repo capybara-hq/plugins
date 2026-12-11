@@ -332,6 +332,18 @@ describe("operation factory fails closed (fake E2B)", { timeout: 20_000 }, () =>
     };
     const e = await sbx.operation?.(h, owned, sig()).catch((x: unknown) => x);
     expect(isSandboxPermissionUnsupportedError(e)).toBe(true);
+    const b = await sbx.background
+      ?.start(h, owned, {
+        command: "true",
+        timeoutMs: 1000,
+        maxOutputBytes: 100,
+        signal: sig(),
+        taskId: "t1",
+        outputPath: "/workspace/out.log",
+        retainUntilMs: Date.now() + 60_000,
+      })
+      .catch((x: unknown) => x);
+    expect(isSandboxPermissionUnsupportedError(b)).toBe(true);
     expect(vmCalls(h.id)).toBe(before);
   });
 
