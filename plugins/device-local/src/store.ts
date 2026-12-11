@@ -1,26 +1,19 @@
 import {
-  type DeviceProjectReach,
+  type MachineConsent,
   type SandboxLimits,
   type SandboxPermissionSupport,
   type SandboxRoots,
   StaleFenceError,
 } from "@capybara-hq/plugin-sdk";
-import type {
-  DeviceFeature,
-  DeviceOwnerCeiling,
-  DeviceRuntimeIdentity,
-} from "@capybara-hq/plugin-sdk/device-protocol";
-import { applyOwnerReport, type StoredOwnerReport } from "./owner-report.js";
+import type { DeviceFeature, DeviceRuntimeIdentity } from "@capybara-hq/plugin-sdk/device-protocol";
 
 /**
  * What the machine attested when it installed a binding (the verified `bindInstance` answer):
- * the runtime identity of the generation, its permission support and the owner ceiling it reported
- * with it.
+ * the runtime identity of the generation and its permission support.
  */
 export interface InstalledBinding {
   runtimeIdentity: DeviceRuntimeIdentity;
   permissionSupport: SandboxPermissionSupport;
-  ownerCeiling: DeviceOwnerCeiling;
 }
 
 /**
@@ -57,19 +50,11 @@ export interface Binding {
    * written before tokens were stored (nothing to compare).
    */
   fenceToken?: number;
-  /** A malformed or unverified success fences the generation until it is replaced. */
-  projectReachProof?: "failed";
-  /** First-proof reservations and verified ceilings for this generation. */
-  projectReachChecks?: Partial<
-    Record<DeviceProjectReach, "verified" | { holder: string; expiresAt: number }>
-  >;
-  /** The latest ceiling acknowledged for this binding, independent of the owner's ceiling. */
-  verifiedProjectReach?: DeviceProjectReach;
 }
 
 /**
- * What the device's machine said in its last accepted hello, and the owner report every carrier
- * (hello, `policy` event, binding answer) keeps current. One row per device.
+ * What the device's machine said in its last accepted hello, and the owner's consent the hello and
+ * every later `consent` event keep current. One row per device.
  */
 export interface Connection {
   deviceId: string;
@@ -84,23 +69,17 @@ export interface Connection {
    * report revision, so what was approved against the old machine no longer stands.
    */
   machineEpoch: number;
-  mode: "os" | "docker";
   roots: SandboxRoots;
   home: string | null;
   sessionIsolation: boolean;
   features: DeviceFeature[];
   /** The support the hello reported (the bound generation's comes from its binding). */
   permissionSupport: SandboxPermissionSupport;
-  /** Null only when the stored one became unreadable (the facts then fail closed). */
-  ownerReport: StoredOwnerReport | null;
   /**
-   * The project directories of this connection that another connection on the same machine also
-   * uses, as the machine's last policy summary listed them (`sharedProjectRoots`: only directories
-   * the owner listed for this connection, never naming the other connection); sorted, without
-   * duplicates, empty when none or from an older device. Shown in the report only: it is not part
-   * of the report revision, so a change never moves the device authority epoch.
+   * The owner's consent on the machine for this connection, as the machine last reported it (its
+   * hello, then `consent` events with a higher revision).
    */
-  sharedProjectRoots: string[];
+  consent: MachineConsent;
   instanceGeneration: string | null;
   runtimeIdentity: DeviceRuntimeIdentity | null;
 }
@@ -141,7 +120,7 @@ export interface DeviceChange<T> {
 /**
  * The plugin's rows (schema `plugin_device_local`), one connection and one binding per device. A
  * change reads both rows and writes the replacements under one per-device lock in one transaction,
- * so concurrent writers of a device (a hello, a policy event, a binding answer, a create) never
+ * so concurrent writers of a device (a hello, a consent event, a binding answer, a create) never
  * compare against the same old value.
  */
 export interface DeviceRows {
@@ -197,10 +176,9 @@ export interface DeviceLocalStore {
   ): Promise<"updated" | "recreate" | "gone">;
   /**
    * Marks the binding of exactly `generation` and `bindingId` installed with what the machine
-   * attested (again, on a resume that re-verified it), and applies the owner ceiling the answer
-   * carried to the stored owner report. Returns false, and writes nothing, when the device's
-   * binding is no longer that one, or the stored connection record no longer names `via`, the
-   * machine and connection the request was sent through (another machine's hello came first).
+   * attested (again, on a resume that re-verified it). Returns false, and writes nothing, when the
+   * device's binding is no longer that one, or the stored connection record no longer names `via`,
+   * the machine and connection the request was sent through (another machine's hello came first).
    */
   installBinding(
     deviceId: string,
@@ -248,10 +226,7 @@ export function networkCovers(
 }
 
 /** The store over `rows` (PG in production, memory in unit tests): the binding rules live here. */
-export function storeOver(
-  rows: DeviceRows,
-  now: () => string = () => new Date().toISOString(),
-): DeviceLocalStore {
+export function storeOver(rows: DeviceRows): DeviceLocalStore {
   return {
     binding: async (deviceId) => (await rows.read(deviceId)).binding,
     commitBinding: (binding, expectedGeneration, fence) =>
@@ -283,16 +258,7 @@ export function storeOver(
         // the answer came from the machine the request was sent to: never another one's record
         if (!sameVia(s.connection, via)) return { result: false };
         const { unattested: _attestedAgain, ...kept } = b;
-        const binding: Binding = { ...kept, status: "installed", installed };
-        // the answer is one more owner-report carrier: a newer ceiling is recorded, a stale one
-        // ignored, a conflicting one blocks (fail closed)
-        const c = s.connection;
-        const applied = c && applyOwnerReport(c.ownerReport, installed.ownerCeiling, "bind", now());
-        return {
-          result: true,
-          binding,
-          ...(c && applied?.next && { connection: { ...c, ownerReport: applied.next } }),
-        };
+        return { result: true, binding: { ...kept, status: "installed", installed } };
       }),
     state: (deviceId) => rows.read(deviceId),
     change: (deviceId, fn) => rows.change(deviceId, fn),

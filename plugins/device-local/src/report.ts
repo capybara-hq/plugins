@@ -1,20 +1,15 @@
 import { createHash } from "node:crypto";
-import {
-  DEVICE_REPORT_LIMITS,
-  type DeviceRef,
-  type DeviceReport,
-  type DeviceReportLimit,
-  type DeviceText,
-  type SandboxHandle,
-  type SandboxPermissionSupport,
+import type {
+  ConsentState,
+  DeviceRef,
+  DeviceReport,
+  DeviceReportLimit,
+  DeviceText,
+  MachineConsent,
+  SandboxHandle,
+  SandboxPermissionSupport,
 } from "@capybara-hq/plugin-sdk";
-import {
-  type DeviceLocalPolicySummary,
-  type DeviceProjectReach,
-  parseSandboxPermissionSupport,
-} from "@capybara-hq/plugin-sdk/device-protocol";
-import { type OwnerFacts, ownerFactsOf } from "./owner-report.js";
-import { FAILED_REACH_PROOF } from "./project-reach.js";
+import { parseSandboxPermissionSupport } from "@capybara-hq/plugin-sdk/device-protocol";
 import type { Binding, Connection, DeviceLocalStore } from "./store.js";
 
 /** Support that admits nothing, naming why (the kernel shows the reason). */
@@ -30,7 +25,10 @@ export function closedSupport(unavailableReason: string): SandboxPermissionSuppo
   });
 }
 
-/** The support in a fixed key order (stored copies come back from jsonb in its own order). */
+/**
+ * The support in a fixed key order (stored copies come back from jsonb in its own order). A
+ * machine's own loopback claim is left out: it is never reported ({@link supportOf}).
+ */
 const canonicalSupport = (s: SandboxPermissionSupport) => {
   const p = parseSandboxPermissionSupport(s);
   return {
@@ -46,8 +44,6 @@ const canonicalSupport = (s: SandboxPermissionSupport) => {
       openPublic: p.network.openPublic,
       allowlist: p.network.allowlist,
       perOperationHosts: p.network.perOperationHosts,
-      // absent on an older machine's attestation: left out so its revision stays the same
-      ...(p.network.loopbackPorts !== undefined && { loopbackPorts: p.network.loopbackPorts }),
     },
     outsideSandbox: p.outsideSandbox,
     background: p.background,
@@ -55,49 +51,38 @@ const canonicalSupport = (s: SandboxPermissionSupport) => {
   };
 };
 
+/** The consent in a fixed shape: the approved services as sorted `<id> <digest>` entries. */
+const canonicalConsent = (c: MachineConsent) => ({
+  revision: c.revision,
+  outsideSandbox: c.outsideSandbox,
+  hostServices: c.hostServices,
+  services: c.services.map((s) => `${s.id} ${s.digest}`).sort(),
+});
+
 /**
  * Everything a report and the bound generation's support are made of, in a fixed shape: the
  * revision is its hash, so it moves whenever any of it moves:
- * - the owner ceiling (its sequence and revision, and the facts it gives, blocked or not: the
- *   project reach among them);
+ * - the owner's consent on the machine (its revision and every answer in it);
  * - the machine (its epoch moves when it is revoked or a new login's machine says hello);
- * - the device directory (mode, roots, home) and whether the machine opens loopback ports;
+ * - the device directory (roots, home);
  * - the instance generation, its binding state, the runtime identity it was installed under (the
  *   environment fingerprint among it) and the permission support stored with it.
  * Times and connection ids are left out: a reconnect of the same machine with the same facts keeps
- * the revision, so it never invalidates what was approved. So are the shared project directories
- * (`Connection.sharedProjectRoots`): the kernel moves the device authority epoch on every new
- * revision, and which directories another connection also uses changes nothing the device may
- * do (the machine enforces it), so their change is told with the revision kept
- * ({@link reportMoved}) and the kernel stores the new report without invalidating approvals.
+ * the revision, so it never invalidates what was approved.
  */
 function revisionFacts(c: Connection | null, b: Binding | null) {
-  const owner = c ? ownerFactsOf(c.ownerReport) : null;
   return {
-    v: 1,
+    v: 2,
     connection: c && {
       epoch: c.machineEpoch,
-      mode: c.mode,
       roots: [c.roots.workspace, c.roots.skills, c.roots.tmp],
       home: c.home,
-      // the support's loopback ports follow the feature; absent without it, so the revision of a
-      // machine that never announced it stays what it was
-      ...(c.features.includes("loopbackPorts") && { loopbackPorts: true }),
-      owner: owner && {
-        state: owner.state,
-        sequence: owner.sequence,
-        revision: owner.revision,
-        outsideSandbox: owner.outsideSandbox,
-        projectReach: owner.projectReach,
-        network: owner.network,
-        allowedDomains: [...owner.allowedDomains].sort(),
-      },
+      consent: canonicalConsent(c.consent),
     },
     binding: b && {
       generation: b.generation,
       status: b.status,
       unattested: b.unattested === true,
-      ...(b.projectReachProof === "failed" && { projectReachFailed: true }),
       runtime: b.installed && {
         runtimeHash: b.installed.runtimeIdentity.runtimeHash,
         helperHash: b.installed.runtimeIdentity.helperHash,
@@ -115,200 +100,88 @@ export const revisionOf = (c: Connection | null, b: Binding | null): string =>
     .digest("hex");
 
 /**
- * The shared project directories a policy summary lists, sorted and without duplicates; `prev`
- * when the summary or its list was unreadable (the parser drops either to undefined). Current
- * devices always send the list (empty when none), so a missing one is malformed or from an older
- * device, which never set any.
- */
-export function sharedRootsOf(
-  policy: DeviceLocalPolicySummary | undefined,
-  prev: readonly string[],
-): string[] {
-  if (policy?.sharedProjectRoots === undefined) return [...prev];
-  return [...new Set(policy.sharedProjectRoots)].sort();
-}
-
-const sameRoots = (a: readonly string[], b: readonly string[]): boolean =>
-  a.length === b.length && a.every((r, i) => r === b[i]);
-
-/**
- * Whether the report of the rows moved between `before` and `after`: its revision, or the shown
- * shared project directories (left out of the revision, {@link revisionFacts}). The kernel is told
- * (`ctx.devices.reportChanged`) exactly when this is true.
+ * Whether the report of the rows moved between `before` and `after` (its revision). The kernel is
+ * told (`ctx.devices.reportChanged`) exactly when this is true.
  */
 export const reportMoved = (
   before: { connection: Connection | null; binding: Binding | null },
   after: { connection: Connection | null; binding: Binding | null },
 ): boolean =>
-  revisionOf(before.connection, before.binding) !== revisionOf(after.connection, after.binding) ||
-  !sameRoots(
-    before.connection?.sharedProjectRoots ?? [],
-    after.connection?.sharedProjectRoots ?? [],
-  );
+  revisionOf(before.connection, before.binding) !== revisionOf(after.connection, after.binding);
 
-const SHARED_LABEL: DeviceText = {
-  en: "Also used by another connection on this computer",
-  zh: "本机的另一个连接也在使用",
+/**
+ * What a device with an owner may do on the computer (device model design, §5.2), short enough
+ * that every consent combination fits `DEVICE_REPORT_LIMITS.descriptionChars`.
+ */
+const RULES: DeviceText = {
+  en: "Reads the computer except secrets and other connections; writes in the project, workspace and temp (home in free mode); internet and localhost open; private addresses need approval",
+  zh: "读取整台电脑（密钥和其他连接除外）；在项目、工作区和临时目录中写入（自由模式下为主目录）；可访问互联网和 localhost；访问内网地址需批准",
+};
+
+const OUTSIDE: Record<ConsentState, DeviceText> = {
+  on: { en: "outside the sandbox only per approved call", zh: "仅在获批的单次调用中在沙箱外运行" },
+  off: {
+    en: "outside the sandbox after the owner's yes on the computer",
+    zh: "电脑主人在电脑上同意后才可在沙箱外运行",
+  },
+  never: { en: "the owner keeps every call in the sandbox", zh: "电脑主人让每个调用都留在沙箱内" },
+};
+
+const HOST_SERVICES: Record<ConsentState, DeviceText> = {
+  on: {
+    en: "trusted plugins may run programs as the owner",
+    zh: "平台信任的插件可以电脑主人的身份运行程序",
+  },
+  off: {
+    en: "trusted plugins ask the owner to run programs",
+    zh: "平台信任的插件运行程序前先征得电脑主人同意",
+  },
+  never: {
+    en: "the owner allows no programs from trusted plugins",
+    zh: "电脑主人不允许平台信任的插件运行程序",
+  },
 };
 
 /**
- * The shared directories as one limit value within `DEVICE_REPORT_LIMITS.limitValueChars` in each
- * language: as many whole paths as fit, in the given (sorted) order and skipping any too long,
- * then "+N more" (zh "；另有 N 个") for the rest; when no path fits whole, the end of the shortest one.
+ * What the device may do on the computer: the fixed rules of a device with an owner, then running
+ * outside the sandbox and host services as the owner's consent on the computer has them.
  */
-export function sharedRootsValue(roots: readonly string[]): { en: string; zh: string } {
+export function describeLocalDevice(consent: MachineConsent): DeviceText {
+  const outside = OUTSIDE[consent.outsideSandbox];
+  const host = HOST_SERVICES[consent.hostServices];
   return {
-    en: fitRoots(roots, (n) => ` +${n} more`),
-    zh: fitRoots(roots, (n) => `；另有 ${n} 个`),
+    en: `${RULES.en}; ${outside.en}; ${host.en}.`,
+    zh: `${RULES.zh}；${outside.zh}；${host.zh}。`,
   };
 }
 
-/** {@link sharedRootsValue} in one language: `more(n)` names the `n` roots left out. */
-function fitRoots(roots: readonly string[], more: (n: number) => string): string {
-  const max = DEVICE_REPORT_LIMITS.limitValueChars;
-  const rest = (n: number) => (n > 0 ? more(n) : "");
-  const kept: string[] = [];
-  for (const root of roots) {
-    // the count assumes every later root is left out: it only shrinks as more are kept
-    const value = `${[...kept, root].join(", ")}${rest(roots.length - kept.length - 1)}`;
-    if (value.length <= max) kept.push(root);
-  }
-  if (kept.length > 0) return `${kept.join(", ")}${rest(roots.length - kept.length)}`;
-  const shortest = roots.reduce<string | undefined>(
-    (best, r) => (best === undefined || r.length < best.length ? r : best),
-    undefined,
-  );
-  const left = rest(roots.length - 1);
-  const chars = Array.from(shortest ?? "");
-  let tail = "";
-  for (let i = chars.length - 1; i >= 0; i--) {
-    const next = `${chars[i]}${tail}`;
-    if (`…${next}${left}`.length > max) break;
-    tail = next;
-  }
-  return `…${tail}${left}`;
-}
-
-const hosts = (n: number): DeviceText =>
-  n === 1
-    ? { en: "1 allowed host", zh: "允许 1 个主机" }
-    : { en: `${n} allowed hosts`, zh: `允许 ${n} 个主机` };
-
-/**
- * The reach the device's work has on the machine: a Docker container sees only the device's
- * workspace whatever the owner set.
- */
-const effectiveReach = (mode: "os" | "docker", reach: DeviceProjectReach): DeviceProjectReach =>
-  mode === "docker" ? "workspace" : reach;
-
-const READS: Record<DeviceProjectReach, DeviceText> = {
-  machine: {
-    en: "Reads the whole machine except secrets and other connections; writes only in the project and workspace",
-    zh: "读取本机全部文件（密钥和其他连接除外）；只在项目和工作区写入",
-  },
-  paths: {
-    en: "Reads only the project directories the machine's owner listed; writes only in the project and workspace",
-    zh: "只读取本机所有者列出的项目目录；只在项目和工作区写入",
-  },
-  workspace: { en: "Reads and writes only the device's workspace", zh: "只读写设备的工作区" },
+const OUTSIDE_VALUE: Record<ConsentState, DeviceText> = {
+  on: { en: "per approved call", zh: "仅限获批的单次调用" },
+  off: { en: "asks on the computer first", zh: "先在电脑上询问" },
+  never: { en: "off", zh: "关闭" },
 };
 
-/** What the device may do on the machine: its project reach and running outside the sandbox. */
-export function describeLocalDevice(c: {
-  projectReach: DeviceProjectReach;
-  outsideSandbox: boolean;
-  mode: "os" | "docker";
-}): { en: string; zh: string } {
-  const reads = READS[effectiveReach(c.mode, c.projectReach)];
-  const outside = c.outsideSandbox
-    ? {
-        en: "runs outside the sandbox only per approved call",
-        zh: "仅在获批的单次调用中在沙箱外运行",
-      }
-    : {
-        en: "the machine's owner keeps every call in the sandbox",
-        zh: "本机所有者让每个调用都留在沙箱内",
-      };
-  return { en: `${reads.en}; ${outside.en}`, zh: `${reads.zh}；${outside.zh}` };
-}
-
-/** The description line: what the owner's ceiling lets the device do on the computer. */
-function describe(c: Connection, owner: OwnerFacts): DeviceText {
-  const docker = c.mode === "docker";
-  if (owner.state !== "report")
-    return {
-      en: "The computer's owner settings are unreadable or arrived out of order, so it runs as narrowly as possible (workspace only, never outside the sandbox) until it reports them again.",
-      zh: "电脑所有者的设置无法读取或报告顺序异常，在重新报告前按最窄的方式运行（只用工作区，从不在沙箱外运行）。",
-    };
-  const what = describeLocalDevice({
-    projectReach: owner.projectReach,
-    outsideSandbox: owner.outsideSandbox,
-    mode: c.mode,
-  });
-  const net =
-    owner.network === "open"
-      ? { en: "the open internet", zh: "开放的互联网" }
-      : hosts(owner.allowedDomains.length);
-  return {
-    en: `${docker ? "In a Docker container: " : ""}${what.en}; network: ${net.en}.`,
-    zh: `${docker ? "在 Docker 容器中：" : ""}${what.zh}；网络：${net.zh}。`,
-  };
-}
-
-const REACH_VALUE: Record<DeviceProjectReach, DeviceText> = {
-  machine: { en: "machine", zh: "整台机器" },
-  paths: { en: "listed directories", zh: "列出的目录" },
-  workspace: { en: "workspace", zh: "工作区" },
+const HOST_VALUE: Record<ConsentState, DeviceText> = {
+  on: { en: "on", zh: "开启" },
+  off: { en: "asks on the computer first", zh: "先在电脑上询问" },
+  never: { en: "off", zh: "关闭" },
 };
 
-const MODE_VALUE: Record<Connection["mode"], DeviceText> = {
-  os: { en: "os", zh: "本机系统" },
-  docker: { en: "docker", zh: "Docker 容器" },
-};
-
-const NETWORK_VALUE: Record<OwnerFacts["network"], DeviceText> = {
-  open: { en: "open", zh: "开放互联网" },
-  allowlist: { en: "allowlist", zh: "白名单" },
-};
-
-/** The machine's own narrowing, read only (set with `capybara-device ceiling set` there). */
-function limitsOf(c: Connection, owner: OwnerFacts): DeviceReportLimit[] {
+/** The owner's consent on the computer, read only (changed only there, with capybara-device). */
+function limitsOf(consent: MachineConsent): DeviceReportLimit[] {
   const lines: DeviceReportLimit[] = [
-    { label: { en: "Mode", zh: "模式" }, value: MODE_VALUE[c.mode] },
     {
       label: { en: "Outside the sandbox", zh: "沙箱外运行" },
-      value: owner.outsideSandbox
-        ? { en: "per approved call", zh: "仅限获批的单次调用" }
-        : { en: "off", zh: "关闭" },
+      value: OUTSIDE_VALUE[consent.outsideSandbox],
     },
-    {
-      label: { en: "Project reach", zh: "项目范围" },
-      value: REACH_VALUE[effectiveReach(c.mode, owner.projectReach)],
-    },
-    { label: { en: "Network", zh: "网络" }, value: NETWORK_VALUE[owner.network] },
+    { label: { en: "Host services", zh: "主机服务" }, value: HOST_VALUE[consent.hostServices] },
   ];
-  if (owner.network === "allowlist")
+  if (consent.services.length > 0)
     lines.push({
-      label: { en: "Allowed hosts", zh: "允许的主机" },
-      value: { en: String(owner.allowedDomains.length) },
+      label: { en: "Approved host services", zh: "已批准的主机服务" },
+      value: { en: String(consent.services.length) },
     });
-  if (c.sharedProjectRoots.length > 0)
-    lines.push({ label: SHARED_LABEL, value: sharedRootsValue(c.sharedProjectRoots) });
   return lines;
-}
-
-/**
- * Who changes this connection's limits and how (`DeviceReport.changeHint`): only the machine's
- * owner, on the machine, with the connection's own device id in the command.
- */
-export function localChangeHint(deviceId: string): DeviceText {
-  const command =
-    `capybara-device ceiling set -c ${deviceId} --outside-sandbox on|off ` +
-    "--network open|allowlist --project-reach machine|paths|workspace";
-  return {
-    en: `Only the owner of the computer changes these limits, on that computer: ${command}`,
-    zh: `只有这台电脑的所有者能在电脑上更改这些限制：${command}`,
-  };
 }
 
 /**
@@ -328,36 +201,24 @@ export function deviceReportOf(c: Connection | null, b: Binding | null): DeviceR
       limits: [],
       reset: false,
     };
-  const owner = ownerFactsOf(c.ownerReport);
-  const limits = limitsOf(c, owner);
-  if (b?.verifiedProjectReach && b.projectReachProof !== "failed" && !b.unattested)
-    limits.push({
-      label: { en: "Last verified project reach ceiling", zh: "上次验证的项目范围上限" },
-      value: REACH_VALUE[b.verifiedProjectReach],
-    });
   return {
     revision,
-    description:
-      b?.projectReachProof === "failed"
-        ? {
-            en: FAILED_REACH_PROOF,
-            zh: "设备未确认项目范围上限。请升级设备程序并重新创建设备实例。",
-          }
-        : describe(c, owner),
-    // the base of an auto-mode project's relative path on the owner's own system (OS mode)
-    home: c.mode === "os" ? c.home : null,
-    limits,
+    description: describeLocalDevice(c.consent),
+    // the base of an auto-mode project's relative path on the owner's own system
+    home: c.home,
+    limits: limitsOf(c.consent),
     // the files are the machine owner's directory: the provider never resets them
     reset: false,
-    changeHint: localChangeHint(c.deviceId),
   };
 }
 
 /**
  * The permission support of the instance `h` (`DeviceProvider.permissionSupport`), from stored
  * facts only (never a machine round trip): what the machine attested when it installed its
- * binding, narrowed by the owner's current ceiling. Closed when the handle is not this provider's,
- * no binding is installed or no hello is stored.
+ * binding, with running outside the sandbox only while the owner's consent is not `never` (`off`
+ * keeps it: the machine asks its owner in a dialog on the first such call). A machine's own claim
+ * of loopback ports is never reported: a device with an owner reaches localhost without grants.
+ * Closed when the handle is not this provider's, no binding is installed or no hello is stored.
  *
  * A handle whose instance the machine will never serve again (the device's binding is another
  * generation, or the machine's last hello did not attest it: the program restarted unbound) still
@@ -378,54 +239,13 @@ export function supportOf(
     return closedSupport("The instance's binding on the machine is not complete yet; retry");
   if (!c)
     return closedSupport("The machine has not said hello yet; connect it with capybara-device");
-  if (b.generation === generation && b.projectReachProof === "failed")
-    return closedSupport(FAILED_REACH_PROOF);
-  const owner = ownerFactsOf(c.ownerReport);
-  const { limitedBy: _attested, ...attested } = b.installed.permissionSupport;
-  // loopback ports follow the hello feature only: a machine's own claim is never reported
-  const { loopbackPorts: _claimed, ...attestedNetwork } = attested.network;
-  const ownerOpen = owner.state === "report" && owner.network === "open";
-  // a crossing the machine could give but the owner's ceiling (or its missing facts) keeps closed
-  // names the owner, so the kernel says who changes it
-  const outsideSandbox = attested.outsideSandbox && owner.outsideSandbox;
-  const loopback = loopbackSupportOf(c, outsideSandbox);
-  const limitedBy = {
-    ...(attested.outsideSandbox && !owner.outsideSandbox && { outsideSandbox: "owner" as const }),
-    ...(attested.network.openPublic && !ownerOpen && { openPublic: "owner" as const }),
-    ...(loopback === "device-update" && { loopbackPorts: loopback }),
-  };
+  const attested = b.installed.permissionSupport;
+  const { loopbackPorts: _claimed, ...network } = attested.network;
   return parseSandboxPermissionSupport({
     ...attested,
-    // never wider than the owner allows now (a ceiling change since the binding narrows it)
-    outsideSandbox,
-    network: {
-      ...attestedNetwork,
-      // the open public internet only while the owner's sandbox network is open (an allowlist,
-      // or blocked or missing facts, narrow every command's egress on the machine)
-      openPublic: attested.network.openPublic && ownerOpen,
-      ...(typeof loopback === "boolean" && { loopbackPorts: loopback }),
-    },
-    ...(Object.keys(limitedBy).length > 0 && { limitedBy }),
+    network,
+    outsideSandbox: attested.outsideSandbox && c.consent.outsideSandbox !== "never",
   });
-}
-
-/**
- * Whether the machine opens granted loopback ports to its device services
- * (`network.loopbackPorts`), given whether a call may run outside the sandbox there now:
- * - a machine announcing the `loopbackPorts` hello feature (capybara-device announces it only on
- *   macOS in OS mode, where its service launcher applies the ports) opens them exactly while a
- *   call may run outside the sandbox (the owner's ceiling included);
- * - an OS-mode macOS machine without it runs an older capybara-device (`device-update`). The hello
- *   names no operating system, so macOS is told by the owner's home under `/Users`;
- * - any other machine never opens them: undefined, the support stays as it was before the feature.
- */
-function loopbackSupportOf(
-  c: Connection,
-  outsideSandbox: boolean,
-): boolean | "device-update" | undefined {
-  if (c.features.includes("loopbackPorts")) return outsideSandbox;
-  if (c.mode === "os" && c.home?.startsWith("/Users/")) return "device-update";
-  return undefined;
 }
 
 /**

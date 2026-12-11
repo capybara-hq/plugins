@@ -1,12 +1,15 @@
-import { type SandboxLimits, validateAllowHost } from "@capybara-hq/plugin-sdk";
+import {
+  type MachineConsent,
+  parseMachineConsent,
+  type SandboxLimits,
+  validateAllowHost,
+} from "@capybara-hq/plugin-sdk";
 import {
   type DeviceFeature,
   type DeviceRuntimeIdentity,
-  parseOwnerCeilingReport,
   parseSandboxPermissionSupport,
 } from "@capybara-hq/plugin-sdk/device-protocol";
 import { type Kysely, sql, type Transaction } from "kysely";
-import { storedOwnerReportOf } from "./owner-report.js";
 import {
   type Binding,
   type Connection,
@@ -29,8 +32,6 @@ const HASH = /^[a-f0-9]{64}$/;
 const KNOWN_FEATURES: Readonly<Record<DeviceFeature, true>> = Object.freeze({
   networkReport: true,
   projects: true,
-  loopbackPorts: true,
-  projectReach: true,
   hostServices: true,
 });
 
@@ -78,7 +79,6 @@ function installedOf(r: Row): InstalledBinding | undefined {
     return {
       runtimeIdentity,
       permissionSupport: parseSandboxPermissionSupport(json(r.permission_support)),
-      ownerCeiling: parseOwnerCeilingReport(json(r.owner_ceiling)),
     };
   } catch {
     return undefined;
@@ -121,40 +121,15 @@ function tokenOf(v: unknown): number | undefined {
   return Number.isSafeInteger(t) && t >= 0 ? t : undefined;
 }
 
-function reachChecksOf(raw: unknown): NonNullable<Binding["projectReachChecks"]> {
-  const checks: NonNullable<Binding["projectReachChecks"]> = {};
-  const value = json(raw);
-  if (typeof value !== "object" || value === null) return checks;
-  for (const ceiling of ["workspace", "paths"] as const) {
-    const check = (value as Record<string, unknown>)[ceiling];
-    if (check === "verified") checks[ceiling] = check;
-    else if (
-      typeof check === "object" &&
-      check !== null &&
-      "holder" in check &&
-      typeof check.holder === "string" &&
-      "expiresAt" in check &&
-      typeof check.expiresAt === "number" &&
-      Number.isSafeInteger(check.expiresAt)
-    )
-      checks[ceiling] = { holder: check.holder, expiresAt: check.expiresAt };
-  }
-  return checks;
-}
-
 function bindingOf(r: Row | undefined): Binding | null {
   if (!r) return null;
   const installed = r.status === "installed" ? installedOf(r) : undefined;
   const limits = limitsOf(r.limits);
   const fenceToken = tokenOf(r.fence_token);
-  const generation = String(r.generation);
-  const proofIsCurrent = r.project_reach_generation === generation;
-  const proof = proofIsCurrent ? r.project_reach_proof : undefined;
-  const reach = proofIsCurrent ? r.verified_project_reach : undefined;
   return {
     deviceId: String(r.device_id),
     instanceId: String(r.instance_id),
-    generation,
+    generation: String(r.generation),
     bindingId: String(r.binding_id),
     previousGeneration: r.previous_generation === null ? null : String(r.previous_generation),
     // an installed row whose facts are unreadable admits nothing until a binding answer again
@@ -163,14 +138,6 @@ function bindingOf(r: Row | undefined): Binding | null {
     ...(installed && r.unattested === true && { unattested: true as const }),
     ...(limits && { limits }),
     ...(fenceToken !== undefined && { fenceToken }),
-    ...(proof === "failed" && { projectReachProof: proof }),
-    ...(proofIsCurrent &&
-      r.project_reach_checks != null && {
-        projectReachChecks: reachChecksOf(r.project_reach_checks),
-      }),
-    ...(reach === "workspace" || reach === "paths" || reach === "machine"
-      ? { verifiedProjectReach: reach }
-      : {}),
   };
 }
 
@@ -186,15 +153,25 @@ const UNREADABLE_SUPPORT = parseSandboxPermissionSupport({
     "The stored hello is unreadable; the machine reports it again when it reconnects",
 });
 
+/** The stored consent, or null when it does not parse (the row then reads as no hello). */
+function consentOf(v: unknown): MachineConsent | null {
+  try {
+    return parseMachineConsent(json(v));
+  } catch {
+    return null;
+  }
+}
+
 function connectionOf(r: Row | undefined): Connection | null {
   if (!r) return null;
   const roots = json(r.roots) as Record<string, unknown> | null;
+  const consent = consentOf(r.consent);
   if (
     !roots ||
     typeof roots.workspace !== "string" ||
     typeof roots.skills !== "string" ||
     typeof roots.tmp !== "string" ||
-    (r.mode !== "os" && r.mode !== "docker") ||
+    !consent ||
     typeof r.machine_id !== "string" ||
     typeof r.connection_id !== "string" ||
     typeof r.org_id !== "string"
@@ -212,16 +189,12 @@ function connectionOf(r: Row | undefined): Connection | null {
     machineId: r.machine_id,
     connectionId: r.connection_id,
     machineEpoch: Number(r.machine_epoch),
-    mode: r.mode,
     roots: { workspace: roots.workspace, skills: roots.skills, tmp: roots.tmp },
     home: typeof r.home === "string" ? r.home : null,
     sessionIsolation: r.session_isolation === true,
     features: storedFeatures(r.features),
     permissionSupport,
-    ownerReport: storedOwnerReportOf(json(r.owner_report)),
-    sharedProjectRoots: Array.isArray(r.shared_project_roots)
-      ? r.shared_project_roots.filter((p): p is string => typeof p === "string")
-      : [],
+    consent,
     instanceGeneration: typeof r.instance_generation === "string" ? r.instance_generation : null,
     runtimeIdentity: identityOf(r.runtime_identity),
   };
@@ -242,14 +215,12 @@ async function writeConnection(db: Db, c: Connection): Promise<void> {
     machine_id: c.machineId,
     connection_id: c.connectionId,
     machine_epoch: c.machineEpoch,
-    mode: c.mode,
     roots: JSON.stringify(c.roots),
     home: c.home,
     session_isolation: c.sessionIsolation,
     features: c.features,
     permission_support: JSON.stringify(c.permissionSupport),
-    owner_report: c.ownerReport === null ? null : JSON.stringify(c.ownerReport),
-    shared_project_roots: c.sharedProjectRoots,
+    consent: JSON.stringify(c.consent),
     instance_generation: c.instanceGeneration,
     runtime_identity: c.runtimeIdentity === null ? null : JSON.stringify(c.runtimeIdentity),
     updated_at: sql`now()`,
@@ -292,15 +263,9 @@ async function writeBinding(db: Db, b: Binding): Promise<void> {
     status: b.status,
     runtime_identity: b.installed ? JSON.stringify(b.installed.runtimeIdentity) : null,
     permission_support: b.installed ? JSON.stringify(b.installed.permissionSupport) : null,
-    owner_ceiling: b.installed ? JSON.stringify(b.installed.ownerCeiling) : null,
     unattested: b.unattested === true,
     limits: b.limits === undefined ? null : JSON.stringify(b.limits),
     fence_token: b.fenceToken ?? null,
-    project_reach_generation:
-      b.projectReachProof || b.projectReachChecks || b.verifiedProjectReach ? b.generation : null,
-    project_reach_checks: b.projectReachChecks ? JSON.stringify(b.projectReachChecks) : null,
-    project_reach_proof: b.projectReachProof ?? null,
-    verified_project_reach: b.verifiedProjectReach ?? null,
     updated_at: sql`now()`,
   };
   const { device_id: _key, ...update } = values;

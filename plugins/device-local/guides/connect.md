@@ -1,7 +1,7 @@
 # Connect this machine
 
 A device on your own computer: the computer connects to the platform with the `capybara-device`
-program and serves the device, and you limit what it may do there. Run these steps in a terminal on the
+program and serves the device, and you decide on the computer what it may do. Run these steps in a terminal on the
 computer you want to connect (macOS or Linux, Node 22.12 or newer; on Windows use WSL).
 
 ## 1. Install the program
@@ -43,14 +43,16 @@ and `login` prints the exact next command, id included, at its end.
 
 ## What it may do
 
-Commands run in a sandbox on your computer, inside the device's directory
-(`~/capybara-device/<device id>`). You set the owner ceiling on the computer:
-`capybara-device ceiling show -c <device id>` shows it, `capybara-device ceiling set -c <device id>`
-changes it (running outside the sandbox, the network, project reach); each connection has its own.
-A new connection allows running outside the sandbox: a call that asks to is approved as the
-conversation's permission profile decides; `--outside-sandbox off` keeps every call in the sandbox.
-The organization's and the platform's settings apply as
-well; the narrowest wins. In OS mode commands run as your user with no CPU or memory limits.
+Commands run in a sandbox on your computer. The agent reads the whole computer except secrets and
+other connections' files, writes in the conversation's project, the workspace and temp (your home
+in free mode), and reaches the internet and localhost. Shell startup files, `~/.ssh`, git hooks and
+the program's own state are never writable. Writing another directory, reaching a private address
+or running a command outside the sandbox is asked in the conversation; running outside the sandbox
+also needs your yes in a dialog on this computer the first time. Trusted platform plugins run
+programs on it as you only once you allow it: `login` asks once, each new program shows a dialog,
+and `capybara-device services list`, `services enable` and `services revoke` change it later (on a
+computer without a display, `capybara-device prompts list` shows the waiting questions). Commands
+run as your user with no CPU or memory limits.
 
 Deleting the device revokes the computer's sign-in and stops the program; the files stay on your
 computer.

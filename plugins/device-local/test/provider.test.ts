@@ -1,8 +1,6 @@
 import {
   DeviceOfflineError,
-  type DeviceProjectReach,
   DeviceRequestNotSentError,
-  DialInAnswerTimeoutError,
   FileSystemGoneError,
   isDeviceOfflineError,
   isDeviceRequestNotSent,
@@ -19,7 +17,7 @@ import {
   SandboxPermissionUnsupportedError,
   ToolError,
 } from "@capybara-hq/plugin-sdk";
-import type { BindInstanceRequest, DeviceFeature } from "@capybara-hq/plugin-sdk/device-protocol";
+import type { BindInstanceRequest } from "@capybara-hq/plugin-sdk/device-protocol";
 import { describe, expect, it } from "vitest";
 import plugin, {
   createDeviceLocalProvider,
@@ -31,9 +29,7 @@ import plugin, {
   OP_DEADLINE_MS,
   POLICY_REFUSAL_PREFIX,
   PROJECT_REFUSAL_TEXT,
-  relayer,
 } from "../src/index.js";
-import { deviceReportOf } from "../src/report.js";
 import {
   type Answer,
   fakeBinder,
@@ -41,11 +37,10 @@ import {
   fakeLog,
   LIMITS,
   memoryStore,
-  OWNER_CEILING,
   ROOTS,
+  RULES,
   rejection,
   type SentRequest,
-  SUPPORT,
   scopeOf,
   signal,
 } from "./fakes.js";
@@ -57,7 +52,7 @@ const DEVICE = "dev-1";
 const EXEC_RESULT = { exitCode: 0, stdout: "ok", stderr: "", truncated: false, timedOut: false };
 
 /**
- * A machine that answers every protocol 6 operation: `create` with its roots, `bindInstance` by the
+ * A machine that answers every protocol 7 operation: `create` with its roots, `bindInstance` by the
  * binder's chain rules, everything else with `answers[op]` (default a null result).
  */
 function machine(answers: Partial<Record<string, (req: SentRequest) => Answer>> = {}) {
@@ -99,55 +94,11 @@ async function created(s: ReturnType<typeof setup>): Promise<LocalDeviceHandle> 
   return h;
 }
 
-async function advertiseReach(
-  s: ReturnType<typeof setup>,
-  h: LocalDeviceHandle,
-  features: DeviceFeature[],
-  projectReach: DeviceProjectReach = "workspace",
-) {
-  await s.store.change(h.id, () => ({
-    result: undefined,
-    connection: {
-      deviceId: h.id,
-      orgId: "org-1",
-      machineId: "machine-1",
-      connectionId: "first",
-      machineEpoch: 1,
-      mode: "os",
-      roots: ROOTS,
-      home: null,
-      sessionIsolation: false,
-      features,
-      permissionSupport: SUPPORT,
-      ownerReport: {
-        report: { ...OWNER_CEILING, projectReach },
-        observedAt: new Date().toISOString(),
-        via: "hello",
-      },
-      sharedProjectRoots: [],
-      instanceGeneration: h.generation,
-      runtimeIdentity: null,
-    },
-  }));
-}
-
-/** Makes a fake machine confirm the authority on successful scoped operations. */
-function confirmReach(s: ReturnType<typeof setup>) {
-  const answer = s.dial.state.answer;
-  s.dial.state.answer = async (request) => {
-    const raw = await answer(request);
-    const scope = request.args.scope as { projectReach?: unknown } | undefined;
-    return scope?.projectReach && raw && typeof raw === "object" && "ok" in raw && raw.ok
-      ? { ...raw, projectReach: scope.projectReach }
-      : raw;
-  };
-}
-
 describe("device-local manifest", () => {
-  it("provides device-provider@1 over the capybara-device/6 dial-in protocol", () => {
+  it("provides device-provider@1 over the capybara-device/7 dial-in protocol", () => {
     expect(plugin.name).toBe("device-local");
     expect(plugin.provides).toEqual(["device-provider@1"]);
-    expect(plugin.permissions).toEqual({ dialIn: { protocol: "capybara-device/6" } });
+    expect(plugin.permissions).toEqual({ dialIn: { protocol: "capybara-device/7" } });
   });
 
   it("declares concurrent exec, the network allowlist and no session isolation", () => {
@@ -158,8 +109,8 @@ describe("device-local manifest", () => {
   });
 });
 
-describe("the protocol 6 codec", () => {
-  it("exec relays a protocol 6 exec body and parses the result strictly", async () => {
+describe("the protocol 7 codec", () => {
+  it("exec relays a protocol 7 exec body and parses the result strictly", async () => {
     const s = setup(
       machine({
         exec: () => ({ ok: true, result: { ...EXEC_RESULT, extra: "dropped" } }),
@@ -184,7 +135,6 @@ describe("the protocol 6 codec", () => {
       cwd: ROOTS.workspace,
       timeoutMs: 1000,
       maxOutputBytes: 100,
-      limits: { ...LIMITS, network: { kind: "allowlist", hosts: ["example.com"] } },
     });
     expect(EXEC_DEADLINE_MARGIN_MS).toBe(5000);
   });
@@ -285,7 +235,7 @@ describe("the protocol 6 codec", () => {
     expect(s.dial.sent.length).toBe(before);
   });
 
-  it("a request body that is not valid protocol 6 is never sent", async () => {
+  it("a request body that is not valid protocol 7 is never sent", async () => {
     const s = setup();
     const h = await created(s);
     const op = await s.provider.operation?.(h, scopeOf(), signal());
@@ -368,7 +318,7 @@ describe("the protocol 6 codec", () => {
     const policy = await statError("policy");
     expect(policy).toBeInstanceOf(ToolError);
     expect((policy as Error).message).toBe(
-      `${POLICY_REFUSAL_PREFIX}boom (ask the machine's owner to allow it, or use another way)`,
+      `${POLICY_REFUSAL_PREFIX}boom (the computer never allows this; use another way)`,
     );
     const error = await statError("error");
     expect((error as Error).message).toBe(
@@ -390,6 +340,14 @@ describe("the protocol 6 codec", () => {
     expect((listed as ProjectPathRefusedError).reason).toEqual(
       PROJECT_REFUSAL_TEXT["other-connection"],
     );
+    // the protocol 6 reach refusal is no refusal a protocol 7 machine gives: an invalid answer
+    failure = { kind: "project_refused", message: "outside", refusal: "outside-reach" };
+    const reach = await rejection(
+      op?.list?.(ROOTS.workspace, { limit: 1, signal: signal() }) ?? Promise.resolve(),
+    );
+    expect(isProjectPathRefusedError(reach)).toBe(false);
+    expect((reach as Error).message).toMatch(/invalid answer to list/);
+    failure = { kind: "project_refused", message: "<b>evil</b>", refusal: "other-connection" };
     const browse = await s.provider.browse?.(
       h,
       {
@@ -412,124 +370,93 @@ describe("the protocol 6 codec", () => {
 });
 
 describe("operations", () => {
-  it.each([false, true])(
-    "prepare and browse relay their prefixed scopes (reach negotiated: %s)",
-    async (negotiated) => {
-      const s = setup(
-        machine({
-          prepareReadFile: () => ({
-            ok: true,
-            result: { dataB64: Buffer.from("hi").toString("base64"), truncated: false },
-          }),
-          browseList: () => ({
-            ok: true,
-            result: { entries: [{ name: "src", isDir: true }], truncated: false },
-          }),
-        }),
-      );
-      const h = await created(s);
-      const authority = { ceiling: "workspace", instanceGeneration: h.generation } as const;
-      if (negotiated) {
-        await advertiseReach(s, h, ["projectReach"]);
-        confirmReach(s);
-      }
-      const prepScope = {
-        ...(negotiated && { projectReach: authority }),
-        operationId: "prep-1",
-        deviceId: DEVICE,
-        purpose: "skills" as const,
-        writeRoots: [ROOTS.skills],
-        tag: "prep",
-      };
-      const prep = await s.provider.prepare?.(h, prepScope, signal());
-      const read = await prep?.readFile(`${ROOTS.skills}/a`, { maxBytes: 10, signal: signal() });
-      expect(Buffer.from(read?.data ?? []).toString()).toBe("hi");
-      await prep?.writeFile(`${ROOTS.skills}/a`, new TextEncoder().encode("yo"), signal());
-      const browseScope = {
-        ...(negotiated && { projectReach: authority }),
-        operationId: "browse-1",
-        admitBeforeMs: Date.now() + 30_000,
-        deviceId: DEVICE,
-        accountId: "owner",
-        ceilingRevision: "c",
-        readRoots: ["/home/me"],
-        tag: "browse",
-      };
-      const browse = await s.provider.browse?.(h, browseScope, signal());
-      expect(await browse?.list("/home/me", { limit: 5, signal: signal() })).toEqual({
-        entries: [{ name: "src", isDir: true }],
-        truncated: false,
-      });
-      expect(s.dial.sent.map((r) => [r.op, r.timeoutMs])).toEqual([
-        ["prepareReadFile", OP_DEADLINE_MS],
-        ["prepareWriteFile", OP_DEADLINE_MS],
-        ["browseList", OP_DEADLINE_MS],
-      ]);
-      expect(s.dial.sent[0]?.args).toEqual({
-        scope: prepScope,
-        path: `${ROOTS.skills}/a`,
-        maxBytes: 10,
-      });
-      expect(s.dial.sent[1]?.args).toEqual({
-        scope: prepScope,
-        path: `${ROOTS.skills}/a`,
-        dataB64: Buffer.from("yo").toString("base64"),
-      });
-      expect(s.dial.sent[2]?.args).toEqual({ scope: browseScope, path: "/home/me", limit: 5 });
-    },
-  );
-
-  it("a command carries the instance's resources and the network its scope admitted", async () => {
-    const s = setup();
-    const h = await created(s);
-    const run = async (network: ReturnType<typeof scopeOf>["network"], device = false) => {
-      const scope = scopeOf(device ? { network, filesystem: { kind: "device" } } : { network });
-      const op = await s.provider.operation?.(h, scope, signal());
-      await op?.exec({ command: "true", timeoutMs: 100, maxOutputBytes: 10, signal: signal() });
-      return s.dial.sent.at(-1)?.args;
-    };
-    const resources = { cpu: 2, memoryMb: 1024, diskMb: 2048 };
-    // hosts the kernel granted for the call travel in the network: the wire has no grants field
-    const granted = await run({ kind: "allowlist", hosts: ["example.com", "granted.example.org"] });
-    expect(granted?.limits).toEqual({
-      ...resources,
-      network: { kind: "allowlist", hosts: ["example.com", "granted.example.org"] },
-    });
-    expect(granted).not.toHaveProperty("grants");
-    expect(Object.keys(granted?.limits as object)).not.toContain("mode");
-    expect((await run({ kind: "none" }))?.limits).toEqual({
-      ...resources,
-      network: { kind: "allowlist", hosts: [] },
-    });
-    expect((await run({ kind: "open-public" }))?.limits).toEqual({
-      ...resources,
-      network: { kind: "open-public", hosts: [] },
-    });
-    // an escalated call runs outside the sandbox: the instance's network
-    expect((await run({ kind: "environment" }, true))?.limits).toEqual(LIMITS);
-  });
-
-  it("exec keeps the machine's own refusals for the kernel to plan; only bad names become addresses", async () => {
+  it("prepare and browse relay their prefixed scopes unchanged", async () => {
     const s = setup(
       machine({
-        exec: () => ({
+        prepareReadFile: () => ({
           ok: true,
-          result: {
-            ...EXEC_RESULT,
-            network: {
-              blocked: [
-                // in the carried network: the machine's owner refused it
-                { host: "example.com", port: 443, layer: "device" },
-                // outside the carried network: still the machine's word; whether it can be
-                // granted for a call (and by whom) is the kernel's network-ask planning
-                { host: "grantable.example.net", port: 443, layer: "device" },
-                { host: "*.example.org", port: 443, layer: "device" },
-                { host: "other.org", port: 80, layer: "org" },
-              ],
-            },
-          },
+          result: { dataB64: Buffer.from("hi").toString("base64"), truncated: false },
+        }),
+        browseList: () => ({
+          ok: true,
+          result: { entries: [{ name: "src", isDir: true }], truncated: false },
         }),
       }),
+    );
+    const h = await created(s);
+    const prepScope = {
+      operationId: "prep-1",
+      deviceId: DEVICE,
+      purpose: "skills" as const,
+      writeRoots: [ROOTS.skills],
+      tag: "prep",
+    };
+    const prep = await s.provider.prepare?.(h, prepScope, signal());
+    const read = await prep?.readFile(`${ROOTS.skills}/a`, { maxBytes: 10, signal: signal() });
+    expect(Buffer.from(read?.data ?? []).toString()).toBe("hi");
+    await prep?.writeFile(`${ROOTS.skills}/a`, new TextEncoder().encode("yo"), signal());
+    const browseScope = {
+      operationId: "browse-1",
+      admitBeforeMs: Date.now() + 30_000,
+      deviceId: DEVICE,
+      accountId: "owner",
+      ceilingRevision: "c",
+      readRoots: ["/home/me"],
+      tag: "browse",
+    };
+    const browse = await s.provider.browse?.(h, browseScope, signal());
+    expect(await browse?.list("/home/me", { limit: 5, signal: signal() })).toEqual({
+      entries: [{ name: "src", isDir: true }],
+      truncated: false,
+    });
+    expect(s.dial.sent.map((r) => [r.op, r.timeoutMs])).toEqual([
+      ["prepareReadFile", OP_DEADLINE_MS],
+      ["prepareWriteFile", OP_DEADLINE_MS],
+      ["browseList", OP_DEADLINE_MS],
+    ]);
+    expect(s.dial.sent[0]?.args).toEqual({
+      scope: prepScope,
+      path: `${ROOTS.skills}/a`,
+      maxBytes: 10,
+    });
+    expect(s.dial.sent[1]?.args).toEqual({
+      scope: prepScope,
+      path: `${ROOTS.skills}/a`,
+      dataB64: Buffer.from("yo").toString("base64"),
+    });
+    expect(s.dial.sent[2]?.args).toEqual({ scope: browseScope, path: "/home/me", limit: 5 });
+  });
+
+  it("rules pass through to the machine unchanged", async () => {
+    const s = setup();
+    const h = await created(s);
+    const run = async (rules: typeof RULES) => {
+      const scope = scopeOf({ rules });
+      const op = await s.provider.operation?.(h, scope, signal());
+      await op?.exec({ command: "true", timeoutMs: 100, maxOutputBytes: 10, signal: signal() });
+      await op?.stat(ROOTS.workspace, signal());
+      return s.dial.sent.slice(-2).map((r) => r.args);
+    };
+    for (const rules of [
+      RULES,
+      { ...RULES, writeRoots: ["/home/me"], privateHosts: [] },
+      // an approved call outside the sandbox: this call only, sent as the kernel decided it
+      { ...RULES, outsideSandbox: true as const },
+    ]) {
+      for (const args of await run(rules)) {
+        expect((args.scope as { rules: unknown }).rules).toEqual(rules);
+        // no limits or network of its own beside the rules: the machine reads only the rules
+        expect(args).not.toHaveProperty("limits");
+        expect(args.scope).not.toHaveProperty("network");
+        expect(args.scope).not.toHaveProperty("filesystem");
+      }
+    }
+  });
+
+  it("exec passes the machine's private-network report on unchanged", async () => {
+    const report = { asks: ["db.corp:5432"], privateAccess: ["10.0.0.4:6379"] };
+    const s = setup(
+      machine({ exec: () => ({ ok: true, result: { ...EXEC_RESULT, network: report } }) }),
     );
     const h = await created(s);
     const op = await s.provider.operation?.(h, scopeOf(), signal());
@@ -539,32 +466,7 @@ describe("operations", () => {
       maxOutputBytes: 100,
       signal: signal(),
     });
-    expect(r?.network?.blocked).toEqual([
-      { host: "example.com", port: 443, layer: "device" },
-      { host: "grantable.example.net", port: 443, layer: "device" },
-      { host: "*.example.org", port: 443, layer: "address" },
-      { host: "other.org", port: 80, layer: "org" },
-    ]);
-  });
-
-  it("relayer: a wildcard or a bad name the machine calls its own is an address; nothing becomes org", () => {
-    expect(
-      relayer([
-        { host: "*.example.com", port: 443, layer: "device" },
-        { host: "bad_host!", port: 443, layer: "device" },
-        { host: "api.example.com.", port: 443, layer: "device" },
-        { host: "anything.example.net", port: 443, layer: "device" },
-        { host: "bad_host!", port: 80, layer: "address" },
-        { host: "x.example", port: 80, layer: "unknown" },
-      ]),
-    ).toEqual([
-      { host: "*.example.com", port: 443, layer: "address" },
-      { host: "bad_host!", port: 443, layer: "address" },
-      { host: "api.example.com.", port: 443, layer: "device" },
-      { host: "anything.example.net", port: 443, layer: "device" },
-      { host: "bad_host!", port: 80, layer: "address" },
-      { host: "x.example", port: 80, layer: "unknown" },
-    ]);
+    expect(r?.network).toEqual(report);
   });
 
   it("an exec result without a network report gains none", async () => {
@@ -616,10 +518,7 @@ describe("operations", () => {
       }),
     );
     const h = await created(s);
-    await advertiseReach(s, h, ["projectReach"]);
-    confirmReach(s);
-    const authority = { ceiling: "workspace", instanceGeneration: h.generation } as const;
-    const scope = scopeOf({ projectReach: authority });
+    const scope = scopeOf();
     const started = await s.provider.background?.start(h, scope, {
       command: "sleep 100",
       timeoutMs: 60_000,
@@ -634,11 +533,8 @@ describe("operations", () => {
     const start = s.dial.sent[0];
     expect(start?.timeoutMs).toBe(60_000 + EXEC_DEADLINE_MARGIN_MS);
     expect(start?.args).not.toHaveProperty("instanceGeneration");
-    expect(start?.args).toMatchObject({
-      taskId: "task-1",
-      limits: { cpu: 2 },
-      scope: { projectReach: authority },
-    });
+    expect(start?.args).toMatchObject({ taskId: "task-1", scope: { rules: RULES } });
+    expect(start?.args).not.toHaveProperty("limits");
     const r = ref("1000000");
     readAnswer = {
       ok: true,
@@ -1095,263 +991,11 @@ describe("update (device update fencing)", () => {
     expect(s.dial.ops()).toEqual(["create"]);
   });
 
-  it("resume, escalated commands and background starts use the stored limits, not the handle's", async () => {
-    const s = setup(
-      machine({
-        backgroundStart: () => ({
-          ok: true,
-          result: {
-            executionId: "exec-1",
-            operationId: "operation-1",
-            instanceId: DEVICE,
-            instanceGeneration: "1",
-          },
-        }),
-      }),
-    );
+  it("resume uses the stored limits, not the handle's", async () => {
+    const s = setup();
     const h = await created(s);
     await s.provider.update?.(h, WIDER, signal(), { token: 2 });
     expect(await s.provider.resume(h, signal())).toBe("resumed");
     expect(s.dial.sent[0]).toMatchObject({ op: "create", args: { limits: WIDER } });
-    const scope = scopeOf({ network: { kind: "environment" }, filesystem: { kind: "device" } });
-    const op = await s.provider.operation?.(h, scope, signal());
-    await op?.exec({ command: "true", timeoutMs: 100, maxOutputBytes: 10, signal: signal() });
-    expect(s.dial.sent.at(-1)?.args.limits).toEqual(WIDER);
-    await s.provider.background?.start(h, scope, {
-      command: "sleep 1",
-      timeoutMs: 1000,
-      maxOutputBytes: 1000,
-      signal: signal(),
-      taskId: "task-1",
-      outputPath: `${ROOTS.workspace}/task.out`,
-      retainUntilMs: scope.admitBeforeMs + 1000,
-      instanceGeneration: h.generation,
-    });
-    expect(s.dial.sent.at(-1)).toMatchObject({ op: "backgroundStart", args: { limits: WIDER } });
   });
-});
-
-describe("negotiated project reach", () => {
-  it.each([
-    ["machine", "machine", true],
-    ["workspace", "workspace", true],
-    ["paths", "workspace", true],
-    ["workspace", "machine", false],
-  ] as const)(
-    "handles an older device with cap %s and owner reach %s",
-    async (cap, owner, allowed) => {
-      const s = setup();
-      const h = await created(s);
-      await advertiseReach(s, h, [], owner);
-      const scope = scopeOf({ projectReach: { ceiling: cap, instanceGeneration: h.generation } });
-      const op = await s.provider.operation?.(h, scope, signal());
-      const result = op?.exec({
-        command: "true",
-        timeoutMs: 100,
-        maxOutputBytes: 20,
-        signal: signal(),
-      });
-      if (allowed) {
-        await expect(result).resolves.toEqual(EXEC_RESULT);
-        expect(s.dial.sent[0]?.args.scope).not.toHaveProperty("projectReach");
-      } else {
-        await expect(result).rejects.toThrow("Upgrade the device program.");
-        expect(s.dial.sent).toHaveLength(0);
-      }
-    },
-  );
-
-  it("relays the scope for native reads, writes, stat, list and scan", async () => {
-    const s = setup(
-      machine({
-        list: () => ({ ok: true, result: { entries: [], truncated: false } }),
-        scan: () => ({ ok: true, result: [] }),
-      }),
-    );
-    const h = await created(s);
-    await advertiseReach(s, h, ["projectReach"]);
-    confirmReach(s);
-    const authority = { ceiling: "paths", instanceGeneration: h.generation } as const;
-    const op = await s.provider.operation?.(h, scopeOf({ projectReach: authority }), signal());
-    const path = `${ROOTS.workspace}/a`;
-    await op?.readFile(path, { maxBytes: 10, signal: signal() });
-    await op?.writeFile(path, new Uint8Array([1]), signal());
-    await op?.stat(path, signal());
-    await op?.list?.(path, { limit: 3, signal: signal() });
-    await op?.scan?.(path, { signal: signal() });
-    expect(s.dial.ops()).toEqual(["readFile", "writeFile", "stat", "list", "scan"]);
-    for (const { args } of s.dial.sent)
-      expect(args.scope).toMatchObject({ projectReach: authority });
-  });
-
-  it.each(["error", "unsettled", "gone", "fs_gone", "invalid"] as const)(
-    "a typed %s reply clears the first-proof reservation",
-    async (kind) => {
-      const s = setup();
-      const h = await created(s);
-      await advertiseReach(s, h, ["projectReach"]);
-      const projectReach = { ceiling: "workspace", instanceGeneration: h.generation } as const;
-      const op = await s.provider.operation?.(h, scopeOf({ projectReach }), signal());
-      const args = { command: "true", timeoutMs: 100, maxOutputBytes: 20, signal: signal() };
-      s.dial.state.answer = () => ({ ok: false, error: { kind, message: "device failure" } });
-      await expect(op?.exec(args)).rejects.toThrow("device failure");
-      s.dial.state.answer = () => ({ ok: true, result: EXEC_RESULT, projectReach });
-      await expect(op?.exec(args)).resolves.toEqual(EXEC_RESULT);
-    },
-  );
-
-  it.each(["abort", "deadline"] as const)(
-    "a mid-flight %s leaves only that call's outcome unknown",
-    async (interruption) => {
-      const s = setup();
-      const h = await created(s);
-      await advertiseReach(s, h, ["projectReach"]);
-      const projectReach = { ceiling: "workspace", instanceGeneration: h.generation } as const;
-      const op = await s.provider.operation?.(h, scopeOf({ projectReach }), signal());
-      const controller = new AbortController();
-      const args = {
-        command: "true",
-        timeoutMs: 100,
-        maxOutputBytes: 20,
-        signal: controller.signal,
-      };
-      s.dial.state.answer = ({ signal: onWire }) => {
-        if (interruption === "deadline") throw new DialInAnswerTimeoutError(100);
-        const reply = new Promise((_resolve, reject) => {
-          onWire?.addEventListener("abort", () => reject(onWire.reason), { once: true });
-        });
-        controller.abort(new Error("person stopped the command"));
-        return reply;
-      };
-      await expect(op?.exec(args)).rejects.toSatisfy(isSandboxOperationOutcomeUnknownError);
-      s.dial.state.answer = () => ({ ok: true, result: EXEC_RESULT, projectReach });
-      await expect(op?.exec({ ...args, signal: signal() })).resolves.toEqual(EXEC_RESULT);
-    },
-  );
-
-  it("admits concurrent calls for a verified ceiling and fences a malformed answer", async () => {
-    const s = setup();
-    const h = await created(s);
-    await advertiseReach(s, h, ["projectReach"]);
-    const projectReach = { ceiling: "workspace", instanceGeneration: h.generation } as const;
-    const op = await s.provider.operation?.(h, scopeOf({ projectReach }), signal());
-    const args = { command: "true", timeoutMs: 100, maxOutputBytes: 20, signal: signal() };
-    const success = { ok: true, result: EXEC_RESULT, projectReach };
-    s.dial.state.answer = () => success;
-    await op?.exec(args);
-    let markSent!: () => void;
-    const sent = new Promise<void>((resolve) => {
-      markSent = resolve;
-    });
-    let finish!: (answer: Answer) => void;
-    const answer = new Promise<Answer>((resolve) => {
-      finish = resolve;
-    });
-    s.dial.state.answer = () => {
-      markSent();
-      return answer;
-    };
-    const slow = op?.exec(args);
-    await sent;
-    try {
-      s.dial.state.answer = () => success;
-      await expect(op?.exec(args)).resolves.toEqual(EXEC_RESULT);
-      s.dial.state.answer = () => ({ ok: true, result: { bad: "result" }, projectReach });
-      await expect(op?.exec(args)).rejects.toSatisfy(isSandboxOperationOutcomeUnknownError);
-      await expect(op?.exec(args)).rejects.toSatisfy(isSandboxPermissionUnsupportedError);
-    } finally {
-      finish(success);
-      await slow;
-    }
-    await expect(op?.exec(args)).rejects.toSatisfy(isSandboxPermissionUnsupportedError);
-  });
-
-  it("fences a negotiated generation when the response frame fails parsing", async () => {
-    const s = setup();
-    const h = await created(s);
-    await advertiseReach(s, h, ["projectReach"]);
-    const projectReach = { ceiling: "workspace", instanceGeneration: h.generation } as const;
-    const op = await s.provider.operation?.(h, scopeOf({ projectReach }), signal());
-    const args = { command: "true", timeoutMs: 100, maxOutputBytes: 20, signal: signal() };
-    s.dial.state.answer = () => ({
-      ok: true,
-      result: EXEC_RESULT,
-      projectReach: { ...projectReach, instanceGeneration: null },
-    });
-    await expect(op?.exec(args)).rejects.toSatisfy(isSandboxOperationOutcomeUnknownError);
-    const second = createDeviceLocalProvider(
-      { dialIn: s.dial.channel, log: fakeLog().log },
-      s.store,
-    );
-    await expect(second.operation?.(h, scopeOf(), signal())).rejects.toSatisfy(
-      isSandboxPermissionUnsupportedError,
-    );
-    expect(s.dial.ops()).toEqual(["exec"]);
-  });
-
-  it.each(["missing", "wrong-generation", "wrong-ceiling", "matching"] as const)(
-    "requires a %s success acknowledgment before admitting another operation",
-    async (reply) => {
-      const s = setup();
-      const h = await created(s);
-      const authority = { ceiling: "workspace", instanceGeneration: h.generation } as const;
-      await advertiseReach(s, h, ["projectReach"]);
-      const second = createDeviceLocalProvider(
-        { dialIn: s.dial.channel, log: fakeLog().log },
-        s.store,
-      );
-      const scope = scopeOf({ projectReach: authority });
-      const first = await s.provider.operation?.(h, scope, signal());
-      const alreadyOpened = await second.operation?.(h, scope, signal());
-      const args = { command: "true", timeoutMs: 100, maxOutputBytes: 20, signal: signal() };
-      let markSent!: () => void;
-      const sent = new Promise<void>((resolve) => {
-        markSent = resolve;
-      });
-      let answerRequest!: (reply: Answer) => void;
-      const answer = new Promise<Answer>((resolve) => {
-        answerRequest = resolve;
-      });
-      s.dial.state.answer = (request) => {
-        expect(request.args.scope).toMatchObject({ projectReach: authority });
-        markSent();
-        return answer;
-      };
-      const execution = first?.exec(args);
-      const outcome = execution?.then(
-        (result) => result,
-        (error: unknown) => error,
-      );
-      await sent;
-      const inFlight = alreadyOpened?.exec(args);
-      await expect(inFlight).rejects.toSatisfy(isSandboxWorkUnsettledError);
-      const echoed =
-        reply === "missing"
-          ? undefined
-          : reply === "wrong-generation"
-            ? { ...authority, instanceGeneration: "42" }
-            : reply === "wrong-ceiling"
-              ? { ...authority, ceiling: "paths" }
-              : authority;
-      answerRequest({ ok: true, result: EXEC_RESULT, ...(echoed && { projectReach: echoed }) });
-      if (reply === "matching") {
-        expect(await outcome).toEqual(EXEC_RESULT);
-        const current = await s.store.state(h.id);
-        expect(deviceReportOf(current.connection, current.binding).limits).toContainEqual({
-          label: { en: "Last verified project reach ceiling", zh: "上次验证的项目范围上限" },
-          value: { en: "workspace", zh: "工作区" },
-        });
-      } else {
-        expect(await outcome).toSatisfy(isSandboxOperationOutcomeUnknownError);
-        await s.store.change(h.id, ({ connection }) => ({
-          result: undefined,
-          ...(connection && { connection: { ...connection, connectionId: "reconnected" } }),
-        }));
-        await expect(alreadyOpened?.exec(args)).rejects.toSatisfy(
-          isSandboxPermissionUnsupportedError,
-        );
-        expect(s.dial.ops()).toEqual(["exec"]);
-      }
-    },
-  );
 });
