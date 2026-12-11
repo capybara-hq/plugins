@@ -263,3 +263,87 @@ it("refuses 0009 RLS activation when the schema, policy, ownership, or nullabili
   await apply(9);
   expect(await rlsFlags()).toEqual(RLS_ON);
 });
+
+it("0010 removes the protocol 6 rows and columns and stores the machine consent", async () => {
+  for (let number = 1; number <= 9; number++) await apply(number);
+  const db = ownerDb.withSchema("plugin_device_local");
+  await db
+    .insertInto("connections")
+    .values({
+      device_id: "old",
+      org_id: "a",
+      machine_id: "m",
+      connection_id: "c",
+      mode: "os",
+      roots: "{}",
+      session_isolation: false,
+      features: [],
+      permission_support: "{}",
+      owner_report: "{}",
+      shared_project_roots: ["/p"],
+    })
+    .execute();
+  await db
+    .insertInto("bindings")
+    .values({
+      device_id: "old",
+      org_id: "a",
+      instance_id: "old",
+      generation: "10",
+      binding_id: "binding",
+      status: "installed",
+      owner_ceiling: "{}",
+      project_reach_generation: "10",
+      verified_project_reach: "workspace",
+    })
+    .execute();
+
+  await apply(10);
+
+  // every machine signs in again on protocol 7: no protocol 6 row is kept
+  expect(await db.selectFrom("connections").selectAll().execute()).toEqual([]);
+  expect(await db.selectFrom("bindings").selectAll().execute()).toEqual([]);
+  const { rows } = await sql<{ table_name: string; column_name: string; is_nullable: string }>`
+    SELECT table_name, column_name, is_nullable FROM information_schema.columns
+    WHERE table_schema = 'plugin_device_local' AND table_name IN ('bindings', 'connections')
+    ORDER BY table_name, column_name
+  `.execute(admin);
+  const columns = rows.map((r) => `${r.table_name}.${r.column_name}`);
+  for (const gone of [
+    "bindings.owner_ceiling",
+    "bindings.project_reach_checks",
+    "bindings.project_reach_generation",
+    "bindings.project_reach_proof",
+    "bindings.verified_project_reach",
+    "connections.mode",
+    "connections.owner_report",
+    "connections.shared_project_roots",
+  ])
+    expect(columns).not.toContain(gone);
+  expect(rows).toContainEqual({
+    table_name: "connections",
+    column_name: "consent",
+    is_nullable: "NO",
+  });
+  // row-level security stays on and forced
+  expect(await rlsFlags()).toEqual(RLS_ON);
+  await db
+    .insertInto("connections")
+    .values({
+      device_id: "new",
+      org_id: "a",
+      machine_id: "m",
+      connection_id: "c",
+      roots: "{}",
+      session_isolation: false,
+      features: [],
+      permission_support: "{}",
+      consent: JSON.stringify({
+        revision: 1,
+        outsideSandbox: "on",
+        hostServices: "off",
+        services: [],
+      }),
+    })
+    .execute();
+});

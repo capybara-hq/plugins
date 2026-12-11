@@ -6,6 +6,7 @@ import {
   type DialInConnectionInfo,
   type DialInHandler,
   type ExtensionContext,
+  type MachineConsent,
 } from "@capybara-hq/plugin-sdk";
 import {
   type DeviceHello,
@@ -13,8 +14,7 @@ import {
   parseDeviceFrame,
 } from "@capybara-hq/plugin-sdk/device-protocol";
 import { OP_DEADLINE_MS, serviceCall } from "./frames.js";
-import { applyOwnerReport, type OwnerReportOutcome } from "./owner-report.js";
-import { reportMoved, sharedRootsOf } from "./report.js";
+import { reportMoved } from "./report.js";
 import {
   type Binding,
   type Connection,
@@ -27,12 +27,7 @@ import {
 /** A hello refusal: the kernel closes the connection with `code: message` (shown to the owner). */
 export interface HelloRefusal {
   ok: false;
-  code:
-    | "local.invalid_hello"
-    | "local.identity_mismatch"
-    | "local.organization_mismatch"
-    | "local.stale_owner_report"
-    | "local.owner_report_conflict";
+  code: "local.invalid_hello" | "local.identity_mismatch" | "local.organization_mismatch";
   message: string;
 }
 
@@ -77,19 +72,17 @@ const sameRuntime = (a: DeviceRuntimeIdentity, b: DeviceRuntimeIdentity): boolea
  *   it refreshes the binding's support with the hello's.
  * - **Machine.** `conn.machineId` is the kernel's id of the signed-in machine (its credential). A
  *   hello from another machine than the stored one (another login, on this computer or another)
- *   gets a fresh connection record: its owner report is recorded as is (a login restarts the
- *   sequence), the machine epoch moves on (so the report revision changes) and it never attests
- *   the installed binding (the old credential's generation is gone).
- * - **Owner report.** The same machine's hello goes through the owner-report rule: a stale or
- *   conflicting report is refused and nothing is recorded (restart the program or sign in again).
+ *   gets a fresh connection record: the machine epoch moves on (so the report revision changes)
+ *   and it never attests the installed binding (the old credential's generation is gone).
+ * - **Consent.** The hello's consent is recorded as the machine reports it: a hello restarts what
+ *   the machine said (its consent file is the owner's, kept on the machine).
  */
 export function decideHello(
   s: DeviceState,
   deviceId: string,
   hello: DeviceHello,
   conn: DialInConnectionInfo,
-  now: string,
-): HelloRefusal | DeviceChange<OwnerReportOutcome> {
+): HelloRefusal | DeviceChange<undefined> {
   const stored = s.connection;
   if (stored && stored.orgId !== conn.orgId) return organizationMismatch();
   const gen = hello.instanceGeneration;
@@ -121,29 +114,9 @@ export function decideHello(
       "The machine's runtime identity differs from the one its instance was bound under",
     );
 
-  let epoch: number;
-  let applied: ReturnType<typeof applyOwnerReport>;
-  if (sameMachine) {
-    epoch = stored.machineEpoch;
-    applied = applyOwnerReport(stored.ownerReport, hello.ownerCeiling, "hello", now);
-    if (applied.outcome === "stale")
-      return refuse(
-        "local.stale_owner_report",
-        "The machine's owner report is older than the one recorded; restart capybara-device or sign in again",
-      );
-    if (applied.outcome === "conflict")
-      return refuse(
-        "local.owner_report_conflict",
-        "The machine's owner report conflicts with the one recorded under the same sequence; sign in again",
-      );
-  } else {
-    // a fresh connection record: the first machine, or another one replacing it
-    epoch = stored ? stored.machineEpoch + 1 : 0;
-    applied = {
-      outcome: "recorded",
-      next: { report: hello.ownerCeiling, observedAt: now, via: "hello" },
-    };
-  }
+  // the same machine keeps its epoch; a fresh record (the first machine, or another one replacing
+  // it) moves it on
+  const epoch = sameMachine ? stored.machineEpoch : stored ? stored.machineEpoch + 1 : 0;
 
   const connection: Connection = {
     deviceId,
@@ -151,15 +124,12 @@ export function decideHello(
     machineId: conn.machineId,
     connectionId: conn.connectionId,
     machineEpoch: epoch,
-    mode: hello.mode,
     roots: { workspace: hello.roots.workspace, skills: hello.roots.skills, tmp: hello.roots.tmp },
     home: hello.home ?? null,
     sessionIsolation: hello.sessionIsolation,
     features: [...(hello.features ?? [])],
     permissionSupport: hello.permissionSupport,
-    ownerReport: applied.next ?? stored?.ownerReport ?? null,
-    // a hello restarts what the machine said: an unreadable summary shows none
-    sharedProjectRoots: sharedRootsOf(hello.policy, []),
+    consent: hello.consent,
     instanceGeneration: gen,
     runtimeIdentity: hello.runtimeIdentity ?? null,
   };
@@ -176,7 +146,7 @@ export function decideHello(
       binding = { ...b, unattested: true };
     }
   }
-  return { result: applied.outcome, connection, ...(binding && { binding }) };
+  return { result: undefined, connection, ...(binding && { binding }) };
 }
 
 /** A connection and its organization, authenticated by the kernel. */
@@ -235,12 +205,20 @@ export function parseServiceEventFrame(frame: unknown): ServiceEventFrame {
   return { name: f.name, seq: f.seq, body };
 }
 
+/** Whether two consents are the same report (revision, answers and approved services). */
+const sameConsent = (a: MachineConsent, b: MachineConsent): boolean =>
+  a.revision === b.revision &&
+  a.outsideSandbox === b.outsideSandbox &&
+  a.hostServices === b.hostServices &&
+  a.services.length === b.services.length &&
+  a.services.every((s, i) => s.id === b.services[i]?.id && s.digest === b.services[i]?.digest);
+
 /** Whether `conn` is the connection whose hello the stored record holds. */
 const isRecorded = (c: Connection, conn: DialInConnectionInfo | undefined): boolean =>
   c.machineId === conn?.machineId && c.connectionId === conn?.connectionId;
 
 /**
- * The provider's dial-in handler for `capybara-device/6`. The machine is not trusted: every hello
+ * The provider's dial-in handler for `capybara-device/7`. The machine is not trusted: every hello
  * and event body is parsed strictly (`parseDeviceFrame`, {@link parseServiceEventFrame}) and
  * checked against the stored binding before anything is stored. When the device's report revision
  * moved, the kernel is told (`ctx.devices.reportChanged`) after the write committed; it reads the
@@ -257,7 +235,6 @@ export function createDialInHandler(
     signal?: AbortSignal;
   },
   store: DeviceLocalStore,
-  now: () => string = () => new Date().toISOString(),
 ): DialInHandler {
   /** Tells the kernel; a failure is logged (the next hello or change tells it again). */
   const tell = async (deviceId: string) => {
@@ -271,11 +248,7 @@ export function createDialInHandler(
     }
   };
 
-  /**
-   * Runs `fn` under the device's lock; tells the kernel once when the report moved: its revision,
-   * or only the shown shared project directories (then the revision stays, so the kernel stores
-   * the new report without moving the device authority epoch).
-   */
+  /** Runs `fn` under the device's lock; tells the kernel once when the report revision moved. */
   const change = async <T>(
     deviceId: string,
     fn: (s: DeviceState) => DeviceChange<T> | HelloRefusal,
@@ -371,7 +344,7 @@ export function createDialInHandler(
       } catch (e) {
         return refuse("local.invalid_hello", `Invalid hello: ${errMsg(e)}`);
       }
-      const out = await change(deviceId, (s) => decideHello(s, deviceId, hello, conn, now())).catch(
+      const out = await change(deviceId, (s) => decideHello(s, deviceId, hello, conn)).catch(
         (error: unknown) => {
           if (error instanceof ConnectionOrganizationMismatch) return organizationMismatch();
           throw error;
@@ -382,13 +355,13 @@ export function createDialInHandler(
     },
 
     /**
-     * A `policy` event: the owner changed the machine's ceiling or policy while connected. The
-     * ceiling is recorded through the owner-report rule (stale ignored, conflicting blocks); the
-     * summary's shared project directories are taken only with a current ceiling (recorded or the
-     * same again; an unreadable summary keeps them), never from a stale or conflicting event. An
-     * invalid body is logged and dropped (the kernel keeps the connection; the machine's own
-     * enforcement stands), and so is a frame of any connection other than the one whose hello was
-     * recorded last.
+     * A `consent` event: the owner changed the consent on the machine while connected. It is
+     * stored when its revision is higher than the stored one (the machine raises it with every
+     * change), and the kernel is told (`ctx.devices.reportChanged`): the consent is part of the
+     * report revision. A lower revision, or the same one with other answers, is no newer consent
+     * and is dropped. An invalid body is logged and dropped (the kernel keeps the connection; the
+     * machine's own enforcement stands), and so is a frame of any connection other than the one
+     * whose hello was recorded last.
      */
     async onFrame(deviceId, frame, conn) {
       if ((frame as { op?: unknown } | null)?.op === "service.event")
@@ -401,25 +374,16 @@ export function createDialInHandler(
         return;
       }
       await change(deviceId, (s) => {
-        if (!s.connection || !isRecorded(s.connection, conn)) return { result: "none" };
-        const applied = applyOwnerReport(
-          s.connection.ownerReport,
-          event.ownerCeiling,
-          "policy",
-          now(),
-        );
-        if (applied.outcome === "conflict")
-          ctx.log.warn("a machine's owner report conflicts with the recorded one", { deviceId });
-        const current = applied.outcome === "recorded" || applied.outcome === "same";
-        const sharedProjectRoots = current
-          ? sharedRootsOf(event.policy, s.connection.sharedProjectRoots)
-          : s.connection.sharedProjectRoots;
-        return applied.next
-          ? {
-              result: applied.outcome,
-              connection: { ...s.connection, ownerReport: applied.next, sharedProjectRoots },
-            }
-          : { result: applied.outcome };
+        if (!s.connection || !isRecorded(s.connection, conn)) return { result: undefined };
+        if (event.consent.revision <= s.connection.consent.revision) {
+          if (!sameConsent(event.consent, s.connection.consent))
+            ctx.log.warn("dropped a machine's consent that is no newer than the recorded one", {
+              deviceId,
+              revision: event.consent.revision,
+            });
+          return { result: undefined };
+        }
+        return { result: undefined, connection: { ...s.connection, consent: event.consent } };
       });
     },
 

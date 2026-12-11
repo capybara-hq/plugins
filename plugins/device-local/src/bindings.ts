@@ -110,7 +110,6 @@ export function createInstanceBindings(
     const installed: InstalledBinding = {
       runtimeIdentity: answer.runtimeIdentity,
       permissionSupport: answer.permissionSupport,
-      ownerCeiling: answer.ownerCeiling,
     };
     if (!(await store.installBinding(b.deviceId, b.generation, b.bindingId, installed, via)))
       throw new InstanceBindingError(

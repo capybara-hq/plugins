@@ -4,10 +4,6 @@ import {
   type DeviceServiceNetwork,
   type DialInChannel,
   FileSystemGoneError,
-  isDeviceRequestNotSent,
-  isDialInAnswerTimeoutError,
-  type ProjectReachAuthority,
-  parseProjectReachAuthority,
   SandboxGoneError,
   SandboxOperationOutcomeUnknownError,
   SandboxPermissionUnsupportedError,
@@ -28,15 +24,15 @@ import {
 import { projectRefusalError } from "./project-refusal.js";
 
 /**
- * The `capybara-device` bodies (protocol 6, `@capybara-hq/plugin-sdk/device-protocol`) over the
+ * The `capybara-device` bodies (protocol 7, `@capybara-hq/plugin-sdk/device-protocol`) over the
  * kernel's dial-in channel: a request body is `{ op, args }`, a response body the operation's
  * result or its typed failure. The kernel relays both without reading them, and the machine is
  * not trusted: every request is checked before it is sent and every answer is parsed strictly
  * before anything uses it.
  */
 
-/** The text a machine's `policy` refusal reaches the model with. */
-export const POLICY_REFUSAL_PREFIX = "Refused by the machine's local policy: ";
+/** The text a machine's `policy` refusal (its fixed rules) reaches the model with. */
+export const POLICY_REFUSAL_PREFIX = "Refused by the computer's fixed rules: ";
 
 /** The text a machine's `error` result reaches the model with. */
 export const ON_MACHINE_PREFIX = "On the connected machine: ";
@@ -47,16 +43,12 @@ export const EXEC_DEADLINE_MARGIN_MS = 5000;
 /** How long the machine may take for one operation other than a command. */
 export const OP_DEADLINE_MS = 30_000;
 
-/** A success proof, or undefined when the answer is malformed or lacks a proof. */
-export type ReachReply = (proof: ProjectReachAuthority | undefined) => void;
-
 interface CallOptions {
   deadlineMs: number;
   signal: AbortSignal;
-  reachReply?: ReachReply | undefined;
 }
 
-/** One protocol 6 operation on the device's machine, resolving its validated result. */
+/** One protocol 7 operation on the device's machine, resolving its validated result. */
 export type MachineCall = (
   deviceId: string,
   op: DeviceOperation,
@@ -66,9 +58,8 @@ export type MachineCall = (
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** An answer the machine sent that is not valid protocol 6: never passed on. */
-function invalidAnswer(op: string, error: unknown, reachReply?: ReachReply): ToolError {
-  reachReply?.(undefined);
+/** An answer the machine sent that is not valid protocol 7: never passed on. */
+function invalidAnswer(op: string, error: unknown): ToolError {
   return new ToolError(
     `The connected machine sent an invalid answer to ${op} (${errMsg(error)}); update capybara-device on that machine and retry`,
   );
@@ -81,23 +72,10 @@ async function relayRequest(
   opts: CallOptions,
 ): Promise<unknown> {
   opts.signal.throwIfAborted();
-  try {
-    return await dialIn.request(deviceId, body, {
-      timeoutMs: opts.deadlineMs,
-      signal: opts.signal,
-    });
-  } catch (error) {
-    if (
-      opts.reachReply &&
-      !isDeviceRequestNotSent(error) &&
-      (opts.signal.aborted || isDialInAnswerTimeoutError(error))
-    )
-      throw new SandboxOperationOutcomeUnknownError(
-        "The device operation was interrupted before its result was received.",
-        { cause: error },
-      );
-    throw error;
-  }
+  return await dialIn.request(deviceId, body, {
+    timeoutMs: opts.deadlineMs,
+    signal: opts.signal,
+  });
 }
 
 /**
@@ -117,17 +95,14 @@ export function machineCall(dialIn: Pick<DialInChannel, "request">): MachineCall
     try {
       res = parseDeviceFrame(raw, "res");
     } catch (e) {
-      throw invalidAnswer(op, e, opts.reachReply);
+      throw invalidAnswer(op, e);
     }
-    if (!res.ok) throw failureOf(res.error, op, opts.reachReply);
-    let result: unknown;
+    if (!res.ok) throw failureOf(res.error, op);
     try {
-      result = parseOperationResult(op, res.result, requestOf(op, body.args));
+      return parseOperationResult(op, res.result, requestOf(op, body.args));
     } catch (e) {
-      throw invalidAnswer(op, e, opts.reachReply);
+      throw invalidAnswer(op, e);
     }
-    opts.reachReply?.(res.projectReach);
-    return result;
   };
 }
 
@@ -144,19 +119,17 @@ function requestOf(
 /**
  * A machine's typed failure as the SDK error the kernel knows. A `project_refused` outcome is the
  * provider refusing a project directory (`ProjectPathRefusedError`): its reason is the fixed text
- * of the refusal code ({@link projectRefusalError}), never the machine's message.
+ * of the refusal code ({@link projectRefusalError}), never the machine's message. A code no
+ * protocol 7 machine gives (the protocol 6 `outside-reach`) is an invalid answer.
  */
 export function failureOf(
   error: Extract<DeviceResponseBody, { ok: false }>["error"],
   op: string,
-  reachReply?: ReachReply,
 ): Error {
   const { kind, message } = error;
   if (kind === "project_refused") {
-    // the parser requires the code on this kind; without it the answer is not valid protocol 6
-    if (error.refusal === undefined)
-      return invalidAnswer(op, "a project refusal without a code", reachReply);
-    return projectRefusalError(error.refusal);
+    const refused = error.refusal === undefined ? undefined : projectRefusalError(error.refusal);
+    return refused ?? invalidAnswer(op, `a project refusal with no protocol 7 code`);
   }
   switch (kind) {
     case "denied":
@@ -175,7 +148,7 @@ export function failureOf(
       return new FileSystemGoneError(message);
     case "policy":
       return new ToolError(
-        `${POLICY_REFUSAL_PREFIX}${message} (ask the machine's owner to allow it, or use another way)`,
+        `${POLICY_REFUSAL_PREFIX}${message} (the computer never allows this; use another way)`,
       );
     default:
       return new ToolError(`${ON_MACHINE_PREFIX}${message} (check the path or command and retry)`);
@@ -186,7 +159,7 @@ export function failureOf(
 export const SERVICE_OP_DEADLINE_MS = 60_000;
 
 /**
- * The service op bodies sent beside the protocol 6 operations (capybara-device's `service.*` ops):
+ * The service op bodies sent beside the protocol 7 operations (capybara-device's `service.*` ops):
  * file and request bodies travel as standard base64.
  */
 export type ServiceBody =
@@ -195,7 +168,6 @@ export type ServiceBody =
       op: "service.ensure";
       spec: { name: string };
       network: DeviceServiceNetwork;
-      projectReach?: ProjectReachAuthority;
       ifRunning: true;
     }
   | {
@@ -210,11 +182,9 @@ export type ServiceBody =
       /** `sha256:` + hex over the files ({@link deviceServiceFilesDigest}); sent with or without `files`. */
       filesDigest?: string;
       network: DeviceServiceNetwork;
-      projectReach?: ProjectReachAuthority;
       /**
        * A host service (outside the device sandbox, as the machine's user): started only on files
-       * the machine's owner allowed, else answered `consent_needed`. Sent without `env` or
-       * `projectReach`.
+       * the machine's owner allowed, else answered `consent_needed`. Sent without `env`.
        */
       host?: true;
     }
@@ -237,25 +207,94 @@ export class ServiceOpRefusedError extends ToolError {
 /** How a capybara-device from before service ids refuses one ("Invalid device service name"). */
 export const OLD_SERVICE_NAME_REFUSAL = /Invalid device service name\b/;
 
+/** A queued prompt id as capybara-device names one; anything else is never echoed. */
+const PROMPT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * Why the machine refused a host start for consent (`consent_needed`'s `reason`), as this
+ * provider words it; a reason it does not know reads as {@link UNKNOWN_CONSENT_REASON}.
+ */
+const CONSENT_REASON_TEXT: Readonly<Record<string, (service: string) => string>> = Object.freeze({
+  never: () =>
+    "The owner of this computer has not allowed trusted plugins to run programs on it; ask them to run capybara-device services enable on the computer, then retry",
+  full: (service) =>
+    `The owner of this computer already allows as many host services as it can, so ${service} cannot start; ask them to remove one with capybara-device services revoke on the computer, then retry`,
+  "not-now": (service) =>
+    `The owner of this computer answered Not now when asked to allow ${service}; retry when they want to allow it`,
+  timeout: (service) =>
+    `Waiting for the owner to allow ${service} on the computer: nobody answered the dialog there in time; retry when the owner is at the computer`,
+  declined: (service) =>
+    `The owner of this computer declined ${service} or did not answer a moment ago; retry in a few minutes`,
+  changed: (service) =>
+    `The owner of this computer allowed other files of ${service}; retry so the computer asks about these files`,
+  revoked: (service) =>
+    `The owner of this computer revoked ${service} or turned host services off; retry so the computer asks again`,
+  rate_limited: (service) =>
+    `The computer asked its owner about host services too often, so it did not ask about ${service} now; retry in a few minutes`,
+});
+
+const UNKNOWN_CONSENT_REASON = (service: string) =>
+  `The owner of this computer has not allowed ${service}; ask them to check capybara-device services list on the computer and allow it, then retry`;
+
+/**
+ * The machine's `consent_needed` refusal of a host start: `host_consent_missing`, with why
+ * (`reason`, the machine's word) and the prompt a computer without a display queued (`prompt`).
+ * Its name stays `DeviceAccessError`, so the kernel knows it by name and code.
+ */
+export class HostConsentMissingError extends DeviceAccessError {
+  constructor(
+    message: string,
+    readonly reason: string,
+    readonly prompt?: string,
+  ) {
+    super("host_consent_missing", message);
+  }
+}
+
+/**
+ * The `host_consent_missing` refusal of a `consent_needed` answer (`{ key, digest, reason,
+ * prompt? }`), or an invalid answer when `reason` is no string or `prompt` is present and no
+ * string. The text names what the owner does on the computer: the queued prompt to allow
+ * (`capybara-device prompts allow <id>`), `services enable` after "never", `services revoke` when
+ * the computer is full. The machine's own words never reach the text: an unknown reason reads
+ * generically, a key only shows as a service id, a prompt only as a plain id.
+ */
+function consentFailure(
+  error: { key?: unknown; reason?: unknown; prompt?: unknown },
+  op: string,
+): Error {
+  const { reason, prompt } = error;
+  if (typeof reason !== "string") return invalidAnswer(op, "a consent refusal without a reason");
+  if (prompt !== undefined && typeof prompt !== "string")
+    return invalidAnswer(op, "a consent refusal whose prompt is no string");
+  const service =
+    typeof error.key === "string" && DEVICE_SERVICE_ID_RE.test(error.key)
+      ? error.key
+      : "this host service";
+  // a queued prompt is what the owner answers, unless the computer refuses without asking
+  if (prompt !== undefined && reason !== "never" && reason !== "full") {
+    const allow = PROMPT_ID.test(prompt)
+      ? `run capybara-device prompts allow ${prompt} on the computer`
+      : "run capybara-device prompts list on the computer and allow it there";
+    return new HostConsentMissingError(
+      `Waiting for the owner to allow ${service} on the computer, which shows no dialog: ${allow}, then retry`,
+      reason,
+      PROMPT_ID.test(prompt) ? prompt : undefined,
+    );
+  }
+  const text = Object.hasOwn(CONSENT_REASON_TEXT, reason) ? CONSENT_REASON_TEXT[reason] : undefined;
+  return new HostConsentMissingError((text ?? UNKNOWN_CONSENT_REASON)(service), reason);
+}
+
 /** A machine's typed failure of a service op as the SDK error the kernel knows. */
 function serviceFailure(
-  error: { kind?: unknown; message?: unknown; key?: unknown },
+  error: { kind?: unknown; message?: unknown; key?: unknown; reason?: unknown; prompt?: unknown },
   op: string,
 ): Error {
   const message = typeof error.message === "string" ? error.message : "no message";
   switch (error.kind) {
-    case "consent_needed": {
-      // the kernel words its own refusal from the code; the key is the machine's, shown only when
-      // it is a service id
-      const key =
-        typeof error.key === "string" && DEVICE_SERVICE_ID_RE.test(error.key)
-          ? ` ${error.key}`
-          : "";
-      return new DeviceAccessError(
-        "host_consent_missing",
-        `The machine's owner has not allowed this host service; allow it on the machine: capybara-device services allow${key}`,
-      );
-    }
+    case "consent_needed":
+      return consentFailure(error, op);
     case "unsupported":
       return new SandboxPermissionUnsupportedError(
         `${message} (update capybara-device on that machine to use device services)`,
@@ -296,32 +335,16 @@ export async function serviceCall<T = unknown>(
   parseResult?: (result: unknown) => T,
 ): Promise<T> {
   const raw = await relayRequest(dialIn, deviceId, body, opts);
-  const res = raw as {
-    ok?: unknown;
-    result?: unknown;
-    error?: unknown;
-    projectReach?: unknown;
-  } | null;
+  const res = raw as { ok?: unknown; result?: unknown; error?: unknown } | null;
   if (typeof res !== "object" || res === null || typeof res.ok !== "boolean") {
-    throw invalidAnswer(body.op, "not a response body", opts.reachReply);
+    throw invalidAnswer(body.op, "not a response body");
   }
   if (!res.ok) {
-    const e = res.error as { kind?: unknown; message?: unknown; key?: unknown } | null;
+    const e = res.error as Parameters<typeof serviceFailure>[0] | null;
     if (!e || typeof e.kind !== "string" || typeof e.message !== "string") {
-      throw invalidAnswer(body.op, "invalid error body", opts.reachReply);
+      throw invalidAnswer(body.op, "invalid error body");
     }
     throw serviceFailure(e, body.op);
   }
-  try {
-    const result = parseResult ? parseResult(res.result) : (res.result as T);
-    if (opts.reachReply) {
-      opts.reachReply(
-        res.projectReach === undefined ? undefined : parseProjectReachAuthority(res.projectReach),
-      );
-    }
-    return result;
-  } catch (error) {
-    opts.reachReply?.(undefined);
-    throw error;
-  }
+  return parseResult ? parseResult(res.result) : (res.result as T);
 }
