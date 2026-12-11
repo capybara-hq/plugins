@@ -24,6 +24,7 @@ import {
   type SandboxPreparation,
   type SandboxPreparationScope,
   type SandboxRoots,
+  SandboxScopeValidationError,
   StaleFenceError,
   ToolError,
 } from "@capybara-hq/plugin-sdk";
@@ -118,6 +119,29 @@ const refuseRaw =
       `${method} without an operation scope is not available on a connected machine; run it through an admitted operation scope`,
     );
   };
+
+/**
+ * The scope of a device with an owner: it must carry the operation's rules, with write roots (never
+ * the whole instance) and the public network open. Anything else is the kernel's scope error
+ * (`SandboxScopeValidationError`), refused before a request is built or sent; the protocol 7
+ * request parser would refuse it as a bare protocol error.
+ */
+function requireOwnerRules(scope: SandboxOperationScope): SandboxOperationScope {
+  const { rules } = scope;
+  if (rules === undefined)
+    throw new SandboxScopeValidationError(
+      "A connected machine takes the operation's rules (scope.rules), not a filesystem and network scope",
+    );
+  if (rules.writeRoots === "instance")
+    throw new SandboxScopeValidationError(
+      "A connected machine takes write roots in the operation's rules, never the whole instance",
+    );
+  if (rules.publicNetwork !== "open")
+    throw new SandboxScopeValidationError(
+      "A connected machine keeps the public network open; its rules cannot carry an allowlist",
+    );
+  return scope;
+}
 
 /** An absolute path the machine reported: a string starting with `/`, without NUL. */
 const isAbsolutePath = (v: unknown): v is string =>
@@ -348,7 +372,7 @@ export function createDeviceLocalProvider(
 
   const background: SandboxBackground = {
     start: async (h, input, args) => {
-      const scope = parseSandboxOperationScope(input);
+      const scope = requireOwnerRules(parseSandboxOperationScope(input));
       const l = await assertLive(h);
       // the machine knows its bound generation: the kernel's generation never goes on the wire
       const { signal, instanceGeneration: _generation, ...rest } = args;
@@ -412,7 +436,7 @@ export function createDeviceLocalProvider(
     sessionIsolation: false,
 
     operation: async (h, input, signal) => {
-      const scope = parseSandboxOperationScope(input);
+      const scope = requireOwnerRules(parseSandboxOperationScope(input));
       const l = await assertLive(h);
       const methods = native(l, scope, "", signal);
       return {

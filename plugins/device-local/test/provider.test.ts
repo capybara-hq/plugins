@@ -453,6 +453,42 @@ describe("operations", () => {
     }
   });
 
+  it("a scope without owner rules is the kernel's scope error, refused before anything is sent", async () => {
+    const s = setup();
+    const h = await created(s);
+    const bad = [
+      // the form of a device without an owner
+      {
+        ...scopeOf(),
+        rules: undefined,
+        filesystem: { kind: "device" },
+        network: { kind: "open-public" },
+      },
+      scopeOf({ rules: { ...RULES, writeRoots: "instance" } }),
+      scopeOf({ rules: { ...RULES, publicNetwork: { allowlist: ["example.com"] } } }),
+    ];
+    for (const scope of bad) {
+      const op = rejection(
+        s.provider.operation?.(h, scope as never, signal()) ?? Promise.resolve(),
+      );
+      expect(isSandboxScopeValidationError(await op), JSON.stringify(scope.rules)).toBe(true);
+      const start = rejection(
+        s.provider.background?.start(h, scope as never, {
+          command: "true",
+          timeoutMs: 100,
+          maxOutputBytes: 10,
+          signal: signal(),
+          taskId: "t",
+          outputPath: `${ROOTS.workspace}/t.out`,
+          retainUntilMs: Date.now() + 60_000,
+          instanceGeneration: h.generation,
+        }) ?? Promise.resolve(),
+      );
+      expect(isSandboxScopeValidationError(await start)).toBe(true);
+    }
+    expect(s.dial.sent).toEqual([]);
+  });
+
   it("exec passes the machine's private-network report on unchanged", async () => {
     const report = { asks: ["db.corp:5432"], privateAccess: ["10.0.0.4:6379"] };
     const s = setup(
