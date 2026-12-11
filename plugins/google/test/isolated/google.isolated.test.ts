@@ -81,7 +81,16 @@ async function googleKernel(o: {
   config: Record<string, unknown>;
   trustedTenants: string[];
 }) {
+  // the kernel's warnings and errors, shown with a failed sign-in step
+  const log: string[] = [];
   const kernel: IsolatedTestKernel = await startIsolatedTestKernel({
+    log: {
+      level: "warn",
+      write: (line) => {
+        log.push(line.slice(0, 600));
+        if (log.length > 100) log.shift();
+      },
+    },
     stack: o.stack,
     extensions: [o.archive],
     admission: { [PLUGIN]: { identitySourceFixture: true } },
@@ -123,7 +132,10 @@ async function googleKernel(o: {
     const start = await get(jar, "/api/v1/auth/sso/google/start?returnTo=%2Fchat");
     expect(start.status).toBe(302);
     const authorize = new URL(start.location);
-    expect(authorize.origin + authorize.pathname).toBe(`${ISSUER}/o/oauth2/v2/auth`);
+    expect(
+      authorize.origin + authorize.pathname,
+      `start redirected to ${start.location}; kernel log:\n${log.join("\n")}`,
+    ).toBe(`${ISSUER}/o/oauth2/v2/auth`);
     // the browser goes to Google; here, the fake's authorize endpoint with the same query
     const back = await fetch(`${o.fake.issuer}/authorize${authorize.search}`, {
       redirect: "manual",
