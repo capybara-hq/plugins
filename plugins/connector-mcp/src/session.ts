@@ -8,6 +8,7 @@ import {
   isNetDeniedError,
   type Logger,
   type PromptInfo,
+  type SecretReference,
   type ToolAnnotations,
   type ToolContent,
   ToolError,
@@ -65,10 +66,17 @@ const urlAllowed = (raw: string): boolean => {
   return u.protocol === "https:" || u.protocol === "http:";
 };
 
-/** The endpoint: an http(s) URL plus non-secret fixed headers. */
+/**
+ * The endpoint: an http(s) URL plus non-secret fixed headers. `url` is the credential origin: the
+ * kernel attaches the connection's credential only to requests for its origin (zod meta
+ * `credentialOrigin`, what the SDK's `credentialOrigin()` sets).
+ */
 export function endpointSchema() {
   return z.object({
-    url: z.url().refine(urlAllowed, { message: "URL must use http or https" }),
+    url: z
+      .url()
+      .refine(urlAllowed, { message: "URL must use http or https" })
+      .meta({ credentialOrigin: true }),
     headers: z
       .record(z.string(), z.string())
       .default({})
@@ -292,6 +300,28 @@ async function guarded<T>(work: () => Promise<T>): Promise<T> {
 }
 
 /**
+ * The credential of one request. A kernel that brokers connector credentials returns a one-use
+ * reference for `ctx.net.fetch`, which attaches the credential itself (the plugin never sees it);
+ * an older kernel returns the headers and query parameters. Both are accepted for one release;
+ * core#1519 task P3.2 removes the second branch.
+ */
+type RequestCredential =
+  | { secretRef: SecretReference }
+  | { headers: Record<string, string>; query: Record<string, string> };
+
+async function requestCredential(args: ConnectorOpenArgs): Promise<RequestCredential> {
+  const auth: unknown = await args.auth();
+  if (typeof auth === "object" && auth !== null && "secretRef" in auth) {
+    return { secretRef: (auth as { secretRef: SecretReference }).secretRef };
+  }
+  const legacy = (auth ?? {}) as {
+    headers?: Record<string, string>;
+    query?: Record<string, string>;
+  };
+  return { headers: legacy.headers ?? {}, query: legacy.query ?? {} };
+}
+
+/**
  * 每个 HTTP 请求前调用 `auth()` 取最新的鉴权信息并合并进请求（头覆盖同名头、query 追加到 URL），
  * 端点固定头在协议头之后补上（不覆盖）。401 → `onUnauthorized()` 后用新凭据重试一次，仍 401 抛 ToolError。
  * 其他非 2xx 的 POST 把正文（截断）记 warn 日志——内核 logger 会把已登记的凭据值打码。
@@ -300,12 +330,14 @@ function authedFetch(net: NetFetch, endpoint: McpEndpoint, args: ConnectorOpenAr
   return async (input: string | URL, init?: RequestInit): Promise<Response> => {
     const method = (init?.method ?? "GET").toUpperCase();
     const send = async (): Promise<Response> => {
-      const inj = await args.auth();
+      const credential = await requestCredential(args);
       const url = new URL(input);
-      for (const [k, v] of Object.entries(inj.query ?? {})) url.searchParams.set(k, v);
       const headers = new Headers(init?.headers);
       for (const [k, v] of Object.entries(endpoint.headers)) if (!headers.has(k)) headers.set(k, v);
-      for (const [k, v] of Object.entries(inj.headers)) headers.set(k, v);
+      if (!("secretRef" in credential)) {
+        for (const [k, v] of Object.entries(credential.query)) url.searchParams.set(k, v);
+        for (const [k, v] of Object.entries(credential.headers)) headers.set(k, v);
+      }
       const signal = init?.signal ? AbortSignal.any([init.signal, args.signal]) : args.signal;
       // Never follow redirects: that would carry the body and the injected credential headers to
       // another origin. Every request goes through ctx.net with the session's org.
@@ -313,7 +345,10 @@ function authedFetch(net: NetFetch, endpoint: McpEndpoint, args: ConnectorOpenAr
         return await net(
           url.toString(),
           { ...init, headers, signal, redirect: "manual" },
-          { orgId: args.orgId },
+          {
+            orgId: args.orgId,
+            ...("secretRef" in credential && { secretRef: credential.secretRef }),
+          },
         );
       } catch (e) {
         if (isNetDeniedError(e)) throw new ToolError(netDeniedText(e.host, e.message));
@@ -392,7 +427,8 @@ async function openSession(
   if (onToolsChanged) {
     client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
       try {
-        onToolsChanged();
+        // a newer kernel's callback is async (a broker call): its failure is only logged too
+        await onToolsChanged();
       } catch (err) {
         log.warn("MCP tools/list_changed callback failed", { err });
       }
