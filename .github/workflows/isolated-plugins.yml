@@ -1,0 +1,131 @@
+name: Isolated plugins
+
+# Runs official plugins on the real isolated extension tier (@capybara-hq/testing/isolation; plan
+# P2.1, capybara-hq/core#1519): the kernel's sandbox supervisor, the Engine guard behind HAProxy, a
+# dedicated user-namespaced Docker Engine and the per-lane PostgreSQL gate, from published packages
+# and the published runtime image only. The tests are plugins/<name>/test/isolated/*.isolated.test.ts
+# (vitest project `isolated`); elsewhere they skip.
+#
+# Advisory: not part of ci-ok and not a required status, for at least two weeks of stable runs
+# (tools/ci/README.md, "Isolated plugins").
+#
+# Triggers (tools/ci/README.md):
+# - PRs (not drafts) by diff: GitHub's path filter below, the covered plugins plus what can change
+#   their result (the lockfile, which pins the core packages and so the runtime image, the vitest
+#   config and this workflow). A second dockerd, the runtime image pull and one isolation stack per
+#   file take minutes; a full run on every PR would hold the shared runners for nothing.
+# - Pushes to main and a nightly run: everything, to catch a regression a new core release brings.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '.github/workflows/isolated-plugins.yml'
+      - 'pnpm-lock.yaml'
+      - 'package.json'
+      - 'vitest.config.ts'
+      - 'vitest.setup.ts'
+      - 'plugins/todo/**'
+      - 'plugins/theme-cyberpunk/**'
+      - 'plugins/push-apns/**'
+      - 'plugins/push-fcm/**'
+      - 'plugins/push-jpush/**'
+  schedule:
+    - cron: '40 19 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: isolated-plugins-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  isolated:
+    # Drafts run nothing, as in ci.yml.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      ENGINE_SOCKET: /run/cil-docker/docker.sock
+      STATE_DIRECTORY: /srv/cil-state
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      # A second dockerd next to the runner's, as core's isolation-load prepares it: user namespace
+      # remapping, cgroup v2 and the built-in seccomp profile (ubuntu-24.04), its own socket, data
+      # root, exec root, containerd namespaces and bridge `cil0` (sandboxes run with NetworkMode
+      # none; `"bridge": "none"` would make dockerd delete the host's docker0, which the runner's
+      # Engine and testcontainers use). The socket's group is `docker`, which the runner user is in;
+      # the guard and the tests run as that user.
+      - name: Start the dedicated user-namespaced Engine
+        shell: bash
+        run: |
+          sudo mkdir -p /etc/cil-docker /var/lib/cil-docker /run/cil-docker
+          sudo chmod 755 /run/cil-docker
+          sudo ip link add cil0 type bridge
+          sudo ip addr add 10.213.0.1/24 dev cil0
+          sudo ip link set cil0 up
+          sudo tee /etc/cil-docker/daemon.json >/dev/null <<'JSON'
+          {
+            "userns-remap": "default",
+            "hosts": ["unix:///run/cil-docker/docker.sock"],
+            "group": "docker",
+            "data-root": "/var/lib/cil-docker",
+            "exec-root": "/run/cil-docker/exec",
+            "pidfile": "/run/cil-docker/docker.pid",
+            "containerd-namespace": "cil",
+            "containerd-plugins-namespace": "cil-plugins",
+            "exec-opts": ["native.cgroupdriver=systemd"],
+            "bridge": "cil0",
+            "iptables": false,
+            "ip6tables": false,
+            "ip-masq": false,
+            "features": { "containerd-snapshotter": false }
+          }
+          JSON
+          sudo sh -c 'dockerd --config-file /etc/cil-docker/daemon.json \
+            >"$1" 2>&1 &' sh /tmp/cil-dockerd.log
+          for _ in $(seq 1 60); do
+            docker -H "unix://$ENGINE_SOCKET" info >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker -H "unix://$ENGINE_SOCKET" info \
+            --format 'cgroup {{.CgroupVersion}} ({{.CgroupDriver}}), security {{json .SecurityOptions}}'
+          ls -l "$ENGINE_SOCKET"
+
+      # The guard state directory as the deploy guide prepares it: owned by the guard's user (the
+      # runner), no group or other write, `stage` and `binds` on one filesystem, traversable by the
+      # Engine's remapped sandbox user.
+      - name: Prepare the guard state directory
+        shell: bash
+        run: |
+          sudo mkdir -p "$STATE_DIRECTORY/stage" "$STATE_DIRECTORY/binds"
+          sudo chown -R "$(id -u):$(id -g)" "$STATE_DIRECTORY"
+          chmod 755 "$STATE_DIRECTORY" "$STATE_DIRECTORY/stage" "$STATE_DIRECTORY/binds"
+
+      # The runtime image is @capybara-hq/testing's ISOLATION_RUNTIME_IMAGE (the GHCR image of the
+      # core release the lockfile pins); the stack pulls it on the dedicated Engine.
+      # CAPYBARA_TEST_REQUIRE_ISOLATION turns a skip into a failure, so a broken setup here cannot
+      # pass as skipped.
+      - name: Isolated plugin tests
+        env:
+          CAPYBARA_TEST_ISOLATION_ENGINE_SOCKET: ${{ env.ENGINE_SOCKET }}
+          CAPYBARA_TEST_ISOLATION_STATE_DIRECTORY: ${{ env.STATE_DIRECTORY }}
+          CAPYBARA_TEST_REQUIRE_ISOLATION: '1'
+        run: pnpm exec vitest run --project isolated
+
+      - name: Dedicated Engine log
+        if: failure()
+        run: sudo tail -n 200 /tmp/cil-dockerd.log
