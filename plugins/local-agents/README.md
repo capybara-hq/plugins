@@ -68,7 +68,7 @@ the web or the mobile app, while it runs on their Mac with their own login (loca
 - **Free mode** (a conversation with no project) runs the agent in the person's home directory.
 - **Consent is to exact files.** The device starts the service only on the files its owner
   allowed. The kernel admits a start only for the person's own personal device, with the
-  extension enabled and the host gate open.
+  extension enabled and the machine owner's consent given.
 - **The daemon's socket** is reachable by the machine user's own processes (mode 0600). A program
   the person runs, an agent's own commands included, could talk to it. That is within the spec's
   trust model: everything on the person's machine runs as the person.

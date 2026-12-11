@@ -168,7 +168,7 @@ describe("targets", () => {
     now += 2 * 60_000;
     const consent = new DeviceAccessError(
       "host_consent_missing",
-      "Allow it on the machine: capybara-device services allow local-agents.agents",
+      "The owner of this computer has not allowed trusted plugins to run programs on it.",
     );
     c.failEnsure(consent);
     const list = await target().targets(call());
@@ -232,7 +232,7 @@ describe("conversation calls", () => {
 
   it("a consent refusal ends the turn failed with the kernel's message", async () => {
     add("claude");
-    const msg = "Allow it on the machine: capybara-device services allow local-agents.agents";
+    const msg = "The owner of this computer has not allowed trusted plugins to run programs on it.";
     c.failEnsure(new DeviceAccessError("host_consent_missing", msg));
     await target().start(startArgs());
     expect(c.requests).toEqual([]);

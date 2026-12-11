@@ -275,7 +275,7 @@ export function createPage(deps: PageDeps) {
       return { ...view, status: "pending", step: stepOfBlocked(blocked, device.hostServices) };
     if (device.hostServices === "never")
       return { ...view, status: "pending", step: STEP_SERVICES_NEVER };
-    // nothing known yet (the gate, or what is installed): checking, with no step to take
+    // nothing known yet (the consent, or what is installed): checking, with no step to take
     if (detect === undefined) return { ...view, status: "unknown" };
     const fix = fixFor(kind, detect);
     if (fix !== undefined) return { ...view, status: "pending", step: fix };

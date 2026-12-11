@@ -9,6 +9,7 @@ import {
   type SandboxHandle,
   type SandboxPermissionSupport,
 } from "@capybara-hq/plugin-sdk";
+import { DEVICE_DIAL_IN_PROTOCOL, parseDeviceFrame } from "@capybara-hq/plugin-sdk/device-protocol";
 
 /**
  * Test-only `device-provider@1` over the dial-in channel for the local agents kernel test (core's
@@ -19,10 +20,11 @@ import {
  * `FakeDialInMachine` answers them with `fakeHostServiceHandler` from `@capybara-hq/testing`. A
  * `consent_needed` answer is `DeviceAccessError("host_consent_missing")`. The machine's
  * `{ op: "service.event", name, seq, body }` frames go to `ctx.devices.serviceEvent` and are
- * acked (`service.event.ack`) once stored. The hello body is `{ revision, outsideSandbox }`, kept
- * in `ctx.kv` for the report and the permission support.
+ * acked (`service.event.ack`) once stored. The hello body is a protocol 7 `DeviceHello` (parsed strictly
+ * with `parseDeviceFrame`); its consent revision and escalation claim are kept in `ctx.kv` for
+ * the report and the permission support.
  */
-const PROTOCOL = "fake-dial-in/1";
+const PROTOCOL = DEVICE_DIAL_IN_PROTOCOL;
 const NAME_PREFIX = "cap-device-";
 const TIMEOUT_MS = 30_000;
 
@@ -122,12 +124,12 @@ export default defineExtension({
       },
       dialIn: {
         async onHello(deviceId, hello) {
-          const body = isRecord(hello) ? hello : {};
+          const body = parseDeviceFrame(hello, "hello");
           await ctx.kv.set(
             `hello:${deviceId}`,
             JSON.stringify({
-              revision: typeof body.revision === "string" ? body.revision : "0",
-              outsideSandbox: body.outsideSandbox === true,
+              revision: String(body.consent.revision),
+              outsideSandbox: body.permissionSupport.outsideSandbox,
             } satisfies Hello),
             { ttlSeconds: 3600 },
           );
