@@ -1,5 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { defineExtension, type ExtensionContext, platformOnly } from "@capybara-hq/plugin-sdk";
+import {
+  defineExtension,
+  type ExtensionContext,
+  platformOnly,
+  type UsageCounterDay,
+  type UsageCounterObservation,
+  type UsageCounterProvider,
+} from "@capybara-hq/plugin-sdk";
 import { z } from "zod";
 
 /** 部署级配置：每次递增的步长，默认 1。 */
@@ -61,10 +68,26 @@ export async function applyDelayedInc(db: Db, jobId: string, step: number): Prom
 }
 
 /**
+ * The counter's report for the admin overview: one observation `count` for the requested day that
+ * contains `now` (the count is a running total, observed now), none when no requested day does.
+ */
+export function countObservations(
+  days: readonly UsageCounterDay[],
+  count: number,
+  now: Date,
+): UsageCounterObservation[] {
+  const at = now.getTime();
+  const today = days.find((d) => Date.parse(d.from) <= at && at < Date.parse(d.to));
+  if (today === undefined) return [];
+  return [{ day: today.day, metric: "count", unit: "count", count, observedAt: now.toISOString() }];
+}
+
+/**
  * 参考插件：多副本安全的计数器。
  * - 持久计数放 ctx.db（PG，事务内原子更新）；kv 只适合带 TTL 的临时状态；
  * - 延迟任务走 ctx.queue，handler 用 jobId + 唯一约束保证幂等；
- * - 通过 provide 对外暴露 counter@1 能力。
+ * - 通过 provide 对外暴露 counter@1 能力：只用 SDK 定义的方法（readUsageCounters），provider 对象上不放
+ *   其他函数（隔离运行时会拒绝自定义方法），辅助函数放在对象外。
  */
 export default defineExtension({
   name: "example-counter",
@@ -74,8 +97,8 @@ export default defineExtension({
     {
       value: "counter@1",
       purpose: {
-        zh: "向依赖 counter@1 的扩展提供读取当前计数的能力（示例扩展点）",
-        en: "Lets extensions that require counter@1 read the current count (an example extension point)",
+        zh: "在管理概览的用量计数中报告当前计数",
+        en: "Reports the current count in the admin overview's usage counters",
       },
     },
   ],
@@ -163,6 +186,11 @@ export default defineExtension({
       return Response.json({ jobId });
     });
 
-    ctx.provide("counter@1", { get: current });
+    const counter: UsageCounterProvider = {
+      async readUsageCounters({ days }) {
+        return countObservations(days, await current(), new Date());
+      },
+    };
+    ctx.provide("counter@1", counter);
   },
 });
