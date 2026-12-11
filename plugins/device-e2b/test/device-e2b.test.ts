@@ -608,25 +608,53 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       });
       s.rules = instanceRules();
       expect(r.stdout).toBe("after\n");
-      // the network went first, then the kills, then the call's own command
+      // the kill of everything that runs, then the network, then the kill again (what started in
+      // between), then the services, then the call's own command
       const put = (networkUpdateAt.get(h.id) ?? []).at(-1) as number;
       const starts = fake.calls
         .slice(from)
         .map((c, i) => ({ i: i + from, c }))
         .filter(({ c }) => c.path === "/process.Process/Start");
-      const named = (word: string) =>
-        starts.find(({ c }) => new RegExp(`(^| )${word}( |$)`).test(argsOf(c)));
-      const killBg = named("capybara-kill");
-      const killSvc = named("capybara-kill-services");
-      const own = named("capybara-launch");
+      const all = (word: string) =>
+        starts.filter(({ c }) => new RegExp(`(^| )${word}( |$)`).test(argsOf(c)));
+      const [killBefore, killAfter] = all("capybara-kill-all");
+      const killSvc = all("capybara-kill-services");
+      const own = all("capybara-launch").at(-1);
       expect(put).toBeGreaterThanOrEqual(from);
-      expect(killBg?.i, "the kill of the background commands").toBeGreaterThanOrEqual(put);
-      expect(killSvc?.i, "the kill of the services").toBeGreaterThan(killBg?.i as number);
-      expect(own?.i, "the call's own command").toBeGreaterThan(killSvc?.i as number);
-      expect(killSvc?.c.user).toBe("root");
+      expect(killBefore?.i, "the kill before the update").toBeLessThan(put);
+      expect(killAfter?.i, "the kill after the update").toBeGreaterThanOrEqual(put);
+      expect(killSvc.length).toBeGreaterThanOrEqual(1);
+      expect(killSvc[0]?.c.user).toBe("root");
+      expect(own?.i, "the call's own command").toBeGreaterThan(killAfter?.i as number);
+      expect(own?.i).toBeGreaterThan(killSvc.at(-1)?.i as number);
       // and the command is gone when the call has returned
       expect(hostRunning(tag)).toBe(false);
       expect((await s.backgroundStatus(h, { tag }, sig())).state).toBe("exited");
+    });
+
+    it("a narrowing network also ends the foreground commands of other sessions", async () => {
+      const h = await provision(s);
+      s.rules = open;
+      const tag = randomUUID();
+      const stop = new AbortController();
+      const other = s.exec(h, {
+        command: "sleep 64.25",
+        timeoutMs: 120_000,
+        maxOutputBytes: 100,
+        tag,
+        signal: stop.signal,
+        rules: open,
+      });
+      await waitFor(() => hostRunning(`capybara-exec .*${tag}`));
+      s.rules = allowOnly("pypi.org");
+      await s.exec(h, { command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig() });
+      s.rules = instanceRules();
+      // the other session's command wrapper is gone when the narrowing call has returned (on this
+      // machine a command that put itself in a process group of its own, as `timeout` does, would
+      // outlive it; on Linux the whole session goes)
+      expect(hostRunning(`capybara-exec .*${tag}`)).toBe(false);
+      stop.abort();
+      await other.catch(() => undefined);
     });
 
     it("a widening or an unchanged network kills nothing", async () => {

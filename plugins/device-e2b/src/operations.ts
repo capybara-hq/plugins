@@ -220,11 +220,7 @@ def supervisor_alive(tag):
 
 
 def ran(tag):
-    pat = re.compile("^" + re.escape(tag) + "-" + UUID + "\\\\.ran$")
-    try:
-        return any(pat.match(n) for n in os.listdir(D))
-    except OSError:
-        return False
+    return os.path.exists(path(tag, ".ran"))
 
 
 def status(req):

@@ -47,6 +47,8 @@ const DECLARATIONS = {
 
 describe.skipIf(!READY)("device-e2b on device-provider@2 (live)", { timeout: 600_000 }, () => {
   let sbx: DeviceProvider;
+  /** A new provider object each time: nothing in memory is shared between two of them. */
+  let makeProvider: () => DeviceProvider;
   const names: string[] = [];
 
   beforeAll(() => {
@@ -58,17 +60,13 @@ describe.skipIf(!READY)("device-e2b on device-provider@2 (live)", { timeout: 600
       timeoutSeconds: 900,
     });
     const log = { info: () => undefined, warn: console.warn, error: console.error };
-    sbx = createE2BSandbox(providerConfig(cfg), { fetch, log });
+    makeProvider = () => createE2BSandbox(providerConfig(cfg), { fetch, log });
+    sbx = makeProvider();
   });
 
   afterAll(async () => {
     if (!sbx) return;
     for (const name of names) await sbx.destroyFileSystemByName(name, sig());
-  });
-
-  // the suite reads the declarations when its cases are registered, before the provider exists
-  const lazy = new Proxy({} as DeviceProvider, {
-    get: (_t, key) => (key === "declarations" ? DECLARATIONS : Reflect.get(sbx, key)),
   });
 
   const newDevice = async (
@@ -91,7 +89,11 @@ describe.skipIf(!READY)("device-e2b on device-provider@2 (live)", { timeout: 600
 
   runDeviceProviderConformance({
     name: "device-e2b conformance",
-    provider: () => lazy,
+    declarations: DECLARATIONS,
+    provider: () => makeProvider(),
+    // `destroy` only pauses an E2B sandbox (the files stay): the file system's own destruction is
+    // what makes the instance gone
+    makeGone: (h, provider) => provider.destroyFileSystem({ id: h.id }, sig()),
     handle: (provider, { rules }) => newDevice(provider, rules),
     // 10.x of the VM's own network: refused by E2B's denyOut, never asked, never reached
     privateTarget: { host: "10.0.0.1", port: 8080, token: "never-answered" },

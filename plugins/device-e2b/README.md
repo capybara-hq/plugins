@@ -170,10 +170,12 @@ restart):
 - **Narrowing cuts what runs (`narrows`).** E2B documents nothing about connections that are already open when `denyOut` / `allowOut`
   change, and this was not verified live: assume they may survive. So when the new network reaches less than the VM's applied one
   (an unknown applied network, open replaced by an allowlist or none, an allowlist that lost a host or became none), the provider
-  updates the network **first**, then kills every background command (every tag with a supervisor record, with the same kill as
-  `kill({ tags })`) and every device service process (the service user's, as root), and only then lets the call go on. A widening
-  or an unchanged network kills nothing. Foreground commands of other sessions are not killed here: their own calls carry their
-  rules, and the kernel owes the kill of what holds a revoked host.
+  **kills first, then updates, then kills again, and only then lets the call go on**: every command of every session, background
+  and foreground (the wrappers, and anything that left their session, found by the `CAPYBARA_EXEC` environment marker every
+  command carries), and the device service processes (the service user's, as root). The first kill runs while the old network
+  still lets the FINs of the killed connections through; the second catches what was started in between. The call's own command
+  has not started yet. A pid is never killed on the word of a record: only a process whose command line or environment carries
+  the marker is. A widening or an unchanged network kills nothing.
 - **Pause and resume.** E2B cannot update the network of a paused sandbox (404, verified 2026-11-08), so the provider **closes the
   network before it pauses** (`suspend`, `destroy`, `destroyByName`; best effort, logged when it fails): a VM that resumes, by us or
   by E2B's own auto-resume after the timeout, has no network until the rules of a call put one in force. Residual window: a VM that

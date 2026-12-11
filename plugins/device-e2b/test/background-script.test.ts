@@ -111,7 +111,7 @@ describe("background script", () => {
       state: "unknown",
     });
     const tag = newTag();
-    const marker = `${dir}/${tag}-${randomUUID()}.ran`;
+    const marker = `${dir}/${tag}.ran`;
     writeFileSync(marker, "");
     try {
       expect(execStatus(parseStatusAnswer(py("status", { tag })))).toEqual({

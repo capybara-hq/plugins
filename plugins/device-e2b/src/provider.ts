@@ -258,7 +258,8 @@ export const IN_SANDBOX_GRACE_SECONDS = 5;
  * 中止时按会话杀掉命令派生的全部进程。命令经 `timeout -s KILL` 运行：到沙箱里的时限即杀掉它所在的进程组。
  * After a timeout (124 or 137) the wrapper also kills what is left of its session: uutils `timeout`
  * (Ubuntu 26.04's default coreutils) kills only its child, not the child's process group (#7).
- * `$0` 是标记、`$1` 是 ctl、`$2` 是命令、`$3` 是沙箱里的时限（秒）、`$4` 是系统 PATH、`$5` 是记录目录。
+ * `$0` is the marker, `$1` the control path, `$2` the command, `$3` the in-sandbox time limit (seconds), `$4` the system
+ * PATH and `$5` the records directory.
  */
 /**
  * The environment variable every exec command carries (value: its control file path). A process
@@ -309,12 +310,14 @@ const SETSID_LAUNCH =
  * itself runs with the PATH the exec was given (#106). `$4` 是系统 PATH。
  */
 const EXEC_WRAPPER =
-  // `.ran` (in the records directory `$5`, on the VM's disk) stays after the command ends: the
-  // record that this tag ran in this VM, which outlives a pause
+  // `<tag>.ran` (in the records directory `$5`, on the VM's disk) stays after the command ends: the
+  // record that this tag ran in this VM, which outlives a pause. The tag is the control path
+  // without its directory and its trailing uuid.
   'c=$1; u=$PATH; PATH=$4; echo $$ > "$c.pid" 2>/dev/null; ' +
-  // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell parameter expansion, not a template
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansions, not templates
+  "g=${c##*/.capybara-exec-}; g=${g%-????????-????-????-????-????????????}; " +
   // (a subshell: a failed redirection of `:` would end this shell, and the directory may be missing)
-  '( : > "$5/${c##*/.capybara-exec-}.ran" ) 2>/dev/null; ' +
+  '( : > "$5/$g.ran" ) 2>/dev/null; ' +
   'if [ -e "$c.kill" ]; then exit 137; fi; ' +
   't=$(command -v timeout) || { rm -f "$c.pid"; exit 127; }; ' +
   'PATH=$u; "$t" -s KILL "$3" /bin/bash -c "$2"; s=$?; PATH=$4; ' +
@@ -365,6 +368,18 @@ const KILL_TREE =
  * (at most two seconds). Exits 1 when some marked process survives (the caller then reboots).
  * Tags are checked against `SANDBOX_TAG_RE` first.
  */
+/**
+ * Kills every command that was started through `exec` or `startBackground` whatever its tag,
+ * foreground and background, the supervisors and what left their session included: the wrappers by
+ * their command line, the rest by the environment marker (`CAPYBARA_EXEC`) every command carries. A
+ * pid is never killed on the word of a record: only a process whose command line or environment
+ * carries the marker is. Exits 1 when a marked process survives (the caller then reboots).
+ */
+const KILL_ALL_SCRIPT =
+  `${KILL_TREE}${KILL_MARKED}` +
+  'for q in $(pgrep -f -- "capybara-exec /tmp/[.]capybara-exec-"); do k "$q"; kill -9 "$q" 2>/dev/null; done; ' +
+  `km E "${EXEC_MARKER}=/tmp/[.]capybara-exec-.*"; exit 0`;
+
 const killTagsScript = (recordsDir: string) =>
   `${KILL_TREE}${KILL_MARKED}u='${UUID_RE}'; ` +
   'for t in "$@"; do if pgrep -f -- "capybara-exec /tmp/[.]capybara-exec-$t-$u( |\\$)" >/dev/null; ' +
@@ -1224,6 +1239,14 @@ export function createE2BSandbox(
     const policy = policyOf(rules);
     const applied = appliedNetworkOf(await sandboxInfo(id, signal));
     if (sameNetwork(applied, policy)) return;
+    // A narrower network does not necessarily cut what is connected: E2B documents nothing about
+    // established connections. So everything that runs in the VM beyond the call itself (every
+    // command of every session, background and foreground, and the device service processes) is
+    // killed BEFORE the update, while the network still lets the FINs of the killed connections
+    // through, and again after it; only then does the call go on. The call's own command has not
+    // started yet.
+    const cut = narrows(applied, policy);
+    if (cut) await killRunningWork(id, signal);
     try {
       await updateNetwork(api, id, updateNetworkOf(policy), signal);
     } catch (e) {
@@ -1238,11 +1261,8 @@ export function createE2BSandbox(
       );
     }
     deps.log.info("device-e2b: sandbox network updated", { sandboxId: id, network: policy.kind });
-    // A narrower network does not necessarily cut what is connected: E2B documents nothing about
-    // established connections. So before the call returns, everything that runs in the VM
-    // beyond the call itself (background commands, device service processes) is killed: after a
-    // narrowing nothing keeps a connection to a destination that is no longer allowed.
-    if (narrows(applied, policy)) await killRunningWork(id, signal);
+    // Again after the update, for whatever was started in between.
+    if (cut) await killRunningWork(id, signal);
   };
 
   /**
@@ -1264,41 +1284,26 @@ export function createE2BSandbox(
   };
 
   /**
-   * Kills what runs in the VM besides a call's own command: the background commands (every tag
-   * with a supervisor record) and the device service processes (the service user's). A survivor
+   * Kills what runs in the VM besides a call's own command: every wrapped command (background and
+   * foreground, any session) and the device service processes (the service user's). A survivor
    * ends with a reboot of the VM, the last resort every kill has here.
    */
   const killRunningWork = async (id: string, signal: AbortSignal) => {
     const t = await targetIfRunning(id, signal);
     if (t === undefined) return;
-    const listed = await fileOp(
+    const r = await fileOp(
       t,
       {
         user: SANDBOX_USER,
-        args: ["-c", `ls -1 ${bgDir}/run 2>/dev/null | sed -n 's/[.]pid$//p'`, "capybara-list-bg"],
-        maxOutputBytes: 1024 * 1024,
+        args: ["-c", KILL_ALL_SCRIPT, "capybara-kill-all"],
+        maxOutputBytes: 64 * 1024,
       },
       signal,
     );
-    const tags = listed.stdout
-      .toString("utf8")
-      .split("\n")
-      .filter((x) => SANDBOX_TAG_RE.test(x));
-    for (let i = 0; i < tags.length; i += 50) {
-      const r = await fileOp(
-        t,
-        {
-          user: SANDBOX_USER,
-          args: ["-c", killScript, "capybara-kill", ...tags.slice(i, i + 50)],
-          maxOutputBytes: 64 * 1024,
-        },
-        signal,
-      );
-      if (r.exitCode !== 0) {
-        signal.throwIfAborted();
-        await reboot(id);
-        return;
-      }
+    if (r.exitCode !== 0) {
+      signal.throwIfAborted();
+      await reboot(id);
+      return;
     }
     // the services run as their own user: root ends every process of it (the kernel's next
     // ensure starts them again, reviewed)
