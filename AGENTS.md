@@ -21,7 +21,7 @@ plugins. Data locations keep their old names (`plugin_<name>` schemas, `/plugin-
 | `plugins/<name>` | One plugin each: `package.json`, `.capybara-plugin/plugin.json`, the extension in `src/index.ts` (optional), `skills/`, `connectors/`, `agents/`, `migrations/`, `ui/`, and its tests in `test/` (unit, kernel-level and dual-replica tests, live tests under `test/live`) |
 | `plugins/example-counter`, `plugins/example-board` | Reference implementations (private, never published): the smallest extension and an embed UI |
 | `.capybara-plugin/marketplace.json` | The official marketplace (`capybara-official`): one npm entry per plugin at its current version with the sha512 of its reproducible pack; written only by `capybara-plugin marketplace --write` in the Version Packages PR, which replaces a plugin's entry when its version moves (older versions stay installable by direct npm import) |
-| `tools/ci` | The CI plan for a diff (`tools/ci/src/affected.ts`, run by the `changes` job) |
+| `tools/ci` | The CI plan for a diff (`tools/ci/src/affected.ts`, run by the `changes` job); `tools/ci/README.md` covers the advisory isolated plugins workflow |
 | `tools/dev` | `pnpm doctor:env` and `pnpm verify` (same JSON contract as core's) |
 | `tools/worktree` | `pnpm wt:new` / `wt:rm` / `wt:ls`, paired with `.claude/hooks/branch-safety.sh` |
 | `tools/checks` | `check:plugin-icons`, `check:plugin-descriptions`, `check:synced-skills`, `check:skills-frontmatter`, and the workflow layout tests |
@@ -183,6 +183,11 @@ workers and other tests' child processes run plain Node. This is temporary, unti
     except hooks and `settings.json`), `.capybara-plugin/marketplace.json` and `.changeset/*`.
 - **Every new check must state whether it runs in full or by diff on PRs**, with the reasoning in the
   PR description, and update this section and the comments in `ci.yml`; on `main` everything runs.
+- **Isolated plugins (advisory, outside `ci-ok`):** `.github/workflows/isolated-plugins.yml` runs
+  `plugins/<name>/test/isolated/*.isolated.test.ts` (vitest project `isolated`) on the real isolated
+  tier with `@capybara-hq/testing/isolation`: on PRs by diff (its path filter: the covered plugins,
+  the lockfile, root `package.json`, the vitest config and the workflow), on `main` and nightly in
+  full. Elsewhere those tests skip. Triggers, coverage and the path to `ci-ok`: `tools/ci/README.md`.
 - **Flaky tests get fixed, not hidden behind retries.**
 
 ## Releasing

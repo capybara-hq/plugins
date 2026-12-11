@@ -8,6 +8,10 @@ const conditions = ["@capybara-hq/source", "module", "node", "development|produc
 const TEST_FILES = ["{plugins,tools}/*/test/**/*.test.ts"];
 const EXCLUDED = ["**/node_modules/**"];
 const DOCKER_TESTS = "plugins/device-docker/test/**/*.test.ts";
+// The real isolated tier (@capybara-hq/testing/isolation): a dedicated user-namespaced Engine and
+// a guard state directory, prepared by .github/workflows/isolated-plugins.yml. Elsewhere these
+// tests skip (they need CAPYBARA_TEST_ISOLATION_ENGINE_SOCKET and _STATE_DIRECTORY).
+const ISOLATED_TESTS = "plugins/*/test/isolated/**/*.isolated.test.ts";
 
 /** What every test project shares (see the comments on each field). */
 const shared = {
@@ -47,7 +51,7 @@ export default defineConfig({
         test: {
           name: "node",
           include: [...TEST_FILES],
-          exclude: [...EXCLUDED, DOCKER_TESTS],
+          exclude: [...EXCLUDED, DOCKER_TESTS, ISOLATED_TESTS],
           ...shared,
         },
       },
@@ -62,8 +66,23 @@ export default defineConfig({
         test: {
           name: "docker",
           include: [DOCKER_TESTS],
-          exclude: [...EXCLUDED],
+          exclude: [...EXCLUDED, ISOLATED_TESTS],
           sequence: { groupOrder: 1 },
+          ...shared,
+        },
+      },
+      {
+        // One dedicated Engine and one isolation stack per file: the files run one at a time, and
+        // a kernel start that pulls the runtime image and starts the guard takes longer.
+        extends: true,
+        test: {
+          name: "isolated",
+          include: [ISOLATED_TESTS],
+          exclude: [...EXCLUDED],
+          sequence: { groupOrder: 2 },
+          fileParallelism: false,
+          hookTimeout: 600_000,
+          testTimeout: 300_000,
           ...shared,
         },
       },
