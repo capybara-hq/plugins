@@ -1,26 +1,30 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import {
-  BACKGROUND_DIR,
-  BACKGROUND_SCRIPT,
+  BACKGROUND_KEEP,
+  backgroundScript,
   execStatus,
+  parseLaunchAnswer,
   parseStatusAnswer,
   parseTailAnswer,
 } from "../src/operations.js";
 
 /**
- * The background supervisor and its readers (`BACKGROUND_SCRIPT`, standard-library python3) run
+ * The background supervisor and its readers (`backgroundScript`, standard-library python3) run
  * for real on this machine: the framed spool, the exit record, the windows split by stream without
  * cutting a UTF-8 character, the cap, and the `.ran` marker that says a tag ran. What needs a
  * Linux `/proc` (a live wrapper) is covered by the live tests.
  */
 
+/** The records directory of these tests (the real one is under /var/lib). */
+const dir = mkdtempSync(join(tmpdir(), "bg-records-"));
+
 const py = (op: string, request: unknown) => {
-  const r = spawnSync("python3", ["-I", "-c", BACKGROUND_SCRIPT, op], {
+  const r = spawnSync("python3", ["-I", "-c", backgroundScript(dir), op], {
     input: `${JSON.stringify(request)}\n`,
     encoding: "utf8",
   });
@@ -28,25 +32,21 @@ const py = (op: string, request: unknown) => {
   return r.stdout;
 };
 
-const tags: string[] = [];
-const newTag = () => {
-  const t = randomUUID();
-  tags.push(t);
-  return t;
-};
+const newTag = () => randomUUID();
 const scratch = mkdtempSync(join(tmpdir(), "bg-script-"));
 
 afterAll(() => {
-  for (const t of tags)
-    for (const ext of [".exit", ".spool", ".trunc", ".pid"])
-      rmSync(`${BACKGROUND_DIR}/${t}${ext}`, { force: true });
+  rmSync(dir, { recursive: true, force: true });
   rmSync(scratch, { recursive: true, force: true });
 });
 
 /** Launches `script` as the command of a new tag and waits for its exit record. */
 async function run(script: string, maxOut = 1_000_000) {
   const tag = newTag();
-  py("launch", { tag, argv: ["/bin/sh", "-c", script], maxOut });
+  const launched = parseLaunchAnswer(
+    py("launch", { tag, argv: ["/bin/sh", "-c", script], maxOut }),
+  );
+  expect(launched.launched).toBe(true);
   for (let i = 0; i < 400; i++) {
     const a = parseStatusAnswer(py("status", { tag }));
     if (a.state === "exited") return { tag, code: a.code };
@@ -111,7 +111,7 @@ describe("background script", () => {
       state: "unknown",
     });
     const tag = newTag();
-    const marker = `/tmp/.capybara-exec-${tag}-${randomUUID()}.ran`;
+    const marker = `${dir}/${tag}-${randomUUID()}.ran`;
     writeFileSync(marker, "");
     try {
       expect(execStatus(parseStatusAnswer(py("status", { tag })))).toEqual({
@@ -125,5 +125,60 @@ describe("background script", () => {
     } finally {
       rmSync(marker, { force: true });
     }
+  });
+
+  it("a tag launches once: a repeated start answers the first start's time and starts nothing", async () => {
+    const tag = newTag();
+    const argv = ["/bin/sh", "-c", "printf first; sleep 0.2"];
+    const first = parseLaunchAnswer(py("launch", { tag, argv, maxOut: 100 }));
+    expect(first.launched).toBe(true);
+    await new Promise((r) => setTimeout(r, 1100));
+    const again = parseLaunchAnswer(
+      py("launch", { tag, argv: ["/bin/sh", "-c", "printf second"], maxOut: 100 }),
+    );
+    expect(again).toEqual({ launched: false, startedAt: first.startedAt });
+    for (let i = 0; i < 400 && parseStatusAnswer(py("status", { tag })).state !== "exited"; i++) {
+      await new Promise((r) => setImmediate(r));
+    }
+    expect(tail(tag, 0, 100).stdout).toBe("first");
+  });
+
+  it("a start marker whose launcher died is launched again once it is stale, never before", () => {
+    const tag = newTag();
+    const marker = join(dir, `${tag}.start`);
+    writeFileSync(marker, "");
+    // fresh: the first launcher may still be on its way
+    expect(parseLaunchAnswer(py("launch", { tag, argv: ["/bin/true"], maxOut: 10 })).launched).toBe(
+      false,
+    );
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(marker, old, old);
+    const retried = parseLaunchAnswer(py("launch", { tag, argv: ["/bin/true"], maxOut: 10 }));
+    expect(retried.launched).toBe(true);
+  });
+
+  it("only old output goes: every tag's exit record and start marker stay", async () => {
+    const tags: string[] = [];
+    for (let i = 0; i < BACKGROUND_KEEP + 5; i++) {
+      const tag = newTag();
+      tags.push(tag);
+      py("launch", { tag, argv: ["/bin/sh", "-c", "printf x"], maxOut: 10 });
+      for (let n = 0; n < 400 && !existsSync(join(dir, `${tag}.exit`)); n++) {
+        await new Promise((r) => setImmediate(r));
+      }
+    }
+    const files = new Set(readdirSync(dir));
+    for (const tag of tags) {
+      expect(files.has(`${tag}.exit`), tag).toBe(true);
+      expect(files.has(`${tag}.start`), tag).toBe(true);
+    }
+    expect(tags.filter((t) => files.has(`${t}.spool`)).length).toBeLessThanOrEqual(
+      BACKGROUND_KEEP + 1,
+    );
+    // a pruned output answers empty; the exit code is still there
+    const pruned = tags.find((t) => !files.has(`${t}.spool`));
+    expect(pruned).toBeDefined();
+    expect(tail(pruned as string, 0, 10).stdout).toBe("");
+    expect(execStatus(parseStatusAnswer(py("status", { tag: pruned }))).state).toBe("exited");
   });
 });

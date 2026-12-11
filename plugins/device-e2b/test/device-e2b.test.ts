@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   chmodSync,
@@ -30,7 +31,7 @@ import {
   templateAlias,
 } from "../src/index.js";
 import { ACTOR, instanceRules, limits, type ShortProvider, shortShapes } from "./call-shapes.js";
-import { networkUpdates, proxyOf } from "./fake-e2b-proxy.js";
+import { networkUpdateAt, networkUpdates, proxyOf } from "./fake-e2b-proxy.js";
 import { fakeSystemPath } from "./system-path.js";
 
 /** The fence token every lifecycle call carries here (device update fencing). */
@@ -38,6 +39,13 @@ const FENCE = { token: 1 };
 
 /** The system PATH of the fake E2B (shims and this machine's tools). */
 const systemPath = fakeSystemPath();
+
+/**
+ * The records directory of the commands (the real one is under /var/lib, not writable here). A path
+ * under /tmp: the fake E2B maps absolute paths it is given as arguments into the sandbox's root,
+ * while the supervisor script, which carries its directory inside its text, uses it as it is.
+ */
+const backgroundDir = `/tmp/.capybara-bg-test-${randomUUID()}`;
 
 /**
  * device-provider@1 on E2B, against the fake E2B (startFakeE2B of @capybara-hq/testing: control plane API +
@@ -119,7 +127,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       createE2BSandbox(
         { ...cfg, apiUrl: server === fake ? netProxy.url : server.url, ...over },
         { fetch, log },
-        { envdUrl: server.url, systemPath },
+        { envdUrl: server.url, systemPath, backgroundDir },
       ),
     );
   };
@@ -138,6 +146,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
     };
   });
   afterAll(async () => {
+    rmSync(backgroundDir, { recursive: true, force: true });
     await fake?.close();
   });
   afterEach(() => {
@@ -566,6 +575,186 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       expect(updates.get(h.id)?.length ?? 0).toBe(before);
       expect(fake.sandboxes.get(h.id)?.allowInternetAccess).toBe(false);
       expect(warns.some((w) => /domain allowlists are disabled/.test(w))).toBe(true);
+    });
+
+    /** Whether a host process of the fake mentions `needle` (a supervisor or wrapper still running). */
+    const hostRunning = (needle: string) =>
+      spawnSync("pgrep", ["-f", needle], { encoding: "utf8" }).status === 0;
+
+    it("a narrowing network kills the background commands and the service processes before the call returns", async () => {
+      const h = await provision(s);
+      s.rules = open;
+      const tag = randomUUID();
+      await s.startBackground(
+        h,
+        {
+          command: "sleep 61",
+          timeoutMs: 120_000,
+          maxOutputBytes: 1000,
+          tag,
+          actor: ACTOR,
+          rules: open,
+        },
+        sig(),
+      );
+      await waitFor(() => hostRunning(tag));
+      const from = fake.calls.length;
+      s.rules = allowOnly("pypi.org");
+      const r = await s.exec(h, {
+        command: "echo after",
+        timeoutMs: 5000,
+        maxOutputBytes: 100,
+        signal: sig(),
+      });
+      s.rules = instanceRules();
+      expect(r.stdout).toBe("after\n");
+      // the network went first, then the kills, then the call's own command
+      const put = (networkUpdateAt.get(h.id) ?? []).at(-1) as number;
+      const starts = fake.calls
+        .slice(from)
+        .map((c, i) => ({ i: i + from, c }))
+        .filter(({ c }) => c.path === "/process.Process/Start");
+      const named = (word: string) =>
+        starts.find(({ c }) => new RegExp(`(^| )${word}( |$)`).test(argsOf(c)));
+      const killBg = named("capybara-kill");
+      const killSvc = named("capybara-kill-services");
+      const own = named("capybara-launch");
+      expect(put).toBeGreaterThanOrEqual(from);
+      expect(killBg?.i, "the kill of the background commands").toBeGreaterThanOrEqual(put);
+      expect(killSvc?.i, "the kill of the services").toBeGreaterThan(killBg?.i as number);
+      expect(own?.i, "the call's own command").toBeGreaterThan(killSvc?.i as number);
+      expect(killSvc?.c.user).toBe("root");
+      // and the command is gone when the call has returned
+      expect(hostRunning(tag)).toBe(false);
+      expect((await s.backgroundStatus(h, { tag }, sig())).state).toBe("exited");
+    });
+
+    it("a widening or an unchanged network kills nothing", async () => {
+      const h = await provision(s);
+      const tag = randomUUID();
+      s.rules = allowOnly("pypi.org");
+      await s.startBackground(
+        h,
+        {
+          command: "sleep 62",
+          timeoutMs: 120_000,
+          maxOutputBytes: 1000,
+          tag,
+          actor: ACTOR,
+          rules: allowOnly("pypi.org"),
+        },
+        sig(),
+      );
+      await waitFor(() => hostRunning(tag));
+      const from = fake.calls.length;
+      for (const rules of [allowOnly("pypi.org"), allowOnly("pypi.org", "example.com"), open]) {
+        s.rules = rules;
+        await s.exec(h, { command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig() });
+      }
+      s.rules = instanceRules();
+      expect(
+        fake.calls.slice(from).some((c) => /(^| )capybara-kill( |$)/.test(argsOf(c))),
+        "no kill",
+      ).toBe(false);
+      expect(hostRunning(tag)).toBe(true);
+      await s.kill(h, { tags: [tag] }, sig());
+    });
+
+    it("a file call puts its rules in force: a narrowing driven by stat kills the background work", async () => {
+      const h = await provision(s);
+      const tag = randomUUID();
+      s.rules = open;
+      await s.startBackground(
+        h,
+        {
+          command: "sleep 63",
+          timeoutMs: 120_000,
+          maxOutputBytes: 1000,
+          tag,
+          actor: ACTOR,
+          rules: open,
+        },
+        sig(),
+      );
+      await waitFor(() => hostRunning(tag));
+      const before = networkUpdates.get(h.id)?.length ?? 0;
+      s.rules = allowOnly("pypi.org");
+      expect(await s.stat(h, "/workspace", sig())).toMatchObject({ isDir: true });
+      s.rules = instanceRules();
+      expect((networkUpdates.get(h.id) ?? []).length).toBeGreaterThan(before);
+      expect(hostRunning(tag)).toBe(false);
+    });
+
+    it("closes the network before it pauses: suspend, destroy and destroyByName", async () => {
+      const h = await provision(s);
+      s.rules = open;
+      await s.exec(h, { command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig() });
+      s.rules = instanceRules();
+      const from = fake.calls.length;
+      await s.suspend(h, sig());
+      const closed = (networkUpdates.get(h.id) ?? []).at(-1);
+      expect(closed).toEqual({ allow_internet_access: false });
+      const closeAt = (networkUpdateAt.get(h.id) ?? []).at(-1) as number;
+      const pauseAt = fake.calls.findIndex(
+        (c, i) => i >= from && c.path === `/sandboxes/${h.id}/pause`,
+      );
+      expect(closeAt).toBeLessThanOrEqual(pauseAt);
+      expect(fake.sandboxes.get(h.id)?.state).toBe("paused");
+      // a resumed VM has no network until the rules of a call put one in force
+      expect(await s.resume(h, sig())).toBe("resumed");
+      expect(fake.sandboxes.get(h.id)?.allowInternetAccess).toBe(false);
+      // destroy closes it too, and a paused sandbox (E2B answers 404 to its network update) pauses fine
+      s.rules = open;
+      await s.exec(h, { command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig() });
+      s.rules = instanceRules();
+      await s.destroy(h, sig(), FENCE);
+      expect(fake.sandboxes.get(h.id)?.allowInternetAccess).toBe(false);
+      await s.destroy(h, sig(), FENCE);
+    });
+
+    it("only host names reach allowOut: an IP or a CIDR in an allowlist is refused before anything is sent", async () => {
+      const h = await provision(s);
+      const before = networkUpdates.get(h.id)?.length ?? 0;
+      for (const bad of [
+        "10.0.0.1",
+        "8.8.8.0/24",
+        "[::1]",
+        "localhost",
+        "Upper.Example.com",
+        "a.internal",
+      ]) {
+        s.rules = allowOnly("pypi.org", bad);
+        // a file call: its rules are not parsed by the SDK first, so the provider's own check is what stops it
+        await expect(s.stat(h, "/workspace", sig()), bad).rejects.toThrow(/invalid allowlist host/);
+      }
+      s.rules = instanceRules();
+      expect(networkUpdates.get(h.id)?.length ?? 0).toBe(before);
+    });
+
+    it("a 404 of the network update is gone only when the sandbox is: otherwise an ordinary, retryable error", async () => {
+      const refusing = await proxyOf(fake, (method, path) =>
+        method === "PUT" && /\/network$/.test(path)
+          ? { status: 404, body: { code: 404, message: "sandbox not found" } }
+          : undefined,
+      );
+      try {
+        const s2 = make({ apiUrl: refusing.url });
+        const h = await provision(s2);
+        s2.rules = allowOnly("pypi.org");
+        const e = await s2
+          .exec(h, { command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig() })
+          .catch((x: unknown) => x);
+        expect(isSandboxGoneError(e)).toBe(false);
+        expect((e as Error).message).toMatch(/nothing was applied, retry/);
+        // a sandbox that is really gone answers gone
+        await fake.expire(h.id);
+        const gone = await s2
+          .exec(h, { command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig() })
+          .catch((x: unknown) => x);
+        expect(isSandboxGoneError(gone)).toBe(true);
+      } finally {
+        await refusing.close();
+      }
     });
 
     it("declares no private hosts and refuses what it cannot confine", async () => {
@@ -1162,7 +1351,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       // the command keeps envd's PATH; setsid and timeout are looked up on the system PATH
       expect(launch[0]?.cmd).toBe("/bin/sh");
       expect(launch[0]?.envs?.PATH).toBeUndefined();
-      expect(launch[0]?.args.at(-1)).toBe(systemPath);
+      expect(launch[0]?.args.at(-2)).toBe(systemPath);
       const scripts = starts.filter((p) => !p.args.includes("capybara-launch"));
       expect(scripts.length).toBeGreaterThanOrEqual(5);
       for (const p of scripts) expect(p.envs?.PATH).toBe(systemPath);

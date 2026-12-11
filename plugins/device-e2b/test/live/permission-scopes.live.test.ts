@@ -94,7 +94,12 @@ describe.skipIf(!READY)("device-e2b on device-provider@2 (live)", { timeout: 600
     provider: () => lazy,
     handle: (provider, { rules }) => newDevice(provider, rules),
     // 10.x of the VM's own network: refused by E2B's denyOut, never asked, never reached
-    privateTarget: { host: "10.0.0.1", port: 8080 },
+    privateTarget: { host: "10.0.0.1", port: 8080, token: "never-answered" },
+    // Measurement slack of the "a narrowing call cuts open connections" case: E2B is reached over
+    // the internet, so the FIN of a cut connection and the exec response travel different paths
+    // and may arrive reordered, and a lost FIN is retransmitted after 200 ms or more. This is slack
+    // for the harness's observation, never permission to cut after the call returned.
+    cutAllowanceMs: 1000,
     privateRefusal: new RegExp(PRIVATE_ADDRESS_REFUSAL.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&")),
   });
 

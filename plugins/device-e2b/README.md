@@ -158,18 +158,29 @@ policy uses **the same template**; the policy changes only the network. cpu / me
 "Resources").
 
 How it is applied (the VM's network is E2B's `PUT /sandboxes/{id}/network`, which replaces the whole configuration at once with no
-restart: running commands and services keep running, new connections follow the new rules):
+restart):
 
 - **A file system is made closed** (`allow_internet_access: false`): before any rules, nothing is reachable, and a fresh provider
   object on an existing instance never widens what the VM already has.
-- **The most recent rules win**, for the whole VM. `create`, `resume`, `ensureService` and every command read the network the VM
-  applies (`GET /sandboxes/{id}`) and replace it only when it differs from the public network of the call's rules. A narrower
-  allowlist therefore applies to what already runs, background commands and services included, before the call answers.
-  (E2B does not document whether connections already open when the rules narrow are cut.) A paused sandbox cannot be updated (E2B
-  answers 404), so the VM is connected first.
-- **Denied in every policy**: `open` sends `denyOut` of every IPv4 range the SDK closes (private, CGNAT, link-local and metadata,
-  loopback, multicast, reserved...), an allowlist sends `allowOut` of its hosts and `denyOut` of everything else; an empty
-  allowlist is no network at all. Metadata is closed through `denyOut` plus the documented residual below.
+- **The most recent rules win**, for the whole VM. `create`, `resume`, `ensureService`, every command and every file call
+  (`readFile`, `writeFile`, `stat`) read the network the VM applies (`GET /sandboxes/{id}`) and replace it only when it differs from
+  the public network of the call's rules. Every allowlist entry passes `validateAllowHost` first (a name, never an IP or a CIDR).
+  `list` and `scan` carry no rules and change nothing. A 404 of the update is "gone" only when a following `GET` says the sandbox
+  is missing; a sandbox that exists (paused meanwhile) is an ordinary, retryable error and nothing was applied.
+- **Narrowing cuts what runs (`narrows`).** E2B documents nothing about connections that are already open when `denyOut` / `allowOut`
+  change, and this was not verified live: assume they may survive. So when the new network reaches less than the VM's applied one
+  (an unknown applied network, open replaced by an allowlist or none, an allowlist that lost a host or became none), the provider
+  updates the network **first**, then kills every background command (every tag with a supervisor record, with the same kill as
+  `kill({ tags })`) and every device service process (the service user's, as root), and only then lets the call go on. A widening
+  or an unchanged network kills nothing. Foreground commands of other sessions are not killed here: their own calls carry their
+  rules, and the kernel owes the kill of what holds a revoked host.
+- **Pause and resume.** E2B cannot update the network of a paused sandbox (404, verified 2026-11-08), so the provider **closes the
+  network before it pauses** (`suspend`, `destroy`, `destroyByName`; best effort, logged when it fails): a VM that resumes, by us or
+  by E2B's own auto-resume after the timeout, has no network until the rules of a call put one in force. Residual window: a VM that
+  E2B pauses by itself at the timeout keeps the network it had; it is narrowed (and its processes, which a pause without memory
+  ended anyway, are gone) by the first call's `applyRules`, milliseconds after the resume and before that call answers. After a
+  provider process restart nothing is remembered: the VM's own network (E2B's state) is read and only ever replaced by the latest
+  rules.
 - **No fencing token.** The kernel passes a fence token to `create`, `destroy` and `destroyByName` (core design
   `2026-11-23-device-update-fencing-design.md`); this plugin ignores it, because `PUT /sandboxes/{id}/network` replaces the
   policy unconditionally and sandbox metadata is fixed at creation, so there is nowhere to keep a token the write itself
@@ -199,7 +210,7 @@ either: E2B's network layer accepts the TCP connection and closes it without dat
 microVM has no IPv6 route, below). E2B enforces `denyOut` by resolved destination IPv4 (`curl --resolve example.com:80:10.0.0.1`
 is refused, verified live 2026-11-14), so a public name that resolves to a private address is refused too.
 
-**Residual: the E2B metadata endpoint (MMDS) is reachable under every network policy.** The sandbox's own Firecracker MMDS at
+**Exception to "metadata closed for the whole instance" (spec §6.5, the documented residual): the E2B metadata endpoint (MMDS) is reachable under every network policy.** The sandbox's own Firecracker MMDS at
 `169.254.169.254` is not subject to E2B's egress filter: it answers `GET /latest/meta-data/` (401 without a token) and hands out
 a token with `PUT /latest/api/token` even with `denyOut: ["169.254.169.254/32"]`, with every private range denied, under an
 allowlist and with the network fully closed (`allow_internet_access: false`) — verified live on 2026-11-14. With a session token,
@@ -302,20 +313,26 @@ sandbox user in the exec wrapper (`setsid`, the in-sandbox `timeout` a few secon
 `/tmp/.capybara-exec-<tag>-<uuid>`, an environment marker that finds processes which left the session). There is no staged runtime,
 no root agent and no operation record: the microVM is the sandbox.
 
-- **Records.** The wrapper leaves a `.ran` marker beside its control path; it stays after the command ends, on the VM's disk, so it
-  outlives a pause. A tag with no marker, no exit record and no live process is `unknown` on a running VM. `startBackground` of a tag
-  that already ran answers its time and starts nothing.
+- **Records live on the VM's disk and as long as the VM.** The wrapper leaves a `<tag>-<uuid>.ran` marker, and a background command a
+  start marker, a pid, an exit record and an output spool, all in `/var/lib/capybara/bg` (the sandbox user's, 0700; the published
+  image creates it, a template of your own needs it too, else the first background start creates it as root and foreground
+  markers are lost). A pause (without memory) keeps the disk and ends every process. Markers and exit records are a few bytes and
+  are never removed; only the output spools of finished commands beyond the newest 64 are (their `backgroundTail` then answers
+  empty). A tag with no marker, no exit record and no live process is `unknown` on a running VM.
 - **`startBackground`** puts the rules in force, then runs a small supervisor (`BACKGROUND_SCRIPT` in `src/operations.ts`, inline
   python3 standard library, as the sandbox user) that double-forks, outlives envd's call and runs the wrapper. It spools the output
-  as stream-tagged frames in `/tmp/.capybara-bg/<tag>.spool` (at most `maxOutputBytes`) and writes the exit code last
-  (`<tag>.exit`). The newest 64 finished spools are kept. A pause ends every process: the spool and the exit record stay on the
-  disk, a command the pause killed has no exit record and reads `exited` without a code.
+  as stream-tagged frames in `/var/lib/capybara/bg/<tag>.spool` (at most `maxOutputBytes`) and writes the exit code last
+  (`<tag>.exit`). The newest 64 finished spools are kept. A command the pause killed has no exit record and reads `exited` without a code.
 - **`backgroundStatus`** is `running` while the wrapper or the supervisor lives (found in `/proc`), `exited` with the code once the
   exit record exists (null when a signal ended it), and `unknown` for a tag nothing remembers; `backgroundTail` reads a window of the
-  spool by combined byte offset, split by stream and never splitting a UTF-8 character. A paused VM runs nothing: both answer
-  `exited` / empty without resuming it (`GET /sandboxes/{id}` reads the state); a missing one throws `SandboxGoneError`.
+  spool by combined byte offset, split by stream and never splitting a UTF-8 character. A paused VM runs nothing and is not resumed to answer: status is `exited` with no exit code (the outcome is unknown: the
+  caller must not run it again; a tag never started cannot be told from one that ran, so this plugin never answers `unknown` for a
+  paused VM) and tail is empty; a missing VM throws `SandboxGoneError`. Background output is not annotated with the private-address
+  text (a window is the command's output byte for byte); a failed foreground command is.
 - **`kill({ tags })`** matches whole tags, kills each command's process tree (and, by the environment marker, what left its
   session) and answers the tags that were running; a survivor ends with a reboot of the VM (pause + cold connect).
+- **Trust domain.** The commands run as the same user as the records: an agent command can read or forge them. That only
+  misattributes its own device's tags (a wrong exit code, a missing marker); it never widens the network, which is E2B's.
 - A write root other than the whole instance, `outsideSandbox` and an `owner` approval are refused with `SandboxScopeDeniedError`.
 
 ## Resources (`limits.cpu` / `memoryMb` / `diskMb`)

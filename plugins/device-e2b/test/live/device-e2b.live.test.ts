@@ -517,6 +517,53 @@ describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
     expect(both[1].stdout).toBe("y\n");
   });
 
+  it("tag records survive a pause: a finished command's exit code and output, a tag that never ran", async () => {
+    // /var/lib/capybara/bg is on the VM's disk, not tmpfs: a pause (without memory) keeps it
+    const done = randomUUID();
+    const fg = randomUUID();
+    await sbx.startBackground(
+      h,
+      {
+        command: "echo kept; exit 4",
+        timeoutMs: 30_000,
+        maxOutputBytes: 10_000,
+        tag: done,
+        actor,
+        rules: pypiRules,
+      },
+      sig(),
+    );
+    await sbx.exec(h, {
+      command: "true",
+      timeoutMs: 30_000,
+      maxOutputBytes: 100,
+      tag: fg,
+      actor,
+      rules: pypiRules,
+      signal: sig(),
+    });
+    for (let i = 0; i < 60; i++) {
+      if ((await sbx.backgroundStatus(h, { tag: done }, sig())).state === "exited") break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    expect(await sbx.backgroundStatus(h, { tag: done }, sig())).toMatchObject({ exitCode: 4 });
+    const records = async () => ({
+      done: await sbx.backgroundStatus(h, { tag: done }, sig()),
+      fg: await sbx.backgroundStatus(h, { tag: fg }, sig()),
+      never: await sbx.backgroundStatus(h, { tag: randomUUID() }, sig()),
+      tail: await sbx.backgroundTail(h, { tag: done, fromByte: 0, maxBytes: 100 }, sig()),
+    });
+    await sbx.suspend(h, sig());
+    // a paused VM runs nothing and is not resumed to answer: exited, outcome unknown
+    expect((await records()).done).toMatchObject({ state: "exited", exitCode: null });
+    expect(await sbx.resume(h, sig())).toBe("resumed");
+    const after = await records();
+    expect(after.done).toMatchObject({ state: "exited", exitCode: 4 });
+    expect(after.fg.state).toBe("exited");
+    expect(after.never.state).toBe("unknown");
+    expect(after.tail.stdout).toBe("kept\n");
+  });
+
   it("suspend / resume keeps files; destroyFileSystem → FileSystemGoneError", async () => {
     await sbx.suspend(h, sig());
     expect(await sbx.resume(h, sig())).toBe("resumed");

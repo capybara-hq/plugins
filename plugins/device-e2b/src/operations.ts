@@ -21,10 +21,19 @@ import {
  * marker beside its control path, which stays after the command ends. Nothing here runs as root.
  */
 
-/** The directory of the background spools, exit records and supervisor pids (tmpfs). */
-export const BACKGROUND_DIR = "/tmp/.capybara-bg";
+/**
+ * The directory of the background spools, exit records, start markers and the `.ran` markers of
+ * every command: on the VM's disk (a pause without memory keeps the disk and ends every process),
+ * owned by the sandbox user. The published image creates it; a template of your own must too
+ * (README "Template"), or the provider creates it as root on the first background start.
+ */
+export const BACKGROUND_DIR = "/var/lib/capybara/bg";
 
-/** The newest finished background commands whose spools a start keeps; older ones are removed. */
+/**
+ * The newest finished background commands whose output spool a start keeps; older spools are
+ * removed (their `tail` then answers empty). The exit records, start markers and `.ran` markers
+ * are a few bytes each and are never removed: a tag's record lives as long as the VM.
+ */
 export const BACKGROUND_KEEP = 64;
 
 /** The shape of the uuid that ends a control path. */
@@ -32,7 +41,7 @@ export const UUID_RE = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 
 /**
  * The background supervisor and its readers, one standard-library python3 program run as
- * `/usr/bin/python3 -I -c <this> <op>` with one JSON request line on stdin (envd closes stdin after it: one line is read); every op prints one JSON
+ * `/usr/bin/python3 -I -c <this> <op>` with one JSON request (the request is the third argument; stdin carries it only when there is none); every op prints one JSON
  * line.
  *
  * - `launch` `{ tag, argv, maxOut }`: detaches (a double fork with `setsid`, stdio on /dev/null)
@@ -43,18 +52,20 @@ export const UUID_RE = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
  *   finished spools beyond `BACKGROUND_KEEP` are removed first. Prints `{ ok: true }`.
  * - `status` `{ tag }`: `{ state: "exited", code }` when the exit record exists, `running` while
  *   the wrapper or the supervisor lives (found in /proc), else `{ state: "none", ran }`: `ran`
- *   says whether a `.ran` marker of the tag exists.
+ *   says whether a `.ran` or a start marker of the tag exists. `launch` answers `started` or
+ *   `already` (a tag launches once: an exclusive start marker) with `startedAt`.
  * - `tail` `{ tag, from, max }`: the window of the retained output starting at combined byte
  *   `from`, at most `max` bytes, ending before a UTF-8 character that would be split inside either
  *   stream: `{ stdout, stderr, next, truncated }`.
  */
-export const BACKGROUND_SCRIPT = `
-import json, os, re, selectors, struct, subprocess, sys
+/** The background script for the records directory `dir` (tests use another one). */
+export const backgroundScript = (dir: string = BACKGROUND_DIR): string => `
+import datetime, json, os, re, selectors, struct, subprocess, sys, time
 
-D = ${JSON.stringify(BACKGROUND_DIR)}
+D = ${JSON.stringify(dir)}
 KEEP = ${BACKGROUND_KEEP}
 UUID = ${JSON.stringify(UUID_RE)}
-EXTS = (".exit", ".spool", ".trunc", ".pid")
+EXTS = (".spool", ".trunc")
 
 
 def path(tag, ext):
@@ -114,11 +125,39 @@ def supervise(req):
     os.rename(tmp, path(tag, ".exit"))
 
 
+def started(tag):
+    try:
+        t = os.stat(path(tag, ".start")).st_mtime
+    except OSError:
+        t = time.time()
+    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
 def launch(req):
     os.makedirs(D, mode=0o700, exist_ok=True)
+    # one launch per tag, whoever asks and however often: the marker is created exclusively. A
+    # marker whose supervisor never wrote its pid (the launcher died in between) is stale after
+    # 30 seconds and the launch is taken again. Either way the answer carries when the tag
+    # started: the marker's own time.
+    marker = path(req["tag"], ".start")
+    for attempt in (1, 2):
+        try:
+            os.close(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            break
+        except FileExistsError:
+            try:
+                fresh = time.time() - os.stat(marker).st_mtime < 30
+            except OSError:
+                fresh = False
+            if attempt == 2 or fresh or os.path.exists(path(req["tag"], ".pid")):
+                return {"launch": "already", "startedAt": started(req["tag"])}
+            try:
+                os.unlink(marker)
+            except OSError:
+                pass
     prune()
     if os.fork() != 0:
-        return
+        return {"launch": "started", "startedAt": started(req["tag"])}
     os.setsid()
     null = os.open(os.devnull, os.O_RDWR)
     for fd in (0, 1, 2):
@@ -165,9 +204,9 @@ def supervisor_alive(tag):
 
 
 def ran(tag):
-    pat = re.compile("^\\\\.capybara-exec-" + re.escape(tag) + "-" + UUID + "\\\\.ran$")
+    pat = re.compile("^" + re.escape(tag) + "-" + UUID + "\\\\.ran$")
     try:
-        return any(pat.match(n) for n in os.listdir("/tmp"))
+        return any(pat.match(n) for n in os.listdir(D))
     except OSError:
         return False
 
@@ -181,7 +220,7 @@ def status(req):
         pass
     if wrapper_alive(tag) or supervisor_alive(tag):
         return {"state": "running"}
-    return {"state": "none", "ran": ran(tag)}
+    return {"state": "none", "ran": ran(tag) or os.path.exists(path(tag, ".start"))}
 
 
 def incomplete(b):
@@ -247,13 +286,22 @@ def tail(req):
     }
 
 
-req = json.loads(sys.stdin.readline() or "{}")
+req = json.loads(sys.argv[2] if len(sys.argv) > 2 else (sys.stdin.readline() or "{}"))
 op = sys.argv[1]
 result = {"launch": launch, "status": status, "tail": tail}[op](req)
-print(json.dumps(result if op != "launch" else {"ok": True}))
+print(json.dumps({"ok": True, **result} if op == "launch" else result))
 `;
 
 /** The status script's answer ({@link BACKGROUND_SCRIPT} `status`). */
+/** The launch script's answer: whether this call launched the tag, and when the tag started. */
+export function parseLaunchAnswer(stdout: string): { launched: boolean; startedAt: string } {
+  const v = lastJsonLine(stdout, "launch") as Record<string, unknown> | null;
+  if (v?.ok === true && typeof v.startedAt === "string" && typeof v.launch === "string") {
+    return { launched: v.launch === "started", startedAt: v.startedAt };
+  }
+  throw new Error("device-e2b: the sandbox's launch script gave an unreadable answer");
+}
+
 export type StatusAnswer =
   | { state: "running" }
   | { state: "exited"; code: number | null }

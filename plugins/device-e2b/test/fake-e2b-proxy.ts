@@ -3,6 +3,8 @@ import type { AddressInfo } from "node:net";
 import type { FakeE2BServer } from "@capybara-hq/testing";
 
 /** The network bodies the stub accepted, by sandbox id. */
+/** How many calls the fake had seen when each network update arrived, by sandbox id. */
+export const networkUpdateAt = new Map<string, number[]>();
 export const networkUpdates = new Map<string, unknown[]>();
 
 /**
@@ -47,6 +49,7 @@ const netRoutes = (
       allowOut?: string[];
       denyOut?: string[];
     };
+    networkUpdateAt.set(id, [...(networkUpdateAt.get(id) ?? []), fakeServer.calls.length]);
     networkUpdates.set(id, [...(networkUpdates.get(id) ?? []), update]);
     box.allowInternetAccess = update.allow_internet_access ?? true;
     box.network =

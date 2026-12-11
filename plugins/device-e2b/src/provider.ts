@@ -18,6 +18,7 @@ import {
   type SandboxHandle,
   type SandboxLimits,
   SandboxScopeDeniedError,
+  validateAllowHost,
   validateSandboxPathShape,
 } from "@capybara-hq/plugin-sdk";
 import {
@@ -52,9 +53,10 @@ import {
 } from "./listing.js";
 import {
   BACKGROUND_DIR,
-  BACKGROUND_SCRIPT,
+  backgroundScript,
   execStatus,
   parseKilled,
+  parseLaunchAnswer,
   parseStatusAnswer,
   parseTailAnswer,
   UUID_RE,
@@ -111,6 +113,11 @@ export interface E2BSandboxConfig {
 export interface E2BSandboxTestOptions {
   /** Sees the size of every request written to the service manager's stdin (R27 tests). */
   onServiceManagerStdin?: (name: string, bytes: number) => void;
+  /**
+   * The background records directory instead of {@link BACKGROUND_DIR} (the fake E2B runs commands
+   * on the test machine, where `/var/lib` is not writable).
+   */
+  backgroundDir?: string;
   /** envd 地址改为这个（假 E2B 按 `E2b-Sandbox-Id` 请求头路由），不按沙箱 id 与域名拼。 */
   envdUrl?: string;
   /**
@@ -251,7 +258,7 @@ export const IN_SANDBOX_GRACE_SECONDS = 5;
  * 中止时按会话杀掉命令派生的全部进程。命令经 `timeout -s KILL` 运行：到沙箱里的时限即杀掉它所在的进程组。
  * After a timeout (124 or 137) the wrapper also kills what is left of its session: uutils `timeout`
  * (Ubuntu 26.04's default coreutils) kills only its child, not the child's process group (#7).
- * `$0` 是标记、`$1` 是 ctl、`$2` 是命令、`$3` 是沙箱里的时限（秒）。与 device-docker 相同。
+ * `$0` 是标记、`$1` 是 ctl、`$2` 是命令、`$3` 是沙箱里的时限（秒）、`$4` 是系统 PATH、`$5` 是记录目录。
  */
 /**
  * The environment variable every exec command carries (value: its control file path). A process
@@ -302,9 +309,12 @@ const SETSID_LAUNCH =
  * itself runs with the PATH the exec was given (#106). `$4` 是系统 PATH。
  */
 const EXEC_WRAPPER =
-  // `.ran` stays after the command ends: the record that this tag ran in this VM (it lives on the
-  // VM's disk, so it outlives a pause)
-  'c=$1; u=$PATH; PATH=$4; echo $$ > "$c.pid" 2>/dev/null; : > "$c.ran" 2>/dev/null; ' +
+  // `.ran` (in the records directory `$5`, on the VM's disk) stays after the command ends: the
+  // record that this tag ran in this VM, which outlives a pause
+  'c=$1; u=$PATH; PATH=$4; echo $$ > "$c.pid" 2>/dev/null; ' +
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell parameter expansion, not a template
+  // (a subshell: a failed redirection of `:` would end this shell, and the directory may be missing)
+  '( : > "$5/${c##*/.capybara-exec-}.ran" ) 2>/dev/null; ' +
   'if [ -e "$c.kill" ]; then exit 137; fi; ' +
   't=$(command -v timeout) || { rm -f "$c.pid"; exit 127; }; ' +
   'PATH=$u; "$t" -s KILL "$3" /bin/bash -c "$2"; s=$?; PATH=$4; ' +
@@ -321,6 +331,7 @@ export function execArgs(
   command: string,
   timeoutMs: number,
   systemPath: string = SYSTEM_PATH,
+  recordsDir: string = BACKGROUND_DIR,
 ): string[] {
   const seconds = Math.ceil(timeoutMs / 1000) + IN_SANDBOX_GRACE_SECONDS;
   return [
@@ -333,6 +344,7 @@ export function execArgs(
     command,
     String(seconds),
     systemPath,
+    recordsDir,
   ];
 }
 
@@ -353,7 +365,7 @@ const KILL_TREE =
  * (at most two seconds). Exits 1 when some marked process survives (the caller then reboots).
  * Tags are checked against `SANDBOX_TAG_RE` first.
  */
-const KILL_TAGS_SCRIPT =
+const killTagsScript = (recordsDir: string) =>
   `${KILL_TREE}${KILL_MARKED}u='${UUID_RE}'; ` +
   'for t in "$@"; do if pgrep -f -- "capybara-exec /tmp/[.]capybara-exec-$t-$u( |\\$)" >/dev/null; ' +
   'then echo "$t"; fi; done; ' +
@@ -361,9 +373,7 @@ const KILL_TAGS_SCRIPT =
   'for q in $(pgrep -f -- "capybara-exec /tmp/[.]capybara-exec-$t-$u( |\\$)"); do ' +
   `k "$q"; kill -9 "$q" 2>/dev/null; done; km E "${EXEC_MARKER}=/tmp/[.]capybara-exec-$t-$u"; ` +
   "done; " +
-  'for t in "$@"; do p=$(cat "' +
-  BACKGROUND_DIR +
-  '/$t.pid" 2>/dev/null); [ -n "$p" ] || continue; i=0; ' +
+  `for t in "$@"; do p=$(cat "${recordsDir}/$t.pid" 2>/dev/null); [ -n "$p" ] || continue; i=0; ` +
   'while [ -d "/proc/$p" ] && ! grep -q "^State:.Z" "/proc/$p/status" 2>/dev/null && [ $i -lt 40 ]; ' +
   "do sleep 0.05; i=$((i+1)); done; done; exit 0";
 
@@ -618,6 +628,9 @@ export function createE2BSandbox(
   const api = createE2BApi(cfg.apiUrl ?? `https://api.${cfg.domain}`, cfg.apiKey, deps.fetch);
   const enc = encodeURIComponent;
   const systemPath = test.systemPath ?? SYSTEM_PATH;
+  const bgDir = test.backgroundDir ?? BACKGROUND_DIR;
+  const bgScript = backgroundScript(bgDir);
+  const killScript = killTagsScript(bgDir);
 
   const checkId = (id: string) => {
     if (!SANDBOX_ID_RE.test(id)) throw new Error(`invalid E2B sandbox id: ${JSON.stringify(id)}`);
@@ -718,12 +731,36 @@ export function createE2BSandbox(
   };
 
   /**
+   * Closes the network of a running sandbox before it is paused (best effort: a failure is logged
+   * and the pause goes on, since the sandbox must not stay running; the rules of the next call
+   * narrow whatever it resumes with). Nothing to do for a closed, paused or missing one.
+   */
+  const closeNetwork = async (id: string, signal: AbortSignal) => {
+    try {
+      const applied = appliedNetworkOf(await sandboxInfo(id, signal));
+      if (applied?.mode === "none") return;
+      await updateNetwork(api, id, updateNetworkOf({ kind: "none" }), signal);
+    } catch (e) {
+      if (signal.aborted) throw e;
+      if (e instanceof SandboxGoneError || isE2BNotFound(e)) return;
+      deps.log.warn("device-e2b: could not close the network before pausing", {
+        sandboxId: id,
+        err: (e instanceof Error ? e.message : String(e)).slice(0, 300),
+      });
+    }
+  };
+
+  /**
    * Pauses with the file system only (`memory: false`, the SDK's `mode: "filesystem"`): every
    * process ends, the files stay. Already paused (409) is success; missing (E2B's 404) too when
    * `missingOk`.
    */
-  const pause = async (id: string, signal: AbortSignal, missingOk: boolean) => {
+  const pause = async (id: string, signal: AbortSignal, missingOk: boolean, close = true) => {
     checkId(id);
+    // E2B cannot change the network of a paused sandbox, so it is closed first: a VM that
+    // resumes (by us or by E2B's own auto-resume) has no network until the rules of a call
+    // put one in force
+    if (close) await closeNetwork(id, signal);
     try {
       await api.json("POST", `/sandboxes/${enc(id)}/pause`, { body: { memory: false }, signal });
     } catch (e) {
@@ -1045,7 +1082,8 @@ export function createE2BSandbox(
       sandboxId: id,
     });
     const signal = AbortSignal.timeout(120_000);
-    await pause(id, signal, false);
+    // the reboot keeps the network the VM has: the caller's rules are in force and stay so
+    await pause(id, signal, false, false);
     await api.json("POST", `/v2/sandboxes/${enc(id)}/connect`, {
       body: { timeout: cfg.timeoutSeconds, memory: false },
       signal,
@@ -1118,6 +1156,14 @@ export function createE2BSandbox(
   const policyOf = (rules: OperationRules): NetworkPolicy => {
     if (rules.publicNetwork === "open") return { kind: "open-public" };
     const hosts = rules.publicNetwork.allowlist;
+    // the one choke point: only names reach E2B's allowOut, never an IP or a CIDR (a host that
+    // `allowOut` takes as an address would open a destination the deny list is meant to close)
+    for (const host of hosts) {
+      const problems = validateAllowHost(host);
+      if (problems.length > 0) {
+        throw new Error(`invalid allowlist host ${JSON.stringify(host)}: ${problems.join("; ")}`);
+      }
+    }
     if (!cfg.domainAllowlist && hosts.length > 0) {
       deps.log.warn(
         "device-e2b: domain allowlists are disabled for this deployment (domainAllowlist is false); network allowlist degraded to none",
@@ -1181,11 +1227,95 @@ export function createE2BSandbox(
     try {
       await updateNetwork(api, id, updateNetworkOf(policy), signal);
     } catch (e) {
-      if (isE2BNotFound(e))
-        throw new SandboxGoneError(`sandbox ${id} no longer exists`, { cause: e });
-      throw e;
+      if (!isE2BNotFound(e)) throw e;
+      // E2B answers 404 for a sandbox that is not running as well as for a missing one: ask which
+      // (a missing one throws SandboxGoneError here; one that exists is an ordinary, retryable
+      // error: it was paused meanwhile, and nothing was applied)
+      await sandboxInfo(id, signal);
+      throw new Error(
+        `device-e2b: E2B refused the network update of sandbox ${id} (answered 404 although it exists, most likely paused meanwhile); nothing was applied, retry`,
+        { cause: e },
+      );
     }
     deps.log.info("device-e2b: sandbox network updated", { sandboxId: id, network: policy.kind });
+    // A narrower network does not necessarily cut what is connected: E2B documents nothing about
+    // established connections. So before the call returns, everything that runs in the VM
+    // beyond the call itself (background commands, device service processes) is killed: after a
+    // narrowing nothing keeps a connection to a destination that is no longer allowed.
+    if (narrows(applied, policy)) await killRunningWork(id, signal);
+  };
+
+  /**
+   * Whether `policy` reaches less than the network a VM applied (pure, conservative): an unknown
+   * applied network, an open one replaced by an allowlist or none, an allowlist replaced by none or
+   * by one that lacks one of its hosts (a host the new list covers by a wildcard counts as kept).
+   */
+  const narrows = (applied: AppliedNetwork | null, policy: NetworkPolicy): boolean => {
+    if (applied === null) return true;
+    if (applied.mode === "none") return false;
+    if (policy.kind === "open-public") return false;
+    if (applied.mode === "open-public") return true;
+    if (policy.kind === "none") return true;
+    const covered = (h: string) =>
+      policy.hosts.some((p) =>
+        p === h ? true : p.startsWith("*.") && !h.startsWith("*.") && h.endsWith(p.slice(1)),
+      );
+    return applied.allowHosts.some((h) => !covered(h));
+  };
+
+  /**
+   * Kills what runs in the VM besides a call's own command: the background commands (every tag
+   * with a supervisor record) and the device service processes (the service user's). A survivor
+   * ends with a reboot of the VM, the last resort every kill has here.
+   */
+  const killRunningWork = async (id: string, signal: AbortSignal) => {
+    const t = await targetIfRunning(id, signal);
+    if (t === undefined) return;
+    const listed = await fileOp(
+      t,
+      {
+        user: SANDBOX_USER,
+        args: ["-c", `ls -1 ${bgDir} 2>/dev/null | sed -n 's/[.]pid$//p'`, "capybara-list-bg"],
+        maxOutputBytes: 1024 * 1024,
+      },
+      signal,
+    );
+    const tags = listed.stdout
+      .toString("utf8")
+      .split("\n")
+      .filter((x) => SANDBOX_TAG_RE.test(x));
+    for (let i = 0; i < tags.length; i += 50) {
+      const r = await fileOp(
+        t,
+        {
+          user: SANDBOX_USER,
+          args: ["-c", killScript, "capybara-kill", ...tags.slice(i, i + 50)],
+          maxOutputBytes: 64 * 1024,
+        },
+        signal,
+      );
+      if (r.exitCode !== 0) {
+        signal.throwIfAborted();
+        await reboot(id);
+        return;
+      }
+    }
+    // the services run as their own user: root ends every process of it (the kernel's next
+    // ensure starts them again, reviewed)
+    const svc = await fileOp(
+      t,
+      {
+        user: ROOT_USER,
+        args: [
+          "-c",
+          `pkill -KILL -u ${SERVICE_USER} 2>/dev/null; exit 0`,
+          "capybara-kill-services",
+        ],
+        maxOutputBytes: STDERR_ROOM,
+      },
+      signal,
+    );
+    if (svc.exitCode !== 0) throw new Error(`cannot stop the device services: ${stderrOf(svc)}`);
   };
 
   // ---------- operations (permission profiles) ----------
@@ -1233,11 +1363,14 @@ export function createE2BSandbox(
    * network layer, so the command only fails; this names the reason (never an ask: nothing is
    * reported in `network`, and no host can be allowed).
    */
-  const privateHint = (command: string): string | undefined => {
-    for (const m of command.matchAll(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g)) {
+  const privateHint = (text: string): string | undefined => {
+    const literals = text.match(
+      /\b(?:\d{1,3}\.){3}\d{1,3}\b|\[?\b(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\b\]?/g,
+    );
+    for (const m of literals ?? []) {
       try {
-        const cls = classifyAddress(m[0]);
-        if (cls === "private" || cls === "cgnat") return PRIVATE_ADDRESS_REFUSAL;
+        const cls = classifyAddress(m.replace(/^\[|\]$/g, ""));
+        if (cls === "private" || cls === "cgnat" || cls === "ula") return PRIVATE_ADDRESS_REFUSAL;
       } catch {
         // not an address
       }
@@ -1261,7 +1394,7 @@ export function createE2BSandbox(
     const env = commandEnv(ctl, req.env);
     const t = await attach(h.id, signal, Math.ceil(req.timeoutMs / 1000) + TIMEOUT_MARGIN_SECONDS);
     await applyRules(h.id, req.rules, signal);
-    const wrapper = execArgs(ctl, req.command, req.timeoutMs, systemPath);
+    const wrapper = execArgs(ctl, req.command, req.timeoutMs, systemPath, bgDir);
     const r = await run(t, {
       user: SANDBOX_USER,
       cmd: "/bin/sh",
@@ -1310,9 +1443,8 @@ export function createE2BSandbox(
     run(t, {
       user: SANDBOX_USER,
       cmd: "/usr/bin/python3",
-      args: ["-I", "-c", BACKGROUND_SCRIPT, op],
+      args: ["-I", "-c", bgScript, op, JSON.stringify(request)],
       envdPath: true,
-      stdin: Buffer.from(`${JSON.stringify(request)}\n`),
       cwd: o.cwd ?? "/",
       ...(o.env && { env: o.env }),
       maxOutputBytes: 1024 * 1024,
@@ -1334,58 +1466,53 @@ export function createE2BSandbox(
     const req = parseExecRequest(given);
     checkRules(req.rules, true);
     const t = await attach(h.id, signal, Math.ceil(req.timeoutMs / 1000) + TIMEOUT_MARGIN_SECONDS);
-    const status = await backgroundOp(t, "status", { tag: req.tag }, signal);
-    if (status.exitCode === 0) {
-      const answer = parseStatusAnswer(status.stdout.toString("utf8"));
-      if (answer.state !== "none" || answer.ran) {
-        return { startedAt: (await startedAtOf(t, req.tag, signal)) ?? new Date().toISOString() };
-      }
-    }
     await applyRules(h.id, req.rules, signal);
     const ctl = execControlPath(req.tag);
-    const r = await backgroundOp(
-      t,
-      "launch",
-      {
-        tag: req.tag,
-        argv: [
-          "/bin/sh",
-          "-c",
-          SETSID_LAUNCH,
-          "capybara-launch",
-          systemPath,
-          ...execArgs(ctl, req.command, req.timeoutMs, systemPath),
-        ],
-        maxOut: req.maxOutputBytes,
-      },
-      signal,
-      { env: commandEnv(ctl, req.env), cwd: req.cwd ?? "/workspace" },
-    );
+    const launch = () =>
+      backgroundOp(
+        t,
+        "launch",
+        {
+          tag: req.tag,
+          argv: [
+            "/bin/sh",
+            "-c",
+            SETSID_LAUNCH,
+            "capybara-launch",
+            systemPath,
+            ...execArgs(ctl, req.command, req.timeoutMs, systemPath, bgDir),
+          ],
+          maxOut: req.maxOutputBytes,
+        },
+        signal,
+        { env: commandEnv(ctl, req.env), cwd: req.cwd ?? "/workspace" },
+      );
+    let r = await launch();
+    if (r.exitCode !== 0 && !r.aborted) {
+      // a template of your own without the records directory: made here as root, once
+      await fileOp(
+        t,
+        {
+          user: ROOT_USER,
+          args: [
+            "-c",
+            `mkdir -p "$1" && chown ${SANDBOX_USER}:${SANDBOX_USER} "$1" && chmod 0700 "$1"`,
+            "capybara-records-dir",
+            bgDir,
+          ],
+          maxOutputBytes: STDERR_ROOM,
+        },
+        signal,
+      );
+      r = await launch();
+    }
     if (r.aborted) throw abortReason(signal);
     if (r.exitCode !== 0) {
       throw new Error(`device-e2b: starting the background command failed: ${stderrOf(r)}`);
     }
-    return { startedAt: new Date().toISOString() };
-  };
-
-  /** The modification time of a tag's spool or exit record (when it started), if there is one. */
-  const startedAtOf = async (t: EnvdTarget, tag: string, signal: AbortSignal) => {
-    const r = await fileOp(
-      t,
-      {
-        user: SANDBOX_USER,
-        args: [
-          "-c",
-          `stat -c %Y ${BACKGROUND_DIR}/"$1".pid 2>/dev/null || true`,
-          "capybara-started",
-          tag,
-        ],
-        maxOutputBytes: 1024,
-      },
-      signal,
-    );
-    const secs = Number.parseInt(r.stdout.toString("utf8").trim(), 10);
-    return Number.isSafeInteger(secs) ? new Date(secs * 1000).toISOString() : undefined;
+    // the launch is once per tag (an exclusive marker), whoever starts it and however often: a
+    // repeated start answers the first start's time and starts nothing
+    return { startedAt: parseLaunchAnswer(r.stdout.toString("utf8")).startedAt };
   };
 
   const statusOf = async (h: SandboxHandle, tag: string, signal: AbortSignal) => {
@@ -1432,6 +1559,8 @@ export function createE2BSandbox(
     }
     if (r.aborted) throw abortReason(signal);
     if (r.exitCode !== 0) throw new Error(`cannot read the output of ${args.tag}: ${stderrOf(r)}`);
+    // the window is the command's output byte for byte: no refusal text is added to it (a
+    // foreground command that failed against a private address gets the text in its stderr)
     return parseTailAnswer(r.stdout.toString("utf8"));
   };
 
@@ -1455,7 +1584,7 @@ export function createE2BSandbox(
         t,
         {
           user: SANDBOX_USER,
-          args: ["-c", KILL_TAGS_SCRIPT, "capybara-kill", ...tags],
+          args: ["-c", killScript, "capybara-kill", ...tags],
           maxOutputBytes: 4096,
         },
         signal,
@@ -1775,7 +1904,7 @@ export function createE2BSandbox(
       if (!r.data?.sandboxID) throw new Error("E2B create sandbox returned no sandboxID");
       checkId(r.data.sandboxID);
       // the file system lives on as a paused sandbox until an instance connects it
-      await pause(r.data.sandboxID, signal, false);
+      await pause(r.data.sandboxID, signal, false, false);
       return { id: r.data.sandboxID };
     },
 
@@ -1925,10 +2054,13 @@ export function createE2BSandbox(
       return opened.stream;
     },
 
-    async readFile(h, { path, maxBytes }, signal) {
+    async readFile(h, { path, maxBytes, rules }, signal) {
       signal.throwIfAborted();
       checkPath(path);
+      checkRules(rules);
       const t = await attach(h.id, signal);
+      // a file call carries the rules of its conversation like a command: put in force first
+      await applyRules(h.id, rules, signal);
       const want = maxBytes + 1;
       const r = await fileOp(
         t,
@@ -1950,7 +2082,9 @@ export function createE2BSandbox(
       signal.throwIfAborted();
       checkPath(path);
       checkWriteRoots(path, rules);
+      checkRules(rules);
       const t = await attach(h.id, signal);
+      await applyRules(h.id, rules, signal);
       // envd 上传以 root 打开目标（跟随符号链接）：只传到 root 专用的中转目录，再在沙箱里搬
       const staging = `${UPLOAD_DIR}/${randomUUID()}`;
       await envdUpload(t, staging, ROOT_USER, data, signal);
@@ -1973,10 +2107,12 @@ export function createE2BSandbox(
       if (r.exitCode !== 0) throw new Error(`cannot write ${path}: ${stderrOf(r)}`);
     },
 
-    async stat(h, { path }, signal) {
+    async stat(h, { path, rules }, signal) {
       signal.throwIfAborted();
       checkPath(path);
+      checkRules(rules);
       const t = await attach(h.id, signal);
+      await applyRules(h.id, rules, signal);
       const r = await fileOp(
         t,
         {
