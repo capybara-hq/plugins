@@ -102,7 +102,7 @@ const REFUSALS: readonly string[] = [
 ];
 
 /** The id of a queued question as shown in a command: kept to a plain token. */
-const PROMPT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const PROMPT_ID = /^[0-9a-f]{8}$/;
 
 export function refusalOf(e: unknown): Blocked | null {
   if (typeof e !== "object" || e === null) return null;

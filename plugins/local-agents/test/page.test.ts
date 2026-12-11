@@ -259,14 +259,16 @@ describe("devices", () => {
     });
 
     it("a queued question shows the dialog step with the command that answers it", async () => {
-      const step = await stepWith({ reason: "not-now", prompt: "p-12_ab" });
+      const step = await stepWith({ reason: "not-now", prompt: "0a1b2c3d" });
       expect(step?.text.en).toContain("in the dialog");
-      expect(step?.command).toBe("capybara-device prompts allow p-12_ab");
+      expect(step?.command).toBe("capybara-device prompts allow 0a1b2c3d");
     });
 
     it("keeps no question id that is not a plain token", async () => {
-      const step = await stepWith({ reason: "not-now", prompt: "x; rm -rf ~" });
-      expect(step?.command).toBeUndefined();
+      for (const prompt of ["x; rm -rf ~", "abc_DEF", "0A1B2C3D"]) {
+        const step = await stepWith({ reason: "not-now", prompt });
+        expect(step?.command, prompt).toBeUndefined();
+      }
     });
 
     it("timeout, declined and the other reasons show the dialog step", async () => {
