@@ -32,6 +32,7 @@ import type { BackgroundReadOutputResult } from "@capybara-hq/plugin-sdk/device-
 import { createInstanceBindings } from "./bindings.js";
 import {
   EXEC_DEADLINE_MARGIN_MS,
+  HOST_SERVICE_ENSURE_DEADLINE_MS,
   machineCall,
   OP_DEADLINE_MS,
   SERVICE_OP_DEADLINE_MS,
@@ -618,7 +619,11 @@ export function createDeviceLocalProvider(
           ctx.dialIn,
           l.id,
           body,
-          { deadlineMs: SERVICE_OP_DEADLINE_MS, signal },
+          // a host start may wait for the owner's dialog on the machine
+          {
+            deadlineMs: "host" in body ? HOST_SERVICE_ENSURE_DEADLINE_MS : SERVICE_OP_DEADLINE_MS,
+            signal,
+          },
           statusOf,
         );
       };
