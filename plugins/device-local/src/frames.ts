@@ -175,6 +175,13 @@ export function failureOf(
 export const SERVICE_OP_DEADLINE_MS = 60_000;
 
 /**
+ * How long the machine may take for a host service start (`service.ensure` with `host: true`):
+ * it may wait up to 90 s for its owner's answer in the consent dialog before it starts the program
+ * or answers `consent_needed`.
+ */
+export const HOST_SERVICE_ENSURE_DEADLINE_MS = 100_000;
+
+/**
  * The service op bodies sent beside the protocol 7 operations (capybara-device's `service.*` ops):
  * file and request bodies travel as standard base64.
  */

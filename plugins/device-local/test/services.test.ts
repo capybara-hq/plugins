@@ -11,8 +11,10 @@ import { describe, expect, it } from "vitest";
 import {
   type Connection,
   createDeviceLocalProvider,
+  HOST_SERVICE_ENSURE_DEADLINE_MS,
   HostConsentMissingError,
   type LocalDeviceHandle,
+  SERVICE_OP_DEADLINE_MS,
 } from "../src/index.js";
 import {
   consentOf,
@@ -506,6 +508,39 @@ describe("device-local services", () => {
     ]);
   });
 
+  it("a host start waits long enough for the owner's dialog; every other service op keeps the short deadline", async () => {
+    expect(HOST_SERVICE_ENSURE_DEADLINE_MS).toBeGreaterThanOrEqual(100_000);
+    const { dial, provider, connections } = setup();
+    helloWith(connections, ["networkReport", "projects", "hostServices"]);
+    const deadlines = () =>
+      dial.sent.map((r) => [(r.body as Body).op, (r.body as Body).host === true, r.timeoutMs]);
+    await provider.ensureService?.(HANDLE, { ...SPEC, host: true }, signal());
+    // both the digest-first send and the retry with files are host starts
+    expect(deadlines()).toEqual([
+      ["service.ensure", true, HOST_SERVICE_ENSURE_DEADLINE_MS],
+      ["service.ensure", true, HOST_SERVICE_ENSURE_DEADLINE_MS],
+    ]);
+    dial.sent.length = 0;
+    await provider.ensureService?.(HANDLE, { ...SPEC, name: "tx.other" }, signal());
+    await provider.ensureService?.(HANDLE, { ...SPEC, host: true }, signal(), { ifRunning: true });
+    await provider.serviceStatus?.(HANDLE, SPEC.name, signal());
+    await provider.stopService?.(HANDLE, SPEC.name, signal());
+    expect(dial.sent.length).toBeGreaterThan(3);
+    for (const [op, host, timeoutMs] of deadlines()) {
+      expect(host, String(op)).toBe(false);
+      expect(timeoutMs, String(op)).toBeLessThanOrEqual(SERVICE_OP_DEADLINE_MS);
+    }
+    expect(
+      deadlines()
+        .filter(([op]) => op === "service.ensure")
+        .map(([, , t]) => t),
+    ).toEqual(
+      deadlines()
+        .filter(([op]) => op === "service.ensure")
+        .map(() => SERVICE_OP_DEADLINE_MS),
+    );
+  });
+
   it("starts a host service on a stored connection that announced hostServices", async () => {
     const { m, provider, store, connections } = setup();
     helloWith(connections, ["networkReport", "projects", "hostServices"]);
@@ -622,6 +657,13 @@ describe("device-local services", () => {
       texts.add(e.message);
     }
     expect(texts.size).toBe(reasons.length);
+  });
+
+  it("consent_needed with reason rate_limited keeps it in details", async () => {
+    const e = await consentRefusal({ reason: "rate_limited" });
+    expect(e).toBeInstanceOf(HostConsentMissingError);
+    expect(e.details).toEqual({ reason: "rate_limited" });
+    expect(e.message).toContain("retry in a few minutes");
   });
 
   it("consent_needed with an unknown reason is an invalid answer", async () => {

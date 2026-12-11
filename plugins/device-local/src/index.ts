@@ -14,6 +14,7 @@ export { createInstanceBindings, InstanceBindingError, nextGeneration } from "./
 export {
   capped,
   failureOf,
+  HOST_SERVICE_ENSURE_DEADLINE_MS,
   type HostConsentDetails,
   HostConsentMissingError,
   type HostConsentReason,
@@ -21,6 +22,7 @@ export {
   machineCall,
   ON_MACHINE_PREFIX,
   POLICY_REFUSAL_PREFIX,
+  SERVICE_OP_DEADLINE_MS,
 } from "./frames.js";
 export { createDialInHandler, decideHello, type HelloRefusal } from "./hello.js";
 export { pgRows } from "./pg-rows.js";
