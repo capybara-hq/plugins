@@ -5,9 +5,10 @@ import {
   type UiOrgActionArgs,
   type UiOrgQueryArgs,
 } from "@capybara-hq/plugin-sdk";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentDetection, AgentKind, UsageReport } from "../daemon/protocol.js";
-import { createPage, registerPage } from "../src/page.js";
+import { CALL_BUDGET_MS, START_BUDGET_MS } from "../src/device-link.js";
+import { createPage, registerPage, START_WAIT_MS } from "../src/page.js";
 import type { DevicesResult, UsageResult } from "../src/page-types.js";
 import {
   BOX,
@@ -34,9 +35,11 @@ beforeEach(() => {
   store.clock = () => now;
   c = fakeCtx();
   waitMs = undefined;
+  startWaitMs = undefined;
 });
 
 let waitMs: number | undefined;
+let startWaitMs: number | undefined;
 const page = () =>
   createPage({
     store,
@@ -45,6 +48,7 @@ const page = () =>
     log: c.log,
     now: () => new Date(now),
     ...(waitMs !== undefined && { backgroundWaitMs: waitMs }),
+    ...(startWaitMs !== undefined && { startWaitMs }),
   });
 
 const base = (accountId = ME) => ({
@@ -337,6 +341,83 @@ describe("add", () => {
     expect(await add("claude")).toEqual({ invalidate: ["devices", "usage"] });
     expect(c.ensured.length).toBe(1);
     expect((await devices()).devices[0]?.step).toBeUndefined();
+  });
+
+  describe("a start that waits for the owner's dialog", () => {
+    let release: () => void = () => undefined;
+    const hold = () =>
+      c.holdEnsure(
+        new Promise<void>((r) => {
+          release = r;
+        }),
+      );
+    beforeEach(() => {
+      startWaitMs = 20;
+      hold();
+    });
+
+    it("answers within the short wait while the ensure is still pending", async () => {
+      const r = await add("claude");
+      expect(toastText(r)?.en).toBe("Starting; confirm on this computer.");
+      expect(toastText(r)?.zh).not.toContain("agent");
+      expect((r as { invalidate?: string[] }).invalidate).toEqual(["devices", "usage"]);
+      // added as pending, and the page reads again while the start is in flight
+      expect((await store.addedAgents(OWNER)).map((x) => x.kind)).toEqual(["claude"]);
+      expect((await devices()).refreshing).toBe(true);
+      release();
+      await vi.waitFor(async () =>
+        expect(await store.claimedWithin(OWNER, [MAC], "starting", 120_000)).toEqual([]),
+      );
+    });
+
+    it("saves a later refusal as blocked and stops polling", async () => {
+      await add("claude");
+      c.failEnsure(new DeviceAccessError("host_consent_missing", "denied"));
+      release();
+      await vi.waitFor(async () =>
+        expect((await store.deviceStates(OWNER, [MAC]))[0]?.blocked?.code).toBe(
+          "host_consent_missing",
+        ),
+      );
+      await vi.waitFor(async () =>
+        expect(await store.claimedWithin(OWNER, [MAC], "starting", 120_000)).toEqual([]),
+      );
+    });
+
+    it("clears a stored block when the start later succeeds", async () => {
+      await store.saveBlocked(OWNER, MAC, { code: "host_consent_missing", message: "old" });
+      await add("claude");
+      release();
+      await vi.waitFor(async () =>
+        expect((await store.deviceStates(OWNER, [MAC]))[0]?.blocked).toBeNull(),
+      );
+    });
+
+    it("never uses the person handle after the action returned", async () => {
+      daemon([detection("claude")]);
+      await add("claude");
+      const calls = () => c.ensured.length + c.requests.length;
+      const before = calls();
+      expect(c.ensured[0]?.person).toBeDefined();
+      release();
+      await vi.waitFor(async () =>
+        expect(await store.claimedWithin(OWNER, [MAC], "starting", 120_000)).toEqual([]),
+      );
+      expect(calls()).toBe(before);
+    });
+
+    it("answers a refresh button the same way", async () => {
+      const r = await act("refreshUsage", { deviceId: MAC });
+      expect(toastText(r)?.en).toBe("Starting; confirm on this computer.");
+      release();
+    });
+  });
+
+  it("budgets: the short wait is below the page action limit, starts get the dialog's time", () => {
+    expect(START_WAIT_MS).toBeLessThan(5_000);
+    expect(START_BUDGET_MS).toBeGreaterThanOrEqual(110_000);
+    expect(START_BUDGET_MS).toBeLessThan(120_000);
+    expect(CALL_BUDGET_MS).toBeLessThan(60_000);
   });
 
   it("answers a device that cannot be reached with a retry hint, not a pending add", async () => {

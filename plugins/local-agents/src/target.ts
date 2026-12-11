@@ -13,7 +13,7 @@
 // The conversation's state has one writer, the daemon: the plugin writes a failed turn (and the
 // state `idle`) only when the call never reached the daemon (no such agent or conversation, the
 // device offline or refused) or the daemon refused it without reporting it. Every call keeps
-// within CALL_BUDGET_MS and stops at the kernel's abort; a call that runs out of time throws, and
+// within its budget (START_BUDGET_MS when it may start the service, CALL_BUDGET_MS otherwise) and stops at the kernel's abort; a call that runs out of time throws, and
 // the kernel retries it (every daemon call is idempotent: by message id, by request, by
 // conversation).
 
@@ -37,6 +37,7 @@ import {
   daemonRequest,
   refusalOf,
   SHORT_TIMEOUT_MS,
+  START_BUDGET_MS,
 } from "./device-link.js";
 import { createRefresher } from "./refresh.js";
 import type {
@@ -90,8 +91,8 @@ interface Budget {
   left(): number;
 }
 
-const budgetOf = (a: { signal: AbortSignal }): Budget => {
-  const end = Date.now() + CALL_BUDGET_MS;
+const budgetOf = (a: { signal: AbortSignal }, ms = CALL_BUDGET_MS): Budget => {
+  const end = Date.now() + ms;
   return { signal: a.signal, left: () => Math.max(1, end - Date.now()) };
 };
 
@@ -373,7 +374,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     },
 
     async start(a) {
-      const b = budgetOf(a);
+      const b = budgetOf(a, START_BUDGET_MS);
       if (!isKind(a.targetKey)) return failTurn(a, `There is no local agent ${a.targetKey}.`);
       if (a.deviceId === null) return failTurn(a, "The conversation has no device.");
       const owner = { orgId: a.orgId, accountId: a.accountId };
@@ -412,7 +413,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     },
 
     async send(a) {
-      const b = budgetOf(a);
+      const b = budgetOf(a, START_BUDGET_MS);
       const row = await ownRow(a);
       if (row === undefined)
         return failTurn(a, "This conversation is not known to the local agents plugin.");
@@ -445,7 +446,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
      * agent still waits there); one that refuses the service leaves a notice.
      */
     async answer(a) {
-      const b = budgetOf(a);
+      const b = budgetOf(a, START_BUDGET_MS);
       const row = await ownRow(a);
       if (row === undefined) return;
       const blocked = await reach(a, row.deviceId, b);
@@ -515,7 +516,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
      * row is gone, and the daemon's delete of an unknown session is ok.
      */
     async deleted(a) {
-      const b = budgetOf(a);
+      const b = budgetOf(a, START_BUDGET_MS);
       const row = await store.conversation(a.orgId, a.conversationId);
       const owed =
         row !== undefined

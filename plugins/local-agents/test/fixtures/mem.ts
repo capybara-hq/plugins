@@ -91,6 +91,12 @@ export class MemStore implements Store {
     this.claims.set(k, this.clock());
     return true;
   }
+  async claimedWithin(o: Owner, deviceIds: string[], what: string, withinMs: number) {
+    return deviceIds.filter((id) => {
+      const at = this.claims.get(`${this.key(o, id)}/${what}`);
+      return at !== undefined && at > this.clock() - withinMs;
+    });
+  }
   async releaseClaim(o: Owner, deviceId: string, what: string) {
     this.claims.delete(`${this.key(o, deviceId)}/${what}`);
   }

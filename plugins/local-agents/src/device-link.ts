@@ -10,11 +10,20 @@ import type { Blocked } from "./store.js";
 export const SHORT_TIMEOUT_MS = 15_000;
 
 /**
- * The longest a conversation target call of the plugin takes, every device call included: below
- * the kernel's call budget (`tools.timeoutMs`, 60 s by default), so the plugin's own call ends
- * (and the kernel's retry starts) before the kernel abandons it.
+ * The longest a conversation target call takes when it only makes requests to a running service
+ * (a stop, a delete): below the kernel's call budget (`tools.timeoutMs`, 60 s by default), so the
+ * plugin's own call ends (and the kernel's retry starts) before the kernel abandons it.
  */
 export const CALL_BUDGET_MS = 45_000;
+
+/**
+ * The longest a conversation target call takes when it may start the host service
+ * (`ensureHostService`): the start waits up to 90 s for the owner's consent dialog on the machine,
+ * the kernel allows a person scope 120 s and the placement lock 150 s, so the budget covers the
+ * dialog plus the request that follows, and stays below the person scope's 120 s. The kernel's
+ * call budget for these calls is raised to match.
+ */
+export const START_BUDGET_MS = 110_000;
 
 /**
  * Waits for `p` at most `ms` (and never past `signal`): its value, or undefined once the wait is

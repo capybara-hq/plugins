@@ -36,7 +36,8 @@ const LOW_PERCENT = 10;
 const BAR_CELLS = 10;
 /** A background probe's answer is read again after this long, at most this many times. */
 const POLL_MS = 5000;
-const POLL_MAX = 3;
+// a start waits for the owner's dialog on the machine for up to 90 s: poll for two minutes
+const POLL_MAX = 24;
 
 const STATUS: Record<AgentView["status"], { label: Copy; tone: "accent" | "warn" | "default" }> = {
   ready: { label: COPY.ready, tone: "accent" },
@@ -371,11 +372,11 @@ export function AgentsPage() {
     return () => clearTimeout(timer);
   }, [measuring, polls, devices.refetch, usage.refetch]);
 
-  /** Runs an action; a result without `invalidate` is a refusal whose toast is the fix. */
+  /** Runs an action: a toast is the message to show (a refusal has no `invalidate`). */
   const run: RowProps["run"] = async (id, payload) => {
     try {
       const out = await action(id, { payload });
-      return out.invalidate === undefined ? (out.toast ?? t(COPY.actionFailed)) : null;
+      return out.toast ?? (out.invalidate === undefined ? t(COPY.actionFailed) : null);
     } catch {
       return t(COPY.actionFailed);
     }
