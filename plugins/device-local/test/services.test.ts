@@ -395,6 +395,19 @@ describe("device-local services", () => {
     }
   });
 
+  it("caps a machine's long message in service-op errors", async () => {
+    const { dial, provider } = setup();
+    const long = "x".repeat(10_000);
+    for (const kind of ["unsupported", "denied", "invalid", "error"]) {
+      dial.state.answer = () => ({ ok: false, error: { kind, message: long } });
+      const e = (await rejection(
+        provider.serviceStatus?.(HANDLE, "tx.echo", signal()) as Promise<unknown>,
+      )) as Error;
+      expect(e.message.length, kind).toBeLessThan(2300);
+      expect(e.message).toContain("… (cut)");
+    }
+  });
+
   it("after update, an ensure sends the stored network, so the machine restarts a running service", async () => {
     const { m, provider, store } = setup({ bound: false });
     // the handle's generation, committed by its create with the create's limits and fence token

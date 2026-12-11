@@ -207,6 +207,15 @@ export class ServiceOpRefusedError extends ToolError {
 /** How a capybara-device from before service ids refuses one ("Invalid device service name"). */
 export const OLD_SERVICE_NAME_REFUSAL = /Invalid device service name\b/;
 
+/** The most characters of a machine's own message a service-op error passes on. */
+export const MACHINE_MESSAGE_MAX_CHARS = 2048;
+
+/** A machine's message cut to {@link MACHINE_MESSAGE_MAX_CHARS}, marked when cut. */
+const capped = (message: string): string =>
+  message.length > MACHINE_MESSAGE_MAX_CHARS
+    ? `${message.slice(0, MACHINE_MESSAGE_MAX_CHARS)}… (cut)`
+    : message;
+
 /** A queued prompt id as capybara-device names one. */
 const PROMPT_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -303,7 +312,7 @@ function serviceFailure(
   error: { kind?: unknown; message?: unknown; key?: unknown; reason?: unknown; prompt?: unknown },
   op: string,
 ): Error {
-  const message = typeof error.message === "string" ? error.message : "no message";
+  const message = typeof error.message === "string" ? capped(error.message) : "no message";
   switch (error.kind) {
     case "consent_needed":
       return consentFailure(error, op);
