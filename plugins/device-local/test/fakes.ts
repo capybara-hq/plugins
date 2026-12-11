@@ -159,9 +159,9 @@ export const LIMITS: SandboxLimits = {
 };
 
 export const ROOTS = {
-  workspace: "/home/me/capybara-device/dev-1/workspace",
-  skills: "/home/me/capybara-device/dev-1/skills",
-  tmp: "/home/me/capybara-device/dev-1/tmp",
+  workspace: "/home/me/.capybara/workspace/dev-1",
+  skills: "/home/me/.capybara/devices/dev-1/skills",
+  tmp: "/home/me/.capybara/devices/dev-1/tmp",
 };
 
 export const SUPPORT: SandboxPermissionSupport = {
