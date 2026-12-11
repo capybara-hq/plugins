@@ -871,7 +871,7 @@
     },
     {
       "name": "google",
-      "version": "0.1.0-rc.8",
+      "version": "0.1.0-rc.9",
       "summary": {
         "en": "Enable Google sign-in and let agents access Gmail, Drive, Calendar, Docs, Sheets, Slides, and BigQuery.",
         "zh": "支持 Google 账号登录，并让智能体访问 Gmail、云盘、日历与文档等服务。"
@@ -910,8 +910,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-google",
-          "version": "0.1.0-rc.8",
-          "integrity": "sha512-eqL3qlycIpb90q1dQYkIE50S152/R7ANvmXsJvOY6WBBkiOPXAowt4lPV4RY3PxxanL+1bUfPV1OGHky5XT3iw=="
+          "version": "0.1.0-rc.9",
+          "integrity": "sha512-JSD5ItPLi94uqiJqIUL6c2IcSR8Lf+iZ5emOmdkh0h+Cfp67j+46D7PPCdMhmd6Zu4zdeRe9ol84HQIVSV+GHA=="
         }
       }
     },
