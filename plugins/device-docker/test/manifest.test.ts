@@ -58,7 +58,7 @@ describe("device-docker manifest", () => {
       zh: expect.any(String),
       en: expect.any(String),
     });
-    expect(plugin.sdk).toBe("^0.1.0-rc.102");
+    expect(plugin.sdk).toBe("^0.1.0-rc.116");
   });
 
   it("declares networkAllowlist and ships the device-connection and admin guides in both languages", () => {
