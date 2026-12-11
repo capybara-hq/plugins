@@ -1,7 +1,7 @@
 # Capybara sandbox egress proxy image (deployment config egressProxyImage, default tag
 # capybara-sandbox-egress:latest). Env: MODE allowlist (the default) | open-public, ALLOW_HOSTS
 # (allowlist), PORT (3128), SOCKS_PORT (1080), DENIED_CIDRS, CONTROL_SOCKET (/run/egress/control.sock,
-# on a tmpfs), TAGS_DIR (/config/tags, on the instance's config volume). The device provider applies
+# on a tmpfs), TAGS_DIR (/config/tags, on the instance's config volume), EXIT_DIR (/bg, the device's background records volume, read only). The device provider applies
 # the rules of every call through the control socket; the proxy starts closed (no public host, no
 # private host) and keeps only the records of the commands that ran on disk.
 #   docker build -t capybara-sandbox-egress:latest plugins/device-docker/egress-proxy
@@ -12,7 +12,7 @@ FROM node:24-alpine@sha256:44fce696f38ba8c987c4db89954051000bbd05ffd8d8659ba15ed
 COPY proxy.mjs /app/proxy.mjs
 # /config: the mount point of the instance's config volume, owned by node so a new named volume
 # inherits it; /run/egress: the mount point of the control socket's tmpfs.
-RUN mkdir -p /config /run/egress && chown node:node /config /run/egress && chmod 0700 /config /run/egress
+RUN mkdir -p /config /run/egress /bg && chown node:node /config /run/egress && chmod 0700 /config /run/egress
 USER node
 EXPOSE 3128 1080
 CMD ["node", "/app/proxy.mjs"]

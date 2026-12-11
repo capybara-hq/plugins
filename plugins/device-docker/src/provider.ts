@@ -44,6 +44,7 @@ import {
   listLimit,
 } from "./listing.js";
 import {
+  BACKGROUND_DIR,
   BACKGROUND_SCRIPT,
   execStatus,
   KILL_TAGS_SCRIPT,
@@ -221,6 +222,7 @@ const LABEL_FENCE = "dev.capybara.sandbox.fence";
 /** The egress proxy's config volume (its tag records) and control socket (on a tmpfs). */
 const EGRESS_CONFIG_DIR = "/config";
 const EGRESS_CONTROL_DIR = "/run/egress";
+const EGRESS_EXIT_DIR = "/bg";
 /** The egress proxy image's user (`node`, uid 1000): it owns the config volume and control socket. */
 const EGRESS_USER = "node";
 /** How long one control call may take (the proxy's own deadline is 30 s too). */
@@ -258,6 +260,13 @@ export function sandboxResourceNames(name: string) {
      * user, which Docker copies from the image onto the empty volume at its first mount.
      */
     svc: `${name}-services`,
+    /**
+     * The background commands' spools and exit records (src/operations.ts), mounted at
+     * `BACKGROUND_DIR`: owned by the sandbox user (Docker copies the image directory's owner onto
+     * the empty volume at its first mount) and kept with the file system, so a tag's record lives
+     * across suspend and resume.
+     */
+    bg: `${name}-bg`,
     /**
      * The state volume of the services before they ran as their own user (owned by the sandbox
      * user, so unusable now): removed at the next create and with the file system.
@@ -738,6 +747,7 @@ export function createDockerSandbox(
       removeWithRetry(`/volumes/${enc(n.workspace)}`, signal),
       removeWithRetry(`/volumes/${enc(n.skills)}`, signal),
       removeWithRetry(`/volumes/${enc(n.svc)}`, signal),
+      removeWithRetry(`/volumes/${enc(n.bg)}`, signal),
       removeWithRetry(`/volumes/${enc(n.legacySvc)}`, signal),
     ]);
   };
@@ -982,7 +992,12 @@ export function createDockerSandbox(
           Tmpfs: {
             [EGRESS_CONTROL_DIR]: "rw,noexec,nosuid,nodev,size=64k,uid=1000,gid=1000,mode=0700",
           },
-          Mounts: [{ Type: "volume", Source: n.egressConf, Target: EGRESS_CONFIG_DIR }],
+          Mounts: [
+            { Type: "volume", Source: n.egressConf, Target: EGRESS_CONFIG_DIR },
+            // the device's background records, read only: exit codes stay readable while the
+            // sandbox is stopped
+            { Type: "volume", Source: n.bg, Target: EGRESS_EXIT_DIR, ReadOnly: true },
+          ],
         },
         NetworkingConfig: { EndpointsConfig: { [cfg.network]: {}, [n.network]: {} } },
       },
@@ -1421,8 +1436,14 @@ export function createDockerSandbox(
     h: SandboxHandle,
     o: Omit<RunOpts, "signal" | "kill">,
     signal: AbortSignal,
+    rules?: OperationRules,
   ): Promise<RunResult> => {
-    const r = await autoStart(h, signal, () => run(h.id, { ...o, signal, incarnation: h }));
+    const r = await autoStart(h, signal, async () => {
+      // a file call carries the rules of its conversation like a command: they are put in force
+      // first (the open network refused under refuseOpenNetwork, a narrower network applied)
+      if (rules !== undefined) await applyRulesFor(h, rules, signal, undefined, true);
+      return run(h.id, { ...o, signal, incarnation: h });
+    });
     if (r.aborted) throw abortReason(signal);
     return r;
   };
@@ -1599,13 +1620,19 @@ export function createDockerSandbox(
     rules: OperationRules,
     signal: AbortSignal,
     tag?: string,
+    keepPrivate = false,
   ): Promise<{ created: boolean; startedAt: string }> => {
     checkRules(rules);
     const config = proxyConfig(rules);
     const reply = await egressControl(
       name,
       "apply",
-      { config, privateHosts: [...rules.privateHosts], ...(tag !== undefined && { tag }) },
+      {
+        config,
+        // a file call has no private hosts of its own to give: the instance's stay as they are
+        ...(!keepPrivate && { privateHosts: [...rules.privateHosts] }),
+        ...(tag !== undefined && { tag }),
+      },
       signal,
     );
     if (reply.digest !== egressAllowDigest({ ...config, hosts: config.hosts })) {
@@ -1617,6 +1644,23 @@ export function createDockerSandbox(
       created: reply.created !== false,
       startedAt: typeof reply.startedAt === "string" ? reply.startedAt : new Date().toISOString(),
     };
+  };
+
+  /**
+   * {@link applyRules} for a call on the instance a handle names: the handle's incarnation is
+   * checked first (a replacement under the same name answers `SandboxGoneError` before anything is
+   * sent to its egress proxy, §5.3), so a stale holder never changes the rules of a newer
+   * instance.
+   */
+  const applyRulesFor = async (
+    h: SandboxHandle,
+    rules: OperationRules,
+    signal: AbortSignal,
+    tag?: string,
+    keepPrivate = false,
+  ) => {
+    if (handleFence(h) !== undefined) await checkIncarnation(h, signal);
+    return applyRules(h.id, rules, signal, tag, keepPrivate);
   };
 
   async function resume(
@@ -1654,7 +1698,7 @@ export function createDockerSandbox(
       throw e;
     }
     // the restarted proxy is closed until it gets rules: never older ones than these
-    if (rules !== undefined) await applyRules(h.id, rules, signal);
+    if (rules !== undefined) await applyRulesFor(h, rules, signal);
     return "resumed";
   }
 
@@ -1679,10 +1723,20 @@ export function createDockerSandbox(
         { tag },
         AbortSignal.timeout(EGRESS_APPLY_TIMEOUT_MS),
       );
-      return { network: networkReport(reply), known: typeof reply.startedAt === "string" };
+      const exit = reply.exit as { code?: unknown } | null | undefined;
+      return {
+        network: networkReport(reply),
+        known: typeof reply.startedAt === "string",
+        exit:
+          exit !== null &&
+          exit !== undefined &&
+          (exit.code === null || Number.isSafeInteger(exit.code))
+            ? { code: exit.code as number | null }
+            : undefined,
+      };
     } catch {
       // the proxy cannot answer: nothing is reported, and the tag is taken to have run
-      return { network: undefined, known: true };
+      return { network: undefined, known: true, exit: undefined };
     }
   };
 
@@ -1702,7 +1756,7 @@ export function createDockerSandbox(
     const ctl = execControlPath(req.tag);
     const env = commandEnv(h, req.tag, req.env);
     const r = await autoStart(h, signal, async () => {
-      await applyRules(h.id, req.rules, signal, req.tag);
+      await applyRulesFor(h, req.rules, signal, req.tag);
       return run(h.id, {
         cmd: execArgv(ctl, req.command, req.timeoutMs),
         user: SANDBOX_USER,
@@ -1748,9 +1802,8 @@ export function createDockerSandbox(
     });
 
   /**
-   * Starts one command in the background: the rules and the tag go to the egress proxy, and, when
-   * the proxy had not registered the tag before, the supervisor is launched (a repeated start
-   * answers the first one's time and starts nothing).
+   * Starts one command in the background: the rules and the tag go to the egress proxy (which
+   * records when the tag first ran) and the supervisor is launched once per tag.
    */
   const startCommand = async (
     h: SandboxHandle,
@@ -1763,8 +1816,10 @@ export function createDockerSandbox(
     const ctl = execControlPath(req.tag);
     const env = commandEnv(h, req.tag, req.env);
     return autoStart(h, signal, async () => {
-      const registered = await applyRules(h.id, req.rules, signal, req.tag);
-      if (!registered.created) return { startedAt: registered.startedAt };
+      const registered = await applyRulesFor(h, req.rules, signal, req.tag);
+      // Launched whether or not the proxy had registered the tag before: the launch is once per
+      // tag by its own marker, so a repeated start answers the first start's time and starts
+      // nothing, and a start the first replica registered but died before launching is launched now.
       const r = await backgroundOp(
         h,
         "launch",
@@ -1801,8 +1856,22 @@ export function createDockerSandbox(
     signal.throwIfAborted();
     if (!SANDBOX_TAG_RE.test(tag)) throw new Error("invalid sandbox tag");
     const r = await ifRunning(() => backgroundOp(h, "status", { tag }, signal));
-    // a stopped instance runs nothing: whatever ran there has ended (its exit code went with it)
-    if (r === undefined) return { state: "exited", exitCode: null } as const;
+    // A stopped instance runs nothing: whatever ran there has ended. Whether the tag ever ran is
+    // the proxy's record on its volume, read by starting the proxy alone (nothing of the sandbox
+    // starts; the proxy begins closed and is left running, as a resume would find it).
+    if (r === undefined) {
+      await checkIncarnation(h, signal);
+      const fence = (await instanceFence(h.id, signal, false)) ?? 0;
+      if (!(await ensureEgressRunning(h.id, signal, fence))) {
+        // only a recreate gives this instance its network back: its records cannot be read
+        return { state: "exited", exitCode: null } as const;
+      }
+      const { known, exit } = await reportOf(h, tag);
+      if (exit !== undefined) return { state: "exited", exitCode: exit.code } as const;
+      return known
+        ? ({ state: "exited", exitCode: null } as const)
+        : ({ state: "unknown" } as const);
+    }
     if (r.aborted) throw abortReason(signal);
     if (r.exitCode !== 0) throw new Error(`cannot read the status of ${tag}: ${stderrOf(r)}`);
     const answer = parseStatusAnswer(r.stdout.toString("utf8"));
@@ -2147,6 +2216,7 @@ export function createDockerSandbox(
       // name (its workspace removed behind the plugin's back) holds stale state and goes first.
       if (made) await removeWithRetry(`/volumes/${enc(n.svc)}`, signal);
       await ensureVolume(svcVolume(name, limits), signal);
+      await ensureVolume({ Name: n.bg, Labels: baseLabels(name, "bg") }, signal);
       return { id: name };
     },
 
@@ -2180,6 +2250,7 @@ export function createDockerSandbox(
       // the service state volume belongs to the file system as well; one made before device
       // services has none yet: made here (empty, like a device that never ran a service)
       await ensureVolume(svcVolume(fileSystem.id, limits), signal);
+      await ensureVolume({ Name: v.bg, Labels: baseLabels(fileSystem.id, "bg") }, signal);
       // An old instance of the same name (the kernel exited before recording the handle...):
       // replace the instance; the file system stays. Unless it carries a higher fence token than
       // this call: then a newer holder made or updated it, and this create is stale (§5.2; a check
@@ -2248,6 +2319,8 @@ export function createDockerSandbox(
                 // it); the image's directory there is the service user's, 0700, and Docker copies
                 // its owner onto the empty volume at the first mount.
                 { Type: "volume", Source: v.svc, Target: SERVICE_STATE_ROOT },
+                // the background commands' records (the sandbox user's own, like its commands)
+                { Type: "volume", Source: v.bg, Target: BACKGROUND_DIR },
               ],
             },
           },
@@ -2313,7 +2386,7 @@ export function createDockerSandbox(
 
     kill: (h, args, signal) => killTags(h, args.tags, signal),
 
-    async readFile(h, { path, maxBytes }, signal) {
+    async readFile(h, { path, maxBytes, rules }, signal) {
       signal.throwIfAborted();
       checkPath(path);
       const want = maxBytes + 1;
@@ -2325,6 +2398,7 @@ export function createDockerSandbox(
           maxOutputBytes: want + STDERR_ROOM,
         },
         signal,
+        rules,
       );
       if (r.exitCode === 3 || r.exitCode === 4) return null;
       if (r.exitCode !== 0) throw new Error(`cannot read ${path}: ${stderrOf(r)}`);
@@ -2354,11 +2428,12 @@ export function createDockerSandbox(
           maxOutputBytes: STDERR_ROOM,
         },
         signal,
+        rules,
       );
       if (r.exitCode !== 0) throw new Error(`cannot write ${path}: ${stderrOf(r)}`);
     },
 
-    async stat(h, { path }, signal) {
+    async stat(h, { path, rules }, signal) {
       signal.throwIfAborted();
       checkPath(path);
       const r = await fileOp(
@@ -2369,6 +2444,7 @@ export function createDockerSandbox(
           maxOutputBytes: STDERR_ROOM,
         },
         signal,
+        rules,
       );
       if (r.exitCode === 3) return null;
       const m = r.stdout.toString("utf8").match(/^(\d+) (.+)\n?$/);
@@ -2406,13 +2482,13 @@ export function createDockerSandbox(
     async ensureService(h, spec, opts, signal) {
       if (opts.ifRunning === true) {
         // never starts anything: a stopped instance has no proxy to give rules to
-        if (await egressRunning(h.id, signal)) await applyRules(h.id, opts.rules, signal);
+        if (await egressRunning(h.id, signal)) await applyRulesFor(h, opts.rules, signal);
         return manageStatus(h, "ensure", spec.name, signal, {
           stdin: managerRequest(spec, { ifRunning: true }),
         });
       }
       // the service runs under the instance's rules (its proxy variables carry no command tag)
-      await autoStart(h, signal, () => applyRules(h.id, opts.rules, signal));
+      await autoStart(h, signal, () => applyRulesFor(h, opts.rules, signal));
       // digest first (R27): the files cross only when the state directory does not hold them
       const first = await manage(h, "ensure", spec.name, signal, {
         stdin: managerRequest(spec),

@@ -200,7 +200,7 @@ describe.skipIf(!dockerAvailable)(
         const { h, name } = await newDevice(provider as DockerSandboxProvider, baseline);
         return { h, dispose: () => dispose(name) };
       },
-      privateTarget: { host: ECHO_IP, port: 8080 },
+      privateTarget: { host: ECHO_IP, port: 8080, token: "echo-ok" },
     });
 
     it("keeps the container hardening unchanged and ships no operation runtime", async () => {
@@ -328,25 +328,53 @@ describe.skipIf(!dockerAvailable)(
         await sbx.kill(h, { tags: [tag] }, sig());
       });
 
-      it("keeps the record that a tag ran across a suspend; its output ended with the container", async () => {
+      it("keeps every tag's record across a suspend: ran or never ran, an exit code and the output", async () => {
         const bg = randomUUID();
+        const done = randomUUID();
         const fg = randomUUID();
         await sbx.startBackground(h, request("echo kept; sleep 60", {}, bg), sig());
+        await sbx.startBackground(h, request("echo out; exit 3", {}, done), sig());
+        await poll("the exit", async () =>
+          (await sbx.backgroundStatus(h, { tag: done }, sig())).state === "exited"
+            ? true
+            : undefined,
+        );
         await sbx.exec(h, request("true", {}, fg), sig());
         await sbx.suspend(h, sig());
-        // a stopped instance runs nothing: whatever ran there has ended, and nothing starts it
-        for (const tag of [bg, fg]) {
-          expect(await sbx.backgroundStatus(h, { tag }, sig())).toMatchObject({ state: "exited" });
+        expect(JSON.parse(await docker("inspect", h.id))[0].State.Running).toBe(false);
+        // a stopped instance runs nothing: whatever ran there has ended, and nothing of the sandbox
+        // starts; whether a tag ever ran is read from the proxy's record, a tag that never ran is unknown
+        const stopped = {
+          [bg]: { state: "exited", exitCode: null },
+          [done]: { state: "exited", exitCode: 3 },
+          [fg]: { state: "exited", exitCode: null },
+        };
+        for (const [tag, want] of Object.entries(stopped)) {
+          expect(await sbx.backgroundStatus(h, { tag }, sig()), tag).toMatchObject(want);
         }
+        expect((await sbx.backgroundStatus(h, { tag: randomUUID() }, sig())).state).toBe("unknown");
         expect(await sbx.kill(h, { tags: [bg] }, sig())).toEqual({ killed: [] });
         expect(JSON.parse(await docker("inspect", h.id))[0].State.Running).toBe(false);
         expect(await sbx.resume(h, { rules: rules() }, sig())).toBe("resumed");
-        expect(await sbx.backgroundStatus(h, { tag: bg }, sig())).toMatchObject({
-          state: "exited",
-          exitCode: null,
-        });
-        expect((await sbx.backgroundStatus(h, { tag: fg }, sig())).state).toBe("exited");
+        for (const [tag, want] of Object.entries(stopped)) {
+          expect(await sbx.backgroundStatus(h, { tag }, sig()), tag).toMatchObject(want);
+        }
         expect((await sbx.backgroundStatus(h, { tag: randomUUID() }, sig())).state).toBe("unknown");
+        // the exit code and the output of a finished command outlive the suspend (the device's own
+        // volume); a repeated start of an old tag answers its first time and starts nothing
+        expect(
+          await sbx.backgroundTail(h, { tag: done, fromByte: 0, maxBytes: 100 }, sig()),
+        ).toMatchObject({
+          stdout: "out\n",
+        });
+        const again = await sbx.startBackground(h, request("echo second", {}, done), sig());
+        expect(again.startedAt).toBeTypeOf("string");
+        expect(
+          await sbx.backgroundTail(h, { tag: done, fromByte: 0, maxBytes: 100 }, sig()),
+        ).toMatchObject({
+          stdout: "out\n",
+        });
+        await sbx.kill(h, { tags: [bg] }, sig());
       });
     });
 
@@ -453,6 +481,87 @@ describe.skipIf(!dockerAvailable)(
         await sbx.exec(h, request("true", { privateHosts: [] }, tag), sig());
         await poll("the refusal", async () => ((await last()) !== "200" ? true : undefined));
         await sbx.kill(h, { tags: [tag] }, sig());
+      });
+
+      it("a file call puts its rules in force: a narrowing driven by stat ends a running loop's access", async () => {
+        const tag = randomUUID();
+        await sbx.startBackground(
+          h,
+          request(
+            `while true; do code=$(curl -s -m 2 -o /dev/null -w '%{http_code}' http://${echoIp}:8080/); echo "$code" > /tmp/last-file-code; sleep 0.2; done`,
+            { privateHosts: [echoIp] },
+            tag,
+          ),
+          sig(),
+        );
+        const last = async () =>
+          (await sbx.exec(h, request("cat /tmp/last-file-code"), sig())).stdout.trim();
+        await poll("the first answer", async () => ((await last()) === "200" ? true : undefined));
+        // the same tag's list narrows through a file call of another rules set: public network only
+        // (a file call never touches private hosts, so the loop keeps its own) ...
+        await sbx.stat(h, { path: "/workspace", rules: rules({ privateHosts: [] }) }, sig());
+        expect(await last()).toBe("200");
+        // ... and its public network is the latest rules': open is refused by refuseOpenNetwork off,
+        // an allowlist is put in force at once
+        await sbx.readFile(
+          h,
+          {
+            path: "/workspace/none",
+            maxBytes: 10,
+            rules: rules({ publicNetwork: { allowlist: ["example.com"] } }),
+          },
+          sig(),
+        );
+        const status = JSON.parse(
+          await docker("exec", `${h.id}-egress`, "node", "/app/proxy.mjs", "control", "status"),
+        );
+        expect(status.hosts).toEqual(["example.com"]);
+        await sbx.kill(h, { tags: [tag] }, sig());
+      });
+
+      it("a handle of a replaced instance is gone before its rules reach the proxy", async () => {
+        const { h: old, name: oldName } = await newDevice(sbx);
+        try {
+          const before = JSON.parse(
+            await docker("exec", `${old.id}-egress`, "node", "/app/proxy.mjs", "control", "status"),
+          );
+          // another holder (a higher fence) recreates the instance under the same name
+          const fileSystem = { id: oldName };
+          const fresh = await sbx.create({
+            fence: { token: 2 },
+            name: oldName,
+            limits: LIMITS,
+            rules: rules(),
+            fileSystem,
+            signal: sig(),
+          });
+          expect(fresh.id).toBe(old.id);
+          const open = rules({ publicNetwork: { allowlist: ["example.org"] } });
+          const calls = [
+            () => sbx.exec(old, { ...request("true"), rules: open }, sig()),
+            () => sbx.startBackground(old, { ...request("true"), rules: open }, sig()),
+            () => sbx.stat(old, { path: "/workspace", rules: open }, sig()),
+            () => sbx.readFile(old, { path: "/workspace/x", maxBytes: 5, rules: open }, sig()),
+            () =>
+              sbx.writeFile(
+                old,
+                { path: "/workspace/x", bytes: new Uint8Array([1]), rules: open },
+                sig(),
+              ),
+            () => sbx.resume(old, { rules: open }, sig()),
+          ];
+          for (const call of calls) {
+            const r = await call().catch((e: unknown) => e);
+            expect(r === "gone" || isSandboxGoneError(r), String(r)).toBe(true);
+          }
+          const after = JSON.parse(
+            await docker("exec", `${old.id}-egress`, "node", "/app/proxy.mjs", "control", "status"),
+          );
+          expect(after.digest).toBe(before.digest);
+          expect(after.hosts).toEqual(before.hosts);
+        } finally {
+          await dispose(oldName);
+        }
       });
 
       it("refuses outside-sandbox calls and directory-scoped commands it cannot confine", async () => {

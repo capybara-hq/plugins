@@ -23,10 +23,17 @@ import {
  * Nothing here runs as root: the records are the sandbox's own, like the commands.
  */
 
-/** The directory of the background spools, exit records and supervisor pids (tmpfs). */
-export const BACKGROUND_DIR = "/tmp/.capybara-bg";
+/**
+ * The directory of the background spools, exit records and supervisor pids: the device's own
+ * volume (`<name>-bg`), so the records live as long as the file system, across suspend and resume.
+ */
+export const BACKGROUND_DIR = "/var/lib/capybara/bg";
 
-/** The newest finished background commands whose spools a start keeps; older ones are removed. */
+/**
+ * The newest finished background commands whose output spool a start keeps; older spools are
+ * removed (their `tail` then answers empty). The exit records, start markers and pids are a few
+ * bytes each and are never removed: a tag's record lives as long as the device.
+ */
 export const BACKGROUND_KEEP = 64;
 
 /** The most hosts one `network` report lists, as the SDK bounds it. */
@@ -86,21 +93,25 @@ export const KILL_TAGS_SCRIPT =
  *   a supervisor that runs `argv` (the exec wrapper) with the inherited environment and working
  *   directory, pumps its stdout and stderr into `<tag>.spool` as frames (`O` or `E`, a big-endian
  *   32-bit length, the bytes), keeps at most `maxOut` bytes of output (`<tag>.trunc` marks that
- *   more was dropped) and writes `<tag>.exit` last: `{ code }`, null when a signal ended it. Older
- *   finished spools beyond `BACKGROUND_KEEP` are removed first. Prints `{ ok: true }`.
+ *   more was dropped) and writes `<tag>.exit` last: `{ code }`, null when a signal ended it. A tag
+ *   launches once: the exclusive `<tag>.start` marker makes a second launch (a repeated start, a
+ *   start retried after the first replica died) a no-op. Older finished spools beyond
+ *   `BACKGROUND_KEEP` are removed first (their exit records stay). Prints `{ ok, launch }`
+ *   with `launch` `started` or `already`.
  * - `status` `{ tag }`: `{ state: "exited", code }` when the exit record exists, `running` while
- *   the wrapper or the supervisor lives (found in /proc), else `none`.
+ *   the wrapper or the supervisor lives (found in /proc), else `{ state: "none", launched }`
+ *   (`launched`: the start marker exists, so a supervisor was meant to run).
  * - `tail` `{ tag, from, max }`: the window of the retained output starting at combined byte
  *   `from`, at most `max` bytes, ending before a UTF-8 character that would be split inside either
  *   stream: `{ stdout, stderr, next, truncated }`.
  */
 export const BACKGROUND_SCRIPT = `
-import json, os, re, selectors, struct, subprocess, sys
+import json, os, re, selectors, struct, subprocess, sys, time
 
 D = ${JSON.stringify(BACKGROUND_DIR)}
 KEEP = ${BACKGROUND_KEEP}
 UUID = ${JSON.stringify(UUID_RE)}
-EXTS = (".exit", ".spool", ".trunc", ".pid")
+EXTS = (".spool", ".trunc")
 
 
 def path(tag, ext):
@@ -120,7 +131,7 @@ def prune():
             try:
                 os.unlink(os.path.join(D, n[: -len(".exit")] + ext))
             except OSError:
-                pass
+                pass  # only the output goes: the exit record and the markers stay
 
 
 def supervise(req):
@@ -162,9 +173,28 @@ def supervise(req):
 
 def launch(req):
     os.makedirs(D, mode=0o700, exist_ok=True)
+    # one launch per tag, whoever asks and however often: the marker is created exclusively. A
+    # marker whose supervisor never wrote its pid (the launcher died in between) is stale after
+    # 30 seconds and the launch is taken again.
+    marker = path(req["tag"], ".start")
+    for attempt in (1, 2):
+        try:
+            os.close(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            break
+        except FileExistsError:
+            try:
+                fresh = time.time() - os.stat(marker).st_mtime < 30
+            except OSError:
+                fresh = False
+            if attempt == 2 or fresh or os.path.exists(path(req["tag"], ".pid")):
+                return "already"
+            try:
+                os.unlink(marker)
+            except OSError:
+                pass
     prune()
     if os.fork() != 0:
-        return
+        return "started"
     os.setsid()
     null = os.open(os.devnull, os.O_RDWR)
     for fd in (0, 1, 2):
@@ -219,7 +249,7 @@ def status(req):
         pass
     if wrapper_alive(tag) or supervisor_alive(tag):
         return {"state": "running"}
-    return {"state": "none"}
+    return {"state": "none", "launched": os.path.exists(path(tag, ".start"))}
 
 
 def incomplete(b):
@@ -288,7 +318,7 @@ def tail(req):
 req = json.loads(sys.stdin.readline() or "{}")
 op = sys.argv[1]
 result = {"launch": launch, "status": status, "tail": tail}[op](req)
-print(json.dumps(result if op != "launch" else {"ok": True}))
+print(json.dumps({"ok": True, "launch": result} if op == "launch" else result))
 `;
 
 /** The status script's answer ({@link BACKGROUND_SCRIPT} `status`). */

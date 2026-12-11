@@ -673,6 +673,8 @@ export function parsePrivateHost(entry) {
   }
   if (port !== null && !/^[1-9][0-9]{0,4}$/.test(port)) return null;
   if (port !== null && Number(port) > 65535) return null;
+  // cloud metadata names are never private hosts (defense in depth: the kernel's parser refuses them too)
+  if (METADATA_HOST_NAMES.includes(host)) return null;
   return { host: hostKey(host), port: port === null ? null : Number(port) };
 }
 
@@ -721,8 +723,9 @@ const TAG_RE = /^[a-z0-9-]{1,64}$/;
  * connecting re-checks the rules in force when its upstream connects (`keep`).
  * `fence` is the create-time token (status only). `tagsDir` (the instance's config volume, which
  * outlives a restart of the instance) holds one file per command tag the proxy has registered, with
- * the time of the registration: the provider's record that the tag ran.
- * @param {{ mode?: "open-public" | "allowlist"; allowHosts?: string[]; deniedCidrs?: string[]; privateHosts?: string[]; fence?: number; testHosts?: Record<string, string>; tagsDir?: string; log?: (msg: string) => void }} cfg
+ * the time of the registration: the provider's record that the tag ran. `exitDir` (the device's
+ * background records volume, read only) answers the exit code of a finished background command.
+ * @param {{ mode?: "open-public" | "allowlist"; allowHosts?: string[]; deniedCidrs?: string[]; privateHosts?: string[]; fence?: number; testHosts?: Record<string, string>; tagsDir?: string; exitDir?: string; log?: (msg: string) => void }} cfg
  */
 export function createEgressState(cfg = {}) {
   // fail closed: without a mode nothing public is reachable until the first apply
@@ -768,6 +771,21 @@ export function createEgressState(cfg = {}) {
       return null;
     }
   };
+  /**
+   * The exit record of a background command, from the device's records volume (mounted read only
+   * at `exitDir`, the sandbox user's own files): `{ code }`, or null when there is none. It is
+   * readable while the sandbox is stopped.
+   */
+  const readExit = (tag) => {
+    if (cfg.exitDir === undefined) return null;
+    try {
+      const code = JSON.parse(readFileSync(join(cfg.exitDir, `${tag}.exit`), "utf8"))?.code;
+      return code === null || Number.isSafeInteger(code) ? { code } : null;
+    } catch {
+      return null;
+    }
+  };
+
   /** Writes the record of `tag` unless there is one: its time and whether this call wrote it. */
   const registerTag = (tag) => {
     const now = new Date().toISOString();
@@ -865,6 +883,7 @@ export function createEgressState(cfg = {}) {
         asks: [...(r?.asks ?? [])],
         privateAccess: [...(r?.access ?? [])],
         startedAt: readTag(tag),
+        exit: readExit(tag),
       };
     },
     /**
@@ -917,21 +936,23 @@ export function createEgressState(cfg = {}) {
      * for a tag, whether this call registered it (`created`) and when it first was
      * (`startedAt`): a tag registered before is a command that already ran.
      * @param {unknown} raw
-     * @param {unknown} [privateHosts]
+     * @param {unknown} [privateHosts] absent: the instance's hosts stay (a call without a tag)
      * @param {unknown} [tag]
      */
-    apply(raw, privateHosts = [], tag = null) {
+    apply(raw, privateHosts = undefined, tag = null) {
       const run = chain.then(async () => {
         const next = parseAllowConfig(raw);
-        const hosts = parsePrivateHosts(privateHosts);
+        // without `privateHosts` the instance's hosts stay (a file call carries no private hosts
+        // of its own to give); a command's tag without them has none
+        const hosts = privateHosts === undefined ? undefined : parsePrivateHosts(privateHosts);
         if (tag !== null && (typeof tag !== "string" || !TAG_RE.test(tag))) {
           throw new Error("The command tag must be 1 to 64 lowercase letters, digits or hyphens.");
         }
         let registered = null;
-        if (tag === null) instanceHosts = hosts;
+        if (tag === null) instanceHosts = hosts ?? instanceHosts;
         else {
           registered = registerTag(tag);
-          tagRecord(tag, true).hosts = hosts;
+          tagRecord(tag, true).hosts = hosts ?? [];
         }
         const digest = allowDigest(next);
         if (digest !== policy.digest) {
@@ -1108,6 +1129,7 @@ async function controlMain(args, env) {
 
 const DEFAULT_CONTROL_SOCKET = "/run/egress/control.sock";
 const DEFAULT_TAGS_DIR = "/config/tags";
+const DEFAULT_EXIT_DIR = "/bg";
 
 /**
  * Decide which IPs may be connected to: host check for the public network and the private hosts ->
@@ -1132,7 +1154,7 @@ export async function resolveTarget(host, opts) {
       if (mode === "open-public") return [h];
       throw new Refused(
         403,
-        `Outbound access to ${h} is blocked by the sandbox egress allowlist. Allowed hosts: ${opts.allowHosts.join(", ") || "(none)"}.`,
+        `Outbound access to ${h} is blocked by the sandbox egress allowlist. Allowed hosts: ${opts.allowHosts.join(", ") || "(none)"}. An org admin can add it to the org's allowlist.`,
         REFUSAL_REASONS.offList,
       );
     }
@@ -1172,7 +1194,7 @@ export async function resolveTarget(host, opts) {
   if (!listed && !publicOk) {
     throw new Refused(
       403,
-      `Outbound access to ${h} is blocked by the sandbox egress allowlist. Allowed hosts: ${opts.allowHosts.join(", ") || "(none)"}.`,
+      `Outbound access to ${h} is blocked by the sandbox egress allowlist. Allowed hosts: ${opts.allowHosts.join(", ") || "(none)"}. An org admin can add it to the org's allowlist.`,
       REFUSAL_REASONS.offList,
     );
   }
@@ -1220,7 +1242,7 @@ export async function resolveTarget(host, opts) {
   if (classes.includes("public") && !publicOk) {
     throw new Refused(
       403,
-      `Outbound access to ${h} is blocked by the sandbox egress allowlist. Allowed hosts: ${opts.allowHosts.join(", ") || "(none)"}.`,
+      `Outbound access to ${h} is blocked by the sandbox egress allowlist. Allowed hosts: ${opts.allowHosts.join(", ") || "(none)"}. An org admin can add it to the org's allowlist.`,
       REFUSAL_REASONS.offList,
     );
   }
@@ -2002,7 +2024,8 @@ export function createSocksProxy(cfg) {
  * ranges; FENCE (default 0) for the token the instance was created with (status only);
  * CONTROL_SOCKET (default /run/egress/control.sock) for the control listener, which listens before
  * the proxy ports do; TAGS_DIR (default /config/tags, on the instance's config volume) for the
- * records of the commands that ran. The rules themselves are kept in memory only: a restarted proxy
+ * records of the commands that ran; EXIT_DIR (default /bg, the device's background records volume, read
+ * only) for the exit codes of finished background commands. The rules themselves are kept in memory only: a restarted proxy
  * is closed again until the provider applies the rules of the next call. An invalid value throws
  * before listening.
  * @returns {{ http: import("node:http").Server; socks: import("node:net").Server; control: import("node:net").Server; state: ReturnType<typeof createEgressState> }}
@@ -2035,6 +2058,7 @@ export function main(env = process.env) {
     fence,
     testHosts,
     tagsDir: env.TAGS_DIR || DEFAULT_TAGS_DIR,
+    exitDir: env.EXIT_DIR || DEFAULT_EXIT_DIR,
   });
   const port = Number(env.PORT ?? 3128);
   const socksPort = Number(env.SOCKS_PORT ?? 1080);

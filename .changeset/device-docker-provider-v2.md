@@ -13,3 +13,6 @@ reached ones as `privateAccess`. `exec`, `startBackground`, `backgroundStatus`, 
 report, `update`, `limitsApplyAt`, `networkAllowlist`, `killAll` and `killTagged` are gone, and the image no
 longer ships `/opt/capybara-runtime`. Instances made before this version answer `gone` on resume and are
 recreated on the same files.
+The device keeps a `<name>-bg` volume (background spools, exit records and start markers, which live as long
+as the device) and the image gains `/var/lib/capybara/bg`. A host revoked for the instance still reaches work
+already running under its tag until that tag ends: private hosts are per command and the kernel owes the kill.

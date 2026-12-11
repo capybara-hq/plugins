@@ -443,7 +443,8 @@ describe("private hosts", () => {
       ["denied.example.com", lookupTo("10.9.0.7")],
     ] as const) {
       const r = call(host, {
-        listed: [host],
+        // a metadata host name cannot even be listed
+        listed: host === "metadata.google.internal" ? [] : [host],
         denied,
         ...(lookup && { lookup }),
       });

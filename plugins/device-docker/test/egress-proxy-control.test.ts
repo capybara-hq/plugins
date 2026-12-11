@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import {
   type AddressInfo,
@@ -22,6 +22,7 @@ import {
   type EgressState,
   main,
   parseAllowConfig,
+  parsePrivateHost,
 } from "../egress-proxy/proxy.mjs";
 import { egressAllowDigest } from "../src/provider.js";
 
@@ -537,6 +538,39 @@ describe("private hosts per command", () => {
     expect(state.privateHostsOf("cmd-a")).toEqual([]);
   });
 
+  it("an apply without private hosts keeps the instance's; a command's tag without them has none", async () => {
+    const { state } = fake();
+    await state.apply(cfgOf([]), ["nas"], null);
+    // a file call: its public network only
+    await state.apply(cfgOf([A]));
+    expect(state.privateHostsOf(null)).toEqual([{ host: "nas", port: null }]);
+    expect(state.policy.allowHosts).toEqual([A]);
+    await state.apply(cfgOf([]), undefined, "cmd-a");
+    expect(state.privateHostsOf("cmd-a")).toEqual([]);
+    // explicit empty lists replace
+    await state.apply(cfgOf([]), [], null);
+    expect(state.privateHostsOf(null)).toEqual([]);
+  });
+
+  it("cloud metadata names are never private hosts", () => {
+    for (const name of ["metadata", "metadata.google.internal", "instance-data:80"]) {
+      expect(parsePrivateHost(name), name).toBeNull();
+    }
+    expect(parsePrivateHost("nas.local:445")).toEqual({ host: "nas.local", port: 445 });
+  });
+
+  it("reports the exit record of a finished background command from the records volume", () => {
+    const d = mkdtempSync(join(tmpdir(), "egress-exit-"));
+    writeFileSync(join(d, "done-tag.exit"), '{"code": 3}');
+    writeFileSync(join(d, "killed-tag.exit"), '{"code": null}');
+    writeFileSync(join(d, "bad-tag.exit"), "{");
+    const state = createEgressState({ exitDir: d, log: quiet });
+    expect(state.report("done-tag").exit).toEqual({ code: 3 });
+    expect(state.report("killed-tag").exit).toEqual({ code: null });
+    expect(state.report("bad-tag").exit).toBeNull();
+    expect(state.report("other-tag").exit).toBeNull();
+  });
+
   it("reports what a command was refused and reached, deduplicated and bounded", async () => {
     const { state } = fake();
     await state.apply(cfgOf([]), [], "cmd-a");
@@ -613,6 +647,7 @@ describe("control socket", () => {
       asks: [],
       privateAccess: [],
       startedAt: first.startedAt,
+      exit: null,
     });
     expect(restarted.report("tag-2").startedAt).toBeNull();
   });

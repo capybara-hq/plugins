@@ -56,6 +56,9 @@
 #   node_modules), `npm install -g` to npm_config_prefix=/workspace/.cache/npm-global (its bin is on
 #   PATH), and the pnpm versions selected by a project's packageManager field to pnpm's home under
 #   HOME (/workspace/.local/share/pnpm). The corepack shims are symlinks made at build time.
+# - the background commands' records (spools, exit records, start markers; src/operations.ts) live in
+#   /var/lib/capybara/bg, owned by the sandbox user (0700): device-docker mounts the device's `<name>-bg`
+#   volume there, so a tag's record lives as long as the device.
 FROM debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
 
 RUN apt-get update \
@@ -102,7 +105,8 @@ RUN groupadd --gid 1000 sandbox \
   && groupadd --gid 1100 capybara-svc \
   && useradd --uid 1100 --gid 1100 --home-dir /var/lib/capybara/svc --no-create-home \
     --shell /usr/sbin/nologin capybara-svc \
-  && mkdir -p /var/lib/capybara/svc /run/capybara-svc \
+  && mkdir -p /var/lib/capybara/svc /run/capybara-svc /var/lib/capybara/bg \
+  && chown 1000:1000 /var/lib/capybara/bg && chmod 0700 /var/lib/capybara/bg \
   && chown 1100:1100 /var/lib/capybara/svc /run/capybara-svc \
   && chmod 0700 /var/lib/capybara/svc /run/capybara-svc
 

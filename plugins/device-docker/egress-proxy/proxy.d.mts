@@ -26,6 +26,8 @@ export interface EgressProxyConfig {
   testHosts?: Record<string, string>;
   /** Where the records of the commands that ran live (the container's /config/tags); none in tests. */
   tagsDir?: string;
+  /** The device's background records volume (read only); answers exit codes. */
+  exitDir?: string;
   lookup?: (host: string) => Promise<{ address: string }[]>;
   /** Encrypted DNS for fake-IP answers; default {@link createEncryptedDns} with the SDK's endpoints. */
   encryptedDns?: EncryptedDns;
@@ -69,7 +71,12 @@ export interface EgressState {
   recordAsk(tag: string | null, host: string): void;
   recordAccess(tag: string | null, host: string): void;
   /** What the command refused and reached on the private network so far; not forgotten. */
-  report(tag: string): { asks: string[]; privateAccess: string[]; startedAt: string | null };
+  report(tag: string): {
+    asks: string[];
+    privateAccess: string[];
+    startedAt: string | null;
+    exit: { code: number | null } | null;
+  };
   admit(
     host: string,
     client: Socket,
