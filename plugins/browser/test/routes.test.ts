@@ -63,7 +63,13 @@ function setup(over: Partial<RouteDeps["deviceAccess"]> = {}, refreshWaitMs = 0)
     loopbackRefreshWaitMs: refreshWaitMs,
   };
   registerRoutes(
-    { http: { route: (method, path, h) => void routes.set(`${method} ${path}`, h as Handler) } },
+    {
+      http: {
+        registerRouter: (handlers) => {
+          for (const [key, h] of Object.entries(handlers)) routes.set(key, h as Handler);
+        },
+      },
+    },
     deps,
   );
   const hit = (key: string, body: unknown, caller: RouteCaller) => {

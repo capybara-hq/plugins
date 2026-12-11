@@ -109,13 +109,13 @@ export default defineExtension({
   },
   setup(ctx) {
     const assets = createUiAssets();
-    ctx.http.route("GET", "/ui/code", () => assets.shell("code"));
-    ctx.http.route("GET", "/ui/zip", () => assets.shell("zip"));
-    ctx.http.route("GET", "/ui/sheet", () => assets.shell("sheet"));
-    ctx.http.route("GET", "/ui/docx", () => assets.shell("docx"));
-    ctx.http.route("GET", "/ui/pdf", () => assets.shell("pdf"));
-    ctx.http.route("GET", "/ui/svg", () => assets.shell("svg"));
-    ctx.http.route("GET", "/ui/assets/:file", (req) => assets.asset(req));
+    ctx.http.registerRouter({ "GET /ui/code": () => assets.shell("code") });
+    ctx.http.registerRouter({ "GET /ui/zip": () => assets.shell("zip") });
+    ctx.http.registerRouter({ "GET /ui/sheet": () => assets.shell("sheet") });
+    ctx.http.registerRouter({ "GET /ui/docx": () => assets.shell("docx") });
+    ctx.http.registerRouter({ "GET /ui/pdf": () => assets.shell("pdf") });
+    ctx.http.registerRouter({ "GET /ui/svg": () => assets.shell("svg") });
+    ctx.http.registerRouter({ "GET /ui/assets/:file": (req) => assets.asset(req) });
 
     ctx.provide(FILE_PREVIEW_EXTENSION_POINT, toProvider());
   },

@@ -210,6 +210,7 @@ export default defineExtension({
         method: "GET",
         path: "/ui/events",
         access: "embed",
+        response: "stream",
         purpose: {
           zh: "将令牌范围内的卡片变更实时发送到打开的看板。",
           en: "Streams card changes within the token's scope to the open board.",
@@ -250,28 +251,24 @@ export default defineExtension({
       new Response(BOARD_HTML, {
         headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" },
       });
-    ctx.http.route("GET", "/ui/board", html);
-    ctx.http.route("GET", "/ui/board-conv", html);
-    ctx.http.route(
-      "GET",
-      "/ui/board.js",
-      async () =>
+    ctx.http.registerRouter({ "GET /ui/board": html });
+    ctx.http.registerRouter({ "GET /ui/board-conv": html });
+    ctx.http.registerRouter({ "GET /ui/board.js": async () =>
         new Response(BOARD_JS, {
           headers: {
             "content-type": "text/javascript; charset=utf-8",
             "cache-control": "no-cache",
           },
-        }),
-    );
+        }) });
 
     // ---- Data: the kernel has verified the embed token; a platform-scope token (no org) is 403 ----
-    ctx.http.route("GET", "/ui/cards", async (_req, caller) => {
+    ctx.http.registerRouter({ "GET /ui/cards": async (_req, caller) => {
       const who = orgCaller(caller);
       if (!who) return forbidden();
       return json(200, { cards: await listCards(ctx.db, who) });
-    });
+    } });
 
-    ctx.http.route("POST", "/ui/cards", async (req, caller) => {
+    ctx.http.registerRouter({ "POST /ui/cards": async (req, caller) => {
       const who = orgCaller(caller);
       if (!who) return forbidden();
       const input = await body(req, CreateBody);
@@ -292,9 +289,9 @@ export default defineExtension({
         conversationId: card.conversationId,
       });
       return json(201, { card });
-    });
+    } });
 
-    ctx.http.route("POST", "/ui/cards/:id", async (req, caller) => {
+    ctx.http.registerRouter({ "POST /ui/cards/:id": async (req, caller) => {
       const who = orgCaller(caller);
       if (!who) return forbidden();
       const id = decodeURIComponent(new URL(req.url).pathname.split("/").pop() ?? "");
@@ -318,10 +315,10 @@ export default defineExtension({
         conversationId: card.conversationId,
       });
       return json(200, { card });
-    });
+    } });
 
     // ---- 实时刷新：SSE，按请求订阅 bus ----
-    ctx.http.route("GET", "/ui/events", async (req, caller) => {
+    ctx.http.registerRouter({ "GET /ui/events": async (req, caller) => {
       const who = orgCaller(caller);
       if (!who) return forbidden();
       // End when the client disconnects or the token expires (caller.exp): the page reconnects with
@@ -392,6 +389,6 @@ export default defineExtension({
           "x-accel-buffering": "no",
         },
       });
-    });
+    } });
   },
 });

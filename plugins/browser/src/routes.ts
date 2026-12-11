@@ -138,41 +138,34 @@ const BAD_PORT = "the body must be { port: integer from 1 to 65535 }";
 /** Registers the panel's routes. */
 export function registerRoutes(
   ctx: {
-    http: { route(method: "GET" | "POST", path: string, handler: Handler): void };
+    http: { registerRouter(handlers: Record<string, Handler>): void };
   },
   deps: RouteDeps,
 ): void {
-  ctx.http.route("GET", "/ui/browser", async () => {
+  ctx.http.registerRouter({ "GET /ui/browser": async () => {
     return new Response(PANEL_HTML, {
       headers: { "content-type": "text/html; charset=utf-8", ...STATIC_HEADERS },
     });
-  });
+  } });
 
-  ctx.http.route("GET", "/ui/panel.js", async () => {
+  ctx.http.registerRouter({ "GET /ui/panel.js": async () => {
     const js = await deps.panelScript();
     if (js === undefined) return error(404, "not_found", "The panel script is not built");
     return new Response(js, {
       headers: { "content-type": "text/javascript; charset=utf-8", ...STATIC_HEADERS },
     });
-  });
+  } });
 
-  ctx.http.route(
-    "POST",
-    "/ui/stream-ticket",
-    data(async (scope) => {
+  ctx.http.registerRouter({ "POST /ui/stream-ticket": data(async (scope) => {
       // a running daemon gets the tree's live local ports as the viewer connects, so a takeover's
       // navigation finds them: once, not awaited (the ticket never waits on the device), and
       // never starting the service (ifRunning); it never throws
       void refreshLoopbackPorts(deps, scope, 0);
       const { url } = await deps.deviceAccess.streamTicket({ ...scope, service: SERVICE });
       return json(200, { url });
-    }),
-  );
+    }) });
 
-  ctx.http.route(
-    "POST",
-    "/ui/network-hosts",
-    data(async (scope, req) => {
+  ctx.http.registerRouter({ "POST /ui/network-hosts": data(async (scope, req) => {
       const body = await readJson(req);
       const hosts = body?.hosts;
       if (
@@ -184,13 +177,9 @@ export function registerRoutes(
         return error(400, "invalid_body", `hosts must list 1 to ${MAX_HOSTS} host names`);
       await deps.deviceAccess.addNetworkHosts({ ...scope, hosts: hosts as string[] });
       return json(200, { ok: true });
-    }),
-  );
+    }) });
 
-  ctx.http.route(
-    "POST",
-    "/ui/handoff-answer",
-    data(async (scope, req) => {
+  ctx.http.registerRouter({ "POST /ui/handoff-answer": data(async (scope, req) => {
       const body = await readJson(req);
       const callId = body?.callId;
       const done = body?.done;
@@ -219,8 +208,7 @@ export function registerRoutes(
         done,
       });
       return json(200, { ok: true });
-    }),
-  );
+    }) });
 
   // the conversation's local ports (loopback port grants): the person's own list, their click on
   // the loopback strip, and their remove (a POST too: the web's /plugin-ui proxy passes only GET
@@ -228,51 +216,32 @@ export function registerRoutes(
   // the tree's live set to the daemon, waiting for a service the change restarted, so the panel's
   // reload finds the port open (or closed) without waiting for the agent's next call.
   const refreshWait = deps.loopbackRefreshWaitMs ?? LOOPBACK_REFRESH_WAIT_MS;
-  ctx.http.route(
-    "GET",
-    "/ui/loopback-ports",
-    data(async (scope) => {
+  ctx.http.registerRouter({ "GET /ui/loopback-ports": data(async (scope) => {
       const ports = await deps.deviceAccess.loopbackPorts({ ...scope, service: SERVICE });
       return json(200, { ports });
-    }),
-  );
+    }) });
 
-  ctx.http.route(
-    "POST",
-    "/ui/loopback-ports",
-    data(async (scope, req) => {
+  ctx.http.registerRouter({ "POST /ui/loopback-ports": data(async (scope, req) => {
       const port = await portOf(req);
       if (port === undefined) return error(400, "invalid_body", BAD_PORT);
       const grant = await deps.deviceAccess.grantLoopbackPort({ ...scope, service: SERVICE, port });
       const applied = await refreshLoopbackPorts(deps, scope, refreshWait);
       return json(200, { grant, applied });
-    }),
-  );
+    }) });
 
-  ctx.http.route(
-    "POST",
-    "/ui/loopback-ports/revoke",
-    data(async (scope, req) => {
+  ctx.http.registerRouter({ "POST /ui/loopback-ports/revoke": data(async (scope, req) => {
       const port = await portOf(req);
       if (port === undefined) return error(400, "invalid_body", BAD_PORT);
       await deps.deviceAccess.revokeLoopbackPort({ ...scope, service: SERVICE, port });
       const applied = await refreshLoopbackPorts(deps, scope, refreshWait);
       return json(200, { ok: true, applied });
-    }),
-  );
-  ctx.http.route(
-    "GET",
-    "/ui/site-grants",
-    data(async (scope) => {
+    }) });
+  ctx.http.registerRouter({ "GET /ui/site-grants": data(async (scope) => {
       const grants = await deps.deviceAccess.siteGrants({ ...scope, service: SERVICE });
       return json(200, { grants });
-    }),
-  );
+    }) });
 
-  ctx.http.route(
-    "POST",
-    "/ui/site-grants/revoke",
-    data(async (scope, req) => {
+  ctx.http.registerRouter({ "POST /ui/site-grants/revoke": data(async (scope, req) => {
       const body = await readJson(req);
       const origin = body?.origin;
       const action = body?.action;
@@ -284,6 +253,5 @@ export function registerRoutes(
         );
       await deps.deviceAccess.revokeSiteGrant({ ...scope, service: SERVICE, origin, action });
       return json(200, { ok: true });
-    }),
-  );
+    }) });
 }

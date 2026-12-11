@@ -176,15 +176,14 @@ export default defineExtension({
       await applyDelayedInc(ctx.db, jobId, step);
     });
 
-    ctx.http.route("POST", "/inc", async () =>
-      Response.json({ count: await applyInc(ctx.db, step) }),
-    );
-    ctx.http.route("GET", "/count", async () => Response.json({ count: await current() }));
-    ctx.http.route("POST", "/inc-later", async () => {
+    ctx.http.registerRouter({ "POST /inc": async () =>
+      Response.json({ count: await applyInc(ctx.db, step) }) });
+    ctx.http.registerRouter({ "GET /count": async () => Response.json({ count: await current() }) });
+    ctx.http.registerRouter({ "POST /inc-later": async () => {
       const jobId = randomUUID();
       await ctx.queue.add("delayed-inc", { jobId }, { delayMs: 200, jobId });
       return Response.json({ jobId });
-    });
+    } });
 
     const counter: UsageCounterProvider = {
       async readUsageCounters({ days }) {
