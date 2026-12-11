@@ -152,12 +152,13 @@ async function googleKernel(o: {
     return { jar, cb };
   };
 
+  // the identity's own verdict (`identities.email_verified`); an account created from it is
+  // verified only when the tenant is trusted too, and `consumer` never is
   const identitiesOf = (sub: string) =>
     db
       .selectFrom("identities")
-      .innerJoin("accounts", "accounts.id", "identities.account_id")
-      .select(["identities.account_id", "identities.source", "accounts.email_verified"])
-      .where("identities.external_id", "=", sub)
+      .select(["account_id", "source", "email_verified"])
+      .where("external_id", "=", sub)
       .execute();
 
   const verifiedAccount = async (login: string, email: string): Promise<string> => {
