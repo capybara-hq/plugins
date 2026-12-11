@@ -1,21 +1,19 @@
 import { randomUUID } from "node:crypto";
 import {
-  type DeviceProvider,
   isFileSystemGoneError,
   isSandboxGoneError,
-  type SandboxActor,
   type SandboxLimits,
 } from "@capybara-hq/plugin-sdk";
 import { GenericContainer, type StartedTestContainer, Wait } from "testcontainers";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { type DockerSandboxConfig, execArgv, IN_SANDBOX_GRACE_SECONDS } from "../src/index.js";
 import {
-  createDockerSandbox,
-  type DockerSandboxConfig,
-  type DockerSandboxProvider,
-  execArgv,
-  IN_SANDBOX_GRACE_SECONDS,
-} from "../src/index.js";
-import { hostDeniedCidrs } from "../src/provider.js";
+  ACTOR,
+  createDockerSandboxShort as createDockerSandbox,
+  instanceRules,
+  limits,
+  type ShortProvider,
+} from "./call-shapes.js";
 import {
   buildTestImages,
   cleanupTestResources,
@@ -44,17 +42,11 @@ const enc = new TextEncoder();
 const dec = new TextDecoder();
 const sig = () => AbortSignal.timeout(120_000);
 const sbxName = () => `cap-${randomUUID()}`;
-const ACTOR: SandboxActor = { accountId: "acc-1", conversationId: "conv-1" };
-/** The `tag` and `actor` every `exec` carries in device-provider@1. */
+/** The `tag` and `actor` every `exec` carries. */
 const who = () => ({ tag: randomUUID(), actor: ACTOR });
-const OPEN: SandboxLimits["network"] = { kind: "open-public", hosts: [] };
-const allow = (hosts: string[] = []): SandboxLimits["network"] => ({ kind: "allowlist", hosts });
-const limits = (network: SandboxLimits["network"]): SandboxLimits => ({
-  cpu: 1,
-  memoryMb: 512,
-  diskMb: 1024,
-  network,
-});
+/** The open public network, and an allowlist of the given hosts, as the rules of a call. */
+const OPEN = instanceRules({ publicNetwork: "open" });
+const allow = (hosts: string[] = []) => instanceRules({ publicNetwork: { allowlist: hosts } });
 
 describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
   let images: TestImages;
@@ -64,7 +56,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
   let target: StartedTestContainer;
   let targetIp: string;
   let cfg: DockerSandboxConfig;
-  let sbx: DockerSandboxProvider;
+  let sbx: ShortProvider;
 
   beforeAll(async () => {
     [images, proxy] = await Promise.all([
@@ -107,7 +99,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
 
   /** A file system and an instance on it, both under `name` (as the kernel names them). */
   const newSandbox = async (
-    p: DeviceProvider,
+    p: ShortProvider,
     o: { name: string; image?: string; limits: SandboxLimits; signal: AbortSignal },
   ) => {
     const fileSystem = await p.createFileSystem({
@@ -150,7 +142,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
     const h = await newSandbox(sbx, {
       name,
       image: images.sandboxImage,
-      limits: limits(allow()),
+      limits: limits(),
       signal: sig(),
     });
     const r = await sh(h.id, "echo hi; id -un; pwd");
@@ -210,7 +202,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
 
   it("destroy keeps the volumes and a new instance sees the files", async () => {
     const name = sbxName();
-    const fileSystem = await sbx.createFileSystem({ name, limits: limits(allow()), signal: sig() });
+    const fileSystem = await sbx.createFileSystem({ name, limits: limits(), signal: sig() });
     expect(fileSystem).toEqual({ id: name });
     const vol = await docker("volume", "inspect", `${name}-workspace`, `${name}-skills`);
     const labels = (JSON.parse(vol) as { Labels: Record<string, string> }[]).map(
@@ -221,7 +213,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
       fence: FENCE,
       name,
       image: images.sandboxImage,
-      limits: limits(allow(["allowed.example.com"])),
+      limits: limits(),
       fileSystem,
       signal: sig(),
     });
@@ -232,14 +224,14 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
     expect(await exists("container", `${name}-egress`)).toBe(false);
     expect(await exists("network", `${name}-net`)).toBe(false);
     // createFileSystem on an existing name returns it, files untouched
-    expect(await sbx.createFileSystem({ name, limits: limits(allow()), signal: sig() })).toEqual({
+    expect(await sbx.createFileSystem({ name, limits: limits(), signal: sig() })).toEqual({
       id: name,
     });
     const h2 = await sbx.create({
       fence: FENCE,
       name,
       image: images.sandboxImage,
-      limits: limits(allow()),
+      limits: limits(),
       fileSystem,
       signal: sig(),
     });
@@ -257,14 +249,14 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
 
   it("create on removed volumes throws FileSystemGoneError and makes no empty volume", async () => {
     const name = sbxName();
-    const fileSystem = await sbx.createFileSystem({ name, limits: limits(allow()), signal: sig() });
+    const fileSystem = await sbx.createFileSystem({ name, limits: limits(), signal: sig() });
     await sbx.destroyFileSystem(fileSystem, sig());
     const attempt = () =>
       sbx.create({
         fence: FENCE,
         name,
         image: images.sandboxImage,
-        limits: limits(allow()),
+        limits: limits(),
         fileSystem,
         signal: sig(),
       });
@@ -274,7 +266,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
     expect(await exists("container", name)).toBe(false);
 
     // only one of the two volumes gone counts as gone too
-    await sbx.createFileSystem({ name, limits: limits(allow()), signal: sig() });
+    await sbx.createFileSystem({ name, limits: limits(), signal: sig() });
     await docker("volume", "rm", `${name}-skills`);
     await expect(attempt()).rejects.toSatisfy(isFileSystemGoneError);
     expect(await exists("volume", `${name}-skills`)).toBe(false);
@@ -333,7 +325,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
     const h = await newSandbox(sbx, {
       name: sbxName(),
       image: images.sandboxImage,
-      limits: limits(allow()),
+      limits: limits(),
       signal: sig(),
     });
     try {
@@ -350,7 +342,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
         newSandbox(sbx, {
           name: sbxName(),
           image: "capybara-sandbox:\u955c\u50cf",
-          limits: limits(allow()),
+          limits: limits(),
           signal: sig(),
         }),
       ).rejects.toThrow(/non-ASCII/);
@@ -391,7 +383,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
     const h = await newSandbox(sbx, {
       name: sbxName(),
       image: images.sandboxImage,
-      limits: limits(allow()),
+      limits: limits(),
       signal: sig(),
     });
     try {
@@ -449,7 +441,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
     const h = await newSandbox(sbx, {
       name: sbxName(),
       image: images.sandboxImage,
-      limits: limits(allow()),
+      limits: limits(),
       signal: sig(),
     });
     try {
@@ -478,7 +470,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
     const h = await newSandbox(sbx, {
       name: sbxName(),
       image: images.sandboxImage,
-      limits: limits(allow()),
+      limits: limits(),
       signal: sig(),
     });
     try {
@@ -498,7 +490,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
     const h = await newSandbox(sbx, {
       name: sbxName(),
       image: images.sandboxImage,
-      limits: limits(allow()),
+      limits: limits(),
       signal: sig(),
     });
     try {
@@ -532,7 +524,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
     const h = await newSandbox(sbx, {
       name,
       image: images.sandboxImage,
-      limits: limits(allow()),
+      limits: limits(),
       signal: sig(),
     });
     try {
@@ -544,7 +536,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
       expect(c.HostConfig.Memory).toBe(512 * 1024 * 1024);
       expect(c.HostConfig.PidsLimit).toBeGreaterThan(0);
       expect(c.HostConfig.Runtime).toBe("runc");
-      expect(c.HostConfig.NetworkMode).toBe("none");
+      expect(c.HostConfig.NetworkMode).toBe(`${name}-net`);
       // 容器主进程（init 与 sleep）以 root 运行（能力全部去掉）：沙箱用户发不了信号给它们
       expect(c.Config.User).toBe("0:0");
       expect((await sh(h.id, "id -u")).stdout).toBe("1000\n");
@@ -563,24 +555,24 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
     const h1 = await newSandbox(sbx, {
       name,
       image: images.sandboxImage,
-      limits: limits(allow(["allowed.example.com"])),
+      limits: limits(),
       signal: sig(),
     });
     await sbx.writeFile(h1, "/workspace/old.txt", enc.encode("old"), sig());
     const h2 = await newSandbox(sbx, {
       name,
       image: images.sandboxImage,
-      limits: limits(allow()),
+      limits: limits(),
       signal: sig(),
     });
     try {
       expect(h2.id).toBe(h1.id);
       // the instance is replaced, the file system is not
       expect(await sbx.stat(h2, "/workspace/old.txt", sig())).toEqual({ size: 3, isDir: false });
-      expect((await inspect(name)).HostConfig.NetworkMode).toBe("none");
-      // 旧的出站代理与内部网络也清掉了
-      expect(await exists("container", `${name}-egress`)).toBe(false);
-      expect(await exists("network", `${name}-net`)).toBe(false);
+      expect((await inspect(name)).HostConfig.NetworkMode).toBe(`${name}-net`);
+      // the old egress proxy and internal network were replaced too: one of each remains
+      expect(await exists("container", `${name}-egress`)).toBe(true);
+      expect(await exists("network", `${name}-net`)).toBe(true);
     } finally {
       await sbx.destroy(h2, sig(), null);
     }
@@ -591,7 +583,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
     await newSandbox(sbx, {
       name,
       image: images.sandboxImage,
-      limits: limits(allow(["allowed.example.com"])),
+      limits: limits(),
       signal: sig(),
     });
     expect(await exists("container", `${name}-egress`)).toBe(true);
@@ -610,23 +602,27 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
     expect(await exists("network", netName)).toBe(true);
   });
 
-  it("an empty allowlist is the kill switch: no network at all", async () => {
+  it("starts closed: with no public host nothing public is reachable and the only network is the internal one", async () => {
     const name = sbxName();
+    sbx.rules = allow();
     const h = await newSandbox(sbx, {
       name,
       image: images.sandboxImage,
-      limits: limits(allow()),
+      limits: limits(),
       signal: sig(),
     });
     try {
       const c = await inspect(name);
-      expect(c.HostConfig.NetworkMode).toBe("none");
-      expect(c.Config.Env.some((e) => /^(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY)=/.test(e))).toBe(false);
-      expect(await exists("container", `${name}-egress`)).toBe(false);
-      // no route (loopback only), and no proxy to reach the network through
-      expect((await sh(h.id, "tail -n +2 /proc/net/route | wc -l")).stdout).toBe("0\n");
-      const r = await sh(h.id, `curl -sS --max-time 3 http://${targetIp}/`);
-      expect(r.exitCode).not.toBe(0);
+      expect(c.HostConfig.NetworkMode).toBe(`${name}-net`);
+      expect(c.Config.Env.some((e) => /^HTTP_PROXY=/.test(e))).toBe(true);
+      // the proxy refuses every public host: the empty allowlist is no network at all
+      const r = await sh(
+        h.id,
+        `curl -sS --max-time 3 -o /dev/null -w '%{http_code}' http://${targetIp}/`,
+      );
+      expect(r.stdout).toBe("403");
+      const direct = await sh(h.id, `curl -sS --noproxy '*' --max-time 3 http://${targetIp}/`);
+      expect(direct.exitCode).not.toBe(0);
     } finally {
       await sbx.destroy(h, sig(), null);
     }
@@ -634,10 +630,11 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
 
   it("allowlist: allowed hosts through the proxy (HTTP and CONNECT), others refused, no direct route", async () => {
     const name = sbxName();
+    sbx.rules = allow(["allowed.example.com"]);
     const h = await newSandbox(sbx, {
       name,
       image: images.sandboxImage,
-      limits: limits(allow(["allowed.example.com"])),
+      limits: limits(),
       signal: sig(),
     });
     try {
@@ -674,15 +671,16 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
   });
 
   it("a running instance whose egress proxy is lost or on another image gets it back at its next use, in every mode", async () => {
-    for (const [network, host] of [
+    for (const [rules, host] of [
       [OPEN, "denied.example.com"],
       [allow(["allowed.example.com"]), "allowed.example.com"],
     ] as const) {
       const name = sbxName();
+      sbx.rules = rules;
       const h = await newSandbox(sbx, {
         name,
         image: images.sandboxImage,
-        limits: limits(network),
+        limits: limits(),
         signal: sig(),
       });
       try {
@@ -703,6 +701,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
             egressTestHosts: { "allowed.example.com": targetIp, "denied.example.com": targetIp },
           },
         );
+        other.rules = rules;
         const tmp = `cap-test-${RUN}-${randomUUID().slice(0, 8)}`;
         await docker(
           "create",
@@ -747,193 +746,6 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
         await sbx.destroy(h, sig(), null);
       }
     }
-  });
-
-  describe("network modes", () => {
-    const envOf = async (container: string) => (await inspect(container)).Config.Env;
-
-    it("allowlist: one container profile, the host list on any port, HTTP / CONNECT / SOCKS5", async () => {
-      const name = sbxName();
-      const h = await newSandbox(sbx, {
-        name,
-        image: images.sandboxImage,
-        limits: limits(allow(["allowed.example.com"])),
-        signal: sig(),
-      });
-      try {
-        const c = await inspect(name);
-        // memoryMb 512 -> 128 MiB, the same profile in both modes
-        expect(c.HostConfig.ShmSize).toBe(128 * 1024 * 1024);
-        expect((await sh(h.id, "df -k --output=size /dev/shm | tail -1")).stdout.trim()).toBe(
-          "131072",
-        );
-        expect(c.HostConfig.NetworkMode).toBe(`${name}-net`);
-        const proxy = `http://${name}-egress:3128`;
-        expect(c.Config.Env).toEqual(
-          expect.arrayContaining([
-            `HTTPS_PROXY=${proxy}`,
-            `ALL_PROXY=${proxy}`,
-            `GRPC_PROXY=${proxy}`,
-            `GIT_SSH_COMMAND=ssh -o ProxyCommand='nc -X 5 -x ${name}-egress:1080 %h %p'`,
-          ]),
-        );
-        expect(c.Config.Labels).toMatchObject({
-          "dev.capybara.sandbox.network": "allowlist",
-          "dev.capybara.sandbox.allow-hosts": '["allowed.example.com"]',
-        });
-        const pe = await envOf(`${name}-egress`);
-        expect(pe).toEqual(
-          expect.arrayContaining([
-            "MODE=allowlist",
-            "SOCKS_PORT=1080",
-            'ALLOW_HOSTS=["allowed.example.com"]',
-          ]),
-        );
-        expect((await sh(h.id, "curl -sS --max-time 10 http://allowed.example.com/")).stdout).toBe(
-          "hello-egress",
-        );
-        // SOCKS5 on 1080 with the same host list
-        const socks = `--socks5-hostname ${name}-egress:1080 --noproxy '' --max-time 10`;
-        expect((await sh(h.id, `curl -sS ${socks} http://allowed.example.com/`)).stdout).toBe(
-          "hello-egress",
-        );
-        expect((await sh(h.id, `curl -sS ${socks} http://denied.example.com/`)).exitCode).not.toBe(
-          0,
-        );
-        const direct = await sh(h.id, `curl -sS --noproxy '*' --max-time 3 http://${targetIp}/`);
-        expect(direct.exitCode).not.toBe(0);
-      } finally {
-        await sbx.destroy(h, sig(), null);
-      }
-    });
-
-    it("open-public: the internal network and a proxy with no host list; private addresses refused", async () => {
-      const name = sbxName();
-      const h = await newSandbox(sbx, {
-        name,
-        image: images.sandboxImage,
-        limits: limits(OPEN),
-        signal: sig(),
-      });
-      try {
-        const c = await inspect(name);
-        expect(c.HostConfig.NetworkMode).toBe(`${name}-net`);
-        expect(c.HostConfig.ShmSize).toBe(128 * 1024 * 1024);
-        expect(c.Config.Labels).toMatchObject({
-          "dev.capybara.sandbox.network": "open-public",
-        });
-        // the instance network is the whole contract: no device mode is recorded
-        expect(c.Config.Labels).not.toHaveProperty("dev.capybara.sandbox.mode");
-        expect(c.Config.Env).toContain(`ALL_PROXY=http://${name}-egress:3128`);
-        const pe = await envOf(`${name}-egress`);
-        expect(pe).toEqual(expect.arrayContaining(["MODE=open-public", "SOCKS_PORT=1080"]));
-        expect(pe.some((e) => e.startsWith("ALLOW_HOSTS="))).toBe(false);
-        // any public host (here a pinned test name, as a public one would resolve) over HTTP,
-        // CONNECT and SOCKS5, with no host list
-        expect((await sh(h.id, "curl -sS --max-time 10 http://denied.example.com/")).stdout).toBe(
-          "hello-egress",
-        );
-        expect(
-          (await sh(h.id, "curl -sS -p --max-time 10 http://allowed.example.com/")).stdout,
-        ).toBe("hello-egress");
-        expect(
-          (
-            await sh(
-              h.id,
-              `curl -sS --socks5-hostname ${name}-egress:1080 --noproxy '' --max-time 10 http://allowed.example.com/`,
-            )
-          ).stdout,
-        ).toBe("hello-egress");
-        // private addresses stay refused
-        const priv = await sh(
-          h.id,
-          `curl -sS -o /dev/null -w '%{http_code}' --max-time 10 http://${targetIp}/`,
-        );
-        expect(priv.stdout).toBe("403");
-        // no route around the proxy
-        const direct = await sh(h.id, `curl -sS --noproxy '*' --max-time 3 http://${targetIp}/`);
-        expect(direct.exitCode).not.toBe(0);
-      } finally {
-        await sbx.destroy(h, sig(), null);
-      }
-    });
-
-    it("update of an earlier version's instance: every allowlist change recreates it (fenced rebuild); a lost proxy resumes from the labels", async () => {
-      // an instance as an earlier plugin version made it (no egress control of this version, no
-      // config volume): its proxy swap deletes first and cannot be fenced, so an allowlist change
-      // answers recreate and the kernel rebuilds the instance with the fence (device update
-      // fencing design §10 step 4); the in-place path is covered by network-in-place.test.ts
-      const legacy = createDockerSandbox(cfg, {
-        labels: { [TEST_LABEL]: RUN },
-        egressTestHosts: { "allowed.example.com": targetIp, "denied.example.com": targetIp },
-        legacyEgress: true,
-      });
-      const name = sbxName();
-      const allowlisted = limits(allow(["allowed.example.com"]));
-      const wider = limits(allow(["allowed.example.com", "pypi.org"]));
-      const h = await newSandbox(legacy, {
-        name,
-        image: images.sandboxImage,
-        limits: allowlisted,
-        signal: sig(),
-      });
-      try {
-        await sbx.writeFile(h, "/workspace/keep.txt", enc.encode("kept"), sig());
-        const id = (await inspect(name)).Id;
-        expect(await sbx.update(h, limits(OPEN), sig(), FENCE)).toBe("recreate");
-        expect(await sbx.update(h, wider, sig(), FENCE)).toBe("recreate");
-        expect(await sbx.update(h, limits(allow(["other.example.com"])), sig(), FENCE)).toBe(
-          "recreate",
-        );
-        // nothing was touched: same container, same proxy list
-        expect((await inspect(name)).Id).toBe(id);
-        expect(await envOf(`${name}-egress`)).toContain(
-          `ALLOW_HOSTS=${JSON.stringify(["allowed.example.com"])}`,
-        );
-        // a lost proxy is rebuilt from the labels: the create-time allowlist, never wider
-        await sbx.suspend(h, sig());
-        await docker("rm", "-f", `${name}-egress`);
-        expect(await sbx.resume(h, sig())).toBe("resumed");
-        expect(await envOf(`${name}-egress`)).toContain("MODE=allowlist");
-        expect((await sh(h.id, "curl -sS --max-time 10 http://allowed.example.com/")).stdout).toBe(
-          "hello-egress",
-        );
-      } finally {
-        await sbx.destroy(h, sig(), null);
-      }
-      expect(await sbx.update(h, limits(OPEN), sig(), FENCE)).toBe("recreate");
-    });
-
-    it("open-public to open-public swaps only the proxy; a new proxy that never becomes ready is removed, and resume rebuilds it", async () => {
-      // an "egress proxy" image that never serves /healthz: the sandbox image
-      const broken = createDockerSandbox(
-        { ...cfg, egressProxyImage: images.sandboxImage },
-        { labels: { [TEST_LABEL]: RUN } },
-      );
-      const name = sbxName();
-      const h = await newSandbox(sbx, {
-        name,
-        image: images.sandboxImage,
-        limits: limits(OPEN),
-        signal: sig(),
-      });
-      try {
-        const id = (await inspect(name)).Id;
-        // the swap (no list to widen, so nothing a stale holder could apply)
-        expect(await sbx.update(h, limits(OPEN), sig(), FENCE)).toBe("updated");
-        expect((await inspect(name)).Id).toBe(id);
-        expect(await envOf(`${name}-egress`)).toContain("MODE=open-public");
-        await expect(broken.update(h, limits(OPEN), sig(), FENCE)).rejects.toThrow(
-          /did not become ready/,
-        );
-        // the half-made proxy is gone, not left for resume to start
-        expect(await exists("container", `${name}-egress`)).toBe(false);
-        expect(await sbx.resume(h, sig())).toBe("resumed");
-        expect(await envOf(`${name}-egress`)).toContain("MODE=open-public");
-      } finally {
-        await sbx.destroy(h, sig(), null);
-      }
-    });
   });
 
   it("the socket proxy refuses Engine API calls the plugin does not need", async () => {
@@ -1139,85 +951,6 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
     });
   });
 
-  it("open-public is refused when refuseOpenNetwork is on; the allowlist still works", async () => {
-    const locked = createDockerSandbox(
-      { ...cfg, refuseOpenNetwork: true },
-      { labels: { [TEST_LABEL]: RUN } },
-    );
-    await expect(
-      locked.create({
-        fence: FENCE,
-        name: sbxName(),
-        image: images.sandboxImage,
-        limits: limits(OPEN),
-        fileSystem: { id: sbxName() },
-        signal: sig(),
-      }),
-    ).rejects.toThrow(/refuseOpenNetwork is true/);
-    const name = sbxName();
-    const h = await newSandbox(locked, {
-      name,
-      image: images.sandboxImage,
-      limits: limits(allow(["allowed.example.com"])),
-      signal: sig(),
-    });
-    await locked.destroy(h, sig(), null);
-    // a live update to open-public is refused too
-    const h2 = await newSandbox(locked, {
-      name: sbxName(),
-      image: images.sandboxImage,
-      limits: limits(allow(["allowed.example.com"])),
-      signal: sig(),
-    });
-    try {
-      await expect(locked.update(h2, limits(OPEN), sig(), FENCE)).rejects.toThrow(
-        /refuseOpenNetwork is true/,
-      );
-    } finally {
-      await locked.destroy(h2, sig(), null);
-    }
-  });
-
-  it("an open-public instance made before refuseOpenNetwork resumes as gone; deniedCidrs reach the proxy", async () => {
-    const open = createDockerSandbox(
-      { ...cfg, deniedCidrs: ["203.0.113.0/24"] },
-      { labels: { [TEST_LABEL]: RUN } },
-    );
-    const locked = createDockerSandbox(
-      { ...cfg, refuseOpenNetwork: true },
-      { labels: { [TEST_LABEL]: RUN } },
-    );
-    const name = sbxName();
-    // The host's interfaces change while other test files create and remove Docker networks
-    // (veth link-local addresses): bracket the create with two snapshots.
-    const hostBefore = hostDeniedCidrs("http://127.0.0.1:2375");
-    const h = await newSandbox(open, {
-      name,
-      image: images.sandboxImage,
-      limits: limits(OPEN),
-      signal: sig(),
-    });
-    const hostAfter = hostDeniedCidrs("http://127.0.0.1:2375");
-    try {
-      // the deployment's ranges, then (a local Docker endpoint) this machine's own addresses
-      const deniedEnv = (await inspect(`${name}-egress`)).Config.Env.find((e: string) =>
-        e.startsWith("DENIED_CIDRS="),
-      );
-      const denied = JSON.parse(String(deniedEnv).slice("DENIED_CIDRS=".length)) as string[];
-      expect(denied[0]).toBe("203.0.113.0/24");
-      const host = denied.slice(1);
-      // every address present throughout is denied; nothing but this machine's addresses is added
-      expect(host).toEqual(expect.arrayContaining(hostBefore.filter((c) => hostAfter.includes(c))));
-      expect(host.filter((c) => !hostBefore.includes(c) && !hostAfter.includes(c))).toEqual([]);
-      await open.suspend(h, sig());
-      expect(await locked.resume(h, sig())).toBe("gone");
-      expect((await inspect(name)).State.Running).toBe(false);
-      expect(await open.resume(h, sig())).toBe("resumed");
-    } finally {
-      await open.destroy(h, sig(), null);
-    }
-  });
-
   it("when the kill exec itself cannot start (pid limit), the container is restarted with a warn", async () => {
     const warns: string[] = [];
     const logged = createDockerSandbox(
@@ -1228,7 +961,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
     const h = await newSandbox(logged, {
       name: sbxName(),
       image: images.sandboxImage,
-      limits: limits(allow()),
+      limits: limits(),
       signal: sig(),
     });
     try {
@@ -1255,7 +988,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
     const h = await newSandbox(sbx, {
       name: sbxName(),
       image: images.sandboxImage,
-      limits: limits(allow()),
+      limits: limits(),
       signal: sig(),
     });
     try {
@@ -1279,7 +1012,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
       const h = await newSandbox(sbx, {
         name,
         image: images.sandboxImage,
-        limits: limits(allow(["allowed.example.com"])),
+        limits: limits(),
         signal: sig(),
       });
       try {
@@ -1311,7 +1044,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
       const h = await newSandbox(sbx, {
         name,
         image: images.sandboxImage,
-        limits: limits(allow(["allowed.example.com"])),
+        limits: limits(),
         signal: sig(),
       });
       try {
@@ -1340,7 +1073,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
       const h = await newSandbox(sbx, {
         name,
         image: images.sandboxImage,
-        limits: limits(allow()),
+        limits: limits(),
         signal: sig(),
       });
       try {
@@ -1376,7 +1109,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
       const h = await newSandbox(sbx, {
         name: sbxName(),
         image: images.sandboxImage,
-        limits: limits(allow()),
+        limits: limits(),
         signal: sig(),
       });
       try {
@@ -1393,40 +1126,11 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
       }
     });
 
-    it("killAll stops every leftover exec command; the sandbox stays usable", async () => {
-      const h = await newSandbox(sbx, {
-        name: sbxName(),
-        image: images.sandboxImage,
-        limits: limits(allow()),
-        signal: sig(),
-      });
-      try {
-        await sbx.writeFile(h, "/workspace/keep.txt", enc.encode("kept"), sig());
-        await orphan(h.id, "sleep 201 & sleep 202", 600_000);
-        await orphan(h.id, "sleep 203", 600_000);
-        await waitUntil(async () => (await count(h.id, "^sleep 20[123]")) === 3, 10_000);
-        await sbx.killAll?.(h, sig());
-        expect(await count(h.id, "^sleep 20[123]")).toBe(0);
-        expect((await sh(h.id, "cat /workspace/keep.txt")).stdout).toBe("kept");
-        // 停着的容器：killAll 先把它启动
-        await docker("stop", "-t", "1", h.id);
-        await sbx.killAll?.(h, sig());
-        expect((await inspect(h.id)).State.Running).toBe(true);
-        // 持锁方的 signal 已中止（锁丢失）：不再杀、也不重启
-        const lost = new AbortController();
-        lost.abort(new Error("lock lost"));
-        await expect(sbx.killAll?.(h, lost.signal)).rejects.toThrow("lock lost");
-      } finally {
-        await sbx.destroy(h, sig(), null);
-      }
-      await expect(sbx.killAll?.(h, sig())).rejects.toSatisfy(isSandboxGoneError);
-    });
-
     it("binaries planted on the image's writable PATH never replace the provider's tools (#106)", async () => {
       const h = await newSandbox(sbx, {
         name: sbxName(),
         image: images.sandboxImage,
-        limits: limits(allow()),
+        limits: limits(),
         signal: sig(),
       });
       // The image's PATH starts with this directory, which the sandbox user owns.
@@ -1488,10 +1192,6 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
         });
         expect(r).toMatchObject({ exitCode: null, timedOut: true, stdout: "started\n" });
         expect(await sleeping("^/bin/sleep 11[34]")).toBe(0);
-        await orphan(h.id, "/bin/sleep 115", 600_000);
-        await waitUntil(async () => (await sleeping("^/bin/sleep 115")) === 1, 10_000);
-        await sbx.killAll?.(h, sig());
-        expect(await sleeping("^/bin/sleep 115")).toBe(0);
 
         // file calls (the /skills write runs as root) use the system tools
         await sbx.writeFile(h, "/workspace/sub/a.txt", enc.encode("plain"), sig());
@@ -1523,7 +1223,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
     const h = await newSandbox(runsc, {
       name,
       image: images.sandboxImage,
-      limits: limits(allow()),
+      limits: limits(),
       signal: sig(),
     });
     try {

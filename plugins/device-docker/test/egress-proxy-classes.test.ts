@@ -3,20 +3,27 @@ import { createServer as createHttpsServer, type Server } from "node:https";
 import { type AddressInfo, BlockList } from "node:net";
 import {
   classifyAddress,
+  DEVICE_METADATA_CIDRS,
+  DEVICE_PRIVATE_CIDRS,
   OPEN_PUBLIC_DENIED_CIDRS,
   OPEN_PUBLIC_DENIED_CLASSES,
   SANDBOX_FAKE_IP_DNS,
 } from "@capybara-hq/plugin-sdk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  addressClass,
   CLOSED_CIDRS,
   createEncryptedDns,
+  deniedList,
   dnsAnswers,
   dnsQuery,
   type EncryptedDns,
   FAKE_IP_DNS,
   FAKE_IP_REFUSAL,
   isForbiddenAddress,
+  METADATA_CIDRS,
+  PRIVATE_CIDRS,
+  parsePrivateHosts,
   resolveTarget,
 } from "../egress-proxy/proxy.mjs";
 
@@ -335,3 +342,134 @@ function v6Bytes(ip: string): Buffer {
   for (const [i, g] of groups.entries()) out.writeUInt16BE(Number.parseInt(g, 16), i * 2);
   return out;
 }
+
+describe("private hosts", () => {
+  it("copies the SDK's private and metadata CIDR lists unchanged", () => {
+    expect([...PRIVATE_CIDRS]).toEqual([...DEVICE_PRIVATE_CIDRS]);
+    expect([...METADATA_CIDRS]).toEqual([...DEVICE_METADATA_CIDRS]);
+  });
+
+  it("judges addresses public, private (listable) or closed (never admitted)", () => {
+    const want: Record<string, "public" | "private" | "closed"> = {
+      "8.8.8.8": "public",
+      "10.1.2.3": "private",
+      "172.20.0.4": "private",
+      "192.168.1.5": "private",
+      "100.64.0.9": "private",
+      "fd12::5": "private",
+      "::ffff:10.1.2.3": "private",
+      "169.254.169.254": "closed",
+      "100.100.100.200": "closed",
+      "168.63.129.16": "closed",
+      "fd00:ec2::254": "closed",
+      "::ffff:169.254.169.254": "closed",
+      "127.0.0.1": "closed",
+      "::1": "closed",
+      "0.0.0.0": "closed",
+      "224.0.0.1": "closed",
+      "fe80::1": "closed",
+    };
+    for (const [ip, cls] of Object.entries(want)) expect(addressClass(ip), ip).toBe(cls);
+    // the deployment's own ranges are closed even inside a private range
+    expect(addressClass("10.9.0.5", deniedList(["10.9.0.0/16"]))).toBe("closed");
+  });
+
+  const lookupTo = (address: string) => async () => [{ address }];
+  const call = (
+    host: string,
+    over: Partial<Parameters<typeof resolveTarget>[1]> & { listed?: string[] } = {},
+  ) => {
+    const asks: string[] = [];
+    const access: string[] = [];
+    const { listed = [], ...rest } = over;
+    const result = resolveTarget(host, {
+      mode: "open-public",
+      allowHosts: [],
+      testHosts: {},
+      lookup: lookupTo("8.8.8.8"),
+      privateHosts: parsePrivateHosts(listed),
+      onAsk: (h) => asks.push(h),
+      onAccess: (h) => access.push(h),
+      ...rest,
+    });
+    return { result, asks, access };
+  };
+
+  it("a listed private host is admitted, metadata never", async () => {
+    // unlisted: refused and reported as an ask
+    const refused = call("10.1.2.3");
+    await expect(refused.result).rejects.toThrow(/private or reserved/);
+    expect(refused.asks).toEqual(["10.1.2.3"]);
+
+    // listed: admitted and reported as private access
+    const admitted = call("10.1.2.3", { listed: ["10.1.2.3"] });
+    await expect(admitted.result).resolves.toEqual(["10.1.2.3"]);
+    expect(admitted.access).toEqual(["10.1.2.3"]);
+    expect(admitted.asks).toEqual([]);
+
+    // a name that resolves private is judged by the name; a single label may be listed too
+    const named = call("nas", { listed: ["nas"], lookup: lookupTo("192.168.1.5") });
+    await expect(named.result).resolves.toEqual(["192.168.1.5"]);
+    expect(named.access).toEqual(["nas"]);
+    const rebinding = call("rebind.example.com", { lookup: lookupTo("10.0.0.1") });
+    await expect(rebinding.result).rejects.toThrow(/private or reserved/);
+    expect(rebinding.asks).toEqual(["rebind.example.com"]);
+    // an unlisted single label is an ask too: a person can allow it
+    const single = call("nas");
+    await expect(single.result).rejects.toThrow(/blocked/);
+    expect(single.asks).toEqual(["nas"]);
+
+    // a port entry admits that port only
+    await expect(
+      call("10.1.2.3", { listed: ["10.1.2.3:8080"], port: 8080 }).result,
+    ).resolves.toEqual(["10.1.2.3"]);
+    await expect(call("10.1.2.3", { listed: ["10.1.2.3:8080"], port: 443 }).result).rejects.toThrow(
+      /blocked/,
+    );
+
+    // metadata, link-local, loopback and the deployment's ranges: never, listed or not, never asked
+    const denied = deniedList(["10.9.0.0/16"]);
+    for (const [host, lookup] of [
+      ["169.254.169.254", undefined],
+      ["100.100.100.200", undefined],
+      ["168.63.129.16", undefined],
+      ["fd00:ec2::254", undefined],
+      ["127.0.0.1", undefined],
+      ["::1", undefined],
+      ["10.9.0.5", undefined],
+      ["metadata.google.internal", lookupTo("169.254.169.254")],
+      ["meta.example.com", lookupTo("169.254.169.254")],
+      ["local.example.com", lookupTo("127.0.0.1")],
+      ["denied.example.com", lookupTo("10.9.0.7")],
+    ] as const) {
+      const r = call(host, {
+        listed: [host],
+        denied,
+        ...(lookup && { lookup }),
+      });
+      await expect(r.result, host).rejects.toThrow(/blocked/);
+      expect(r.asks, host).toEqual([]);
+      expect(r.access, host).toEqual([]);
+    }
+    // a metadata host name is never an ask either
+    const named2 = call("metadata.google.internal");
+    await expect(named2.result).rejects.toThrow(/blocked/);
+    expect(named2.asks).toEqual([]);
+  });
+
+  it("holds a listed name that resolves public to the public network", async () => {
+    await expect(
+      call("pub.example.com", {
+        mode: "allowlist",
+        allowHosts: ["a.example.com"],
+        listed: ["pub.example.com"],
+      }).result,
+    ).rejects.toThrow(/allowlist/);
+  });
+
+  it("lets a listed private literal through whatever the public network", async () => {
+    await expect(
+      call("10.1.2.3", { mode: "allowlist", allowHosts: [], listed: ["10.1.2.3"] }).result,
+    ).resolves.toEqual(["10.1.2.3"]);
+  });
+});

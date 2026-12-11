@@ -1,0 +1,15 @@
+---
+"@capybara-hq/plugin-device-docker": minor
+---
+
+Provide `device-provider@2` (BREAKING: needs the SDK and kernel that ship it; `@1` no longer loads). The
+provider declares `privateHosts` and `egressAllowlist`, no owner. Every call carries its rules: before each
+command, `create`, `resume` and `ensureService` the plugin applies them to the instance's egress proxy,
+which replaces the public network (the most recent rules win), closes the connections a narrower network no
+longer covers at once, starts closed, and admits a private host only for the command that lists it (never
+metadata, link-local, loopback or the deployment's `deniedCidrs`), reporting refused hosts as `asks` and
+reached ones as `privateAccess`. `exec`, `startBackground`, `backgroundStatus`, `backgroundTail` and
+`kill({ tags })` replace the operation surface; the staged operation runtime, the permission-support
+report, `update`, `limitsApplyAt`, `networkAllowlist`, `killAll` and `killTagged` are gone, and the image no
+longer ships `/opt/capybara-runtime`. Instances made before this version answer `gone` on resume and are
+recreated on the same files.

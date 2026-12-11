@@ -3,21 +3,26 @@ import { isIP } from "node:net";
 import { type NetworkInterfaceInfo, networkInterfaces } from "node:os";
 import type { Duplex } from "node:stream";
 import {
+  DEVICE_BACKGROUND_TAIL_MAX_BYTES,
+  DEVICE_BACKGROUND_TAIL_MIN_BYTES,
   type DeviceFence,
   type DeviceProvider,
   type DeviceRef,
   type DeviceReport,
   type DeviceReportLimit,
   type DeviceServiceStatus,
+  type ExecRequest,
   type ExecResult,
   FileSystemGoneError,
   type Logger,
+  type OperationRules,
+  parseExecRequest,
   SANDBOX_TAG_RE,
   SandboxGoneError,
   type SandboxHandle,
   type SandboxLimits,
+  SandboxScopeDeniedError,
   StaleFenceError,
-  validateAllowHost,
   validateSandboxPathShape,
 } from "@capybara-hq/plugin-sdk";
 import {
@@ -38,8 +43,16 @@ import {
   LIST_TIMEOUT_SECONDS,
   listLimit,
 } from "./listing.js";
-import { createOperations, type OperationTransport, refusedFrame } from "./operations.js";
-import { OPERATION_AGENT } from "./runtime-source.js";
+import {
+  BACKGROUND_SCRIPT,
+  execStatus,
+  KILL_TAGS_SCRIPT,
+  KILL_TREE,
+  networkReport,
+  parseKilled,
+  parseStatusAnswer,
+  parseTailAnswer,
+} from "./operations.js";
 import {
   DOWNLOADS_DIR_SCRIPT,
   isFilesNeeded,
@@ -79,54 +92,28 @@ export function publishedImages(version: string): { sandbox: string; egress: str
   };
 }
 
-/**
- * The SDK's provider with `update` always present: it applies a new `limits.network` to an existing
- * instance, `"updated"` when the egress proxy took the new host list in place (or, for an instance
- * of an earlier version, was recreated with a wider one), `"recreate"` when the container itself
- * must be recreated (network kind or environment differ, or the container is gone). Limits are
- * fixed when the instance (container) is created.
- */
+/** The SDK's provider with the optional project and service methods present. */
 export type DockerSandboxProvider = DeviceProvider &
   Required<
     Pick<
       DeviceProvider,
-      | "update"
       | "list"
       | "scan"
-      | "permissionSupport"
-      | "operation"
-      | "prepare"
-      | "browse"
-      | "revokeOperation"
-      | "background"
       | "ensureService"
       | "stopService"
       | "serviceStatus"
       | "serviceRequest"
       | "openStream"
     >
-  > & {
-    readonly limitsApplyAt: "instance";
-  };
+  >;
 
 /**
- * The egress proxy's modes: `open-public` reaches any public host on any port (private, loopback,
- * link-local and metadata addresses are refused by resolved IP), `allowlist` only the given hosts.
+ * The egress proxy's public network: `open-public` reaches any public host on any port, `allowlist`
+ * only the given hosts (none at all for an empty list). Private, loopback, link-local and metadata
+ * addresses are refused by resolved IP in both; a private address is admitted only for a host a
+ * call's rules list, metadata and loopback never.
  */
-export type ProxyMode = SandboxLimits["network"]["kind"];
-
-/** The network an instance gets: none (`NetworkMode: none`), or the egress proxy in one of its modes. */
-export type EgressMode = "none" | ProxyMode;
-
-/** What `create` builds for given limits (pure; see {@link planInstance}). */
-export interface InstancePlan {
-  /** `none` for an empty allowlist (the kill switch); otherwise the egress proxy's mode. */
-  mode: EgressMode;
-  /** The proxy's host list (`allowlist`); empty otherwise. */
-  allowHosts: string[];
-  /** `ShmSize` in bytes (one profile for every instance). */
-  shmBytes: number;
-}
+export type ProxyMode = "open-public" | "allowlist";
 
 /** The provider's config: the deployment config (index.ts DeploymentConfig) with images resolved. */
 export interface DockerSandboxConfig {
@@ -153,13 +140,14 @@ export interface DockerSandboxConfig {
    */
   version?: string | undefined;
   /**
-   * Refuse `limits.network.kind === "open-public"` in `create` / `update` (default `false`): for
-   * locked-down deployments. The error names this setting so an operator can find it.
+   * Refuse rules whose public network is `"open"` (default `false`): for locked-down deployments.
+   * Every `create`, `resume`, `ensureService` and work call carrying such rules fails with an error
+   * that names this setting, so an operator can find it.
    */
   refuseOpenNetwork?: boolean | undefined;
   /**
    * The deployment's own ranges (IPv4 / IPv6 CIDRs) every egress proxy refuses on top of its
-   * built-in list (`DENIED_CIDRS`).
+   * built-in list, whatever a call's private hosts list (`DENIED_CIDRS`).
    */
   deniedCidrs?: string[] | undefined;
 }
@@ -182,40 +170,6 @@ export interface DockerSandboxTestOptions {
    * the answer is judged like any resolved address (a name that resolves into a closed class).
    */
   egressTestResolve?: Record<string, string>;
-  /**
-   * Creates instances as an earlier plugin version did: no egress control label, no config volume
-   * (the proxy-swap path of `update` for such instances).
-   */
-  legacyEgress?: boolean;
-  /**
-   * A file the background supervisor of `taskId` waits for after it recorded itself and before its
-   * final admission check (a readiness barrier for the start/revoke and start/stop race tests).
-   */
-  backgroundLaunchBarrier?: (taskId: string) => string | undefined;
-  /** Runs inside `revokeOperation` between the kill and the final tombstone (restart tests). */
-  afterRevokeKill?: (operationId: string) => Promise<void>;
-  /** A smaller spool cap (bytes) for the background execution of `taskId`. */
-  backgroundSpoolCapBytes?: (taskId: string) => number | undefined;
-  /**
-   * Runs between a background execution's root preparation and its supervisor (race tests). It
-   * receives the exact supervisor request, channel name and token included, to simulate a leak.
-   */
-  beforeBackgroundLaunch?: (
-    taskId: string,
-    leaked: Readonly<Record<string, unknown>>,
-  ) => Promise<void>;
-  /** Drops the background start reply of `taskId` as if the transport lost it (reconcile tests). */
-  loseBackgroundAck?: (taskId: string) => boolean;
-  /**
-   * Replaces the background start's command for `taskId` (tests that kill or stop the real
-   * `bg-start` before it forks its supervisor).
-   */
-  backgroundStartCommand?: (taskId: string, cmd: string[]) => string[];
-  /**
-   * Receives the exact bytes written to the background start's stdin and returns the bytes to
-   * write instead (deterministic interception tests: steal, then write back).
-   */
-  interceptBackgroundStdin?: (taskId: string, stdin: Uint8Array) => Promise<Uint8Array>;
   /** Sees the size of every request written to the service manager's stdin (R27 tests). */
   onServiceManagerStdin?: (name: string, bytes: number) => void;
 }
@@ -250,53 +204,26 @@ const STDERR_ROOM = 64 * 1024;
 const LABEL = "dev.capybara.sandbox";
 const LABEL_NAME = "dev.capybara.sandbox.name";
 const LABEL_ROLE = "dev.capybara.sandbox.role";
-const LABEL_ALLOW = "dev.capybara.sandbox.allow-hosts";
 /**
- * The network (`open-public` / `allowlist` / `none`, with the host list in `LABEL_ALLOW`) the
- * container was created with. The network and host list are a lower bound of what its egress
- * proxy allows: `update` changes the proxy in place only when the new proxy allows at least as
- * much, so a proxy rebuilt from these labels (resume, after it went missing) never allows more
- * than the one in force.
- */
-const LABEL_NET = "dev.capybara.sandbox.network";
-/** The proxy mode an egress proxy container runs (on the proxy container itself). */
-const LABEL_EGRESS_MODE = "dev.capybara.sandbox.mode";
-/**
- * On the sandbox container and its egress proxy: the proxy takes host list changes in place
- * through its control socket and keeps the list in force on the instance's config volume
- * (`<name>-egress-conf`). Set at `create` on every instance this version makes; labels never
- * change later. For such an instance the sandbox labels hold the create-time list, which after an
- * in-place narrowing is wider than the list in force, so a lost proxy is rebuilt only from the
- * volume, never from the labels.
- */
-const LABEL_CONTROL = "dev.capybara.sandbox.egress-control";
-/**
- * The device services generation an instance was made for: `2` = services as their own user
- * (plugins#210). An instance without it (made before) answers `gone` on resume, so the kernel
- * recreates it on the same files and the current image; its old services (the sandbox user's,
- * readable by agent commands) end with it.
+ * The generation of an instance's contract: `3` = device-provider@2 (the rules of every call are
+ * applied to the egress proxy, no network in the labels, tag records on the proxy's volume). An
+ * instance without it (made before) answers `gone` on resume, so the kernel recreates it on the
+ * same files and the current image; its old services end with it.
  */
 const LABEL_SERVICES = "dev.capybara.sandbox.services";
-const SERVICES_VERSION = "2";
-/**
- * The egress control version this provider speaks: `2` adds the kernel's fence token to every
- * apply (device update fencing design §5.1, §10 step 4). An instance (or proxy image) carrying
- * an earlier value is treated like one without the control: an allowlist change recreates it,
- * which rebuilds it fenced.
- */
-const CONTROL_VERSION = "2";
+const SERVICES_VERSION = "3";
 /**
  * On the sandbox container and its egress proxy: the fence token the instance was created with
  * (device update fencing design §5.2). A lower bound of the token the instance holds (its proxy
  * raises its own with each in-place apply), and the identity a handle names (§5.3).
  */
 const LABEL_FENCE = "dev.capybara.sandbox.fence";
-/** The egress proxy's config file (on the config volume) and control socket (on a tmpfs). */
+/** The egress proxy's config volume (its tag records) and control socket (on a tmpfs). */
 const EGRESS_CONFIG_DIR = "/config";
 const EGRESS_CONTROL_DIR = "/run/egress";
 /** The egress proxy image's user (`node`, uid 1000): it owns the config volume and control socket. */
 const EGRESS_USER = "node";
-/** How long one in-place list change may take (the proxy's own deadline is 30 s too). */
+/** How long one control call may take (the proxy's own deadline is 30 s too). */
 const EGRESS_APPLY_TIMEOUT_MS = 30_000;
 /** The manager answered a digest-only start with "send the files" (R27). */
 const FILES_NEEDED = "files-needed" as const;
@@ -339,48 +266,19 @@ export function sandboxResourceNames(name: string) {
   };
 }
 
-/**
- * The network limits; a kernel that predates the network contract sends none: that falls to an
- * empty allowlist (the safe direction), never to the open public network.
- */
-function networkOf(limits: SandboxLimits): SandboxLimits["network"] {
-  const network: SandboxLimits["network"] | undefined = limits.network;
-  if (network === undefined) return { kind: "allowlist", hosts: [] };
-  if (network.kind !== "open-public" && network.kind !== "allowlist") {
-    throw new Error(`unknown sandbox network kind: ${String(network.kind)}`);
-  }
-  return network;
-}
-
-/**
- * What an instance gets for `limits` (pure, no Docker): the network and the shm size.
- * `open-public` reaches any public host on any port; `allowlist` only the given hosts (on any
- * port), and an empty list is no network at all. `refuseOpenNetwork` throws on `open-public` before
- * Docker is touched. Every instance gets the same `/dev/shm` profile, `min(1 GiB, memoryMb / 4)`.
- */
-export function planInstance(limits: SandboxLimits, refuseOpenNetwork = false): InstancePlan {
-  const network = networkOf(limits);
-  const shmBytes = Math.min(GIB, Math.max(1, Math.floor(limits.memoryMb / 4)) * MIB);
-  if (network.kind === "open-public") {
-    if (refuseOpenNetwork) {
-      throw new Error(
-        'Sandbox network "open-public" is refused: the device-docker plugin setting refuseOpenNetwork is true. Set extensionConfig."device-docker".refuseOpenNetwork to false, or have the org switch its cloud network to the allowlist.',
-      );
-    }
-    return { mode: "open-public", allowHosts: [], shmBytes };
-  }
-  if (network.hosts.length === 0) return { mode: "none", allowHosts: [], shmBytes };
-  return { mode: "allowlist", allowHosts: [...network.hosts], shmBytes };
+/** The `/dev/shm` size every instance gets: `min(1 GiB, memoryMb / 4)`, one profile for all. */
+export function shmBytes(limits: SandboxLimits): number {
+  return Math.min(GIB, Math.max(1, Math.floor(limits.memoryMb / 4)) * MIB);
 }
 
 /**
  * The sandbox container's environment: `HTTP(S)_PROXY` and `ALL_PROXY` / `GRPC_PROXY` through the
  * proxy's CONNECT port and `GIT_SSH_COMMAND` through its SOCKS5 port, so HTTP clients, ssh, gRPC
- * and SOCKS- or CONNECT-aware clients reach the network. No network: none of them.
+ * and SOCKS- or CONNECT-aware clients reach the network. Loopback bypasses the proxy
+ * (`NO_PROXY`): the instance's own loopback is open.
  */
-export function sandboxEnv(name: string, mode: EgressMode): string[] {
+export function sandboxEnv(name: string): string[] {
   const env = ["HOME=/workspace", "LANG=C.UTF-8"];
-  if (mode === "none") return env;
   const host = sandboxResourceNames(name).egress;
   const proxy = `http://${host}:${PROXY_PORT}`;
   return [
@@ -401,9 +299,10 @@ export function sandboxEnv(name: string, mode: EgressMode): string[] {
 
 /**
  * The proxy variables of {@link sandboxEnv} for one command, with the credentials
- * `capybara:<tag>` that make the egress proxy record the command's refusals under its operation
- * tag (egress-proxy/proxy.mjs `operationTag`; the proxy authenticates nobody). `GIT_SSH_COMMAND`
- * (SOCKS, which carries no tag) stays the instance's.
+ * `capybara:<tag>` that make the egress proxy hold the command to its own private hosts and report
+ * what it was refused and reached (egress-proxy/proxy.mjs `operationTag`; the proxy authenticates
+ * nobody). `GIT_SSH_COMMAND` (SOCKS, which carries no tag) stays the instance's: ssh reaches the
+ * instance's private hosts (those of the latest device service rules) and the public network only.
  */
 export function taggedProxyEnv(name: string, tag: string): Record<string, string> {
   const proxy = `http://capybara:${tag}@${sandboxResourceNames(name).egress}:${PROXY_PORT}`;
@@ -423,20 +322,23 @@ export function taggedProxyEnv(name: string, tag: string): Record<string, string
 }
 
 /**
- * The egress proxy container's environment (egress-proxy/proxy.mjs) for a mode and host list,
- * plus the deployment's denied ranges (both modes).
+ * The egress proxy container's environment (egress-proxy/proxy.mjs): the proxy starts closed (an
+ * empty allowlist, no private host) and the provider applies the rules of the first call, plus the
+ * deployment's denied ranges.
  */
 export function egressProxyEnv(
-  mode: ProxyMode,
-  allowHosts: string[],
   testHosts?: Record<string, string>,
   deniedCidrs: readonly string[] = [],
   testResolve?: Record<string, string>,
   fence = 0,
 ): string[] {
-  const env = [`MODE=${mode}`, `PORT=${PROXY_PORT}`, `SOCKS_PORT=${SOCKS_PORT}`, `FENCE=${fence}`];
-  // open-public has no host list: any public host
-  if (mode === "allowlist") env.push(`ALLOW_HOSTS=${JSON.stringify(allowHosts)}`);
+  const env = [
+    "MODE=allowlist",
+    "ALLOW_HOSTS=[]",
+    `PORT=${PROXY_PORT}`,
+    `SOCKS_PORT=${SOCKS_PORT}`,
+    `FENCE=${fence}`,
+  ];
   if (deniedCidrs.length > 0) env.push(`DENIED_CIDRS=${JSON.stringify(deniedCidrs)}`);
   if (testHosts) env.push(`CAPYBARA_EGRESS_TEST_HOSTS=${JSON.stringify(testHosts)}`);
   if (testResolve) env.push(`CAPYBARA_EGRESS_TEST_RESOLVE=${JSON.stringify(testResolve)}`);
@@ -511,34 +413,6 @@ export function hostDeniedCidrs(
   return [...new Set(out)];
 }
 
-/** The labels that record a plan on the sandbox container (and whether its proxy has the control). */
-function planLabels(plan: InstancePlan, control = true): Record<string, string> {
-  return {
-    [LABEL_NET]: plan.mode,
-    [LABEL_ALLOW]: JSON.stringify(plan.allowHosts),
-    ...(control && { [LABEL_CONTROL]: CONTROL_VERSION }),
-  };
-}
-
-/**
- * Whether a container (sandbox or proxy) or image carries this version's egress control label:
- * only such an instance takes a list in place (`updateDecision`).
- */
-function hasControl(labels: Record<string, string> | null | undefined): boolean {
-  return labels?.[LABEL_CONTROL] === CONTROL_VERSION;
-}
-
-/**
- * Whether an instance was made with an egress control of any version (`1` or `2`): its list may
- * have changed in place, so its labels are no lower bound and a lost proxy is rebuilt only from
- * its config volume (a version-1 file has no fence, so the rebuilt proxy refuses to start and the
- * instance is recreated, fail closed), and the list in force is read from the proxy.
- */
-function hadControl(labels: Record<string, string> | null | undefined): boolean {
-  const v = labels?.[LABEL_CONTROL];
-  return v === "1" || v === CONTROL_VERSION;
-}
-
 /** The create-time fence token a container's labels record; null without a valid one. */
 export function labelFence(labels: Record<string, string> | null | undefined): number | null {
   const v = labels?.[LABEL_FENCE];
@@ -586,66 +460,6 @@ export function egressAllowDigest(c: {
       JSON.stringify({ mode: c.mode, hosts: sorted(c.hosts), deniedCidrs: sorted(c.deniedCidrs) }),
     )
     .digest("hex");
-}
-
-/**
- * The network a container was created with; `null` when the labels are missing or unreadable (a
- * container made by a provider without this contract).
- */
-function labelNetwork(
-  labels: Record<string, string>,
-): { mode: EgressMode; allowHosts: string[] } | null {
-  const kind = labels[LABEL_NET];
-  if (kind !== "none" && kind !== "open-public" && kind !== "allowlist") return null;
-  let allowHosts: string[] = [];
-  try {
-    const parsed = JSON.parse(labels[LABEL_ALLOW] ?? "[]") as unknown;
-    if (Array.isArray(parsed)) allowHosts = parsed.filter((h) => typeof h === "string");
-  } catch {
-    return null;
-  }
-  return { mode: kind, allowHosts };
-}
-
-/**
- * How `update` moves an instance from its container `labels` to `plan` (pure):
- * - `"apply"`: allowlist to a non-empty allowlist on an instance with the egress control label:
- *   the proxy takes the new list in place (wider, narrower or both) and keeps its connections the
- *   new list still covers.
- * - `"swap"`: recreate only the egress proxy, for open-public to open-public (no list changes, so
- *   the swap, which deletes the proxy first and cannot be fenced, applies nothing a stale holder
- *   could widen).
- * - `"recreate"`: everything else, an allowlist change on an instance of an earlier version (no
- *   control label of this version) included: it is rebuilt fenced (device update fencing design
- *   §10 step 4). A change of network kind recreates, allowlist to open-public
- *   too: the labels then say what the instance has, and `resume` can hold an open-public instance
- *   to `refuseOpenNetwork` by its labels.
- */
-export function updateDecision(
-  labels: Record<string, string>,
-  plan: InstancePlan,
-): "apply" | "swap" | "recreate" {
-  const from = labelNetwork(labels);
-  // A container without this contract's labels may have no internal network at all: a proxy swap
-  // cannot give it one, so it must be recreated.
-  if (from === null) return "recreate";
-  // No network is applied by recreating the container in every direction: `update` cannot add or
-  // remove an internal network in place, so `none` to `none` is a recreate too (the decision
-  // `update` makes for a `none` plan).
-  if (plan.mode === "none" || from.mode === "none") return "recreate";
-  if (plan.mode === "open-public" || from.mode === "open-public") {
-    return plan.mode === from.mode ? "swap" : "recreate";
-  }
-  return hasControl(labels) ? "apply" : "recreate";
-}
-
-/**
- * The proxy mode of a plan `update` applies in place. `updateDecision` answers `"recreate"` for
- * every `none` plan, so this only narrows the type; a `none` reaching it would be a bug.
- */
-function proxyModeOf(plan: InstancePlan): ProxyMode {
-  if (plan.mode === "none") throw new Error("no-network plan cannot be applied in place");
-  return plan.mode;
 }
 
 /**
@@ -714,68 +528,6 @@ export function execArgv(ctl: string, command: string, timeoutMs: number): strin
   ];
 }
 
-/**
- * 杀进程用的 shell 函数 `k <会话首进程>`：先按进程组杀它的直接子进程（`timeout` 自成一个进程组），再杀它自己的
- * 进程组与会话（没有 `pkill -s` 的系统上——只在测试机上——靠前两步）。
- */
-const KILL_TREE =
-  'k() { for t in $(pgrep -P "$1"); do kill -9 -"$t" 2>/dev/null; done; ' +
-  'kill -9 -"$1" 2>/dev/null; pkill -9 -s "$1" 2>/dev/null; }; ';
-
-/**
- * The forced pass `x <pattern>` over every exec whose command line matches: each match is stopped
- * (SIGSTOP) before any is killed, then its tree is killed as above. The exec's own process is the
- * outer `setsid -w` (a session leader, so setsid forks the wrapper and waits): were the wrapper
- * killed first, that parent would wake and exit with the signal number (9) as an ordinary exit
- * code, and the result would read as a command that failed rather than one that was killed
- * (plugins#184). Stopped, it cannot run until its own SIGKILL ends it, whatever order the matches
- * come in.
- */
-const KILL_MATCHES =
-  'x() { qs=$(pgrep -f -- "$1"); [ -n "$qs" ] || return 0; kill -STOP $qs 2>/dev/null; ' +
-  'for q in $qs; do k "$q"; kill -9 "$q" 2>/dev/null; done; }; ';
-
-/**
- * 杀掉经 exec 启动、仍在运行的全部命令（接手崩溃的前任时）：按命令行找到每个包装（会话首进程），
- * 按进程组与会话 SIGKILL。模式里的 `[.]` 让它匹配不到这个脚本自己的命令行。
- */
-/**
- * Restricted operations run under the operation agent (`capybara-operation.py exec|native
- * capybara-exec <ctl>`): SIGTERM first lets the launcher end its whole supervised tree (a SIGKILL
- * of the supervisor would orphan restricted descendants), then the forced pass below runs. `$1`
- * is the control-path pattern; waits at most 10 s.
- */
-const TERM_AGENTS =
-  'g() { a="capybara-operation[.]py (exec|native) capybara-exec $1"; ' +
-  'for q in $(pgrep -f -- "$a"); do kill -TERM "$q" 2>/dev/null; done; i=0; ' +
-  'while pgrep -f -- "$a" >/dev/null && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done; }; ';
-
-const KILL_ALL_SCRIPT =
-  `${KILL_TREE}${KILL_MATCHES}${TERM_AGENTS}g "/tmp/[.]capybara-exec-"; ` +
-  'x "capybara-exec /tmp/[.]capybara-exec-"; exit 0';
-
-/**
- * Kills the exec commands of the holders whose tags are the script's arguments (`killTagged`):
- * their control files are `/tmp/.capybara-exec-<tag>-<uuid>`, so the wrapper's command line
- * matches `capybara-exec /tmp/[.]capybara-exec-<tag>-<uuid> ` with the UUID's exact shape: a tag
- * that is a prefix of another (`ab` of `ab-cd`) never matches the other's commands, nor an
- * untagged command's UUID (tags are checked against `SANDBOX_TAG_RE` before they get here).
- * Other holders' commands keep running.
- */
-const KILL_TAGGED_SCRIPT =
-  `${KILL_TREE}${KILL_MATCHES}${TERM_AGENTS}u='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'; ` +
-  // One graceful pass for every tag at once, so the wait stays within the kill budget.
-  // (`w`, not `a`: `g` sets `a` for its own pattern)
-  'w=$(printf "%s|" "$@" | sed "s/|$//"); g "/tmp/[.]capybara-exec-($w)-$u( |$)"; ' +
-  'x "capybara-exec /tmp/[.]capybara-exec-($w)-$u( |$)"; exit 0';
-
-/**
- * Kills every foreground execution whose control path ends with one operation's UUID, whatever
- * its tag (`revokeOperation`): the forced pass over the ordinary wrappers. Background executions
- * are stopped by their root-owned record (operations.ts).
- */
-const KILL_OPERATION_SCRIPT = `${KILL_TREE}${KILL_MATCHES}x "capybara-exec /tmp/[.]capybara-exec-[a-z0-9-]+-$1( |$)"; exit 0`;
-
 /** The control file of one exec: carries the holder's tag when there is one. */
 export function execControlPath(tag?: string): string {
   if (tag !== undefined && !SANDBOX_TAG_RE.test(tag)) throw new Error("invalid sandbox tag");
@@ -825,23 +577,25 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /**
- * The root-independent path checks (absolute, no `..` or empty segments, no control characters):
- * which roots a file call may reach is the kernel's (the container is the boundary: a cloud
- * device's scope is the whole instance).
+ * The path checks of a file call (absolute, no `..` or empty segments, no control characters) and
+ * its write roots: `"instance"` (the device has no owner: the whole instance is writable, the
+ * container being the boundary) or the directories the rules name.
  */
 function checkPath(p: string): void {
   const errors = validateSandboxPathShape(p);
   if (errors.length > 0)
     throw new Error(`invalid sandbox path ${JSON.stringify(p)}: ${errors.join("; ")}`);
-  // The provider's own operation records (root-owned, on the skills volume) are never a file
-  // target, not even for the root-run skills write.
-  if (p === RECORDS_VIEW || p.startsWith(`${RECORDS_VIEW}/`)) {
-    throw new Error(`sandbox path ${JSON.stringify(p)} is reserved for the provider's records`);
-  }
 }
 
-/** Where the sandbox user sees the provider's operation records (capybara-operation.py). */
-const RECORDS_VIEW = "/skills/.capybara-ops";
+/** Throws {@link SandboxScopeDeniedError} when `p` is outside the rules' write roots. */
+function checkWriteRoots(p: string, rules: OperationRules): void {
+  if (rules.writeRoots === "instance") return;
+  if (!rules.writeRoots.some((r) => p === r || p.startsWith(`${r === "/" ? "" : r}/`))) {
+    throw new SandboxScopeDeniedError(
+      `${p} is outside the directories this call may write: ${rules.writeRoots.join(", ") || "(none)"}`,
+    );
+  }
+}
 
 interface RunOpts {
   cmd: string[];
@@ -874,6 +628,15 @@ class NotRunningError extends Error {
     this.name = "NotRunningError";
   }
 }
+
+const EMPTY_RUN: RunResult = {
+  exitCode: null,
+  stdout: Buffer.alloc(0),
+  stderr: Buffer.alloc(0),
+  truncated: false,
+  timedOut: false,
+  aborted: false,
+};
 
 interface RunResult {
   exitCode: number | null;
@@ -1183,38 +946,27 @@ export function createDockerSandbox(
   };
 
   /**
-   * Creates and starts the egress proxy (on the shared network and the sandbox's internal one).
-   * With `control` it mounts the instance's config volume at /config (the list a previous in-place
-   * change left there wins over the environment) and a tmpfs for its control socket.
+   * Creates and starts the egress proxy (on the shared network and the sandbox's internal one),
+   * mounting the instance's config volume at /config (its records of the commands that ran) and a
+   * tmpfs for its control socket. The proxy starts closed: nothing public, no private host, until
+   * {@link applyRules} gives it the rules of a call. `false` when the config volume went away
+   * (the instance must be made again).
    */
   const createEgress = async (
     name: string,
-    mode: ProxyMode,
-    allowHosts: string[],
     signal: AbortSignal,
     mayExist = false,
-    control = false,
     fence = 0,
-  ) => {
+  ): Promise<boolean> => {
     const n = sandboxResourceNames(name);
     const made = createContainer(
       n.egress,
       {
         Image: cfg.egressProxyImage,
-        Env: egressProxyEnv(
-          mode,
-          allowHosts,
-          test.egressTestHosts,
-          egressDenied(),
-          test.egressTestResolve,
-          fence,
-        ),
+        Env: egressProxyEnv(test.egressTestHosts, egressDenied(), test.egressTestResolve, fence),
         Labels: {
           ...baseLabels(name, "egress"),
-          [LABEL_EGRESS_MODE]: mode,
-          [LABEL_ALLOW]: JSON.stringify(allowHosts),
           [LABEL_FENCE]: String(fence),
-          ...(control && { [LABEL_CONTROL]: CONTROL_VERSION }),
         },
         HostConfig: {
           NetworkMode: cfg.network,
@@ -1226,13 +978,11 @@ export function createDockerSandbox(
           MemorySwap: 128 * MIB,
           NanoCpus: 500_000_000,
           PidsLimit: 128,
-          ...(control && {
-            // uid 1000 = the image's node user; only processes in this container reach the socket
-            Tmpfs: {
-              [EGRESS_CONTROL_DIR]: "rw,noexec,nosuid,nodev,size=64k,uid=1000,gid=1000,mode=0700",
-            },
-            Mounts: [{ Type: "volume", Source: n.egressConf, Target: EGRESS_CONFIG_DIR }],
-          }),
+          // uid 1000 = the image's node user; only processes in this container reach the socket
+          Tmpfs: {
+            [EGRESS_CONTROL_DIR]: "rw,noexec,nosuid,nodev,size=64k,uid=1000,gid=1000,mode=0700",
+          },
+          Mounts: [{ Type: "volume", Source: n.egressConf, Target: EGRESS_CONFIG_DIR }],
         },
         NetworkingConfig: { EndpointsConfig: { [cfg.network]: {}, [n.network]: {} } },
       },
@@ -1240,9 +990,9 @@ export function createDockerSandbox(
     );
     await (mayExist ? made.catch(ignore(409)) : made);
     // The volume may have gone between the caller's check and the create, in which case Docker
-    // made an empty, unlabelled one for the mount and the proxy would start from the environment
-    // (the create-time list): drop that container and volume before anything starts.
-    if (control && !(await egressConfOk(name, signal))) {
+    // made an empty, unlabelled one for the mount and the records of the commands that ran are
+    // lost: drop that container and volume before anything starts.
+    if (!(await egressConfOk(name, signal))) {
       await api
         .json("DELETE", `/containers/${enc(n.egress)}`, { query: { force: true }, signal })
         .catch(ignore(404));
@@ -1269,24 +1019,15 @@ export function createDockerSandbox(
   };
 
   /**
-   * Whether the egress proxy image takes in-place list changes (its image label
-   * `dev.capybara.sandbox.egress-control=2`, set by egress-proxy/Dockerfile). A deployment's own
-   * older build lacks it: its instances are made without the control (the proxy swap and recreate
-   * paths), never with a control the proxy cannot answer. The image is pulled when missing.
-   */
-  const egressImageHasControl = async (signal: AbortSignal): Promise<boolean> =>
-    (await configuredEgressImage(signal)).control;
-
-  /**
-   * The configured egress proxy image as the daemon has it now: its id and whether it carries this
-   * version's egress control. The image is pulled when missing; a failure throws.
+   * The configured egress proxy image as the daemon has it now (its id): the image is pulled when
+   * missing; a failure throws.
    */
   const configuredEgressImage = async (
     signal: AbortSignal,
-  ): Promise<{ id: string | undefined; control: boolean }> => {
+  ): Promise<{ id: string | undefined }> => {
     // the socket proxy allows the image reference in the path as is (slashes included)
     const path = `/images/${cfg.egressProxyImage}/json`;
-    type Img = { Id?: string; Config?: { Labels?: Record<string, string> | null } };
+    type Img = { Id?: string };
     const inspectImage = () => api.json<Img>("GET", path, { signal });
     let img: Img;
     try {
@@ -1296,10 +1037,7 @@ export function createDockerSandbox(
       await pull(cfg.egressProxyImage, signal);
       img = await inspectImage();
     }
-    return {
-      id: typeof img.Id === "string" && img.Id !== "" ? img.Id : undefined,
-      control: hasControl(img.Config?.Labels),
-    };
+    return { id: typeof img.Id === "string" && img.Id !== "" ? img.Id : undefined };
   };
 
   type ProxyContainer = {
@@ -1317,39 +1055,28 @@ export function createDockerSandbox(
 
   /**
    * On resume the egress proxy (and the internal network) must exist and run; `false` when only a
-   * recreate of the instance can give it a network no wider than the one last applied. A lost
-   * proxy of an instance without the control label is rebuilt with the mode and hosts recorded on
-   * the sandbox container (its lower bound). With the control label (`control`) the labels may be
-   * wider than the list in force (an in-place narrowing), so a lost proxy is rebuilt only on the
-   * instance's config volume, which holds the list in force; without that volume, or with a proxy
-   * that lacks the control (made by an earlier version), the answer is `false`.
+   * recreate of the instance can give it a network (an internal network of an earlier version, or
+   * the config volume gone, which held the records of the commands that ran). A lost or stale
+   * proxy is made again on the same volume and networks; it starts closed, so the caller applies
+   * the rules of its call afterwards.
    */
   const ensureEgressRunning = async (
     name: string,
-    mode: ProxyMode,
-    allowHosts: string[],
     signal: AbortSignal,
-    control = false,
-    /** The instance's create-time token, for a proxy rebuilt without a config file (§5.2). */
+    /** The instance's create-time token, for a proxy made again (§5.2). */
     fence = 0,
   ): Promise<boolean> => {
     const n = sandboxResourceNames(name);
     await ensureSharedNetwork(signal);
     // an internal network of an earlier version keeps a host gateway: only a recreate replaces it
     if (!(await ensureInternalNetwork(name, signal))) return false;
-    // a lost proxy is made again (from the config volume when the instance has the control: never
-    // from the possibly wider labels when that volume is gone)
     const remake = async (): Promise<boolean> => {
-      if (control && !(await egressConfOk(name, signal))) return false;
-      // An image without this version's control would ignore the config volume and start from the
-      // create-time labels, which may be wider than the list in force: only a recreate (which
-      // builds without the control) gives the instance a network then.
-      if (control && !(await egressImageHasControl(signal))) return false;
+      if (!(await egressConfOk(name, signal))) return false;
       // a concurrent auto-start may create it at the same moment: a name conflict is fine
       try {
-        return await createEgress(name, mode, allowHosts, signal, true, control, fence);
+        return await createEgress(name, signal, true, fence);
       } catch (e) {
-        if (control && !signal.aborted && !(await egressRunning(name, signal))) return false;
+        if (!signal.aborted && !(await egressRunning(name, signal))) return false;
         throw e;
       }
     };
@@ -1365,12 +1092,10 @@ export function createDockerSandbox(
     };
     const c = await inspectProxy();
     if (c === null) return remake();
-    if (control && !hadControl(c.Config.Labels)) return false;
     // A proxy on another image than the configured one (an older build, or an earlier build under
-    // the same tag) is replaced: only the proxy container, on the same config volume and networks,
-    // with the instance's create-time token (a config file on the volume carries the token in
-    // force and wins). The configured image is resolved (pulled when missing) before anything is
-    // removed, so a failure there leaves the running proxy as it is.
+    // the same tag) is replaced: only the proxy container, on the same config volume and networks.
+    // The configured image is resolved (pulled when missing) before anything is removed, so a
+    // failure there leaves the running proxy as it is.
     const configured = await configuredEgressImage(signal);
     if (proxyStale(c, configured)) {
       // a concurrent use may have replaced it already: never remove a proxy on the current image
@@ -1383,15 +1108,14 @@ export function createDockerSandbox(
       return remake();
     }
     if (c.State.Paused) await unpause(n.egress, signal);
-    const running = c.State.Running;
-    if (!running) {
+    if (!c.State.Running) {
       try {
         await start(n.egress, signal);
         await waitEgressReady(n.egress, signal);
       } catch (e) {
-        // A proxy with the control that cannot start (its config file unreadable, say) stops
-        // rather than guess its list: only a recreate gives the instance a network again.
-        if (control && !signal.aborted && !(await egressRunning(name, signal))) return false;
+        // a proxy that cannot start stops rather than serve: only a recreate gives the instance
+        // a network again
+        if (!signal.aborted && !(await egressRunning(name, signal))) return false;
         throw e;
       }
     }
@@ -1664,9 +1388,9 @@ export function createDockerSandbox(
     killOrRestart(container, ["/bin/sh", "-c", KILL_SCRIPT, "capybara-kill", ctl]);
 
   /**
-   * 跑杀进程脚本；脚本起不来就重启容器。`signal`（给了时）与自己的超时合并：接手前任时（killAll）传持锁方的
-   * signal，锁丢失就停下，不与新的持锁方同时动这个容器；单条命令超时 / 中止后的杀进程不传（那个 signal 往往
-   * 正是已中止的）。
+   * 跑杀进程脚本；脚本起不来就重启容器。`signal`（给了时）与自己的超时合并：单条命令超时 / 中止后的
+   * 杀进程不传（那个 signal 往往正是已中止的）。The proxy's rules (in its own container) are not
+   * touched by the restart; the sandbox container comes back with the same environment.
    */
   const killOrRestart = async (container: string, cmd: string[], signal?: AbortSignal) => {
     const within = (ms: number) =>
@@ -1690,24 +1414,7 @@ export function createDockerSandbox(
       query: { t: 0 },
       signal: within(60_000),
     });
-    await initRecords(container);
   };
-
-  /**
-   * Root step at every instance start (create, resume, restart fallback): ensures the operation
-   * record directory and prunes expired records and spools. An image without the operation
-   * runtime simply has nothing to prune.
-   */
-  async function initRecords(container: string): Promise<void> {
-    const body = Buffer.from("2\n{}");
-    await run(container, {
-      cmd: ["/usr/bin/python3", "-I", OPERATION_AGENT, "init"],
-      user: ROOT_USER,
-      stdin: body,
-      maxOutputBytes: 1 << 20,
-      signal: AbortSignal.timeout(60_000),
-    }).catch(() => undefined);
-  }
 
   /** 文件操作：以沙箱用户（写 /skills 时以 root 经可写挂载）跑一个小脚本。 */
   const fileOp = async (
@@ -1773,12 +1480,12 @@ export function createDockerSandbox(
   }
 
   /**
-   * Before a use of a running instance: its egress proxy must run, on the configured image, for
-   * every network mode (open public included). A proxy that is missing, stopped or on another
-   * image is made again in place ({@link ensureEgressRunning}), the sandbox container untouched;
-   * one that only a recreate can give a network no wider than the last applied answers
-   * `SandboxGoneError` (the kernel recreates the instance on the same files). A stopped or missing
-   * sandbox container is left to the resume that follows.
+   * Before a use of a running instance: its egress proxy must run, on the configured image. A
+   * proxy that is missing, stopped or on another image is made again in place
+   * ({@link ensureEgressRunning}), the sandbox container untouched; it starts closed, so a use
+   * applies its rules right after. One that only a recreate can replace answers `SandboxGoneError`
+   * (the kernel recreates the instance on the same files). A stopped or missing sandbox container
+   * is left to the resume that follows.
    */
   async function healEgress(h: SandboxHandle, signal: AbortSignal): Promise<void> {
     let c: { State: { Running: boolean }; Config: { Labels: Record<string, string> | null } };
@@ -1791,8 +1498,6 @@ export function createDockerSandbox(
     if (!c.State.Running) return;
     const labels = c.Config.Labels ?? {};
     if (!sameIncarnation(h, labels)) return;
-    const net = labelNetwork(labels);
-    if (net === null || net.mode === "none") return;
     let proxy: ProxyContainer | null = null;
     try {
       proxy = await api.json<ProxyContainer>(
@@ -1804,14 +1509,7 @@ export function createDockerSandbox(
       if (!isStatus(e, 404)) throw e;
     }
     if (proxy?.State.Running && !proxyStale(proxy, await configuredEgressImage(signal))) return;
-    const ok = await ensureEgressRunning(
-      h.id,
-      net.mode,
-      net.allowHosts,
-      signal,
-      hadControl(labels),
-      labelFence(labels) ?? 0,
-    );
+    const ok = await ensureEgressRunning(h.id, signal, labelFence(labels) ?? 0);
     if (!ok) throw new SandboxGoneError(`the egress proxy of ${h.id} cannot be rebuilt in place`);
   }
 
@@ -1822,7 +1520,7 @@ export function createDockerSandbox(
    */
   const egressControl = async (
     name: string,
-    op: "apply" | "status" | "refusals",
+    op: "apply" | "status" | "report",
     input: unknown,
     signal: AbortSignal,
   ): Promise<Record<string, unknown>> => {
@@ -1831,7 +1529,7 @@ export function createDockerSandbox(
       user: EGRESS_USER,
       // the egress proxy's own image (nothing in the sandbox writes there)
       imagePath: true,
-      // apply: `{ config, fence }`, refusals: `{ tag }` as one JSON line on stdin
+      // apply: `{ config, privateHosts, tag }`, report: `{ tag }` as one JSON line on stdin
       ...(op !== "status" && { stdin: Buffer.from(`${JSON.stringify(input)}\n`) }),
       maxOutputBytes: 64 * 1024,
       timeoutMs: EGRESS_APPLY_TIMEOUT_MS,
@@ -1844,13 +1542,6 @@ export function createDockerSandbox(
       reply = JSON.parse(out.slice(out.lastIndexOf("\n") + 1)) as Record<string, unknown>;
     } catch {
       reply = null;
-    }
-    if (reply?.code === "stale-fence") {
-      const current = typeof reply.fence === "number" ? reply.fence : undefined;
-      throw new StaleFenceError(
-        `device-docker: the egress proxy refused a stale ${op}: it holds fence ${String(current)}`,
-        current === undefined ? undefined : { current },
-      );
     }
     if (r.timedOut || r.exitCode !== 0 || reply === null || reply.ok !== true) {
       const why =
@@ -1865,60 +1556,76 @@ export function createDockerSandbox(
   };
 
   /**
-   * `update` for allowlist to a non-empty allowlist on an instance with the egress control: hands
-   * the proxy the new list (and the current denied ranges) through its control socket. The proxy
-   * writes it to the config volume, swaps it, closes every connection the new list does not cover
-   * and only then answers with the list's digest; `"updated"` only on the expected digest, any
-   * failure throws (the kernel then recreates the instance). A suspended instance has its proxy
-   * started for the call and stopped again, so the volume holds the new list for the next resume.
+   * Refuses rules the provider cannot or must not apply, before anything runs: a public network
+   * `"open"` under `refuseOpenNetwork` (the error names the setting), and write roots other than
+   * `"instance"` for a command (a container confines no directory inside itself: the device has no
+   * owner, so the kernel sends `"instance"`).
    */
-  const applyInPlace = async (
-    h: SandboxHandle,
-    c: { State: { Running: boolean } },
-    labels: Record<string, string>,
-    plan: InstancePlan,
-    signal: AbortSignal,
-    token: number,
-  ): Promise<"updated" | "recreate"> => {
-    const from = labelNetwork(labels);
-    if (from === null || from.mode !== "allowlist") return "recreate";
-    // the proxy must run, rebuilt only from the config volume when lost (else recreate)
-    if (
-      !(await ensureEgressRunning(
-        h.id,
-        "allowlist",
-        from.allowHosts,
-        signal,
-        true,
-        labelFence(labels) ?? 0,
-      ))
-    ) {
-      return "recreate";
-    }
-    const sent = { mode: "allowlist", hosts: [...plan.allowHosts], deniedCidrs: egressDenied() };
-    // The kernel's fence token orders the holders (device update fencing design §5.1): the proxy
-    // refuses a token lower than the one it applied last (`StaleFenceError`, nothing changed), and
-    // stores token and list in one step, so a holder that lost its lease never lands a list after
-    // a newer holder's.
-    const reply = await egressControl(h.id, "apply", { config: sent, fence: token }, signal);
-    if (reply.digest !== egressAllowDigest(sent)) {
+  const checkRules = (rules: OperationRules, command = false) => {
+    if (rules.publicNetwork === "open" && cfg.refuseOpenNetwork) {
       throw new Error(
-        "device-docker: the egress proxy acknowledged a different list than the one sent",
+        'The open public network is refused: the device-docker plugin setting refuseOpenNetwork is true. Set extensionConfig."device-docker".refuseOpenNetwork to false, or have the org switch its cloud network to the allowlist.',
       );
     }
-    if (!c.State.Running) {
-      await api
-        .json("POST", `/containers/${enc(sandboxResourceNames(h.id).egress)}/stop`, {
-          query: { t: STOP_SECONDS },
-          signal,
-        })
-        .catch(ignore(304, 404));
+    if (command && rules.writeRoots !== "instance") {
+      throw new SandboxScopeDeniedError(
+        "device-docker confines no directory inside its container: a command's write roots must be the whole instance",
+      );
     }
-    return "updated";
+    if (rules.outsideSandbox === true) {
+      throw new SandboxScopeDeniedError(
+        "device-docker has no owner and runs nothing outside its sandbox",
+      );
+    }
   };
 
-  async function resume(h: SandboxHandle, signal: AbortSignal): Promise<"resumed" | "gone"> {
+  /** The public network of `rules` as the egress proxy takes it. */
+  const proxyConfig = (rules: OperationRules) => ({
+    mode: rules.publicNetwork === "open" ? ("open-public" as const) : ("allowlist" as const),
+    hosts: rules.publicNetwork === "open" ? [] : [...rules.publicNetwork.allowlist],
+    deniedCidrs: egressDenied(),
+  });
+
+  /**
+   * Puts the rules of a call in force on the instance's egress proxy (never wider than the most
+   * recent rules received: they replace the public network of the instance, and a narrower one
+   * closes what already runs before the call answers). With a `tag` the private hosts belong to
+   * that command and the tag is registered (the record that it ran); without, they are the
+   * instance's (device services). Answers whether this call registered the tag and when it was
+   * first registered. The proxy must run: callers heal or resume first.
+   */
+  const applyRules = async (
+    name: string,
+    rules: OperationRules,
+    signal: AbortSignal,
+    tag?: string,
+  ): Promise<{ created: boolean; startedAt: string }> => {
+    checkRules(rules);
+    const config = proxyConfig(rules);
+    const reply = await egressControl(
+      name,
+      "apply",
+      { config, privateHosts: [...rules.privateHosts], ...(tag !== undefined && { tag }) },
+      signal,
+    );
+    if (reply.digest !== egressAllowDigest({ ...config, hosts: config.hosts })) {
+      throw new Error(
+        "device-docker: the egress proxy acknowledged different rules than the ones sent",
+      );
+    }
+    return {
+      created: reply.created !== false,
+      startedAt: typeof reply.startedAt === "string" ? reply.startedAt : new Date().toISOString(),
+    };
+  };
+
+  async function resume(
+    h: SandboxHandle,
+    signal: AbortSignal,
+    rules?: OperationRules,
+  ): Promise<"resumed" | "gone"> {
     signal.throwIfAborted();
+    if (rules !== undefined) checkRules(rules);
     let c: {
       State: { Running: boolean; Paused?: boolean };
       Config: { Labels: Record<string, string> | null };
@@ -1932,32 +1639,12 @@ export function createDockerSandbox(
     const labels = c.Config.Labels ?? {};
     // a replacement under the same name is not the instance the handle names (§5.3)
     if (!sameIncarnation(h, labels)) return "gone";
-    // made before services ran as their own user: recreated on the current image (LABEL_SERVICES)
+    // made before device-provider@2: recreated on the current image (LABEL_SERVICES)
     if (labels[LABEL_SERVICES] !== SERVICES_VERSION) return "gone";
-    // A container without this contract's labels resumes with no network (the kernel replaces it
-    // on use, since its applied limits are unknown).
-    const net = labelNetwork(labels) ?? { mode: "none", allowHosts: [] };
-    const control = hadControl(labels);
-    // An open-public instance made before refuseOpenNetwork was turned on is not started again:
-    // "gone" makes the kernel recreate it under the current rule (create then refuses or builds
-    // the allowlist). Auto-start goes through here too, so exec answers SandboxGoneError.
-    if (net.mode === "open-public" && cfg.refuseOpenNetwork) return "gone";
-    // An internal network made by an earlier version (a host gateway on the bridge) answers
-    // "gone" as well: the kernel recreates the instance on the same files with a hardened one.
-    // A lost proxy of an instance with the egress control and no config volume answers "gone" too:
-    // never rebuilt from the create-time labels, which may be wider than the list last applied.
-    if (
-      net.mode !== "none" &&
-      !(await ensureEgressRunning(
-        h.id,
-        net.mode,
-        net.allowHosts,
-        signal,
-        control,
-        labelFence(labels) ?? 0,
-      ))
-    )
-      return "gone";
+    // An internal network made by an earlier version (a host gateway on the bridge), or a lost
+    // proxy without its volume, answers "gone" as well: the kernel recreates the instance on the
+    // same files.
+    if (!(await ensureEgressRunning(h.id, signal, labelFence(labels) ?? 0))) return "gone";
     try {
       // A `docker pause`d container still reports Running, but exec answers 409: unpause it.
       if (c.State.Paused) await unpause(h.id, signal);
@@ -1966,178 +1653,231 @@ export function createDockerSandbox(
       if (isStatus(e, 404)) return "gone";
       throw e;
     }
-    if (!c.State.Running) await initRecords(h.id);
+    // the restarted proxy is closed until it gets rules: never older ones than these
+    if (rules !== undefined) await applyRules(h.id, rules, signal);
     return "resumed";
   }
 
   const stderrOf = (r: RunResult) => r.stderr.toString("utf8").trim().slice(0, 500);
 
-  /**
-   * The ordinary exec: the command runs through the wrapper (`execArgv`) under `ctl`; `prefix`
-   * (the operation agent's admission check, Full access only) execs that wrapper unchanged.
-   */
-  const execWith = async (
-    h: SandboxHandle,
-    args: Omit<Parameters<DeviceProvider["exec"]>[1], "actor">,
-    ctl: string,
-    prefix: string[] = [],
-    nonce?: string,
-  ): Promise<ExecResult> => {
-    args.signal.throwIfAborted();
-    const env: string[] = [];
-    for (const [k, v] of Object.entries(args.env ?? {})) {
+  /** The environment of one command: its own proxy credentials under the caller's variables. */
+  const commandEnv = (h: SandboxHandle, tag: string, env: Record<string, string> | undefined) => {
+    const merged: Record<string, string> = { ...taggedProxyEnv(h.id, tag) };
+    for (const [k, v] of Object.entries(env ?? {})) {
       if (!ENV_KEY_RE.test(k)) throw new Error(`invalid environment variable name: ${k}`);
-      env.push(`${k}=${v}`);
+      merged[k] = v;
     }
-    // The admission agent removes it before exec: the command can never echo it back.
-    if (nonce !== undefined) env.push(`CAPYBARA_ADMISSION_NONCE=${nonce}`);
-    const r = await autoStart(h, args.signal, () =>
-      run(h.id, {
-        // The admission agent checks for a literal `setsid` and execs /usr/bin/setsid itself.
-        cmd:
-          prefix.length > 0
-            ? [...prefix, "setsid", ...execArgv(ctl, args.command, args.timeoutMs).slice(1)]
-            : execArgv(ctl, args.command, args.timeoutMs),
+    return Object.entries(merged).map(([k, v]) => `${k}=${v}`);
+  };
+
+  /** What the egress proxy knows of a command's private-network use (never fails the caller). */
+  const reportOf = async (h: SandboxHandle, tag: string) => {
+    try {
+      const reply = await egressControl(
+        h.id,
+        "report",
+        { tag },
+        AbortSignal.timeout(EGRESS_APPLY_TIMEOUT_MS),
+      );
+      return { network: networkReport(reply), known: typeof reply.startedAt === "string" };
+    } catch {
+      // the proxy cannot answer: nothing is reported, and the tag is taken to have run
+      return { network: undefined, known: true };
+    }
+  };
+
+  /**
+   * One command, waited for: the rules of its call go to the egress proxy first (which also
+   * registers its tag), then the wrapper runs under `ctl` as the sandbox user with its own proxy
+   * credentials. The private hosts it was refused and reached come back in `network`.
+   */
+  const execCommand = async (
+    h: SandboxHandle,
+    given: ExecRequest,
+    signal: AbortSignal,
+  ): Promise<ExecResult> => {
+    signal.throwIfAborted();
+    const req = parseExecRequest(given);
+    checkRules(req.rules, true);
+    const ctl = execControlPath(req.tag);
+    const env = commandEnv(h, req.tag, req.env);
+    const r = await autoStart(h, signal, async () => {
+      await applyRules(h.id, req.rules, signal, req.tag);
+      return run(h.id, {
+        cmd: execArgv(ctl, req.command, req.timeoutMs),
         user: SANDBOX_USER,
         env,
         imagePath: true,
-        cwd: args.cwd ?? "/workspace",
-        maxOutputBytes: args.maxOutputBytes,
-        timeoutMs: args.timeoutMs,
-        signal: args.signal,
+        cwd: req.cwd ?? "/workspace",
+        maxOutputBytes: req.maxOutputBytes,
+        timeoutMs: req.timeoutMs,
+        signal,
         kill: killer(h.id, ctl),
         incarnation: h,
-      }),
-    );
-    // The admission prefix refused before the command started: its only output is the refusal
-    // frame (operations.ts maps it), with exit code 125.
-    if (prefix.length > 0 && r.exitCode === 125 && r.stdout[0] === 0x52) {
-      const refused = refusedFrame(r.stdout, nonce ?? "");
-      if (refused === "cancelled") {
-        return { exitCode: null, stdout: "", stderr: "", truncated: false, timedOut: false };
-      }
-      if (refused) throw refused;
-    }
+      });
+    });
+    const { network } = await reportOf(h, req.tag);
     return {
       exitCode: r.exitCode,
       stdout: decodeOutput(r.stdout, r.truncated),
       stderr: decodeOutput(r.stderr, r.truncated),
       truncated: r.truncated,
       timedOut: r.timedOut,
+      ...(network !== undefined && { network }),
     };
   };
 
-  const userOf = (u: "sandbox" | "root") => (u === "root" ? ROOT_USER : SANDBOX_USER);
+  /** Runs one of the background script's ops in the container, as the sandbox user. */
+  const backgroundOp = (
+    h: SandboxHandle,
+    op: "launch" | "status" | "tail",
+    request: unknown,
+    signal: AbortSignal,
+    o: Pick<RunOpts, "cwd" | "env"> = {},
+  ) =>
+    run(h.id, {
+      cmd: ["/usr/bin/python3", "-I", "-c", BACKGROUND_SCRIPT, op],
+      user: SANDBOX_USER,
+      imagePath: true,
+      stdin: Buffer.from(`${JSON.stringify(request)}\n`),
+      maxOutputBytes: 1024 * 1024,
+      timeoutMs: 30_000,
+      signal,
+      incarnation: h,
+      ...o,
+    });
 
-  const transport: OperationTransport = {
-    run: (h, o) =>
-      autoStart(h, o.signal, () =>
+  /**
+   * Starts one command in the background: the rules and the tag go to the egress proxy, and, when
+   * the proxy had not registered the tag before, the supervisor is launched (a repeated start
+   * answers the first one's time and starts nothing).
+   */
+  const startCommand = async (
+    h: SandboxHandle,
+    given: ExecRequest,
+    signal: AbortSignal,
+  ): Promise<{ startedAt: string }> => {
+    signal.throwIfAborted();
+    const req = parseExecRequest(given);
+    checkRules(req.rules, true);
+    const ctl = execControlPath(req.tag);
+    const env = commandEnv(h, req.tag, req.env);
+    return autoStart(h, signal, async () => {
+      const registered = await applyRules(h.id, req.rules, signal, req.tag);
+      if (!registered.created) return { startedAt: registered.startedAt };
+      const r = await backgroundOp(
+        h,
+        "launch",
+        {
+          tag: req.tag,
+          argv: execArgv(ctl, req.command, req.timeoutMs),
+          maxOut: req.maxOutputBytes,
+        },
+        signal,
+        { env, cwd: req.cwd ?? "/workspace" },
+      );
+      if (r.aborted) throw abortReason(signal);
+      if (r.exitCode !== 0) {
+        throw new Error(`device-docker: starting the background command failed: ${stderrOf(r)}`);
+      }
+      return { startedAt: registered.startedAt };
+    });
+  };
+
+  /**
+   * Runs `fn` on a running instance only (never starts one): a stopped container answers
+   * `undefined`, since nothing runs in it; a missing one throws `SandboxGoneError`.
+   */
+  const ifRunning = async <T>(fn: () => Promise<T>): Promise<T | undefined> => {
+    try {
+      return await fn();
+    } catch (e) {
+      if (e instanceof NotRunningError) return undefined;
+      throw e;
+    }
+  };
+
+  const statusOf = async (h: SandboxHandle, tag: string, signal: AbortSignal) => {
+    signal.throwIfAborted();
+    if (!SANDBOX_TAG_RE.test(tag)) throw new Error("invalid sandbox tag");
+    const r = await ifRunning(() => backgroundOp(h, "status", { tag }, signal));
+    // a stopped instance runs nothing: whatever ran there has ended (its exit code went with it)
+    if (r === undefined) return { state: "exited", exitCode: null } as const;
+    if (r.aborted) throw abortReason(signal);
+    if (r.exitCode !== 0) throw new Error(`cannot read the status of ${tag}: ${stderrOf(r)}`);
+    const answer = parseStatusAnswer(r.stdout.toString("utf8"));
+    const { network, known } = await reportOf(h, tag);
+    return execStatus(answer, known, network);
+  };
+
+  const tailOf = async (
+    h: SandboxHandle,
+    args: { tag: string; fromByte: number; maxBytes: number },
+    signal: AbortSignal,
+  ) => {
+    signal.throwIfAborted();
+    if (!SANDBOX_TAG_RE.test(args.tag)) throw new Error("invalid sandbox tag");
+    const empty = { stdout: "", stderr: "", nextByte: args.fromByte, truncated: false };
+    if (!Number.isSafeInteger(args.fromByte) || args.fromByte < 0) {
+      throw new RangeError("fromByte must be a non-negative integer");
+    }
+    const max = Math.min(
+      DEVICE_BACKGROUND_TAIL_MAX_BYTES,
+      Math.max(DEVICE_BACKGROUND_TAIL_MIN_BYTES, Math.trunc(args.maxBytes)),
+    );
+    const r = await ifRunning(() =>
+      backgroundOp(h, "tail", { tag: args.tag, from: args.fromByte, max }, signal),
+    );
+    if (r === undefined) return empty;
+    if (r.aborted) throw abortReason(signal);
+    if (r.exitCode !== 0) throw new Error(`cannot read the output of ${args.tag}: ${stderrOf(r)}`);
+    return parseTailAnswer(r.stdout.toString("utf8"));
+  };
+
+  /**
+   * Kills the running commands of `tags` and answers the ones that were running. When the kill
+   * script cannot even start (the process limit is reached) the container restarts, which ends
+   * every command in it: all `tags` then count as stopped.
+   */
+  const killTags = async (
+    h: SandboxHandle,
+    tags: string[],
+    signal: AbortSignal,
+  ): Promise<{ killed: string[] }> => {
+    signal.throwIfAborted();
+    for (const t of tags) if (!SANDBOX_TAG_RE.test(t)) throw new Error("invalid sandbox tag");
+    if (tags.length === 0) return { killed: [] };
+    const within = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+    let r: RunResult | undefined;
+    try {
+      r = await ifRunning(() =>
         run(h.id, {
-          ...o,
-          user: userOf(o.user),
-          cwd: "/",
-          imagePath: true,
-          ...(o.kill && { kill: o.kill }),
+          cmd: ["/bin/sh", "-c", KILL_TAGS_SCRIPT, "capybara-kill", ...tags],
+          user: SANDBOX_USER,
+          maxOutputBytes: 4096,
+          signal: within,
           incarnation: h,
         }),
-      ),
-    async runIfRunning(h, o) {
-      try {
-        return await run(h.id, {
-          ...o,
-          user: userOf(o.user),
-          cwd: "/",
-          imagePath: true,
-          incarnation: h,
-        });
-      } catch (e) {
-        if (e instanceof NotRunningError) return "not-running";
-        throw e;
-      }
-    },
-    execFull: (h, args, ctl, prefix, nonce) => execWith(h, args, ctl, prefix, nonce),
-    taggedProxyEnv: (h, tag) => taggedProxyEnv(h.id, tag),
-    async takeRefusals(h, tag, signal) {
-      return (await egressControl(h.id, "refusals", { tag }, signal)).refusals;
-    },
-    async appliedNetwork(h, signal) {
-      let labels: Record<string, string>;
-      try {
-        const c = await api.json<{ Config: { Labels: Record<string, string> | null } }>(
-          "GET",
-          `/containers/${enc(h.id)}/json`,
-          { signal },
-        );
-        labels = c.Config.Labels ?? {};
-      } catch (e) {
-        if (isStatus(e, 404)) {
-          throw new SandboxGoneError(`sandbox container ${h.id} no longer exists`, { cause: e });
-        }
-        throw e;
-      }
-      if (!sameIncarnation(h, labels)) {
-        throw new SandboxGoneError(`sandbox container ${h.id} was replaced`);
-      }
-      const net = labelNetwork(labels);
-      // The labels hold the create-time list; an allowlist with the egress control may have been
-      // changed in place since, so the list in force is the proxy's own.
-      if (net === null || net.mode !== "allowlist" || !hadControl(labels)) return net;
-      const status = () => egressControl(h.id, "status", undefined, signal);
-      let reply: Record<string, unknown>;
-      try {
-        reply = await status();
-      } catch (e) {
-        // a stopped or lost proxy: start only the proxy (rebuilt only from its volume), never
-        // the sandbox container
-        if (!(e instanceof NotRunningError) && !(e instanceof SandboxGoneError)) throw e;
-        if (
-          !(await ensureEgressRunning(
-            h.id,
-            "allowlist",
-            net.allowHosts,
-            signal,
-            true,
-            labelFence(labels) ?? 0,
-          ))
-        ) {
-          throw new SandboxGoneError(`the egress proxy of ${h.id} cannot be rebuilt`, { cause: e });
-        }
-        reply = await status();
-      }
-      const hosts = reply.hosts;
-      if (
-        reply.mode !== "allowlist" ||
-        !Array.isArray(hosts) ||
-        !hosts.every((x): x is string => typeof x === "string")
-      ) {
-        throw new Error("device-docker: the egress proxy reported an unreadable list");
-      }
-      return { mode: "allowlist", allowHosts: hosts };
-    },
-    killOperation: async (h, uuid, signal) => {
-      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(uuid)) {
-        throw new Error("invalid operation control id");
-      }
-      // never restarts a replacement under the same name (§5.3)
-      if (handleFence(h) !== undefined) await checkIncarnation(h, signal);
-      await killOrRestart(
-        h.id,
-        ["/bin/sh", "-c", KILL_OPERATION_SCRIPT, "capybara-killop", uuid],
-        signal,
       );
-    },
-    backgroundLaunchBarrier: test.backgroundLaunchBarrier,
-    afterRevokeKill: test.afterRevokeKill,
-    backgroundSpoolCapBytes: test.backgroundSpoolCapBytes,
-    beforeBackgroundLaunch: test.beforeBackgroundLaunch,
-    loseBackgroundAck: test.loseBackgroundAck,
-    backgroundStartCommand: test.backgroundStartCommand,
-    interceptBackgroundStdin: test.interceptBackgroundStdin,
+    } catch (e) {
+      if (e instanceof SandboxGoneError) throw e;
+      signal.throwIfAborted();
+      r = { ...EMPTY_RUN, exitCode: null };
+    }
+    if (r === undefined) return { killed: [] };
+    if (r.exitCode === 0 && !r.aborted)
+      return { killed: parseKilled(r.stdout.toString("utf8"), tags) };
+    signal.throwIfAborted();
+    log?.warn(
+      "device-docker: the kill command could not run; restarting the container, which also ends other commands in it",
+      { container: h.id },
+    );
+    await api.json("POST", `/containers/${enc(h.id)}/restart`, {
+      query: { t: 0 },
+      signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
+    });
+    return { killed: [...tags] };
   };
-  const operations = createOperations({
-    transport,
-    network: { openPublic: !cfg.refuseOpenNetwork },
-  });
 
   // ---------- device services (browser use spec §5-6, src/services.ts) ----------
 
@@ -2333,7 +2073,6 @@ export function createDockerSandbox(
       home: null,
       limits: lines,
       reset: true,
-      changeHint: CHANGE_HINT,
     };
   };
 
@@ -2375,11 +2114,14 @@ export function createDockerSandbox(
   // ---------- 契约 ----------
 
   return {
-    // docker exec instances are independent; auto-start tolerates concurrent starts (304 / 409)
-    concurrentExec: true,
-    limitsApplyAt: "instance",
-    // the egress proxy enforces a host allowlist (an empty one is NetworkMode none)
-    networkAllowlist: true,
+    // the egress proxy holds the public network to an allowlist, and admits listed private hosts
+    declarations: {
+      owner: false,
+      outsideSandbox: false,
+      privateHosts: true,
+      egressAllowlist: true,
+      hostServices: false,
+    },
 
     report,
 
@@ -2414,7 +2156,7 @@ export function createDockerSandbox(
 
     destroyFileSystemByName,
 
-    async create({ name, image, limits, fileSystem, signal, fence }) {
+    async create({ name, image, limits, rules, fileSystem, signal, fence }) {
       signal.throwIfAborted();
       if (!NAME_RE.test(name)) throw new Error(`invalid sandbox name: ${name}`);
       if (!NAME_RE.test(fileSystem.id)) {
@@ -2426,7 +2168,7 @@ export function createDockerSandbox(
         throw new Error("device-docker: create got no image and the provider has no default image");
       }
       // refuses the open public network under refuseOpenNetwork before Docker is touched
-      const plan = planInstance(limits, cfg.refuseOpenNetwork);
+      checkRules(rules);
       const n = sandboxResourceNames(name);
       const v = sandboxResourceNames(fileSystem.id);
       // Docker would create a missing mount source as a new, empty volume: check first
@@ -2450,37 +2192,14 @@ export function createDockerSandbox(
       // best effort, the file system's destroy removes it too
       await api.json("DELETE", `/volumes/${enc(v.legacySvc)}`, { signal }).catch(() => undefined);
       try {
-        let networkMode = "none";
-        // the egress control, when the proxy image has it (an older own build of a deployment
-        // does not: its instances take the proxy swap and recreate paths)
-        let control = !test.legacyEgress;
-        if (plan.mode !== "none") {
-          // The sandbox joins only its internal network, which has no exit; its egress proxy is the
-          // only other member and joins the shared network for the outbound leg.
-          await ensureSharedNetwork(signal);
-          await ensureInternalNetwork(name, signal);
-          control &&= await egressImageHasControl(signal);
-          if (control) {
-            // the proxy's config volume (removeInstance above removed any earlier one)
-            await ensureVolume(
-              { Name: n.egressConf, Labels: baseLabels(name, "egress-conf") },
-              signal,
-            );
-          }
-          if (
-            !(await createEgress(
-              name,
-              plan.mode,
-              plan.allowHosts,
-              signal,
-              false,
-              control,
-              token ?? 0,
-            ))
-          ) {
-            throw new Error(`device-docker: the egress config volume ${n.egressConf} went away`);
-          }
-          networkMode = n.network;
+        // The sandbox joins only its internal network, which has no exit; its egress proxy is the
+        // only other member and joins the shared network for the outbound leg.
+        await ensureSharedNetwork(signal);
+        await ensureInternalNetwork(name, signal);
+        // the proxy's config volume (removeInstance above removed any earlier one)
+        await ensureVolume({ Name: n.egressConf, Labels: baseLabels(name, "egress-conf") }, signal);
+        if (!(await createEgress(name, signal, false, token ?? 0))) {
+          throw new Error(`device-docker: the egress config volume ${n.egressConf} went away`);
         }
 
         const memory = limits.memoryMb * MIB;
@@ -2493,10 +2212,9 @@ export function createDockerSandbox(
             User: INIT_USER,
             WorkingDir: "/workspace",
             Cmd: ["sleep", "infinity"],
-            Env: sandboxEnv(name, plan.mode),
+            Env: sandboxEnv(name),
             Labels: {
               ...baseLabels(name, "sandbox"),
-              ...planLabels(plan, control),
               [LABEL_SERVICES]: SERVICES_VERSION,
               [LABEL_FENCE]: String(token ?? 0),
             },
@@ -2511,9 +2229,9 @@ export function createDockerSandbox(
               CapDrop: ["ALL"],
               SecurityOpt: ["no-new-privileges:true"],
               IpcMode: "private",
-              NetworkMode: networkMode,
+              NetworkMode: n.network,
               // One profile for every instance: room for browsers and other shared-memory users.
-              ShmSize: plan.shmBytes,
+              ShmSize: shmBytes(limits),
               Tmpfs: {
                 "/tmp": `rw,nosuid,nodev,size=${tmpMb}m,mode=1777`,
                 // the services' sockets, records and temporary files: the service user's, private,
@@ -2548,7 +2266,8 @@ export function createDockerSandbox(
           throw gone();
         }
         await start(n.container, signal);
-        await initRecords(n.container);
+        // the proxy starts closed: the instance's baseline rules open what they allow, nothing more
+        await applyRules(name, rules, signal);
       } catch (e) {
         // No cleanup when aborted: a new lock holder may already use the same name; leftovers go
         // with the next create or destroyByName. The cleanup drops the instance only.
@@ -2561,82 +2280,7 @@ export function createDockerSandbox(
       return { id: name, fence: token ?? 0 } as SandboxHandle;
     },
 
-    resume,
-
-    // Called under the kernel's exclusive lease when the device's network changed
-    async update(h, limits, signal, fence) {
-      signal.throwIfAborted();
-      checkLimits(limits);
-      const plan = planInstance(limits, cfg.refuseOpenNetwork);
-      let c: {
-        State: { Running: boolean; Paused?: boolean };
-        Config: { Labels: Record<string, string> | null };
-      };
-      try {
-        c = await api.json("GET", `/containers/${enc(h.id)}/json`, { signal });
-      } catch (e) {
-        if (isStatus(e, 404)) return "recreate";
-        throw e;
-      }
-      const labels = c.Config.Labels ?? {};
-      if (!sameIncarnation(h, labels)) {
-        throw new SandboxGoneError(`sandbox container ${h.id} was replaced`);
-      }
-      // No network cannot be applied to a running proxy container in place (updateDecision agrees
-      // for a `none` plan and for every container without this contract's labels).
-      const decision = updateDecision(labels, plan);
-      if (decision === "recreate") return "recreate";
-      const n = sandboxResourceNames(h.id);
-      if (decision === "apply") {
-        // without a token (an older kernel) freshness cannot be proven: recreate (§4.4)
-        const token = tokenOf(fence);
-        if (token === undefined) return "recreate";
-        return applyInPlace(h, c, labels, plan, signal, token);
-      }
-      // Replace the egress proxy with the new mode and hosts; the container, its environment
-      // and its internal network stay. Open connections through the old proxy end.
-      const control = hadControl(labels);
-      await api
-        .json("DELETE", `/containers/${enc(n.egress)}`, { query: { force: true }, signal })
-        .catch(ignore(404));
-      await ensureSharedNetwork(signal);
-      if (!(await ensureInternalNetwork(h.id, signal))) return "recreate";
-      try {
-        if (
-          !(await createEgress(
-            h.id,
-            proxyModeOf(plan),
-            plan.allowHosts,
-            signal,
-            false,
-            control,
-            // the caller's token too, so the stored token never falls behind an answered call
-            Math.max(labelFence(labels) ?? 0, tokenOf(fence) ?? 0),
-          ))
-        ) {
-          return "recreate";
-        }
-      } catch (e) {
-        // A proxy that was made but never became ready (or the call was aborted) may allow more
-        // than the labels record, and resume would just start it again: drop it, so the next
-        // resume rebuilds the proxy from the labels (the lower bound). The kernel treats a
-        // failed update as a recreate.
-        await api
-          .json("DELETE", `/containers/${enc(n.egress)}`, {
-            query: { force: true },
-            signal: AbortSignal.timeout(60_000),
-          })
-          .catch(() => undefined);
-        throw e;
-      }
-      // a suspended instance keeps its proxy stopped too
-      if (!c.State.Running) {
-        await api
-          .json("POST", `/containers/${enc(n.egress)}/stop`, { query: { t: STOP_SECONDS }, signal })
-          .catch(ignore(304, 404));
-      }
-      return "updated";
-    },
+    resume: (h, args, signal) => resume(h, signal, args.rules),
 
     async suspend(h, signal) {
       signal.throwIfAborted();
@@ -2659,55 +2303,20 @@ export function createDockerSandbox(
       await removeInstance(name, signal);
     },
 
-    async killAll(h, signal) {
+    exec: execCommand,
+
+    startBackground: startCommand,
+
+    backgroundStatus: (h, args, signal) => statusOf(h, args.tag, signal),
+
+    backgroundTail: tailOf,
+
+    kill: (h, args, signal) => killTags(h, args.tags, signal),
+
+    async readFile(h, { path, maxBytes }, signal) {
       signal.throwIfAborted();
-      // 先确认容器在跑（停了就启动；不在抛 SandboxGoneError），再杀；杀进程的 exec 起不来时重启容器
-      await autoStart(h, signal, () =>
-        run(h.id, {
-          cmd: ["true"],
-          user: SANDBOX_USER,
-          maxOutputBytes: 1024,
-          signal,
-          incarnation: h,
-        }),
-      );
-      await killOrRestart(h.id, ["/bin/sh", "-c", KILL_ALL_SCRIPT, "capybara-killall"], signal);
-    },
-
-    async killTagged(h, tags, signal) {
-      signal.throwIfAborted();
-      for (const t of tags) {
-        if (!SANDBOX_TAG_RE.test(t)) throw new Error("invalid sandbox tag");
-      }
-      if (tags.length === 0) return;
-      // like killAll: the container must run first (started when stopped, SandboxGoneError when
-      // missing); when the kill exec cannot start, the container restarts (siblings end too)
-      await autoStart(h, signal, () =>
-        run(h.id, {
-          cmd: ["true"],
-          user: SANDBOX_USER,
-          maxOutputBytes: 1024,
-          signal,
-          incarnation: h,
-        }),
-      );
-      await killOrRestart(
-        h.id,
-        ["/bin/sh", "-c", KILL_TAGGED_SCRIPT, "capybara-killtagged", ...tags],
-        signal,
-      );
-    },
-
-    // `args.actor` is informational in phase 1: not used for anything
-    async exec(h, args): Promise<ExecResult> {
-      args.signal.throwIfAborted();
-      return execWith(h, args, execControlPath(args.tag));
-    },
-
-    async readFile(h, path, opts) {
-      opts.signal.throwIfAborted();
       checkPath(path);
-      const want = opts.maxBytes + 1;
+      const want = maxBytes + 1;
       const r = await fileOp(
         h,
         {
@@ -2715,18 +2324,19 @@ export function createDockerSandbox(
           user: SANDBOX_USER,
           maxOutputBytes: want + STDERR_ROOM,
         },
-        opts.signal,
+        signal,
       );
       if (r.exitCode === 3 || r.exitCode === 4) return null;
       if (r.exitCode !== 0) throw new Error(`cannot read ${path}: ${stderrOf(r)}`);
-      const truncated = r.stdout.byteLength > opts.maxBytes;
-      const data = truncated ? r.stdout.subarray(0, opts.maxBytes) : r.stdout;
+      const truncated = r.stdout.byteLength > maxBytes;
+      const data = truncated ? r.stdout.subarray(0, maxBytes) : r.stdout;
       return { data: new Uint8Array(data), truncated };
     },
 
-    async writeFile(h, path, data, signal) {
+    async writeFile(h, { path, bytes, rules }, signal) {
       signal.throwIfAborted();
       checkPath(path);
+      checkWriteRoots(path, rules);
       const skills = path === "/skills" || path.startsWith("/skills/");
       const r = await fileOp(
         h,
@@ -2737,10 +2347,10 @@ export function createDockerSandbox(
             WRITE_SCRIPT,
             "capybara-write",
             skills ? `/opt/capybara${path}` : path,
-            String(data.byteLength),
+            String(bytes.byteLength),
           ],
           user: skills ? ROOT_USER : SANDBOX_USER,
-          stdin: data,
+          stdin: bytes,
           maxOutputBytes: STDERR_ROOM,
         },
         signal,
@@ -2748,7 +2358,7 @@ export function createDockerSandbox(
       if (r.exitCode !== 0) throw new Error(`cannot write ${path}: ${stderrOf(r)}`);
     },
 
-    async stat(h, path, signal) {
+    async stat(h, { path }, signal) {
       signal.throwIfAborted();
       checkPath(path);
       const r = await fileOp(
@@ -2793,12 +2403,16 @@ export function createDockerSandbox(
      * does not cover; a change of kind recreates the container, and the service with it). So an
      * `ifRunning` ensure after an allowlist change has nothing to re-apply.
      */
-    async ensureService(h, spec, signal, opts) {
-      if (opts?.ifRunning === true) {
+    async ensureService(h, spec, opts, signal) {
+      if (opts.ifRunning === true) {
+        // never starts anything: a stopped instance has no proxy to give rules to
+        if (await egressRunning(h.id, signal)) await applyRules(h.id, opts.rules, signal);
         return manageStatus(h, "ensure", spec.name, signal, {
           stdin: managerRequest(spec, { ifRunning: true }),
         });
       }
+      // the service runs under the instance's rules (its proxy variables carry no command tag)
+      await autoStart(h, signal, () => applyRules(h.id, opts.rules, signal));
       // digest first (R27): the files cross only when the state directory does not hold them
       const first = await manage(h, "ensure", spec.name, signal, {
         stdin: managerRequest(spec),
@@ -2854,14 +2468,6 @@ export function createDockerSandbox(
       }
       return opened.stream;
     },
-
-    // The operation contract (operations.ts): fresh immutable scopes per invocation.
-    permissionSupport: operations.permissionSupport,
-    operation: operations.operation,
-    prepare: operations.prepare,
-    browse: operations.browse,
-    revokeOperation: operations.revokeOperation,
-    background: operations.background,
   };
 }
 
@@ -2906,11 +2512,6 @@ function checkLimits(l: SandboxLimits): void {
   if (!(l.cpu > 0) || !(l.memoryMb > 0) || !(l.diskMb > 0)) {
     throw new Error("sandbox limits cpu, memoryMb and diskMb must be positive");
   }
-  for (const host of networkOf(l).hosts) {
-    const errors = validateAllowHost(host);
-    if (errors.length > 0)
-      throw new Error(`invalid network.hosts entry ${host}: ${errors.join("; ")}`);
-  }
 }
 
 /** The limits an instance was created with, as far as Docker records them (null = not limited). */
@@ -2938,12 +2539,6 @@ export function parseSizeMb(size: string | undefined): number | null {
             : n / MIB;
   return mb > 0 ? Math.round(mb) : null;
 }
-
-/** Who changes a Docker device's limits and where (`DeviceReport.changeHint`). */
-export const CHANGE_HINT = {
-  en: "CPU, memory and disk come from the platform's sandbox limits (a super admin's deployment settings); the network is this device's network setting, within the organization's and the platform's limits. The container is the whole sandbox: nothing runs outside it.",
-  zh: "CPU、内存和磁盘来自平台的沙箱限制（超级管理员的部署设置）；网络是这台设备的网络设置，在组织和平台的限制之内。容器就是整个沙箱，没有命令在它之外运行。",
-} as const;
 
 /** The report's limit lines for an instance's limits (pure). */
 export function reportLimitLines(l: InstanceLimits): DeviceReportLimit[] {

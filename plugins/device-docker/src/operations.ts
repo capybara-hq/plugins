@@ -1,1241 +1,392 @@
-import { createHash, randomBytes } from "node:crypto";
-import { posix } from "node:path";
 import {
-  type ExecResult,
-  nativeFailureText,
-  parseSandboxBrowseScope,
-  parseSandboxExecutionRef,
-  parseSandboxOperationRef,
-  parseSandboxOperationScope,
-  parseSandboxPreparationScope,
-  type SandboxBackground,
-  type SandboxBrowse,
-  type SandboxBrowseScope,
-  type SandboxExecOptions,
-  type SandboxExecutionRef,
-  type SandboxHandle,
-  type SandboxOperation,
-  SandboxOperationOutcomeUnknownError,
-  type SandboxOperationRef,
-  type SandboxOperationScope,
-  type SandboxPermissionSupport,
-  SandboxPermissionUnsupportedError,
-  type SandboxPreparation,
-  type SandboxPreparationScope,
-  SandboxScopeDeniedError,
-  SandboxScopeValidationError,
-  type SandboxStopResult,
-  validateSandboxPathShape,
+  DEVICE_BACKGROUND_TAIL_MAX_BYTES,
+  EXEC_NETWORK_REPORT_MAX,
+  type ExecNetworkReport,
+  type ExecStatus,
+  type ExecTail,
+  SANDBOX_TAG_RE,
+  validatePrivateHost,
 } from "@capybara-hq/plugin-sdk";
-import { checkListPath } from "./listing.js";
-import { blockedHosts } from "./refusals.js";
-import {
-  acceptedRuntimeDigests,
-  OPERATION_AGENT,
-  RUNTIME_DIR,
-  sdkRuntimeDigests,
-  stagedDigestProblem,
-  stagedRuntimeDigests,
-} from "./runtime-source.js";
 
 /*
- * The operation-capable half of the provider (core spec 2026-11-16 permission operation contract):
- * runtime capabilities, the per-invocation operation factory, owner browsing, trusted preparation
- * and revocation.
+ * The scripts and parsers behind the tagged commands of `device-provider@2` (core spec
+ * 2026-12-06 §6.4): foreground and background commands, their status, tail and kill.
  *
- * The instance is the sandbox (core approval-only profiles design, decision 1): the container,
- * under its unchanged hardening, is the boundary; its whole filesystem is every operation's scope
- * and its egress proxy (open-public with the SDK's closed classes, or the device's allowlist) is the
- * sandbox network. Support v2 says so (`boundary: "instance"`, no restricted filters, no outside,
- * no per-operation hosts). The kernel's whole-instance scope runs the provider's ordinary exec and
- * file paths behind the durable admission; a narrower filesystem grant, the escalated pair and a
- * network narrower than the instance's applied one are refused before any effect, never widened. Every method resolves nothing itself: the immutable
- * scope is the whole grant.
+ * A command is the exec wrapper (provider.ts `execArgv`) under a control path
+ * `/tmp/.capybara-exec-<tag>-<uuid>`, run as the sandbox user by `docker exec`. A foreground command
+ * keeps the exec attached. A background command runs under a small supervisor (BACKGROUND_SCRIPT)
+ * that the exec only starts: it outlives the exec's connection, spools the command's output as
+ * framed chunks and records its exit code, all under `/tmp/.capybara-bg/<tag>.*` (tmpfs: the
+ * spool and exit code end with the container). That a tag ran at all is recorded by the egress
+ * proxy on the instance's config volume (egress-proxy/proxy.mjs `registerTag`), which outlives a
+ * suspend: `backgroundStatus` of a tag whose container restarted answers `exited` without a code.
+ * Nothing here runs as root: the records are the sandbox's own, like the commands.
  */
 
-/** One command in the container (provider.ts `run` behind auto-start). */
-export interface AgentRun {
-  exitCode: number | null;
-  stdout: Buffer;
-  stderr: Buffer;
-  truncated: boolean;
-  timedOut: boolean;
-  aborted: boolean;
-}
+/** The directory of the background spools, exit records and supervisor pids (tmpfs). */
+export const BACKGROUND_DIR = "/tmp/.capybara-bg";
 
-export interface AgentRunOpts {
-  cmd: string[];
-  user: "sandbox" | "root";
-  env?: string[];
-  stdin?: Uint8Array;
-  maxOutputBytes: number;
-  timeoutMs?: number;
-  signal: AbortSignal;
-  kill?: () => Promise<void>;
-}
+/** The newest finished background commands whose spools a start keeps; older ones are removed. */
+export const BACKGROUND_KEEP = 64;
 
-/** What operations.ts needs from the provider (closures in provider.ts). */
-export interface OperationTransport {
-  /** Runs in a started container (auto-start), SandboxGoneError when it is missing. */
-  run(h: SandboxHandle, o: AgentRunOpts): Promise<AgentRun>;
-  /** Runs only in an already running container: never starts or resumes it. */
-  runIfRunning(h: SandboxHandle, o: AgentRunOpts): Promise<AgentRun | "not-running">;
-  /** The provider's ordinary exec, with an admission prefix before its wrapper. */
-  execFull(
-    h: SandboxHandle,
-    args: SandboxExecOptions & { tag: string },
-    ctl: string,
-    prefix: string[],
-    nonce: string,
-  ): Promise<ExecResult>;
-  /**
-   * The network the instance applies, or null when its labels are missing or unreadable;
-   * SandboxGoneError when the container is gone. The container labels, except for an allowlist
-   * with the egress control, where the list in force is the egress proxy's own (changed in place
-   * since create); a stopped proxy is then started as auto-start does.
-   */
-  appliedNetwork(h: SandboxHandle, signal: AbortSignal): Promise<AppliedNetwork | null>;
-  /** Kills every foreground execution whose control path carries `uuid`. */
-  killOperation(h: SandboxHandle, uuid: string, signal: AbortSignal): Promise<void>;
-  /**
-   * The proxy variables of one command whose egress proxy requests carry the operation tag `tag`
-   * (egress-proxy/proxy.mjs `operationTag`), so the proxy records its refusals for it.
-   */
-  taggedProxyEnv?(h: SandboxHandle, tag: string): Record<string, string>;
-  /**
-   * The refusals the instance's egress proxy recorded for `tag`, then forgotten (the control
-   * socket's `refusals`); throws when the proxy cannot answer (an instance without the control).
-   */
-  takeRefusals?(h: SandboxHandle, tag: string, signal: AbortSignal): Promise<unknown>;
-  /** Test-only hooks (DockerSandboxTestOptions). */
-  backgroundLaunchBarrier?: ((taskId: string) => string | undefined) | undefined;
-  afterRevokeKill?: ((operationId: string) => Promise<void>) | undefined;
-  backgroundSpoolCapBytes?: ((taskId: string) => number | undefined) | undefined;
-  beforeBackgroundLaunch?:
-    | ((taskId: string, leaked: Readonly<Record<string, unknown>>) => Promise<void>)
-    | undefined;
-  loseBackgroundAck?: ((taskId: string) => boolean) | undefined;
-  backgroundStartCommand?: ((taskId: string, cmd: string[]) => string[]) | undefined;
-  interceptBackgroundStdin?:
-    | ((taskId: string, stdin: Uint8Array) => Promise<Uint8Array>)
-    | undefined;
-}
+/** The most hosts one `network` report lists, as the SDK bounds it. */
+export const NETWORK_REPORT_MAX = EXEC_NETWORK_REPORT_MAX;
 
 /**
- * Write roots that contain (or lie inside) the provider's records or control files, and read
- * roots inside the records, are refused: defence in depth beside the root-owned record directory
- * (`/skills/.capybara-ops` on the skills volume) and the Full wrapper's `/tmp/.capybara-exec-*`
- * control files. The agent applies the same rule to those when it pins roots. Device services'
- * state (`SERVICE_STATE_ROOT`: a browser profile with its cookies) and their relay sockets
- * (`SERVICE_RUN_ROOT`) are no root of an operation either, read or write; they are refused here.
+ * Kills the process tree under a session leader `k <pid>`: first the leader's direct children by
+ * process group (`timeout` makes its own group), then its own group and session.
  */
-// capybara:allow-module-state read-only list of reserved paths, never mutated
-const PROTECTED = Object.freeze([
-  "/tmp/.capybara-exec-",
-  "/skills/.capybara-ops",
-  "/opt/capybara",
-  "/var/lib/capybara/svc",
-  "/run/capybara-svc",
-]);
-
-export function protectedRoot(path: string, write: boolean): boolean {
-  const p = posix.normalize(path);
-  for (const entry of PROTECTED) {
-    const bare = entry.replace(/-$/, "");
-    const inside = p === bare || p.startsWith(`${entry.replace(/\/$/, "")}/`);
-    if (write && (inside || entry.startsWith(`${p.replace(/\/$/, "")}/`))) return true;
-    if (!write && inside && entry !== "/tmp/.capybara-exec-") return true;
-  }
-  return false;
-}
-
-const PYTHON = "/usr/bin/python3";
-/** Stdout + stderr of one framed native reply (a listing of every entry fits well within it). */
-const NATIVE_MAX_OUTPUT = 64 * 1024 * 1024;
-/** How long a consumed record stays after its admission deadline. */
-const RECORD_RETENTION_MS = 60 * 60 * 1000;
-
-/** A UUID-shaped, deterministic control suffix for an operation ID (revocation finds it). */
-export function operationUuid(operationId: string): string {
-  const h = createHash("sha256").update(`capybara-operation\0${operationId}`).digest("hex");
-  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
-}
-
-/** The control path of an operation (the provider's `execControlPath` shape, tag first). */
-export function operationControlPath(tag: string, operationId: string): string {
-  return `/tmp/.capybara-exec-${tag}-${operationUuid(operationId)}`;
-}
-
-const opKey = (operationId: string) => createHash("sha256").update(operationId).digest("hex");
-
-/** Canonical JSON (sorted keys) for the input digest of a consumed operation. */
-function canonical(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  if (value !== null && typeof value === "object") {
-    const entries = Object.entries(value as Record<string, unknown>)
-      .filter(([, v]) => v !== undefined)
-      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(",")}}`;
-  }
-  return JSON.stringify(value);
-}
-
-export function inputHash(method: string, scope: unknown, input: unknown): string {
-  return createHash("sha256").update(canonical({ method, scope, input })).digest("hex");
-}
-
-/** Length-prefixed request for the agent's stdin. */
-function request(body: unknown): Uint8Array {
-  const json = Buffer.from(JSON.stringify(body));
-  return Buffer.concat([Buffer.from(`${json.byteLength}\n`), json]);
-}
-
-interface Frames {
-  out: Buffer[];
-  err: Buffer[];
-  result: AgentResult | null;
-}
-
-interface AgentEvent {
-  event: string;
-  code?: string;
-  message?: string;
-  exitCode?: number | null;
-  timedOut?: boolean;
-  cancelled?: boolean;
-  [key: string]: unknown;
-}
-
-interface AgentResult {
-  events?: AgentEvent[];
-  code?: number;
-  truncated?: boolean;
-  native?: { result?: unknown; error?: { code: string; message: string } } | null;
-  probe?: { restricted: unknown; reason?: string; arch?: string; landlockAbi?: number };
-  state?: string;
-  [key: string]: unknown;
-}
-
-/** Splits the agent's framed stdout (kind byte, 4-byte big-endian length, data). */
-export function parseFrames(raw: Buffer): Frames {
-  const frames: Frames = { out: [], err: [], result: null };
-  let at = 0;
-  while (at + 5 <= raw.byteLength) {
-    const kind = String.fromCharCode(raw[at] as number);
-    const size = raw.readUInt32BE(at + 1);
-    if (at + 5 + size > raw.byteLength) break;
-    const data = raw.subarray(at + 5, at + 5 + size);
-    if (kind === "O") frames.out.push(data);
-    else if (kind === "E") frames.err.push(data);
-    else if (kind === "R") frames.result = JSON.parse(data.toString("utf8")) as AgentResult;
-    at += 5 + size;
-  }
-  return frames;
-}
+export const KILL_TREE =
+  'k() { for t in $(pgrep -P "$1"); do kill -9 -"$t" 2>/dev/null; done; ' +
+  'kill -9 -"$1" 2>/dev/null; pkill -9 -s "$1" 2>/dev/null; }; ';
 
 /**
- * The one result frame a background start writes, or "malformed" when its stdout holds anything
- * else (same-uid processes can write into the start's descriptors during its start-up).
+ * The forced pass `x <pattern>` over every exec whose command line matches: each match is stopped
+ * (SIGSTOP) before any is killed, then its tree is killed as above. The exec's own process is the
+ * outer `setsid -w` (a session leader, so setsid forks the wrapper and waits): were the wrapper
+ * killed first, that parent would wake and exit with the signal number (9) as an ordinary exit
+ * code, and the result would read as a command that failed rather than one that was killed
+ * (plugins#184). Stopped, it cannot run until its own SIGKILL ends it, whatever order the matches
+ * come in.
  */
-function soleResult(raw: Buffer): AgentResult | null | "malformed" {
-  if (raw.byteLength === 0) return null;
-  if (raw.byteLength < 5 || String.fromCharCode(raw[0] as number) !== "R") return "malformed";
-  if (5 + raw.readUInt32BE(1) !== raw.byteLength) return "malformed";
+export const KILL_MATCHES =
+  'x() { qs=$(pgrep -f -- "$1"); [ -n "$qs" ] || return 0; kill -STOP $qs 2>/dev/null; ' +
+  'for q in $qs; do k "$q"; kill -9 "$q" 2>/dev/null; done; }; ';
+
+/** The shape of the uuid that ends a control path. */
+const UUID_RE = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+
+/**
+ * Kills the running commands of the tags that are the script's arguments (`kill`): their control
+ * paths are `/tmp/.capybara-exec-<tag>-<uuid>`, so the wrapper's command line matches
+ * `capybara-exec /tmp/[.]capybara-exec-<tag>-<uuid> ` with the uuid's exact shape: a tag that is a
+ * prefix of another (`ab` of `ab-cd`) never matches the other's commands. Other tags keep running.
+ * Prints the tags that were running (one per line) and returns when the supervisors of the killed
+ * background commands have ended too (at most two seconds), so a status asked right after reads
+ * `exited`. Tags are checked against `SANDBOX_TAG_RE` before they get here.
+ */
+export const KILL_TAGS_SCRIPT =
+  `${KILL_TREE}${KILL_MATCHES}u='${UUID_RE}'; ` +
+  'for t in "$@"; do if pgrep -f -- "capybara-exec /tmp/[.]capybara-exec-$t-$u( |\\$)" >/dev/null; ' +
+  'then echo "$t"; fi; done; ' +
+  'w=$(printf "%s|" "$@" | sed "s/|$//"); ' +
+  'x "capybara-exec /tmp/[.]capybara-exec-($w)-$u( |\\$)"; ' +
+  'for t in "$@"; do p=$(cat "' +
+  BACKGROUND_DIR +
+  '/$t.pid" 2>/dev/null); [ -n "$p" ] || continue; i=0; ' +
+  'while [ -d "/proc/$p" ] && ! grep -q "^State:.Z" "/proc/$p/status" 2>/dev/null && [ $i -lt 40 ]; ' +
+  "do sleep 0.05; i=$((i+1)); done; done; exit 0";
+
+/**
+ * The background supervisor and its readers, one standard-library python3 program run as
+ * `/usr/bin/python3 -I -c <this> <op>` with one JSON request line on stdin (the exec's stdin is not closed: one line is read); every op prints one JSON
+ * line.
+ *
+ * - `launch` `{ tag, argv, maxOut }`: detaches (a double fork with `setsid`, stdio on /dev/null)
+ *   a supervisor that runs `argv` (the exec wrapper) with the inherited environment and working
+ *   directory, pumps its stdout and stderr into `<tag>.spool` as frames (`O` or `E`, a big-endian
+ *   32-bit length, the bytes), keeps at most `maxOut` bytes of output (`<tag>.trunc` marks that
+ *   more was dropped) and writes `<tag>.exit` last: `{ code }`, null when a signal ended it. Older
+ *   finished spools beyond `BACKGROUND_KEEP` are removed first. Prints `{ ok: true }`.
+ * - `status` `{ tag }`: `{ state: "exited", code }` when the exit record exists, `running` while
+ *   the wrapper or the supervisor lives (found in /proc), else `none`.
+ * - `tail` `{ tag, from, max }`: the window of the retained output starting at combined byte
+ *   `from`, at most `max` bytes, ending before a UTF-8 character that would be split inside either
+ *   stream: `{ stdout, stderr, next, truncated }`.
+ */
+export const BACKGROUND_SCRIPT = `
+import json, os, re, selectors, struct, subprocess, sys
+
+D = ${JSON.stringify(BACKGROUND_DIR)}
+KEEP = ${BACKGROUND_KEEP}
+UUID = ${JSON.stringify(UUID_RE)}
+EXTS = (".exit", ".spool", ".trunc", ".pid")
+
+
+def path(tag, ext):
+    return os.path.join(D, tag + ext)
+
+
+def prune():
+    try:
+        done = [n for n in os.listdir(D) if n.endswith(".exit")]
+    except OSError:
+        return
+    if len(done) <= KEEP:
+        return
+    done.sort(key=lambda n: os.stat(os.path.join(D, n)).st_mtime)
+    for n in done[: len(done) - KEEP]:
+        for ext in EXTS:
+            try:
+                os.unlink(os.path.join(D, n[: -len(".exit")] + ext))
+            except OSError:
+                pass
+
+
+def supervise(req):
+    tag = req["tag"]
+    cap = req["maxOut"]
+    with open(path(tag, ".pid"), "w") as f:
+        f.write(str(os.getpid()))
+    proc = subprocess.Popen(
+        req["argv"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    sel = selectors.DefaultSelector()
+    sel.register(proc.stdout, selectors.EVENT_READ, b"O")
+    sel.register(proc.stderr, selectors.EVENT_READ, b"E")
+    used = 0
+    dropped = False
+    with open(path(tag, ".spool"), "ab", buffering=0) as spool:
+        while sel.get_map():
+            for key, _ in sel.select():
+                data = os.read(key.fileobj.fileno(), 65536)
+                if not data:
+                    sel.unregister(key.fileobj)
+                    continue
+                room = cap - used
+                if len(data) > room:
+                    dropped = True
+                    data = data[: max(room, 0)]
+                if not data:
+                    continue
+                used += len(data)
+                spool.write(key.data + struct.pack(">I", len(data)) + data)
+    code = proc.wait()
+    if dropped:
+        open(path(tag, ".trunc"), "w").close()
+    tmp = path(tag, ".exit.tmp")
+    with open(tmp, "w") as f:
+        json.dump({"code": code if code >= 0 else None}, f)
+    os.rename(tmp, path(tag, ".exit"))
+
+
+def launch(req):
+    os.makedirs(D, mode=0o700, exist_ok=True)
+    prune()
+    if os.fork() != 0:
+        return
+    os.setsid()
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(null, fd)
+    if os.fork() != 0:
+        os._exit(0)
+    try:
+        supervise(req)
+    finally:
+        os._exit(0)
+
+
+def wrapper_alive(tag):
+    pat = re.compile("^/tmp/\\\\.capybara-exec-" + re.escape(tag) + "-" + UUID + "$")
+    try:
+        pids = os.listdir("/proc")
+    except OSError:
+        return False
+    for pid in pids:
+        if not pid.isdigit():
+            continue
+        try:
+            with open("/proc/" + pid + "/cmdline", "rb") as f:
+                argv = f.read().split(b"\\0")
+        except OSError:
+            continue
+        for i in range(len(argv) - 1):
+            if argv[i] == b"capybara-exec" and pat.match(argv[i + 1].decode("latin1")):
+                return True
+    return False
+
+
+def supervisor_alive(tag):
+    try:
+        with open(path(tag, ".pid")) as f:
+            pid = f.read().strip()
+        with open("/proc/" + pid + "/cmdline", "rb") as f:
+            if b".capybara-bg" not in f.read():
+                return False
+        with open("/proc/" + pid + "/status") as f:
+            return "State:\\tZ" not in f.read()
+    except (OSError, ValueError):
+        return False
+
+
+def status(req):
+    tag = req["tag"]
+    try:
+        with open(path(tag, ".exit")) as f:
+            return {"state": "exited", "code": json.load(f)["code"]}
+    except (OSError, ValueError, KeyError):
+        pass
+    if wrapper_alive(tag) or supervisor_alive(tag):
+        return {"state": "running"}
+    return {"state": "none"}
+
+
+def incomplete(b):
+    n = len(b)
+    for back in range(1, min(4, n) + 1):
+        c = b[n - back]
+        if c & 0xC0 == 0x80:
+            continue
+        need = 1 if c < 0x80 else 2 if c >> 5 == 6 else 3 if c >> 4 == 14 else 4 if c >> 3 == 30 else 1
+        return n - back if back < need else n
+    return n
+
+
+def tail(req):
+    tag, frm, mx = req["tag"], req["from"], req["max"]
+    empty = {"stdout": "", "stderr": "", "next": frm, "truncated": False}
+    try:
+        with open(path(tag, ".spool"), "rb") as f:
+            data = f.read()
+    except OSError:
+        return empty
+    frames = []
+    i = off = 0
+    while i + 5 <= len(data):
+        n = min(struct.unpack(">I", data[i + 1 : i + 5])[0], len(data) - i - 5)
+        if n <= 0:
+            break
+        frames.append((off, data[i : i + 1], data[i + 5 : i + 5 + n]))
+        off += n
+        i += 5 + n
+    total = off
+    if frm >= total:
+        return empty
+    end = min(total, frm + mx)
+    seg = {b"O": [], b"E": []}
+    for o, kind, b in frames:
+        s, e = max(frm, o), min(end, o + len(b))
+        if s < e:
+            seg[kind].append((s, b[s - o : e - o]))
+    cut = end
+    for kind, parts in seg.items():
+        joined = b"".join(p for _, p in parts)
+        at = incomplete(joined)
+        if at < len(joined):
+            pos = 0
+            for s, p in parts:
+                if at < pos + len(p):
+                    cut = min(cut, s + (at - pos))
+                    break
+                pos += len(p)
+    if cut > frm:
+        end = cut
+    out = {b"O": b"", b"E": b""}
+    for kind, parts in seg.items():
+        for s, p in parts:
+            if s < end:
+                out[kind] += p[: end - s]
+    return {
+        "stdout": out[b"O"].decode("utf-8", "replace"),
+        "stderr": out[b"E"].decode("utf-8", "replace"),
+        "next": end,
+        "truncated": end >= total and os.path.exists(path(tag, ".trunc")),
+    }
+
+
+req = json.loads(sys.stdin.readline() or "{}")
+op = sys.argv[1]
+result = {"launch": launch, "status": status, "tail": tail}[op](req)
+print(json.dumps(result if op != "launch" else {"ok": True}))
+`;
+
+/** The status script's answer ({@link BACKGROUND_SCRIPT} `status`). */
+export type StatusAnswer =
+  | { state: "running" }
+  | { state: "exited"; code: number | null }
+  | { state: "none" };
+
+function lastJsonLine(stdout: string, what: string): unknown {
+  const line = stdout.trim().split("\n").pop() ?? "";
   try {
-    return JSON.parse(raw.subarray(5).toString("utf8")) as AgentResult;
+    return JSON.parse(line);
   } catch {
-    return "malformed";
+    throw new Error(`device-docker: the sandbox's ${what} script gave no valid answer`);
   }
 }
 
-/** Maps the launcher's or agent's refusal to the SDK's error kinds (never SandboxGoneError). */
-function refusalError(result: AgentResult | null): Error | null {
-  const refused = result?.events?.find((e) => e.event === "refused");
-  if (!refused) return null;
-  switch (refused.code) {
-    case "UNAVAILABLE":
-      return new SandboxPermissionUnsupportedError(
-        `Restricted execution is unavailable on this device: ${refused.message ?? "unsupported"}`,
-      );
-    case "SCOPE_DENIED":
-    case "ROOT_CHANGED":
-      return new SandboxScopeDeniedError(
-        "A granted root is missing its pinned identity or the path is outside the operation scope",
-      );
-    case "REVOKED":
-      return new SandboxScopeDeniedError("The operation was revoked before it started");
-    case "EXPIRED":
-      return new SandboxScopeDeniedError("The operation's admission deadline passed");
-    case "CANCELLED":
-      return null;
-    default:
-      return new Error(`Restricted launch refused (${refused.code ?? "unknown"})`);
+/** Reads the status script's answer; throws on anything else. */
+export function parseStatusAnswer(stdout: string): StatusAnswer {
+  const v = lastJsonLine(stdout, "status") as Record<string, unknown> | null;
+  if (v?.state === "running") return { state: "running" };
+  if (v?.state === "none") return { state: "none" };
+  if (v?.state === "exited") {
+    const code = v.code;
+    if (code === null || (typeof code === "number" && Number.isSafeInteger(code))) {
+      return { state: "exited", code };
+    }
   }
+  throw new Error("device-docker: the sandbox's status script gave an unreadable answer");
 }
 
-/**
- * The refusal in a Full access admission frame: an error, `"cancelled"`, or null when none. Only a
- * frame carrying this invocation's nonce counts: the command never sees the nonce (the agent
- * removes it from its environment before exec), so a command cannot fake "not executed".
- */
-export function refusedFrame(raw: Buffer, nonce: string): Error | "cancelled" | null {
-  const result = parseFrames(raw).result;
-  if (!result || result.nonce !== nonce) return null;
-  if (result.events?.some((e) => e.event === "refused" && e.code === "CANCELLED")) {
-    return "cancelled";
+/** Reads the tail script's answer; throws on anything else. */
+export function parseTailAnswer(stdout: string): ExecTail {
+  const v = lastJsonLine(stdout, "tail") as Record<string, unknown> | null;
+  if (
+    typeof v?.stdout === "string" &&
+    typeof v.stderr === "string" &&
+    typeof v.next === "number" &&
+    Number.isSafeInteger(v.next) &&
+    typeof v.truncated === "boolean"
+  ) {
+    return { stdout: v.stdout, stderr: v.stderr, nextByte: v.next, truncated: v.truncated };
   }
-  return refusalError(result);
+  throw new Error("device-docker: the sandbox's tail script gave an unreadable answer");
 }
 
-function checkPath(p: string): void {
-  const errors = validateSandboxPathShape(p);
-  if (errors.length > 0) {
-    throw new SandboxScopeDeniedError(`Invalid native path: ${errors.join("; ")}`);
-  }
-}
-
-const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
-function checkedEnv(env: Record<string, string> | undefined): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(env ?? {})) {
-    if (!ENV_KEY_RE.test(k)) throw new Error(`invalid environment variable name: ${k}`);
-    out[k] = v;
+/** The tags a kill script printed, restricted to the tags asked for. */
+export function parseKilled(stdout: string, asked: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const line of stdout.split("\n")) {
+    const t = line.trim();
+    if (asked.includes(t) && !out.includes(t)) out.push(t);
   }
   return out;
 }
 
-/** The native helper reply of an agent result; exported for its unit test. */
-export function nativeReply(result: AgentResult | null, restricted: boolean): unknown {
-  const error = refusalError(result);
-  if (error) throw error;
-  if (!result) {
-    throw new SandboxPermissionUnsupportedError(
-      "The device has no operation runtime (use an image with /opt/capybara-runtime)",
-    );
-  }
-  const reply = result.native;
-  if (!reply) throw new Error("The native helper gave no reply");
-  if (reply.error) {
-    if (reply.error.code === "SCOPE_DENIED" || (restricted && reply.error.code === "EACCES")) {
-      throw new SandboxScopeDeniedError("The native path is outside the operation scope");
-    }
-    throw new Error(nativeFailureText(reply.error.code));
-  }
-  return reply.result;
-}
-
-type NativeMethod = "readFile" | "writeFile" | "stat" | "list" | "scan";
-
-/** Decodes the helper's native results into the SDK shapes. */
-function nativeResult(method: NativeMethod, value: unknown): unknown {
-  if (method === "readFile") {
-    const v = value as { dataB64: string; truncated: boolean } | null;
-    return v && { data: new Uint8Array(Buffer.from(v.dataB64, "base64")), truncated: v.truncated };
-  }
-  if (method === "writeFile") return undefined;
-  return value;
-}
-
-const OUTSIDE_UNSUPPORTED =
-  "device-docker has no outside of its instance: the container is the sandbox, so an escalated (device) operation cannot run here";
-const NARROWER_UNSUPPORTED =
-  "device-docker runs operations on the whole instance only (the container is the sandbox): a narrower filesystem grant needs restricted filters this provider does not offer";
-
-export interface OperationDeps {
-  transport: OperationTransport;
-  /** What the instance network offers: open-public is off where the deployment refuses it. */
-  network: { openPublic: boolean };
-}
-
-/** The network an instance applies: no network, its egress proxy's host list, or open-public. */
-export interface AppliedNetwork {
-  mode: "none" | "allowlist" | "open-public";
-  allowHosts: string[];
+/**
+ * The status of a tag from what the sandbox and the egress proxy know. `answer` is the status
+ * script's, `known` whether the proxy has the tag's record (it ran on this instance).
+ */
+export function execStatus(
+  answer: StatusAnswer,
+  known: boolean,
+  network?: ExecNetworkReport,
+): ExecStatus {
+  const net = network === undefined ? {} : { network };
+  if (answer.state === "running") return { state: "running", ...net };
+  if (answer.state === "exited") return { state: "exited", exitCode: answer.code, ...net };
+  return known ? { state: "exited", exitCode: null, ...net } : { state: "unknown" };
 }
 
 /**
- * Whether the instance's applied network allows nothing beyond the operation's network (pure).
- * The instance network covers every operation (no per-operation hosts), so an operation whose
- * network is narrower than the instance's would be silently widened: it is refused instead. An
- * instance whose network is unknown admits nothing. Hosts compare case-insensitively as written
- * (the kernel names the instance's own patterns).
+ * The private hosts a command was refused and reached, from the egress proxy's report (the control
+ * reply's `asks` and `privateAccess`): deduplicated, only entries the SDK accepts as private hosts,
+ * at most {@link NETWORK_REPORT_MAX} each. Undefined when there is nothing to report.
  */
-export function appliedWithin(
-  network: SandboxOperationScope["network"],
-  applied: AppliedNetwork | null,
-): boolean {
-  if (applied === null) return false;
-  if (network.kind === "open-public") return true;
-  if (network.kind === "environment") return false;
-  if (applied.mode === "none") return true;
-  if (network.kind === "none" || applied.mode === "open-public") return false;
-  const granted = new Set(network.hosts.map((host) => host.toLowerCase()));
-  return applied.allowHosts.every((host) => granted.has(host.toLowerCase()));
+export function networkReport(reply: unknown): ExecNetworkReport | undefined {
+  if (typeof reply !== "object" || reply === null) return undefined;
+  const list = (v: unknown): string[] => {
+    if (!Array.isArray(v)) return [];
+    const out = new Set<string>();
+    for (const h of v) {
+      if (typeof h === "string" && validatePrivateHost(h).length === 0) out.add(h);
+      if (out.size >= NETWORK_REPORT_MAX) break;
+    }
+    return [...out];
+  };
+  const r = reply as Record<string, unknown>;
+  const asks = list(r.asks);
+  const privateAccess = list(r.privateAccess);
+  if (asks.length === 0 && privateAccess.length === 0) return undefined;
+  return { asks, privateAccess };
 }
 
-/**
- * Whether a scope is the whole instance: the kernel names `/` (plus the working root) readable and
- * writable on an instance-boundary device. Anything narrower would need restricted filters.
- */
-export function isInstanceScope(scope: SandboxOperationScope): boolean {
-  return (
-    scope.filesystem.kind === "scoped" &&
-    scope.network.kind !== "environment" &&
-    // writable roots are also readable (SandboxFileScope): a writable `/` is the whole instance
-    scope.filesystem.writeRoots.includes("/")
-  );
+/** Throws unless `s` is a tag the kernel may name ({@link SANDBOX_TAG_RE}). */
+export function checkTag(s: string): void {
+  if (!SANDBOX_TAG_RE.test(s)) throw new Error("invalid sandbox tag");
 }
 
-/** The permission-capable methods of the Docker provider. */
-export function createOperations(deps: OperationDeps) {
-  const { transport: t } = deps;
-
-  /** Atomically consumes `(generation, operationId)` before any effect (root-only records). */
-  const record = async (
-    h: SandboxHandle,
-    ref: SandboxOperationRef,
-    method: string,
-    hash: string,
-    signal: AbortSignal,
-    retainUntilMs?: number,
-  ): Promise<{ state: "new" | "duplicate"; generation: string }> => {
-    const r = await t.run(h, {
-      cmd: [PYTHON, "-I", OPERATION_AGENT, "consume"],
-      user: "root",
-      stdin: request({
-        opKey: opKey(ref.operationId),
-        method,
-        inputHash: hash,
-        admitBeforeMs: ref.admitBeforeMs,
-        expiresAtMs: Math.max(ref.admitBeforeMs, retainUntilMs ?? 0) + RECORD_RETENTION_MS,
-      }),
-      maxOutputBytes: 1 << 20,
-      signal,
-    });
-    if (r.aborted) signal.throwIfAborted();
-    const result = parseFrames(r.stdout).result;
-    if (r.exitCode !== 0 || !result) {
-      throw new SandboxPermissionUnsupportedError(
-        "The device has no operation runtime (use an image with /opt/capybara-runtime)",
-      );
-    }
-    const error = refusalError(result);
-    if (error) throw error;
-    switch (result.state) {
-      case "new":
-        return { state: "new", generation: String(result.generation) };
-      case "duplicate":
-        return {
-          state: "duplicate",
-          generation: String((result.record as { generation?: unknown } | undefined)?.generation),
-        };
-      case "revoked":
-        throw new SandboxScopeDeniedError("The operation was revoked");
-      case "expired":
-        throw new SandboxScopeDeniedError("The operation's admission deadline passed");
-      case "mismatch":
-        throw new SandboxScopeValidationError(
-          "This operation ID was consumed with a different method or input",
-        );
-      default:
-        throw new Error("Unexpected operation record state");
-    }
-  };
-
-  /** Refuses an operation whose network is narrower than the instance's (before any effect). */
-  const checkNetwork = async (
-    h: SandboxHandle,
-    scope: SandboxOperationScope,
-    signal: AbortSignal,
-  ) => {
-    const applied = await t.appliedNetwork(h, signal);
-    if (!appliedWithin(scope.network, applied)) {
-      throw new SandboxScopeDeniedError(
-        "The instance's network allows more than this operation's network; device-docker cannot narrow it per operation, so the operation is refused",
-      );
-    }
-    return applied;
-  };
-
-  /** Consumes a foreground operation: a duplicate is an unknown outcome, never a repeat. */
-  const consume = async (
-    h: SandboxHandle,
-    ref: SandboxOperationRef,
-    method: string,
-    hash: string,
-    signal: AbortSignal,
-  ) => {
-    const r = await record(h, ref, method, hash, signal);
-    if (r.state === "duplicate") {
-      throw new SandboxOperationOutcomeUnknownError(
-        "This operation ID was already consumed; its outcome is not retried",
-      );
-    }
-  };
-
-  /** Runs one agent command and parses its frames. */
-  const agent = async (h: SandboxHandle, o: AgentRunOpts) => {
-    const r = await t.run(h, o);
-    return { run: r, frames: parseFrames(r.stdout) };
-  };
-
-  /** Native work on the whole instance: the helper on "/" as the device user (descriptor-relative). */
-  const nativeOp = async (
-    h: SandboxHandle,
-    scope: SandboxOperationScope,
-    method: NativeMethod,
-    native: Record<string, unknown>,
-    signal: AbortSignal,
-  ) => {
-    signal.throwIfAborted();
-    checkPath(String(native.path));
-    const input = { ...native, dataB64: undefined, data: digestOf(native.dataB64) };
-    // before admission: a host SDK that disowns the staged helper spends no one-shot record
-    const expect = sdkRuntimeDigests();
-    // native work runs no command and opens no connection: the network does not apply
-    await consume(h, scope, method, inputHash(method, scope, input), signal);
-    const { frames } = await agent(h, {
-      cmd: [PYTHON, "-I", OPERATION_AGENT, "direct"],
-      user: "sandbox",
-      stdin: request({
-        opKey: opKey(scope.operationId),
-        admitBeforeMs: scope.admitBeforeMs,
-        expect,
-        kind: "device",
-        native: { method, ...native },
-      }),
-      maxOutputBytes: NATIVE_MAX_OUTPUT,
-      signal,
-    });
-    signal.throwIfAborted();
-    return nativeResult(method, nativeReply(frames.result, false));
-  };
-
-  const execOp = async (
-    h: SandboxHandle,
-    scope: SandboxOperationScope,
-    args: SandboxExecOptions,
-  ): Promise<ExecResult> => {
-    args.signal.throwIfAborted();
-    const input = { ...args, signal: undefined, env: args.env };
-    const applied = await checkNetwork(h, scope, args.signal);
-    await consume(h, scope, "exec", inputHash("exec", scope, input), args.signal);
-    const ctl = operationControlPath(scope.tag, scope.operationId);
-    // a proxied instance: the command's proxy requests carry a tag of their own, so the refusals
-    // the proxy records for it can be reported (the caller's own variables still win)
-    const tag =
-      applied !== null && applied.mode !== "none" && t.taggedProxyEnv && t.takeRefusals
-        ? randomBytes(16).toString("hex")
-        : undefined;
-    const env = tag !== undefined ? { ...t.taggedProxyEnv?.(h, tag), ...args.env } : args.env;
-    const result = await t.execFull(
-      h,
-      { ...args, ...(env !== undefined && { env }), tag: scope.tag },
-      ctl,
-      [
-        PYTHON,
-        "-I",
-        OPERATION_AGENT,
-        "full",
-        opKey(scope.operationId),
-        String(scope.admitBeforeMs),
-        ctl,
-        "--",
-      ],
-      randomBytes(16).toString("hex"),
-    );
-    // Only a failed command asks (one control call through the Docker exec API): the hosts the
-    // proxy refused it, with the layer of each (the kernel turns an address refusal into the
-    // private-address note, a device one into a network ask). An unanswered ask reports nothing.
-    if (tag === undefined || result.exitCode === 0 || !t.takeRefusals) return result;
-    const refusals = await t.takeRefusals(h, tag, args.signal).catch(() => []);
-    const blocked = blockedHosts(refusals);
-    return blocked.length > 0 ? { ...result, network: { blocked } } : result;
-  };
-
-  /**
-   * Only the whole instance runs here (`isInstanceScope`): the escalated pair (an instance has no
-   * outside) and any narrower filesystem grant (restricted filters this provider does not offer)
-   * are refused before any effect, never widened. Every operation runs under the instance's own
-   * egress proxy (no per-operation hosts); one whose network is narrower than the instance's
-   * applied network is refused when it runs (`checkNetwork`), never silently widened.
-   */
-  const checkScope = (scope: SandboxOperationScope) => {
-    if (scope.filesystem.kind === "device" || scope.network.kind === "environment") {
-      throw new SandboxPermissionUnsupportedError(OUTSIDE_UNSUPPORTED);
-    }
-    if (!isInstanceScope(scope)) throw new SandboxPermissionUnsupportedError(NARROWER_UNSUPPORTED);
-  };
-
-  const checkRoots = (readRoots: readonly string[], writeRoots: readonly string[]) => {
-    for (const root of writeRoots) {
-      if (protectedRoot(root, true)) {
-        throw new SandboxScopeDeniedError(
-          "A writable root may not contain the provider's records or control files",
-        );
-      }
-    }
-    for (const root of readRoots) {
-      if (protectedRoot(root, false)) {
-        throw new SandboxScopeDeniedError(
-          "A readable root may not be inside the provider's records",
-        );
-      }
-    }
-  };
-
-  /** Root-run record steps (consume, markers, background records): never start the instance. */
-  const rootStep = async (
-    h: SandboxHandle,
-    command: string,
-    body: Record<string, unknown>,
-    signal: AbortSignal,
-    started = false,
-  ): Promise<AgentResult | "not-running"> => {
-    const o: AgentRunOpts = {
-      cmd: [PYTHON, "-I", OPERATION_AGENT, command],
-      user: "root",
-      stdin: request(body),
-      maxOutputBytes: 1 << 20,
-      signal,
-    };
-    const r = started ? await t.run(h, o) : await t.runIfRunning(h, o);
-    if (r === "not-running") return r;
-    if (r.aborted) signal.throwIfAborted();
-    const result = parseFrames(r.stdout).result;
-    if (!result) throw new Error(`The operation record step ${command} gave no result`);
-    const error = refusalError(result);
-    if (error) throw error;
-    return result;
-  };
-
-  /** The exact execution a reference names on this handle; other instances are scope-denied. */
-  const exactRef = (h: SandboxHandle, input: SandboxExecutionRef) => {
-    const ref = parseSandboxExecutionRef(input);
-    if (ref.instanceId !== h.id || ref.executionId !== operationUuid(ref.operationId)) {
-      throw new SandboxScopeDeniedError("The execution reference names another instance");
-    }
-    return ref;
-  };
-
-  /** One root-run read of a background record against a running instance (never starts it). */
-  const bgCall = (
-    h: SandboxHandle,
-    command: "bg-status" | "bg-tail" | "bg-read",
-    ref: SandboxExecutionRef,
-    extra: Record<string, unknown>,
-    signal: AbortSignal,
-  ) =>
-    rootStep(
-      h,
-      command,
-      { executionId: ref.executionId, generation: ref.instanceGeneration, ...extra },
-      signal,
-    );
-
-  /**
-   * Stops one recorded execution: root reads the recorded identity, the sandbox user signals
-   * exactly that supervisor (pidfd, start time), root claims the outcome once.
-   */
-  const stopExecution = async (
-    h: SandboxHandle,
-    executionId: string,
-    generation: string | null,
-    graceMs: number,
-    signal: AbortSignal,
-    aborted = false,
-  ): Promise<SandboxStopResult> => {
-    const key = { executionId, generation, anyGeneration: generation === null };
-    const plan = await rootStep(h, "bg-stop-plan", key, signal);
-    if (plan === "not-running") return { outcome: "lost" };
-    if (plan.outcome) return toStopResult(plan.outcome as AgentResult);
-    let signalled = false;
-    const target = plan.signal as { pid: number; start: number } | undefined;
-    if (target) {
-      const r = await t.runIfRunning(h, {
-        cmd: [PYTHON, "-I", OPERATION_AGENT, "bg-signal"],
-        user: "sandbox",
-        stdin: request({ ...target, graceMs }),
-        maxOutputBytes: 1 << 20,
-        signal,
-      });
-      if (r === "not-running") return { outcome: "lost" };
-      signalled = parseFrames(r.stdout).result?.signalled === true;
-    }
-    const claim = await rootStep(
-      h,
-      "bg-stop-claim",
-      { ...key, signalled, ...(aborted && { aborted }) },
-      signal,
-    );
-    if (claim === "not-running") return { outcome: "lost" };
-    return toStopResult(claim);
-  };
-
-  /**
-   * Aborts a background start: the root cancellation marker (a late supervisor never launches),
-   * then a stop by the recorded identity whose claim marks the reference aborted, so status
-   * reports it lost and serves none of its output. Best effort with its own deadline.
-   */
-  const abortStart = async (
-    h: SandboxHandle,
-    scope: SandboxOperationScope,
-    ref: SandboxExecutionRef,
-  ) => {
-    const cleanup = AbortSignal.timeout(30_000);
-    await rootStep(
-      h,
-      "cancel-mark",
-      { opKey: opKey(scope.operationId), expiresAtMs: scope.admitBeforeMs + RECORD_RETENTION_MS },
-      cleanup,
-    )
-      .then(() => stopExecution(h, ref.executionId, ref.instanceGeneration, 0, cleanup, true))
-      .catch(() => undefined);
-  };
-
-  /**
-   * A start is contested when a second supervisor presented the token and the admitted digest
-   * after one was bound: one of them is not the provider's own (the request was intercepted),
-   * and the provider cannot tell which, so an unacknowledged contested start is aborted.
-   */
-  const abortIfContested = async (
-    h: SandboxHandle,
-    scope: SandboxOperationScope,
-    ref: SandboxExecutionRef,
-  ) => {
-    const check = await rootStep(
-      h,
-      "bg-contested",
-      { executionId: ref.executionId, generation: ref.instanceGeneration },
-      AbortSignal.timeout(15_000),
-    ).catch(() => "not-running" as const);
-    if (check !== "not-running" && check.contested === true) await abortStart(h, scope, ref);
-  };
-
-  const MAX_OUTPUT_READ = 65_536;
-  const bytes = (result: AgentResult) =>
-    new Uint8Array(Buffer.from(String(result.dataB64 ?? ""), "base64"));
-
-  /**
-   * Exact background supervision: a detached trusted supervisor per operation inside the
-   * instance records itself (pid and start time) before `start` acknowledges, keeps the starting
-   * grant for the work's lifetime, appends merged output to its own spool and to `outputPath`
-   * (opened inside the scope through pinned roots), and records the exit. Status, tail, output
-   * reads and stop use only the recorded identity and never start or resume the instance.
-   */
-  const background: SandboxBackground = {
-    async start(h, input, args) {
-      args.signal.throwIfAborted();
-      const scope = parseSandboxOperationScope(input);
-      checkScope(scope);
-      if (typeof args.taskId !== "string" || args.taskId.length === 0 || args.taskId.length > 128) {
-        throw new SandboxScopeValidationError("Supply a task id of 1 to 128 characters");
-      }
-      if (!Number.isSafeInteger(args.retainUntilMs) || args.retainUntilMs <= 0) {
-        throw new SandboxScopeValidationError("Supply retainUntilMs as a positive safe integer");
-      }
-      checkPath(args.outputPath);
-      const input2 = { ...args, signal: undefined };
-      const expect = sdkRuntimeDigests();
-      await checkNetwork(h, scope, args.signal);
-      const consumed = await record(
-        h,
-        scope,
-        "backgroundStart",
-        inputHash("backgroundStart", scope, input2),
-        args.signal,
-        args.retainUntilMs,
-      );
-      const ref: SandboxExecutionRef = Object.freeze({
-        executionId: operationUuid(scope.operationId),
-        operationId: scope.operationId,
-        instanceId: h.id,
-        instanceGeneration: consumed.generation,
-      });
-      // A retry after a lost acknowledgement returns the same reference and launches nothing
-      // (the kernel's reconcile); a contested start is aborted first (see abortIfContested).
-      if (consumed.state === "duplicate") {
-        await abortIfContested(h, scope, ref);
-        return ref;
-      }
-      // The exact request the supervisor runs. Root records its digest before anything launches,
-      // and the recorder binds the record only to a supervisor that reports the same digest.
-      const barrier = t.backgroundLaunchBarrier?.(args.taskId);
-      const launch = {
-        ...(barrier !== undefined && { barrier }),
-        opKey: opKey(scope.operationId),
-        admitBeforeMs: scope.admitBeforeMs,
-        expect,
-        executionId: ref.executionId,
-        // the whole instance: the agent's device kind (no launcher), under the instance network
-        kind: "device",
-        writeRoots: [],
-        readRoots: [],
-        network: scope.network,
-        command: args.command,
-        cwd: args.cwd ?? "/workspace",
-        env: checkedEnv(args.env),
-        timeoutMs: args.timeoutMs,
-        maxOutputBytes: args.maxOutputBytes,
-        taskId: args.taskId,
-        outputPath: args.outputPath,
-        retainUntilMs: args.retainUntilMs,
-      };
-      // The channel's random name reaches only the supervisor (stdin), never argv; /proc/net/unix
-      // lists it, so the identity frame must also carry the token. Both travel only on stdin, which
-      // same-uid processes can read during bg-start's interpreter start-up: the digest binding and
-      // the stop below bound what they gain (the granted task under another supervisor, stopped).
-      const secret = randomBytes(16).toString("hex");
-      const token = randomBytes(16).toString("hex");
-      const prepared = await rootStep(
-        h,
-        "bg-prepare",
-        {
-          executionId: ref.executionId,
-          secret,
-          token,
-          start: launch,
-          opKey: opKey(scope.operationId),
-          taskId: args.taskId,
-          retainUntilMs: args.retainUntilMs,
-          ...(t.backgroundSpoolCapBytes?.(args.taskId) !== undefined && {
-            spoolCapBytes: t.backgroundSpoolCapBytes(args.taskId),
-          }),
-        },
-        args.signal,
-        true,
-      );
-      if (prepared === "not-running" || prepared.existing) {
-        throw new SandboxOperationOutcomeUnknownError(
-          "This execution was already prepared; reconcile it by its reference",
-        );
-      }
-      // "unknown" (keep for the same-id retry) only when the exec itself exited 0: the genuine
-      // agent exits 0 only after its own supervisor was accepted, so only the reply was lost.
-      // Anything else (no exec result, killed, non-zero, ended on the provider's signal) aborts.
-      let outcome: "acknowledged" | "refused" | "unknown" | "failed" = "failed";
-      try {
-        await t.beforeBackgroundLaunch?.(args.taskId, { secret, token, ...launch });
-        let stdin = request({ secret, token, ...launch });
-        if (t.interceptBackgroundStdin)
-          stdin = await t.interceptBackgroundStdin(args.taskId, stdin);
-        const cmd = [PYTHON, "-I", OPERATION_AGENT, "bg-start"];
-        const r = await t.run(h, {
-          cmd: t.backgroundStartCommand?.(args.taskId, cmd) ?? cmd,
-          user: "sandbox",
-          stdin,
-          maxOutputBytes: 1 << 20,
-          signal: args.signal,
-        });
-        const sole = soleResult(r.stdout);
-        if (r.exitCode !== 0 || r.aborted || r.timedOut || sole === "malformed") {
-          throw new SandboxOperationOutcomeUnknownError(
-            "The background start did not finish and was aborted; reconcile it by its reference",
-          );
-        }
-        outcome = "unknown";
-        // Test-only: the reply is dropped as if the transport lost it.
-        const result = t.loseBackgroundAck?.(args.taskId) ? null : sole;
-        const error = refusalError(result);
-        if (error) {
-          outcome = "refused";
-          throw error;
-        }
-        if (!result?.started) {
-          throw new SandboxOperationOutcomeUnknownError(
-            "The background start was not acknowledged; reconcile it by its reference",
-          );
-        }
-        outcome = "acknowledged";
-        return ref;
-      } finally {
-        // Refused before launch (nothing genuine runs: the agent refuses only before its own
-        // supervisor is accepted), or the exec never exited 0 (the genuine bg-start was killed,
-        // stopped or failed before acknowledging): whatever the record names is not the
-        // provider's own supervisor, so it is stopped and the reference aborted.
-        if (outcome === "refused" || outcome === "failed") await abortStart(h, scope, ref);
-        // Not acknowledged: the genuine admitted task may be running; it stays for the same-id
-        // retry unless the record is contested.
-        if (outcome === "unknown") await abortIfContested(h, scope, ref);
-      }
-    },
-
-    async status(h, input, signal) {
-      signal.throwIfAborted();
-      const ref = exactRef(h, input);
-      const result = await bgCall(h, "bg-status", ref, {}, signal);
-      if (result === "not-running" || result.state === "lost") return { state: "lost" };
-      if (result.state === "running") return { state: "running" };
-      return {
-        state: "exited",
-        exitCode: typeof result.exitCode === "number" ? result.exitCode : null,
-        timedOut: result.timedOut === true,
-      };
-    },
-
-    async tail(h, input, opts) {
-      opts.signal.throwIfAborted();
-      const ref = exactRef(h, input);
-      if (
-        !Number.isInteger(opts.maxBytes) ||
-        opts.maxBytes < 0 ||
-        opts.maxBytes > MAX_OUTPUT_READ
-      ) {
-        throw new SandboxScopeDeniedError("Supply maxBytes as an integer from 0 to 65536");
-      }
-      const result = await bgCall(h, "bg-tail", ref, { maxBytes: opts.maxBytes }, opts.signal);
-      if (result === "not-running") return { unavailable: "lost" };
-      if (result.unavailable === "lost" || result.unavailable === "expired") {
-        return { unavailable: result.unavailable };
-      }
-      return { data: bytes(result), truncated: result.truncated === true };
-    },
-
-    async readOutput(h, input, opts) {
-      opts.signal.throwIfAborted();
-      const ref = exactRef(h, input);
-      if (!Number.isSafeInteger(opts.offset) || opts.offset < 0) {
-        throw new SandboxScopeDeniedError("Supply offset as a nonnegative safe integer");
-      }
-      if (
-        !Number.isInteger(opts.maxBytes) ||
-        opts.maxBytes < 0 ||
-        opts.maxBytes > MAX_OUTPUT_READ
-      ) {
-        throw new SandboxScopeDeniedError("Supply maxBytes as an integer from 0 to 65536");
-      }
-      const result = await bgCall(
-        h,
-        "bg-read",
-        ref,
-        { offset: opts.offset, maxBytes: opts.maxBytes },
-        opts.signal,
-      );
-      if (result === "not-running") return { unavailable: "lost" };
-      if (result.unavailable === "lost" || result.unavailable === "expired") {
-        return { unavailable: result.unavailable };
-      }
-      const data = bytes(result);
-      return {
-        data,
-        offset: opts.offset,
-        nextOffset: opts.offset + data.byteLength,
-        totalBytes: Number(result.totalBytes),
-      };
-    },
-
-    async stop(h, input, opts) {
-      opts.signal.throwIfAborted();
-      const ref = exactRef(h, input);
-      return stopExecution(h, ref.executionId, ref.instanceGeneration, opts.graceMs, opts.signal);
-    },
-  };
-
-  return {
-    /**
-     * Support v2 of this instance (approval-only profiles design, "SDK and protocol"): the
-     * container is the sandbox (`boundary: "instance"`, no restricted filters, no outside), its
-     * egress proxy offers open-public (unless the deployment refuses it) and allowlists, never
-     * per-operation hosts, and background work is supervised exactly. The staged runtime (the
-     * agent's records and native helper) must be root-owned, read-only and match its digests;
-     * otherwise nothing is offered and the reason says why. Never starts or resumes the instance.
-     */
-    async permissionSupport(
-      h: SandboxHandle,
-      signal: AbortSignal,
-    ): Promise<SandboxPermissionSupport> {
-      signal.throwIfAborted();
-      const unavailable = (reason: string): SandboxPermissionSupport => ({
-        version: 2,
-        boundary: "instance",
-        restricted: null,
-        network: { openPublic: false, allowlist: false, perOperationHosts: false },
-        outsideSandbox: false,
-        background: false,
-        unavailableReason: reason,
-      });
-      const sdk = acceptedRuntimeDigests();
-      if (!sdk.ok) return unavailable(sdk.reason);
-      const names = Object.keys(stagedRuntimeDigests()).sort();
-      const staged = await t.runIfRunning(h, {
-        cmd: [
-          "/bin/sh",
-          "-c",
-          'cd "$1" && shift && stat -c "%u %a %F %n" . /opt "$@" && sha256sum -- "$@"',
-          "capybara-probe",
-          RUNTIME_DIR,
-          ...names,
-        ],
-        user: "sandbox",
-        env: ["PATH=/usr/bin:/bin"],
-        maxOutputBytes: 64 * 1024,
-        signal,
-      });
-      if (staged === "not-running") {
-        throw new Error("The device instance is not running; probe it during execution");
-      }
-      if (staged.exitCode !== 0) return unavailable("The image has no staged operation runtime");
-      const lines = staged.stdout.toString("utf8").trim().split("\n");
-      for (const line of lines.slice(0, names.length + 2)) {
-        const m = line.match(/^(\d+) ([0-7]+) (.+?) (\S+)$/);
-        const writable = (Number.parseInt(m?.[2] ?? "777", 8) & 0o022) !== 0;
-        if (m?.[1] !== "0" || writable || /symbolic/.test(m[3] ?? "")) {
-          return unavailable("The staged operation runtime is not root-owned and read-only");
-        }
-      }
-      const digests = lines.slice(names.length + 2);
-      if (digests.length !== names.length) {
-        return unavailable("The staged operation runtime is incomplete");
-      }
-      const seen = new Set<string>();
-      for (const line of digests) {
-        const [digest, name] = line.split(/\s+/);
-        if (!name || !digest || !names.includes(name) || seen.has(name)) {
-          return unavailable(`The staged ${name ?? "runtime"} does not match its digest`);
-        }
-        seen.add(name);
-        // the host SDK's accepted digests: an instance of an earlier image stays usable while the
-        // kernel's SDK still accepts what it staged
-        const problem = stagedDigestProblem(name, digest);
-        if (problem) return unavailable(problem);
-      }
-      return {
-        version: 2,
-        boundary: "instance",
-        restricted: null,
-        network: {
-          openPublic: deps.network.openPublic,
-          allowlist: true,
-          perOperationHosts: false,
-        },
-        outsideSandbox: false,
-        background: true,
-      };
-    },
-
-    async operation(
-      h: SandboxHandle,
-      input: SandboxOperationScope,
-      signal: AbortSignal,
-    ): Promise<SandboxOperation> {
-      signal.throwIfAborted();
-      // A deeply frozen copy: later caller mutation never changes this grant.
-      const scope = parseSandboxOperationScope(input);
-      checkScope(scope);
-      const both = (s: AbortSignal) => AbortSignal.any([signal, s]);
-      return {
-        exec: (args) => execOp(h, scope, { ...args, signal: both(args.signal) }),
-        readFile: async (path, o) =>
-          nativeOp(
-            h,
-            scope,
-            "readFile",
-            { path, maxBytes: o.maxBytes },
-            both(o.signal),
-          ) as Promise<{
-            data: Uint8Array;
-            truncated: boolean;
-          } | null>,
-        writeFile: async (path, data, s) => {
-          await nativeOp(
-            h,
-            scope,
-            "writeFile",
-            { path, dataB64: Buffer.from(data).toString("base64") },
-            both(s),
-          );
-        },
-        stat: async (path, s) =>
-          nativeOp(h, scope, "stat", { path }, both(s)) as Promise<{
-            size: number;
-            isDir: boolean;
-          } | null>,
-        list: async (path, o) =>
-          nativeOp(h, scope, "list", { path, limit: o.limit }, both(o.signal)) as Promise<{
-            entries: { name: string; isDir: boolean }[];
-            truncated: boolean;
-          } | null>,
-        scan: async (base, o) =>
-          nativeOp(h, scope, "scan", { path: base }, both(o.signal)) as Promise<
-            { path: string; suggestedName: string }[]
-          >,
-      };
-    },
-
-    async browse(
-      h: SandboxHandle,
-      input: SandboxBrowseScope,
-      signal: AbortSignal,
-    ): Promise<SandboxBrowse> {
-      signal.throwIfAborted();
-      const scope = parseSandboxBrowseScope(input);
-      checkRoots(scope.readRoots, []);
-      const run = async (
-        method: "stat" | "list" | "scan",
-        native: Record<string, unknown>,
-        s: AbortSignal,
-      ) => {
-        const sig = AbortSignal.any([signal, s]);
-        sig.throwIfAborted();
-        checkPath(String(native.path));
-        // projects are offered only inside the workspace: refused with a reason the device page
-        // shows when a project is added, before anything runs in the instance
-        checkListPath(String(native.path));
-        const expect = sdkRuntimeDigests();
-        await consume(h, scope, `browse-${method}`, inputHash(method, scope, native), sig);
-        const { frames } = await agent(h, {
-          cmd: [PYTHON, "-I", OPERATION_AGENT, "direct"],
-          user: "sandbox",
-          stdin: request({
-            opKey: opKey(scope.operationId),
-            admitBeforeMs: scope.admitBeforeMs,
-            expect,
-            kind: "scoped",
-            readRoots: [...scope.readRoots],
-            writeRoots: [],
-            native: { method, ...native },
-          }),
-          maxOutputBytes: NATIVE_MAX_OUTPUT,
-          signal: sig,
-        });
-        sig.throwIfAborted();
-        return nativeReply(frames.result, true);
-      };
-      return {
-        stat: async (path, s) =>
-          (await run("stat", { path }, s)) as { size: number; isDir: boolean } | null,
-        list: async (path, o) =>
-          (await run("list", { path, limit: o.limit }, o.signal)) as {
-            entries: { name: string; isDir: boolean }[];
-            truncated: boolean;
-          } | null,
-        scan: async (base, o) =>
-          (await run("scan", { path: base }, o.signal)) as {
-            path: string;
-            suggestedName: string;
-          }[],
-      };
-    },
-
-    async prepare(
-      h: SandboxHandle,
-      input: SandboxPreparationScope,
-      signal: AbortSignal,
-    ): Promise<SandboxPreparation> {
-      signal.throwIfAborted();
-      const scope = parseSandboxPreparationScope(input);
-      const roots = scope.writeRoots.map((root) => {
-        if (posix.normalize(root) !== root) {
-          throw new SandboxScopeDeniedError("Preparation roots must be canonical absolute paths");
-        }
-        if (scope.purpose === "skills") {
-          if (root !== "/skills" && !root.startsWith("/skills/")) {
-            throw new SandboxScopeDeniedError("Skills are prepared only under /skills");
-          }
-          // Written by root through the writable mount of the skills volume.
-          return {
-            path: root,
-            base: "/opt/capybara/skills",
-            relative: root.slice("/skills".length),
-          };
-        }
-        const m = root.match(/^\/workspace\/attachments\/[^/]+(\/.*)?$/);
-        if (!m) {
-          throw new SandboxScopeDeniedError(
-            "Attachments are prepared only under /workspace/attachments/<conversation>",
-          );
-        }
-        return { path: root, base: "/workspace", relative: root.slice("/workspace".length) };
-      });
-      const user = scope.purpose === "skills" ? "root" : "sandbox";
-      const run = async (
-        method: "readFile" | "writeFile" | "stat",
-        native: Record<string, unknown>,
-        s: AbortSignal,
-      ) => {
-        const sig = AbortSignal.any([signal, s]);
-        sig.throwIfAborted();
-        checkPath(String(native.path));
-        const { frames } = await agent(h, {
-          cmd: [PYTHON, "-I", OPERATION_AGENT, "direct"],
-          user,
-          stdin: request({
-            expect: sdkRuntimeDigests(),
-            kind: "prepare",
-            prepareRoots: roots,
-            publicFiles: scope.purpose === "skills",
-            native: { method, ...native },
-          }),
-          maxOutputBytes: NATIVE_MAX_OUTPUT,
-          signal: sig,
-        });
-        sig.throwIfAborted();
-        return nativeResult(method, nativeReply(frames.result, true));
-      };
-      return {
-        readFile: async (path, o) =>
-          (await run("readFile", { path, maxBytes: o.maxBytes }, o.signal)) as {
-            data: Uint8Array;
-            truncated: boolean;
-          } | null,
-        writeFile: async (path, data, s) => {
-          await run("writeFile", { path, dataB64: Buffer.from(data).toString("base64") }, s);
-        },
-        stat: async (path, s) =>
-          (await run("stat", { path }, s)) as { size: number; isDir: boolean } | null,
-      };
-    },
-
-    background,
-
-    async revokeOperation(h: SandboxHandle, input: SandboxOperationRef, signal: AbortSignal) {
-      signal.throwIfAborted();
-      const ref = parseSandboxOperationRef(input);
-      const marker = {
-        opKey: opKey(ref.operationId),
-        expiresAtMs: ref.admitBeforeMs + RECORD_RETENTION_MS,
-      };
-      // 1. The tombstone first (root-owned, on the persistent skills volume): a delayed launch
-      //    checks it right before creating processes.
-      const first = await rootStep(h, "revoke", marker, signal);
-      if (first === "not-running") {
-        // A stopped instance runs nothing, and the tombstone persists once it can be written;
-        // only a launch that could still be admitted keeps the revocation pending.
-        if (Date.now() > ref.admitBeforeMs) return;
-        throw new Error("The device instance is not running; the revocation stays pending");
-      }
-      // 2. Running work of this operation ends: foreground (restricted gracefully, Full by its
-      //    wrapper) and its background execution by the recorded identity.
-      const uuid = operationUuid(ref.operationId);
-      await t.killOperation(h, uuid, signal);
-      await stopExecution(h, uuid, null, 0, signal);
-      await t.afterRevokeKill?.(ref.operationId);
-      // 3. Rewrite the tombstone; a generation change means the instance restarted meanwhile
-      //    (for example the kill's restart fallback), so success is not reported: the kernel retries.
-      const second = await rootStep(h, "revoke", marker, signal);
-      if (second === "not-running" || second.generation !== first.generation) {
-        throw new Error("The device instance restarted during the revocation; retry it");
-      }
-    },
-  };
-}
-
-function toStopResult(result: AgentResult): SandboxStopResult {
-  switch (result.outcome) {
-    case "already-exited":
-      return {
-        outcome: "already-exited",
-        exitCode: typeof result.exitCode === "number" ? result.exitCode : null,
-        timedOut: result.timedOut === true,
-      };
-    case "stopped":
-      return { outcome: "stopped" };
-    default:
-      return { outcome: "lost" };
-  }
-}
-
-function digestOf(data: unknown): string | undefined {
-  return typeof data === "string" ? createHash("sha256").update(data).digest("hex") : undefined;
-}
+/** The largest window one `backgroundTail` returns (the SDK's bound). */
+export const TAIL_MAX_BYTES = DEVICE_BACKGROUND_TAIL_MAX_BYTES;

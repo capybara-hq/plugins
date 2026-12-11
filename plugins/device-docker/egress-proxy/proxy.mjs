@@ -1,73 +1,58 @@
-// Capybara sandbox egress proxy: one per proxied sandbox, on an internal network shared only with
-// that sandbox; its other leg joins the outbound network.
+// Capybara sandbox egress proxy: one per device instance, on an internal network shared only with
+// that instance's sandbox; its other leg joins the outbound network.
 //
-// Modes (env MODE, default "open-public"):
+// The public network (device-provider@2 `rules.publicNetwork`), always replaceable in place:
 // - open-public: any public host name (shape as validateAllowHost, no list), and IP literals when
 //   the address is public; any port; HTTP by absolute URL, CONNECT and a SOCKS listener on
 //   SOCKS_PORT (default 1080). ALLOW_HOSTS is ignored.
 // - allowlist: hosts from ALLOW_HOSTS (JSON array of names, rules as plugin-sdk's
 //   validateAllowHost: an exact name, or `*.example.com` for any subdomain, not example.com
-//   itself); any port; HTTP, CONNECT and the SOCKS listener. IP literals are refused.
+//   itself); any port; HTTP, CONNECT and the SOCKS listener. IP literals are refused. An empty list
+//   reaches nothing public: the proxy starts that way (MODE allowlist, no hosts, no private hosts),
+//   so before the provider has applied the rules of a call the instance fails closed.
 // The SOCKS listener speaks SOCKS5 (no-auth, CONNECT only; ATYP domain / IPv4 / IPv6) and SOCKS4a
 // (CONNECT only; for `socat ... SOCKS4A:`).
 //
-// Every mode: refuse malformed names (control characters, bad labels); resolve, then check EVERY
-// resolved IP against the SDK's closed address classes (CLOSED_CIDRS, a copy of plugin-sdk's
-// OPEN_PUBLIC_DENIED_CIDRS: private, CGNAT, ULA, link-local and metadata, loopback, multicast,
-// broadcast, unspecified, NAT64 and reserved) and the deployment's own ranges (DENIED_CIDRS, a JSON
-// array of CIDRs from the plugin's `deniedCidrs` setting); one closed address refuses the name
-// (this blocks DNS rebinding such as 10.0.0.1.nip.io). Then connect to an address that was checked,
-// never resolving a second time; when the first cannot be reached the next checked one is tried.
-// A name the system resolver answers with a fake IP (198.18.0.0/15, a fake-IP router or proxy) is
+// Addresses (every mode): resolve, then check EVERY resolved IP against the SDK's address classes
+// (copies of plugin-sdk's OPEN_PUBLIC_DENIED_CIDRS, DEVICE_PRIVATE_CIDRS and DEVICE_METADATA_CIDRS,
+// and the deployment's own ranges, DENIED_CIDRS, a JSON array of CIDRs from the plugin's
+// `deniedCidrs` setting). A public address follows the public network. A private address (private,
+// CGNAT, ULA) is admitted only for a host the call's `privateHosts` lists (a name or IP literal,
+// optionally `host:port`); an unlisted one is refused and reported as an ask, a listed one reached
+// is reported as private access. Metadata and link-local, loopback and every other closed class,
+// and the deployment's denied ranges, are never admitted, whatever is listed (the instance's own
+// loopback never goes through the proxy: NO_PROXY). One closed address refuses the name (this
+// blocks DNS rebinding such as 10.0.0.1.nip.io). Then connect to an address that was checked, never
+// resolving a second time; when the first cannot be reached the next checked one is tried. A name
+// the system resolver answers with a fake IP (198.18.0.0/15, a fake-IP router or proxy) is
 // resolved again through DNS-over-HTTPS (FAKE_IP_DNS, a copy of plugin-sdk's SANDBOX_FAKE_IP_DNS)
 // and only that answer is judged and dialled; when encrypted DNS fails the name is refused and the
 // fake address is never dialled.
 //
-// In-place list changes (allowlist only): a control socket (CONTROL_SOCKET, default
-// /run/egress/control.sock, a Unix socket on a tmpfs only this container reaches; the sandbox
-// reaches the proxy only on its TCP ports) takes a new host list and denied ranges from
-// `node proxy.mjs control apply` (one JSON line on stdin), started by the provider through the
-// Docker exec API. Every apply carries the kernel's fence token (device update fencing design
-// §5.1): the proxy keeps the highest token it applied next to the list, refuses a lower one
-// (`code: "stale-fence"`, nothing written or swapped), and stores token and list in one file
-// write. The proxy writes the list to CONFIG_FILE (default /config/allow.json, on the
-// instance's own volume), swaps it in, closes every admitted connection the new list no longer
-// covers (resolving, connecting or tunnelling), and only then replies with the list's digest. At
-// start a valid CONFIG_FILE wins over MODE / ALLOW_HOSTS / FENCE (it is exactly the list and token
-// last applied); an unreadable one, or one without a valid token, stops the proxy (never a fall
-// back to the create-time list, which may be wider); its denied ranges join DENIED_CIDRS. Without
-// a file the token is FENCE (the token the instance was created with), else 0. `control status`
-// prints the list and the token in force.
-//
-// Refusals (both modes): a 403 names its reason as the status phrase, in the words plugin-sdk's
-// `sandboxProxyRefusalLayer` reads (REFUSAL_REASONS), so a client in the sandbox (the browser
-// daemon) can tell a closed address from a host off the list. A request whose proxy credentials
-// carry an operation's tag (`capybara:<32 hex>`, see operationTag; the provider gives each command
-// its own) has its refusals recorded for that operation; the provider takes them through the
-// control socket (`control refusals`) and reports them in the command's exec result. The SOCKS
-// listener (no credentials) records none.
-//
-// Device services (src/services.ts) reach the network through this proxy like every command: the
-// provider's service manager hands a service the instance's HTTP_PROXY / HTTPS_PROXY
-// (http://<proxy>:3128), so a browser started with `--proxy-server` from them goes through the same
-// checks; an in-place apply closes a service's connections the new list does not cover.
-//
-// Test only: CAPYBARA_EGRESS_TEST_HOSTS (JSON object name -> IP) pins a name to an IP and exempts
-// it from the private address check (in allowlist it must still be on the list; in open-public a
-// pinned name is allowed). CAPYBARA_EGRESS_TEST_RESOLVE (JSON object name -> IP) answers a name
-// as a resolver would, with no exemption: the answer is judged like any resolved address (a name
-// resolving into a closed class). The plugin's deployment config can set neither; only tests that
-// call createDockerSandbox directly can.
+// In-place changes: a control socket (CONTROL_SOCKET, default /run/egress/control.sock, a Unix
+// socket on a tmpfs only this container reaches; the sandbox reaches the proxy only on its TCP
+// ports) takes the rules of a call from `node proxy.mjs control apply` (one JSON line on stdin),
+// started by the provider through the Docker exec API:
+// `{ config: { mode, hosts, deniedCidrs }, privateHosts, tag? }`. The public network replaces the
+// one in force as a whole (the most recent rules received win), and every admitted connection the
+// new rules no longer cover (resolving, connecting or tunnelling) is closed before the reply, so a
+// narrowing applies at once to running commands and services. `privateHosts` belongs to `tag` (the
+// command: its requests carry the proxy credentials `capybara:<tag>`, see operationTag) or, without
+// a tag, to the instance (requests without credentials: device services, SOCKS). The same call
+// registers the tag, which `control report` answers with the private hosts that command was refused
+// (`asks`) and reached (`privateAccess`), deduplicated, at most 20 each; a report never forgets.
+// Nothing but the tag records is persisted: a proxy that restarts is closed again until the next
+// apply. A tag's record (a file on the instance's config volume, TAGS_DIR) is how the provider
+// knows the command ran: a second apply of a registered tag answers `created: false`.
 //
 // Dependency-free, Node >= 22. Error text reaches the model (through curl / pip output): English.
 import { createHash } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { chmodSync, readFileSync, rmSync } from "node:fs";
-import { open as openFile, rename } from "node:fs/promises";
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { BlockList, connect, createServer as createNetServer, isIP } from "node:net";
-import { dirname } from "node:path";
+import { join } from "node:path";
 
 // This file runs in the egress proxy container (not in the kernel process); the module-level
 // objects below are constant tables, read-only after start.
@@ -307,6 +292,81 @@ for (const cidr of CLOSED_CIDRS) {
   blocked.addSubnet(address, Number(prefix), address.includes(":") ? "ipv6" : "ipv4");
 }
 
+/**
+ * The private ranges an instance may reach for a listed host: the SDK's `DEVICE_PRIVATE_CIDRS`
+ * (private, CGNAT and ULA with their embedded IPv6 forms), copied; `test/egress-proxy-classes.test.ts`
+ * keeps the copy equal.
+ */
+// capybara:allow-module-state read-only constant table (egress proxy container, not the kernel)
+export const PRIVATE_CIDRS = Object.freeze([
+  "192.168.0.0/16",
+  "::ffff:c0a8:0/112",
+  "::ffff:0:c0a8:0/112",
+  "::c0a8:0/112",
+  "2002:c0a8::/32",
+  "172.16.0.0/12",
+  "::ffff:ac10:0/108",
+  "::ffff:0:ac10:0/108",
+  "::ac10:0/108",
+  "2002:ac10::/28",
+  "100.64.0.0/10",
+  "::ffff:6440:0/106",
+  "::ffff:0:6440:0/106",
+  "::6440:0/106",
+  "2002:6440::/26",
+  "10.0.0.0/8",
+  "::ffff:a00:0/104",
+  "::ffff:0:a00:0/104",
+  "::a00:0/104",
+  "2002:a00::/24",
+  "fc00::/7",
+]);
+
+/**
+ * The addresses never admitted whatever is listed: the SDK's `DEVICE_METADATA_CIDRS` (metadata and
+ * link-local with their embedded IPv6 forms), copied and kept equal by the same test. The metadata
+ * addresses inside the private ranges (`100.100.100.200` in CGNAT) win over them.
+ */
+// capybara:allow-module-state read-only constant table (egress proxy container, not the kernel)
+export const METADATA_CIDRS = Object.freeze([
+  "100.100.100.200/32",
+  "::ffff:6464:64c8/128",
+  "::ffff:0:6464:64c8/128",
+  "::6464:64c8/128",
+  "2002:6464:64c8::/48",
+  "168.63.129.16/32",
+  "::ffff:a83f:8110/128",
+  "::ffff:0:a83f:8110/128",
+  "::a83f:8110/128",
+  "2002:a83f:8110::/48",
+  "169.254.169.254/32",
+  "::ffff:a9fe:a9fe/128",
+  "::ffff:0:a9fe:a9fe/128",
+  "::a9fe:a9fe/128",
+  "2002:a9fe:a9fe::/48",
+  "169.254.0.0/16",
+  "::ffff:a9fe:0/112",
+  "::ffff:0:a9fe:0/112",
+  "::a9fe:0/112",
+  "2002:a9fe::/32",
+  "fd00:ec2::254/128",
+  "fe80::/10",
+]);
+
+// capybara:allow-module-state address table built once at start, read-only (proxy container)
+const privateRange = new BlockList();
+// capybara:allow-module-state address table built once at start, read-only (proxy container)
+const metadataRange = new BlockList();
+for (const [list, cidrs] of [
+  [privateRange, PRIVATE_CIDRS],
+  [metadataRange, METADATA_CIDRS],
+]) {
+  for (const cidr of cidrs) {
+    const [address, prefix] = cidr.split("/");
+    list.addSubnet(address, Number(prefix), address.includes(":") ? "ipv6" : "ipv4");
+  }
+}
+
 /** IPv6 text -> 8 numbers of 16 bits; null when it does not parse. */
 function v6Groups(ip) {
   let s = ip.toLowerCase();
@@ -396,6 +456,42 @@ export function inDenied(ip, denied) {
   return false;
 }
 
+/** IPv6 text in the canonical groups the address tables are written in; null when it is none. */
+function canonicalV6(ip) {
+  const g = v6Groups(ip);
+  return g === null ? null : g.map((x) => x.toString(16)).join(":");
+}
+
+/**
+ * How an address is judged: `public` (open to the public network), `private` (a private, CGNAT or
+ * ULA address: reachable only for a host the call lists) or `closed` (everything else, the
+ * metadata and link-local addresses, loopback, the deployment's `denied` ranges and anything
+ * unrecognised: never admitted).
+ * @param {string} ip
+ * @param {BlockList} [denied]
+ * @returns {"public" | "private" | "closed"}
+ */
+export function addressClass(ip, denied) {
+  if (!isForbiddenAddress(ip, denied)) return "public";
+  if (denied !== undefined && inDenied(ip, denied)) return "closed";
+  const family = isIP(ip);
+  const key = family === 4 ? ip : family === 6 ? canonicalV6(ip) : null;
+  if (key === null) return "closed";
+  const kind = family === 4 ? "ipv4" : "ipv6";
+  if (metadataRange.check(key, kind)) return "closed";
+  return privateRange.check(key, kind) ? "private" : "closed";
+}
+
+/** Cloud metadata host names: never a private host (plugin-sdk's `validatePrivateHost` refuses them). */
+// capybara:allow-module-state read-only constant table (egress proxy container, not the kernel)
+const METADATA_HOST_NAMES = Object.freeze([
+  "metadata",
+  "metadata.google.internal",
+  "metadata.goog",
+  "instance-data",
+  "instance-data.ec2.internal",
+]);
+
 /** Normalise a host name: lowercase, without trailing dots and IPv6 brackets. */
 export function normalizeHost(host) {
   let h = String(host).trim().toLowerCase();
@@ -464,7 +560,7 @@ class Refused extends Error {
   }
 }
 
-// ---- the list in force, the connection registry and in-place changes ---------------------------
+// ---- the rules in force, the connection registry and in-place changes -------------------------
 
 /**
  * Why `h` is not a valid allowlist entry (null when it is): plugin-sdk's validateAllowHost (an
@@ -481,9 +577,9 @@ export function allowHostError(h) {
 const sortedUnique = (list) => [...new Set(list)].sort();
 
 /**
- * The digest of a list (pure): sha256 over the mode, the hosts and the denied ranges, each list
- * sorted and without duplicates. The provider computes the same (src/provider.ts
- * `egressAllowDigest`) and accepts an in-place change only when the proxy answers with it.
+ * The digest of a public network (pure): sha256 over the mode, the hosts and the denied ranges,
+ * each list sorted and without duplicates. The provider computes the same (src/provider.ts
+ * `egressAllowDigest`) and accepts an apply only when the proxy answers with it.
  * @param {{ mode: string; hosts: readonly string[]; deniedCidrs: readonly string[] }} c
  */
 export function allowDigest(c) {
@@ -500,78 +596,141 @@ export function isFence(v) {
   return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 }
 
-/** An apply refused because its fence token is lower than the one in force. */
-export class StaleFence extends Error {
-  /** @param {number} fence the token in force */
-  constructor(fence) {
-    super("The apply carries an older fence than the one in force; nothing was applied.");
-    this.code = "stale-fence";
-    this.fence = fence;
-  }
-}
-
 /**
- * Validates a list sent through the control socket (or read from the config file): an allowlist
- * with at least one host, every host valid, every denied range a CIDR. One bad entry refuses the
- * whole list. Returns the normalized config.
+ * Validates the public network sent through the control socket: a mode, its hosts (an allowlist
+ * may be empty: nothing public is reachable) and the denied ranges, each a CIDR. One bad entry
+ * refuses the whole message. Returns the normalized config.
  * @param {unknown} raw
- * @returns {{ mode: "allowlist"; hosts: string[]; deniedCidrs: string[] }}
+ * @returns {{ mode: "open-public" | "allowlist"; hosts: string[]; deniedCidrs: string[] }}
  */
 export function parseAllowConfig(raw) {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-    throw new Error("The egress list must be a JSON object { mode, hosts, deniedCidrs }.");
+    throw new Error("The egress rules must be a JSON object { mode, hosts, deniedCidrs }.");
   }
-  if (raw.mode !== "allowlist") {
-    throw new Error('Only an allowlist ("mode": "allowlist") is changed in place.');
+  if (!MODES.includes(raw.mode)) {
+    throw new Error(`The egress mode must be one of ${MODES.join(", ")}.`);
   }
-  if (!Array.isArray(raw.hosts) || raw.hosts.length === 0) {
-    throw new Error("The allowlist needs at least one host (an empty list is no network).");
-  }
-  for (const h of raw.hosts) {
+  const hosts = raw.hosts ?? [];
+  if (!Array.isArray(hosts)) throw new Error("The allowlist must be a JSON array of host names.");
+  for (const h of hosts) {
     const err = allowHostError(h);
     if (err !== null) throw new Error(`Invalid allowlist host ${q(h)}: ${err}.`);
   }
   const deniedCidrs = raw.deniedCidrs ?? [];
   deniedList(deniedCidrs);
-  return { mode: "allowlist", hosts: [...raw.hosts], deniedCidrs: [...deniedCidrs] };
+  return {
+    mode: raw.mode,
+    hosts: raw.mode === "allowlist" ? [...hosts] : [],
+    deniedCidrs: [...deniedCidrs],
+  };
 }
 
-/** Writes `data` to `file` through a temp file, fsync and rename (a crash leaves the old or the new file). */
-async function writeAtomic(file, data) {
-  const tmp = `${file}.tmp`;
-  const fh = await openFile(tmp, "w", 0o600);
-  try {
-    await fh.writeFile(data);
-    await fh.sync();
-  } finally {
-    await fh.close();
+const HOST_LABEL_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
+
+/** The key two spellings of one host share (IPv6 literals in canonical groups). */
+function hostKey(h) {
+  const n = normalizeHost(h);
+  if (isIP(n) === 6) {
+    const g = v6Groups(n);
+    return g === null ? n : g.map((x) => x.toString(16)).join(":");
   }
-  await rename(tmp, file);
-  // the rename itself is durable once the directory is synced (best effort)
-  const dir = await openFile(dirname(file), "r").catch(() => null);
-  if (dir !== null) {
-    await dir.sync().catch(() => undefined);
-    await dir.close();
-  }
+  return n;
 }
 
 /**
+ * One private host entry (plugin-sdk's `validatePrivateHost` shapes): a lowercase hostname, an
+ * IPv4 literal or an IPv6 literal, optionally followed by `:port` (an IPv6 literal with a port is
+ * bracketed). Null when it is none of these.
+ * @param {unknown} entry
+ * @returns {{ host: string; port: number | null } | null}
+ */
+export function parsePrivateHost(entry) {
+  if (typeof entry !== "string" || entry.length === 0 || entry.length > 261) return null;
+  let host = entry;
+  let port = null;
+  if (entry.startsWith("[")) {
+    const end = entry.indexOf("]");
+    if (end < 0) return null;
+    host = entry.slice(1, end);
+    const rest = entry.slice(end + 1);
+    if (rest !== "") {
+      if (!rest.startsWith(":")) return null;
+      port = rest.slice(1);
+    }
+    if (isIP(host) !== 6) return null;
+  } else if ((entry.match(/:/g) ?? []).length > 1) {
+    if (isIP(entry) !== 6) return null;
+  } else {
+    const colon = entry.indexOf(":");
+    if (colon >= 0) {
+      host = entry.slice(0, colon);
+      port = entry.slice(colon + 1);
+    }
+    if (host.length === 0 || host.length > 253) return null;
+    if (/^[0-9.]+$/.test(host)) {
+      if (isIP(host) !== 4) return null;
+    } else if (!host.split(".").every((l) => HOST_LABEL_RE.test(l))) return null;
+  }
+  if (port !== null && !/^[1-9][0-9]{0,4}$/.test(port)) return null;
+  if (port !== null && Number(port) > 65535) return null;
+  return { host: hostKey(host), port: port === null ? null : Number(port) };
+}
+
+/**
+ * The private hosts of a call (`rules.privateHosts`), parsed. One malformed entry refuses the
+ * whole list.
+ * @param {unknown} list
+ * @returns {{ host: string; port: number | null }[]}
+ */
+export function parsePrivateHosts(list) {
+  if (!Array.isArray(list)) throw new Error("privateHosts must be a JSON array of host entries.");
+  return list.map((e) => {
+    const p = parsePrivateHost(e);
+    if (p === null) throw new Error(`Invalid private host ${q(e)}.`);
+    return p;
+  });
+}
+
+/**
+ * Whether a call that lists `entries` admits `host` on `port`: an entry without a port admits every
+ * port of its host, one with a port only that port.
+ * @param {readonly { host: string; port: number | null }[]} entries
+ * @param {string} host
+ * @param {number | undefined} port
+ */
+export function privateAdmits(entries, host, port) {
+  const k = hostKey(host);
+  return entries.some((e) => e.host === k && (e.port === null || e.port === port));
+}
+
+/** The most commands whose private-network reports a proxy keeps (the oldest goes first). */
+const MAX_TAGS = 1024;
+/** The most hosts each list of a command's report holds. */
+const MAX_REPORT_HOSTS = 20;
+/** A command tag (plugin-sdk's SANDBOX_TAG_RE). */
+const TAG_RE = /^[a-z0-9-]{1,64}$/;
+
+/**
  * The proxy's mutable state, shared by the HTTP and SOCKS listeners and the control socket of one
- * process: the list in force (`policy`, replaced as a whole, so a check sees the old or the new
- * list, never a mix) and the registry of admitted connections. An entry is registered when a
- * request names its target, before name resolution, and leaves when its client side closes; it
- * records the normalized host and, once connected, the upstream address. `apply` closes every
- * entry the new list does not cover; a connection still resolving or connecting re-checks the list
- * in force when its upstream connects (`keep`).
- * `fence` is the highest token applied (or the start token): `apply` refuses a lower one.
- * @param {{ mode?: "open-public" | "allowlist"; allowHosts?: string[]; deniedCidrs?: string[]; fence?: number; testHosts?: Record<string, string>; configFile?: string; log?: (msg: string) => void }} cfg
+ * process: the public network in force (`policy`, replaced as a whole, so a check sees the old or
+ * the new, never a mix), the private hosts of the instance and of each command, and the registry
+ * of admitted connections. An entry is registered when a request names its target, before name
+ * resolution, and leaves when its client side closes; it records the normalized host and port, the
+ * command's tag, whether it was admitted as a private host and, once connected, the upstream
+ * address. `apply` closes every entry the new rules do not cover; a connection still resolving or
+ * connecting re-checks the rules in force when its upstream connects (`keep`).
+ * `fence` is the create-time token (status only). `tagsDir` (the instance's config volume, which
+ * outlives a restart of the instance) holds one file per command tag the proxy has registered, with
+ * the time of the registration: the provider's record that the tag ran.
+ * @param {{ mode?: "open-public" | "allowlist"; allowHosts?: string[]; deniedCidrs?: string[]; privateHosts?: string[]; fence?: number; testHosts?: Record<string, string>; tagsDir?: string; log?: (msg: string) => void }} cfg
  */
 export function createEgressState(cfg = {}) {
-  const mode = cfg.mode ?? "open-public";
+  // fail closed: without a mode nothing public is reachable until the first apply
+  const mode = cfg.mode ?? "allowlist";
   if (cfg.fence !== undefined && !isFence(cfg.fence)) {
     throw new Error("The start fence must be a non-negative safe integer.");
   }
-  let fence = cfg.fence ?? 0;
+  const fence = cfg.fence ?? 0;
   if (!MODES.includes(mode)) throw new Error(`Unknown egress proxy mode ${JSON.stringify(mode)}.`);
   const testHosts = cfg.testHosts ?? {};
   const log = cfg.log ?? defaultLog;
@@ -588,28 +747,68 @@ export function createEgressState(cfg = {}) {
     mode === "open-public" ? [] : (cfg.allowHosts ?? []),
     cfg.deniedCidrs ?? [],
   );
-  /** @type {Set<{ host: string; pinned: boolean; ip: string | null; revoked: boolean; sockets: Set<import("node:net").Socket> }>} */
+  /** The private hosts of the instance: device services and the SOCKS listener (no credentials). */
+  let instanceHosts = parsePrivateHosts(cfg.privateHosts ?? []);
+  /**
+   * Per command tag, oldest first: its private hosts and what it was refused and reached.
+   * @type {Map<string, { hosts: { host: string; port: number | null }[]; asks: Set<string>; access: Set<string> }>}
+   */
+  const tags = new Map();
+  /** @type {Set<{ host: string; port: number | undefined; tag: string | null; pinned: boolean; private: boolean; ip: string | null; revoked: boolean; sockets: Set<import("node:net").Socket> }>} */
   const registry = new Set();
   /** Applies run one after another (a later one waits for the earlier to finish). */
   let chain = Promise.resolve();
-  /**
-   * The refusals of tagged operations (see {@link operationTag}), oldest operation first: at most
-   * MAX_REFUSAL_TAGS operations (the oldest goes first) of at most MAX_REFUSALS_PER_TAG each.
-   * @type {Map<string, { host: string; port: number; reason: string }[]>}
-   */
-  const refusals = new Map();
+
+  /** The time the command `tag` was first registered (the record on the volume), or null. */
+  const readTag = (tag) => {
+    if (cfg.tagsDir === undefined) return null;
+    try {
+      return readFileSync(join(cfg.tagsDir, tag), "utf8") || null;
+    } catch {
+      return null;
+    }
+  };
+  /** Writes the record of `tag` unless there is one: its time and whether this call wrote it. */
+  const registerTag = (tag) => {
+    const now = new Date().toISOString();
+    if (cfg.tagsDir === undefined) return { created: true, startedAt: now };
+    mkdirSync(cfg.tagsDir, { recursive: true, mode: 0o700 });
+    try {
+      writeFileSync(join(cfg.tagsDir, tag), now, { flag: "wx", mode: 0o600 });
+      return { created: true, startedAt: now };
+    } catch (e) {
+      if (e?.code !== "EEXIST") throw e;
+      return { created: false, startedAt: readTag(tag) ?? now };
+    }
+  };
+
+  /** The command's record, moved to the newest place (created when `create`). */
+  const tagRecord = (tag, create) => {
+    const had = tags.get(tag);
+    if (had !== undefined) {
+      tags.delete(tag);
+      tags.set(tag, had);
+      return had;
+    }
+    if (!create) return undefined;
+    while (tags.size >= MAX_TAGS) tags.delete(tags.keys().next().value);
+    const fresh = { hosts: [], asks: new Set(), access: new Set() };
+    tags.set(tag, fresh);
+    return fresh;
+  };
+  const hostsOf = (tag) => (tag === null ? instanceHosts : (tagRecord(tag, false)?.hosts ?? []));
 
   const covers = (entry, p) => {
-    if (p.mode === "allowlist" && !hostAllowed(entry.host, p.allowHosts)) return false;
     // pinned test names are exempt from the address checks, as at admission
     // (the closed classes were checked at admission and do not change; the denied ranges can)
     if (entry.ip !== null && !entry.pinned && inDenied(entry.ip, p.denied)) return false;
-    return true;
+    if (entry.private) return privateAdmits(hostsOf(entry.tag), entry.host, entry.port);
+    return !(p.mode === "allowlist" && !hostAllowed(entry.host, p.allowHosts));
   };
   const revoke = (entry) => {
     entry.revoked = true;
     registry.delete(entry);
-    // a reset drops what is still queued for sending (written under the old list)
+    // a reset drops what is still queued for sending (written under the old rules)
     for (const s of entry.sockets) {
       try {
         if (typeof s.resetAndDestroy === "function" && !s.destroyed && !s.connecting) {
@@ -625,7 +824,7 @@ export function createEgressState(cfg = {}) {
     get policy() {
       return policy;
     },
-    /** The highest fence token applied (or the start token). */
+    /** The create-time fence token (status only). */
     get fence() {
       return fence;
     },
@@ -634,50 +833,57 @@ export function createEgressState(cfg = {}) {
     get connections() {
       return registry.size;
     },
+    /** The private hosts the command `tag` (or, null, the instance) may reach. */
+    privateHostsOf: hostsOf,
     /**
-     * Records a refusal for the operation `tag` (no tag or no reason: nothing recorded). The host
-     * is normalized, an IPv6 literal bracketed, as a device's exec report carries it.
+     * Records that command `tag` was refused the private host `host` (no tag: nothing recorded).
      * @param {string | null} tag
      * @param {string} host
-     * @param {number} port
-     * @param {string | undefined} reason
      */
-    recordRefusal(tag, host, port, reason) {
-      if (tag === null || reason === undefined) return;
-      const h = normalizeHost(host);
-      if (h.length === 0 || h.length > 253 || !/^[\x21-\x7e]+$/.test(h)) return;
-      if (!Number.isInteger(port) || port < 1 || port > 65535) return;
-      let list = refusals.get(tag);
-      if (list === undefined) {
-        while (refusals.size >= MAX_REFUSAL_TAGS) refusals.delete(refusals.keys().next().value);
-        list = [];
-        refusals.set(tag, list);
-      }
-      if (list.length < MAX_REFUSALS_PER_TAG) {
-        list.push({ host: isIP(h) === 6 ? `[${h}]` : h, port, reason });
-      }
+    recordAsk(tag, host) {
+      if (tag === null) return;
+      const r = tagRecord(tag, true);
+      if (r.asks.size < MAX_REPORT_HOSTS) r.asks.add(normalizeHost(host));
     },
     /**
-     * The refusals recorded for `tag`, oldest first, which are then forgotten.
+     * Records that command `tag` reached the private host `host`.
+     * @param {string | null} tag
+     * @param {string} host
+     */
+    recordAccess(tag, host) {
+      if (tag === null) return;
+      const r = tagRecord(tag, true);
+      if (r.access.size < MAX_REPORT_HOSTS) r.access.add(normalizeHost(host));
+    },
+    /**
+     * What command `tag` was refused and reached on the private network so far; not forgotten.
      * @param {string} tag
      */
-    takeRefusals(tag) {
-      const list = refusals.get(tag) ?? [];
-      refusals.delete(tag);
-      return list;
+    report(tag) {
+      const r = tagRecord(tag, false);
+      return {
+        asks: [...(r?.asks ?? [])],
+        privateAccess: [...(r?.access ?? [])],
+        startedAt: readTag(tag),
+      };
     },
     /**
      * Registers a request for `host` (before resolution) with its client side `client`; the entry
      * leaves the registry when `closed` emits "close" (the client socket, or an HTTP response).
+     * `tag` is the command the request belongs to (null: the instance), `port` the target port.
      * @param {string} host
      * @param {import("node:net").Socket} client
      * @param {import("node:events").EventEmitter} [closed]
+     * @param {{ tag?: string | null; port?: number }} [from]
      */
-    admit(host, client, closed = client) {
+    admit(host, client, closed = client, from = {}) {
       const h = normalizeHost(host);
       const entry = {
         host: h,
+        port: from.port,
+        tag: from.tag ?? null,
         pinned: Object.hasOwn(testHosts, h),
+        private: false,
         ip: null,
         revoked: false,
         sockets: new Set([client]),
@@ -688,7 +894,7 @@ export function createEgressState(cfg = {}) {
     },
     /**
      * Records the upstream socket of an admitted entry once it connected; false when the entry was
-     * revoked or the list in force no longer covers it (then the caller drops `up`).
+     * revoked or the rules in force no longer cover it (then the caller drops `up`).
      * @param {ReturnType<this["admit"]>} entry
      * @param {import("node:net").Socket} up
      */
@@ -703,89 +909,46 @@ export function createEgressState(cfg = {}) {
       return true;
     },
     /**
-     * Puts a new list in force (allowlist proxies only) under the kernel's fence token `token`
-     * (device update fencing design §5.1). In one turn of the serialized chain: a missing or
-     * invalid token is refused; a token lower than the one in force throws {@link StaleFence}
-     * (nothing written, swapped or closed); a list with the digest already in force resolves at
-     * once, after persisting a raised token; otherwise write the list with the token, swap, close
-     * every connection the new list does not cover, then resolve with the digest. The check, the
-     * write and the swap cannot interleave with another apply, which is why the proxy, not the
-     * provider in a kernel replica, is the authority.
+     * Puts the rules of a call in force: the public network replaces the one in force (the most
+     * recent rules win) and `privateHosts` replaces the private hosts of `tag` (the command, which
+     * is registered by this) or, without a tag, of the instance. In one turn of the serialized
+     * chain: validate everything first (nothing changes on a bad message), swap, close every
+     * connection the new rules do not cover, then resolve with the public network's digest and,
+     * for a tag, whether this call registered it (`created`) and when it first was
+     * (`startedAt`): a tag registered before is a command that already ran.
      * @param {unknown} raw
-     * @param {unknown} token
+     * @param {unknown} [privateHosts]
+     * @param {unknown} [tag]
      */
-    apply(raw, token) {
+    apply(raw, privateHosts = [], tag = null) {
       const run = chain.then(async () => {
-        if (!isFence(token)) throw new Error("The apply carries no valid fence.");
-        if (token < fence) throw new StaleFence(fence);
         const next = parseAllowConfig(raw);
-        if (policy.mode !== "allowlist") {
-          throw new Error("This proxy runs open-public: only an allowlist proxy takes a new list.");
+        const hosts = parsePrivateHosts(privateHosts);
+        if (tag !== null && (typeof tag !== "string" || !TAG_RE.test(tag))) {
+          throw new Error("The command tag must be 1 to 64 lowercase letters, digits or hyphens.");
+        }
+        let registered = null;
+        if (tag === null) instanceHosts = hosts;
+        else {
+          registered = registerTag(tag);
+          tagRecord(tag, true).hosts = hosts;
         }
         const digest = allowDigest(next);
-        if (digest === policy.digest) {
-          if (token > fence) {
-            // the raised token is stored, so a later stale apply is refused although the list
-            // did not change
-            if (cfg.configFile !== undefined) {
-              await writeAtomic(
-                cfg.configFile,
-                `${JSON.stringify({ mode: "allowlist", hosts: [...policy.allowHosts], deniedCidrs: [...policy.deniedCidrs], digest, fence: token })}\n`,
-              );
-            }
-            fence = token;
-          }
-          return digest;
-        }
-        if (cfg.configFile !== undefined) {
-          await writeAtomic(
-            cfg.configFile,
-            `${JSON.stringify({ ...next, digest, fence: token })}\n`,
+        if (digest !== policy.digest) {
+          policy = makePolicy(next.mode, next.hosts, next.deniedCidrs);
+          log(
+            `egress network changed: ${next.mode === "open-public" ? "any public host" : next.hosts.join(", ") || "(no public host)"}; extra denied: ${next.deniedCidrs.join(", ") || "(none)"}`,
           );
         }
-        fence = token;
-        policy = makePolicy("allowlist", next.hosts, next.deniedCidrs);
-        let closed = 0;
         for (const entry of [...registry]) {
-          if (!covers(entry, policy)) {
-            revoke(entry);
-            closed++;
-          }
+          if (!covers(entry, policy)) revoke(entry);
         }
-        log(
-          `egress allowlist changed: allow ${next.hosts.join(", ")}; extra denied: ${next.deniedCidrs.join(", ") || "(none)"}; closed ${closed} connection(s)`,
-        );
-        return digest;
+        return { digest, ...registered };
       });
       chain = run.catch(() => undefined);
       return run;
     },
   };
-}
-
-/**
- * Reads the config file a previous `apply` wrote: null when there is none; throws when it exists
- * but cannot be read or is invalid, its fence token included (the proxy must not start on a
- * guess; a file without a token was written by an earlier plugin version).
- * @param {string} file
- * @returns {{ mode: "allowlist"; hosts: string[]; deniedCidrs: string[]; fence: number } | null}
- */
-export function readAllowFile(file) {
-  let text;
-  try {
-    text = readFileSync(file, "utf8");
-  } catch (e) {
-    if (e?.code === "ENOENT") return null;
-    throw new Error(`Cannot read the egress list ${file}: ${e?.message ?? e}`);
-  }
-  try {
-    const raw = JSON.parse(text);
-    const config = parseAllowConfig(raw);
-    if (!isFence(raw.fence)) throw new Error("it carries no valid fence");
-    return { ...config, fence: raw.fence };
-  } catch (e) {
-    throw new Error(`The egress list ${file} is invalid: ${e?.message ?? e}`);
-  }
 }
 
 /** The longest control request line. */
@@ -795,10 +958,10 @@ const CONTROL_DEADLINE_MS = 30_000;
 
 /**
  * The control listener (not listening): one JSON request line per connection,
- * `{"op":"apply","config":{...},"fence":N}`, `{"op":"status"}` or `{"op":"refusals","tag":T}`,
- * answered with one JSON line `{"ok":true,"digest":...}` (status adds `mode`, `hosts` and
- * `fence`; refusals answers `{"ok":true,"refusals":[{host,port,reason}]}` and forgets them) or
- * `{"ok":false,"error":...}` (a stale fence adds `"code":"stale-fence"` and the `fence` in force).
+ * `{"op":"apply","config":{...},"privateHosts":[...],"tag":T}`, `{"op":"status"}` or
+ * `{"op":"report","tag":T}`, answered with one JSON line `{"ok":true,"digest":...}` (status adds
+ * `mode`, `hosts` and `fence`; report answers `{"ok":true,"asks":[...],"privateAccess":[...]}`) or
+ * `{"ok":false,"error":...}`.
  * @param {ReturnType<typeof createEgressState>} state
  */
 export function createControlServer(state) {
@@ -832,12 +995,12 @@ export function createControlServer(state) {
         });
         return;
       }
-      if (req?.op === "refusals") {
-        if (typeof req.tag !== "string" || !/^[0-9a-f]{32}$/.test(req.tag)) {
-          reply({ ok: false, error: "The refusals request carries no valid tag." });
+      if (req?.op === "report") {
+        if (typeof req.tag !== "string" || !TAG_RE.test(req.tag)) {
+          reply({ ok: false, error: "The report request carries no valid tag." });
           return;
         }
-        reply({ ok: true, refusals: state.takeRefusals(req.tag) });
+        reply({ ok: true, ...state.report(req.tag) });
         return;
       }
       if (req?.op !== "apply") {
@@ -845,11 +1008,9 @@ export function createControlServer(state) {
         return;
       }
       try {
-        reply({ ok: true, digest: await state.apply(req.config, req.fence) });
+        reply({ ok: true, ...(await state.apply(req.config, req.privateHosts, req.tag ?? null)) });
       } catch (e) {
-        if (e instanceof StaleFence) {
-          reply({ ok: false, error: e.message, code: e.code, fence: e.fence });
-        } else reply({ ok: false, error: String(e?.message ?? e) });
+        reply({ ok: false, error: String(e?.message ?? e) });
       }
     };
     sock.on("data", (chunk) => {
@@ -921,8 +1082,9 @@ function readLine(stream) {
 }
 
 /**
- * The control client (`node proxy.mjs control apply|status`): `apply` reads the config as one JSON
- * line on stdin. Prints the reply as one JSON line; exit code 0 only when the proxy answered ok.
+ * The control client (`node proxy.mjs control apply|status|report`): `apply` reads
+ * `{ config, privateHosts, tag }`, `report` `{ tag }` as one JSON line on stdin. Prints the reply as
+ * one JSON line; exit code 0 only when the proxy answered ok.
  * @param {string[]} args
  * @param {Record<string, string | undefined>} env
  */
@@ -930,10 +1092,9 @@ async function controlMain(args, env) {
   const path = env.CONTROL_SOCKET || DEFAULT_CONTROL_SOCKET;
   const op = args[0];
   try {
-    if (op !== "apply" && op !== "status" && op !== "refusals") {
-      throw new Error("usage: control apply|status|refusals");
+    if (op !== "apply" && op !== "status" && op !== "report") {
+      throw new Error("usage: control apply|status|report");
     }
-    // apply reads `{ config, fence }`, refusals `{ tag }` as one JSON line on stdin
     const request = op === "status" ? { op } : { op, ...JSON.parse(await readLine(process.stdin)) };
     const reply = await controlRequest(path, request);
     process.stdout.write(`${JSON.stringify(reply)}\n`);
@@ -946,12 +1107,14 @@ async function controlMain(args, env) {
 }
 
 const DEFAULT_CONTROL_SOCKET = "/run/egress/control.sock";
-const DEFAULT_CONFIG_FILE = "/config/allow.json";
+const DEFAULT_TAGS_DIR = "/config/tags";
 
 /**
- * Decide which IPs may be connected to: host check for the mode -> resolve -> no address may be
- * forbidden. Returns every checked address (in resolution order).
- * @param {{ mode?: "open-public" | "allowlist"; allowHosts: string[]; testHosts: Record<string, string>; lookup: (h: string) => Promise<{ address: string }[]>; denied?: BlockList; encryptedDns?: { resolve(name: string): Promise<string[]> } }} opts
+ * Decide which IPs may be connected to: host check for the public network and the private hosts ->
+ * resolve -> every address judged. Returns every checked address (in resolution order).
+ * `privateHosts` (parsed entries) and `port` decide whether a private address is admitted;
+ * `onAsk(host)` is called for a private host that was refused, `onAccess(host)` for one admitted.
+ * @param {{ mode?: "open-public" | "allowlist"; allowHosts: string[]; testHosts: Record<string, string>; lookup: (h: string) => Promise<{ address: string }[]>; denied?: BlockList; encryptedDns?: { resolve(name: string): Promise<string[]> }; privateHosts?: readonly { host: string; port: number | null }[]; port?: number; onAsk?: (host: string) => void; onAccess?: (host: string) => void }} opts
  */
 export async function resolveTarget(host, opts) {
   const mode = opts.mode ?? "open-public";
@@ -962,20 +1125,42 @@ export async function resolveTarget(host, opts) {
   }
   const h = normalizeHost(raw);
   const pinned = Object.hasOwn(opts.testHosts, h) ? opts.testHosts[h] : undefined;
-  if (mode === "open-public" && isIP(h) !== 0) {
-    if (isForbiddenAddress(h, opts.denied)) {
+  const listed = privateAdmits(opts.privateHosts ?? [], h, opts.port);
+  if (isIP(h) !== 0) {
+    const cls = addressClass(h, opts.denied);
+    if (cls === "public") {
+      if (mode === "open-public") return [h];
       throw new Refused(
         403,
-        `Outbound access to ${h} is blocked: it is a private or reserved address.`,
+        `Outbound access to ${h} is blocked by the sandbox egress allowlist. Allowed hosts: ${opts.allowHosts.join(", ") || "(none)"}.`,
+        REFUSAL_REASONS.offList,
+      );
+    }
+    if (cls === "private") {
+      if (listed) {
+        opts.onAccess?.(h);
+        return [h];
+      }
+      opts.onAsk?.(h);
+      throw new Refused(
+        403,
+        `Outbound access to ${h} is blocked: it is a private or reserved address (a private host must be listed for the command).`,
         REFUSAL_REASONS.literal,
       );
     }
-    return [h];
+    throw new Refused(
+      403,
+      `Outbound access to ${h} is blocked: it is a private or reserved address.`,
+      REFUSAL_REASONS.literal,
+    );
   }
-  // Every mode: a name must have the shape of a public DNS name (pinned test names excepted).
-  if (isIP(h) === 0 && pinned === undefined) {
+  // A name must have the shape of a public DNS name (pinned test names and listed private hosts,
+  // which may be a single label or an internal domain, excepted).
+  if (pinned === undefined && !listed) {
     const err = publicNameError(h);
     if (err !== null) {
+      // a single label or an internal domain may name a private host: a person can allow it
+      if (parsePrivateHost(h) !== null && !METADATA_HOST_NAMES.includes(h)) opts.onAsk?.(h);
       throw new Refused(
         403,
         `Outbound access to ${h} is blocked: ${err}.`,
@@ -983,7 +1168,8 @@ export async function resolveTarget(host, opts) {
       );
     }
   }
-  if (mode === "allowlist" && !hostAllowed(h, opts.allowHosts)) {
+  const publicOk = mode === "open-public" || hostAllowed(h, opts.allowHosts);
+  if (!listed && !publicOk) {
     throw new Refused(
       403,
       `Outbound access to ${h} is blocked by the sandbox egress allowlist. Allowed hosts: ${opts.allowHosts.join(", ") || "(none)"}.`,
@@ -1000,7 +1186,7 @@ export async function resolveTarget(host, opts) {
   if (addrs.length === 0) throw new Refused(502, `Cannot resolve ${h}.`);
   // A fake-IP resolver's answer is never dialled: the name is resolved again through encrypted
   // DNS, and only that answer counts (judged like any resolved address below).
-  if (isIP(h) === 0 && addrs.some((a) => isFakeIp(a.address))) {
+  if (addrs.some((a) => isFakeIp(a.address))) {
     let real;
     try {
       if (!opts.encryptedDns) throw new Error("no encrypted DNS");
@@ -1011,11 +1197,31 @@ export async function resolveTarget(host, opts) {
     if (real.length === 0) throw new Refused(502, `Cannot resolve ${h}.`);
     addrs = real.map((address) => ({ address }));
   }
-  if (addrs.some((a) => isForbiddenAddress(a.address, opts.denied))) {
+  const classes = addrs.map((a) => addressClass(a.address, opts.denied));
+  if (classes.includes("closed")) {
     throw new Refused(
       403,
       `Outbound access to ${h} is blocked: it resolves to a private or reserved address.`,
       REFUSAL_REASONS.resolved,
+    );
+  }
+  if (classes.includes("private")) {
+    if (!listed) {
+      opts.onAsk?.(h);
+      throw new Refused(
+        403,
+        `Outbound access to ${h} is blocked: it resolves to a private or reserved address (a private host must be listed for the command).`,
+        REFUSAL_REASONS.resolved,
+      );
+    }
+    opts.onAccess?.(h);
+  }
+  // a listed name that resolves to a public address is still held to the public network
+  if (classes.includes("public") && !publicOk) {
+    throw new Refused(
+      403,
+      `Outbound access to ${h} is blocked by the sandbox egress allowlist. Allowed hosts: ${opts.allowHosts.join(", ") || "(none)"}.`,
+      REFUSAL_REASONS.offList,
     );
   }
   return addrs.map((a) => a.address);
@@ -1319,8 +1525,10 @@ const defaultLog = (msg) => console.warn(msg);
 
 /**
  * Shared options for both listeners: the state (`cfg.state`, shared with the other listener and the
- * control socket; else one of their own from `cfg`) and the resolver seams. `check()` is what
- * `resolveTarget` needs, with the list in force at the moment of the call.
+ * control socket; else one of their own from `cfg`) and the resolver seams. `check(from)` is what
+ * `resolveTarget` needs, with the rules in force at the moment of the call: `from.tag` is the
+ * command the request belongs to (null: the instance), `from.port` the target port and
+ * `from.entry` the admitted entry that a private admission marks.
  */
 function proxyOptions(cfg) {
   const state = cfg.state ?? createEgressState(cfg);
@@ -1334,23 +1542,32 @@ function proxyOptions(cfg) {
   return {
     ...base,
     state,
-    check() {
+    check(from = {}) {
       const p = state.policy;
-      return { ...base, mode: p.mode, allowHosts: p.allowHosts, denied: p.denied };
+      const tag = from.tag ?? null;
+      return {
+        ...base,
+        mode: p.mode,
+        allowHosts: p.allowHosts,
+        denied: p.denied,
+        privateHosts: state.privateHostsOf(tag),
+        port: from.port,
+        onAsk: (h) => state.recordAsk(tag, h),
+        onAccess: (h) => {
+          state.recordAccess(tag, h);
+          if (from.entry !== undefined) from.entry.private = true;
+        },
+      };
     },
   };
 }
 
-/** The most operations whose refusals a proxy keeps, and the most refusals kept for each. */
-const MAX_REFUSAL_TAGS = 256;
-const MAX_REFUSALS_PER_TAG = 64;
-
 /**
- * The operation a proxy request belongs to: the provider gives each command it runs a proxy URL
- * with the credentials `capybara:<32 hex digits>` (a random tag, never a secret: the proxy
- * authenticates nobody), which HTTP clients send as `Proxy-Authorization: Basic …`. Null for any
- * other header (a device service, a client that dropped the credentials): its refusals are not
- * recorded.
+ * The command a proxy request belongs to: the provider gives each command it runs a proxy URL with
+ * the credentials `capybara:<tag>` (the command's tag, never a secret: the proxy authenticates
+ * nobody), which HTTP clients send as `Proxy-Authorization: Basic …`. Null for any other header (a
+ * device service, a client that dropped the credentials): such a request is held to the instance's
+ * private hosts and reported to no command.
  * @param {unknown} header
  */
 export function operationTag(header) {
@@ -1358,7 +1575,7 @@ export function operationTag(header) {
   const m = /^Basic ([A-Za-z0-9+/=]{1,128})$/.exec(header.trim());
   if (m === null) return null;
   const decoded = Buffer.from(m[1], "base64").toString("latin1");
-  const t = /^capybara:([0-9a-f]{32})$/.exec(decoded);
+  const t = /^capybara:([a-z0-9-]{1,64})$/.exec(decoded);
   return t === null ? null : t[1];
 }
 
@@ -1387,21 +1604,13 @@ export function createEgressProxy(cfg) {
   const opts = proxyOptions(cfg);
   /**
    * Answers a refusal: its reason (one of REFUSAL_REASONS) is the status phrase, which the device
-   * sandbox's clients classify; a refusal of a known host is recorded for the request's operation.
+   * sandbox's clients classify.
    */
-  const refuse = (res, e, target, req, host, port) => {
+  const refuse = (res, e, target) => {
     const status = e instanceof Refused ? e.status : 502;
     const msg = e instanceof Refused ? e.message : "Upstream connection failed.";
     const reason = e instanceof Refused ? e.reason : undefined;
     opts.log(`egress refused http ${q(target)}: ${msg}`);
-    if (host !== undefined) {
-      opts.state.recordRefusal(
-        operationTag(req.headers["proxy-authorization"]),
-        host,
-        port,
-        reason,
-      );
-    }
     if (!res.headersSent) {
       const head = { "content-type": "text/plain", connection: "close" };
       if (reason !== undefined) res.writeHead(status, reason, head);
@@ -1436,23 +1645,22 @@ export function createEgressProxy(cfg) {
     }
     const port = url.port === "" ? 80 : Number(url.port);
     // registered before resolution: a list change closes it whatever stage it is in
-    const entry = opts.state.admit(url.hostname, req.socket, res);
+    const tag = operationTag(req.headers["proxy-authorization"]);
+    const entry = opts.state.admit(url.hostname, req.socket, res, { tag, port });
     let sock;
-    // the URL's host as the client named it (an IPv6 literal without its brackets)
-    const host = url.hostname.replace(/^\[(.*)\]$/, "$1");
     try {
-      const ips = await resolveTarget(url.hostname, opts.check());
+      const ips = await resolveTarget(url.hostname, opts.check({ tag, port, entry }));
       if (entry.revoked) throw changed(normalizeHost(url.hostname));
       sock = await connectAny(ips, port, undefined, opts.connect).catch(() => {
         throw new Refused(502, `Cannot connect to ${url.host}.`);
       });
     } catch (e) {
-      refuse(res, e, url.host, req, host, port);
+      refuse(res, e, url.host);
       return;
     }
     if (!opts.state.keep(entry, sock)) {
       sock.destroy();
-      refuse(res, changed(normalizeHost(url.hostname)), url.host, req, host, port);
+      refuse(res, changed(normalizeHost(url.hostname)), url.host);
       return;
     }
     const headers = forwardHeaders(req.headers);
@@ -1480,17 +1688,9 @@ export function createEgressProxy(cfg) {
   server.on("connect", async (req, socket, head) => {
     socket.on("error", () => socket.destroy());
     const hp = splitHostPort(req.url);
-    /** A refusal: its reason (REFUSAL_REASONS) is the status phrase, recorded for the operation. */
+    /** A refusal: its reason (REFUSAL_REASONS) is the status phrase. */
     const fail = (status, msg, why) => {
       opts.log(`egress refused connect ${q(req.url)}: ${msg}`);
-      if (hp !== null) {
-        opts.state.recordRefusal(
-          operationTag(req.headers["proxy-authorization"]),
-          hp[0],
-          hp[1],
-          why,
-        );
-      }
       const reason =
         why ?? (status === 403 ? "Forbidden" : status === 400 ? "Bad Request" : "Bad Gateway");
       socket.end(
@@ -1501,10 +1701,11 @@ export function createEgressProxy(cfg) {
       fail(400, "CONNECT needs host:port.");
       return;
     }
-    const entry = opts.state.admit(hp[0], socket);
+    const tag = operationTag(req.headers["proxy-authorization"]);
+    const entry = opts.state.admit(hp[0], socket, socket, { tag, port: hp[1] });
     let ips;
     try {
-      ips = await resolveTarget(hp[0], opts.check());
+      ips = await resolveTarget(hp[0], opts.check({ tag, port: hp[1], entry }));
     } catch (e) {
       if (e instanceof Refused) fail(e.status, e.message, e.reason);
       else fail(502, "Failed.");
@@ -1689,13 +1890,16 @@ export function createSocksProxy(cfg) {
         return;
       }
       if (isLiteral && opts.state.policy.mode !== "open-public") {
-        deny(SOCKS5_NOT_ALLOWED, "IP address destinations are not allowed; send a host name.");
-        return;
+        // a private literal the instance lists is admitted whatever the public network
+        if (!privateAdmits(opts.state.privateHostsOf(null), host, port)) {
+          deny(SOCKS5_NOT_ALLOWED, "IP address destinations are not allowed; send a host name.");
+          return;
+        }
       }
-      const entry = opts.state.admit(host, socket);
+      const entry = opts.state.admit(host, socket, socket, { port });
       let ips;
       try {
-        ips = await resolveTarget(host, opts.check());
+        ips = await resolveTarget(host, opts.check({ port, entry }));
       } catch (e) {
         const status = e instanceof Refused ? e.status : 502;
         deny(status === 502 ? SOCKS5_HOST_UNREACHABLE : SOCKS5_NOT_ALLOWED, e.message);
@@ -1791,23 +1995,24 @@ export function createSocksProxy(cfg) {
 }
 
 /**
- * Container entry: read the config and listen. PORT (default 3128) for the HTTP proxy; SOCKS_PORT
- * (default 1080) for the SOCKS listener; DENIED_CIDRS (JSON array, default empty) for the
- * deployment's extra denied ranges; CONFIG_FILE (default /config/allow.json) for the list a
- * previous control `apply` wrote, which wins over MODE / ALLOW_HOSTS / FENCE when present (its
- * denied ranges join DENIED_CIDRS); FENCE (default 0) for the token the instance was created with,
- * used only without a config file; CONTROL_SOCKET (default /run/egress/control.sock) for the control
- * listener, which listens before the proxy ports do; when it cannot listen the proxy serves without it, and
-in-place changes then fail (status / apply calls fail, so the provider recreates the instance). An
- * invalid list or config file throws before listening.
+ * Container entry: read the config and listen. MODE (default `allowlist`) and ALLOW_HOSTS (JSON
+ * array, default empty) are the public network until the first apply: the default reaches nothing
+ * public (fail closed); PORT (default 3128) for the HTTP proxy; SOCKS_PORT (default 1080) for the
+ * SOCKS listener; DENIED_CIDRS (JSON array, default empty) for the deployment's extra denied
+ * ranges; FENCE (default 0) for the token the instance was created with (status only);
+ * CONTROL_SOCKET (default /run/egress/control.sock) for the control listener, which listens before
+ * the proxy ports do; TAGS_DIR (default /config/tags, on the instance's config volume) for the
+ * records of the commands that ran. The rules themselves are kept in memory only: a restarted proxy
+ * is closed again until the provider applies the rules of the next call. An invalid value throws
+ * before listening.
  * @returns {{ http: import("node:http").Server; socks: import("node:net").Server; control: import("node:net").Server; state: ReturnType<typeof createEgressState> }}
  */
 export function main(env = process.env) {
-  let mode = env.MODE === undefined || env.MODE === "" ? "open-public" : env.MODE;
+  const mode = env.MODE === undefined || env.MODE === "" ? "allowlist" : env.MODE;
   if (!MODES.includes(mode)) {
     throw new Error(`Unknown MODE ${JSON.stringify(mode)}; expected open-public or allowlist.`);
   }
-  let allowHosts = mode === "open-public" ? [] : JSON.parse(env.ALLOW_HOSTS ?? "[]");
+  const allowHosts = mode === "open-public" ? [] : JSON.parse(env.ALLOW_HOSTS ?? "[]");
   const testHosts = JSON.parse(env.CAPYBARA_EGRESS_TEST_HOSTS ?? "{}");
   const testResolve = JSON.parse(env.CAPYBARA_EGRESS_TEST_RESOLVE ?? "{}");
   /** @param {string} h */
@@ -1815,24 +2020,22 @@ export function main(env = process.env) {
     Object.hasOwn(testResolve, h)
       ? Promise.resolve([{ address: String(testResolve[h]) }])
       : defaultLookup(h);
-  let deniedCidrs = JSON.parse(env.DENIED_CIDRS ?? "[]");
+  const deniedCidrs = JSON.parse(env.DENIED_CIDRS ?? "[]");
   if (!Array.isArray(deniedCidrs)) {
     throw new Error("DENIED_CIDRS must be a JSON array of CIDR strings.");
   }
   deniedList(deniedCidrs);
-  const configFile = env.CONFIG_FILE || DEFAULT_CONFIG_FILE;
   const rawFence = env.FENCE === undefined || env.FENCE === "" ? "0" : env.FENCE;
-  let fence = /^(0|[1-9][0-9]*)$/.test(rawFence) ? Number(rawFence) : Number.NaN;
+  const fence = /^(0|[1-9][0-9]*)$/.test(rawFence) ? Number(rawFence) : Number.NaN;
   if (!isFence(fence)) throw new Error("FENCE must be a non-negative safe integer.");
-  const saved = readAllowFile(configFile);
-  if (saved !== null) {
-    // exactly the list last applied; the denied ranges only ever add up
-    mode = saved.mode;
-    allowHosts = saved.hosts;
-    deniedCidrs = [...new Set([...deniedCidrs, ...saved.deniedCidrs])];
-    fence = saved.fence;
-  }
-  const state = createEgressState({ mode, allowHosts, deniedCidrs, fence, testHosts, configFile });
+  const state = createEgressState({
+    mode,
+    allowHosts,
+    deniedCidrs,
+    fence,
+    testHosts,
+    tagsDir: env.TAGS_DIR || DEFAULT_TAGS_DIR,
+  });
   const port = Number(env.PORT ?? 3128);
   const socksPort = Number(env.SOCKS_PORT ?? 1080);
   const http = createEgressProxy({ state, lookup });
@@ -1846,17 +2049,17 @@ export function main(env = process.env) {
     const hosts = mode === "open-public" ? "any public host" : allowHosts.join(", ") || "(none)";
     http.listen(port, () => {
       console.log(
-        `egress proxy (${mode}) listening on ${port}; allow: ${hosts}; extra denied: ${deniedCidrs.join(", ") || "(none)"}${saved !== null ? ` (from ${configFile})` : ""}`,
+        `egress proxy (${mode}) listening on ${port}; allow: ${hosts}; extra denied: ${deniedCidrs.join(", ") || "(none)"}`,
       );
     });
     socks.listen(socksPort, () => {
       console.log(`egress SOCKS proxy (${mode}) listening on ${socksPort}`);
     });
   };
-  // Without its tmpfs (a proxy started by an earlier plugin version's create) the control cannot
-  // listen: the proxy then runs without it, and an in-place change fails (the provider recreates).
+  // Without its tmpfs the control cannot listen: the proxy then runs without it, stays at the rules
+  // it started with (closed by default) and the provider's applies fail.
   control.on("error", (e) => {
-    console.warn(`egress control socket unavailable (${e.message}); in-place list changes are off`);
+    console.warn(`egress control socket unavailable (${e.message}); rules cannot be applied`);
     listenPorts();
   });
   try {

@@ -3,19 +3,21 @@ import { connect, createServer, type Socket } from "node:net";
 import {
   DEVICE_SCAN_SKIPPED_BASE_DIRS,
   DEVICE_SCAN_SKIPPED_DIRS,
-  type DeviceProvider,
   isProjectPathRefusedError,
   isSandboxGoneError,
   MAX_DEVICE_SCAN_DIRS,
   MAX_DEVICE_SCAN_RESULTS,
   type ProjectPathRefusedError,
-  type SandboxActor,
   type SandboxHandle,
-  type SandboxLimits,
 } from "@capybara-hq/plugin-sdk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createDockerSandbox } from "../src/index.js";
 import { OUTSIDE_WORKSPACE_REASON } from "../src/listing.js";
+import type { ShortProvider } from "./call-shapes.js";
+import {
+  ACTOR as actor,
+  createDockerSandboxShort as createDockerSandbox,
+  limits,
+} from "./call-shapes.js";
 import {
   buildTestImages,
   cleanupTestResources,
@@ -48,19 +50,12 @@ const waitFor = async (cond: () => boolean, ms = 30_000) => {
   }
 };
 const sig = () => AbortSignal.timeout(120_000);
-const actor: SandboxActor = { accountId: "acc-1", conversationId: "conv-1" };
-const limits = (): SandboxLimits => ({
-  cpu: 1,
-  memoryMb: 512,
-  diskMb: 1024,
-  network: { kind: "allowlist", hosts: [] },
-});
 
 describe.skipIf(!dockerAvailable)("device-docker list and scan", { timeout: 120_000 }, () => {
   let images: TestImages;
   let proxy: SocketProxy;
   const netName = `capybara-sandbox-test-${RUN}`;
-  let sbx: DeviceProvider;
+  let sbx: ShortProvider;
   let h: SandboxHandle;
 
   const create = async () => {

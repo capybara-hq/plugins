@@ -1,20 +1,31 @@
 import type { Server } from "node:http";
 import type { BlockList, Server as NetServer, Socket } from "node:net";
 
-/** open-public: any public host, any port, SOCKS; allowlist: listed hosts, any port, SOCKS. */
+/** open-public: any public host, any port, SOCKS; allowlist: listed hosts (none when empty), any port, SOCKS. */
 export type EgressProxyMode = "open-public" | "allowlist";
 
+export interface PrivateHostEntry {
+  /** Normalized (IPv6 in canonical groups). */
+  host: string;
+  /** Null: every port. */
+  port: number | null;
+}
+
 export interface EgressProxyConfig {
-  /** Default "open-public". */
+  /** Default "allowlist" for a state (fail closed), "open-public" for a bare listener. */
   mode?: EgressProxyMode;
   /** Allowed host names (allowlist); ignored in open-public mode. */
   allowHosts?: string[];
   /** The deployment's extra denied ranges (IPv4 / IPv6 CIDRs), refused in every mode. */
   deniedCidrs?: string[];
-  /** The start fence token (the config file's, else the create-time one); default 0. */
+  /** The instance's private hosts until the first untagged apply. */
+  privateHosts?: string[];
+  /** The create-time fence token (status only); default 0. */
   fence?: number;
   /** Test only: host name -> pinned IP (exempt from the private address check; allowlist still needs the list). */
   testHosts?: Record<string, string>;
+  /** Where the records of the commands that ran live (the container's /config/tags); none in tests. */
+  tagsDir?: string;
   lookup?: (host: string) => Promise<{ address: string }[]>;
   /** Encrypted DNS for fake-IP answers; default {@link createEncryptedDns} with the SDK's endpoints. */
   encryptedDns?: EncryptedDns;
@@ -22,13 +33,11 @@ export interface EgressProxyConfig {
   log?: (msg: string) => void;
   /** The state shared with the other listener and the control socket; default one of its own. */
   state?: EgressState;
-  /** Where `apply` writes the list in force (the container's /config/allow.json); none in tests. */
-  configFile?: string;
   /** Test seam: the transport `connectAny` dials with. */
   connect?: (opts: { host: string; port: number; allowHalfOpen: boolean }) => Socket;
 }
 
-/** The list in force; replaced as a whole by `apply`. */
+/** The public network in force; replaced as a whole by `apply`. */
 export interface EgressPolicy {
   readonly mode: EgressProxyMode;
   readonly allowHosts: readonly string[];
@@ -39,7 +48,10 @@ export interface EgressPolicy {
 
 export interface EgressEntry {
   readonly host: string;
+  readonly port: number | undefined;
+  readonly tag: string | null;
   readonly pinned: boolean;
+  private: boolean;
   ip: string | null;
   revoked: boolean;
   readonly sockets: Set<Socket>;
@@ -50,37 +62,52 @@ export interface EgressState {
   readonly testHosts: Record<string, string>;
   /** Admitted connections whose client side has not closed. */
   readonly connections: number;
-  /** The highest fence token applied (or the start token). */
+  /** The create-time fence token. */
   readonly fence: number;
-  admit(host: string, client: Socket, closed?: import("node:events").EventEmitter): EgressEntry;
-  /** Records a refusal for the operation `tag`; no tag or no reason records nothing. */
-  recordRefusal(tag: string | null, host: string, port: number, reason: string | undefined): void;
-  /** The refusals recorded for `tag`, oldest first, then forgotten. */
-  takeRefusals(tag: string): EgressRefusal[];
+  /** The private hosts the command `tag` (null: the instance) may reach. */
+  privateHostsOf(tag: string | null): readonly PrivateHostEntry[];
+  recordAsk(tag: string | null, host: string): void;
+  recordAccess(tag: string | null, host: string): void;
+  /** What the command refused and reached on the private network so far; not forgotten. */
+  report(tag: string): { asks: string[]; privateAccess: string[]; startedAt: string | null };
+  admit(
+    host: string,
+    client: Socket,
+    closed?: import("node:events").EventEmitter,
+    from?: { tag?: string | null; port?: number },
+  ): EgressEntry;
   keep(entry: EgressEntry, up: Socket): boolean;
   /**
-   * Under the fence token `fence`: refuses a missing or invalid token, throws {@link StaleFence}
-   * for a lower one (nothing changed); otherwise validates, writes the config file with the token,
-   * swaps, closes what the new list does not cover; the digest. The same list with a higher token
-   * only stores the token.
+   * Puts the rules of a call in force (public network replaced, private hosts of `tag` or of the
+   * instance replaced) and closes what they no longer cover. Resolves with the public network's
+   * digest and, for a tag, whether this call registered it and when it first was.
    */
-  apply(config: unknown, fence: unknown): Promise<string>;
+  apply(
+    config: unknown,
+    privateHosts?: unknown,
+    tag?: string | null,
+  ): Promise<{ digest: string; created?: boolean; startedAt?: string }>;
 }
 
 export interface AllowConfig {
-  mode: "allowlist";
+  mode: EgressProxyMode;
   hosts: string[];
   deniedCidrs: string[];
 }
 
-/** An apply refused for its lower fence token. */
-export class StaleFence extends Error {
-  readonly code: "stale-fence";
-  /** The token in force. */
-  readonly fence: number;
-  constructor(fence: number);
-}
 export function isFence(v: unknown): v is number;
+export function parsePrivateHost(entry: unknown): PrivateHostEntry | null;
+export function parsePrivateHosts(list: unknown): PrivateHostEntry[];
+export function privateAdmits(
+  entries: readonly PrivateHostEntry[],
+  host: string,
+  port: number | undefined,
+): boolean;
+export function addressClass(ip: string, denied?: BlockList): "public" | "private" | "closed";
+/** A copy of plugin-sdk's DEVICE_PRIVATE_CIDRS. */
+export const PRIVATE_CIDRS: readonly string[];
+/** A copy of plugin-sdk's DEVICE_METADATA_CIDRS. */
+export const METADATA_CIDRS: readonly string[];
 
 export function allowHostError(h: unknown): string | null;
 export function allowDigest(c: {
@@ -89,7 +116,6 @@ export function allowDigest(c: {
   deniedCidrs: readonly string[];
 }): string;
 export function parseAllowConfig(raw: unknown): AllowConfig;
-export function readAllowFile(file: string): (AllowConfig & { fence: number }) | null;
 export function createEgressState(cfg?: EgressProxyConfig): EgressState;
 export function createControlServer(state: EgressState): NetServer;
 export function controlRequest(path: string, request: unknown): Promise<Record<string, unknown>>;
@@ -108,14 +134,6 @@ export const FAKE_IP_DNS: {
 };
 /** The refusal when a fake-IP answer could not be resolved through encrypted DNS. */
 export const FAKE_IP_REFUSAL: string;
-/** A refusal recorded for an operation (see `operationTag`). */
-export interface EgressRefusal {
-  /** Normalized; an IPv6 literal bracketed. */
-  host: string;
-  port: number;
-  /** One of {@link REFUSAL_REASONS}. */
-  reason: string;
-}
 /** The reasons a refusal names (the status phrase), in the SDK's sandbox proxy vocabulary. */
 export const REFUSAL_REASONS: Readonly<{
   malformed: string;
@@ -124,7 +142,7 @@ export const REFUSAL_REASONS: Readonly<{
   offList: string;
   fakeIp: string;
 }>;
-/** The operation tag of a `Proxy-Authorization` header (`capybara:<32 hex>`), or null. */
+/** The command tag of a `Proxy-Authorization` header (`capybara:<tag>`), or null. */
 export function operationTag(header: unknown): string | null;
 export interface EncryptedDns {
   resolve(name: string): Promise<string[]>;
@@ -158,6 +176,13 @@ export function resolveTarget(
     denied?: BlockList;
     /** Re-resolves a fake-IP answer; without it such an answer is refused. */
     encryptedDns?: EncryptedDns;
+    /** The private hosts the call lists. */
+    privateHosts?: readonly PrivateHostEntry[];
+    /** The target port (a private host entry may name one). */
+    port?: number;
+    /** Called with a private host that was refused / admitted. */
+    onAsk?: (host: string) => void;
+    onAccess?: (host: string) => void;
   },
 ): Promise<string[]>;
 export function connectAny(

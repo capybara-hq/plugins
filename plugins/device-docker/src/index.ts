@@ -142,9 +142,8 @@ export const DeploymentConfig = platformOnly(
       }),
       /**
        * Refuse the open public network (default `false`): locked-down deployments refuse every
-       * `create` / `update` whose effective network is `open-public`, with an error naming this
-       * setting, and an existing open-public instance answers `gone` on resume / auto-start (the
-       * kernel recreates it under the rule). The org's cloud network then has to be the allowlist.
+       * call whose rules carry the open public network, with an error naming this setting. The
+       * org's cloud network then has to be the allowlist.
        */
       refuseOpenNetwork: ui(z.boolean().default(false), {
         label: { zh: "拒绝开放网络", en: "Refuse open network" },
@@ -181,7 +180,7 @@ export function providerConfig(
 }
 
 /**
- * `device-provider@1`: per device, a file system of two Docker volumes and an instance (container +
+ * `device-provider@2`: per device, a file system of two Docker volumes and an instance (container +
  * egress proxy + network) attached to it; Docker only through the socket proxy, the plugin never
  * mounts docker.sock.
  */

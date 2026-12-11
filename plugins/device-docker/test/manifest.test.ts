@@ -4,6 +4,7 @@ import type { AddressInfo } from "node:net";
 import {
   DEVICE_PROVIDER_EXTENSION_POINT,
   isSandboxGoneError,
+  type OperationRules,
   parseDeviceReport,
   type SandboxLimits,
 } from "@capybara-hq/plugin-sdk";
@@ -23,19 +24,18 @@ const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url),
   version: string;
 };
 
-/** Limits carrying the network contract the kernel sends (rc.22). */
-const netLimits = (network: SandboxLimits["network"]): SandboxLimits => ({
-  cpu: 1,
-  memoryMb: 256,
-  diskMb: 256,
-  network,
-});
+/** The resource limits a lifecycle call carries. */
+const LIMITS: SandboxLimits = { cpu: 1, memoryMb: 256, diskMb: 256, maxCommandSeconds: 60 };
 
-/** The open public network. */
-const OPEN = netLimits({ kind: "open-public", hosts: [] });
+/** The open public network, the whole instance writable (a device without an owner). */
+const OPEN: OperationRules = { writeRoots: "instance", privateHosts: [], publicNetwork: "open" };
 
-/** The allowlist network (empty: no network). */
-const ALLOWLIST = netLimits({ kind: "allowlist", hosts: [] });
+/** An allowlist (empty: nothing public). */
+const ALLOWLIST: OperationRules = {
+  writeRoots: "instance",
+  privateHosts: [],
+  publicNetwork: { allowlist: [] },
+};
 
 describe("decodeOutput", () => {
   const zh = Buffer.from("a中", "utf8"); // 61 e4 b8 ad
@@ -52,7 +52,7 @@ describe("decodeOutput", () => {
 describe("device-docker manifest", () => {
   it("provides device-provider@1 and declares direct Docker Engine access", () => {
     expect(plugin.name).toBe("device-docker");
-    expect(DEVICE_PROVIDER_EXTENSION_POINT).toBe("device-provider@1");
+    expect(DEVICE_PROVIDER_EXTENSION_POINT).toBe("device-provider@2");
     expect(plugin.provides).toEqual([DEVICE_PROVIDER_EXTENSION_POINT]);
     expect(plugin.permissions?.fullAccess?.rawEgress?.purpose).toMatchObject({
       zh: expect.any(String),
@@ -61,18 +61,24 @@ describe("device-docker manifest", () => {
     expect(plugin.sdk).toBe("^0.1.0-rc.102");
   });
 
-  it("declares networkAllowlist and ships the device-connection and admin guides in both languages", () => {
+  it("declares what it enforces and ships the device-connection and admin guides in both languages", () => {
     const sbx = createDockerSandbox(
       providerConfig(DeploymentConfig.parse({ endpoint: "tcp://x:1" })),
     );
-    expect(sbx.networkAllowlist).toBe(true);
+    expect(sbx.declarations).toEqual({
+      owner: false,
+      outsideSandbox: false,
+      privateHosts: true,
+      egressAllowlist: true,
+      hostServices: false,
+    });
     const manifest = JSON.parse(
       readFileSync(new URL("../.capybara-plugin/plugin.json", import.meta.url), "utf8"),
     ) as { name: string; setupGuides?: unknown };
     expect(manifest.name).toBe("device-docker");
     expect(manifest.setupGuides).toEqual([
       { id: "connect", place: "device-connection" },
-      { id: "docker-host", place: "extension-deployment", capability: "device-provider@1" },
+      { id: "docker-host", place: "extension-deployment", capability: "device-provider@2" },
     ]);
     for (const file of ["connect.md", "connect.zh.md", "docker-host.md", "docker-host.zh.md"]) {
       const text = readFileSync(new URL(`../guides/${file}`, import.meta.url), "utf8");
@@ -152,12 +158,16 @@ describe("device-docker manifest", () => {
     expect(other.error?.issues[0]?.message).toMatch(/Unrecognized key/);
   });
 
-  it("the provider declares update and limitsApplyAt instance", () => {
+  it("the provider has no update and no limitsApplyAt: rules come with every call", () => {
     const sbx = createDockerSandbox(
       providerConfig(DeploymentConfig.parse({ endpoint: "tcp://127.0.0.1:9" })),
-    );
-    expect(sbx.limitsApplyAt).toBe("instance");
-    expect(typeof sbx.update).toBe("function");
+    ) as unknown as Record<string, unknown>;
+    for (const gone of ["update", "limitsApplyAt", "networkAllowlist", "killAll", "killTagged"]) {
+      expect(sbx[gone], gone).toBeUndefined();
+    }
+    for (const m of ["exec", "startBackground", "backgroundStatus", "backgroundTail", "kill"]) {
+      expect(typeof sbx[m], m).toBe("function");
+    }
   });
 
   it("test-only egress overrides cannot be set from plugin config", () => {
@@ -170,8 +180,8 @@ describe("device-docker manifest", () => {
   });
 });
 
-describe("open-public with refuseOpenNetwork (no Docker needed)", () => {
-  it("create and update refuse before touching Docker, naming the plugin setting", async () => {
+describe("the open public network with refuseOpenNetwork (no Docker needed)", () => {
+  it("create, resume and work calls refuse before touching Docker, naming the plugin setting", async () => {
     const sbx = createDockerSandbox(
       providerConfig(
         DeploymentConfig.parse({ endpoint: "tcp://127.0.0.1:9", refuseOpenNetwork: true }),
@@ -182,17 +192,17 @@ describe("open-public with refuseOpenNetwork (no Docker needed)", () => {
         fence: FENCE,
         name: "cap-00000000-0000-4000-8000-000000000001",
         image: "capybara-sandbox:latest",
-        limits: { ...OPEN },
+        limits: LIMITS,
+        rules: OPEN,
         fileSystem: { id: "cap-00000000-0000-4000-8000-000000000001" },
         signal: AbortSignal.timeout(5000),
       }),
     ).rejects.toThrow(/extensionConfig\."device-docker"\.refuseOpenNetwork/);
     await expect(
-      sbx.update(
+      sbx.resume(
         { id: "cap-00000000-0000-4000-8000-000000000001" },
-        { ...OPEN },
+        { rules: OPEN },
         AbortSignal.timeout(5000),
-        FENCE,
       ),
     ).rejects.toThrow(/refuseOpenNetwork is true/);
   });
@@ -211,7 +221,8 @@ describe("open-public with refuseOpenNetwork (no Docker needed)", () => {
         fence: FENCE,
         name: "cap-device-00000000-0000-4000-8000-000000000001",
         image: "capybara-sandbox:latest",
-        limits: { ...ALLOWLIST },
+        limits: LIMITS,
+        rules: ALLOWLIST,
         fileSystem: { id: "cap-device-00000000-0000-4000-8000-000000000001" },
         signal: AbortSignal.timeout(5000),
       }),
@@ -229,7 +240,8 @@ describe("open-public with refuseOpenNetwork (no Docker needed)", () => {
       sbx.create({
         fence: FENCE,
         name: "cap-device-00000000-0000-4000-8000-000000000001",
-        limits: { ...ALLOWLIST },
+        limits: LIMITS,
+        rules: ALLOWLIST,
         fileSystem: { id: "cap-device-00000000-0000-4000-8000-000000000001" },
         signal: AbortSignal.timeout(5000),
       }),
@@ -237,7 +249,7 @@ describe("open-public with refuseOpenNetwork (no Docker needed)", () => {
   });
 });
 
-describe("refuseOpenNetwork on resume and auto-start (stub Docker API, no Docker needed)", () => {
+describe("resume and auto-start of earlier instances (stub Docker API, no Docker needed)", () => {
   const ID = "cap-device-00000000-0000-4000-8000-000000000002";
   /** Requests the stub saw, as "METHOD /path" without the API version. */
   const seen: string[] = [];
@@ -255,9 +267,9 @@ describe("refuseOpenNetwork on resume and auto-start (stub Docker API, no Docker
         return;
       }
       // a stopped container: exec answers 409 (auto-start), anything else is an error
-      if (req.method === "POST" && path === `/containers/${ID}/exec`) {
+      if (req.method === "POST" && /^\/containers\/[^/]+\/exec$/.test(path)) {
         res.statusCode = 409;
-        res.end(JSON.stringify({ message: `container ${ID} is not running` }));
+        res.end(JSON.stringify({ message: "container is not running" }));
         return;
       }
       res.statusCode = 500;
@@ -269,26 +281,25 @@ describe("refuseOpenNetwork on resume and auto-start (stub Docker API, no Docker
   afterAll(async () => {
     await new Promise((r) => server.close(r));
   });
-  const sbxWith = (refuseOpenNetwork: boolean) =>
-    createDockerSandbox(providerConfig(DeploymentConfig.parse({ endpoint, refuseOpenNetwork })));
-  const openLabels = {
-    "dev.capybara.sandbox.network": "open-public",
-    "dev.capybara.sandbox.allow-hosts": "[]",
-    "dev.capybara.sandbox.services": "2",
-  };
+  const sbx = () => createDockerSandbox(providerConfig(DeploymentConfig.parse({ endpoint })));
   const sig = () => AbortSignal.timeout(5000);
 
-  it("an instance labelled open-public resumes as gone, starting nothing", async () => {
-    labels = openLabels;
-    seen.length = 0;
-    expect(await sbxWith(true).resume({ id: ID }, sig())).toBe("gone");
-    expect(seen).toEqual([`GET /containers/${ID}/json`]);
+  it("an instance made before device-provider@2 (no or an older generation label) resumes as gone, starting nothing", async () => {
+    for (const l of [
+      {},
+      { "dev.capybara.sandbox.services": "2", "dev.capybara.sandbox.network": "allowlist" },
+    ]) {
+      labels = l;
+      seen.length = 0;
+      expect(await sbx().resume({ id: ID }, { rules: ALLOWLIST }, sig())).toBe("gone");
+      expect(seen).toEqual([`GET /containers/${ID}/json`]);
+    }
   });
 
-  it("auto-start of an instance labelled open-public answers SandboxGoneError", async () => {
-    labels = openLabels;
+  it("auto-start of an earlier instance answers SandboxGoneError, starting nothing", async () => {
+    labels = { "dev.capybara.sandbox.services": "2" };
     seen.length = 0;
-    const e = await sbxWith(true)
+    const e = await sbx()
       .exec(
         { id: ID },
         {
@@ -297,41 +308,21 @@ describe("refuseOpenNetwork on resume and auto-start (stub Docker API, no Docker
           command: "true",
           timeoutMs: 1000,
           maxOutputBytes: 100,
-          signal: sig(),
+          rules: ALLOWLIST,
         },
+        sig(),
       )
       .catch((x: unknown) => x);
     expect(isSandboxGoneError(e)).toBe(true);
     expect(seen.some((s) => s.endsWith("/start"))).toBe(false);
   });
 
-  it("an instance made before isolated device services (no services label) resumes as gone", async () => {
-    labels = {
-      "dev.capybara.sandbox.network": "allowlist",
-      "dev.capybara.sandbox.allow-hosts": '["pypi.org"]',
-    };
+  it("an instance of this generation resumes on (reaches Docker)", async () => {
+    labels = { "dev.capybara.sandbox.services": "3" };
     seen.length = 0;
-    expect(await sbxWith(false).resume({ id: ID }, sig())).toBe("gone");
-  });
-
-  it("without refuseOpenNetwork, or with an allowlist label, resume goes on (reaches Docker)", async () => {
-    for (const [refuse, l] of [
-      [false, openLabels],
-      [
-        true,
-        {
-          "dev.capybara.sandbox.network": "allowlist",
-          "dev.capybara.sandbox.allow-hosts": '["pypi.org"]',
-          "dev.capybara.sandbox.services": "2",
-        },
-      ],
-    ] as const) {
-      labels = l;
-      seen.length = 0;
-      // the stub answers 500 to the egress proxy calls that follow: not "gone"
-      await expect(sbxWith(refuse).resume({ id: ID }, sig())).rejects.toThrow();
-      expect(seen.length).toBeGreaterThan(1);
-    }
+    // the stub answers 500 to the egress proxy calls that follow: not "gone"
+    await expect(sbx().resume({ id: ID }, { rules: ALLOWLIST }, sig())).rejects.toThrow();
+    expect(seen.length).toBeGreaterThan(1);
   });
 });
 
@@ -373,11 +364,7 @@ describe("device report (stub Docker API, no Docker needed)", () => {
     expect(r.description.en).toMatch(/Docker container/);
     expect(r.description.zh).toMatch(/Docker 容器/);
     expect(r.revision).toBe(`${plugin.version}:runsc:none`);
-    // who changes the limits: the super admin's settings and the device's network setting
-    expect(r.changeHint).toEqual({
-      en: "CPU, memory and disk come from the platform's sandbox limits (a super admin's deployment settings); the network is this device's network setting, within the organization's and the platform's limits. The container is the whole sandbox: nothing runs outside it.",
-      zh: "CPU、内存和磁盘来自平台的沙箱限制（超级管理员的部署设置）；网络是这台设备的网络设置，在组织和平台的限制之内。容器就是整个沙箱，没有命令在它之外运行。",
-    });
+    expect("changeHint" in r).toBe(false);
     expect(parseDeviceReport(r)).toEqual(r);
   });
 
@@ -429,6 +416,18 @@ describe("an unregistered container runtime (stub Docker API, no Docker needed)"
         res.end(JSON.stringify({ Labels: { "dev.capybara.sandbox.role": role } }));
         return;
       }
+      // the shared network, the instance's internal network and its config volume exist
+      if (req.method === "GET" && (path.startsWith("/networks/") || path.startsWith("/volumes/"))) {
+        const isNet = path.startsWith("/networks/");
+        res.end(
+          JSON.stringify(
+            isNet
+              ? { Options: { "com.docker.network.bridge.inhibit_ipv4": "true" } }
+              : { Labels: { "dev.capybara.sandbox.role": "egress-conf" } },
+          ),
+        );
+        return;
+      }
       // what the Docker daemon answers for a runtime it has not registered
       if (req.method === "POST" && path === "/containers/create") {
         res.statusCode = 400;
@@ -451,7 +450,8 @@ describe("an unregistered container runtime (stub Docker API, no Docker needed)"
       sbx.create({
         fence: FENCE,
         name: NAME,
-        limits: { ...ALLOWLIST },
+        limits: LIMITS,
+        rules: ALLOWLIST,
         fileSystem: { id: NAME },
         signal: AbortSignal.timeout(5000),
       }),

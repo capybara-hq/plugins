@@ -1,12 +1,12 @@
 # @capybara-hq/plugin-device-docker
 
-The Docker implementation of the device sandbox (`device-provider@1`), with gVisor's runsc as its runtime (runc only as an explicit opt-out). Each device
+The Docker implementation of the device sandbox (`device-provider@2`), with gVisor's runsc as its runtime (runc only as an explicit opt-out). Each device
 (`cap-device-<device id>`) has a **file system**, its two Docker volumes, which lives until the device is deleted, and an **instance**, the container
 (with its egress proxy and internal network), which is suspended when idle, destroyed after long disuse and recreated on the next use with the same files.
 The plugin **reaches Docker only through the endpoint** (the socket proxy in capybara-hq/core's [`docker/sandbox-proxy`](https://github.com/capybara-hq/core/tree/main/docker/sandbox-proxy)) and does not mount `docker.sock` itself.
 
 Renamed from `@capybara-hq/plugin-sandbox-docker` (no alias: devices made by the old plugin read as unavailable and are recreated); the image names
-(`ghcr.io/capybara-hq/capybara-sandbox` and `capybara-sandbox-egress`) stay, tagged with this plugin's version. `device-provider@1` is a multi point,
+(`ghcr.io/capybara-hq/capybara-sandbox` and `capybara-sandbox-egress`) stay, tagged with this plugin's version. `device-provider@2` is a multi point,
 so it can run alongside other device providers; each device stays bound to the provider that made it.
 
 **Device page**: `report` describes the device as a Docker container (runc or gVisor) with its files on a volume, lists the cpu and memory the
@@ -22,8 +22,8 @@ short `device-connection` guide (`guides/connect.md`): name it and create it.
 | `network` | `capybara-sandbox` | Name of the shared sandbox network every egress proxy joins for its outbound leg; it must start with `cap` (the socket proxy only allows such networks); if it does not exist the plugin creates it as a bridge with `enable_icc=false` (containers cannot reach each other) |
 | `egressProxyImage` | `ghcr.io/capybara-hq/capybara-sandbox-egress:<plugin version>` | Egress proxy image (`egress-proxy/Dockerfile`); set it to use your own build (the offline route below) |
 | `volumeDriver` | (unset, uses local) | Driver for the workspace volume; when set, `DriverOpts.size=<diskMb>M` is passed (at `createFileSystem`) |
-| `deniedCidrs` | (unset) | The deployment's own public or corporate ranges (IPv4 / IPv6 CIDRs such as `203.0.113.0/24`, at most 256; a single address is `/32` or `/128`) that every egress proxy refuses in both modes, on top of its built-in list; invalid entries fail the config. Passed to the proxy as `DENIED_CIDRS`; applies to proxies created afterwards (a new instance, or an `update` that replaces the proxy) and goes with every in-place list change (`update`). See [Network and egress](#network-and-egress) |
-| `refuseOpenNetwork` | `false` | Locked-down deployments: when on, a `create` / `update` whose effective network is `open-public` fails with an English error naming `extensionConfig."device-docker".refuseOpenNetwork`, and an existing open-public instance answers `gone` on `resume` / auto-start so the kernel recreates it under the rule; the device network then has to be the allowlist (the platform or org ceiling, or the device itself). See [Network and egress](#network-and-egress) |
+| `deniedCidrs` | (unset) | The deployment's own public or corporate ranges (IPv4 / IPv6 CIDRs such as `203.0.113.0/24`, at most 256; a single address is `/32` or `/128`) that every egress proxy refuses whatever a call's private hosts list, on top of its built-in list; invalid entries fail the config. Passed to the proxy as `DENIED_CIDRS` and with every rules apply. See [Network and egress](#network-and-egress) |
+| `refuseOpenNetwork` | `false` | Locked-down deployments: when on, every `create`, `resume`, `ensureService` and work call whose rules carry the open public network fails with an English error naming `extensionConfig."device-docker".refuseOpenNetwork`; the device network then has to be an allowlist (the platform or org ceiling). See [Network and egress](#network-and-egress) |
 
 ```bash
 export CAPYBARA_EXTENSION_CONFIG='{"device-docker":{"endpoint":"tcp://127.0.0.1:2375"}}'
@@ -185,10 +185,8 @@ CAPYBARA_EXTENSION_CONFIG__DEVICE_DOCKER__RUNTIME=runc
 | `destroy` / `destroyByName` | Force-removes the sandbox container, the egress proxy, the internal network and the proxy's config volume (never the file system's volumes); a missing one counts as success. With a fence token, an instance whose label carries a higher token (a newer holder created it) is refused with `StaleFenceError`; `null` (the kernel's cleanup without a device lease) or no token removes without a check |
 | `suspend` | Stops the sandbox container and the egress proxy (files stay on the volumes). **Processes are not preserved**: all background processes in the sandbox end and `/tmp` (tmpfs) is cleared; E2B's pause, in contrast, keeps memory too |
 | `resume` | Starts (or unpauses one that was `docker pause`d); if the container does not exist it returns `gone`. With `refuseOpenNetwork` on, a container whose labels say `open-public` (made before the setting was turned on) is not started and answers `gone` too, so the kernel recreates it under the current rule. If the egress proxy or internal network is gone, it is rebuilt: for an instance with the egress control (every instance this version creates) only on the instance's config volume `<name>-egress-conf`, which holds the list in force; when that volume is gone too (or the proxy lacks the control), `resume` answers `gone` and the kernel recreates the instance under the desired network, never a proxy rebuilt from the create-time labels, which an in-place narrowing left wider than the list in force. An instance made by an earlier version with the egress control (label `1`) is treated the same way (its list may have changed in place; its config file has no fence, so a rebuilt proxy refuses to start and `resume` answers `gone`); only an instance without any control label is rebuilt from the network and host list recorded in its labels (that version changed its proxy only to lists covering them). **A proxy on another image** than the configured `egressProxyImage` is replaced the same way, here and before every use of a running instance (auto-start, commands, operations, service starts): compared by image id once the configured image is local (pulled when missing), so a new build under the same tag (the offline route's `:local`, any moving tag) counts and the same image under another reference does not. Only the proxy container is replaced, on the same config volume and networks, with the instance's create-time token (a config file on the volume carries the list and token in force and wins); for an instance with the egress control the configured image must carry the control too, or `resume` answers `gone` (the kernel recreates the instance), never a proxy that would start from the labels. A configured image that cannot be resolved throws before the old proxy is touched. The sandbox container keeps the image it was created with until the instance is recreated (gone, destroyed after inactivity, a change of network kind, the services generation label) |
-| `update` | Called by the kernel under the exclusive lease when the network of an existing instance changed (`limitsApplyAt: "instance"`). **Allowlist to a non-empty allowlist** (wider, narrower or both) is applied **in place**: `docker exec` runs the proxy's control client as its own user (`node /app/proxy.mjs control apply`, the new list and the current `deniedCidrs` as one JSON line on stdin); the proxy validates the whole list, writes it to its config volume (temp file, fsync, rename), swaps it, **closes every connection the new list no longer covers** (open tunnels and HTTP requests, and those still resolving or connecting) and only then answers with the list's digest. Every apply carries the kernel's **fence token**: the proxy keeps the highest token it applied in the same file as the list and, inside its serialized apply, refuses a lower one (`StaleFenceError` from `update`; nothing written, swapped or closed), so a kernel replica that lost its lease unnoticed can never land an older list after a newer holder's change; the same list with a higher token only stores the token. An `update` without a token (an older kernel) answers `"recreate"` for an allowlist change, since its freshness cannot be proven. `update` answers `"updated"` only on the digest of the list it sent; a non-zero exit, a timeout, a wrong digest or an abort throws, and the kernel recreates the instance (fail closed). The sandbox container, its processes and every connection the new list still allows stay; a repeated list is acknowledged at once (idempotent by digest). A suspended instance has its proxy started for the call and stopped again; a lost proxy is rebuilt from the config volume first (or `"recreate"` without it). Open-public to open-public replaces only the egress proxy. Everything else (a change of network kind in either direction, so the labels always name the kind in force; an empty list, which is `NetworkMode: none`; a container without this contract's labels; a missing container) answers `"recreate"`, and the kernel destroys and recreates the instance on the same files. An instance made by an earlier plugin version (no egress control label `2`) answers `"recreate"` for every allowlist change: replacing its proxy deletes first and cannot be fenced, so the recreate rebuilds it fenced, once, at its first network change (never at upgrade). A handle whose fence differs from the container's label throws `SandboxGoneError`. With `refuseOpenNetwork` on, an update to open-public throws like `create`. **Narrowing rule**: `"updated"` for a narrowing is answered only once no connection to a removed host survives and no new one can open |
-| Auto-start | When `exec` / `readFile` / `writeFile` / `stat` / `killAll` find the container still exists but is not running (Docker returns 409: the host or daemon restarted, the idle sweep stopped the container before it could record `suspended`, someone ran `docker pause` on it…), they recover it the way `resume` does (egress proxy and network in place; unpause a paused one, start a stopped one; an open-public container under `refuseOpenNetwork` throws `SandboxGoneError` instead) and retry once (the `device-provider@1` contract: the kernel trusts only the `running` it recorded itself) |
-| `killAll` | Kills every command started through `exec` that is still running (finds the wrapper by command line and sends SIGKILL by process group and session); called when the kernel takes over from a crashed previous lock holder. A process that a command puts in the background in a session of its own (`setsid`) is not guaranteed to be killed |
-| Concurrent use (`concurrentExec`, `killTagged`) | Declares `concurrentExec: true`: the sessions of one device (and their sub-agents) run commands and file operations in its sandbox at the same time (independent `docker exec` instances; the socket proxy rules are unchanged). Each exec's control file carries the holder's tag (`/tmp/.capybara-exec-<tag>-<uuid>`, tags checked against `SANDBOX_TAG_RE`); `killTagged` kills only the commands of the given tags (a variant of the `killAll` script), used when the kernel takes over from a crashed holder while others keep running. Concurrent auto-starts of a stopped container are idempotent (`start` answers 304; a concurrent egress proxy create answers 409, tolerated). Concurrent commands share the container's `PidsLimit` (1024) and memory. When the kill exec itself cannot start, the container restarts, which also ends live siblings' commands (a last resort) |
+| Auto-start | When `exec` / `startBackground` / `readFile` / `writeFile` / `stat` find the container still exists but is not running (Docker returns 409: the host or daemon restarted, someone ran `docker pause` on it…), they recover it the way `resume` does (egress proxy and network in place; unpause a paused one, start a stopped one), apply the call's rules and retry once (the `device-provider@2` contract: the kernel trusts only the `running` it recorded itself). `backgroundStatus`, `backgroundTail` and `kill` never start a stopped instance |
+| Concurrent use | The sessions of one device (and their sub-agents) run commands and file operations in its sandbox at the same time (independent `docker exec` instances; the socket proxy rules are unchanged). Each exec's control file carries the command's tag (`/tmp/.capybara-exec-<tag>-<uuid>`, tags checked against `SANDBOX_TAG_RE`); `kill({ tags })` kills only those commands. Concurrent auto-starts of a stopped container are idempotent (`start` answers 304; a concurrent egress proxy create answers 409, tolerated). Concurrent commands share the container's `PidsLimit` (1024) and memory. When the kill exec itself cannot start, the container restarts, which also ends live siblings' commands (a last resort) |
 | `destroy` / `destroyByName` | Deletes the instance: the container, egress proxy, internal network and the egress proxy's config volume `<name>-egress-conf` (it belongs to the instance), **never the file system's volumes**; a missing one also counts as success |
 | `exec` | `docker exec` (sandbox user, bash); the `actor` argument is not used (phase 1); on timeout or abort it SIGKILLs the command and all processes it spawned by session. Commands run through `/usr/bin/setsid` and `timeout -s KILL <timeout + 5 seconds>`, `timeout` looked up on the system PATH (`/usr/sbin:/usr/bin:/sbin:/bin`, root-owned) inside the wrapper, never on the image's PATH, whose first entry `/workspace/.cache/npm-global/bin` the sandbox user can write; the command itself keeps the image's PATH, and every other provider-run script (kills, file calls, the root `/skills` write) gets the system PATH (#106): when a kernel replica crashes (the timer on the plugin side is gone, and a dropped connection does not end the command) the time limit inside the sandbox is the backstop. When the exec used to kill processes cannot itself start (for example the process count has hit its limit), it falls back to restarting the whole container (`restart?t=0`): files are all on the volumes, `/tmp` is cleared, and the remaining processes in the sandbox all end. When output is truncated it backs up to a full UTF-8 character boundary |
 | `readFile` / `writeFile` / `stat` | Run small `head` / `stat` scripts in the container as the sandbox user (permissions and symlinks are resolved as the sandbox user, and the volume is not written as root through the daemon) |
@@ -231,9 +229,7 @@ internal network `<name>-net` and the egress proxy's config volume `<name>-egres
 **Command time limit**: a single command runs at most `sandbox.limits.maxCommandSeconds`, and no more than the time left in the run it belongs to (`runtime.maxRunSeconds`,
 default 900 seconds, Ruling M20). To run long commands, raise `runtime.maxRunSeconds` to at least `maxCommandSeconds`.
 
-**Limits take effect only at creation**: `cpu` / `memoryMb` / `network` are written into the container and egress proxy at `create`
-(the network and host list of `create` are recorded in the container labels); a change of network, the host list included, goes through
-`update` (above), which the kernel calls on the next use. `diskMb` is written into the workspace volume at `createFileSystem`. Any other
+**Limits take effect only at creation**: `cpu` / `memoryMb` are written into the container at `create`; the network is not a limit but the rules each call carries. `diskMb` is written into the workspace volume at `createFileSystem`. Any other
 change (cpu, memory) affects only instances created afterwards; an existing instance (including one resumed after hibernation) keeps its limits until it is destroyed and recreated (destroyed for inactivity, then
 recreated on the next use with the same files); the volume size stays for the life of the device. Likewise an existing file system keeps the volume driver and size it was
 created with: a workspace volume made before `volumeDriver` was configured stays on the local driver with no size limit, and changing `volumeDriver` or `diskMb`
@@ -241,113 +237,54 @@ reaches only file systems created afterwards (a new device, or resetting the dev
 
 ## Network and egress
 
-The kernel passes the device's effective sandbox network in `limits.network` (the limits carry no mode: the container is the
-sandbox, see "Permission profiles"). The plugin maps it to the egress proxy's mode; every instance uses the same container profile:
+Every call carries its rules (`OperationRules`, `device-provider@2`): the public network (`"open"` or an allowlist), the private
+hosts the call may reach and the write roots (always the whole instance here: the device has no owner). The plugin holds no network
+setting of its own, and its labels carry none; the container is the sandbox.
 
-| `limits.network` | Proxy mode | Reaches |
-|---|---|---|
-| `{ kind: "open-public" }` (the shipped default) | `open-public` | any **public** host on any port |
-| `{ kind: "allowlist", hosts }` | `allowlist` | only `hosts`, on any port |
-| `{ kind: "allowlist", hosts: [] }` (the kill switch) | none (`NetworkMode: none`) | nothing |
-
-Limits without `limits.network` (a kernel that predates it) give the sandbox **no network at all** (the safe direction, never the open
-public network). This plugin version goes together with the approval-only profiles core release (support v2, limits without `mode`).
-
-- **Every instance with a non-empty network is proxied**: the sandbox joins only an `Internal` internal network, on which there is only its egress proxy; the
-  proxy's other leg joins the shared network. A direct connection that bypasses the proxy does not work (the internal network has no
-  exit; Docker's built-in DNS does not resolve external names for it either, verified on Docker 29). The proxy
-  (`egress-proxy/proxy.mjs`, dependency-free Node) gets `MODE` from the plugin:
-  - `open-public` (`MODE=open-public`, no host list, `SOCKS_PORT=1080`): any **public** host on any port.
-  - `allowlist` (`MODE=allowlist`, `ALLOW_HOSTS`, `SOCKS_PORT=1080`): only the listed hosts, on any port. An empty list is the
-    platform's kill switch: no internal network or proxy is created and the container gets `NetworkMode: none` (loopback only).
-  - Both modes open an HTTP proxy (`HTTP_PROXY` / `HTTPS_PROXY` and the lowercase ones, `NO_PROXY` = loopback), `CONNECT` on any
-    port, `ALL_PROXY` / `all_proxy` and `GRPC_PROXY` / `grpc_proxy` (`http://<proxy>:3128`), and a **SOCKS5** listener on 1080 with
-    the same checks (`GIT_SSH_COMMAND="ssh -o ProxyCommand='nc -X 5 -x <proxy>:1080 %h %p'"`), so `git` over ssh, gRPC and SOCKS- or
-    CONNECT-aware clients reach the network (a Postgres or Redis client that knows no proxy does not: tunnel it with `socat`).
-  - In `allowlist` a host name matches the list exactly, or `*.example.com` matches any subdomain (**not** `example.com` itself); IP
-    literals are refused. In every mode the proxy resolves first, and **every resolved IP** (and every IP literal) must be outside
-    the SDK's closed address classes (`CLOSED_CIDRS` in `proxy.mjs`, a copy of plugin-sdk's `OPEN_PUBLIC_DENIED_CIDRS` that
-    `test/egress-proxy-classes.test.ts` keeps equal: private 10/8, 172.16/12, 192.168/16, loopback, link-local 169.254/16 and the
-    metadata addresses (169.254.169.254, `fd00:ec2::254`, the Azure WireServer `168.63.129.16`, `100.100.100.200`), CGNAT 100.64/10,
-    ULA fc00::/7, IPv6 outside 2000::/3, unspecified, multicast, broadcast, the NAT64 prefixes whatever they embed, reserved and
-    documentation addresses) and outside the deployment's `deniedCidrs` (which also judge the IPv4 address an IPv4-mapped, SIIT,
-    NAT64 or 6to4 address embeds), otherwise it refuses; this blocks DNS rebinding (such as `10.0.0.1.nip.io`); it then connects to
-    the address it checked, without resolving a second time, trying the other checked addresses when the first cannot be reached.
-  - **Fake-IP resolvers**: when the host's resolver answers a name with an address in `198.18.0.0/15` (a router or local proxy in
-    fake-IP mode, such as OpenClash), the proxy resolves the name again through DNS-over-HTTPS (RFC 8484, GET, wire format, A and
-    AAAA) at `https://1.1.1.1/dns-query`, `https://1.0.0.1/dns-query`, `https://8.8.8.8/dns-query` and `https://8.8.4.4/dns-query`
-    in order, TLS verified against the endpoint's IP certificate, within one 5 s deadline per name shared among the endpoints
-    (`FAKE_IP_DNS`, a copy of plugin-sdk's `SANDBOX_FAKE_IP_DNS`). Only that answer is judged and dialled; it is cached per proxy
-    for its TTL (at most 300 s, 256 names) when both queries succeeded. When encrypted DNS fails the name is refused with a reason
-    naming the fake-IP resolver; the fake address is never dialled. The egress proxy container needs outbound HTTPS to those
-    endpoints for this; only the IPv4 range is a signal.
-  - **Refusals carry their reason and are reported**: a refusal answers 403 with the reason as its status phrase, in the words
-    plugin-sdk's `sandboxProxyRefusalLayer` reads (`REFUSAL_REASONS` in `proxy.mjs`: `host is not on the allow list`, `address is
-    a private or reserved address`, `resolved to a private or reserved address`, `malformed host`, the fake-IP case), so a client
-    in the sandbox such as the browser daemon tells a closed address from a host off the list. Each command an operation runs gets
-    proxy variables with the credentials `capybara:<random tag>` (the proxy authenticates nobody), and the proxy records that
-    command's refusals under the tag (at most 64 per command, 256 commands); when the command fails (a non-zero exit, a timeout)
-    the provider takes them through the control socket (`node proxy.mjs control refusals`) and returns them in the exec result's
-    `network.blocked` with the SDK's layers (`address` for a closed address or a host no allowlist entry can name, which no grant
-    lifts; `device` for a host off the list, which the kernel can offer to allow). A command that succeeds, the SOCKS listener and
-    device services (no tag) report nothing; an instance whose proxy cannot answer reports nothing.
-  - **What is enforced is that address list, nothing more.** The proxy does not know the deployment's own public addresses (a
-    load balancer, the kernel's public URL, a corporate range reached over the internet) unless they are listed in `deniedCidrs`; in
-    `open-public` mode any other public address is reachable, including the host's own public IP when it has one. Cloud metadata
-    services at other addresses (for example a provider-specific public one) are reachable unless listed there too.
-  - **No host gateway, no IPv6**: the internal network is created with `com.docker.network.bridge.inhibit_ipv4: "true"` and
-    `EnableIPv6: false`, so the Docker host has no address on it and the sandbox cannot reach services the host listens on
-    (`0.0.0.0` included) directly, over TCP or UDP; the egress proxy is reached on the bridge itself. This needs **Docker Engine 25
-    or newer**: the first instance created checks `/version` and refuses an older engine with an English error. An instance whose
-    internal network was made by an earlier plugin version answers `gone` on resume (and `recreate` on `update`), so the kernel
-    recreates it, files kept, on a hardened network. `test/permission-scopes.test.ts` proves it against a service on the host
-    network (TCP and UDP to the internal network's first address, the host's address and the shared network's gateway).
-  - **The Docker host's own addresses**: when the Docker endpoint is local (a UNIX socket or a loopback address), the plugin adds
-    this machine's non-loopback interface addresses to the egress proxy's denied ranges, so a public address of the host is closed
-    in open-public mode too. With a **remote** Docker host (the usual socket-proxy container on another machine), the plugin cannot
-    know that host's addresses: list them in `deniedCidrs`.
-  - **DNS**: Docker's embedded resolver on an internal network does not resolve external names (it answers SERVFAIL), and direct
-    UDP to an outside resolver has no route, so DNS is no side channel out of the sandbox; names are resolved only by the egress
-    proxy. `test/permission-scopes.test.ts` probes it under the allowlist.
-  - **In-place list changes**: every proxy this version creates has a **control socket** at `/run/egress/control.sock` (a tmpfs
-    mounted only in the proxy, `uid=1000`, `mode=0700`; the socket itself `0600`), which only processes in the proxy container
-    reach: the sandbox reaches the proxy only on TCP 3128 / 1080 over the internal network, so it cannot change its own list. The
-    proxy keeps the list in force on the instance's config volume (`/config/allow.json`); at start that file wins over `MODE` /
-    `ALLOW_HOSTS`, and an unreadable or invalid file stops the proxy rather than falling back to the create-time list. The denied
-    ranges of the file join `DENIED_CIDRS` (they only ever add up until the next change). Every admitted connection is registered
-    from the moment its request names a host (before name resolution) until its client side closes; a change closes each entry
-    the new list does not cover (`*.example.com` judged by the same matching as admission), and an entry still resolving or
-    connecting re-checks the list in force before it is spliced. The sandbox container labels keep the create-time list; the
-    list in force is the proxy's (the permission operations read it through `control status`).
-    Every apply carries the kernel's fence token (the device's fencing generation as the calling
-    holder last committed it, core design `2026-11-23-device-update-fencing-design.md`): the proxy
-    stores the highest token with the list (`{ mode, hosts, deniedCidrs, digest, fence }`, one
-    file, one rename) and refuses a lower one inside its serialized apply, so the check and the
-    swap are one step and a replica that lost its lease unnoticed never lands an older list after a
-    newer holder's. Without a file the proxy starts with `FENCE` (the create-time token); a file
-    without a valid token stops the proxy like any unreadable file. A proxy
-    whose saved list cannot be read stops; `resume` then answers `gone` and the kernel recreates
-    the instance. The control is given only when the egress image carries the label
-    `dev.capybara.sandbox.egress-control=2` (the published image does): instances made with an
-    older own build of `egressProxyImage` get no control and recreate on every allowlist change. The
-    `deniedCidrs` setting reaches a running proxy only with a host list change (and never an
-    open-public proxy); otherwise it applies to proxies created afterwards.
+- **Every instance is proxied.** The sandbox joins only an `Internal` internal network on which there is only its egress proxy; the
+  proxy's other leg joins the shared network. A direct connection that bypasses the proxy does not work (no exit; Docker's embedded
+  DNS does not resolve external names there). The sandbox gets `HTTP_PROXY` / `HTTPS_PROXY`, `ALL_PROXY`, `GRPC_PROXY` (CONNECT on
+  any port) and `GIT_SSH_COMMAND` through the proxy's SOCKS5 listener; `NO_PROXY` is loopback, which is the instance's own and open:
+  a listener one command starts is reached from the next.
+- **The proxy starts closed** (an empty allowlist, no private host). Before each work call, `ensureService`, `create` and `resume`
+  the plugin applies the call's rules through the proxy's control socket (`node proxy.mjs control apply`, run through the Docker
+  exec API; the socket is on a tmpfs only the proxy container reaches). The public network replaces the one in force: **the most
+  recent rules received win**, for the whole instance. A narrower network closes every connection the new rules no longer cover
+  (HTTP forward, CONNECT, SOCKS, also those still resolving or connecting) before the call answers, so it applies at once to running
+  background commands and device services. Nothing but the records of the commands that ran is persisted: a proxy that restarts is
+  closed again until the next apply, never wider than the latest rules. `refuseOpenNetwork` makes every call carrying the open
+  public network fail with an error naming the setting.
+- **Private hosts** (declared: `privateHosts: true`). A private address (private, CGNAT, ULA: the SDK's `DEVICE_PRIVATE_CIDRS`, copied
+  as `PRIVATE_CIDRS` in `proxy.mjs`) is admitted only for a host the call lists (`host`, `host:port`, an IP literal), and only for
+  that command: each command's proxy variables carry the credentials `capybara:<tag>` (the proxy authenticates nobody), and the
+  proxy admits a private host for a request only when that tag's list names it. A request without credentials (a device service,
+  the SOCKS listener, so `git` over ssh) is held to the instance's private hosts, those of the latest `ensureService` rules. A
+  refused private host is reported in the exec result's `network.asks`, an admitted one that was reached in `network.privateAccess`
+  (deduplicated, at most 20 each, read from the proxy's `control report`; `backgroundStatus` carries them too).
+- **Never admitted, listed or not**: the metadata and link-local ranges (`DEVICE_METADATA_CIDRS`, copied as `METADATA_CIDRS`; the
+  metadata addresses inside CGNAT included), loopback of the proxy container, every other closed class (multicast, reserved,
+  NAT64...), the deployment's `deniedCidrs` and the Docker host's own addresses (a local endpoint). A refused metadata address is
+  never reported as an ask. `test/egress-proxy-classes.test.ts` keeps both copies equal to the SDK's and proves
+  `a listed private host is admitted, metadata never`.
+- **Public hosts**: in `allowlist` a name matches exactly or `*.example.com` matches any subdomain (not `example.com`); IP literals
+  are refused. The proxy resolves first and every resolved address must be public (or a listed private one); a name that resolves to
+  a closed address is refused (DNS rebinding such as `10.0.0.1.nip.io`), then it connects to an address it checked, never
+  resolving twice. A name the host's resolver answers with a fake IP (`198.18.0.0/15`) is resolved again through DNS-over-HTTPS
+  (`FAKE_IP_DNS`, a copy of the SDK's `SANDBOX_FAKE_IP_DNS`) and only that answer is judged; when it fails the name is refused.
+  A refusal answers 403 with its reason as the status phrase (`REFUSAL_REASONS`). A plain-HTTP request the proxy refuses reaches
+  `curl` as a 403 body (exit code 0 unless `-f`); an HTTPS request fails at CONNECT.
+- **No host gateway, no IPv6**: the internal network is made with `com.docker.network.bridge.inhibit_ipv4: "true"` and
+  `EnableIPv6: false` (Docker Engine 25 or newer, checked at the first create). An instance whose network predates it, or made before
+  `device-provider@2` (the `dev.capybara.sandbox.services` generation label), answers `gone` on resume and the kernel recreates it,
+  files kept.
+- **The Docker host's own addresses**: with a local endpoint the plugin adds this machine's non-loopback interface addresses to the
+  proxy's denied ranges. With a **remote** Docker host it cannot know them: list them in `deniedCidrs`.
 - `/dev/shm`, PidsLimit 1024, the read-only root file system, uid 1000, `CapDrop: ALL` and `no-new-privileges` are the same for every
   instance.
 
-**What the allowlist guards against and what it does not**: it blocks the address list above (private ranges, the metadata address, `deniedCidrs`), and also hosts outside the allowlist; but it **cannot stop data being sent to a host
-on the allowlist**: `git push` to github.com, publishing to npm / PyPI, and uploading to GitHub APIs other than the raw / release addresses
-are all within the allowlist. The proxy sees only the host name and destination IP, not the request content. Attachments in a conversation and data the agent has read can all leak this way.
-For orgs that handle sensitive data: in the org settings set `sandboxToolPolicy` to `ask` (execute, write and deliver need approval), and / or set the sandbox network
-`sandboxEgress` to `none`; at the deployment level you can also narrow `sandbox.limits.allowHosts`, or set this plugin's
-`refuseOpenNetwork` to `true`.
-
-**Device network**: at `create` (and `update`) the kernel passes the device's effective sandbox network to the plugin, which never
-reads org or device settings. The platform and org ceilings, the org default and the device's own choice (its owner or an org admin
-switch it between open and the allowlist; a device host list only narrows the org's) decide it; a new allowlist host needs a change
-of the device's list (a host cannot be granted per call, the egress proxy covers the whole instance); a host list change reaches a
-running instance in place at its next use (`update`), without a restart. `refuseOpenNetwork` lets a
-deployment refuse the open network outright (support then reports `openPublic: false`).
+**What the allowlist guards against and what it does not**: it cannot stop data being sent to a host on the allowlist (`git push`
+to github.com, publishing to npm / PyPI). The proxy sees only the host name and destination IP. For orgs that handle sensitive data,
+narrow the org's device network to an allowlist, set the sandbox tool policy to ask, or set `refuseOpenNetwork`.
 
 ## Device services and streams
 
@@ -379,7 +316,7 @@ Services are keyed by their id `<extension>.<name>` (the kernel namespaces every
   directory, then forks `node <stateDir>/<entry> <args>` (`/usr/local/bin/node`) into its own session with the state directory as
   its working directory, and answers once the service listens on its socket (or reports its exit with the tail of its log). The
   process outlives the exec that started it (Docker reparents it to the container's init) and is not one of the exec commands:
-  `killAll` / `killTagged` leave it alone. Nothing restarts a service that exited: the kernel's next ensure does, reviewed again.
+  a `kill` of command tags leaves it alone. Nothing restarts a service that exited: the kernel's next ensure does, reviewed again.
 - **State directory**: `/var/lib/capybara/svc/<id>` on the device's own volume `<name>-services` (the pre-isolation
   `<name>-svc`, the sandbox user's, is removed at the next `create` and with the file system), created and removed with the
   workspace volume (so a files reset or device deletion removes it; a `<name>-svc` volume left from a lost file system of the
@@ -432,111 +369,30 @@ Services are keyed by their id `<extension>.<name>` (the kernel namespaces every
   keepalive would have to pass through the service protocol), so a connection held open by a hung, still-living replica keeps
   its relay until `stopService` or a suspension.
 
-## Permission profiles (operation contract)
+## Tagged commands
 
-The provider implements the optional operation half of `device-provider@1` (core spec
-`2026-11-16-permission-operation-contract.md`): `permissionSupport`, `operation`, `browse`,
-`prepare`, `revokeOperation` and `background`. Every call carries an immutable scope the kernel
-resolved; the provider copies and freezes it (`parseSandboxOperationScope`) and decides nothing
-itself.
+Every command carries a tag (`SANDBOX_TAG_RE`, one per command, never reused on a device). `exec` runs it as `docker exec` as the
+sandbox user (uid 1000) in the exec wrapper (`setsid`, the in-sandbox `timeout` a few seconds after `timeoutMs`, a control path
+`/tmp/.capybara-exec-<tag>-<uuid>`), with `cwd` and `env`, under the command's own proxy credentials. There is no staged runtime, no
+root agent and no operation record: the instance is the sandbox.
 
-**The instance is the sandbox** (core `2026-11-19-approval-only-profiles-design.md`, decision 1):
-the container, with its unchanged hardening (`CapDrop: ALL`, `no-new-privileges`, read-only root,
-uid 1000, Docker's default seccomp), is the boundary; its whole filesystem is every operation's
-scope and its egress proxy is the sandbox network. All three profiles are offered and differ only
-in who approves sensitive commands; nothing about the instance changes per profile. There are no
-directory crossings, no running outside the sandbox and no per-call host grants.
-
-- **Support report** (version 2): `permissionSupport` answers `{ version: 2, boundary:
-  "instance", restricted: null, network: { openPublic, allowlist: true, perOperationHosts: false },
-  outsideSandbox: false, background: true }`, with `openPublic: false` where `refuseOpenNetwork` is
-  set. It checks the staged runtime (owner, mode, digest) in the running instance (it never starts
-  or resumes one); an image without the runtime, or with different bytes, offers nothing
-  (`background: false`, both network kinds false) and names the reason in `unavailableReason`.
-- **Runtime** (`image/runtime`, staged root-owned at `/opt/capybara-runtime`, `0755` / `0644`; the
-  image build runs `sha256sum -c SHA256SUMS`): the SDK's `SANDBOX_RUNTIME_SOURCE` v2 files
-  `native-files.py` and `linux-sandbox.py`, byte for byte, plus this provider's consumer
-  `capybara-operation.py` (admission records, the native helper on `/`, background supervision).
-  The digests live in `src/runtime-source.ts`; `test/permission-scopes.test.ts` fails when the
-  staged bytes, the SDK bundle or `SHA256SUMS` drift. After an SDK upgrade, copy the bundle files
-  into `image/runtime`, update `OPERATION_AGENT_SHA256` and regenerate `SHA256SUMS`
-  (`runtimeChecksums()`); the agent re-checks the SDK digests and root ownership before native work
-  and background starts. The launcher is staged with its bundle but never run: the agent carries no
-  restricted launch path (`exec`, `native` and `probe` are unknown commands, and `direct` refuses a
-  writable or restricted scoped request with `UNAVAILABLE`).
-- **Whole-instance operations**: the kernel's scope on an instance-boundary device is
-  `filesystem: scoped` with `/` (and the working root) readable and writable; it runs the ordinary
-  exec wrapper and environment after the agent's admission check, and native calls use the helper
-  on `/`, under every profile. A refusal by that check is accepted only with the per-call nonce the
-  agent removes from its environment before exec, so a command cannot report itself as "not
-  executed". The egress proxy applies to the whole container, so an operation must allow at least
-  what the instance applies (its container labels): an open-public operation runs on any instance,
-  an allowlist one only where the instance's hosts are all in its list (or the instance has no
-  network), a `none` one only on an instance without network. A narrower operation is refused with
-  `SandboxScopeDeniedError` before any effect, never silently widened.
-- **Refused before any effect** (`SandboxPermissionUnsupportedError`, never widened): the escalated
-  pair (`filesystem: device` with the `environment` network: an instance has no outside) and any
-  filesystem grant narrower than the whole instance (it would need restricted filters).
-- **Records** live in `/skills/.capybara-ops` on the device's persistent skills volume, written only
-  by root through the root-only writable mount (`/opt/capybara/skills`, `0711` directories, `0600`
-  records): the sandbox user cannot create, list or change them, and they survive instance restarts.
-  Admission: before any effect, a root step records `(instance generation, operation ID)` with the
-  method and input digest. A retry of a consumed foreground operation with the same input is
-  `SandboxOperationOutcomeUnknownError` (also after an instance restart), another method or input
-  under the same ID `SandboxScopeValidationError`; a passed `admitBeforeMs` admits nothing. `revokeOperation` writes a
-  root-owned tombstone the agent checks right before launching, ends the running foreground and
-  background work, then rewrites the tombstone; if the instance restarted meanwhile (a new
-  generation, for example the kill's restart fallback) it reports an error so the kernel retries.
-- **Background**: per execution a detached **root** recorder owns the record, the output spool and
-  the stop claim; the sandbox-user supervisor reaches it only through a root-owned UNIX socket whose
-  random name it receives on stdin. The recorder accepts frames only on the one connection whose
-  `SO_PEERCRED` pid is the supervisor that identified itself (pid, start time and argv checked) and
-  whose identity frame carries a second random token and the digest of the request it runs; root
-  recorded the digest of the canonical start request the provider admitted (command, scope, cwd,
-  env, limits, output path), and only a match binds the record. The token protects against
-  discovery of the channel through `/proc/net/unix`, which lists the socket name; it is not
-  unreadable: during `bg-start`'s interpreter start-up, before it turns undumpable, a process of
-  the same uid can read the request (token included) from its stdin through `/proc`. With it, the
-  real agent binds only a supervisor running exactly the granted request. A start the agent
-  refuses (its own supervisor was never accepted, so whatever is bound is not the provider's) is
-  aborted: the provider writes the root cancellation marker, stops whatever the record names by its
-  recorded identity and marks the reference aborted, so `status` reports it `lost` and no output is
-  served under it. The same happens when the `bg-start` exec does not exit 0 with exactly one
-  result frame (it was killed, stopped and ended on the provider's signal, failed, or its stdout
-  holds anything else): the genuine agent exits 0 only after its own supervisor was accepted. A
-  start whose exec exited 0 but whose reply was lost stays running, and the same-ID retry returns
-  its reference (one launch), unless the recorder marked it contested: a second supervisor
-  presented the token and the admitted digest after the bind, so one of them is not genuine; then
-  the start, or the retry, aborts it the same way. The supervisor blocks cancellation, reports its
-  pid and start time before `start` acknowledges, re-checks the tombstone after that and before
-  launching, installs its handlers, then launches (children additionally run under
-  `timeout -s KILL`). It keeps the starting grant, appends merged output to the spool (for `tail`
-  and `readOutput`, at most 65,536 bytes per read) and to `outputPath` (opened inside the scope
-  through the pinned roots). A retried `start` returns the same reference without launching again.
-  `status` / `tail` / `readOutput` / `stop` never start a stopped instance (its work is `lost`);
-  `stop` signals exactly the recorded supervisor (pidfd and start time) and claims its outcome once
-  (`stopped` or `already-exited`). A stop that finds an execution still `starting` (no supervisor
-  reported) claims `lost` and writes a root cancellation marker, so a late supervisor never launches.
-  Residual trust (M5, closed only by a separate uid or ptrace-scoped operations, Task 14): the work
-  of every conversation shares the device uid, so it can signal (stop, freeze) the sandbox user's
-  processes, including supervisors, and intercept a `bg-start`'s request during its start-up. A
-  process of that uid can run its own code under the agent's exact argv (it can rewrite its own argv
-  in place, no ptrace needed) and bind the record with the stolen token and a matching digest. When
-  it kills or stops the genuine `bg-start`, or the real supervisor is refused, the start is aborted
-  and the reference reports `lost`. Two cases stay open: a worker crash after such a bind followed by
-  the kernel's same-ID retry (the provider never saw the exec end, and the retry returns the
-  reference, which then reports the forged process and its output as the task), and a forger that
-  ptraces the genuine `bg-start` during start-up (it controls the genuine process, so it can make it
-  exit 0). It cannot change the records.
-- **Spool storage (operational change)**: retained background output now lives on the device's
-  persistent skills volume (not the instance's tmpfs `/tmp`) until `retainUntilMs` plus one hour.
-  Each execution's spool is capped at 64 MiB (later output still reaches `outputPath`; the record
-  notes `outputTruncated`). Expired records and spools, and records of a previous instance
-  generation past their retention, are pruned at every instance start (create, resume, restart
-  fallback) and on each operation; plan disk space for the skills volume accordingly.
-- **Preparation**: skills only under `/skills`, written by root through the writable skills mount
-  on pinned descriptors (files `0644`); attachments only under `/workspace/attachments/<conversation>`,
-  as the sandbox user. **Browsing**: `stat` / `list` / `scan` on pinned read roots only.
+- **Records.** The egress proxy writes a file per tag on the instance's config volume the first time it applies a call's rules for it.
+  That is the record that the tag ran: it lives as long as the instance, across suspend and resume. A tag the proxy has no record of
+  is `unknown` on a running instance. `startBackground` of a tag already recorded answers the first start's time and starts nothing.
+- **`startBackground`** applies the rules, then runs a small supervisor (`BACKGROUND_SCRIPT` in `src/operations.ts`, inline python3
+  standard library, as the sandbox user) that double-forks, outlives the exec's connection and runs the wrapper. It spools the
+  command's output as stream-tagged frames in `/tmp/.capybara-bg/<tag>.spool`, keeping at most `maxOutputBytes`, and writes the exit
+  code last (`<tag>.exit`). The newest 64 finished spools are kept.
+- **`backgroundStatus`** is `running` while the wrapper or the supervisor lives (found in `/proc`), `exited` with the code once the
+  exit record exists (null when a signal ended it), `exited` without a code for a tag whose spool went with a restarted container,
+  and `unknown` for a tag the proxy never recorded. `backgroundTail` reads a window of the spool by combined byte offset, split by
+  stream and never splitting a UTF-8 character. A stopped container runs nothing: both answer `exited` / empty without starting it;
+  a missing one throws `SandboxGoneError`.
+- **`kill({ tags })`** matches whole tags (`ab` never touches `ab-cd`), kills each command's process tree and answers the tags that
+  were running. When the kill script cannot start (the process limit), the container restarts, which ends every command in it.
+- **Limits.** The spool and the exit records are on `/tmp` (tmpfs), so the output and exit code of a command end with its
+  container (a suspend); the record that it ran survives. A write root other than the whole instance, `outsideSandbox` and an
+  `owner` approval are refused with `SandboxScopeDeniedError`: this device confines no directory and runs nothing outside.
 
 ## Test-only options
 
@@ -554,12 +410,19 @@ The second parameter of `createDockerSandbox(config, testOptions)` can be passed
 
 ## Tests
 
-`test/egress-proxy.test.ts`, `test/egress-proxy-modes.test.ts` (including `168.63.129.16` and `deniedCidrs` / `DENIED_CIDRS`),
-`test/manifest.test.ts` (including `refuseOpenNetwork` on resume and auto-start against a stub Docker API) and `test/network.test.ts`
-(what each network builds, and when `update` may keep the container) do not need Docker; `test/device-docker.test.ts` and `test/concurrent.test.ts` need Docker (the whole group is skipped without it),
-builds the test images once (tagged by the content of their build context, shared by the test files and kept for later runs; remove old `capybara-sandbox*:test-*` tags with `docker rmi`), starts the socket proxy, and cleans up by label at the end; the runsc cases run only when the daemon has runsc registered.
-`test/permission-scopes.test.ts` runs `runSandboxPermissionConformance` (from `@capybara-hq/testing`) against the actual provider, image and socket proxy, plus the provider's own cases: support v2, the escalated pair and narrower grants refused, every profile on the whole instance, the egress proxy as every operation's network (allowlist and open-public with the closed classes), admission, revocation, background, preparation, browsing and fail-closed images; it logs the kernel, Docker version and image it ran on. `test/instance-boundary.test.ts` (no Docker) checks the support report and the scope rules against a fake transport, and `test/egress-proxy-classes.test.ts` (no Docker) the closed classes against the SDK and the fake-IP DNS-over-HTTPS path (a local HTTPS endpoint with an IP certificate in `test/fixtures`).
-Through a real kernel: `test/sandbox-tools.smoke.test.ts` (the kernel's sandbox tools in one process) and `test/sandbox-artifacts.dual.test.ts` (the M5 segment 2 flow across two replicas: attachments, delivery, takeover after a killed replica, idle suspend and resume). The socket proxy starts from `test/sandbox-proxy/haproxy.cfg`, an exact copy of capybara-hq/core's [`docker/sandbox-proxy/haproxy.cfg`](https://github.com/capybara-hq/core/tree/main/docker/sandbox-proxy/haproxy.cfg). Nothing in this repository compares them; core's `check:bootstrap --network` (rule `bootstrap-haproxy`) will check the copy against the commit core pins.
+`test/egress-proxy*.test.ts` (the closed, private and metadata classes against the SDK, the proxy's modes, `a listed private host is
+admitted, metadata never`, the control socket, the per-command private hosts and the tag records), `test/manifest.test.ts`
+(including refusals and earlier instances against a stub Docker API) and `test/network.test.ts` need no Docker. `test/device-docker.test.ts`,
+`test/concurrent.test.ts`, `test/list-scan.test.ts` and `test/permission-scopes.test.ts` need Docker (skipped without it): they build the test
+images once (tagged by the content of their build context, shared by the files and kept for later runs; remove old
+`capybara-sandbox*:test-*` tags with `docker rmi`), start the socket proxy and clean up by label at the end; the runsc cases run only
+when the daemon has runsc registered. `test/permission-scopes.test.ts` runs `runDeviceProviderConformance` (from
+`@capybara-hq/testing`) against the actual provider, image and socket proxy, with a private echo container on the Docker bridge as the
+private host, plus the provider's own cases: hardening, background commands (status, tail, kill, a repeated start), whole-tag kills,
+the records across a suspend, per-command private hosts, a narrowing applied to a running command, loopback, and gone instances.
+Through a real kernel: `test/sandbox-tools.smoke.test.ts` and `test/sandbox-artifacts.dual.test.ts`. The socket proxy starts from
+`test/sandbox-proxy/haproxy.cfg`, an exact copy of capybara-hq/core's
+[`docker/sandbox-proxy/haproxy.cfg`](https://github.com/capybara-hq/core/tree/main/docker/sandbox-proxy/haproxy.cfg).
 
 ## Icon
 
