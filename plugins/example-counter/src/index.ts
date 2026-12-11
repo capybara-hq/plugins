@@ -91,7 +91,7 @@ export function countObservations(
  */
 export default defineExtension({
   name: "example-counter",
-  version: "0.1.0-rc.6",
+  version: "0.1.0-rc.7",
   sdk: "^0.1.0-rc.117",
   provides: [
     {

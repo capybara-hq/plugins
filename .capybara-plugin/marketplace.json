@@ -695,7 +695,7 @@
     },
     {
       "name": "file-preview",
-      "version": "0.1.0-rc.8",
+      "version": "0.1.0-rc.9",
       "summary": {
         "en": "Preview code, documents, spreadsheets, PDFs, SVGs, and archives inline in conversations.",
         "zh": "在对话中直接预览代码、文档、表格、PDF、SVG 和压缩包。"
@@ -742,8 +742,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-file-preview",
-          "version": "0.1.0-rc.8",
-          "integrity": "sha512-QJTD3UkG1lTXetupixxhEbi7enSNI3anGosMGZLYTgZOC++rUeTfbfbydgDAExNsvGHjY/ux+lecvGolJ3CaMg=="
+          "version": "0.1.0-rc.9",
+          "integrity": "sha512-CLFAaPSguFbdht8+uac03BKz7zBSMAO4mOjlGv+p+QWFZOkYOs43bJUMTo+lGYRFedMRHuWtTkrvRBdsgOr43Q=="
         }
       }
     },
@@ -1045,7 +1045,7 @@
     },
     {
       "name": "browser",
-      "version": "0.1.0-rc.30",
+      "version": "0.1.0-rc.31",
       "summary": {
         "en": "Let agents use a real browser on the device, with live viewing and manual takeover.",
         "zh": "让智能体在设备中操作真实浏览器，支持实时查看与人工接管。"
@@ -1163,8 +1163,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-browser",
-          "version": "0.1.0-rc.30",
-          "integrity": "sha512-EcbooH8cJgEDfcQ7/WOtsUcTmp6C7ocjbHWiJ6XjrQZTYljCgFv5pvzA26zIRwirrGo1I9QIdMgcup/eN1rEqA=="
+          "version": "0.1.0-rc.31",
+          "integrity": "sha512-80Tx6CHFcA9bGqspMyTdax3Z4E7dqVDQVViJQf6OGi68KUtCex/cYlqAszr5t8PgIdkNwbVRnUmN6EG+X5wn6g=="
         }
       }
     },
