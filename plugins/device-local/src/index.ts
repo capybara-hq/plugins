@@ -26,11 +26,7 @@ export {
 } from "./frames.js";
 export { createDialInHandler, decideHello, type HelloRefusal } from "./hello.js";
 export { pgRows } from "./pg-rows.js";
-export {
-  PROJECT_REFUSAL_TEXT,
-  type ProjectRefusal,
-  projectRefusalError,
-} from "./project-refusal.js";
+export { PROJECT_REFUSAL_TEXT, projectRefusalError } from "./project-refusal.js";
 export {
   createDeviceLocalProvider,
   type DeviceLocalLifecycle,

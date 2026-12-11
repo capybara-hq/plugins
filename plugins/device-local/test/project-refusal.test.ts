@@ -2,7 +2,6 @@ import {
   isProjectPathRefusedError,
   isSandboxScopeDeniedError,
   ProjectPathRefusedError,
-  ToolError,
 } from "@capybara-hq/plugin-sdk";
 import { parseDeviceFrame } from "@capybara-hq/plugin-sdk/device-protocol";
 import { describe, expect, it } from "vitest";
@@ -48,14 +47,12 @@ describe("project refusals", () => {
     expect(isProjectPathRefusedError(denied)).toBe(false);
   });
 
-  it("the protocol 6 outside-reach code is no refusal: an invalid answer", () => {
-    expect(projectRefusalError("outside-reach")).toBeUndefined();
-    const e = failureOf(
-      failure({ kind: "project_refused", message: "outside", refusal: "outside-reach" }),
-      "list",
-    );
-    expect(isProjectPathRefusedError(e)).toBe(false);
-    expect(e).toBeInstanceOf(ToolError);
-    expect(e.message).toMatch(/invalid answer to list/);
+  it("the protocol 6 outside-reach code is no protocol 7 refusal", () => {
+    expect(() =>
+      parseDeviceFrame(
+        { ok: false, error: { kind: "project_refused", message: "x", refusal: "outside-reach" } },
+        "res",
+      ),
+    ).toThrow();
   });
 });

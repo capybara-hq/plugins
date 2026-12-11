@@ -175,6 +175,7 @@ export const SUPPORT: SandboxPermissionSupport = {
 
 /** The owner's consent as a machine reports it in its hello (overrides replace top-level fields). */
 export const consentOf = (over: Partial<MachineConsent> = {}): MachineConsent => ({
+  epoch: "epoch-1",
   revision: 1,
   outsideSandbox: "on",
   hostServices: "off",

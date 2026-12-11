@@ -207,6 +207,7 @@ export function parseServiceEventFrame(frame: unknown): ServiceEventFrame {
 
 /** Whether two consents are the same report (revision, answers and approved services). */
 const sameConsent = (a: MachineConsent, b: MachineConsent): boolean =>
+  a.epoch === b.epoch &&
   a.revision === b.revision &&
   a.outsideSandbox === b.outsideSandbox &&
   a.hostServices === b.hostServices &&
@@ -356,10 +357,10 @@ export function createDialInHandler(
 
     /**
      * A `consent` event: the owner changed the consent on the machine while connected. It is
-     * stored when its revision is higher than the stored one (the machine raises it with every
-     * change), and the kernel is told (`ctx.devices.reportChanged`): the consent is part of the
-     * report revision. A lower revision, or the same one with other answers, is no newer consent
-     * and is dropped. An invalid body is logged and dropped (the kernel keeps the connection; the
+     * stored when it comes from another consent file (`epoch`) or its revision is higher than the
+     * stored one (the machine raises it with every change), and the kernel is told
+     * (`ctx.devices.reportChanged`): the consent is part of the report revision. A lower revision
+     * of the same file, or the same one with other answers, is no newer consent and is dropped. An invalid body is logged and dropped (the kernel keeps the connection; the
      * machine's own enforcement stands), and so is a frame of any connection other than the one
      * whose hello was recorded last.
      */
@@ -375,8 +376,13 @@ export function createDialInHandler(
       }
       await change(deviceId, (s) => {
         if (!s.connection || !isRecorded(s.connection, conn)) return { result: undefined };
-        if (event.consent.revision <= s.connection.consent.revision) {
-          if (!sameConsent(event.consent, s.connection.consent))
+        const stored = s.connection.consent;
+        // newer: another consent file (its epoch: the machine's counting restarted), or a higher
+        // revision of the same one
+        const newer =
+          event.consent.epoch !== stored.epoch || event.consent.revision > stored.revision;
+        if (!newer) {
+          if (!sameConsent(event.consent, stored))
             ctx.log.warn("dropped a machine's consent that is no newer than the recorded one", {
               deviceId,
               revision: event.consent.revision,
