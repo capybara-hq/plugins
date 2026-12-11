@@ -30,7 +30,7 @@ import {
 
 const DEVICE = "dev-1";
 const HANDLE: LocalDeviceHandle = { id: DEVICE, roots: ROOTS, limits: LIMITS, generation: "1" };
-const DEVICE_DIR = "/home/me/capybara-device/dev-1";
+const DEVICE_DIR = "/home/me/.capybara/devices/dev-1";
 const STATE_DIR = `${DEVICE_DIR}/services/tx.echo`;
 
 type Body = Record<string, unknown>;
@@ -266,7 +266,7 @@ describe("device-local services", () => {
   });
 
   it("keeps the machine's code directory and the running files' digest in the status", async () => {
-    const codeDir = "/home/me/capybara-device/dev-1/services/echo/code";
+    const codeDir = "/home/me/.capybara/devices/dev-1/services/echo/code";
     const { provider } = setup({ codeDir });
     const status = await provider.ensureService?.(HANDLE, SPEC, signal());
     expect(status).toEqual({

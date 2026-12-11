@@ -36,8 +36,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
  * flow into a device of `device-local`, connects and runs a `Bash` call of a conversation. Then the
  * cases only a real program can show: a restart keeps the binding (same runtime) or is re-probed
  * and rebound (changed runtime); another machine signing in replaces the first; deleting the
- * device ends the program. Every program runs under a temporary HOME and XDG_CONFIG_HOME (never the
- * real `~/.config/capybara-device`). Runs only with `CAPYBARA_TEST_DEVICE_LOCAL_E2E` set (Docker for
+ * device ends the program. Every program runs under a temporary HOME (never the real
+ * `~/.capybara/device`). Runs only with `CAPYBARA_TEST_DEVICE_LOCAL_E2E` set (Docker for
  * the test containers; the program's own sandbox of the host OS).
  */
 
@@ -92,15 +92,15 @@ class Machine {
     return m;
   }
 
-  get configDir(): string {
-    return join(this.home, ".config");
+  /** The program's state directory under the temporary home. */
+  get stateDir(): string {
+    return join(this.home, ".capybara", "device");
   }
 
   private env(): NodeJS.ProcessEnv {
     return {
       PATH: process.env.PATH ?? "/usr/bin:/bin",
       HOME: this.home,
-      XDG_CONFIG_HOME: this.configDir,
       LANG: "en_US.UTF-8",
     };
   }
@@ -213,7 +213,7 @@ class Machine {
         else if (pattern.test(e.name)) found.push(p);
       }
     };
-    await walk(join(this.configDir, "capybara-device"));
+    await walk(this.stateDir);
     return found;
   }
 
