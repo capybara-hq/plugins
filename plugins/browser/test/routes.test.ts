@@ -428,7 +428,13 @@ describe("manifest", () => {
       ["POST", "/ui/loopback-ports"],
       ["POST", "/ui/loopback-ports/revoke"],
     ])
-      expect(ext.permissions?.http).toContainEqual({ method, path, access: "embed" });
+      expect(ext.permissions?.http).toContainEqual({
+        method,
+        path,
+        access: "embed",
+        // the browser panel is the only page that calls them (3.2c)
+        surfaces: ["browser"],
+      });
     // the web's /plugin-ui proxy passes only GET and POST
     for (const r of ext.permissions?.http ?? []) expect(["GET", "POST"]).toContain(r.method);
   });

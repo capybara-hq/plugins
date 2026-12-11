@@ -117,7 +117,7 @@ const sleep = (ms: number, signal: AbortSignal) =>
 export default defineExtension({
   name: "example-board",
   version: "0.1.0-rc.5",
-  sdk: "^0.1.0-rc.102",
+  sdk: "^0.1.0-rc.117",
   provides: [],
   migrations: {
     path: "../migrations",
@@ -183,6 +183,7 @@ export default defineExtension({
         method: "GET",
         path: "/ui/cards",
         access: "embed",
+        surfaces: ["board", "board-conv"],
         purpose: {
           zh: "让持有嵌入令牌的看板读取令牌所对应的组织或对话卡片。",
           en: "Lets a board with an embed token read the organization or conversation cards in that token's scope.",
@@ -192,6 +193,7 @@ export default defineExtension({
         method: "POST",
         path: "/ui/cards",
         access: "embed",
+        surfaces: ["board", "board-conv"],
         purpose: {
           zh: "让看板成员在嵌入令牌对应的组织或对话中添加卡片。",
           en: "Lets board users add a card in the organization or conversation identified by their embed token.",
@@ -201,6 +203,7 @@ export default defineExtension({
         method: "POST",
         path: "/ui/cards/:id",
         access: "embed",
+        surfaces: ["board", "board-conv"],
         purpose: {
           zh: "让看板成员移动嵌入令牌范围内的卡片并保存新的状态。",
           en: "Lets board users move a card within their embed token's scope and saves its new status.",
@@ -210,6 +213,7 @@ export default defineExtension({
         method: "GET",
         path: "/ui/events",
         access: "embed",
+        surfaces: ["board", "board-conv"],
         response: "stream",
         purpose: {
           zh: "将令牌范围内的卡片变更实时发送到打开的看板。",
@@ -253,142 +257,152 @@ export default defineExtension({
       });
     ctx.http.registerRouter({ "GET /ui/board": html });
     ctx.http.registerRouter({ "GET /ui/board-conv": html });
-    ctx.http.registerRouter({ "GET /ui/board.js": async () =>
+    ctx.http.registerRouter({
+      "GET /ui/board.js": async () =>
         new Response(BOARD_JS, {
           headers: {
             "content-type": "text/javascript; charset=utf-8",
             "cache-control": "no-cache",
           },
-        }) });
+        }),
+    });
 
     // ---- Data: the kernel has verified the embed token; a platform-scope token (no org) is 403 ----
-    ctx.http.registerRouter({ "GET /ui/cards": async (_req, caller) => {
-      const who = orgCaller(caller);
-      if (!who) return forbidden();
-      return json(200, { cards: await listCards(ctx.db, who) });
-    } });
+    ctx.http.registerRouter({
+      "GET /ui/cards": async (_req, caller) => {
+        const who = orgCaller(caller);
+        if (!who) return forbidden();
+        return json(200, { cards: await listCards(ctx.db, who) });
+      },
+    });
 
-    ctx.http.registerRouter({ "POST /ui/cards": async (req, caller) => {
-      const who = orgCaller(caller);
-      if (!who) return forbidden();
-      const input = await body(req, CreateBody);
-      if (!input) return error(400, "validation_failed", "title must be 1-200 characters");
-      const row = await ctx.db
-        .insertInto("cards")
-        .values({
-          org_id: who.orgId,
-          conversation_id: who.conversationId ?? null,
-          title: input.title,
-        })
-        .returning(["id", "title", "status", "conversation_id"])
-        .executeTakeFirstOrThrow();
-      const card = toCard(row);
-      await publish(who.orgId, {
-        cardId: card.id,
-        status: card.status,
-        conversationId: card.conversationId,
-      });
-      return json(201, { card });
-    } });
+    ctx.http.registerRouter({
+      "POST /ui/cards": async (req, caller) => {
+        const who = orgCaller(caller);
+        if (!who) return forbidden();
+        const input = await body(req, CreateBody);
+        if (!input) return error(400, "validation_failed", "title must be 1-200 characters");
+        const row = await ctx.db
+          .insertInto("cards")
+          .values({
+            org_id: who.orgId,
+            conversation_id: who.conversationId ?? null,
+            title: input.title,
+          })
+          .returning(["id", "title", "status", "conversation_id"])
+          .executeTakeFirstOrThrow();
+        const card = toCard(row);
+        await publish(who.orgId, {
+          cardId: card.id,
+          status: card.status,
+          conversationId: card.conversationId,
+        });
+        return json(201, { card });
+      },
+    });
 
-    ctx.http.registerRouter({ "POST /ui/cards/:id": async (req, caller) => {
-      const who = orgCaller(caller);
-      if (!who) return forbidden();
-      const id = decodeURIComponent(new URL(req.url).pathname.split("/").pop() ?? "");
-      if (!UUID_RE.test(id)) return error(404, "not_found", "Card not found");
-      const input = await body(req, MoveBody);
-      if (!input) return error(400, "validation_failed", "status must be todo, doing or done");
-      const row = await scoped(
-        ctx.db
-          .updateTable("cards")
-          .set({ status: input.status, updated_at: new Date() })
-          .where("id", "=", id),
-        who,
-      )
-        .returning(["id", "title", "status", "conversation_id"])
-        .executeTakeFirst();
-      if (!row) return error(404, "not_found", "Card not found");
-      const card = toCard(row);
-      await publish(who.orgId, {
-        cardId: card.id,
-        status: card.status,
-        conversationId: card.conversationId,
-      });
-      return json(200, { card });
-    } });
+    ctx.http.registerRouter({
+      "POST /ui/cards/:id": async (req, caller) => {
+        const who = orgCaller(caller);
+        if (!who) return forbidden();
+        const id = decodeURIComponent(new URL(req.url).pathname.split("/").pop() ?? "");
+        if (!UUID_RE.test(id)) return error(404, "not_found", "Card not found");
+        const input = await body(req, MoveBody);
+        if (!input) return error(400, "validation_failed", "status must be todo, doing or done");
+        const row = await scoped(
+          ctx.db
+            .updateTable("cards")
+            .set({ status: input.status, updated_at: new Date() })
+            .where("id", "=", id),
+          who,
+        )
+          .returning(["id", "title", "status", "conversation_id"])
+          .executeTakeFirst();
+        if (!row) return error(404, "not_found", "Card not found");
+        const card = toCard(row);
+        await publish(who.orgId, {
+          cardId: card.id,
+          status: card.status,
+          conversationId: card.conversationId,
+        });
+        return json(200, { card });
+      },
+    });
 
     // ---- 实时刷新：SSE，按请求订阅 bus ----
-    ctx.http.registerRouter({ "GET /ui/events": async (req, caller) => {
-      const who = orgCaller(caller);
-      if (!who) return forbidden();
-      // End when the client disconnects or the token expires (caller.exp): the page reconnects with
-      // the renewed token, so access expires with the token
-      const done = AbortSignal.any([
-        req.signal,
-        AbortSignal.timeout(Math.max(1, who.exp * 1000 - Date.now())),
-      ]);
-      const enc = new TextEncoder();
-      let closed = false;
-      let unsubscribe: (() => Promise<void>) | undefined;
-      const stop = () => {
-        if (closed) return;
-        closed = true;
-        const u = unsubscribe;
-        unsubscribe = undefined;
-        if (u) void u().catch(() => {});
-      };
-      const stream = new ReadableStream<Uint8Array>({
-        async start(controller) {
-          const send = (s: string) => {
-            if (!closed) controller.enqueue(enc.encode(s));
-          };
-          const finish = () => {
-            if (closed) return;
+    ctx.http.registerRouter({
+      "GET /ui/events": async (req, caller) => {
+        const who = orgCaller(caller);
+        if (!who) return forbidden();
+        // End when the client disconnects or the token expires (caller.exp): the page reconnects with
+        // the renewed token, so access expires with the token
+        const done = AbortSignal.any([
+          req.signal,
+          AbortSignal.timeout(Math.max(1, who.exp * 1000 - Date.now())),
+        ]);
+        const enc = new TextEncoder();
+        let closed = false;
+        let unsubscribe: (() => Promise<void>) | undefined;
+        const stop = () => {
+          if (closed) return;
+          closed = true;
+          const u = unsubscribe;
+          unsubscribe = undefined;
+          if (u) void u().catch(() => {});
+        };
+        const stream = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            const send = (s: string) => {
+              if (!closed) controller.enqueue(enc.encode(s));
+            };
+            const finish = () => {
+              if (closed) return;
+              stop();
+              try {
+                controller.close();
+              } catch {
+                // 已被取消
+              }
+            };
+            const u = await ctx.bus.subscribe(cardsTopic(who.orgId), (m) => {
+              const change = parseChange(m);
+              if (!change) return;
+              // 与列表同一可见范围：组织页面只收不属于对话的卡片，对话标签只收本对话的
+              if (change.conversationId !== (who.conversationId ?? null)) return;
+              send(
+                `event: cards\ndata: ${JSON.stringify({ cardId: change.cardId, status: change.status })}\n\n`,
+              );
+            });
+            if (closed) {
+              void u().catch(() => {});
+              return;
+            }
+            unsubscribe = u;
+            if (done.aborted) {
+              finish();
+              return;
+            }
+            done.addEventListener("abort", finish, { once: true });
+            send("event: ready\ndata: {}\n\n");
+            void (async () => {
+              while (!closed) {
+                await sleep(HEARTBEAT_MS, done);
+                send(": ping\n\n");
+              }
+            })();
+          },
+          cancel() {
             stop();
-            try {
-              controller.close();
-            } catch {
-              // 已被取消
-            }
-          };
-          const u = await ctx.bus.subscribe(cardsTopic(who.orgId), (m) => {
-            const change = parseChange(m);
-            if (!change) return;
-            // 与列表同一可见范围：组织页面只收不属于对话的卡片，对话标签只收本对话的
-            if (change.conversationId !== (who.conversationId ?? null)) return;
-            send(
-              `event: cards\ndata: ${JSON.stringify({ cardId: change.cardId, status: change.status })}\n\n`,
-            );
-          });
-          if (closed) {
-            void u().catch(() => {});
-            return;
-          }
-          unsubscribe = u;
-          if (done.aborted) {
-            finish();
-            return;
-          }
-          done.addEventListener("abort", finish, { once: true });
-          send("event: ready\ndata: {}\n\n");
-          void (async () => {
-            while (!closed) {
-              await sleep(HEARTBEAT_MS, done);
-              send(": ping\n\n");
-            }
-          })();
-        },
-        cancel() {
-          stop();
-        },
-      });
-      return new Response(stream, {
-        headers: {
-          "content-type": "text/event-stream; charset=utf-8",
-          "cache-control": "no-cache",
-          "x-accel-buffering": "no",
-        },
-      });
-    } });
+          },
+        });
+        return new Response(stream, {
+          headers: {
+            "content-type": "text/event-stream; charset=utf-8",
+            "cache-control": "no-cache",
+            "x-accel-buffering": "no",
+          },
+        });
+      },
+    });
   },
 });

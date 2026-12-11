@@ -16,7 +16,9 @@ function runSetup() {
   const routes: string[] = [];
   const provided: Array<[string, unknown]> = [];
   const ctx = {
-    http: { route: (method: string, path: string) => routes.push(`${method} ${path}`) },
+    http: {
+      registerRouter: (handlers: Record<string, unknown>) => routes.push(...Object.keys(handlers)),
+    },
     provide: (ref: string, impl: unknown) => provided.push([ref, impl]),
   } as unknown as ExtensionContext;
   void extension.setup(ctx);

@@ -92,7 +92,7 @@ export function countObservations(
 export default defineExtension({
   name: "example-counter",
   version: "0.1.0-rc.6",
-  sdk: "^0.1.0-rc.64",
+  sdk: "^0.1.0-rc.117",
   provides: [
     {
       value: "counter@1",
@@ -176,14 +176,19 @@ export default defineExtension({
       await applyDelayedInc(ctx.db, jobId, step);
     });
 
-    ctx.http.registerRouter({ "POST /inc": async () =>
-      Response.json({ count: await applyInc(ctx.db, step) }) });
-    ctx.http.registerRouter({ "GET /count": async () => Response.json({ count: await current() }) });
-    ctx.http.registerRouter({ "POST /inc-later": async () => {
-      const jobId = randomUUID();
-      await ctx.queue.add("delayed-inc", { jobId }, { delayMs: 200, jobId });
-      return Response.json({ jobId });
-    } });
+    ctx.http.registerRouter({
+      "POST /inc": async () => Response.json({ count: await applyInc(ctx.db, step) }),
+    });
+    ctx.http.registerRouter({
+      "GET /count": async () => Response.json({ count: await current() }),
+    });
+    ctx.http.registerRouter({
+      "POST /inc-later": async () => {
+        const jobId = randomUUID();
+        await ctx.queue.add("delayed-inc", { jobId }, { delayMs: 200, jobId });
+        return Response.json({ jobId });
+      },
+    });
 
     const counter: UsageCounterProvider = {
       async readUsageCounters({ days }) {
