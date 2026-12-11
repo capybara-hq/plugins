@@ -122,9 +122,9 @@ const NOTIFIER = "isolation-trigger-source";
 /**
  * Starts the push plugin and the testing package's `isolation-trigger-source` on the isolated tier
  * (`pushProviderFixture` for the push plugin, `net` mapping each `origins` host on 443 to the fake),
- * then, through the public HTTP API only, signs in, creates an org, enables the notifier, registers
- * a device and posts an inbox item with the notifier's UI action: the kernel's push fanout and
- * delivery jobs send it. Resolves once `delivered()` holds; the kernel is closed either way.
+ * then, through the public HTTP API only, signs in, creates an org, enables the notifier, waits
+ * until the public meta lists the provider for the app id, registers a device and posts an inbox
+ * item with the notifier's UI action: the kernel's push fanout and delivery jobs send it. Resolves once `delivered()` holds; the kernel is closed either way.
  */
 export async function pushThroughPublicApi(opts: {
   stack: IsolationStack;
@@ -170,6 +170,21 @@ export async function pushThroughPublicApi(opts: {
     const req = await login(kernel, "pusher");
     const orgId = await createOrg(req, "Push");
     await enableOrgExtension(req, orgId, NOTIFIER);
+    // the provider answers apps() from its isolated deployment lane, which starts on first use:
+    // the public meta lists the app id once it does (no sleep, no retried registration)
+    await waitFor(
+      async () => {
+        const meta = await req({ method: "GET", url: "/api/v1/meta" });
+        const covered = (
+          meta.json() as { features?: { push?: { appId: string; providers: string[] }[] } }
+        ).features?.push;
+        return covered?.some(
+          (c) => c.appId === opts.device.appId && c.providers.includes(opts.plugin),
+        );
+      },
+      60_000,
+      "the public meta listing the push provider's app id",
+    );
     const registered = await req({
       method: "POST",
       url: "/api/v1/me/push-registrations",
