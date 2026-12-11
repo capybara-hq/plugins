@@ -74,8 +74,8 @@ the machine attested when it installed it).
   upgrade) marks the installed binding unattested: the instance is gone and the kernel recreates
   it, which binds a new generation.
 - **`report()`** answers from the rows only: what the device may do on the computer (reads the
-  computer except secrets and other connections, writes in the project, workspace and temp, the
-  home in free mode, internet and localhost open, private addresses need approval), then running
+  computer except secrets and other connections, writes in the project if there is one, the
+  workspace and temp, internet and localhost open, private addresses need approval), then running
   outside the sandbox and host services as the consent has them, in English and Chinese; the
   owner's home; the consent as read-only limits (with the number of approved host services);
   `reset: false`. Its revision is a hash of the consent, the machine epoch (moved when the machine
