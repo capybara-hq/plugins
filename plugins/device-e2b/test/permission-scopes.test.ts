@@ -25,6 +25,7 @@ import { envdCloseStdin, envdSendInput, envdStart, OPEN_PUBLIC_DENIED } from "..
 import { createE2BSandbox, type E2BSandboxConfig, publishedImage } from "../src/index.js";
 import { OUTSIDE_WORKSPACE_REASON } from "../src/listing.js";
 import { OPERATION_AGENT_SHA256, OPERATION_AGENT_SOURCE } from "../src/operation-agent-source.js";
+import type { OwnerlessScope } from "../src/operations.js";
 import { appliedNetworkOf, ROOT_AGENT_PRECHECK, rootAgentArgs } from "../src/provider.js";
 import {
   OPERATION_AGENT,
@@ -179,7 +180,7 @@ describe("operation factory fails closed (fake E2B)", { timeout: 20_000 }, () =>
   let api: { url: string; close(): Promise<void> };
   let sbx: DeviceProvider;
   let h: SandboxHandle;
-  const scope = (over: Partial<SandboxOperationScope> = {}): SandboxOperationScope => ({
+  const scope = (over: Partial<OwnerlessScope> = {}): OwnerlessScope => ({
     operationId: `op-${randomUUID()}`,
     admitBeforeMs: Date.now() + 60_000,
     deviceId: "dev-1",
@@ -319,6 +320,18 @@ describe("operation factory fails closed (fake E2B)", { timeout: 20_000 }, () =>
         .catch((x: unknown) => x);
       expect(isSandboxPermissionUnsupportedError(e4)).toBe(true);
     }
+    expect(vmCalls(h.id)).toBe(before);
+  });
+
+  it("refuses an owner-rules grant before any VM call: this device has no owner", async () => {
+    const before = vmCalls(h.id);
+    const { filesystem: _f, network: _n, ...base } = scope();
+    const owned: SandboxOperationScope = {
+      ...base,
+      rules: { writeRoots: "instance", privateHosts: [], publicNetwork: "open" },
+    };
+    const e = await sbx.operation?.(h, owned, sig()).catch((x: unknown) => x);
+    expect(isSandboxPermissionUnsupportedError(e)).toBe(true);
     expect(vmCalls(h.id)).toBe(before);
   });
 
