@@ -26,6 +26,7 @@ import {
 import { sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { pgRows, revisionOf, storeOver } from "../src/index.js";
+import { storedConsent } from "../src/pg-rows.js";
 import { consentOf, LIMITS, ROOTS, SUPPORT } from "./fakes.js";
 
 /**
@@ -292,7 +293,7 @@ describe("device-local in a kernel", () => {
           permission_support, consent)
         values (${conflict.deviceId}, ${otherOrg}, 'old-machine', 'old-connection',
           ${JSON.stringify(ROOTS)}::jsonb, false, '{}', ${JSON.stringify(SUPPORT)}::jsonb,
-          ${JSON.stringify(consentOf())}::jsonb)`.execute(raw);
+          ${storedConsent("old-connection", consentOf())}::jsonb)`.execute(raw);
       await expect(connect(conflict.credential)).rejects.toThrow(/local.organization_mismatch/);
       expect(await readAsOrg(orgId, conflict.deviceId)).toEqual([]);
       expect(await readAsOrg(otherOrg, conflict.deviceId)).toEqual([{ org_id: otherOrg }]);
@@ -330,7 +331,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
         features, permission_support, consent)
       VALUES (${deviceId}, 'org-a', ${seedVia.machineId}, ${seedVia.connectionId},
         ${JSON.stringify(ROOTS)}::jsonb, false, '{}', ${JSON.stringify(SUPPORT)}::jsonb,
-        ${JSON.stringify(consentOf())}::jsonb)`.execute(raw);
+        ${storedConsent(seedVia.connectionId, consentOf())}::jsonb)`.execute(raw);
 
   it("keeps the conditional binding writes, the stored consent and the org binding", async () => {
     const store = storeOver(pgRows(() => raw.withSchema("plugin_device_local")));
@@ -445,13 +446,59 @@ describe("the PG store (the plugin's migrated schema)", () => {
     await seedConnection("pg-consent");
     expect((await store.state("pg-consent")).connection?.consent).toEqual(consentOf());
     await sql`UPDATE plugin_device_local.connections
-      SET consent = '{"revision":1,"outsideSandbox":"always"}'::jsonb
+      SET consent = ${JSON.stringify({
+        connectionId: seedVia.connectionId,
+        consent: { revision: 1, outsideSandbox: "always" },
+      })}::jsonb
+      WHERE device_id = 'pg-consent'`.execute(raw);
+    expect((await store.state("pg-consent")).connection).toBeNull();
+    // a bare consent without its connection reads the same
+    await sql`UPDATE plugin_device_local.connections
+      SET consent = ${JSON.stringify(consentOf())}::jsonb
       WHERE device_id = 'pg-consent'`.execute(raw);
     expect((await store.state("pg-consent")).connection).toBeNull();
     await sql`UPDATE plugin_device_local.connections SET consent = NULL
       WHERE device_id = 'pg-consent'`.execute(raw);
     expect((await store.state("pg-consent")).connection).toBeNull();
     await store.forget("pg-consent");
+  });
+
+  it("a row the previous release rewrote for another connection reads as no hello", async () => {
+    const store = storeOver(pgRows(() => raw.withSchema("plugin_device_local")));
+    await seedConnection("pg-overlap");
+    expect((await store.state("pg-overlap")).connection?.connectionId).toBe(seedVia.connectionId);
+    // an old replica records a protocol 6 hello: it writes its own columns and leaves the consent
+    // the new release stored for the previous connection
+    await sql`UPDATE plugin_device_local.connections
+      SET connection_id = 'old-release-connection', mode = 'os', roots = '{}'::jsonb,
+          permission_support = ${JSON.stringify(SUPPORT)}::jsonb, owner_report = '{}'::jsonb
+      WHERE device_id = 'pg-overlap'`.execute(raw);
+    expect((await store.state("pg-overlap")).connection).toBeNull();
+    expect(await store.connectionOf("pg-overlap", "org-a")).toBeNull();
+    // the next protocol 7 hello writes the consent with its own connection again
+    await store.change("pg-overlap", () => ({
+      result: null,
+      connection: {
+        deviceId: "pg-overlap",
+        orgId: "org-a",
+        machineId: "machine-7",
+        connectionId: "connection-7",
+        machineEpoch: 1,
+        roots: ROOTS,
+        home: null,
+        sessionIsolation: false,
+        features: [],
+        permissionSupport: SUPPORT,
+        consent: consentOf({ revision: 2 }),
+        instanceGeneration: null,
+        runtimeIdentity: null,
+      },
+    }));
+    expect((await store.state("pg-overlap")).connection).toMatchObject({
+      connectionId: "connection-7",
+      consent: consentOf({ revision: 2 }),
+    });
+    await store.forget("pg-overlap");
   });
 
   it("stores the generation's limits and fence token, refusing a stale update atomically", async () => {
@@ -531,7 +578,7 @@ it("requires an org on every connection and refuses sibling-org reads and writes
          features, permission_support, consent)
         VALUES (${device}, ${org}, 'machine', 'connection',
           ${JSON.stringify(ROOTS)}::jsonb, false, '{}', ${JSON.stringify(SUPPORT)}::jsonb,
-          ${JSON.stringify(consentOf())}::jsonb)`.execute(db);
+          ${storedConsent("connection", consentOf())}::jsonb)`.execute(db);
 
     await expect(inScope("platform", "", (db) => insert(db, null))).rejects.toMatchObject({
       code: "23502",
