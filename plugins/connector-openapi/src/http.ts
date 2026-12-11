@@ -3,6 +3,7 @@ import {
   type ExtensionNet,
   isNetDeniedError,
   type Logger,
+  type SecretReference,
   ToolError,
   type ToolResult,
 } from "@capybara-hq/plugin-sdk";
@@ -386,6 +387,28 @@ function renderBody(
 }
 
 /**
+ * The credential of one request. A kernel that brokers connector credentials returns a one-use
+ * reference for `ctx.net.fetch`, which attaches the credential itself (the plugin never sees it);
+ * an older kernel returns the headers and query parameters. Both are accepted for one release;
+ * core#1519 task P3.2 removes the second branch.
+ */
+type RequestCredential =
+  | { secretRef: SecretReference }
+  | { headers: Record<string, string>; query: Record<string, string> };
+
+async function requestCredential(args: ConnectorOpenArgs): Promise<RequestCredential> {
+  const auth: unknown = await args.auth();
+  if (typeof auth === "object" && auth !== null && "secretRef" in auth) {
+    return { secretRef: (auth as { secretRef: SecretReference }).secretRef };
+  }
+  const legacy = (auth ?? {}) as {
+    headers?: Record<string, string>;
+    query?: Record<string, string>;
+  };
+  return { headers: legacy.headers ?? {}, query: legacy.query ?? {} };
+}
+
+/**
  * 发送一次调用：每次发送前调用 `auth()` 合并鉴权头 / query（覆盖同名项）；不跟随重定向；
  * 401 → `onUnauthorized()` 后重试一次，仍 401 抛认证失败；5xx → ToolError（unavailable，正文截断记日志）；
  * 其他非 2xx → `isError` 结果（状态 + 正文）。
@@ -401,11 +424,13 @@ export async function send(
 ): Promise<ToolResult> {
   const combined = AbortSignal.any([signal, args.signal]);
   const once = async (): Promise<Response> => {
-    const inj = await args.auth();
+    const credential = await requestCredential(args);
     const url = new URL(req.url.href);
-    for (const [k, v] of Object.entries(inj.query ?? {})) url.searchParams.set(k, v);
     const headers = new Headers(req.headers);
-    for (const [k, v] of Object.entries(inj.headers)) headers.set(k, v);
+    if (!("secretRef" in credential)) {
+      for (const [k, v] of Object.entries(credential.query)) url.searchParams.set(k, v);
+      for (const [k, v] of Object.entries(credential.headers)) headers.set(k, v);
+    }
     try {
       return await net(
         url.toString(),
@@ -416,7 +441,10 @@ export async function send(
           redirect: "manual",
           signal: combined,
         },
-        { orgId: args.orgId },
+        {
+          orgId: args.orgId,
+          ...("secretRef" in credential && { secretRef: credential.secretRef }),
+        },
       );
     } catch (e) {
       throw mapFetchError(e, combined);

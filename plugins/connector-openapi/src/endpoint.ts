@@ -40,7 +40,10 @@ export function endpointSchema() {
           message: "The OpenAPI document must be at most 2 MB",
         })
         .optional(),
-      baseUrl: url().optional(),
+      // the credential origin: credentials go only to requests for its origin, so a connection
+      // with credentials sets it (zod meta `credentialOrigin`, what the SDK's
+      // `credentialOrigin()` sets); `specUrl` never receives credentials
+      baseUrl: url().meta({ credentialOrigin: true }).optional(),
       operations: z.array(z.string().min(1).max(200)).min(1).max(1000).optional(),
     })
     .strict()

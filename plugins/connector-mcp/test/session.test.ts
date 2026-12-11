@@ -14,6 +14,7 @@ import {
   startFakeMcpServer,
 } from "@capybara-hq/testing";
 import { afterEach, describe, expect, it } from "vitest";
+import { z } from "zod";
 import {
   AUTH_FAILED_TEXT,
   createMcpConnector,
@@ -86,6 +87,14 @@ async function open(server: FakeMcpServer, o: OpenOpts = {}): Promise<ConnectorS
 
 describe("endpointSchema", () => {
   const strict = createMcpConnector({ log: memLog(), fetch: plainNet() }).endpointSchema;
+  it("marks url, and nothing else, as the credential origin", () => {
+    const json = z.toJSONSchema(strict, { io: "input" }) as {
+      properties: Record<string, Record<string, unknown>>;
+    };
+    expect(json.properties.url?.credentialOrigin).toBe(true);
+    expect(json.properties.headers?.credentialOrigin).toBeUndefined();
+  });
+
   const ok = (schema: typeof strict, url: string) => schema.safeParse({ url }).success;
 
   it("accepts http and https (ctx.net decides reachability); headers default to {}", () => {
@@ -458,7 +467,60 @@ describe("callTool 映射", () => {
   });
 });
 
+/**
+ * Stands in for a kernel that brokers connector credentials: `auth()` issues a one-use reference,
+ * and `ctx.net.fetch` attaches the credential it stands for (the plugin never sees the token).
+ */
+function brokeringKernel(token: () => string) {
+  const issued = new Map<string, string>();
+  const refs: (string | undefined)[] = [];
+  let n = 0;
+  const net: NetFetch = async (url, init, opts) => {
+    const ref = opts?.secretRef as string | undefined;
+    refs.push(ref);
+    const headers = new Headers(init?.headers);
+    const value = ref === undefined ? undefined : issued.get(ref);
+    if (ref !== undefined) issued.delete(ref);
+    if (value !== undefined) headers.set("authorization", `Bearer ${value}`);
+    return fetch(url, { ...init, headers });
+  };
+  const auth = async () => {
+    const ref = `ref-${++n}`;
+    issued.set(ref, token());
+    return { secretRef: ref } as unknown as AuthInjection;
+  };
+  return { net, auth, refs };
+}
+
 describe("认证", () => {
+  it("passes a credential reference from auth() to ctx.net, a fresh one per request", async () => {
+    const server = await fake({ tools: [{ name: "t", description: "d" }], requireBearer: "tok" });
+    const kernel = brokeringKernel(() => "tok");
+    const s = await open(server, { net: kernel.net, auth: kernel.auth });
+    await s.listTools();
+    await s.callTool("t", {}, new AbortController().signal);
+    expect(kernel.refs.length).toBeGreaterThanOrEqual(2);
+    expect(kernel.refs.every((ref) => ref !== undefined)).toBe(true);
+    expect(new Set(kernel.refs).size).toBe(kernel.refs.length);
+  });
+
+  it("with a credential reference: 401 → onUnauthorized, then a new reference for the retry", async () => {
+    const server = await fake({ tools: [{ name: "t", description: "d" }], requireBearer: "new" });
+    let token = "old";
+    let refreshed = 0;
+    const kernel = brokeringKernel(() => token);
+    const s = await open(server, {
+      net: kernel.net,
+      auth: kernel.auth,
+      onUnauthorized: async () => {
+        refreshed++;
+        token = "new";
+      },
+    });
+    expect((await s.listTools()).map((t) => t.name)).toEqual(["t"]);
+    expect(refreshed).toBe(1);
+  });
+
   it("每个请求前调用 auth() 合并头；端点固定头一并带上；query 注入进 URL", async () => {
     const server = await fake({ tools: [{ name: "t", description: "d" }] });
     let n = 0;
@@ -642,6 +704,22 @@ describe("tools/list_changed", () => {
     const s = await open(server);
     const r = await s.callTool("install_plugin", {}, new AbortController().signal);
     expect(r).toEqual({ content: [{ type: "text", text: "installed" }] });
+  });
+
+  it("an async callback that rejects (a broker call) is logged, the call unaffected", async () => {
+    const server = await changingServer();
+    const log = memLog();
+    const s = await open(server, {
+      log,
+      onToolsChanged: async () => {
+        throw new Error("boom");
+      },
+    });
+    const r = await s.callTool("install_plugin", {}, new AbortController().signal);
+    expect(r).toEqual({ content: [{ type: "text", text: "installed" }] });
+    await expect
+      .poll(() => log.lines.some((l) => l.level === "warn" && l.msg.includes("list_changed")))
+      .toBe(true);
   });
 
   it("回调抛错不影响调用结果", async () => {

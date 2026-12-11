@@ -14,6 +14,7 @@ import {
   startFakeOpenApiServer,
 } from "@capybara-hq/testing";
 import { afterEach, describe, expect, it } from "vitest";
+import { z } from "zod";
 import { createOpenApiConnector } from "../src/connector.js";
 import type { NetFetch } from "../src/http.js";
 
@@ -589,5 +590,46 @@ describe("调用", () => {
       big.closeAllConnections();
       await new Promise((r) => big.close(r));
     }
+  });
+});
+
+describe("credential references", () => {
+  it("passes auth()'s reference to ctx.net for API calls, never for the document", async () => {
+    const api = await server({ apiKey: KEY });
+    const issued = new Map<string, string>();
+    const seen: { url: string; ref: string | undefined }[] = [];
+    let n = 0;
+    const net: NetFetch = async (url, init, opts) => {
+      const ref = opts?.secretRef as string | undefined;
+      seen.push({ url, ref });
+      const headers = new Headers(init?.headers);
+      const value = ref === undefined ? undefined : issued.get(ref);
+      if (ref !== undefined) issued.delete(ref);
+      if (value !== undefined) headers.set("X-API-Key", value);
+      return fetch(url, { ...init, headers });
+    };
+    const c = createOpenApiConnector({ log, fetch: net });
+    const r = await withSession({ specUrl: api.specUrl }, (s) => call(s, "listPets", {}), {
+      connector: c,
+      auth: async () => {
+        const ref = `ref-${++n}`;
+        issued.set(ref, KEY);
+        return { secretRef: ref } as unknown as AuthInjection;
+      },
+    });
+    expect(r.isError).not.toBe(true);
+    expect(seen.find((s) => s.url === api.specUrl)?.ref).toBeUndefined();
+    const calls = seen.filter((s) => s.url !== api.specUrl);
+    expect(calls.length).toBeGreaterThan(0);
+    expect(calls.every((s) => s.ref !== undefined)).toBe(true);
+  });
+
+  it("marks baseUrl, not specUrl, as the credential origin", () => {
+    const c = createOpenApiConnector({ log, fetch: plainNet() });
+    const json = z.toJSONSchema(c.endpointSchema, { io: "input" }) as {
+      properties: Record<string, Record<string, unknown>>;
+    };
+    expect(json.properties.baseUrl?.credentialOrigin).toBe(true);
+    expect(json.properties.specUrl?.credentialOrigin).toBeUndefined();
   });
 });
