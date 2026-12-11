@@ -19,6 +19,7 @@ export const COPY = {
     zh: "设备已离线：连接上线后才能添加智能体或查看用量。",
     en: "The device is offline; connect it to add agents or see usage.",
   },
+  starting: { zh: "正在启动，请在这台电脑上确认。", en: "Starting; confirm on this computer." },
   agentsLabel: { zh: "本地智能体", en: "Local agents" },
   noDevices: { zh: "还没有个人设备", en: "No personal devices yet" },
   noDevicesHint: {

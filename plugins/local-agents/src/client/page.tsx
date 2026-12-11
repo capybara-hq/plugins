@@ -328,6 +328,11 @@ function DeviceSection({
           {t(COPY.offlineMessage)}
         </Text>
       )}
+      {device.starting === true && (
+        <Text variant="small" tone="muted">
+          {t(COPY.starting)}
+        </Text>
+      )}
       {device.step !== undefined && <StepBlock step={device.step} />}
       {device.agents.length > 0 && (
         <ItemList label={`${device.name} · ${t(COPY.agentsLabel)}`}>
@@ -372,11 +377,12 @@ export function AgentsPage() {
     return () => clearTimeout(timer);
   }, [measuring, polls, devices.refetch, usage.refetch]);
 
-  /** Runs an action: a toast is the message to show (a refusal has no `invalidate`). */
+  /** Runs an action; a result without `invalidate` is a refusal whose toast is the fix. */
   const run: RowProps["run"] = async (id, payload) => {
     try {
       const out = await action(id, { payload });
-      return out.toast ?? (out.invalidate === undefined ? t(COPY.actionFailed) : null);
+      setPolls(0);
+      return out.invalidate === undefined ? (out.toast ?? t(COPY.actionFailed)) : null;
     } catch {
       return t(COPY.actionFailed);
     }

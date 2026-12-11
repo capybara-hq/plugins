@@ -66,6 +66,8 @@ export interface DeviceView {
   online: boolean;
   /** A step that holds back every agent of the device (consent missing). */
   step?: Step;
+  /** A start of the device's service is waiting for the owner on the machine. */
+  starting?: boolean;
   agents: AgentView[];
 }
 
