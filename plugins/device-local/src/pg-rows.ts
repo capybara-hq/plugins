@@ -154,12 +154,25 @@ const UNREADABLE_SUPPORT = parseSandboxPermissionSupport({
 });
 
 /**
- * The stored consent, or null when there is none (a row written before protocol 7 columns were
- * filled) or it does not parse: the row then reads as no hello yet.
+ * What the `consent` column stores: the consent with the connection whose hello (or later event)
+ * reported it. During a rolling upgrade a replica of the previous release may rewrite the row's
+ * `connection_id`, roots and support for another hello while it leaves `consent` alone; the
+ * connection id kept beside the consent tells such a row apart.
  */
-function consentOf(v: unknown): MachineConsent | null {
+export const storedConsent = (connectionId: string, consent: MachineConsent) =>
+  JSON.stringify({ connectionId, consent });
+
+/**
+ * The stored consent of the row's connection, or null: none stored (a row written by the previous
+ * release), one stored for another connection than the row's `connection_id` (the previous release
+ * rewrote the row since), or one that does not parse. The row then reads as no hello yet.
+ */
+function consentOf(v: unknown, connectionId: unknown): MachineConsent | null {
+  const stored = json(v) as { connectionId?: unknown; consent?: unknown } | null;
+  if (typeof stored !== "object" || stored === null || Array.isArray(stored)) return null;
+  if (typeof connectionId !== "string" || stored.connectionId !== connectionId) return null;
   try {
-    return parseMachineConsent(json(v));
+    return parseMachineConsent(stored.consent);
   } catch {
     return null;
   }
@@ -168,7 +181,7 @@ function consentOf(v: unknown): MachineConsent | null {
 function connectionOf(r: Row | undefined): Connection | null {
   if (!r) return null;
   const roots = json(r.roots) as Record<string, unknown> | null;
-  const consent = consentOf(r.consent);
+  const consent = consentOf(r.consent, r.connection_id);
   if (
     !roots ||
     typeof roots.workspace !== "string" ||
@@ -223,7 +236,7 @@ async function writeConnection(db: Db, c: Connection): Promise<void> {
     session_isolation: c.sessionIsolation,
     features: c.features,
     permission_support: JSON.stringify(c.permissionSupport),
-    consent: JSON.stringify(c.consent),
+    consent: storedConsent(c.connectionId, c.consent),
     instance_generation: c.instanceGeneration,
     runtime_identity: c.runtimeIdentity === null ? null : JSON.stringify(c.runtimeIdentity),
     updated_at: sql`now()`,

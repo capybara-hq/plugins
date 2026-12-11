@@ -21,6 +21,8 @@ DELETE FROM connections;
 -- A protocol 7 hello names no mode: rows written from now on leave it empty.
 ALTER TABLE connections ALTER COLUMN mode DROP NOT NULL;
 
--- The owner's consent on the machine for this connection (`MachineConsent`), as its hello and
--- later consent events reported it. A row without one reads as no hello yet.
+-- The owner's consent on the machine (`MachineConsent`), as a connection's hello and later consent
+-- events reported it, stored as `{ connectionId, consent }`. A row without one, or with one of
+-- another connection than its connection_id (a previous-release replica rewrote the row), reads as
+-- no hello yet.
 ALTER TABLE connections ADD COLUMN IF NOT EXISTS consent jsonb;
