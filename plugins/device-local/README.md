@@ -89,8 +89,8 @@ the machine attested when it installed it).
   message text never reaches the person. Any other code is an invalid answer.
 - **Host service consent.** A machine's `consent_needed` answer to a host start (`{ key, digest,
   reason, prompt? }`) becomes `DeviceAccessError` `host_consent_missing`
-  (`HostConsentMissingError`, with `details`: the machine's `reason` unchanged and the `prompt`
-  id when there is one; the kernel words its text from them) whose English message says what the owner
+  with `details` (`DeviceConsentRefusalDetails`: the machine's `reason` unchanged and the
+  `prompt` id when there is one; the kernel words the model's text from them alone) whose English message says what the owner
   does on the computer: `capybara-device prompts allow <id>` for a prompt a computer without a
   display queued, `capybara-device services enable` after "Don't ask again" (`never`),
   `capybara-device services revoke` when the computer allows as many services as it can (`full`).
