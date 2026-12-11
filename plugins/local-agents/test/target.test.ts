@@ -152,12 +152,12 @@ describe("targets", () => {
     expect(c.requests.map((r) => r.body.op)).toEqual(["detect", "detect", "usage"]);
   });
 
-  it("lists an agent as not ready while an outside-sandbox ceiling holds the device back", async () => {
+  it("lists an agent as not ready while a never consent holds the device back", async () => {
     add("claude");
     await store.saveDetect({ orgId: ORG, accountId: ME }, MAC, [detection("claude")], 60_000);
-    (c.devices[0] as PersonalDeviceView).outsideSandbox = false;
+    (c.devices[0] as PersonalDeviceView).hostServices = "never";
     expect((await target().targets(call()))[0]?.devices[0]?.ready).toBe(false);
-    (c.devices[0] as PersonalDeviceView).outsideSandbox = true;
+    (c.devices[0] as PersonalDeviceView).hostServices = "on";
     expect((await target().targets(call()))[0]?.devices[0]?.ready).toBe(true);
   });
 

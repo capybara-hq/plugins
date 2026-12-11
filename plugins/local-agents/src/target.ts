@@ -304,10 +304,10 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     blocked: Blocked | null,
   ): TargetDeviceOptions => {
     const d = state?.detect?.find((x) => x.kind === added.kind);
-    // an outside-sandbox ceiling the person cannot lift keeps the agent from running
+    // a machine whose owner refused host services keeps the agent from running
     const ready = !device.online
       ? null
-      : blocked !== null || device.outsideSandbox === false
+      : blocked !== null || device.hostServices === "never"
         ? false
         : readiness(d);
     return {

@@ -36,30 +36,21 @@ import {
   type UsageView,
 } from "./page-types.js";
 import { createRefresher } from "./refresh.js";
-import { SERVICE } from "./service.js";
 import type { AgentDefaults, Blocked, Owner, Store } from "./store.js";
 import { AGENT_TARGETS, isKind, labelOf } from "./target.js";
 
 /** The daemon's answer to a probe the person waits for (agy's usage takes 4–8 s). */
 const PROBE_TIMEOUT_MS = 30_000;
 
-/**
- * The command that gives the extension its consent to use the device's `agents` service, naming
- * the device's connection (`-c <device id>`): a machine with several connections needs it, and
- * it is harmless with one.
- */
-export const allowCommand = (deviceId: string): string =>
-  `capybara-device services allow local-agents.${SERVICE} -c ${deviceId}`;
-
 const text = (zh: string, en: string): Text => ({ zh, en });
 
-const stepAllow = (deviceId: string): Step => ({
+/** The machine asks its owner in a dialog; a machine without a display lists it as a prompt. */
+const STEP_DIALOG: Step = {
   text: text(
-    "在这台电脑上运行下面的命令，允许本地智能体使用它。",
-    "Run this command on the device to allow local agents to use it.",
+    "请在这台电脑弹出的对话框中允许本地智能体。没有图形界面的电脑上运行 capybara-device prompts list。",
+    "Allow local agents in the dialog on this computer. On a computer without a display, run capybara-device prompts list.",
   ),
-  command: allowCommand(deviceId),
-});
+};
 
 /** The device program is too old for host services, or the machine is not a Mac. */
 const STEP_UPDATE_DEVICE: Step = {
@@ -69,10 +60,11 @@ const STEP_UPDATE_DEVICE: Step = {
   ),
 };
 
-const STEP_OUTSIDE_SANDBOX: Step = {
+/** The machine's owner refused host services for every plugin (`hostServices` is `never`). */
+const STEP_SERVICES_NEVER: Step = {
   text: text(
-    "平台或组织不允许这台设备在沙箱外运行。请联系管理员放开，之后会自动就绪。",
-    "The platform or your organization does not allow this device to run outside the sandbox. Ask an admin to allow it; the agents turn ready by themselves afterwards.",
+    "这台电脑的主人没有允许平台信任的插件在上面运行程序。在这台电脑上运行 capybara-device services enable 后重试。",
+    "The owner of this computer has not allowed trusted plugins to run programs on it. Run capybara-device services enable on it, then try again.",
   ),
 };
 
@@ -169,16 +161,14 @@ export interface PageDeps {
 }
 
 /**
- * The step a refusal of the device link turns into: consent (the allow command), the host gate
- * (the outside-sandbox ceiling, for an admin), an old or non-macOS capybara-device (update it),
- * and anything else the refusal's own message.
+ * The step a refusal of the device link turns into: missing consent (`services enable` when the
+ * owner refused host services, otherwise the machine's dialog), an old or non-macOS
+ * capybara-device (update it), and anything else the refusal's own message.
  */
-export function stepOfBlocked(b: Blocked, deviceId: string): Step {
+export function stepOfBlocked(b: Blocked, hostServices: PersonalDeviceView["hostServices"]): Step {
   switch (b.code) {
     case "host_consent_missing":
-      return stepAllow(deviceId);
-    case "host_gate_closed":
-      return STEP_OUTSIDE_SANDBOX;
+      return hostServices === "never" ? STEP_SERVICES_NEVER : STEP_DIALOG;
     case "capability_missing":
       return STEP_UPDATE_DEVICE;
     default:
@@ -187,7 +177,7 @@ export function stepOfBlocked(b: Blocked, deviceId: string): Step {
 }
 
 /** A refusal that holds the agents back until the person acts (the add is kept as pending). */
-const isPending = (code: string) => code === "host_consent_missing" || code === "host_gate_closed";
+const isPending = (code: string) => code === "host_consent_missing";
 
 /** An action refused with the fix: the host shows the toast, and nothing is invalidated. */
 const refuse = (t: Text): UiActionResult => ({ toast: t });
@@ -282,9 +272,9 @@ export function createPage(deps: PageDeps) {
     if (detect?.version !== undefined) view.version = detect.version;
     if (added === undefined) return view;
     if (blocked !== null)
-      return { ...view, status: "pending", step: stepOfBlocked(blocked, device.deviceId) };
-    if (device.outsideSandbox === false)
-      return { ...view, status: "pending", step: STEP_OUTSIDE_SANDBOX };
+      return { ...view, status: "pending", step: stepOfBlocked(blocked, device.hostServices) };
+    if (device.hostServices === "never")
+      return { ...view, status: "pending", step: STEP_SERVICES_NEVER };
     // nothing known yet (the gate, or what is installed): checking, with no step to take
     if (detect === undefined) return { ...view, status: "unknown" };
     const fix = fixFor(kind, detect);
@@ -314,8 +304,8 @@ export function createPage(deps: PageDeps) {
           ),
         ),
       };
-      if (d.online && blocked !== null) view.step = stepOfBlocked(blocked, d.deviceId);
-      else if (d.online && d.outsideSandbox === false) view.step = STEP_OUTSIDE_SANDBOX;
+      if (d.online && blocked !== null) view.step = stepOfBlocked(blocked, d.hostServices);
+      else if (d.online && d.hostServices === "never") view.step = STEP_SERVICES_NEVER;
       return view;
     });
     return { devices: out, refreshing: asked };
@@ -376,8 +366,8 @@ export function createPage(deps: PageDeps) {
     if (device === undefined) return refuse(NOT_YOUR_DEVICE);
     if ((await store.addedAgent(owner, deviceId, kind)) !== undefined) return DONE;
     if (!device.online) return refuse(OFFLINE);
-    // a ceiling nobody on this page can lift: kept as pending until it goes
-    if (device.outsideSandbox === false) {
+    // the owner refused host services: kept as pending until they enable them on the machine
+    if (device.hostServices === "never") {
       await store.addAgent(owner, deviceId, kind);
       return DONE;
     }
@@ -388,14 +378,14 @@ export function createPage(deps: PageDeps) {
     } catch (e) {
       const refused = refusalOf(e);
       if (refused !== null && isPending(refused.code)) {
-        // consent or the host gate: added as pending with the step; ready once resolved
+        // consent: added as pending with the step; ready once the owner allows it
         await store.saveBlocked(owner, deviceId, refused);
         await store.addAgent(owner, deviceId, kind);
         return DONE;
       }
       // refused with its own fix: an old or non-macOS capybara-device, or the refusal's message
       if (refused !== null) {
-        const step = stepOfBlocked(refused, deviceId);
+        const step = stepOfBlocked(refused, device.hostServices);
         return refuse(
           refused.code === "capability_missing"
             ? { zh: step.text.zh, en: `${step.text.en} (${refused.message})` }

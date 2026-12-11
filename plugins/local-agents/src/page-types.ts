@@ -64,7 +64,7 @@ export interface DeviceView {
   deviceId: string;
   name: string;
   online: boolean;
-  /** A step that holds back every agent of the device (consent missing, outside the sandbox). */
+  /** A step that holds back every agent of the device (consent missing). */
   step?: Step;
   agents: AgentView[];
 }
