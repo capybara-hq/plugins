@@ -148,12 +148,15 @@ describe("background script", () => {
     const marker = join(dir, `${tag}.start`);
     writeFileSync(marker, "");
     // fresh: the first launcher may still be on its way
-    expect(parseLaunchAnswer(py("launch", { tag, argv: ["/bin/true"], maxOut: 10 })).launched).toBe(
-      false,
-    );
+    expect(
+      parseLaunchAnswer(py("launch", { tag, argv: ["/bin/sh", "-c", "true"], maxOut: 10 }))
+        .launched,
+    ).toBe(false);
     const old = new Date(Date.now() - 60_000);
     utimesSync(marker, old, old);
-    const retried = parseLaunchAnswer(py("launch", { tag, argv: ["/bin/true"], maxOut: 10 }));
+    const retried = parseLaunchAnswer(
+      py("launch", { tag, argv: ["/bin/sh", "-c", "true"], maxOut: 10 }),
+    );
     expect(retried.launched).toBe(true);
   });
 
@@ -168,15 +171,21 @@ describe("background script", () => {
       }
     }
     const files = new Set(readdirSync(dir));
+    const spools = new Set(readdirSync(join(dir, "spool")));
+    // only the commands that run have a pid record: nothing to list for the finished ones
+    for (let n = 0; n < 500 && readdirSync(join(dir, "run")).length > 0; n++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(readdirSync(join(dir, "run"))).toEqual([]);
     for (const tag of tags) {
       expect(files.has(`${tag}.exit`), tag).toBe(true);
       expect(files.has(`${tag}.start`), tag).toBe(true);
     }
-    expect(tags.filter((t) => files.has(`${t}.spool`)).length).toBeLessThanOrEqual(
+    expect(tags.filter((t) => spools.has(`${t}.spool`)).length).toBeLessThanOrEqual(
       BACKGROUND_KEEP + 1,
     );
     // a pruned output answers empty; the exit code is still there
-    const pruned = tags.find((t) => !files.has(`${t}.spool`));
+    const pruned = tags.find((t) => !spools.has(`${t}.spool`));
     expect(pruned).toBeDefined();
     expect(tail(pruned as string, 0, 10).stdout).toBe("");
     expect(execStatus(parseStatusAnswer(py("status", { tag: pruned }))).state).toBe("exited");

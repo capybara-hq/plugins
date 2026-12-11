@@ -100,6 +100,12 @@ describe.skipIf(!READY)("device-e2b on device-provider@2 (live)", { timeout: 600
     // and may arrive reordered, and a lost FIN is retransmitted after 200 ms or more. This is slack
     // for the harness's observation, never permission to cut after the call returned.
     cutAllowanceMs: 1000,
+    // No `heldConnection`: that case needs a server on a public host name, running on this
+    // machine's clock, that E2B's egress can reach and that the suite can ask about its open
+    // connections. A test machine has no public endpoint, so `a narrowing call cuts open
+    // connections to destinations no longer allowed` is skipped here; the cut itself (kill of the
+    // background work after the network update) is covered against the fake E2B in
+    // test/device-e2b.test.ts, and the live case needs a tunnel to the harness server.
     privateRefusal: new RegExp(PRIVATE_ADDRESS_REFUSAL.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&")),
   });
 

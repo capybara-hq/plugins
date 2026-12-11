@@ -373,7 +373,7 @@ const killTagsScript = (recordsDir: string) =>
   'for q in $(pgrep -f -- "capybara-exec /tmp/[.]capybara-exec-$t-$u( |\\$)"); do ' +
   `k "$q"; kill -9 "$q" 2>/dev/null; done; km E "${EXEC_MARKER}=/tmp/[.]capybara-exec-$t-$u"; ` +
   "done; " +
-  `for t in "$@"; do p=$(cat "${recordsDir}/$t.pid" 2>/dev/null); [ -n "$p" ] || continue; i=0; ` +
+  `for t in "$@"; do p=$(cat "${recordsDir}/run/$t.pid" 2>/dev/null); [ -n "$p" ] || continue; i=0; ` +
   'while [ -d "/proc/$p" ] && ! grep -q "^State:.Z" "/proc/$p/status" 2>/dev/null && [ $i -lt 40 ]; ' +
   "do sleep 0.05; i=$((i+1)); done; done; exit 0";
 
@@ -1275,7 +1275,7 @@ export function createE2BSandbox(
       t,
       {
         user: SANDBOX_USER,
-        args: ["-c", `ls -1 ${bgDir} 2>/dev/null | sed -n 's/[.]pid$//p'`, "capybara-list-bg"],
+        args: ["-c", `ls -1 ${bgDir}/run 2>/dev/null | sed -n 's/[.]pid$//p'`, "capybara-list-bg"],
         maxOutputBytes: 1024 * 1024,
       },
       signal,
