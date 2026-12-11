@@ -11,9 +11,10 @@ Xiaomi, OPPO and vivo vendor channels. Every notification is sent as a service m
    (package names) of the builds that use this JPush app in `applicationIds`.
 3. If the JPush app has an IP allowlist, add this deployment's outbound IP addresses to it.
 
-::check jpush-credentials JPush accepts the AppKey and Master Secret
-
-The check asks JPush for an unused message id; it sends no notification.
+The platform sends through its push broker, which adds the AppKey and Master Secret to each
+request; the extension never reads them. A wrong pair shows as an `auth` failure of a delivery
+(JPush codes such as `1004`), with the code in the message. Send a test notification to a
+registered device after saving them.
 
 ## Vendor channels
 

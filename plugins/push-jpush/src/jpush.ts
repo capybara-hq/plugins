@@ -1,31 +1,21 @@
 import { createHash } from "node:crypto";
 import {
   type BrokeredPushProvider,
-  type ExtensionNet,
   PUSH_TOKEN_PLACEHOLDER,
   PushError,
   type PushErrorKind,
   type PushMessage,
   type PushProvider,
   type PushResult,
-  type PushTarget,
-  type SetupCheckDefinition,
-  type SetupCheckResult,
 } from "@capybara-hq/plugin-sdk";
 import { JPUSH_API, JPushDeployment, type JPushDeploymentConfig } from "./config.js";
 
 /**
  * JPush REST API v3 (https://docs.jiguang.cn/jpush/server/push/rest_api_v3_push, read
- * 2026-11-21). `POST /v3/push` with HTTP Basic `appKey:masterSecret`; one registration id per
- * request, so a request-level "no such target" answer is about that one id. No retries here: the
- * kernel's queue retries.
+ * 2026-11-21). `POST /v3/push`, which the kernel's push broker sends with HTTP Basic
+ * `appKey:masterSecret`; one registration id per request, so a request-level "no such target"
+ * answer is about that one id. No retries here: the kernel's queue retries.
  */
-
-/** Test seam: the base URL standing in for `https://api.jpush.cn` (never in the admin config). */
-export interface JPushOptions {
-  baseUrl?: string;
-  fetch: ExtensionNet["fetch"];
-}
 
 // Grouping: JPush offers no thread / group field for Android or any vendor channel (only iOS
 // `thread-id`, rest_api_v3_push read 2026-11-21), so `threadId` travels only in `extras`.
@@ -61,12 +51,6 @@ function classOf(code: number | undefined): "invalid" | "dead" | "auth" | "rate"
   }
 }
 
-/**
- * A string that can be a JPush registration id: printable ASCII without spaces. Anything else is
- * answered `unregistered` without a request; a 1003 counts as dead only when JPush names the target.
- */
-const WELL_FORMED_ID = /^[\x21-\x7e]{1,4096}$/;
-
 /** A 1003 message about the target (inspected only, never echoed). */
 const NAMES_TARGET = /registration|audience/i;
 
@@ -80,9 +64,6 @@ export function notifyIdOf(collapseId: string): number {
   const n = createHash("sha256").update(collapseId).digest().readUInt32BE(0) & 0x7fffffff;
   return n === 0 ? 1 : n;
 }
-
-const basicAuth = (appKey: string, masterSecret: string) =>
-  `Basic ${Buffer.from(`${appKey}:${masterSecret}`).toString("base64")}`;
 
 /** The vendor channel fields of the deployment config (all `pushBody` reads). */
 export type JPushVendorConfig = Pick<JPushDeploymentConfig, "xiaomi" | "oppo" | "vivo" | "huawei">;
@@ -218,36 +199,6 @@ export function outcomeOf(status: number, headers: Headers, text: string): Mappe
   return one(failed("transient", `JPush could not take the push (${what})`));
 }
 
-async function postOne(
-  url: string,
-  auth: string,
-  body: Record<string, unknown>,
-  signal: AbortSignal,
-  fetch: ExtensionNet["fetch"],
-): Promise<Mapped> {
-  let res: Response;
-  let text: string;
-  try {
-    res = await fetch(url, {
-      method: "POST",
-      headers: { authorization: auth, "content-type": "application/json" },
-      body: JSON.stringify(body),
-      redirect: "error",
-      signal,
-    });
-    text = await res.text();
-  } catch {
-    return {
-      outcome: failed(
-        "transient",
-        signal.aborted ? "the JPush request was aborted" : "JPush could not be reached",
-      ),
-      appWide: signal.aborted,
-    };
-  }
-  return outcomeOf(res.status, res.headers, text);
-}
-
 const VendorConfig = JPushDeployment.pick({ xiaomi: true, oppo: true, vivo: true, huawei: true });
 
 /** The vendor fields from the kernel's projection, whose public leaves are keyed by dotted path. */
@@ -273,18 +224,15 @@ function vendorConfig(publicConfig: Readonly<Record<string, unknown>>): JPushVen
 }
 
 /**
- * The brokered provider of an isolated revision. It never sees the master secret or a
- * registration id: `template` returns the trusted `/v3/push` body for the reviewed endpoint `push`
- * with the token placeholder at `/audience/registration_id/0`, and the kernel adds HTTP Basic
- * `appKey:masterSecret`, places the id and sends. `classify` maps the sanitized answer like the
- * trusted path (each delivery is its own job, so an app-wide answer stops nothing here).
+ * The brokered provider. It never sees the master secret or a registration id: `template` returns
+ * the `/v3/push` body for the reviewed endpoint `push` with the token placeholder at
+ * `/audience/registration_id/0`, and the kernel adds HTTP Basic `appKey:masterSecret`, places the
+ * id and sends. `classify` maps the sanitized answer (each delivery is its own job, so an app-wide
+ * answer stops nothing here).
  */
 export function createJPushBrokered(): BrokeredPushProvider {
   return {
-    apps: ({ publicConfig }) => {
-      const ids = publicConfig.applicationIds;
-      return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [];
-    },
+    apps: ({ publicConfig }) => publicApplicationIds(publicConfig),
     async template({ message, config }) {
       return {
         endpointId: "push",
@@ -306,136 +254,33 @@ export function createJPushBrokered(): BrokeredPushProvider {
   };
 }
 
+/** Why `send` refuses: delivery goes only through the kernel's push broker. */
+export const BROKER_ONLY =
+  "push-jpush delivers only through the kernel's push broker; upgrade the platform to a version that brokers push delivery for extensions running in process";
+
+/** The public application ids of a deployment config; never fails on a missing or partial config. */
+export function publicApplicationIds(config: unknown): readonly string[] {
+  const ids =
+    config !== null && typeof config === "object"
+      ? (config as Record<string, unknown>).applicationIds
+      : undefined;
+  return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [];
+}
+
 /**
- * The `push-provider@1` implementation for JPush: one request per registration, in order. After
- * an app-wide answer (auth, the API rate limit) and after an abort, the remaining registrations
- * get the same failure without a request.
+ * The `push-provider@1` provider for JPush. Delivery is brokered only (`brokered`): the kernel adds
+ * HTTP Basic `appKey:masterSecret`, places the registration id and sends, so this extension never
+ * reads the master secret. `apps()` reads the public application ids. `send` is the SDK's required
+ * trusted path and refuses: a kernel that calls it does not broker push for this revision (a plain
+ * error, so the kernel retries the job rather than failing it).
  */
-export function createJPushProvider(cfg: JPushDeploymentConfig, opts: JPushOptions): PushProvider {
-  const apps = Object.freeze([...cfg.applicationIds]);
-  const url = `${(opts.baseUrl ?? JPUSH_API).replace(/\/+$/, "")}/v3/push`;
-  const auth = basicAuth(cfg.appKey, cfg.masterSecret);
+export function createJPushProvider(config: unknown): PushProvider {
+  const apps = Object.freeze([...publicApplicationIds(config)]);
   return {
     apps: () => apps,
     brokered: createJPushBrokered(),
-    async send({ registrations, message, signal }) {
-      const results: PushResult[] = [];
-      let stop: Outcome | undefined;
-      for (const r of registrations) {
-        const mapped = stop ? { outcome: stop, appWide: true } : await one(r);
-        if (mapped.appWide) stop = mapped.outcome;
-        results.push({ registrationId: r.id, ...mapped.outcome } as PushResult);
-      }
-      return results;
-
-      async function one(r: PushTarget): Promise<Mapped> {
-        if (signal.aborted) {
-          return { outcome: failed("transient", "the JPush request was aborted"), appWide: true };
-        }
-        if (!WELL_FORMED_ID.test(r.token)) {
-          return { outcome: { status: "unregistered" }, appWide: false };
-        }
-        return postOne(url, auth, pushBody(cfg, r.token, message), signal, opts.fetch);
-      }
-    },
-  };
-}
-
-const text = (en: string, zh: string) => ({ en, zh });
-
-/** What to do for a credential code of JPush. */
-function fixOf(code: number | undefined): { en: string; zh: string } {
-  switch (code) {
-    case 2004:
-      return text(
-        "Add this deployment's outbound IP addresses to the IP allowlist in the JPush console (app settings), or turn the allowlist off.",
-        "在极光控制台（应用设置）的 IP 白名单中加入本部署的出口 IP，或关闭白名单。",
-      );
-    case 2003:
-      return text(
-        "JPush has restricted API calls for this app key; contact JPush support.",
-        "极光已限制该 AppKey 调用 API，请联系极光技术支持。",
-      );
-    default:
-      return text(
-        "Copy the AppKey and Master Secret again from the JPush console (app settings) and save them on this page.",
-        "从极光控制台（应用设置）重新复制 AppKey 和 Master Secret，并保存到本页面。",
-      );
-  }
-}
-
-/**
- * The `jpush-credentials` setup check (place `extension-deployment`): `GET /v3/push/cid?count=1`
- * needs a valid appKey:masterSecret and sends nothing (it hands out a push id that expires after a
- * day unused). ok on 200; failing on JPush's credential codes; unknown otherwise. The result names
- * only JPush's codes, never a part of the credentials.
- */
-export function createCredentialsCheck(opts: JPushOptions): SetupCheckDefinition {
-  const base = (opts.baseUrl ?? JPUSH_API).replace(/\/+$/, "");
-  return {
-    place: "extension-deployment",
-    async run(args): Promise<SetupCheckResult> {
-      const c = (args.target.kind === "extension-deployment" ? args.target.config : null) as {
-        appKey?: unknown;
-        masterSecret?: unknown;
-      } | null;
-      const appKey = typeof c?.appKey === "string" ? c.appKey.trim() : "";
-      const masterSecret = typeof c?.masterSecret === "string" ? c.masterSecret.trim() : "";
-      if (appKey === "" || masterSecret === "") {
-        return {
-          status: "failing",
-          reason: text(
-            "The AppKey or the Master Secret is not set.",
-            "尚未设置 AppKey 或 Master Secret。",
-          ),
-          fix: fixOf(undefined),
-        };
-      }
-      let res: Response;
-      let body: string;
-      try {
-        res = await opts.fetch(`${base}/v3/push/cid?count=1`, {
-          headers: { authorization: basicAuth(appKey, masterSecret) },
-          redirect: "error",
-          signal: args.signal,
-        });
-        body = await res.text();
-      } catch {
-        return {
-          status: "unknown",
-          reason: text("JPush could not be reached.", "无法连接极光推送。"),
-        };
-      }
-      if (res.ok) {
-        return {
-          status: "ok",
-          reason: text(
-            "JPush accepted the AppKey and Master Secret.",
-            "极光推送接受了 AppKey 和 Master Secret。",
-          ),
-        };
-      }
-      const code = errorCodeOf(body);
-      const credential = classOf(code) === "auth" || (code === undefined && res.status === 401);
-      if (credential) {
-        const what = code === undefined ? `HTTP ${res.status}` : `code ${code}`;
-        return {
-          status: "failing",
-          reason: text(
-            `JPush refused the credentials (${what}).`,
-            `极光推送拒绝了这组凭据（${what}）。`,
-          ),
-          fix: fixOf(code),
-        };
-      }
-      const what = code === undefined ? `HTTP ${res.status}` : `code ${code}`;
-      return {
-        status: "unknown",
-        reason: text(
-          `JPush could not verify the credentials right now (${what}).`,
-          `极光推送暂时无法验证凭据（${what}）。`,
-        ),
-      };
+    async send() {
+      throw new Error(BROKER_ONLY);
     },
   };
 }

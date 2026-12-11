@@ -6,9 +6,7 @@
 2. 把它们保存到本页面的 `appKey` 和 `masterSecret`，并在 `applicationIds` 中列出使用这个极光应用的各个构建的 Android 应用 ID（包名）。
 3. 如果极光应用开启了 IP 白名单，把本部署的出口 IP 加进去。
 
-::check jpush-credentials 极光推送接受这组 AppKey 和 Master Secret
-
-该检查只向极光申请一个未使用的消息 ID，不发送任何通知。
+平台通过推送代理发送：由代理在每个请求上加上 AppKey 和 Master Secret，扩展本身不会读取它们。两者有误时，投递会以 `auth` 失败（极光返回 `1004` 等代码），消息里带有该代码。保存后，可以给一台已注册的设备发送一条测试通知来确认。
 
 ## 厂商通道
 

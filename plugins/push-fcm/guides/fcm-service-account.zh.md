@@ -11,5 +11,3 @@ Google 服务账号身份登录。
    Android 应用 ID，然后保存。
 
 密钥加密保存，之后不再显示。轮换密钥时，先生成新密钥并在这里保存，再到 Google Cloud 控制台删除旧密钥。
-
-::check fcm-credentials Google 接受这个服务账号密钥

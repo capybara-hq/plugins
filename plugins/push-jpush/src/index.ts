@@ -1,29 +1,30 @@
 import { defineExtension, PUSH_PROVIDER_EXTENSION_POINT } from "@capybara-hq/plugin-sdk";
-import { JPUSH_API, JPushDeployment } from "./config.js";
-import { createCredentialsCheck, createJPushProvider } from "./jpush.js";
+import { JPushDeployment } from "./config.js";
+import { createJPushProvider } from "./jpush.js";
 
 export { JPUSH_API, JPushDeployment, type JPushDeploymentConfig } from "./config.js";
 export {
-  createCredentialsCheck,
+  BROKER_ONLY,
   createJPushBrokered,
   createJPushProvider,
   notifyIdOf,
+  publicApplicationIds,
 } from "./jpush.js";
 
 /**
  * JPush push provider (`push-provider@1`) for Android phones in mainland China: JPush's own
  * channel plus the Huawei, Honor, Xiaomi, OPPO and vivo vendor channels, every message marked as a
- * service message. Platform deployment config only; the `jpush-app` setup guide's
- * `jpush-credentials` check verifies the credentials without sending.
+ * service message. Brokered only: the kernel's push broker holds `appKey:masterSecret` and sends the
+ * reviewed request (`permissions.pushDelivery`); the extension never reads the master secret.
  */
 // capybara:allow-module-state read-only manifest constants, never mutated
 const MANIFEST = Object.freeze({
   name: "push-jpush",
   version: "0.1.0-rc.5",
-  sdk: "^0.1.0-rc.102",
+  sdk: "^0.1.0-rc.111",
 } as const);
 
-export function jpushExtension(baseUrl = JPUSH_API) {
+export function jpushExtension() {
   return defineExtension({
     ...MANIFEST,
     provides: [
@@ -36,9 +37,8 @@ export function jpushExtension(baseUrl = JPUSH_API) {
       },
     ],
     permissions: {
-      // The reviewed delivery endpoint of an isolated revision: the kernel adds HTTP Basic
-      // appKey:masterSecret, places the registration id and sends. The trusted path stays for an
-      // in-process revision.
+      // The reviewed delivery endpoint: the kernel adds HTTP Basic appKey:masterSecret, places the
+      // registration id and sends.
       pushDelivery: [
         {
           id: "push",
@@ -62,22 +62,11 @@ export function jpushExtension(baseUrl = JPUSH_API) {
           },
         },
       ],
-      setupChecks: [
-        {
-          value: "jpush-credentials",
-          purpose: {
-            zh: "让超级管理员确认极光接受已保存的 AppKey 和 Master Secret，无需发送通知。",
-            en: "Lets the super administrator confirm that JPush accepts the saved AppKey and Master Secret without sending a notification.",
-          },
-        },
-      ],
     },
     config: { deployment: JPushDeployment },
     setup(ctx) {
-      const cfg = JPushDeployment.parse(ctx.config);
-      const options = { baseUrl, fetch: ctx.net.fetch };
-      ctx.provide(PUSH_PROVIDER_EXTENSION_POINT, createJPushProvider(cfg, options));
-      ctx.setup.check("jpush-credentials", createCredentialsCheck(options));
+      // only the public application ids are read: the master secret stays with the push broker
+      ctx.provide(PUSH_PROVIDER_EXTENSION_POINT, createJPushProvider(ctx.config));
     },
   });
 }

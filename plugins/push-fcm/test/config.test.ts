@@ -1,7 +1,7 @@
 import { isSecret } from "@capybara-hq/plugin-sdk";
 import { describe, expect, it } from "vitest";
 import { FcmDeployment, parseServiceAccount } from "../src/config.js";
-import { otherPrivateKey } from "./fake-fcm.js";
+import { otherPrivateKey } from "./keys.js";
 
 const KEY = otherPrivateKey();
 const SA = {

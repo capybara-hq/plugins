@@ -1,29 +1,30 @@
 import { defineExtension, PUSH_PROVIDER_EXTENSION_POINT } from "@capybara-hq/plugin-sdk";
-import { credentialsCheck } from "./check.js";
 import { FcmDeployment } from "./config.js";
-import { FCM_ENDPOINTS, type FcmEndpoints } from "./oauth.js";
 import { makeFcmProvider } from "./provider.js";
 
-export { credentialsCheck } from "./check.js";
 export { FcmDeployment, parseServiceAccount } from "./config.js";
-export { FCM_ENDPOINTS, type FcmEndpoints } from "./oauth.js";
-export { createFcmBrokered, makeFcmProvider } from "./provider.js";
+export {
+  BROKERED_ONLY,
+  createFcmBrokered,
+  makeFcmProvider,
+  publicApplicationIds,
+} from "./provider.js";
 
 // The manifest identity at the top level, where `capybara-plugin sync-versions` finds its version.
 // capybara:allow-module-state read-only manifest constants, never mutated
 const MANIFEST = Object.freeze({
   name: "push-fcm",
   version: "0.1.0-rc.6",
-  sdk: "^0.1.0-rc.102",
+  sdk: "^0.1.0-rc.111",
 } as const);
 
 /**
- * Firebase Cloud Messaging push provider (`push-provider@1`, FCM HTTP v1). Deployment config: the
- * service account key file (secret) and the Android application ids it covers. Access tokens come
- * from a JWT bearer exchange and are cached in `ctx.kv`. `endpoints` is the test seam (a local
- * fake); the packed extension always talks to Google.
+ * Firebase Cloud Messaging push provider (`push-provider@1`, FCM HTTP v1), brokered only.
+ * Deployment config: the service account key file (secret) and the Android application ids it
+ * covers. The kernel's push broker holds the service account, exchanges it for an access token
+ * and sends the reviewed request (`permissions.pushDelivery`); the extension never reads it.
  */
-export function fcmExtension(endpoints: FcmEndpoints = FCM_ENDPOINTS) {
+export function fcmExtension() {
   return defineExtension({
     ...MANIFEST,
     provides: [
@@ -36,9 +37,8 @@ export function fcmExtension(endpoints: FcmEndpoints = FCM_ENDPOINTS) {
       },
     ],
     permissions: {
-      // The reviewed delivery endpoint of an isolated revision: the kernel exchanges the service
-      // account for an access token, places the project id and the device token and sends. The
-      // trusted path (kv token cache, ctx.net.fetch) stays for an in-process revision.
+      // The reviewed delivery endpoint: the kernel exchanges the service account for an access
+      // token, places the project id and the device token and sends.
       pushDelivery: [
         {
           id: "messages",
@@ -77,37 +77,11 @@ export function fcmExtension(endpoints: FcmEndpoints = FCM_ENDPOINTS) {
           },
         },
       ],
-      setupChecks: [
-        {
-          value: "fcm-credentials",
-          purpose: {
-            zh: "让超级管理员检查 Google 是否接受已保存的服务账号，无需发送通知。",
-            en: "Lets the super administrator verify that Google accepts the saved service account without sending a notification.",
-          },
-        },
-      ],
-      kv: {
-        purpose: {
-          zh: "在令牌过期前让平台副本共享 Google 访问令牌，减少重复换取令牌的请求。",
-          en: "Shares the Google access token across platform replicas until expiry to avoid repeated token exchanges.",
-        },
-      },
     },
     config: { deployment: FcmDeployment },
     setup(ctx) {
-      const config = FcmDeployment.parse(ctx.config);
-      ctx.provide(
-        PUSH_PROVIDER_EXTENSION_POINT,
-        makeFcmProvider({
-          config,
-          get kv() {
-            return ctx.kv;
-          },
-          endpoints,
-          fetch: ctx.net.fetch,
-        }),
-      );
-      ctx.setup.check("fcm-credentials", credentialsCheck(ctx.net.fetch, endpoints));
+      // Only the public application ids: the credential path may be absent from ctx.config.
+      ctx.provide(PUSH_PROVIDER_EXTENSION_POINT, makeFcmProvider(ctx.config));
     },
   });
 }

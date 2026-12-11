@@ -3,7 +3,8 @@
 Provides `push-provider@1` through [JPush](https://www.jiguang.cn/) (极光推送), so the kernel can send
 push notifications to the Capybara Android app on phones in mainland China, where Google's FCM is
 not available. JPush delivers through its own connection and, when the app integrates them,
-through the Huawei, Honor, Xiaomi, OPPO and vivo vendor channels.
+through the Huawei, Honor, Xiaomi, OPPO and vivo vendor channels. Delivery is brokered only: the
+kernel's push broker holds the AppKey and Master Secret, and the extension never reads them.
 
 ## Configuration
 
@@ -18,12 +19,13 @@ Platform deployment config only (the super admin's page of the extension; no org
   `vivo.templateId`, `huawei.category` (needs Huawei's self-classification entitlement). A
   Xiaomi or vivo template must declare the variables `title` and `body`.
 
-The setup guide `jpush-app` has one check, `jpush-credentials`: it asks JPush for a push id
-(`GET /v3/push/cid`), which needs a valid AppKey and Master Secret and sends nothing.
+The setup guide `jpush-app` has no check: the extension cannot use the credentials, so a wrong
+AppKey or Master Secret shows up as a failed `auth` delivery (see the answers below).
 
 ## What a push looks like
 
-One `POST https://api.jpush.cn/v3/push` per registration (HTTP Basic `appKey:masterSecret`):
+One `POST https://api.jpush.cn/v3/push` per registration, which the push broker sends with HTTP
+Basic `appKey:masterSecret`:
 `platform: ["android"]`, the registration id as the only audience, `notification.android` with the
 title, the text, an intent that opens the app and `extras` `{ path, origin, threadId, collapseId }`
 (the app routes to `path` on tap). `options.classification: 1` marks a service message;
@@ -45,27 +47,22 @@ names the registration id or the audience, else it is `transient` (a refused par
 vendor field in the deployment config, never deletes registrations). 1004 / 1008 / 2003 / 2004
 (and a 401 / 403 without a code) are `auth`; 2002 (HTTP 429) / 1012 / 2005 / 2008 (and a 429
 without a code) are `rate_limited`, with `Retry-After` or JPush's `X-Rate-Limit-Reset` as the wait;
-2009 / 2010, everything else, 5xx and network errors are `transient`. After an `auth` answer or the
-API rate limit (2002 / 429), the other registrations of the same call fail the same way without a
-request; a vendor quota (1012) does not stop them. No retries inside: the kernel's queue retries.
+2009 / 2010, everything else, 5xx and network errors are `transient`. Each delivery is its own job,
+so one answer never stops another. No retries inside: the kernel's queue retries.
 Error messages carry only JPush's code and the HTTP status, never a registration id or JPush's own
 message text. Requests never follow redirects.
 
-## Isolated revision
+## Brokered delivery
 
 The manifest declares one reviewed delivery endpoint (`permissions.pushDelivery` id `push`):
 `POST https://api.jpush.cn/v3/push` with the registration id at `/audience/registration_id/0` and
-HTTP Basic `appKey:masterSecret`. The provider's `brokered` implementation returns the same body
-(vendor channel fields included) with the placeholder and no credentials; the kernel adds the
-credentials, places the id, sends and returns the sanitized answer, which is mapped like the
-trusted path. The trusted path stays for an in-process revision.
+HTTP Basic `appKey:masterSecret`. The provider's `brokered.template` returns the body (vendor
+channel fields included) with the placeholder and no credentials; the kernel adds the credentials,
+places the id, sends and returns the sanitized answer, which `brokered.classify` maps. `apps()`
+reads only the public `applicationIds`. The SDK's required `send` refuses: a kernel that calls it
+does not broker push for this revision, so the job is retried until the platform does.
 
-## Live tests
+## Tests
 
-The tests in `test/live` call the real JPush and run only when `CAPYBARA_TEST_JPUSH_APP_KEY` and
-`CAPYBARA_TEST_JPUSH_MASTER_SECRET` are set (the credentials check);
-`CAPYBARA_TEST_JPUSH_REGISTRATION_ID` (a device of that app) adds one real push:
-
-```bash
-set -a; . ~/.capybara-test.env; set +a; pnpm exec vitest run plugins/push-jpush/test/live
-```
+`pnpm exec vitest run plugins/push-jpush` runs the brokered, manifest and provider tests and the
+kernel test. There is no live test: the extension sends nothing itself.

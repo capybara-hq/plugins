@@ -29,13 +29,11 @@ bundles:
 List every app build that should receive notifications. A build signed for development registers
 sandbox tokens, which only `environment: sandbox` reaches.
 
-Each delivery opens its own connection to APNs and closes it afterwards (no shared connection pool
-across replicas). That suits notifications people trigger; a very high push volume pays a TLS
-handshake per delivery.
+The platform sends through its push broker, which signs the provider token with the key and reuses
+one HTTP/2 connection per APNs host. The extension never reads the key.
 
 ## 3. Check the key
 
-The check signs a provider token with the key and asks APNs about an all-zero device token: APNs
-then verifies the key, key ID and team ID without delivering anything.
-
-::check apns-credentials APNs accepts the signing key
+The platform checks the key when it delivers. A wrong key, key ID or team ID shows as an `auth`
+failure of that delivery (APNs answers `403`, for example `InvalidProviderToken`), with the APNs
+reason in the message. Send a test notification to a registered device after saving the key.
