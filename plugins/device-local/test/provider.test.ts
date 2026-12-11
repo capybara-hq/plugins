@@ -584,6 +584,33 @@ describe("operations", () => {
     });
   });
 
+  it("with no binding, every call on a handle but a stop is gone before anything is sent", async () => {
+    const s = setup(
+      machine({ backgroundStop: () => ({ ok: true, result: { outcome: "stopped" } }) }),
+    );
+    const h = await created(s);
+    s.rows.delete(DEVICE);
+    const ref: SandboxExecutionRef = {
+      executionId: "exec-1",
+      operationId: "operation-1",
+      instanceId: DEVICE,
+      instanceGeneration: h.generation,
+    };
+    const gone = async (p: Promise<unknown> | undefined) =>
+      expect(isSandboxGoneError(await rejection(p as Promise<unknown>))).toBe(true);
+    await gone(s.provider.operation?.(h, scopeOf(), signal()));
+    await gone(s.provider.background?.status(h, ref, signal()));
+    await gone(
+      s.provider.background?.readOutput(h, ref, { offset: 0, maxBytes: 10, signal: signal() }),
+    );
+    await gone(s.provider.background?.tail(h, ref, { maxBytes: 10, signal: signal() }));
+    expect(s.dial.sent).toEqual([]);
+    expect(await s.provider.background?.stop(h, ref, { graceMs: 10, signal: signal() })).toEqual({
+      outcome: "stopped",
+    });
+    expect(s.dial.ops()).toEqual(["backgroundStop"]);
+  });
+
   it("revokeOperation relays the exact operation reference", async () => {
     const s = setup();
     const h = await created(s);

@@ -4,6 +4,7 @@ import {
   DeviceOfflineError,
   type DeviceStream,
   deviceServiceFilesDigest,
+  isSandboxGoneError,
 } from "@capybara-hq/plugin-sdk";
 import { DEVICE_SERVICE_ARGV_PROBE, runDeviceServiceConformance } from "@capybara-hq/testing";
 import { describe, expect, it } from "vitest";
@@ -123,10 +124,23 @@ function serviceMachine(opts: { oldMachine?: boolean; preIds?: boolean; codeDir?
   return { answer, requests, running, digests };
 }
 
-function setup(opts: { oldMachine?: boolean; preIds?: boolean; codeDir?: unknown } = {}) {
+/** The handle's generation, committed as its create would (with no limits or fence stored). */
+const BINDING = {
+  deviceId: DEVICE,
+  instanceId: DEVICE,
+  generation: HANDLE.generation,
+  bindingId: "b-1",
+  previousGeneration: null,
+  status: "awaiting-device" as const,
+};
+
+function setup(
+  opts: { oldMachine?: boolean; preIds?: boolean; codeDir?: unknown; bound?: boolean } = {},
+) {
   const m = serviceMachine(opts);
   const dial = fakeDialIn((req) => m.answer(req.body as Body));
-  const { store, connections } = memoryStore();
+  const { store, connections, rows } = memoryStore();
+  if (opts.bound !== false) rows.set(DEVICE, structuredClone(BINDING));
   const provider = createDeviceLocalProvider({ dialIn: dial.channel, log: fakeLog().log }, store);
   return { m, dial, provider, store, connections };
 }
@@ -382,7 +396,7 @@ describe("device-local services", () => {
   });
 
   it("after update, an ensure sends the stored network, so the machine restarts a running service", async () => {
-    const { m, provider, store } = setup();
+    const { m, provider, store } = setup({ bound: false });
     // the handle's generation, committed by its create with the create's limits and fence token
     await store.commitBinding(
       {
@@ -433,7 +447,7 @@ describe("device-local services", () => {
   });
 
   it("a service call of an older generation is gone before anything is sent", async () => {
-    const { m, provider, store } = setup();
+    const { m, provider, store } = setup({ bound: false });
     await store.commitBinding(
       {
         deviceId: DEVICE,
@@ -611,6 +625,27 @@ describe("device-local services", () => {
       expect((e as Error).message).toMatch(/invalid answer to service\.ensure/);
       expect((e as Error).message).not.toContain("rm -rf");
     }
+  });
+
+  it("with no binding, every service call but a stop is gone before anything is sent", async () => {
+    const { m, provider } = setup({ bound: false });
+    const gone = async (p: Promise<unknown> | undefined) => {
+      const e = await rejection(p as Promise<unknown>);
+      expect(isSandboxGoneError(e)).toBe(true);
+    };
+    await gone(provider.ensureService?.(HANDLE, SPEC, signal()));
+    await gone(provider.ensureService?.(HANDLE, SPEC, signal(), { ifRunning: true }));
+    await gone(provider.serviceStatus?.(HANDLE, SPEC.name, signal()));
+    await gone(
+      provider.serviceRequest?.(HANDLE, SPEC.name, new Uint8Array(), {
+        signal: signal(),
+        timeoutMs: 100,
+      }),
+    );
+    await gone(provider.openStream?.(HANDLE, { service: SPEC.name }, signal()));
+    expect(m.requests).toEqual([]);
+    await provider.stopService?.(HANDLE, SPEC.name, signal());
+    expect(m.requests).toEqual([{ op: "service.stop", name: SPEC.name }]);
   });
 
   it("passes the device service conformance", async () => {
