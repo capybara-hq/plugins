@@ -53,6 +53,7 @@ const canonicalSupport = (s: SandboxPermissionSupport) => {
 
 /** The consent in a fixed shape: the approved services as sorted `<id> <digest>` entries. */
 const canonicalConsent = (c: MachineConsent) => ({
+  epoch: c.epoch,
   revision: c.revision,
   outsideSandbox: c.outsideSandbox,
   hostServices: c.hostServices,

@@ -438,6 +438,18 @@ describe("consent events", () => {
     expect((await supportFor(s.store, s.handle("100"))).outsideSandbox).toBe(false);
   });
 
+  it("a consent from another consent file is newer whatever its revision", async () => {
+    const s = setup();
+    await s.install("100");
+    await s.say(hello("100", { consent: consentOf({ epoch: "a", revision: 9 }) }));
+    // the owner deleted the consent file: the machine starts a new epoch, counting from 1 again
+    const fresh = consentOf({ epoch: "b", revision: 1, outsideSandbox: "never" });
+    await s.frame(consentEvent(fresh));
+    expect(s.connections.get(DEVICE)?.consent).toEqual(fresh);
+    expect(s.changed).toEqual([DEVICE, DEVICE]);
+    expect((await supportFor(s.store, s.handle("100"))).outsideSandbox).toBe(false);
+  });
+
   it("an invalid frame is dropped with a warning and changes nothing", async () => {
     const s = setup();
     await s.say(hello(null));

@@ -134,8 +134,8 @@ function requestOf(
 /**
  * A machine's typed failure as the SDK error the kernel knows. A `project_refused` outcome is the
  * provider refusing a project directory (`ProjectPathRefusedError`): its reason is the fixed text
- * of the refusal code ({@link projectRefusalError}), never the machine's message. A code no
- * protocol 7 machine gives (the protocol 6 `outside-reach`) is an invalid answer.
+ * of the refusal code ({@link projectRefusalError}), never the machine's message. A code the
+ * protocol does not know (the protocol 6 `outside-reach`) fails parsing: an invalid answer.
  */
 export function failureOf(
   error: Extract<DeviceResponseBody, { ok: false }>["error"],
@@ -144,8 +144,9 @@ export function failureOf(
   const { kind } = error;
   const message = capped(error.message);
   if (kind === "project_refused") {
-    const refused = error.refusal === undefined ? undefined : projectRefusalError(error.refusal);
-    return refused ?? invalidAnswer(op, `a project refusal with no protocol 7 code`);
+    // the parser requires a known code on this kind; without it the answer is not protocol 7
+    if (error.refusal === undefined) return invalidAnswer(op, "a project refusal without a code");
+    return projectRefusalError(error.refusal);
   }
   switch (kind) {
     case "denied":
