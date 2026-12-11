@@ -648,6 +648,7 @@ describe("control socket", () => {
       privateAccess: [],
       startedAt: first.startedAt,
       exit: null,
+      launched: false,
     });
     expect(restarted.report("tag-2").startedAt).toBeNull();
   });

@@ -1726,7 +1726,7 @@ export function createDockerSandbox(
       const exit = reply.exit as { code?: unknown } | null | undefined;
       return {
         network: networkReport(reply),
-        known: typeof reply.startedAt === "string",
+        known: typeof reply.startedAt === "string" || reply.launched === true,
         exit:
           exit !== null &&
           exit !== undefined &&
@@ -1876,7 +1876,8 @@ export function createDockerSandbox(
     if (r.exitCode !== 0) throw new Error(`cannot read the status of ${tag}: ${stderrOf(r)}`);
     const answer = parseStatusAnswer(r.stdout.toString("utf8"));
     const { network, known } = await reportOf(h, tag);
-    return execStatus(answer, known, network);
+    // a start marker on the device's records volume proves the tag ran, whatever the proxy knows
+    return execStatus(answer, known || (answer.state === "none" && answer.launched), network);
   };
 
   const tailOf = async (

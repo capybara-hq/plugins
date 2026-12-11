@@ -80,7 +80,7 @@ export const KILL_TAGS_SCRIPT =
   'x "capybara-exec /tmp/[.]capybara-exec-($w)-$u( |\\$)"; ' +
   'for t in "$@"; do p=$(cat "' +
   BACKGROUND_DIR +
-  '/$t.pid" 2>/dev/null); [ -n "$p" ] || continue; i=0; ' +
+  '/run/$t.pid" 2>/dev/null); [ -n "$p" ] || continue; i=0; ' +
   'while [ -d "/proc/$p" ] && ! grep -q "^State:.Z" "/proc/$p/status" 2>/dev/null && [ $i -lt 40 ]; ' +
   "do sleep 0.05; i=$((i+1)); done; done; exit 0";
 
@@ -111,25 +111,35 @@ import json, os, re, selectors, struct, subprocess, sys, time
 D = ${JSON.stringify(BACKGROUND_DIR)}
 KEEP = ${BACKGROUND_KEEP}
 UUID = ${JSON.stringify(UUID_RE)}
-EXTS = (".spool", ".trunc")
+S = os.path.join(D, "spool")  # output spools: bounded, so listing them stays cheap
+R = os.path.join(D, "run")  # pids of running supervisors: only the commands that run
 
 
 def path(tag, ext):
+    if ext in (".spool", ".trunc"):
+        return os.path.join(S, tag + ext)
+    if ext == ".pid":
+        return os.path.join(R, tag + ext)
     return os.path.join(D, tag + ext)
 
 
 def prune():
+    # only the output spools are listed (the directory holds just those, a bounded few), and only a
+    # spool beyond the newest KEEP is looked into: removed when its command has finished
     try:
-        done = [n for n in os.listdir(D) if n.endswith(".exit")]
+        spools = [n for n in os.listdir(S) if n.endswith(".spool")]
     except OSError:
         return
-    if len(done) <= KEEP:
+    if len(spools) <= KEEP:
         return
-    done.sort(key=lambda n: os.stat(os.path.join(D, n)).st_mtime)
-    for n in done[: len(done) - KEEP]:
-        for ext in EXTS:
+    spools.sort(key=lambda n: os.stat(os.path.join(S, n)).st_mtime)
+    for n in spools[: len(spools) - KEEP]:
+        tag = n[: -len(".spool")]
+        if not os.path.exists(path(tag, ".exit")):
+            continue  # still running
+        for ext in (".spool", ".trunc"):
             try:
-                os.unlink(os.path.join(D, n[: -len(".exit")] + ext))
+                os.unlink(path(tag, ext))
             except OSError:
                 pass  # only the output goes: the exit record and the markers stay
 
@@ -137,6 +147,8 @@ def prune():
 def supervise(req):
     tag = req["tag"]
     cap = req["maxOut"]
+    os.makedirs(S, mode=0o700, exist_ok=True)
+    os.makedirs(R, mode=0o700, exist_ok=True)
     with open(path(tag, ".pid"), "w") as f:
         f.write(str(os.getpid()))
     proc = subprocess.Popen(
@@ -169,6 +181,10 @@ def supervise(req):
     with open(tmp, "w") as f:
         json.dump({"code": code if code >= 0 else None}, f)
     os.rename(tmp, path(tag, ".exit"))
+    try:
+        os.unlink(path(tag, ".pid"))  # no longer running: the exit record says how it ended
+    except OSError:
+        pass
 
 
 def launch(req):
@@ -186,7 +202,7 @@ def launch(req):
                 fresh = time.time() - os.stat(marker).st_mtime < 30
             except OSError:
                 fresh = False
-            if attempt == 2 or fresh or os.path.exists(path(req["tag"], ".pid")):
+            if attempt == 2 or fresh or os.path.exists(path(req["tag"], ".pid")) or os.path.exists(path(req["tag"], ".exit")):
                 return "already"
             try:
                 os.unlink(marker)
@@ -325,7 +341,7 @@ print(json.dumps({"ok": True, "launch": result} if op == "launch" else result))
 export type StatusAnswer =
   | { state: "running" }
   | { state: "exited"; code: number | null }
-  | { state: "none" };
+  | { state: "none"; launched: boolean };
 
 function lastJsonLine(stdout: string, what: string): unknown {
   const line = stdout.trim().split("\n").pop() ?? "";
@@ -340,7 +356,7 @@ function lastJsonLine(stdout: string, what: string): unknown {
 export function parseStatusAnswer(stdout: string): StatusAnswer {
   const v = lastJsonLine(stdout, "status") as Record<string, unknown> | null;
   if (v?.state === "running") return { state: "running" };
-  if (v?.state === "none") return { state: "none" };
+  if (v?.state === "none") return { state: "none", launched: v.launched === true };
   if (v?.state === "exited") {
     const code = v.code;
     if (code === null || (typeof code === "number" && Number.isSafeInteger(code))) {

@@ -12,7 +12,13 @@ FROM node:24-alpine@sha256:44fce696f38ba8c987c4db89954051000bbd05ffd8d8659ba15ed
 COPY proxy.mjs /app/proxy.mjs
 # /config: the mount point of the instance's config volume, owned by node so a new named volume
 # inherits it; /run/egress: the mount point of the control socket's tmpfs.
-RUN mkdir -p /config /run/egress /bg && chown node:node /config /run/egress && chmod 0700 /config /run/egress
+# /bg: the mount point of the device's background records volume (read only here). The proxy is
+# created before the sandbox, so it may be the first container to mount a new volume, and Docker
+# copies the mount point's owner onto an empty volume: uid 1000 is the sandbox user's too, so the
+# volume is never root-owned by accident.
+RUN mkdir -p /config /run/egress /bg \
+  && chown node:node /config /run/egress && chmod 0700 /config /run/egress \
+  && chown 1000:1000 /bg && chmod 0700 /bg
 USER node
 EXPOSE 3128 1080
 CMD ["node", "/app/proxy.mjs"]

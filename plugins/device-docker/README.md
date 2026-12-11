@@ -381,7 +381,7 @@ root agent and no operation record: the instance is the sandbox. Work calls (`ex
 - **Records live as long as the device.** The egress proxy writes a file per tag on the instance's config volume the first time it
   applies a call's rules for it (the record that the tag ran and when). The device's `<name>-bg` volume, mounted in the sandbox at
   `/var/lib/capybara/bg` (and read only in the proxy at `/bg`), holds each background command's exit record, start marker and pid
-  (a few bytes per tag, never removed) and its output spool (the newest 64 finished spools are kept: older output is gone and
+  (a few bytes per tag, never removed; only the commands that run have a pid record, and only spools are listed when old output is pruned) and its output spool (the newest 64 finished spools are kept: older output is gone and
   `backgroundTail` of it answers empty; the exit record stays). Nothing is in tmpfs.
 - **`startBackground`** applies the rules and then launches a small supervisor (`BACKGROUND_SCRIPT` in `src/operations.ts`, inline
   python3 standard library, as the sandbox user) once per tag: the launch is guarded by an exclusive start marker, so a repeated
@@ -397,6 +397,7 @@ root agent and no operation record: the instance is the sandbox. Work calls (`ex
   answers empty. A missing container throws `SandboxGoneError`.
 - **`kill({ tags })`** matches whole tags (`ab` never touches `ab-cd`), kills each command's process tree and answers the tags that
   were running. When the kill script cannot start (the process limit), the container restarts, which ends every command in it.
+- **Foreground tags** are known through the proxy's record only (they leave nothing on the device's volume): a device whose proxy volume was lost and recreated no longer knows them, while a background tag's start marker on the device's own volume keeps it from ever reading `unknown`.
 - **Trust domain.** The commands run as the same uid as the records and the proxy credentials: an agent command can read or forge
   `/var/lib/capybara/bg/*` and the tag in its proxy credentials. That only misattributes its own device's records (a forged tag's
   asks, a wrong exit code); it never widens what a call may reach (the proxy admits a private host only from the list the

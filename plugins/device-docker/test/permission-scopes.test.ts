@@ -631,6 +631,45 @@ describe.skipIf(!dockerAvailable)(
         }
       });
 
+      it("a tag with a start marker never reads unknown, also on a recreated instance whose proxy volume is gone", async () => {
+        const { h: dev, name: devName } = await newDevice(sbx);
+        try {
+          const tag = randomUUID();
+          await sbx.startBackground(dev, request("echo kept; exit 5", {}, tag), sig());
+          await poll("the exit", async () =>
+            (await sbx.backgroundStatus(dev, { tag }, sig())).state === "exited" ? true : undefined,
+          );
+          // the instance goes with its proxy volume (the proxy's record that the tag ran); the file
+          // system, and the device's records volume with it, stays
+          await sbx.destroy(dev, sig(), FENCE);
+          const fileSystem = { id: devName };
+          const again = await sbx.create({
+            fence: { token: 3 },
+            name: devName,
+            limits: LIMITS,
+            rules: rules(),
+            fileSystem,
+            signal: sig(),
+          });
+          // the new proxy never saw the tag; the start marker on the device's volume proves it ran
+          expect(await sbx.backgroundStatus(again, { tag }, sig())).toMatchObject({
+            state: "exited",
+            exitCode: 5,
+          });
+          expect((await sbx.backgroundStatus(again, { tag: randomUUID() }, sig())).state).toBe(
+            "unknown",
+          );
+          // and stopped: read through the proxy alone
+          await sbx.suspend(again, sig());
+          expect(await sbx.backgroundStatus(again, { tag }, sig())).toMatchObject({
+            state: "exited",
+            exitCode: 5,
+          });
+        } finally {
+          await dispose(devName);
+        }
+      });
+
       it("refuses outside-sandbox calls and directory-scoped commands it cannot confine", async () => {
         await expect(
           sbx.exec(h, { ...request("true"), rules: { ...rules(), outsideSandbox: true } }, sig()),

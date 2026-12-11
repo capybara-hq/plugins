@@ -48,7 +48,7 @@
 // Dependency-free, Node >= 22. Error text reaches the model (through curl / pip output): English.
 import { createHash } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { BlockList, connect, createServer as createNetServer, isIP } from "node:net";
@@ -786,6 +786,14 @@ export function createEgressState(cfg = {}) {
     }
   };
 
+  /**
+   * Whether a background command was ever launched for `tag` (its start marker on the records
+   * volume): a tag with a marker ran, whatever the proxy's own record says (the proxy's volume may
+   * be newer than the device's files).
+   */
+  const readLaunched = (tag) =>
+    cfg.exitDir !== undefined && existsSync(join(cfg.exitDir, `${tag}.start`));
+
   /** Writes the record of `tag` unless there is one: its time and whether this call wrote it. */
   const registerTag = (tag) => {
     const now = new Date().toISOString();
@@ -884,6 +892,7 @@ export function createEgressState(cfg = {}) {
         privateAccess: [...(r?.access ?? [])],
         startedAt: readTag(tag),
         exit: readExit(tag),
+        launched: readLaunched(tag),
       };
     },
     /**
