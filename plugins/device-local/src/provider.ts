@@ -509,7 +509,7 @@ export function createDeviceLocalProvider(
      * was offline then), then re-verifies the generation's binding. `gone` (the kernel recreates the
      * instance) when the handle is not this provider's, the machine's hello did not attest the
      * generation (unattested: answered at once, with no round trip), the device directory's roots
-     * changed (a new login into another directory or mode), or the generation can never be bound
+     * changed (a new login into another directory), or the generation can never be bound
      * again.
      */
     async resume(h, signal) {

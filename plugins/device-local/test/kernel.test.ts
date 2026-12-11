@@ -440,12 +440,15 @@ describe("the PG store (the plugin's migrated schema)", () => {
     expect(await store.state("pg-dev")).toEqual({ connection: null, binding: null });
   });
 
-  it("a stored consent that no longer parses reads as no hello", async () => {
+  it("a stored consent that is missing or no longer parses reads as no hello", async () => {
     const store = storeOver(pgRows(() => raw.withSchema("plugin_device_local")));
     await seedConnection("pg-consent");
     expect((await store.state("pg-consent")).connection?.consent).toEqual(consentOf());
     await sql`UPDATE plugin_device_local.connections
       SET consent = '{"revision":1,"outsideSandbox":"always"}'::jsonb
+      WHERE device_id = 'pg-consent'`.execute(raw);
+    expect((await store.state("pg-consent")).connection).toBeNull();
+    await sql`UPDATE plugin_device_local.connections SET consent = NULL
       WHERE device_id = 'pg-consent'`.execute(raw);
     expect((await store.state("pg-consent")).connection).toBeNull();
     await store.forget("pg-consent");

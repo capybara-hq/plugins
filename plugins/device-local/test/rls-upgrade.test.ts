@@ -264,7 +264,7 @@ it("refuses 0009 RLS activation when the schema, policy, ownership, or nullabili
   expect(await rlsFlags()).toEqual(RLS_ON);
 });
 
-it("0010 removes the protocol 6 rows and columns and stores the machine consent", async () => {
+it("0010 removes the protocol 6 rows, keeps their columns for the drain and adds the consent", async () => {
   for (let number = 1; number <= 9; number++) await apply(number);
   const db = ownerDb.withSchema("plugin_device_local");
   await db
@@ -308,25 +308,24 @@ it("0010 removes the protocol 6 rows and columns and stores the machine consent"
     WHERE table_schema = 'plugin_device_local' AND table_name IN ('bindings', 'connections')
     ORDER BY table_name, column_name
   `.execute(admin);
-  const columns = rows.map((r) => `${r.table_name}.${r.column_name}`);
-  for (const gone of [
-    "bindings.owner_ceiling",
-    "bindings.project_reach_checks",
-    "bindings.project_reach_generation",
-    "bindings.project_reach_proof",
-    "bindings.verified_project_reach",
-    "connections.mode",
-    "connections.owner_report",
-    "connections.shared_project_roots",
-  ])
-    expect(columns).not.toContain(gone);
-  expect(rows).toContainEqual({
-    table_name: "connections",
-    column_name: "consent",
-    is_nullable: "NO",
-  });
+  const nullable = (table: string, column: string) =>
+    rows.find((r) => r.table_name === table && r.column_name === column)?.is_nullable;
+  // expand only: the protocol 6 columns stay until the contraction release
+  for (const [table, column] of [
+    ["bindings", "owner_ceiling"],
+    ["bindings", "project_reach_checks"],
+    ["bindings", "project_reach_generation"],
+    ["bindings", "project_reach_proof"],
+    ["bindings", "verified_project_reach"],
+    ["connections", "owner_report"],
+    ["connections", "shared_project_roots"],
+  ] as const)
+    expect(nullable(table, column), `${table}.${column}`).toBeDefined();
+  expect(nullable("connections", "mode")).toBe("YES");
+  expect(nullable("connections", "consent")).toBe("YES");
   // row-level security stays on and forced
   expect(await rlsFlags()).toEqual(RLS_ON);
+  // a protocol 7 row writes none of the old columns
   await db
     .insertInto("connections")
     .values({
@@ -338,12 +337,18 @@ it("0010 removes the protocol 6 rows and columns and stores the machine consent"
       session_isolation: false,
       features: [],
       permission_support: "{}",
-      consent: JSON.stringify({
-        revision: 1,
-        outsideSandbox: "on",
-        hostServices: "off",
-        services: [],
-      }),
+      consent: JSON.stringify({ revision: 1, outsideSandbox: "on", hostServices: "off", services: [] }),
+    })
+    .execute();
+  await db
+    .insertInto("bindings")
+    .values({
+      device_id: "new",
+      org_id: "a",
+      instance_id: "new",
+      generation: "1",
+      binding_id: "b",
+      status: "awaiting-device",
     })
     .execute();
 });
