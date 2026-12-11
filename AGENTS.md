@@ -131,10 +131,13 @@ workers and other tests' child processes run plain Node. This is temporary, unti
 
 ## How work is done
 
-- **Design before code for larger changes.** A new plugin, a cross-plugin change or a behavior change
-  starts with a design (an issue, or a doc reviewed by a maintainer), then the implementation. Small
-  fixes skip this. A change that needs a new contract is designed in core.
-- Changes reach `main` only through pull requests; a maintainer merges.
+- **AI-native delivery** (core's
+  [ai-native-delivery](https://github.com/capybara-hq/core/blob/main/.agents/skills/ai-native-delivery/SKILL.md)
+  skill): one coordinator session owns a goal to merge and release, asking the maintainer only about
+  product direction, security-model trade-offs, irreversible or outward actions and scope changes.
+  A change that needs a new contract is designed in core.
+- Changes reach `main` only through pull requests, merged by a maintainer or by the line's
+  coordinator on green.
 - The contribution workflow (issues, claiming, PRs, review) is in the `contributing` skill
   (`.agents/skills/contributing/SKILL.md`) and the
   [org guide](https://github.com/capybara-hq/.github/blob/main/CONTRIBUTING.md).
