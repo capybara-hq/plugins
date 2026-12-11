@@ -44,8 +44,8 @@ and `login` prints the exact next command, id included, at its end.
 ## What it may do
 
 Commands run in a sandbox on your computer. The agent reads the whole computer except secrets and
-other connections' files, writes in the conversation's project, the workspace and temp (your home
-in free mode), and reaches the internet and localhost. Shell startup files, `~/.ssh`, git hooks and
+other connections' files, writes in the conversation's project (if it has one), the workspace and
+temp, and reaches the internet and localhost. Shell startup files, `~/.ssh`, git hooks and
 the program's own state are never writable. Writing another directory, reaching a private address
 or running a command outside the sandbox is asked in the conversation; running outside the sandbox
 also needs your yes in a dialog on this computer the first time. Trusted platform plugins run
@@ -54,8 +54,10 @@ and `capybara-device services list`, `services enable` and `services revoke` cha
 computer without a display, `capybara-device prompts list` shows the waiting questions). Commands
 run as your user with no CPU or memory limits.
 
-Deleting the device revokes the computer's sign-in and stops the program; the files stay on your
-computer.
+Deleting the device, or `capybara-device logout`, revokes the computer's sign-in and stops the
+program, which deletes only its credential file. The device's workspace
+(`~/.capybara/workspace/<device id>`) and its internal directory (`~/.capybara/devices/<device id>`)
+stay on your computer; delete them yourself when you no longer need them.
 
 ## Devices from before this provider
 

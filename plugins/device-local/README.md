@@ -12,7 +12,7 @@ answer strictly (the machine is not trusted).
 
 | Kernel call | On the machine |
 |---|---|
-| `createFileSystem` / `destroyFileSystem` | Nothing on the machine: the device's workspace (`~/.capybara/workspace/<device id>`) belongs to the machine's owner and stays when the device is deleted; `destroyFileSystem` forgets the device's rows |
+| `createFileSystem` / `destroyFileSystem` | Nothing on the machine; `destroyFileSystem` forgets the device's rows. When the device is deleted or the machine logs out, the machine deletes only its credential file: the device's workspace (`~/.capybara/workspace/<device id>`) and its internal directory (`~/.capybara/devices/<device id>`) stay on the computer, and its owner may delete them |
 | `create` | `create` (ends the previous generation's background work, answers the directory's roots), then `bindInstance` of a new instance generation; the handle is handed out only once the machine attested the binding |
 | `resume` | Needs the machine online. `create` again (ends any background work a suspension could not reach), then the identical `bindInstance`; `gone` when the roots changed (a new login into another directory) or the machine can no longer hold the generation (its runtime changed) |
 | `update` | Nothing on the machine: a widening of the network (every host still allowed) is stored with the generation's binding, new resources included, and answers `updated`; the next `ensureService` sends the network, and the machine restarts a running service started with another. A narrowing or a call without a fence answers `recreate` |
