@@ -189,13 +189,16 @@ export function createDeviceLocalProvider(
   const bindings = createInstanceBindings(call, store, opts.now);
   /**
    * Before a call on an existing instance reaches the machine: the handle is this provider's and
-   * its generation is still the device's bound one (`SandboxGoneError` otherwise: the kernel
-   * recreates the instance). Nothing is sent.
+   * the device has a bound generation that is the handle's (`SandboxGoneError` otherwise: the
+   * kernel recreates the instance). Nothing is sent. Only stops (`stopService`,
+   * `background.stop`) skip it, so ending work never waits for a binding.
    */
   const checkAdmission = async (h: SandboxHandle): Promise<LocalDeviceHandle> => {
     const l = requireLocal(h);
     const binding = await store.binding(l.id);
-    if (binding && binding.generation !== l.generation)
+    if (!binding)
+      throw new SandboxGoneError("The device's machine holds no instance generation for it");
+    if (binding.generation !== l.generation)
       throw new SandboxGoneError("The device's machine no longer holds this instance generation");
     return l;
   };
