@@ -28,7 +28,7 @@ export { clientCheck, discoveryCheck } from "./setup-checks.js";
 const MANIFEST = Object.freeze({
   name: "google",
   version: "0.1.0-rc.8",
-  sdk: "^0.1.0-rc.102",
+  sdk: "^0.1.0-rc.115",
 } as const);
 
 /**
@@ -149,7 +149,12 @@ export default defineExtension({
         exchangeIdentity === undefined ? undefined : (ref) => exchangeIdentity.call(ctx.net, ref),
       ),
     );
-    ctx.setup.check("google-discovery", discoveryCheck(http));
-    ctx.setup.check("google-client", clientCheck(http));
+    // Only an isolated revision's ctx.net probes the reviewed policy with the secret the kernel
+    // holds; in process the checks make their own requests.
+    const probeIdentityPolicy = ctx.net?.probeIdentityPolicy;
+    const probe =
+      probeIdentityPolicy === undefined ? undefined : () => probeIdentityPolicy.call(ctx.net);
+    ctx.setup.check("google-discovery", discoveryCheck(http, probe));
+    ctx.setup.check("google-client", clientCheck(http, probe));
   },
 });

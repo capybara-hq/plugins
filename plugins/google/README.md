@@ -93,6 +93,12 @@ new identity (accepted cost of per-domain trust).
 | `google-discovery` | `GET https://accounts.google.com/.well-known/openid-configuration`: ok when the issuer and the authorization, token and JWKS endpoints equal the plugin's; failing ("update the plugin") when they differ |
 | `google-client` | `POST` the token endpoint with the saved client and the fixed invalid code `capybara-setup-probe`: `400 invalid_grant` = ok (client accepted); `invalid_client` / `unauthorized_client` / 401 = failing; anything else unknown (a 2xx is dropped unread) |
 
+In an isolated revision the extension holds no client secret, so both checks ask the kernel instead
+(`ctx.net.probeIdentityPolicy()`): the kernel posts the same fixed invalid code with the secret it
+holds to the policy's token endpoint, and compares Google's OpenID configuration with the policy.
+It answers only statuses and closed codes, which the checks map to the same results (plus "try
+again shortly" when the kernel's per-revision rate limit applies).
+
 The redirect URI cannot be checked this way (Google refuses the invalid code first); the guide shows
 the exact URI.
 

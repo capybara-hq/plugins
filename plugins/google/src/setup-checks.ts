@@ -1,5 +1,6 @@
 import type {
   ExtensionNet,
+  IdentityPolicyProbe,
   SetupCheckArgs,
   SetupCheckDefinition,
   SetupCheckResult,
@@ -35,6 +36,38 @@ const WRONG_PLACE: SetupCheckResult = {
 
 type Loaded = { config: GoogleDeploymentConfig; endpoints: GoogleEndpoints } | SetupCheckResult;
 
+/**
+ * An isolated revision's `ctx.net.probeIdentityPolicy()`: the kernel checks the reviewed identity
+ * policy with the client credentials it holds and answers closed codes. Absent in process, where
+ * the checks make their requests themselves.
+ */
+export type PolicyProbe = () => Promise<IdentityPolicyProbe>;
+
+const RATE_LIMITED: SetupCheckResult = {
+  status: "unknown",
+  reason: {
+    en: "The platform ran this check too often in the last minute; try again shortly.",
+    zh: "最近一分钟内这项检查运行得太频繁；请稍后再试。",
+  },
+};
+
+const NOT_RUN: SetupCheckResult = {
+  status: "unknown",
+  reason: {
+    en: "The platform could not run this check; save a client ID and secret, then try again.",
+    zh: "平台无法运行这项检查；请保存客户端 ID 和密钥后再试。",
+  },
+};
+
+/** The kernel's probe, or {@link NOT_RUN} when it refuses (no saved client, a revoked grant). */
+async function probed(probe: PolicyProbe): Promise<IdentityPolicyProbe | SetupCheckResult> {
+  try {
+    return await probe();
+  } catch {
+    return NOT_RUN;
+  }
+}
+
 /** The saved platform config of the check's target, or the result to return instead. */
 function load(args: SetupCheckArgs): Loaded {
   if (args.target.kind !== "extension-deployment") return WRONG_PLACE;
@@ -58,11 +91,18 @@ function load(args: SetupCheckArgs): Loaded {
   return { config, endpoints: endpointsOf(config) };
 }
 
-/** `google-discovery`: Google's published OpenID configuration still names the plugin's endpoints. */
-export function discoveryCheck(http: ExtensionNet["fetch"]): SetupCheckDefinition {
+/**
+ * `google-discovery`: Google's published OpenID configuration still names the plugin's endpoints.
+ * In an isolated revision (`probe`), the kernel compares it with the reviewed policy instead.
+ */
+export function discoveryCheck(
+  http: ExtensionNet["fetch"],
+  probe?: PolicyProbe,
+): SetupCheckDefinition {
   return {
     place: "extension-deployment",
     async run(args): Promise<SetupCheckResult> {
+      if (probe !== undefined) return discoveryFromProbe(probe);
       const loaded = load(args);
       if ("status" in loaded) return loaded;
       const { endpoints } = loaded;
@@ -109,29 +149,56 @@ export function discoveryCheck(http: ExtensionNet["fetch"]): SetupCheckDefinitio
       }
       if (doc.token_endpoint !== endpoints.tokenUrl) differing.push("token_endpoint");
       if (doc.jwks_uri !== endpoints.jwksUrl) differing.push("jwks_uri");
-      if (differing.length > 0) {
-        const fields = differing.join(", ");
-        return {
-          status: "failing",
-          reason: {
-            en: `Google's published ${fields} differ from the ones the plugin uses.`,
-            zh: `Google 公布的 ${fields} 与插件使用的不一致。`,
-          },
-          fix: {
-            en: "Update the google plugin; Google's published endpoints changed.",
-            zh: "请升级 google 插件；Google 公布的端点已经变化。",
-          },
-        };
-      }
-      return {
-        status: "ok",
-        reason: {
-          en: "Google's published sign-in endpoints match the ones the plugin uses.",
-          zh: "Google 公布的登录端点与插件使用的一致。",
-        },
-      };
+      return differing.length > 0 ? endpointsDiffer(differing) : ENDPOINTS_MATCH;
     },
   };
+}
+
+const ENDPOINTS_MATCH: SetupCheckResult = {
+  status: "ok",
+  reason: {
+    en: "Google's published sign-in endpoints match the ones the plugin uses.",
+    zh: "Google 公布的登录端点与插件使用的一致。",
+  },
+};
+
+function endpointsDiffer(differing: readonly string[]): SetupCheckResult {
+  const fields = differing.join(", ");
+  return {
+    status: "failing",
+    reason: {
+      en: `Google's published ${fields} differ from the ones the plugin uses.`,
+      zh: `Google 公布的 ${fields} 与插件使用的不一致。`,
+    },
+    fix: {
+      en: "Update the google plugin; Google's published endpoints changed.",
+      zh: "请升级 google 插件；Google 公布的端点已经变化。",
+    },
+  };
+}
+
+async function discoveryFromProbe(probe: PolicyProbe): Promise<SetupCheckResult> {
+  const result = await probed(probe);
+  if ("status" in result) return result;
+  const { discovery } = result;
+  switch (discovery.code) {
+    case "match":
+      return ENDPOINTS_MATCH;
+    case "mismatch":
+      return endpointsDiffer(discovery.mismatched);
+    case "network":
+      return unreachable("Google's OpenID configuration", "Google 的 OpenID 配置");
+    case "rate_limited":
+      return RATE_LIMITED;
+    default:
+      return {
+        status: "unknown",
+        reason: {
+          en: "Google's OpenID configuration is not readable; try again later.",
+          zh: "Google 的 OpenID 配置无法读取；请稍后再试。",
+        },
+      };
+  }
 }
 
 const RECOPY_FIX = {
@@ -146,10 +213,15 @@ const RECOPY_FIX = {
  * is wrong (failing); anything else is unknown, a 2xx included (its body is dropped unread, nothing
  * is stored). The secret authenticates the request as login does and never reaches the result.
  */
-export function clientCheck(http: ExtensionNet["fetch"]): SetupCheckDefinition {
+export function clientCheck(
+  http: ExtensionNet["fetch"],
+  probe?: PolicyProbe,
+): SetupCheckDefinition {
   return {
     place: "extension-deployment",
     async run(args): Promise<SetupCheckResult> {
+      // isolated: the kernel posts the same fixed invalid code with the secret it holds
+      if (probe !== undefined) return clientFromProbe(probe);
       const loaded = load(args);
       if ("status" in loaded) return loaded;
       const { config, endpoints } = loaded;
@@ -207,29 +279,53 @@ export function clientCheck(http: ExtensionNet["fetch"]): SetupCheckDefinition {
         code = undefined;
       }
       // Google answers a refused code with 400 invalid_grant; the same code on any other status is odd
-      if (code === "invalid_grant" && res.status === 400) {
-        return {
-          status: "ok",
-          reason: {
-            en: "Google accepted the client ID and secret.",
-            zh: "Google 接受了这个客户端 ID 和密钥。",
-          },
-        };
-      }
+      if (code === "invalid_grant" && res.status === 400) return CLIENT_ACCEPTED;
       if (code === "invalid_client" || code === "unauthorized_client" || res.status === 401) {
-        const shown = code ?? `HTTP ${res.status}`;
-        return {
-          status: "failing",
-          reason: {
-            en: `Google refused the client ID and secret (${shown}).`,
-            zh: `Google 拒绝了这个客户端 ID 和密钥（${shown}）。`,
-          },
-          fix: RECOPY_FIX,
-        };
+        return clientRefused(code ?? `HTTP ${res.status}`);
       }
       return unexpected(code ?? `HTTP ${res.status}`);
     },
   };
+}
+
+const CLIENT_ACCEPTED: SetupCheckResult = {
+  status: "ok",
+  reason: {
+    en: "Google accepted the client ID and secret.",
+    zh: "Google 接受了这个客户端 ID 和密钥。",
+  },
+};
+
+function clientRefused(shown: string): SetupCheckResult {
+  return {
+    status: "failing",
+    reason: {
+      en: `Google refused the client ID and secret (${shown}).`,
+      zh: `Google 拒绝了这个客户端 ID 和密钥（${shown}）。`,
+    },
+    fix: RECOPY_FIX,
+  };
+}
+
+async function clientFromProbe(probe: PolicyProbe): Promise<SetupCheckResult> {
+  const result = await probed(probe);
+  if ("status" in result) return result;
+  const { client } = result;
+  switch (client.code) {
+    case "invalid_grant":
+      return CLIENT_ACCEPTED;
+    case "invalid_client":
+    case "unauthorized_client":
+      return clientRefused(client.code);
+    case "unauthorized":
+      return clientRefused("HTTP 401");
+    case "network":
+      return unreachable("Google's token endpoint", "Google 的令牌端点");
+    case "rate_limited":
+      return RATE_LIMITED;
+    default:
+      return unexpected("an unexpected response");
+  }
 }
 
 function unreachable(en: string, zh: string): SetupCheckResult {
