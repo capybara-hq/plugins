@@ -182,7 +182,13 @@ type StartOutcome = { ok: true } | { refused: Blocked } | { error: unknown };
 export function stepOfBlocked(b: Blocked, hostServices: PersonalDeviceView["hostServices"]): Step {
   switch (b.code) {
     case "host_consent_missing":
-      return hostServices === "never" ? STEP_SERVICES_NEVER : STEP_DIALOG;
+      // `never`: the machine refuses without asking; anything else waits for a dialog or a
+      // queued question the owner answers on the machine
+      if (b.reason === "never" || (b.reason === undefined && hostServices === "never"))
+        return STEP_SERVICES_NEVER;
+      return b.prompt === undefined
+        ? STEP_DIALOG
+        : { ...STEP_DIALOG, command: `capybara-device prompts allow ${b.prompt}` };
     case "capability_missing":
       return STEP_UPDATE_DEVICE;
     default:

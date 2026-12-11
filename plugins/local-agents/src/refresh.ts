@@ -160,7 +160,7 @@ export function createRefresher(deps: RefreshDeps) {
             });
           return { blocked, asked: false };
         }
-        if (blocked?.code !== refused.code || blocked.message !== refused.message)
+        if (JSON.stringify(blocked) !== JSON.stringify(refused))
           await store.saveBlocked(owner, deviceId, refused);
         return { blocked: refused, asked: false };
       }
