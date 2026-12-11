@@ -240,6 +240,41 @@ describe("devices", () => {
     );
   });
 
+  describe("the machine's reason for a consent refusal", () => {
+    const stepWith = async (details: { reason: string; prompt?: string }) => {
+      await store.addAgent(OWNER, MAC, "claude");
+      await store.saveBlocked(OWNER, MAC, null);
+      store.claims.clear();
+      c.failEnsure(
+        new DeviceAccessError("host_consent_missing", "refused", {
+          details: details as never,
+        }),
+      );
+      return (await devices()).devices[0]?.step;
+    };
+
+    it("never shows services enable, whatever the device last reported", async () => {
+      (c.devices[0] as PersonalDeviceView).hostServices = "on";
+      expect((await stepWith({ reason: "never" }))?.text.en).toContain("services enable");
+    });
+
+    it("a queued question shows the dialog step with the command that answers it", async () => {
+      const step = await stepWith({ reason: "not-now", prompt: "p-12_ab" });
+      expect(step?.text.en).toContain("in the dialog");
+      expect(step?.command).toBe("capybara-device prompts allow p-12_ab");
+    });
+
+    it("keeps no question id that is not a plain token", async () => {
+      const step = await stepWith({ reason: "not-now", prompt: "x; rm -rf ~" });
+      expect(step?.command).toBeUndefined();
+    });
+
+    it("timeout, declined and the other reasons show the dialog step", async () => {
+      for (const reason of ["timeout", "declined", "changed", "revoked", "full", "rate_limited"])
+        expect((await stepWith({ reason }))?.text.en).toContain("in the dialog");
+    });
+  });
+
   it("lists nothing for a person with no devices", async () => {
     expect((await query("devices", OTHER)) as unknown as DevicesResult).toEqual({
       devices: [],

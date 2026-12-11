@@ -18,7 +18,7 @@ export function fakeDeviceHello(outsideSandbox: boolean, revision = 1): DeviceHe
       outsideSandbox,
       background: false,
     },
-    consent: { revision, outsideSandbox: "on", hostServices: "on", services: [] },
+    consent: { epoch: "e1", revision, outsideSandbox: "on", hostServices: "on", services: [] },
     instanceGeneration: "1",
   };
 }
