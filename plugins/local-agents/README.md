@@ -38,18 +38,12 @@ the web or the mobile app, while it runs on their Mac with their own login (loca
   `device-local`. Versions before 0.1.0-rc.56, and other systems, cannot run host services; the
   page says so. 0.1.0-rc.56 runs them, but it sends its stored events without a window and can
   wedge the device after a long outage, so use 0.1.0-rc.57 or later.
-- **The owner's consent on the machine**, once per version of the service's files. The page shows
-  the command:
-
-  ```sh
-  capybara-device services allow local-agents.agents -c <device id>
-  ```
-
-  `-c` names the connection. A machine with several connections needs it, and it is harmless with
-  one. An upgrade of this plugin changes the files and asks again.
-- **Running outside the sandbox allowed** for the device by the platform, the organization and the
-  machine's owner (the host gate). Until it is, the agents stay pending and the page says who can
-  allow it.
+- **The owner's consent on the machine**, asked in a dialog on the computer, once per version of the
+  service's files; an upgrade of this plugin changes the files and asks again. The page says
+  "Allow local agents in the dialog on this computer". A computer without a display lists the
+  question with `capybara-device prompts list` and answers it with `capybara-device prompts allow`.
+  If the owner refused host services for every plugin, the page shows
+  `capybara-device services enable`; run it on the computer, then try again.
 - **The agents' CLIs on the login `PATH`, installed and logged in by the person:**
 
   | Agent | Binary | Oldest supported | Driven through |

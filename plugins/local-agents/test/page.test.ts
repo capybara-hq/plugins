@@ -7,7 +7,7 @@ import {
 } from "@capybara-hq/plugin-sdk";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { AgentDetection, AgentKind, UsageReport } from "../daemon/protocol.js";
-import { allowCommand, createPage, registerPage } from "../src/page.js";
+import { createPage, registerPage } from "../src/page.js";
 import type { DevicesResult, UsageResult } from "../src/page-types.js";
 import {
   BOX,
@@ -142,20 +142,18 @@ describe("devices", () => {
     expect(agy?.status).toBe("pending");
   });
 
-  it("shows the allow command on a consent-missing device and turns ready once allowed", async () => {
+  it("pending shows the dialog step and turns ready once allowed", async () => {
     await store.addAgent(OWNER, MAC, "claude");
     await saveDetect([detection("claude")]);
     now += 2 * 60_000;
     c.failEnsure(new DeviceAccessError("host_consent_missing", "allow it"));
     const blocked = (await devices()).devices[0];
-    // the command names the device's connection: a machine with several needs it
-    expect(blocked?.step?.command).toBe(
-      "capybara-device services allow local-agents.agents -c dev-mac",
-    );
-    expect(blocked?.agents[0]).toMatchObject({
-      status: "pending",
-      step: { command: allowCommand(MAC) },
-    });
+    expect(blocked?.step?.text.en).toContain("Allow local agents in the dialog on this computer");
+    expect(blocked?.step?.text.en).toContain("capybara-device prompts list");
+    expect(blocked?.step?.text.zh).toContain("capybara-device prompts list");
+    expect(blocked?.step?.command).toBeUndefined();
+    expect(blocked?.agents[0]).toMatchObject({ status: "pending" });
+    expect(blocked?.agents[0]?.step?.text.en).toContain("in the dialog");
     c.failEnsure(undefined);
     now += 31_000;
     const ok = (await devices()).devices[0];
@@ -163,12 +161,13 @@ describe("devices", () => {
     expect(ok?.agents[0]?.status).toBe("ready");
   });
 
-  it("shows an outside-sandbox ceiling as the step", async () => {
+  it("never shows services enable as the step", async () => {
     await store.addAgent(OWNER, MAC, "claude");
     await saveDetect([detection("claude")]);
-    (c.devices[0] as PersonalDeviceView).outsideSandbox = false;
+    (c.devices[0] as PersonalDeviceView).hostServices = "never";
     const d = (await devices()).devices[0];
-    expect(d?.step?.text.en).toContain("outside the sandbox");
+    expect(d?.step?.text.en).toContain("capybara-device services enable");
+    expect(d?.step?.text.zh).toContain("capybara-device services enable");
     expect(d?.step?.command).toBeUndefined();
     expect(d?.agents[0]?.status).toBe("pending");
   });
@@ -214,7 +213,7 @@ describe("devices", () => {
     started();
   });
 
-  it("names the right step for each refusal: consent, gate, an old capybara-device, or its own message", async () => {
+  it("names the right step for each refusal: consent, an old capybara-device, or its own message", async () => {
     await store.addAgent(OWNER, MAC, "claude");
     const stepFor = async (code: string, message: string) => {
       await store.saveBlocked(OWNER, MAC, null);
@@ -222,11 +221,14 @@ describe("devices", () => {
       c.failEnsure(new DeviceAccessError(code as never, message));
       return (await devices()).devices[0]?.step;
     };
-    expect((await stepFor("host_consent_missing", "allow it"))?.command).toBe(allowCommand(MAC));
-    expect((await stepFor("host_gate_closed", "gate"))?.text.en).toContain("outside the sandbox");
+    expect((await stepFor("host_consent_missing", "allow it"))?.text.en).toContain("prompts list");
+    (c.devices[0] as PersonalDeviceView).hostServices = "never";
+    expect((await stepFor("host_consent_missing", "never"))?.text.en).toContain("services enable");
+    (c.devices[0] as PersonalDeviceView).hostServices = "off";
+    expect((await stepFor("host_consent_missing", "off"))?.text.en).toContain("prompts list");
     const old = await stepFor("capability_missing", "update capybara-device");
     expect(old?.text.en).toContain("capybara-device 0.1.0-rc.57 or later on macOS");
-    expect(old?.text.en).not.toContain("outside the sandbox");
+    expect(old?.text.en).not.toContain("prompts list");
     expect((await stepFor("no_device", "The device is gone."))?.text.en).toBe(
       "The device is gone.",
     );
@@ -311,20 +313,28 @@ describe("add", () => {
     expect(c.requests).toEqual([]);
   });
 
-  it("adds as pending when consent is missing, and the page shows the allow command", async () => {
+  it("adds as pending when consent is missing, and the page shows the dialog step", async () => {
     c.failEnsure(new DeviceAccessError("host_consent_missing", "allow it"));
     expect(await add("claude")).toEqual({ invalidate: ["devices", "usage"] });
     expect((await store.addedAgents(OWNER)).map((a) => a.kind)).toEqual(["claude"]);
     const d = (await devices()).devices[0];
-    expect(d?.step?.command).toBe(allowCommand(MAC));
+    expect(d?.step?.text.en).toContain("in the dialog");
     expect(d?.agents[0]?.status).toBe("pending");
   });
 
-  it("adds as pending under an outside-sandbox ceiling without asking the device", async () => {
-    (c.devices[0] as PersonalDeviceView).outsideSandbox = false;
+  it("adds as pending under a never answer without asking the device", async () => {
+    (c.devices[0] as PersonalDeviceView).hostServices = "never";
     expect(await add("claude")).toEqual({ invalidate: ["devices", "usage"] });
     expect(c.ensured).toEqual([]);
     expect((await devices()).devices[0]?.agents[0]?.status).toBe("pending");
+  });
+
+  it("asks the device when it has not reported its consent yet (hostServices null)", async () => {
+    expect((c.devices[0] as PersonalDeviceView).hostServices).toBeNull();
+    daemon([detection("claude")]);
+    expect(await add("claude")).toEqual({ invalidate: ["devices", "usage"] });
+    expect(c.ensured.length).toBe(1);
+    expect((await devices()).devices[0]?.step).toBeUndefined();
   });
 
   it("answers a device that cannot be reached with a retry hint, not a pending add", async () => {
@@ -479,7 +489,6 @@ describe("usage", () => {
       name: "Box",
       online: false,
       hostServices: null,
-      outsideSandbox: true,
     });
     daemon([detection("codex")], { codex: report });
     await act("refreshUsage");

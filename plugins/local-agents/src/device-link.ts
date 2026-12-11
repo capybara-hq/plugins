@@ -86,7 +86,6 @@ const DEC = new TextDecoder();
 // capybara:allow-module-state read-only list of refusal codes, never written
 const REFUSALS: readonly string[] = [
   "host_consent_missing",
-  "host_gate_closed",
   "not_personal_device",
   "capability_missing",
   "no_device",
