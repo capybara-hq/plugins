@@ -114,8 +114,8 @@ export const reportMoved = (
  * that every consent combination fits `DEVICE_REPORT_LIMITS.descriptionChars`.
  */
 const RULES: DeviceText = {
-  en: "Reads the computer except secrets and other connections; writes in the project, workspace and temp (home in free mode); internet and localhost open; private addresses need approval",
-  zh: "读取整台电脑（密钥和其他连接除外）；在项目、工作区和临时目录中写入（自由模式下为主目录）；可访问互联网和 localhost；访问内网地址需批准",
+  en: "Reads the computer except secrets and other connections; writes in the project (if any), workspace and temp; internet and localhost open; private addresses need approval",
+  zh: "读取整台电脑（密钥和其他连接除外）；在项目（如有）、工作区和临时目录中写入；可访问互联网和 localhost；访问内网地址需批准",
 };
 
 const OUTSIDE: Record<ConsentState, DeviceText> = {

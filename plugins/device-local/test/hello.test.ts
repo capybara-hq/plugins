@@ -282,6 +282,15 @@ describe("hello validation", () => {
     });
   });
 
+  it("accepts a protocol 7 hello without mode and stores no mode", async () => {
+    const s = setup();
+    const body = hello("100");
+    expect("mode" in body).toBe(false);
+    await s.install("100");
+    expect(await s.say(body)).toEqual({ ok: true });
+    expect(s.connections.get(DEVICE)).not.toHaveProperty("mode");
+  });
+
   it("hello stores consent and reports it", async () => {
     const s = setup();
     await s.install("100");
@@ -650,8 +659,8 @@ describe("report and permission support", () => {
     await s.say(hello(null, { consent: consentOf({ outsideSandbox: "never" }) }));
     const r = await reportFor(s.store, { deviceId: DEVICE, orgId: ORG });
     expect(r.description).toEqual({
-      en: "Reads the computer except secrets and other connections; writes in the project, workspace and temp (home in free mode); internet and localhost open; private addresses need approval; the owner keeps every call in the sandbox; trusted plugins ask the owner to run programs.",
-      zh: "读取整台电脑（密钥和其他连接除外）；在项目、工作区和临时目录中写入（自由模式下为主目录）；可访问互联网和 localhost；访问内网地址需批准；电脑主人让每个调用都留在沙箱内；平台信任的插件运行程序前先征得电脑主人同意。",
+      en: "Reads the computer except secrets and other connections; writes in the project (if any), workspace and temp; internet and localhost open; private addresses need approval; the owner keeps every call in the sandbox; trusted plugins ask the owner to run programs.",
+      zh: "读取整台电脑（密钥和其他连接除外）；在项目（如有）、工作区和临时目录中写入；可访问互联网和 localhost；访问内网地址需批准；电脑主人让每个调用都留在沙箱内；平台信任的插件运行程序前先征得电脑主人同意。",
     });
     for (const text of [r.description.en, r.description.zh])
       expect(text).not.toMatch(/\blocal\b|cloud|本机|云|企业|\bagent/i);
