@@ -12,11 +12,11 @@ const root = new URL("../", import.meta.url);
 const read = (p: string) => readFileSync(new URL(p, root), "utf8");
 
 describe("push-jpush manifest", () => {
-  it("provides push-provider@1, names JPush's host and declares its one setup check", () => {
+  it("provides push-provider@1, names JPush's host and declares no setup check", () => {
     expect(plugin.name).toBe("push-jpush");
     expect(plugin.provides).toEqual([PUSH_PROVIDER_EXTENSION_POINT]);
     expect(plugin.permissions?.network).toEqual(["api.jpush.cn"]);
-    expect(plugin.permissions?.setupChecks).toEqual(["jpush-credentials"]);
+    expect(plugin.permissions).not.toHaveProperty("setupChecks");
     expect(Object.keys(plugin.config ?? {})).toEqual(["deployment"]);
   });
 
@@ -41,7 +41,7 @@ describe("push-jpush manifest", () => {
     ).toBe(false);
   });
 
-  it("the guide validates in both languages and runs the credentials check", () => {
+  it("the guide validates in both languages without a check (delivery checks the credentials)", () => {
     const en = read("guides/jpush-app.md");
     const zh = read("guides/jpush-app.zh.md");
     expect(
@@ -59,6 +59,6 @@ describe("push-jpush manifest", () => {
       audience: "admin",
       values: { pluginName: "push-jpush", pluginVersion: "0.1.0", publicUrl: "https://c.example" },
     });
-    expect(JSON.stringify(r)).toContain("jpush-credentials");
+    expect(JSON.stringify(r)).not.toContain("jpush-credentials");
   });
 });

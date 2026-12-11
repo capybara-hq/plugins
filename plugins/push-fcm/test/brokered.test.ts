@@ -11,7 +11,12 @@ import {
 } from "@capybara-hq/plugin-sdk";
 import { describe, expect, it } from "vitest";
 import fcm from "../src/index.js";
-import { createFcmBrokered, fcmRequestBody } from "../src/provider.js";
+import {
+  BROKERED_ONLY,
+  createFcmBrokered,
+  fcmRequestBody,
+  makeFcmProvider,
+} from "../src/provider.js";
 
 const config: PushAppsRequest = {
   publicConfig: { applicationIds: ["com.example.app", "com.example.other"] },
@@ -113,6 +118,46 @@ describe("push-fcm brokered provider", () => {
         body,
         headers: headers as unknown as readonly (readonly [string, string])[],
       },
+      signal,
+    });
+    expect(result).toMatchObject({ registrationId: "r1", ...expected });
+  });
+});
+
+describe("push-fcm without credentials in the extension", () => {
+  it("sets up and lists the public application ids with no service account in ctx.config", () => {
+    const provider = makeFcmProvider({ applicationIds: ["com.example.app"] });
+    expect(provider.apps()).toEqual(["com.example.app"]);
+    expect(makeFcmProvider(undefined).apps()).toEqual([]);
+  });
+
+  it("refuses the in-process send: delivery goes through the kernel's push broker", async () => {
+    const provider = makeFcmProvider({ applicationIds: ["com.example.app"] });
+    await expect(provider.send({ registrations: [], message, signal })).rejects.toThrow(
+      BROKERED_ONLY,
+    );
+    expect(BROKERED_ONLY).not.toMatch(/token|secret|key/i);
+  });
+
+  it("declares no setup check, kv or raw egress", () => {
+    expect(fcm.permissions?.setupChecks).toBeUndefined();
+    expect(fcm.permissions?.kv).toBeUndefined();
+    expect(fcm.permissions?.fullAccess).toBeUndefined();
+  });
+
+  it.each([
+    [404, '{"error":{"status":"NOT_FOUND"}}', { status: "failed", kind: "auth" }],
+    [
+      401,
+      '{"error":{"status":"UNAUTHENTICATED","details":[{"errorCode":"THIRD_PARTY_AUTH_ERROR"}]}}',
+      { status: "failed", kind: "auth" },
+    ],
+    [400, '{"error":{"status":"INVALID_ARGUMENT"}}', { status: "failed", kind: "transient" }],
+    [502, "not json", { status: "failed", kind: "transient" }],
+  ] as const)("classifies %i %s", async (status, body, expected) => {
+    const result = await createFcmBrokered().classify({
+      registration,
+      response: { status, body, headers: [] },
       signal,
     });
     expect(result).toMatchObject({ registrationId: "r1", ...expected });

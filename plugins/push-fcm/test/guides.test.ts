@@ -24,7 +24,7 @@ describe("setup guide fcm-service-account", () => {
     ).toEqual([]);
   });
 
-  it.each(["en", "zh"] as const)("renders (%s) with the fcm-credentials check row", (locale) => {
+  it.each(["en", "zh"] as const)("renders (%s) without a check row", (locale) => {
     const r = renderSetupGuide(doc(locale), {
       place: "extension-deployment",
       mode: null,
@@ -32,6 +32,8 @@ describe("setup guide fcm-service-account", () => {
       values,
     });
     expect(r.title).toBeTruthy();
-    expect(JSON.stringify(r.blocks)).toContain("fcm-credentials");
+    // the kernel's push broker holds the credentials: delivery classifies a refused key
+    expect(JSON.stringify(r.blocks)).not.toContain("fcm-credentials");
+    expect(extension.permissions?.setupChecks).toBeUndefined();
   });
 });

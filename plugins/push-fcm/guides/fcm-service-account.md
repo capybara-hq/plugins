@@ -14,5 +14,3 @@ signed in as a Google service account of your Firebase project.
 
 The key is stored encrypted and never shown again. To rotate it, generate a new key, save it here,
 then delete the old key in the Google Cloud console.
-
-::check fcm-credentials Google accepts the service account key
