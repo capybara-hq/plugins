@@ -234,6 +234,18 @@ describe("operation scopes", () => {
     };
     const e = await o.operation(h, owned, sig()).catch((x: unknown) => x);
     expect(isSandboxPermissionUnsupportedError(e)).toBe(true);
+    const b = await o.background
+      .start(h, owned, {
+        command: "true",
+        timeoutMs: 1000,
+        maxOutputBytes: 100,
+        signal: sig(),
+        taskId: "t1",
+        outputPath: "/workspace/.capybara/tasks/t1.out",
+        retainUntilMs: Date.now() + 60_000,
+      })
+      .catch((x: unknown) => x);
+    expect(isSandboxPermissionUnsupportedError(b)).toBe(true);
     expect(calls).toEqual([]);
   });
 
