@@ -47,7 +47,7 @@
     },
     {
       "name": "connector-mcp",
-      "version": "0.1.0-rc.17",
+      "version": "0.1.0-rc.18",
       "summary": {
         "en": "Connect remote MCP servers so agents can use their tools and resources.",
         "zh": "连接远程 MCP 服务，把它的工具和资源交给智能体使用。"
@@ -65,14 +65,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-connector-mcp",
-          "version": "0.1.0-rc.17",
-          "integrity": "sha512-AAmNRJrOoF12yTheeGs5sCvZEaPDV5Y3SjD1NZOFz8eMZ8m1eVEwbYtLoaRFbbELngpF0HAoT5zJIPMUtQOWDg=="
+          "version": "0.1.0-rc.18",
+          "integrity": "sha512-Ghq4XISkYoAa5BCm6peC4wxlJfDf+E0rd1Z5/HSLQD/zy4PnmiBzH44/fNTwU4hjVMOEqVaaCfgyvH10jP/Vnw=="
         }
       }
     },
     {
       "name": "connector-openapi",
-      "version": "0.1.0-rc.17",
+      "version": "0.1.0-rc.18",
       "summary": {
         "en": "Connect OpenAPI HTTP services and turn their operations into tools for agents.",
         "zh": "连接 OpenAPI HTTP 服务，将其接口转为智能体可用的工具。"
@@ -90,8 +90,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-connector-openapi",
-          "version": "0.1.0-rc.17",
-          "integrity": "sha512-h2KKUqzKx64FbtfpId+i9rqXcoy7xgZvFJFkxchjjbGzqAnCitud0k5IL3MDtxhqOdetFthL/ZpSOPicXnBynQ=="
+          "version": "0.1.0-rc.18",
+          "integrity": "sha512-ukNWhBq4EsNVpFrdnfQw80yMG24EkjQ6GOgfnY6fHXriz0QlEZEFNZxx+5DcJhHBJcKANXAcdQFDa2orBstu8w=="
         }
       }
     },
@@ -1045,7 +1045,7 @@
     },
     {
       "name": "browser",
-      "version": "0.1.0-rc.29",
+      "version": "0.1.0-rc.30",
       "summary": {
         "en": "Let agents use a real browser on the device, with live viewing and manual takeover.",
         "zh": "让智能体在设备中操作真实浏览器，支持实时查看与人工接管。"
@@ -1163,8 +1163,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-browser",
-          "version": "0.1.0-rc.29",
-          "integrity": "sha512-QN/h5N4zFhCGWcFq8r77CotkAbzBk8dJxnwxtkedxK4HshVo7bOfQQKqgrFvOLNMlfmRx0sYVdLovKy1lAVwqw=="
+          "version": "0.1.0-rc.30",
+          "integrity": "sha512-EcbooH8cJgEDfcQ7/WOtsUcTmp6C7ocjbHWiJ6XjrQZTYljCgFv5pvzA26zIRwirrGo1I9QIdMgcup/eN1rEqA=="
         }
       }
     },
