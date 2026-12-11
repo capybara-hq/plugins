@@ -337,7 +337,12 @@ it("0010 removes the protocol 6 rows, keeps their columns for the drain and adds
       session_isolation: false,
       features: [],
       permission_support: "{}",
-      consent: JSON.stringify({ revision: 1, outsideSandbox: "on", hostServices: "off", services: [] }),
+      consent: JSON.stringify({
+        revision: 1,
+        outsideSandbox: "on",
+        hostServices: "off",
+        services: [],
+      }),
     })
     .execute();
   await db

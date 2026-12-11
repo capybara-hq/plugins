@@ -207,83 +207,95 @@ export class ServiceOpRefusedError extends ToolError {
 /** How a capybara-device from before service ids refuses one ("Invalid device service name"). */
 export const OLD_SERVICE_NAME_REFUSAL = /Invalid device service name\b/;
 
-/** A queued prompt id as capybara-device names one; anything else is never echoed. */
+/** A queued prompt id as capybara-device names one. */
 const PROMPT_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
-/**
- * Why the machine refused a host start for consent (`consent_needed`'s `reason`), as this
- * provider words it; a reason it does not know reads as {@link UNKNOWN_CONSENT_REASON}.
- */
-const CONSENT_REASON_TEXT: Readonly<Record<string, (service: string) => string>> = Object.freeze({
-  never: () =>
-    "The owner of this computer has not allowed trusted plugins to run programs on it; ask them to run capybara-device services enable on the computer, then retry",
-  full: (service) =>
-    `The owner of this computer already allows as many host services as it can, so ${service} cannot start; ask them to remove one with capybara-device services revoke on the computer, then retry`,
-  "not-now": (service) =>
-    `The owner of this computer answered Not now when asked to allow ${service}; retry when they want to allow it`,
-  timeout: (service) =>
-    `Waiting for the owner to allow ${service} on the computer: nobody answered the dialog there in time; retry when the owner is at the computer`,
-  declined: (service) =>
-    `The owner of this computer declined ${service} or did not answer a moment ago; retry in a few minutes`,
-  changed: (service) =>
-    `The owner of this computer allowed other files of ${service}; retry so the computer asks about these files`,
-  revoked: (service) =>
-    `The owner of this computer revoked ${service} or turned host services off; retry so the computer asks again`,
-  rate_limited: (service) =>
-    `The computer asked its owner about host services too often, so it did not ask about ${service} now; retry in a few minutes`,
-});
+/** Why the machine refused a host start for consent (`consent_needed`'s `reason`). */
+export type HostConsentReason =
+  | "never"
+  | "not-now"
+  | "timeout"
+  | "declined"
+  | "changed"
+  | "revoked"
+  | "full"
+  | "rate_limited";
 
-const UNKNOWN_CONSENT_REASON = (service: string) =>
-  `The owner of this computer has not allowed ${service}; ask them to check capybara-device services list on the computer and allow it, then retry`;
+/** The machine's facts of a `host_consent_missing` refusal, from which the kernel words its text. */
+export interface HostConsentDetails {
+  reason: HostConsentReason;
+  /** The prompt a computer without a display queued (`capybara-device prompts allow <id>`). */
+  prompt?: string;
+}
+
+/** The provider's own wording of each reason, for the error message. */
+const CONSENT_REASON_TEXT: Readonly<Record<HostConsentReason, (service: string) => string>> =
+  Object.freeze({
+    never: () =>
+      "The owner of this computer has not allowed trusted plugins to run programs on it; ask them to run capybara-device services enable on the computer, then retry",
+    full: (service) =>
+      `The owner of this computer already allows as many host services as it can, so ${service} cannot start; ask them to remove one with capybara-device services revoke on the computer, then retry`,
+    "not-now": (service) =>
+      `The owner of this computer answered Not now when asked to allow ${service}; retry when they want to allow it`,
+    timeout: (service) =>
+      `Waiting for the owner to allow ${service} on the computer: nobody answered the dialog there in time; retry when the owner is at the computer`,
+    declined: (service) =>
+      `The owner of this computer declined ${service} or did not answer a moment ago; retry in a few minutes`,
+    changed: (service) =>
+      `The owner of this computer allowed other files of ${service}; retry so the computer asks about these files`,
+    revoked: (service) =>
+      `The owner of this computer revoked ${service} or turned host services off; retry so the computer asks again`,
+    rate_limited: (service) =>
+      `The computer asked its owner about host services too often, so it did not ask about ${service} now; retry in a few minutes`,
+  });
+
+const isConsentReason = (v: unknown): v is HostConsentReason =>
+  typeof v === "string" && Object.hasOwn(CONSENT_REASON_TEXT, v);
 
 /**
- * The machine's `consent_needed` refusal of a host start: `host_consent_missing`, with why
- * (`reason`, the machine's word) and the prompt a computer without a display queued (`prompt`).
+ * The machine's `consent_needed` refusal of a host start: `host_consent_missing`, with the
+ * machine's facts in `details` (its reason, and the prompt a computer without a display queued).
  * Its name stays `DeviceAccessError`, so the kernel knows it by name and code.
  */
 export class HostConsentMissingError extends DeviceAccessError {
-  constructor(
-    message: string,
-    readonly reason: string,
-    readonly prompt?: string,
-  ) {
+  // TODO: pass `details` through the SDK's DeviceAccessError constructor opts once
+  // @capybara-hq/plugin-sdk publishes them (core#1556 Task 12), and drop this property.
+  readonly details: HostConsentDetails;
+
+  constructor(message: string, details: HostConsentDetails) {
     super("host_consent_missing", message);
+    this.details = details;
   }
 }
 
 /**
  * The `host_consent_missing` refusal of a `consent_needed` answer (`{ key, digest, reason,
- * prompt? }`), or an invalid answer when `reason` is no string or `prompt` is present and no
- * string. The text names what the owner does on the computer: the queued prompt to allow
- * (`capybara-device prompts allow <id>`), `services enable` after "never", `services revoke` when
- * the computer is full. The machine's own words never reach the text: an unknown reason reads
- * generically, a key only shows as a service id, a prompt only as a plain id.
+ * prompt? }`), or an invalid answer when `reason` is not one of the machine's eight reasons or
+ * `prompt` is present and not a plain prompt id. The message names what the owner does on the
+ * computer: the queued prompt to allow (`capybara-device prompts allow <id>`), `services enable`
+ * after "never", `services revoke` when the computer is full. A key only shows as a service id.
  */
 function consentFailure(
   error: { key?: unknown; reason?: unknown; prompt?: unknown },
   op: string,
 ): Error {
   const { reason, prompt } = error;
-  if (typeof reason !== "string") return invalidAnswer(op, "a consent refusal without a reason");
-  if (prompt !== undefined && typeof prompt !== "string")
-    return invalidAnswer(op, "a consent refusal whose prompt is no string");
+  if (!isConsentReason(reason))
+    return invalidAnswer(op, "a consent refusal without a known reason");
+  if (prompt !== undefined && (typeof prompt !== "string" || !PROMPT_ID.test(prompt)))
+    return invalidAnswer(op, "a consent refusal whose prompt is no prompt id");
   const service =
     typeof error.key === "string" && DEVICE_SERVICE_ID_RE.test(error.key)
       ? error.key
       : "this host service";
+  const details: HostConsentDetails = { reason, ...(prompt !== undefined && { prompt }) };
   // a queued prompt is what the owner answers, unless the computer refuses without asking
-  if (prompt !== undefined && reason !== "never" && reason !== "full") {
-    const allow = PROMPT_ID.test(prompt)
-      ? `run capybara-device prompts allow ${prompt} on the computer`
-      : "run capybara-device prompts list on the computer and allow it there";
+  if (prompt !== undefined && reason !== "never" && reason !== "full")
     return new HostConsentMissingError(
-      `Waiting for the owner to allow ${service} on the computer, which shows no dialog: ${allow}, then retry`,
-      reason,
-      PROMPT_ID.test(prompt) ? prompt : undefined,
+      `Waiting for the owner to allow ${service} on the computer, which shows no dialog: run capybara-device prompts allow ${prompt} on the computer, then retry`,
+      details,
     );
-  }
-  const text = Object.hasOwn(CONSENT_REASON_TEXT, reason) ? CONSENT_REASON_TEXT[reason] : undefined;
-  return new HostConsentMissingError((text ?? UNKNOWN_CONSENT_REASON)(service), reason);
+  return new HostConsentMissingError(CONSENT_REASON_TEXT[reason](service), details);
 }
 
 /** A machine's typed failure of a service op as the SDK error the kernel knows. */

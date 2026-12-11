@@ -89,11 +89,13 @@ the machine attested when it installed it).
   message text never reaches the person. Any other code is an invalid answer.
 - **Host service consent.** A machine's `consent_needed` answer to a host start (`{ key, digest,
   reason, prompt? }`) becomes `DeviceAccessError` `host_consent_missing`
-  (`HostConsentMissingError`, with `reason` and `prompt`) whose English text says what the owner
+  (`HostConsentMissingError`, with `details`: the machine's `reason` unchanged and the `prompt`
+  id when there is one; the kernel words its text from them) whose English message says what the owner
   does on the computer: `capybara-device prompts allow <id>` for a prompt a computer without a
   display queued, `capybara-device services enable` after "Don't ask again" (`never`),
   `capybara-device services revoke` when the computer allows as many services as it can (`full`).
-  An unknown reason reads generically; a reason or prompt that is no string is an invalid answer.
+  A reason other than `never`, `not-now`, `timeout`, `declined`, `changed`, `revoked`, `full` and
+  `rate_limited`, or a prompt that is no plain id, is an invalid answer.
 - **`permissionSupport()`** answers from the rows only, never a machine round trip: the support the
   machine attested for the installed binding, with running outside the sandbox only while the
   owner's consent for it is not `never` (`off` keeps it: the machine asks its owner in a dialog on
