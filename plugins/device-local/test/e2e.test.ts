@@ -45,10 +45,16 @@ const PLUGIN_DIR = fileURLToPath(new URL("../", import.meta.url));
 const DEVICE_LOCAL = fileURLToPath(new URL("../src/index.ts", import.meta.url));
 const MODEL_FAKE = "@capybara-hq/plugin-model-fake";
 /**
+ * The default program under test: the first published `@capybara-hq/device` that speaks protocol
+ * 7 (rc.59 and older speak protocol 6, which this provider no longer reads). The release bump sets
+ * this one line to that version.
+ */
+const DEFAULT_DEVICE_VERSION = "0.1.0-rc.60";
+/**
  * The published program under test: `@capybara-hq/device` at this version (a plugin may not depend
  * on it, so the test installs it from npm into a temporary directory).
  */
-const DEVICE_VERSION = process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION ?? "0.1.0-rc.57";
+const DEVICE_VERSION = process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION ?? DEFAULT_DEVICE_VERSION;
 let program: string;
 let programDir: string;
 
@@ -105,12 +111,15 @@ class Machine {
     };
   }
 
-  /** Runs `capybara-device <args>` in the background, collecting stdout and stderr. */
-  run(args: string[]): ChildProcess {
+  /**
+   * Runs `capybara-device <args>` in the background, collecting stdout and stderr; `stdin: "pipe"`
+   * keeps standard input open for answers.
+   */
+  run(args: string[], stdin: "ignore" | "pipe" = "ignore"): ChildProcess {
     const proc = spawn(process.execPath, [program, ...args], {
       env: this.env(),
       cwd: this.home,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [stdin, "pipe", "pipe"],
     });
     this.proc = proc;
     const take = (b: Buffer) => {
@@ -124,17 +133,28 @@ class Machine {
 
   /**
    * `capybara-device login --url <kernel> --json`, confirmed over HTTP with the person's session:
-   * into a new device named `name`, or into the existing `deviceId`. Resolves the device id.
+   * into a new device named `name`, or into the existing `deviceId`. Protocol 7 asks once whether
+   * trusted plugins may run programs on the computer (the `host-services` question event, answered
+   * by one line on standard input): the answer is no, so host services ask on first use. Resolves
+   * the device id.
    */
   async login(session: string, orgId: string, into: { name: string } | { deviceId: string }) {
     const from = this.output.length;
-    const proc = this.run(["login", "--url", publicUrl, "--json"]);
+    const proc = this.run(["login", "--url", publicUrl, "--json"], "pipe");
     const events = () =>
       this.output
         .slice(from)
         .split("\n")
         .filter((l) => l.startsWith("{"))
         .map((l) => JSON.parse(l) as Record<string, unknown>);
+    // answer the host-services question as soon as it is asked (whenever in the flow it comes)
+    const answer = () => {
+      if (proc.stdin?.writable && events().some((e) => e.event === "question")) {
+        proc.stdin.end(`${JSON.stringify({ answer: "no" })}\n`);
+        proc.stdout?.off("data", answer);
+      }
+    };
+    proc.stdout?.on("data", answer);
     const verification = await waitFor(
       async () => events().find((e) => e.event === "verification"),
       60_000,
@@ -155,6 +175,10 @@ class Machine {
     });
     expect(confirmed.statusCode, confirmed.body).toBe(200);
     expect(await this.exited, this.output).toBe(0);
+    expect(
+      events().some((e) => e.event === "question" && e.id === "host-services"),
+      this.output,
+    ).toBe(true);
     const done = events().find((e) => e.event === "done");
     expect(done, this.output).toBeDefined();
     expect(proc.exitCode).toBe(0);
