@@ -9,14 +9,14 @@ allowBuilds:
   ssh2: true
 overrides:
   # one plugin-sdk instance: connector e2e checks `instanceof ToolError` across packages
-  "@capybara-hq/plugin-sdk": file:/tmp/cap-1556-sdk/capybara-hq-plugin-sdk-0.1.0-rc.115.tgz
+  "@capybara-hq/plugin-sdk": file:/tmp/cap-1556-main/capybara-hq-plugin-sdk-0.1.0-rc.115.tgz
   # one plugin-client instance: the host global and the hooks' context are shared by every plugin
   "@capybara-hq/plugin-client": 0.1.0-rc.14
   # one kernel and test kit that match it: an older kernel imports SDK exports R3 removed
-  "@capybara-hq/kernel": 0.1.0-rc.167
-  "@capybara-hq/plugin-tools": 0.1.0-rc.43
-  "@capybara-hq/testing": 0.1.0-rc.73
+  "@capybara-hq/kernel": file:/tmp/cap-1556-main/capybara-hq-kernel-0.1.0-rc.167.tgz
+  "@capybara-hq/plugin-tools": file:/tmp/cap-1556-main/capybara-hq-plugin-tools-0.1.0-rc.43.tgz
+  "@capybara-hq/testing": file:/tmp/cap-1556-main/capybara-hq-testing-0.1.0-rc.73.tgz
   # the scripted model built against the same SDK (an older one imports SDK exports since removed)
-  "@capybara-hq/plugin-model-fake": 0.1.0-rc.117
+  "@capybara-hq/plugin-model-fake": file:/tmp/cap-1556-main/capybara-hq-plugin-model-fake-0.1.0-rc.117.tgz
 patchedDependencies:
   playwright-core@1.65.1: patches/playwright-core@1.65.1.patch
