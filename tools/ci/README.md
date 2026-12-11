@@ -23,7 +23,10 @@ need full access fails to start.
   with its in-page client granted the browser realm; refused without that grant), push-apns,
   push-fcm and push-jpush (a push made through the public API, delivered by the kernel's push broker
   to a local TLS fake that the net seam maps the reviewed origins to, with the credential the broker
-  signed or placed). google follows with P2.2 (isolated sign-in).
+  signed or placed), and google (P2.2: Sign in with Google end to end, the kernel exchanging the
+  code and verifying the ID token from the reviewed identity policy against the fake OIDC provider
+  behind an HTTPS front for Google's hostnames; `emailVerifiedRequireAny`, the domain and consumer
+  refusals, a foreign-key ID token and a replayed state).
 - **Triggers:**
   - PRs (not drafts) **by diff**, through the workflow's GitHub path filter: the covered plugins,
     `pnpm-lock.yaml` (the core packages, and with them the runtime image), root `package.json`,

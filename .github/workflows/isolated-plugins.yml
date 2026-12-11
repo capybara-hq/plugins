@@ -26,6 +26,7 @@ on:
       - 'package.json'
       - 'vitest.config.ts'
       - 'vitest.setup.ts'
+      - 'plugins/google/**'
       - 'plugins/todo/**'
       - 'plugins/theme-cyberpunk/**'
       - 'plugins/push-apns/**'
