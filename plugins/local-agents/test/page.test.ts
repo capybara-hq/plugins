@@ -224,8 +224,10 @@ describe("devices", () => {
     expect((await stepFor("host_consent_missing", "allow it"))?.text.en).toContain("prompts list");
     (c.devices[0] as PersonalDeviceView).hostServices = "never";
     expect((await stepFor("host_consent_missing", "never"))?.text.en).toContain("services enable");
-    (c.devices[0] as PersonalDeviceView).hostServices = "off";
-    expect((await stepFor("host_consent_missing", "off"))?.text.en).toContain("prompts list");
+    for (const state of ["off", "on"] as const) {
+      (c.devices[0] as PersonalDeviceView).hostServices = state;
+      expect((await stepFor("host_consent_missing", state))?.text.en).toContain("prompts list");
+    }
     const old = await stepFor("capability_missing", "update capybara-device");
     expect(old?.text.en).toContain("capybara-device 0.1.0-rc.57 or later on macOS");
     expect(old?.text.en).not.toContain("prompts list");

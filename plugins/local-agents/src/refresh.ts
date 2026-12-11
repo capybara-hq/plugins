@@ -27,7 +27,7 @@ export const USAGE_REFRESH_MS = 10 * 60_000;
 const DETECT_CLAIM_GUARD_MS = 30_000;
 /** How long one asked-for usage probe may run before it is asked again (agy takes 4–8 s). */
 const USAGE_CLAIM_GUARD_MS = 60_000;
-/** How often a blocked device (consent, gate) is checked again by passive reads. */
+/** How often a blocked device (consent) is checked again by passive reads. */
 const UNBLOCK_CLAIM_GUARD_MS = 5_000;
 /** How often owed deletions are tried on a device by passive reads. */
 const DELETES_CLAIM_GUARD_MS = 30_000;

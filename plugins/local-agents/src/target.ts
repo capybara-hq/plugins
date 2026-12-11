@@ -8,8 +8,7 @@
 // usage older than ten, starts a background probe whose result comes back as a device event
 // (mirror.ts), waiting for that work at most a short bounded time (refresh.ts). Readiness is
 // false with a reason (kept on the device's row for the plugin page) when the agent is not
-// installed, too old, not logged in or the service cannot be reached (consent missing, host gate
-// closed), and null while the device is offline or nothing was detected yet.
+// installed, too old, not logged in or the service cannot be reached (consent missing), and null while the device is offline or nothing was detected yet.
 //
 // The conversation's state has one writer, the daemon: the plugin writes a failed turn (and the
 // state `idle`) only when the call never reached the daemon (no such agent or conversation, the
@@ -146,7 +145,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
 
   /**
    * Starts the service on the conversation's device, or finds it running. Returns the reason the
-   * person must act on (offline, consent, host gate) with whether it is the device being offline,
+   * person must act on (offline, consent) with whether it is the device being offline,
    * or undefined once it runs; anything else throws (the kernel retries the call).
    */
   const reach = async (
@@ -195,8 +194,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
   };
 
   /**
-   * A notice in the conversation for an answer the device refused to take (consent, the host
-   * gate): an activity, never a failed turn (the agent's turn is not the answer's to end).
+   * A notice in the conversation for an answer the device refused to take (consent): an activity, never a failed turn (the agent's turn is not the answer's to end).
    */
   const answerNotDelivered = async (
     a: { orgId: string; conversationId: string; requestId: string },
