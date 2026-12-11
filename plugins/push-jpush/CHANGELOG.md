@@ -1,5 +1,16 @@
 # @capybara-hq/plugin-push-jpush
 
+## 0.1.0-rc.6
+
+### Patch Changes
+
+- 9657063: Deliver through the kernel's push broker only. The trusted `send` implementation is removed (the
+  SDK's required `send` now refuses), and neither setup nor anything else reads the credential fields:
+  `apps()` reads only the public config, so it works when the kernel withholds the credentials from
+  `ctx.config`. The `jpush-credentials` setup check is removed. Credentials are checked when the
+  platform delivers: a refused credential is an `auth` delivery failure. Needs a kernel that brokers
+  push delivery (sdk `^0.1.0-rc.111`).
+
 ## 0.1.0-rc.5
 
 ### Patch Changes

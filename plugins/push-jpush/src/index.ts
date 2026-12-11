@@ -20,7 +20,7 @@ export {
 // capybara:allow-module-state read-only manifest constants, never mutated
 const MANIFEST = Object.freeze({
   name: "push-jpush",
-  version: "0.1.0-rc.5",
+  version: "0.1.0-rc.6",
   sdk: "^0.1.0-rc.111",
 } as const);
 

@@ -749,7 +749,7 @@
     },
     {
       "name": "push-apns",
-      "version": "0.1.0-rc.6",
+      "version": "0.1.0-rc.7",
       "summary": {
         "en": "Send push notifications to iOS apps via Apple Push Notification service.",
         "zh": "通过 Apple 推送服务向 iOS 应用发送通知。"
@@ -766,18 +766,14 @@
           "config.deployment:bundles",
           "config.deployment:keyId",
           "config.deployment:teamId",
-          "permissions.fullaccess.rawegress",
-          "permissions.kv",
           "permissions.net.apns-provider-token:push-delivery:production:36bbea968144276c6b4e687c8b93846b5e5c94a4e44d6b0364aa41742faa21c5",
           "permissions.net.apns-provider-token:push-delivery:sandbox:6869b8ddf29014e3f1e54518da40d2a938a31833b553e4dee64eb85366d598cd",
           "permissions.network:api.push.apple.com",
           "permissions.network:api.sandbox.push.apple.com",
-          "provides:push-provider@1",
-          "setup.check:apns-credentials"
+          "provides:push-provider@1"
         ],
         "sensitive": [
           "config.deployment.secret:key",
-          "permissions.fullaccess.rawegress",
           "permissions.net.apns-provider-token:push-delivery:production:36bbea968144276c6b4e687c8b93846b5e5c94a4e44d6b0364aa41742faa21c5",
           "permissions.net.apns-provider-token:push-delivery:sandbox:6869b8ddf29014e3f1e54518da40d2a938a31833b553e4dee64eb85366d598cd",
           "provides:push-provider@1"
@@ -786,14 +782,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-push-apns",
-          "version": "0.1.0-rc.6",
-          "integrity": "sha512-BXTNHyMvT3Yk+Qhw074Uw12/Kw37tTAtZx1/evOL6nSfUYDrLjIwqe6RLGxOFADzPzn+t3iXKy4wKkdnQB9cQg=="
+          "version": "0.1.0-rc.7",
+          "integrity": "sha512-ra+y540BI1JKmljiS1jtuObgjwONqwyrdBrl1LSthHbt0t94B0DbAXLQDT78pWZyvxfcubiKGC2Uau5E5wyWFg=="
         }
       }
     },
     {
       "name": "push-fcm",
-      "version": "0.1.0-rc.6",
+      "version": "0.1.0-rc.7",
       "summary": {
         "en": "Send push notifications to mobile apps via Firebase Cloud Messaging.",
         "zh": "通过 Firebase 云消息服务向移动应用发送推送通知。"
@@ -808,13 +804,11 @@
         "keys": [
           "config.deployment.secret:serviceAccount",
           "config.deployment:applicationIds",
-          "permissions.kv",
           "permissions.net.google-service-account:push-delivery:messages:812abcc3f3e48466a0c691720442476d0415bddb3058a655e127284b15fc543a",
           "permissions.net.google-service-account:push-exchange:messages:29389c8a70c09f2ea8432fc13384f5455d6211dcd012f48464761383f43a7acf",
           "permissions.network:fcm.googleapis.com",
           "permissions.network:oauth2.googleapis.com",
-          "provides:push-provider@1",
-          "setup.check:fcm-credentials"
+          "provides:push-provider@1"
         ],
         "sensitive": [
           "config.deployment.secret:serviceAccount",
@@ -826,14 +820,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-push-fcm",
-          "version": "0.1.0-rc.6",
-          "integrity": "sha512-L7gB7dA3RubdDla+63EXL0FnDdQ8aijrF3+gsCTWDNijzQeoUUGHc+F1DUeicyWeRQJMctLSSU4VqtvUlWUPLg=="
+          "version": "0.1.0-rc.7",
+          "integrity": "sha512-9XX20+TDnqBGDl4UFQNyyAp//+vMmrcCxoFaIgeUuRiBQ0F0XU57LEmuNnEE06I0eIQlsfWNLKulYWMaHMEsrA=="
         }
       }
     },
     {
       "name": "push-jpush",
-      "version": "0.1.0-rc.5",
+      "version": "0.1.0-rc.6",
       "summary": {
         "en": "Send push notifications to Android devices in mainland China via JPush and vendor channels.",
         "zh": "通过极光及主流国产厂商通道向中国大陆 Android 手机发送推送通知。"
@@ -859,8 +853,7 @@
           "config.deployment:xiaomi.templateId",
           "permissions.net.basic:push-delivery:push:d1d3037e043107ae49c823068f76cea54d6e2c04fbd914da3a645e1e09957071",
           "permissions.network:api.jpush.cn",
-          "provides:push-provider@1",
-          "setup.check:jpush-credentials"
+          "provides:push-provider@1"
         ],
         "sensitive": [
           "config.deployment.secret:masterSecret",
@@ -871,8 +864,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-push-jpush",
-          "version": "0.1.0-rc.5",
-          "integrity": "sha512-pTi//3go0FGnCpe5nqt7ZRqrbBcpAKsYTjVcjkHIJeUIwwknjBuu46AxWXUaSXSOQ1LJ5C2xcA/HnwuYQVoOug=="
+          "version": "0.1.0-rc.6",
+          "integrity": "sha512-fuqXhVYnS6UNXiC9G+0IEVvxAmhB4H3NbgKaxTkWtBFe3nttEIdPSf4dzF9eXxl4MuRHPcBmloSqXeT8w8QdMA=="
         }
       }
     },
@@ -924,7 +917,7 @@
     },
     {
       "name": "device-docker",
-      "version": "0.1.0-rc.39",
+      "version": "0.1.0-rc.40",
       "summary": {
         "en": "Give agents isolated workspaces running in Docker containers.",
         "zh": "在 Docker 容器里为智能体提供隔离的工作环境。"
@@ -952,14 +945,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-docker",
-          "version": "0.1.0-rc.39",
-          "integrity": "sha512-cJJNPTCcSAD650R4g7E9dT/AIMe4dR97V54NRxpwXrAvpjkCkmWl0NdCr818yi50EhPv2Uamzn+JXfYor7NcWg=="
+          "version": "0.1.0-rc.40",
+          "integrity": "sha512-dm+o1o+Riui4iVT1Z/FEFjMeTE6dDj3PED95EBvfqCXCgx2rHxMgRr5HBjG9zWTQNq5cEsq+1ZA9ShDQ1oT2hA=="
         }
       }
     },
     {
       "name": "device-e2b",
-      "version": "0.1.0-rc.39",
+      "version": "0.1.0-rc.40",
       "summary": {
         "en": "Give agents isolated workspaces in E2B cloud or self-hosted sandboxes.",
         "zh": "在 E2B 云端或自托管沙箱中为智能体提供隔离的工作环境。"
@@ -990,8 +983,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-e2b",
-          "version": "0.1.0-rc.39",
-          "integrity": "sha512-gmAKDAsFUwBO1A/Z+DYb/9PAdkg9yFYZMcis1J2p6on/geF88SwcQo3zLLkZnuO0QIYCZ9dFEGjxzF07BY/dvA=="
+          "version": "0.1.0-rc.40",
+          "integrity": "sha512-RcUMVK72CVQ16vh7zhReoImnA8d5gFm8h82X5oXLWY/S7ZSw1S5An/KpMQPOXalQMqptHGxJ7Zt0Nzug8oCDtw=="
         }
       }
     },
