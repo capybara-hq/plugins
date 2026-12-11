@@ -12,7 +12,6 @@ import {
   type Connection,
   createDeviceLocalProvider,
   HOST_SERVICE_ENSURE_DEADLINE_MS,
-  HostConsentMissingError,
   type LocalDeviceHandle,
   SERVICE_OP_DEADLINE_MS,
 } from "../src/index.js";
@@ -611,14 +610,17 @@ describe("device-local services", () => {
     );
     // refused, never retried with the files
     expect(dial.sent).toHaveLength(1);
-    return e as HostConsentMissingError;
+    return e as DeviceAccessError;
   };
 
   it("consent_needed with prompt maps to host_consent_missing naming prompts allow", async () => {
     const e = await consentRefusal({ reason: "timeout", prompt: "0a1b2c3d" });
     expect(e).toBeInstanceOf(DeviceAccessError);
     expect(e).toMatchObject({ name: "DeviceAccessError", code: "host_consent_missing" });
+    // the SDK's own `details` (constructor opts), the only part of the refusal the kernel reads
+    // (duck-typed, a provider may carry another SDK copy) to word the model's text
     expect(e.details).toEqual({ reason: "timeout", prompt: "0a1b2c3d" });
+    expect(Object.hasOwn(e, "details")).toBe(true);
     expect(e).not.toHaveProperty("reason");
     expect(e.message).toContain("capybara-device prompts allow 0a1b2c3d");
     expect(e.message).toContain("tx.echo");
@@ -651,7 +653,7 @@ describe("device-local services", () => {
     const texts = new Set<string>();
     for (const reason of reasons) {
       const e = await consentRefusal({ reason });
-      expect(e).toBeInstanceOf(HostConsentMissingError);
+      expect(e).toBeInstanceOf(DeviceAccessError);
       expect(e.details).toEqual({ reason });
       expect(e.message).not.toContain("services allow");
       texts.add(e.message);
@@ -661,7 +663,7 @@ describe("device-local services", () => {
 
   it("consent_needed with reason rate_limited keeps it in details", async () => {
     const e = await consentRefusal({ reason: "rate_limited" });
-    expect(e).toBeInstanceOf(HostConsentMissingError);
+    expect(e).toBeInstanceOf(DeviceAccessError);
     expect(e.details).toEqual({ reason: "rate_limited" });
     expect(e.message).toContain("retry in a few minutes");
   });
