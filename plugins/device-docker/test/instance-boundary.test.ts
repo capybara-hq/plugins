@@ -15,6 +15,7 @@ import {
   appliedWithin,
   createOperations,
   type OperationTransport,
+  type OwnerlessScope,
 } from "../src/operations.js";
 import { RUNTIME_DIR, stagedRuntimeDigests } from "../src/runtime-source.js";
 
@@ -89,7 +90,7 @@ function fakeTransport(
   return { t, calls };
 }
 
-const scope = (over: Partial<SandboxOperationScope> = {}): SandboxOperationScope => ({
+const scope = (over: Partial<OwnerlessScope> = {}): OwnerlessScope => ({
   operationId: `op-${randomUUID()}`,
   admitBeforeMs: Date.now() + 60_000,
   deviceId: "dev-1",
@@ -221,6 +222,18 @@ describe("operation scopes", () => {
       })
       .catch((x: unknown) => x);
     expect(isSandboxPermissionUnsupportedError(b)).toBe(true);
+    expect(calls).toEqual([]);
+  });
+
+  it("refuses an owner-rules grant before any effect: this device has no owner", async () => {
+    const { ops: o, calls } = ops();
+    const { filesystem: _f, network: _n, ...base } = scope();
+    const owned: SandboxOperationScope = {
+      ...base,
+      rules: { writeRoots: "instance", privateHosts: [], publicNetwork: "open" },
+    };
+    const e = await o.operation(h, owned, sig()).catch((x: unknown) => x);
+    expect(isSandboxPermissionUnsupportedError(e)).toBe(true);
     expect(calls).toEqual([]);
   });
 

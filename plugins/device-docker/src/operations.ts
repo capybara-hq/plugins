@@ -13,7 +13,9 @@ import {
   type SandboxBrowseScope,
   type SandboxExecOptions,
   type SandboxExecutionRef,
+  type SandboxFileScope,
   type SandboxHandle,
+  type SandboxNetworkScope,
   type SandboxOperation,
   SandboxOperationOutcomeUnknownError,
   type SandboxOperationRef,
@@ -341,6 +343,8 @@ const OUTSIDE_UNSUPPORTED =
   "device-docker has no outside of its instance: the container is the sandbox, so an escalated (device) operation cannot run here";
 const NARROWER_UNSUPPORTED =
   "device-docker runs operations on the whole instance only (the container is the sandbox): a narrower filesystem grant needs restricted filters this provider does not offer";
+const OWNER_RULES_UNSUPPORTED =
+  "device-docker has no owner: an operation granted by owner rules cannot run here, only one with a filesystem and network grant";
 
 export interface OperationDeps {
   transport: OperationTransport;
@@ -362,7 +366,7 @@ export interface AppliedNetwork {
  * (the kernel names the instance's own patterns).
  */
 export function appliedWithin(
-  network: SandboxOperationScope["network"],
+  network: SandboxNetworkScope,
   applied: AppliedNetwork | null,
 ): boolean {
   if (applied === null) return false;
@@ -375,10 +379,24 @@ export function appliedWithin(
 }
 
 /**
+ * The grant form of a device without an owner (`filesystem` and `network`, never `rules`): the
+ * only form device-docker runs. The kernel sends `rules` only to a device with an owner.
+ */
+export type OwnerlessScope = SandboxOperationScope & {
+  readonly filesystem: SandboxFileScope;
+  readonly network: SandboxNetworkScope;
+};
+
+/** Whether a scope carries the ownerless grant form (pure). */
+export function isOwnerlessScope(scope: SandboxOperationScope): scope is OwnerlessScope {
+  return scope.rules === undefined && scope.filesystem !== undefined && scope.network !== undefined;
+}
+
+/**
  * Whether a scope is the whole instance: the kernel names `/` (plus the working root) readable and
  * writable on an instance-boundary device. Anything narrower would need restricted filters.
  */
-export function isInstanceScope(scope: SandboxOperationScope): boolean {
+export function isInstanceScope(scope: OwnerlessScope): boolean {
   return (
     scope.filesystem.kind === "scoped" &&
     scope.network.kind !== "environment" &&
@@ -444,11 +462,7 @@ export function createOperations(deps: OperationDeps) {
   };
 
   /** Refuses an operation whose network is narrower than the instance's (before any effect). */
-  const checkNetwork = async (
-    h: SandboxHandle,
-    scope: SandboxOperationScope,
-    signal: AbortSignal,
-  ) => {
+  const checkNetwork = async (h: SandboxHandle, scope: OwnerlessScope, signal: AbortSignal) => {
     const applied = await t.appliedNetwork(h, signal);
     if (!appliedWithin(scope.network, applied)) {
       throw new SandboxScopeDeniedError(
@@ -483,7 +497,7 @@ export function createOperations(deps: OperationDeps) {
   /** Native work on the whole instance: the helper on "/" as the device user (descriptor-relative). */
   const nativeOp = async (
     h: SandboxHandle,
-    scope: SandboxOperationScope,
+    scope: OwnerlessScope,
     method: NativeMethod,
     native: Record<string, unknown>,
     signal: AbortSignal,
@@ -514,7 +528,7 @@ export function createOperations(deps: OperationDeps) {
 
   const execOp = async (
     h: SandboxHandle,
-    scope: SandboxOperationScope,
+    scope: OwnerlessScope,
     args: SandboxExecOptions,
   ): Promise<ExecResult> => {
     args.signal.throwIfAborted();
@@ -561,12 +575,14 @@ export function createOperations(deps: OperationDeps) {
    * egress proxy (no per-operation hosts); one whose network is narrower than the instance's
    * applied network is refused when it runs (`checkNetwork`), never silently widened.
    */
-  const checkScope = (scope: SandboxOperationScope) => {
+  function checkScope(scope: SandboxOperationScope): asserts scope is OwnerlessScope {
+    if (!isOwnerlessScope(scope))
+      throw new SandboxPermissionUnsupportedError(OWNER_RULES_UNSUPPORTED);
     if (scope.filesystem.kind === "device" || scope.network.kind === "environment") {
       throw new SandboxPermissionUnsupportedError(OUTSIDE_UNSUPPORTED);
     }
     if (!isInstanceScope(scope)) throw new SandboxPermissionUnsupportedError(NARROWER_UNSUPPORTED);
-  };
+  }
 
   const checkRoots = (readRoots: readonly string[], writeRoots: readonly string[]) => {
     for (const root of writeRoots) {

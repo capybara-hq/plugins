@@ -26,6 +26,7 @@ import {
   isE2BNotFound,
 } from "../../src/e2b-api.js";
 import { createE2BSandbox, DeploymentConfig, providerConfig } from "../../src/index.js";
+import type { OwnerlessScope } from "../../src/operations.js";
 import {
   OPERATION_AGENT,
   OPERATION_AGENT_SHA256,
@@ -103,8 +104,8 @@ describe.skipIf(!READY)("device-e2b permission scopes (live)", { timeout: 300_00
   const scope = (
     filesystem: SandboxFileScope = INSTANCE,
     network: SandboxNetworkScope = { kind: "allowlist", hosts: ["pypi.org"] },
-    over: Partial<SandboxOperationScope> = {},
-  ): SandboxOperationScope => ({
+    over: Partial<OwnerlessScope> = {},
+  ): OwnerlessScope => ({
     operationId: `op-${randomUUID()}`,
     admitBeforeMs: Date.now() + 120_000,
     deviceId: "dev-live",
