@@ -1166,6 +1166,8 @@ export class BrowserSession {
   private readonly profileSessions = new Map<Page, Promise<CDPSession | undefined>[]>();
   /** Every agent request waits for this (a restore to desktop after hand back). */
   private viewportGate: Promise<void> = Promise.resolve();
+  /** A tree's agent requests wait for these too (the grants its viewers allowed in the panel). */
+  private readonly permissionGates = new Map<string, Promise<void>>();
   /** The clipped captures queued or running (a profile change waits for them: see `capture`). */
   private readonly captures = new Set<Promise<unknown>>();
   /** The profile sessions that sent device metrics (a capture through one puts them back). */
@@ -2435,26 +2437,72 @@ export class BrowserSession {
   /**
    * Grants a permission the person allowed in the panel, for the daemon's life (never written to
    * the profile): only grantable ones, only for a pair recorded on a tab of the viewer's tree.
+   * The grant lands before the tree's next agent request ({@link permissionGates}): a hand back
+   * right after the click must not let the agent's retry reach the page while it is still denied.
+   * A grant that does not settle (a frozen tab, a crash) stops holding the tree back once the tab
+   * closes or crashes, the browser goes, or after {@link ACTION_TIMEOUT_MS}; it counts as failed.
    */
-  async grantPermission(root: string, origin: unknown, permission: unknown): Promise<boolean> {
-    if (typeof origin !== "string" || typeof permission !== "string") return false;
-    if (!(GRANTABLE_PERMISSIONS as readonly string[]).includes(permission)) return false;
+  grantPermission(root: string, origin: unknown, permission: unknown): Promise<boolean> {
+    if (typeof origin !== "string" || typeof permission !== "string") return Promise.resolve(false);
+    if (!(GRANTABLE_PERMISSIONS as readonly string[]).includes(permission))
+      return Promise.resolve(false);
     const pair = `${origin}\u0000${permission}`;
     const tab = [...this.tabPermissions].find(
       ([id, pairs]) => pairs.has(pair) && this.owners.get(id)?.root === root,
     );
     const page = this.pageById(tab?.[0]);
-    if (page === undefined) return false;
-    try {
-      const cdp = await this.ctx.newCDPSession(page);
+    if (page === undefined) return Promise.resolve(false);
+    const grant = async (): Promise<boolean> => {
       try {
-        await this.setSitePermission(cdp, origin, permission as BrowserPermission, true);
-      } finally {
-        await cdp.detach().catch(() => undefined);
+        const cdp = await this.ctx.newCDPSession(page);
+        try {
+          await this.setSitePermission(cdp, origin, permission as BrowserPermission, true);
+        } finally {
+          await cdp.detach().catch(() => undefined);
+        }
+        return true;
+      } catch {
+        return false;
       }
-      return true;
-    } catch {
-      return false;
+    };
+    // set synchronously, before the viewer handles its next message (the hand back)
+    const before = this.permissionGates.get(root) ?? Promise.resolve();
+    const granted = before.then(() => this.untilPageGone(page, grant(), false, ACTION_TIMEOUT_MS));
+    const gate = granted.then(() => undefined);
+    this.permissionGates.set(root, gate);
+    void gate.then(() => {
+      if (this.permissionGates.get(root) === gate) this.permissionGates.delete(root);
+    });
+    return granted;
+  }
+
+  /**
+   * `value`, or `fallback` once the page closes or crashes (the browser going closes it too) or
+   * after `ms` (never rejects).
+   */
+  private async untilPageGone<T>(
+    page: Page,
+    value: Promise<T>,
+    fallback: T,
+    ms: number,
+  ): Promise<T> {
+    let timer: unknown;
+    let onGone = () => {};
+    try {
+      return await Promise.race([
+        value.catch(() => fallback),
+        new Promise<T>((r) => {
+          onGone = () => r(fallback);
+          if (page.isClosed()) onGone();
+          page.once("close", onGone);
+          page.once("crash", onGone);
+          timer = this.clock.schedule(onGone, ms);
+        }),
+      ]);
+    } finally {
+      page.off("close", onGone);
+      page.off("crash", onGone);
+      this.clock.cancel(timer);
     }
   }
 
@@ -3543,9 +3591,12 @@ export class BrowserSession {
       });
     let reply: ToolReply;
     try {
-      // Hand back runs before page actions. Dialog answers must pass a viewport change paused
-      // by the dialog they are answering.
-      if (req.op !== "dialog") await this.viewportGate;
+      // Hand back runs before page actions, and so do the person's panel grants. Dialog answers
+      // must pass a viewport change paused by the dialog they are answering.
+      if (req.op !== "dialog") {
+        await this.viewportGate;
+        await this.permissionGates.get(req.rootConversationId);
+      }
       await this.restoredTabsOf(conv);
       // the tab list and adopt only read and move what the session tracks: they answer while an
       // action runs (wait runs beside the queue too); a dialog answer must not wait behind the
