@@ -31,6 +31,21 @@ import { projectRefusalError } from "./project-refusal.js";
  * before anything uses it.
  */
 
+/** The most UTF-16 units of a machine's own message an error passes on. */
+export const MACHINE_MESSAGE_MAX_CHARS = 2048;
+
+/**
+ * A machine's message cut to {@link MACHINE_MESSAGE_MAX_CHARS}, marked when cut; a cut never
+ * splits a surrogate pair (the high half before the cut goes too).
+ */
+export function capped(message: string): string {
+  if (message.length <= MACHINE_MESSAGE_MAX_CHARS) return message;
+  let end = MACHINE_MESSAGE_MAX_CHARS;
+  const last = message.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return `${message.slice(0, end)}… (cut)`;
+}
+
 /** The text a machine's `policy` refusal (its fixed rules) reaches the model with. */
 export const POLICY_REFUSAL_PREFIX = "Refused by the computer's fixed rules: ";
 
@@ -126,7 +141,8 @@ export function failureOf(
   error: Extract<DeviceResponseBody, { ok: false }>["error"],
   op: string,
 ): Error {
-  const { kind, message } = error;
+  const { kind } = error;
+  const message = capped(error.message);
   if (kind === "project_refused") {
     const refused = error.refusal === undefined ? undefined : projectRefusalError(error.refusal);
     return refused ?? invalidAnswer(op, `a project refusal with no protocol 7 code`);
@@ -206,15 +222,6 @@ export class ServiceOpRefusedError extends ToolError {
 
 /** How a capybara-device from before service ids refuses one ("Invalid device service name"). */
 export const OLD_SERVICE_NAME_REFUSAL = /Invalid device service name\b/;
-
-/** The most characters of a machine's own message a service-op error passes on. */
-export const MACHINE_MESSAGE_MAX_CHARS = 2048;
-
-/** A machine's message cut to {@link MACHINE_MESSAGE_MAX_CHARS}, marked when cut. */
-const capped = (message: string): string =>
-  message.length > MACHINE_MESSAGE_MAX_CHARS
-    ? `${message.slice(0, MACHINE_MESSAGE_MAX_CHARS)}… (cut)`
-    : message;
 
 /** A queued prompt id as capybara-device names one. */
 const PROMPT_ID = /^[A-Za-z0-9_-]{1,64}$/;

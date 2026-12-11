@@ -20,10 +20,13 @@ import {
 import type { BindInstanceRequest } from "@capybara-hq/plugin-sdk/device-protocol";
 import { describe, expect, it } from "vitest";
 import plugin, {
+  capped,
   createDeviceLocalProvider,
   EXEC_DEADLINE_MARGIN_MS,
   FRAME_ENVELOPE_BYTES,
+  failureOf,
   type LocalDeviceHandle,
+  MACHINE_MESSAGE_MAX_CHARS,
   maxReadBytes,
   ON_MACHINE_PREFIX,
   OP_DEADLINE_MS,
@@ -366,6 +369,29 @@ describe("the protocol 7 codec", () => {
         await rejection(browse?.scan("/home/me", { signal: signal() }) ?? Promise.resolve()),
       ),
     ).toBe(true);
+  });
+});
+
+describe("machine messages", () => {
+  it("an operation failure carries at most 2 KB of the machine's message", () => {
+    const long = "y".repeat(10_000);
+    for (const kind of ["denied", "unsupported", "unknown", "invalid", "gone", "policy", "error"]) {
+      const e = failureOf({ kind, message: long } as never, "stat");
+      expect(e.message.length, kind).toBeLessThan(MACHINE_MESSAGE_MAX_CHARS + 200);
+      expect(e.message).toContain("… (cut)");
+    }
+  });
+
+  it("a cut never splits a surrogate pair", () => {
+    // a pair straddling the limit: its high half would be the last unit kept
+    const message = `${"a".repeat(MACHINE_MESSAGE_MAX_CHARS - 1)}😀tail`;
+    const cut = capped(message);
+    expect(cut).toBe(`${"a".repeat(MACHINE_MESSAGE_MAX_CHARS - 1)}… (cut)`);
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(cut)).toBe(false);
+    // a pair ending exactly at the limit is kept whole
+    const whole = `${"a".repeat(MACHINE_MESSAGE_MAX_CHARS - 2)}😀tail`;
+    expect(capped(whole)).toBe(`${"a".repeat(MACHINE_MESSAGE_MAX_CHARS - 2)}😀… (cut)`);
+    expect(capped("short")).toBe("short");
   });
 });
 

@@ -12,10 +12,12 @@ import { storeOver } from "./store.js";
 
 export { createInstanceBindings, InstanceBindingError, nextGeneration } from "./bindings.js";
 export {
+  capped,
   failureOf,
   type HostConsentDetails,
   HostConsentMissingError,
   type HostConsentReason,
+  MACHINE_MESSAGE_MAX_CHARS,
   machineCall,
   ON_MACHINE_PREFIX,
   POLICY_REFUSAL_PREFIX,
