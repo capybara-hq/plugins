@@ -253,27 +253,70 @@ describe("devices", () => {
       return (await devices()).devices[0]?.step;
     };
 
-    it("never shows services enable, whatever the device last reported", async () => {
+    it("explains that only the owner can undo Never, whatever the device last reported", async () => {
       (c.devices[0] as PersonalDeviceView).hostServices = "on";
-      expect((await stepWith({ reason: "never" }))?.text.en).toContain("services enable");
+      const step = await stepWith({ reason: "never" });
+      expect(step?.text.en).toContain("Only the owner can change this");
+      expect(step?.text.zh).toContain("只有电脑所有者可以更改");
+      expect(step?.text.en).toContain("capybara-device services enable");
+      expect(step?.text.zh).toContain("capybara-device services enable");
     });
 
-    it("a queued question shows the dialog step with the command that answers it", async () => {
-      const step = await stepWith({ reason: "not-now", prompt: "0a1b2c3d" });
-      expect(step?.text.en).toContain("in the dialog");
+    it("explains how to answer a queued question on the computer or over SSH", async () => {
+      const step = await stepWith({ reason: "timeout", prompt: "0a1b2c3d" });
+      expect(step?.text.en).toContain("An approval request is waiting on this computer");
+      expect(step?.text.en).toContain("over SSH");
+      expect(step?.text.zh).toContain("这台电脑上有一条授权请求等待处理");
+      expect(step?.text.zh).toContain("通过 SSH");
       expect(step?.command).toBe("capybara-device prompts allow 0a1b2c3d");
     });
 
     it("keeps no question id that is not a plain token", async () => {
       for (const prompt of ["x; rm -rf ~", "abc_DEF", "0A1B2C3D"]) {
-        const step = await stepWith({ reason: "not-now", prompt });
+        const step = await stepWith({ reason: "timeout", prompt });
+        expect(step?.text.en, prompt).toContain("approval request timed out");
         expect(step?.command, prompt).toBeUndefined();
       }
     });
 
-    it("timeout, declined and the other reasons show the dialog step", async () => {
-      for (const reason of ["timeout", "declined", "changed", "revoked", "full", "rate_limited"])
-        expect((await stepWith({ reason }))?.text.en).toContain("in the dialog");
+    it.each([
+      [
+        "changed",
+        "updated and needs the owner's approval again",
+        "插件已更新，需要电脑所有者重新授权",
+      ],
+      ["timeout", "approval request timed out", "授权请求已超时"],
+      ["not-now", "about 5 minutes", "大约 5 分钟后"],
+      ["declined", "was declined or went unanswered", "被拒绝或无人应答"],
+      ["revoked", "Approval for local agents was revoked", "本地智能体的授权已被撤销"],
+      [
+        "rate_limited",
+        "too many approval requests on this computer. Try again later.",
+        "授权请求过多。请稍后重试",
+      ],
+      ["pending", "An approval request is open on this computer", "这台电脑上正显示一条授权请求"],
+      [
+        "future_reason",
+        "Allow local agents in the dialog",
+        "请在这台电脑弹出的对话框中允许本地智能体",
+      ],
+    ])("shows the localized step for %s", async (reason, en, zh) => {
+      const step = await stepWith({ reason });
+      expect(step?.text.en).toContain(en);
+      expect(step?.text.zh).toContain(zh);
+      expect(step?.command).toBeUndefined();
+    });
+
+    it("explains how the owner can free an approval slot when the device is full", async () => {
+      const step = await stepWith({ reason: "full" });
+      expect(step?.text.en).toContain("reached the limit of approved host services");
+      expect(step?.text.zh).toContain("已批准的主机服务已达到上限");
+      for (const locale of ["en", "zh"] as const) {
+        expect(step?.text[locale]).toContain("capybara-device services list");
+        expect(step?.text[locale]).toContain(
+          "capybara-device services revoke <extension>.<service>",
+        );
+      }
     });
   });
 
