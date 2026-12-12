@@ -990,7 +990,7 @@
     },
     {
       "name": "device-local",
-      "version": "0.1.0-rc.27",
+      "version": "0.1.0-rc.28",
       "summary": {
         "en": "Let members connect their own computers as devices for agents.",
         "zh": "让成员将自己的电脑接入平台，作为智能体的工作设备。"
@@ -1013,8 +1013,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-local",
-          "version": "0.1.0-rc.27",
-          "integrity": "sha512-LA+r9jcfohwAc7P2D4A3yo3K7GW/Av4yK9TrBRF94/MquIqZgWvk5CyAti9fMyE4AoFcXZwqtjIWkazeFGU7gA=="
+          "version": "0.1.0-rc.28",
+          "integrity": "sha512-68Rj5rAqrCNzOCXWZlZClagzx81yHDsGubpNMuZ5TsGjrY1DMHnincd8nH7ox7iPzRUsERihPvNXGeaAwciMyQ=="
         }
       }
     },
