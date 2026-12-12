@@ -1,5 +1,15 @@
 # @capybara-hq/plugin-device-local
 
+## 0.1.0-rc.30
+
+### Minor Changes
+
+- 671d639: Upgrade to device protocol 8. Update capybara-device on each computer to connect.
+  The provider relays signed approvals for operations and services, delivers recorded
+  statements and revocations, and accepts pinned key reports and signature refusals.
+  A key change while offline now updates the device report on reconnect. Malformed
+  service replies no longer count as successful stops or requests.
+
 ## 0.1.0-rc.29
 
 ### Patch Changes
