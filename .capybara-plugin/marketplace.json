@@ -346,7 +346,7 @@
     },
     {
       "name": "jina",
-      "version": "0.1.0-rc.16",
+      "version": "0.1.0-rc.17",
       "summary": {
         "en": "Let agents search the web and read pages (Jina).",
         "zh": "让智能体搜索网页、读取网页内容（Jina）。"
@@ -362,6 +362,7 @@
           "config.deployment.secret:apiKey",
           "config.deployment:readerUrl",
           "config.deployment:searchUrl",
+          "permissions.net.bearer:bearer:reader:e827c4d5210fef97c7767fdd905a2dcc52048eca5200661889db3b17e1e233ae",
           "permissions.net.bearer:bearer:search:12a79b2c55ddceb645cd2185ef8c43ff146224fbc63808f0ec85b0971d171ca5",
           "permissions.net.privateendpoints:web-gateway",
           "permissions.network:r.jina.ai",
@@ -371,6 +372,7 @@
         ],
         "sensitive": [
           "config.deployment.secret:apiKey",
+          "permissions.net.bearer:bearer:reader:e827c4d5210fef97c7767fdd905a2dcc52048eca5200661889db3b17e1e233ae",
           "permissions.net.bearer:bearer:search:12a79b2c55ddceb645cd2185ef8c43ff146224fbc63808f0ec85b0971d171ca5",
           "permissions.net.privateendpoints:web-gateway"
         ]
@@ -378,8 +380,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-jina",
-          "version": "0.1.0-rc.16",
-          "integrity": "sha512-7XlG5ahKY3enBBpHcUE1m+bAfdlO323bMQ40c1qoDEKs8Kc58fLxuA6g622HXFDN7rDJ3Tk+GvF7asAGHBuLUA=="
+          "version": "0.1.0-rc.17",
+          "integrity": "sha512-vwmmdJLWHQG62q/0Ep+06w9mzDxOfsfKnQmFyWaikja+IeEr+LulHUxn0rcpd0i8TtsDA9asMlTIShzIUGb3RA=="
         }
       }
     },
