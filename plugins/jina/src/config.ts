@@ -9,10 +9,10 @@ import {
 import { z } from "zod";
 
 /**
- * Deployment config. The API key and the reader URL are org-overridable: the platform may hold a
- * shared API key, or leave it empty so each org saves its own. The search URL is platform-only, so the
- * kernel can place a platform key on it for an isolated revision (it never sends a platform secret to
- * a URL an org chose).
+ * Deployment config. The API key is org-overridable: the platform may hold a shared API key, or
+ * leave it empty so each org saves its own. The search and reader URLs are platform-only, so the
+ * kernel can place a platform key on them for an isolated revision (it never sends a platform secret
+ * to a URL an org chose).
  */
 export const JinaDeployment = z.object({
   apiKey: ui(
@@ -57,21 +57,23 @@ export const JinaDeployment = z.object({
       },
     ),
   ),
-  readerUrl: ui(
-    z
-      .string()
-      .url()
-      .default("https://r.jina.ai")
-      .meta({
-        purpose: {
-          zh: "指定接收网页地址并返回网页正文的接口。",
-          en: "Choose the API endpoint that receives page URLs and returns their content.",
-        },
-      }),
-    {
-      label: { zh: "读取接口地址", en: "Reader API URL" },
-      advanced: true,
-    },
+  readerUrl: platformOnly(
+    ui(
+      z
+        .string()
+        .url()
+        .default("https://r.jina.ai")
+        .meta({
+          purpose: {
+            zh: "指定接收网页地址并返回网页正文的接口。",
+            en: "Choose the API endpoint that receives page URLs and returns their content.",
+          },
+        }),
+      {
+        label: { zh: "读取接口地址", en: "Reader API URL" },
+        advanced: true,
+      },
+    ),
   ),
 });
 
