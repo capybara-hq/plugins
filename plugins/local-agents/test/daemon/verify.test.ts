@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -8,8 +8,11 @@ import {
   statementDigestId,
 } from "@capybara-hq/plugin-sdk";
 import { type FakeHostVerifySocket, fakeHostVerifySocket } from "@capybara-hq/testing";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { RealRegistry } from "../../daemon/drivers/registry.js";
 import { FakeRegistry } from "../../daemon/fake-driver.js";
+import { SessionStore } from "../../daemon/sessions.js";
+import { alive, fakeMachine } from "./drivers/helpers.js";
 import { rawRequest, removeDir, startTestDaemon, type TestDaemon } from "./helpers.js";
 
 const service = "local-agents.agents";
@@ -79,6 +82,8 @@ beforeEach(async () => {
   verdict = await claims({ modes: ["yolo"], roots: [root], initiators: ["person"] });
 });
 afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
   await daemon.stop();
   removeDir(daemon.stateDir);
   await machine.close();
@@ -143,8 +148,20 @@ it("binds an allow to the open request, option and conversation", async () => {
     optionId: "allow",
   };
   const answer = (approvals: SignedApproval[]) => rawRequest(daemon.socketPath, req, approvals);
-  await expect.poll(() => machine.events.length).toBeGreaterThanOrEqual(3);
+  const latest = () =>
+    machine.events
+      .flatMap((event) => JSON.parse(new TextDecoder().decode(event.body)).events ?? [])
+      .filter((e) => e.type === "external_request")
+      .at(-1)?.payload.requestId;
+  const refresh = async () => {
+    const old = req.requestId;
+    await expect.poll(latest).not.toBe(old);
+    req.requestId = latest();
+    expect(req.requestId).toBeTruthy();
+  };
+  await expect.poll(latest).toBe(req.requestId);
   expect((await answer([])).ok).toBe(false);
+  await refresh();
   for (const change of [
     { requestId: "other" },
     { optionId: "other" },
@@ -152,9 +169,19 @@ it("binds an allow to the open request, option and conversation", async () => {
   ]) {
     verdict = await claims({ ...req, ...change });
     expect((await answer([approval])).ok).toBe(false);
+    await refresh();
   }
+  verdict = { valid: false, reason: "expired" };
+  expect(await answer([approval])).toMatchObject({
+    ok: false,
+    error: "This answer needs your signature",
+  });
+  await refresh();
   verdict = await claims(req);
   expect(await answer([approval])).toEqual({ ok: true });
+  const count = machine.verifies.length;
+  expect(await answer([approval])).toMatchObject({ ok: false, code: "request_closed" });
+  expect(machine.verifies).toHaveLength(count);
 });
 
 it("runs a free-mode signed start only inside its verified workspace", async () => {
@@ -168,4 +195,139 @@ it("runs a free-mode signed start only inside its verified workspace", async () 
   });
   expect(await start({ cwd: null })).toEqual({ ok: true });
   expect(registry.drivers[0]?.cwd).toBe(workspace);
+});
+
+it.each([
+  ["codex", "read-only"],
+  ["claude", "manual"],
+  ["agy", "default"],
+])("persists the safe default for %s", async (kind, mode) => {
+  for (const bad of ["toString", "__proto__", "unknown", "", false]) {
+    expect((await start({ kind, mode: bad }, [])).ok).toBe(false);
+  }
+  expect((await start({ kind, mode: undefined }, [])).ok).toBe(true);
+  expect((await new SessionStore(root).read("conv"))?.mode).toBe(mode);
+});
+it("refuses parent paths and symlinks even without a signature", async () => {
+  symlinkSync(root, join(root, "link"));
+  for (const cwd of [`${root}/link`, `${root}/link/..`]) {
+    expect((await start({ cwd, mode: "default" }, [])).ok).toBe(false);
+  }
+  expect(registry.drivers).toHaveLength(0);
+});
+
+const restart = async () => {
+  await daemon.stop();
+  daemon = await startTestDaemon({
+    stateDir: root,
+    home: root,
+    eventSocketPath: machine.path,
+    registry,
+  });
+};
+it("recovers a consumed nonce only for the same durable intent after a crash", async () => {
+  const scope = { modes: ["yolo"], roots: [root], initiators: ["person"] };
+  const signed = {
+    ...approval,
+    statement: {
+      ...approval.statement,
+      scope,
+      conversationId: "conv",
+      expiresAt: Date.now() + 60000,
+    },
+  };
+  const digest = await statementDigestId(signed.statement);
+  const accepted = await claims(scope);
+  verdict = { ...accepted, digest };
+  vi.spyOn(SessionStore.prototype, "write").mockRejectedValueOnce(Error("crash after spending"));
+  expect(await start({}, [signed])).toMatchObject({ ok: false, error: "crash after spending" });
+  expect(machine.verifies).toHaveLength(1);
+  expect(registry.drivers).toHaveLength(0);
+  await restart();
+  verdict = { valid: false, reason: "replayed", digest };
+  expect((await start({ text: "changed" }, [signed])).ok).toBe(false);
+  expect((await start({}, [approval])).ok).toBe(false);
+  expect(await start({}, [signed])).toEqual({ ok: true });
+  expect(registry.drivers).toHaveLength(1);
+  expect(machine.verifies).toHaveLength(2);
+  await rawRequest(daemon.socketPath, { op: "delete", conversationId: "conv" });
+  expect((await start({}, [signed])).ok).toBe(false);
+});
+const send = () =>
+  rawRequest(daemon.socketPath, {
+    op: "send",
+    conversationId: "conv",
+    messageId: "m2",
+    text: "queued",
+  });
+const delegate = async (mode = "yolo") =>
+  claims({ modes: [mode], roots: [root], initiators: ["agent"] }, true);
+it("revocation stops the active driver before another message", async () => {
+  verdict = await delegate();
+  expect(await start({ initiator: "agent", text: "hold" })).toEqual({ ok: true });
+  const driver = registry.drivers[0];
+  if (!driver) throw Error();
+  const stop = vi.spyOn(driver, "stop");
+  verdict = { valid: false, reason: "revoked" };
+  expect((await send()).ok).toBe(false);
+  expect(stop).toHaveBeenCalledOnce();
+  expect(driver.sent).toEqual(["hold"]);
+});
+it("rechecks a saved delegation before resume", async () => {
+  verdict = await delegate();
+  expect(await start({ initiator: "agent" })).toEqual({ ok: true });
+  await expect.poll(() => daemon.daemon.sessions.busyReason()).toBeUndefined();
+  await restart();
+  verdict = { valid: false, reason: "revoked" };
+  expect((await send()).ok).toBe(false);
+  expect(machine.verifies).toHaveLength(2);
+  expect(registry.drivers[1]?.sessionId).toBeUndefined();
+});
+it.each(["expiry", "revocation"])(
+  "stops a running turn on %s without waiting for another message",
+  async (reason) => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    verdict = await delegate();
+    expect(await start({ initiator: "agent", text: "hold" })).toEqual({ ok: true });
+    const driver = registry.drivers[0];
+    if (!driver) throw Error();
+    const stop = vi.spyOn(driver, "stop");
+    if (reason === "revocation") verdict = { valid: false, reason: "revoked" };
+    await vi.advanceTimersByTimeAsync(reason === "expiry" ? 60000 : 5000);
+    vi.useRealTimers();
+    await expect.poll(() => stop.mock.calls.length).toBe(1);
+    await expect.poll(() => daemon.daemon.sessions.busyReason()).toBeUndefined();
+  },
+);
+it("expiry kills the running process tree and discards queued work", async () => {
+  const m = fakeMachine(["codex"]);
+  try {
+    await daemon.stop();
+    const pidFile = join(m.dir, "child.pid");
+    m.env.FAKE_CHILD_PID_FILE = pidFile;
+    daemon = await startTestDaemon({
+      stateDir: root,
+      home: root,
+      eventSocketPath: machine.path,
+      registry: new RealRegistry({ env: m.env, home: m.dir }),
+    });
+    verdict = {
+      ...(await delegate("full-access")),
+      expiresAt: Date.now() + 3000,
+    } as ServiceVerifyResult;
+    expect(
+      await start({ kind: "codex", mode: "full-access", initiator: "agent", text: "hold" }),
+    ).toEqual({ ok: true });
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    expect(alive(pid)).toBe(true);
+    expect(await send()).toEqual({ ok: true });
+    await expect.poll(() => alive(pid), { timeout: 10000 }).toBe(false);
+    await expect.poll(() => daemon.daemon.sessions.busyReason()).toBeUndefined();
+    expect(m.starts()).toHaveLength(1);
+    expect(
+      machine.events.some((e) => new TextDecoder().decode(e.body).includes("echo: queued")),
+    ).toBe(false);
+  } finally {
+    m.remove();
+  }
 });

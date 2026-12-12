@@ -307,6 +307,7 @@ describe("local-agents in a kernel", () => {
       signingRequest: { statement: SignedStatement; id: string };
       conversationId: string;
     };
+    expect(signingRequest.statement.text?.en).toContain("beyond the project");
     expect(signingRequest.statement).toMatchObject({
       kind: "host-call",
       service: SERVICE_ID,
@@ -328,6 +329,7 @@ describe("local-agents in a kernel", () => {
     };
     const approval = await sign(signingRequest);
     const retry = { conversationId, signingRequestId: signingRequest.id };
+    expect((await first({ ...retry, signingRequestId: randomUUID() })).statusCode).toBe(422);
     const created = await first(retry);
     expect(created.statusCode, created.body).toBe(201);
     expect(created.json().conversation.id).toBe(conversationId);

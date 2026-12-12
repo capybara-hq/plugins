@@ -180,7 +180,9 @@ export function toExternalEvents(e: DriverEvent, agent = "Local agent"): Externa
                   text: "allow-request",
                   scope: {
                     agent,
-                    action: `${clip(o.label.en, 40)} — ${clip(e.title, 120)}`,
+                    action: e.command ? `run ${clip(e.command, 240)}` : trimTitle(e.title),
+                    choice: clip(o.label.en, 80),
+                    ...(e.cwd && { cwd: clip(e.cwd, 512) }),
                     requestId: safeId(e.requestId, 128),
                     optionId: safeId(o.id, EXTERNAL_EVENT_LIMITS.optionIdChars),
                     conversationId: "$conversationId",

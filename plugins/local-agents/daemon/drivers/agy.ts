@@ -168,6 +168,7 @@ export class AgyDriver extends BaseDriver {
       cwd: opts.cwd,
       env: this.ctx.env,
     });
+    this.proc = proc;
     try {
       await spawned(proc);
     } catch (e) {
@@ -342,9 +343,12 @@ export class AgyDriver extends BaseDriver {
     const requestId = safeId(`p${this.nonce}-${String(id)}`, 128);
     this.requests.set(requestId, { rpcId: id, peer, options });
     const call = obj(params.toolCall);
+    const command = str(obj(call?.rawInput)?.command);
     this.emit({
+      ...(command && { command }),
       type: "request",
       requestId,
+      ...(this.opts && { cwd: this.opts.cwd }),
       title: str(call?.title) ?? "Allow this action?",
       detail: summarize(call?.rawInput, 4000) || toolContentText(call?.content),
       options: shown,
@@ -355,14 +359,14 @@ export class AgyDriver extends BaseDriver {
 /**
  * The mode id to set, checked against the modes the session advertises (`modes.availableModes`):
  * undefined when the session is in it already; an error naming the offered modes when it is not
- * offered. A session that advertises no modes is asked anyway, except for `default`.
+ * offered. A session that advertises no modes is asked explicitly.
  */
 export function pickMode(mode: string, modes: Json | undefined): string | undefined {
   const offered = (Array.isArray(modes?.availableModes) ? modes.availableModes : [])
     .map((m) => str(obj(m)?.id))
     .filter((m): m is string => m !== undefined);
   if (str(modes?.currentModeId) === mode) return undefined;
-  if (offered.length === 0) return mode === "default" ? undefined : mode;
+  if (offered.length === 0) return mode;
   if (!offered.includes(mode))
     throw new Error(
       `this session does not offer the mode "${mode}" (it offers ${offered.join(", ")}).`,
