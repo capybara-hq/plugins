@@ -11,3 +11,5 @@ and the `counter@1` report returns the requested org's count. The step comes fro
 effective config (`caller.config`) and travels in the delayed job's data, not from the setup context,
 which does not hold the deployment config on the isolated tier. On the isolated tier `ctx.db` exists
 only in an org's lane, so the public routes, which ran without an org, failed there.
+It also declares `permissions.outbox`: on the isolated tier `ctx.queue.add` becomes a durable
+outbox effect, which the grant serves only when the manifest declares it.
