@@ -178,13 +178,6 @@ export default defineExtension({
         zh: "安排演示计数器延迟加一，并按任务 ID 去重执行。",
       },
     },
-    // On the isolated tier a queued job is handed to the kernel as a durable outbox effect
-    outbox: {
-      purpose: {
-        en: "Hand the demo's delayed counter increments to the kernel durably, once per job ID.",
-        zh: "将演示计数器的延迟加一任务按任务 ID 持久地交给内核执行。",
-      },
-    },
     // Member routes: a member of the org in the URL (`/plugins/example-counter/orgs/:orgId/...`)
     // with a personal API token; each org has its own count
     http: [
