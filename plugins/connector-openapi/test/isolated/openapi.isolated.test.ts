@@ -175,7 +175,8 @@ describe.skipIf(!configured)("connector-openapi on the isolated tier", () => {
       [HOSTS.oauth]: {
         upstream: apis.oauth.url,
         // the document is public; the API takes only a live token of the authorization server
-        authorize: (headers) => {
+        authorize: (headers, path) => {
+          if (!path.startsWith("/v1/")) return true;
           const bearer = /^Bearer (.+)$/.exec(String(headers.authorization ?? ""))?.[1];
           return bearer !== undefined && as.verify(bearer);
         },
@@ -259,7 +260,7 @@ describe.skipIf(!configured)("connector-openapi on the isolated tier", () => {
     const result = await runTool(req, db, orgId, convId, 1, "mcp__pets__listPets", {
       query: { limit: 5 },
     });
-    expect(result).toMatchObject({ isError: false });
+    expect(result, textOf(result.content)).toMatchObject({ isError: false });
     expect(textOf(result.content)).toContain("HTTP 200");
     expect(apiRequests("header").at(-1)?.headers["x-api-key"]).toBe(HEADER_KEY);
     await expectIsolated(kernel, PLUGIN);
@@ -278,7 +279,7 @@ describe.skipIf(!configured)("connector-openapi on the isolated tier", () => {
     const result = await runTool(req, db, orgId, convId, 1, "mcp__qpets__listPets", {
       query: { limit: 1 },
     });
-    expect(result).toMatchObject({ isError: false });
+    expect(result, textOf(result.content)).toMatchObject({ isError: false });
     expect(textOf(result.content)).toContain("HTTP 200");
     const sent = new URLSearchParams(apiRequests("query").at(-1)?.query ?? "");
     expect(sent.get("api_key")).toBe(QUERY_KEY);
@@ -328,7 +329,7 @@ describe.skipIf(!configured)("connector-openapi on the isolated tier", () => {
       front.requests.filter((r) => r.host === HOSTS.oauth && r.path.startsWith("/v1/"));
     const convId = await createConversation(req, orgId, agentId);
     const first = await runTool(req, db, orgId, convId, 1, "mcp__opets__listPets", {});
-    expect(first).toMatchObject({ isError: false });
+    expect(first, textOf(first.content)).toMatchObject({ isError: false });
     const firstBearer = String(atFront().at(-1)?.headers.authorization ?? "");
     expect(firstBearer).toMatch(/^Bearer /);
 
@@ -338,7 +339,7 @@ describe.skipIf(!configured)("connector-openapi on the isolated tier", () => {
     const refreshesBefore = refreshes().length;
     const sentBefore = atFront().length;
     const result = await runTool(req, db, orgId, convId, 2, "mcp__opets__listPets", {});
-    expect(result).toMatchObject({ isError: false });
+    expect(result, textOf(result.content)).toMatchObject({ isError: false });
     expect(textOf(result.content)).toContain("HTTP 200");
     // one refused request with the old token, one refresh, one retry with the new token
     const sent = atFront().slice(sentBefore);

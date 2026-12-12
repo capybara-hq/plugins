@@ -33,8 +33,11 @@ export interface FrontRequest {
 export interface FrontRoute {
   /** The plain-http origin of the local fake (`http://127.0.0.1:<port>`). */
   upstream: string;
-  /** When given and false for a request, the front answers 401 itself (a bearer check). */
-  authorize?: (headers: IncomingHttpHeaders) => boolean;
+  /**
+   * When given and false for a request (its headers, and its path with the query string), the front
+   * answers 401 itself (a bearer check).
+   */
+  authorize?: (headers: IncomingHttpHeaders, path: string) => boolean;
 }
 
 export interface TlsFront {
@@ -107,7 +110,7 @@ export async function startTlsFront(routes: Record<string, FrontRoute>): Promise
       res.end("no route");
       return;
     }
-    if (route.authorize !== undefined && !route.authorize(req.headers)) {
+    if (route.authorize !== undefined && !route.authorize(req.headers, req.url ?? "/")) {
       req.resume();
       res.writeHead(401, { "content-type": "application/json", "www-authenticate": "Bearer" });
       res.end('{"error":"invalid_token"}');
