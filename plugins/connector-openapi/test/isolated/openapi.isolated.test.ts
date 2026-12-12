@@ -193,8 +193,14 @@ describe.skipIf(!configured)("connector-openapi on the isolated tier", () => {
         roles: ["api", "worker"],
         http: { port: 0, publicUrl: PUBLIC },
         auth: { cookieSecure: false },
-        // the kernel's own OAuth requests reach the fake authorization server on loopback
-        tools: { oauthAllowInsecureLoopback: true },
+        tools: {
+          // the kernel's own OAuth requests reach the fake authorization server on loopback
+          oauthAllowInsecureLoopback: true,
+          // each pet store connection adds every operation of the document to the agent; the runs
+          // call them directly, so they stay loaded up front instead of behind ToolSearch
+          searchThresholdTools: 1000,
+          searchThresholdTokens: 1_000_000,
+        },
       },
     });
     raw = createDb(kernel.db.adminUrl, 3);
