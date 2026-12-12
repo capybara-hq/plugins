@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.7
+
+### Patch Changes
+
+- 60d9fd5: Explain why local agents need approval and what the device owner can do, in English and Chinese.
+
 ## 0.1.0-rc.6
 
 ### Patch Changes

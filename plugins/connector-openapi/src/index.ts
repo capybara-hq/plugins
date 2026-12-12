@@ -10,7 +10,7 @@ import { createOpenApiConnector } from "./connector.js";
  */
 export default defineExtension({
   name: "connector-openapi",
-  version: "0.1.0-rc.18",
+  version: "0.1.0-rc.19",
   sdk: "^0.1.0-rc.118",
   provides: [
     {
