@@ -1,5 +1,19 @@
 # @capybara-hq/plugin-jina
 
+## 0.1.0-rc.17
+
+### Patch Changes
+
+- af00363: The reader (`web-fetch@1`) keeps the Jina API key in the kernel when jina runs isolated, as search
+  already does: a second credential placement, `reader` (`web-fetch.fetch`, a Bearer token on POST
+  requests under the reader URL), and the reader claims one reference per request instead of
+  reading the key. `configured` accepts the key's presence. Requires `@capybara-hq/plugin-sdk` 0.1.0-rc.121 and kernel 0.1.0-rc.174 or later (the
+  `web-fetch.fetch` operation, core 3.3a prerequisites).
+- 1606baf: `readerUrl` is platform-only, like `searchUrl`: when jina runs isolated, the kernel places a
+  platform API key only on a URL the platform chose, so with an org-overridable reader URL the
+  reader's key placement was refused and an isolated page read failed. An organization can still
+  save its own API key; it can no longer point the reader at another endpoint.
+
 ## 0.1.0-rc.16
 
 ### Patch Changes
