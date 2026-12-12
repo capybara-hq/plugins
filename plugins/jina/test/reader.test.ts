@@ -1,5 +1,6 @@
-import { NetDeniedError, WebProviderError } from "@capybara-hq/plugin-sdk";
+import { NetDeniedError, type SecretReference, WebProviderError } from "@capybara-hq/plugin-sdk";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { JINA_READER_PLACEMENT } from "../src/config.js";
 import { createJinaReader } from "../src/reader.js";
 import { type FakeJina, startFakeJina } from "./fake-jina.js";
 
@@ -121,5 +122,58 @@ describe("jina web-fetch", () => {
     const p = createJinaReader({ net: { fetch: guardedFetch }, platform: config });
     expect(p.configured?.({})).toBe(false);
     expect(p.configured?.({ apiKey: "k" })).toBe(true);
+  });
+});
+
+describe("jina web-fetch with a brokered key (isolated, core 3.3a)", () => {
+  const ref = "ref-1" as unknown as SecretReference;
+  function brokered(opts: { present?: boolean } = {}) {
+    const references: string[] = [];
+    const calls: { url: string; init: RequestInit | undefined; opts: object | undefined }[] = [];
+    const reader = createJinaReader({
+      net: {
+        async fetch(url, init, o) {
+          calls.push({ url, init, opts: o });
+          return fetch(url, init);
+        },
+      },
+      platform: () => ({ readerUrl: fake.url }),
+      secrets: {
+        async configReference(id) {
+          references.push(id);
+          return ref;
+        },
+      },
+    });
+    const call = () =>
+      reader.fetch({
+        url: "https://example.org/page",
+        // The kernel projects only public fields and presence flags into an isolated child.
+        config: { readerUrl: fake.url },
+        orgId: "org-1",
+        credentialPresent: { apiKey: opts.present ?? true },
+        signal: new AbortController().signal,
+      });
+    return { calls, references, reader, call };
+  }
+
+  it("claims the reader reference and never sends an Authorization header itself", async () => {
+    fake.respond(ok({ url: "https://example.org/page", content: "# Page" }));
+    const b = brokered();
+    expect((await b.call()).markdown).toBe("# Page");
+    expect(b.references).toEqual([JINA_READER_PLACEMENT]);
+    expect(b.calls).toHaveLength(1);
+    expect(b.calls[0]?.init?.method).toBe("POST");
+    expect(b.calls[0]?.opts).toEqual({ orgId: "org-1", secretRef: ref });
+    expect(new Headers(b.calls[0]?.init?.headers).has("authorization")).toBe(false);
+    expect(fake.requests[0]?.headers.authorization).toBeUndefined();
+  });
+
+  it("is configured by presence alone and refuses without a key", async () => {
+    const b = brokered({ present: false });
+    expect(b.reader.configured?.({ readerUrl: fake.url }, { apiKey: true })).toBe(true);
+    expect(b.reader.configured?.({ readerUrl: fake.url }, { apiKey: false })).toBe(false);
+    await expect(b.call()).rejects.toMatchObject({ kind: "auth" });
+    expect(b.references).toEqual([]);
   });
 });

@@ -32,8 +32,8 @@ export default defineExtension({
     },
   ],
   permissions: {
-    // In isolation the kernel attaches the API key as a Bearer token to GET requests under the
-    // platform-only search URL; the child never reads the key.
+    // In isolation the kernel attaches the API key as a Bearer token: to GET requests under the
+    // search URL, and to POST requests under the reader URL; the child never reads the key.
     credentialPlacements: [
       {
         id: "search", // JINA_SEARCH_PLACEMENT; a literal, so `capybara-plugin check` reads it
@@ -47,6 +47,20 @@ export default defineExtension({
         purpose: {
           zh: "隔离运行时由平台在搜索请求上附加 Jina API 密钥，插件本身读不到密钥。",
           en: "In isolation, the platform attaches the Jina API key to search requests; the plugin never reads the key.",
+        },
+      },
+      {
+        id: "reader", // JINA_READER_PLACEMENT; a literal, so `capybara-plugin check` reads it
+        operation: "web-fetch.fetch",
+        scheme: "bearer",
+        field: "apiKey",
+        destination: { kind: "config-url", field: "readerUrl" },
+        pathPrefix: "/",
+        method: "POST",
+        placement: { kind: "bearer" },
+        purpose: {
+          zh: "隔离运行时由平台在网页读取请求上附加 Jina API 密钥，插件本身读不到密钥。",
+          en: "In isolation, the platform attaches the Jina API key to page reading requests; the plugin never reads the key.",
         },
       },
     ],

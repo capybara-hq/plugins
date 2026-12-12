@@ -1,5 +1,12 @@
-import { configUrlFetch, type WebFetchProvider, WebProviderError } from "@capybara-hq/plugin-sdk";
-import { apiKeyOf, DEFAULTS, type JinaEnv, jinaConfigured, parseJinaConfig } from "./config.js";
+import { type WebFetchProvider, WebProviderError } from "@capybara-hq/plugin-sdk";
+import { jinaAuth } from "./auth.js";
+import {
+  DEFAULTS,
+  JINA_READER_PLACEMENT,
+  type JinaEnv,
+  jinaConfigured,
+  parseJinaConfig,
+} from "./config.js";
 import { jinaRequest, joinUrl } from "./http.js";
 import { httpUrl, text } from "./util.js";
 
@@ -10,16 +17,18 @@ import { httpUrl, text } from "./util.js";
 export function createJinaReader(env: JinaEnv): WebFetchProvider {
   return {
     configured: jinaConfigured,
-    async fetch({ url, config, orgId, signal }) {
-      const apiKey = apiKeyOf(config);
+    async fetch({ url, config, orgId, credentialPresent, signal }) {
       const { readerUrl } = parseJinaConfig(config) ?? DEFAULTS;
-      const fetch = configUrlFetch(env.net, {
+      const { auth, fetch } = await jinaAuth(env, {
+        placement: JINA_READER_PLACEMENT,
         url: readerUrl,
-        platform: parseJinaConfig(env.platform())?.readerUrl,
+        platformUrl: parseJinaConfig(env.platform())?.readerUrl,
+        config,
+        credentialPresent,
         orgId,
       });
       const body = await jinaRequest("reader", joinUrl(readerUrl, "/"), {
-        auth: { apiKey },
+        auth,
         fetch,
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Return-Format": "markdown" },
