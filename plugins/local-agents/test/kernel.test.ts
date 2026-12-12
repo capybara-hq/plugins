@@ -174,7 +174,10 @@ async function connectMachine(credential: string, deviceId: string) {
         });
       });
     if (req.op === "start") {
-      if (daemon.ops.filter((o) => o.op === "start").length === 1)
+      if (
+        req.mode === "bypassPermissions" &&
+        daemon.ops.filter((o) => o.op === "start").length === 1
+      )
         return {
           ok: true,
           result: {
@@ -212,17 +215,17 @@ async function connectMachine(credential: string, deviceId: string) {
 describe("local-agents in a kernel", () => {
   let owner: KernelRequest;
   let ownerId: string;
-  let orgId: string;
 
   beforeAll(async () => {
     ownerId = await createLocalAccount(db, "owner");
     owner = await login(k, "owner");
-    orgId = await createOrg(owner);
-    await enable(owner, orgId, "fake-dial-in");
-    await enable(owner, orgId, "local-agents");
   });
 
-  it("a signed default start and permission answer reach the daemon after 409 retries", async () => {
+  async function addClaude(defaults: { mode?: string } = {}) {
+    const orgId = await createOrg(owner, defaults.mode ? "Signed" : "Manual");
+    await enable(owner, orgId, "fake-dial-in");
+    await enable(owner, orgId, "local-agents");
+
     const signedIn = await signInFakeMachine(k, {
       orgId,
       session: await sessionCookie("owner"),
@@ -235,7 +238,7 @@ describe("local-agents in a kernel", () => {
     // the plugin page adds agents (Task 6); here the row is written directly
     await sql`
       INSERT INTO plugin_local_agents.added_agents (org_id, account_id, device_id, kind, defaults)
-      VALUES (${orgId}, ${ownerId}, ${deviceId}, 'claude','{"mode":"bypassPermissions"}')`.execute(
+      VALUES (${orgId}, ${ownerId}, ${deviceId}, 'claude',${JSON.stringify(defaults)})`.execute(
       raw,
     );
 
@@ -272,6 +275,67 @@ describe("local-agents in a kernel", () => {
     });
     expect(daemon.ops.filter((o) => o.op === "detect")).toHaveLength(1);
 
+    const message = { text: "hello there", clientMessageId: randomUUID() };
+    const first = (retry = {}) =>
+      owner({
+        method: "POST",
+        url: `/api/v1/orgs/${orgId}/conversations/first-message`,
+        payload: {
+          target: { extension: "local-agents", targetKey: "claude" },
+          deviceId,
+          message,
+          ...retry,
+        },
+      });
+    return { orgId, deviceId, daemon, emit, first };
+  }
+
+  async function expectMirrored(orgId: string, conversationId: string) {
+    const reply = await waitForEvent(
+      db,
+      conversationId,
+      (e) => e.type === "external_message",
+      30_000,
+      "mirrored assistant message",
+    );
+    expect((reply.payload as { text: string }).text).toBe("Hi from Claude Code");
+    // the last body mirrored is kept as (epoch, id) on the plugin's row
+    await waitFor(async () => {
+      const r = await sql<{ frame_epoch: string | null; last_frame_id: string | null }>`
+        SELECT frame_epoch, last_frame_id FROM plugin_local_agents.conversations
+        WHERE org_id = ${orgId} AND conversation_id = ${conversationId}`.execute(raw);
+      const row = r.rows[0];
+      return row?.frame_epoch === "ep-kernel-test" && Number(row.last_frame_id) >= 3;
+    }, 30_000);
+    await waitFor(async () => {
+      const row = await db
+        .selectFrom("conversations")
+        .select("external_state")
+        .where("id", "=", conversationId)
+        .executeTakeFirst();
+      return row?.external_state === "idle";
+    }, 30_000);
+  }
+
+  it("the first message to an added Claude Code reaches the daemon and its reply is mirrored", async () => {
+    const { orgId, daemon, first } = await addClaude();
+    const created = await first();
+    expect(created.statusCode, created.body).toBe(201);
+    const conversationId = (created.json() as { conversation: { id: string } }).conversation.id;
+    await expectMirrored(orgId, conversationId);
+    expect(daemon.ops.filter((o) => o.op === "start")).toEqual([
+      expect.objectContaining({
+        op: "start",
+        conversationId,
+        kind: "claude",
+        cwd: null,
+        text: "hello there",
+      }),
+    ]);
+  });
+
+  it("a signed default start and permission answer reach the daemon after 409 retries", async () => {
+    const { orgId, deviceId, daemon, emit, first } = await addClaude({ mode: "bypassPermissions" });
     const signer = await createFakeAppKey({ keyId: randomUUID() });
     const { key } = signer;
     await db
@@ -300,18 +364,6 @@ describe("local-agents in a kernel", () => {
       })
       .where("device_id", "=", deviceId)
       .execute();
-    const message = { text: "hello there", clientMessageId: randomUUID() };
-    const first = (retry = {}) =>
-      owner({
-        method: "POST",
-        url: `/api/v1/orgs/${orgId}/conversations/first-message`,
-        payload: {
-          target: { extension: "local-agents", targetKey: "claude" },
-          deviceId,
-          message,
-          ...retry,
-        },
-      });
     const offered = await first();
     expect(offered.statusCode, offered.body).toBe(409);
     const { signingRequest, conversationId } = offered.json().error.details[0] as {
@@ -377,14 +429,7 @@ describe("local-agents in a kernel", () => {
     });
     const freshApproval = await sign(fresh);
     expect((await retryStart(fresh.id)).statusCode).toBe(202);
-    const reply = await waitForEvent(
-      db,
-      conversationId,
-      (e) => e.type === "external_message",
-      30_000,
-      "mirrored assistant message",
-    );
-    expect((reply.payload as { text: string }).text).toBe("Hi from Claude Code");
+    await expectMirrored(orgId, conversationId);
     const starts = daemon.ops.filter((o) => o.op === "start");
     expect(starts).toHaveLength(2);
     expect(starts[1]).toMatchObject({
@@ -401,23 +446,6 @@ describe("local-agents in a kernel", () => {
       approvals: [approval],
       text: "hello there",
     });
-    // the last body mirrored is kept as (epoch, id) on the plugin's row
-    await waitFor(async () => {
-      const r = await sql<{ frame_epoch: string | null; last_frame_id: string | null }>`
-        SELECT frame_epoch, last_frame_id FROM plugin_local_agents.conversations
-        WHERE org_id = ${orgId} AND conversation_id = ${conversationId}`.execute(raw);
-      const row = r.rows[0];
-      return row?.frame_epoch === "ep-kernel-test" && Number(row.last_frame_id) >= 3;
-    }, 30_000);
-    await waitFor(async () => {
-      const row = await db
-        .selectFrom("conversations")
-        .select("external_state")
-        .where("id", "=", conversationId)
-        .executeTakeFirst();
-      return row?.external_state === "idle";
-    }, 30_000);
-
     await emit({
       conversationId,
       events: toExternalEvents(
