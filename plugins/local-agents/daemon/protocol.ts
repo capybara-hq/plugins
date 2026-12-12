@@ -2,9 +2,10 @@
 // request connection, one JSON reply. The kernel's own bodies (roll check, conversation-deleted
 // notice) are handled before any of these.
 
-import type { LocalizedName } from "@capybara-hq/plugin-sdk";
+import type { LocalizedName, SignedApproval } from "@capybara-hq/plugin-sdk";
 
 /** The agents the daemon can drive. */
+// capybara:allow-module-state read-only list of supported CLI identifiers shared with the target
 export const AGENT_KINDS = ["claude", "codex", "agy"] as const;
 export type AgentKind = (typeof AGENT_KINDS)[number];
 
@@ -58,9 +59,12 @@ export type AgentRequest =
   | { op: "usage"; kind: AgentKind; background?: boolean }
   | {
       op: "start";
+      approvals?: SignedApproval[];
+      initiator?: "agent" | "person";
+      taskId?: string;
       conversationId: string;
       kind: AgentKind;
-      /** Null is free mode: the person's home directory. */
+      /** Null selects free mode. A signed start uses the verified workspace root. */
       cwd: string | null;
       model?: string;
       effort?: string;
@@ -75,7 +79,13 @@ export type AgentRequest =
       messageId: string;
       interrupt: boolean;
     }
-  | { op: "answer"; conversationId: string; requestId: string; optionId: string }
+  | {
+      op: "answer";
+      approvals?: SignedApproval[];
+      conversationId: string;
+      requestId: string;
+      optionId: string;
+    }
   | { op: "stop"; conversationId: string }
   | { op: "delete"; conversationId: string };
 
@@ -113,14 +123,14 @@ export type DriverEvent =
       requestId: string;
       title: string;
       detail?: string;
-      options: { id: string; label: LocalizedName }[];
+      options: { id: string; label: LocalizedName; requiresSignature?: boolean }[];
     }
   | { type: "turn"; state: "ended" | "failed"; error?: string };
 
 /** What a driver needs to run a conversation's agent process. */
 export interface DriverSessionOptions {
   conversationId: string;
-  /** The working directory, already resolved (free mode is the home directory). */
+  /** The working directory, already resolved. */
   cwd: string;
   model?: string;
   effort?: string;
@@ -167,3 +177,12 @@ export interface AgentRegistry {
 
 export const isAgentKind = (x: unknown): x is AgentKind =>
   typeof x === "string" && (AGENT_KINDS as readonly string[]).includes(x);
+
+export const unattendedMode: Readonly<Record<AgentKind, string>> = {
+  claude: "bypassPermissions",
+  codex: "full-access",
+  agy: "yolo",
+};
+export function needsSignature(mode: string | undefined) {
+  return mode !== undefined && Object.values(unattendedMode).includes(mode);
+}

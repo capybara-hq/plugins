@@ -29,6 +29,7 @@ export interface Blocked {
   reason?: string;
   /** The id of the question a machine without a display queued (`prompts allow <id>`). */
   prompt?: string;
+  signingRequestId?: string;
 }
 
 export interface DeviceState {

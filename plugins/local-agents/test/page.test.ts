@@ -241,7 +241,11 @@ describe("devices", () => {
   });
 
   describe("the machine's reason for a consent refusal", () => {
-    const stepWith = async (details: { reason: string; prompt?: string }) => {
+    const stepWith = async (details: {
+      reason: string;
+      signingRequestId?: string;
+      prompt?: string;
+    }) => {
       await store.addAgent(OWNER, MAC, "claude");
       await store.saveBlocked(OWNER, MAC, null);
       store.claims.clear();
@@ -253,9 +257,32 @@ describe("devices", () => {
       return (await devices()).devices[0]?.step;
     };
 
+    it("keeps a page-start signature request pending", async () => {
+      await store.addAgent(OWNER, MAC, "claude");
+      c.failEnsure(
+        new DeviceAccessError("signature_required", "Sign", {
+          details: { reason: "pending", signingRequestId: "sign" },
+        }),
+      );
+      expect((await devices()).devices[0]?.step).toMatchObject({ signingRequestId: "sign" });
+    });
+    it.each(["full", "never", "unreadable", "allowed-late"])(
+      "does not offer remote consent for %s",
+      async (reason) => {
+        expect(
+          (await stepWith({ reason, signingRequestId: "id" }))?.signingRequestId,
+        ).toBeUndefined();
+      },
+    );
+    it("offers a pending signature on the device page", async () => {
+      expect(await stepWith({ reason: "pending", signingRequestId: "id" })).toMatchObject({
+        signingRequestId: "id",
+      });
+    });
     it("explains that only the owner can undo Never, whatever the device last reported", async () => {
       (c.devices[0] as PersonalDeviceView).hostServices = "on";
-      const step = await stepWith({ reason: "never" });
+      const step = await stepWith({ reason: "never", signingRequestId: "id" });
+      expect(step?.signingRequestId).toBeUndefined();
       expect(step?.text.en).toContain("Only the owner can change this");
       expect(step?.text.zh).toContain("只有电脑所有者可以更改");
       expect(step?.text.en).toContain("capybara-device services enable");

@@ -3,8 +3,9 @@ import {
   DeviceAccessError,
   type ExternalEvent,
   type PersonalDeviceView,
+  type SignedApproval,
 } from "@capybara-hq/plugin-sdk";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentKind, UsageReport } from "../daemon/protocol.js";
 import { CALL_BUDGET_MS } from "../src/device-link.js";
 import { createMirror, usageHint } from "../src/mirror.js";
@@ -71,6 +72,31 @@ const add = (kind: AgentKind, deviceId = MAC, defaults = {}) =>
   store.added.push({ orgId: ORG, accountId: ME, deviceId, kind, defaults });
 
 describe("targets", () => {
+  it.each([
+    ["claude", "bypassPermissions"],
+    ["codex", "full-access"],
+    ["agy", "yolo"],
+  ] as const)("offers signed %s mode with a project and person scope", async (kind, id) => {
+    add(kind);
+    await store.saveDetect(
+      { orgId: ORG, accountId: ME },
+      MAC,
+      [detection(kind, { modes: [{ id, label: id }] })],
+      60000,
+    );
+    const [agent] = await target().targets(call());
+    expect(agent?.devices[0]?.modes[0]?.signing).toMatchObject({
+      text: "start-mode",
+      scope: {
+        mode: id,
+        root: "$project",
+        modes: [id],
+        roots: ["$project"],
+        initiators: ["person"],
+      },
+    });
+  });
+
   it("lists only the added kinds, with detect options, readiness and defaults", async () => {
     add("claude", MAC, { model: "claude-big" });
     add("agy");
@@ -196,6 +222,34 @@ describe("conversation calls", () => {
     text: "hello",
     messageId: "m1",
     ...over,
+  });
+
+  it("forwards the approval in the envelope once on start and on answer", async () => {
+    add("claude");
+    const ensure = vi.spyOn(c.deviceAccess, "ensureHostService");
+    const request = vi.spyOn(c.deviceAccess, "hostRequest");
+    const approval = { keyId: "test" } as SignedApproval;
+    const args = { ...startArgs(), mode: "bypassPermissions", approval };
+    await target().start(args);
+    await target().start(args);
+    expect(request).toHaveBeenCalledTimes(1);
+    await target().answer({
+      ...call(),
+      conversationId: "conv-1",
+      deviceId: MAC,
+      requestId: "r",
+      optionId: "allow",
+      approval,
+    });
+    for (const n of [1, 2]) {
+      expect(ensure).toHaveBeenNthCalledWith(n, expect.anything(), SPEC, { approvals: [approval] });
+      expect(request).toHaveBeenNthCalledWith(
+        n,
+        expect.anything(),
+        expect.objectContaining({ approvals: [approval] }),
+      );
+    }
+    expect(c.requests.every((r) => !("approvals" in r.body))).toBe(true);
   });
 
   it("start ensures the host service with the call's person handle and device, then starts the daemon", async () => {

@@ -56,6 +56,17 @@ export default defineExtension({
       ],
     },
     deviceAccess: {
+      signingTexts: {
+        "start-mode": {
+          en: "Start {agent} in {mode} mode in {root}",
+          zh: "在 {root} 以 {mode} 模式启动 {agent}",
+        },
+        "allow-request": { en: "Allow {agent} to {action}", zh: "允许 {agent}：{action}" },
+        "delegate-agents": {
+          en: "Let Capybara agents start {agent} in {modes} mode in {roots} until {expires}. In this mode the session acts with your full power on this computer inside those directories.",
+          zh: "到 {expires} 之前，允许 Capybara 智能体在 {roots} 以 {modes} 模式启动 {agent}。这个模式下，会话在这些目录里拥有你在这台电脑上的全部权限。",
+        },
+      },
       services: [
         {
           value: SERVICE,
