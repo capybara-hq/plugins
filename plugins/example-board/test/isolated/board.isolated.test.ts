@@ -11,6 +11,8 @@ import {
   type KernelRequest,
   kernelDb,
   login,
+  openSse,
+  type SseClient,
 } from "@capybara-hq/testing";
 import {
   expectIsolated,
@@ -31,8 +33,8 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
  * the embeds and mints their tickets from the manifest; it resolves a ticket before an embed route
  * reaches the sandboxed child, which gets only the verified caller and answers in that org's lane,
  * writing and reading its table under its own login. The public page and script carry no data and
- * run without an org. Needs the dedicated Engine and guard state directory of
- * .github/workflows/isolated-plugins.yml; elsewhere it skips.
+ * run without an org. The SSE route streams the board's card changes. Needs the dedicated Engine
+ * and guard state directory of .github/workflows/isolated-plugins.yml; elsewhere it skips.
  */
 
 const PLUGIN = "example-board";
@@ -64,6 +66,7 @@ describe.skipIf(!configured)("example-board on the isolated tier", () => {
   let admin: KernelRequest;
   let orgA: string;
   let orgB: string;
+  const streams: SseClient[] = [];
   const logLines: string[] = [];
 
   // Diagnostics: a failed test prints the kernel's warn and error lines written while it ran.
@@ -111,6 +114,15 @@ describe.skipIf(!configured)("example-board on the isolated tier", () => {
     return (res.json() as { card: Card }).card;
   };
 
+  const sse = async (token?: string) => {
+    const s = await openSse(
+      `http://127.0.0.1:${kernel.port}${BASE}/ui/events`,
+      token === undefined ? {} : { authorization: `Bearer ${token}` },
+    );
+    streams.push(s);
+    return s;
+  };
+
   beforeAll(async () => {
     stack = await startIsolationStack({
       engineSocket: engineSocket as string,
@@ -135,6 +147,7 @@ describe.skipIf(!configured)("example-board on the isolated tier", () => {
   });
 
   afterAll(async () => {
+    for (const s of streams) s.close();
     await raw?.destroy();
     await kernel?.close();
     await stack?.stop();
@@ -256,5 +269,28 @@ describe.skipIf(!configured)("example-board on the isolated tier", () => {
       { id: cardB.id, org_id: orgB, status: "todo" },
     ]);
     await expectIsolated(kernel, PLUGIN);
+  });
+
+  it("streams the org's card changes over the SSE route", async () => {
+    expect((await sse()).status).toBe(401);
+    expect((await sse("not.a-ticket")).status).toBe(401);
+    const { token } = await ticket(orgA);
+    const card = await create(token, "Stream me");
+    const stream = await sse(token);
+    expect(stream.status).toBe(200);
+    expect(stream.headers.get("content-type")).toMatch(/^text\/event-stream/);
+    await stream.until((m) => m.some((x) => x.event === "ready"), 60_000, "ready frame");
+    const moved = await send("POST", `/ui/cards/${card.id}`, token, { status: "done" });
+    expect(moved.statusCode, moved.body).toBe(200);
+    await stream.until(
+      (m) => m.some((x) => x.event === "cards" && (x.data ?? "").includes(card.id)),
+      60_000,
+      "cards frame",
+    );
+    const frames = stream.messages
+      .filter((x) => x.event === "cards")
+      .map((f) => JSON.parse(f.data ?? "{}") as unknown);
+    expect(frames).toEqual([{ cardId: card.id, status: "done" }]);
+    stream.close();
   });
 });

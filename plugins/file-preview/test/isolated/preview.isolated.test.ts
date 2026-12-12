@@ -19,6 +19,7 @@ import {
   packPluginArchive,
   startIsolatedTestKernel,
   startIsolationStack,
+  uploadLibraryFile,
 } from "@capybara-hq/testing/isolation";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildUi, type UiManifest } from "../../ui-src/build.js";
@@ -30,7 +31,9 @@ import { buildUi, type UiManifest } from "../../ui-src/build.js";
  * (`file.preview`) are admitted under the test seam's `embedsFixture` and its public routes run
  * through the kernel's `http.route` path under `httpRoutesFixture` (both until the catalog marks
  * embeds and HTTP isolatable). The child serves the shell `/ui/<id>` and every file of the built
- * app from `ui/` with `node:fs`, out of the read-only package mount, byte for byte. Needs the
+ * app from `ui/` with `node:fs`, out of the read-only package mount, byte for byte. With the
+ * harness's `storage` option (a real object store in the kernel process) a library file with real
+ * bytes gets a real `file.preview` ticket, the way the web's Files page previews it. Needs the
  * dedicated Engine and guard state directory of .github/workflows/isolated-plugins.yml; elsewhere
  * it skips.
  */
@@ -92,6 +95,8 @@ describe.skipIf(!configured)("file-preview on the isolated tier", () => {
       stack,
       extensions: [archive],
       admission: { [PLUGIN]: { embedsFixture: true, httpRoutesFixture: true } },
+      // a real object store (SeaweedFS behind a trusted fake store) for library file bytes
+      storage: true,
       log: { level: "info", write: (line) => logLines.push(line) },
       config: { roles: ["api", "worker"] },
     });
@@ -189,6 +194,83 @@ describe.skipIf(!configured)("file-preview on the isolated tier", () => {
     const escaped = await get("/ui/assets/%2e%2e%2fpackage.json");
     expect(escaped.statusCode).toBe(400);
     expect(escaped.body).not.toContain('"name"');
+    await expectIsolated(kernel, PLUGIN);
+  });
+  it("mints a real ticket for a library file and the previewer it loads gets the file's bytes", async () => {
+    // a library file with real bytes, uploaded the way the web does
+    const text = "# notes\nhello from the isolated previewer\n";
+    const bytes = new TextEncoder().encode(text);
+    const fileId = await uploadLibraryFile(admin, orgId, {
+      name: "notes.txt",
+      contentType: "text/plain",
+      bytes,
+    });
+    const files = `/api/v1/orgs/${orgId}/files/${fileId}`;
+    const code = (body: string) => (JSON.parse(body) as { error: { code: string } }).error.code;
+
+    // the Files page lists the previewers that take the file: the child's code previewer
+    const listed = await admin({ method: "GET", url: `${files}/previewers` });
+    expect(listed.statusCode, listed.body).toBe(200);
+    const mine = (
+      listed.json() as {
+        previewers: { plugin: string; id: string; kind: string; maxBytes: number }[];
+      }
+    ).previewers.filter((p) => p.plugin === PLUGIN);
+    expect(mine.map((p) => [p.id, p.kind])).toEqual([["code", "embed"]]);
+    expect(mine[0]?.maxBytes).toBeGreaterThanOrEqual(bytes.byteLength);
+
+    // a real ticket for that file (the kernel asks the child's previewer whether it takes it).
+    // Only status codes in messages: the body carries the ticket.
+    const mint = (org: string, id: string, file: string) =>
+      admin({
+        method: "POST",
+        url: `/api/v1/orgs/${org}/ui/embeds/${PLUGIN}/${id}/token`,
+        payload: { fileId: file },
+      });
+    const minted = await mint(orgId, "code", fileId);
+    expect(minted.statusCode).toBe(200);
+    const ticket = minted.json() as { token: string; src: string; expiresIn: number };
+    expect(ticket.src).toBe(`/plugin-ui/${PLUGIN}/code`);
+    expect(ticket.expiresIn).toBe(300);
+    expect(ticket.token.startsWith("cap_emb_")).toBe(true);
+
+    // the page loads the previewer through the web's proxy (`/plugin-ui/<plugin>/<rest>` is the
+    // kernel's `/plugins/<plugin>/ui/<rest>`), with the ticket: the sandboxed child serves it
+    const shell = await kernel.http.inject({
+      method: "GET",
+      url: `${BASE}/ui/${ticket.src.slice(`/plugin-ui/${PLUGIN}/`.length)}`,
+      headers: { authorization: `Bearer ${ticket.token}` },
+    });
+    expect(shell.statusCode).toBe(200);
+    expect(shell.body).toContain('<meta name="previewer" content="code">');
+
+    // the bytes the page posts over the bridge after `init`: the host reads the file's content
+    // with its session (FilePreviewBody's `read`), the real bytes out of the object store
+    const content = await admin({ method: "GET", url: `${files}/content` });
+    expect(content.statusCode).toBe(200);
+    expect(content.headers["content-type"]).toMatch(/^text\/plain/);
+    expect(Buffer.compare(content.rawPayload, Buffer.from(bytes))).toBe(0);
+
+    // the ticket is for the extension's routes only: the kernel's API refuses it
+    const viaTicket = await kernel.http.inject({
+      method: "GET",
+      url: `${files}/content`,
+      headers: { authorization: `Bearer ${ticket.token}` },
+    });
+    expect(viaTicket.statusCode).toBe(401);
+    expect(code(viaTicket.body)).toBe("auth.embed_ticket");
+
+    // a previewer that does not take a text file gets no ticket for it
+    const pdf = await mint(orgId, "pdf", fileId);
+    expect(pdf.statusCode).toBe(404);
+    expect(code(pdf.body)).toBe("ui.not_found");
+
+    // org A's file gets no ticket in org B, though the plugin is on there too
+    const other = await createOrg(admin, "Other");
+    await enableOrgExtension(admin, other, PLUGIN);
+    const cross = await mint(other, "code", fileId);
+    expect(cross.statusCode).toBe(404);
+    expect(code(cross.body)).toBe("file.not_found");
     await expectIsolated(kernel, PLUGIN);
   });
 });
