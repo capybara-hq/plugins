@@ -63,8 +63,8 @@ const STEP_UPDATE_DEVICE: Step = {
 /** The machine's owner refused host services for every plugin (`hostServices` is `never`). */
 const STEP_SERVICES_NEVER: Step = {
   text: text(
-    "这台电脑的主人没有允许平台信任的插件在上面运行程序。在这台电脑上运行 capybara-device services enable 后重试。",
-    "The owner of this computer has not allowed trusted plugins to run programs on it. Run capybara-device services enable on it, then try again.",
+    "这台电脑的所有者选择了不再询问。只有电脑所有者可以更改此设置，请让其在这台电脑上运行 capybara-device services enable，然后重试。",
+    "The owner of this computer chose Never. Only the owner can change this by running capybara-device services enable on this computer. Then try again.",
   ),
 };
 
@@ -174,21 +174,78 @@ const STARTING_GUARD_MS = 120_000;
 /** How a start of the host service ended (see `startService`). */
 type StartOutcome = { ok: true } | { refused: Blocked } | { error: unknown };
 
-/**
- * The step a refusal of the device link turns into: missing consent (`services enable` when the
- * owner refused host services, otherwise the machine's dialog), an old or non-macOS
- * capybara-device (update it), and anything else the refusal's own message.
- */
+function consentStep(b: Blocked, hostServices: PersonalDeviceView["hostServices"]): Step {
+  switch (b.reason) {
+    case "never":
+      return STEP_SERVICES_NEVER;
+    case "changed":
+      return {
+        text: text(
+          "插件已更新，需要电脑所有者重新授权。请重试，并让所有者在这台电脑上确认。",
+          "The plugin was updated and needs the owner's approval again. Try again and have the owner approve it on this computer.",
+        ),
+      };
+    case "timeout":
+      return b.prompt === undefined
+        ? {
+            text: text(
+              "授权请求已超时。请在电脑所有者方便确认时重试。没有图形界面的电脑上可以运行 capybara-device prompts list 查看待处理请求。",
+              "The approval request timed out. Try again when the owner can answer. On a computer without a display, run capybara-device prompts list to see waiting requests.",
+            ),
+          }
+        : {
+            text: text(
+              "这台电脑上有一条授权请求等待处理。电脑所有者可以在本机终端或通过 SSH 运行以下命令来批准。",
+              "An approval request is waiting on this computer. The owner can approve it by running the following command in a terminal on this computer or over SSH.",
+            ),
+            command: `capybara-device prompts allow ${b.prompt}`,
+          };
+    case "not-now":
+      return {
+        text: text(
+          "电脑所有者选择了「暂不」。大约 5 分钟后重试，电脑就可以再次询问。",
+          'The owner chose "Not now". Try again in about 5 minutes so the computer can ask again.',
+        ),
+      };
+    case "declined":
+      return {
+        text: text(
+          "刚才的授权请求被拒绝或无人应答。请等几分钟再试。",
+          "The last approval request was declined or went unanswered. Try again in a few minutes.",
+        ),
+      };
+    case "revoked":
+      return {
+        text: text(
+          "本地智能体的授权已被撤销。请重试，让电脑所有者重新授权。",
+          "Approval for local agents was revoked. Try again so the owner can approve them on this computer.",
+        ),
+      };
+    case "full":
+    case "rate_limited":
+      return {
+        text: text(
+          "这台电脑上的授权请求过多。请稍后重试。",
+          "There have been too many approval requests on this computer. Try again later.",
+        ),
+      };
+    case "pending":
+      return {
+        text: text(
+          "这台电脑上正显示一条授权请求。请让电脑所有者处理。",
+          "An approval request is open on this computer. Ask the owner to answer it there.",
+        ),
+      };
+    default:
+      return b.reason === undefined && hostServices === "never" ? STEP_SERVICES_NEVER : STEP_DIALOG;
+  }
+}
+
+/** The localized next step for a refusal of the device link. */
 export function stepOfBlocked(b: Blocked, hostServices: PersonalDeviceView["hostServices"]): Step {
   switch (b.code) {
     case "host_consent_missing":
-      // `never`: the machine refuses without asking; anything else waits for a dialog or a
-      // queued question the owner answers on the machine
-      if (b.reason === "never" || (b.reason === undefined && hostServices === "never"))
-        return STEP_SERVICES_NEVER;
-      return b.prompt === undefined
-        ? STEP_DIALOG
-        : { ...STEP_DIALOG, command: `capybara-device prompts allow ${b.prompt}` };
+      return consentStep(b, hostServices);
     case "capability_missing":
       return STEP_UPDATE_DEVICE;
     default:
