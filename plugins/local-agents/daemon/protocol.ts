@@ -2,9 +2,10 @@
 // request connection, one JSON reply. The kernel's own bodies (roll check, conversation-deleted
 // notice) are handled before any of these.
 
-import type { LocalizedName } from "@capybara-hq/plugin-sdk";
+import type { LocalizedName, SignedApproval } from "@capybara-hq/plugin-sdk";
 
 /** The agents the daemon can drive. */
+// capybara:allow-module-state read-only list of supported CLI identifiers shared with the target
 export const AGENT_KINDS = ["claude", "codex", "agy"] as const;
 export type AgentKind = (typeof AGENT_KINDS)[number];
 
@@ -58,9 +59,12 @@ export type AgentRequest =
   | { op: "usage"; kind: AgentKind; background?: boolean }
   | {
       op: "start";
+      approvals?: SignedApproval[];
+      initiator?: "agent" | "person";
+      taskId?: string;
       conversationId: string;
       kind: AgentKind;
-      /** Null is free mode: the person's home directory. */
+      /** Null selects free mode. A signed start uses the verified workspace root. */
       cwd: string | null;
       model?: string;
       effort?: string;
@@ -75,7 +79,13 @@ export type AgentRequest =
       messageId: string;
       interrupt: boolean;
     }
-  | { op: "answer"; conversationId: string; requestId: string; optionId: string }
+  | {
+      op: "answer";
+      approvals?: SignedApproval[];
+      conversationId: string;
+      requestId: string;
+      optionId: string;
+    }
   | { op: "stop"; conversationId: string }
   | { op: "delete"; conversationId: string };
 
@@ -89,7 +99,12 @@ export type AgentReply =
    * caller handles on its own: `request_closed`, an answer to a request no agent waits for any
    * more (its turn was stopped, interrupted or ended, or the service restarted); nothing changed.
    */
-  | { ok: false; error: string; reported?: true; code?: "request_closed" };
+  | {
+      ok: false;
+      error: string;
+      reported?: true;
+      code?: "request_closed" | "start_signature_required";
+    };
 
 /** What a background `detect` or `usage` emits once it is done (no conversation of its own). */
 export type DeviceReportBody =
@@ -113,14 +128,18 @@ export type DriverEvent =
       requestId: string;
       title: string;
       detail?: string;
-      options: { id: string; label: LocalizedName }[];
+      command?: string;
+      cwd?: string;
+      options: { id: string; label: LocalizedName; requiresSignature?: boolean }[];
     }
   | { type: "turn"; state: "ended" | "failed"; error?: string };
 
 /** What a driver needs to run a conversation's agent process. */
 export interface DriverSessionOptions {
+  /** The daemon checks new messages on admission. Queued messages need a fresh check on dispatch. */
+  beforeQueuedTurn?: () => Promise<void>;
   conversationId: string;
-  /** The working directory, already resolved (free mode is the home directory). */
+  /** The working directory, already resolved. */
   cwd: string;
   model?: string;
   effort?: string;
@@ -167,3 +186,12 @@ export interface AgentRegistry {
 
 export const isAgentKind = (x: unknown): x is AgentKind =>
   typeof x === "string" && (AGENT_KINDS as readonly string[]).includes(x);
+
+export const unattendedMode: Readonly<Record<AgentKind, string>> = {
+  claude: "bypassPermissions",
+  codex: "full-access",
+  agy: "yolo",
+};
+export function needsSignature(mode: string | undefined) {
+  return mode !== undefined && Object.values(unattendedMode).includes(mode);
+}

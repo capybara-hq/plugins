@@ -3,12 +3,14 @@
 // `acp` (an ACP agent over JSON-RPC 2.0 lines). See common.mjs.
 
 import {
+  configuredMode,
   deferred,
   garbage,
   knownSessions,
   loggedOut,
   logStart,
   readJsonLines,
+  recordMode,
   rememberSession,
   send,
   startChild,
@@ -85,6 +87,9 @@ logStart("agy");
 startChild();
 garbage();
 
+let currentModeId = argv.includes("--dangerously-skip-permissions")
+  ? "yolo"
+  : (configuredMode() ?? "default");
 let sessionN = 0;
 let serverN = 0;
 const serverRequests = new Map();
@@ -187,7 +192,7 @@ readJsonLines((m) => {
       rememberSession(sessionId);
       reply(m.id, {
         sessionId,
-        modes: { currentModeId: "default", availableModes: MODES.map((id) => ({ id, name: id })) },
+        modes: { currentModeId, availableModes: MODES.map((id) => ({ id, name: id })) },
       });
       return;
     }
@@ -198,12 +203,16 @@ readJsonLines((m) => {
       return;
     case "session/set_mode":
       if (!MODES.includes(p.modeId)) fail(m.id, -32602, `unknown mode ${p.modeId}`);
-      else reply(m.id, {});
+      else {
+        currentModeId = p.modeId;
+        reply(m.id, {});
+      }
       return;
     case "session/set_model":
       reply(m.id, {});
       return;
     case "session/prompt":
+      recordMode(currentModeId);
       void prompt(m.id, p.sessionId, p.prompt.map((c) => c.text).join(""));
       return;
     case "session/cancel":

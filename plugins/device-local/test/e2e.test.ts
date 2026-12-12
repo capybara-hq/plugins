@@ -44,11 +44,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 const PLUGIN_DIR = fileURLToPath(new URL("../", import.meta.url));
 const DEVICE_LOCAL = fileURLToPath(new URL("../src/index.ts", import.meta.url));
 const MODEL_FAKE = "@capybara-hq/plugin-model-fake";
-/**
- * The default program under test: the first published `@capybara-hq/device` that speaks protocol
- * 7 (rc.59 and older speak protocol 6, which this provider no longer reads). The release bump sets
- * this one line to that version.
- */
+// Pin the first published protocol 8 program here when it ships after this provider.
+// Until then, the protocol 7 default exercises only the upgrade refusal.
 const DEFAULT_DEVICE_VERSION = "0.1.0-rc.60";
 /**
  * The published program under test: `@capybara-hq/device` at this version (a plugin may not depend

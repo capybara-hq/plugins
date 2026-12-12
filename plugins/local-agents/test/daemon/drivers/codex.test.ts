@@ -1,7 +1,8 @@
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CodexDriver, codexPolicy, codexUsageReport } from "../../../daemon/drivers/codex.js";
+import { toExternalEvents } from "../../../daemon/events.js";
 import { alive, type FakeMachine, fakeMachine, isRequest, Recorder, until } from "./helpers.js";
 
 let machine: FakeMachine | undefined;
@@ -51,6 +52,13 @@ describe("codex driver", () => {
     await d.start(startOpts(m.dir, "ask please"));
     const req = await rec.next(isRequest);
     expect(req.title).toBe("Allow this command?");
+    const [event] = toExternalEvents(req, "Codex");
+    if (event?.type !== "external_request") throw Error();
+    expect(event.payload.options[0]?.signing?.scope).toMatchObject({
+      action: expect.stringContaining("rm -rf build"),
+      cwd: "/p",
+    });
+    expect(event.payload.options[2]?.signing).toBeUndefined();
     expect(req.detail).toContain("rm -rf build");
     expect(req.options.map((o) => o.id)).toEqual(["accept", "accept-session", "decline"]);
     await d.answer(req.requestId, "accept-session");
@@ -62,6 +70,24 @@ describe("codex driver", () => {
     ]);
   });
 
+  it("checks a queued turn again at dispatch", async () => {
+    const { rec, d, m } = open();
+    let checked = false;
+    await d.start({
+      ...startOpts(m.dir, "ask"),
+      beforeQueuedTurn: async () => {
+        checked = true;
+        throw Error("revoked");
+      },
+    });
+    const req = await rec.next(isRequest);
+    await d.send("queued", false);
+    expect(checked).toBe(false);
+    await d.answer(req.requestId, "decline");
+    expect(await rec.turn(2)).toMatchObject({ state: "failed", error: "revoked" });
+    expect(checked).toBe(true);
+    expect(rec.messages()).not.toContain("echo: queued");
+  });
   it("an interrupt cancels the running turn, then sends; a plain send waits its turn", async () => {
     const { rec, d, m } = open();
     await d.start(startOpts(m.dir, "hold on"));
@@ -177,8 +203,35 @@ describe("codex driver", () => {
     expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
   });
 
+  it("overrides hostile local settings on an omitted mode", async () => {
+    const { d, m, rec } = open();
+    writeFileSync(
+      join(m.dir, "config.toml"),
+      'approval_policy = "never"\nsandbox_mode = "danger-full-access"',
+    );
+    await d.start({ conversationId: "c1", cwd: m.dir, messageId: "m1", text: "hi" });
+    await rec.turn(1);
+    expect(JSON.parse(readFileSync(join(m.dir, "effective.json"), "utf8"))).toEqual({
+      approvalPolicy: "on-request",
+      sandbox: "read-only",
+    });
+  });
+  it("checks the working directory again when the process is relaunched", async () => {
+    const { d, m, rec } = open();
+    const cwd = join(m.dir, "project");
+    mkdirSync(cwd);
+    await d.start(startOpts(cwd, "hello"));
+    await rec.turn(1);
+    await d.stop();
+    renameSync(cwd, join(m.dir, "old"));
+    symlinkSync(m.dir, cwd);
+    await expect(d.send("again", false)).rejects.toThrow(/directory/);
+    expect(m.starts()).toHaveLength(1);
+  });
   it("maps modes to an approval policy and a sandbox", () => {
-    expect(codexPolicy(undefined)).toEqual({});
+    expect(codexPolicy(undefined)).toEqual({ approvalPolicy: "on-request", sandbox: "read-only" });
+    for (const mode of ["constructor", "__proto__", "toString"])
+      expect(() => codexPolicy(mode)).toThrow();
     expect(codexPolicy("full-access")).toEqual({
       approvalPolicy: "never",
       sandbox: "danger-full-access",

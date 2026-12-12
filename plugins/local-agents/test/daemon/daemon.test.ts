@@ -25,7 +25,7 @@ let d: TestDaemon;
 const registry = new FakeRegistry();
 
 beforeAll(async () => {
-  d = await startTestDaemon({ registry, home: "/home/fake" });
+  d = await startTestDaemon({ registry, home: import.meta.dirname });
 });
 
 afterAll(async () => {
@@ -33,7 +33,7 @@ afterAll(async () => {
   if (d) removeDir(d.stateDir);
 });
 
-const start = (conversationId: string, text: string, cwd: string | null = "/work/p") =>
+const start = (conversationId: string, text: string, cwd: string | null = process.cwd()) =>
   rawRequest(d.socketPath, {
     op: "start",
     conversationId,
@@ -100,7 +100,7 @@ describe("daemon", () => {
       .filter((b) => b.conversationId === "c-order" && b.state !== undefined)
       .map((b) => b.state);
     expect(states).toEqual(["running", "idle"]);
-    expect(registry.drivers.at(-1)?.cwd).toBe("/work/p");
+    expect(registry.drivers.at(-1)?.cwd).toBe(process.cwd());
 
     const before = d.events.bodies.length;
     expect(await send("c-order", "again", "c-order-m2")).toEqual({ ok: true });
@@ -123,7 +123,7 @@ describe("daemon", () => {
   it("free mode runs in the home directory", async () => {
     await start("c-free", "hi", null);
     await d.events.next(turnEnded("c-free"));
-    expect(registry.drivers.at(-1)?.cwd).toBe("/home/fake");
+    expect(registry.drivers.at(-1)?.cwd).toBe(import.meta.dirname);
   });
 
   it("two sessions never mix events", async () => {
@@ -187,7 +187,7 @@ describe("daemon", () => {
         op: "answer",
         conversationId: "c-ask",
         requestId,
-        optionId: "allow",
+        optionId: "deny",
       }),
     ).toEqual({ ok: true });
     await d.events.next(turnEnded("c-ask"));
@@ -397,7 +397,7 @@ describe("daemon: live text, stale answers and lost replies", () => {
         op: "answer",
         conversationId: "c-late",
         requestId: newRequest,
-        optionId: "allow",
+        optionId: "deny",
       }),
     ).toEqual({ ok: true });
     await d.events.next(turnEnded("c-late"));
@@ -413,7 +413,7 @@ describe("daemon: live text, stale answers and lost replies", () => {
         op: "answer",
         conversationId: "c-ans",
         requestId,
-        optionId: "allow",
+        optionId: "deny",
       }),
     ).toEqual({ ok: true });
     await d.events.next(turnEnded("c-ans"));
@@ -429,7 +429,7 @@ describe("daemon: live text, stale answers and lost replies", () => {
         op: "answer",
         conversationId: "c-twice",
         requestId,
-        optionId: "allow",
+        optionId: "deny",
       });
     expect(await answer()).toEqual({ ok: true });
     await d.events.next(turnEnded("c-twice"));
@@ -444,7 +444,7 @@ describe("daemon: live text, stale answers and lost replies", () => {
       op: "start",
       conversationId: "c-lost",
       kind: "claude",
-      cwd: "/work/p",
+      cwd: process.cwd(),
       text: "second",
       messageId: "c-lost-m2",
     });
@@ -467,7 +467,7 @@ describe("daemon: live text, stale answers and lost replies", () => {
         op: "start",
         conversationId: "c-race",
         kind: "claude",
-        cwd: "/work/p",
+        cwd: process.cwd(),
         text,
         messageId,
       });

@@ -18,6 +18,7 @@
 // stops at the kernel's abort; a call that runs out of time throws, and the kernel retries it (every daemon call is idempotent: by message id, by request, by
 // conversation).
 
+import { randomUUID } from "node:crypto";
 import type {
   ConversationsCtx,
   ConversationTarget,
@@ -25,13 +26,16 @@ import type {
   ConversationTargetInfo,
   DeviceAccessCtx,
   DeviceServiceSpec,
+  ExtensionContext,
   LocalizedName,
   Logger,
   PersonalDeviceView,
+  SignedApproval,
   TargetDeviceOptions,
   TargetOption,
 } from "@capybara-hq/plugin-sdk";
 import type { AgentDetection, AgentKind, AgentReply, AgentRequest } from "../daemon/protocol.js";
+import { needsSignature } from "../daemon/protocol.js";
 import {
   bounded,
   CALL_BUDGET_MS,
@@ -75,6 +79,7 @@ const isNotRunning = (e: unknown): boolean =>
   (e as { code?: unknown }).code === "not_running";
 
 export interface TargetDeps {
+  kv: Pick<ExtensionContext["kv"], "get" | "set" | "del">;
   store: Store;
   deviceAccess: Pick<DeviceAccessCtx, "personalDevices" | "ensureHostService" | "hostRequest">;
   conversations: Pick<ConversationsCtx, "appendExternal" | "setExternalState">;
@@ -101,6 +106,26 @@ const option = (o: { id: string; label: string }): TargetOption => ({
   id: o.id,
   label: { zh: o.label, en: o.label },
 });
+
+function startSigning(
+  kind: AgentKind,
+  mode: string,
+  root: string,
+  retry?: { requestId: string; conversationId: string },
+): NonNullable<TargetOption["signing"]> {
+  return {
+    text: "start-mode",
+    scope: {
+      agent: labelOf(kind),
+      mode,
+      root,
+      modes: [mode],
+      roots: [root],
+      initiators: ["person"],
+      ...(retry && { ...retry, optionId: "start" }),
+    },
+  };
+}
 
 /** Whether the agent is ready on an online, reachable device, from its detect result. */
 export function readiness(d: AgentDetection | undefined): boolean | null {
@@ -134,11 +159,12 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     b: Budget,
     cap = CALL_BUDGET_MS,
     ifRunning = false,
+    approval?: SignedApproval,
   ): Promise<AgentReply> => {
     b.signal.throwIfAborted();
     const ms = Math.min(cap, b.left());
     return bounded(
-      request({ person: a.person, deviceId }, body, ms, ifRunning),
+      request({ person: a.person, deviceId }, body, ms, ifRunning, approval),
       ms,
       b.signal,
       "The local agents service",
@@ -154,6 +180,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     a: ConversationTargetCall,
     deviceId: string,
     b: Budget,
+    approval?: SignedApproval,
   ): Promise<{ why: string; offline: boolean } | undefined> => {
     const device = await deviceOf(a, deviceId, b);
     if (device === undefined)
@@ -162,7 +189,11 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     try {
       await bounded(
         (async () =>
-          deviceAccess.ensureHostService({ person: a.person, deviceId }, await deps.spec()))(),
+          deviceAccess.ensureHostService(
+            { person: a.person, deviceId },
+            await deps.spec(),
+            approval ? { approvals: [approval] } : undefined,
+          ))(),
         b.left(),
         b.signal,
         "Starting the local agents service",
@@ -236,15 +267,56 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     return false;
   };
 
+  const retryKey = (row: ConversationRow) => `retry-start:${row.orgId}:${row.conversationId}`;
+  // Keep the message only until the next signed attempt. No approval is cached.
+  const requestStartAgain = async (
+    row: ConversationRow,
+    mode: string,
+    text: string,
+    messageId: string,
+  ) => {
+    const requestId = `start-${randomUUID()}`;
+    const root = row.options.cwd ?? `~/.capybara/workspace/${row.deviceId}`;
+    await deps.kv.set(retryKey(row), JSON.stringify({ requestId, text, messageId }), {
+      ttlSeconds: 3600,
+    });
+    await conversations.appendExternal({
+      orgId: row.orgId,
+      conversationId: row.conversationId,
+      events: [
+        {
+          type: "external_request",
+          payload: {
+            requestId,
+            title: `Retry starting ${labelOf(row.kind)} in ${mode} mode?`,
+            detail:
+              "The device could not verify the previous signature. Sign again to retry the message within one hour.",
+            options: [
+              {
+                id: "start",
+                label: { en: "Sign and retry", zh: "签名并重试" },
+                signing: startSigning(row.kind, mode, root, {
+                  requestId,
+                  conversationId: row.conversationId,
+                }),
+              },
+              { id: "cancel", label: { en: "Cancel", zh: "取消" } },
+            ],
+          },
+        },
+      ],
+    });
+  };
+
   /** The daemon's start of the conversation: on its first message, or a later one if it never took. */
   const deliverStart = async (
-    a: ConversationTargetCall & { conversationId: string },
+    a: ConversationTargetCall & { conversationId: string; approval?: SignedApproval },
     row: ConversationRow,
     text: string,
     messageId: string,
     b: Budget,
   ) => {
-    const blocked = await reach(a, row.deviceId, b);
+    const blocked = await reach(a, row.deviceId, b, a.approval);
     if (blocked !== undefined) return failTurn(a, blocked.why);
     // a start the daemon already took (its reply was lost) is taken as this message: the daemon
     // answers ok either way, and the row is marked started
@@ -263,9 +335,21 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
         messageId,
       },
       b,
+      CALL_BUDGET_MS,
+      false,
+      a.approval,
     );
     b.signal.throwIfAborted();
-    if (await settle(a, "start", reply)) await store.markStarted(a.orgId, row.conversationId);
+    if (await settle(a, "start", reply)) {
+      await store.markStarted(a.orgId, row.conversationId);
+    } else if (
+      !reply.ok &&
+      reply.code === "start_signature_required" &&
+      row.options.mode &&
+      needsSignature(row.options.mode)
+    ) {
+      await requestStartAgain(row, row.options.mode, text, messageId);
+    }
   };
 
   /**
@@ -315,7 +399,12 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       ready,
       models: (d?.models ?? []).slice(0, 200).map(option),
       efforts: (d?.efforts ?? []).slice(0, 50),
-      modes: (d?.modes ?? []).slice(0, 50).map(option),
+      modes: (d?.modes ?? []).slice(0, 50).map((m) => ({
+        ...option(m),
+        ...(needsSignature(m.id) && {
+          signing: startSigning(added.kind, m.id, "$project"),
+        }),
+      })),
       defaults: added.defaults,
     };
   };
@@ -386,7 +475,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
           `${labelOf(a.targetKey)} is not added on this device. Add it on the Local agents page.`,
         );
       const options: ConversationOptions = {
-        // free mode: the daemon runs the agent in the person's home directory
+        // In free mode the daemon resolves the workspace from the signed scope.
         cwd: a.project?.path ?? null,
         ...((a.model ?? added.defaults.model) !== undefined && {
           model: a.model ?? added.defaults.model,
@@ -440,7 +529,8 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     },
 
     /**
-     * Relays the person's answer. It never ends a turn or writes a state. The daemon closes a
+     * A signed start retry redelivers the original message. Other answers go to the
+     * waiting agent without ending its turn or changing its state. The daemon closes a
      * request nobody can answer any more (`external_request_closed`, so the kernel refuses later
      * answers); an answer that crossed that close is refused by the daemon and only logged. A
      * device that is offline throws, so the kernel delivers the answer again once it is back (the
@@ -450,7 +540,23 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       const b = budgetOf(a, START_BUDGET_MS);
       const row = await ownRow(a);
       if (row === undefined) return;
-      const blocked = await reach(a, row.deviceId, b);
+      if (a.requestId.startsWith("start-")) {
+        if (row.started) return;
+        const key = retryKey(row);
+        const saved = await deps.kv.get(key);
+        if (!saved)
+          return answerNotDelivered(a, "This start request expired. Send the message again.");
+        const pending = JSON.parse(saved) as { requestId: string; text: string; messageId: string };
+        if (pending.requestId !== a.requestId) return;
+        if (a.optionId === "start") {
+          await deliverStart(a, row, pending.text, pending.messageId, b);
+          // A second refusal replaces this request with a new one.
+          if ((await deps.kv.get(key)) !== saved) return;
+        }
+        await deps.kv.del(key);
+        return;
+      }
+      const blocked = await reach(a, row.deviceId, b, a.approval);
       if (blocked?.offline === true) throw new Error(OFFLINE_TEXT);
       if (blocked !== undefined) {
         log.warn("local-agents: an answer could not reach the device", {
@@ -470,6 +576,9 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
           optionId: a.optionId,
         },
         b,
+        CALL_BUDGET_MS,
+        false,
+        a.approval,
       );
       b.signal.throwIfAborted();
       if (reply.ok) return;
@@ -477,7 +586,10 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       const fields = { orgId: a.orgId, conversationId: a.conversationId, error: reply.error };
       if (reply.code === "request_closed")
         log.info("local-agents: an answer came after its request was closed", fields);
-      else log.warn("local-agents: the device did not take an answer", fields);
+      else {
+        log.warn("local-agents: the device did not take an answer", fields);
+        await answerNotDelivered(a, reply.error);
+      }
     },
 
     async stop(a) {
@@ -533,7 +645,10 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
           a.conversationId,
         );
       // the kernel's conversation id is authoritative: its row goes whoever holds it
-      if (row !== undefined) await store.removeConversation(a.orgId, a.conversationId);
+      if (row !== undefined) {
+        if (!row.started) await deps.kv.del(retryKey(row));
+        await store.removeConversation(a.orgId, a.conversationId);
+      }
       if (!ours) return;
       const device = await deviceOf(a, owed.deviceId, b);
       if (device === undefined) {

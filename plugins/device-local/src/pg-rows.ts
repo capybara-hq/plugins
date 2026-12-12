@@ -7,6 +7,7 @@ import {
 import {
   type DeviceFeature,
   type DeviceRuntimeIdentity,
+  parseDeviceFrame,
   parseSandboxPermissionSupport,
 } from "@capybara-hq/plugin-sdk/device-protocol";
 import { type Kysely, sql, type Transaction } from "kysely";
@@ -154,25 +155,42 @@ const UNREADABLE_SUPPORT = parseSandboxPermissionSupport({
 });
 
 /**
- * What the `consent` column stores: the consent with the connection whose hello (or later event)
+ * What the `consent` column stores: the consent and optional keys revision with the connection that
  * reported it. During a rolling upgrade a replica of the previous release may rewrite the row's
  * `connection_id`, roots and support for another hello while it leaves `consent` alone; the
  * connection id kept beside the consent tells such a row apart.
  */
-export const storedConsent = (connectionId: string, consent: MachineConsent) =>
-  JSON.stringify({ connectionId, consent });
+export const storedConsent = (
+  connectionId: string,
+  consent: MachineConsent,
+  keysRevision?: Connection["keysRevision"],
+) => JSON.stringify({ connectionId, consent, keysRevision });
 
 /**
  * The stored consent of the row's connection, or null: none stored (a row written by the previous
  * release), one stored for another connection than the row's `connection_id` (the previous release
  * rewrote the row since), or one that does not parse. The row then reads as no hello yet.
  */
-function consentOf(v: unknown, connectionId: unknown): MachineConsent | null {
-  const stored = json(v) as { connectionId?: unknown; consent?: unknown } | null;
+function consentOf(
+  v: unknown,
+  connectionId: unknown,
+): Pick<Connection, "consent" | "keysRevision"> | null {
+  const stored = json(v) as {
+    connectionId?: unknown;
+    consent?: unknown;
+    keysRevision?: unknown;
+  } | null;
   if (typeof stored !== "object" || stored === null || Array.isArray(stored)) return null;
   if (typeof connectionId !== "string" || stored.connectionId !== connectionId) return null;
   try {
-    return parseMachineConsent(stored.consent);
+    const consent = parseMachineConsent(stored.consent);
+    if (stored.keysRevision === undefined) return { consent };
+    // Reuse the wire validator without persisting the keys themselves.
+    const event = parseDeviceFrame(
+      { type: "keys", keys: [], keysRevision: stored.keysRevision },
+      "event",
+    );
+    return event.type === "keys" ? { consent, keysRevision: event.keysRevision } : null;
   } catch {
     return null;
   }
@@ -210,7 +228,7 @@ function connectionOf(r: Row | undefined): Connection | null {
     sessionIsolation: r.session_isolation === true,
     features: storedFeatures(r.features),
     permissionSupport,
-    consent,
+    ...consent,
     instanceGeneration: typeof r.instance_generation === "string" ? r.instance_generation : null,
     runtimeIdentity: identityOf(r.runtime_identity),
   };
@@ -236,7 +254,7 @@ async function writeConnection(db: Db, c: Connection): Promise<void> {
     session_isolation: c.sessionIsolation,
     features: c.features,
     permission_support: JSON.stringify(c.permissionSupport),
-    consent: storedConsent(c.connectionId, c.consent),
+    consent: storedConsent(c.connectionId, c.consent, c.keysRevision),
     instance_generation: c.instanceGeneration,
     runtime_identity: c.runtimeIdentity === null ? null : JSON.stringify(c.runtimeIdentity),
     updated_at: sql`now()`,

@@ -3,6 +3,7 @@
 // what a driver reports into external events in order, keeps the running flag the roll check reads,
 // and picks up after a restart of the daemon.
 
+import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -10,9 +11,20 @@ import type {
   ExternalConversationState,
   ExternalEvent,
   ExternalRequestCloseReason,
+  SignedApproval,
 } from "@capybara-hq/plugin-sdk";
+import { checkDirectory, SAFE_MODE } from "./drivers/base.js";
+import { checkMode } from "./drivers/registry.js";
 import { DeltaCoalescer, type EventEmitter, toExternalEvents } from "./events.js";
 import type { AgentKind, AgentRegistry, AgentRequest, Driver, DriverEvent } from "./protocol.js";
+import { needsSignature } from "./protocol.js";
+import {
+  authorize,
+  NEED_SIGNATURE,
+  reverify,
+  StartSignatureRequired,
+  startIntent,
+} from "./verify.js";
 
 /** The longest conversation id a session is kept for (it names a directory). */
 export const MAX_CONVERSATION_ID = 160;
@@ -24,6 +36,8 @@ const HANDLED_MAX = 100;
 export interface OpenRequest {
   requestId: string;
   turn: number;
+  /** Only options the driver presented as non-granting may be answered unsigned. */
+  unsigned?: string[];
 }
 
 /** Open requests a session keeps at most (a turn rarely has more than one). */
@@ -54,6 +68,10 @@ export interface SessionMeta {
   model?: string;
   effort?: string;
   mode?: string;
+  /** Set only after machine verification. Pre-signing sessions lack this marker. */
+  signed?: boolean;
+  delegatedUntil?: number;
+  delegation?: SignedApproval;
   /** The agent's own session id, set once the driver reports it. */
   driverSessionId?: string;
   /** A turn is running (written before the driver is called, cleared when the turn ends). */
@@ -164,6 +182,9 @@ interface Live {
   /** Driver events and the calls that change a session run one after another. */
   chain: Promise<unknown>;
   deleted: boolean;
+  requests: Map<string, Extract<DriverEvent, { type: "request" }>>;
+  revoked?: boolean;
+  cancelWatch?: () => void;
   /**
    * Turns asked for and not yet ended (a send queued behind a running turn, or one that
    * interrupts it, makes two): the session is idle only when none is left.
@@ -181,6 +202,7 @@ interface Live {
 
 export interface SessionManagerOptions {
   store: SessionStore;
+  eventSocketPath?: string | undefined;
   emitter: EventEmitter;
   registry: AgentRegistry;
   /** The home directory free mode runs in (default the person's own). */
@@ -193,6 +215,7 @@ export class SessionManager {
   private readonly store: SessionStore;
   private readonly emitter: EventEmitter;
   private readonly registry: AgentRegistry;
+  private readonly eventSocketPath: string | undefined;
   private readonly home: string;
   private readonly log: (message: string) => void;
   /** Partial text, coalesced and sent live (never through the durable outbox). */
@@ -202,6 +225,7 @@ export class SessionManager {
     this.store = opts.store;
     this.emitter = opts.emitter;
     this.registry = opts.registry;
+    this.eventSocketPath = opts.eventSocketPath;
     this.home = opts.home ?? homedir();
     this.log = opts.log ?? (() => undefined);
     this.deltas = new DeltaCoalescer((body) => {
@@ -220,6 +244,7 @@ export class SessionManager {
     this.closed = true;
     this.deltas.close();
     const lives = [...this.live.values()];
+    for (const live of lives) live.cancelWatch?.();
     await Promise.all(
       lives.map((l) =>
         l.driver.stop().catch((e: unknown) => this.log(`stop on close: ${String(e)}`)),
@@ -285,7 +310,9 @@ export class SessionManager {
   private takeOpen(live: Live, upTo = Number.POSITIVE_INFINITY): string[] {
     const open = live.meta.openRequests ?? [];
     live.meta.openRequests = open.filter((r) => r.turn > upTo);
-    return open.filter((r) => r.turn <= upTo).map((r) => r.requestId);
+    const closed = open.filter((r) => r.turn <= upTo).map((r) => r.requestId);
+    for (const id of closed) live.requests.delete(id);
+    return closed;
   }
 
   async handle(req: Extract<AgentRequest, { conversationId: string }>): Promise<void> {
@@ -337,30 +364,50 @@ export class SessionManager {
         interrupt: false,
       });
     }
+    const mode = req.mode ?? SAFE_MODE[req.kind];
+    checkMode(req.kind, mode);
+    req = { ...req, mode };
+    const protectedStart = needsSignature(mode) || req.initiator === "agent";
+    const intent = protectedStart
+      ? await startIntent(this.store.dir(req.conversationId), req)
+      : undefined;
+    const grant = protectedStart
+      ? await authorize(this.eventSocketPath, req, this.home).catch(async (error) => {
+          await intent?.clear();
+          if (req.initiator !== "agent") throw new StartSignatureRequired(NEED_SIGNATURE);
+          throw error;
+        })
+      : {};
     const meta: SessionMeta = {
       conversationId: req.conversationId,
       kind: req.kind,
       cwd: req.cwd,
+      ...grant,
       ...(req.model !== undefined && { model: req.model }),
       ...(req.effort !== undefined && { effort: req.effort }),
       ...(req.mode !== undefined && { mode: req.mode }),
       running: true,
       handled: [],
     };
+    checkDirectory(meta.cwd ?? this.home);
+    await this.store.write(meta);
+    await intent?.clear();
     const live = this.open(
       meta,
       this.registry.create(req.kind, (e) => this.onDriverEvent(live, e)),
     );
-    await this.store.write(meta);
     await this.emitState(meta.conversationId, "running");
     live.turns = 1;
     live.asked = 1;
     live.current = 1;
     await this.exclusive(live, async () => {
       try {
+        this.watch(live);
+        this.checkLive(live);
         await live.driver.start({
+          beforeQueuedTurn: () => this.admitTurn(live),
           conversationId: meta.conversationId,
-          cwd: req.cwd ?? this.home,
+          cwd: meta.cwd ?? this.home,
           ...(req.model !== undefined && { model: req.model }),
           ...(req.effort !== undefined && { effort: req.effort }),
           ...(req.mode !== undefined && { mode: req.mode }),
@@ -369,6 +416,7 @@ export class SessionManager {
         });
       } catch (e) {
         // the session never began: forget it, so a retry of the same start starts again
+        live.cancelWatch?.();
         live.deleted = true;
         this.live.delete(meta.conversationId);
         await live.driver.stop().catch(() => undefined);
@@ -391,6 +439,7 @@ export class SessionManager {
     const live = await this.ensure(req.conversationId);
     await this.exclusive(live, async () => {
       if (live.meta.handled.includes(req.messageId)) return;
+      await this.admitTurn(live);
       live.meta.handled = [...live.meta.handled, req.messageId].slice(-HANDLED_MAX);
       live.meta.running = true;
       const idle = live.turns === 0;
@@ -403,6 +452,8 @@ export class SessionManager {
       if (req.interrupt) await this.closeRequests(live, "superseded");
       await this.emitState(live.meta.conversationId, "running");
       try {
+        this.watch(live);
+        this.checkLive(live);
         await live.driver.send(req.text, req.interrupt);
       } catch (e) {
         await this.failTurn(live, e);
@@ -426,7 +477,30 @@ export class SessionManager {
     }
     await this.exclusive(live, async () => {
       if (live.deleted) throw requestClosed();
-      if (!(await live.driver.answer(req.requestId, req.optionId))) throw requestClosed();
+      const pending = live.meta.openRequests?.find((r) => r.requestId === req.requestId);
+      const original = live.requests.get(req.requestId);
+      if (!pending || !original) throw requestClosed();
+      if (!pending.unsigned?.includes(req.optionId)) {
+        await this.admitTurn(live);
+        try {
+          await authorize(this.eventSocketPath, req, this.home);
+        } catch (error) {
+          // The kernel has already resolved the old card. Bind a fresh signing ask to
+          // the same waiting CLI request without letting an old answer resolve it.
+          live.requests.delete(req.requestId);
+          pending.requestId = randomUUID();
+          live.requests.set(pending.requestId, original);
+          await this.store.write(live.meta);
+          await this.emitExternal(
+            req.conversationId,
+            toExternalEvents({ ...original, requestId: pending.requestId }, live.meta.kind),
+          );
+          throw error;
+        }
+      }
+      this.checkLive(live);
+      if (!(await live.driver.answer(original.requestId, req.optionId))) throw requestClosed();
+      live.requests.delete(req.requestId);
       const open = live.meta.openRequests ?? [];
       if (open.some((r) => r.requestId === req.requestId)) {
         live.meta.openRequests = open.filter((r) => r.requestId !== req.requestId);
@@ -444,6 +518,7 @@ export class SessionManager {
     }
     // taken before the driver stops: a turn end it may still report closes nothing as expired
     const open = this.takeOpen(live);
+    live.cancelWatch?.();
     await live.driver.stop();
     this.deltas.drop(conversationId);
     await this.exclusive(live, async () => {
@@ -461,6 +536,7 @@ export class SessionManager {
     this.deltas.drop(conversationId);
     const live = this.live.get(conversationId);
     if (live !== undefined) {
+      live.cancelWatch?.();
       live.deleted = true;
       this.live.delete(conversationId);
       await live.driver.stop().catch((e: unknown) => this.log(`stop on delete: ${String(e)}`));
@@ -483,30 +559,127 @@ export class SessionManager {
     return run;
   }
 
+  // The verify socket has no revocation push. Poll while the process exists and
+  // enforce the local deadline independently, even if the verifier stalls.
+  private watch(live: Live) {
+    const until = live.meta.delegatedUntil;
+    if (until === undefined || live.cancelWatch || live.revoked) return;
+    let cancelled = false;
+    let deadline: NodeJS.Timeout;
+    let poll: NodeJS.Timeout;
+    const expire = () => {
+      const left = until - Date.now();
+      if (left <= 0) {
+        void this.invalidate(live);
+        return;
+      }
+      deadline = setTimeout(expire, Math.min(left, 2_147_483_647));
+      deadline.unref();
+    };
+    const check = async () => {
+      try {
+        await this.admitTurn(live);
+      } catch {
+        return;
+      }
+      if (!cancelled) schedule();
+    };
+    const schedule = () => {
+      poll = setTimeout(check, 5000);
+      poll.unref();
+    };
+    live.cancelWatch = () => {
+      cancelled = true;
+      clearTimeout(deadline);
+      clearTimeout(poll);
+      delete live.cancelWatch;
+    };
+    schedule();
+    expire();
+  }
+
+  // A deadline or a background revocation check can fire during any awaited operation.
+  private checkLive(live: Live) {
+    if (live.revoked || this.closed || live.deleted) throw Error(NEED_SIGNATURE);
+    this.checkSession(live.meta);
+  }
+
+  private async admitTurn(live: Live) {
+    try {
+      this.checkLive(live);
+      if (live.meta.delegation) await reverify(this.eventSocketPath, live.meta.delegation);
+      this.checkLive(live);
+    } catch (error) {
+      await this.invalidate(live);
+      throw error;
+    }
+  }
+
+  private async invalidate(live: Live) {
+    if (live.revoked || live.deleted || this.closed) return;
+    live.revoked = true;
+    live.cancelWatch?.();
+    this.deltas.drop(live.meta.conversationId);
+    // stop() clears the driver's queue synchronously, before waiting for the process tree.
+    await live.driver
+      .stop()
+      .catch((error: unknown) => this.log(`stop on revocation: ${String(error)}`));
+    // A caller can already hold the session lock.
+    void this.exclusive(live, async () => {
+      if (live.deleted || this.closed) return;
+      await this.closeRequests(live, "expired");
+      if (!live.meta.running) return;
+      live.turns = 1;
+      live.ended = live.asked - 1;
+      await this.failTurn(
+        live,
+        Error("The delegation expired or was revoked. Start a new conversation."),
+      );
+    }).catch((e: unknown) => this.log(`end revoked session: ${String(e)}`));
+  }
+
+  private checkSession(meta: SessionMeta) {
+    if (
+      (needsSignature(meta.mode) && !meta.signed) ||
+      (meta.delegatedUntil !== undefined && (!meta.delegation || meta.delegatedUntil <= Date.now()))
+    )
+      throw Error(NEED_SIGNATURE);
+  }
+
   private async resume(conversationId: string): Promise<Live> {
     const meta = await this.store.read(conversationId);
     if (meta === undefined) throw new Error(NOT_FOUND_MESSAGE);
+    this.checkSession(meta);
+    meta.mode ??= SAFE_MODE[meta.kind];
+    checkMode(meta.kind, meta.mode);
+    checkDirectory(meta.cwd ?? this.home);
     const live: Live = {
       meta,
       driver: this.registry.create(meta.kind, (e) => this.onDriverEvent(live, e)),
       chain: Promise.resolve(),
       deleted: false,
+      requests: new Map(),
       turns: 0,
       asked: 0,
       ended: 0,
       current: 0,
     };
+    await this.admitTurn(live);
+    this.watch(live);
+    this.checkLive(live);
     const resumed =
       meta.driverSessionId === undefined
         ? false
         : await live.driver.resume(meta.driverSessionId, {
+            beforeQueuedTurn: () => this.admitTurn(live),
             conversationId,
             cwd: meta.cwd ?? this.home,
             ...(meta.model !== undefined && { model: meta.model }),
             ...(meta.effort !== undefined && { effort: meta.effort }),
             ...(meta.mode !== undefined && { mode: meta.mode }),
           });
-    if (!resumed) {
+    if (!resumed || live.revoked) {
+      live.cancelWatch?.();
       await this.emitExternal(conversationId, [
         { type: "external_turn", payload: { state: "failed", error: RESUME_FAILED_MESSAGE } },
       ]);
@@ -522,6 +695,7 @@ export class SessionManager {
       driver,
       chain: Promise.resolve(),
       deleted: false,
+      requests: new Map(),
       turns: 0,
       asked: 0,
       ended: 0,
@@ -539,6 +713,7 @@ export class SessionManager {
   }
 
   private onDriverEvent(live: Live, e: DriverEvent): void {
+    if (live.revoked) return;
     if (e.type === "delta") {
       // live text, best effort: coalesced and never queued behind (or ahead of) durable events
       if (!live.deleted && !this.closed)
@@ -548,7 +723,7 @@ export class SessionManager {
     // the whole text goes out durably now: what still waits of its partial text is stale
     if (e.type === "message") this.deltas.drop(live.meta.conversationId, e.messageId);
     void this.exclusive(live, async () => {
-      if (live.deleted || this.closed) return;
+      if (live.deleted || this.closed || live.revoked) return;
       switch (e.type) {
         case "session":
           live.meta.driverSessionId = e.sessionId;
@@ -558,15 +733,21 @@ export class SessionManager {
           await this.endTurn(live, e);
           return;
         case "request": {
-          const events = toExternalEvents(e);
-          const ids = events.flatMap((x) =>
-            x.type === "external_request" ? [x.payload.requestId] : [],
-          );
-          const open = live.meta.openRequests ?? [];
-          live.meta.openRequests = [
-            ...open.filter((r) => !ids.includes(r.requestId)),
-            ...ids.map((requestId) => ({ requestId, turn: live.current })),
-          ].slice(-OPEN_REQUESTS_MAX);
+          const events = toExternalEvents(e, live.meta.kind);
+          for (const event of events) {
+            if (event.type !== "external_request") continue;
+            const { requestId, options } = event.payload;
+            live.requests.set(requestId, e);
+            const unsigned = options.filter((o) => !o.signing).map((o) => o.id);
+            live.meta.openRequests = [
+              ...(live.meta.openRequests ?? []).filter((r) => r.requestId !== requestId),
+              { requestId, turn: live.current, unsigned },
+            ];
+            if (live.meta.openRequests.length > OPEN_REQUESTS_MAX) {
+              const dropped = live.meta.openRequests.shift();
+              if (dropped) live.requests.delete(dropped.requestId);
+            }
+          }
           await this.store.write(live.meta);
           await this.emitExternal(live.meta.conversationId, events);
           await this.emitState(live.meta.conversationId, "waiting");

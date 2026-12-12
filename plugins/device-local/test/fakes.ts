@@ -6,6 +6,7 @@ import type {
   SandboxLimits,
   SandboxOperationScope,
   SandboxPermissionSupport,
+  SignedApproval,
 } from "@capybara-hq/plugin-sdk";
 import type { BindInstanceRequest, DeviceOperation } from "@capybara-hq/plugin-sdk/device-protocol";
 import {
@@ -18,7 +19,7 @@ import {
 import { storedFeatures } from "../src/pg-rows.js";
 import { ConnectionOrganizationMismatch } from "../src/store.js";
 
-/** What a fake machine answers one request with: the protocol 7 response body, or a throw. */
+/** What a fake machine answers one request with: the protocol 8 response body, or a throw. */
 export type Answer = { ok: true; result: unknown } | { ok: false; error: unknown } | unknown;
 
 /** One request the fake channel relayed: the body, the device and the options it was sent with. */
@@ -182,6 +183,25 @@ export const consentOf = (over: Partial<MachineConsent> = {}): MachineConsent =>
   services: [],
   ...over,
 });
+
+/** Structurally valid only. The machine verifies the signature. */
+export const APPROVAL: SignedApproval = {
+  statement: {
+    v: 1,
+    origin: "https://example.com",
+    orgId: "org-1",
+    deviceId: "dev-1",
+    keysEpoch: "enrollment",
+    kind: "directory",
+    subject: "/project",
+    lifetime: "device",
+    issuedAt: 1000,
+    expiresAt: 2000,
+    nonce: "A".repeat(22),
+  },
+  keyId: "owner",
+  signature: { type: "app", signature: "AQID" },
+};
 
 /** The rules the kernel sends with an operation on a device with an owner. */
 export const RULES: OperationRules = {

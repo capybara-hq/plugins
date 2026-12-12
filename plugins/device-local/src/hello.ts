@@ -13,7 +13,7 @@ import {
   type DeviceRuntimeIdentity,
   parseDeviceFrame,
 } from "@capybara-hq/plugin-sdk/device-protocol";
-import { OP_DEADLINE_MS, serviceCall } from "./frames.js";
+import { OP_DEADLINE_MS, parseServiceAck, serviceCall } from "./frames.js";
 import { reportMoved } from "./report.js";
 import {
   type Binding,
@@ -130,6 +130,7 @@ export function decideHello(
     features: [...(hello.features ?? [])],
     permissionSupport: hello.permissionSupport,
     consent: hello.consent,
+    keysRevision: hello.keysRevision,
     instanceGeneration: gen,
     runtimeIdentity: hello.runtimeIdentity ?? null,
   };
@@ -219,7 +220,7 @@ const isRecorded = (c: Connection, conn: DialInConnectionInfo | undefined): bool
   c.machineId === conn?.machineId && c.connectionId === conn?.connectionId;
 
 /**
- * The provider's dial-in handler for `capybara-device/7`. The machine is not trusted: every hello
+ * The provider's dial-in handler for `capybara-device/8`. The machine is not trusted: every hello
  * and event body is parsed strictly (`parseDeviceFrame`, {@link parseServiceEventFrame}) and
  * checked against the stored binding before anything is stored. When the device's report revision
  * moved, the kernel is told (`ctx.devices.reportChanged`) after the write committed; it reads the
@@ -311,6 +312,7 @@ export function createDialInHandler(
         { op: "service.event.ack", name, seq },
         // the channel bounds the wait by the deadline; only the instance's revoke cuts it short
         { deadlineMs: OP_DEADLINE_MS, signal: ctx.signal ?? new AbortController().signal },
+        parseServiceAck,
       );
     } catch (e) {
       ctx.log.warn("could not acknowledge a stored host service event; the machine resends it", {
@@ -374,8 +376,21 @@ export function createDialInHandler(
         ctx.log.warn("dropped an invalid frame from a machine", { deviceId, error: errMsg(e) });
         return;
       }
+      // The gateway already mirrors pinned keys and audits refusals. Neither changes consent.
+      if (event.type === "signature.refused") {
+        const { connection } = await store.state(deviceId);
+        if (connection && isRecorded(connection, conn)) await tell(deviceId);
+        return;
+      }
       await change(deviceId, (s) => {
         if (!s.connection || !isRecorded(s.connection, conn)) return { result: undefined };
+        if (event.type === "keys") {
+          const previous = s.connection.keysRevision;
+          const { keysRevision } = event;
+          if (previous?.epoch === keysRevision.epoch && previous.revision >= keysRevision.revision)
+            return { result: undefined };
+          return { result: undefined, connection: { ...s.connection, keysRevision } };
+        }
         const stored = s.connection.consent;
         // newer: another consent file (its epoch: the machine's counting restarted), or a higher
         // revision of the same one

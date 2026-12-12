@@ -20,7 +20,7 @@ import { DEVICE_DIAL_IN_PROTOCOL, parseDeviceFrame } from "@capybara-hq/plugin-s
  * `FakeDialInMachine` answers them with `fakeHostServiceHandler` from `@capybara-hq/testing`. A
  * `consent_needed` answer is `DeviceAccessError("host_consent_missing")`. The machine's
  * `{ op: "service.event", name, seq, body }` frames go to `ctx.devices.serviceEvent` and are
- * acked (`service.event.ack`) once stored. The hello body is a protocol 7 `DeviceHello` (parsed strictly
+ * acked (`service.event.ack`) once stored. The hello body is a protocol 8 `DeviceHello` (parsed strictly
  * with `parseDeviceFrame`); its consent revision and escalation claim are kept in `ctx.kv` for
  * the report and the permission support.
  */
@@ -227,7 +227,13 @@ export default defineExtension({
       async serviceRequest(h, name, body, opts) {
         const result = (await serviceCall(
           h.id,
-          { op: "service.request", name, body: b64(body), timeoutMs: opts.timeoutMs },
+          {
+            op: "service.request",
+            name,
+            body: b64(body),
+            timeoutMs: opts.timeoutMs,
+            approvals: opts.approvals,
+          },
           opts.signal,
         )) as { body?: unknown } | null;
         if (typeof result?.body !== "string") throw new Error("the machine sent no answer body");

@@ -15,6 +15,17 @@ import { join } from "node:path";
 
 const stateDir = process.env.FAKE_STATE_DIR;
 
+// A local default applies only when the driver leaves the choice to the CLI.
+export function configuredMode() {
+  if (!stateDir) return;
+  const settings = join(stateDir, "settings.json");
+  if (existsSync(settings)) return JSON.parse(readFileSync(settings, "utf8")).mode;
+}
+
+export function recordMode(mode) {
+  if (stateDir && configuredMode()) writeFileSync(join(stateDir, "effective-mode"), mode);
+}
+
 /** Records how the CLI was started (argv, working directory, Capybara variables it got). */
 export function logStart(name) {
   if (stateDir === undefined) return;

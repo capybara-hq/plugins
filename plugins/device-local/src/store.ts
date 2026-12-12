@@ -5,7 +5,11 @@ import {
   type SandboxRoots,
   StaleFenceError,
 } from "@capybara-hq/plugin-sdk";
-import type { DeviceFeature, DeviceRuntimeIdentity } from "@capybara-hq/plugin-sdk/device-protocol";
+import type {
+  DeviceFeature,
+  DeviceKeysRevision,
+  DeviceRuntimeIdentity,
+} from "@capybara-hq/plugin-sdk/device-protocol";
 
 /**
  * What the machine attested when it installed a binding (the verified `bindInstance` answer):
@@ -80,6 +84,8 @@ export interface Connection {
    * hello, then `consent` events with a higher revision).
    */
   consent: MachineConsent;
+  /** Absent only for connections stored before protocol 8. The gateway owns the keys. */
+  keysRevision?: DeviceKeysRevision;
   instanceGeneration: string | null;
   runtimeIdentity: DeviceRuntimeIdentity | null;
 }

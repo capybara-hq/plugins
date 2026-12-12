@@ -53,6 +53,7 @@ function hello(
 ) {
   const { consent = consentOf(), runtime, ...rest } = over;
   return {
+    keysRevision: { epoch: "enrollment", revision: 1 },
     roots: ROOTS,
     sessionIsolation: false,
     features: ["networkReport", "projects"],
@@ -185,6 +186,52 @@ function setup() {
 }
 
 describe("hello validation", () => {
+  const keys = [{ keyId: "owner", fingerprint: "aaaa-bbbb-cccc-dddd" }];
+  it("accepts pinned keys and refuses unknown key fields", async () => {
+    const s = setup();
+    expect(await s.say(hello(null, { keys: [{ ...keys[0], extra: true }] }))).toMatchObject({
+      ok: false,
+      code: "local.invalid_hello",
+    });
+    expect(await s.say(hello(null, { keys }))).toEqual({ ok: true });
+  });
+  it("only reports strict security events from the current connection and preserves consent", async () => {
+    const s = setup();
+    await s.say(hello(null));
+    const before = await s.revision();
+    s.changed.length = 0;
+    for (const event of [
+      { type: "keys", keys, keysRevision: { epoch: "enrollment", revision: 2 } },
+      { type: "signature.refused", kind: "host-call", reason: "rate_limited" },
+    ]) {
+      await s.frame({ ...event, extra: true });
+      await s.handler.onFrame?.(DEVICE, event, { ...s.conn, connectionId: "old" });
+      expect(s.changed).toEqual([]);
+      await s.frame(event);
+      expect(s.changed.splice(0)).toEqual([DEVICE]);
+    }
+    expect(await s.revision()).not.toEqual(before);
+    expect(s.connections.get(DEVICE)?.consent).toEqual(consentOf());
+    await s.frame({ type: "keys", keys, keysRevision: { epoch: "enrollment", revision: 1 } });
+    expect(s.changed).toEqual([]);
+  });
+
+  it("reports a key change while offline on the same machine's next hello alone", async () => {
+    const s = setup();
+    await s.say(hello(null));
+    const before = await s.revision();
+    await s.close("offline");
+    s.conn.connectionId = "reconnected";
+    const updated = hello(null, { keysRevision: { epoch: "enrollment", revision: 2 } });
+    expect(await s.say(updated)).toEqual({ ok: true });
+    expect(await s.revision()).not.toBe(before);
+    expect(s.changed).toEqual([DEVICE, DEVICE]);
+    s.conn.connectionId = "again";
+    await s.say(updated);
+    expect(s.changed).toEqual([DEVICE, DEVICE]);
+    await s.say(hello(null, { keysRevision: { epoch: "new", revision: 2 } }));
+    expect(s.changed).toEqual([DEVICE, DEVICE, DEVICE]);
+  });
   it("a hello that does not parse strictly is refused with local.invalid_hello and nothing is stored", async () => {
     const s = setup();
     const bodies: unknown[] = [
@@ -192,6 +239,8 @@ describe("hello validation", () => {
       "hello",
       [],
       { ...hello(null), extra: true },
+      hello(null, { keysRevision: undefined }),
+      hello(null, { keysRevision: { epoch: "enrollment", revision: 1, extra: true } }),
       // protocol 6 fields are unknown keys now
       { ...hello(null), mode: "os" },
       { ...hello(null), ownerCeiling: { version: 3, sequence: 1 } },
@@ -282,7 +331,7 @@ describe("hello validation", () => {
     });
   });
 
-  it("accepts a protocol 7 hello without mode and stores no mode", async () => {
+  it("accepts a protocol 8 hello without mode and stores no mode", async () => {
     const s = setup();
     const body = hello("100");
     expect("mode" in body).toBe(false);
@@ -504,6 +553,14 @@ describe("host service events", () => {
     expect(s.warnings).toEqual([]);
     // a service event is no consent report: nothing about the device changed
     expect(s.changed).toEqual([DEVICE]);
+  });
+
+  it("logs a malformed service event acknowledgement", async () => {
+    const s = setup();
+    await s.say(hello(null));
+    s.dial.state.answer = () => ({ ok: true, result: false });
+    await s.frame(event());
+    expect(s.warnings).toHaveLength(1);
   });
 
   it("does not ack when serviceEvent rejects", async () => {

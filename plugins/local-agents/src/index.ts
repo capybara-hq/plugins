@@ -16,7 +16,7 @@ import { createTarget } from "./target.js";
 export default defineExtension({
   name: "local-agents",
   version: "0.1.0-rc.7",
-  sdk: "^0.1.0-rc.116",
+  sdk: "^0.1.0-rc.124",
   // the literal: the plugin check reads it to allow ctx.conversations for a target provider
   provides: [
     {
@@ -38,6 +38,12 @@ export default defineExtension({
     },
   ],
   permissions: {
+    kv: {
+      purpose: {
+        en: "Keeps a failed start message for up to one hour so you can sign again and retry it.",
+        zh: "将启动失败的消息保留最多一小时，方便你重新签名并重试。",
+      },
+    },
     client: {
       purpose: {
         zh: "在成员的浏览器中运行「本地智能体」页面的代码，用于添加智能体和查看其用量",
@@ -56,6 +62,20 @@ export default defineExtension({
       ],
     },
     deviceAccess: {
+      signingTexts: {
+        "start-mode": {
+          en: "Start {agent} in {mode} mode in {root}. The agent runs as you and can access files beyond the project. The directory only selects where it starts.",
+          zh: "在 {root} 以 {mode} 模式启动 {agent}。智能体以你的身份运行，可以访问项目以外的文件。目录仅指定启动位置。",
+        },
+        "allow-request": {
+          en: "{choice} — {agent} may {action} in {cwd}",
+          zh: "{choice} — {agent} 在 {cwd} 执行 {action}",
+        },
+        "delegate-agents": {
+          en: "Let Capybara agents start {agent} in {modes} mode in {roots} until {expires}. The agent runs as you with full access to your files beyond the project. The directories only select where it starts.",
+          zh: "到 {expires} 之前，允许 Capybara 智能体在 {roots} 以 {modes} 模式启动 {agent}。智能体以你的身份运行，可以访问项目以外的文件。目录仅指定启动位置。",
+        },
+      },
       services: [
         {
           value: SERVICE,
@@ -69,8 +89,8 @@ export default defineExtension({
         {
           value: SERVICE,
           purpose: {
-            zh: "在本人电脑上沙箱之外运行本地智能体程序，读写其项目文件并执行命令",
-            en: "Runs the local agent programs outside the sandbox on the person's own computer, where they read and write project files and run commands",
+            zh: "本地智能体以你的身份在沙箱外运行，可以读写项目以外的文件。目录仅指定启动位置。",
+            en: "Local agents run as you outside the sandbox and can read and write files beyond the project. The directory only selects where they start.",
           },
         },
       ],
@@ -130,6 +150,7 @@ export default defineExtension({
     ctx.provide(
       CONVERSATION_TARGET_EXTENSION_POINT,
       createTarget({
+        kv: ctx.kv,
         store,
         deviceAccess: ctx.deviceAccess,
         conversations: ctx.conversations,

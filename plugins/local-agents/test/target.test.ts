@@ -3,8 +3,9 @@ import {
   DeviceAccessError,
   type ExternalEvent,
   type PersonalDeviceView,
+  type SignedApproval,
 } from "@capybara-hq/plugin-sdk";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentKind, UsageReport } from "../daemon/protocol.js";
 import { CALL_BUDGET_MS } from "../src/device-link.js";
 import { createMirror, usageHint } from "../src/mirror.js";
@@ -34,8 +35,10 @@ const call = (p = person()): ConversationTargetCall => ({
 let store: MemStore;
 let c: ReturnType<typeof fakeCtx>;
 let now: number;
+const pending = new Map<string, string>();
 
 beforeEach(() => {
+  pending.clear();
   store = new MemStore();
   now = Date.parse("2026-12-04T10:00:00Z");
   store.clock = () => now;
@@ -44,6 +47,15 @@ beforeEach(() => {
 
 const target = (backgroundWaitMs?: number) =>
   createTarget({
+    kv: {
+      get: async (key) => pending.get(key) ?? null,
+      set: async (key, value) => {
+        pending.set(key, value);
+      },
+      del: async (key) => {
+        pending.delete(key);
+      },
+    },
     store,
     deviceAccess: c.deviceAccess,
     conversations: c.conversations,
@@ -71,6 +83,31 @@ const add = (kind: AgentKind, deviceId = MAC, defaults = {}) =>
   store.added.push({ orgId: ORG, accountId: ME, deviceId, kind, defaults });
 
 describe("targets", () => {
+  it.each([
+    ["claude", "bypassPermissions"],
+    ["codex", "full-access"],
+    ["agy", "yolo"],
+  ] as const)("offers signed %s mode with a project and person scope", async (kind, id) => {
+    add(kind);
+    await store.saveDetect(
+      { orgId: ORG, accountId: ME },
+      MAC,
+      [detection(kind, { modes: [{ id, label: id }] })],
+      60000,
+    );
+    const [agent] = await target().targets(call());
+    expect(agent?.devices[0]?.modes[0]?.signing).toMatchObject({
+      text: "start-mode",
+      scope: {
+        mode: id,
+        root: "$project",
+        modes: [id],
+        roots: ["$project"],
+        initiators: ["person"],
+      },
+    });
+  });
+
   it("lists only the added kinds, with detect options, readiness and defaults", async () => {
     add("claude", MAC, { model: "claude-big" });
     add("agy");
@@ -196,6 +233,73 @@ describe("conversation calls", () => {
     text: "hello",
     messageId: "m1",
     ...over,
+  });
+
+  it("rotates a refused start request and ignores stale or cancelled answers", async () => {
+    add("claude", MAC, { mode: "bypassPermissions" });
+    c.answer(() => ({
+      ok: false,
+      code: "start_signature_required",
+      error: "This mode needs your signature",
+    }));
+    await target().start(startArgs());
+    const latest = () => {
+      const last = c.mirrored.at(-1);
+      const event = last?.kind === "append" ? last.events[0] : undefined;
+      if (event?.type !== "external_request") throw Error("missing retry");
+      expect(event.payload.options[0]?.signing?.scope).toMatchObject({
+        roots: ["/work/p"],
+        requestId: event.payload.requestId,
+      });
+      return event.payload.requestId;
+    };
+    const answer = (requestId: string, optionId = "start") =>
+      target().answer({
+        ...call(),
+        conversationId: "conv-1",
+        deviceId: MAC,
+        requestId,
+        optionId,
+        approval: { keyId: "test" } as SignedApproval,
+      });
+    const first = latest();
+    await answer(first);
+    const next = latest();
+    expect(next).not.toEqual(first);
+    await answer(first);
+    await answer(next, "cancel");
+    expect(pending.size).toBe(0);
+    await answer(next);
+    expect(c.requests).toHaveLength(2);
+    expect((await store.conversation(ORG, "conv-1"))?.started).toBe(false);
+  });
+
+  it("forwards the approval in the envelope once on start and on answer", async () => {
+    add("claude");
+    const ensure = vi.spyOn(c.deviceAccess, "ensureHostService");
+    const request = vi.spyOn(c.deviceAccess, "hostRequest");
+    const approval = { keyId: "test" } as SignedApproval;
+    const args = { ...startArgs(), mode: "bypassPermissions", approval };
+    await target().start(args);
+    await target().start(args);
+    expect(request).toHaveBeenCalledTimes(1);
+    await target().answer({
+      ...call(),
+      conversationId: "conv-1",
+      deviceId: MAC,
+      requestId: "r",
+      optionId: "allow",
+      approval,
+    });
+    for (const n of [1, 2]) {
+      expect(ensure).toHaveBeenNthCalledWith(n, expect.anything(), SPEC, { approvals: [approval] });
+      expect(request).toHaveBeenNthCalledWith(
+        n,
+        expect.anything(),
+        expect.objectContaining({ approvals: [approval] }),
+      );
+    }
+    expect(c.requests.every((r) => !("approvals" in r.body))).toBe(true);
   });
 
   it("start ensures the host service with the call's person handle and device, then starts the daemon", async () => {
@@ -445,10 +549,21 @@ describe("bounded calls, one writer of state, owed deletions", () => {
     }));
     await target().answer(answerArgs());
     expect(c.mirrored).toEqual([]);
-    // any other refusal of an answer (an unknown option) is only logged too
-    c.answer(() => ({ ok: false, error: 'Unknown option "x".' }));
-    await target().answer(answerArgs({ optionId: "x" }));
-    expect(c.mirrored).toEqual([]);
+  });
+  it("shows a failed delivery when the daemon rejects an answer", async () => {
+    await started();
+    c.answer(() => ({ ok: false, error: "This answer needs your signature" }));
+    await target().answer(answerArgs());
+    expect(c.mirrored).toMatchObject([
+      {
+        events: [
+          {
+            type: "external_activity",
+            payload: { status: "failed", detail: "This answer needs your signature" },
+          },
+        ],
+      },
+    ]);
   });
 
   it("an answer the device refuses to take leaves a notice, never a failed turn", async () => {

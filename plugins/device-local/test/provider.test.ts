@@ -1,6 +1,7 @@
 import {
   DeviceOfflineError,
   DeviceRequestNotSentError,
+  DialInAnswerTimeoutError,
   FileSystemGoneError,
   isDeviceOfflineError,
   isDeviceRequestNotSent,
@@ -12,9 +13,12 @@ import {
   isSandboxScopeValidationError,
   isSandboxWorkUnsettledError,
   isStaleFenceError,
+  machineConsentSubject,
   type ProjectPathRefusedError,
   type SandboxExecutionRef,
   SandboxPermissionUnsupportedError,
+  signedApprovalRefusalMessage,
+  signingKeySubject,
   ToolError,
 } from "@capybara-hq/plugin-sdk";
 import type { BindInstanceRequest } from "@capybara-hq/plugin-sdk/device-protocol";
@@ -35,6 +39,7 @@ import plugin, {
 } from "../src/index.js";
 import {
   type Answer,
+  APPROVAL,
   fakeBinder,
   fakeDialIn,
   fakeLog,
@@ -55,7 +60,7 @@ const DEVICE = "dev-1";
 const EXEC_RESULT = { exitCode: 0, stdout: "ok", stderr: "", truncated: false, timedOut: false };
 
 /**
- * A machine that answers every protocol 7 operation: `create` with its roots, `bindInstance` by the
+ * A machine that answers every protocol 8 operation: `create` with its roots, `bindInstance` by the
  * binder's chain rules, everything else with `answers[op]` (default a null result).
  */
 function machine(answers: Partial<Record<string, (req: SentRequest) => Answer>> = {}) {
@@ -98,10 +103,10 @@ async function created(s: ReturnType<typeof setup>): Promise<LocalDeviceHandle> 
 }
 
 describe("device-local manifest", () => {
-  it("provides device-provider@1 over the capybara-device/7 dial-in protocol", () => {
+  it("provides device-provider@1 over the capybara-device/8 dial-in protocol", () => {
     expect(plugin.name).toBe("device-local");
     expect(plugin.provides).toEqual(["device-provider@1"]);
-    expect(plugin.permissions).toEqual({ dialIn: { protocol: "capybara-device/7" } });
+    expect(plugin.permissions).toEqual({ dialIn: { protocol: "capybara-device/8" } });
   });
 
   it("declares concurrent exec, the network allowlist and no session isolation", () => {
@@ -112,15 +117,104 @@ describe("device-local manifest", () => {
   });
 });
 
-describe("the protocol 7 codec", () => {
-  it("exec relays a protocol 7 exec body and parses the result strictly", async () => {
+describe("the protocol 8 codec", () => {
+  const device = { deviceId: DEVICE, orgId: "org-1", handle: null };
+  it("waits for the machine to acknowledge a recorded statement without an instance", async () => {
+    const s = setup();
+    let answer!: (reply: Answer) => void;
+    s.dial.state.answer = () =>
+      new Promise<Answer>((resolve) => {
+        answer = resolve;
+      });
+    const args = { type: "record", approval: APPROVAL } as const;
+    const result = s.provider.deliverSigned?.(device, args, signal());
+    expect(s.dial.sent[0]?.body).toEqual({ op: "signed", args });
+    const pending = new Promise<string>((resolve) => setImmediate(() => resolve("waiting")));
+    await expect(Promise.race([result, pending])).resolves.toBe("waiting");
+    answer({ ok: true, result: { applied: false, reason: "revoked" } });
+    await expect(result).resolves.toEqual({ applied: false, reason: "revoked" });
+  });
+
+  it.each([new DialInAnswerTimeoutError(OP_DEADLINE_MS), new DeviceOfflineError(DEVICE)])(
+    "leaves delivery unsettled after $name and accepts an identical redelivery",
+    async (error) => {
+      const s = setup();
+      const args = { type: "record", approval: APPROVAL } as const;
+      s.dial.state.answer = () => {
+        throw error;
+      };
+      await expect(s.provider.deliverSigned?.(device, args, signal())).rejects.toBe(error);
+      s.dial.state.answer = () => ({ ok: true, result: { applied: true } });
+      await expect(s.provider.deliverSigned?.(device, args, signal())).resolves.toEqual({
+        applied: true,
+      });
+      expect(s.dial.sent.map((r) => r.body)).toEqual([
+        { op: "signed", args },
+        { op: "signed", args },
+      ]);
+    },
+  );
+
+  const consent = machineConsentSubject({ switch: "outside-sandbox" });
+  it.each([
+    { kind: "machine-consent", subject: consent },
+    { kind: "machine-consent-remove", subject: consent },
+    {
+      kind: "key-add",
+      subject: signingKeySubject({
+        keyId: "second",
+        kind: "app",
+        alg: -7,
+        publicKeySpki: "AQID",
+        clientName: "Phone",
+      }),
+    },
+    { kind: "key-remove", subject: "second" },
+  ] as const)("delivers $kind as a record", async ({ kind, subject }) => {
+    const s = setup();
+    const approval = { ...APPROVAL, statement: { ...APPROVAL.statement, kind, subject } };
+    const args = { type: "record", approval } as const;
+    s.dial.state.answer = () => ({ ok: true, result: { applied: true } });
+    await expect(s.provider.deliverSigned?.(device, args, signal())).resolves.toEqual({
+      applied: true,
+    });
+    expect(s.dial.sent[0]?.body).toEqual({ op: "signed", args });
+  });
+
+  it("relays revocations and rejects an invalid signed answer or request", async () => {
+    const s = setup();
+    const args = { type: "revocations" as const, digests: ["A".repeat(43)] };
+    s.dial.state.answer = () => ({ ok: true, result: { applied: true } });
+    await expect(s.provider.deliverSigned?.(device, args, signal())).resolves.toEqual({
+      applied: true,
+    });
+    expect(s.dial.sent[0]?.body).toEqual({ op: "signed", args });
+    s.dial.state.answer = () => ({ ok: true, result: { applied: true, extra: true } });
+    await expect(s.provider.deliverSigned?.(device, args, signal())).rejects.toThrow(
+      /invalid answer to signed/,
+    );
+    await expect(
+      s.provider.deliverSigned?.(device, { type: "revocations", digests: [] }, signal()),
+    ).rejects.toThrow();
+    expect(s.dial.sent).toHaveLength(2);
+  });
+  it("keeps the signed refusal head on a scope denial", () => {
+    const message = signedApprovalRefusalMessage(
+      { reason: "rate_limited", kind: "outside-sandbox" },
+      "try later",
+    );
+    const error = failureOf({ kind: "denied", message }, "exec");
+    expect(isSandboxScopeDeniedError(error)).toBe(true);
+    expect(error.message).toBe(message);
+  });
+  it("exec relays a protocol 8 exec body and parses the result strictly", async () => {
     const s = setup(
       machine({
         exec: () => ({ ok: true, result: { ...EXEC_RESULT, extra: "dropped" } }),
       }),
     );
     const h = await created(s);
-    const scope = scopeOf();
+    const scope = scopeOf({ rules: { ...RULES, approvals: [APPROVAL] } });
     const op = await s.provider.operation?.(h, scope, signal());
     const r = await op?.exec({
       command: "ls",
@@ -238,7 +332,7 @@ describe("the protocol 7 codec", () => {
     expect(s.dial.sent.length).toBe(before);
   });
 
-  it("a request body that is not valid protocol 7 is never sent", async () => {
+  it("a request body that is not valid protocol 8 is never sent", async () => {
     const s = setup();
     const h = await created(s);
     const op = await s.provider.operation?.(h, scopeOf(), signal());
@@ -343,7 +437,7 @@ describe("the protocol 7 codec", () => {
     expect((listed as ProjectPathRefusedError).reason).toEqual(
       PROJECT_REFUSAL_TEXT["other-connection"],
     );
-    // the protocol 6 reach refusal is no refusal a protocol 7 machine gives: an invalid answer
+    // the protocol 6 reach refusal is no refusal a protocol 8 machine gives: an invalid answer
     failure = { kind: "project_refused", message: "outside", refusal: "outside-reach" };
     const reach = await rejection(
       op?.list?.(ROOTS.workspace, { limit: 1, signal: signal() }) ?? Promise.resolve(),

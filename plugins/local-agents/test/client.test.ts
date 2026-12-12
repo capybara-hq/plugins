@@ -166,6 +166,18 @@ describe("the local agents page", () => {
     expect(text()).toContain("Not found");
   });
 
+  it("links a signing request to its own device", async () => {
+    const devices = structuredClone(DEVICES);
+    const mac = devices.devices[0];
+    if (!mac) throw Error();
+    mac.step = { text: { en: "Sign", zh: "签名" }, signingRequestId: "request" };
+    mount({ devices });
+    await flush();
+    expect(document.querySelector('a[href="/devices/dev-mac"]')?.textContent).toBe(
+      "Allow on this computer",
+    );
+  });
+
   it("shows the pending step with its command and a copy action", async () => {
     mount();
     await flush();

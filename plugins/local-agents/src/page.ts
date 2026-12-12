@@ -17,6 +17,7 @@ import type {
   UiOrgQueryArgs,
 } from "@capybara-hq/plugin-sdk";
 import type { AgentDetection, AgentKind, UsageReport } from "../daemon/protocol.js";
+import { needsSignature } from "../daemon/protocol.js";
 import { daemonRequest, refusalOf, within } from "./device-link.js";
 import { DETECT_FRESH_MS, parseDetections, parseUsageReport, usageHint } from "./mirror.js";
 import {
@@ -221,6 +222,13 @@ function consentStep(b: Blocked, hostServices: PersonalDeviceView["hostServices"
           "Approval for local agents was revoked. Try again so the owner can approve them on this computer.",
         ),
       };
+    case "unreadable":
+      return {
+        text: text(
+          "无法读取这台电脑的授权记录。请在电脑上检查授权文件。",
+          "The approval record cannot be read. Check the consent file on this computer.",
+        ),
+      };
     case "full":
       return {
         text: text(
@@ -250,8 +258,20 @@ function consentStep(b: Blocked, hostServices: PersonalDeviceView["hostServices"
 /** The localized next step for a refusal of the device link. */
 export function stepOfBlocked(b: Blocked, hostServices: PersonalDeviceView["hostServices"]): Step {
   switch (b.code) {
-    case "host_consent_missing":
-      return consentStep(b, hostServices);
+    case "signature_required":
+    case "host_consent_missing": {
+      const step =
+        b.code === "signature_required"
+          ? { text: text("请在设备页面签名后重试。", "Sign on the device page, then try again.") }
+          : consentStep(b, hostServices);
+      if (
+        b.signingRequestId &&
+        hostServices !== "never" &&
+        !["never", "full", "unreadable", "allowed-late"].includes(b.reason ?? "")
+      )
+        return { ...step, signingRequestId: b.signingRequestId };
+      return step;
+    }
     case "capability_missing":
       return STEP_UPDATE_DEVICE;
     default:
@@ -260,7 +280,8 @@ export function stepOfBlocked(b: Blocked, hostServices: PersonalDeviceView["host
 }
 
 /** A refusal that holds the agents back until the person acts (the add is kept as pending). */
-const isPending = (code: string) => code === "host_consent_missing";
+const isPending = (code: string) =>
+  code === "host_consent_missing" || code === "signature_required";
 
 /** An action refused with the fix: the host shows the toast, and nothing is invalidated. */
 const refuse = (t: Text): UiActionResult => ({ toast: t });
@@ -350,10 +371,10 @@ export function createPage(deps: PageDeps) {
     detect: AgentDetection | undefined,
     blocked: Blocked | null,
   ): AgentView {
-    const modes = (detect?.modes ?? []).map((m, i, all) => ({
+    const modes = (detect?.modes ?? []).map((m) => ({
       id: m.id,
       label: m.label,
-      noPrompts: i === all.length - 1 && all.length > 1,
+      noPrompts: needsSignature(m.id),
     }));
     const view: AgentView = {
       kind,

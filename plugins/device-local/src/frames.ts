@@ -6,12 +6,15 @@ import {
   type DeviceServiceNetwork,
   type DialInChannel,
   FileSystemGoneError,
+  OPERATION_RULES_MAX_APPROVALS,
+  parseSignedApproval,
   SandboxGoneError,
   SandboxOperationOutcomeUnknownError,
   SandboxPermissionUnsupportedError,
   SandboxScopeDeniedError,
   SandboxScopeValidationError,
   SandboxWorkUnsettledError,
+  type SignedApproval,
   ToolError,
 } from "@capybara-hq/plugin-sdk";
 import {
@@ -26,7 +29,7 @@ import {
 import { projectRefusalError } from "./project-refusal.js";
 
 /**
- * The `capybara-device` bodies (protocol 7, `@capybara-hq/plugin-sdk/device-protocol`) over the
+ * The `capybara-device` bodies (protocol 8, `@capybara-hq/plugin-sdk/device-protocol`) over the
  * kernel's dial-in channel: a request body is `{ op, args }`, a response body the operation's
  * result or its typed failure. The kernel relays both without reading them, and the machine is
  * not trusted: every request is checked before it is sent and every answer is parsed strictly
@@ -65,7 +68,7 @@ interface CallOptions {
   signal: AbortSignal;
 }
 
-/** One protocol 7 operation on the device's machine, resolving its validated result. */
+/** One protocol 8 operation on the device's machine, resolving its validated result. */
 export type MachineCall = (
   deviceId: string,
   op: DeviceOperation,
@@ -75,7 +78,7 @@ export type MachineCall = (
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** An answer the machine sent that is not valid protocol 7: never passed on. */
+/** An answer the machine sent that is not valid protocol 8: never passed on. */
 function invalidAnswer(op: string, error: unknown): ToolError {
   return new ToolError(
     `The connected machine sent an invalid answer to ${op} (${errMsg(error)}); update capybara-device on that machine and retry`,
@@ -146,7 +149,7 @@ export function failureOf(
   const { kind } = error;
   const message = capped(error.message);
   if (kind === "project_refused") {
-    // the parser requires a known code on this kind; without it the answer is not protocol 7
+    // the parser requires a known code on this kind; without it the answer is not protocol 8
     if (error.refusal === undefined) return invalidAnswer(op, "a project refusal without a code");
     return projectRefusalError(error.refusal);
   }
@@ -185,19 +188,21 @@ export const SERVICE_OP_DEADLINE_MS = 60_000;
 export const HOST_SERVICE_ENSURE_DEADLINE_MS = 100_000;
 
 /**
- * The service op bodies sent beside the protocol 7 operations (capybara-device's `service.*` ops):
+ * The service op bodies sent beside the protocol 8 operations (capybara-device's `service.*` ops):
  * file and request bodies travel as standard base64.
  */
 export type ServiceBody =
   | {
       /** `ifRunning`: the name only; the machine starts nothing and needs no files. */
       op: "service.ensure";
+      approvals?: readonly SignedApproval[];
       spec: { name: string };
       network: DeviceServiceNetwork;
       ifRunning: true;
     }
   | {
       op: "service.ensure";
+      approvals?: readonly SignedApproval[];
       spec: {
         name: string;
         entry: string;
@@ -216,7 +221,13 @@ export type ServiceBody =
     }
   | { op: "service.stop"; name: string }
   | { op: "service.status"; name: string }
-  | { op: "service.request"; name: string; body: string; timeoutMs: number }
+  | {
+      op: "service.request";
+      approvals?: readonly SignedApproval[];
+      name: string;
+      body: string;
+      timeoutMs: number;
+    }
   /** The kernel stored the host service event `seq` (`ctx.devices.serviceEvent`): the machine drops it. */
   | { op: "service.event.ack"; name: string; seq: number };
 
@@ -340,13 +351,20 @@ function serviceFailure(
  * answer. Channel errors (`DeviceOfflineError`, aborts, timeouts) reach the caller unchanged; a
  * typed failure maps by {@link serviceFailure}; an answer that is no `{ ok }` body is a `ToolError`.
  */
-export async function serviceCall<T = unknown>(
+export async function serviceCall<T>(
   dialIn: Pick<DialInChannel, "request">,
   deviceId: string,
   body: ServiceBody,
   opts: CallOptions,
-  parseResult?: (result: unknown) => T,
+  parseResult: (result: unknown) => T,
 ): Promise<T> {
+  if ("approvals" in body) {
+    if (!Array.isArray(body.approvals) || body.approvals.length > OPERATION_RULES_MAX_APPROVALS)
+      throw new SandboxScopeValidationError(
+        `Expected at most ${OPERATION_RULES_MAX_APPROVALS} service approvals`,
+      );
+    for (const approval of body.approvals) parseSignedApproval(approval);
+  }
   const raw = await relayRequest(dialIn, deviceId, body, opts);
   const res = raw as { ok?: unknown; result?: unknown; error?: unknown } | null;
   if (typeof res !== "object" || res === null || typeof res.ok !== "boolean") {
@@ -359,5 +377,17 @@ export async function serviceCall<T = unknown>(
     }
     throw serviceFailure(e, body.op);
   }
-  return parseResult ? parseResult(res.result) : (res.result as T);
+  // Service failures have their own kinds, but successes use the strict device envelope.
+  try {
+    const answer = parseDeviceFrame(raw, "res");
+    if (!answer.ok) throw new TypeError("expected a successful response");
+    return parseResult(answer.result);
+  } catch (error) {
+    throw invalidAnswer(body.op, error);
+  }
+}
+
+/** Stops and event acknowledgements have no payload, but must explicitly confirm success. */
+export function parseServiceAck(result: unknown): void {
+  if (result !== null) throw new TypeError("expected a null acknowledgement");
 }

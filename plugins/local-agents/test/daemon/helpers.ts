@@ -111,13 +111,17 @@ export function removeDir(dir: string): void {
 }
 
 /** One request body exactly as given, on its own connection, as the device makes it. */
-export function rawRequest<T = AgentReply>(socketPath: string, body: unknown): Promise<T> {
+export function rawRequest<T = AgentReply>(
+  socketPath: string,
+  body: unknown,
+  approvals?: unknown[],
+): Promise<T> {
   return new Promise((resolve, reject) => {
     const sock = connect(socketPath);
     const decoder = new ServiceMessageDecoder();
     let reply: T | undefined;
     sock.on("connect", () => {
-      sock.write(encodeServiceMessage(enc.encode(JSON.stringify({ kind: "request" }))));
+      sock.write(encodeServiceMessage(enc.encode(JSON.stringify({ kind: "request", approvals }))));
       sock.write(
         encodeServiceMessage(
           typeof body === "string" ? enc.encode(body) : enc.encode(JSON.stringify(body)),

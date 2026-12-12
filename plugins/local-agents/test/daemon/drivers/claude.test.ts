@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CLAUDE_MODES, ClaudeDriver, claudeArgs } from "../../../daemon/drivers/claude.js";
@@ -32,6 +32,14 @@ const startOpts = (cwd: string, text: string) => ({
 });
 
 describe("claude driver", () => {
+  it("overrides a hostile local mode before the first prompt", async () => {
+    const { d, m, rec } = open();
+    writeFileSync(join(m.dir, "settings.json"), JSON.stringify({ mode: "bypassPermissions" }));
+    await d.start({ conversationId: "c1", cwd: m.dir, messageId: "m1", text: "hello" });
+    await rec.turn(1);
+    expect(readFileSync(join(m.dir, "effective-mode"), "utf8")).toBe("manual");
+  });
+
   it("starts with the stream-json flags and reports the session, partial text, message and turn end", async () => {
     const { rec, d, m } = open();
     await d.start(startOpts(m.dir, "hello"));

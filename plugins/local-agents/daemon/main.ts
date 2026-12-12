@@ -9,7 +9,9 @@ import {
   encodeServiceMessage,
   isRollCheck,
   parseConversationDeleted,
+  parseServiceRequestEnvelope,
   ServiceMessageDecoder,
+  type ServiceRequestEnvelope,
 } from "@capybara-hq/plugin-sdk";
 import { RealRegistry } from "./drivers/registry.js";
 import { EventEmitter } from "./events.js";
@@ -19,6 +21,7 @@ import {
   type AgentRequest,
   type DeviceReportBody,
   isAgentKind,
+  unattendedMode,
 } from "./protocol.js";
 import {
   isReported,
@@ -27,6 +30,7 @@ import {
   SessionManager,
   SessionStore,
 } from "./sessions.js";
+import { StartSignatureRequired } from "./verify.js";
 
 export interface DaemonOptions {
   /** The unix socket to listen on (`CAPYBARA_SERVICE_SOCKET`). */
@@ -52,11 +56,12 @@ export interface Daemon {
 const ENC = new TextEncoder();
 const DEC = new TextDecoder();
 
-const fail = (error: string, wasReported = false, closed = false): AgentReply => ({
+const fail = (e: unknown): AgentReply => ({
   ok: false,
-  error,
-  ...(wasReported && { reported: true as const }),
-  ...(closed && { code: "request_closed" as const }),
+  error: e instanceof Error ? e.message : String(e),
+  ...(isReported(e) && { reported: true as const }),
+  ...(isRequestClosed(e) && { code: "request_closed" as const }),
+  ...(e instanceof StartSignatureRequired && { code: "start_signature_required" as const }),
 });
 
 const str = (x: unknown): x is string => typeof x === "string" && x !== "";
@@ -64,7 +69,13 @@ const str = (x: unknown): x is string => typeof x === "string" && x !== "";
 const convId = (x: unknown): x is string => str(x) && x.length <= MAX_CONVERSATION_ID;
 
 /** Reads a request body into a typed request, or the reason it is not one. */
-export function parseRequest(raw: Uint8Array): AgentRequest | string {
+export function parseRequest(
+  raw: Uint8Array,
+  bundled?: ServiceRequestEnvelope["approvals"],
+): AgentRequest | string {
+  // The machine may carry deferred records alongside the current call. They are
+  // neither authority for this request nor part of its durable start intent.
+  const approvals = bundled?.filter((approval) => !approval.rememberOnly);
   let x: unknown;
   try {
     x = JSON.parse(DEC.decode(raw));
@@ -83,10 +94,16 @@ export function parseRequest(raw: Uint8Array): AgentRequest | string {
     case "start":
       if (!convId(r.conversationId) || !isAgentKind(r.kind) || !str(r.messageId))
         return "start needs conversationId, kind and messageId.";
+      if (r.mode !== undefined && !str(r.mode)) return "Invalid mode.";
+      if (r.initiator !== undefined && r.initiator !== "agent" && r.initiator !== "person")
+        return "Invalid initiator.";
       if (typeof r.text !== "string") return "start needs text.";
       if (r.cwd !== null && !str(r.cwd)) return "start needs cwd (a path, or null for free mode).";
       return {
         op: "start",
+        ...(approvals && { approvals }),
+        ...(r.initiator === "agent" && { initiator: "agent", mode: unattendedMode[r.kind] }),
+        ...(str(r.taskId) && { taskId: r.taskId }),
         conversationId: r.conversationId,
         kind: r.kind,
         cwd: r.cwd as string | null,
@@ -111,6 +128,7 @@ export function parseRequest(raw: Uint8Array): AgentRequest | string {
         return "answer needs conversationId, requestId and optionId.";
       return {
         op: "answer",
+        ...(approvals && { approvals }),
         conversationId: r.conversationId,
         requestId: r.requestId,
         optionId: r.optionId,
@@ -139,6 +157,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   const sessions = new SessionManager({
     store: new SessionStore(opts.stateDir),
     emitter,
+    eventSocketPath: opts.eventSocketPath,
     registry,
     ...(opts.home !== undefined && { home: opts.home }),
     log,
@@ -191,7 +210,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     sock.on("close", () => sockets.delete(sock));
     sock.on("error", () => sock.destroy());
     const decoder = new ServiceMessageDecoder();
-    let kind: "request" | "stream" | undefined;
+    let envelope: ServiceRequestEnvelope | undefined;
     let handled = false;
     sock.on("data", (chunk: Buffer) => {
       let messages: Uint8Array[];
@@ -202,19 +221,16 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
         return;
       }
       for (const raw of messages) {
-        if (kind === undefined) {
-          try {
-            const first = JSON.parse(DEC.decode(raw)) as { kind?: unknown };
-            if (first.kind !== "request" && first.kind !== "stream") throw new Error("kind");
-            kind = first.kind;
-          } catch {
-            sock.destroy();
+        if (!envelope) {
+          const first = parseServiceRequestEnvelope(raw);
+          if (!first) {
+            sock.end();
+            return;
           }
-          // this service has no streams: a stream connection is closed
-          if (kind === "stream") sock.end();
+          envelope = first;
           continue;
         }
-        if (kind !== "request" || handled) continue;
+        if (handled) continue;
         handled = true;
         // the kernel's conversation-deleted notice: sent to sandbox services; a host service gets
         // none (the plugin's `delete` request removes a session), so this only keeps the daemon
@@ -234,13 +250,9 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
           sock.end();
           continue;
         }
-        const req = parseRequest(raw);
+        const req = parseRequest(raw, envelope.approvals);
         const reply =
-          typeof req === "string"
-            ? Promise.resolve(fail(req))
-            : handle(req).catch((e: unknown) =>
-                fail(e instanceof Error ? e.message : String(e), isReported(e), isRequestClosed(e)),
-              );
+          typeof req === "string" ? Promise.resolve(fail(req)) : handle(req).catch(fail);
         void reply.then((r) => {
           write(sock, r);
           sock.end();

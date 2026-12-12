@@ -1,9 +1,11 @@
 import {
+  DEVICE_SERVICE_MAX_MESSAGE,
   DeviceAccessError,
   DeviceOfflineError,
   type DeviceProvider,
   type DeviceServiceNetwork,
   type DeviceServiceStatus,
+  type DeviceSignedResult,
   deviceServiceFilesDigest,
   type ExecResult,
   type ExtensionContext,
@@ -35,6 +37,7 @@ import {
   HOST_SERVICE_ENSURE_DEADLINE_MS,
   machineCall,
   OP_DEADLINE_MS,
+  parseServiceAck,
   SERVICE_OP_DEADLINE_MS,
   ServiceOpRefusedError,
   serviceCall,
@@ -112,7 +115,7 @@ const sameRoots = (a: SandboxRoots, b: SandboxRoots): boolean =>
 const bytesOf = (b64: string): Uint8Array => new Uint8Array(Buffer.from(b64, "base64"));
 const b64Of = (data: Uint8Array): string => Buffer.from(data).toString("base64");
 
-/** A raw method: a protocol 7 machine runs work only under an admitted operation scope. */
+/** A raw method: a protocol 8 machine runs work only under an admitted operation scope. */
 const refuseRaw =
   (method: string) =>
   async (..._args: unknown[]): Promise<never> => {
@@ -124,7 +127,7 @@ const refuseRaw =
 /**
  * The scope of a device with an owner: it must carry the operation's rules, with write roots (never
  * the whole instance) and the public network open. Anything else is the kernel's scope error
- * (`SandboxScopeValidationError`), refused before a request is built or sent; the protocol 7
+ * (`SandboxScopeValidationError`), refused before a request is built or sent; the protocol 8
  * request parser would refuse it as a bare protocol error.
  */
 function requireOwnerRules(scope: SandboxOperationScope): SandboxOperationScope {
@@ -148,38 +151,66 @@ function requireOwnerRules(scope: SandboxOperationScope): SandboxOperationScope 
 const isAbsolutePath = (v: unknown): v is string =>
   typeof v === "string" && v.startsWith("/") && !v.includes("\0");
 
-/** A service status answer, checked before anything uses it (`codeDir` is kept when present). */
-function statusOf(v: unknown): DeviceServiceStatus {
+function validStartTime(
+  state: DeviceServiceStatus["state"],
+  value: unknown,
+): value is string | null {
+  if (state === "stopped") return value === null;
+  return (
+    typeof value === "string" &&
+    /^\d{4}-\d{2}-\d{2}T/.test(value) &&
+    Number.isFinite(Date.parse(value))
+  );
+}
+
+/** A status must describe the service the kernel asked about. */
+function statusOf(v: unknown, name: string): DeviceServiceStatus {
   const s = v as Partial<DeviceServiceStatus> | null;
   if (
     typeof s !== "object" ||
     s === null ||
-    typeof s.name !== "string" ||
+    Array.isArray(s) ||
+    Object.keys(s).some(
+      (key) => !["name", "state", "startedAt", "stateDir", "codeDir", "filesDigest"].includes(key),
+    ) ||
+    s.name !== name ||
     (s.state !== "running" && s.state !== "stopped") ||
-    (s.startedAt !== null && typeof s.startedAt !== "string") ||
-    typeof s.stateDir !== "string" ||
-    (s.codeDir !== undefined && !isAbsolutePath(s.codeDir))
+    !validStartTime(s.state, s.startedAt) ||
+    !isAbsolutePath(s.stateDir) ||
+    ("codeDir" in s && !isAbsolutePath(s.codeDir)) ||
+    ("filesDigest" in s &&
+      (s.state !== "running" ||
+        typeof s.filesDigest !== "string" ||
+        !/^sha256:[a-f0-9]{64}$/.test(s.filesDigest)))
   )
-    throw new ToolError(
-      "The connected machine sent an invalid service status; update capybara-device on that machine and retry",
-    );
-  // the digest of the files a running service runs (capybara-device from its service-upgrade
-  // release): the kernel restarts a service running other files; a malformed one is dropped
-  const digest = (s as { filesDigest?: unknown }).filesDigest;
+    throw new TypeError("invalid service status");
   return {
-    name: s.name,
+    name,
     state: s.state,
     startedAt: s.startedAt,
     stateDir: s.stateDir,
     ...(s.codeDir !== undefined && { codeDir: s.codeDir }),
-    ...(s.state === "running" && typeof digest === "string" && FILES_DIGEST_RE.test(digest)
-      ? { filesDigest: digest }
-      : {}),
+    ...(s.filesDigest !== undefined && { filesDigest: s.filesDigest }),
   };
 }
 
-/** A machine's files digest as capybara-device accepts one. */
-const FILES_DIGEST_RE = /^[A-Za-z0-9:_-]{1,128}$/;
+function serviceReply(result: unknown): Uint8Array {
+  const r = result as { body?: unknown } | null;
+  if (
+    typeof r !== "object" ||
+    r === null ||
+    Array.isArray(r) ||
+    Object.keys(r).length !== 1 ||
+    typeof r.body !== "string" ||
+    r.body.length > 4 * Math.ceil(DEVICE_SERVICE_MAX_MESSAGE / 3)
+  )
+    throw new TypeError("expected a base64 service body");
+  // Node's decoder silently skips invalid characters and accepts non-canonical padding.
+  const bytes = Buffer.from(r.body, "base64");
+  if (bytes.length > DEVICE_SERVICE_MAX_MESSAGE || bytes.toString("base64") !== r.body)
+    throw new TypeError("invalid base64 service body");
+  return new Uint8Array(bytes);
+}
 
 /** The handle as a local one, or the kernel rebuilds the instance (a handle it cannot use). */
 function requireLocal(h: SandboxHandle): LocalDeviceHandle {
@@ -193,7 +224,7 @@ export type DeviceLocalLifecycle = Omit<DeviceProvider, "report" | "permissionSu
 
 /**
  * `device-provider@1` for devices served by a machine connected with `capybara-device`: every
- * operation runs on the device's machine through `ctx.dialIn` (protocol 7), with the operation's
+ * operation runs on the device's machine through `ctx.dialIn` (protocol 8), with the operation's
  * rules (`scope.rules`) passed to the machine as the kernel sent them. The file system is the
  * device's directories on the machine, which belong to the machine's owner: `createFileSystem`
  * touches nothing and `destroyFileSystem` only forgets the device's rows. Deleting the device
@@ -243,7 +274,7 @@ export function createDeviceLocalProvider(
 
   /**
    * The machine's `create`: it drops the bound generation's tracked background work (exact stops
-   * by reference, files kept) and answers the device directory's roots. The only protocol 7
+   * by reference, files kept) and answers the device directory's roots. The only protocol 8
    * operation that ends a generation's work without stopping the program.
    */
   const machineCreate = async (
@@ -475,6 +506,13 @@ export function createDeviceLocalProvider(
     revokeOperation: async (h, ref, signal) => {
       await call(h.id, "revokeOperation", { ref }, { deadlineMs: OP_DEADLINE_MS, signal });
     },
+    // Owed operations belong to the device even when it has no bound instance.
+    async deliverSigned({ deviceId }, op, signal) {
+      return (await call(deviceId, "signed", op, {
+        deadlineMs: OP_DEADLINE_MS,
+        signal,
+      })) as DeviceSignedResult;
+    },
     background,
 
     async createFileSystem(args): Promise<FileSystemHandle> {
@@ -578,7 +616,7 @@ export function createDeviceLocalProvider(
       signal.throwIfAborted();
     },
 
-    /** A protocol 7 machine has no broad kill: the kernel revokes exact operations instead. */
+    /** A protocol 8 machine has no broad kill: the kernel revokes exact operations instead. */
     async killAll(_h, signal) {
       signal.throwIfAborted();
     },
@@ -620,13 +658,13 @@ export function createDeviceLocalProvider(
         return await serviceCall(
           ctx.dialIn,
           l.id,
-          body,
+          { ...body, ...(o?.approvals && { approvals: o.approvals }) },
           // a host start may wait for the owner's dialog on the machine
           {
             deadlineMs: "host" in body ? HOST_SERVICE_ENSURE_DEADLINE_MS : SERVICE_OP_DEADLINE_MS,
             signal,
           },
-          statusOf,
+          (result) => statusOf(result, spec.name),
         );
       };
       // ifRunning finds a running service by its name: nothing to start, so no files and no retry.
@@ -670,9 +708,10 @@ export function createDeviceLocalProvider(
         size += files[path].length + path.length;
       }
       const cap = await frameCapacity(ctx.dialIn, l.id);
-      if (size + FRAME_ENVELOPE_BYTES > cap)
+      const approvalBytes = o?.approvals ? Buffer.byteLength(JSON.stringify(o.approvals)) : 0;
+      if (size + approvalBytes + FRAME_ENVELOPE_BYTES > cap)
         throw new ToolError(
-          `The service files for ${spec.name} (${size} bytes encoded) do not fit in one frame of the connected machine (${cap} bytes); raise CAPYBARA_DEVICES__DIAL_IN__MAX_FRAME_BYTES on the deployment and the machine, or use a smaller service`,
+          `The service files for ${spec.name} (${size} bytes encoded, ${approvalBytes} bytes of approvals) do not fit in one frame of the connected machine (${cap} bytes); raise CAPYBARA_DEVICES__DIAL_IN__MAX_FRAME_BYTES on the deployment and the machine, or use a smaller service`,
         );
       return await send(files);
     },
@@ -684,34 +723,36 @@ export function createDeviceLocalProvider(
         l.id,
         { op: "service.stop", name },
         { deadlineMs: SERVICE_OP_DEADLINE_MS, signal },
+        parseServiceAck,
       );
     },
 
     async serviceStatus(h, name, signal) {
       const l = await checkAdmission(h);
-      return statusOf(
-        await serviceCall(
-          ctx.dialIn,
-          l.id,
-          { op: "service.status", name },
-          { deadlineMs: OP_DEADLINE_MS, signal },
-        ),
+      return await serviceCall(
+        ctx.dialIn,
+        l.id,
+        { op: "service.status", name },
+        { deadlineMs: OP_DEADLINE_MS, signal },
+        (result) => statusOf(result, name),
       );
     },
 
     async serviceRequest(h, name, body, o) {
       const l = await checkAdmission(h);
-      const result = (await serviceCall(
+      return await serviceCall(
         ctx.dialIn,
         l.id,
-        { op: "service.request", name, body: b64Of(body), timeoutMs: o.timeoutMs },
+        {
+          op: "service.request",
+          name,
+          body: b64Of(body),
+          timeoutMs: o.timeoutMs,
+          ...(o.approvals && { approvals: o.approvals }),
+        },
         { deadlineMs: o.timeoutMs + EXEC_DEADLINE_MARGIN_MS, signal: o.signal },
-      )) as { body?: unknown } | null;
-      if (typeof result?.body !== "string")
-        throw new ToolError(
-          "The connected machine sent an invalid answer to service.request; update capybara-device on that machine and retry",
-        );
-      return bytesOf(result.body);
+        serviceReply,
+      );
     },
 
     async openStream(h, target, signal) {
