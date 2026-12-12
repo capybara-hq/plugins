@@ -646,6 +646,42 @@ describe("operations", () => {
     });
   });
 
+  it("background: status and stop answers carry the machine's merge results through", async () => {
+    const merge = {
+      dropped: [`${ROOTS.workspace}/a.txt`],
+      droppedCount: 3,
+      conflicts: [`${ROOTS.workspace}/b.txt`],
+      conflictCount: 1,
+      mergeError: "merge failed",
+    };
+    const s = setup(
+      machine({
+        backgroundStatus: () => ({
+          ok: true,
+          result: { state: "exited", exitCode: 0, timedOut: false, ...merge },
+        }),
+        backgroundStop: () => ({ ok: true, result: { outcome: "stopped", ...merge } }),
+      }),
+    );
+    const h = await created(s);
+    const ref: SandboxExecutionRef = {
+      executionId: "exec-1",
+      operationId: "operation-1",
+      instanceId: DEVICE,
+      instanceGeneration: h.generation,
+    };
+    expect(await s.provider.background?.status(h, ref, signal())).toEqual({
+      state: "exited",
+      exitCode: 0,
+      timedOut: false,
+      ...merge,
+    });
+    expect(await s.provider.background?.stop(h, ref, { graceMs: 100, signal: signal() })).toEqual({
+      outcome: "stopped",
+      ...merge,
+    });
+  });
+
   it("with no binding, every call on a handle but a stop is gone before anything is sent", async () => {
     const s = setup(
       machine({ backgroundStop: () => ({ ok: true, result: { outcome: "stopped" } }) }),

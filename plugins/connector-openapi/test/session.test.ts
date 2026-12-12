@@ -1,8 +1,8 @@
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import {
-  type AuthInjection,
   type Connector,
+  type ConnectorCredential,
   type ConnectorSession,
   NetDeniedError,
   ToolError,
@@ -17,6 +17,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 import { createOpenApiConnector } from "../src/connector.js";
 import type { NetFetch } from "../src/http.js";
+
+/** What a kernel before credential brokering returns from `auth()`, plus the reference form. */
+type AuthInjection = ConnectorCredential & {
+  headers?: Record<string, string>;
+  query?: Record<string, string>;
+};
 
 /** 对着本地假 OpenAPI 服务的会话用例：取文档、调用、鉴权注入、401 重试、错误分类。 */
 
@@ -68,7 +74,7 @@ async function open(endpoint: Record<string, unknown>, o: OpenOpts = {}) {
   return c.open({
     endpoint: c.endpointSchema.parse(endpoint),
     orgId: ORG,
-    auth: o.auth ?? (async () => ({ headers: { "X-API-Key": KEY } })),
+    auth: o.auth ?? (async (): Promise<AuthInjection> => ({ headers: { "X-API-Key": KEY } })),
     onUnauthorized: o.onUnauthorized ?? (async () => {}),
     signal: new AbortController().signal,
   });

@@ -66,7 +66,7 @@ export {
 const plugin = defineExtension({
   name: "device-local",
   version: "0.1.0-rc.27",
-  sdk: "^0.1.0-rc.116",
+  sdk: "^0.1.0-rc.119",
   provides: [
     {
       value: DEVICE_PROVIDER_EXTENSION_POINT,

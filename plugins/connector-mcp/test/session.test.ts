@@ -1,5 +1,5 @@
 import type {
-  AuthInjection,
+  ConnectorCredential,
   ConnectorSession,
   ElicitationRequest,
   ElicitationResponse,
@@ -59,13 +59,19 @@ async function fake(opts: FakeMcpServerOptions): Promise<FakeMcpServer> {
   return s;
 }
 
+/** What a kernel before credential brokering returns from `auth()`, plus the reference form. */
+type AuthInjection = ConnectorCredential & {
+  headers?: Record<string, string>;
+  query?: Record<string, string>;
+};
+
 interface OpenOpts {
   auth?: () => Promise<AuthInjection>;
   onUnauthorized?: () => Promise<void>;
   headers?: Record<string, string>;
   signal?: AbortSignal;
   log?: Logger;
-  onToolsChanged?: () => void;
+  onToolsChanged?: () => void | Promise<void>;
   onElicit?: (r: ElicitationRequest) => Promise<ElicitationResponse>;
   net?: NetFetch;
 }
@@ -75,10 +81,14 @@ async function open(server: FakeMcpServer, o: OpenOpts = {}): Promise<ConnectorS
   const s = await c.open({
     endpoint: c.endpointSchema.parse({ url: server.url, headers: o.headers ?? {} }),
     orgId: ORG,
-    auth: o.auth ?? (async () => ({ headers: {} })),
+    auth: o.auth ?? (async (): Promise<AuthInjection> => ({ headers: {} })),
     onUnauthorized: o.onUnauthorized ?? (async () => {}),
     signal: o.signal ?? new AbortController().signal,
-    ...(o.onToolsChanged && { onToolsChanged: o.onToolsChanged }),
+    ...(o.onToolsChanged && {
+      onToolsChanged: async () => {
+        await o.onToolsChanged?.();
+      },
+    }),
     ...(o.onElicit && { onElicit: o.onElicit }),
   });
   sessions.push(s);
@@ -163,7 +173,10 @@ describe("ctx.net", () => {
       .open({
         endpoint: c.endpointSchema.parse({ url: "https://10.0.0.5/mcp?tenant=secret-q" }),
         orgId: ORG,
-        auth: async () => ({ headers: { authorization: "Bearer tok-1" }, query: { k: "v-1" } }),
+        auth: async (): Promise<AuthInjection> => ({
+          headers: { authorization: "Bearer tok-1" },
+          query: { k: "v-1" },
+        }),
         onUnauthorized: async () => {},
         signal: new AbortController().signal,
       })
@@ -411,7 +424,7 @@ describe("callTool 映射", () => {
       .open({
         endpoint: c.endpointSchema.parse({ url }),
         orgId: ORG,
-        auth: async () => ({ headers: {} }),
+        auth: async (): Promise<AuthInjection> => ({ headers: {} }),
         onUnauthorized: async () => {},
         signal: new AbortController().signal,
       })
@@ -691,7 +704,11 @@ describe("tools/list_changed", () => {
   it("调用途中收到通知 → 调用 onToolsChanged；结果照常返回", async () => {
     const server = await changingServer();
     let changed = 0;
-    const s = await open(server, { onToolsChanged: () => changed++ });
+    const s = await open(server, {
+      onToolsChanged: () => {
+        changed++;
+      },
+    });
     const r = await s.callTool("install_plugin", {}, new AbortController().signal);
     expect(r).toEqual({ content: [{ type: "text", text: "installed" }] });
     expect(changed).toBe(1);
