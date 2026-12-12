@@ -992,7 +992,7 @@
     },
     {
       "name": "device-local",
-      "version": "0.1.0-rc.29",
+      "version": "0.1.0-rc.30",
       "summary": {
         "en": "Let members connect their own computers as devices for agents.",
         "zh": "让成员将自己的电脑接入平台，作为智能体的工作设备。"
@@ -1005,7 +1005,7 @@
       "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/device-local#readme",
       "permissions": {
         "keys": [
-          "permissions.dialin:capybara-device/7",
+          "permissions.dialin:capybara-device/8",
           "provides:device-provider@1",
           "table:bindings",
           "table:connections"
@@ -1015,8 +1015,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-local",
-          "version": "0.1.0-rc.29",
-          "integrity": "sha512-eMO4dOtD47ObVWFkFaKq2Jd2aaVcw1mv9pAPt7RtpKur/ovK7uCrsa0C+EpgWqX34PE39sfSrf4GtoR11QBpFg=="
+          "version": "0.1.0-rc.30",
+          "integrity": "sha512-FgSeiBUhQqxPa7EYvZ6DSVlITOnXrb5TxAhp9Rz+Auq/iU+8JzndJ2hdq1DZXe0jUD6uqKWsGZgCiitMgPNP1g=="
         }
       }
     },
@@ -1300,7 +1300,7 @@
     },
     {
       "name": "local-agents",
-      "version": "0.1.0-rc.7",
+      "version": "0.1.0-rc.8",
       "summary": {
         "en": "Use Claude Code, Codex and Antigravity on your own computer as conversation targets.",
         "zh": "在自己的电脑上使用 Claude Code、Codex、Antigravity，作为会话的对话对象。"
@@ -1316,6 +1316,7 @@
           "permissions.client",
           "permissions.deviceaccess.host:agents",
           "permissions.deviceaccess:agents",
+          "permissions.kv",
           "provides:conversation-target@1",
           "table:added_agents",
           "table:agent_usage",
@@ -1336,8 +1337,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-local-agents",
-          "version": "0.1.0-rc.7",
-          "integrity": "sha512-3MYh0+aZIwPcFsAh153R2schJlIQRby9j3mKe4p0abZDf0NPfJDdkXDPsQHSapjaZnTGKEbdyZpSVUOmL8+tTw=="
+          "version": "0.1.0-rc.8",
+          "integrity": "sha512-S/TeiW+4iunCVAyvLec+yjE4nGy0BcfLf5y86geHOsg9oOJnLT0fe87JfUplRI96cqbr+XiKF2hyh3JlGv3ieA=="
         }
       }
     }

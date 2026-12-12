@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.8
+
+### Patch Changes
+
+- 671d639: Require a machine-verified signature for local agent modes that skip permission prompts and for permission grants. Link pending approvals to the device page.
+
 ## 0.1.0-rc.7
 
 ### Patch Changes
