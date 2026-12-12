@@ -123,12 +123,16 @@ export type DriverEvent =
       requestId: string;
       title: string;
       detail?: string;
+      command?: string;
+      cwd?: string;
       options: { id: string; label: LocalizedName; requiresSignature?: boolean }[];
     }
   | { type: "turn"; state: "ended" | "failed"; error?: string };
 
 /** What a driver needs to run a conversation's agent process. */
 export interface DriverSessionOptions {
+  /** The daemon checks new messages on admission. Queued messages need a fresh check on dispatch. */
+  beforeQueuedTurn?: () => Promise<void>;
   conversationId: string;
   /** The working directory, already resolved. */
   cwd: string;

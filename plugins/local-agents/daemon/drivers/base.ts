@@ -4,6 +4,7 @@
 
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { realpathSync } from "node:fs";
 import type {
   AgentKind,
   Driver,
@@ -25,6 +26,20 @@ export const AGENT_BINARIES: Record<AgentKind, string> = {
   codex: "codex",
   agy: "agy",
 };
+
+export const SAFE_MODE: Readonly<Record<AgentKind, string>> = {
+  claude: "manual",
+  codex: "read-only",
+  agy: "default",
+};
+
+/** Check the actual path at launch, including after process loss. Never normalize away "..". */
+export function checkDirectory(cwd: string) {
+  if (cwd.split("/").includes("..") || realpathSync.native(cwd) !== cwd)
+    throw new Error(
+      "The working directory must be an absolute path without links or parent segments.",
+    );
+}
 
 /** How long an interrupted turn may take to end before its process is killed. */
 export const INTERRUPT_WAIT_MS = 10_000;
@@ -74,6 +89,7 @@ export abstract class BaseDriver implements Driver {
 
   /** The agent's binary on the login PATH, or an error the person can act on. */
   protected binary(): string {
+    if (this.opts) checkDirectory(this.opts.cwd);
     const name = AGENT_BINARIES[this.kind];
     const file = findExecutable(name, this.ctx.env);
     if (file === undefined)
@@ -99,7 +115,9 @@ export abstract class BaseDriver implements Driver {
     const next = this.queue.shift();
     if (next === undefined) return;
     // its send already returned: a failure to begin it is its failed turn
-    void this.runTurn(next).catch((e: unknown) => {
+    const dispatchEpoch = this.epoch;
+    void this.runTurn(next, true).catch((e: unknown) => {
+      if (this.epoch !== dispatchEpoch) return;
       this.busy = true;
       this.endTurn("failed", errorText(e));
     });
@@ -116,17 +134,18 @@ export abstract class BaseDriver implements Driver {
 
   async start(opts: DriverStartOptions): Promise<void> {
     this.opts = {
+      ...(opts.beforeQueuedTurn && { beforeQueuedTurn: opts.beforeQueuedTurn }),
       conversationId: opts.conversationId,
       cwd: opts.cwd,
       ...(opts.model !== undefined && { model: opts.model }),
       ...(opts.effort !== undefined && { effort: opts.effort }),
-      ...(opts.mode !== undefined && { mode: opts.mode }),
+      mode: opts.mode ?? SAFE_MODE[this.kind],
     };
     await this.runTurn(opts.text);
   }
 
   async resume(sessionId: string, opts: DriverSessionOptions): Promise<boolean> {
-    this.opts = opts;
+    this.opts = { ...opts, mode: opts.mode ?? SAFE_MODE[this.kind] };
     this.sessionId = sessionId;
     try {
       return await this.reattach();
@@ -186,10 +205,15 @@ export abstract class BaseDriver implements Driver {
     });
   }
 
-  private async runTurn(text: string): Promise<void> {
+  private async runTurn(text: string, queued = false): Promise<void> {
+    const epoch = this.epoch;
     const seq = ++this.turnSeq;
     this.busy = true;
     try {
+      if (queued && this.opts?.beforeQueuedTurn) {
+        await this.opts.beforeQueuedTurn();
+        if (epoch !== this.epoch || seq !== this.turnSeq) return;
+      }
       await this.beginTurn(text);
     } catch (e) {
       // the turn already reported its end (its process died meanwhile): one event is enough

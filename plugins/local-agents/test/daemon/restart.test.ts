@@ -74,7 +74,7 @@ describe("restart", () => {
       op: "start",
       conversationId: "r1",
       kind: "claude",
-      cwd: "/p",
+      cwd: process.cwd(),
       text: "one",
       messageId: "r1-m1",
     });

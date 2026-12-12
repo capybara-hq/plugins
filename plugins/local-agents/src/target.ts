@@ -506,7 +506,10 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       const fields = { orgId: a.orgId, conversationId: a.conversationId, error: reply.error };
       if (reply.code === "request_closed")
         log.info("local-agents: an answer came after its request was closed", fields);
-      else log.warn("local-agents: the device did not take an answer", fields);
+      else {
+        log.warn("local-agents: the device did not take an answer", fields);
+        await answerNotDelivered(a, reply.error);
+      }
     },
 
     async stop(a) {

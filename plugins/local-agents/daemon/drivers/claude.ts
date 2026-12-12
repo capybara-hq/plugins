@@ -366,6 +366,8 @@ export class ClaudeDriver extends BaseDriver {
     this.emit({
       type: "request",
       requestId,
+      ...(typeof input.command === "string" && { command: input.command }),
+      ...(this.opts && { cwd: this.opts.cwd }),
       title: str(request.title) ?? `Allow ${tool}?`,
       detail: [str(request.description), reason, what]
         .filter((x) => x !== undefined && x !== "")

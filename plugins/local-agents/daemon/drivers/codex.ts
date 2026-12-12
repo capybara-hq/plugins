@@ -39,13 +39,13 @@ const MODE_POLICY: Record<string, { approvalPolicy: string; sandbox: string }> =
   "full-access": { approvalPolicy: "never", sandbox: "danger-full-access" },
 };
 
-/** The thread settings of a mode (none: the person's own Codex configuration decides). */
+/** Pin both settings even when the caller omitted a mode. */
 export function codexPolicy(mode: string | undefined): {
-  approvalPolicy?: string;
-  sandbox?: string;
+  approvalPolicy: string;
+  sandbox: string;
 } {
-  if (mode === undefined) return {};
-  const p = MODE_POLICY[mode];
+  const id = mode ?? "read-only";
+  const p = Object.hasOwn(MODE_POLICY, id) ? MODE_POLICY[id] : undefined;
   if (p === undefined) throw new Error(`Codex has no permission mode "${mode}".`);
   return p;
 }
@@ -232,8 +232,10 @@ async function openAppServer(
   opts: { cwd: string; env: Env },
   handlers: Omit<ConstructorParameters<typeof JsonRpcPeer>[1], "jsonrpc">,
   timeoutMs: number,
+  onSpawn?: (proc: ChildProcessWithoutNullStreams) => void,
 ): Promise<{ proc: ChildProcessWithoutNullStreams; peer: JsonRpcPeer }> {
   const proc = spawnAgent(file, ["app-server"], opts);
+  onSpawn?.(proc);
   try {
     await spawned(proc);
   } catch (e) {
@@ -394,6 +396,9 @@ export class CodexDriver extends BaseDriver {
         },
       },
       this.ms(INIT_TIMEOUT_MS),
+      (proc) => {
+        this.proc = proc;
+      },
     );
     const settings = {
       cwd: opts.cwd,
@@ -522,6 +527,16 @@ export class CodexDriver extends BaseDriver {
       requestId,
       title: ask.title,
       detail: ask.detail,
+      ...(typeof params.command === "string"
+        ? { command: params.command }
+        : Array.isArray(params.command)
+          ? { command: params.command.join(" ") }
+          : {}),
+      ...(typeof params.cwd === "string"
+        ? { cwd: params.cwd }
+        : this.opts
+          ? { cwd: this.opts.cwd }
+          : {}),
       options: ask.options.map(({ id: optionId, label }) => ({ id: optionId, label })),
     });
   }

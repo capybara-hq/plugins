@@ -89,6 +89,7 @@ export function parseRequest(
     case "start":
       if (!convId(r.conversationId) || !isAgentKind(r.kind) || !str(r.messageId))
         return "start needs conversationId, kind and messageId.";
+      if (r.mode !== undefined && !str(r.mode)) return "Invalid mode.";
       if (r.initiator !== undefined && r.initiator !== "agent" && r.initiator !== "person")
         return "Invalid initiator.";
       if (typeof r.text !== "string") return "start needs text.";

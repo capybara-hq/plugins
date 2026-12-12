@@ -56,7 +56,8 @@ the web or the mobile app, while it runs on their Mac with their own login (loca
 
 - **The agents run as the person.** They run with the machine user's rights and their own
   logins, outside any Capybara sandbox. What an agent may do is decided by **its own permission
-  mode**, chosen per conversation or as the agent's default:
+  mode**. When a person omits the mode, the daemon selects Claude Code `manual`, Codex
+  `read-only` or Antigravity `default`. Available modes are:
   - Claude Code: `manual`, `acceptEdits`, `auto`, `plan`, `bypassPermissions`;
   - Codex: `default`, `untrusted`, `read-only`, `full-access`;
   - Antigravity: `default`, `accept-edits`, `auto`, `plan`, `yolo`.
@@ -65,6 +66,12 @@ the web or the mobile app, while it runs on their Mac with their own login (loca
   the mode, initiator and working directory. The daemon asks the machine to verify that
   signature before starting the CLI. Granting a permission requires a separate signature
   for the specific conversation, request and option. Denials need no signature.
+  The daemon records a start intent before spending a single-use signature so it can
+  recover the same start after a crash.
+- **Agent-initiated sessions** require a signed delegation. The daemon verifies it on
+  resume, on each message and before dispatching queued work. It checks for revocation
+  every five seconds and sets a separate expiry timer. Expiry, revocation or loss of
+  verification stops the process tree and discards queued work.
   Capybara's command review and network rules do not apply to these agents.
 - **Free mode** uses the signed device workspace (`~/.capybara/workspace/<deviceId>`) for
   modes that skip prompts. Other person-started modes use the person's home directory.

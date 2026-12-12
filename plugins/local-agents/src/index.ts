@@ -58,13 +58,13 @@ export default defineExtension({
     deviceAccess: {
       signingTexts: {
         "start-mode": {
-          en: "Start {agent} in {mode} mode in {root}",
-          zh: "在 {root} 以 {mode} 模式启动 {agent}",
+          en: "Start {agent} in {mode} mode in {root}. The agent runs as you and can access files beyond the project. The directory only selects where it starts.",
+          zh: "在 {root} 以 {mode} 模式启动 {agent}。智能体以你的身份运行，可以访问项目以外的文件。目录仅指定启动位置。",
         },
         "allow-request": { en: "Allow {agent} to {action}", zh: "允许 {agent}：{action}" },
         "delegate-agents": {
-          en: "Let Capybara agents start {agent} in {modes} mode in {roots} until {expires}. In this mode the session acts with your full power on this computer inside those directories.",
-          zh: "到 {expires} 之前，允许 Capybara 智能体在 {roots} 以 {modes} 模式启动 {agent}。这个模式下，会话在这些目录里拥有你在这台电脑上的全部权限。",
+          en: "Let Capybara agents start {agent} in {modes} mode in {roots} until {expires}. The agent runs as you with full access to your files beyond the project. The directories only select where it starts.",
+          zh: "到 {expires} 之前，允许 Capybara 智能体在 {roots} 以 {modes} 模式启动 {agent}。智能体以你的身份运行，可以访问项目以外的文件。目录仅指定启动位置。",
         },
       },
       services: [
@@ -80,8 +80,8 @@ export default defineExtension({
         {
           value: SERVICE,
           purpose: {
-            zh: "在本人电脑上沙箱之外运行本地智能体程序，读写其项目文件并执行命令",
-            en: "Runs the local agent programs outside the sandbox on the person's own computer, where they read and write project files and run commands",
+            zh: "本地智能体以你的身份在沙箱外运行，可以读写项目以外的文件。目录仅指定启动位置。",
+            en: "Local agents run as you outside the sandbox and can read and write files beyond the project. The directory only selects where they start.",
           },
         },
       ],

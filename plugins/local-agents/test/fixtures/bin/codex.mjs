@@ -3,6 +3,8 @@
 // `jsonrpc` member: initialize, account, rate limits, models, threads, turns and approvals). See
 // common.mjs.
 
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   deferred,
   garbage,
@@ -216,6 +218,17 @@ readJsonLines((m) => {
       });
       return;
     case "thread/start": {
+      const config = join(process.env.FAKE_STATE_DIR, "config.toml");
+      if (existsSync(config)) {
+        const local = readFileSync(config, "utf8");
+        writeFileSync(
+          join(process.env.FAKE_STATE_DIR, "effective.json"),
+          JSON.stringify({
+            approvalPolicy: p.approvalPolicy ?? local.match(/approval_policy = "([^"]+)"/)?.[1],
+            sandbox: p.sandbox ?? local.match(/sandbox_mode = "([^"]+)"/)?.[1],
+          }),
+        );
+      }
       const id = `thr_${process.pid}_${++threadN}`;
       rememberSession(id);
       reply(m.id, { thread: { id }, model: p.model ?? "gpt-fake", cwd: p.cwd });

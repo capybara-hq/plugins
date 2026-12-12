@@ -499,10 +499,21 @@ describe("bounded calls, one writer of state, owed deletions", () => {
     }));
     await target().answer(answerArgs());
     expect(c.mirrored).toEqual([]);
-    // any other refusal of an answer (an unknown option) is only logged too
-    c.answer(() => ({ ok: false, error: 'Unknown option "x".' }));
-    await target().answer(answerArgs({ optionId: "x" }));
-    expect(c.mirrored).toEqual([]);
+  });
+  it("shows a failed delivery when the daemon rejects an answer", async () => {
+    await started();
+    c.answer(() => ({ ok: false, error: "This answer needs your signature" }));
+    await target().answer(answerArgs());
+    expect(c.mirrored).toMatchObject([
+      {
+        events: [
+          {
+            type: "external_activity",
+            payload: { status: "failed", detail: "This answer needs your signature" },
+          },
+        ],
+      },
+    ]);
   });
 
   it("an answer the device refuses to take leaves a notice, never a failed turn", async () => {
