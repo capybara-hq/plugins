@@ -6,8 +6,8 @@ import { describe, expect, it } from "vitest";
 // config field no reviewed broker names (a credential placement, push delivery, an identity
 // policy) is forced into full access (`execution.config.secret-unbrokered:<field>`). The official
 // plugins below hold secrets and must stay where they run: each secret is brokered, its secret
-// mark agrees between the manifest and the config schema, and the kernel's own decision (the
-// `perm-execution` finding `capybara-plugin check` prints) is unchanged.
+// mark agrees between the manifest and the config schema, and the kernel reports isolated execution
+// in the `perm-execution` finding printed by `capybara-plugin check`.
 
 const dir = (name: string) => fileURLToPath(new URL(`../../../plugins/${name}`, import.meta.url));
 
@@ -22,8 +22,9 @@ async function execution(name: string) {
 }
 
 describe("official plugins with secrets keep their execution under the brokered-secret rule", () => {
-  it.each(["google", "push-apns", "push-fcm", "push-jpush"])(
-    "%s still runs isolated: every secret is brokered",
+  // Catalog 12 supports isolated web-fetch@1. Jina already places its key for search and fetch.
+  it.each(["google", "jina", "push-apns", "push-fcm", "push-jpush"])(
+    "%s runs isolated: every secret is brokered",
     async (name) => {
       const result = await execution(name);
       expect(result.failures).toEqual([]);
@@ -31,14 +32,4 @@ describe("official plugins with secrets keep their execution under the brokered-
       expect(result.execution).toBe("Execution: server: isolated");
     },
   );
-
-  it("jina is forced only by its web-fetch point, never by its key (both operations placed)", async () => {
-    const result = await execution("jina");
-    expect(result.failures).toEqual([]);
-    expect(result.secretMarks).toEqual([]);
-    expect(result.execution).toBe(
-      "Execution: server: full access (forced by execution.provider.unsupported:web-fetch@1)",
-    );
-    expect(result.execution).not.toContain("secret-unbrokered");
-  });
 });
