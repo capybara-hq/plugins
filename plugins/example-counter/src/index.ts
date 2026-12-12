@@ -106,17 +106,24 @@ export function countObservations(
   return [{ day: today.day, metric: "count", unit: "count", count, observedAt: now.toISOString() }];
 }
 
-/** The data of a delayed increment: the org it counts for and its idempotency key. */
-type DelayedInc = { orgId: string; jobId: string };
+/**
+ * The data of a delayed increment: the org it counts for, its idempotency key and the step, taken
+ * from the effective config of the request that queued it (a job carries only its data).
+ */
+type DelayedInc = { orgId: string; jobId: string; step: number };
+
+/** A member route call's org and step. */
+type Call = { orgId: string; step: number };
 
 /**
- * The org of a route call. Every route is `member`, so the kernel has authenticated a member of the
- * org in the URL before the handler runs; trust only `caller.orgId`, never an org in the body or
- * query.
+ * The org and step of a route call. Every route is `member`, so the kernel has authenticated a
+ * member of the org in the URL before the handler runs; trust only `caller.orgId`, never an org in
+ * the body or query. `caller.config` is the effective config for that org: the step comes from it,
+ * per call, not from the setup context.
  */
-function orgOf(caller: RouteCaller): string {
+function callOf(caller: RouteCaller): Call {
   if (caller.access !== "member") throw new Error("example-counter routes are member routes");
-  return caller.orgId;
+  return { orgId: caller.orgId, step: DeploymentConfig.parse(caller.config).step };
 }
 
 /**
@@ -204,24 +211,24 @@ export default defineExtension({
     ],
   },
   setup(ctx) {
-    const { step } = DeploymentConfig.parse(ctx.config);
-
-    ctx.queue.define<DelayedInc>("delayed-inc", async ({ orgId, jobId }) => {
+    ctx.queue.define<DelayedInc>("delayed-inc", async ({ orgId, jobId, step }) => {
       await applyDelayedInc(ctx.db, orgId, jobId, step);
     });
 
     ctx.http.registerRouter({
-      "POST /inc": async (_req, caller) =>
-        Response.json({ count: await applyInc(ctx.db, orgOf(caller), step) }),
+      "POST /inc": async (_req, caller) => {
+        const { orgId, step } = callOf(caller);
+        return Response.json({ count: await applyInc(ctx.db, orgId, step) });
+      },
     });
     ctx.http.registerRouter({
       "GET /count": async (_req, caller) =>
-        Response.json({ count: await currentCount(ctx.db, orgOf(caller)) }),
+        Response.json({ count: await currentCount(ctx.db, callOf(caller).orgId) }),
     });
     ctx.http.registerRouter({
       "POST /inc-later": async (_req, caller) => {
         const jobId = randomUUID();
-        const job: DelayedInc = { orgId: orgOf(caller), jobId };
+        const job: DelayedInc = { ...callOf(caller), jobId };
         await ctx.queue.add("delayed-inc", job, { delayMs: 200, jobId });
         return Response.json({ jobId });
       },
