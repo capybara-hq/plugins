@@ -219,7 +219,7 @@ const isRecorded = (c: Connection, conn: DialInConnectionInfo | undefined): bool
   c.machineId === conn?.machineId && c.connectionId === conn?.connectionId;
 
 /**
- * The provider's dial-in handler for `capybara-device/7`. The machine is not trusted: every hello
+ * The provider's dial-in handler for `capybara-device/8`. The machine is not trusted: every hello
  * and event body is parsed strictly (`parseDeviceFrame`, {@link parseServiceEventFrame}) and
  * checked against the stored binding before anything is stored. When the device's report revision
  * moved, the kernel is told (`ctx.devices.reportChanged`) after the write committed; it reads the
@@ -372,6 +372,12 @@ export function createDialInHandler(
         event = parseDeviceFrame(frame, "event");
       } catch (e) {
         ctx.log.warn("dropped an invalid frame from a machine", { deviceId, error: errMsg(e) });
+        return;
+      }
+      // The gateway already mirrors pinned keys and audits refusals. Neither changes consent.
+      if (event.type === "keys" || event.type === "signature.refused") {
+        const { connection } = await store.state(deviceId);
+        if (connection && isRecorded(connection, conn)) await tell(deviceId);
         return;
       }
       await change(deviceId, (s) => {

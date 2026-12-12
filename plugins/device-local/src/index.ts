@@ -60,7 +60,7 @@ export {
 
 /**
  * `device-provider@1` over the kernel's dial-in channel: a machine signs in with `capybara-device`
- * (protocol `capybara-device/7`) and serves one device; every operation is relayed to it with the
+ * (protocol `capybara-device/8`) and serves one device; every operation is relayed to it with the
  * rules the kernel sent, and the machine reports its owner's consent.
  */
 const plugin = defineExtension({

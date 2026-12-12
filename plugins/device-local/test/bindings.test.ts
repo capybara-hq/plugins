@@ -217,6 +217,7 @@ const unboundHello = (revision: number) => ({
     background: false,
     unavailableReason: "The instance is not bound yet",
   },
+  keysRevision: { epoch: "enrollment", revision: 0 },
   consent: consentOf({ revision }),
   instanceGeneration: null,
 });

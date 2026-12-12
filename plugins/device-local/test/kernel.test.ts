@@ -31,7 +31,7 @@ import { consentOf, LIMITS, ROOTS, SUPPORT } from "./fakes.js";
 
 /**
  * device-local in one in-process kernel (api, worker and gateway roles): a fake machine speaking
- * `capybara-device/7` signs in to a device of this provider, says hello and changes its owner's
+ * `capybara-device/8` signs in to a device of this provider, says hello and changes its owner's
  * consent; the kernel stores the provider's report and its revision. Operations against a real
  * capybara-device are the end-to-end test's.
  */
@@ -84,6 +84,7 @@ async function sessionCookie(name: string): Promise<string> {
 
 /** An unbound program's hello body (it just signed in: no instance generation yet). */
 const unboundHello = (consent = consentOf()) => ({
+  keysRevision: { epoch: "enrollment", revision: 0 },
   roots: ROOTS,
   sessionIsolation: false,
   features: ["networkReport", "projects"],
@@ -128,7 +129,7 @@ describe("device-local in a kernel", () => {
     return { status: r.statusCode, body: (r.json() as { device: DeviceViewJson }).device };
   };
 
-  it("a device signed in with capybara-device/7 reads online and its report revision reaches devices.report_revision", async () => {
+  it("a device signed in with capybara-device/8 reads online and its report revision reaches devices.report_revision", async () => {
     const signedIn = await signInFakeMachine(k, {
       orgId,
       session: cookie,
@@ -179,7 +180,7 @@ describe("device-local in a kernel", () => {
     }
   });
 
-  it("a hello the provider refuses closes the connection with the provider's code", async () => {
+  it("refuses protocol 7 at upgrade and returns the provider code for an invalid generation on protocol 8", async () => {
     const signedIn = await signInFakeMachine(k, {
       orgId,
       session: cookie,
@@ -187,11 +188,21 @@ describe("device-local in a kernel", () => {
       protocol: DEVICE_DIAL_IN_PROTOCOL,
       name: "refused",
     });
+    await expect(
+      FakeDialInMachine.connect({
+        url: `ws://127.0.0.1:${k.port}/device/connect`,
+        credential: signedIn.credential,
+        protocol: "capybara-device/7",
+        hello: unboundHello(),
+      }),
+    ).rejects.toThrow(
+      /HTTP 426.*device\.program_outdated.*capybara-device\/8.*capybara-device\/7.*Update/,
+    );
     const refused = await FakeDialInMachine.connect({
       url: `ws://127.0.0.1:${k.port}/device/connect`,
       credential: signedIn.credential,
       protocol: DEVICE_DIAL_IN_PROTOCOL,
-      hello: { ...unboundHello(), mode: "os" },
+      hello: { ...unboundHello(), instanceGeneration: "not-numeric" },
     }).then(
       () => "accepted",
       (e: unknown) => String(e),

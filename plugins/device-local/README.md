@@ -2,23 +2,26 @@
 
 Devices on people's own computers (`device-provider@1` over the kernel's dial-in channel). A machine
 signs in with [`capybara-device`](https://www.npmjs.com/package/@capybara-hq/device) (protocol
-`capybara-device/7`, declared as `permissions.dialIn`) and serves one device; every operation of the
+`capybara-device/8`, declared as `permissions.dialIn`) and serves one device; every operation of the
 device is relayed to it through `ctx.dialIn`, with the operation's rules (`scope.rules`) as the
-kernel sent them. The kernel holds the machine's socket and relays the
-frames without reading them; this plugin checks every request before it is sent and parses every
-answer strictly (the machine is not trusted).
+kernel sent them. The kernel holds the machine's socket, mirrors pinned keys from the
+hello and `keys` events, and audits `signature.refused` events. The provider checks the frames
+through the SDK and passes signed approvals to the machine for verification. A protocol 7 machine
+receives an upgrade instruction on connection.
 
 ## How the provider maps the device lifecycle
 
 | Kernel call | On the machine |
 |---|---|
-| `createFileSystem` / `destroyFileSystem` | Nothing on the machine; `destroyFileSystem` forgets the device's rows. When the device is deleted or the machine logs out, the machine deletes only its credential file: the device's workspace (`~/.capybara/workspace/<device id>`) and its internal directory (`~/.capybara/devices/<device id>`) stay on the computer, and its owner may delete them |
+| `createFileSystem` / `destroyFileSystem` | Nothing on the machine; `destroyFileSystem` forgets the device's rows. When the device is deleted or the machine logs out, the device's workspace (`~/.capybara/workspace/<device id>`) and its internal directory (`~/.capybara/devices/<device id>`) stay on the computer, and its owner may delete them |
 | `create` | `create` (ends the previous generation's background work, answers the directory's roots), then `bindInstance` of a new instance generation; the handle is handed out only once the machine attested the binding |
 | `resume` | Needs the machine online. `create` again (ends any background work a suspension could not reach), then the identical `bindInstance`; `gone` when the roots changed (a new login into another directory) or the machine can no longer hold the generation (its runtime changed) |
 | `update` | Nothing on the machine: a widening of the network (every host still allowed) is stored with the generation's binding, new resources included, and answers `updated`; the next `ensureService` sends the network, and the machine restarts a running service started with another. A narrowing or a call without a fence answers `recreate` |
 | `suspend` / `destroy` | `create` when the machine is online: the generation's tracked background work ends, files are kept. Never fails while the machine is offline |
-| `operation` / `prepare` / `browse` / `background` / `revokeOperation` | The scoped protocol 7 operations, each with its admitted scope |
-| raw `exec` / `readFile` / … , `killAll` / `killTagged` | Refused or nothing: a protocol 7 machine runs work only under an admitted operation scope |
+| `operation` / `prepare` / `browse` / `background` / `revokeOperation` | The scoped protocol 8 operations, each with its admitted scope |
+| `deliverSigned` | Sends a `signed` operation to record a statement (including key changes) or revoke digests and waits for the machine's answer |
+| `ensureService` / `serviceRequest` | Relays up to 32 signed approvals unchanged, including when the machine requests the service files |
+| raw `exec` / `readFile` / … , `killAll` / `killTagged` | Refused or nothing: a protocol 8 machine runs work only under an admitted operation scope |
 
 **Limits and fencing.** The limits in force are stored with the generation's binding (`create`
 stores the kernel's, `update` replaces them on a widening); the kernel keeps the handle as `create`
@@ -48,8 +51,7 @@ is the device being offline.
 ## Hello, consent and device report
 
 The machine is not trusted. Every hello and event body is parsed strictly (`parseDeviceFrame`);
-a hello that does not parse (a protocol 6 hello among them: no reader of it is kept), names a
-generation this provider never bound, or names the installed generation under another runtime
+a hello that does not parse, names a generation this provider never bound, or names the installed generation under another runtime
 identity is refused (`local.invalid_hello`, `local.identity_mismatch`) and nothing is stored. The
 plugin keeps one row per device in its schema `plugin_device_local`: `connections` (the last
 accepted hello and the owner's consent) and `bindings` (the current instance generation and what
@@ -135,4 +137,4 @@ with this plugin, only with `CAPYBARA_TEST_DEVICE_LOCAL_E2E=1` (Docker for the t
 sign-in through the code flow, a `Bash` call, a restart that keeps the binding and one under a
 changed runtime that is rebound, another machine replacing the first, and device deletion. Each
 program runs under a temporary `HOME` (its state in `~/.capybara/device` there). It needs a published `capybara-device`
-that speaks protocol 7.
+that speaks protocol 8.

@@ -47,7 +47,7 @@ describe("project refusals", () => {
     expect(isProjectPathRefusedError(denied)).toBe(false);
   });
 
-  it("the protocol 6 outside-reach code is no protocol 7 refusal", () => {
+  it("the protocol 6 outside-reach code is no protocol 8 refusal", () => {
     expect(() =>
       parseDeviceFrame(
         { ok: false, error: { kind: "project_refused", message: "x", refusal: "outside-reach" } },

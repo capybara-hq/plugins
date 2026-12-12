@@ -5,6 +5,7 @@ import {
   type DeviceStream,
   deviceServiceFilesDigest,
   isSandboxGoneError,
+  signedApprovalRefusalMessage,
 } from "@capybara-hq/plugin-sdk";
 import { DEVICE_SERVICE_ARGV_PROBE, runDeviceServiceConformance } from "@capybara-hq/testing";
 import { describe, expect, it } from "vitest";
@@ -16,6 +17,7 @@ import {
   SERVICE_OP_DEADLINE_MS,
 } from "../src/index.js";
 import {
+  APPROVAL,
   consentOf,
   fakeDialIn,
   fakeLog,
@@ -175,6 +177,57 @@ const SPEC = {
 };
 
 describe("device-local services", () => {
+  it("relays 32 approvals unchanged on both ensure attempts and the service request", async () => {
+    const { provider, m, connections } = setup();
+    helloWith(connections, ["hostServices"]);
+    const approvals = Array.from({ length: 32 }, (_, i) => ({ ...APPROVAL, keyId: `key-${i}` }));
+    await provider.ensureService?.(HANDLE, { ...SPEC, host: true }, signal(), { approvals });
+    await provider.serviceRequest?.(HANDLE, SPEC.name, new Uint8Array(), {
+      timeoutMs: 1000,
+      signal: signal(),
+      approvals,
+    });
+    expect(m.requests.map((r) => r.approvals)).toEqual([approvals, approvals, approvals]);
+  });
+
+  it("rejects malformed service approvals before sending", async () => {
+    const { provider, m } = setup();
+    const approvals = [{ ...APPROVAL, extra: true }];
+    await expect(provider.ensureService?.(HANDLE, SPEC, signal(), { approvals })).rejects.toThrow(
+      TypeError,
+    );
+    expect(m.requests).toEqual([]);
+  });
+
+  it("preserves the signature refusal on a denied host start without a files retry", async () => {
+    const { provider, dial, connections } = setup();
+    helloWith(connections, ["hostServices"]);
+    const message = signedApprovalRefusalMessage(
+      { reason: "missing", kind: "host-service" },
+      "sign first",
+    );
+    dial.state.answer = () => ({ ok: false, error: { kind: "denied", message } });
+    await expect(
+      provider.ensureService?.(HANDLE, { ...SPEC, host: true }, signal()),
+    ).rejects.toMatchObject({ name: "SandboxScopeDeniedError", message });
+    expect(dial.sent).toHaveLength(1);
+  });
+
+  it("refuses more than 32 approvals before either service call", async () => {
+    const { provider, m } = setup();
+    const approvals = Array(33).fill(APPROVAL);
+    await expect(provider.ensureService?.(HANDLE, SPEC, signal(), { approvals })).rejects.toThrow(
+      /32/,
+    );
+    await expect(
+      provider.serviceRequest?.(HANDLE, SPEC.name, new Uint8Array(), {
+        timeoutMs: 1000,
+        signal: signal(),
+        approvals,
+      }),
+    ).rejects.toThrow(/32/);
+    expect(m.requests).toEqual([]);
+  });
   it("a machine from before service ids answers an actionable update, not a retry", async () => {
     const { m, provider } = setup({ preIds: true });
     await expect(provider.ensureService?.(HANDLE, SPEC, signal())).rejects.toMatchObject({
@@ -294,6 +347,17 @@ describe("device-local services", () => {
       );
       expect((e as Error).message).toMatch(/invalid service status/);
     }
+  });
+
+  it("counts signed approvals against the file retry frame capacity", async () => {
+    const { m, dial, provider } = setup();
+    dial.state.capacity = 128 * 1024;
+    const spec = { ...SPEC, files: { "echo.mjs": new Uint8Array(48 * 1024 - 128) } };
+    const approvals = [APPROVAL, APPROVAL];
+    await expect(provider.ensureService?.(HANDLE, spec, signal(), { approvals })).rejects.toThrow(
+      /frame/,
+    );
+    expect(m.requests).toHaveLength(1);
   });
 
   it("refuses service files larger than the connection's frame capacity before sending", async () => {
@@ -670,7 +734,8 @@ describe("device-local services", () => {
   });
 
   it("consent_needed with reason pending names the open question", async () => {
-    const e = await consentRefusal({ reason: "pending" });
+    const e = await consentRefusal({ reason: "pending", prompt: "0a1b2c3d" });
+    expect(e.details).toEqual({ reason: "pending", prompt: "0a1b2c3d" });
     expect(e).toBeInstanceOf(DeviceAccessError);
     expect(e).toMatchObject({
       code: "host_consent_missing",

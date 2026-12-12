@@ -4,6 +4,7 @@ import {
   type DeviceProvider,
   type DeviceServiceNetwork,
   type DeviceServiceStatus,
+  type DeviceSignedResult,
   deviceServiceFilesDigest,
   type ExecResult,
   type ExtensionContext,
@@ -112,7 +113,7 @@ const sameRoots = (a: SandboxRoots, b: SandboxRoots): boolean =>
 const bytesOf = (b64: string): Uint8Array => new Uint8Array(Buffer.from(b64, "base64"));
 const b64Of = (data: Uint8Array): string => Buffer.from(data).toString("base64");
 
-/** A raw method: a protocol 7 machine runs work only under an admitted operation scope. */
+/** A raw method: a protocol 8 machine runs work only under an admitted operation scope. */
 const refuseRaw =
   (method: string) =>
   async (..._args: unknown[]): Promise<never> => {
@@ -124,7 +125,7 @@ const refuseRaw =
 /**
  * The scope of a device with an owner: it must carry the operation's rules, with write roots (never
  * the whole instance) and the public network open. Anything else is the kernel's scope error
- * (`SandboxScopeValidationError`), refused before a request is built or sent; the protocol 7
+ * (`SandboxScopeValidationError`), refused before a request is built or sent; the protocol 8
  * request parser would refuse it as a bare protocol error.
  */
 function requireOwnerRules(scope: SandboxOperationScope): SandboxOperationScope {
@@ -193,7 +194,7 @@ export type DeviceLocalLifecycle = Omit<DeviceProvider, "report" | "permissionSu
 
 /**
  * `device-provider@1` for devices served by a machine connected with `capybara-device`: every
- * operation runs on the device's machine through `ctx.dialIn` (protocol 7), with the operation's
+ * operation runs on the device's machine through `ctx.dialIn` (protocol 8), with the operation's
  * rules (`scope.rules`) passed to the machine as the kernel sent them. The file system is the
  * device's directories on the machine, which belong to the machine's owner: `createFileSystem`
  * touches nothing and `destroyFileSystem` only forgets the device's rows. Deleting the device
@@ -243,7 +244,7 @@ export function createDeviceLocalProvider(
 
   /**
    * The machine's `create`: it drops the bound generation's tracked background work (exact stops
-   * by reference, files kept) and answers the device directory's roots. The only protocol 7
+   * by reference, files kept) and answers the device directory's roots. The only protocol 8
    * operation that ends a generation's work without stopping the program.
    */
   const machineCreate = async (
@@ -475,6 +476,13 @@ export function createDeviceLocalProvider(
     revokeOperation: async (h, ref, signal) => {
       await call(h.id, "revokeOperation", { ref }, { deadlineMs: OP_DEADLINE_MS, signal });
     },
+    // Owed operations belong to the device even when it has no bound instance.
+    async deliverSigned({ deviceId }, op, signal) {
+      return (await call(deviceId, "signed", op, {
+        deadlineMs: OP_DEADLINE_MS,
+        signal,
+      })) as DeviceSignedResult;
+    },
     background,
 
     async createFileSystem(args): Promise<FileSystemHandle> {
@@ -578,7 +586,7 @@ export function createDeviceLocalProvider(
       signal.throwIfAborted();
     },
 
-    /** A protocol 7 machine has no broad kill: the kernel revokes exact operations instead. */
+    /** A protocol 8 machine has no broad kill: the kernel revokes exact operations instead. */
     async killAll(_h, signal) {
       signal.throwIfAborted();
     },
@@ -620,7 +628,7 @@ export function createDeviceLocalProvider(
         return await serviceCall(
           ctx.dialIn,
           l.id,
-          body,
+          { ...body, ...(o?.approvals && { approvals: o.approvals }) },
           // a host start may wait for the owner's dialog on the machine
           {
             deadlineMs: "host" in body ? HOST_SERVICE_ENSURE_DEADLINE_MS : SERVICE_OP_DEADLINE_MS,
@@ -670,9 +678,10 @@ export function createDeviceLocalProvider(
         size += files[path].length + path.length;
       }
       const cap = await frameCapacity(ctx.dialIn, l.id);
-      if (size + FRAME_ENVELOPE_BYTES > cap)
+      const approvalBytes = o?.approvals ? Buffer.byteLength(JSON.stringify(o.approvals)) : 0;
+      if (size + approvalBytes + FRAME_ENVELOPE_BYTES > cap)
         throw new ToolError(
-          `The service files for ${spec.name} (${size} bytes encoded) do not fit in one frame of the connected machine (${cap} bytes); raise CAPYBARA_DEVICES__DIAL_IN__MAX_FRAME_BYTES on the deployment and the machine, or use a smaller service`,
+          `The service files for ${spec.name} (${size} bytes encoded, ${approvalBytes} bytes of approvals) do not fit in one frame of the connected machine (${cap} bytes); raise CAPYBARA_DEVICES__DIAL_IN__MAX_FRAME_BYTES on the deployment and the machine, or use a smaller service`,
         );
       return await send(files);
     },
@@ -704,7 +713,13 @@ export function createDeviceLocalProvider(
       const result = (await serviceCall(
         ctx.dialIn,
         l.id,
-        { op: "service.request", name, body: b64Of(body), timeoutMs: o.timeoutMs },
+        {
+          op: "service.request",
+          name,
+          body: b64Of(body),
+          timeoutMs: o.timeoutMs,
+          ...(o.approvals && { approvals: o.approvals }),
+        },
         { deadlineMs: o.timeoutMs + EXEC_DEADLINE_MARGIN_MS, signal: o.signal },
       )) as { body?: unknown } | null;
       if (typeof result?.body !== "string")
