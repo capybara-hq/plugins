@@ -322,7 +322,8 @@ describe("connector-openapi 端到端", () => {
         name: "Pets",
         slug: "pets",
         connector: "openapi",
-        endpoint: { specUrl: api.specUrl },
+        // baseUrl is the credential origin: without it the kernel attaches no credential
+        endpoint: { specUrl: api.specUrl, baseUrl: `${api.url}/v1` },
         auth: { type: "api_key", ownership: "org", in: "header", name: "X-API-Key" },
         credential: { token: KEY },
       },

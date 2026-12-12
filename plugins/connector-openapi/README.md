@@ -2,6 +2,11 @@
 
 OpenAPI connector (connector@1): one tool per operation of an OpenAPI 3.0 / 3.1 HTTP API.
 
+The endpoint takes the document (`specUrl`, fetched without credentials, or `specText`) and
+`baseUrl`, the API's base URL. `baseUrl` is the credential origin: the kernel attaches the
+connection's API key or token only to requests for its origin, so a connection with credentials
+must set it (without it the kernel refuses the request with an error naming the field).
+
 ## Icon
 
 `icon.svg`: the OpenAPI Initiative logo (owner: the OpenAPI Initiative (The Linux Foundation)), downloaded on

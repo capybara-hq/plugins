@@ -37,11 +37,11 @@ interface Connector {
 }
 interface ConnectorOpenArgs {
   endpoint: unknown;                        // already validated against endpointSchema
-  auth(): Promise<AuthInjection>;           // { headers, query? }
+  auth(): Promise<ConnectorCredential>;     // { secretRef? }: a one-use reference
   onUnauthorized(): Promise<void>;
   signal: AbortSignal;
   orgId: string;                            // pass to ctx.net.fetch as opts.orgId
-  onToolsChanged?(): void;                  // optional
+  onToolsChanged?(): Promise<void>;         // optional
   onElicit?(req: ElicitationRequest): Promise<ElicitationResponse>;   // optional
 }
 interface ConnectorSession {
@@ -69,7 +69,7 @@ For every `listTools` (install, refresh, drift check), every tool call and every
 
 ## Rules for outbound requests
 
-- **Call `auth()` before every request** and merge its `headers` / `query`; never fetch it once per session (credentials refresh). Credentials appear only at that moment: never store, log or echo them.
+- **Call `auth()` before every request** and pass its `secretRef` to `ctx.net.fetch(url, init, { orgId, secretRef })` (nothing when it is undefined: no credential); never fetch it once per session (a reference is claimable once, and credentials refresh). `ctx.net` (in process) or the isolated broker attaches the credential (header or query) itself, only to an origin of an endpoint field marked with the SDK's `credentialOrigin()`: the connector never holds a token or key. Mark the URL fields that may receive credentials (connector-mcp `url`, connector-openapi `baseUrl`); a connection with credentials whose endpoint sets no marked field gets an error naming the field.
 - **On 401, call `onUnauthorized()` once and retry once with a fresh `auth()`**; still 401 -> `ToolError("Authentication failed for this app; ask the user to reconnect it.")`. No loops, and no retries of other errors inside the extension: retries and the circuit breaker are the kernel's.
 - **Never follow redirects** (`fetch(…, { redirect: "manual" })`, any 3xx is an error): following would carry the body and the injected credentials to another origin. Fetching a remote description (OpenAPI `specUrl`) carries no credentials and follows no redirects either.
 - **Every request goes through `ctx.net.fetch` with the session's `orgId`**, including server addresses declared in documents and description fetches (OpenAPI `specUrl`). Detect a refusal with `isNetDeniedError` (by name, never `instanceof`) and turn it into `ToolError` (default kind `error`: the remote was never contacted, so it does not count toward the breaker) whose message names the host (`e.host`, plus the kernel's English reason) and never the full URL, its query or headers.
@@ -98,7 +98,7 @@ For every `listTools` (install, refresh, drift check), every tool call and every
 
 ## `onToolsChanged`
 
-When the remote reports a changed tool list (MCP `notifications/tools/list_changed`), call `args.onToolsChanged?.()`: don't wait on it, it may be called many times, and it never affects the current call. The kernel enqueues one deduplicated drift check. The connector never re-fetches the list itself.
+When the remote reports a changed tool list (MCP `notifications/tools/list_changed`), call `args.onToolsChanged?.()`: it returns a promise (on the isolated tier a call to the kernel); a rejection only means the check was not scheduled, so log it and never fail the call. It may be called many times and never affects the current call. The kernel enqueues one deduplicated drift check. The connector never re-fetches the list itself.
 
 ## `onElicit`: the remote asks the user mid-call
 
@@ -113,7 +113,7 @@ For MCP `elicitation/create` (form and URL modes), call `args.onElicit?.(request
 
 ## What the kernel owns
 
-- **OAuth and credentials**: the Bearer from `auth()` is refreshed by the kernel before expiry; `onUnauthorized()` forces a refresh under a cross-replica lock; a rejected refresh deletes the credential and the call gets "connection required". Authorization-code (with MCP discovery and dynamic client registration) and client-credentials flows are entirely the kernel's. The connector only calls `auth()` / `onUnauthorized()`.
+- **OAuth and credentials**: the Bearer behind `auth()`'s reference is refreshed by the kernel before expiry; `onUnauthorized()` forces a refresh under a cross-replica lock; a rejected refresh deletes the credential and the call gets "connection required". Authorization-code (with MCP discovery and dynamic client registration) and client-credentials flows are entirely the kernel's. The connector only calls `auth()` / `onUnauthorized()`.
 - **Redaction**: before writing events and archives, the kernel redacts results and errors with the credential values injected for that call, and logs are redacted too. Still, **never echo request headers**, never put a credentialed URL into an error, never `JSON.stringify` a whole request. Tests use fixtures that echo credentials (`echoKey`, `intercept`) to prove nothing leaks.
 
 ## Testing
@@ -126,6 +126,6 @@ All from `@capybara-hq/testing` (a devDependency):
 
 Kernel tests that run fake servers on loopback set the kernel config `net.allowInsecureLoopback: true` (`testKernelConfig` sets it too; the e2e tests say so explicitly).
 
-Test checklist (follow `plugins/connector-mcp/test/` and `plugins/connector-openapi/test/`): endpoint validation (schemes, credential headers), every request through the injected fetch with the session's `orgId`, a refused private address as a `ToolError` naming the host, `auth()` before every request, 401 retried once and only once, redirects rejected, `ToolError` `kind`, no credentials in errors, no leftover connections after `close`, `signal` abort; with `connectorData`, "the call still goes by `ctx.spec` after the description changes". Through a real kernel: `plugins/connector-mcp/test/kernel/mcp-e2e.test.ts`, `plugins/connector-openapi/test/kernel/openapi-e2e.test.ts` (`startTestKernel` + model-fake); `plugins/connector-mcp/test/claude-template.test.ts` checks a translated Claude Code bearer template against the real connector.
+Test checklist (follow `plugins/connector-mcp/test/` and `plugins/connector-openapi/test/`): endpoint validation (schemes, credential headers), every request through the injected fetch with the session's `orgId`, a refused private address as a `ToolError` naming the host, `auth()` before every request, 401 retried once and only once, redirects rejected, `ToolError` `kind`, no credentials in errors, no leftover connections after `close`, `signal` abort; with `connectorData`, "the call still goes by `ctx.spec` after the description changes". Through a real kernel: `plugins/connector-mcp/test/kernel/mcp-e2e.test.ts`, `plugins/connector-openapi/test/kernel/openapi-e2e.test.ts` (`startTestKernel` + model-fake); `plugins/connector-mcp/test/claude-template.test.ts` checks a translated Claude Code bearer template against the real connector. On the real isolated tier (`connectorFixture` admission, fakes behind an HTTPS front the net seam maps their public hostnames to, the scripted model imported by a super admin): `plugins/connector-mcp/test/isolated/mcp.isolated.test.ts`, `plugins/connector-openapi/test/isolated/openapi.isolated.test.ts`.
 
 Live acceptance: `plugins/connector-mcp/test/live/m3.live.test.ts` (DeepWiki MCP, GitHub MCP) and `plugins/connector-openapi/test/live/m3.live.test.ts` (Petstore OpenAPI) run only with `CAPYBARA_TEST_LIVE_TOOLS=1` (a plain test run never touches the network); GitHub also needs `CAPYBARA_TEST_GITHUB_MCP_TOKEN` and `CAPYBARA_TEST_GITHUB_REPO` (owner/name) and opens an issue it closes in `finally`. `plugins/google/test/live/google-mcp.live.test.ts` checks Google's MCP servers against the templates' recorded tool lists with `CAPYBARA_TEST_LIVE_TOOLS=1`, and with a member's access token in `CAPYBARA_TEST_GOOGLE_ACCESS_TOKEN` (optional `CAPYBARA_TEST_GOOGLE_BIGQUERY_PROJECT`) one read per server. After changing outbound requests or protocol handling, run `CAPYBARA_TEST_LIVE_TOOLS=1 pnpm exec vitest run plugins/connector-mcp/test/live plugins/connector-openapi/test/live -t live` from the repository root (Google's: `CAPYBARA_TEST_LIVE_TOOLS=1 pnpm exec vitest run plugins/google/test/live/google-mcp.live.test.ts`). Keep keys in an env file outside the repository and never print them.

@@ -1,3 +1,4 @@
+import { credentialOrigin } from "@capybara-hq/plugin-sdk";
 import { z } from "zod";
 
 /** 文档（specText 或从 specUrl 取到的）最大字节数。 */
@@ -41,9 +42,8 @@ export function endpointSchema() {
         })
         .optional(),
       // the credential origin: credentials go only to requests for its origin, so a connection
-      // with credentials sets it (zod meta `credentialOrigin`, what the SDK's
-      // `credentialOrigin()` sets); `specUrl` never receives credentials
-      baseUrl: url().meta({ credentialOrigin: true }).optional(),
+      // with credentials sets it; `specUrl` never receives credentials
+      baseUrl: credentialOrigin(url()).optional(),
       operations: z.array(z.string().min(1).max(200)).min(1).max(1000).optional(),
     })
     .strict()

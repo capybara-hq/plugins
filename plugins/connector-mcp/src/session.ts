@@ -2,13 +2,13 @@ import {
   type Connector,
   type ConnectorOpenArgs,
   type ConnectorSession,
+  credentialOrigin,
   type ElicitationRequest,
   type ElicitationResponse,
   type ExtensionNet,
   isNetDeniedError,
   type Logger,
   type PromptInfo,
-  type SecretReference,
   type ToolAnnotations,
   type ToolContent,
   ToolError,
@@ -68,15 +68,12 @@ const urlAllowed = (raw: string): boolean => {
 
 /**
  * The endpoint: an http(s) URL plus non-secret fixed headers. `url` is the credential origin: the
- * kernel attaches the connection's credential only to requests for its origin (zod meta
- * `credentialOrigin`, what the SDK's `credentialOrigin()` sets).
+ * kernel attaches the connection's credential only to requests for its origin (the SDK's
+ * `credentialOrigin()`).
  */
 export function endpointSchema() {
   return z.object({
-    url: z
-      .url()
-      .refine(urlAllowed, { message: "URL must use http or https" })
-      .meta({ credentialOrigin: true }),
+    url: credentialOrigin(z.url().refine(urlAllowed, { message: "URL must use http or https" })),
     headers: z
       .record(z.string(), z.string())
       .default({})
@@ -300,44 +297,21 @@ async function guarded<T>(work: () => Promise<T>): Promise<T> {
 }
 
 /**
- * The credential of one request. A kernel that brokers connector credentials returns a one-use
- * reference for `ctx.net.fetch`, which attaches the credential itself (the plugin never sees it);
- * an older kernel returns the headers and query parameters. Both are accepted for one release;
- * core#1519 task P3.2 removes the second branch.
- */
-type RequestCredential =
-  | { secretRef: SecretReference }
-  | { headers: Record<string, string>; query: Record<string, string> };
-
-async function requestCredential(args: ConnectorOpenArgs): Promise<RequestCredential> {
-  const auth: unknown = await args.auth();
-  if (typeof auth === "object" && auth !== null && "secretRef" in auth) {
-    return { secretRef: (auth as { secretRef: SecretReference }).secretRef };
-  }
-  const legacy = (auth ?? {}) as {
-    headers?: Record<string, string>;
-    query?: Record<string, string>;
-  };
-  return { headers: legacy.headers ?? {}, query: legacy.query ?? {} };
-}
-
-/**
- * 每个 HTTP 请求前调用 `auth()` 取最新的鉴权信息并合并进请求（头覆盖同名头、query 追加到 URL），
- * 端点固定头在协议头之后补上（不覆盖）。401 → `onUnauthorized()` 后用新凭据重试一次，仍 401 抛 ToolError。
- * 其他非 2xx 的 POST 把正文（截断）记 warn 日志——内核 logger 会把已登记的凭据值打码。
+ * Before every HTTP request, calls `auth()` for a fresh one-use credential reference and passes it
+ * to `ctx.net.fetch`, which attaches the credential (the plugin never sees it); the endpoint's fixed
+ * headers are added after the protocol's (never overriding them). A 401 calls `onUnauthorized()`
+ * and retries once with a new reference; still 401 throws a ToolError. The body of any other
+ * non-2xx POST is logged (truncated) as a warning: the kernel logger redacts registered credentials.
  */
 function authedFetch(net: NetFetch, endpoint: McpEndpoint, args: ConnectorOpenArgs, log: Logger) {
   return async (input: string | URL, init?: RequestInit): Promise<Response> => {
     const method = (init?.method ?? "GET").toUpperCase();
     const send = async (): Promise<Response> => {
-      const credential = await requestCredential(args);
+      // a one-use reference: ctx.net attaches the credential itself, the plugin never sees it
+      const { secretRef } = await args.auth();
       const url = new URL(input);
       const headers = new Headers(init?.headers);
       for (const [k, v] of Object.entries(endpoint.headers)) if (!headers.has(k)) headers.set(k, v);
-      if (!("secretRef" in credential)) {
-        for (const [k, v] of Object.entries(credential.query)) url.searchParams.set(k, v);
-        for (const [k, v] of Object.entries(credential.headers)) headers.set(k, v);
-      }
       const signal = init?.signal ? AbortSignal.any([init.signal, args.signal]) : args.signal;
       // Never follow redirects: that would carry the body and the injected credential headers to
       // another origin. Every request goes through ctx.net with the session's org.
@@ -347,7 +321,7 @@ function authedFetch(net: NetFetch, endpoint: McpEndpoint, args: ConnectorOpenAr
           { ...init, headers, signal, redirect: "manual" },
           {
             orgId: args.orgId,
-            ...("secretRef" in credential && { secretRef: credential.secretRef }),
+            ...(secretRef !== undefined && { secretRef }),
           },
         );
       } catch (e) {

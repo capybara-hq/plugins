@@ -4,6 +4,7 @@ import type {
   ElicitationRequest,
   ElicitationResponse,
   Logger,
+  SecretReference,
 } from "@capybara-hq/plugin-sdk";
 import { NetDeniedError, ToolError } from "@capybara-hq/plugin-sdk";
 import {
@@ -59,19 +60,13 @@ async function fake(opts: FakeMcpServerOptions): Promise<FakeMcpServer> {
   return s;
 }
 
-/** What a kernel before credential brokering returns from `auth()`, plus the reference form. */
-type AuthInjection = ConnectorCredential & {
-  headers?: Record<string, string>;
-  query?: Record<string, string>;
-};
-
 interface OpenOpts {
-  auth?: () => Promise<AuthInjection>;
+  auth?: () => Promise<ConnectorCredential>;
   onUnauthorized?: () => Promise<void>;
   headers?: Record<string, string>;
   signal?: AbortSignal;
   log?: Logger;
-  onToolsChanged?: () => void | Promise<void>;
+  onToolsChanged?: () => Promise<void>;
   onElicit?: (r: ElicitationRequest) => Promise<ElicitationResponse>;
   net?: NetFetch;
 }
@@ -81,14 +76,10 @@ async function open(server: FakeMcpServer, o: OpenOpts = {}): Promise<ConnectorS
   const s = await c.open({
     endpoint: c.endpointSchema.parse({ url: server.url, headers: o.headers ?? {} }),
     orgId: ORG,
-    auth: o.auth ?? (async (): Promise<AuthInjection> => ({ headers: {} })),
+    auth: o.auth ?? (async () => ({})),
     onUnauthorized: o.onUnauthorized ?? (async () => {}),
     signal: o.signal ?? new AbortController().signal,
-    ...(o.onToolsChanged && {
-      onToolsChanged: async () => {
-        await o.onToolsChanged?.();
-      },
-    }),
+    ...(o.onToolsChanged && { onToolsChanged: o.onToolsChanged }),
     ...(o.onElicit && { onElicit: o.onElicit }),
   });
   sessions.push(s);
@@ -173,10 +164,7 @@ describe("ctx.net", () => {
       .open({
         endpoint: c.endpointSchema.parse({ url: "https://10.0.0.5/mcp?tenant=secret-q" }),
         orgId: ORG,
-        auth: async (): Promise<AuthInjection> => ({
-          headers: { authorization: "Bearer tok-1" },
-          query: { k: "v-1" },
-        }),
+        auth: async () => ({ secretRef: "ref-tok-1" as SecretReference }),
         onUnauthorized: async () => {},
         signal: new AbortController().signal,
       })
@@ -186,7 +174,7 @@ describe("ctx.net", () => {
     expect(err.kind).toBe("error");
     expect(err.message).toContain("10.0.0.5");
     expect(err.message).toMatch(/refused by the platform's network rules/);
-    expect(err.message).not.toMatch(/secret-q|tok-1|v-1|\/mcp/);
+    expect(err.message).not.toMatch(/secret-q|ref-tok-1|\/mcp/);
   });
 });
 
@@ -198,7 +186,7 @@ describe("重定向", () => {
       intercept: (r) =>
         r.method === "tools/call" ? { status: 307, body: "", location: target.url } : undefined,
     });
-    const s = await open(server, { auth: async () => ({ headers: { "X-Api-Key": "k-secret" } }) });
+    const s = await open(server);
     const err = await s.callTool("t", {}, new AbortController().signal).catch((e) => e);
     expect(err).toBeInstanceOf(ToolError);
     expect(err.message).toBe(redirectText(307));
@@ -424,7 +412,7 @@ describe("callTool 映射", () => {
       .open({
         endpoint: c.endpointSchema.parse({ url }),
         orgId: ORG,
-        auth: async (): Promise<AuthInjection> => ({ headers: {} }),
+        auth: async () => ({}),
         onUnauthorized: async () => {},
         signal: new AbortController().signal,
       })
@@ -497,10 +485,10 @@ function brokeringKernel(token: () => string) {
     if (value !== undefined) headers.set("authorization", `Bearer ${value}`);
     return fetch(url, { ...init, headers });
   };
-  const auth = async () => {
+  const auth = async (): Promise<ConnectorCredential> => {
     const ref = `ref-${++n}`;
     issued.set(ref, token());
-    return { secretRef: ref } as unknown as AuthInjection;
+    return { secretRef: ref as SecretReference };
   };
   return { net, auth, refs };
 }
@@ -534,61 +522,57 @@ describe("认证", () => {
     expect(refreshed).toBe(1);
   });
 
-  it("每个请求前调用 auth() 合并头；端点固定头一并带上；query 注入进 URL", async () => {
+  it("calls auth() before every request and sends the endpoint's fixed headers on each", async () => {
     const server = await fake({ tools: [{ name: "t", description: "d" }] });
-    let n = 0;
+    const kernel = brokeringKernel(() => "tok");
     const s = await open(server, {
       headers: { "X-Tenant": "acme" },
-      auth: async () => {
-        n++;
-        return { headers: { "X-Key": `k${n}` }, query: { key: `q${n}` } };
-      },
+      net: kernel.net,
+      auth: kernel.auth,
     });
     await s.listTools();
     await s.callTool("t", {}, new AbortController().signal);
     const posts = server.requests.filter((r) => r.httpMethod === "POST");
     expect(posts.length).toBeGreaterThanOrEqual(4);
-    expect(n).toBeGreaterThanOrEqual(posts.length);
+    expect(kernel.refs.length).toBeGreaterThanOrEqual(posts.length);
     for (const r of posts) expect(r.headers["x-tenant"]).toBe("acme");
-    const keys = posts.map((r) => r.headers["x-key"]);
-    expect(new Set(keys).size).toBe(keys.length);
   });
 
-  it("401 → onUnauthorized 后用新凭据重试一次", async () => {
-    const server = await fake({
-      tools: [{ name: "t", description: "d" }],
-      requireBearer: "new-token",
-    });
-    let token = "old-token";
-    let refreshed = 0;
-    const s = await open(server, {
-      auth: async () => ({ headers: { Authorization: `Bearer ${token}` } }),
-      onUnauthorized: async () => {
-        refreshed++;
-        token = "new-token";
-      },
-    });
-    expect((await s.listTools()).map((t) => t.name)).toEqual(["t"]);
-    expect(refreshed).toBe(1);
-  });
-
-  it("重试后仍 401 → ToolError，onUnauthorized 只调一次", async () => {
+  it("still 401 after the retry -> ToolError, onUnauthorized called once", async () => {
     const server = await fake({ tools: [], requireBearer: "right" });
+    const kernel = brokeringKernel(() => "wrong");
     let refreshed = 0;
     const err = await open(server, {
-      auth: async () => ({ headers: { Authorization: "Bearer wrong" } }),
+      net: kernel.net,
+      auth: kernel.auth,
       onUnauthorized: async () => {
         refreshed++;
       },
     }).catch((e) => e);
     expect(err).toBeInstanceOf(ToolError);
     expect(err.message).toBe(AUTH_FAILED_TEXT);
-    // 鉴权失败不是服务不可用：不计入熔断
+    // a failed authentication is not an unavailable service: the breaker does not count it
     expect(err.kind).toBe("error");
     expect(AUTH_FAILED_TEXT).toBe(
       "Authentication failed for this app; ask the user to reconnect it.",
     );
     expect(refreshed).toBe(1);
+    // one request, one retry, each with its own reference
+    expect(kernel.refs).toEqual(["ref-1", "ref-2"]);
+  });
+
+  it("without a credential (no secretRef) passes no reference to ctx.net", async () => {
+    const server = await fake({ tools: [{ name: "t", description: "d" }] });
+    const refs: unknown[] = [];
+    const s = await open(server, {
+      net: (url, init, opts) => {
+        refs.push(opts?.secretRef);
+        return fetch(url, init);
+      },
+    });
+    await s.listTools();
+    expect(refs.length).toBeGreaterThan(0);
+    expect(refs.every((r) => r === undefined)).toBe(true);
   });
 
   it("会话中途 401 也刷新重试", async () => {
@@ -701,11 +685,11 @@ describe("tools/list_changed", () => {
       ],
     });
 
-  it("调用途中收到通知 → 调用 onToolsChanged；结果照常返回", async () => {
+  it("a notification mid-call -> onToolsChanged is called; the result comes back as usual", async () => {
     const server = await changingServer();
     let changed = 0;
     const s = await open(server, {
-      onToolsChanged: () => {
+      onToolsChanged: async () => {
         changed++;
       },
     });
@@ -739,15 +723,14 @@ describe("tools/list_changed", () => {
       .toBe(true);
   });
 
-  it("回调抛错不影响调用结果", async () => {
+  it("a callback that throws synchronously does not affect the call's result", async () => {
     const server = await changingServer();
     const log = memLog();
-    const s = await open(server, {
-      log,
-      onToolsChanged: () => {
-        throw new Error("boom");
-      },
-    });
+    // a misbehaving callback that throws before returning its promise
+    const throwing = (() => {
+      throw new Error("boom");
+    }) as () => Promise<void>;
+    const s = await open(server, { log, onToolsChanged: throwing });
     const r = await s.callTool("install_plugin", {}, new AbortController().signal);
     expect(r).toEqual({ content: [{ type: "text", text: "installed" }] });
     expect(log.lines.some((l) => l.level === "warn" && l.msg.includes("list_changed"))).toBe(true);
