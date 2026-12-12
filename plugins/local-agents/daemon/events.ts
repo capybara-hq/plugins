@@ -181,8 +181,8 @@ export function toExternalEvents(e: DriverEvent, agent = "Local agent"): Externa
                   scope: {
                     agent,
                     action: e.command ? `run ${clip(e.command, 240)}` : trimTitle(e.title),
-                    choice: clip(o.label.en, 80),
-                    ...(e.cwd && { cwd: clip(e.cwd, 512) }),
+                    choice: o.label.en === "Allow" ? "Allow once" : clip(o.label.en, 80),
+                    cwd: e.cwd ? clip(e.cwd, 512) : "the session directory",
                     requestId: safeId(e.requestId, 128),
                     optionId: safeId(o.id, EXTERNAL_EVENT_LIMITS.optionIdChars),
                     conversationId: "$conversationId",

@@ -99,7 +99,12 @@ export type AgentReply =
    * caller handles on its own: `request_closed`, an answer to a request no agent waits for any
    * more (its turn was stopped, interrupted or ended, or the service restarted); nothing changed.
    */
-  | { ok: false; error: string; reported?: true; code?: "request_closed" };
+  | {
+      ok: false;
+      error: string;
+      reported?: true;
+      code?: "request_closed" | "start_signature_required";
+    };
 
 /** What a background `detect` or `usage` emits once it is done (no conversation of its own). */
 export type DeviceReportBody =

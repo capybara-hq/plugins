@@ -30,6 +30,7 @@ import {
   SessionManager,
   SessionStore,
 } from "./sessions.js";
+import { StartSignatureRequired } from "./verify.js";
 
 export interface DaemonOptions {
   /** The unix socket to listen on (`CAPYBARA_SERVICE_SOCKET`). */
@@ -55,11 +56,12 @@ export interface Daemon {
 const ENC = new TextEncoder();
 const DEC = new TextDecoder();
 
-const fail = (error: string, wasReported = false, closed = false): AgentReply => ({
+const fail = (e: unknown): AgentReply => ({
   ok: false,
-  error,
-  ...(wasReported && { reported: true as const }),
-  ...(closed && { code: "request_closed" as const }),
+  error: e instanceof Error ? e.message : String(e),
+  ...(isReported(e) && { reported: true as const }),
+  ...(isRequestClosed(e) && { code: "request_closed" as const }),
+  ...(e instanceof StartSignatureRequired && { code: "start_signature_required" as const }),
 });
 
 const str = (x: unknown): x is string => typeof x === "string" && x !== "";
@@ -247,11 +249,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
         }
         const req = parseRequest(raw, envelope.approvals);
         const reply =
-          typeof req === "string"
-            ? Promise.resolve(fail(req))
-            : handle(req).catch((e: unknown) =>
-                fail(e instanceof Error ? e.message : String(e), isReported(e), isRequestClosed(e)),
-              );
+          typeof req === "string" ? Promise.resolve(fail(req)) : handle(req).catch(fail);
         void reply.then((r) => {
           write(sock, r);
           sock.end();

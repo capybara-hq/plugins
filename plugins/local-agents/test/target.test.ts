@@ -35,8 +35,10 @@ const call = (p = person()): ConversationTargetCall => ({
 let store: MemStore;
 let c: ReturnType<typeof fakeCtx>;
 let now: number;
+const pending = new Map<string, string>();
 
 beforeEach(() => {
+  pending.clear();
   store = new MemStore();
   now = Date.parse("2026-12-04T10:00:00Z");
   store.clock = () => now;
@@ -45,6 +47,15 @@ beforeEach(() => {
 
 const target = (backgroundWaitMs?: number) =>
   createTarget({
+    kv: {
+      get: async (key) => pending.get(key) ?? null,
+      set: async (key, value) => {
+        pending.set(key, value);
+      },
+      del: async (key) => {
+        pending.delete(key);
+      },
+    },
     store,
     deviceAccess: c.deviceAccess,
     conversations: c.conversations,
@@ -222,6 +233,45 @@ describe("conversation calls", () => {
     text: "hello",
     messageId: "m1",
     ...over,
+  });
+
+  it("rotates a refused start request and ignores stale or cancelled answers", async () => {
+    add("claude", MAC, { mode: "bypassPermissions" });
+    c.answer(() => ({
+      ok: false,
+      code: "start_signature_required",
+      error: "This mode needs your signature",
+    }));
+    await target().start(startArgs());
+    const latest = () => {
+      const last = c.mirrored.at(-1);
+      const event = last?.kind === "append" ? last.events[0] : undefined;
+      if (event?.type !== "external_request") throw Error("missing retry");
+      expect(event.payload.options[0]?.signing?.scope).toMatchObject({
+        roots: ["/work/p"],
+        requestId: event.payload.requestId,
+      });
+      return event.payload.requestId;
+    };
+    const answer = (requestId: string, optionId = "start") =>
+      target().answer({
+        ...call(),
+        conversationId: "conv-1",
+        deviceId: MAC,
+        requestId,
+        optionId,
+        approval: { keyId: "test" } as SignedApproval,
+      });
+    const first = latest();
+    await answer(first);
+    const next = latest();
+    expect(next).not.toEqual(first);
+    await answer(first);
+    await answer(next, "cancel");
+    expect(pending.size).toBe(0);
+    await answer(next);
+    expect(c.requests).toHaveLength(2);
+    expect((await store.conversation(ORG, "conv-1"))?.started).toBe(false);
   });
 
   it("forwards the approval in the envelope once on start and on answer", async () => {

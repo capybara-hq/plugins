@@ -18,7 +18,13 @@ import { checkMode } from "./drivers/registry.js";
 import { DeltaCoalescer, type EventEmitter, toExternalEvents } from "./events.js";
 import type { AgentKind, AgentRegistry, AgentRequest, Driver, DriverEvent } from "./protocol.js";
 import { needsSignature } from "./protocol.js";
-import { authorize, NEED_SIGNATURE, reverify, startIntent } from "./verify.js";
+import {
+  authorize,
+  NEED_SIGNATURE,
+  reverify,
+  StartSignatureRequired,
+  startIntent,
+} from "./verify.js";
 
 /** The longest conversation id a session is kept for (it names a directory). */
 export const MAX_CONVERSATION_ID = 160;
@@ -366,12 +372,11 @@ export class SessionManager {
       ? await startIntent(this.store.dir(req.conversationId), req)
       : undefined;
     const grant = protectedStart
-      ? await authorize(this.eventSocketPath, req, this.home, intent?.recovering).catch(
-          async (error) => {
-            await intent?.clear();
-            throw error;
-          },
-        )
+      ? await authorize(this.eventSocketPath, req, this.home).catch(async (error) => {
+          await intent?.clear();
+          if (req.initiator !== "agent") throw new StartSignatureRequired(NEED_SIGNATURE);
+          throw error;
+        })
       : {};
     const meta: SessionMeta = {
       conversationId: req.conversationId,

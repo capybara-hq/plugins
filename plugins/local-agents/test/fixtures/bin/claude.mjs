@@ -3,12 +3,14 @@
 // with control requests (initialize, get_usage, interrupt, can_use_tool). See common.mjs.
 
 import {
+  configuredMode,
   deferred,
   garbage,
   knownSessions,
   loggedOut,
   logStart,
   readJsonLines,
+  recordMode,
   rememberSession,
   send,
   startChild,
@@ -43,6 +45,11 @@ if (mode !== undefined && !MODES.includes(mode)) {
   process.exit(1);
 }
 
+recordMode(
+  argv.includes("--dangerously-skip-permissions")
+    ? "bypassPermissions"
+    : (mode ?? configuredMode()),
+);
 logStart("claude");
 startChild();
 garbage();
