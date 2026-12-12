@@ -24,10 +24,11 @@ import { GOOGLE_HOSTS, type GoogleProxy, startGoogleProxy } from "./google-proxy
 
 /**
  * Sign in with Google on the real isolated tier (@capybara-hq/testing/isolation, plan P2.2): the
- * plugin runs isolated (`identitySourceFixture` admission, no full access), and the kernel runs the
- * whole OAuth flow from the reviewed identity policy. It sends the authorize redirect, exchanges
- * the code with the client secret at `oauth2.googleapis.com/token` and verifies the RS256 ID token
- * against `www.googleapis.com/oauth2/v3/certs` before the plugin sees the identity. The net seam
+ * plugin runs isolated (`identity-source@1` is isolatable since catalog 11; no full access), and
+ * the kernel runs the whole OAuth flow from the reviewed identity policy. It sends the authorize
+ * redirect, exchanges the code with the client secret at `oauth2.googleapis.com/token` and
+ * verifies the RS256 ID token against `www.googleapis.com/oauth2/v3/certs` before the plugin sees
+ * the identity. The net seam
  * maps Google's hostnames (443) to an HTTPS front for the testing package's fake OIDC provider,
  * whose issuer is `https://accounts.google.com`; the test plays the browser. The child has no
  * network and never holds the secret, the code or a token: the exchange is the kernel's. Needs the
@@ -93,7 +94,6 @@ async function googleKernel(o: {
     },
     stack: o.stack,
     extensions: [o.archive],
-    admission: { [PLUGIN]: { identitySourceFixture: true } },
     net: {
       hosts: Object.fromEntries(
         GOOGLE_HOSTS.map((h) => [`${h}:443`, { address: "127.0.0.1", port: o.proxy.port }]),

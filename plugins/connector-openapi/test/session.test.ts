@@ -5,6 +5,7 @@ import {
   type ConnectorCredential,
   type ConnectorSession,
   NetDeniedError,
+  type SecretReference,
   ToolError,
   type ToolResult,
 } from "@capybara-hq/plugin-sdk";
@@ -18,12 +19,6 @@ import { z } from "zod";
 import { createOpenApiConnector } from "../src/connector.js";
 import type { NetFetch } from "../src/http.js";
 
-/** What a kernel before credential brokering returns from `auth()`, plus the reference form. */
-type AuthInjection = ConnectorCredential & {
-  headers?: Record<string, string>;
-  query?: Record<string, string>;
-};
-
 /** 对着本地假 OpenAPI 服务的会话用例：取文档、调用、鉴权注入、401 重试、错误分类。 */
 
 const KEY = "fake-api-key-1234567890";
@@ -33,12 +28,40 @@ const servers: FakeOpenApiServer[] = [];
 /** The org every test session serves. */
 const ORG = "org-1";
 
-/** Stands in for `ctx.net.fetch` (the fake servers run on loopback): plain fetch, recording orgIds. */
+/** What a credential reference stands for: the headers and query parameters the kernel attaches. */
+interface Injection {
+  headers?: Record<string, string>;
+  query?: Record<string, string>;
+}
+
+/**
+ * Stands in for the kernel's connector credential references: `auth()` gets a one-use reference
+ * from here, and {@link plainNet} attaches what it stands for (the plugin never sees it).
+ */
+const issued = new Map<string, Injection>();
+let issuedCount = 0;
+function reference(injection: Injection): ConnectorCredential {
+  const ref = `ref-${++issuedCount}`;
+  issued.set(ref, injection);
+  return { secretRef: ref as SecretReference };
+}
+
+/**
+ * Stands in for `ctx.net.fetch` (the fake servers run on loopback): plain fetch that attaches a
+ * reference's credential once, recording orgIds.
+ */
 function plainNet(): NetFetch & { orgIds: (string | undefined)[] } {
   const orgIds: (string | undefined)[] = [];
-  const f = (url: string, init?: RequestInit, opts?: { orgId?: string }) => {
+  const f = (url: string, init?: RequestInit, opts?: { orgId?: string; secretRef?: string }) => {
     orgIds.push(opts?.orgId);
-    return fetch(url, init);
+    const injection = opts?.secretRef === undefined ? undefined : issued.get(opts.secretRef);
+    if (opts?.secretRef !== undefined) issued.delete(opts.secretRef);
+    if (injection === undefined) return fetch(url, init);
+    const target = new URL(url);
+    for (const [k, v] of Object.entries(injection.query ?? {})) target.searchParams.set(k, v);
+    const headers = new Headers(init?.headers);
+    for (const [k, v] of Object.entries(injection.headers ?? {})) headers.set(k, v);
+    return fetch(target, { ...init, headers });
   };
   return Object.assign(f, { orgIds });
 }
@@ -64,7 +87,7 @@ async function server(opts: Parameters<typeof startFakeOpenApiServer>[0] = {}) {
 }
 
 interface OpenOpts {
-  auth?: () => Promise<AuthInjection>;
+  auth?: () => Promise<ConnectorCredential>;
   onUnauthorized?: () => Promise<void>;
   connector?: Connector;
 }
@@ -74,7 +97,7 @@ async function open(endpoint: Record<string, unknown>, o: OpenOpts = {}) {
   return c.open({
     endpoint: c.endpointSchema.parse(endpoint),
     orgId: ORG,
-    auth: o.auth ?? (async (): Promise<AuthInjection> => ({ headers: { "X-API-Key": KEY } })),
+    auth: o.auth ?? (async () => reference({ headers: { "X-API-Key": KEY } })),
     onUnauthorized: o.onUnauthorized ?? (async () => {}),
     signal: new AbortController().signal,
   });
@@ -153,7 +176,7 @@ describe("ctx.net", () => {
         (s) => s.callTool("listPets", {}, signal(), def ? { spec: def } : undefined),
         {
           connector: c,
-          auth: async () => ({ headers: { "X-API-Key": KEY }, query: { k: "q-secret" } }),
+          auth: async () => reference({ headers: { "X-API-Key": KEY }, query: { k: "q-secret" } }),
         },
       ),
     );
@@ -309,7 +332,7 @@ describe("调用", () => {
         const r = await call(s, "listPets", { query: { limit: 1 } });
         expect(r.isError).toBeUndefined();
       },
-      { auth: async () => ({ headers: {}, query: { api_key: KEY } }) },
+      { auth: async () => reference({ query: { api_key: KEY } }) },
     );
     expect(api.requests.at(-1)?.query).toBe(`limit=1&api_key=${KEY}`);
   });
@@ -460,7 +483,7 @@ describe("调用", () => {
     let key = "stale-key-000000";
     let refreshed = 0;
     const opts: OpenOpts = {
-      auth: async () => ({ headers: { "X-API-Key": key } }),
+      auth: async () => reference({ headers: { "X-API-Key": key } }),
       onUnauthorized: async () => {
         refreshed++;
         key = KEY;
@@ -620,7 +643,7 @@ describe("credential references", () => {
       auth: async () => {
         const ref = `ref-${++n}`;
         issued.set(ref, KEY);
-        return { secretRef: ref } as unknown as AuthInjection;
+        return { secretRef: ref as SecretReference };
       },
     });
     expect(r.isError).not.toBe(true);

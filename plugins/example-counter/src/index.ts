@@ -3,19 +3,23 @@ import {
   defineExtension,
   type ExtensionContext,
   platformOnly,
+  type RouteCaller,
   type UsageCounterDay,
   type UsageCounterObservation,
   type UsageCounterProvider,
 } from "@capybara-hq/plugin-sdk";
 import { z } from "zod";
 
-/** 部署级配置：每次递增的步长，默认 1。 */
+/**
+ * Deployment config: the step of each increment, default 1. `.min(1)`, not `.positive()`: the
+ * latter becomes `exclusiveMinimum`, outside the isolated tier's config subset.
+ */
 const DeploymentConfig = platformOnly(
   z.object({
     step: z
       .number()
       .int()
-      .positive()
+      .min(1)
       .default(1)
       .meta({
         purpose: {
@@ -28,41 +32,61 @@ const DeploymentConfig = platformOnly(
 
 type Db = ExtensionContext["db"];
 
-/** counters 行 `default` 加 step 并返回新值。调用方须已处于事务中。 */
-async function bump(db: Db, step: number): Promise<number> {
+/** Adds `step` to the org's `default` counter row and returns the new value. Call inside a transaction. */
+async function bump(db: Db, orgId: string, step: number): Promise<number> {
   const row = await db
     .insertInto("counters")
-    .values({ name: "default", n: step })
-    .onConflict((oc) => oc.column("name").doUpdateSet((eb) => ({ n: eb("counters.n", "+", step) })))
+    .values({ org_id: orgId, name: "default", n: step })
+    .onConflict((oc) =>
+      oc.columns(["org_id", "name"]).doUpdateSet((eb) => ({ n: eb("counters.n", "+", step) })),
+    )
     .returning("n")
     .executeTakeFirstOrThrow();
   return Number(row.n);
 }
 
-/** 一次递增：同一事务里加计数并记一条事件，返回新值。 */
-export async function applyInc(db: Db, step: number): Promise<number> {
+/** The org's current count (0 before its first increment). */
+export async function currentCount(db: Db, orgId: string): Promise<number> {
+  const row = await db
+    .selectFrom("counters")
+    .select("n")
+    .where("org_id", "=", orgId)
+    .where("name", "=", "default")
+    .executeTakeFirst();
+  return row === undefined ? 0 : Number(row.n);
+}
+
+/** One increment of the org's count: bumps it and records an event in one transaction; returns the new value. */
+export async function applyInc(db: Db, orgId: string, step: number): Promise<number> {
   return db.transaction().execute(async (trx) => {
-    const n = await bump(trx, step);
-    await trx.insertInto("events").values({ delta: step }).execute();
+    const n = await bump(trx, orgId, step);
+    await trx.insertInto("events").values({ org_id: orgId, delta: step }).execute();
     return n;
   });
 }
 
 /**
- * 延迟任务的递增。队列是至少一次投递（失败会重试，最多 3 次），同一个 jobId 的处理可能执行多次，
- * 所以靠 events.job_id 的唯一约束去重：同一事务里先 `INSERT ... ON CONFLICT DO NOTHING`，
- * 只有真的插入了一行才递增；重复投递时插入为空，计数不变。返回是否本次生效。
+ * The increment of a delayed job. The queue delivers at least once (a failure is retried, at most
+ * 3 times), so the same jobId may be handled more than once: the unique `events.job_id` dedupes it.
+ * In one transaction it first does `INSERT ... ON CONFLICT DO NOTHING` and bumps the org's count
+ * only when a row was really inserted; a redelivery inserts nothing and the count stays. Returns
+ * whether this delivery took effect.
  */
-export async function applyDelayedInc(db: Db, jobId: string, step: number): Promise<boolean> {
+export async function applyDelayedInc(
+  db: Db,
+  orgId: string,
+  jobId: string,
+  step: number,
+): Promise<boolean> {
   return db.transaction().execute(async (trx) => {
     const ins = await trx
       .insertInto("events")
-      .values({ job_id: jobId, delta: step })
+      .values({ org_id: orgId, job_id: jobId, delta: step })
       .onConflict((oc) => oc.column("job_id").doNothing())
       .returning("id")
       .executeTakeFirst();
     if (ins === undefined) return false;
-    await bump(trx, step);
+    await bump(trx, orgId, step);
     return true;
   });
 }
@@ -83,11 +107,36 @@ export function countObservations(
 }
 
 /**
- * 参考插件：多副本安全的计数器。
- * - 持久计数放 ctx.db（PG，事务内原子更新）；kv 只适合带 TTL 的临时状态；
- * - 延迟任务走 ctx.queue，handler 用 jobId + 唯一约束保证幂等；
- * - 通过 provide 对外暴露 counter@1 能力：只用 SDK 定义的方法（readUsageCounters），provider 对象上不放
- *   其他函数（隔离运行时会拒绝自定义方法），辅助函数放在对象外。
+ * The data of a delayed increment: the org it counts for, its idempotency key and the step, taken
+ * from the effective config of the request that queued it (a job carries only its data).
+ */
+type DelayedInc = { orgId: string; jobId: string; step: number };
+
+/** A member route call's org and step. */
+type Call = { orgId: string; step: number };
+
+/**
+ * The org and step of a route call. Every route is `member`, so the kernel has authenticated a
+ * member of the org in the URL before the handler runs; trust only `caller.orgId`, never an org in
+ * the body or query. `caller.config` is the effective config for that org: the step comes from it,
+ * per call, not from the setup context.
+ */
+function callOf(caller: RouteCaller): Call {
+  if (caller.access !== "member") throw new Error("example-counter routes are member routes");
+  return { orgId: caller.orgId, step: DeploymentConfig.parse(caller.config).step };
+}
+
+/**
+ * Reference plugin: a multi-replica-safe counter, one count per organization.
+ * - The durable count lives in ctx.db (PG, updated atomically in a transaction), keyed by org; its
+ *   tables carry `org_id` under row-level security. kv is only for temporary state with a TTL.
+ * - The routes are `member` routes: the kernel authenticates a member of the org in the URL and
+ *   passes the org as `caller.orgId`, the only org a handler trusts.
+ * - The delayed job goes through ctx.queue and carries its org in the job data; the handler is
+ *   idempotent by jobId and a unique constraint.
+ * - `provide` exposes counter@1 with only the SDK's methods (readUsageCounters, for the org the
+ *   kernel names); no other function sits on the provider object (the isolated runtime refuses
+ *   custom methods), helpers stay outside it.
  */
 export default defineExtension({
   name: "example-counter",
@@ -109,15 +158,15 @@ export default defineExtension({
       {
         value: "counters",
         purpose: {
-          zh: "保存计数器的当前值",
-          en: "Stores the counter's current value",
+          zh: "按组织保存计数器的当前值",
+          en: "Stores each organization's current count",
         },
       },
       {
         value: "events",
         purpose: {
-          zh: "记录每一次加一；延迟任务带上任务 ID，保证同一任务只计一次",
-          en: "Records each increment; a delayed one carries its job id so the same job counts once",
+          zh: "按组织记录每一次加一；延迟任务带上任务 ID，保证同一任务只计一次",
+          en: "Records each organization's increments; a delayed one carries its job id so the same job counts once",
         },
       },
     ],
@@ -129,70 +178,72 @@ export default defineExtension({
         zh: "安排演示计数器延迟加一，并按任务 ID 去重执行。",
       },
     },
+    // On the isolated tier a queued job is handed to the kernel as a durable outbox effect
+    outbox: {
+      purpose: {
+        en: "Hand the demo's delayed counter increments to the kernel durably, once per job ID.",
+        zh: "将演示计数器的延迟加一任务按任务 ID 持久地交给内核执行。",
+      },
+    },
+    // Member routes: a member of the org in the URL (`/plugins/example-counter/orgs/:orgId/...`)
+    // with a personal API token; each org has its own count
     http: [
-      // A deployment-wide demo: anyone may call it (public writes are rate-limited per client IP)
       {
         method: "POST",
         path: "/inc",
-        access: "public",
+        access: "member",
         purpose: {
-          zh: "公开的演示接口：将计数加一并返回新值",
-          en: "A public demo route that increments the counter and returns the new value",
+          zh: "组织成员将本组织的计数加一并返回新值",
+          en: "Lets an organization member increment the organization's count and get the new value",
         },
       },
       {
         method: "GET",
         path: "/count",
-        access: "public",
+        access: "member",
         purpose: {
-          zh: "公开的演示接口：返回当前计数",
-          en: "A public demo route that returns the current count",
+          zh: "组织成员查看本组织的当前计数",
+          en: "Lets an organization member read the organization's current count",
         },
       },
       {
         method: "POST",
         path: "/inc-later",
-        access: "public",
+        access: "member",
         purpose: {
-          zh: "公开的演示接口：安排一次稍后执行的加一任务",
-          en: "A public demo route that schedules an increment to run shortly after",
+          zh: "组织成员为本组织安排一次稍后执行的加一任务",
+          en: "Lets an organization member schedule an increment of the organization's count shortly after",
         },
       },
     ],
   },
   setup(ctx) {
-    const { step } = DeploymentConfig.parse(ctx.config);
-
-    const current = async (): Promise<number> => {
-      const row = await ctx.db
-        .selectFrom("counters")
-        .select("n")
-        .where("name", "=", "default")
-        .executeTakeFirst();
-      return row === undefined ? 0 : Number(row.n);
-    };
-
-    ctx.queue.define<{ jobId: string }>("delayed-inc", async ({ jobId }) => {
-      await applyDelayedInc(ctx.db, jobId, step);
+    ctx.queue.define<DelayedInc>("delayed-inc", async ({ orgId, jobId, step }) => {
+      await applyDelayedInc(ctx.db, orgId, jobId, step);
     });
 
     ctx.http.registerRouter({
-      "POST /inc": async () => Response.json({ count: await applyInc(ctx.db, step) }),
+      "POST /inc": async (_req, caller) => {
+        const { orgId, step } = callOf(caller);
+        return Response.json({ count: await applyInc(ctx.db, orgId, step) });
+      },
     });
     ctx.http.registerRouter({
-      "GET /count": async () => Response.json({ count: await current() }),
+      "GET /count": async (_req, caller) =>
+        Response.json({ count: await currentCount(ctx.db, callOf(caller).orgId) }),
     });
     ctx.http.registerRouter({
-      "POST /inc-later": async () => {
+      "POST /inc-later": async (_req, caller) => {
         const jobId = randomUUID();
-        await ctx.queue.add("delayed-inc", { jobId }, { delayMs: 200, jobId });
+        const job: DelayedInc = { ...callOf(caller), jobId };
+        await ctx.queue.add("delayed-inc", job, { delayMs: 200, jobId });
         return Response.json({ jobId });
       },
     });
 
     const counter: UsageCounterProvider = {
-      async readUsageCounters({ days }) {
-        return countObservations(days, await current(), new Date());
+      async readUsageCounters({ orgId, days }) {
+        return countObservations(days, await currentCount(ctx.db, orgId), new Date());
       },
     };
     ctx.provide("counter@1", counter);

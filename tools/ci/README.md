@@ -26,7 +26,15 @@ need full access fails to start.
   signed or placed), and google (P2.2: Sign in with Google end to end, the kernel exchanging the
   code and verifying the ID token from the reviewed identity policy against the fake OIDC provider
   behind an HTTPS front for Google's hostnames; `emailVerifiedRequireAny`, the domain and consumer
-  refusals, a foreign-key ID token and a replayed state).
+  refusals, a foreign-key ID token and a replayed state); connector-mcp and connector-openapi
+  (P3.2, under the `connectorFixture` admission: tool calls with a bearer, an API key header or
+  query and an OAuth token the kernel attaches from the child's one-use reference, a 401 refreshed
+  once and retried, a tool list larger than one codec page, MCP resources and prompts; the fakes
+  behind an HTTPS front for their public hostnames, the scripted model imported by a super admin),
+  example-counter (its migrations under its own login, its public routes under the
+  `httpRoutesFixture` admission, its queued job and its `counter@1` report) and jina's web search
+  (the platform key placed by the kernel on the reviewed search URL; `webFetchFixture` admits its
+  not yet isolatable `web-fetch@1`).
 - **Triggers:**
   - PRs (not drafts) **by diff**, through the workflow's GitHub path filter: the covered plugins,
     `pnpm-lock.yaml` (the core packages, and with them the runtime image), root `package.json`,

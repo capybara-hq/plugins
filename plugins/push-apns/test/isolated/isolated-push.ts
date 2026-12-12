@@ -121,7 +121,8 @@ const NOTIFIER = "isolation-trigger-source";
 
 /**
  * Starts the push plugin and the testing package's `isolation-trigger-source` on the isolated tier
- * (`pushProviderFixture` for the push plugin, `net` mapping each `origins` host on 443 to the fake),
+ * (`push-provider@1` is isolatable since catalog 10: no admission flag; `net` maps each `origins`
+ * host on 443 to the fake),
  * then, through the public HTTP API only, signs in, creates an org, enables the notifier, waits
  * until the public meta lists the provider for the app id, registers a device and posts an inbox
  * item with the notifier's UI action: the kernel's push fanout and delivery jobs send it. Resolves once `delivered()` holds; the kernel is closed either way.
@@ -145,7 +146,6 @@ export async function pushThroughPublicApi(opts: {
   const kernel = await startIsolatedTestKernel({
     stack: opts.stack,
     extensions: archives.map((a) => a.file),
-    admission: { [opts.plugin]: { pushProviderFixture: true } },
     net: {
       hosts: Object.fromEntries(
         opts.origins.map((host) => [`${host}:443`, { address: "127.0.0.1", port: opts.fake.port }]),

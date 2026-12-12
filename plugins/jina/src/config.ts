@@ -20,7 +20,9 @@ export const JinaDeployment = z.object({
       z
         .string()
         .trim()
-        .regex(/^[\x21-\x7e]+$/, "must be printable ASCII without spaces")
+        // a refinement, not .regex(): a regex becomes a JSON Schema `pattern`, which the isolated
+        // tier's config subset does not take; this rule is checked where the schema parses
+        .refine((v) => /^[\x21-\x7e]+$/.test(v), "must be printable ASCII without spaces")
         .optional()
         .meta({
           purpose: {
