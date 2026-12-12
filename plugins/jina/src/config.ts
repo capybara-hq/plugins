@@ -123,5 +123,6 @@ export type JinaEnv = {
 
 /** The id of the reviewed search key placement (`permissions.credentialPlacements`). */
 export const JINA_SEARCH_PLACEMENT = "search";
+export const JINA_READER_PLACEMENT = "reader";
 
 export const DEFAULTS = { searchUrl: "https://s.jina.ai", readerUrl: "https://r.jina.ai" };

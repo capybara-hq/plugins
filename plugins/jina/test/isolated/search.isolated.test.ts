@@ -43,8 +43,9 @@ import {
  * an HTTPS front for `s.jina.ai` (the default search URL), which the net seam maps to it.
  *
  * jina also provides `web-fetch@1`, which the catalog does not mark isolatable yet: the test seam's
- * `webFetchFixture` admits it so the plugin can be placed isolated at all. The fetch evidence is
- * not here (it waits for the reader's key placement). The scripted model, imported and approved
+ * `webFetchFixture` admits it. Its reader works the same way (core 3.3a prerequisites): the child
+ * claims the `reader` placement (`web-fetch.fetch`) and the kernel attaches the key to the POST it
+ * allows under the reader URL, `r.jina.ai` behind the same front. The scripted model, imported and approved
  * for full access by a super admin as any trusted model provider is, makes the agent run call
  * WebSearch. Needs the dedicated Engine and guard state directory of
  * .github/workflows/isolated-plugins.yml; elsewhere it skips.
@@ -58,6 +59,7 @@ const MODEL_FAKE_DIR = fileURLToPath(
 /** The platform's key: it reaches the fake Jina, never the child, a log line, an event or a response. */
 const API_KEY = "jina-platform-key-canary-3c8e1a6f0b947d25";
 const SEARCH_HOST = "s.jina.ai";
+const READER_HOST = "r.jina.ai";
 
 const engineSocket = process.env.CAPYBARA_TEST_ISOLATION_ENGINE_SOCKET;
 const stateDir = process.env.CAPYBARA_TEST_ISOLATION_STATE_DIRECTORY;
@@ -74,7 +76,7 @@ describe.runIf(process.env.CAPYBARA_TEST_REQUIRE_ISOLATION === "1" && !configure
   },
 );
 
-describe.skipIf(!configured)("jina web search on the isolated tier", () => {
+describe.skipIf(!configured)("jina web search and fetch on the isolated tier", () => {
   let stack: IsolationStack;
   let work: string;
   let fake: FakeJina;
@@ -95,19 +97,35 @@ describe.skipIf(!configured)("jina web search on the isolated tier", () => {
     work = await mkdtemp(join(tmpdir(), "jina-isolated-"));
     const archive = (await packPluginArchive(PLUGIN_DIR, work)).file;
     fake = await startFakeJina();
-    fake.respond(() => ({
-      status: 200,
-      body: JSON.stringify({
-        data: [
-          {
-            title: "Capybara facts",
-            url: "https://example.org/capybara",
-            description: "The largest rodent.",
+    fake.respond((request) =>
+      request.method === "POST"
+        ? {
+            status: 200,
+            body: JSON.stringify({
+              data: {
+                url: "https://example.org/capybara",
+                title: "Capybara",
+                content: "Capybaras are the largest living rodents.",
+              },
+            }),
+          }
+        : {
+            status: 200,
+            body: JSON.stringify({
+              data: [
+                {
+                  title: "Capybara facts",
+                  url: "https://example.org/capybara",
+                  description: "The largest rodent.",
+                },
+              ],
+            }),
           },
-        ],
-      }),
-    }));
-    front = await startTlsFront({ [SEARCH_HOST]: { upstream: fake.url } });
+    );
+    front = await startTlsFront({
+      [SEARCH_HOST]: { upstream: fake.url },
+      [READER_HOST]: { upstream: fake.url },
+    });
     kernel = await startIsolatedTestKernel({
       stack,
       extensions: [archive],
@@ -187,6 +205,43 @@ describe.skipIf(!configured)("jina web search on the isolated tier", () => {
     expect(searches[0]?.path).toBe("/?q=capybara");
     expect(searches[0]?.headers.authorization).toBe(`Bearer ${API_KEY}`);
     expect(front.requests.map((r) => r.host)).toEqual([SEARCH_HOST]);
+    await expectIsolated(kernel, PLUGIN);
+  });
+
+  it("reads a page from the sandboxed child with the key the kernel places", async () => {
+    const agent = await req({
+      method: "POST",
+      url: `/api/v1/orgs/${orgId}/agents`,
+      payload: {
+        definition: {
+          name: "Reader",
+          instructions: "Be helpful.",
+          model: { provider: "model-fake", model: "fake-1" },
+          disabledTools: [],
+        },
+        visibility: "org",
+      },
+    });
+    expect(agent.statusCode, agent.body).toBe(201);
+    const convId = await createConversation(
+      req,
+      orgId,
+      (agent.json() as { agent: { id: string } }).agent.id,
+    );
+    const before = fake.requests.length;
+    const result = await runTool(req, db, orgId, convId, 1, "WebFetch", {
+      url: "https://example.org/capybara",
+      prompt: "What are capybaras?",
+    });
+    expect(result, JSON.stringify(result)).toMatchObject({ isError: false });
+
+    // one POST under the reader URL, the page URL in its body, the key as a Bearer token
+    const reads = fake.requests.slice(before).filter((r) => r.method === "POST");
+    expect(reads).toHaveLength(1);
+    expect(reads[0]?.path).toBe("/");
+    expect(JSON.parse(reads[0]?.body ?? "{}")).toEqual({ url: "https://example.org/capybara" });
+    expect(reads[0]?.headers.authorization).toBe(`Bearer ${API_KEY}`);
+    expect(front.requests.at(-1)?.host).toBe(READER_HOST);
     await expectIsolated(kernel, PLUGIN);
   });
 
