@@ -289,8 +289,11 @@ describe("devices", () => {
       ["not-now", "about 5 minutes", "大约 5 分钟后"],
       ["declined", "was declined or went unanswered", "被拒绝或无人应答"],
       ["revoked", "Approval for local agents was revoked", "本地智能体的授权已被撤销"],
-      ["full", "too many approval requests", "授权请求过多"],
-      ["rate_limited", "too many approval requests", "授权请求过多"],
+      [
+        "rate_limited",
+        "too many approval requests on this computer. Try again later.",
+        "授权请求过多。请稍后重试",
+      ],
       ["pending", "An approval request is open on this computer", "这台电脑上正显示一条授权请求"],
       [
         "future_reason",
@@ -302,6 +305,18 @@ describe("devices", () => {
       expect(step?.text.en).toContain(en);
       expect(step?.text.zh).toContain(zh);
       expect(step?.command).toBeUndefined();
+    });
+
+    it("explains how the owner can free an approval slot when the device is full", async () => {
+      const step = await stepWith({ reason: "full" });
+      expect(step?.text.en).toContain("reached the limit of approved host services");
+      expect(step?.text.zh).toContain("已批准的主机服务已达到上限");
+      for (const locale of ["en", "zh"] as const) {
+        expect(step?.text[locale]).toContain("capybara-device services list");
+        expect(step?.text[locale]).toContain(
+          "capybara-device services revoke <extension>.<service>",
+        );
+      }
     });
   });
 

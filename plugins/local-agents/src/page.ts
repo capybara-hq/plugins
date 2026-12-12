@@ -222,6 +222,12 @@ function consentStep(b: Blocked, hostServices: PersonalDeviceView["hostServices"
         ),
       };
     case "full":
+      return {
+        text: text(
+          "这台电脑上已批准的主机服务已达到上限。电脑所有者可以运行 capybara-device services list 查看服务，再运行 capybara-device services revoke <extension>.<service> 撤销其中一项授权，然后重试。",
+          "This computer has reached the limit of approved host services. The owner can remove one with capybara-device services revoke <extension>.<service> (see capybara-device services list), then try again.",
+        ),
+      };
     case "rate_limited":
       return {
         text: text(
