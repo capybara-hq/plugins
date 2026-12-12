@@ -140,7 +140,7 @@ function callOf(caller: RouteCaller): Call {
  */
 export default defineExtension({
   name: "example-counter",
-  version: "0.1.0-rc.7",
+  version: "0.1.0-rc.8",
   sdk: "^0.1.0-rc.117",
   provides: [
     {

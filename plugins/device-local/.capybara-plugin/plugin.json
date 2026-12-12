@@ -5,7 +5,7 @@
     "zh": "capybara-device",
     "en": "capybara-device"
   },
-  "version": "0.1.0-rc.28",
+  "version": "0.1.0-rc.29",
   "publisher": "Capybara",
   "icon": "./icon.svg",
   "description": {

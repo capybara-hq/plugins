@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-device-local
 
+## 0.1.0-rc.29
+
+### Patch Changes
+
+- 1421204: Relay pending host approval and future consent refusal reasons from newer capybara-device clients.
+
 ## 0.1.0-rc.28
 
 ### Patch Changes

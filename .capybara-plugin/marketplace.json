@@ -47,7 +47,7 @@
     },
     {
       "name": "connector-mcp",
-      "version": "0.1.0-rc.18",
+      "version": "0.1.0-rc.19",
       "summary": {
         "en": "Connect remote MCP servers so agents can use their tools and resources.",
         "zh": "连接远程 MCP 服务，把它的工具和资源交给智能体使用。"
@@ -65,14 +65,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-connector-mcp",
-          "version": "0.1.0-rc.18",
-          "integrity": "sha512-Ghq4XISkYoAa5BCm6peC4wxlJfDf+E0rd1Z5/HSLQD/zy4PnmiBzH44/fNTwU4hjVMOEqVaaCfgyvH10jP/Vnw=="
+          "version": "0.1.0-rc.19",
+          "integrity": "sha512-bGvnvbmGvMwYk/pEccy/uMjAvcPUaYQmMzc2r6pFlwyBAVKzZ67XGdvf2nstoDTNdU+089wzSlwKws35w30XTw=="
         }
       }
     },
     {
       "name": "connector-openapi",
-      "version": "0.1.0-rc.18",
+      "version": "0.1.0-rc.19",
       "summary": {
         "en": "Connect OpenAPI HTTP services and turn their operations into tools for agents.",
         "zh": "连接 OpenAPI HTTP 服务，将其接口转为智能体可用的工具。"
@@ -90,8 +90,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-connector-openapi",
-          "version": "0.1.0-rc.18",
-          "integrity": "sha512-ukNWhBq4EsNVpFrdnfQw80yMG24EkjQ6GOgfnY6fHXriz0QlEZEFNZxx+5DcJhHBJcKANXAcdQFDa2orBstu8w=="
+          "version": "0.1.0-rc.19",
+          "integrity": "sha512-eP+L1lJsQaEhkXb4AOF+4TwT4wHsFUxAJyzcls5+9T2KUhiUcK+2RF8HEbQa1zcy0A7yp7vEwM6s0FLWciVQFQ=="
         }
       }
     },
@@ -346,7 +346,7 @@
     },
     {
       "name": "jina",
-      "version": "0.1.0-rc.15",
+      "version": "0.1.0-rc.16",
       "summary": {
         "en": "Let agents search the web and read pages (Jina).",
         "zh": "让智能体搜索网页、读取网页内容（Jina）。"
@@ -378,8 +378,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-jina",
-          "version": "0.1.0-rc.15",
-          "integrity": "sha512-ql0IgTRA2gTld+YBqnOyE01aKZXccQvXaj+kS/BmyQ5H1hFjEZcufIffRDvh5FDipRwBJjYUrGY7zeTWD/D2qA=="
+          "version": "0.1.0-rc.16",
+          "integrity": "sha512-7XlG5ahKY3enBBpHcUE1m+bAfdlO323bMQ40c1qoDEKs8Kc58fLxuA6g622HXFDN7rDJ3Tk+GvF7asAGHBuLUA=="
         }
       }
     },
@@ -990,7 +990,7 @@
     },
     {
       "name": "device-local",
-      "version": "0.1.0-rc.28",
+      "version": "0.1.0-rc.29",
       "summary": {
         "en": "Let members connect their own computers as devices for agents.",
         "zh": "让成员将自己的电脑接入平台，作为智能体的工作设备。"
@@ -1013,8 +1013,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-local",
-          "version": "0.1.0-rc.28",
-          "integrity": "sha512-68Rj5rAqrCNzOCXWZlZClagzx81yHDsGubpNMuZ5TsGjrY1DMHnincd8nH7ox7iPzRUsERihPvNXGeaAwciMyQ=="
+          "version": "0.1.0-rc.29",
+          "integrity": "sha512-eMO4dOtD47ObVWFkFaKq2Jd2aaVcw1mv9pAPt7RtpKur/ovK7uCrsa0C+EpgWqX34PE39sfSrf4GtoR11QBpFg=="
         }
       }
     },
@@ -1298,7 +1298,7 @@
     },
     {
       "name": "local-agents",
-      "version": "0.1.0-rc.6",
+      "version": "0.1.0-rc.7",
       "summary": {
         "en": "Use Claude Code, Codex and Antigravity on your own computer as conversation targets.",
         "zh": "在自己的电脑上使用 Claude Code、Codex、Antigravity，作为会话的对话对象。"
@@ -1334,8 +1334,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-local-agents",
-          "version": "0.1.0-rc.6",
-          "integrity": "sha512-MUpkkA6UxmARH/REGi3wU2t7DX+Wpr/6/5bXQvbd2W6a5FaefRzVUvg7Tn3goQz4jECSHjh5ASTixzLFakFqjg=="
+          "version": "0.1.0-rc.7",
+          "integrity": "sha512-3MYh0+aZIwPcFsAh153R2schJlIQRby9j3mKe4p0abZDf0NPfJDdkXDPsQHSapjaZnTGKEbdyZpSVUOmL8+tTw=="
         }
       }
     }
