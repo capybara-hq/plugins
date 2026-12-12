@@ -238,7 +238,7 @@ const PROMPT_ID = /^[0-9a-f]{8}$/;
 
 /** The provider's own wording of each reason, for the error message. */
 const CONSENT_REASON_TEXT: Readonly<
-  Record<DeviceConsentRefusalReason, (service: string) => string>
+  Record<DeviceConsentRefusalReason | "pending", (service: string) => string>
 > = Object.freeze({
   never: () =>
     "The owner of this computer has not allowed trusted plugins to run programs on it; ask them to run capybara-device services enable on the computer, then retry",
@@ -256,27 +256,26 @@ const CONSENT_REASON_TEXT: Readonly<
     `The owner of this computer revoked ${service} or turned host services off; retry so the computer asks again`,
   rate_limited: (service) =>
     `The computer asked its owner about host services too often, so it did not ask about ${service} now; retry in a few minutes`,
+  pending: () =>
+    "A question about this is open on the computer right now; the owner can answer it there.",
 });
 
-const isConsentReason = (v: unknown): v is DeviceConsentRefusalReason =>
-  typeof v === "string" && Object.hasOwn(CONSENT_REASON_TEXT, v);
+const isKnownConsentReason = (reason: string): reason is keyof typeof CONSENT_REASON_TEXT =>
+  Object.hasOwn(CONSENT_REASON_TEXT, reason);
 
 /**
  * The `host_consent_missing` refusal of a `consent_needed` answer (`{ key, digest, reason,
  * prompt? }`): a `DeviceAccessError` whose `details` carry the machine's reason unchanged and the
- * queued prompt id (`DeviceConsentRefusalDetails`; the kernel words the model's text from them
- * alone, never from this message), or an invalid answer when `reason` is not one of the machine's eight reasons or
- * `prompt` is present and not a plain prompt id. The message names what the owner does on the
- * computer: the queued prompt to allow (`capybara-device prompts allow <id>`), `services enable`
- * after "never", `services revoke` when the computer is full. A key only shows as a service id.
+ * queued prompt id. New reasons get generic guidance until this relay knows their wording.
+ * A missing or malformed reason or a malformed prompt id still makes the answer invalid.
  */
 function consentFailure(
   error: { key?: unknown; reason?: unknown; prompt?: unknown },
   op: string,
 ): Error {
   const { reason, prompt } = error;
-  if (!isConsentReason(reason))
-    return invalidAnswer(op, "a consent refusal without a known reason");
+  if (typeof reason !== "string" || reason.length === 0)
+    return invalidAnswer(op, "a consent refusal without a reason");
   if (prompt !== undefined && (typeof prompt !== "string" || !PROMPT_ID.test(prompt)))
     return invalidAnswer(op, "a consent refusal whose prompt is no prompt id");
   const service =
@@ -284,13 +283,16 @@ function consentFailure(
       ? error.key
       : "this host service";
   const details: DeviceConsentRefusalDetails = {
-    reason,
+    // The SDK types the reasons it knows. Keep the wire value for newer consumers.
+    reason: reason as DeviceConsentRefusalReason,
     ...(prompt !== undefined && { prompt }),
   };
   const refused = (message: string) =>
     new DeviceAccessError("host_consent_missing", message, { details });
-  // a queued prompt is what the owner answers, unless the computer refuses without asking
-  if (prompt !== undefined && reason !== "never" && reason !== "full")
+  if (!isKnownConsentReason(reason))
+    return refused("Ask the owner to check the approval prompts on this computer, then try again.");
+  // A queued prompt has a command. A live dialog or a refusal without a question has none.
+  if (prompt !== undefined && reason !== "never" && reason !== "full" && reason !== "pending")
     return refused(
       `Waiting for the owner to allow ${service} on the computer, which shows no dialog: run capybara-device prompts allow ${prompt} on the computer, then retry`,
     );

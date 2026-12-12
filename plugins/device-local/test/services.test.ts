@@ -639,7 +639,7 @@ describe("device-local services", () => {
     expect(e.message).toContain("capybara-device services revoke");
   });
 
-  it("each of the eight reasons passes through unchanged in details", async () => {
+  it("each known reason passes through unchanged in details", async () => {
     const reasons = [
       "never",
       "not-now",
@@ -649,6 +649,7 @@ describe("device-local services", () => {
       "revoked",
       "full",
       "rate_limited",
+      "pending",
     ];
     const texts = new Set<string>();
     for (const reason of reasons) {
@@ -668,11 +669,34 @@ describe("device-local services", () => {
     expect(e.message).toContain("retry in a few minutes");
   });
 
-  it("consent_needed with an unknown reason is an invalid answer", async () => {
+  it("consent_needed with reason pending names the open question", async () => {
+    const e = await consentRefusal({ reason: "pending" });
+    expect(e).toBeInstanceOf(DeviceAccessError);
+    expect(e).toMatchObject({
+      code: "host_consent_missing",
+      details: { reason: "pending" },
+      message:
+        "A question about this is open on the computer right now; the owner can answer it there.",
+    });
+  });
+
+  it.each(["some-future-reason", "constructor"])(
+    "relays an unrecognized reason (%s) with generic approval guidance",
+    async (reason) => {
+      const e = await consentRefusal({ reason, prompt: "0a1b2c3d" });
+      expect(e).toBeInstanceOf(DeviceAccessError);
+      expect(e).toMatchObject({
+        code: "host_consent_missing",
+        details: { reason, prompt: "0a1b2c3d" },
+        message: "Ask the owner to check the approval prompts on this computer, then try again.",
+      });
+    },
+  );
+
+  it("consent_needed with a missing or malformed field is an invalid answer", async () => {
     for (const extra of [
       {},
-      { reason: "some-future-reason" },
-      { reason: "rate-limited" },
+      { reason: "" },
       { reason: 7 },
       { reason: "timeout", prompt: 12 },
       { reason: "timeout", prompt: "x; rm -rf ~" },
