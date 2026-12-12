@@ -1,4 +1,4 @@
-import { type WebFetchProvider, WebProviderError } from "@capybara-hq/plugin-sdk";
+import { configUrlFetch, type WebFetchProvider, WebProviderError } from "@capybara-hq/plugin-sdk";
 import { jinaAuth } from "./auth.js";
 import {
   DEFAULTS,
@@ -21,8 +21,11 @@ export function createJinaReader(env: JinaEnv): WebFetchProvider {
       const { readerUrl } = parseJinaConfig(config) ?? DEFAULTS;
       const { auth, fetch } = await jinaAuth(env, {
         placement: JINA_READER_PLACEMENT,
-        url: readerUrl,
-        platformUrl: parseJinaConfig(env.platform())?.readerUrl,
+        guarded: configUrlFetch(env.net, {
+          url: readerUrl,
+          platform: parseJinaConfig(env.platform())?.readerUrl,
+          orgId,
+        }),
         config,
         credentialPresent,
         orgId,

@@ -1,4 +1,3 @@
-import { configUrlFetch } from "@capybara-hq/plugin-sdk";
 import { apiKeyOf, type JinaEnv, parseJinaConfig } from "./config.js";
 import type { JinaAuth, JinaFetch } from "./http.js";
 
@@ -13,10 +12,11 @@ export async function jinaAuth(
   env: JinaEnv,
   call: {
     placement: string;
-    /** The effective URL of the API the call goes to (`searchUrl` or `readerUrl`). */
-    url: string;
-    /** The platform's value of that URL field, so an org-set URL is checked as the org's. */
-    platformUrl: string | undefined;
+    /**
+     * The in-process client: `configUrlFetch` over the call's URL field, built by the caller so
+     * an org-set URL is checked as the org's (and the config lint reads which field it guards).
+     */
+    guarded: JinaFetch;
     config: unknown;
     credentialPresent: Readonly<Record<string, boolean>> | undefined;
     orgId: string | undefined;
@@ -36,11 +36,5 @@ export async function jinaAuth(
         }),
     };
   }
-  const apiKey = apiKeyOf(call.config);
-  const fetch = configUrlFetch(env.net, {
-    url: call.url,
-    platform: call.platformUrl,
-    orgId: call.orgId,
-  });
-  return { auth: { apiKey }, fetch };
+  return { auth: { apiKey: apiKeyOf(call.config) }, fetch: call.guarded };
 }

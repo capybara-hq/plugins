@@ -1,4 +1,5 @@
 import {
+  configUrlFetch,
   WebProviderError,
   type WebSearchProvider,
   type WebSearchResult,
@@ -39,8 +40,11 @@ export function createJinaSearch(env: JinaEnv): WebSearchProvider {
       const { searchUrl } = parseJinaConfig(config) ?? DEFAULTS;
       const { auth, fetch } = await jinaAuth(env, {
         placement: JINA_SEARCH_PLACEMENT,
-        url: searchUrl,
-        platformUrl: parseJinaConfig(env.platform())?.searchUrl,
+        guarded: configUrlFetch(env.net, {
+          url: searchUrl,
+          platform: parseJinaConfig(env.platform())?.searchUrl,
+          orgId,
+        }),
         config,
         credentialPresent,
         orgId,
