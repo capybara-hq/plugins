@@ -73,7 +73,14 @@ export default defineExtension({
 
 `defineExtension` validates the manifest at load time and throws if it is invalid.
 
-**Permission manifest (`permissions`)**: the kernel builds `ctx` from the manifest; access to a platform API that is not declared throws `ExtensionPermissionError` (the message names the manifest item) and is audited. Granted without declaration: `kv`, `lock`, `bus`, `queue`, `log`, `db`, `config`, `provide`.
+**Permission manifest (`permissions`)**: the kernel builds `ctx` from the manifest; access to a platform API that is not declared throws `ExtensionPermissionError` (the message names the manifest item) and is audited. **No capability is granted implicitly** (capybara-hq/core#1519):
+
+- `kv`, `lock`, `bus`, `queue` and `outbox` must each be declared. Write a flag (`kv: true`) or a flag with its purpose (`kv: { purpose: { zh, en } }`). Each becomes the grant key `permissions.<name>`, which the platform can revoke. On both tiers an undeclared or revoked use throws `ExtensionPermissionError` ("declare "kv" in the permissions of the extension manifest …") and is audited. Isolated code sees only a failed broker call; the kernel records the reason. `capybara-plugin check` reports an undeclared `ctx.kv` / `ctx.lock` / `ctx.bus` / `ctx.queue` / `ctx.outbox` statically.
+- `provide` is governed by the manifest's `provides`: providing an undeclared point throws.
+- `ctx.db` is confined to your own `plugin_<name>` schema, with tables only from your reviewed migrations.
+- `ctx.config` is the validated deployment config, whose fields are recorded in the approval.
+- `ctx.log` is always present.
+- `ctx.net` is always present: `network` below is display only, and a private endpoint alias needs its `net.privateEndpoints` declaration and a grant.
 
 | Item | Form | Description |
 |---|---|---|
