@@ -27,7 +27,7 @@ import {
   startIsolatedTestKernel,
   startIsolationStack,
 } from "@capybara-hq/testing/isolation";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   importModelFake,
   modelFakeArchive,
@@ -114,6 +114,16 @@ describe.skipIf(!configured)("connector-mcp on the isolated tier", () => {
   let front: TlsFront;
   const servers: Record<keyof typeof HOSTS, FakeMcpServer> = {} as never;
   const logLines: string[] = [];
+
+  // Diagnostics: a failed test prints the kernel's warn and error lines written while it ran.
+  let logMark = 0;
+  beforeEach(({ onTestFailed }) => {
+    logMark = logLines.length;
+    onTestFailed(() => {
+      const lines = logLines.slice(logMark).filter((l) => /"level":"(warn|error|fatal)"/.test(l));
+      console.error(`kernel warn/error log lines during this test:\n${lines.join("\n")}`);
+    });
+  });
   const bodies: string[] = [];
 
   /** `req`, keeping every response body for the canary check. */

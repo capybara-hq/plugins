@@ -22,7 +22,7 @@ import {
   startIsolationStack,
 } from "@capybara-hq/testing/isolation";
 import { sql } from "kysely";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 /**
  * example-counter on the real isolated tier (@capybara-hq/testing/isolation, plan P3.2): the packed
@@ -62,6 +62,17 @@ describe.skipIf(!configured)("example-counter on the isolated tier", () => {
   let raw: ReturnType<typeof createDb>;
   let admin: KernelRequest;
   let orgId: string;
+  const logLines: string[] = [];
+
+  // Diagnostics: a failed test prints the kernel's warn and error lines written while it ran.
+  let logMark = 0;
+  beforeEach(({ onTestFailed }) => {
+    logMark = logLines.length;
+    onTestFailed(() => {
+      const lines = logLines.slice(logMark).filter((l) => /"level":"(warn|error|fatal)"/.test(l));
+      console.error(`kernel warn/error log lines during this test:\n${lines.join("\n")}`);
+    });
+  });
 
   /** A public route of the plugin, without a session (anyone may call them). */
   const route = async (method: "GET" | "POST", path: string) => {
@@ -82,6 +93,7 @@ describe.skipIf(!configured)("example-counter on the isolated tier", () => {
       stack,
       extensions: [archive],
       admission: { [PLUGIN]: { httpRoutesFixture: true } },
+      log: { level: "info", write: (line) => logLines.push(line) },
       config: {
         // the delayed increment is a queue job: a worker runs it
         roles: ["api", "worker"],
