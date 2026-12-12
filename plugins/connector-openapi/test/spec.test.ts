@@ -1,12 +1,18 @@
 import {
-  type AuthInjection,
   type Connector,
+  type ConnectorCredential,
   ToolError,
   type ToolSpec,
 } from "@capybara-hq/plugin-sdk";
 import { defaultFakeOpenApiSpec } from "@capybara-hq/testing";
 import { describe, expect, it } from "vitest";
 import { createOpenApiConnector } from "../src/connector.js";
+
+/** What a kernel before credential brokering returns from `auth()`, plus the reference form. */
+type AuthInjection = ConnectorCredential & {
+  headers?: Record<string, string>;
+  query?: Record<string, string>;
+};
 
 /** 不起服务、只用 specText 的用例：文档解析、dereference、工具映射与 inspect。 */
 
