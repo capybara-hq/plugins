@@ -1,4 +1,5 @@
 import {
+  configJsonSchema,
   credentialPlacementKey,
   isPlatformOnly,
   permissionKeys,
@@ -59,6 +60,17 @@ describe("jina brokered search key", () => {
     expect(permissionKeys({ permissions: { credentialPlacements: [placement] } })).toContain(
       credentialPlacementKey(placement),
     );
+  });
+
+  it("checks the key's characters without a JSON Schema `pattern` (outside the isolated subset)", () => {
+    const schema = configJsonSchema(JinaDeployment) as {
+      properties: { apiKey: Record<string, unknown> };
+    };
+    expect(schema.properties.apiKey).not.toHaveProperty("pattern");
+    expect(JinaDeployment.safeParse({ apiKey: "a b" }).error?.issues[0]?.message).toBe(
+      "must be printable ASCII without spaces",
+    );
+    expect(JinaDeployment.safeParse({ apiKey: " k-1 " }).success).toBe(true);
   });
 
   it("is configured by the key's presence flag in isolation", () => {

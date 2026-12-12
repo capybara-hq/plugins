@@ -9,13 +9,16 @@ import {
 } from "@capybara-hq/plugin-sdk";
 import { z } from "zod";
 
-/** 部署级配置：每次递增的步长，默认 1。 */
+/**
+ * Deployment config: the step of each increment, default 1. `.min(1)`, not `.positive()`: the
+ * latter becomes `exclusiveMinimum`, outside the isolated tier's config subset.
+ */
 const DeploymentConfig = platformOnly(
   z.object({
     step: z
       .number()
       .int()
-      .positive()
+      .min(1)
       .default(1)
       .meta({
         purpose: {
