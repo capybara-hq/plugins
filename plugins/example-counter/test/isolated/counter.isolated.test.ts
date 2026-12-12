@@ -8,6 +8,7 @@ import {
   createLocalAccount,
   createOrg,
   enableOrgExtension,
+  joinOrg,
   type KernelRequest,
   kernelDb,
   login,
@@ -26,11 +27,13 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 /**
  * example-counter on the real isolated tier (@capybara-hq/testing/isolation, plan P3.2): the packed
- * plugin runs isolated without full access (`counter@1` is isolatable since catalog 11; its public
+ * plugin runs isolated without full access (`counter@1` is isolatable since catalog 11; its member
  * routes run through the kernel's `http.route` path under the test seam's `httpRoutesFixture`
- * admission until HTTP is marked). Its migrations run under its own login into its own schema; the
- * public routes and the delayed job (`ctx.queue`) are answered by the sandboxed child, and the
- * kernel reads its `counter@1` report for the admin overview. Needs the dedicated Engine and guard
+ * admission until HTTP is marked). Its migrations run under its own login into its own schema, with
+ * row-level security on its org-scoped tables. Isolated data is per org: a signed-in member's routes
+ * and the delayed job (`ctx.queue`, which carries its org) are answered by the sandboxed child in
+ * that org's lane, two orgs keep separate counts, a signed-out call is refused, and the kernel reads
+ * each org's own `counter@1` report for the admin overview. Needs the dedicated Engine and guard
  * state directory of .github/workflows/isolated-plugins.yml; elsewhere it skips.
  */
 
@@ -61,7 +64,12 @@ describe.skipIf(!configured)("example-counter on the isolated tier", () => {
   let kernel: IsolatedTestKernel;
   let raw: ReturnType<typeof createDb>;
   let admin: KernelRequest;
-  let orgId: string;
+  /** Org A, where `member` is a plain member, and org B, where only the admin is (as its owner). */
+  let orgA: string;
+  let orgB: string;
+  /** Personal API tokens: member routes accept only these, never a session cookie. */
+  let memberToken: string;
+  let adminToken: string;
   const logLines: string[] = [];
 
   // Diagnostics: a failed test prints the kernel's warn and error lines written while it ran.
@@ -74,13 +82,31 @@ describe.skipIf(!configured)("example-counter on the isolated tier", () => {
     });
   });
 
-  /** A public route of the plugin, without a session (anyone may call them). */
-  const route = async (method: "GET" | "POST", path: string) => {
-    const res = await kernel.http.inject({ method, url: `${BASE}${path}` });
+  /** A member route of the plugin in `orgId`, sent with `token` (none: signed out). */
+  const send = (orgId: string, method: "GET" | "POST", path: string, token?: string) =>
+    kernel.http.inject({
+      method,
+      url: `${BASE}/orgs/${orgId}${path}`,
+      headers: token === undefined ? {} : { authorization: `Bearer ${token}` },
+    });
+  const route = async (orgId: string, token: string, method: "GET" | "POST", path: string) => {
+    const res = await send(orgId, method, path, token);
     expect(res.statusCode, res.body).toBe(200);
     return res.json() as Record<string, unknown>;
   };
-  const count = async () => (await route("GET", "/count")).count as number;
+  const count = async (orgId: string, token: string) =>
+    (await route(orgId, token, "GET", "/count")).count as number;
+
+  /** A signed-in user's personal API token. */
+  const personalToken = async (req: KernelRequest) => {
+    const res = await req({
+      method: "POST",
+      url: "/api/v1/me/tokens",
+      payload: { name: "counter" },
+    });
+    expect(res.statusCode, res.body).toBeLessThan(300);
+    return (res.json() as { token: string }).token;
+  };
 
   beforeAll(async () => {
     stack = await startIsolationStack({
@@ -103,8 +129,13 @@ describe.skipIf(!configured)("example-counter on the isolated tier", () => {
     raw = createDb(kernel.db.adminUrl, 2);
     await createLocalAccount(kernelDb(raw), "admin", "Admin", { superAdmin: true });
     admin = await login(kernel, "admin");
-    orgId = await createOrg(admin, "Acme");
-    await enableOrgExtension(admin, orgId, PLUGIN);
+    orgA = await createOrg(admin, "Acme");
+    orgB = await createOrg(admin, "Globex");
+    await enableOrgExtension(admin, orgA, PLUGIN);
+    await enableOrgExtension(admin, orgB, PLUGIN);
+    const member = await joinOrg(kernel, admin, orgA, "member", "member");
+    memberToken = await personalToken(member.req);
+    adminToken = await personalToken(admin);
   });
 
   afterAll(async () => {
@@ -142,50 +173,98 @@ describe.skipIf(!configured)("example-counter on the isolated tier", () => {
     // provisioner's)
     const owners = Object.fromEntries(tables.map((t) => [t.tablename, t.tableowner]));
     expect(owners).toMatchObject({ _migrations: own, counters: own, events: own });
+    // both counter tables are org-scoped: row-level security enabled and forced
+    const { rows: rls } = await sql<{ table: string; enabled: boolean; forced: boolean }>`
+      SELECT c.relname AS table, c.relrowsecurity AS enabled, c.relforcerowsecurity AS forced
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = ${schema} AND c.relname IN ('counters', 'events')
+      ORDER BY c.relname`.execute(raw);
+    expect(rls).toEqual([
+      { table: "counters", enabled: true, forced: true },
+      { table: "events", enabled: true, forced: true },
+    ]);
   });
 
-  it("serves its public routes and runs its delayed job from the sandboxed child", async () => {
-    const start = await count();
-    expect(await route("POST", "/inc")).toEqual({ count: start + STEP });
-    expect(await route("POST", "/inc")).toEqual({ count: start + 2 * STEP });
-    expect(await count()).toBe(start + 2 * STEP);
+  it("serves a signed-in member's routes and runs the org's delayed job from the sandboxed child", async () => {
+    const start = await count(orgA, memberToken);
+    expect(await route(orgA, memberToken, "POST", "/inc")).toEqual({ count: start + STEP });
+    expect(await route(orgA, memberToken, "POST", "/inc")).toEqual({ count: start + 2 * STEP });
+    expect(await count(orgA, memberToken)).toBe(start + 2 * STEP);
 
-    // the queued increment runs on the worker, in the child, once
-    const { jobId } = (await route("POST", "/inc-later")) as { jobId: string };
+    // the queued increment runs on the worker, in the child, in org A's lane, once
+    const { jobId } = (await route(orgA, memberToken, "POST", "/inc-later")) as { jobId: string };
     expect(jobId).toMatch(/^[0-9a-f-]{36}$/);
     await waitFor(
-      async () => (await count()) === start + 3 * STEP,
+      async () => (await count(orgA, memberToken)) === start + 3 * STEP,
       60_000,
       "the delayed increment",
     );
-    const { rows } = await sql<{ n: string }>`
-      SELECT count(*)::text AS n FROM plugin_example_counter.events WHERE job_id = ${jobId}`.execute(
-      raw,
-    );
-    expect(rows).toEqual([{ n: "1" }]);
+    const { rows } = await sql<{ n: string; org_id: string }>`
+      SELECT count(*)::text AS n, min(org_id) AS org_id
+      FROM plugin_example_counter.events WHERE job_id = ${jobId}`.execute(raw);
+    expect(rows).toEqual([{ n: "1", org_id: orgA }]);
     await expectIsolated(kernel, PLUGIN);
   });
 
-  it("reports its count through counter@1 as the admin overview reads it", async () => {
-    const current = await count();
-    const res = await admin({
-      method: "GET",
-      url: `/api/v1/admin/overview/usage-counters?orgId=${orgId}&tz=UTC`,
+  it("keeps a separate count per org", async () => {
+    const a = await count(orgA, adminToken);
+    const b = await count(orgB, adminToken);
+    expect(await route(orgB, adminToken, "POST", "/inc")).toEqual({ count: b + STEP });
+    expect(await count(orgB, adminToken)).toBe(b + STEP);
+    expect(await count(orgA, adminToken)).toBe(a);
+    expect(await route(orgA, adminToken, "POST", "/inc")).toEqual({ count: a + STEP });
+    expect(await count(orgB, adminToken)).toBe(b + STEP);
+    // the rows carry their org
+    const { rows } = await sql<{ org_id: string; n: string }>`
+      SELECT org_id, n::text FROM plugin_example_counter.counters`.execute(raw);
+    expect(Object.fromEntries(rows.map((r) => [r.org_id, r.n]))).toEqual({
+      [orgA]: String(a + STEP),
+      [orgB]: String(b + STEP),
     });
-    expect(res.statusCode, res.body).toBe(200);
-    const { sources } = res.json() as {
-      sources: {
-        extension: string;
-        status: string;
-        observations: { metric: string; unit: string; count: number }[];
-      }[];
-    };
-    expect(sources).toEqual([
-      expect.objectContaining({
-        extension: PLUGIN,
-        status: "ready",
-        observations: [expect.objectContaining({ metric: "count", unit: "count", count: current })],
-      }),
-    ]);
+    expect(rows).toHaveLength(2);
+  });
+
+  it("refuses a signed-out call and a member of another org", async () => {
+    const before = await count(orgB, adminToken);
+    for (const [method, path] of [
+      ["GET", "/count"],
+      ["POST", "/inc"],
+      ["POST", "/inc-later"],
+    ] as const) {
+      expect((await send(orgB, method, path)).statusCode, `${method} ${path}`).toBe(401);
+      expect((await send(orgB, method, path, memberToken)).statusCode, `${method} ${path}`).toBe(
+        404,
+      );
+    }
+    expect(await count(orgB, adminToken)).toBe(before);
+  });
+
+  it("reports each org's own count through counter@1 as the admin overview reads it", async () => {
+    for (const orgId of [orgA, orgB]) {
+      const current = await count(orgId, adminToken);
+      const res = await admin({
+        method: "GET",
+        url: `/api/v1/admin/overview/usage-counters?orgId=${orgId}&tz=UTC`,
+      });
+      expect(res.statusCode, res.body).toBe(200);
+      const { sources } = res.json() as {
+        sources: {
+          extension: string;
+          status: string;
+          observations: { metric: string; unit: string; count: number }[];
+        }[];
+      };
+      expect(sources).toEqual([
+        expect.objectContaining({
+          extension: PLUGIN,
+          status: "ready",
+          observations: [
+            expect.objectContaining({ metric: "count", unit: "count", count: current }),
+          ],
+        }),
+      ]);
+    }
+    // the two orgs' counts differ, so each report is the org's own
+    expect(await count(orgA, adminToken)).not.toBe(await count(orgB, adminToken));
   });
 });
