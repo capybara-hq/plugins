@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-device-local
 
+## 0.1.0-rc.28
+
+### Patch Changes
+
+- bf8d565: Accept background merge results from capybara-device in status and stop answers.
+
 ## 0.1.0-rc.27
 
 ### Patch Changes
