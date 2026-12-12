@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import {
   deviceServiceFilesDigest,
   keyFingerprint,
+  parseSignedApproval,
   type SignedStatement,
 } from "@capybara-hq/plugin-sdk";
 import { DEVICE_DIAL_IN_PROTOCOL } from "@capybara-hq/plugin-sdk/device-protocol";
@@ -151,7 +152,11 @@ async function connectMachine(credential: string, deviceId: string) {
       string,
       unknown
     >;
-    daemon.ops.push({ ...req, approvals: b.approvals });
+    // The fake machine receives the kernel bundle. Only call approvals go to the service.
+    const approvals = Array.isArray(b.approvals)
+      ? b.approvals.map((value) => parseSignedApproval(value)).filter((a) => !a.rememberOnly)
+      : undefined;
+    daemon.ops.push({ ...req, approvals });
     if (req.op === "detect" && req.background === true)
       queueMicrotask(() => {
         void emit({

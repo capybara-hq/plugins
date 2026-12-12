@@ -99,6 +99,14 @@ it.each([
   });
   expect(registry.drivers).toHaveLength(0);
 });
+it("never uses a bundled remember-only record as start authority", async () => {
+  expect(await start({}, [{ ...approval, rememberOnly: true }])).toMatchObject({
+    ok: false,
+    code: "start_signature_required",
+  });
+  expect(machine.verifies).toHaveLength(0);
+  expect(registry.drivers).toHaveLength(0);
+});
 it("uses only verified claims and checkpoints a successful start before re-entry", async () => {
   expect(await start()).toEqual({ ok: true });
   expect(await start()).toEqual({ ok: true });

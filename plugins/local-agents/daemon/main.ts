@@ -71,8 +71,11 @@ const convId = (x: unknown): x is string => str(x) && x.length <= MAX_CONVERSATI
 /** Reads a request body into a typed request, or the reason it is not one. */
 export function parseRequest(
   raw: Uint8Array,
-  approvals?: ServiceRequestEnvelope["approvals"],
+  bundled?: ServiceRequestEnvelope["approvals"],
 ): AgentRequest | string {
+  // The machine may carry deferred records alongside the current call. They are
+  // neither authority for this request nor part of its durable start intent.
+  const approvals = bundled?.filter((approval) => !approval.rememberOnly);
   let x: unknown;
   try {
     x = JSON.parse(DEC.decode(raw));
