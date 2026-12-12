@@ -17,6 +17,7 @@ type Valid = Pick<
   Extract<ServiceVerifyResult, { valid: true }>,
   "kind" | "expiresAt" | "conversationId" | "taskId" | "scope"
 >;
+export class StartSignatureRequired extends Error {}
 export const NEED_SIGNATURE = "This mode needs your signature";
 
 // A dedicated connection keeps event delivery independent of a stalled verifier.
@@ -24,7 +25,6 @@ export const NEED_SIGNATURE = "This mode needs your signature";
 async function verify(
   path: string | undefined,
   approval: SignedApproval,
-  recovering = false,
 ): Promise<Valid | undefined> {
   if (!path) return;
   const id = randomUUID();
@@ -56,27 +56,6 @@ async function verify(
             result.expiresAt > Date.now()
           )
             done(result);
-          // The machine checks signature, service, expiry and revocation before replay.
-          // Only the exact operation already in the local journal can recover its nonce.
-          const s = approval.statement;
-          if (
-            recovering &&
-            !result.valid &&
-            result.reason === "replayed" &&
-            s.kind === "host-call" &&
-            s.service === "local-agents.agents" &&
-            s.lifetime === "call" &&
-            s.expiresAt > Date.now() &&
-            s.conversationId &&
-            s.scope
-          ) {
-            done({
-              kind: "host-call",
-              scope: s.scope,
-              conversationId: s.conversationId,
-              expiresAt: s.expiresAt,
-            });
-          }
         }
       } catch {
         // Invalid framing is a refusal.
@@ -110,25 +89,18 @@ export async function startIntent(dir: string, req: Extract<SignedRequest, { op:
     digests,
     request: createHash("sha256").update(JSON.stringify(body)).digest("hex"),
   });
-  let recovering = false;
   try {
     await writeFile(file, intent, { flag: "wx", mode: 0o600, flush: true });
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
     if ((await readFile(file, "utf8")) !== intent) throw Error(NEED_SIGNATURE);
-    recovering = true;
   }
-  return { recovering, clear: () => rm(file, { force: true }) };
+  return { clear: () => rm(file, { force: true }) };
 }
 
-export async function authorize(
-  path: string | undefined,
-  req: SignedRequest,
-  home: string,
-  recovering = false,
-) {
+export async function authorize(path: string | undefined, req: SignedRequest, home: string) {
   for (const approval of req.approvals ?? []) {
-    const result = await verify(path, approval, recovering);
+    const result = await verify(path, approval);
     if (
       !result ||
       (result.conversationId !== req.conversationId &&

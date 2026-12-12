@@ -174,6 +174,17 @@ async function connectMachine(credential: string, deviceId: string) {
         });
       });
     if (req.op === "start") {
+      if (daemon.ops.filter((o) => o.op === "start").length === 1)
+        return {
+          ok: true,
+          result: {
+            body: b64json({
+              ok: false,
+              code: "start_signature_required",
+              error: "This mode needs your signature",
+            }),
+          },
+        };
       const conversationId = req.conversationId as string;
       // after the reply, as the daemon's outbox delivers them
       queueMicrotask(() => {
@@ -334,6 +345,38 @@ describe("local-agents in a kernel", () => {
     expect(created.statusCode, created.body).toBe(201);
     expect(created.json().conversation.id).toBe(conversationId);
     expect((await first(retry)).statusCode).toBe(200);
+    await waitForEvent(
+      db,
+      conversationId,
+      (e) => e.type === "external_turn" && (e.payload as { state: string }).state === "failed",
+      30_000,
+      "failed start",
+    );
+    const ask = await waitForEvent(
+      db,
+      conversationId,
+      (e) => e.type === "external_request",
+      30_000,
+      "new start approval",
+    );
+    const retryId = (ask.payload as { requestId: string }).requestId;
+    const retryStart = (signingRequestId?: string) =>
+      owner({
+        method: "POST",
+        url: `/api/v1/orgs/${orgId}/conversations/${conversationId}/external-requests/${retryId}`,
+        payload: { optionId: "start", signingRequestId },
+      });
+    const renewed = await retryStart();
+    expect(renewed.statusCode, renewed.body).toBe(409);
+    const fresh = renewed.json().error.details[0].signingRequest as typeof signingRequest;
+    expect(fresh.id).not.toBe(signingRequest.id);
+    expect(fresh.statement.scope).toMatchObject({
+      requestId: retryId,
+      modes: ["bypassPermissions"],
+      roots: [`~/.capybara/workspace/${deviceId}`],
+    });
+    const freshApproval = await sign(fresh);
+    expect((await retryStart(fresh.id)).statusCode).toBe(202);
     const reply = await waitForEvent(
       db,
       conversationId,
@@ -342,7 +385,13 @@ describe("local-agents in a kernel", () => {
       "mirrored assistant message",
     );
     expect((reply.payload as { text: string }).text).toBe("Hi from Claude Code");
-    expect(daemon.ops.filter((o) => o.op === "start")).toHaveLength(1);
+    const starts = daemon.ops.filter((o) => o.op === "start");
+    expect(starts).toHaveLength(2);
+    expect(starts[1]).toMatchObject({
+      text: "hello there",
+      messageId: starts[0]?.messageId,
+      approvals: [freshApproval],
+    });
     const start = daemon.ops.find((o) => o.op === "start");
     expect(start).toMatchObject({
       op: "start",
@@ -376,8 +425,11 @@ describe("local-agents in a kernel", () => {
           type: "request",
           requestId: "r1",
           title: "Run tests?",
+          command: "pnpm test",
+          cwd: "/project",
           options: [
             { id: "allow", label: { en: "Allow", zh: "允许" } },
+            { id: "allow-session", label: { en: "Allow for this session", zh: "本会话内都允许" } },
             { id: "deny", label: { en: "Deny", zh: "拒绝" } },
           ],
         },
@@ -387,19 +439,29 @@ describe("local-agents in a kernel", () => {
     await waitForEvent(
       db,
       conversationId,
-      (e) => e.type === "external_request",
-      30000,
+      (e) =>
+        e.type === "external_request" && (e.payload as { requestId: string }).requestId === "r1",
+      30_000,
       "permission request",
     );
-    const answer = (signingRequestId?: string) =>
+    const answer = (signingRequestId?: string, optionId = "allow") =>
       owner({
         method: "POST",
         url: `/api/v1/orgs/${orgId}/conversations/${conversationId}/external-requests/r1`,
-        payload: { optionId: "allow", signingRequestId },
+        payload: { optionId, signingRequestId },
       });
+    const sessionChallenge = await answer(undefined, "allow-session");
+    expect(sessionChallenge.statusCode, sessionChallenge.body).toBe(409);
+    const sessionRequest = sessionChallenge.json().error.details[0]
+      .signingRequest as typeof signingRequest;
+    expect(sessionRequest.statement.text?.en).toContain("Allow for this session");
+    expect(sessionRequest.statement.text?.en).toContain("run pnpm test in /project");
     const challenge = await answer();
     expect(challenge.statusCode, challenge.body).toBe(409);
     const request = challenge.json().error.details[0].signingRequest as typeof signingRequest;
+    expect(request.statement.text?.en).toContain("Allow once");
+    expect(request.statement.text?.en).toContain("run pnpm test in /project");
+    expect(request.statement.text?.en).not.toContain("for this session");
     expect(request.statement.scope).toMatchObject({
       conversationId,
       requestId: "r1",

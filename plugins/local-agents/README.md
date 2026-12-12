@@ -67,7 +67,8 @@ the web or the mobile app, while it runs on their Mac with their own login (loca
   signature before starting the CLI. Granting a permission requires a separate signature
   for the specific conversation, request and option. Denials need no signature.
   The daemon records a start intent before spending a single-use signature so it can
-  recover the same start after a crash.
+  recognize a retry after a crash. Only a valid machine verdict can start the agent.
+  A replay refusal fails the turn and asks the person for a fresh signature.
 - **Agent-initiated sessions** require a signed delegation. The daemon verifies it on
   resume, on each message and before dispatching queued work. It checks for revocation
   every five seconds and sets a separate expiry timer. Expiry, revocation or loss of

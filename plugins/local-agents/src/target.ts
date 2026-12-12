@@ -18,6 +18,7 @@
 // stops at the kernel's abort; a call that runs out of time throws, and the kernel retries it (every daemon call is idempotent: by message id, by request, by
 // conversation).
 
+import { randomUUID } from "node:crypto";
 import type {
   ConversationsCtx,
   ConversationTarget,
@@ -25,6 +26,7 @@ import type {
   ConversationTargetInfo,
   DeviceAccessCtx,
   DeviceServiceSpec,
+  ExtensionContext,
   LocalizedName,
   Logger,
   PersonalDeviceView,
@@ -77,6 +79,7 @@ const isNotRunning = (e: unknown): boolean =>
   (e as { code?: unknown }).code === "not_running";
 
 export interface TargetDeps {
+  kv: Pick<ExtensionContext["kv"], "get" | "set" | "del">;
   store: Store;
   deviceAccess: Pick<DeviceAccessCtx, "personalDevices" | "ensureHostService" | "hostRequest">;
   conversations: Pick<ConversationsCtx, "appendExternal" | "setExternalState">;
@@ -103,6 +106,26 @@ const option = (o: { id: string; label: string }): TargetOption => ({
   id: o.id,
   label: { zh: o.label, en: o.label },
 });
+
+function startSigning(
+  kind: AgentKind,
+  mode: string,
+  root: string,
+  retry?: { requestId: string; conversationId: string },
+): NonNullable<TargetOption["signing"]> {
+  return {
+    text: "start-mode",
+    scope: {
+      agent: labelOf(kind),
+      mode,
+      root,
+      modes: [mode],
+      roots: [root],
+      initiators: ["person"],
+      ...(retry && { ...retry, optionId: "start" }),
+    },
+  };
+}
 
 /** Whether the agent is ready on an online, reachable device, from its detect result. */
 export function readiness(d: AgentDetection | undefined): boolean | null {
@@ -244,6 +267,47 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     return false;
   };
 
+  const retryKey = (row: ConversationRow) => `retry-start:${row.orgId}:${row.conversationId}`;
+  // Keep the message only until the next signed attempt. No approval is cached.
+  const requestStartAgain = async (
+    row: ConversationRow,
+    mode: string,
+    text: string,
+    messageId: string,
+  ) => {
+    const requestId = `start-${randomUUID()}`;
+    const root = row.options.cwd ?? `~/.capybara/workspace/${row.deviceId}`;
+    await deps.kv.set(retryKey(row), JSON.stringify({ requestId, text, messageId }), {
+      ttlSeconds: 3600,
+    });
+    await conversations.appendExternal({
+      orgId: row.orgId,
+      conversationId: row.conversationId,
+      events: [
+        {
+          type: "external_request",
+          payload: {
+            requestId,
+            title: `Retry starting ${labelOf(row.kind)} in ${mode} mode?`,
+            detail:
+              "The device could not verify the previous signature. Sign again to retry the message within one hour.",
+            options: [
+              {
+                id: "start",
+                label: { en: "Sign and retry", zh: "签名并重试" },
+                signing: startSigning(row.kind, mode, root, {
+                  requestId,
+                  conversationId: row.conversationId,
+                }),
+              },
+              { id: "cancel", label: { en: "Cancel", zh: "取消" } },
+            ],
+          },
+        },
+      ],
+    });
+  };
+
   /** The daemon's start of the conversation: on its first message, or a later one if it never took. */
   const deliverStart = async (
     a: ConversationTargetCall & { conversationId: string; approval?: SignedApproval },
@@ -276,7 +340,16 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       a.approval,
     );
     b.signal.throwIfAborted();
-    if (await settle(a, "start", reply)) await store.markStarted(a.orgId, row.conversationId);
+    if (await settle(a, "start", reply)) {
+      await store.markStarted(a.orgId, row.conversationId);
+    } else if (
+      !reply.ok &&
+      reply.code === "start_signature_required" &&
+      row.options.mode &&
+      needsSignature(row.options.mode)
+    ) {
+      await requestStartAgain(row, row.options.mode, text, messageId);
+    }
   };
 
   /**
@@ -329,17 +402,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       modes: (d?.modes ?? []).slice(0, 50).map((m) => ({
         ...option(m),
         ...(needsSignature(m.id) && {
-          signing: {
-            text: "start-mode",
-            scope: {
-              agent: labelOf(added.kind),
-              mode: m.id,
-              root: "$project",
-              modes: [m.id],
-              roots: ["$project"],
-              initiators: ["person"],
-            },
-          },
+          signing: startSigning(added.kind, m.id, "$project"),
         }),
       })),
       defaults: added.defaults,
@@ -466,7 +529,8 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     },
 
     /**
-     * Relays the person's answer. It never ends a turn or writes a state. The daemon closes a
+     * A signed start retry redelivers the original message. Other answers go to the
+     * waiting agent without ending its turn or changing its state. The daemon closes a
      * request nobody can answer any more (`external_request_closed`, so the kernel refuses later
      * answers); an answer that crossed that close is refused by the daemon and only logged. A
      * device that is offline throws, so the kernel delivers the answer again once it is back (the
@@ -476,6 +540,22 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       const b = budgetOf(a, START_BUDGET_MS);
       const row = await ownRow(a);
       if (row === undefined) return;
+      if (a.requestId.startsWith("start-")) {
+        if (row.started) return;
+        const key = retryKey(row);
+        const saved = await deps.kv.get(key);
+        if (!saved)
+          return answerNotDelivered(a, "This start request expired. Send the message again.");
+        const pending = JSON.parse(saved) as { requestId: string; text: string; messageId: string };
+        if (pending.requestId !== a.requestId) return;
+        if (a.optionId === "start") {
+          await deliverStart(a, row, pending.text, pending.messageId, b);
+          // A second refusal replaces this request with a new one.
+          if ((await deps.kv.get(key)) !== saved) return;
+        }
+        await deps.kv.del(key);
+        return;
+      }
       const blocked = await reach(a, row.deviceId, b, a.approval);
       if (blocked?.offline === true) throw new Error(OFFLINE_TEXT);
       if (blocked !== undefined) {
@@ -565,7 +645,10 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
           a.conversationId,
         );
       // the kernel's conversation id is authoritative: its row goes whoever holds it
-      if (row !== undefined) await store.removeConversation(a.orgId, a.conversationId);
+      if (row !== undefined) {
+        if (!row.started) await deps.kv.del(retryKey(row));
+        await store.removeConversation(a.orgId, a.conversationId);
+      }
       if (!ours) return;
       const device = await deviceOf(a, owed.deviceId, b);
       if (device === undefined) {
