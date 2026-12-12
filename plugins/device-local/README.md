@@ -80,15 +80,18 @@ the machine attested when it installed it).
   workspace and temp, internet and localhost open, private addresses need approval), then running
   outside the sandbox and host services as the consent has them, in English and Chinese; the
   owner's home; the consent as read-only limits (with the number of approved host services);
-  `reset: false`. Its revision is a hash of the consent, the machine epoch (moved when the machine
-  is revoked or replaced), the device directory, the instance generation, its runtime identity and
-  its stored support; times and connection ids are left out, so a reconnect with the same facts
-  keeps it. After a hello or event moved the revision the provider calls
+  `reset: false`. Its revision includes the consent, pinned key epoch and revision, machine
+  epoch, device directory, instance generation, runtime identity and stored support. A reconnect
+  after an offline key change moves the revision even if the machine and consent stay the same.
+  Times and connection ids are excluded. After a hello or event moved the revision the provider calls
   `ctx.devices.reportChanged`; after a create or resume the kernel reads the report again itself.
 - **Refused project paths.** A machine's `project_refused` outcome becomes
   `ProjectPathRefusedError` with the fixed English and Chinese text of its refusal code
   (`other-connection`, `denied`; `PROJECT_REFUSAL_TEXT`): the machine is not trusted, so its
   message text never reaches the person. Any other code is an invalid answer.
+- **Service replies.** A stop remains outstanding until the machine returns
+  `{"ok":true,"result":null}`. A successful request carries one canonical base64 body.
+  The provider rejects ambiguous replies and statuses for a different service.
 - **Host service consent.** A machine's `consent_needed` answer to a host start (`{ key, digest,
   reason, prompt? }`) becomes `DeviceAccessError` `host_consent_missing`
   with `details` (`DeviceConsentRefusalDetails`: the machine's `reason` unchanged and the

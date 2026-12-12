@@ -210,7 +210,27 @@ describe("hello validation", () => {
       await s.frame(event);
       expect(s.changed.splice(0)).toEqual([DEVICE]);
     }
-    expect(await s.revision()).toEqual(before);
+    expect(await s.revision()).not.toEqual(before);
+    expect(s.connections.get(DEVICE)?.consent).toEqual(consentOf());
+    await s.frame({ type: "keys", keys, keysRevision: { epoch: "enrollment", revision: 1 } });
+    expect(s.changed).toEqual([]);
+  });
+
+  it("reports a key change while offline on the same machine's next hello alone", async () => {
+    const s = setup();
+    await s.say(hello(null));
+    const before = await s.revision();
+    await s.close("offline");
+    s.conn.connectionId = "reconnected";
+    const updated = hello(null, { keysRevision: { epoch: "enrollment", revision: 2 } });
+    expect(await s.say(updated)).toEqual({ ok: true });
+    expect(await s.revision()).not.toBe(before);
+    expect(s.changed).toEqual([DEVICE, DEVICE]);
+    s.conn.connectionId = "again";
+    await s.say(updated);
+    expect(s.changed).toEqual([DEVICE, DEVICE]);
+    await s.say(hello(null, { keysRevision: { epoch: "new", revision: 2 } }));
+    expect(s.changed).toEqual([DEVICE, DEVICE, DEVICE]);
   });
   it("a hello that does not parse strictly is refused with local.invalid_hello and nothing is stored", async () => {
     const s = setup();
@@ -533,6 +553,14 @@ describe("host service events", () => {
     expect(s.warnings).toEqual([]);
     // a service event is no consent report: nothing about the device changed
     expect(s.changed).toEqual([DEVICE]);
+  });
+
+  it("logs a malformed service event acknowledgement", async () => {
+    const s = setup();
+    await s.say(hello(null));
+    s.dial.state.answer = () => ({ ok: true, result: false });
+    await s.frame(event());
+    expect(s.warnings).toHaveLength(1);
   });
 
   it("does not ack when serviceEvent rejects", async () => {

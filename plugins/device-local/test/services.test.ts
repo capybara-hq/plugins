@@ -372,6 +372,71 @@ describe("device-local services", () => {
     expect(m.requests[0]).not.toHaveProperty("spec.files");
   });
 
+  it("only settles a stop on an explicit null result without an error", async () => {
+    const { dial, provider } = setup();
+    for (const reply of [
+      { ok: true },
+      { ok: true, error: { kind: "error", message: "failed" } },
+      { ok: true, result: null, error: null },
+      { ok: true, result: {} },
+      { ok: true, result: null, extra: true },
+    ]) {
+      dial.state.answer = () => reply;
+      await expect(provider.stopService?.(HANDLE, SPEC.name, signal())).rejects.toThrow(
+        /invalid answer/,
+      );
+    }
+    dial.state.answer = () => ({ ok: true, result: null });
+    await expect(provider.stopService?.(HANDLE, SPEC.name, signal())).resolves.toBeUndefined();
+  });
+
+  it("checks the requested service and the exact status for both ensure and status", async () => {
+    const { dial, provider } = setup();
+    const stopped = { name: SPEC.name, state: "stopped", startedAt: null, stateDir: STATE_DIR };
+    for (const reply of [
+      { ok: true, result: stopped, error: { kind: "error", message: "failed" } },
+      ...[
+        { extra: true },
+        { name: "tx.other" },
+        { stateDir: "relative" },
+        { state: "running" },
+        { state: "running", startedAt: "bad" },
+        { startedAt: new Date().toISOString() },
+        { filesDigest: deviceServiceFilesDigest(SPEC.files) },
+        { state: "running", startedAt: new Date().toISOString(), filesDigest: "bad" },
+      ].map((over) => ({ ok: true, result: { ...stopped, ...over } })),
+    ]) {
+      dial.state.answer = () => reply;
+      await expect(provider.ensureService?.(HANDLE, SPEC, signal())).rejects.toThrow(/invalid/);
+      await expect(provider.serviceStatus?.(HANDLE, SPEC.name, signal())).rejects.toThrow(
+        /invalid/,
+      );
+    }
+  });
+
+  it("requires a single canonical base64 body in a successful service request", async () => {
+    const { dial, provider } = setup();
+    const request = () =>
+      provider.serviceRequest?.(HANDLE, SPEC.name, new Uint8Array(), {
+        signal: signal(),
+        timeoutMs: 1000,
+      });
+    for (const reply of [
+      { ok: true, result: { body: "" }, error: {} },
+      ...[
+        {},
+        { body: 7 },
+        { body: "", extra: true },
+        ...["!!!!", "AQ", "Af==", "AQ==\n", "_w=="].map((body) => ({ body })),
+      ].map((result) => ({ ok: true, result })),
+    ]) {
+      dial.state.answer = () => reply;
+      await expect(request()).rejects.toThrow(/invalid answer/);
+    }
+    dial.state.answer = () => ({ ok: true, result: { body: "" } });
+    await expect(request()).resolves.toEqual(new Uint8Array());
+  });
+
   it("serviceRequest decodes the reply body", async () => {
     const { m, provider } = setup();
     await provider.ensureService?.(HANDLE, SPEC, signal());

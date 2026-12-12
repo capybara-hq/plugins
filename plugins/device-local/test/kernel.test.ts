@@ -385,6 +385,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
         machineId: "machine-1",
         connectionId: "connection-1",
         machineEpoch: 0,
+        keysRevision: { epoch: "stored", revision: 9 },
         roots: ROOTS,
         home: "/home/me",
         sessionIsolation: false,
@@ -408,6 +409,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
     const before = await store.state("pg-dev");
     expect(before.binding?.unattested).toBe(true);
     expect(before.connection).toMatchObject({
+      keysRevision: { epoch: "stored", revision: 9 },
       machineId: "machine-1",
       connectionId: "connection-1",
       roots: ROOTS,

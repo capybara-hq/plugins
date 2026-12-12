@@ -1,4 +1,5 @@
 import {
+  DEVICE_SERVICE_MAX_MESSAGE,
   DeviceAccessError,
   DeviceOfflineError,
   type DeviceProvider,
@@ -36,6 +37,7 @@ import {
   HOST_SERVICE_ENSURE_DEADLINE_MS,
   machineCall,
   OP_DEADLINE_MS,
+  parseServiceAck,
   SERVICE_OP_DEADLINE_MS,
   ServiceOpRefusedError,
   serviceCall,
@@ -149,38 +151,66 @@ function requireOwnerRules(scope: SandboxOperationScope): SandboxOperationScope 
 const isAbsolutePath = (v: unknown): v is string =>
   typeof v === "string" && v.startsWith("/") && !v.includes("\0");
 
-/** A service status answer, checked before anything uses it (`codeDir` is kept when present). */
-function statusOf(v: unknown): DeviceServiceStatus {
+function validStartTime(
+  state: DeviceServiceStatus["state"],
+  value: unknown,
+): value is string | null {
+  if (state === "stopped") return value === null;
+  return (
+    typeof value === "string" &&
+    /^\d{4}-\d{2}-\d{2}T/.test(value) &&
+    Number.isFinite(Date.parse(value))
+  );
+}
+
+/** A status must describe the service the kernel asked about. */
+function statusOf(v: unknown, name: string): DeviceServiceStatus {
   const s = v as Partial<DeviceServiceStatus> | null;
   if (
     typeof s !== "object" ||
     s === null ||
-    typeof s.name !== "string" ||
+    Array.isArray(s) ||
+    Object.keys(s).some(
+      (key) => !["name", "state", "startedAt", "stateDir", "codeDir", "filesDigest"].includes(key),
+    ) ||
+    s.name !== name ||
     (s.state !== "running" && s.state !== "stopped") ||
-    (s.startedAt !== null && typeof s.startedAt !== "string") ||
-    typeof s.stateDir !== "string" ||
-    (s.codeDir !== undefined && !isAbsolutePath(s.codeDir))
+    !validStartTime(s.state, s.startedAt) ||
+    !isAbsolutePath(s.stateDir) ||
+    ("codeDir" in s && !isAbsolutePath(s.codeDir)) ||
+    ("filesDigest" in s &&
+      (s.state !== "running" ||
+        typeof s.filesDigest !== "string" ||
+        !/^sha256:[a-f0-9]{64}$/.test(s.filesDigest)))
   )
-    throw new ToolError(
-      "The connected machine sent an invalid service status; update capybara-device on that machine and retry",
-    );
-  // the digest of the files a running service runs (capybara-device from its service-upgrade
-  // release): the kernel restarts a service running other files; a malformed one is dropped
-  const digest = (s as { filesDigest?: unknown }).filesDigest;
+    throw new TypeError("invalid service status");
   return {
-    name: s.name,
+    name,
     state: s.state,
     startedAt: s.startedAt,
     stateDir: s.stateDir,
     ...(s.codeDir !== undefined && { codeDir: s.codeDir }),
-    ...(s.state === "running" && typeof digest === "string" && FILES_DIGEST_RE.test(digest)
-      ? { filesDigest: digest }
-      : {}),
+    ...(s.filesDigest !== undefined && { filesDigest: s.filesDigest }),
   };
 }
 
-/** A machine's files digest as capybara-device accepts one. */
-const FILES_DIGEST_RE = /^[A-Za-z0-9:_-]{1,128}$/;
+function serviceReply(result: unknown): Uint8Array {
+  const r = result as { body?: unknown } | null;
+  if (
+    typeof r !== "object" ||
+    r === null ||
+    Array.isArray(r) ||
+    Object.keys(r).length !== 1 ||
+    typeof r.body !== "string" ||
+    r.body.length > 4 * Math.ceil(DEVICE_SERVICE_MAX_MESSAGE / 3)
+  )
+    throw new TypeError("expected a base64 service body");
+  // Node's decoder silently skips invalid characters and accepts non-canonical padding.
+  const bytes = Buffer.from(r.body, "base64");
+  if (bytes.length > DEVICE_SERVICE_MAX_MESSAGE || bytes.toString("base64") !== r.body)
+    throw new TypeError("invalid base64 service body");
+  return new Uint8Array(bytes);
+}
 
 /** The handle as a local one, or the kernel rebuilds the instance (a handle it cannot use). */
 function requireLocal(h: SandboxHandle): LocalDeviceHandle {
@@ -634,7 +664,7 @@ export function createDeviceLocalProvider(
             deadlineMs: "host" in body ? HOST_SERVICE_ENSURE_DEADLINE_MS : SERVICE_OP_DEADLINE_MS,
             signal,
           },
-          statusOf,
+          (result) => statusOf(result, spec.name),
         );
       };
       // ifRunning finds a running service by its name: nothing to start, so no files and no retry.
@@ -693,24 +723,24 @@ export function createDeviceLocalProvider(
         l.id,
         { op: "service.stop", name },
         { deadlineMs: SERVICE_OP_DEADLINE_MS, signal },
+        parseServiceAck,
       );
     },
 
     async serviceStatus(h, name, signal) {
       const l = await checkAdmission(h);
-      return statusOf(
-        await serviceCall(
-          ctx.dialIn,
-          l.id,
-          { op: "service.status", name },
-          { deadlineMs: OP_DEADLINE_MS, signal },
-        ),
+      return await serviceCall(
+        ctx.dialIn,
+        l.id,
+        { op: "service.status", name },
+        { deadlineMs: OP_DEADLINE_MS, signal },
+        (result) => statusOf(result, name),
       );
     },
 
     async serviceRequest(h, name, body, o) {
       const l = await checkAdmission(h);
-      const result = (await serviceCall(
+      return await serviceCall(
         ctx.dialIn,
         l.id,
         {
@@ -721,12 +751,8 @@ export function createDeviceLocalProvider(
           ...(o.approvals && { approvals: o.approvals }),
         },
         { deadlineMs: o.timeoutMs + EXEC_DEADLINE_MARGIN_MS, signal: o.signal },
-      )) as { body?: unknown } | null;
-      if (typeof result?.body !== "string")
-        throw new ToolError(
-          "The connected machine sent an invalid answer to service.request; update capybara-device on that machine and retry",
-        );
-      return bytesOf(result.body);
+        serviceReply,
+      );
     },
 
     async openStream(h, target, signal) {

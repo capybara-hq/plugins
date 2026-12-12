@@ -64,6 +64,7 @@ const canonicalConsent = (c: MachineConsent) => ({
  * Everything a report and the bound generation's support are made of, in a fixed shape: the
  * revision is its hash, so it moves whenever any of it moves:
  * - the owner's consent on the machine (its revision and every answer in it);
+ * - the enrollment epoch and revision of the machine's pinned keys;
  * - the machine (its epoch moves when it is revoked or a new login's machine says hello);
  * - the device directory (roots, home);
  * - the instance generation, its binding state, the runtime identity it was installed under (the
@@ -79,6 +80,7 @@ function revisionFacts(c: Connection | null, b: Binding | null) {
       roots: [c.roots.workspace, c.roots.skills, c.roots.tmp],
       home: c.home,
       consent: canonicalConsent(c.consent),
+      keysRevision: c.keysRevision && [c.keysRevision.epoch, c.keysRevision.revision],
     },
     binding: b && {
       generation: b.generation,

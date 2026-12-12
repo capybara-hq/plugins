@@ -1,6 +1,7 @@
 import {
   DeviceOfflineError,
   DeviceRequestNotSentError,
+  DialInAnswerTimeoutError,
   FileSystemGoneError,
   isDeviceOfflineError,
   isDeviceRequestNotSent,
@@ -133,6 +134,26 @@ describe("the protocol 8 codec", () => {
     answer({ ok: true, result: { applied: false, reason: "revoked" } });
     await expect(result).resolves.toEqual({ applied: false, reason: "revoked" });
   });
+
+  it.each([new DialInAnswerTimeoutError(OP_DEADLINE_MS), new DeviceOfflineError(DEVICE)])(
+    "leaves delivery unsettled after $name and accepts an identical redelivery",
+    async (error) => {
+      const s = setup();
+      const args = { type: "record", approval: APPROVAL } as const;
+      s.dial.state.answer = () => {
+        throw error;
+      };
+      await expect(s.provider.deliverSigned?.(device, args, signal())).rejects.toBe(error);
+      s.dial.state.answer = () => ({ ok: true, result: { applied: true } });
+      await expect(s.provider.deliverSigned?.(device, args, signal())).resolves.toEqual({
+        applied: true,
+      });
+      expect(s.dial.sent.map((r) => r.body)).toEqual([
+        { op: "signed", args },
+        { op: "signed", args },
+      ]);
+    },
+  );
 
   const consent = machineConsentSubject({ switch: "outside-sandbox" });
   it.each([

@@ -351,12 +351,12 @@ function serviceFailure(
  * answer. Channel errors (`DeviceOfflineError`, aborts, timeouts) reach the caller unchanged; a
  * typed failure maps by {@link serviceFailure}; an answer that is no `{ ok }` body is a `ToolError`.
  */
-export async function serviceCall<T = unknown>(
+export async function serviceCall<T>(
   dialIn: Pick<DialInChannel, "request">,
   deviceId: string,
   body: ServiceBody,
   opts: CallOptions,
-  parseResult?: (result: unknown) => T,
+  parseResult: (result: unknown) => T,
 ): Promise<T> {
   if ("approvals" in body) {
     if (!Array.isArray(body.approvals) || body.approvals.length > OPERATION_RULES_MAX_APPROVALS)
@@ -377,5 +377,17 @@ export async function serviceCall<T = unknown>(
     }
     throw serviceFailure(e, body.op);
   }
-  return parseResult ? parseResult(res.result) : (res.result as T);
+  // Service failures have their own kinds, but successes use the strict device envelope.
+  try {
+    const answer = parseDeviceFrame(raw, "res");
+    if (!answer.ok) throw new TypeError("expected a successful response");
+    return parseResult(answer.result);
+  } catch (error) {
+    throw invalidAnswer(body.op, error);
+  }
+}
+
+/** Stops and event acknowledgements have no payload, but must explicitly confirm success. */
+export function parseServiceAck(result: unknown): void {
+  if (result !== null) throw new TypeError("expected a null acknowledgement");
 }
