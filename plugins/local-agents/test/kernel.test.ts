@@ -1,8 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import {
+  deviceServiceFilesDigest,
+  keyFingerprint,
+  type SignedStatement,
+} from "@capybara-hq/plugin-sdk";
 import { DEVICE_DIAL_IN_PROTOCOL } from "@capybara-hq/plugin-sdk/device-protocol";
 import {
   createDb,
+  createFakeAppKey,
   createLocalAccount,
   createOrg,
   FakeDialInMachine,
@@ -26,6 +32,8 @@ import {
 import { sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildUi } from "../build-ui.js";
+import { toExternalEvents } from "../daemon/events.js";
+import { serviceSpecLoader } from "../src/service.js";
 import { fakeDeviceHello } from "./fixtures/fake-dial-in/hello.js";
 
 /**
@@ -128,6 +136,14 @@ async function connectMachine(credential: string, deviceId: string) {
       body: b64json({ ...body, epoch: "ep-kernel-test", id: ++frameId }),
     });
   const host = fakeHostServiceHandler(deviceId, "local-agents", () => ({}));
+  // The service is already running on this revision. Starting the service is a separate signature.
+  const spec = await serviceSpecLoader()();
+  await host({
+    op: "service.ensure",
+    host: true,
+    spec: { name: SERVICE_ID },
+    filesDigest: deviceServiceFilesDigest(spec.files),
+  });
   machine.onRequest(async (body) => {
     const b = body as Record<string, unknown>;
     if (b.op !== "service.request" || b.name !== SERVICE_ID) return host(body);
@@ -135,7 +151,7 @@ async function connectMachine(credential: string, deviceId: string) {
       string,
       unknown
     >;
-    daemon.ops.push(req);
+    daemon.ops.push({ ...req, approvals: b.approvals });
     if (req.op === "detect" && req.background === true)
       queueMicrotask(() => {
         void emit({
@@ -149,7 +165,10 @@ async function connectMachine(credential: string, deviceId: string) {
               loggedIn: true,
               models: [{ id: "opus", label: "Opus" }],
               efforts: ["high"],
-              modes: [{ id: "default", label: "Default" }],
+              modes: [
+                { id: "default", label: "Default" },
+                { id: "bypassPermissions", label: "Bypass" },
+              ],
             },
           ],
         });
@@ -176,7 +195,7 @@ async function connectMachine(credential: string, deviceId: string) {
     }
     return { ok: true, result: { body: b64json({ ok: true }) } };
   });
-  return { machine, daemon };
+  return { machine, daemon, emit };
 }
 
 describe("local-agents in a kernel", () => {
@@ -192,7 +211,7 @@ describe("local-agents in a kernel", () => {
     await enable(owner, orgId, "local-agents");
   });
 
-  it("the first message to an added Claude Code reaches the daemon and its reply is mirrored", async () => {
+  it("a signed default start and permission answer reach the daemon after 409 retries", async () => {
     const signedIn = await signInFakeMachine(k, {
       orgId,
       session: await sessionCookie("owner"),
@@ -201,11 +220,13 @@ describe("local-agents in a kernel", () => {
     });
     const { deviceId } = signedIn;
     setFakeHostConsent(deviceId, SERVICE_ID, true);
-    const { daemon } = await connectMachine(signedIn.credential, deviceId);
+    const { daemon, emit } = await connectMachine(signedIn.credential, deviceId);
     // the plugin page adds agents (Task 6); here the row is written directly
     await sql`
-      INSERT INTO plugin_local_agents.added_agents (org_id, account_id, device_id, kind)
-      VALUES (${orgId}, ${ownerId}, ${deviceId}, 'claude')`.execute(raw);
+      INSERT INTO plugin_local_agents.added_agents (org_id, account_id, device_id, kind, defaults)
+      VALUES (${orgId}, ${ownerId}, ${deviceId}, 'claude','{"mode":"bypassPermissions"}')`.execute(
+      raw,
+    );
 
     const targets = await waitFor(async () => {
       const r = await owner({ method: "GET", url: `/api/v1/orgs/${orgId}/conversation-targets` });
@@ -240,18 +261,77 @@ describe("local-agents in a kernel", () => {
     });
     expect(daemon.ops.filter((o) => o.op === "detect")).toHaveLength(1);
 
-    const created = await owner({
-      method: "POST",
-      url: `/api/v1/orgs/${orgId}/conversations/first-message`,
-      payload: {
-        target: { extension: "local-agents", targetKey: "claude" },
-        deviceId,
-        message: { text: "hello there", clientMessageId: randomUUID() },
+    const signer = await createFakeAppKey({ keyId: randomUUID() });
+    const { key } = signer;
+    await db
+      .insertInto("account_signing_keys")
+      .values({
+        org_id: orgId,
+        account_id: ownerId,
+        key_id: key.keyId,
+        kind: key.kind,
+        alg: key.alg,
+        client_name: key.clientName,
+        public_key_spki: key.publicKeySpki,
+      })
+      .execute();
+    await db
+      .updateTable("device_machines")
+      .set({
+        pinned_keys: JSON.stringify([
+          {
+            keyId: key.keyId,
+            clientName: key.clientName,
+            fingerprint: await keyFingerprint(key.publicKeySpki),
+          },
+        ]),
+        keys_revision: JSON.stringify({ epoch: "e1", revision: 1 }),
+      })
+      .where("device_id", "=", deviceId)
+      .execute();
+    const message = { text: "hello there", clientMessageId: randomUUID() };
+    const first = (retry = {}) =>
+      owner({
+        method: "POST",
+        url: `/api/v1/orgs/${orgId}/conversations/first-message`,
+        payload: {
+          target: { extension: "local-agents", targetKey: "claude" },
+          deviceId,
+          message,
+          ...retry,
+        },
+      });
+    const offered = await first();
+    expect(offered.statusCode, offered.body).toBe(409);
+    const { signingRequest, conversationId } = offered.json().error.details[0] as {
+      signingRequest: { statement: SignedStatement; id: string };
+      conversationId: string;
+    };
+    expect(signingRequest.statement).toMatchObject({
+      kind: "host-call",
+      service: SERVICE_ID,
+      scope: {
+        modes: ["bypassPermissions"],
+        roots: [`~/.capybara/workspace/${deviceId}`],
+        initiators: ["person"],
       },
     });
+    const sign = async (request: typeof signingRequest) => {
+      const approval = await signer.sign(request.statement);
+      const signed = await owner({
+        method: "POST",
+        url: `/api/v1/orgs/${orgId}/signing-requests/${request.id}/assertion`,
+        payload: approval,
+      });
+      expect(signed.statusCode, signed.body).toBe(204);
+      return approval;
+    };
+    const approval = await sign(signingRequest);
+    const retry = { conversationId, signingRequestId: signingRequest.id };
+    const created = await first(retry);
     expect(created.statusCode, created.body).toBe(201);
-    const conversationId = (created.json() as { conversation: { id: string } }).conversation.id;
-
+    expect(created.json().conversation.id).toBe(conversationId);
+    expect((await first(retry)).statusCode).toBe(200);
     const reply = await waitForEvent(
       db,
       conversationId,
@@ -260,12 +340,14 @@ describe("local-agents in a kernel", () => {
       "mirrored assistant message",
     );
     expect((reply.payload as { text: string }).text).toBe("Hi from Claude Code");
+    expect(daemon.ops.filter((o) => o.op === "start")).toHaveLength(1);
     const start = daemon.ops.find((o) => o.op === "start");
     expect(start).toMatchObject({
       op: "start",
       conversationId,
       kind: "claude",
-      cwd: null,
+      mode: "bypassPermissions",
+      approvals: [approval],
       text: "hello there",
     });
     // the last body mirrored is kept as (epoch, id) on the plugin's row
@@ -284,5 +366,52 @@ describe("local-agents in a kernel", () => {
         .executeTakeFirst();
       return row?.external_state === "idle";
     }, 30_000);
+
+    await emit({
+      conversationId,
+      events: toExternalEvents(
+        {
+          type: "request",
+          requestId: "r1",
+          title: "Run tests?",
+          options: [
+            { id: "allow", label: { en: "Allow", zh: "允许" } },
+            { id: "deny", label: { en: "Deny", zh: "拒绝" } },
+          ],
+        },
+        "claude",
+      ),
+    });
+    await waitForEvent(
+      db,
+      conversationId,
+      (e) => e.type === "external_request",
+      30000,
+      "permission request",
+    );
+    const answer = (signingRequestId?: string) =>
+      owner({
+        method: "POST",
+        url: `/api/v1/orgs/${orgId}/conversations/${conversationId}/external-requests/r1`,
+        payload: { optionId: "allow", signingRequestId },
+      });
+    const challenge = await answer();
+    expect(challenge.statusCode, challenge.body).toBe(409);
+    const request = challenge.json().error.details[0].signingRequest as typeof signingRequest;
+    expect(request.statement.scope).toMatchObject({
+      conversationId,
+      requestId: "r1",
+      optionId: "allow",
+    });
+    expect((await answer(signingRequest.id)).statusCode).toBe(422);
+    const grant = await sign(request);
+    const accepted = await answer(request.id);
+    expect(accepted.statusCode, accepted.body).toBe(202);
+    expect(await waitFor(async () => daemon.ops.find((o) => o.op === "answer"))).toMatchObject({
+      conversationId,
+      requestId: "r1",
+      optionId: "allow",
+      approvals: [grant],
+    });
   });
 });

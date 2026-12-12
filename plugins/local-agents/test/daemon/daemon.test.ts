@@ -187,7 +187,7 @@ describe("daemon", () => {
         op: "answer",
         conversationId: "c-ask",
         requestId,
-        optionId: "allow",
+        optionId: "deny",
       }),
     ).toEqual({ ok: true });
     await d.events.next(turnEnded("c-ask"));
@@ -397,7 +397,7 @@ describe("daemon: live text, stale answers and lost replies", () => {
         op: "answer",
         conversationId: "c-late",
         requestId: newRequest,
-        optionId: "allow",
+        optionId: "deny",
       }),
     ).toEqual({ ok: true });
     await d.events.next(turnEnded("c-late"));
@@ -413,7 +413,7 @@ describe("daemon: live text, stale answers and lost replies", () => {
         op: "answer",
         conversationId: "c-ans",
         requestId,
-        optionId: "allow",
+        optionId: "deny",
       }),
     ).toEqual({ ok: true });
     await d.events.next(turnEnded("c-ans"));
@@ -429,7 +429,7 @@ describe("daemon: live text, stale answers and lost replies", () => {
         op: "answer",
         conversationId: "c-twice",
         requestId,
-        optionId: "allow",
+        optionId: "deny",
       });
     expect(await answer()).toEqual({ ok: true });
     await d.events.next(turnEnded("c-twice"));

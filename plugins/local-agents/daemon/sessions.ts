@@ -3,7 +3,16 @@
 // what a driver reports into external events in order, keeps the running flag the roll check reads,
 // and picks up after a restart of the daemon.
 
-import { appendFile, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -13,6 +22,8 @@ import type {
 } from "@capybara-hq/plugin-sdk";
 import { DeltaCoalescer, type EventEmitter, toExternalEvents } from "./events.js";
 import type { AgentKind, AgentRegistry, AgentRequest, Driver, DriverEvent } from "./protocol.js";
+import { needsSignature } from "./protocol.js";
+import { authorize, NEED_SIGNATURE } from "./verify.js";
 
 /** The longest conversation id a session is kept for (it names a directory). */
 export const MAX_CONVERSATION_ID = 160;
@@ -24,6 +35,8 @@ const HANDLED_MAX = 100;
 export interface OpenRequest {
   requestId: string;
   turn: number;
+  /** Only options the driver presented as non-granting may be answered unsigned. */
+  unsigned?: string[];
 }
 
 /** Open requests a session keeps at most (a turn rarely has more than one). */
@@ -54,6 +67,9 @@ export interface SessionMeta {
   model?: string;
   effort?: string;
   mode?: string;
+  /** Set only after machine verification. Pre-signing sessions lack this marker. */
+  signed?: boolean;
+  delegatedUntil?: number;
   /** The agent's own session id, set once the driver reports it. */
   driverSessionId?: string;
   /** A turn is running (written before the driver is called, cleared when the turn ends). */
@@ -181,6 +197,7 @@ interface Live {
 
 export interface SessionManagerOptions {
   store: SessionStore;
+  eventSocketPath?: string | undefined;
   emitter: EventEmitter;
   registry: AgentRegistry;
   /** The home directory free mode runs in (default the person's own). */
@@ -193,6 +210,7 @@ export class SessionManager {
   private readonly store: SessionStore;
   private readonly emitter: EventEmitter;
   private readonly registry: AgentRegistry;
+  private readonly eventSocketPath: string | undefined;
   private readonly home: string;
   private readonly log: (message: string) => void;
   /** Partial text, coalesced and sent live (never through the durable outbox). */
@@ -202,6 +220,7 @@ export class SessionManager {
     this.store = opts.store;
     this.emitter = opts.emitter;
     this.registry = opts.registry;
+    this.eventSocketPath = opts.eventSocketPath;
     this.home = opts.home ?? homedir();
     this.log = opts.log ?? (() => undefined);
     this.deltas = new DeltaCoalescer((body) => {
@@ -337,10 +356,15 @@ export class SessionManager {
         interrupt: false,
       });
     }
+    const grant =
+      needsSignature(req.mode) || req.initiator === "agent"
+        ? await authorize(this.eventSocketPath, req, this.home)
+        : {};
     const meta: SessionMeta = {
       conversationId: req.conversationId,
       kind: req.kind,
       cwd: req.cwd,
+      ...grant,
       ...(req.model !== undefined && { model: req.model }),
       ...(req.effort !== undefined && { effort: req.effort }),
       ...(req.mode !== undefined && { mode: req.mode }),
@@ -358,9 +382,10 @@ export class SessionManager {
     live.current = 1;
     await this.exclusive(live, async () => {
       try {
+        this.checkSession(meta);
         await live.driver.start({
           conversationId: meta.conversationId,
-          cwd: req.cwd ?? this.home,
+          cwd: meta.cwd ?? this.home,
           ...(req.model !== undefined && { model: req.model }),
           ...(req.effort !== undefined && { effort: req.effort }),
           ...(req.mode !== undefined && { mode: req.mode }),
@@ -391,6 +416,7 @@ export class SessionManager {
     const live = await this.ensure(req.conversationId);
     await this.exclusive(live, async () => {
       if (live.meta.handled.includes(req.messageId)) return;
+      this.checkSession(live.meta);
       live.meta.handled = [...live.meta.handled, req.messageId].slice(-HANDLED_MAX);
       live.meta.running = true;
       const idle = live.turns === 0;
@@ -426,6 +452,12 @@ export class SessionManager {
     }
     await this.exclusive(live, async () => {
       if (live.deleted) throw requestClosed();
+      const pending = live.meta.openRequests?.find((r) => r.requestId === req.requestId);
+      if (!pending) throw requestClosed();
+      if (!pending.unsigned?.includes(req.optionId)) {
+        this.checkSession(live.meta);
+        await authorize(this.eventSocketPath, req, this.home);
+      }
       if (!(await live.driver.answer(req.requestId, req.optionId))) throw requestClosed();
       const open = live.meta.openRequests ?? [];
       if (open.some((r) => r.requestId === req.requestId)) {
@@ -483,9 +515,21 @@ export class SessionManager {
     return run;
   }
 
+  private checkSession(meta: SessionMeta) {
+    if (
+      (needsSignature(meta.mode) && !meta.signed) ||
+      (meta.delegatedUntil !== undefined && meta.delegatedUntil <= Date.now())
+    )
+      throw Error(NEED_SIGNATURE);
+  }
+
   private async resume(conversationId: string): Promise<Live> {
     const meta = await this.store.read(conversationId);
     if (meta === undefined) throw new Error(NOT_FOUND_MESSAGE);
+    this.checkSession(meta);
+    // A directory can have been replaced with a link while the daemon was away.
+    if (meta.signed && (!meta.cwd || (await realpath(meta.cwd).catch(() => null)) !== meta.cwd))
+      throw Error(NEED_SIGNATURE);
     const live: Live = {
       meta,
       driver: this.registry.create(meta.kind, (e) => this.onDriverEvent(live, e)),
@@ -558,15 +602,16 @@ export class SessionManager {
           await this.endTurn(live, e);
           return;
         case "request": {
-          const events = toExternalEvents(e);
-          const ids = events.flatMap((x) =>
-            x.type === "external_request" ? [x.payload.requestId] : [],
-          );
-          const open = live.meta.openRequests ?? [];
-          live.meta.openRequests = [
-            ...open.filter((r) => !ids.includes(r.requestId)),
-            ...ids.map((requestId) => ({ requestId, turn: live.current })),
-          ].slice(-OPEN_REQUESTS_MAX);
+          const events = toExternalEvents(e, live.meta.kind);
+          for (const event of events) {
+            if (event.type !== "external_request") continue;
+            const { requestId, options } = event.payload;
+            const unsigned = options.filter((o) => !o.signing).map((o) => o.id);
+            live.meta.openRequests = [
+              ...(live.meta.openRequests ?? []).filter((r) => r.requestId !== requestId),
+              { requestId, turn: live.current, unsigned },
+            ].slice(-OPEN_REQUESTS_MAX);
+          }
           await this.store.write(live.meta);
           await this.emitExternal(live.meta.conversationId, events);
           await this.emitState(live.meta.conversationId, "waiting");

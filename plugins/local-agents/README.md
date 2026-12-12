@@ -34,16 +34,14 @@ the web or the mobile app, while it runs on their Mac with their own login (loca
 
 ## Requirements
 
-- **capybara-device 0.1.0-rc.57 or later, on macOS**, connected to the deployment with
-  `device-local`. Versions before 0.1.0-rc.56, and other systems, cannot run host services; the
-  page says so. 0.1.0-rc.56 runs them, but it sends its stored events without a window and can
-  wedge the device after a long outage, so use 0.1.0-rc.57 or later.
-- **The owner's consent on the machine**, asked in a dialog on the computer, once per version of the
-  service's files; an upgrade of this plugin changes the files and asks again. The page says
-  "Allow local agents in the dialog on this computer". A computer without a display lists the
-  question with `capybara-device prompts list` and answers it with `capybara-device prompts allow`.
-  If the owner refused host services for every plugin, the page shows
-  `capybara-device services enable`; run it on the computer, then try again.
+- **A protocol 8 capybara-device on macOS** connected through `device-local`, with a signing
+  key enrolled by the owner. Sign the service start on the device page and retry.
+- **The owner's consent** covers the service files on this computer. An upgrade that changes
+  those files requires new consent. When offered, select “Allow on this computer” on the
+  Local agents page to sign from the device page. You can also answer the machine dialog or
+  run `capybara-device prompts list` and then `capybara-device prompts allow` on the computer.
+  If the owner chose Never, only the owner can change it with `capybara-device services enable`
+  on the computer.
 - **The agents' CLIs on the login `PATH`, installed and logged in by the person:**
 
   | Agent | Binary | Oldest supported | Driven through |
@@ -63,9 +61,14 @@ the web or the mobile app, while it runs on their Mac with their own login (loca
   - Codex: `default`, `untrusted`, `read-only`, `full-access`;
   - Antigravity: `default`, `accept-edits`, `auto`, `plan`, `yolo`.
 
-  The last mode of each agent asks no permissions at all, and the page labels it that way.
+  The last mode of each agent skips all prompts. Starting it requires a signature covering
+  the mode, initiator and working directory. The daemon asks the machine to verify that
+  signature before starting the CLI. Granting a permission requires a separate signature
+  for the specific conversation, request and option. Denials need no signature.
   Capybara's command review and network rules do not apply to these agents.
-- **Free mode** (a conversation with no project) runs the agent in the person's home directory.
+- **Free mode** uses the signed device workspace (`~/.capybara/workspace/<deviceId>`) for
+  modes that skip prompts. Other person-started modes use the person's home directory.
+  The working directory determines where the agent starts. It does not sandbox the CLI.
 - **Consent is to exact files.** The device starts the service only on the files its owner
   allowed. The kernel admits a start only for the person's own personal device, with the
   extension enabled and the machine owner's consent given.

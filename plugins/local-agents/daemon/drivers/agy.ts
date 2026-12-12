@@ -319,7 +319,8 @@ export class AgyDriver extends BaseDriver {
     }
     this.flushMessage();
     const options = new Map<string, string>();
-    const shown: { id: string; label: { zh: string; en: string } }[] = [];
+    const shown: { id: string; requiresSignature: boolean; label: { zh: string; en: string } }[] =
+      [];
     for (const raw of Array.isArray(params.options) ? params.options : []) {
       const o = obj(raw);
       const agentId = str(o?.optionId);
@@ -328,7 +329,11 @@ export class AgyDriver extends BaseDriver {
       if (options.has(ours)) continue;
       options.set(ours, agentId);
       const name = str(o.name) ?? agentId;
-      shown.push({ id: ours, label: { zh: KIND_LABELS[str(o.kind) ?? ""]?.zh ?? name, en: name } });
+      shown.push({
+        id: ours,
+        requiresSignature: o.kind !== "reject_once" && o.kind !== "reject_always",
+        label: { zh: KIND_LABELS[str(o.kind) ?? ""]?.zh ?? name, en: name },
+      });
     }
     if (shown.length === 0) {
       peer.respond(id, { outcome: { outcome: "cancelled" } });

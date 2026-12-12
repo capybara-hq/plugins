@@ -68,7 +68,7 @@ function useWhen(): (iso: string | null) => string | null {
 }
 
 /** What the person must do next: the sentence, and the command with a copy action. */
-function StepBlock({ step }: { step: Step }) {
+function StepBlock({ step, deviceId }: { step: Step; deviceId: string }) {
   const { t } = useLocale();
   const [copied, setCopied] = useState(false);
   return (
@@ -76,6 +76,11 @@ function StepBlock({ step }: { step: Step }) {
       <Text variant="small" tone="warn">
         {t(step.text)}
       </Text>
+      {step.signingRequestId && (
+        <a href={`/devices/${encodeURIComponent(deviceId)}`}>
+          {t({ en: "Allow on this computer", zh: "在这台电脑上允许" })}
+        </a>
+      )}
       {step.command !== undefined && (
         <Stack direction="row" gap={8} align="center" wrap>
           <Text pre>{step.command}</Text>
@@ -264,7 +269,9 @@ function AgentRow({ device, agent, usage, measuring, run }: RowProps) {
       }
     >
       <Stack gap={8}>
-        {agent.step !== undefined && device.step === undefined && <StepBlock step={agent.step} />}
+        {agent.step !== undefined && device.step === undefined && (
+          <StepBlock deviceId={device.deviceId} step={agent.step} />
+        )}
         {error !== null && (
           <Text variant="small" tone="fail">
             {error}
@@ -333,7 +340,7 @@ function DeviceSection({
           {t(COPY.starting)}
         </Text>
       )}
-      {device.step !== undefined && <StepBlock step={device.step} />}
+      {device.step !== undefined && <StepBlock deviceId={device.deviceId} step={device.step} />}
       {device.agents.length > 0 && (
         <ItemList label={`${device.name} · ${t(COPY.agentsLabel)}`}>
           {device.agents.map((agent) => (

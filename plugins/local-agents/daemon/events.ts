@@ -145,7 +145,7 @@ function uniqueOptions<T extends { id: string }>(options: T[]): T[] {
 }
 
 /** The external events of one driver event (none for session and delta events). */
-export function toExternalEvents(e: DriverEvent): ExternalEvent[] {
+export function toExternalEvents(e: DriverEvent, agent = "Local agent"): ExternalEvent[] {
   switch (e.type) {
     case "message":
       return messageEvents(e.messageId, e.text);
@@ -174,6 +174,19 @@ export function toExternalEvents(e: DriverEvent): ExternalEvent[] {
             ...(detail !== undefined && { detail }),
             options: uniqueOptions(e.options).map((o) => ({
               id: safeId(o.id, EXTERNAL_EVENT_LIMITS.optionIdChars),
+              ...((o.requiresSignature ??
+                !/^(deny|decline|cancel|skip|choice-[0-9]+)$/.test(o.id)) && {
+                signing: {
+                  text: "allow-request",
+                  scope: {
+                    agent,
+                    action: `${clip(o.label.en, 40)} — ${clip(e.title, 120)}`,
+                    requestId: safeId(e.requestId, 128),
+                    optionId: safeId(o.id, EXTERNAL_EVENT_LIMITS.optionIdChars),
+                    conversationId: "$conversationId",
+                  },
+                },
+              }),
               label: {
                 zh: clip(o.label.zh, EXTERNAL_EVENT_LIMITS.titleChars),
                 en: clip(o.label.en, EXTERNAL_EVENT_LIMITS.titleChars),

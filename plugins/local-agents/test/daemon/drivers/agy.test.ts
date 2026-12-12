@@ -61,9 +61,13 @@ describe("agy driver", () => {
     expect(req.title).toBe("Run rm -rf build");
     expect(req.detail).toContain("rm -rf build");
     expect(req.options).toEqual([
-      { id: "proceed_once", label: { zh: "允许", en: "Allow" } },
-      { id: "proceed_always", label: { zh: "始终允许", en: "Always allow" } },
-      { id: "cancel", label: { zh: "拒绝", en: "Reject" } },
+      { requiresSignature: true, id: "proceed_once", label: { zh: "允许", en: "Allow" } },
+      {
+        requiresSignature: true,
+        id: "proceed_always",
+        label: { zh: "始终允许", en: "Always allow" },
+      },
+      { requiresSignature: false, id: "cancel", label: { zh: "拒绝", en: "Reject" } },
     ]);
     await d.answer(req.requestId, "proceed_always");
     expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });

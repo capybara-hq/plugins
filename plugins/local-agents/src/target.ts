@@ -28,10 +28,12 @@ import type {
   LocalizedName,
   Logger,
   PersonalDeviceView,
+  SignedApproval,
   TargetDeviceOptions,
   TargetOption,
 } from "@capybara-hq/plugin-sdk";
 import type { AgentDetection, AgentKind, AgentReply, AgentRequest } from "../daemon/protocol.js";
+import { needsSignature } from "../daemon/protocol.js";
 import {
   bounded,
   CALL_BUDGET_MS,
@@ -134,11 +136,12 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     b: Budget,
     cap = CALL_BUDGET_MS,
     ifRunning = false,
+    approval?: SignedApproval,
   ): Promise<AgentReply> => {
     b.signal.throwIfAborted();
     const ms = Math.min(cap, b.left());
     return bounded(
-      request({ person: a.person, deviceId }, body, ms, ifRunning),
+      request({ person: a.person, deviceId }, body, ms, ifRunning, approval),
       ms,
       b.signal,
       "The local agents service",
@@ -154,6 +157,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     a: ConversationTargetCall,
     deviceId: string,
     b: Budget,
+    approval?: SignedApproval,
   ): Promise<{ why: string; offline: boolean } | undefined> => {
     const device = await deviceOf(a, deviceId, b);
     if (device === undefined)
@@ -162,7 +166,11 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     try {
       await bounded(
         (async () =>
-          deviceAccess.ensureHostService({ person: a.person, deviceId }, await deps.spec()))(),
+          deviceAccess.ensureHostService(
+            { person: a.person, deviceId },
+            await deps.spec(),
+            approval ? { approvals: [approval] } : undefined,
+          ))(),
         b.left(),
         b.signal,
         "Starting the local agents service",
@@ -238,13 +246,13 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
 
   /** The daemon's start of the conversation: on its first message, or a later one if it never took. */
   const deliverStart = async (
-    a: ConversationTargetCall & { conversationId: string },
+    a: ConversationTargetCall & { conversationId: string; approval?: SignedApproval },
     row: ConversationRow,
     text: string,
     messageId: string,
     b: Budget,
   ) => {
-    const blocked = await reach(a, row.deviceId, b);
+    const blocked = await reach(a, row.deviceId, b, a.approval);
     if (blocked !== undefined) return failTurn(a, blocked.why);
     // a start the daemon already took (its reply was lost) is taken as this message: the daemon
     // answers ok either way, and the row is marked started
@@ -263,6 +271,9 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
         messageId,
       },
       b,
+      CALL_BUDGET_MS,
+      false,
+      a.approval,
     );
     b.signal.throwIfAborted();
     if (await settle(a, "start", reply)) await store.markStarted(a.orgId, row.conversationId);
@@ -315,7 +326,22 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       ready,
       models: (d?.models ?? []).slice(0, 200).map(option),
       efforts: (d?.efforts ?? []).slice(0, 50),
-      modes: (d?.modes ?? []).slice(0, 50).map(option),
+      modes: (d?.modes ?? []).slice(0, 50).map((m) => ({
+        ...option(m),
+        ...(needsSignature(m.id) && {
+          signing: {
+            text: "start-mode",
+            scope: {
+              agent: labelOf(added.kind),
+              mode: m.id,
+              root: "$project",
+              modes: [m.id],
+              roots: ["$project"],
+              initiators: ["person"],
+            },
+          },
+        }),
+      })),
       defaults: added.defaults,
     };
   };
@@ -386,7 +412,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
           `${labelOf(a.targetKey)} is not added on this device. Add it on the Local agents page.`,
         );
       const options: ConversationOptions = {
-        // free mode: the daemon runs the agent in the person's home directory
+        // In free mode the daemon resolves the workspace from the signed scope.
         cwd: a.project?.path ?? null,
         ...((a.model ?? added.defaults.model) !== undefined && {
           model: a.model ?? added.defaults.model,
@@ -450,7 +476,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       const b = budgetOf(a, START_BUDGET_MS);
       const row = await ownRow(a);
       if (row === undefined) return;
-      const blocked = await reach(a, row.deviceId, b);
+      const blocked = await reach(a, row.deviceId, b, a.approval);
       if (blocked?.offline === true) throw new Error(OFFLINE_TEXT);
       if (blocked !== undefined) {
         log.warn("local-agents: an answer could not reach the device", {
@@ -470,6 +496,9 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
           optionId: a.optionId,
         },
         b,
+        CALL_BUDGET_MS,
+        false,
+        a.approval,
       );
       b.signal.throwIfAborted();
       if (reply.ok) return;

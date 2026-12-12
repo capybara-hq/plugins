@@ -1,7 +1,7 @@
 // What the plugin page and the conversation target share of the device link: one request to the
 // `agents` daemon, and the refusals of `ctx.deviceAccess` a retry cannot fix.
 
-import type { DeviceAccessCtx, DevicePersonScope } from "@capybara-hq/plugin-sdk";
+import type { DeviceAccessCtx, DevicePersonScope, SignedApproval } from "@capybara-hq/plugin-sdk";
 import type { AgentReply, AgentRequest } from "../daemon/protocol.js";
 import { SERVICE } from "./service.js";
 import type { Blocked } from "./store.js";
@@ -95,6 +95,10 @@ const DEC = new TextDecoder();
 // capybara:allow-module-state read-only list of refusal codes, never written
 const REFUSALS: readonly string[] = [
   "host_consent_missing",
+  "signature_required",
+  "signature_unavailable",
+  "approval_signature_invalid",
+  "approval_denied",
   "not_personal_device",
   "capability_missing",
   "no_device",
@@ -116,7 +120,13 @@ export function refusalOf(e: unknown): Blocked | null {
     return null;
   const out: Blocked = { code, message: typeof message === "string" ? message : code };
   if (typeof details === "object" && details !== null) {
-    const { reason, prompt } = details as { reason?: unknown; prompt?: unknown };
+    const { reason, prompt, signingRequestId } = details as {
+      signingRequestId?: unknown;
+      reason?: unknown;
+      prompt?: unknown;
+    };
+    if (typeof signingRequestId === "string" && signingRequestId)
+      out.signingRequestId = signingRequestId;
     if (typeof reason === "string") out.reason = reason;
     if (typeof prompt === "string" && PROMPT_ID.test(prompt)) out.prompt = prompt;
   }
@@ -133,9 +143,11 @@ export function daemonRequest(deviceAccess: Pick<DeviceAccessCtx, "hostRequest">
     body: AgentRequest,
     timeoutMs: number,
     ifRunning = false,
+    approval?: SignedApproval,
   ): Promise<AgentReply> => {
     const raw = await deviceAccess.hostRequest(at, {
       service: SERVICE,
+      ...(approval && { approvals: [approval] }),
       body: ENC.encode(JSON.stringify(body)),
       timeoutMs,
       ...(ifRunning && { ifRunning: true }),
