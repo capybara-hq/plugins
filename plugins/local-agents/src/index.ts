@@ -16,7 +16,7 @@ import { createTarget } from "./target.js";
 export default defineExtension({
   name: "local-agents",
   version: "0.1.0-rc.7",
-  sdk: "^0.1.0-rc.116",
+  sdk: "^0.1.0-rc.124",
   // the literal: the plugin check reads it to allow ctx.conversations for a target provider
   provides: [
     {
