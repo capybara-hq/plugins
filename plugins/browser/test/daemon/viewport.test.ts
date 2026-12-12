@@ -80,6 +80,18 @@ async function handback(v: TestViewer): Promise<void> {
   await v.after(stateWith((s) => s.control === "agent"));
 }
 
+async function switchToPhone(v: TestViewer): Promise<TestFrame> {
+  const phoneState = v.after(stateWith((s) => s.viewport.width === 390 && s.viewport.mobile));
+  v.send({ t: "viewport", profile: "phone" });
+  const stateIndex = v.messages.indexOf(await phoneState);
+  // The old stream can already show a resized page. Input needs a frame from after the
+  // phone state, including one that arrived in the same socket read as that state.
+  return v.next(
+    (m): m is TestFrame =>
+      m.t === "frame" && m.height > m.width && v.messages.indexOf(m) > stateIndex,
+  );
+}
+
 describe("viewport profiles", () => {
   it("only the person in control switches; phone is 390x844 mobile with touch on every tab, new ones too; hand back restores desktop before the next request", async () => {
     const d = await daemon();
@@ -95,9 +107,7 @@ describe("viewport profiles", () => {
     expect(
       v.messages.filter((m) => m.t === "state").every((m) => (m as State).viewport.width === 1280),
     ).toBe(true);
-    v.send({ t: "viewport", profile: "phone" });
-    await v.after(stateWith((s) => s.viewport.width === 390 && s.viewport.mobile));
-    const frame = (await v.next((m) => m.t === "frame" && m.height > m.width)) as TestFrame;
+    const frame = await switchToPhone(v);
     // input reaches y 843 in phone (the desktop clamp would stop at 799)
     v.send({ t: "mouse", kind: "down", x: 10, y: 843 });
     v.send({ t: "mouse", kind: "up", x: 10, y: 843 });
@@ -170,9 +180,7 @@ describe("touch input", () => {
     v.send({ t: "touch", kind: "move", points: [{ id: 2, x: 100, y: 300 }] });
     v.send({ t: "touch", kind: "end", points: [] });
     expect(await pan).toMatchObject({ status: "dispatched" });
-    v.send({ t: "viewport", profile: "phone" });
-    await v.after(stateWith((s) => s.viewport.width === 390));
-    await v.next((m) => m.t === "frame" && m.height > m.width);
+    await switchToPhone(v);
     v.send({ t: "touch", kind: "start", points: [{ id: 3, x: 50, y: 60 }] });
     v.send({ t: "touch", kind: "end", points: [] });
     // the agent may wait during a takeover: until the page saw the touch (hand back drops input
