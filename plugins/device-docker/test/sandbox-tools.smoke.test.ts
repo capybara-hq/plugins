@@ -138,7 +138,7 @@ describe.skipIf(!dockerAvailable)(
       owner = await session(k, "owner");
       orgId = await createOrg(owner);
       await enableModelProviders(owner, orgId, ["model-fake"]);
-      // device-provider@1 is org-scoped: the provider makes devices only where it is on
+      // device-provider@2 is org-scoped: the provider makes devices only where it is on
       const dd = await owner({
         method: "PUT",
         url: `/api/v1/orgs/${orgId}/extensions/device-docker`,
@@ -196,10 +196,10 @@ describe.skipIf(!dockerAvailable)(
       expect(r.isError, why(r.content)).toBe(false);
       expect(r.content.startsWith(SANDBOX_STARTED_NOTICE)).toBe(true);
       // the org default is open-public: the sandbox's only exit is its egress proxy, with the
-      // command's operation tag as its credentials (the proxy records its refusals under it)
+      // command's UUIDv7 tag as its credentials (the proxy records its refusals under it)
       expect(r.content).toMatch(
         new RegExp(
-          `/workspace\\nsandbox\\nproxy=http://capybara:[0-9a-f]{32}@cap-device-${device}-egress:3128\\n`,
+          `/workspace\\nsandbox\\nproxy=http://capybara:[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}@cap-device-${device}-egress:3128\\n`,
         ),
       );
       // the proxy refuses the metadata address by resolved IP

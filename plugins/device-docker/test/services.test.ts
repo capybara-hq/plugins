@@ -3,16 +3,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type {
-  DeviceProvider,
-  DeviceServiceSpec,
-  SandboxActor,
-  SandboxHandle,
-  SandboxLimits,
-} from "@capybara-hq/plugin-sdk";
+import type { DeviceServiceSpec, SandboxHandle } from "@capybara-hq/plugin-sdk";
 import { DEVICE_SERVICE_ECHO_SCRIPT, runDeviceServiceConformance } from "@capybara-hq/testing";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createDockerSandbox } from "../src/index.js";
 import {
   managerArgv,
   managerRequest,
@@ -22,6 +15,14 @@ import {
   serviceSocketPath,
   serviceStateDir,
 } from "../src/services.js";
+import type { ShortProvider } from "./call-shapes.js";
+import {
+  ACTOR as actor,
+  createDockerSandboxShort as createDockerSandbox,
+  instanceRules,
+  limits,
+  newExecTag,
+} from "./call-shapes.js";
 import {
   buildTestImages,
   cleanupTestResources,
@@ -44,15 +45,8 @@ const FENCE = { token: 1 };
 
 const RUN = randomUUID().slice(0, 8);
 const sig = () => AbortSignal.timeout(120_000);
-const actor: SandboxActor = { accountId: "acc-1", conversationId: "conv-1" };
 const enc = new TextEncoder();
 const dec = new TextDecoder();
-const limits = (): SandboxLimits => ({
-  cpu: 1,
-  memoryMb: 512,
-  diskMb: 1024,
-  network: { kind: "allowlist", hosts: [] },
-});
 
 const echo = (name: string, extra: Record<string, Uint8Array> = {}): DeviceServiceSpec => ({
   name,
@@ -101,7 +95,7 @@ describe.skipIf(!dockerAvailable)("device-docker services", { timeout: 120_000 }
   let images: TestImages;
   let proxy: SocketProxy;
   const netName = `capybara-sandbox-test-${RUN}`;
-  let sbx: DeviceProvider;
+  let sbx: ShortProvider;
   /** Every request written to the service manager's stdin (name, size). */
   const sent: { name: string; bytes: number }[] = [];
   const sentFor = (name: string) => sent.filter((x) => x.name === name).map((x) => x.bytes);
@@ -124,7 +118,7 @@ describe.skipIf(!dockerAvailable)("device-docker services", { timeout: 120_000 }
       timeoutMs: 30_000,
       maxOutputBytes: 64_000,
       signal: sig(),
-      tag: "svc-test",
+      tag: newExecTag(),
       actor,
     });
     return r;
@@ -183,7 +177,7 @@ describe.skipIf(!dockerAvailable)("device-docker services", { timeout: 120_000 }
   it("passes the device service conformance", async () => {
     const { h, fileSystem } = await create();
     await runDeviceServiceConformance({
-      provider: sbx,
+      provider: sbx.real,
       handle: h,
       dispose: () => sbx.destroyFileSystem(fileSystem, sig()),
     });
@@ -193,10 +187,9 @@ describe.skipIf(!dockerAvailable)("device-docker services", { timeout: 120_000 }
     const { h } = await create();
     const started = await sbx.ensureService?.(h, echo("tx.keep"), sig());
     expect(started?.state).toBe("running");
-    // ordinary commands, a killAll and a killTagged leave the service alone
+    // ordinary commands, a kill of a command tag leaves the service alone
     expect((await sh(h, "echo hi")).stdout).toBe("hi\n");
-    await sbx.killAll(h, sig());
-    await sbx.killTagged(h, ["svc-test"], sig());
+    await sbx.kill(h, { tags: [newExecTag()] }, sig());
     expect(await sbx.serviceStatus?.(h, "tx.keep", sig())).toEqual(started);
     const answer = await sbx.serviceRequest?.(h, "tx.keep", enc.encode("still here"), {
       timeoutMs: 10_000,
@@ -480,12 +473,13 @@ describe.skipIf(!dockerAvailable)("device-docker services", { timeout: 120_000 }
       limits: limits(),
       signal: sig(),
     });
-    const open: SandboxLimits = { ...limits(), network: { kind: "allowlist", hosts: ["a.test"] } };
+    const open = instanceRules({ publicNetwork: { allowlist: ["a.test"] } });
     const h = await sbx.create({
       fence: FENCE,
       name: fileSystem.id,
       image: images.sandboxImage,
-      limits: open,
+      limits: limits(),
+      rules: open,
       fileSystem,
       signal: sig(),
     });

@@ -60,7 +60,7 @@ const LIMITS = {
   cpu: 1,
   memoryMb: 512,
   diskMb: 8192,
-  network: { kind: "allowlist" as const, hosts: [] },
+  maxCommandSeconds: 600,
 };
 const signal = () => new AbortController().signal;
 

@@ -61,7 +61,7 @@ import {
  *    the survivor takes over the run (result unknown); the next call runs at once under a shared
  *    lease beside the dead replica's command, reusing the same container (files kept, no
  *    "restarted" notice); once the dead replica's lease has expired (TTL 60 s), the next call finds
- *    its holder record and kills only its command by its tag (`killTagged`, phase C);
+ *    its holder record and kills only its command by its tag (`kill`);
  * 5. 空闲到期（把 last_used_at 拨回去）后由维护任务休眠 → 状态 suspended、容器已停止 → 下一次调用
  *    透明恢复，文件还在、没有提示，状态回到 running。
  *
@@ -182,7 +182,7 @@ describe.skipIf(!dockerAvailable)("M5 第二段双副本验收（沙箱 + 产物
     base = `/api/v1/orgs/${(org.json.org as { id: string }).id}`;
     const mf = await at(1, "PUT", `${base}/extensions/model-fake`, { enabled: true });
     expect(mf.status, JSON.stringify(mf.json)).toBe(200);
-    // device-provider@1 is org-scoped: the provider makes devices only where it is on
+    // device-provider@2 is org-scoped: the provider makes devices only where it is on
     const dd = await at(1, "PUT", `${base}/extensions/device-docker`, { enabled: true });
     expect(dd.status, JSON.stringify(dd.json)).toBe(200);
     // a cold run builds the sandbox image (about 1.5 GB) once, shared by the files
@@ -340,12 +340,14 @@ describe.skipIf(!dockerAvailable)("M5 第二段双副本验收（沙箱 + 产物
     const c2 = await containerOf(deviceId);
     expect(c2.State.Running).toBe(true);
     const row2 = await instanceRow(deviceId);
-    // the device's file system: its three volumes (workspace, skills, service state)
+    // the device's file system: its volumes include command history and background records
     const volumes = (await docker("volume", "ls", "-q", "--filter", `name=cap-device-${deviceId}-`))
       .split("\n")
       .filter((v) => v !== "")
       .sort();
     expect(volumes).toEqual([
+      `cap-device-${deviceId}-bg`,
+      `cap-device-${deviceId}-egress-conf`,
       `cap-device-${deviceId}-services`,
       `cap-device-${deviceId}-skills`,
       `cap-device-${deviceId}-workspace`,
