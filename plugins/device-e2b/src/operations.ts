@@ -60,7 +60,7 @@ export const UUID_RE = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
  */
 /** The background script for the records directory `dir` (tests use another one). */
 export const backgroundScript = (dir: string = BACKGROUND_DIR): string => `
-import datetime, json, os, re, selectors, struct, subprocess, sys, time
+import datetime, fcntl, json, os, re, selectors, struct, subprocess, sys, time
 
 D = ${JSON.stringify(dir)}
 KEEP = ${BACKGROUND_KEEP}
@@ -86,28 +86,94 @@ def prune():
         return
     if len(spools) <= KEEP:
         return
-    spools.sort(key=lambda n: os.stat(os.path.join(S, n)).st_mtime)
+    def mtime(name):
+        try:
+            return os.stat(os.path.join(S, name)).st_mtime
+        except FileNotFoundError:
+            return 0
+    spools.sort(key=mtime)
     for n in spools[: len(spools) - KEEP]:
         tag = n[: -len(".spool")]
         if not os.path.exists(path(tag, ".exit")):
             continue  # still running
-        for ext in (".spool", ".trunc"):
+        try:
+            with open(path(tag, ".retain")) as f:
+                if int(f.read()) > time.time() * 1000:
+                    continue
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            continue  # missing proof of expiry
+        for ext in (".spool", ".trunc", ".retain"):
             try:
                 os.unlink(path(tag, ext))
             except OSError:
                 pass  # only the output goes: the exit record and the markers stay
 
 
-def supervise(req):
+def durable(tag, ext, text):
+    tmp = path(tag, ext + ".tmp")
+    with open(tmp, "x") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path(tag, ext))
+    d = os.open(D, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(d)
+    finally:
+        os.close(d)
+
+
+def artifact(req):
+    bg = req.get("background")
+    if not bg:
+        return None
+    if bg["retainUntilMs"] <= time.time() * 1000:
+        raise ValueError("Background retention has expired")
+    parts = bg["outputPath"].split("/")
+    if parts[0] or any(p in ("", ".", "..") for p in parts[1:]):
+        raise ValueError("Invalid managed output path")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    # The first component is a root-owned mount (or its system alias). Never follow
+    # links placed by a command within that mount, or truncate an existing file.
+    if len(parts) < 3:
+        raise ValueError("Output must be inside a device mount")
+    d = os.open(os.path.realpath("/" + parts[1]), flags)
+    try:
+        for part in parts[2:-1]:
+            try:
+                os.mkdir(part, 0o700, dir_fd=d)
+            except FileExistsError:
+                pass
+            child = os.open(part, flags, dir_fd=d)
+            os.close(d)
+            d = child
+        fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=d)
+    finally:
+        os.close(d)
+    durable(req["tag"], ".retain", str(bg["retainUntilMs"]))
+    return os.fdopen(fd, "wb", buffering=0)
+
+
+def supervise(req, ready, lock):
     tag = req["tag"]
     cap = req["maxOut"]
     os.makedirs(S, mode=0o700, exist_ok=True)
     os.makedirs(R, mode=0o700, exist_ok=True)
     with open(path(tag, ".pid"), "w") as f:
         f.write(str(os.getpid()))
+    out = artifact(req)
     proc = subprocess.Popen(
         req["argv"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
+    durable(tag, ".launched", datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"))
+    os.close(lock)
+    try:
+        os.write(ready, b"1")
+    except BrokenPipeError:
+        pass  # caller disappeared, keep collecting the already running command
+    os.close(ready)
     sel = selectors.DefaultSelector()
     sel.register(proc.stdout, selectors.EVENT_READ, b"O")
     sel.register(proc.stderr, selectors.EVENT_READ, b"E")
@@ -127,7 +193,12 @@ def supervise(req):
                 if not data:
                     continue
                 used += len(data)
+                if out is not None:
+                    out.write(data)
                 spool.write(key.data + struct.pack(">I", len(data)) + data)
+    if out is not None:
+        os.fsync(out.fileno())
+        out.close()
     code = proc.wait()
     if dropped:
         open(path(tag, ".trunc"), "w").close()
@@ -141,24 +212,34 @@ def supervise(req):
         pass
 
 
-def started(tag):
-    try:
-        t = os.stat(path(tag, ".start")).st_mtime
-    except OSError:
-        t = time.time()
-    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-
-
 def launch(req):
     os.makedirs(D, mode=0o700, exist_ok=True)
-    # A crash after admission leaves an uncertain outcome. Never reclaim its tag.
+    tag = req["tag"]
+    # The child inherits the exclusive lock and publishes proof only after Popen.
+    # An unconfirmed marker is uncertain forever, never success or a second launch.
     try:
-        os.close(os.open(path(req["tag"], ".start"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        lock = os.open(path(tag, ".start"), os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     except FileExistsError:
-        return {"launch": "already", "startedAt": started(req["tag"])}
+        lock = os.open(path(tag, ".start"), os.O_RDONLY | os.O_NOFOLLOW)
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        with open(path(tag, ".launched")) as f:
+            return {"launch": "already", "startedAt": f.read()}
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    os.write(lock, b"1")
+    os.fsync(lock)
+    parent = os.open(D, os.O_RDONLY | os.O_DIRECTORY)
+    os.fsync(parent)
+    os.close(parent)
     prune()
+    rd, wr = os.pipe()
     if os.fork() != 0:
-        return {"launch": "started", "startedAt": started(req["tag"])}
+        os.close(wr)
+        os.close(lock)
+        if os.read(rd, 1) != b"1":
+            raise RuntimeError("Background launch was not confirmed")
+        with open(path(tag, ".launched")) as f:
+            return {"launch": "started", "startedAt": f.read()}
+    os.close(rd)
     os.setsid()
     null = os.open(os.devnull, os.O_RDWR)
     for fd in (0, 1, 2):
@@ -166,8 +247,12 @@ def launch(req):
     if os.fork() != 0:
         os._exit(0)
     try:
-        supervise(req)
+        supervise(req, wr, lock)
     finally:
+        try:
+            os.unlink(path(tag, ".pid"))
+        except OSError:
+            pass
         os._exit(0)
 
 
@@ -196,7 +281,8 @@ def supervisor_alive(tag):
         with open(path(tag, ".pid")) as f:
             pid = f.read().strip()
         with open("/proc/" + pid + "/cmdline", "rb") as f:
-            if b"def supervise(req)" not in f.read():
+            cmdline = f.read()
+            if b"def supervise(req," not in cmdline or tag.encode() not in cmdline:
                 return False
         with open("/proc/" + pid + "/status") as f:
             return "State:\\tZ" not in f.read()
@@ -215,6 +301,8 @@ def status(req):
             return {"state": "exited", "code": json.load(f)["code"]}
     except (OSError, ValueError, KeyError):
         pass
+    if os.path.exists(path(tag, ".start")) and not os.path.exists(path(tag, ".launched")):
+        return {"state": "running"}
     if wrapper_alive(tag) or supervisor_alive(tag):
         return {"state": "running"}
     return {"state": "none", "ran": ran(tag) or os.path.exists(path(tag, ".start"))}
@@ -293,7 +381,12 @@ print(json.dumps({"ok": True, **result} if op == "launch" else result))
 /** The launch script's answer: whether this call launched the tag, and when the tag started. */
 export function parseLaunchAnswer(stdout: string): { launched: boolean; startedAt: string } {
   const v = lastJsonLine(stdout, "launch") as Record<string, unknown> | null;
-  if (v?.ok === true && typeof v.startedAt === "string" && typeof v.launch === "string") {
+  if (
+    v?.ok === true &&
+    typeof v.startedAt === "string" &&
+    Number.isFinite(Date.parse(v.startedAt)) &&
+    (v.launch === "started" || v.launch === "already")
+  ) {
     return { launched: v.launch === "started", startedAt: v.startedAt };
   }
   throw new Error("device-e2b: the sandbox's launch script gave an unreadable answer");

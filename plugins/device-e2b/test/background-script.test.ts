@@ -1,6 +1,14 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -147,29 +155,57 @@ describe("background script", () => {
     const tag = newTag();
     const marker = join(dir, `${tag}.start`);
     writeFileSync(marker, "");
-    // fresh: the first launcher may still be on its way
-    expect(
-      parseLaunchAnswer(py("launch", { tag, argv: ["/bin/sh", "-c", "true"], maxOut: 10 }))
-        .launched,
-    ).toBe(false);
-    const old = new Date(Date.now() - 60_000);
+    const retry = () => py("launch", { tag, argv: ["/bin/sh", "-c", "true"], maxOut: 10 });
+    expect(() => retry()).toThrow(/launched/);
+    expect(execStatus(parseStatusAnswer(py("status", { tag })))).toEqual({ state: "running" });
+    const old = new Date(Date.now() - 60000);
     utimesSync(marker, old, old);
-    const retried = parseLaunchAnswer(
-      py("launch", { tag, argv: ["/bin/sh", "-c", "true"], maxOut: 10 }),
+    expect(() => retry()).toThrow(/launched/);
+  });
+
+  it("does not confirm a failed supervisor launch or run the command on retry", () => {
+    const tag = newTag();
+    expect(() => py("launch", { tag, argv: ["/no-such-command"], maxOut: 1024 })).toThrow(
+      /not confirmed/,
     );
-    expect(retried.launched).toBe(false);
+    expect(() => py("launch", { tag, argv: ["/bin/echo", "again"], maxOut: 1024 })).toThrow(
+      /launched/,
+    );
+    expect(existsSync(join(dir, `${tag}.launched`))).toBe(false);
   });
 
   it("only old output goes: every tag's exit record and start marker stay", async () => {
-    const tags: string[] = [];
+    const retained = newTag();
+    const outputPath = join(scratch, "managed", "log");
+    py("launch", {
+      tag: retained,
+      argv: ["/bin/sh", "-c", "printf abc; printf def >&2"],
+      maxOut: 100,
+      background: { outputPath, retainUntilMs: Date.now() + 600000 },
+    });
+    await expect
+      .poll(() => parseStatusAnswer(py("status", { tag: retained })).state, { timeout: 10000 })
+      .toBe("exited");
+    // Fill the retention window with finished records and trigger real pruning through
+    // the next launch. Only the number of newer records matters, not process scheduling.
+    const oldest = await run("printf old");
+    const tags = [oldest.tag];
     for (let i = 0; i < BACKGROUND_KEEP + 5; i++) {
       const tag = newTag();
       tags.push(tag);
-      py("launch", { tag, argv: ["/bin/sh", "-c", "printf x"], maxOut: 10 });
-      for (let n = 0; n < 400 && !existsSync(join(dir, `${tag}.exit`)); n++) {
-        await new Promise((r) => setImmediate(r));
-      }
+      writeFileSync(join(dir, `${tag}.start`), "1");
+      writeFileSync(join(dir, `${tag}.exit`), JSON.stringify({ code: 0 }));
+      writeFileSync(join(dir, "spool", `${tag}.spool`), "");
     }
+    await run("printf trigger");
+    expect(tail(oldest.tag, 0, 100).stdout).toBe("");
+    expect(readFileSync(outputPath, "utf8")).toBe("abcdef");
+    expect(tail(retained, 0, 100)).toEqual({
+      stdout: "abc",
+      stderr: "def",
+      nextByte: 6,
+      truncated: false,
+    });
     const files = new Set(readdirSync(dir));
     const spools = new Set(readdirSync(join(dir, "spool")));
     // only the commands that run have a pid record: nothing to list for the finished ones

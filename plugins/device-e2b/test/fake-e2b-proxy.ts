@@ -71,7 +71,10 @@ export const proxyOf = async (
     method: string,
     path: string,
     body: Buffer,
-  ) => { status: number; body: unknown } | undefined,
+  ) =>
+    | { status: number; body: unknown }
+    | undefined
+    | Promise<{ status: number; body: unknown } | undefined>,
 ) => {
   const server = createServer((req, res) => {
     void (async () => {
@@ -79,7 +82,7 @@ export const proxyOf = async (
       for await (const c of req) chunks.push(c as Buffer);
       const path = new URL(req.url ?? "/", "http://x").pathname;
       const own =
-        override(req.method ?? "GET", path, Buffer.concat(chunks)) ??
+        (await override(req.method ?? "GET", path, Buffer.concat(chunks))) ??
         netRoutes(target, req.method ?? "GET", path, Buffer.concat(chunks));
       if (own) {
         res

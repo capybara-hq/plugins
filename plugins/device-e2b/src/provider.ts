@@ -6,6 +6,7 @@ import {
   DEVICE_BACKGROUND_TAIL_MIN_BYTES,
   type DeviceProvider,
   type DeviceReport,
+  DeviceRequestNotSentError,
   type DeviceServiceStatus,
   deviceExecTagTime,
   type ExecRequest,
@@ -361,7 +362,7 @@ export function execArgs(
  * 进程组与会话（没有 `pkill -s` 的系统上——只在测试机上——靠前两步）。
  */
 const KILL_TREE =
-  'k() { for t in $(pgrep -P "$1"); do kill -9 -"$t" 2>/dev/null; done; ' +
+  'k() { for child in $(pgrep -P "$1"); do kill -9 -"$child" 2>/dev/null; done; ' +
   'kill -9 -"$1" 2>/dev/null; pkill -9 -s "$1" 2>/dev/null; }; ';
 
 /**
@@ -385,7 +386,7 @@ const KILL_ALL_SCRIPT =
   'for q in $(pgrep -f -- "capybara-exec /tmp/[.]capybara-exec-"); do k "$q"; kill -9 "$q" 2>/dev/null; done; ' +
   `km E "${EXEC_MARKER}=/tmp/[.]capybara-exec-.*"; exit 0`;
 
-const killTagsScript = (recordsDir: string) =>
+export const killTagsScript = (recordsDir: string) =>
   `${KILL_TREE}${KILL_MARKED}u='${UUID_RE}'; ` +
   'for t in "$@"; do if pgrep -f -- "capybara-exec /tmp/[.]capybara-exec-$t-$u( |\\$)" >/dev/null; ' +
   'then echo "$t"; fi; done; ' +
@@ -394,8 +395,11 @@ const killTagsScript = (recordsDir: string) =>
   `k "$q"; kill -9 "$q" 2>/dev/null; done; km E "${EXEC_MARKER}=/tmp/[.]capybara-exec-$t-$u"; ` +
   "done; " +
   `for t in "$@"; do p=$(cat "${recordsDir}/run/$t.pid" 2>/dev/null); [ -n "$p" ] || continue; i=0; ` +
-  'while [ -d "/proc/$p" ] && ! grep -q "^State:.Z" "/proc/$p/status" 2>/dev/null && [ $i -lt 40 ]; ' +
-  "do sleep 0.05; i=$((i+1)); done; done; exit 0";
+  'case "$p" in *[!0-9]*) continue;; esac; ' +
+  'while [ -d "/proc/$p" ] && grep -aqF "def supervise(req," "/proc/$p/cmdline" 2>/dev/null && grep -aqF "$t" "/proc/$p/cmdline" 2>/dev/null && ! grep -q "^State:.Z" "/proc/$p/status" 2>/dev/null && [ $i -lt 40 ]; ' +
+  "do sleep 0.05; i=$((i+1)); done; [ $i -lt 40 ] || exit 1; done; " +
+  'for t in "$@"; do pgrep -f -- "capybara-exec /tmp/[.]capybara-exec-$t-$u( |\\$)" >/dev/null; s=$?; ' +
+  '[ "$s" -eq 1 ] || { [ "$s" -eq 0 ] && exit 1; exit 2; }; done; exit 0';
 
 /** The control file of one exec: carries the holder's tag when there is one. */
 export function execControlPath(tag?: string): string {
@@ -450,6 +454,10 @@ const LIST_WRAPPER =
 
 const NO_PYTHON =
   "device-e2b: the sandbox template has no python3 or no timeout (looked up in /usr/local/bin, /usr/bin, /bin), which list and scan need; build the template from the published image or add them to your own";
+
+// A timeout or gateway/server failure can race an upstream write still in flight.
+// Only a definite refusal permits a later writer to take over.
+const refusedWrite = (e: unknown) => isStatus(e, 400, 401, 403, 404, 409, 422, 429);
 
 /** envd's "no such process" (Connect `not_found`): the process has exited already. */
 const processGone = (e: unknown) =>
@@ -508,16 +516,6 @@ function untilAborted<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
  * which roots a file call may reach is the kernel's (the microVM is the boundary: a cloud
  * device's scope is the whole instance).
  */
-/** Throws {@link SandboxScopeDeniedError} when `p` is outside the rules' write roots. */
-function checkWriteRoots(p: string, rules: OperationRules): void {
-  if (rules.writeRoots === "instance") return;
-  if (!rules.writeRoots.some((r) => p === r || p.startsWith(`${r === "/" ? "" : r}/`))) {
-    throw new SandboxScopeDeniedError(
-      `${p} is outside the directories this call may write: ${rules.writeRoots.join(", ") || "(none)"}`,
-    );
-  }
-}
-
 function checkPath(p: string): void {
   const errors = validateSandboxPathShape(p);
   if (errors.length > 0)
@@ -697,6 +695,7 @@ export function createE2BSandbox(
   const attach = async (id: string, signal: AbortSignal, minSeconds = 0): Promise<EnvdTarget> => {
     signal.throwIfAborted();
     checkId(id);
+    await requireActive(id, signal);
     const timeout = Math.min(MAX_TIMEOUT_SECONDS, Math.max(cfg.timeoutSeconds, minSeconds));
     for (let i = 0; ; i++) {
       try {
@@ -752,8 +751,18 @@ export function createE2BSandbox(
     return ids;
   };
 
-  const kill = async (id: string, signal: AbortSignal) => {
+  const kill = async (id: string, signal: AbortSignal, name?: string) => {
     checkId(id);
+    const binding = await history.get(id);
+    if (binding?.lifecycle !== "active" || (name && binding.device_name !== name)) {
+      try {
+        await sandboxInfo(id, signal);
+      } catch (e) {
+        if (e instanceof SandboxGoneError && isE2BNotFound(e.cause)) return;
+        throw e;
+      }
+      throw new Error("Refusing to delete an E2B file system without a matching active binding.");
+    }
     try {
       await api.json("DELETE", `/sandboxes/${enc(id)}`, { signal });
     } catch (e) {
@@ -769,9 +778,17 @@ export function createE2BSandbox(
    */
   const closeNetwork = async (id: string, signal: AbortSignal) => {
     try {
+      const order = await history.order(id, JSON.stringify({ kind: "none" }));
       const applied = appliedNetworkOf(await sandboxInfo(id, signal));
-      if (applied?.mode === "none") return;
-      await updateNetwork(api, id, updateNetworkOf({ kind: "none" }), signal);
+      if (applied?.mode === "none") return history.checkOrder(id, order, false);
+      await history.checkOrder(id, order, true);
+      try {
+        await updateNetwork(api, id, updateNetworkOf({ kind: "none" }), signal);
+      } catch (e) {
+        if (refusedWrite(e)) await history.settle(id, order.ticket);
+        throw e;
+      }
+      await history.settle(id, order.ticket);
     } catch (e) {
       if (signal.aborted) throw e;
       if (e instanceof SandboxGoneError || isE2BNotFound(e)) return;
@@ -1109,20 +1126,29 @@ export function createE2BSandbox(
    * did not finish, or the command's output stream is still open after the kill grace period. Not
    * bound to the caller's signal.
    */
-  const reboot = async (id: string) => {
+  const reboot = async (id: string, survivorSignal?: AbortSignal) => {
     deps.log.warn("device-e2b: could not stop a command cleanly; rebooting the sandbox", {
       sandboxId: id,
     });
-    const signal = AbortSignal.timeout(120_000);
+    const signal = survivorSignal ?? AbortSignal.timeout(120_000);
     // the reboot keeps the network the VM has: the caller's rules are in force and stay so
-    await pause(id, signal, false, false);
+    if (survivorSignal) {
+      if ((await inspectState(id, signal)) !== "running")
+        throw new Error("A paused VM must not be woken by kill.");
+      // A 409 can be an unrelated pause. Do not connect in that case.
+      await api.json("POST", `/sandboxes/${enc(id)}/pause`, { body: { memory: false }, signal });
+    } else await pause(id, signal, false, false);
     const r = await api.json<SandboxInfo>("POST", `/v2/sandboxes/${enc(id)}/connect`, {
       body: { timeout: cfg.timeoutSeconds, memory: false },
       signal,
     });
     const target = targetOf({ ...r.data, sandboxID: r.data?.sandboxID ?? id });
     if (target.sandboxId !== id) throw new Error("E2B connected a different sandbox.");
-    await drainStops(target, signal);
+    if (survivorSignal) {
+      if (r.status !== 201 || (await inspectState(id, signal)) !== "running")
+        throw new Error("E2B cold restart is unconfirmed.");
+    } else await drainStops(target, signal);
+    return target;
   };
 
   /** 文件操作：connect 后跑一个小脚本；被中止就以中止原因失败。 */
@@ -1255,10 +1281,30 @@ export function createE2BSandbox(
    * SandboxGoneError. E2B has no private-host admission (`privateHosts` is not declared): the
    * private ranges are in `denyOut` in every policy.
    */
-  const applyRules = async (id: string, rules: OperationRules, signal: AbortSignal) => {
+  const orderPolicy = (id: string, rules: OperationRules, signal: AbortSignal) =>
+    withBinding(id, signal, () => history.order(id, JSON.stringify(policyOf(rules))));
+  type PolicyOrder = Awaited<ReturnType<typeof orderPolicy>>;
+  const connectWithRules = async (
+    id: string,
+    rules: OperationRules,
+    signal: AbortSignal,
+    minSeconds = 0,
+    ticket?: PolicyOrder,
+  ) => {
+    const order = ticket ?? (await orderPolicy(id, rules, signal));
+    const t = await attach(id, signal, minSeconds);
+    await applyRules(id, rules, signal, order);
+    return t;
+  };
+  const applyRules = async (
+    id: string,
+    rules: OperationRules,
+    signal: AbortSignal,
+    order: PolicyOrder,
+  ) => {
     const policy = policyOf(rules);
     const applied = appliedNetworkOf(await sandboxInfo(id, signal));
-    if (sameNetwork(applied, policy)) return;
+    if (sameNetwork(applied, policy)) return history.checkOrder(id, order, false);
     // A narrower network does not necessarily cut what is connected: E2B documents nothing about
     // established connections. So everything that runs in the VM beyond the call itself (every
     // command of every session, background and foreground, and the device service processes) is
@@ -1266,10 +1312,17 @@ export function createE2BSandbox(
     // through, and again after it; only then does the call go on. The call's own command has not
     // started yet.
     const cut = narrows(applied, policy);
-    if (cut) await killRunningWork(id, signal);
+    await history.checkOrder(id, order, true);
+    let submitted = false;
     try {
+      if (cut) await killRunningWork(id, signal);
+      signal.throwIfAborted();
+      submitted = true;
       await updateNetwork(api, id, updateNetworkOf(policy), signal);
     } catch (e) {
+      // A lost PUT response cannot be fenced by E2B. Keep the writer until there is
+      // a definite response. No later caller may assume an outstanding write is harmless.
+      if (!submitted || refusedWrite(e)) await history.settle(id, order.ticket);
       if (!isE2BNotFound(e)) throw e;
       // E2B answers 404 for a sandbox that is not running as well as for a missing one: ask which
       // (a missing one throws SandboxGoneError here; one that exists is an ordinary, retryable
@@ -1283,6 +1336,7 @@ export function createE2BSandbox(
     deps.log.info("device-e2b: sandbox network updated", { sandboxId: id, network: policy.kind });
     // Again after the update, for whatever was started in between.
     if (cut) await killRunningWork(id, signal);
+    await history.settle(id, order.ticket);
   };
 
   /**
@@ -1357,6 +1411,7 @@ export function createE2BSandbox(
   ): Promise<EnvdTarget | undefined> => {
     signal.throwIfAborted();
     checkId(id);
+    await requireActive(id, signal);
     let info: SandboxInfo | undefined;
     try {
       info = (await api.json<SandboxInfo>("GET", `/sandboxes/${enc(id)}`, { signal })).data;
@@ -1407,15 +1462,117 @@ export function createE2BSandbox(
     return undefined;
   };
 
-  // A deleted file system has no history row. Only E2B can confirm it is gone.
-  // An absent or inaccessible binding for an existing VM must never count as a stop.
+  const inspectState = async (id: string, signal: AbortSignal) => {
+    checkId(id);
+    try {
+      const info = (await api.json<SandboxInfo>("GET", `/sandboxes/${enc(id)}`, { signal })).data;
+      if (info?.sandboxID !== id || (info.state !== "running" && info.state !== "paused"))
+        throw new Error("E2B returned an unverified VM state.");
+      return info.state;
+    } catch (e) {
+      if (isE2BNotFound(e))
+        throw new SandboxGoneError("E2B confirmed this VM no longer exists.", { cause: e });
+      throw e;
+    }
+  };
+
+  // A missing row may be hidden by RLS. Reserve the exact trusted handle first.
+  // Only create can supply the device name and replace this inert row with a binding.
+  const retirement = async (id: string, signal: AbortSignal) => {
+    const state = await inspectState(id, signal);
+    const claimed = await history.reserveRetirement(id);
+    if (claimed.lifecycle === "active")
+      throw new DeviceRequestNotSentError("The E2B binding changed. Retry the call.");
+    if (claimed.lifecycle === "retired") return true;
+    if (claimed.lifecycle !== "retiring")
+      throw new DeviceRequestNotSentError("E2B device is restarting. Retry shortly.");
+    if (state === "paused") return false;
+    await history.transition(id, "retiring", "pausing");
+    try {
+      await api.json("POST", `/sandboxes/${enc(id)}/pause`, { body: { memory: false }, signal });
+      if ((await inspectState(id, signal)) !== "paused")
+        throw new Error("E2B did not confirm the pause.");
+      await history.transition(id, "pausing", "retired");
+      return true;
+    } catch (e) {
+      signal.throwIfAborted();
+      if (refusedWrite(e)) await history.transition(id, "pausing", "retiring");
+      throw new DeviceRequestNotSentError(
+        "E2B device unavailable. Its previous instance could not be confirmed cold-stopped. Files were retained.",
+      );
+    }
+  };
+  const requireActive = async (id: string, signal: AbortSignal) => {
+    signal.throwIfAborted();
+    checkId(id);
+    const b = await history.get(id);
+    if (b?.lifecycle === "active") {
+      if (Number(b.cold_through_ms) >= Date.now())
+        throw new DeviceRequestNotSentError(
+          "The E2B device is starting. Retry after the two-minute command clock window.",
+        );
+      return;
+    }
+    await retirement(id, signal);
+    throw new SandboxGoneError(
+      "The previous E2B instance was retired. Rebuild on the retained file system.",
+    );
+  };
   const withBinding = async <T>(id: string, signal: AbortSignal, work: () => Promise<T>) => {
     try {
       return await work();
     } catch (e) {
-      if (e instanceof MissingBindingError) await sandboxInfo(id, signal);
+      if (e instanceof MissingBindingError) {
+        try {
+          await requireActive(id, signal);
+        } catch (error) {
+          if (error instanceof SandboxGoneError && !isE2BNotFound(error.cause))
+            throw new DeviceRequestNotSentError("The E2B device is restarting. Retry shortly.", {
+              cause: error,
+            });
+          throw error;
+        }
+      }
       throw e;
     }
+  };
+  const bindForCreate = async (id: string, name: string, signal: AbortSignal) => {
+    checkId(id);
+    const binding = await history.get(id);
+    if (binding?.lifecycle !== "active") {
+      const confirmed = await retirement(id, signal);
+      if (!confirmed) {
+        // Only an authorized create may discard an old memory snapshot. Never infer a cold
+        // stop from GET paused, or treat an unverified restart as loss of the file system.
+        if ((await inspectState(id, signal)) !== "paused")
+          throw new DeviceRequestNotSentError(
+            "The retained E2B VM is not paused. Cold restart unavailable.",
+          );
+        await history.transition(id, "retiring", "rebuilding");
+        const r = await api
+          .json<SandboxInfo>("POST", `/v2/sandboxes/${enc(id)}/connect`, {
+            body: { timeout: cfg.timeoutSeconds, memory: false },
+            signal,
+          })
+          .catch(async (e: unknown) => {
+            if (refusedWrite(e)) await history.transition(id, "rebuilding", "retiring");
+            signal.throwIfAborted();
+            throw new DeviceRequestNotSentError(
+              "E2B could not verify the cold restart. Files were retained. Retry shortly.",
+            );
+          });
+        if (
+          r.status !== 201 ||
+          r.data?.sandboxID !== id ||
+          (await inspectState(id, signal)) !== "running"
+        )
+          throw new DeviceRequestNotSentError(
+            "E2B did not confirm a cold connect. Files were retained.",
+          );
+        await history.transition(id, "rebuilding", "retired");
+      }
+    }
+    await history.activate(id, name);
   };
 
   /**
@@ -1438,9 +1595,16 @@ export function createE2BSandbox(
     const ctl = execControlPath(req.tag);
     const env = commandEnv(ctl, req.env);
     checkId(h.id);
-    await withBinding(h.id, signal, () => history.admit(h.id, req.tag, false));
-    const t = await attach(h.id, signal, Math.ceil(req.timeoutMs / 1000) + TIMEOUT_MARGIN_SECONDS);
-    await applyRules(h.id, req.rules, signal);
+    const admitted = await withBinding(h.id, signal, () =>
+      history.admit(h.id, req, false, JSON.stringify(policyOf(req.rules))),
+    );
+    const t = await connectWithRules(
+      h.id,
+      req.rules,
+      signal,
+      Math.ceil(req.timeoutMs / 1000) + TIMEOUT_MARGIN_SECONDS,
+      admitted.order,
+    );
     const wrapper = execArgs(ctl, req.command, req.timeoutMs, systemPath, bgDir, stopDir);
     const r = await run(t, {
       user: SANDBOX_USER,
@@ -1455,16 +1619,19 @@ export function createE2BSandbox(
       kill: killer(t, ctl),
       // 重启也失败时只记日志（错误信息来自 API 正文与状态码，不含 apiKey 与访问令牌），照常返回本次结果
       recover: () =>
-        reboot(h.id).catch((e: unknown) => {
-          deps.log.warn(
-            "device-e2b: sandbox reboot failed; the stuck command may still be running",
-            {
-              sandboxId: h.id,
-              err: (e instanceof Error ? e.message : String(e)).slice(0, 500),
-            },
-          );
-        }),
+        reboot(h.id)
+          .then(() => undefined)
+          .catch((e: unknown) => {
+            deps.log.warn(
+              "device-e2b: sandbox reboot failed; the stuck command may still be running",
+              {
+                sandboxId: h.id,
+                err: (e instanceof Error ? e.message : String(e)).slice(0, 500),
+              },
+            );
+          }),
     });
+    if (!r.aborted && r.exitCode !== null) await history.finish(h.id, req.tag);
     const hint = r.exitCode !== 0 && !r.aborted ? privateHint(req.command) : undefined;
     const stderr = decodeOutput(r.stderr, r.truncated);
     return {
@@ -1515,76 +1682,107 @@ export function createE2BSandbox(
       throw new Error("Invalid or future command tag.");
     checkRules(req.rules, true);
     checkId(h.id);
-    const admitted = await withBinding(h.id, signal, () => history.admit(h.id, req.tag, true));
-    if (!admitted.created) return { startedAt: admitted.startedAt };
-    const t = await attach(h.id, signal, Math.ceil(req.timeoutMs / 1000) + TIMEOUT_MARGIN_SECONDS);
-    await applyRules(h.id, req.rules, signal);
-    const ctl = execControlPath(req.tag);
-    const launch = () =>
-      backgroundOp(
-        t,
-        "launch",
-        {
-          tag: req.tag,
-          argv: [
-            "/bin/sh",
-            "-c",
-            SETSID_LAUNCH,
-            "capybara-launch",
-            systemPath,
-            ...execArgs(ctl, req.command, req.timeoutMs, systemPath, bgDir, stopDir),
-          ],
-          maxOut: req.maxOutputBytes,
-        },
-        signal,
-        { env: commandEnv(ctl, req.env), cwd: req.cwd ?? "/workspace" },
+    let admitted: Awaited<ReturnType<typeof history.admit>>;
+    for (;;) {
+      signal.throwIfAborted();
+      admitted = await withBinding(h.id, signal, () =>
+        history.admit(h.id, req, true, JSON.stringify(policyOf(req.rules))),
       );
-    let r = await launch();
-    if (r.exitCode !== 0 && !r.aborted) {
-      // a template of your own without the records directory: made here as root, once
-      await fileOp(
-        t,
-        {
-          user: ROOT_USER,
-          args: [
-            "-c",
-            `mkdir -p "$1" && chown ${SANDBOX_USER}:${SANDBOX_USER} "$1" && chmod 0700 "$1"`,
-            "capybara-records-dir",
-            bgDir,
-          ],
-          maxOutputBytes: STDERR_ROOM,
-        },
+      if (admitted.startedAt) return { startedAt: admitted.startedAt };
+      if (admitted.owner) break;
+      await sleep(30, signal);
+    }
+    const owner = admitted.owner;
+    try {
+      const t = await connectWithRules(
+        h.id,
+        req.rules,
         signal,
+        Math.ceil(req.timeoutMs / 1000) + TIMEOUT_MARGIN_SECONDS,
+        admitted.order,
       );
-      r = await launch();
+      const ctl = execControlPath(req.tag);
+      const launch = () =>
+        backgroundOp(
+          t,
+          "launch",
+          {
+            tag: req.tag,
+            argv: [
+              "/bin/sh",
+              "-c",
+              SETSID_LAUNCH,
+              "capybara-launch",
+              systemPath,
+              ...execArgs(ctl, req.command, req.timeoutMs, systemPath, bgDir, stopDir),
+            ],
+            maxOut: req.maxOutputBytes,
+            background: req.background,
+          },
+          signal,
+          { env: commandEnv(ctl, req.env), cwd: req.cwd ?? "/workspace" },
+        );
+      let r = await launch();
+      if (r.exitCode !== 0 && !r.aborted) {
+        // a template of your own without the records directory: made here as root, once
+        await fileOp(
+          t,
+          {
+            user: ROOT_USER,
+            args: [
+              "-c",
+              `mkdir -p "$1" && chown ${SANDBOX_USER}:${SANDBOX_USER} "$1" && chmod 0700 "$1"`,
+              "capybara-records-dir",
+              bgDir,
+            ],
+            maxOutputBytes: STDERR_ROOM,
+          },
+          signal,
+        );
+        r = await launch();
+      }
+      if (r.aborted) throw abortReason(signal);
+      if (r.exitCode !== 0) {
+        throw new Error(`device-e2b: starting the background command failed: ${stderrOf(r)}`);
+      }
+      // the launch is once per tag (an exclusive marker), whoever starts it and however often: a
+      // repeated start answers the first start's time and starts nothing
+      const { startedAt } = parseLaunchAnswer(r.stdout.toString("utf8"));
+      await history.launched(h.id, req.tag, owner, startedAt);
+      return { startedAt };
+    } catch (e) {
+      await history.release(h.id, req.tag, owner);
+      throw e;
     }
-    if (r.aborted) throw abortReason(signal);
-    if (r.exitCode !== 0) {
-      throw new Error(`device-e2b: starting the background command failed: ${stderrOf(r)}`);
-    }
-    // the launch is once per tag (an exclusive marker), whoever starts it and however often: a
-    // repeated start answers the first start's time and starts nothing
-    parseLaunchAnswer(r.stdout.toString("utf8"));
-    return { startedAt: admitted.startedAt };
   };
 
   const statusOf = async (h: SandboxHandle, tag: string, signal: AbortSignal) => {
     signal.throwIfAborted();
     if (!SANDBOX_TAG_RE.test(tag)) throw new Error("invalid sandbox tag");
-    // a paused VM runs nothing: whatever ran there has ended (its exit code went with it)
+    const state = await withBinding(h.id, signal, () => history.state(h.id, tag));
+    if (state === "too_old") return { state: "too_old" } as const;
     const t = await targetIfRunning(h.id, signal);
-    if (t === undefined) return { state: "exited", exitCode: null } as const;
+    if (t === undefined)
+      return state === "pending"
+        ? ({ state: "running" } as const)
+        : ({ state: "exited", exitCode: null } as const);
     let r: RunResult;
     try {
       r = await backgroundOp(t, "status", { tag }, signal);
     } catch (e) {
-      if (pausedMeanwhile(e)) return { state: "exited", exitCode: null } as const;
+      if (pausedMeanwhile(e))
+        return state === "pending"
+          ? ({ state: "running" } as const)
+          : ({ state: "exited", exitCode: null } as const);
       throw e;
     }
     if (r.aborted) throw abortReason(signal);
     if (r.exitCode !== 0) throw new Error(`cannot read the status of ${tag}: ${stderrOf(r)}`);
     const status = execStatus(parseStatusAnswer(r.stdout.toString("utf8")));
-    if (status.state === "unknown" && (await history.admitted(h.id, tag)))
+    if (state === "pending" && !(status.state === "exited" && status.exitCode !== null))
+      return { state: "running" } as const;
+    if (status.state === "exited" && state === "launched") await history.finish(h.id, tag);
+    if (status.state === "unknown" && (state === "launched" || state === "finished"))
       return { state: "exited", exitCode: null } as const;
     return status;
   };
@@ -1632,8 +1830,19 @@ export function createE2BSandbox(
         user: ROOT_USER,
         args: [
           "-c",
-          'set -eu; d=$1; shift; mkdir -p "$d"; chmod 0755 "$d"; for t do : > "$d/$t"; done',
+          'exec python3 -I -c "$@"',
           "capybara-stop-barrier",
+          `import os,sys
+d=sys.argv[1]
+os.makedirs(d, mode=0o755, exist_ok=True)
+os.chmod(d, 0o755)
+for tag in sys.argv[2:]:
+    with open(os.path.join(d,tag),"wb") as marker:
+        os.fsync(marker.fileno())
+for path in [d, os.path.dirname(d)]:
+    fd=os.open(path, os.O_RDONLY|os.O_DIRECTORY)
+    os.fsync(fd)
+    os.close(fd)`,
           stopDir,
           ...tags,
         ],
@@ -1651,7 +1860,12 @@ export function createE2BSandbox(
       },
       signal,
     );
-    if (r.exitCode !== 0) throw new Error("The VM did not confirm that the commands stopped.");
+    if (r.exitCode === 1) {
+      // A proven survivor requires a cold restart. Keep this drain in charge and
+      // refresh the envd target used by its caller before any new work.
+      Object.assign(target, await reboot(target.sandboxId, signal));
+    } else if (r.exitCode !== 0)
+      throw new Error("The VM did not confirm that the commands stopped.");
     await history.complete(target.sandboxId, tags);
     return parseKilled(r.stdout.toString("utf8"), tags);
   };
@@ -1671,7 +1885,25 @@ export function createE2BSandbox(
     if (tags.length > 1000 || requested.some((tag) => !SANDBOX_TAG_RE.test(tag)))
       throw new Error("Invalid sandbox tags");
     if (!requested.length) return { killed: [], stopped: [] };
-    const pending = await withBinding(h.id, signal, () => history.cancel(h.id, requested));
+    let pending: Set<string>;
+    try {
+      pending = await history.cancel(h.id, requested);
+    } catch (e) {
+      if (!(e instanceof MissingBindingError)) throw e;
+      try {
+        const cold = await retirement(h.id, signal);
+        // A legacy holder has no journal yet. Its old tags are fenced when create binds it.
+        const through = Number((await history.get(h.id))?.cold_through_ms ?? -1);
+        return {
+          killed: [],
+          stopped: cold ? requested.filter((t) => (deviceExecTagTime(t) ?? 0) <= through) : [],
+        };
+      } catch (error) {
+        if (error instanceof SandboxGoneError && isE2BNotFound(error.cause))
+          return { killed: [], stopped: requested };
+        throw error;
+      }
+    }
     if (!pending.size) return { killed: [], stopped: requested };
     let target: EnvdTarget | undefined;
     try {
@@ -1965,7 +2197,7 @@ export function createE2BSandbox(
       const [existing] = await idsByName(name, "running,paused", signal);
       if (existing !== undefined) {
         checkId(existing);
-        await history.bind(existing, name);
+        // Discovery returns only the retained file system. Metadata cannot authorize a binding.
         return { id: existing };
       }
       const network = createNetworkOf(policy);
@@ -2009,7 +2241,8 @@ export function createE2BSandbox(
     },
 
     async destroyFileSystemByName(name, signal) {
-      for (const id of await idsByName(name, "running,paused", signal)) await kill(id, signal);
+      for (const id of await idsByName(name, "running,paused", signal))
+        await kill(id, signal, name);
     },
 
     async create({ name, rules, fileSystem, signal }) {
@@ -2019,7 +2252,8 @@ export function createE2BSandbox(
       // the instance is the file system's sandbox resumed: image and limits were fixed when the
       // file system was created (README "Template", "Network policy")
       try {
-        await attach(fileSystem.id, signal);
+        await bindForCreate(fileSystem.id, name, signal);
+        await connectWithRules(fileSystem.id, rules, signal);
       } catch (e) {
         if (e instanceof SandboxGoneError && isE2BNotFound(e.cause)) {
           throw new FileSystemGoneError(
@@ -2029,22 +2263,19 @@ export function createE2BSandbox(
         }
         throw e;
       }
-      await history.bind(fileSystem.id, name);
-      // the baseline of the instance's network: the sandbox was made closed, these rules open
-      // what they allow
-      await applyRules(fileSystem.id, rules, signal);
       return { id: fileSystem.id };
     },
 
     async resume(h, { rules }, signal) {
       checkRules(rules);
       try {
-        await attach(h.id, signal);
-        // a paused VM comes back with the network it was paused with; the rules received now
-        // replace it (a resume never keeps a wider network than the latest rules)
-        await applyRules(h.id, rules, signal);
+        await connectWithRules(h.id, rules, signal);
       } catch (e) {
-        if (e instanceof SandboxGoneError) return "gone";
+        if (
+          e instanceof SandboxGoneError ||
+          (e instanceof DeviceRequestNotSentError && e.cause instanceof SandboxGoneError)
+        )
+          return "gone";
         throw e;
       }
       return "resumed";
@@ -2052,17 +2283,31 @@ export function createE2BSandbox(
 
     async suspend(h, signal) {
       signal.throwIfAborted();
-      await pause(h.id, signal, true);
+      try {
+        await requireActive(h.id, signal);
+        await pause(h.id, signal, true);
+      } catch (e) {
+        if (!(e instanceof SandboxGoneError)) throw e;
+      }
     },
 
     async destroy(h, signal) {
       // the instance goes, the files stay: the same pause as suspend
       signal.throwIfAborted();
-      await pause(h.id, signal, true);
+      try {
+        await requireActive(h.id, signal);
+        await pause(h.id, signal, true);
+      } catch (e) {
+        if (!(e instanceof SandboxGoneError)) throw e;
+      }
     },
 
     async destroyByName(name, signal) {
-      for (const id of await idsByName(name, "running", signal)) await pause(id, signal, true);
+      for (const id of await idsByName(name, "running", signal)) {
+        const b = await history.get(id);
+        if (b?.device_name !== name) throw new Error("E2B device binding mismatch.");
+        await pause(id, signal, true);
+      }
     },
 
     exec: execCommand,
@@ -2090,16 +2335,16 @@ export function createE2BSandbox(
       checkRules(opts.rules);
       if (opts.ifRunning === true) {
         // never starts anything: a paused VM has no network to give rules to
+        const order = await orderPolicy(h.id, opts.rules, signal);
         if ((await targetIfRunning(h.id, signal)) !== undefined) {
-          await applyRules(h.id, opts.rules, signal);
+          await applyRules(h.id, opts.rules, signal, order);
         }
         return manageStatus(h, "ensure", spec.name, signal, {
           stdin: managerRequest(spec, { ifRunning: true }),
         });
       }
       // the service runs under the VM's network: the rules go in force before it starts
-      await attach(h.id, signal);
-      await applyRules(h.id, opts.rules, signal);
+      await connectWithRules(h.id, opts.rules, signal);
       // digest first (R27): the files cross only when the state directory does not hold them
       const first = await manage(h, "ensure", spec.name, signal, {
         stdin: managerRequest(spec),
@@ -2156,9 +2401,7 @@ export function createE2BSandbox(
       signal.throwIfAborted();
       checkPath(path);
       checkRules(rules);
-      const t = await attach(h.id, signal);
-      // a file call carries the rules of its conversation like a command: put in force first
-      await applyRules(h.id, rules, signal);
+      const t = await connectWithRules(h.id, rules, signal);
       const want = maxBytes + 1;
       const r = await fileOp(
         t,
@@ -2179,10 +2422,10 @@ export function createE2BSandbox(
     async writeFile(h, { path, bytes: data, rules }, signal) {
       signal.throwIfAborted();
       checkPath(path);
-      checkWriteRoots(path, rules);
+      if (rules.writeRoots !== "instance")
+        throw new SandboxScopeDeniedError("E2B cannot confine writes to a directory.");
       checkRules(rules);
-      const t = await attach(h.id, signal);
-      await applyRules(h.id, rules, signal);
+      const t = await connectWithRules(h.id, rules, signal);
       // envd 上传以 root 打开目标（跟随符号链接）：只传到 root 专用的中转目录，再在沙箱里搬
       const staging = `${UPLOAD_DIR}/${randomUUID()}`;
       await envdUpload(t, staging, ROOT_USER, data, signal);
@@ -2209,8 +2452,7 @@ export function createE2BSandbox(
       signal.throwIfAborted();
       checkPath(path);
       checkRules(rules);
-      const t = await attach(h.id, signal);
-      await applyRules(h.id, rules, signal);
+      const t = await connectWithRules(h.id, rules, signal);
       const r = await fileOp(
         t,
         {

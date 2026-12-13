@@ -86,9 +86,9 @@ Then set `template` to `capybara-sandbox`. Image conventions (the plugin depends
 | `resume` | `POST /v2/sandboxes/{id}/connect` (a paused one is resumed, and a running one gets its timeout pushed back); 404 → `gone`; the `rules` it receives are put in force on the resumed VM, never an older network than the latest rules |
 | `suspend`, `destroy` (instance) | `POST /sandboxes/{id}/pause` `{memory: false}` (the SDK's `mode: "filesystem"`): every process ends, the files stay, like the Docker plugin stopping or removing its container; a missing one (404) or an already paused one (409) also counts as success |
 | `destroyByName` | Lists running sandboxes by the metadata name and pauses each without memory (files kept) |
-| `destroyFileSystem` / `destroyFileSystemByName` | `DELETE /sandboxes/{id}` (a missing one also counts as success); by name it first lists by metadata (running and paused), which also removes a `sandbox@1` sandbox under a `cap-<conversationId>` name |
+| `destroyFileSystem` / `destroyFileSystemByName` | `DELETE /sandboxes/{id}` (a missing one also counts as success); by name it first lists by metadata (running and paused), and verifies the trusted binding before removal |
 | Inactivity destruction | Nothing to do on E2B's side (the sandbox is already paused) |
-| Concurrent use | envd runs each `process.Start` independently, so the sessions of one device (and their sub-agents) run commands and file operations in its sandbox at the same time. Each exec's control file carries the command's tag (`/tmp/.capybara-exec-<tag>-<uuid>`, tags checked against `SANDBOX_TAG_RE`); `kill({ tags })` runs a script as the sandbox user that kills only the commands of the given tags and returns durable cancellation acknowledgements for those proven stopped. Concurrent `connect` calls are idempotent (a running sandbox only gets its timeout extended); a 409 answered while another call's resume is in flight is retried briefly (5 × 500 ms; to be confirmed on real E2B, see `test/live`). Uploads use UUID names in the staging directory. When a kill cannot run, the reboot fallback (pause + cold `connect`) also ends live siblings' commands (a last resort) |
+| Concurrent use | envd runs each `process.Start` independently, so the sessions of one device (and their sub-agents) run commands and file operations in its sandbox at the same time. Each exec's control file carries the command's tag (`/tmp/.capybara-exec-<tag>-<uuid>`, tags checked against `SANDBOX_TAG_RE`); `kill({ tags })` runs a script as the sandbox user that kills only the commands of the given tags and returns durable cancellation acknowledgements for those proven stopped. Concurrent `connect` calls are idempotent (a running sandbox only gets its timeout extended); a 409 answered while another call's resume is in flight is retried briefly (5 × 500 ms; to be confirmed on real E2B, see `test/live`). Uploads use UUID names in the staging directory. A verified survivor requires a cold restart of the running VM, ending sibling commands too |
 | `exec` / file operations | First connect (a paused one is resumed, which is the contract's "auto-start"; the envd access token is fetched. **If no token can be obtained it does not connect and sends no request without a token; it reports `SandboxGoneError` (`resume` returns `gone`), and the kernel tries a new instance once, but `create` reconnects the same E2B sandbox and fails the same way, so the device stays unusable until its files are reset
 or the device is recreated**; the timeout is pushed to at least "command timeout + 120 seconds", and not beyond 24 hours), then calls envd; a connect that returns an E2B-format 404 (`{code: 404, …}`) → `SandboxGoneError`; a bare 404 (a proxy, a misconfigured `apiUrl`), 401 / 5xx / network errors → ordinary errors. pause / delete also treat only an E2B-format 404 as "does not exist" |
 
@@ -180,14 +180,13 @@ restart):
   network before it pauses** (`suspend`, `destroy`, `destroyByName`; best effort, logged when it fails): a VM that resumes, by us or
   by E2B's own auto-resume after the timeout, has no network until the rules of a call put one in force. Residual window: a VM that
   E2B pauses by itself at the timeout keeps the network it had; it is narrowed (and its processes, which a pause without memory
-  ended anyway, are gone) by the first call's `applyRules`, milliseconds after the resume and before that call answers. After a
-  provider process restart nothing is remembered: the VM's own network (E2B's state) is read and only ever replaced by the latest
-  rules.
-- **No fencing token.** The kernel passes a fence token to `create`, `destroy` and `destroyByName` (core design
-  `2026-11-23-device-update-fencing-design.md`); this plugin ignores it, because `PUT /sandboxes/{id}/network` replaces the
-  policy unconditionally and sandbox metadata is fixed at creation, so there is nowhere to keep a token the write itself
-  checks. Residual race: a kernel replica that lost its lease without noticing can still put older rules in force after a newer
-  holder's; the next call of the right holder replaces them again (rules come with every call).
+  ended anyway, are gone) by the first call's `applyRules`, milliseconds after the resume and before that call answers.
+- **Ordering across replicas.** Each call records its requested policy digest and a unique id in the database before
+  contacting the VM. Even a matching read must check the latest order. A delayed read cannot widen the VM after a
+  later narrowing. A writer reserves the instance before an unconditional E2B network update. Other calls receive
+  a retryable refusal until that write settles. E2B offers no conditional write. If the writer dies or loses the
+  response, the provider leaves the instance unavailable until the outstanding write is reconciled. Clearing that
+  record on a timeout could allow a delayed write to reopen the network.
 
 E2B's network control ([docs](https://docs.e2b.dev/sandbox/internet-access); the allowlist mapping was verified against the live
 API on 2026-11-14, the field names against the `e2b@2.58.0` SDK's `SandboxNetworkConfig` / `SandboxNetworkUpdateConfig`):
@@ -317,34 +316,38 @@ sandbox user in the exec wrapper (`setsid`, the in-sandbox `timeout` a few secon
 `/tmp/.capybara-exec-<tag>-<uuid>`, an environment marker that finds processes which left the session). There is no staged runtime,
 no root agent and no operation record: the microVM is the sandbox.
 
-- **Command history requires database access.** Review the new `instances` and `commands` tables on upgrade. The plugin
-  stores the endpoint digest, sandbox id, kernel device name, org from the database scope when present, tag, start time,
-  kind and stop status. It never stores the command or its output in these tables. Admission and cancellation lock the
-  instance row in short transactions. Records survive replica replacement until the file system is deleted.
-- **Records live on the VM's disk and as long as the VM.** The wrapper leaves a `<tag>-<uuid>.ran` marker, and a background command a
-  start marker, a pid, an exit record and an output spool, all in `/var/lib/capybara/bg` (the sandbox user's, 0700; the published
-  image creates it, a template of your own needs it too, else the first background start creates it as root and foreground
-  markers are lost). A pause (without memory) keeps the disk and ends every process. Markers and exit records are a few bytes and
-  are never removed; only the output spools of finished commands beyond the newest 64 are (their `backgroundTail` then answers
-  empty). A tag with no marker, no exit record and no live process is `unknown` on a running VM.
-- **`startBackground`** puts the rules in force, then runs a small supervisor (`BACKGROUND_SCRIPT` in `src/operations.ts`, inline
-  python3 standard library, as the sandbox user) that double-forks, outlives envd's call and runs the wrapper. It spools the output
-  as stream-tagged frames in `/var/lib/capybara/bg/<tag>.spool` (at most `maxOutputBytes`) and writes the exit code last
-  (`<tag>.exit`). The newest 64 finished spools are kept. A command the pause killed has no exit record and reads `exited` without a code.
-- **`backgroundStatus`** is `running` while the wrapper or the supervisor lives (found in `/proc`), `exited` with the code once the
-  exit record exists (null when a signal ended it), and `unknown` for a tag nothing remembers; `backgroundTail` reads a window of the
-  spool by combined byte offset, split by stream and never splitting a UTF-8 character. A paused VM runs nothing and is not resumed to answer: status is `exited` with no exit code (the outcome is unknown: the
-  caller must not run it again; a tag never started cannot be told from one that ran, so this plugin never answers `unknown` for a
-  paused VM) and tail is empty; a missing VM throws `SandboxGoneError`. Background output is not annotated with the private-address
-  text (a window is the command's output byte for byte); a failed foreground command is.
-- **`kill({ tags })`** persists cancellation before touching the VM. It reports live commands in `killed` and durable
-  acknowledgements in `stopped`, including unseen tags and retries. A paused VM stays paused. An admitted tag stays
-  pending until its process tree is gone. Before new work or stream connections, every resume installs outstanding
-  barriers under `/var/lib/capybara/stops` as root and stops the matching trees. A delayed wrapper checks its barrier
-  before it launches the command.
+- **Command history requires database access.** Review the `instances` and `commands` tables on upgrade. They store
+  endpoint and request digests, VM id, kernel device name, org when available, tag, times, launch and stop state.
+  Command text and output stay out of the database. Short row locks order admission, cancellation and network changes.
+- **Upgrade and retained files.** A VM without a visible binding cannot be deleted or adopted from metadata.
+  An authorized handle first reserves a retirement record. A binding hidden by row-level security prevents this
+  reservation. A running legacy VM is paused without memory. Only a kernel-authorized create can rebuild it on
+  the same files, cold-connecting an already paused VM to discard any memory snapshot. The device stays unavailable
+  if that stop cannot be verified. After rebuilding, allow two minutes for command clock skew and retry. The provider
+  refuses earlier tags, including the boundary millisecond, even after restart. Keep the API endpoint stable. Changing
+  domains, aliases or endpoint paths changes the binding identity and can require this restart.
+- **Launch and status.** An admitted command remains unresolved until launch or cancellation. The background supervisor
+  writes and syncs a launch receipt after starting the wrapper. A retry can recover this receipt after a lost reply.
+  A start marker without a receipt never authorizes another launch or a successful acknowledgement. A paused VM stays
+  paused on status and tail reads. An outstanding admission reads `running`, and an ended command without an exit
+  record reads `exited` with an unknown exit code.
+- **Retention.** The VM keeps command markers, exit records, supervisor pids and stream-tagged output under
+  `/var/lib/capybara/bg`. The newest 64 finished spools plus all managed spools with a future retention deadline survive
+  pruning. Managed commands also write combined bytes up to `maxOutputBytes` to the supplied output path. An expired
+  retention deadline prevents a new launch. File-system-only pauses preserve both copies. Tail reads use combined byte
+  offsets and avoid splitting UTF-8 characters.
+- **Database pruning.** New admissions remove batches of up to 256 terminal records older than seven days after advancing
+  a durable watermark through their issue times. Pending work and future retention deadlines take priority. An absent
+  tag at or below that watermark reads `too_old` and cannot start. Eviction alone never proves that a command stopped.
+- **Cancellation.** `kill` persists stop requests before touching the VM. Unseen tags and retries receive durable
+  acknowledgements in `stopped`. A paused VM stays paused, with any admitted tags pending until proven stopped.
+  On resume, root-owned barriers under `/var/lib/capybara/stops` are synced before sweeping matching processes,
+  including detached workers carrying the command marker. A verified survivor on a running VM requires a cold restart
+  that also ends unrelated work. A failed sweep leaves cancellation pending. Confirmed deletion settles all stops.
+
 - **Trust domain.** Commands can inspect or change their own output and exit records. The SQL records and root-owned stop barriers stay outside the sandbox user’s control. That only
   misattributes its own device's tags (a wrong exit code, a missing marker); it never widens the network, which is E2B's.
-- A write root other than the whole instance, `outsideSandbox` and an `owner` approval are refused with `SandboxScopeDeniedError`.
+- Directory-scoped program and file writes and `outsideSandbox` are refused with `SandboxScopeDeniedError`.
 
 ## Resources (`limits.cpu` / `memoryMb` / `diskMb`)
 

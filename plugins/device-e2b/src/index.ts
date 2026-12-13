@@ -33,7 +33,7 @@ const MAX_TIMEOUT_SECONDS = 86_400;
  * The deployment config (one per deployment). Strict: extra keys are errors, so the test-only
  * options ({@link E2BSandboxTestOptions}) can never be set from plugin config. The removed
  * `openEgress` / `allowOpenEgress` keys fail with a pointer to the network policy: the org's
- * cloud network (`limits.network`) decides, never a deployment key.
+ * cloud network (`OperationRules.publicNetwork`) decides, never a deployment key.
  */
 export const DeploymentConfig = platformOnly(
   z.strictObject(
@@ -110,7 +110,7 @@ export const DeploymentConfig = platformOnly(
       error: (iss) =>
         iss.code === "unrecognized_keys" &&
         (iss.keys.includes("openEgress") || iss.keys.includes("allowOpenEgress"))
-          ? 'openEgress / allowOpenEgress were removed: the org cloud network decides (open-public or an allowlist, sent as limits.network); see the device-e2b README "Network policy".'
+          ? 'openEgress / allowOpenEgress were removed: the org cloud network decides (open-public or an allowlist, sent as OperationRules.publicNetwork); see the device-e2b README "Network policy".'
           : undefined,
     },
   ),

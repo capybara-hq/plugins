@@ -1,58 +1,154 @@
-import { createHash } from "node:crypto";
-import type { ExtensionContext } from "@capybara-hq/plugin-sdk";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  CLOCK_SKEW_MS,
+  DeviceRequestNotSentError,
+  deviceExecTagTime,
+  type ExecRequest,
+  type ExtensionContext,
+} from "@capybara-hq/plugin-sdk";
 
 type Db = ExtensionContext["db"];
-
 export class MissingBindingError extends Error {}
+const KEEP_MS = 7 * 24 * 60 * 60 * 1000;
+const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 
-/**
- * A short row lock serializes first delivery and cancellation across replicas. The lock is
- * released before envd I/O. A VM-side stop marker closes the interval between admission
- * and the wrapper's first instruction. Never expire a tag while its file system exists.
- */
+interface Binding {
+  device_name: string;
+  org_id: string;
+  lifecycle: string;
+  cold_through_ms: string;
+  watermark_ms: string;
+  policy_ticket: string | null;
+  policy_value: string | null;
+  policy_writer: string | null;
+}
+
+/** Short transactions serialize the command journal. No VM I/O runs under the row lock. */
 export function commandHistory(db: () => Db, apiUrl: string) {
-  const endpoint = createHash("sha256").update(new URL(apiUrl).href).digest("hex");
+  const url = new URL(apiUrl);
+  url.pathname = url.pathname.replace(/\/+$/, "");
+  const endpoint = hash(url.href);
   const key = (sandbox_id: string) => ({ endpoint, sandbox_id });
-  const locked = <T>(
-    id: string,
-    work: (tx: Db, binding: { org_id: string; device_name: string }) => Promise<T>,
-  ) =>
-    db()
-      .transaction()
-      .execute(async (tx) => {
-        const binding = await tx
-          .selectFrom("instances")
-          .select(["org_id", "device_name"])
-          .where("endpoint", "=", endpoint)
-          .where("sandbox_id", "=", id)
-          .forUpdate()
-          .executeTakeFirst();
-        if (!binding) throw new MissingBindingError("No command history binding for this device.");
-        return work(tx, { org_id: binding.org_id, device_name: binding.device_name });
-      });
+  const instance = (tx: Db, id: string) =>
+    tx
+      .selectFrom("instances")
+      .selectAll()
+      .where("endpoint", "=", endpoint)
+      .where("sandbox_id", "=", id);
+  const change = (tx: Db, id: string) =>
+    tx.updateTable("instances").where("endpoint", "=", endpoint).where("sandbox_id", "=", id);
   const rows = (tx: Db, id: string) =>
     tx
       .selectFrom("commands")
       .selectAll()
       .where("endpoint", "=", endpoint)
       .where("sandbox_id", "=", id);
+  const update = (tx: Db, id: string) =>
+    tx.updateTable("commands").where("endpoint", "=", endpoint).where("sandbox_id", "=", id);
+  const locked = <T>(id: string, work: (tx: Db, b: Binding) => Promise<T>, active = true) =>
+    db()
+      .transaction()
+      .execute(async (tx) => {
+        const b = await instance(tx, id).forUpdate().executeTakeFirst();
+        if (!b || (active && b.lifecycle !== "active"))
+          throw new MissingBindingError("No active command history binding for this device.");
+        return work(tx, b as Binding);
+      });
+  const get = async (id: string): Promise<Binding | undefined> =>
+    instance(db(), id).executeTakeFirst() as Promise<Binding | undefined>;
+  const reserve = async (id: string, name: string, lifecycle: string) => {
+    await db()
+      .insertInto("instances")
+      .values({ ...key(id), device_name: name, lifecycle })
+      .onConflict((c) => c.columns(["endpoint", "sandbox_id"]).doNothing())
+      .execute();
+    // A hidden row wins the conflict too. Never mutate the VM unless the claim is visible.
+    const row = await get(id);
+    if (!row || (name && row.device_name !== name))
+      throw new Error("E2B device binding is unavailable in this scope.");
+    return row;
+  };
+  // Advance only over records we can evict, never over a future retention deadline or
+  // unresolved admission. A retained live record always takes priority over the watermark.
+  const prune = async (tx: Db, id: string, b: Binding, now: number) => {
+    const cutoff = now - KEEP_MS;
+    const candidates = await rows(tx, id)
+      .where("issued_ms", "<=", cutoff)
+      .where("retain_until_ms", "<=", now)
+      .where((q) =>
+        q.or([
+          q("disposition", "=", "stopped"),
+          q.and([q("finished", "=", true), q("disposition", "=", "admitted")]),
+        ]),
+      )
+      .orderBy("issued_ms")
+      .limit(256)
+      .execute();
+    let watermark = Number(b.watermark_ms);
+    if (candidates.length) {
+      watermark = Math.max(watermark, ...candidates.map((r) => Number(r.issued_ms)));
+      await change(tx, id).set({ watermark_ms: watermark }).execute();
+      await tx
+        .deleteFrom("commands")
+        .where("endpoint", "=", endpoint)
+        .where("sandbox_id", "=", id)
+        .where(
+          "tag",
+          "in",
+          candidates.map((r) => r.tag),
+        )
+        .where("disposition", "!=", "pending")
+        .execute();
+    }
+    return watermark;
+  };
+  const reservePolicy = async (tx: Db, b: Binding, id: string, policy: string) => {
+    if (b.policy_writer)
+      throw new DeviceRequestNotSentError(
+        "E2B network update is unconfirmed. Retry once the writer has settled.",
+      );
+    const ticket = randomUUID();
+    const value = hash(policy);
+    await change(tx, id).set({ policy_ticket: ticket, policy_value: value }).execute();
+    return { ticket, value };
+  };
   return {
-    async bind(id: string, name: string) {
-      const inserted = await db()
-        .insertInto("instances")
-        .values({ ...key(id), device_name: name })
-        .onConflict((c) => c.columns(["endpoint", "sandbox_id"]).doNothing())
-        .returning("device_name")
+    get,
+    bind: (id: string, name: string) => reserve(id, name, "active"),
+    reserveRetirement: (id: string) => reserve(id, "", "retiring"),
+    async transition(id: string, from: string, to: string) {
+      const row = await change(db(), id)
+        .set({
+          lifecycle: to,
+          ...(to === "retired" ? { cold_through_ms: Date.now() + CLOCK_SKEW_MS } : {}),
+        })
+        .where("lifecycle", "=", from)
+        .returning("lifecycle")
         .executeTakeFirst();
-      if (!inserted)
-        await db()
-          .selectFrom("instances")
-          .select("device_name")
-          .where("endpoint", "=", endpoint)
-          .where("sandbox_id", "=", id)
-          .where("device_name", "=", name)
-          .executeTakeFirstOrThrow();
+      if (!row) throw new DeviceRequestNotSentError("E2B device is restarting. Retry shortly.");
     },
+    activate: (id: string, name: string) =>
+      locked(
+        id,
+        async (tx, b) => {
+          if (b.lifecycle === "active") {
+            if (b.device_name !== name)
+              throw new Error("E2B device name does not match the binding.");
+            return;
+          }
+          if (b.lifecycle !== "retired") throw new Error("E2B cold stop is unconfirmed.");
+          const through = Math.max(Date.now() + CLOCK_SKEW_MS, Number(b.cold_through_ms));
+          await change(tx, id)
+            .set({
+              device_name: name,
+              lifecycle: "active",
+              cold_through_ms: through,
+              watermark_ms: Math.max(through, Number(b.watermark_ms)),
+            })
+            .execute();
+        },
+        false,
+      ),
     async remove(id: string) {
       await db()
         .deleteFrom("instances")
@@ -60,83 +156,154 @@ export function commandHistory(db: () => Db, apiUrl: string) {
         .where("sandbox_id", "=", id)
         .execute();
     },
-    admit(id: string, tag: string, background: boolean) {
-      return locked(id, async (tx, binding) => {
+    // Every rule-bearing call reserves its order before VM I/O. A pending PUT cannot be
+    // fenced by E2B, so later calls fail closed until the writer receives a definite reply.
+    order: (id: string, value: string) => locked(id, (tx, b) => reservePolicy(tx, b, id, value)),
+    checkOrder: (id: string, order: { ticket: string; value: string }, write: boolean) =>
+      locked(id, async (tx, b) => {
+        if (b.policy_writer || (b.policy_ticket !== order.ticket && b.policy_value !== order.value))
+          throw new DeviceRequestNotSentError(
+            "E2B network rules were superseded or are still changing.",
+          );
+        if (write) await change(tx, id).set({ policy_writer: order.ticket }).execute();
+      }),
+    async settle(id: string, ticket: string) {
+      await change(db(), id)
+        .set({ policy_writer: null })
+        .where("policy_writer", "=", ticket)
+        .execute();
+    },
+    admit: (id: string, req: ExecRequest, background: boolean, policy: string) =>
+      locked(id, async (tx, b) => {
+        const { tag } = req;
+        const now = Date.now();
+        const watermark = await prune(tx, id, b, now);
         const existing = await rows(tx, id).where("tag", "=", tag).executeTakeFirst();
+        const digest = hash(JSON.stringify(req));
+        const issued = deviceExecTagTime(tag);
+        const owner = randomUUID();
+        const lease = { launch_owner: owner, launch_until_ms: now + 60_000 };
         if (existing) {
           if (existing.disposition !== "admitted")
             throw new Error("This command tag has been stopped.");
           if (!background || !existing.background) throw new Error("This command tag already ran.");
-          return { created: false, startedAt: String(existing.started_at) };
+          if (existing.launched_at) return { startedAt: String(existing.launched_at) };
+          if (existing.request_hash !== digest)
+            throw new Error("Background admission has different command details.");
+          if (Number(existing.launch_until_ms) > now) return { waiting: true };
+          await update(tx, id).set(lease).where("tag", "=", tag).execute();
+        } else {
+          if (issued === null || issued <= watermark)
+            throw new DeviceRequestNotSentError(
+              "This command tag is too old to start. Retry with a fresh command after the restart.",
+            );
+          if (req.background && req.background.retainUntilMs <= now)
+            throw new Error("Background output retention has expired.");
+          await tx
+            .insertInto("commands")
+            .values({
+              ...key(id),
+              org_id: b.org_id,
+              device_name: b.device_name,
+              tag,
+              background,
+              started_at: new Date(now).toISOString(),
+              issued_ms: issued,
+              request_hash: digest,
+              disposition: "admitted",
+              retain_until_ms: req.background?.retainUntilMs ?? 0,
+              ...lease,
+            })
+            .execute();
         }
-        const startedAt = new Date().toISOString();
-        await tx
-          .insertInto("commands")
-          .values({
-            ...key(id),
-            ...binding,
-            tag,
-            background,
-            started_at: startedAt,
-            disposition: "admitted",
-          })
-          .execute();
-        return { created: true, startedAt };
-      });
+        return { owner, order: await reservePolicy(tx, b, id, policy) };
+      }),
+    async release(id: string, tag: string, owner: string) {
+      await update(db(), id)
+        .set({ launch_owner: null, launch_until_ms: null })
+        .where("tag", "=", tag)
+        .where("launch_owner", "=", owner)
+        .execute();
     },
-    async admitted(id: string, tag: string) {
-      const row = await rows(db(), id).where("tag", "=", tag).executeTakeFirst();
-      return row?.started_at != null;
+    async launched(id: string, tag: string, owner: string, startedAt: string) {
+      const accepted = await update(db(), id)
+        .set({ launched_at: startedAt, launch_owner: null, launch_until_ms: null })
+        .where("tag", "=", tag)
+        .where("launch_owner", "=", owner)
+        .where("disposition", "=", "admitted")
+        .returning("tag")
+        .executeTakeFirst();
+      if (!accepted) throw new Error("This command admission expired or was stopped.");
     },
-    cancel(id: string, tags: string[]) {
-      return locked(id, async (tx, binding) => {
+    async finish(id: string, tag: string) {
+      await update(db(), id)
+        .set({ finished: true })
+        .where("tag", "=", tag)
+        .where("disposition", "=", "admitted")
+        .execute();
+    },
+    state: (id: string, tag: string) =>
+      locked(id, async (tx, b) => {
+        const row = await rows(tx, id).where("tag", "=", tag).executeTakeFirst();
+        if (!row || (row.disposition === "stopped" && row.started_at === null))
+          return (deviceExecTagTime(tag) ?? Infinity) <= Number(b.watermark_ms)
+            ? "too_old"
+            : "unknown";
+        if (row.disposition === "stopped") return "finished";
+        return row.finished ? "finished" : row.launched_at ? "launched" : "pending";
+      }),
+    cancel: (id: string, tags: string[]) =>
+      locked(id, async (tx, b) => {
         const prior = await rows(tx, id).where("tag", "in", tags).execute();
         const existing = new Set(prior.map((row) => row.tag));
+        const pending = new Set(
+          prior.filter((row) => row.disposition !== "stopped").map((row) => String(row.tag)),
+        );
         const unseen = tags.filter((tag) => !existing.has(tag));
         if (unseen.length)
           await tx
             .insertInto("commands")
             .values(
-              unseen.map((tag) => ({
-                ...key(id),
-                ...binding,
-                tag,
-                background: false,
-                started_at: null,
-                disposition: "stopped",
-              })),
+              unseen.map((tag) => {
+                const issued = deviceExecTagTime(tag);
+                // A verified cold boundary proves earlier work ended. An eviction alone does not.
+                const uncertain =
+                  issued !== null &&
+                  issued <= Number(b.watermark_ms) &&
+                  issued > Number(b.cold_through_ms);
+                if (uncertain) pending.add(tag);
+                return {
+                  ...key(id),
+                  org_id: b.org_id,
+                  device_name: b.device_name,
+                  tag,
+                  background: false,
+                  started_at: null,
+                  issued_ms: issued,
+                  disposition: uncertain ? "pending" : "stopped",
+                };
+              }),
             )
             .execute();
-        await tx
-          .updateTable("commands")
+        await update(tx, id)
           .set({ disposition: "pending" })
-          .where("endpoint", "=", endpoint)
-          .where("sandbox_id", "=", id)
           .where("tag", "in", tags)
           .where("disposition", "=", "admitted")
           .execute();
-        return new Set(
-          prior.filter((row) => row.disposition !== "stopped").map((row) => String(row.tag)),
-        );
-      });
-    },
+        return pending;
+      }),
     async pending(id: string) {
-      const pending = await rows(db(), id)
-        .where("disposition", "=", "pending")
-        .limit(1000)
-        .execute();
-      return pending.map((r) => String(r.tag));
+      return (await rows(db(), id).where("disposition", "=", "pending").limit(1000).execute()).map(
+        (r) => String(r.tag),
+      );
     },
     async complete(id: string, tags: string[]) {
-      if (!tags.length) return;
-      await db()
-        .updateTable("commands")
-        .set({ disposition: "stopped" })
-        .where("endpoint", "=", endpoint)
-        .where("sandbox_id", "=", id)
-        .where("tag", "in", tags)
-        .where("disposition", "=", "pending")
-        .execute();
+      if (tags.length)
+        await update(db(), id)
+          .set({ disposition: "stopped" })
+          .where("tag", "in", tags)
+          .where("disposition", "=", "pending")
+          .execute();
     },
   };
 }
