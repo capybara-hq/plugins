@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { statSync, symlinkSync } from "node:fs";
+import { join } from "node:path";
 import { localAgentModePolicy, type ServiceAdmission } from "@capybara-hq/plugin-sdk";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { AGY_MODES } from "../../daemon/drivers/agy.js";
+import { CLAUDE_MODES } from "../../daemon/drivers/claude.js";
+import { CODEX_MODES } from "../../daemon/drivers/codex.js";
+import { uniqueOptions } from "../../daemon/events.js";
 import { FakeRegistry } from "../../daemon/fake-driver.js";
 import { parseRequest } from "../../daemon/main.js";
 import { Expiry, TreeStore } from "../../daemon/trees.js";
@@ -63,6 +69,8 @@ it.each([
 ] as const)(
   "checks every supported %s mode against the authenticated initiator",
   async (agent, safe, elevated) => {
+    const modes = { claude: CLAUDE_MODES, codex: CODEX_MODES, agy: AGY_MODES }[agent];
+    expect(modes.map((m) => m.id).sort()).toEqual([...safe, elevated].sort());
     expect(localAgentModePolicy(agent, "person").mode).toBe(safe[0]);
     expect(localAgentModePolicy(agent, "agent").mode).toBe(elevated);
     for (const mode of [...safe, elevated]) {
@@ -114,7 +122,7 @@ it("rejects unadmitted, stale and mismatched calls before creating a driver", as
       action: { kind: "set-mode", messageId: "m" },
     }),
   ])
-    await expect(call(start, a)).rejects.toThrow();
+    expect(await call(start, a)).toMatchObject({ ok: false, error: "Invalid service envelope." });
   expect(registry.drivers).toHaveLength(0);
 });
 
@@ -179,6 +187,10 @@ it("expires offline and only resumes under a new explicit launch", async () => {
   if (!driver) throw Error("missing driver");
   const stop = vi.spyOn(driver, "stop");
   await vi.waitFor(() => expect(stop).toHaveBeenCalled());
+  const terminal = await d.events.next((b) => !!b.events?.some((e) => e.type === "tree_ended"));
+  expect(terminal.events).toEqual([
+    { type: "tree_ended", payload: { ...work(a), reason: "expired" } },
+  ]);
   expect(await call(send, { ...a, action: turn })).toMatchObject({ ok: false });
   expect(await call(send, frame({ action: { kind: "launch", messageId: "n" } }))).toEqual({
     ok: true,
@@ -209,7 +221,9 @@ it("binds answers to the exact option, decision, live tree and current turn", as
     { decision: "deny" },
   ])
     expect(await call(req, { ...a, action: { ...action, ...extra } })).toMatchObject({ ok: false });
-  await expect(call(req, { ...a, action: { ...action, route: "im" } })).rejects.toThrow();
+  expect(await call(req, { ...a, action: { ...action, route: "im" } })).toMatchObject({
+    ok: false,
+  });
   expect(await call(req, { ...a, action })).toEqual({ ok: true });
   await d.events.next(turnEnded("c"));
   expect(await call(req, { ...a, action })).toMatchObject({ ok: false, code: "request_closed" });
@@ -250,7 +264,7 @@ it("does not extend a delegated tree on replay or a person turn", async () => {
     await call(send, { ...a, initiator: "person", deadline: undefined, action: turn }),
   ).toMatchObject({ ok: false });
   expect(await control({ kind: "stopTree", ...work(a) })).toEqual(work(a));
-  expect(await call({ ...start, mode: a.mode }, a)).toMatchObject({ ok: false });
+  expect(await call({ ...start, mode: a.mode }, a)).toEqual({ ok: true });
 });
 
 it("accepts only an exact owner denial over IM on a live delegated tree", async () => {
@@ -269,7 +283,7 @@ it("accepts only an exact owner denial over IM on a live delegated tree", async 
   };
   const owner = { ...a, initiator: "person", action };
   expect(await call(req)).toMatchObject({ ok: false });
-  await expect(call(req, { ...a, action })).rejects.toThrow();
+  expect(await call(req, { ...a, action })).toMatchObject({ ok: false });
   expect(await call(req, { ...owner, treeId: "different" })).toMatchObject({ ok: false });
   expect(await call(req, { ...owner, deadline: undefined })).toMatchObject({ ok: false });
   expect(await call(req, owner)).toEqual({ ok: true });
@@ -316,5 +330,60 @@ it("fences a launch waiting inside the driver before the first delivery", async 
     expect(driver.sent).toEqual([]);
   } finally {
     release();
+  }
+});
+
+it("keeps an exact refusal when the request exceeds the option limit", () => {
+  const refusal = { id: "no", decision: "deny" };
+  const options = uniqueOptions([
+    ...Array.from({ length: 10 }, (_, i) => ({ id: String(i), decision: "allow" })),
+    refusal,
+  ]);
+  expect(options).toHaveLength(8);
+  expect(options).toContain(refusal);
+});
+
+it("fences a free workspace launch rejected at a symlink and protects the socket", async () => {
+  expect(statSync(d.socketPath).mode & 0o777).toBe(0o600);
+  symlinkSync(process.cwd(), join(d.stateDir, ".capybara"));
+  const path = "~/.capybara/workspace/device";
+  const a = frame({ root: path, cwd: path });
+  expect(await call({ ...start, cwd: null }, a)).toMatchObject({ ok: false });
+  expect(await call(start, { ...a, root: start.cwd, cwd: start.cwd })).toMatchObject({ ok: false });
+  expect(registry.drivers).toHaveLength(0);
+});
+
+it("deduplicates a handled turn after renewal, and a handled launch after stop", async () => {
+  const a = frame({ initiator: "agent", deadline: deadline() });
+  const launch = { ...start, mode: a.mode };
+  expect(await call(launch, a)).toEqual({ ok: true });
+  expect(await call(send, { ...a, action: turn })).toEqual({ ok: true });
+  await control({ kind: "refreshDeadline", work: work(a), deadline: deadline(90000, 2) });
+  expect(await call(send, { ...a, action: turn })).toEqual({ ok: true });
+  await control({ kind: "stopTree", ...work(a) });
+  expect(await call(launch, a)).toEqual({ ok: true });
+  expect(registry.drivers[0]?.sent).toEqual(["hello", "next"]);
+  expect(
+    await call(
+      { ...send, messageId: "unseen" },
+      { ...a, action: { kind: "turn", messageId: "unseen" } },
+    ),
+  ).toMatchObject({ ok: false, code: "tree_gone" });
+});
+
+it("automatically retries an unconfirmed stop without a new control", async () => {
+  const a = frame();
+  expect(await call(start, a)).toEqual({ ok: true });
+  const spy = vi.spyOn(TreeStore.prototype, "confirm").mockRejectedValueOnce(Error("unavailable"));
+  try {
+    expect(await control({ kind: "stopTree", ...work(a) })).toMatchObject({ ok: false });
+    await d.events.next((b) => !!b.events?.some((e) => e.type === "tree_ended"));
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(await call(send, { ...a, action: turn })).toMatchObject({
+      ok: false,
+      code: "tree_gone",
+    });
+  } finally {
+    spy.mockRestore();
   }
 });

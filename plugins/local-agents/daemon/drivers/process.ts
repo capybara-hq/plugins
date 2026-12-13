@@ -1,9 +1,5 @@
-// How the daemon runs the agents' CLIs: found on the login PATH (never through a shell), kept in
-// the daemon's own process group (the device ends a host service by signalling that group, so an
-// agent and everything it started go with the daemon however it ends), and stopped one at a time
-// by signalling the agent's process tree. A process's descendants are recorded while it runs, so
-// what it started is ended too once it exited (its children are then no longer its children).
-// Every wait is bounded. Also the line and JSON-RPC plumbing the drivers share.
+// Session CLIs run in private process groups. Probes stay in the daemon group.
+// Track descendants too, including those that later leave the group.
 
 import {
   type ChildProcessWithoutNullStreams,
@@ -13,6 +9,7 @@ import {
 } from "node:child_process";
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
+import type { Writable } from "node:stream";
 
 export type Env = Record<string, string | undefined>;
 
@@ -49,6 +46,7 @@ let exitHookInstalled = false;
 
 /** One process in a `ps` listing: its parent and its start time (as `ps` prints it). */
 interface ProcessInfo {
+  pgid: number;
   ppid: number;
   start: string;
 }
@@ -61,16 +59,20 @@ type ProcessTable = Map<number, ProcessInfo>;
  * process from a later one that reuses its pid: a pid is only ever signalled while its start time
  * is the one recorded when it was seen as a descendant.
  */
-const PS_ARGS = ["-A", "-o", "pid=,ppid=,lstart="];
+const PS_ARGS = ["-A", "-o", "pid=,ppid=,pgid=,lstart="];
 /** A fixed locale and zone, so a start time prints the same in every listing. */
 const PS_ENV = { ...process.env, LC_ALL: "C", TZ: "UTC" };
 
 function parseTable(stdout: string): ProcessTable {
   const table: ProcessTable = new Map();
   for (const line of stdout.split("\n")) {
-    const m = /^\s*(\d+)\s+(\d+)\s+(\S.*\S)\s*$/.exec(line);
+    const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S.*\S)\s*$/.exec(line);
     if (m === null) continue;
-    table.set(Number(m[1]), { ppid: Number(m[2]), start: (m[3] as string).replace(/\s+/g, " ") });
+    table.set(Number(m[1]), {
+      ppid: Number(m[2]),
+      pgid: Number(m[3]),
+      start: (m[4] as string).replace(/\s+/g, " "),
+    });
   }
   return table;
 }
@@ -128,9 +130,12 @@ type Child = ChildProcessWithoutNullStreams;
 const observers = new WeakMap<Child, (pids: [number, string][]) => void>();
 export function recordProcess(child: Child, save: (pids: [number, string][]) => void) {
   if (child.pid === undefined) throw Error("Missing agent process.");
-  const tree = provenTree(processTableSync(), child.pid);
+  const table = processTableSync();
+  const tree = provenTree(table, child.pid);
+  if (table.get(child.pid)?.pgid !== child.pid) throw Error("Missing private agent group.");
   const start = tree.get(child.pid);
   if (!start) throw Error("Could not verify the agent process.");
+  groups.set(child, { pgid: child.pid, start });
   leaderStarts.set(child, start);
   const known = descendants.get(child);
   for (const [pid, birth] of tree) if (pid !== child.pid) known?.set(pid, birth);
@@ -244,6 +249,9 @@ function killRecordedSync(): void {
   }
   for (const child of descendants.keys())
     for (const p of recordedIn(table, child).keys()) pids.add(p);
+  for (const g of groups.values()) {
+    if (groupMembers(table, g).length) signal([-g.pgid], "SIGKILL");
+  }
   signal([...pids], "SIGKILL");
 }
 
@@ -261,30 +269,39 @@ export const pidAlive = (pid: number): boolean => {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
   }
 };
 
-/** Starts `file` with `args` (no shell) in the daemon's process group, with piped stdio. */
+export interface AgentGroup {
+  pgid: number;
+  start: string;
+}
+const groups = new Map<Child, AgentGroup>();
+// No part of the executable path or arguments is parsed as shell syntax.
+const GATE = 'IFS= read -r ready <&3 && [ "$ready" = go ] || exit 125; exec 3<&-; exec "$@"';
+
 export function spawnAgent(
   file: string,
   args: string[],
   opts: { cwd: string; env: Env },
-): ChildProcessWithoutNullStreams {
+  record?: (proc: Child) => void,
+): Child {
   if (!exitHookInstalled) {
     exitHookInstalled = true;
     // the daemon going away takes every agent process tree with it
     process.on("exit", () => killRecordedSync());
   }
-  const child = spawn(file, args, {
-    cwd: opts.cwd,
-    env: opts.env as NodeJS.ProcessEnv,
-    stdio: ["pipe", "pipe", "pipe"],
-    // never a group of its own: the device's group kill must reach every agent
-    detached: false,
-    shell: false,
-  });
+  if (record && !isAbsolute(file)) throw Error("Expected absolute CLI path.");
+  const options = { cwd: opts.cwd, env: opts.env as NodeJS.ProcessEnv };
+  const child: Child = record
+    ? spawn("/bin/sh", ["-c", GATE, "sh", file, ...args], {
+        ...options,
+        detached: true,
+        stdio: ["pipe", "pipe", "pipe", "pipe"],
+      })
+    : spawn(file, args, { ...options, detached: false, stdio: "pipe" });
   running.add(child);
   track(child);
   child.once("exit", () => {
@@ -299,6 +316,17 @@ export function spawnAgent(
   });
   // a closed pipe must not throw out of the daemon
   child.stdin.on("error", () => undefined);
+  if (record) {
+    const gate = child.stdio[3] as Writable;
+    gate.on("error", () => undefined);
+    try {
+      record(child);
+      gate.end("go\n");
+    } catch (e) {
+      gate.destroy();
+      throw e;
+    }
+  }
   return child;
 }
 
@@ -328,22 +356,50 @@ function survivors(table: ProcessTable, known: Proven): Proven {
   return left;
 }
 
-async function endPids(pids: Proven, graceMs: number): Promise<void> {
-  if (!pids.size) return;
+// A living leader with a different birth time proves reuse. Without the leader,
+// a surviving member must still belong to the saved session's process group.
+function groupMembers(table: ProcessTable, g: AgentGroup) {
+  const leader = table.get(g.pgid);
+  if (
+    g.pgid <= 1 ||
+    table.get(process.pid)?.pgid === g.pgid ||
+    (leader && (leader.start !== g.start || leader.pgid !== g.pgid))
+  )
+    return [];
+  return [...table].filter(([, p]) => p.pgid === g.pgid).map(([pid]) => pid);
+}
+
+async function endPids(pids: Proven, graceMs: number, group?: AgentGroup): Promise<void> {
+  if (!pids.size && !group) return;
   const until = performance.now() + graceMs;
   let signalled = false;
   for (;;) {
-    pids = survivors(await processTable(), pids);
+    const table = await processTable();
+    pids = survivors(table, pids);
+    const members = group ? groupMembers(table, group) : [];
+    for (const pid of members) for (const [p, start] of provenTree(table, pid)) pids.set(p, start);
     if (!pids.size) return;
     const force = performance.now() >= until;
-    if (!signalled || force) signal([...pids.keys()].reverse(), force ? "SIGKILL" : "SIGTERM");
+    if (!signalled || force) {
+      const targets = [...pids.keys()].reverse().filter((p) => !members.includes(p));
+      if (group && members.length) targets.push(-group.pgid);
+      let uncertain = false;
+      for (const pid of targets) {
+        try {
+          process.kill(pid, force ? "SIGKILL" : "SIGTERM");
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== "ESRCH") uncertain = true;
+        }
+      }
+      if (uncertain) throw Error("Cannot confirm agent process exit: signal refused.");
+    }
     signalled = true;
     if (performance.now() > until + 5000) throw Error("Agent processes have not exited.");
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
 }
-export async function reapRecorded(pids: [number, string][]) {
-  await endPids(new Map(pids), 500);
+export async function reapRecorded(pids: [number, string][], group?: AgentGroup) {
+  await endPids(new Map(pids), 500, group);
 }
 
 /** Ends what an exited process left running (its recorded descendants), then forgets it. */
@@ -354,7 +410,8 @@ async function sweep(child: ChildProcessWithoutNullStreams, graceMs = 500): Prom
   const left = recordedIn(table, child);
   descendants.delete(child);
   leaderStarts.delete(child);
-  await endPids(left, graceMs);
+  await endPids(left, graceMs, groups.get(child));
+  groups.delete(child);
 }
 
 /**
@@ -382,7 +439,8 @@ export async function killTree(
   const pids = new Map([...(live ? provenTree(table, pid) : []), ...recordedIn(table, child)]);
   descendants.delete(child);
   leaderStarts.delete(child);
-  await endPids(pids, graceMs);
+  await endPids(pids, graceMs, groups.get(child));
+  groups.delete(child);
 }
 
 /** Ends every agent process this daemon started, and what exited ones left behind. */

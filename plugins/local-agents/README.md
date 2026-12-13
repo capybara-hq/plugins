@@ -71,17 +71,21 @@ the web or the mobile app, while it runs on their Mac with their own login (loca
 - **Free mode** starts in `~/.capybara/workspace/<deviceId>`. Project directories must
   be canonical and within the selected root. The root chooses the starting directory and
   provides no sandbox.
-- **The daemon's socket** is reachable by the machine user's own processes (mode 0600). A program
-  the person runs, an agent's own commands included, could talk to it. That is within the spec's
-  trust model: everything on the person's machine runs as the person.
-- **Stopping kills the agent's process tree.** Every agent stays in the daemon's process group,
-  so the device's group kill ends them with the daemon. The daemon also records each agent's
-  descendants, so it can end what an exited agent or probe left behind. A process that leaves
-  the group on purpose (`setsid`, a daemonizing tool) escapes these kills. The device cannot
-  guarantee more (spec call 5).
+- **The daemon's socket** is created with owner-only permissions. Other processes of that
+  user may still be able to connect. Whether Codex or Antigravity can connect from safe modes
+  depends on the CLI's operating system sandbox policy. File permissions alone cannot isolate
+  processes running as the same user.
+- **Process lifetime.** Probes stay in the daemon's process group. Each session CLI has a
+  private group. A fixed shell script waits on a dedicated pipe until the daemon has recorded
+  its group and birth time, then executes the absolute CLI path with the original argument
+  vector. The daemon stops the whole group and recorded descendants on exit. After a hard
+  crash, reconciliation runs on restart. A process that creates its own session before it is
+  sampled may evade tracking. Unconfirmed stops are retried without acknowledging success.
+- **Placement.** Only the supervisor selects the placement. Each placement admits at most
+  4096 distinct tree IDs including unknown stops. Once sealed it accepts cleanup and controls
+  for existing work. Rotation waits for all previous trees to stop, then retires their records.
 - **The daemon reads no credentials.** It never reads `~/.claude`, `~/.codex` or Antigravity's
-  files. It runs the binaries found on the login `PATH` (absolute entries only), never through a
-  shell, and hides Capybara's own `CAPYBARA_*` variables from the agents. The usage report may
+  files. It runs the binaries found on the login `PATH` (absolute entries only) and hides Capybara's own `CAPYBARA_*` variables from the agents. The usage report may
   include the login email the agent itself reports. It is shown only on the person's own page.
 
 ## What the daemon keeps on the device

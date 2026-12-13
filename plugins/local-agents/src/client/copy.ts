@@ -45,8 +45,8 @@ export const COPY = {
   mode: { zh: "权限模式", en: "Permission mode" },
   agentDefault: { zh: "智能体自带的默认值", en: "The agent's own default" },
   modeRestart: {
-    zh: "切换模式会停止当前本地智能体会话，并以新模式重新启动。",
-    en: "Switching modes stops this local agent session and starts it again in the new mode.",
+    zh: "默认值只影响新会话。已有会话切换模式时，会停止本地智能体会话并以新模式重新启动。",
+    en: "Defaults apply only to new sessions. Switching modes in an existing session stops the local agent and restarts it in the new mode.",
   },
   noPrompts: { zh: "不询问任何权限", en: "asks no permissions" },
   save: { zh: "保存", en: "Save" },

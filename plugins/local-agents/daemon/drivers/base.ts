@@ -121,10 +121,11 @@ export abstract class BaseDriver implements Driver {
   protected processExited(epoch: number, why: string): void {
     if (epoch !== this.epoch) return;
     this.proc = undefined;
-    this.opts?.launch?.exited();
+    const failed = this.busy;
     this.onProcessGone();
     this.queue.length = 0;
     this.endTurn("failed", `${AGENT_LABELS[this.kind]} stopped: ${lastLine(why)}`, epoch);
+    this.opts?.launch?.exited(failed ? "failed" : "exited");
   }
 
   async start(opts: DriverStartOptions): Promise<void> {
@@ -163,8 +164,9 @@ export abstract class BaseDriver implements Driver {
     this.queue.unshift({ text, check });
     const epoch = this.epoch;
     await this.cancelTurn().catch(() => undefined);
-    if (await this.waitIdle(this.ms(INTERRUPT_WAIT_MS))) return;
-    if (epoch !== this.epoch || !this.busy) return;
+    const idle = await this.waitIdle(this.ms(INTERRUPT_WAIT_MS));
+    if (epoch !== this.epoch) throw Error("The agent process stopped during interruption.");
+    if (idle || !this.busy) return;
     // An interrupted process cannot transfer its admission to another process.
     this.queue.length = 0;
     const proc = this.proc;
@@ -174,9 +176,10 @@ export abstract class BaseDriver implements Driver {
     try {
       if (proc !== undefined) await killTree(proc);
     } finally {
-      this.opts?.launch?.exited();
-      this.endTurn("ended");
+      this.endTurn("failed", "The local agent did not respond to interruption.");
+      this.opts?.launch?.exited("interrupted");
     }
+    throw Error("The agent process stopped. Please resend the message.");
   }
 
   async stop(): Promise<void> {

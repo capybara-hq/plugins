@@ -10,7 +10,6 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DELTA_INTERVAL_MS } from "../../daemon/events.js";
 import { FakeRegistry } from "../../daemon/fake-driver.js";
 import type { AgentReply } from "../../daemon/protocol.js";
-import { REQUEST_CLOSED_MESSAGE } from "../../daemon/sessions.js";
 import {
   admittedRequest,
   type Body,
@@ -329,7 +328,7 @@ describe("daemon: live text, stale answers and lost replies", () => {
         requestId,
         optionId: "allow",
       }),
-    ).toEqual({ ok: false, error: REQUEST_CLOSED_MESSAGE, code: "request_closed" });
+    ).toMatchObject({ ok: false, code: "tree_gone" });
     // a later message still goes through, and the stale answer wrote no state
     expect(await send("c-stale", "after", "c-stale-m2")).toEqual({ ok: true });
     await d.events.next(

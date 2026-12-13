@@ -219,6 +219,7 @@ export default defineExtension({
             spec: { name: spec.name, entry: spec.entry, args: spec.args, files },
             filesDigest: deviceServiceFilesDigest(spec.files),
             ...(spec.host === true && { host: true }),
+            ...(opts.placement && { placement: opts.placement }),
           },
           signal,
         )) as DeviceServiceStatus;

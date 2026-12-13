@@ -97,6 +97,7 @@ export async function startTestDaemon(
   const daemon = await startDaemon({
     socketPath,
     stateDir,
+    placementId: "placement",
     eventSocketPath: events.socketPath,
     log: () => undefined,
     home: stateDir,

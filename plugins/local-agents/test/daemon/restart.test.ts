@@ -3,11 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { FakeRegistry } from "../../daemon/fake-driver.js";
-import {
-  REQUEST_CLOSED_MESSAGE,
-  RESTART_INTERRUPTED_MESSAGE,
-  RESUME_FAILED_MESSAGE,
-} from "../../daemon/sessions.js";
+import { RESTART_INTERRUPTED_MESSAGE, RESUME_FAILED_MESSAGE } from "../../daemon/sessions.js";
 import {
   admittedRequest,
   removeDir,
@@ -60,7 +56,7 @@ describe("restart", () => {
         requestId,
         optionId: "allow",
       }),
-    ).toMatchObject({ ok: false, code: "request_closed" });
+    ).toMatchObject({ ok: false, code: "tree_gone" });
     expect(d.events.bodies.filter((b) => b.state !== undefined)).toHaveLength(states);
     await d.stop();
     // a second restart closes nothing again
@@ -158,7 +154,7 @@ describe("restart", () => {
         requestId: "r2-t1-r",
         optionId: "allow",
       }),
-    ).toEqual({ ok: false, error: REQUEST_CLOSED_MESSAGE, code: "request_closed" });
+    ).toMatchObject({ ok: false, code: "tree_gone" });
     expect(after.drivers).toHaveLength(0);
     expect(d.events.bodies.filter((b) => b.state !== undefined)).toHaveLength(states);
     // the daemon still writes its outbox: it stops before its state directory goes

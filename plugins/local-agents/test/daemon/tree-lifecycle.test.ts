@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ServiceAdmission } from "@capybara-hq/plugin-sdk";
 import { afterEach, expect, it } from "vitest";
@@ -10,7 +10,7 @@ import { TreeStore } from "../../daemon/trees.js";
 import { alive, type FakeMachine, fakeMachine, until } from "./drivers/helpers.js";
 import { rawRequest, removeDir, startTestDaemon, type TestDaemon } from "./helpers.js";
 
-const work = { service: "local-agents.agents", placementId: "p", treeId: "t" } as const;
+const work = { service: "local-agents.agents", placementId: "placement", treeId: "t" } as const;
 const stop = { kind: "stopTree", ...work };
 const deadline = (revision: number) => ({
   revision,
@@ -44,12 +44,15 @@ afterEach(async () => {
   fixture = undefined;
 });
 
-async function launch() {
+async function launch(ignoreInterrupt = false) {
   const m = fakeMachine(["claude"]);
   fixture = m;
   const file = join(m.dir, "child.pid");
   m.env.FAKE_CHILD_PID_FILE = file;
-  const d = await startTestDaemon({ registry: new RealRegistry({ env: m.env, home: m.dir }) });
+  if (ignoreInterrupt) m.env.FAKE_IGNORE_INTERRUPT = "1";
+  const d = await startTestDaemon({
+    registry: new RealRegistry({ env: m.env, home: m.dir, timeoutScale: 0.05 }),
+  });
   daemon = d;
   const a = admission(m.dir);
   const start = {
@@ -113,6 +116,15 @@ it("does not lazily start a queued turn when the process exits", async () => {
   expect(await processRecordForTests.startOf(leader)).toBe(record().processes[0]?.[1]);
   process.kill(leader, "SIGKILL");
   await until(() => record().stopped && record().processes.length === 0);
+  await d.events.next((b) => !!b.events?.some((e) => e.type === "tree_ended"));
+  const events = d.events.bodies.flatMap((b) => b.events ?? []);
+  expect(events.filter((e) => e.type === "external_turn").map((e) => e.payload.state)).toEqual([
+    "failed",
+    "failed",
+  ]);
+  expect(events.filter((e) => e.type === "tree_ended")).toEqual([
+    { type: "tree_ended", payload: { ...work, reason: "failed" } },
+  ]);
   expect(alive(child)).toBe(false);
   expect(await rawRequest(d.socketPath, queue, turn)).toMatchObject({ ok: false });
   expect(m.starts()).toHaveLength(1);
@@ -122,7 +134,7 @@ it("reconciles a reparented descendant before listening after a daemon restart",
   const m = fakeMachine([]);
   fixture = m;
   const stateDir = join(m.dir, "state");
-  const trees = new TreeStore(stateDir);
+  const trees = new TreeStore(stateDir, work.placementId);
   const a = admission(m.dir);
   trees.claim(a);
   const parent = spawn(
@@ -154,3 +166,101 @@ it("reconciles a reparented descendant before listening after a daemon restart",
     await reapRecorded([[child, start]]);
   }
 });
+
+it("rejects the interrupt on timeout and fails every outstanding turn once", async () => {
+  const { d, turn, queue, leader, child } = await launch(true);
+  const a = { ...turn, action: { kind: "turn", messageId: "interrupt" } };
+  const response = await rawRequest(
+    d.socketPath,
+    { ...queue, messageId: "interrupt", interrupt: true },
+    a,
+  );
+  expect(response).toMatchObject({ ok: false, reported: true });
+  expect(response).not.toHaveProperty("code");
+  await d.events.next((b) => !!b.events?.some((e) => e.type === "tree_ended"));
+  expect(alive(leader) || alive(child)).toBe(false);
+  const events = d.events.bodies.flatMap((b) => b.events ?? []);
+  expect(events.filter((e) => e.type === "external_turn").map((e) => e.payload.state)).toEqual([
+    "failed",
+    "failed",
+    "failed",
+  ]);
+  expect(events.filter((e) => e.type === "tree_ended")).toEqual([
+    { type: "tree_ended", payload: { ...work, reason: "interrupted" } },
+  ]);
+});
+
+it("delivers an admitted queued turn across a covering refresh and emits no terminal event on idle", async () => {
+  const { d, leader, turn, queue } = await launch();
+  const renewed = deadline(2);
+  await rawRequest(d.socketPath, undefined, { kind: "refreshDeadline", work, deadline: renewed });
+  const a = { ...turn, deadline: renewed, action: { kind: "turn", messageId: "interrupt" } };
+  expect(
+    await rawRequest(
+      d.socketPath,
+      { ...queue, messageId: "interrupt", text: "interrupt", interrupt: true },
+      a,
+    ),
+  ).toEqual({ ok: true });
+  await d.events.next((b) => b.state === "idle");
+  const events = d.events.bodies.flatMap((b) => b.events ?? []);
+  expect(events.some((e) => e.payload.text === "echo: queued")).toBe(true);
+  expect(events.some((e) => e.type === "tree_ended")).toBe(false);
+  expect(alive(leader)).toBe(true);
+  await rawRequest(d.socketPath, undefined, stop);
+  await rawRequest(d.socketPath, undefined, stop);
+  await d.events.next((b) => !!b.events?.some((e) => e.type === "tree_ended"));
+  expect(
+    d.events.bodies.flatMap((b) => b.events ?? []).filter((e) => e.type === "tree_ended"),
+  ).toHaveLength(1);
+});
+
+it.each([
+  ["agy", "default"],
+  ["codex", "read-only"],
+  ["claude", "manual"],
+] as const)(
+  "records a private %s group before CLI execution and reports a failed resume",
+  async (agent, mode) => {
+    const m = fakeMachine([agent]);
+    fixture = m;
+    const d = await startTestDaemon({ registry: new RealRegistry({ env: m.env, home: m.dir }) });
+    daemon = d;
+    const a = { ...admission(m.dir), agent, mode };
+    const start = {
+      op: "start",
+      kind: agent,
+      mode,
+      cwd: m.dir,
+      conversationId: "c",
+      messageId: "first",
+      text: "hello",
+    };
+    expect(await rawRequest(d.socketPath, start, a)).toEqual({ ok: true });
+    await d.events.next((b) => b.state === "idle");
+    const dir = join(d.stateDir, "trees");
+    const journal = JSON.parse(readFileSync(join(dir, readdirSync(dir)[0] as string), "utf8"));
+    expect(journal.group).toEqual({
+      pgid: journal.processes[0][0],
+      start: journal.processes[0][1],
+    });
+    expect(journal.launching).toBe(false);
+    expect(m.starts()).toHaveLength(1);
+    expect(await rawRequest(d.socketPath, undefined, stop)).toEqual(work);
+    writeFileSync(join(m.dir, "sessions.json"), "[]");
+    const resume = { ...a, treeId: "new", action: { kind: "launch", messageId: "second" } };
+    await rawRequest(
+      d.socketPath,
+      { op: "send", conversationId: "c", messageId: "second", text: "resume", interrupt: false },
+      resume,
+    );
+    await d.events.next(
+      (b) => !!b.events?.some((e) => e.type === "external_turn" && e.payload.state === "failed"),
+    );
+    const turns = d.events.bodies
+      .flatMap((b) => b.events ?? [])
+      .filter((e) => e.type === "external_turn");
+    expect(turns.map((e) => e.payload.state)).toEqual(["ended", "failed"]);
+    if (agent === "claude") expect(turns[1]?.payload.error).toContain("No conversation found");
+  },
+);

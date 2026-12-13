@@ -394,6 +394,54 @@ describe("bounded calls, one writer of state, owed deletions", () => {
     ...over,
   });
 
+  const sendArgs = () => ({
+    ...call(),
+    conversationId: "conv-1",
+    deviceId: MAC,
+    text: "hello",
+    messageId: "m2",
+    interrupt: false,
+  });
+  it.each(["start", "send", "answer"] as const)(
+    "propagates typed rotation before %s without replay or failure events",
+    async (op) => {
+      if (op === "start") add("claude");
+      else await started();
+      const error = new DeviceAccessError("host_service_restarting", "replacing");
+      c.failEnsure(error);
+      const invoke = () =>
+        op === "start"
+          ? target().start({ ...sendArgs(), targetKey: "claude", project: null })
+          : op === "send"
+            ? target().send(sendArgs())
+            : target().answer(answerArgs());
+      await expect(invoke()).rejects.toBe(error);
+      expect(c.requests).toHaveLength(0);
+      c.failEnsure(undefined);
+      c.answer(() => {
+        throw error;
+      });
+      await expect(invoke()).rejects.toBe(error);
+      expect(c.requests).toHaveLength(1);
+      const uncertain = new Error("host_service_restarting");
+      c.answer(() => {
+        throw uncertain;
+      });
+      await expect(invoke()).rejects.toBe(uncertain);
+      expect(c.requests).toHaveLength(2);
+      expect(c.mirrored).toEqual([]);
+    },
+  );
+
+  it("forwards only the typed tree_gone result for send and answer", async () => {
+    await started();
+    c.answer(() => ({ ok: false, code: "tree_gone", error: "stopped" }));
+    expect(await target().send(sendArgs())).toEqual({ code: "tree_gone" });
+    expect(await target().answer(answerArgs())).toEqual({ code: "tree_gone" });
+    expect(c.requests).toHaveLength(2);
+    expect(c.mirrored).toEqual([]);
+  });
+
   it("targets() answers from the cache while the service is still starting, then asks again", async () => {
     add("claude");
     let started: () => void = () => undefined;

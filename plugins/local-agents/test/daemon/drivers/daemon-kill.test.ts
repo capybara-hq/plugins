@@ -10,7 +10,7 @@ import {
   runCommand,
   spawnAgent,
 } from "../../../daemon/drivers/process.js";
-import { admittedRequest } from "../helpers.js";
+import { admittedRequest, startTestDaemon } from "../helpers.js";
 import { alive, type FakeMachine, fakeMachine, until } from "./helpers.js";
 
 let machine: FakeMachine | undefined;
@@ -30,7 +30,7 @@ afterEach(() => {
 });
 
 describe("the daemon as the device runs it", () => {
-  it("a SIGKILL of the daemon's process group ends every agent it started", async () => {
+  it("recovers detached agent groups after the service group is killed", async () => {
     outDir = mkdtempSync(join(tmpdir(), "cla-svc-"));
     await buildDaemon(join(outDir, "service"));
     machine = fakeMachine(["claude"]);
@@ -43,6 +43,7 @@ describe("the daemon as the device runs it", () => {
       env: {
         ...machine.env,
         FAKE_CHILD_PID_FILE: pidFile,
+        CAPYBARA_SERVICE_PLACEMENT: "placement",
         CAPYBARA_SERVICE_SOCKET: socketPath,
         CAPYBARA_SERVICE_STATE: join(outDir, "state"),
       },
@@ -64,7 +65,13 @@ describe("the daemon as the device runs it", () => {
 
     // the device's last step: SIGKILL to the group (no handler of the daemon runs)
     process.kill(-(daemon.pid as number), "SIGKILL");
-    await until(() => !alive(child));
+    await until(() => daemon?.signalCode === "SIGKILL");
+    const replacement = await startTestDaemon({ stateDir: join(outDir, "state") });
+    try {
+      expect(alive(child)).toBe(false);
+    } finally {
+      await replacement.stop();
+    }
   });
 });
 

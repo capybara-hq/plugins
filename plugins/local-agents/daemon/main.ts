@@ -29,11 +29,13 @@ import {
   MAX_CONVERSATION_ID,
   SessionManager,
   SessionStore,
+  TreeGone,
 } from "./sessions.js";
 
 export interface DaemonOptions {
   /** The unix socket to listen on (`CAPYBARA_SERVICE_SOCKET`). */
   socketPath: string;
+  placementId?: string | undefined;
   /** The service state directory (`CAPYBARA_SERVICE_STATE`): the sessions live here. */
   stateDir: string;
   /** The device's event socket (`CAPYBARA_SERVICE_EVENT_SOCKET`); events are dropped without it. */
@@ -58,6 +60,7 @@ const DEC = new TextDecoder();
 const fail = (e: unknown): AgentReply => ({
   ok: false,
   error: e instanceof Error ? e.message : String(e),
+  ...(e instanceof TreeGone && { code: "tree_gone" as const }),
   ...(isReported(e) && { reported: true as const }),
   ...(isRequestClosed(e) && { code: "request_closed" as const }),
 });
@@ -157,15 +160,17 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     log,
   });
   const sessions = new SessionManager({
+    placementId: opts.placementId,
     store: new SessionStore(opts.stateDir),
     emitter,
     registry,
     ...(opts.home !== undefined && { home: opts.home }),
     log,
   });
-  // queued events of an earlier process go out in the background: the daemon listens either way
-  await emitter.init();
+  // Reconcile pending terminal notices before delivery can compact their journal evidence.
+  await emitter.init(true);
   await sessions.recover();
+  emitter.resumeDelivery();
 
   /** Background probes in flight, by what they measure: a second ask joins the running one. */
   const probes = new Map<string, Promise<void>>();
@@ -246,6 +251,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
           }
           const first = parseServiceRequestEnvelope(raw);
           if (!first) {
+            handled = true;
+            write(sock, fail("Invalid service envelope."));
             sock.end();
             return;
           }
@@ -289,10 +296,15 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   const server: Server = createServer(onConnection);
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(opts.socketPath, () => {
-      server.off("error", reject);
-      resolve();
-    });
+    const mask = process.umask(0o177);
+    try {
+      server.listen(opts.socketPath, () => {
+        server.off("error", reject);
+        resolve();
+      });
+    } finally {
+      process.umask(mask);
+    }
   });
   chmodSync(opts.socketPath, 0o600);
 

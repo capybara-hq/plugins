@@ -18,7 +18,7 @@ import type {
 } from "@capybara-hq/plugin-sdk";
 import { localAgentModePolicy } from "@capybara-hq/plugin-sdk";
 import type { AgentDetection, AgentKind, UsageReport } from "../daemon/protocol.js";
-import { daemonRequest, refusalOf, within } from "./device-link.js";
+import { daemonRequest, isRestarting, refusalOf, restarting, within } from "./device-link.js";
 import { DETECT_FRESH_MS, parseDetections, parseUsageReport, usageHint } from "./mirror.js";
 import {
   ACTION_ADD,
@@ -31,6 +31,7 @@ import {
   PAGE,
   QUERY_DEVICES,
   QUERY_USAGE,
+  RESTARTING,
   type Step,
   type Text,
   type UsageResult,
@@ -197,6 +198,7 @@ const STARTING: Text = text(
   "正在启动，请在这台电脑上确认。",
   "Starting; confirm on this computer.",
 );
+const ROTATING: UiActionResult = { toast: RESTARTING, invalidate: [QUERY_DEVICES, QUERY_USAGE] };
 const DONE: UiActionResult = { invalidate: [QUERY_DEVICES, QUERY_USAGE] };
 
 const record = (x: unknown): x is Record<string, unknown> =>
@@ -241,11 +243,13 @@ export function createPage(deps: PageDeps) {
       store.usage(owner, ids),
     ]);
     const starting = await store.claimedWithin(owner, ids, STARTING_CLAIM, STARTING_GUARD_MS);
-    let asked = starting.length > 0;
+    const rotating = new Set(devices.filter(restarting).map((d) => d.deviceId));
+    let asked = starting.length > 0 || rotating.size > 0;
     const blockedBy = new Map<string, Blocked | null>();
     await Promise.all(
       devices.map(async (d) => {
         // a start waits for the owner's dialog: another ensure now could ask the owner again
+        if (rotating.has(d.deviceId)) return;
         if (starting.includes(d.deviceId)) {
           blockedBy.set(
             d.deviceId,
@@ -261,11 +265,12 @@ export function createPage(deps: PageDeps) {
           kinds,
           usage,
         );
+        if (r.restarting) rotating.add(d.deviceId);
         blockedBy.set(d.deviceId, r.blocked);
         asked ||= r.asked;
       }),
     );
-    return { owner, devices, added, states: states0, usage, blockedBy, asked, starting };
+    return { owner, devices, added, states: states0, usage, blockedBy, asked, starting, rotating };
   }
 
   function agentView(
@@ -302,7 +307,7 @@ export function createPage(deps: PageDeps) {
   }
 
   async function devicesQuery(a: UiOrgQueryArgs): Promise<DevicesResult> {
-    const { devices, added, states, blockedBy, asked, starting } = await load(a);
+    const { devices, added, states, blockedBy, asked, starting, rotating } = await load(a);
     const out: DeviceView[] = devices.map((d) => {
       const state = states.find((s) => s.deviceId === d.deviceId);
       const blocked = blockedBy.get(d.deviceId) ?? null;
@@ -323,6 +328,14 @@ export function createPage(deps: PageDeps) {
           ),
         ),
       };
+      if (rotating.has(d.deviceId)) {
+        view.restarting = true;
+        for (const agent of view.agents) {
+          delete agent.step;
+          if (agent.status !== "not_added") agent.status = "unknown";
+        }
+        return view;
+      }
       if (starting.includes(d.deviceId)) view.starting = true;
       if (d.online && blocked !== null) view.step = stepOfBlocked(blocked);
       else if (d.online && d.hostServices !== true) view.step = STEP_DISABLED;
@@ -444,6 +457,7 @@ export function createPage(deps: PageDeps) {
     const device = await deviceOf(a, deviceId);
     if (device === undefined) return refuse(NOT_YOUR_DEVICE);
     if ((await store.addedAgent(owner, deviceId, kind)) !== undefined) return DONE;
+    if (restarting(device)) return ROTATING;
     if (!device.online) return refuse(OFFLINE);
     // the owner refused host services: kept as pending until they enable them on the machine
     if (device.hostServices !== true) {
@@ -472,6 +486,7 @@ export function createPage(deps: PageDeps) {
       );
     }
     if ("error" in started) {
+      if (isRestarting(started.error)) return ROTATING;
       log.warn("local-agents: the device's service did not start for an add", {
         orgId: a.orgId,
         deviceId,
@@ -483,6 +498,7 @@ export function createPage(deps: PageDeps) {
     try {
       detected = await detectNow(a, deviceId);
     } catch (e) {
+      if (isRestarting(e)) return ROTATING;
       log.warn("local-agents: detect failed for an add", {
         orgId: a.orgId,
         deviceId,
@@ -581,7 +597,8 @@ export function createPage(deps: PageDeps) {
     const targets =
       typeof deviceId === "string" ? devices.filter((d) => d.deviceId === deviceId) : devices;
     if (typeof deviceId === "string" && targets.length === 0) return refuse(NOT_YOUR_DEVICE);
-    const online = targets.filter((d) => d.online);
+    const online = targets.filter((d) => d.online && !restarting(d));
+    if (!online.length && targets.some(restarting)) return ROTATING;
     if (typeof deviceId === "string" && online.length === 0)
       return refuse(
         text(
@@ -590,6 +607,11 @@ export function createPage(deps: PageDeps) {
         ),
       );
     const results = await Promise.allSettled(online.map((d) => refreshDevice(a, d)));
+    if (
+      targets.some(restarting) ||
+      results.some((r) => r.status === "rejected" && isRestarting(r.reason))
+    )
+      return ROTATING;
     const starting = results.some((r) => r.status === "fulfilled" && r.value === "starting");
     for (const r of results)
       if (r.status === "rejected")

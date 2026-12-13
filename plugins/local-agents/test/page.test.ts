@@ -621,6 +621,7 @@ describe("usage", () => {
       name: "Box",
       online: false,
       hostServices: null,
+      restartingHostServices: [],
     });
     daemon([detection("codex")], { codex: report });
     await act("refreshUsage");
@@ -683,3 +684,38 @@ describe("scope", () => {
     expect(await store.addedAgents(OWNER)).toHaveLength(1);
   });
 });
+
+it("gives rotation priority over consent and online state, then clears it from the next device view", async () => {
+  const d = c.devices[0];
+  if (!d) throw Error("Missing fixture device");
+  d.hostServices = false;
+  d.online = false;
+  d.restartingHostServices = ["agents"];
+  const result = await devices();
+  expect(result.refreshing).toBe(true);
+  expect(result.devices[0]?.restarting).toBe(true);
+  expect(result.devices[0]?.step).toBeUndefined();
+  expect(c.ensured).toHaveLength(0);
+  d.online = true;
+  d.restartingHostServices = [];
+  expect((await devices()).devices[0]?.step).toBeDefined();
+});
+
+it.each(["ensure", "request"])(
+  "refreshes status when rotation races %s without replay",
+  async (phase) => {
+    const e = new DeviceAccessError("host_service_restarting", "busy");
+    if (phase === "ensure") c.failEnsure(e);
+    else
+      c.answer(() => {
+        throw e;
+      });
+    const result = await act("add", { deviceId: MAC, kind: "claude" });
+    expect(result).toEqual({
+      toast: { zh: "正在重启本地智能体服务…", en: "Restarting the local agent service…" },
+      invalidate: ["devices", "usage"],
+    });
+    expect(c.ensured).toHaveLength(1);
+    expect(c.requests).toHaveLength(phase === "ensure" ? 0 : 1);
+  },
+);

@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import {
-  deviceServiceFilesDigest,
   parseRefresh,
   parseServiceAdmission,
+  parseServicePlacement,
   parseTreeStop,
   type ServiceAdmission,
 } from "@capybara-hq/plugin-sdk";
@@ -34,17 +34,13 @@ import { sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildUi } from "../build-ui.js";
 import { FakeRegistry } from "../daemon/fake-driver.js";
-import { serviceSpecLoader } from "../src/service.js";
 import { rawRequest, removeDir, startTestDaemon, type TestDaemon } from "./daemon/helpers.js";
 import { fakeDeviceHello } from "./fixtures/fake-dial-in/hello.js";
 
 /**
  * local-agents in one in-process kernel (api, worker and gateway roles), with a test device
- * provider over the dial-in channel (`fixtures/fake-dial-in`) whose fake machine answers the
- * device service ops like `capybara-device` (`fakeHostServiceHandler`) and stands in for the
- * daemon on `service.request`: the person's first message to Claude Code reaches the daemon as a
- * `start`, and what the daemon emits comes back as device events mirrored into the conversation.
- * The real daemon and CLIs are the end-to-end smoke's.
+ * provider over the dial-in channel. The fake supervisor starts the real daemon with a scripted
+ * CLI registry. The kernel supplies placement on ensure and admissions on service requests.
  */
 
 const PLUGIN_DIR = fileURLToPath(new URL("../", import.meta.url));
@@ -119,11 +115,6 @@ interface FakeDaemon {
   ops: Record<string, unknown>[];
 }
 
-/**
- * Connects a fake machine for the device: host service ops as `capybara-device` answers them,
- * and on `service.request` to the agents service a stand-in daemon whose `start` answers ok and
- * then emits the agent's reply as device events (`service.event` frames, numbered per service).
- */
 async function connectMachine(credential: string, deviceId: string) {
   const daemon: FakeDaemon = { ops: [] };
   const machine = await FakeDialInMachine.connect({
@@ -134,24 +125,35 @@ async function connectMachine(credential: string, deviceId: string) {
   });
   machines.push(machine);
   let seq = 0;
-  const service = await startTestDaemon({
-    registry: new FakeRegistry(),
-    onEvent: (body) => {
-      machine.send({ op: "service.event", name: SERVICE_ID, seq: ++seq, body: b64json(body) });
-    },
-  });
-  services.push(service);
+  let service: TestDaemon | undefined;
+  let installed: string | undefined;
   const host = fakeHostServiceHandler(deviceId, "local-agents", () => ({}));
-  // The service is already running on this revision. Only the machine can attest to the running files.
-  const spec = await serviceSpecLoader()();
-  await host({
-    op: "service.ensure",
-    host: true,
-    spec: { name: SERVICE_ID },
-    filesDigest: deviceServiceFilesDigest(spec.files),
-  });
   machine.onRequest(async (body) => {
     const b = body as Record<string, unknown>;
+    if (b.op === "service.ensure" && b.host === true && !b.ifRunning) {
+      const placement = parseServicePlacement(b.placement, { host: true });
+      if (!placement) throw Error("Missing supervisor placement.");
+      const response = await host(body);
+      if (!service && (response as { ok?: boolean }).ok) {
+        installed = placement.placementId;
+        service = await startTestDaemon({
+          placementId: installed,
+          registry: new FakeRegistry(),
+          onEvent: (body) =>
+            machine.send({
+              op: "service.event",
+              name: SERVICE_ID,
+              seq: ++seq,
+              body: b64json(body),
+            }),
+        });
+        services.push(service);
+      }
+      if (service && placement.placementId !== installed)
+        throw Error("Unexpected replacement in kernel fixture.");
+      return response;
+    }
+    if (!service) return host(body);
     if (b.op === "stopTree" || b.op === "refreshDeadline") {
       const control =
         b.op === "stopTree"

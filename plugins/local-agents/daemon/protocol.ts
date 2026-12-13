@@ -93,13 +93,13 @@ export type AgentReply =
    * `reported`: the daemon already emitted the failure as an `external_turn` `failed` of the
    * conversation, so the caller must not report it a second time. `code` names a refusal the
    * caller handles on its own: `request_closed`, an answer to a request no agent waits for any
-   * more (its turn was stopped, interrupted or ended, or the service restarted); nothing changed.
+   * more, or `tree_gone` when the tree is absent before acceptance.
    */
   | {
       ok: false;
       error: string;
       reported?: true;
-      code?: "request_closed";
+      code?: "request_closed" | "tree_gone";
     };
 
 /** What a background `detect` or `usage` emits once it is done (no conversation of its own). */
@@ -136,7 +136,7 @@ export interface DriverSessionOptions {
   launch?: {
     claim(): void;
     record(child: import("node:child_process").ChildProcessWithoutNullStreams): void;
-    exited(): void;
+    exited(reason: "failed" | "interrupted" | "exited"): void;
   };
   checkTurn?: () => void;
   conversationId: string;

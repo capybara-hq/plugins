@@ -328,8 +328,7 @@ async function openAppServer(
   timeoutMs: number,
   onSpawn?: (proc: ChildProcessWithoutNullStreams) => void,
 ): Promise<{ proc: ChildProcessWithoutNullStreams; peer: JsonRpcPeer }> {
-  const proc = spawnAgent(file, ["app-server"], opts);
-  onSpawn?.(proc);
+  const proc = spawnAgent(file, ["app-server"], opts, onSpawn);
   try {
     await spawned(proc);
   } catch (e) {

@@ -24,6 +24,7 @@ import {
   type DeviceView,
   QUERY_DEVICES,
   QUERY_USAGE,
+  RESTARTING,
   type Step,
   type UsageResult,
   type UsageView,
@@ -242,7 +243,7 @@ function AgentRow({ device, agent, usage, measuring, run }: RowProps) {
       marks={<Badge tone={status.tone}>{t(status.label)}</Badge>}
       {...(detail !== undefined && { meta: detail })}
       actions={
-        device.online && !added ? (
+        device.online && !device.restarting && !added ? (
           <Button variant="default" loading={busy === ACTION_ADD} onClick={() => go(ACTION_ADD)}>
             {t(COPY.add)}
           </Button>
@@ -265,7 +266,9 @@ function AgentRow({ device, agent, usage, measuring, run }: RowProps) {
       }
     >
       <Stack gap={8}>
-        {agent.step !== undefined && device.step === undefined && <StepBlock step={agent.step} />}
+        {!device.restarting && agent.step !== undefined && device.step === undefined && (
+          <StepBlock step={agent.step} />
+        )}
         {error !== null && (
           <Text variant="small" tone="fail">
             {error}
@@ -310,7 +313,7 @@ function DeviceSection({
             {t(device.online ? COPY.online : COPY.offline)}
           </Badge>
         </Stack>
-        {device.online && (
+        {device.online && !device.restarting && (
           <Button
             variant="default"
             loading={refreshing}
@@ -329,12 +332,17 @@ function DeviceSection({
           {t(COPY.offlineMessage)}
         </Text>
       )}
-      {device.starting === true && (
+      {device.restarting && (
+        <Text variant="small" tone="muted">
+          {t(RESTARTING)}
+        </Text>
+      )}
+      {!device.restarting && device.starting === true && (
         <Text variant="small" tone="muted">
           {t(COPY.starting)}
         </Text>
       )}
-      {device.step !== undefined && <StepBlock step={device.step} />}
+      {!device.restarting && device.step !== undefined && <StepBlock step={device.step} />}
       {device.agents.length > 0 && (
         <ItemList label={`${device.name} · ${t(COPY.agentsLabel)}`}>
           {device.agents.map((agent) => (

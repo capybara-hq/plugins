@@ -194,8 +194,9 @@ export class ClaudeDriver extends BaseDriver {
     const resume = this.sessionId !== undefined;
     const sessionId = this.sessionId ?? randomUUID();
     const args = claudeArgs(opts, sessionId, resume);
-    const proc = spawnAgent(file, args, { cwd: opts.cwd, env: this.ctx.env });
-    this.recordLaunch(proc);
+    const proc = spawnAgent(file, args, { cwd: opts.cwd, env: this.ctx.env }, (child) =>
+      this.recordLaunch(child),
+    );
     const epoch = this.epoch;
     this.nonce = newNonce();
     const stderr = tail(proc.stderr);

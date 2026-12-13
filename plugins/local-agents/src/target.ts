@@ -23,6 +23,7 @@ import type {
   ConversationTarget,
   ConversationTargetCall,
   ConversationTargetInfo,
+  ConversationTargetResult,
   DeviceAccessCtx,
   DeviceServiceSpec,
   LocalizedName,
@@ -31,13 +32,15 @@ import type {
   TargetDeviceOptions,
   TargetOption,
 } from "@capybara-hq/plugin-sdk";
-import { localAgentModePolicy } from "@capybara-hq/plugin-sdk";
+import { localAgentModePolicy, parseConversationTargetResult } from "@capybara-hq/plugin-sdk";
 import type { AgentDetection, AgentKind, AgentReply, AgentRequest } from "../daemon/protocol.js";
 import {
   bounded,
   CALL_BUDGET_MS,
   daemonRequest,
+  isRestarting,
   refusalOf,
+  restarting,
   SHORT_TIMEOUT_MS,
   START_BUDGET_MS,
 } from "./device-link.js";
@@ -170,6 +173,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       );
       return undefined;
     } catch (e) {
+      if (isRestarting(e)) throw e;
       const refused = refusalOf(e);
       if (refused === null) throw e;
       return { why: refused.message, offline: false };
@@ -308,11 +312,12 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
   ): TargetDeviceOptions => {
     const d = state?.detect?.find((x) => x.kind === added.kind);
     // a machine whose owner refused host services keeps the agent from running
-    const ready = !device.online
-      ? null
-      : blocked !== null || device.hostServices !== true
-        ? false
-        : readiness(d);
+    const ready =
+      !device.online || restarting(device)
+        ? null
+        : blocked !== null || device.hostServices !== true
+          ? false
+          : readiness(d);
     return {
       deviceId: device.deviceId,
       ready,
@@ -418,7 +423,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       await deliverStart(a, row, a.text, a.messageId, b);
     },
 
-    async send(a) {
+    async send(a): Promise<ConversationTargetResult> {
       const b = budgetOf(a, START_BUDGET_MS);
       const row = await ownRow(a);
       if (row === undefined)
@@ -441,6 +446,8 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
         b,
       );
       b.signal.throwIfAborted();
+      if (!reply.ok && reply.code === "tree_gone")
+        return parseConversationTargetResult({ code: reply.code });
       await settle(a, "send", reply);
     },
 
@@ -451,7 +458,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
      * device that is offline throws, so the kernel delivers the answer again once it is back (the
      * agent still waits there); one that refuses the service leaves a notice.
      */
-    async answer(a) {
+    async answer(a): Promise<ConversationTargetResult> {
       const b = budgetOf(a, START_BUDGET_MS);
       const row = await ownRow(a);
       if (row === undefined) return;
@@ -481,6 +488,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       if (reply.ok) return;
       // a request closed meanwhile (its close is on its way to the kernel): nothing to do
       const fields = { orgId: a.orgId, conversationId: a.conversationId, error: reply.error };
+      if (reply.code === "tree_gone") return parseConversationTargetResult({ code: reply.code });
       if (reply.code === "request_closed")
         log.info("local-agents: an answer came after its request was closed", fields);
       else {

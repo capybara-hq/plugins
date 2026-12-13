@@ -197,7 +197,7 @@ export const dec = new TextDecoder();
 
 export function fakeCtx() {
   const devices: PersonalDeviceView[] = [
-    { deviceId: MAC, name: "Mac", online: true, hostServices: true },
+    { deviceId: MAC, name: "Mac", online: true, hostServices: true, restartingHostServices: [] },
   ];
   const ensured: { person: unknown; deviceId: string; spec: DeviceServiceSpec }[] = [];
   const requests: { person: unknown; deviceId: string; body: Record<string, unknown> }[] = [];

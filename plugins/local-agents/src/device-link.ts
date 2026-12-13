@@ -1,9 +1,18 @@
 // What the plugin page and the conversation target share of the device link: one request to the
 // `agents` daemon, and the refusals of `ctx.deviceAccess` a retry cannot fix.
 
-import type { DeviceAccessCtx, DevicePersonScope } from "@capybara-hq/plugin-sdk";
+import {
+  type DeviceAccessCtx,
+  DeviceAccessError,
+  type DevicePersonScope,
+  type PersonalDeviceView,
+} from "@capybara-hq/plugin-sdk";
 import type { AgentReply, AgentRequest } from "../daemon/protocol.js";
 import { SERVICE } from "./service.js";
+export const restarting = (d: PersonalDeviceView) => d.restartingHostServices.includes(SERVICE);
+export const isRestarting = (e: unknown) =>
+  e instanceof DeviceAccessError && e.code === "host_service_restarting";
+
 import type { Blocked } from "./store.js";
 
 /** A stop, a delete or a background probe's acknowledgement. */

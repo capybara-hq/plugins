@@ -166,11 +166,15 @@ export class AgyDriver extends BaseDriver {
     const epoch = this.epoch;
     this.nonce = newNonce();
     const args = ["acp", ...(opts.mode === "yolo" ? ["--dangerously-skip-permissions"] : [])];
-    const proc: ChildProcessWithoutNullStreams = spawnAgent(file, args, {
-      cwd: opts.cwd,
-      env: this.ctx.env,
-    });
-    this.recordLaunch(proc);
+    const proc: ChildProcessWithoutNullStreams = spawnAgent(
+      file,
+      args,
+      {
+        cwd: opts.cwd,
+        env: this.ctx.env,
+      },
+      (child) => this.recordLaunch(child),
+    );
     try {
       await spawned(proc);
     } catch (e) {
