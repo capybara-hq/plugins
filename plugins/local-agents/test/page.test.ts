@@ -383,13 +383,23 @@ describe("add", () => {
     expect(await store.addedAgents(OWNER)).toEqual([]);
   });
 
-  it("refuses an agent that is not logged in, naming the login command", async () => {
-    daemon([detection("claude", { loggedIn: false })]);
-    const t = toastText(await add("claude"));
-    expect(t?.en).toContain("Run `claude` in a terminal to log in");
-    expect(t?.zh).toContain("`claude`");
-    expect(await store.addedAgents(OWNER)).toEqual([]);
-  });
+  it.each([
+    ["claude", "claude"],
+    ["codex", "codex login"],
+    ["agy", "agy"],
+  ] as const)(
+    "shows an error with the login command when %s is signed out",
+    async (kind, command) => {
+      daemon([detection(kind, { loggedIn: false })]);
+      const result = await add(kind);
+      expect(result).toHaveProperty("tone", "error");
+      expect(result).not.toHaveProperty("invalidate");
+      const t = toastText(result);
+      expect(t?.en).toContain(`Run \`${command}\` in a terminal to log in`);
+      expect(t?.zh).toContain(`\`${command}\``);
+      expect(await store.addedAgents(OWNER)).toEqual([]);
+    },
+  );
 
   it("refuses an agent below the minimum version with the upgrade hint", async () => {
     daemon([detection("codex", { outdated: true, version: "0.100.0", minVersion: "0.171" })]);

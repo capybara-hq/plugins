@@ -284,7 +284,7 @@ const isPending = (code: string) =>
   code === "host_consent_missing" || code === "signature_required";
 
 /** An action refused with the fix: the host shows the toast, and nothing is invalidated. */
-const refuse = (t: Text): UiActionResult => ({ toast: t });
+const refuse = (t: Text) => ({ toast: t, tone: "error" }) as const;
 const stepText = (s: Step): Text => ({
   zh: s.command === undefined ? s.text.zh : `${s.text.zh} ${s.command}`,
   en: s.command === undefined ? s.text.en : `${s.text.en} ${s.command}`,
