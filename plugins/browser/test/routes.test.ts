@@ -158,9 +158,16 @@ describe("browser routes", () => {
 
   it("stream-ticket route passes caller account and conversation", async () => {
     const s = setup();
-    const res = await s.hit("POST /ui/stream-ticket", {}, conv);
+    const res = await s.hit(
+      "POST /ui/stream-ticket",
+      { sessionId: "ignored", viewerProof: "ignored", accountId: "other" },
+      conv,
+    );
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ url: "wss://k.example/device/stream?ticket=abc" });
+    expect(await res.json()).toEqual({
+      url: "wss://k.example/device/stream?ticket=abc",
+      expiresAt: "2026-11-24T00:01:00Z",
+    });
     const scope = { orgId: "org", conversationId: "conv", accountId: "acc", service: "browser" };
     // the ticket does not wait for it: a running daemon gets the tree's live local ports beside
     // (never started: ifRunning)
@@ -295,6 +302,7 @@ describe("browser routes", () => {
     });
     const res = await s.hit("POST /ui/stream-ticket", {}, conv);
     expect(res.status).toBe(403);
+    expect(s.calls).toEqual([]);
     expect(((await res.json()) as { error: { code: string } }).error.code).toBe("not_owner");
   });
 

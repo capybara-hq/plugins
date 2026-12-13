@@ -162,12 +162,14 @@ export function registerRoutes(
 
   ctx.http.registerRouter({
     "POST /ui/stream-ticket": data(async (scope) => {
-      // a running daemon gets the tree's live local ports as the viewer connects, so a takeover's
-      // navigation finds them: once, not awaited (the ticket never waits on the device), and
-      // never starting the service (ifRunning); it never throws
+      // The kernel binds this invocation to the verified embed. Never forward request fields.
+      const { url, expiresAt } = await deps.deviceAccess.streamTicket({
+        ...scope,
+        service: SERVICE,
+      });
+      // Only an admitted viewer refreshes ports. Do not wait for or start the daemon.
       void refreshLoopbackPorts(deps, scope, 0);
-      const { url } = await deps.deviceAccess.streamTicket({ ...scope, service: SERVICE });
-      return json(200, { url });
+      return json(200, { url, expiresAt });
     }),
   });
 
