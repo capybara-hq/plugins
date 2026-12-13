@@ -167,7 +167,7 @@ export function registerRoutes(
         ...scope,
         service: SERVICE,
       });
-      // Only an admitted viewer refreshes ports. Do not wait for or start the daemon.
+      // Refresh ports after a successful mint. Do not wait for or start the daemon.
       void refreshLoopbackPorts(deps, scope, 0);
       return json(200, { url, expiresAt });
     }),

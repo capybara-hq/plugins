@@ -179,6 +179,7 @@ export function mountPanel(opts: PanelOptions): void {
   let token = "";
   let viewerProof = "";
   let waitingForPair = false;
+  let renewedBinding = false;
   const acceptPair = (m: Record<string, unknown>) => {
     token = typeof m.token === "string" ? m.token : "";
     viewerProof =
@@ -1154,15 +1155,19 @@ export function mountPanel(opts: PanelOptions): void {
       if (mine !== gen) return;
       // Renewal replaces both values. Never join an earlier ticket to a later proof.
       if (token !== embed || viewerProof !== proof) return void connect(lookOnly);
-      if (res.status === 401) {
+      const code = body.code ?? body.error?.code;
+      // A lost Redis binding and a real owner mismatch both fail closed. Request one
+      // fresh embed before leaving a persistent refusal visible.
+      if (res.status === 401 || (res.status === 403 && code === "not_owner" && !renewedBinding)) {
+        renewedBinding = res.status === 403;
         waitingForPair = true;
         show("offline");
         post({ protocol: PROTOCOL, type: "token-expired" });
         return;
       }
-      const code = body.code ?? body.error?.code;
       if (code === "service_not_running") return show("empty");
       if (!res.ok || typeof body.url !== "string") return show(quiet ? "empty" : "offline");
+      renewedBinding = false;
       ticketUrl = body.url;
     } catch {
       if (mine === gen) show(quiet ? "empty" : "offline");

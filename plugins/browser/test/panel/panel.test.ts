@@ -804,6 +804,31 @@ describe("panel", () => {
     expect(s.sock().url).toBe("wss://app.test/ws?t=1");
   });
 
+  it("requests at most one replacement pair on a persistent binding refusal", async () => {
+    const s = setup({
+      ticket: () => Response.json({ error: { code: "not_owner" } }, { status: 403 }),
+    });
+    const request = { protocol: "capybara-embed/1", type: "token-expired" };
+    await vi.waitFor(() => expect(s.host).toContainEqual(request));
+    const win = s.dom.window;
+    win.dispatchEvent(
+      new win.MessageEvent("message", {
+        source: win,
+        data: {
+          protocol: "capybara-embed/1",
+          type: "token",
+          token: "new",
+          viewerProof: "c".repeat(43),
+        },
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(s.fetchCalls.filter((c) => c.url === "stream-ticket")).toHaveLength(2),
+    );
+    expect(s.host.filter((m) => (m as { type: string }).type === "token-expired")).toHaveLength(1);
+    expect(s.sockets).toHaveLength(0);
+  });
+
   it("asks the host for a new pair after embed expiry before reconnecting", async () => {
     let stale = true;
     const s = setup({
