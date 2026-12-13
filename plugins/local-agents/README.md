@@ -88,6 +88,8 @@ the web or the mobile app, while it runs on their Mac with their own login (loca
   for existing work. Rotation fences old trees and retains cleanup records for unconfirmed
   exits. Those block recovery of the affected conversation until cleanup succeeds. When all
   4096 cleanup slots are occupied, rotation waits for capacity and retries automatically.
+  A quarantined tree journal may belong to any conversation. All new launches pause until
+  the unidentified record is reconciled, including across service restarts and replacements.
 - **The daemon reads no credentials.** It never reads `~/.claude`, `~/.codex` or Antigravity's
   files. It runs the binaries found on the login `PATH` (absolute entries only) and hides Capybara's own `CAPYBARA_*` variables from the agents. The usage report may
   include the login email the agent itself reports. It is shown only on the person's own page.

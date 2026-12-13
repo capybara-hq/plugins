@@ -148,3 +148,16 @@ it("isolates the gate from shell hooks while preserving the CLI environment", as
     await killTree(child);
   }
 });
+
+it("rejects assignment-like CLI paths before the environment restore can consume them", () => {
+  const record = vi.fn();
+  expect(() =>
+    spawnAgent(
+      join(dir, "cli=name"),
+      [process.execPath],
+      { cwd: dir, env: { ENV: "unused" } },
+      record,
+    ),
+  ).toThrow(/equals sign/);
+  expect(record).not.toHaveBeenCalled();
+});

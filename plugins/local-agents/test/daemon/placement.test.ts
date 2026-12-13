@@ -1,5 +1,13 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LOCAL_AGENT_PLACEMENT_TREE_LIMIT, type ServiceAdmission } from "@capybara-hq/plugin-sdk";
@@ -48,6 +56,7 @@ const boot = async (placementId?: string) => {
   daemon = await startTestDaemon({ stateDir, registry, placementId });
   return daemon;
 };
+const reconciling = { ok: false, code: "service_restarting", reason: "reconciliation_pending" };
 const files = () => readdirSync(join(stateDir, "trees"));
 it("never takes placement from request bytes and retires only the prior bucket", async () => {
   let d = await boot();
@@ -121,7 +130,7 @@ it("keeps the tree fenced across delete, restart and a lost acknowledgement", as
   expect(await start(d, "p", "t")).toMatchObject({ ok: false });
   expect(registry.drivers).toHaveLength(1);
 });
-it("does not let a damaged record or unconfirmed exit block unrelated work", async () => {
+it("allows stop reconciliation while unidentified records block all launches", async () => {
   const trees = new TreeStore(stateDir, "p");
   trees.claim(admission("p", "bad"));
   writeFileSync(join(stateDir, "trees", files()[0] as string), "{");
@@ -132,7 +141,7 @@ it("does not let a damaged record or unconfirmed exit block unrelated work", asy
     const d = await boot("p");
     expect(await start(d, "p", "bad")).toMatchObject({ ok: false });
     expect(await start(d, "p", "uncertain")).toMatchObject({ ok: false });
-    expect(await start(d, "p", "fine")).toEqual({ ok: true });
+    expect(await start(d, "p", "fine")).toMatchObject(reconciling);
     expect(await stop(d, "p", "uncertain")).toEqual(work("p", "uncertain"));
   } finally {
     confirm.mockRestore();
@@ -186,19 +195,18 @@ it("acknowledges an unused tree only once without retiring the original live bin
   ).toEqual([{ type: "tree_ended", payload: { ...work("p", "second"), reason: "interrupted" } }]);
 });
 
-it("quarantines broken records and seals a corrupt placement until replacement", async () => {
+it("seals a corrupt placement until replacement", async () => {
   const trees = new TreeStore(stateDir, "p");
   trees.claim(admission("p", "t"));
-  writeFileSync(join(stateDir, "trees", files()[0] as string), "{");
   writeFileSync(join(stateDir, "placement.json"), "{");
   let d = await boot("p");
-  expect(files().some((name) => name.endsWith(".bad"))).toBe(true);
+  expect(JSON.parse(readFileSync(join(stateDir, "placement.json"), "utf8")).sealed).toBe(true);
   expect(await start(d, "p", "other")).toMatchObject({
     ok: false,
     code: "service_restarting",
     reason: "placement_sealed",
   });
-  expect(await stop(d, "p", "t")).toMatchObject({ ok: false });
+  expect(await stop(d, "p", "t")).toEqual(work("p", "t"));
   d = await boot("q");
   expect(await start(d, "q", "new")).toEqual({ ok: true });
   expect(await start(d, "p", "t")).toMatchObject({ ok: false });
@@ -274,6 +282,9 @@ it("retains the previous bucket when all cleanup slots are occupied", async () =
       reason: "reconciliation_pending",
     });
     expect(logs.some((m) => m.includes("4096 cleanup slots"))).toBe(true);
+    for (let i = 0; i < 2; i++)
+      expect(await stop(daemon, "q", "unseen")).toEqual(work("q", "unseen"));
+    expect(await stop(daemon, "p", "unseen")).toMatchObject({ ok: false });
     expect(files()).toHaveLength(1);
     expect(readdirSync(dir)).toHaveLength(4096);
     expect(JSON.parse(readFileSync(join(stateDir, "placement.json"), "utf8")).id).toBe("p");
@@ -311,9 +322,10 @@ it("quarantines legacy keys without acknowledging their stops or blocking replac
   const d = await boot("p");
   expect(await start(d, "p", "legacy")).toMatchObject({ ok: false });
   expect(await stop(d, "p", "legacy")).toMatchObject({ ok: false });
-  expect(await start(d, "p", "other")).toEqual({ ok: true });
+  expect(await start(d, "p", "other")).toMatchObject(reconciling);
   const next = await boot("q");
-  expect(await start(next, "q", "legacy")).toEqual({ ok: true });
+  expect(JSON.parse(readFileSync(join(stateDir, "placement.json"), "utf8")).id).toBe("q");
+  expect(await start(next, "q", "legacy")).toMatchObject(reconciling);
 });
 
 it("automatically unblocks a conversation after a successful reconciliation retry", async () => {
@@ -332,4 +344,57 @@ it("automatically unblocks a conversation after a successful reconciliation retr
     next.close();
     vi.useRealTimers();
   }
+});
+
+it("echoes only the incoming placement's stops during a failed rotation and retries installation", async () => {
+  new TreeStore(stateDir, "p");
+  const obstruction = join(stateDir, "placement.json.tmp");
+  mkdirSync(obstruction);
+  const logs: string[] = [];
+  daemon = await startTestDaemon({
+    stateDir,
+    registry,
+    placementId: "q",
+    log: (m) => logs.push(m),
+  });
+  expect(logs.some((m) => m.includes("recovery paused"))).toBe(true);
+  expect(await start(daemon, "q", "waiting")).toMatchObject(reconciling);
+  expect(await stop(daemon, "q", "unknown")).toEqual(work("q", "unknown"));
+  expect(await stop(daemon, "p", "unknown")).toMatchObject({ ok: false });
+  expect(files()).toEqual([]);
+  rmSync(obstruction, { recursive: true });
+  await vi.waitFor(
+    () => expect(JSON.parse(readFileSync(join(stateDir, "placement.json"), "utf8")).id).toBe("q"),
+    { timeout: 10000 },
+  );
+  expect(await start(daemon, "q", "fresh")).toEqual({ ok: true });
+});
+
+it("keeps the daemon available on quarantine I/O errors and preserves unidentified evidence across restarts", async () => {
+  const trees = new TreeStore(stateDir, "p");
+  trees.claim(admission("p", "bad"));
+  const path = join(stateDir, "trees", files()[0] as string);
+  writeFileSync(path, "{");
+  mkdirSync(`${path}.bad`);
+  let d = await boot("p");
+  expect(await start(d, "p", "other")).toMatchObject(reconciling);
+  expect(readFileSync(path, "utf8")).toBe("{");
+  rmSync(`${path}.bad`, { recursive: true });
+  for (const p of ["p", "p", "q", "q"]) {
+    d = await boot(p);
+    expect(await start(d, p, "other")).toMatchObject(reconciling);
+    expect(await stop(d, p, "unknown")).toEqual(work(p, "unknown"));
+  }
+  expect(readdirSync(join(stateDir, "cleanup")).filter((n) => n.endsWith(".bad"))).toHaveLength(1);
+  expect(registry.drivers).toHaveLength(0);
+});
+
+it("does not infer an empty incoming placement when marker quarantine fails", async () => {
+  writeFileSync(join(stateDir, "placement.json"), "{");
+  mkdirSync(join(stateDir, "placement.json.bad.tmp"));
+  const d = await boot("p");
+  expect(await start(d, "p", "new")).toMatchObject(reconciling);
+  expect(await stop(d, "p", "unknown")).toMatchObject({ ok: false });
+  expect(files()).toEqual([]);
+  expect(registry.drivers).toHaveLength(0);
 });

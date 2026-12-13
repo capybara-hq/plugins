@@ -49,7 +49,9 @@ export class TreeStore {
   private readonly debts: string;
   private readonly pending = new Map<string, string | undefined>();
   private paused = false;
-  private markerDamaged = false;
+  private scanNeeded = false;
+  private quarantined = false;
+  private initialized = false;
   private readonly dir: string;
   private bucket: string | undefined;
   private count = 0;
@@ -68,10 +70,20 @@ export class TreeStore {
   ) {
     if (placement && !/^[A-Za-z0-9_-]{1,128}$/.test(placement)) this.placement = undefined;
     this.debts = join(state, "cleanup");
-    mkdirSync(this.debts, { recursive: true, mode: 0o700 });
     this.dir = join(state, "trees");
+    try {
+      this.initialize();
+    } catch {
+      this.scanNeeded = true;
+      this.log("Placement journal unavailable. Recovery will retry initialization.");
+    }
+  }
+  private initialize() {
+    mkdirSync(this.debts, { recursive: true, mode: 0o700 });
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-    const marker = join(state, "placement.json");
+    this.bucket = undefined;
+    let markerDamaged = false;
+    const marker = join(this.state, "placement.json");
     if (existsSync(marker)) {
       const raw = readFileSync(marker, "utf8");
       try {
@@ -86,15 +98,15 @@ export class TreeStore {
         this.sealed = saved.sealed;
       } catch {
         this.atomic(`${marker}.bad`, { raw }, this.state);
-        this.markerDamaged = true;
+        markerDamaged = true;
       }
-    } else if (readdirSync(this.dir).length || existsSync(`${marker}.bad`))
-      this.markerDamaged = true;
-    if (this.markerDamaged)
+    } else if (readdirSync(this.dir).length || existsSync(`${marker}.bad`)) markerDamaged = true;
+    if (markerDamaged)
       this.log("Placement journal damaged. Sealing this placement until replacement.");
-    if (!this.bucket && this.placement) this.install(this.placement, this.markerDamaged);
+    if (!this.bucket && this.placement) this.install(this.placement, markerDamaged);
     this.count = this.slots();
     if (this.count >= LOCAL_AGENT_PLACEMENT_TREE_LIMIT && this.bucket) this.seal();
+    this.initialized = true;
   }
   private slots() {
     return readdirSync(this.dir).filter((f) => f.endsWith(".json") || f.endsWith(".bad")).length;
@@ -128,9 +140,13 @@ export class TreeStore {
     )
       throw Error("No matching supervisor placement.");
   }
-  require(work: TreeStop) {
+  awaitingInstallation(work: TreeStop) {
     this.validate(work);
-    if (this.bucket !== this.placement) throw Error("Placement recovery incomplete.");
+    if (!this.initialized) throw Error("Placement identity unavailable.");
+    return this.bucket !== this.placement;
+  }
+  require(work: TreeStop) {
+    if (this.awaitingInstallation(work)) throw Error("Placement recovery incomplete.");
   }
   private path(work: TreeStop, dir = this.dir) {
     const hash = createHash("sha256")
@@ -189,8 +205,7 @@ export class TreeStore {
     if (this.count >= LOCAL_AGENT_PLACEMENT_TREE_LIMIT) this.seal();
   }
   async unused(a: ServiceAdmission) {
-    this.validate(a);
-    if (this.bucket !== this.placement) return;
+    if (this.awaitingInstallation(a)) return;
     const old = this.read(a);
     if (old) {
       if (!old.stopped || old.processes.length) throw Error("Tree already in use.");
@@ -209,6 +224,8 @@ export class TreeStore {
   }
   claim(a: ServiceAdmission) {
     this.validate(a);
+    // A corrupt journal could belong to any conversation, including a resume.
+    if (this.quarantined || this.scanNeeded) throw new ServiceRestarting("reconciliation_pending");
     if (this.bucket === this.placement && this.read(a))
       throw Error("This tree has already been used.");
     if (
@@ -277,9 +294,17 @@ export class TreeStore {
     this.closed = true;
     clearTimeout(this.retry);
   }
-  async recover() {
+  recover() {
+    this.scanNeeded = true;
+    return this.reconcile();
+  }
+  private scan() {
+    this.quarantined = false;
+    this.pending.clear();
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     for (const dir of [this.debts, this.dir]) {
       for (const name of readdirSync(dir)) {
+        if (name.endsWith(".bad")) this.quarantined = true;
         if (!name.endsWith(".json")) continue;
         const file = join(dir, name);
         let r: TreeRecord | undefined;
@@ -291,8 +316,11 @@ export class TreeStore {
         } catch (e) {
           // Do not quarantine a transient I/O error or treat missing evidence as success.
           if ((e as NodeJS.ErrnoException).code) throw e;
+          if (existsSync(`${file}.bad`)) throw Error("Conflicting quarantine record.");
           renameSync(file, `${file}.bad`);
-          this.log("Invalid tree record quarantined. Its identity remains blocked.");
+          this.syncDirectory(dir);
+          this.quarantined = true;
+          this.log("Invalid tree record quarantined. Launches paused pending reconciliation.");
           continue;
         }
         if (r.stopped && !r.reason && !r.processes.length) {
@@ -303,11 +331,15 @@ export class TreeStore {
         this.pending.set(file, r.conversationId);
       }
     }
-    await this.reconcile();
+    this.count = this.slots();
+    this.scanNeeded = false;
+    this.paused = false;
   }
   private async reconcile() {
     if (this.closed) return;
     try {
+      if (!this.initialized) this.initialize();
+      if (this.scanNeeded || this.quarantined) this.scan();
       let failed = 0;
       for (const file of this.pending.keys()) {
         if (this.closed) return;
@@ -328,8 +360,13 @@ export class TreeStore {
         );
       if (!this.closed && this.placement && this.bucket !== this.placement)
         this.rotate(this.placement);
+    } catch {
+      // A partial rename may have moved some debts. Rebuild the index before retrying.
+      this.scanNeeded = true;
+      this.paused = true;
+      this.log("Placement recovery paused after a journal error. Retrying in the background.");
     } finally {
-      if (!this.closed && (this.pending.size || this.paused)) {
+      if (!this.closed && (this.pending.size || this.paused || this.quarantined)) {
         this.retry = setTimeout(
           () => void this.reconcile().catch(() => this.log("Placement recovery failed.")),
           5000,
@@ -340,13 +377,14 @@ export class TreeStore {
   }
   private rotate(next: string) {
     const transfer = [...this.pending.keys()].filter((file) => file.startsWith(`${this.dir}/`));
+    const damaged = readdirSync(this.dir).filter((name) => name.endsWith(".bad"));
     const occupied = readdirSync(this.debts).filter(
       (f) => f.endsWith(".json") || f.endsWith(".bad"),
     ).length;
-    if (occupied >= CLEANUP_LIMIT || occupied + transfer.length > CLEANUP_LIMIT) {
+    if (occupied >= CLEANUP_LIMIT || occupied + transfer.length + damaged.length > CLEANUP_LIMIT) {
       this.paused = true;
       this.log(
-        `Placement rotation paused: ${occupied} cleanup slots occupied, ${transfer.length} unresolved trees waiting.`,
+        `Placement rotation paused: ${occupied} cleanup slots occupied, ${transfer.length + damaged.length} unresolved trees waiting.`,
       );
       return;
     }
@@ -361,7 +399,13 @@ export class TreeStore {
       this.pending.delete(file);
       this.pending.set(dest, r.conversationId);
     }
-    if (transfer.length) {
+    // Never discard unidentified evidence when replacing the active bucket.
+    for (const name of damaged) {
+      const dest = join(this.debts, name);
+      if (existsSync(dest)) throw Error("Conflicting quarantine record.");
+      renameSync(join(this.dir, name), dest);
+    }
+    if (transfer.length || damaged.length) {
       this.syncDirectory(this.debts);
       this.syncDirectory(this.dir);
     }

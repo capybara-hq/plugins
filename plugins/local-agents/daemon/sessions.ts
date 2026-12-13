@@ -643,6 +643,8 @@ export class SessionManager {
 
   async control(c: ServiceControlEnvelope, receipt: number): Promise<TreeStop | RefreshAck> {
     const work = targetOf(c.kind === "stopTree" ? c : c.work);
+    // Before this supervisor placement is installed it cannot have accepted a tree.
+    if (c.kind === "stopTree" && this.trees.awaitingInstallation(work)) return work;
     this.trees.require(work);
     const live = [...this.live.values()].find((l) => sameTree(l.binding, work));
     if (c.kind === "stopTree") {

@@ -313,6 +313,7 @@ export function spawnAgent(
     // the daemon going away takes every agent process tree with it
     process.on("exit", () => killRecordedSync());
   }
+  if (record && file.includes("=")) throw Error("CLI path cannot contain an equals sign.");
   if (record && !isAbsolute(file)) throw Error("Expected absolute CLI path.");
   const options = { cwd: opts.cwd, env: opts.env as NodeJS.ProcessEnv };
   const gateEnv = record ? gateOptions(opts.env) : undefined;
