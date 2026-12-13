@@ -146,7 +146,7 @@ describe.skipIf(!dockerAvailable)(
     let images: TestImages;
     let proxy: SocketProxy;
     let sbx: DockerSandboxProvider;
-    let makeProvider: () => DockerSandboxProvider;
+    let makeProvider: (hooks?: Parameters<typeof createDockerSandbox>[1]) => DockerSandboxProvider;
     const echoIp = ECHO_IP;
     const netName = `capybara-sandbox-perm-${RUN}`;
     const metadataNet = `${netName}-metadata`;
@@ -189,6 +189,14 @@ describe.skipIf(!dockerAvailable)(
       actor: { accountId: "acc-perm", conversationId: "conv-perm" },
       rules: rules(over),
     });
+
+    function barrier() {
+      let resolve!: () => void;
+      const promise = new Promise<void>((done) => {
+        resolve = done;
+      });
+      return { resolve, promise };
+    }
 
     const poll = async <T>(what: string, check: () => Promise<T | undefined>): Promise<T> => {
       for (let i = 0; i < 400; i++) {
@@ -261,7 +269,7 @@ describe.skipIf(!dockerAvailable)(
       held.port = (held.server.address() as AddressInfo).port;
       const hostIp = await machineAddress(images.egressImage, netName);
       // a new provider object each time: nothing in memory is shared between two of them
-      makeProvider = () =>
+      makeProvider = (hooks = {}) =>
         createDockerSandbox(
           {
             endpoint: proxy.endpoint,
@@ -270,7 +278,7 @@ describe.skipIf(!dockerAvailable)(
             egressProxyImage: images.egressImage,
             defaultImage: images.sandboxImage,
           },
-          { labels: { [TEST_LABEL]: RUN }, egressTestHosts: { [HELD_NAME]: hostIp } },
+          { ...hooks, labels: { [TEST_LABEL]: RUN }, egressTestHosts: { [HELD_NAME]: hostIp } },
         );
       sbx = makeProvider();
     }, 1_800_000);
@@ -365,6 +373,145 @@ describe.skipIf(!dockerAvailable)(
       });
       afterAll(async () => {
         await dispose(name);
+      });
+
+      it("reuses admission on a Docker 409 before either launch", async () => {
+        const provider = makeProvider({
+          beforeLaunch: async () => {
+            await docker("pause", h.id);
+          },
+        });
+        const fg = request("printf F >> /workspace/retried");
+        expect((await provider.exec(h, fg, sig())).exitCode).toBe(0);
+        const bg = request("printf B >> /workspace/retried");
+        await provider.startBackground(h, bg, sig());
+        await poll("retried command exit", async () =>
+          (await sbx.backgroundStatus(h, { tag: bg.tag }, sig())).state === "exited"
+            ? true
+            : undefined,
+        );
+        expect((await sbx.exec(h, request("cat /workspace/retried"), sig())).stdout).toBe("FB");
+      });
+
+      it("keeps a delayed launch unresolved and refuses a duplicate until the supervisor confirms", async () => {
+        const admitted = barrier();
+        const launch = barrier();
+        const delayed = makeProvider({
+          beforeLaunch: async () => {
+            admitted.resolve();
+            await launch.promise;
+          },
+        });
+        const req = request("touch /workspace/too-late");
+        const pending = delayed.startBackground(h, req, sig());
+        try {
+          await Promise.race([admitted.promise, pending]);
+          expect((await sbx.backgroundStatus(h, { tag: req.tag }, sig())).state).toBe("running");
+          await expect(sbx.startBackground(h, req, sig())).rejects.toThrow(/not been confirmed/);
+          expect((await sbx.kill(h, { tags: [req.tag] }, sig())).stopped).toEqual([req.tag]);
+        } finally {
+          launch.resolve();
+        }
+        await expect(pending).rejects.toThrow();
+        expect(
+          await sbx.stat(h, { path: "/workspace/too-late", rules: rules() }, sig()),
+        ).toBeNull();
+      });
+
+      it("leaves a frozen supervisor owed, then reaps its detached child after the shell has gone", async () => {
+        const req = request(
+          "setsid sleep 483 </dev/null >/dev/null 2>&1 & echo $! >/tmp/detached; sleep 421",
+        );
+        await sbx.startBackground(h, req, sig());
+        const pid = await poll(
+          "detached child",
+          async () =>
+            (
+              await docker("exec", h.id, "sh", "-c", "cat /tmp/detached 2>/dev/null || true")
+            ).trim() || undefined,
+        );
+        const supervisor = (
+          await docker("exec", "-u", "1000", h.id, "cat", `/var/lib/capybara/bg/run/${req.tag}.pid`)
+        ).trim();
+        await docker(
+          "exec",
+          "-u",
+          "1000",
+          h.id,
+          "sh",
+          "-c",
+          'kill -STOP "$1"; kill -KILL "$(ps -o ppid= -p "$2" | tr -d " ")"',
+          "sh",
+          supervisor,
+          pid,
+        );
+        try {
+          expect(await sbx.kill(h, { tags: [req.tag] }, sig())).toEqual({
+            killed: [],
+            stopped: [],
+          });
+          expect((await sbx.backgroundStatus(h, { tag: req.tag }, sig())).state).toBe("running");
+        } finally {
+          await docker("exec", "-u", "1000", h.id, "sh", "-c", 'kill -CONT "$1"', "sh", supervisor);
+        }
+        expect((await makeProvider().kill(h, { tags: [req.tag] }, sig())).stopped).toEqual([
+          req.tag,
+        ]);
+        await docker("exec", h.id, "test", "!", "-e", `/proc/${pid}`);
+      });
+
+      it("does not restart a live sibling when verification fails", async () => {
+        const req = request("sleep 60");
+        await sbx.startBackground(h, req, sig());
+        const broken = makeProvider({
+          beforeVerify: async () => {
+            throw new Error("Docker exec failed");
+          },
+        });
+        const tag = newExecTag();
+        expect(await broken.kill(h, { tags: [tag] }, sig())).toEqual({ killed: [], stopped: [] });
+        expect((await sbx.backgroundStatus(h, { tag: req.tag }, sig())).state).toBe("running");
+        expect((await sbx.kill(h, { tags: [tag, req.tag] }, sig())).stopped).toEqual([
+          tag,
+          req.tag,
+        ]);
+      });
+
+      it("keeps a managed artifact and tail across pruning and resume, refusing expired retention", async () => {
+        const req = request("printf managed");
+        const outputPath = "/workspace/tasks/managed.log";
+        const background = { outputPath, taskId: "bt_abcdef", retainUntilMs: Date.now() - 1 };
+        await expect(sbx.startBackground(h, { ...req, background }, sig())).rejects.toThrow(
+          /expired/,
+        );
+        const tag = req.tag;
+        expect((await sbx.backgroundStatus(h, { tag }, sig())).state).toBe("unknown");
+        background.retainUntilMs = Date.now() + 300000;
+        await sbx.startBackground(h, { ...req, background }, sig());
+        await poll("managed exit", async () =>
+          (await sbx.backgroundStatus(h, { tag }, sig())).state === "exited" ? true : undefined,
+        );
+        await docker(
+          "exec",
+          "-u",
+          "1000",
+          h.id,
+          "sh",
+          "-c",
+          'cd /var/lib/capybara/bg/spool && for i in $(seq 66); do touch "fake$i.spool"; done',
+        );
+        await sbx.startBackground(h, request("true"), sig());
+        await sbx.suspend(h, sig());
+        await sbx.resume(h, { rules: rules() }, sig());
+        expect(
+          (await sbx.backgroundTail(h, { tag, fromByte: 0, maxBytes: 100 }, sig())).stdout,
+        ).toBe("managed");
+        const file = await sbx.readFile(
+          h,
+          { path: outputPath, maxBytes: 100, rules: rules() },
+          sig(),
+        );
+        expect(new TextDecoder().decode(file?.data)).toBe("managed");
       });
 
       it("runs a background command: status, tail windows split by stream, kill, a repeated start", async () => {
@@ -545,6 +692,59 @@ describe.skipIf(!dockerAvailable)(
 
       const curl = (host: string, port = 8080) =>
         `curl -sS -m 5 -o - -w ' %{http_code}' http://${host}:${port}/`;
+
+      it("fences a delayed widening behind a second provider's no-op narrowing", async () => {
+        const reserved = barrier();
+        const release = barrier();
+        const first = makeProvider({
+          beforeApply: async () => {
+            reserved.resolve();
+            await release.promise;
+          },
+        });
+        const req = request("sleep 60");
+        await sbx.startBackground(h, req, sig());
+        const delayed = first.stat(
+          h,
+          { path: "/workspace", rules: rules({ publicNetwork: "open" }) },
+          sig(),
+        );
+        try {
+          await Promise.race([reserved.promise, delayed]);
+          await sbx.stat(h, { path: "/workspace", rules: rules() }, sig());
+        } finally {
+          release.resolve();
+        }
+        await expect(delayed).rejects.toThrow(/stale/i);
+        expect(
+          JSON.parse(
+            await docker("exec", `${h.id}-egress`, "node", "/app/proxy.mjs", "control", "status"),
+          ),
+        ).toMatchObject({ mode: "allowlist", hosts: [] });
+        expect((await sbx.backgroundStatus(h, { tag: req.tag }, sig())).state).toBe("running");
+        await sbx.kill(h, { tags: [req.tag] }, sig());
+      });
+
+      it("retires private access on natural foreground and background exits", async () => {
+        for (const bg of [false, true]) {
+          const req = request(`printf %s "$http_proxy" >/tmp/old-proxy; ${curl(echoIp)}`, {
+            privateHosts: [echoIp],
+          });
+          if (bg) await sbx.startBackground(h, req, sig());
+          else await sbx.exec(h, req, sig());
+          const status = await poll("natural exit", async () => {
+            const s = await sbx.backgroundStatus(h, { tag: req.tag }, sig());
+            return s.state === "exited" ? s : undefined;
+          });
+          expect(status.network?.privateAccess).toEqual([echoIp]);
+          const probe = await sbx.exec(
+            h,
+            request(`curl -sf -m 2 -x "$(cat /tmp/old-proxy)" http://${echoIp}:8080/`),
+            sig(),
+          );
+          expect(probe.stdout).not.toContain("echo-ok");
+        }
+      });
 
       it("a private host is refused and asked, then admitted and reported, per command", async () => {
         const refused = await sbx.exec(h, request(curl(echoIp)), sig());
@@ -774,7 +974,19 @@ describe.skipIf(!dockerAvailable)(
         await expect(
           sbx.exec(h, { ...request("true"), rules: rules({ writeRoots: ["/workspace"] }) }, sig()),
         ).rejects.toMatchObject({ name: "SandboxScopeDeniedError" });
-        // a file write is checked against the roots
+        await sbx.exec(h, request("ln -s /tmp /workspace/link-out"), sig());
+        await expect(
+          sbx.writeFile(
+            h,
+            {
+              path: "/workspace/link-out/escape",
+              bytes: new Uint8Array([1]),
+              rules: rules({ writeRoots: ["/workspace"] }),
+            },
+            sig(),
+          ),
+        ).rejects.toMatchObject({ name: "SandboxScopeDeniedError" });
+        expect(await sbx.stat(h, { path: "/tmp/escape", rules: rules() }, sig())).toBeNull();
         await expect(
           sbx.writeFile(
             h,

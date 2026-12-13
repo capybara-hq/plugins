@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { isIP } from "node:net";
 import { type NetworkInterfaceInfo, networkInterfaces } from "node:os";
 import type { Duplex } from "node:stream";
@@ -49,10 +49,7 @@ import {
   BACKGROUND_DIR,
   BACKGROUND_SCRIPT,
   execStatus,
-  KILL_TAGS_SCRIPT,
-  KILL_TREE,
   networkReport,
-  parseKilled,
   parseStatusAnswer,
   parseTailAnswer,
 } from "./operations.js";
@@ -160,6 +157,9 @@ export interface DockerSandboxConfig {
  * the plugin's deployment config cannot (index.ts's deployment schema is strict, extra keys throw).
  */
 export interface DockerSandboxTestOptions {
+  beforeApply?: () => Promise<void>;
+  beforeLaunch?: () => Promise<void>;
+  beforeVerify?: () => Promise<void>;
   /** Extra labels on every container, volume and network the plugin creates (tests clean up by them). */
   labels?: Record<string, string>;
   /**
@@ -502,73 +502,24 @@ export const IN_SANDBOX_GRACE_SECONDS = 5;
  */
 export const SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin";
 
-/** The absolute `setsid` every exec starts with (never looked up on the image's PATH). */
-export const SETSID = "/usr/bin/setsid";
-
-/**
- * 命令包装：在新会话里跑（setsid），先把会话 id 写到 `<ctl>.pid`，再看有没有 `<ctl>.kill`（杀的请求先到）；
- * 中止时按会话杀掉命令派生的全部进程。命令经 `timeout -s KILL` 运行：到沙箱里的时限即杀掉它所在的进程组。
- * After a timeout (124 or 137) the wrapper also kills what is left of its session: uutils `timeout`
- * (Ubuntu 26.04's default coreutils) kills only its child, not the child's process group (#7).
- * The wrapper looks up `timeout` and its own tools on `$4` (the system PATH) only; the command
- * itself runs with the PATH the exec was given (#106).
- * `$0` is the marker, `$1` the control path, `$2` the command, `$3` the in-sandbox time limit (seconds), `$4` the
- * system PATH and `$5` the records directory.
- */
-const EXEC_WRAPPER =
-  'c=$1; u=$PATH; PATH=$4; echo $$ > "$c.pid" 2>/dev/null; ' +
-  // `<tag>.ran` (in the device's records volume `$5`) stays after the command ends: the record that
-  // this tag ran, which survives the loss of the proxy's own volume. The tag is the control path
-  // without its directory and its trailing uuid.
-  // biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansions, not templates
-  "g=${c##*/.capybara-exec-}; g=${g%-????????-????-????-????-????????????}; " +
-  // (a subshell: a failed redirection of `:` would end this shell)
-  '( : > "$5/$g.ran" ) 2>/dev/null; ' +
-  'if [ -e "$c.kill" ] || [ -e "/var/lib/capybara/history/tags/$g.stopped" ]; then exit 137; fi; ' +
-  't=$(command -v timeout) || { rm -f "$c.pid"; exit 127; }; ' +
-  'PATH=$u; "$t" -s KILL "$3" /bin/bash -c "$2"; s=$?; PATH=$4; ' +
-  "if [ $s -eq 124 ] || [ $s -eq 137 ]; then " +
-  'for p in $(pgrep -s $$); do [ "$p" = $$ ] || kill -9 "$p" 2>/dev/null; done; fi; ' +
-  'rm -f "$c.pid"; exit $s';
-
-/** `exec` 在容器里实际运行的命令行（导出供测试直接以 `docker exec -d` 模拟「内核崩溃后无人看管」）。 */
-export function execArgv(ctl: string, command: string, timeoutMs: number): string[] {
+/** Also used by tests to simulate a detached foreground exec after a kernel crash. */
+export function execArgv(
+  tag: string,
+  command: string,
+  timeoutMs: number,
+  orphan = false,
+): string[] {
+  if (!SANDBOX_TAG_RE.test(tag)) throw new Error("Invalid sandbox tag.");
   const seconds = Math.ceil(timeoutMs / 1000) + IN_SANDBOX_GRACE_SECONDS;
   return [
-    SETSID,
-    "-w",
-    "/bin/sh",
+    "/usr/bin/python3",
+    "-I",
     "-c",
-    EXEC_WRAPPER,
-    "capybara-exec",
-    ctl,
-    command,
-    String(seconds),
-    SYSTEM_PATH,
-    BACKGROUND_DIR,
+    BACKGROUND_SCRIPT,
+    "exec",
+    JSON.stringify({ tag, command, seconds, orphan }),
   ];
 }
-
-/** The control file of one exec: carries the holder's tag when there is one. */
-export function execControlPath(tag?: string): string {
-  if (tag !== undefined && !SANDBOX_TAG_RE.test(tag)) throw new Error("invalid sandbox tag");
-  return tag === undefined
-    ? `/tmp/.capybara-exec-${randomUUID()}`
-    : `/tmp/.capybara-exec-${tag}-${randomUUID()}`;
-}
-
-/**
- * 杀掉 ctl 对应的命令：先留 `.kill` 标记，等会话 id，按进程组与会话 SIGKILL；再按命令行兜底。
- * 找到了会话 id（命令确实已启动）才删 `.kill` 标记；没找到时留着，防止包装稍后才启动。
- */
-const KILL_SCRIPT =
-  `${KILL_TREE}c=$1; : > "$c.kill" 2>/dev/null; i=0; ` +
-  'while [ ! -s "$c.pid" ] && [ $i -lt 20 ]; do sleep 0.05; i=$((i+1)); done; ' +
-  'p=$(cat "$c.pid" 2>/dev/null); ' +
-  'if [ -n "$p" ]; then k "$p"; rm -f "$c.kill"; fi; ' +
-  'for q in $(pgrep -f -- "capybara-exec $c"); do ' +
-  'k "$q"; kill -9 "$q" 2>/dev/null; done; ' +
-  'rm -f "$c.pid"; exit 0';
 
 const READ_SCRIPT =
   'if [ ! -e "$1" ]; then exit 3; fi; if [ -d "$1" ]; then exit 4; fi; exec head -c "$2" -- "$1"';
@@ -608,16 +559,6 @@ function checkPath(p: string): void {
     throw new Error(`invalid sandbox path ${JSON.stringify(p)}: ${errors.join("; ")}`);
 }
 
-/** Throws {@link SandboxScopeDeniedError} when `p` is outside the rules' write roots. */
-function checkWriteRoots(p: string, rules: OperationRules): void {
-  if (rules.writeRoots === "instance") return;
-  if (!rules.writeRoots.some((r) => p === r || p.startsWith(`${r === "/" ? "" : r}/`))) {
-    throw new SandboxScopeDeniedError(
-      `${p} is outside the directories this call may write: ${rules.writeRoots.join(", ") || "(none)"}`,
-    );
-  }
-}
-
 interface RunOpts {
   cmd: string[];
   user: string;
@@ -650,15 +591,6 @@ class NotRunningError extends Error {
   }
 }
 
-const EMPTY_RUN: RunResult = {
-  exitCode: null,
-  stdout: Buffer.alloc(0),
-  stderr: Buffer.alloc(0),
-  truncated: false,
-  timedOut: false,
-  aborted: false,
-};
-
 interface RunResult {
   exitCode: number | null;
   stdout: Buffer;
@@ -668,11 +600,7 @@ interface RunResult {
   aborted: boolean;
 }
 
-/**
- * Builds the Docker `device-provider@2` provider (shared by the plugin's setup and the tests). `log` (the
- * extension's `ctx.log`) gets a warn when a kill falls back to restarting the container, which ends
- * every command in it.
- */
+/** Builds the Docker provider. Unverified stops remain retryable. */
 export function createDockerSandbox(
   cfg: DockerSandboxConfig,
   test: DockerSandboxTestOptions = {},
@@ -1164,15 +1092,16 @@ export function createDockerSandbox(
    * Throws `SandboxGoneError` unless the sandbox container under `h.id` is the incarnation `h`
    * names (its fence label, §5.3); a missing container is gone too.
    */
-  const checkIncarnation = async (h: SandboxHandle, signal: AbortSignal): Promise<void> => {
+  const checkIncarnation = async (h: SandboxHandle, signal: AbortSignal) => {
+    let state: { Running: boolean; Paused?: boolean };
     let labels: Record<string, string> | null;
     try {
-      const c = await api.json<{ Config: { Labels: Record<string, string> | null } }>(
-        "GET",
-        `/containers/${enc(h.id)}/json`,
-        { signal },
-      );
+      const c = await api.json<{
+        State: typeof state;
+        Config: { Labels: Record<string, string> | null };
+      }>("GET", `/containers/${enc(h.id)}/json`, { signal });
       labels = c.Config.Labels;
+      state = c.State;
     } catch (e) {
       if (isStatus(e, 404)) {
         throw new SandboxGoneError(`sandbox container ${h.id} no longer exists`, { cause: e });
@@ -1184,6 +1113,7 @@ export function createDockerSandbox(
         `sandbox container ${h.id} was replaced (fence ${String(labelFence(labels))}, the handle names ${String(handleFence(h))})`,
       );
     }
+    return { State: state };
   };
 
   /**
@@ -1358,7 +1288,7 @@ export function createDockerSandbox(
     if (o.stdin !== undefined && o.stdin.byteLength > 0) socket.write(o.stdin);
 
     const streamError = await ended;
-    // 杀进程（或退而重启容器）完成后才返回：调用方接着用沙箱时它已可用
+    // Wait for the targeted cancellation before returning.
     await killing;
     timer?.cancel();
     grace?.cancel();
@@ -1402,46 +1332,6 @@ export function createDockerSandbox(
     }
   }
 
-  /**
-   * Kills one command. When the exec that kills cannot itself start (for example the process limit
-   * is reached and not even sh starts), the whole container restarts instead: the files are on the
-   * volumes, /tmp is cleared and the other processes in the sandbox end too, an acceptable price.
-   */
-  const killer = (container: string, ctl: string) => () =>
-    // the kill does not follow the caller's signal (it is usually the one that already aborted)
-    killOrRestart(container, ["/bin/sh", "-c", KILL_SCRIPT, "capybara-kill", ctl]);
-
-  /**
-   * Runs a kill script; when the script cannot start, the container restarts. `signal` (when given)
-   * is combined with its own timeout; the kill after a single command's timeout or abort passes
-   * none (that signal is usually the one that already aborted). The proxy's rules (in its own
-   * container) are not touched by the restart; the sandbox container comes back with the same
-   * environment.
-   */
-  const killOrRestart = async (container: string, cmd: string[], signal?: AbortSignal) => {
-    const within = (ms: number) =>
-      signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms);
-    const ok = await run(container, {
-      cmd,
-      user: SANDBOX_USER,
-      maxOutputBytes: 4096,
-      signal: within(15_000),
-    }).then(
-      (r) => r.exitCode === 0 && !r.aborted,
-      () => false,
-    );
-    if (ok) return;
-    signal?.throwIfAborted();
-    log?.warn(
-      "device-docker: the kill command could not run; restarting the container, which also ends other commands in it",
-      { container },
-    );
-    await api.json("POST", `/containers/${enc(container)}/restart`, {
-      query: { t: 0 },
-      signal: within(60_000),
-    });
-  };
-
   /** 文件操作：以沙箱用户（写 /skills 时以 root 经可写挂载）跑一个小脚本。 */
   const fileOp = async (
     h: SandboxHandle,
@@ -1449,12 +1339,8 @@ export function createDockerSandbox(
     signal: AbortSignal,
     rules?: OperationRules,
   ): Promise<RunResult> => {
-    const r = await autoStart(h, signal, async () => {
-      // a file call carries the rules of its conversation like a command: they are put in force
-      // first (the open network refused under refuseOpenNetwork, a narrower network applied)
-      if (rules !== undefined) await applyRulesFor(h, rules, signal, undefined, true);
-      return run(h.id, { ...o, signal, incarnation: h });
-    });
+    if (rules) await prepare(h, rules, signal, undefined, true);
+    const r = await autoStart(h, signal, () => run(h.id, { ...o, signal, incarnation: h }));
     if (r.aborted) throw abortReason(signal);
     return r;
   };
@@ -1499,7 +1385,6 @@ export function createDockerSandbox(
    * 先按 resume 的做法（出站代理、网络就位）启动，再重试一次。已不在 → SandboxGoneError。
    */
   async function autoStart<T>(h: SandboxHandle, signal: AbortSignal, fn: () => Promise<T>) {
-    await healEgress(h, signal);
     try {
       return await fn();
     } catch (e) {
@@ -1519,7 +1404,7 @@ export function createDockerSandbox(
    * (the kernel recreates the instance on the same files). A stopped or missing sandbox container
    * is left to the resume that follows.
    */
-  async function healEgress(h: SandboxHandle, signal: AbortSignal): Promise<void> {
+  async function healEgress(h: SandboxHandle, signal: AbortSignal) {
     let c: { State: { Running: boolean }; Config: { Labels: Record<string, string> | null } };
     try {
       c = await api.json("GET", `/containers/${enc(h.id)}/json`, { signal });
@@ -1543,6 +1428,7 @@ export function createDockerSandbox(
     if (proxy?.State.Running && !proxyStale(proxy, await configuredEgressImage(signal))) return;
     const ok = await ensureEgressRunning(h.id, signal, labelFence(labels) ?? 0);
     if (!ok) throw new SandboxGoneError(`the egress proxy of ${h.id} cannot be rebuilt in place`);
+    return true;
   }
 
   /**
@@ -1552,7 +1438,7 @@ export function createDockerSandbox(
    */
   const egressControl = async (
     name: string,
-    op: "apply" | "status" | "report" | "stop",
+    op: "reserve" | "apply" | "status" | "report" | "stop",
     input: unknown,
     signal: AbortSignal,
   ): Promise<Record<string, unknown>> => {
@@ -1590,18 +1476,18 @@ export function createDockerSandbox(
   /**
    * Refuses rules the provider cannot or must not apply, before anything runs: a public network
    * `"open"` under `refuseOpenNetwork` (the error names the setting), and write roots other than
-   * `"instance"` for a command (a container confines no directory inside itself: the device has no
+   * `"instance"` for writes (a container confines no directory inside itself: the device has no
    * owner, so the kernel sends `"instance"`).
    */
-  const checkRules = (rules: OperationRules, command = false) => {
+  const checkRules = (rules: OperationRules, writes = false) => {
     if (rules.publicNetwork === "open" && cfg.refuseOpenNetwork) {
       throw new Error(
         'The open public network is refused: the device-docker plugin setting refuseOpenNetwork is true. Set extensionConfig."device-docker".refuseOpenNetwork to false, or have the org switch its cloud network to the allowlist.',
       );
     }
-    if (command && rules.writeRoots !== "instance") {
+    if (writes && rules.writeRoots !== "instance") {
       throw new SandboxScopeDeniedError(
-        "device-docker confines no directory inside its container: a command's write roots must be the whole instance",
+        "device-docker confines no directory inside its container: write roots must be the whole instance",
       );
     }
     if (rules.outsideSandbox === true) {
@@ -1632,6 +1518,7 @@ export function createDockerSandbox(
     signal: AbortSignal,
     tag?: string,
     keepPrivate = false,
+    ticket?: unknown,
   ): Promise<{ created: boolean; startedAt: string }> => {
     checkRules(rules);
     const config = proxyConfig(rules);
@@ -1640,6 +1527,7 @@ export function createDockerSandbox(
       "apply",
       {
         config,
+        ticket,
         // a file call has no private hosts of its own to give: the instance's stay as they are
         ...(!keepPrivate && { privateHosts: [...rules.privateHosts] }),
         ...(tag !== undefined && { tag }),
@@ -1660,22 +1548,44 @@ export function createDockerSandbox(
     };
   };
 
-  /**
-   * {@link applyRules} for a call on the instance a handle names: the handle's incarnation is
-   * checked first (a replacement under the same name answers `SandboxGoneError` before anything is
-   * sent to its egress proxy, §5.3), so a stale holder never changes the rules of a newer
-   * instance.
-   */
-  const applyRulesFor = async (
+  // The first shared observation of a call is at the proxy, before the asynchronous
+  // Docker checks. A failed apply never takes out a new ticket on a later incarnation.
+  async function reserve(h: SandboxHandle, signal: AbortSignal, initial = false) {
+    const { ticket } = await egressControl(h.id, "reserve", { initial }, signal);
+    if (!ticket) throw new Error("The proxy did not issue a network policy ticket.");
+    return ticket;
+  }
+
+  async function reserveRunning(h: SandboxHandle, signal: AbortSignal) {
+    try {
+      return await reserve(h, signal);
+    } catch (e) {
+      if (!(e instanceof NotRunningError || e instanceof SandboxGoneError)) throw e;
+      return undefined;
+    }
+  }
+
+  async function prepare(
     h: SandboxHandle,
     rules: OperationRules,
     signal: AbortSignal,
     tag?: string,
     keepPrivate = false,
-  ) => {
-    if (handleFence(h) !== undefined) await checkIncarnation(h, signal);
-    return applyRules(h.id, rules, signal, tag, keepPrivate);
-  };
+  ) {
+    checkRules(rules);
+    const ticket = await reserveRunning(h, signal);
+    const replaced = await healEgress(h, signal);
+    const info = await checkIncarnation(h, signal);
+    if (!info.State.Running || info.State.Paused || !ticket) {
+      if ((await resume(h, signal)) === "gone") throw new SandboxGoneError("The sandbox is gone.");
+    }
+    // An intentional image upgrade can seed an unused replacement. A later
+    // policy on that proxy wins even if recovery of this call stalls.
+    const order =
+      ticket && replaced ? await reserve(h, signal, true) : (ticket ?? (await reserve(h, signal)));
+    await test.beforeApply?.();
+    return applyRules(h.id, rules, signal, tag, keepPrivate, order);
+  }
 
   async function resume(
     h: SandboxHandle,
@@ -1684,6 +1594,8 @@ export function createDockerSandbox(
   ): Promise<"resumed" | "gone"> {
     signal.throwIfAborted();
     if (rules !== undefined) checkRules(rules);
+    const ticket =
+      rules && handleFence(h) !== undefined ? await reserveRunning(h, signal) : undefined;
     let c: {
       State: { Running: boolean; Paused?: boolean };
       Config: { Labels: Record<string, string> | null };
@@ -1712,7 +1624,8 @@ export function createDockerSandbox(
       throw e;
     }
     // the restarted proxy is closed until it gets rules: never older ones than these
-    if (rules !== undefined) await applyRulesFor(h, rules, signal);
+    if (rules !== undefined)
+      await applyRules(h.id, rules, signal, undefined, false, ticket ?? (await reserve(h, signal)));
     return "resumed";
   }
 
@@ -1740,6 +1653,8 @@ export function createDockerSandbox(
       const exit = reply.exit as { code?: unknown } | null | undefined;
       return {
         network: networkReport(reply),
+        stopped: reply.stopped === true,
+        launched: reply.launched === true,
         known: typeof reply.startedAt === "string" || reply.launched === true,
         exit:
           exit !== null &&
@@ -1749,8 +1664,8 @@ export function createDockerSandbox(
             : undefined,
       };
     } catch {
-      // the proxy cannot answer: nothing is reported, and the tag is taken to have run
-      return { network: undefined, known: true, exit: undefined };
+      // A failed report is inconclusive, so do not claim an unobserved launch or exit.
+      return { network: undefined, known: true, exit: undefined, stopped: false, launched: false };
     }
   };
 
@@ -1772,13 +1687,13 @@ export function createDockerSandbox(
     if (req.background !== undefined)
       throw new Error("Foreground exec cannot carry background fields.");
     checkRules(req.rules, true);
-    const ctl = execControlPath(req.tag);
     const env = commandEnv(h, req.tag, req.env);
+    const registered = await prepare(h, req.rules, signal, req.tag);
+    if (!registered.created) throw new Error("This command tag already ran.");
+    await test.beforeLaunch?.();
     const r = await autoStart(h, signal, async () => {
-      const registered = await applyRulesFor(h, req.rules, signal, req.tag);
-      if (!registered.created) throw new Error("This command tag already ran.");
       return run(h.id, {
-        cmd: execArgv(ctl, req.command, req.timeoutMs),
+        cmd: execArgv(req.tag, req.command, req.timeoutMs),
         user: SANDBOX_USER,
         env,
         imagePath: true,
@@ -1786,7 +1701,9 @@ export function createDockerSandbox(
         maxOutputBytes: req.maxOutputBytes,
         timeoutMs: req.timeoutMs,
         signal,
-        kill: killer(h.id, ctl),
+        kill: async () => {
+          await killTags(h, [req.tag], AbortSignal.timeout(15000));
+        },
         incarnation: h,
       });
     });
@@ -1804,7 +1721,7 @@ export function createDockerSandbox(
   /** Runs one of the background script's ops in the container, as the sandbox user. */
   const backgroundOp = (
     h: SandboxHandle,
-    op: "launch" | "status" | "tail",
+    op: "launch" | "status" | "tail" | "verify",
     request: unknown,
     signal: AbortSignal,
     o: Pick<RunOpts, "cwd" | "env"> = {},
@@ -1836,17 +1753,25 @@ export function createDockerSandbox(
     if (issued === null || issued > Date.now() + CLOCK_SKEW_MS)
       throw new Error("Invalid or future command tag.");
     checkRules(req.rules, true);
-    const ctl = execControlPath(req.tag);
     const env = commandEnv(h, req.tag, req.env);
+    if (req.background && req.background.retainUntilMs <= Date.now())
+      throw new Error("Output retention has expired.");
+    const registered = await prepare(h, req.rules, signal, req.tag);
+    if (!registered.created) {
+      if (!(await reportOf(h, req.tag)).launched)
+        throw new Error("Command launch has not been confirmed.");
+      return { startedAt: registered.startedAt };
+    }
+    await test.beforeLaunch?.();
     return autoStart(h, signal, async () => {
-      const registered = await applyRulesFor(h, req.rules, signal, req.tag);
-      if (!registered.created) return { startedAt: registered.startedAt };
       const r = await backgroundOp(
         h,
         "launch",
         {
           tag: req.tag,
-          argv: execArgv(ctl, req.command, req.timeoutMs),
+          command: req.command,
+          seconds: req.timeoutMs / 1000,
+          background: req.background,
           maxOut: req.maxOutputBytes,
         },
         signal,
@@ -1881,14 +1806,15 @@ export function createDockerSandbox(
     // the proxy's record on its volume, read by starting the proxy alone (nothing of the sandbox
     // starts; the proxy begins closed and is left running, as a resume would find it).
     if (r === undefined) {
-      await checkIncarnation(h, signal);
+      const { State } = await checkIncarnation(h, signal);
       const fence = (await instanceFence(h.id, signal, false)) ?? 0;
       if (!(await ensureEgressRunning(h.id, signal, fence))) {
         // only a recreate gives this instance its network back: its records cannot be read
-        return { state: "exited", exitCode: null } as const;
+        throw new Error("Command history is unavailable.");
       }
-      const { known, exit } = await reportOf(h, tag);
+      const { known, exit, launched, stopped } = await reportOf(h, tag);
       if (exit !== undefined) return { state: "exited", exitCode: exit.code } as const;
+      if (known && (State.Running || (!launched && !stopped))) return { state: "running" } as const;
       return known
         ? ({ state: "exited", exitCode: null } as const)
         : ({ state: "unknown" } as const);
@@ -1897,8 +1823,8 @@ export function createDockerSandbox(
     if (r.exitCode !== 0) throw new Error(`cannot read the status of ${tag}: ${stderrOf(r)}`);
     const answer = parseStatusAnswer(r.stdout.toString("utf8"));
     const { network, known } = await reportOf(h, tag);
-    // a start marker on the device's records volume proves the tag ran, whatever the proxy knows
-    return execStatus(answer, known || (answer.state === "none" && answer.launched), network);
+    // Registration without launch is unresolved until cancellation or a supervisor receipt.
+    return execStatus(answer, known, network);
   };
 
   const tailOf = async (
@@ -1925,11 +1851,7 @@ export function createDockerSandbox(
     return parseTailAnswer(r.stdout.toString("utf8"));
   };
 
-  /**
-   * Kills the running commands of `tags` and answers the ones that were running. When the kill
-   * script cannot even start (the process limit is reached) the container restarts, which ends
-   * every command in it: all `tags` then count as stopped.
-   */
+  /** Record cancellation first. Never restart siblings if proof is unavailable. */
   const killTags = async (
     h: SandboxHandle,
     tags: string[],
@@ -1952,19 +1874,13 @@ export function createDockerSandbox(
     const within = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
     let r: RunResult | undefined;
     try {
-      r = await ifRunning(() =>
-        run(h.id, {
-          cmd: ["/bin/sh", "-c", KILL_TAGS_SCRIPT, "capybara-kill", ...tags],
-          user: SANDBOX_USER,
-          maxOutputBytes: 128 * 1024,
-          signal: within,
-          incarnation: h,
-        }),
-      );
+      await test.beforeVerify?.();
+      r = await ifRunning(() => backgroundOp(h, "verify", { tags: stopped }, within));
     } catch (e) {
       if (e instanceof SandboxGoneError) throw e;
       signal.throwIfAborted();
-      r = { ...EMPTY_RUN, exitCode: null };
+      log?.warn("Targeted cancellation could not be verified. Retry the stop.");
+      return { killed: [], stopped: [] };
     }
     if (r === undefined) {
       // Docker also returns 409 when an operator freezes the container with docker pause.
@@ -1976,18 +1892,13 @@ export function createDockerSandbox(
       );
       return { killed: [], stopped: c.State.Running ? [] : stopped };
     }
-    if (r.exitCode === 0 && !r.aborted)
-      return { killed: parseKilled(r.stdout.toString("utf8"), tags), stopped };
     signal.throwIfAborted();
-    log?.warn(
-      "device-docker: the kill command could not run; restarting the container, which also ends other commands in it",
-      { container: h.id },
-    );
-    await api.json("POST", `/containers/${enc(h.id)}/restart`, {
-      query: { t: 0 },
-      signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
-    });
-    return { killed: [], stopped };
+    if (r.exitCode !== 0 || r.aborted || r.truncated) return { killed: [], stopped: [] };
+    const verified: unknown = JSON.parse(r.stdout.toString("utf8"));
+    if (!Array.isArray(verified)) throw new Error("Invalid command stop verification.");
+    const confirmed = stopped.filter((t) => verified.includes(t));
+    const live = Array.isArray(reply.live) ? reply.live : [];
+    return { killed: confirmed.filter((t) => live.includes(t)), stopped: confirmed };
   };
 
   // ---------- device services (browser use spec §5-6, src/services.ts) ----------
@@ -2458,7 +2369,7 @@ export function createDockerSandbox(
     async writeFile(h, { path, bytes, rules }, signal) {
       signal.throwIfAborted();
       checkPath(path);
-      checkWriteRoots(path, rules);
+      checkRules(rules, true);
       const skills = path === "/skills" || path.startsWith("/skills/");
       const r = await fileOp(
         h,
@@ -2524,21 +2435,24 @@ export function createDockerSandbox(
      * manager hands it the container's egress proxy variables (`HTTPS_PROXY` / `HTTP_PROXY`, so a
      * browser's `--proxy-server` reaches the proxy), and the egress proxy enforces the device's
      * allowlist live (an in-place apply swaps the list and closes every connection the new list
-     * does not cover; a change of kind recreates the container, and the service with it). So an
-     * `ifRunning` ensure after an allowlist change has nothing to re-apply.
+     * does not cover, including when OperationRules.publicNetwork changes kind).
      */
     async ensureService(h, spec, opts, signal) {
       checkRules(opts.rules);
       if (spec.host) throw new SandboxScopeDeniedError("This instance cannot start host services.");
       if (opts.ifRunning === true) {
         // never starts anything: a stopped instance has no proxy to give rules to
-        if (await egressRunning(h.id, signal)) await applyRulesFor(h, opts.rules, signal);
+        const ticket = await reserveRunning(h, signal);
+        if (ticket) {
+          await checkIncarnation(h, signal);
+          await applyRules(h.id, opts.rules, signal, undefined, false, ticket);
+        }
         return manageStatus(h, "ensure", spec.name, signal, {
           stdin: managerRequest(spec, { ifRunning: true }),
         });
       }
       // the service runs under the instance's rules (its proxy variables carry no command tag)
-      await autoStart(h, signal, () => applyRulesFor(h, opts.rules, signal));
+      await prepare(h, opts.rules, signal);
       // digest first (R27): the files cross only when the state directory does not hold them
       const first = await manage(h, "ensure", spec.name, signal, {
         stdin: managerRequest(spec),

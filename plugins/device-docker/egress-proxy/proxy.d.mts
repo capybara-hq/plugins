@@ -60,6 +60,10 @@ export interface EgressEntry {
 }
 
 export interface EgressState {
+  reserve(initial?: boolean): { epoch: string; sequence: number };
+  retire(tag: string): void;
+  live(tag: string): boolean;
+  isStopped(tag: string): boolean;
   stop(tags: string[]): string[];
   readonly policy: EgressPolicy;
   readonly testHosts: Record<string, string>;
@@ -95,6 +99,7 @@ export interface EgressState {
     config: unknown,
     privateHosts?: unknown,
     tag?: string | null,
+    ticket?: { epoch: string; sequence: number },
   ): Promise<{ digest: string; created?: boolean; startedAt?: string }>;
 }
 

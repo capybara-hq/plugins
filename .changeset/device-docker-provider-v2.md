@@ -20,3 +20,7 @@ already running under its tag until that tag ends: private hosts are per command
 The `<name>-egress-conf` volume now stays with the file system. It records UUIDv7 command tags and stop
 barriers. `kill` acknowledges durable cancellations in `stopped`, including unseen tags and repeated requests.
 Rebuild both the sandbox and proxy images together.
+
+A command supervisor reaps detached descendants before confirming cancellation. A failed targeted stop
+leaves unrelated work running. Managed background output survives pruning until its deadline. The proxy
+orders network changes across replicas and retires private access at command completion.

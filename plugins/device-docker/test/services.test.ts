@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DeviceServiceSpec, SandboxHandle } from "@capybara-hq/plugin-sdk";
 import { DEVICE_SERVICE_ECHO_SCRIPT, runDeviceServiceConformance } from "@capybara-hq/testing";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   managerArgv,
   managerRequest,
@@ -100,8 +100,17 @@ describe.skipIf(!dockerAvailable)("device-docker services", { timeout: 120_000 }
   const sent: { name: string; bytes: number }[] = [];
   const sentFor = (name: string) => sent.filter((x) => x.name === name).map((x) => x.bytes);
 
+  // Each device consumes a Docker subnet. Release it between tests so parallel
+  // provider suites can still allocate networks on a shared daemon.
+  const devices = new Set<string>();
+  afterEach(async () => {
+    for (const name of devices) await sbx.destroyFileSystemByName(name, sig());
+    devices.clear();
+  });
+
   const create = async (name = `cap-${randomUUID()}`) => {
     const fileSystem = await sbx.createFileSystem({ name, limits: limits(), signal: sig() });
+    devices.add(fileSystem.id);
     const h = await sbx.create({
       fence: FENCE,
       name,
@@ -423,6 +432,7 @@ describe.skipIf(!dockerAvailable)("device-docker services", { timeout: 120_000 }
     );
     const name = `cap-${randomUUID()}`;
     const fileSystem = await sbx.createFileSystem({ name, limits: limits(), signal: sig() });
+    devices.add(fileSystem.id);
     const h = await sbx.create({
       fence: FENCE,
       name,
@@ -474,6 +484,7 @@ describe.skipIf(!dockerAvailable)("device-docker services", { timeout: 120_000 }
       signal: sig(),
     });
     const open = instanceRules({ publicNetwork: { allowlist: ["a.test"] } });
+    devices.add(fileSystem.id);
     const h = await sbx.create({
       fence: FENCE,
       name: fileSystem.id,
