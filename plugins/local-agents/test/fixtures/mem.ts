@@ -250,7 +250,7 @@ export function fakeCtx() {
     async setExternalState(a: { orgId: string; conversationId: string; state: string }) {
       mirrored.push({ kind: "state", ...a });
     },
-    streamExternalText(a: {
+    async streamExternalText(a: {
       orgId: string;
       conversationId: string;
       messageId: string;

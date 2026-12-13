@@ -19,7 +19,10 @@ the web or the mobile app, while it runs on their Mac with their own login (loca
 - **The mirror.** The daemon reports completed messages, tool activity, permission requests and
   turn ends as service events. The plugin mirrors them into the external conversation. Partial
   text is coalesced (at most one live frame every 300 ms per message, 6 a second for the whole
-  daemon) and sent only while nothing durable waits, so it never delays real events.
+  daemon) and sent only while nothing durable waits. The mirror awaits each
+  `ctx.conversations.streamExternalText` call to preserve draft order. If the call fails, the
+  mirror logs a warning without the draft or error details and drops that draft without retrying.
+  Drafts never advance the durable cursor. The final message arrives separately.
 - **Permission requests go to the person.** A request the agent raises becomes a card in the
   conversation and an inbox item. The person's answer goes back to the agent. The plugin never
   decides one itself. A request nobody can answer any more is closed

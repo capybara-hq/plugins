@@ -662,6 +662,44 @@ describe("the mirror of device events", () => {
     ]);
   });
 
+  it("awaits a delayed draft refusal before the next draft and keeps the durable cursor intact", async () => {
+    await startConv();
+    const m = mirror();
+    const frame = { conversationId: "conv-1", epoch: "ep-aaaaaaaa" };
+    await m(event({ ...frame, id: 1, state: "running" }));
+    const stream = vi
+      .spyOn(c.conversations, "streamExternalText")
+      .mockImplementationOnce(async () => {
+        await Promise.resolve();
+        throw new Error("private broker details");
+      });
+    const draft = (text: string) => event({ ...frame, id: 2, delta: { messageId: "a1", text } });
+    await m(draft("private draft"));
+    expect(c.logs).toEqual([
+      {
+        level: "warn",
+        msg: "local-agents: partial text not streamed",
+        fields: { orgId: ORG, deviceId: MAC, seq: 1 },
+      },
+    ]);
+    expect(await store.conversation(ORG, frame.conversationId)).toMatchObject({
+      frameEpoch: frame.epoch,
+      lastFrameId: 1,
+    });
+
+    await m(draft("Hel"));
+    await m(draft("lo"));
+    expect(stream.mock.calls.map(([a]) => a.text)).toEqual(["private draft", "Hel", "lo"]);
+    const events = [message("a1", "Hello")];
+    await m(event({ ...frame, id: 2, events }));
+    expect(c.mirrored.slice(1)).toMatchObject([
+      { kind: "text", text: "Hel" },
+      { kind: "text", text: "lo" },
+      { kind: "append", events },
+    ]);
+    expect((await store.conversation(ORG, frame.conversationId))?.lastFrameId).toBe(2);
+  });
+
   it("drops a body the daemon sent again after a crash (same epoch and id), from the stored pair", async () => {
     await startConv();
     const turn: ExternalEvent = { type: "external_turn", payload: { state: "ended" } };
