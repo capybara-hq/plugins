@@ -1,8 +1,8 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildDaemon } from "../../../daemon/build.js";
 import {
   killTree,
@@ -30,7 +30,7 @@ afterEach(() => {
 });
 
 describe("the daemon as the device runs it", () => {
-  it("recovers detached agent groups after the service group is killed", async () => {
+  it("ends the private agent group on daemon SIGKILL before any recovery", async () => {
     outDir = mkdtempSync(join(tmpdir(), "cla-svc-"));
     await buildDaemon(join(outDir, "service"));
     machine = fakeMachine(["claude"]);
@@ -62,10 +62,18 @@ describe("the daemon as the device runs it", () => {
     await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8") !== "");
     const child = Number(readFileSync(pidFile, "utf8"));
     expect(alive(child)).toBe(true);
+    const trees = join(outDir, "state", "trees");
+    const record = readdirSync(trees).find((name) => name.endsWith(".json"));
+    if (!record) throw Error("Missing tree record");
+    const leader = JSON.parse(readFileSync(join(trees, record), "utf8")).group.pgid;
+    expect(alive(leader)).toBe(true);
 
     // the device's last step: SIGKILL to the group (no handler of the daemon runs)
     process.kill(-(daemon.pid as number), "SIGKILL");
     await until(() => daemon?.signalCode === "SIGKILL");
+    await vi.waitFor(() => expect([alive(leader), alive(child)]).toEqual([false, false]), {
+      timeout: 5000,
+    });
     const replacement = await startTestDaemon({ stateDir: join(outDir, "state") });
     try {
       expect(alive(child)).toBe(false);

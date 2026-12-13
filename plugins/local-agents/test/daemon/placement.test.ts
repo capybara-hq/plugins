@@ -35,11 +35,11 @@ const admission = (p: string, t: string): ServiceAdmission => ({
   mode: "manual",
   action: { kind: "launch", messageId: "m" },
 });
-const start = (d: TestDaemon, p: string, t: string) =>
+const start = (d: TestDaemon, p: string, t: string, conversationId = t, messageId = "m") =>
   rawRequest(
     d.socketPath,
-    { op: "start", conversationId: t, messageId: "m", kind: "claude", cwd: stateDir, text: "hi" },
-    admission(p, t),
+    { op: "start", conversationId, messageId, kind: "claude", cwd: stateDir, text: "hi" },
+    { ...admission(p, t), conversationId, action: { kind: "launch", messageId } },
   );
 const stop = (d: TestDaemon, p: string, t: string) =>
   rawRequest(d.socketPath, undefined, { kind: "stopTree", ...work(p, t) });
@@ -81,13 +81,29 @@ it("reserves the last slot once, seals durably and still acknowledges cleanup", 
   const id = results[0]?.ok ? "lastA" : "lastB";
   expect(registry.drivers).toHaveLength(1);
   expect(JSON.parse(readFileSync(join(stateDir, "placement.json"), "utf8")).sealed).toBe(true);
-  expect(await start(d, "p", "overflow")).toMatchObject({ ok: false });
+  expect(await start(d, "p", "overflow")).toMatchObject({
+    ok: false,
+    code: "service_restarting",
+    reason: "placement_sealed",
+  });
+  expect(await start(d, "p", id)).toEqual({ ok: true });
+  expect(await start(d, "p", "unused", id)).toEqual({ ok: true, code: "already_handled" });
+  expect(await stop(d, "p", "unused")).toEqual(work("p", "unused"));
+  expect(
+    d.events.bodies.flatMap((b) => b.events ?? []).filter((e) => e.type === "tree_ended"),
+  ).toHaveLength(0);
   expect(await stop(d, "p", id)).toEqual(work("p", id));
   expect(await stop(d, "p", "unknown")).toEqual(work("p", "unknown"));
   d = await boot("p");
   expect(await stop(d, "p", id)).toEqual(work("p", id));
   expect(await stop(d, "p", "unknown")).toEqual(work("p", "unknown"));
-  expect(await start(d, "p", "unknown")).toMatchObject({ ok: false });
+  expect(await start(d, "p", "unknown")).toMatchObject({
+    ok: false,
+    code: "service_restarting",
+    reason: "placement_sealed",
+  });
+  expect(await start(d, "p", "unused", id)).toEqual({ ok: true, code: "already_handled" });
+  expect(await start(d, "p", id)).toEqual({ ok: true });
   expect(files()).toHaveLength(LOCAL_AGENT_PLACEMENT_TREE_LIMIT);
   expect(registry.drivers).toHaveLength(1);
   d = await boot("replacement");
@@ -139,4 +155,181 @@ it("reconciles an outbox append that committed just before a terminal journal up
   expect(d.events.bodies.filter((b) => b.events?.some((e) => e.type === "tree_ended"))).toEqual([
     body,
   ]);
+});
+
+it("acknowledges an unused tree only once without retiring the original live binding", async () => {
+  const d = await boot("p");
+  expect(await start(d, "p", "first")).toEqual({ ok: true });
+  for (let i = 0; i < 2; i++) {
+    expect(await start(d, "p", "second", "first")).toEqual({ ok: true, code: "already_handled" });
+    expect(await start(d, "p", "first")).toEqual({ ok: true });
+  }
+  await d.events.next((b) => !!b.events?.some((e) => e.type === "tree_ended"));
+  expect(await stop(d, "p", "second")).toEqual(work("p", "second"));
+  const a = admission("p", "first");
+  expect(
+    await rawRequest(
+      d.socketPath,
+      {
+        op: "send",
+        conversationId: "first",
+        messageId: "next",
+        interrupt: false,
+        text: "second turn",
+      },
+      { ...a, action: { kind: "turn", messageId: "next" } },
+    ),
+  ).toEqual({ ok: true });
+  expect(registry.drivers[0]?.sent).toEqual(["hi", "second turn"]);
+  expect(
+    d.events.bodies.flatMap((b) => b.events ?? []).filter((e) => e.type === "tree_ended"),
+  ).toEqual([{ type: "tree_ended", payload: { ...work("p", "second"), reason: "interrupted" } }]);
+});
+
+it("quarantines broken records and seals a corrupt placement until replacement", async () => {
+  const trees = new TreeStore(stateDir, "p");
+  trees.claim(admission("p", "t"));
+  writeFileSync(join(stateDir, "trees", files()[0] as string), "{");
+  writeFileSync(join(stateDir, "placement.json"), "{");
+  let d = await boot("p");
+  expect(files().some((name) => name.endsWith(".bad"))).toBe(true);
+  expect(await start(d, "p", "other")).toMatchObject({
+    ok: false,
+    code: "service_restarting",
+    reason: "placement_sealed",
+  });
+  expect(await stop(d, "p", "t")).toMatchObject({ ok: false });
+  d = await boot("q");
+  expect(await start(d, "q", "new")).toEqual({ ok: true });
+  expect(await start(d, "p", "t")).toMatchObject({ ok: false });
+});
+
+it("preserves fenced cleanup debt across rotation and restart and blocks only its conversation", async () => {
+  const trees = new TreeStore(stateDir, "p");
+  trees.claim(admission("p", "stuck"));
+  const original = TreeStore.prototype.confirm;
+  const spy = vi.spyOn(TreeStore.prototype, "confirm").mockImplementation(async function (
+    this: TreeStore,
+    w,
+    dir,
+  ) {
+    if (w.treeId === "stuck") throw Error("unconfirmed");
+    return original.call(this, w, dir);
+  });
+  try {
+    for (const p of ["p", "q", "q", "r"]) {
+      const d = await boot(p);
+      expect(await start(d, p, "recover", "stuck", "next")).toMatchObject({
+        ok: false,
+        code: "service_restarting",
+        reason: "reconciliation_pending",
+      });
+      expect(await start(d, p, `other-${p}`)).toEqual({ ok: true });
+      if (p !== "p") {
+        const dir = join(stateDir, "cleanup");
+        expect(readdirSync(dir)).toHaveLength(1);
+        expect(
+          JSON.parse(readFileSync(join(dir, readdirSync(dir)[0] as string), "utf8")),
+        ).toMatchObject({ work: work("p", "stuck"), stopped: true, conversationId: "stuck" });
+      }
+    }
+  } finally {
+    spy.mockRestore();
+  }
+  const d = await boot("r");
+  expect(await start(d, "r", "recover", "stuck", "next")).toEqual({ ok: true });
+  expect(readdirSync(join(stateDir, "cleanup"))).toHaveLength(0);
+});
+
+it("retains the previous bucket when all cleanup slots are occupied", async () => {
+  const trees = new TreeStore(stateDir, "p");
+  trees.claim(admission("p", "waiting"));
+  const dir = join(stateDir, "cleanup");
+  for (let i = 0; i < 4096; i++) {
+    const w = work("old", `unresolved-${i}`);
+    const hash = createHash("sha256").update(JSON.stringify(w)).digest("hex");
+    writeFileSync(
+      join(dir, `${hash}.json`),
+      JSON.stringify({
+        work: w,
+        conversationId: "other",
+        stopped: true,
+        reason: "interrupted",
+        processes: [],
+      }),
+    );
+  }
+  const spy = vi.spyOn(TreeStore.prototype, "confirm").mockRejectedValue(Error("unconfirmed"));
+  const logs: string[] = [];
+  try {
+    daemon = await startTestDaemon({
+      stateDir,
+      registry,
+      placementId: "q",
+      log: (m) => logs.push(m),
+    });
+    expect(await start(daemon, "q", "blocked")).toMatchObject({
+      ok: false,
+      code: "service_restarting",
+      reason: "reconciliation_pending",
+    });
+    expect(logs.some((m) => m.includes("4096 cleanup slots"))).toBe(true);
+    expect(files()).toHaveLength(1);
+    expect(readdirSync(dir)).toHaveLength(4096);
+    expect(JSON.parse(readFileSync(join(stateDir, "placement.json"), "utf8")).id).toBe("p");
+    expect(registry.drivers).toHaveLength(0);
+    await daemon.stop();
+    daemon = undefined;
+    // One confirmed exit frees a slot for the fenced tree in the old bucket.
+    const retry = new TreeStore(stateDir, "q");
+    vi.useFakeTimers();
+    try {
+      await retry.recover();
+      expect(() => retry.claim(admission("q", "blocked"))).toThrow(/Restarting/);
+      spy.mockResolvedValueOnce(undefined);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(() => retry.claim(admission("q", "blocked"))).not.toThrow();
+      expect(readdirSync(dir)).toHaveLength(4096);
+      expect(JSON.parse(readFileSync(join(stateDir, "placement.json"), "utf8")).id).toBe("q");
+    } finally {
+      retry.close();
+      vi.useRealTimers();
+    }
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it("quarantines legacy keys without acknowledging their stops or blocking replacement", async () => {
+  new TreeStore(stateDir, "p");
+  const w = work("p", "legacy");
+  const key = createHash("sha256").update(w.treeId).digest("hex");
+  writeFileSync(
+    join(stateDir, "trees", `${key}.json`),
+    JSON.stringify({ work: w, stopped: false, processes: [] }),
+  );
+  const d = await boot("p");
+  expect(await start(d, "p", "legacy")).toMatchObject({ ok: false });
+  expect(await stop(d, "p", "legacy")).toMatchObject({ ok: false });
+  expect(await start(d, "p", "other")).toEqual({ ok: true });
+  const next = await boot("q");
+  expect(await start(next, "q", "legacy")).toEqual({ ok: true });
+});
+
+it("automatically unblocks a conversation after a successful reconciliation retry", async () => {
+  new TreeStore(stateDir, "p").claim(admission("p", "pending"));
+  const next = new TreeStore(stateDir, "q");
+  const retry = { ...admission("q", "new"), conversationId: "pending" };
+  vi.useFakeTimers();
+  try {
+    vi.spyOn(next, "confirm").mockRejectedValueOnce(Error("still alive"));
+    await next.recover();
+    expect(() => next.claim(retry)).toThrow(/Restarting/);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(() => next.claim(retry)).not.toThrow();
+    expect(readdirSync(join(stateDir, "cleanup"))).toHaveLength(0);
+  } finally {
+    next.close();
+    vi.useRealTimers();
+  }
 });

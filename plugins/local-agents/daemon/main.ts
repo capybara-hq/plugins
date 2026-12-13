@@ -31,6 +31,7 @@ import {
   SessionStore,
   TreeGone,
 } from "./sessions.js";
+import { ServiceRestarting } from "./trees.js";
 
 export interface DaemonOptions {
   /** The unix socket to listen on (`CAPYBARA_SERVICE_SOCKET`). */
@@ -57,13 +58,16 @@ export interface Daemon {
 const ENC = new TextEncoder();
 const DEC = new TextDecoder();
 
-const fail = (e: unknown): AgentReply => ({
-  ok: false,
-  error: e instanceof Error ? e.message : String(e),
-  ...(e instanceof TreeGone && { code: "tree_gone" as const }),
-  ...(isReported(e) && { reported: true as const }),
-  ...(isRequestClosed(e) && { code: "request_closed" as const }),
-});
+const fail = (e: unknown): AgentReply =>
+  e instanceof ServiceRestarting
+    ? { ok: false, code: "service_restarting", reason: e.reason, error: e.message }
+    : {
+        ok: false,
+        error: e instanceof Error ? e.message : String(e),
+        ...(e instanceof TreeGone && { code: "tree_gone" as const }),
+        ...(isReported(e) && { reported: true as const }),
+        ...(isRequestClosed(e) && { code: "request_closed" as const }),
+      };
 
 const str = (x: unknown): x is string => typeof x === "string" && x !== "";
 /** A conversation id: its bytes name its session directory, so its length is bounded. */
@@ -206,9 +210,10 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
           return { ok: true };
         }
         return { ok: true, usage: await registry.usage(req.kind) };
-      default:
-        await sessions.handle(req, envelope.admission, receipt);
-        return { ok: true };
+      default: {
+        const code = await sessions.handle(req, envelope.admission, receipt);
+        return code ? { ok: true, code } : { ok: true };
+      }
     }
   }
 

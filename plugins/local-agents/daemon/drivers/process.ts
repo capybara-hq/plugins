@@ -280,7 +280,27 @@ export interface AgentGroup {
 }
 const groups = new Map<Child, AgentGroup>();
 // No part of the executable path or arguments is parsed as shell syntax.
-const GATE = 'IFS= read -r ready <&3 && [ "$ready" = go ] || exit 125; exec 3<&-; exec "$@"';
+// The watcher has no protocol descriptors. Only this daemon holds the other end
+// of fd 4, so a hard crash also stops the private group without another boot.
+const GATE = `
+IFS= read -r ready <&3 && [ "$ready" = go ] || exit 125
+exec 3<&-
+( IFS= read -r ignored <&4; kill -KILL 0 ) </dev/null >/dev/null 2>&1 &
+exec 4<&-
+exec "$@"
+`;
+
+function gateOptions(env: Env) {
+  const clean: Env = {};
+  const restore: string[] = [];
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) continue;
+    if (key.startsWith("BASH_FUNC_") || key === "ENV" || key === "BASH_ENV")
+      restore.push(`${key}=${value}`);
+    else clean[key] = value;
+  }
+  return { env: clean, argv: restore.length ? ["/usr/bin/env", ...restore] : [] };
+}
 
 export function spawnAgent(
   file: string,
@@ -295,11 +315,13 @@ export function spawnAgent(
   }
   if (record && !isAbsolute(file)) throw Error("Expected absolute CLI path.");
   const options = { cwd: opts.cwd, env: opts.env as NodeJS.ProcessEnv };
-  const child: Child = record
-    ? spawn("/bin/sh", ["-c", GATE, "sh", file, ...args], {
-        ...options,
+  const gateEnv = record ? gateOptions(opts.env) : undefined;
+  const child: Child = gateEnv
+    ? spawn("/bin/sh", ["-c", GATE, "sh", ...gateEnv.argv, file, ...args], {
+        cwd: opts.cwd,
+        env: gateEnv.env,
         detached: true,
-        stdio: ["pipe", "pipe", "pipe", "pipe"],
+        stdio: ["pipe", "pipe", "pipe", "pipe", "pipe"],
       })
     : spawn(file, args, { ...options, detached: false, stdio: "pipe" });
   running.add(child);
@@ -317,6 +339,9 @@ export function spawnAgent(
   // a closed pipe must not throw out of the daemon
   child.stdin.on("error", () => undefined);
   if (record) {
+    const lifetime = child.stdio[4] as Writable;
+    lifetime.on("error", () => undefined);
+    child.once("exit", () => lifetime.destroy());
     const gate = child.stdio[3] as Writable;
     gate.on("error", () => undefined);
     try {
@@ -423,7 +448,7 @@ async function sweep(child: ChildProcessWithoutNullStreams, graceMs = 500): Prom
  */
 export async function killTree(
   child: ChildProcessWithoutNullStreams,
-  graceMs = 1000,
+  graceMs = 500,
 ): Promise<void> {
   const pid = child.pid;
   if (pid === undefined) return;

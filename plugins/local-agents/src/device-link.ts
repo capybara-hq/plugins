@@ -11,7 +11,12 @@ import type { AgentReply, AgentRequest } from "../daemon/protocol.js";
 import { SERVICE } from "./service.js";
 export const restarting = (d: PersonalDeviceView) => d.restartingHostServices.includes(SERVICE);
 export const isRestarting = (e: unknown) =>
-  e instanceof DeviceAccessError && e.code === "host_service_restarting";
+  typeof e === "object" &&
+  e !== null &&
+  "name" in e &&
+  e.name === "DeviceAccessError" &&
+  "code" in e &&
+  e.code === "host_service_restarting";
 
 import type { Blocked } from "./store.js";
 
@@ -158,6 +163,24 @@ export function daemonRequest(deviceAccess: Pick<DeviceAccessCtx, "hostRequest">
       typeof (reply as AgentReply).ok !== "boolean"
     )
       throw new Error("The local agents service sent an answer without ok.");
+    if (
+      (body.op === "start" || body.op === "send") &&
+      "ok" in reply &&
+      reply.ok === false &&
+      "code" in reply &&
+      reply.code === "service_restarting" &&
+      "reason" in reply &&
+      (reply.reason === "placement_sealed" || reply.reason === "reconciliation_pending") &&
+      "error" in reply &&
+      typeof reply.error === "string" &&
+      Object.keys(reply).every((k) => ["ok", "code", "reason", "error"].includes(k))
+    ) {
+      throw new DeviceAccessError(
+        "host_service_restarting",
+        "Restarting the local agent service…",
+        { cause: { code: reply.code, reason: reply.reason } },
+      );
+    }
     return reply as AgentReply;
   };
 }

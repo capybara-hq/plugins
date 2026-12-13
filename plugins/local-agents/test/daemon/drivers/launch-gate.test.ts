@@ -126,3 +126,25 @@ it("reports EPERM as an unconfirmed exit and does not spin", async () => {
     await reapRecorded([[pid, start]]);
   }
 });
+
+it("isolates the gate from shell hooks while preserving the CLI environment", async () => {
+  const marker = join(dir, "hooks");
+  const env = {
+    ENV: "/tmp/ignored $ENV",
+    BASH_ENV: "/tmp/ignored ' file",
+    "BASH_FUNC_read%%": "() { exit 99; }",
+    "BASH_FUNC_[%%": "() { exit 98; }",
+  };
+  const child = spawnAgent(
+    process.execPath,
+    ["-e", "require('fs').writeFileSync(process.argv[1],JSON.stringify(process.env))", marker],
+    { cwd: dir, env },
+    (c) => recordProcess(c, () => {}),
+  );
+  try {
+    expect((await once(child, "exit"))[0]).toBe(0);
+    expect(JSON.parse(readFileSync(marker, "utf8"))).toMatchObject(env);
+  } finally {
+    await killTree(child);
+  }
+});

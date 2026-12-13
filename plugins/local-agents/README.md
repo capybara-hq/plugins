@@ -74,16 +74,20 @@ the web or the mobile app, while it runs on their Mac with their own login (loca
 - **The daemon's socket** is created with owner-only permissions. Other processes of that
   user may still be able to connect. Whether Codex or Antigravity can connect from safe modes
   depends on the CLI's operating system sandbox policy. File permissions alone cannot isolate
-  processes running as the same user.
+  processes running as the same user. Even in a safe mode, an approved command with socket
+  access could forge an admission or refresh its own deadline. The design treats code running
+  as the machine user as trusted within that boundary.
 - **Process lifetime.** Probes stay in the daemon's process group. Each session CLI has a
   private group. A fixed shell script waits on a dedicated pipe until the daemon has recorded
   its group and birth time, then executes the absolute CLI path with the original argument
-  vector. The daemon stops the whole group and recorded descendants on exit. After a hard
-  crash, reconciliation runs on restart. A process that creates its own session before it is
-  sampled may evade tracking. Unconfirmed stops are retried without acknowledging success.
+  vector. A watcher in that group stops it when its pipe to the daemon closes, even on a
+  hard crash. Restart also reconciles recorded survivors. A process that creates its own session
+  before sampling may evade tracking. Unconfirmed stops are retried without acknowledging success.
 - **Placement.** Only the supervisor selects the placement. Each placement admits at most
   4096 distinct tree IDs including unknown stops. Once sealed it accepts cleanup and controls
-  for existing work. Rotation waits for all previous trees to stop, then retires their records.
+  for existing work. Rotation fences old trees and retains cleanup records for unconfirmed
+  exits. Those block recovery of the affected conversation until cleanup succeeds. When all
+  4096 cleanup slots are occupied, rotation waits for capacity and retries automatically.
 - **The daemon reads no credentials.** It never reads `~/.claude`, `~/.codex` or Antigravity's
   files. It runs the binaries found on the login `PATH` (absolute entries only) and hides Capybara's own `CAPYBARA_*` variables from the agents. The usage report may
   include the login email the agent itself reports. It is shown only on the person's own page.

@@ -433,6 +433,48 @@ describe("bounded calls, one writer of state, owed deletions", () => {
     },
   );
 
+  it.each(["placement_sealed", "reconciliation_pending"] as const)(
+    "maps a pre-acceptance %s response only on the original request",
+    async (reason) => {
+      add("claude");
+      c.answer(() => ({
+        ok: false,
+        code: "service_restarting",
+        reason,
+        error: "private device message",
+      }));
+      const expected = {
+        name: "DeviceAccessError",
+        code: "host_service_restarting",
+        message: "Restarting the local agent service…",
+        cause: { code: "service_restarting", reason },
+      };
+      const launch = { ...sendArgs(), project: null, targetKey: "claude" };
+      await expect(target().start(launch)).rejects.toMatchObject(expected);
+      c.answer(() => ({ ok: true, code: "already_handled" }));
+      expect(await target().start(launch)).toBeUndefined();
+      c.answer(() => ({
+        ok: false,
+        code: "service_restarting",
+        reason,
+        error: "private device message",
+      }));
+      await expect(target().send({ ...sendArgs(), messageId: "m3" })).rejects.toMatchObject(
+        expected,
+      );
+      expect(c.requests.map((r) => r.body.op)).toEqual(["start", "start", "send"]);
+      expect(c.mirrored).toEqual([]);
+    },
+  );
+  it("never infers pre-acceptance from an error string", async () => {
+    await started();
+    c.answer(() => ({ ok: false, error: "service_restarting" }));
+    await target().send(sendArgs());
+    expect(c.requests).toHaveLength(1);
+    expect(c.mirrored[0]).toMatchObject({
+      events: [{ type: "external_turn", payload: { state: "failed" } }],
+    });
+  });
   it("forwards only the typed tree_gone result for send and answer", async () => {
     await started();
     c.answer(() => ({ ok: false, code: "tree_gone", error: "stopped" }));

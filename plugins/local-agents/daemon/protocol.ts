@@ -85,7 +85,16 @@ export type AgentRequest =
   | { op: "stop"; conversationId: string }
   | { op: "delete"; conversationId: string };
 
+export type RestartReason = "placement_sealed" | "reconciliation_pending";
 export type AgentReply =
+  | { ok: true; code: "already_handled" }
+  | {
+      ok: false;
+      code: "service_restarting";
+      reason: RestartReason;
+      error: string;
+      reported?: never;
+    }
   | { ok: true }
   | { ok: true; agents: AgentDetection[] }
   | { ok: true; usage: UsageReport }

@@ -27,7 +27,7 @@ import type {
   DriverEvent,
   DriverSessionOptions,
 } from "./protocol.js";
-import { Expiry, sameTree, TreeStore, targetOf } from "./trees.js";
+import { Expiry, ServiceRestarting, sameTree, TreeStore, targetOf } from "./trees.js";
 import { admittedDirectory } from "./workspace.js";
 
 /** The longest conversation id a session is kept for (it names a directory). */
@@ -38,7 +38,12 @@ export class TreeGone extends Error {
     super("The local agent process has stopped.");
   }
 }
+// Per-conversation recent receipt cache. A miss proves nothing about acceptance.
+// The kernel must never redispatch accepted or uncertain messages, even past this
+// window or after replacement. Tree and placement fences apply independently.
 const HANDLED_MAX = 100;
+type Receipt = { messageId: string; work: TreeStop };
+type DispatchResult = undefined | "already_handled";
 type EndReason = import("./events.js").TreeEnded["payload"]["reason"];
 
 export interface OpenRequest {
@@ -84,7 +89,7 @@ export interface SessionMeta {
   running: boolean;
   outstanding?: number;
   /** The last message ids handled, newest last. */
-  handled: string[];
+  handled: (Receipt | string)[];
   /**
    * The ids of the requests sent to the conversation and not yet answered or closed (as sent,
    * after `safeId`): closed with `external_request_closed` once nobody can answer them.
@@ -335,14 +340,14 @@ export class SessionManager {
     return closed;
   }
 
-  private readonly calls = new Map<string, Promise<void>>();
+  private readonly calls = new Map<string, Promise<DispatchResult>>();
 
   /** Serialize calls per conversation. A stop control fences dispatch immediately, even during a launch. */
   handle(
     req: Extract<AgentRequest, { conversationId: string }>,
     a?: ServiceAdmission,
     receipt = performance.now(),
-  ): Promise<void> {
+  ): Promise<DispatchResult> {
     const id = req.conversationId;
     const run = (this.calls.get(id) ?? Promise.resolve())
       .catch(() => undefined)
@@ -355,9 +360,12 @@ export class SessionManager {
           return;
         }
         if (!a || a.conversationId !== id) throw Error("Missing or mismatched admission.");
-        this.trees.require(a);
-        if (req.op === "answer") return this.answer(req, a, receipt);
-        await this.dispatch(req, a, receipt);
+        this.trees.validate(a);
+        if (req.op === "answer") {
+          await this.answer(req, a, receipt);
+          return;
+        }
+        return this.dispatch(req, a, receipt);
       })
       .finally(() => {
         if (this.calls.get(id) === run) this.calls.delete(id);
@@ -407,7 +415,7 @@ export class SessionManager {
     req: Extract<AgentRequest, { op: "start" | "send" }>,
     a: ServiceAdmission,
     receipt: number,
-  ) {
+  ): Promise<DispatchResult> {
     const { action } = a;
     if ((action.kind !== "launch" && action.kind !== "turn") || action.messageId !== req.messageId)
       throw Error("Wrong action or message.");
@@ -420,24 +428,44 @@ export class SessionManager {
     if (localAgentModePolicy(a.agent, a.initiator, a.mode).requiresGrant && !a.deadline)
       throw Error("Missing delegation.");
     const id = req.conversationId;
-    let current = this.live.get(id);
-    if (current?.revoked) {
-      await this.terminate(current, "expired");
-      current = this.live.get(id);
+    const current = this.live.get(id);
+    const existing = current?.meta ?? (await this.store.read(id));
+    if (
+      existing &&
+      (existing.orgId !== a.orgId ||
+        existing.accountId !== a.accountId ||
+        existing.deviceId !== a.deviceId ||
+        existing.kind !== a.agent ||
+        (req.op === "start" && req.cwd !== existing.cwd))
+    )
+      throw Error("Session identity mismatch.");
+    const previous = existing?.handled.find(
+      (r) => (typeof r === "string" ? r : r.messageId) === req.messageId,
+    );
+    if (current && sameTree(current.binding, a)) this.identity(current, a);
+    if (action.kind === "launch" && previous) {
+      if (typeof previous === "string") throw Error("Cannot verify the original tree receipt.");
+      if (sameTree(previous.work, a)) return;
+      // A separate receipt never grants or stops the tree that accepted the message.
+      await this.trees.unused(a);
+      return "already_handled";
     }
-    if (current) {
-      this.identity(current, a);
-      if (req.op === "start" && current.meta.cwd !== req.cwd) throw Error("Wrong directory.");
-      if (current.meta.handled.includes(req.messageId)) return;
-      if (action.kind !== "turn" || req.op !== "send")
-        throw Error("A launch cannot replace a live tree.");
+    if (action.kind === "turn") {
+      if (!current || current.revoked || !sameTree(current.binding, a)) {
+        if (previous) throw Error("A previous tree already accepted this message.");
+        throw new TreeGone();
+      }
+      if (previous) return;
+      if (req.op !== "send") throw Error("A launch cannot replace a live tree.");
       const budget = a.deadline ? new Expiry(a.deadline, receipt) : undefined;
       this.check(current, a, budget);
-      return this.exclusive(current, async () => {
+      await this.exclusive(current, async () => {
         if (current.revoked) throw new TreeGone();
         this.check(current, a, budget, true);
         const meta = current.meta;
-        meta.handled = [...meta.handled, req.messageId].slice(-HANDLED_MAX);
+        meta.handled = [...meta.handled, { messageId: req.messageId, work: targetOf(a) }].slice(
+          -HANDLED_MAX,
+        );
         meta.running = true;
         current.turns++;
         meta.outstanding = current.turns;
@@ -456,27 +484,20 @@ export class SessionManager {
           throw reported(e);
         }
       });
+      return;
     }
-    const existing = await this.store.read(id);
-    if (!existing && action.kind === "turn") throw new TreeGone();
-    if (!existing && req.op !== "start") throw Error(NOT_FOUND_MESSAGE);
-    if (existing) {
-      if (
-        existing.orgId !== a.orgId ||
-        existing.accountId !== a.accountId ||
-        existing.deviceId !== a.deviceId ||
-        existing.kind !== a.agent ||
-        (req.op === "start" && req.cwd !== existing.cwd)
-      )
-        throw Error("Session identity mismatch.");
-      if (existing.mode !== a.mode && a.initiator !== "person")
-        throw Error("Only the owner can change modes.");
-      if (existing.handled.includes(req.messageId)) {
-        if (action.kind === "launch") return;
-        throw Error("A previous tree already accepted this message.");
+    if (current) {
+      if (!current.revoked || sameTree(current.binding, a))
+        throw Error("A launch requires a fresh tree.");
+      try {
+        await this.terminate(current, "expired");
+      } catch {
+        throw new ServiceRestarting("reconciliation_pending");
       }
     }
-    if (action.kind !== "launch") throw new TreeGone();
+    if (!existing && req.op !== "start") throw Error(NOT_FOUND_MESSAGE);
+    if (existing && existing.mode !== a.mode && a.initiator !== "person")
+      throw Error("Only the owner can change modes.");
     const budget = a.deadline ? new Expiry(a.deadline, receipt) : undefined;
     const meta: SessionMeta = existing ?? {
       conversationId: id,
@@ -504,7 +525,9 @@ export class SessionManager {
     meta.mode = a.mode;
     meta.running = true;
     meta.outstanding = 1;
-    meta.handled = [...meta.handled, req.messageId].slice(-HANDLED_MAX);
+    meta.handled = [...meta.handled, { messageId: req.messageId, work: targetOf(a) }].slice(
+      -HANDLED_MAX,
+    );
     const live: Live = {
       meta,
       driver: this.registry.create(meta.kind, (e) => this.onDriverEvent(live, e)),
@@ -585,9 +608,10 @@ export class SessionManager {
     receipt: number,
   ) {
     const live = this.live.get(req.conversationId);
-    if (!live || live.revoked) throw new TreeGone();
+    if (!live || live.revoked || !sameTree(live.binding, a)) throw new TreeGone();
     const budget = a.deadline ? new Expiry(a.deadline, receipt) : undefined;
     await this.exclusive(live, async () => {
+      if (live.revoked) throw new TreeGone();
       this.check(live, a, budget);
       const { action } = a;
       const pending = live.meta.openRequests?.find((r) => r.requestId === req.requestId);

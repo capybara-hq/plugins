@@ -387,3 +387,50 @@ it("automatically retries an unconfirmed stop without a new control", async () =
     spy.mockRestore();
   }
 });
+
+it("reports stale turns and answers as tree_gone with a live successor or failed stop", async () => {
+  const a = frame();
+  expect(await call(start, a)).toEqual({ ok: true });
+  await d.events.next(turnEnded("c"));
+  const expired = async () => {
+    expect(await call(send, { ...a, action: turn })).toMatchObject({
+      ok: false,
+      code: "tree_gone",
+    });
+    const action = {
+      kind: "answer",
+      turnId: "m",
+      requestId: "r",
+      optionId: "deny",
+      decision: "deny",
+      route: "web",
+    };
+    expect(
+      await call(
+        { op: "answer", conversationId: "c", requestId: "r", optionId: "deny" },
+        { ...a, action },
+      ),
+    ).toMatchObject({ ok: false, code: "tree_gone" });
+  };
+  const spy = vi.spyOn(TreeStore.prototype, "confirm").mockRejectedValue(Error("unconfirmed"));
+  try {
+    expect(await control({ kind: "stopTree", ...work(a) })).toMatchObject({ ok: false });
+    // An acknowledgement can be lost before reconciliation starts.
+    expect(await call(start, a)).toEqual({ ok: true });
+    expect(
+      await call(
+        { ...send, messageId: "fresh" },
+        frame({ action: { kind: "launch", messageId: "fresh" } }),
+      ),
+    ).toMatchObject({ ok: false, code: "service_restarting", reason: "reconciliation_pending" });
+    expect(registry.drivers).toHaveLength(1);
+    await expired();
+  } finally {
+    spy.mockRestore();
+  }
+  expect(await control({ kind: "stopTree", ...work(a) })).toEqual(work(a));
+  const next = frame({ action: { kind: "launch", messageId: "replacement" } });
+  expect(await call({ ...send, messageId: "replacement" }, next)).toEqual({ ok: true });
+  await expired();
+  expect(registry.drivers[1]?.sent).toEqual(["next"]);
+});

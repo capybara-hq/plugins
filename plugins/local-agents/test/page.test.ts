@@ -704,7 +704,10 @@ it("gives rotation priority over consent and online state, then clears it from t
 it.each(["ensure", "request"])(
   "refreshes status when rotation races %s without replay",
   async (phase) => {
-    const e = new DeviceAccessError("host_service_restarting", "busy");
+    const e = Object.assign(new Error("busy"), {
+      name: "DeviceAccessError",
+      code: "host_service_restarting",
+    });
     if (phase === "ensure") c.failEnsure(e);
     else
       c.answer(() => {
