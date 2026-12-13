@@ -9,6 +9,7 @@ import {
   type ShortProvider,
   shortShapes,
 } from "./call-shapes.js";
+import { historyDatabase } from "./database.js";
 
 const limits = makeLimits();
 
@@ -105,6 +106,7 @@ const waitFor = async (cond: () => Promise<boolean>, ms = 30_000) => {
 };
 
 describe.skipIf(!READY)("device-e2b services (live)", { timeout: 240_000 }, () => {
+  const db = historyDatabase();
   let sbx: ShortProvider;
   const name = `cap-device-live-svc-${randomUUID()}`;
   let fs: FileSystemHandle;
@@ -125,7 +127,7 @@ describe.skipIf(!READY)("device-e2b services (live)", { timeout: 240_000 }, () =
     sbx = shortShapes(
       createE2BSandbox(
         providerConfig(cfg),
-        { fetch, log },
+        { db, fetch, log },
         { onServiceManagerStdin: (svc, bytes) => sent.push({ name: svc, bytes }) },
       ),
     );

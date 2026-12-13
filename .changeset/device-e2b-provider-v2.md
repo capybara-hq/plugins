@@ -11,6 +11,9 @@ documented text in its stderr. Every call carries its rules: a file system is ma
 work. `exec`, `startBackground`, `backgroundStatus`, `backgroundTail` and `kill({ tags })` replace the
 operation surface; the staged operation runtime and its agent, the permission-support report, `update`,
 `appliedNetwork`, `limitsApplyAt`, `networkAllowlist`, `killAll` and `killTagged` are gone.
-A narrowing network updates E2B first and then kills the background commands and the service processes before
-the call goes on (E2B documents nothing about open connections); the network is closed before a pause, and file
-calls carry rules like commands. Tag records live on the VM's disk under `/var/lib/capybara/bg`.
+A narrowing network stops existing work before and after updating E2B. File calls also carry rules.
+E2B's metadata service remains reachable under every policy (design §6.5, plugins#521).
+
+Review and approve the new database permission for the `instances` and `commands` migration tables.
+These retain UUIDv7 command history and cancellation requests across replicas and pauses. `kill` reports
+durable acknowledgements in `stopped` and leaves paused work pending until resume.

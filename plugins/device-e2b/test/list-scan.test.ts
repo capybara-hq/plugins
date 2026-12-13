@@ -18,6 +18,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createE2BSandbox, type E2BSandboxConfig, publishedImage } from "../src/index.js";
 import { finishList, finishScan, LIST_PATH, OUTSIDE_WORKSPACE_REASON } from "../src/listing.js";
 import { limits, newExecTag, type ShortProvider, shortShapes } from "./call-shapes.js";
+import { historyDatabase } from "./database.js";
 import { proxyOf } from "./fake-e2b-proxy.js";
 import { fakeSystemPath } from "./system-path.js";
 
@@ -100,6 +101,7 @@ describe("device-e2b list and scan (fake E2B)", { timeout: 20_000 }, () => {
     return sbx.create({ fence: FENCE, name, limits: limits(), fileSystem, signal: sig() });
   };
 
+  const db = historyDatabase();
   beforeAll(async () => {
     fake = await startFakeE2B();
     netProxy = await proxyOf(fake, () => undefined);
@@ -124,7 +126,7 @@ describe("device-e2b list and scan (fake E2B)", { timeout: 20_000 }, () => {
     sbx = shortShapes(
       createE2BSandbox(
         cfg,
-        { fetch, log: silent },
+        { db, fetch, log: silent },
         { envdUrl: fake.url, listPath: `${bin}:/usr/bin:/bin`, systemPath },
       ),
     );
@@ -261,7 +263,7 @@ describe("device-e2b list and scan (fake E2B)", { timeout: 20_000 }, () => {
     it("runs with the system PATH, never the image's (whose first entry the sandbox user can write)", async () => {
       const plain = createE2BSandbox(
         cfg,
-        { fetch, log: silent },
+        { db, fetch, log: silent },
         { envdUrl: fake.url, systemPath },
       );
       await plain.list?.(h, "/workspace", { limit: 1, signal: sig() }).catch(() => undefined); // this machine may keep python3 / timeout elsewhere
@@ -414,7 +416,7 @@ describe("device-e2b list and scan (fake E2B)", { timeout: 20_000 }, () => {
       try {
         const bare = createE2BSandbox(
           cfg,
-          { fetch, log: silent },
+          { db, fetch, log: silent },
           { envdUrl: fake.url, listPath: empty, systemPath },
         );
         const o = { signal: sig() };

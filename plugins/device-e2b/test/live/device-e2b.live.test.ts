@@ -19,6 +19,7 @@ import {
   type ShortProvider,
   shortShapes,
 } from "../call-shapes.js";
+import { historyDatabase } from "../database.js";
 
 /** The fence token every lifecycle call carries here (device update fencing). */
 const FENCE = { token: 1 };
@@ -83,7 +84,7 @@ const FENCE = { token: 1 };
  *   envd processes in a template built with `fromImage` (logged as `[e2b-live] image env: …`);
  * - [ ] pause 已暂停回 409，DELETE 不存在回 404（均为 `{code, message}` 格式）。
  * - [ ] concurrent processes (phase C): envd runs several `process.Start` streams of one sandbox
- *   side by side; `killTagged` (pgrep on `/tmp/.capybara-exec-<tag>-`) kills only that holder's;
+ *   side by side; `kill` (pgrep on `/tmp/.capybara-exec-<tag>-`) kills only that holder's;
  * - [ ] concurrent `connect` calls on a paused sandbox all succeed (or a 409 while one resume is in
  *   flight, which the plugin retries briefly), and concurrent uploads to the staging directory
  *   (UUID names) do not interfere.
@@ -111,6 +112,7 @@ const pypiRules = instanceRules({ publicNetwork: { allowlist: ["pypi.org"] } });
 const openRules = instanceRules({ publicNetwork: "open" });
 
 describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
+  const db = historyDatabase();
   // describe 体在跳过时也会执行：配置放到 beforeAll 里解析
   let sbx: ShortProvider;
   let api: E2BApi;
@@ -126,7 +128,7 @@ describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
     const log = { info: console.info, warn: console.warn, error: console.error };
     const provider = providerConfig(cfg);
     alias = templateAlias(provider.defaultImage);
-    sbx = shortShapes(createE2BSandbox(provider, { fetch, log }));
+    sbx = shortShapes(createE2BSandbox(provider, { db, fetch, log }));
     sbx.rules = pypiRules;
     api = createE2BApi(cfg.apiUrl ?? `https://api.${cfg.domain}`, cfg.apiKey, fetch);
   });
@@ -227,7 +229,7 @@ describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
     const r = await sbx.exec(target, {
       ...who(),
       command:
-        "curl -sS -o /dev/null -w '%{http_code}:%{size_download}' --max-time 10 http://169.254.169.254/latest/meta-data/",
+        "curl -q -sS -o /dev/null -w '%{http_code}:%{size_download}' --max-time 10 --noproxy '*' http://169.254.169.254/latest/meta-data/",
       timeoutMs: 30_000,
       maxOutputBytes: 16 * 1024,
       signal: AbortSignal.timeout(120_000),

@@ -3,9 +3,11 @@ import { createServer, type ServerResponse } from "node:http";
 import type { DeviceProvider, OperationRules, SandboxHandle } from "@capybara-hq/plugin-sdk";
 import { runDeviceProviderConformance } from "@capybara-hq/testing";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createE2BApi, type E2BApi } from "../../src/e2b-api.js";
 import { createE2BSandbox, DeploymentConfig, providerConfig } from "../../src/index.js";
 import { PRIVATE_ADDRESS_REFUSAL } from "../../src/provider.js";
 import { instanceRules, limits, newExecTag } from "../call-shapes.js";
+import { historyDatabase } from "../database.js";
 
 /** The fence token every lifecycle call carries here (device update fencing). */
 const FENCE = { token: 1 };
@@ -44,6 +46,8 @@ const DECLARATIONS = {
 } as const;
 
 describe.skipIf(!READY)("device-e2b on device-provider@2 (live)", { timeout: 600_000 }, () => {
+  const db = historyDatabase();
+  let api: E2BApi;
   let sbx: DeviceProvider;
   /** A new provider object each time: nothing in memory is shared between two of them. */
   let makeProvider: () => DeviceProvider;
@@ -93,7 +97,8 @@ describe.skipIf(!READY)("device-e2b on device-provider@2 (live)", { timeout: 600
       timeoutSeconds: 900,
     });
     const log = { info: () => undefined, warn: console.warn, error: console.error };
-    makeProvider = () => createE2BSandbox(providerConfig(cfg), { fetch, log });
+    api = createE2BApi(cfg.apiUrl ?? `https://api.${cfg.domain}`, cfg.apiKey, fetch);
+    makeProvider = () => createE2BSandbox(providerConfig(cfg), { db, fetch, log });
     sbx = makeProvider();
   });
 
@@ -138,6 +143,19 @@ describe.skipIf(!READY)("device-e2b on device-provider@2 (live)", { timeout: 600
       // and may arrive reordered, and a lost FIN is retransmitted after 200 ms or more. This is slack
       // for the harness's observation, never permission to cut after the call returned.
       cutAllowanceMs: 1000,
+      e2b: {
+        async assertPaused(h) {
+          const info = await api.json<{ state: string }>(
+            "GET",
+            `/sandboxes/${encodeURIComponent(h.id)}`,
+            { signal: sig() },
+          );
+          expect(info.data.state).toBe("paused");
+        },
+        reportResidual(name) {
+          console.warn(name);
+        },
+      },
       heldConnection: {
         url: endpoint ?? "",
         openConnections: (id) => active.get(id)?.size ?? 0,

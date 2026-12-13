@@ -5,3 +5,5 @@ it is paused, until you delete the device; the microVM itself is the sandbox you
 and it is paused when idle and resumed on the next use.
 
 Give it a name, then create it.
+
+E2B metadata service reachable, returns 401 without a token; full isolation not claimed. See the [documented limitation](https://github.com/capybara-hq/plugins/issues/521).

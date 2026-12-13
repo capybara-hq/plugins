@@ -27,6 +27,11 @@ export function fakeSystemPath(): string {
     "setsid",
     'while [ $# -gt 0 ]; do case "$1" in -w|-f|-c|--wait|--fork|--ctty) shift ;; *) break ;; esac; done\nexec "$@"',
   );
+  // The fake runs in the developer's login. Its VM has no service user to stop.
+  shim(
+    "pkill",
+    'if [ "$1" = "-KILL" ] && [ "$2" = "-u" ]; then exit 0; fi\nexec /usr/bin/pkill "$@"',
+  );
   const timeout = execFileSync("/bin/sh", ["-c", "command -v gtimeout || command -v timeout"], {
     encoding: "utf8",
   }).trim();

@@ -88,7 +88,7 @@ Then set `template` to `capybara-sandbox`. Image conventions (the plugin depends
 | `destroyByName` | Lists running sandboxes by the metadata name and pauses each without memory (files kept) |
 | `destroyFileSystem` / `destroyFileSystemByName` | `DELETE /sandboxes/{id}` (a missing one also counts as success); by name it first lists by metadata (running and paused), which also removes a `sandbox@1` sandbox under a `cap-<conversationId>` name |
 | Inactivity destruction | Nothing to do on E2B's side (the sandbox is already paused) |
-| Concurrent use | envd runs each `process.Start` independently, so the sessions of one device (and their sub-agents) run commands and file operations in its sandbox at the same time. Each exec's control file carries the command's tag (`/tmp/.capybara-exec-<tag>-<uuid>`, tags checked against `SANDBOX_TAG_RE`); `kill({ tags })` runs a script as the sandbox user that kills only the commands of the given tags and answers the ones that were running (a prefix tag never matches another). Concurrent `connect` calls are idempotent (a running sandbox only gets its timeout extended); a 409 answered while another call's resume is in flight is retried briefly (5 × 500 ms; to be confirmed on real E2B, see `test/live`). Uploads use UUID names in the staging directory. When a kill cannot run, the reboot fallback (pause + cold `connect`) also ends live siblings' commands (a last resort) |
+| Concurrent use | envd runs each `process.Start` independently, so the sessions of one device (and their sub-agents) run commands and file operations in its sandbox at the same time. Each exec's control file carries the command's tag (`/tmp/.capybara-exec-<tag>-<uuid>`, tags checked against `SANDBOX_TAG_RE`); `kill({ tags })` runs a script as the sandbox user that kills only the commands of the given tags and returns durable cancellation acknowledgements for those proven stopped. Concurrent `connect` calls are idempotent (a running sandbox only gets its timeout extended); a 409 answered while another call's resume is in flight is retried briefly (5 × 500 ms; to be confirmed on real E2B, see `test/live`). Uploads use UUID names in the staging directory. When a kill cannot run, the reboot fallback (pause + cold `connect`) also ends live siblings' commands (a last resort) |
 | `exec` / file operations | First connect (a paused one is resumed, which is the contract's "auto-start"; the envd access token is fetched. **If no token can be obtained it does not connect and sends no request without a token; it reports `SandboxGoneError` (`resume` returns `gone`), and the kernel tries a new instance once, but `create` reconnects the same E2B sandbox and fails the same way, so the device stays unusable until its files are reset
 or the device is recreated**; the timeout is pushed to at least "command timeout + 120 seconds", and not beyond 24 hours), then calls envd; a connect that returns an E2B-format 404 (`{code: 404, …}`) → `SandboxGoneError`; a bare 404 (a proxy, a misconfigured `apiUrl`), 401 / 5xx / network errors → ordinary errors. pause / delete also treat only an E2B-format 404 as "does not exist" |
 
@@ -110,7 +110,7 @@ or the device is recreated**; the timeout is pushed to at least "command timeout
   `setsid -w /bin/sh -c <wrapper> … timeout -s KILL <timeout + 5 seconds> /bin/bash -c <command>`; the wrapper first writes the session id to
   `/tmp/.capybara-exec-<uuid>.pid`. `setsid` and `timeout` are looked up on the system PATH (`/usr/sbin:/usr/bin:/sbin:/bin`, root-owned) only, never on
   the command's PATH, whose first entry `/workspace/.cache/npm-global/bin` the sandbox user can write; the command keeps envd's PATH, and every other
-  provider-run script (kills, file calls, root writes, runtime staging) gets `PATH` set to the system PATH (#106). The `timeout` inside the sandbox is the backstop: when a kernel replica crashes the timer on the plugin side is gone, disconnecting envd's stream does not end
+  provider-run script (kills, file calls, root writes) gets `PATH` set to the system PATH (#106). The `timeout` inside the sandbox is the backstop: when a kernel replica crashes the timer on the plugin side is gone, disconnecting envd's stream does not end
   the process, and pause then resume would bring the process back; on expiry it kills the process group the command is in.
   On timeout or abort: a kill-processes script runs as the sandbox user, SIGKILLing all processes the command spawned by process group and session (the same as the Docker plugin),
   then every process whose environment carries the command's marker `CAPYBARA_EXEC=<control file>` (set on every exec, so a child that left the
@@ -198,8 +198,8 @@ API on 2026-11-14, the field names against the `e2b@2.58.0` SDK's `SandboxNetwor
 | an empty allowlist | `allow_internet_access: false` | `{ allow_internet_access: false }` |
 | `"open"` | (made closed) | `{ allow_internet_access: true, denyOut: OPEN_DENIED }` |
 
-`DENIED` is `["0.0.0.0/0", "fc00::/7", "fe80::/10", "::1/128"]`: all IPv4, plus IPv6 unique-local,
-link-local and loopback.
+`DENIED` combines `0.0.0.0/0` with the full `OPEN_DENIED` list. A previously applied allowlist missing any of these
+ranges is treated as unknown and reapplied before work proceeds.
 
 `OPEN_DENIED` (`OPEN_PUBLIC_DENIED` in `src/e2b-api.ts`) is every IPv4 range the SDK closes in open-public mode, taken from
 plugin-sdk's `OPEN_PUBLIC_DENIED_CIDRS` (private, CGNAT, loopback, link-local and metadata including `168.63.129.16`, multicast,
@@ -211,6 +211,8 @@ either: E2B's network layer accepts the TCP connection and closes it without dat
 2026-11-19); treat `0.0.0.0/8` as a residual next to MMDS. The SDK's IPv6 closed ranges are not sent (E2B rejects `::/0`; the
 microVM has no IPv6 route, below). E2B enforces `denyOut` by resolved destination IPv4 (`curl --resolve example.com:80:10.0.0.1`
 is refused, verified live 2026-11-14), so a public name that resolves to a private address is refused too.
+
+**Design §6.5, [plugins#521](https://github.com/capybara-hq/plugins/issues/521)** — metadata service reachable, returns 401 without a token; full isolation not claimed.
 
 **Exception to "metadata closed for the whole instance" (spec §6.5, the documented residual): the E2B metadata endpoint (MMDS) is reachable under every network policy.** The sandbox's own Firecracker MMDS at
 `169.254.169.254` is not subject to E2B's egress filter: it answers `GET /latest/meta-data/` (401 without a token) and hands out
@@ -310,11 +312,15 @@ as device-docker's (README "Device services and streams" there; `src/services.ts
 
 ## Tagged commands
 
-Every command carries a tag (`SANDBOX_TAG_RE`, one per command, never reused on a device). `exec` runs it through envd as the
+Every command carries a UUIDv7 tag (checked against the provider clock, one per command, never reused on a device). `exec` runs it through envd as the
 sandbox user in the exec wrapper (`setsid`, the in-sandbox `timeout` a few seconds after `timeoutMs`, a control path
 `/tmp/.capybara-exec-<tag>-<uuid>`, an environment marker that finds processes which left the session). There is no staged runtime,
 no root agent and no operation record: the microVM is the sandbox.
 
+- **Command history requires database access.** Review the new `instances` and `commands` tables on upgrade. The plugin
+  stores the endpoint digest, sandbox id, kernel device name, org from the database scope when present, tag, start time,
+  kind and stop status. It never stores the command or its output in these tables. Admission and cancellation lock the
+  instance row in short transactions. Records survive replica replacement until the file system is deleted.
 - **Records live on the VM's disk and as long as the VM.** The wrapper leaves a `<tag>-<uuid>.ran` marker, and a background command a
   start marker, a pid, an exit record and an output spool, all in `/var/lib/capybara/bg` (the sandbox user's, 0700; the published
   image creates it, a template of your own needs it too, else the first background start creates it as root and foreground
@@ -331,9 +337,12 @@ no root agent and no operation record: the microVM is the sandbox.
   caller must not run it again; a tag never started cannot be told from one that ran, so this plugin never answers `unknown` for a
   paused VM) and tail is empty; a missing VM throws `SandboxGoneError`. Background output is not annotated with the private-address
   text (a window is the command's output byte for byte); a failed foreground command is.
-- **`kill({ tags })`** matches whole tags, kills each command's process tree (and, by the environment marker, what left its
-  session) and answers the tags that were running; a survivor ends with a reboot of the VM (pause + cold connect).
-- **Trust domain.** The commands run as the same user as the records: an agent command can read or forge them. That only
+- **`kill({ tags })`** persists cancellation before touching the VM. It reports live commands in `killed` and durable
+  acknowledgements in `stopped`, including unseen tags and retries. A paused VM stays paused. An admitted tag stays
+  pending until its process tree is gone. Before new work or stream connections, every resume installs outstanding
+  barriers under `/var/lib/capybara/stops` as root and stops the matching trees. A delayed wrapper checks its barrier
+  before it launches the command.
+- **Trust domain.** Commands can inspect or change their own output and exit records. The SQL records and root-owned stop barriers stay outside the sandbox user’s control. That only
   misattributes its own device's tags (a wrong exit code, a missing marker); it never widens the network, which is E2B's.
 - A write root other than the whole instance, `outsideSandbox` and an `owner` approval are refused with `SandboxScopeDeniedError`.
 

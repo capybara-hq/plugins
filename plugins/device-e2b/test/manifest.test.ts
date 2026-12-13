@@ -1,3 +1,7 @@
+const db = (): never => {
+  throw new Error("A report must not read command history.");
+};
+
 import { readFileSync } from "node:fs";
 import { DEVICE_PROVIDER_EXTENSION_POINT, parseDeviceReport } from "@capybara-hq/plugin-sdk";
 import {
@@ -53,6 +57,7 @@ describe("device-e2b manifest", () => {
     expect(plugin.permissions).toEqual({
       net: { privateEndpoints: [expect.objectContaining({ alias: "e2b" })] },
     });
+    expect(plugin.migrations).toBe("../migrations");
     expect(plugin.sdk).toBe("^0.1.0-rc.116");
   });
 
@@ -60,7 +65,7 @@ describe("device-e2b manifest", () => {
     for (const domainAllowlist of [true, false]) {
       const sbx = createE2BSandbox(
         providerConfig(DeploymentConfig.parse({ apiKey: "k", domainAllowlist })),
-        { fetch, log: silent },
+        { db, fetch, log: silent },
       );
       expect(sbx.declarations).toEqual({
         owner: false,
@@ -84,6 +89,7 @@ describe("device-e2b manifest", () => {
   it("report describes the microVM, names the metadata residual and offers reset", async () => {
     const sig = AbortSignal.timeout(5000);
     const sbx = createE2BSandbox(providerConfig(DeploymentConfig.parse({ apiKey: "k" })), {
+      db,
       fetch,
       log: silent,
     });
@@ -97,7 +103,7 @@ describe("device-e2b manifest", () => {
     expect(parseDeviceReport(none)).toEqual(none);
     const own = createE2BSandbox(
       providerConfig(DeploymentConfig.parse({ apiKey: "k", template: "my-template" })),
-      { fetch, log: silent },
+      { db, fetch, log: silent },
     );
     const withHandle = await own.report(
       { deviceId: "d1", orgId: "o1", handle: { id: "sbx1" } },

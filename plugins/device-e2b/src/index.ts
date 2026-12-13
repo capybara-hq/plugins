@@ -158,11 +158,31 @@ const plugin = defineExtension({
       ],
     },
   },
+  migrations: {
+    path: "../migrations",
+    tables: [
+      {
+        value: "instances",
+        purpose: {
+          en: "Binds each E2B sandbox to the device and deployment that created it",
+          zh: "保存 E2B 沙箱与设备和平台的绑定关系",
+        },
+      },
+      {
+        value: "commands",
+        purpose: {
+          en: "Keeps command tags and pending stops across pauses and replica restarts",
+          zh: "保存命令标识与待执行的停止请求，暂停和副本重启后仍有效",
+        },
+      },
+    ],
+  },
   config: { deployment: DeploymentConfig },
   setup(ctx) {
     ctx.provide(
       DEVICE_PROVIDER_EXTENSION_POINT,
       createE2BSandbox(providerConfig(ctx.config as z.output<typeof DeploymentConfig>), {
+        db: () => ctx.db,
         fetch: ctx.net.fetch,
         log: ctx.log,
         signal: ctx.signal,

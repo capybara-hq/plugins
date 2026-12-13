@@ -39,6 +39,7 @@ import {
   type ShortProvider,
   shortShapes,
 } from "./call-shapes.js";
+import { historyDatabase } from "./database.js";
 import { networkUpdateAt, networkUpdates, proxyOf } from "./fake-e2b-proxy.js";
 import { fakeSystemPath } from "./system-path.js";
 
@@ -115,6 +116,7 @@ const waitFor = async (cond: () => boolean, ms = 5000) => {
 };
 
 describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
+  const db = historyDatabase();
   let fake: FakeE2BServer;
   let netProxy: Awaited<ReturnType<typeof proxyOf>>;
   let warns: string[];
@@ -122,7 +124,11 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
   let sbx: ShortProvider;
   let cfg: E2BSandboxConfig;
 
-  const make = (over: Partial<E2BSandboxConfig> = {}, server: FakeE2BServer = fake) => {
+  const make = (
+    over: Partial<E2BSandboxConfig> = {},
+    server: FakeE2BServer = fake,
+    database: () => ReturnType<typeof db> = db,
+  ) => {
     const log: Logger = {
       info: () => undefined,
       warn: (m, f) => {
@@ -134,7 +140,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
     return shortShapes(
       createE2BSandbox(
         { ...cfg, apiUrl: server === fake ? netProxy.url : server.url, ...over },
-        { fetch, log },
+        { db: database, fetch, log },
         { envdUrl: server.url, systemPath, backgroundDir },
       ),
     );
@@ -307,6 +313,155 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       expect(await sbx.resume(h, sig())).toBe("resumed");
       expect(fake.running(h.id)).toEqual([]);
       expect((await sbx.stat(h, "/workspace/f", sig()))?.size).toBe(1);
+    });
+
+    it("uses the trusted org and device binding for cancellation across replicas", async () => {
+      const org = randomUUID();
+      const name = sbxName();
+      const first = make({}, fake, db.org(org));
+      const h = await provision(first, limits(), name);
+      const other = make({}, fake, db.org(randomUUID()));
+      const tag = newExecTag();
+      await expect(other.kill(h, { tags: [tag] }, sig())).rejects.toThrow();
+      const replacement = make({}, fake, db.org(org));
+      await expect(
+        replacement.create({
+          fence: FENCE,
+          name: sbxName(),
+          limits: limits(),
+          fileSystem: h,
+          signal: sig(),
+        }),
+      ).rejects.toThrow();
+      const command = {
+        tag,
+        command: "echo authorized",
+        actor: ACTOR,
+        rules: instanceRules(),
+        timeoutMs: 5000,
+        maxOutputBytes: 200,
+      };
+      expect((await replacement.real.exec(h, command, sig())).stdout).toBe("authorized\n");
+      expect(await first.kill(h, { tags: [tag] }, sig())).toMatchObject({ stopped: [tag] });
+      await expect(other.kill(h, { tags: [tag] }, sig())).rejects.toThrow();
+      await expect(other.real.exec(h, { ...command, tag: newExecTag() }, sig())).rejects.toThrow();
+      await expect(replacement.real.exec(h, command, sig())).rejects.toThrow(/stopped/);
+    });
+
+    it("a paused cancellation survives replica loss and drains before the next work call", async () => {
+      const h = await provision(sbx);
+      const live = newExecTag();
+      const unseen = newExecTag();
+      const req = {
+        command: "sleep 60",
+        tag: live,
+        actor: ACTOR,
+        rules: instanceRules(),
+        timeoutMs: 61000,
+        maxOutputBytes: 100,
+      };
+      await sbx.startBackground(h, req, sig());
+      await sbx.suspend(h, sig());
+      const tags = [live, unseen];
+      expect(await sbx.kill(h, { tags }, sig())).toEqual({ killed: [], stopped: [unseen] });
+      const next = make();
+      expect(await next.kill(h, { tags }, sig())).toEqual({ killed: [], stopped: [unseen] });
+      expect(fake.sandboxes.get(h.id)?.state).toBe("paused");
+      const from = fake.calls.length;
+      await expect(next.startBackground(h, { ...req, tag: unseen }, sig())).rejects.toThrow(
+        /stopped/,
+      );
+      await expect(next.real.exec(h, req, sig())).rejects.toThrow(/stopped/);
+      expect(fake.calls).toHaveLength(from);
+      const run = await next.exec(h, {
+        command: "echo after",
+        timeoutMs: 5000,
+        maxOutputBytes: 100,
+        signal: sig(),
+      });
+      expect(run.stdout).toBe("after\n");
+      const calls = fake.calls.slice(from).map(argsOf);
+      const stopped = calls.findIndex((args) => args.includes("capybara-kill "));
+      expect(stopped).toBeGreaterThanOrEqual(0);
+      expect(calls.findIndex((args) => args.includes("capybara-launch "))).toBeGreaterThan(stopped);
+      expect(await next.kill(h, { tags }, sig())).toEqual({ killed: [], stopped: tags });
+      for (const tag of tags) {
+        const late = { ...req, tag, command: "echo late" };
+        await expect(next.real.exec(h, late, sig())).rejects.toThrow(/stopped/);
+        await expect(next.startBackground(h, late, sig())).rejects.toThrow(/stopped/);
+      }
+      const sibling = await provision(next);
+      expect(
+        (await next.real.exec(sibling, { ...req, tag: unseen, command: "echo other" }, sig()))
+          .stdout,
+      ).toBe("other\n");
+    });
+
+    it("reports a deleted file system as gone on starts and kill after its history is removed", async () => {
+      const h = await provision(sbx);
+      const tag = newExecTag();
+      const req = {
+        actor: ACTOR,
+        rules: instanceRules(),
+        command: "true",
+        tag,
+        timeoutMs: 5000,
+        maxOutputBytes: 100,
+      };
+      await sbx.destroyFileSystem(h, sig());
+      for (const call of [
+        () => sbx.real.exec(h, req, sig()),
+        () => sbx.startBackground(h, req, sig()),
+        () => sbx.kill(h, { tags: [tag] }, sig()),
+      ]) {
+        await expect(call()).rejects.toSatisfy(isSandboxGoneError);
+      }
+    });
+
+    it("confirms a pending cancellation once E2B reports deletion of the bound VM", async () => {
+      const h = await provision(sbx);
+      const tag = newExecTag();
+      await sbx.real.exec(
+        h,
+        {
+          actor: ACTOR,
+          rules: instanceRules(),
+          command: "true",
+          tag,
+          timeoutMs: 5000,
+          maxOutputBytes: 100,
+        },
+        sig(),
+      );
+      await fake.expire(h.id);
+      expect(await sbx.kill(h, { tags: [tag] }, sig())).toEqual({ killed: [], stopped: [tag] });
+      expect(await make().kill(h, { tags: [tag] }, sig())).toEqual({ killed: [], stopped: [tag] });
+    });
+
+    it("concurrent background admission is unique across providers and cannot follow an acknowledged stop", async () => {
+      const h = await provision(sbx);
+      const tag = newExecTag();
+      const req = {
+        command: "echo once",
+        tag,
+        actor: ACTOR,
+        rules: instanceRules(),
+        timeoutMs: 5000,
+        maxOutputBytes: 100,
+      };
+      const start = fake.calls.length;
+      const [a, b] = await Promise.all([
+        sbx.startBackground(h, req, sig()),
+        make().startBackground(h, req, sig()),
+      ]);
+      expect(a).toEqual(b);
+      expect(
+        fake.calls.slice(start).filter((c) => procOf(c)?.args?.includes("launch")),
+      ).toHaveLength(1);
+      const first = await sbx.kill(h, { tags: [tag] }, sig());
+      expect(first.stopped).toEqual([tag]);
+      expect(await make().kill(h, { tags: [tag] }, sig())).toEqual({ killed: [], stopped: [tag] });
+      await expect(make().startBackground(h, req, sig())).rejects.toThrow(/stopped/);
     });
 
     it("suspend / resume; a missing instance is gone, suspend and destroy are no-ops", async () => {
@@ -966,7 +1121,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       try {
         const s = createE2BSandbox(
           { ...cfg, apiUrl: proxy.url, template: undefined },
-          { fetch, log: console },
+          { db, fetch, log: console },
           { envdUrl: p.url, systemPath },
         );
         const e = await s
@@ -996,7 +1151,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       try {
         const s = createE2BSandbox(
           { ...cfg, apiUrl: proxy.url, template: undefined },
-          { fetch, log: console },
+          { db, fetch, log: console },
           { envdUrl: p.url, systemPath },
         );
         await expect(
@@ -1030,7 +1185,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       const life = new AbortController();
       const s = createE2BSandbox(
         { ...cfg, apiUrl: p.url, template: undefined },
-        { fetch, log: console, signal: life.signal },
+        { db, fetch, log: console, signal: life.signal },
         { envdUrl: p.url, systemPath },
       );
       const started = s
@@ -1383,8 +1538,9 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
 
     it("the provider's own scripts run with the system PATH; only the command keeps envd's (#106)", async () => {
       const from = fake.calls.length;
+      const tag = newExecTag();
       await sbx.exec(h, {
-        ...who(),
+        tag,
         command: "true",
         timeoutMs: 5000,
         maxOutputBytes: 10,
@@ -1394,7 +1550,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       await sbx.writeFile(h, "/skills/p/SKILL.md", new TextEncoder().encode("x"), sig());
       await sbx.readFile(h, "/workspace/p.txt", { maxBytes: 10, signal: sig() });
       await sbx.stat(h, "/workspace/p.txt", sig());
-      await sbx.kill(h, { tags: [newExecTag()] }, sig());
+      await sbx.kill(h, { tags: [tag] }, sig());
       const starts = fake.calls
         .slice(from)
         .filter((c) => c.path === "/process.Process/Start")
@@ -1408,7 +1564,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       // the command keeps envd's PATH; setsid and timeout are looked up on the system PATH
       expect(launch[0]?.cmd).toBe("/bin/sh");
       expect(launch[0]?.envs?.PATH).toBeUndefined();
-      expect(launch[0]?.args.at(-2)).toBe(systemPath);
+      expect(launch[0]?.args.at(-3)).toBe(systemPath);
       const scripts = starts.filter((p) => !p.args.includes("capybara-launch"));
       expect(scripts.length).toBeGreaterThanOrEqual(5);
       for (const p of scripts) expect(p.envs?.PATH).toBe(systemPath);

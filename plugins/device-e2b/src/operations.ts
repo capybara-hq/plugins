@@ -15,10 +15,10 @@ import {
  * keeps the envd stream open. A background command runs under a small supervisor
  * (BACKGROUND_SCRIPT) that the envd call only starts: it outlives the call's connection, spools
  * the command's output as framed chunks and records its exit code, all under
- * `/tmp/.capybara-bg/<tag>.*`. The VM's disk survives a pause (the files stay; every process
+ * `/var/lib/capybara/bg/<tag>.*`. The VM's disk survives a pause (the files stay; every process
  * ends), so the spool and the exit record outlive a suspend; a command killed by the pause has no
- * exit record and reads `exited` without a code. That a tag ran at all is the wrapper's `.ran`
- * marker beside its control path, which stays after the command ends. Nothing here runs as root.
+ * exit record and reads `exited` without a code. The wrapper leaves a `.ran` marker. Admission
+ * and cancellation are recorded separately by the provider in the plugin database.
  */
 
 /**
