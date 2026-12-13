@@ -129,7 +129,7 @@ export function providerConfig(
 }
 
 /**
- * `device-provider@1`: one E2B sandbox per device. The file system is the sandbox kept paused
+ * `device-provider@2`: one E2B sandbox per device. The file system is the sandbox kept paused
  * without memory; an instance is the same sandbox resumed (connect), dropped again by pausing.
  */
 const plugin = defineExtension({

@@ -1,10 +1,8 @@
 import { randomUUID } from "node:crypto";
 import {
-  type DeviceProvider,
   type FileSystemHandle,
   isFileSystemGoneError,
   type SandboxHandle,
-  type SandboxLimits,
 } from "@capybara-hq/plugin-sdk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createE2BApi, type E2BApi } from "../../src/e2b-api.js";
@@ -14,6 +12,13 @@ import {
   providerConfig,
   templateAlias,
 } from "../../src/index.js";
+import {
+  instanceRules,
+  limits,
+  newExecTag,
+  type ShortProvider,
+  shortShapes,
+} from "../call-shapes.js";
 
 /** The fence token every lifecycle call carries here (device update fencing). */
 const FENCE = { token: 1 };
@@ -63,13 +68,8 @@ const FENCE = { token: 1 };
  * - [ ] 暂停 / 过期的沙箱上 envd 回 502（不是 404），插件靠先 connect 判断 gone；
  * - [ ] 长流：几分钟无输出的命令靠 `Keepalive-Ping-Interval` 不被中间代理断开；
  * - [ ] `autoPause: true`：超时后暂停而不删除，/workspace 保留；
- * - [x] The metadata endpoint stays reachable whatever the network policy: with an allowlist
- *   (everything denied) it still answers 401 on `GET /latest/meta-data/`,
- *   `PUT /latest/api/token` answers 200 with a token, and that token unlocks the metadata
- *   document (verified 2026-11-14). The same holds with
- *   `denyOut: ["169.254.169.254/32"]` and with `denyOut` of every private range, so E2B cannot
- *   block it. It is a documented residual in both modes (README "Network policy", decision D1
- *   of core's 2026-11-15 auto mode hardening spec); the open-public items log it again.
+ * - [x] Firecracker MMDS remains reachable under every network policy (design §6.5).
+ *   Only an unauthenticated 401 with zero response bytes is accepted.
  * - [ ] open-public (`allow_internet_access: true` + `denyOut` of the private, loopback, CGNAT
  *   and link-local ranges, no `allowOut`) is accepted on create and by `PUT /network`; a public
  *   host is reachable and `--resolve` to 10.0.0.1 / 100.64.0.1 / 192.168.0.1 is refused;
@@ -104,17 +104,15 @@ const sig = () => AbortSignal.timeout(120_000);
 /** A template build from the image takes minutes. */
 const BUILD_MS = 35 * 60_000;
 const actor = { accountId: "live", conversationId: "live" };
-const who = () => ({ tag: randomUUID(), actor });
-const allowlist: SandboxLimits = {
-  cpu: 1,
-  memoryMb: 2048,
-  diskMb: 5120,
-  network: { kind: "allowlist", hosts: ["pypi.org"] },
-};
+const who = () => ({ tag: newExecTag(), actor });
+const allowlist = limits();
+/** pypi.org only: what the instance's rules allow until a test says otherwise. */
+const pypiRules = instanceRules({ publicNetwork: { allowlist: ["pypi.org"] } });
+const openRules = instanceRules({ publicNetwork: "open" });
 
 describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
   // describe 体在跳过时也会执行：配置放到 beforeAll 里解析
-  let sbx: DeviceProvider;
+  let sbx: ShortProvider;
   let api: E2BApi;
   let alias: string;
   beforeAll(() => {
@@ -128,7 +126,8 @@ describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
     const log = { info: console.info, warn: console.warn, error: console.error };
     const provider = providerConfig(cfg);
     alias = templateAlias(provider.defaultImage);
-    sbx = createE2BSandbox(provider, { fetch, log });
+    sbx = shortShapes(createE2BSandbox(provider, { fetch, log }));
+    sbx.rules = pypiRules;
     api = createE2BApi(cfg.apiUrl ?? `https://api.${cfg.domain}`, cfg.apiKey, fetch);
   });
   const name = `cap-device-live-${randomUUID()}`;
@@ -168,7 +167,14 @@ describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
     });
     expect(await stateOf(fs.id)).toBe("paused");
     expect(await sbx.createFileSystem({ name, limits: allowlist, signal: sig() })).toEqual(fs);
-    h = await sbx.create({ fence: FENCE, name, limits: allowlist, fileSystem: fs, signal: sig() });
+    h = await sbx.create({
+      fence: FENCE,
+      name,
+      limits: allowlist,
+      rules: pypiRules,
+      fileSystem: fs,
+      signal: sig(),
+    });
     expect(h.id).toBe(fs.id);
   });
 
@@ -216,12 +222,12 @@ describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
     });
     return r.exitCode === 0;
   };
-  /** The MMDS status code (logged: the documented residual). */
+  /** Only the status and byte count of the unauthenticated response leave the VM. */
   const mmds = async (target: SandboxHandle) => {
     const r = await sbx.exec(target, {
       ...who(),
       command:
-        "curl -sS -o /dev/null -w '%{http_code}' --max-time 10 http://169.254.169.254/latest/meta-data/",
+        "curl -sS -o /dev/null -w '%{http_code}:%{size_download}' --max-time 10 http://169.254.169.254/latest/meta-data/",
       timeoutMs: 30_000,
       maxOutputBytes: 16 * 1024,
       signal: AbortSignal.timeout(120_000),
@@ -231,21 +237,19 @@ describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
 
   it("open-public at create: a public host reachable, private / CGNAT destinations refused", async () => {
     const openName = `cap-device-live-${randomUUID()}`;
-    const open: SandboxLimits = {
-      ...allowlist,
-      network: { kind: "open-public", hosts: [] },
-    };
     try {
-      const ofs = await sbx.createFileSystem({ name: openName, limits: open, signal: sig() });
+      const ofs = await sbx.createFileSystem({ name: openName, limits: allowlist, signal: sig() });
       const oh = await sbx.create({
         fence: FENCE,
         name: openName,
-        limits: open,
+        limits: allowlist,
+        rules: openRules,
         fileSystem: ofs,
         signal: sig(),
       });
       const pub = await sbx.exec(oh, {
         ...who(),
+        rules: openRules,
         command: "curl -sS -o /dev/null -w '%{http_code}' --max-time 20 https://example.com/",
         timeoutMs: 30_000,
         maxOutputBytes: 16 * 1024,
@@ -279,91 +283,27 @@ describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
         `[e2b-live] 0.1.2.3 under open-public: ${zero.stdout.trim().replaceAll("\n", " | ")}`,
       );
       expect(zero.stdout.trim()).toMatch(/failed$/);
-      console.info(`[e2b-live] metadata endpoint under open-public: HTTP ${await mmds(oh)}`);
-      // what MMDS serves at / with a session token: field names only (the token never leaves the
-      // VM's shell and no value is printed)
-      const names = [
-        "import json, re, sys",
-        "raw = open('/tmp/mmds').read()",
-        "try:",
-        "    data = json.loads(raw)",
-        "except ValueError:",
-        "    for line in raw.splitlines():",
-        "        if re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,40}/?', line):",
-        "            print('listing:', line)",
-        "    sys.exit()",
-        "def walk(value, path):",
-        "    if isinstance(value, dict):",
-        "        for key in value:",
-        "            walk(value[key], path + [str(key)])",
-        "    else:",
-        "        print('/'.join(path) or '(scalar)')",
-        "walk(data, [])",
-      ].join("\n");
-      const fields = await sbx.exec(oh, {
-        ...who(),
-        command:
-          "t=$(curl -sS -X PUT -H 'X-metadata-token-ttl-seconds: 60' --max-time 10 http://169.254.169.254/latest/api/token); " +
-          `curl -sS -o /tmp/mmds -w '%{http_code}\\n' -H "X-metadata-token: $t" -H 'Accept: application/json' --max-time 10 http://169.254.169.254/; ` +
-          `printf %s ${Buffer.from(names).toString("base64")} | base64 -d | python3 -; rm -f /tmp/mmds`,
-        timeoutMs: 30_000,
-        maxOutputBytes: 64 * 1024,
-        signal: AbortSignal.timeout(120_000),
-      });
-      console.info(
-        `[e2b-live] MMDS GET / (field names only): ${fields.stdout.trim().replaceAll("\n", ", ")}`,
-      );
+      expect(await mmds(oh)).toBe("401:0");
     } finally {
       await sbx.destroyFileSystemByName(openName, sig());
     }
   });
 
-  it("update: allowlist → open-public → allowlist", async () => {
-    const open: SandboxLimits = {
-      ...allowlist,
-      network: { kind: "open-public", hosts: [] },
-    };
-    expect(await sbx.update?.(h, open, sig(), FENCE)).toBe("updated");
+  it("rules: allowlist → open-public → allowlist, applied before each command", async () => {
+    sbx.rules = openRules;
     const pub = await run(
       "curl -sS -o /dev/null -w '%{http_code}' --max-time 20 https://example.com/",
     );
     expect(pub.stdout).toMatch(/^[23]\d\d$/);
     expect(await reaches(h, "10.0.0.1")).toBe(false);
-    console.info(
-      `[e2b-live] metadata endpoint after the open-public update: HTTP ${await mmds(h)}`,
-    );
-    expect(await sbx.update?.(h, allowlist, sig(), FENCE)).toBe("updated");
+    expect(await mmds(h)).toBe("401:0");
+    sbx.rules = pypiRules;
     const blocked = await run("curl -sS -o /dev/null --max-time 10 https://example.com/");
     expect(blocked.exitCode).not.toBe(0);
   });
 
-  it("records that the metadata endpoint stays reachable under the allowlist", async () => {
-    // the documented residual (README "Network policy"): the Firecracker MMDS answers even when
-    // the sandbox has no other network access, a token is obtainable, and the token unlocks the
-    // metadata document, so no E2B network setting can block it.
-    const r = await run(
-      "curl -sS -o /dev/null -w '%{http_code}' --max-time 10 http://169.254.169.254/latest/meta-data/",
-    );
-    console.info(`[e2b-live] metadata endpoint under the allowlist: HTTP ${r.stdout.trim()}`);
-    expect(r.stdout.trim()).toBe("401");
-    // `curl -sS` exits 0 for any HTTP status, so assert the status itself, not the exit code
-    const tokenRes = await run(
-      "curl -sS -w '|HTTP:%{http_code}' --max-time 10 -X PUT -H 'X-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token",
-    );
-    expect(tokenRes.exitCode).toBe(0);
-    const [tokenBody = "", tokenStatus = ""] = tokenRes.stdout.trim().split("|HTTP:");
-    expect(tokenStatus).toBe("200");
-    const token = tokenBody.trim();
-    expect(token.length).toBeGreaterThan(0);
-    const meta = await run(
-      `curl -sS -w '|HTTP:%{http_code}' --max-time 10 -H 'X-metadata-token: ${token}' http://169.254.169.254/`,
-    );
-    const [body = "", status = ""] = meta.stdout.trim().split("|HTTP:");
-    expect(status).toBe("200");
-    // the MMDS document is a newline-separated key list (not JSON)
-    expect(body.split("\n").map((line) => line.trim())).toEqual(
-      expect.arrayContaining(["accessTokenHash", "address", "envID", "instanceID"]),
-    );
+  it("E2B §6.5 residual: unauthenticated MMDS answers 401 with zero body bytes under an allowlist", async () => {
+    expect(await mmds(h)).toBe("401:0");
   });
 
   it("output is capped at maxOutputBytes", async () => {
@@ -418,7 +358,14 @@ describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
     await run("echo kept > /workspace/kept.txt; nohup sleep 600 >/dev/null 2>&1 &");
     await sbx.destroy(h, sig(), null);
     expect(await stateOf(fs.id)).toBe("paused");
-    h = await sbx.create({ fence: FENCE, name, limits: allowlist, fileSystem: fs, signal: sig() });
+    h = await sbx.create({
+      fence: FENCE,
+      name,
+      limits: allowlist,
+      rules: pypiRules,
+      fileSystem: fs,
+      signal: sig(),
+    });
     expect((await run("cat /workspace/kept.txt")).stdout).toBe("kept\n");
     expect((await run("pgrep -x sleep || echo none")).stdout).toBe("none\n");
   });
@@ -451,7 +398,7 @@ describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
   });
 
   it("concurrent processes and uploads (phase C)", async () => {
-    const [ta, tb] = [randomUUID(), randomUUID()];
+    const [ta, tb] = [newExecTag(), newExecTag()];
     const t0 = Date.now();
     const [a, b] = await Promise.all([
       sbx.exec(h, {
@@ -478,14 +425,15 @@ describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
     expect(b?.stdout).toBe("b\n");
     expect(Date.now() - t0).toBeLessThan(4000 + 5000);
     expect((await run("cat /workspace/c/1.txt /workspace/c/4.txt")).stdout).toBe("f1f4");
-    // killTagged ends one holder's command only
+    // A new pair of commands needs fresh tags.
+    const [stopTag, keepTag] = [newExecTag(), newExecTag()];
     const stop = new AbortController();
     const keep = sbx.exec(h, {
       command: "sleep 120",
       timeoutMs: 150_000,
       maxOutputBytes: 10,
       signal: stop.signal,
-      tag: tb,
+      tag: keepTag,
       actor,
     });
     const gone = sbx.exec(h, {
@@ -493,11 +441,11 @@ describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
       timeoutMs: 150_000,
       maxOutputBytes: 10,
       signal: sig(),
-      tag: ta,
+      tag: stopTag,
       actor,
     });
     await new Promise((r) => setTimeout(r, 2000));
-    await sbx.killTagged?.(h, [ta], sig());
+    await sbx.kill(h, { tags: [stopTag] }, sig());
     expect((await gone).exitCode).not.toBe(0);
     expect((await run("pgrep -fc '^sleep 120' || true")).stdout.trim()).toBe("1");
     stop.abort();
@@ -513,6 +461,53 @@ describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
     expect(both[1].stdout).toBe("y\n");
   });
 
+  it("tag records survive a pause: a finished command's exit code and output, a tag that never ran", async () => {
+    // /var/lib/capybara/bg is on the VM's disk, not tmpfs: a pause (without memory) keeps it
+    const done = newExecTag();
+    const fg = newExecTag();
+    await sbx.startBackground(
+      h,
+      {
+        command: "echo kept; exit 4",
+        timeoutMs: 30_000,
+        maxOutputBytes: 10_000,
+        tag: done,
+        actor,
+        rules: pypiRules,
+      },
+      sig(),
+    );
+    await sbx.exec(h, {
+      command: "true",
+      timeoutMs: 30_000,
+      maxOutputBytes: 100,
+      tag: fg,
+      actor,
+      rules: pypiRules,
+      signal: sig(),
+    });
+    for (let i = 0; i < 60; i++) {
+      if ((await sbx.backgroundStatus(h, { tag: done }, sig())).state === "exited") break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    expect(await sbx.backgroundStatus(h, { tag: done }, sig())).toMatchObject({ exitCode: 4 });
+    const records = async () => ({
+      done: await sbx.backgroundStatus(h, { tag: done }, sig()),
+      fg: await sbx.backgroundStatus(h, { tag: fg }, sig()),
+      never: await sbx.backgroundStatus(h, { tag: newExecTag() }, sig()),
+      tail: await sbx.backgroundTail(h, { tag: done, fromByte: 0, maxBytes: 100 }, sig()),
+    });
+    await sbx.suspend(h, sig());
+    // a paused VM runs nothing and is not resumed to answer: exited, outcome unknown
+    expect((await records()).done).toMatchObject({ state: "exited", exitCode: null });
+    expect(await sbx.resume(h, sig())).toBe("resumed");
+    const after = await records();
+    expect(after.done).toMatchObject({ state: "exited", exitCode: 4 });
+    expect(after.fg.state).toBe("exited");
+    expect(after.never.state).toBe("unknown");
+    expect(after.tail.stdout).toBe("kept\n");
+  });
+
   it("suspend / resume keeps files; destroyFileSystem → FileSystemGoneError", async () => {
     await sbx.suspend(h, sig());
     expect(await sbx.resume(h, sig())).toBe("resumed");
@@ -520,7 +515,14 @@ describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
     await sbx.destroyFileSystem(fs, sig());
     expect(await sbx.resume(h, sig())).toBe("gone");
     const e = await sbx
-      .create({ fence: FENCE, name, limits: allowlist, fileSystem: fs, signal: sig() })
+      .create({
+        fence: FENCE,
+        name,
+        limits: allowlist,
+        rules: pypiRules,
+        fileSystem: fs,
+        signal: sig(),
+      })
       .catch((x: unknown) => x);
     expect(isFileSystemGoneError(e)).toBe(true);
   });
