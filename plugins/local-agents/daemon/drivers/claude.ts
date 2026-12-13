@@ -121,6 +121,7 @@ export class ClaudeDriver extends BaseDriver {
 
   protected async beginTurn(text: string): Promise<void> {
     const proc = this.proc ?? (await this.launch());
+    this.checkDelivery();
     this.interrupting = false;
     proc.stdin.write(
       `${JSON.stringify({
@@ -189,10 +190,12 @@ export class ClaudeDriver extends BaseDriver {
     const opts = this.opts;
     if (opts === undefined) throw new Error("This conversation has not started.");
     const file = this.binary();
+    this.claimLaunch();
     const resume = this.sessionId !== undefined;
     const sessionId = this.sessionId ?? randomUUID();
     const args = claudeArgs(opts, sessionId, resume);
     const proc = spawnAgent(file, args, { cwd: opts.cwd, env: this.ctx.env });
+    this.recordLaunch(proc);
     const epoch = this.epoch;
     this.nonce = newNonce();
     const stderr = tail(proc.stderr);
@@ -373,11 +376,17 @@ export class ClaudeDriver extends BaseDriver {
         .filter((x) => x !== undefined && x !== "")
         .join("\n\n"),
       options: [
-        { id: "allow", label: { zh: "允许", en: "Allow" } },
+        { id: "allow", decision: "allow", label: { zh: "允许", en: "Allow" } },
         ...(suggestions.length > 0
-          ? [{ id: "allow-session", label: { zh: "本会话内都允许", en: "Allow for this session" } }]
+          ? [
+              {
+                id: "allow-session",
+                decision: "allow-session" as const,
+                label: { zh: "本会话内都允许", en: "Allow for this session" },
+              },
+            ]
           : []),
-        { id: "deny", label: { zh: "拒绝", en: "Deny" } },
+        { id: "deny", decision: "deny", label: { zh: "拒绝", en: "Deny" } },
       ],
     });
   }

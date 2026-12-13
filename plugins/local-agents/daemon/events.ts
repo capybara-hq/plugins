@@ -11,6 +11,7 @@ import { connect, type Socket } from "node:net";
 import {
   DEVICE_SERVICE_EVENT_MAX_BODY,
   EXTERNAL_EVENT_LIMITS,
+  EXTERNAL_OPTION_ID_RE,
   type ExternalConversationState,
   type ExternalEvent,
   encodeServiceEventFrame,
@@ -131,12 +132,13 @@ function messageEvents(messageId: string, text: string): ExternalEvent[] {
   }
 }
 
-/** The options of a request: at most the limit, with every id once after `safeId`. */
+/** The options of a request: at most the limit, with every id once without rewriting it. */
 function uniqueOptions<T extends { id: string }>(options: T[]): T[] {
   const seen = new Set<string>();
   const out: T[] = [];
   for (const o of options) {
-    const id = safeId(o.id, EXTERNAL_EVENT_LIMITS.optionIdChars);
+    const id = o.id;
+    if (!EXTERNAL_OPTION_ID_RE.test(id)) throw Error("Invalid option id.");
     if (seen.has(id)) continue;
     seen.add(id);
     out.push(o);
@@ -145,7 +147,10 @@ function uniqueOptions<T extends { id: string }>(options: T[]): T[] {
 }
 
 /** The external events of one driver event (none for session and delta events). */
-export function toExternalEvents(e: DriverEvent, agent = "Local agent"): ExternalEvent[] {
+export function toExternalEvents(
+  e: DriverEvent,
+  binding?: { treeId: string; turnId: string },
+): ExternalEvent[] {
   switch (e.type) {
     case "message":
       return messageEvents(e.messageId, e.text);
@@ -164,31 +169,20 @@ export function toExternalEvents(e: DriverEvent, agent = "Local agent"): Externa
       ];
     }
     case "request": {
+      if (!binding) throw Error("Missing request binding.");
       const detail = e.detail === undefined ? undefined : trimText(e.detail);
       return [
         {
           type: "external_request",
           payload: {
             requestId: safeId(e.requestId, 128),
+            treeId: binding.treeId,
+            turnId: binding.turnId,
             title: trimTitle(e.title),
             ...(detail !== undefined && { detail }),
             options: uniqueOptions(e.options).map((o) => ({
-              id: safeId(o.id, EXTERNAL_EVENT_LIMITS.optionIdChars),
-              ...((o.requiresSignature ??
-                !/^(deny|decline|cancel|skip|choice-[0-9]+)$/.test(o.id)) && {
-                signing: {
-                  text: "allow-request",
-                  scope: {
-                    agent,
-                    action: e.command ? `run ${clip(e.command, 240)}` : trimTitle(e.title),
-                    choice: o.label.en === "Allow" ? "Allow once" : clip(o.label.en, 80),
-                    cwd: e.cwd ? clip(e.cwd, 512) : "the session directory",
-                    requestId: safeId(e.requestId, 128),
-                    optionId: safeId(o.id, EXTERNAL_EVENT_LIMITS.optionIdChars),
-                    conversationId: "$conversationId",
-                  },
-                },
-              }),
+              id: o.id,
+              answer: { decision: o.decision },
               label: {
                 zh: clip(o.label.zh, EXTERNAL_EVENT_LIMITS.titleChars),
                 en: clip(o.label.en, EXTERNAL_EVENT_LIMITS.titleChars),

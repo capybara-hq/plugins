@@ -2,7 +2,7 @@
 // request connection, one JSON reply. The kernel's own bodies (roll check, conversation-deleted
 // notice) are handled before any of these.
 
-import type { LocalizedName, SignedApproval } from "@capybara-hq/plugin-sdk";
+import type { AnswerDecision, LocalizedName } from "@capybara-hq/plugin-sdk";
 
 /** The agents the daemon can drive. */
 // capybara:allow-module-state read-only list of supported CLI identifiers shared with the target
@@ -59,12 +59,9 @@ export type AgentRequest =
   | { op: "usage"; kind: AgentKind; background?: boolean }
   | {
       op: "start";
-      approvals?: SignedApproval[];
-      initiator?: "agent" | "person";
-      taskId?: string;
       conversationId: string;
       kind: AgentKind;
-      /** Null selects free mode. A signed start uses the verified workspace root. */
+      /** Null selects free mode. */
       cwd: string | null;
       model?: string;
       effort?: string;
@@ -81,7 +78,6 @@ export type AgentRequest =
     }
   | {
       op: "answer";
-      approvals?: SignedApproval[];
       conversationId: string;
       requestId: string;
       optionId: string;
@@ -103,7 +99,7 @@ export type AgentReply =
       ok: false;
       error: string;
       reported?: true;
-      code?: "request_closed" | "start_signature_required";
+      code?: "request_closed";
     };
 
 /** What a background `detect` or `usage` emits once it is done (no conversation of its own). */
@@ -130,14 +126,19 @@ export type DriverEvent =
       detail?: string;
       command?: string;
       cwd?: string;
-      options: { id: string; label: LocalizedName; requiresSignature?: boolean }[];
+      options: { id: string; label: LocalizedName; decision: AnswerDecision }[];
     }
   | { type: "turn"; state: "ended" | "failed"; error?: string };
 
 /** What a driver needs to run a conversation's agent process. */
 export interface DriverSessionOptions {
   /** The daemon checks new messages on admission. Queued messages need a fresh check on dispatch. */
-  beforeQueuedTurn?: () => Promise<void>;
+  launch?: {
+    claim(): void;
+    record(child: import("node:child_process").ChildProcessWithoutNullStreams): void;
+    exited(): void;
+  };
+  checkTurn?: () => void;
   conversationId: string;
   /** The working directory, already resolved. */
   cwd: string;
@@ -161,7 +162,7 @@ export interface Driver {
   /** Starts the first turn; returns once it runs (its events come through the sink). */
   start(opts: DriverStartOptions): Promise<void>;
   /** Queues a turn after the running one, or with `interrupt` cancels that one first. */
-  send(text: string, interrupt: boolean): Promise<void>;
+  send(text: string, interrupt: boolean, checkTurn?: () => void): Promise<void>;
   /**
    * Answers an open request of the running turn; false when the agent holds no such request
    * (answered already, or its turn is over), and nothing is sent to the agent then.
@@ -186,12 +187,3 @@ export interface AgentRegistry {
 
 export const isAgentKind = (x: unknown): x is AgentKind =>
   typeof x === "string" && (AGENT_KINDS as readonly string[]).includes(x);
-
-export const unattendedMode: Readonly<Record<AgentKind, string>> = {
-  claude: "bypassPermissions",
-  codex: "full-access",
-  agy: "yolo",
-};
-export function needsSignature(mode: string | undefined) {
-  return mode !== undefined && Object.values(unattendedMode).includes(mode);
-}

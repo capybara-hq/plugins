@@ -10,7 +10,7 @@ import {
   runCommand,
   spawnAgent,
 } from "../../../daemon/drivers/process.js";
-import { rawRequest } from "../helpers.js";
+import { admittedRequest } from "../helpers.js";
 import { alive, type FakeMachine, fakeMachine, until } from "./helpers.js";
 
 let machine: FakeMachine | undefined;
@@ -49,11 +49,11 @@ describe("the daemon as the device runs it", () => {
     });
     await until(() => existsSync(socketPath));
     expect(
-      await rawRequest(socketPath, {
+      await admittedRequest(socketPath, {
         op: "start",
         conversationId: "k1",
         kind: "claude",
-        cwd: null,
+        cwd: machine.dir,
         text: "hold",
         messageId: "k1-m1",
       }),

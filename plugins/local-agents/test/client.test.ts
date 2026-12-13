@@ -166,18 +166,6 @@ describe("the local agents page", () => {
     expect(text()).toContain("Not found");
   });
 
-  it("links a signing request to its own device", async () => {
-    const devices = structuredClone(DEVICES);
-    const mac = devices.devices[0];
-    if (!mac) throw Error();
-    mac.step = { text: { en: "Sign", zh: "签名" }, signingRequestId: "request" };
-    mount({ devices });
-    await flush();
-    expect(document.querySelector('a[href="/devices/dev-mac"]')?.textContent).toBe(
-      "Allow on this computer",
-    );
-  });
-
   it("shows the pending step with its command and a copy action", async () => {
     mount();
     await flush();
@@ -220,6 +208,8 @@ describe("the local agents page", () => {
     expect(text()).toContain("未找到");
     expect(text()).not.toMatch(/\bagents?\b/i);
     expect(text()).not.toContain("企业");
+    await click(button("默认选项"));
+    expect(text()).toContain("切换模式会停止当前本地智能体会话，并以新模式重新启动。");
   });
 });
 
@@ -290,6 +280,9 @@ describe("the page's actions", () => {
     mount({ devices });
     await flush();
     await click(button("Defaults"));
+    expect(text()).toContain(
+      "Switching modes stops this local agent session and starts it again in the new mode.",
+    );
     expect(text()).toContain("Bypass permissions (yolo) — asks no permissions");
     expect(text()).not.toContain("Ask before acting — asks no permissions");
     await click(button("Save"));

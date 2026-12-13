@@ -146,18 +146,16 @@ describe("devices", () => {
     expect(agy?.status).toBe("pending");
   });
 
-  it("pending shows the dialog step and turns ready once allowed", async () => {
+  it("pending shows the settings step and turns ready once allowed", async () => {
     await store.addAgent(OWNER, MAC, "claude");
     await saveDetect([detection("claude")]);
     now += 2 * 60_000;
     c.failEnsure(new DeviceAccessError("host_consent_missing", "allow it"));
     const blocked = (await devices()).devices[0];
-    expect(blocked?.step?.text.en).toContain("Allow local agents in the dialog on this computer");
-    expect(blocked?.step?.text.en).toContain("capybara-device prompts list");
-    expect(blocked?.step?.text.zh).toContain("capybara-device prompts list");
+    expect(blocked?.step?.text.zh).toContain("开启主机服务");
     expect(blocked?.step?.command).toBeUndefined();
     expect(blocked?.agents[0]).toMatchObject({ status: "pending" });
-    expect(blocked?.agents[0]?.step?.text.en).toContain("in the dialog");
+    expect(blocked?.agents[0]?.step?.text.en).toContain("enable host services");
     c.failEnsure(undefined);
     now += 31_000;
     const ok = (await devices()).devices[0];
@@ -165,13 +163,13 @@ describe("devices", () => {
     expect(ok?.agents[0]?.status).toBe("ready");
   });
 
-  it("never shows services enable as the step", async () => {
+  it("shows disabled host services as the step", async () => {
     await store.addAgent(OWNER, MAC, "claude");
     await saveDetect([detection("claude")]);
-    (c.devices[0] as PersonalDeviceView).hostServices = "never";
+    (c.devices[0] as PersonalDeviceView).hostServices = false;
     const d = (await devices()).devices[0];
-    expect(d?.step?.text.en).toContain("capybara-device services enable");
-    expect(d?.step?.text.zh).toContain("capybara-device services enable");
+    expect(d?.step?.text.en).toContain("enable host services");
+    expect(d?.step?.text.zh).toContain("开启主机服务");
     expect(d?.step?.command).toBeUndefined();
     expect(d?.agents[0]?.status).toBe("pending");
   });
@@ -225,126 +223,25 @@ describe("devices", () => {
       c.failEnsure(new DeviceAccessError(code as never, message));
       return (await devices()).devices[0]?.step;
     };
-    expect((await stepFor("host_consent_missing", "allow it"))?.text.en).toContain("prompts list");
-    (c.devices[0] as PersonalDeviceView).hostServices = "never";
-    expect((await stepFor("host_consent_missing", "never"))?.text.en).toContain("services enable");
-    for (const state of ["off", "on"] as const) {
-      (c.devices[0] as PersonalDeviceView).hostServices = state;
-      expect((await stepFor("host_consent_missing", state))?.text.en).toContain("prompts list");
-    }
+    expect((await stepFor("host_consent_missing", "disabled"))?.text.en).toContain(
+      "enable host services",
+    );
     const old = await stepFor("capability_missing", "update capybara-device");
-    expect(old?.text.en).toContain("capybara-device 0.1.0-rc.57 or later on macOS");
+    expect(old?.text.en).toContain("capybara-device with protocol 9 support on macOS");
     expect(old?.text.en).not.toContain("prompts list");
     expect((await stepFor("no_device", "The device is gone."))?.text.en).toBe(
       "The device is gone.",
     );
   });
 
-  describe("the machine's reason for a consent refusal", () => {
-    const stepWith = async (details: {
-      reason: string;
-      signingRequestId?: string;
-      prompt?: string;
-    }) => {
-      await store.addAgent(OWNER, MAC, "claude");
-      await store.saveBlocked(OWNER, MAC, null);
-      store.claims.clear();
-      c.failEnsure(
-        new DeviceAccessError("host_consent_missing", "refused", {
-          details: details as never,
-        }),
-      );
-      return (await devices()).devices[0]?.step;
-    };
-
-    it("keeps a page-start signature request pending", async () => {
-      await store.addAgent(OWNER, MAC, "claude");
-      c.failEnsure(
-        new DeviceAccessError("signature_required", "Sign", {
-          details: { reason: "pending", signingRequestId: "sign" },
-        }),
-      );
-      expect((await devices()).devices[0]?.step).toMatchObject({ signingRequestId: "sign" });
-    });
-    it.each(["full", "never", "unreadable", "allowed-late"])(
-      "does not offer remote consent for %s",
-      async (reason) => {
-        expect(
-          (await stepWith({ reason, signingRequestId: "id" }))?.signingRequestId,
-        ).toBeUndefined();
-      },
+  it("explains unreadable local settings without offering a remote approval", async () => {
+    await store.addAgent(OWNER, MAC, "claude");
+    c.failEnsure(
+      new DeviceAccessError("host_consent_missing", "refused", {
+        details: { reason: "unreadable" },
+      }),
     );
-    it("offers a pending signature on the device page", async () => {
-      expect(await stepWith({ reason: "pending", signingRequestId: "id" })).toMatchObject({
-        signingRequestId: "id",
-      });
-    });
-    it("explains that only the owner can undo Never, whatever the device last reported", async () => {
-      (c.devices[0] as PersonalDeviceView).hostServices = "on";
-      const step = await stepWith({ reason: "never", signingRequestId: "id" });
-      expect(step?.signingRequestId).toBeUndefined();
-      expect(step?.text.en).toContain("Only the owner can change this");
-      expect(step?.text.zh).toContain("只有电脑所有者可以更改");
-      expect(step?.text.en).toContain("capybara-device services enable");
-      expect(step?.text.zh).toContain("capybara-device services enable");
-    });
-
-    it("explains how to answer a queued question on the computer or over SSH", async () => {
-      const step = await stepWith({ reason: "timeout", prompt: "0a1b2c3d" });
-      expect(step?.text.en).toContain("An approval request is waiting on this computer");
-      expect(step?.text.en).toContain("over SSH");
-      expect(step?.text.zh).toContain("这台电脑上有一条授权请求等待处理");
-      expect(step?.text.zh).toContain("通过 SSH");
-      expect(step?.command).toBe("capybara-device prompts allow 0a1b2c3d");
-    });
-
-    it("keeps no question id that is not a plain token", async () => {
-      for (const prompt of ["x; rm -rf ~", "abc_DEF", "0A1B2C3D"]) {
-        const step = await stepWith({ reason: "timeout", prompt });
-        expect(step?.text.en, prompt).toContain("approval request timed out");
-        expect(step?.command, prompt).toBeUndefined();
-      }
-    });
-
-    it.each([
-      [
-        "changed",
-        "updated and needs the owner's approval again",
-        "插件已更新，需要电脑所有者重新授权",
-      ],
-      ["timeout", "approval request timed out", "授权请求已超时"],
-      ["not-now", "about 5 minutes", "大约 5 分钟后"],
-      ["declined", "was declined or went unanswered", "被拒绝或无人应答"],
-      ["revoked", "Approval for local agents was revoked", "本地智能体的授权已被撤销"],
-      [
-        "rate_limited",
-        "too many approval requests on this computer. Try again later.",
-        "授权请求过多。请稍后重试",
-      ],
-      ["pending", "An approval request is open on this computer", "这台电脑上正显示一条授权请求"],
-      [
-        "future_reason",
-        "Allow local agents in the dialog",
-        "请在这台电脑弹出的对话框中允许本地智能体",
-      ],
-    ])("shows the localized step for %s", async (reason, en, zh) => {
-      const step = await stepWith({ reason });
-      expect(step?.text.en).toContain(en);
-      expect(step?.text.zh).toContain(zh);
-      expect(step?.command).toBeUndefined();
-    });
-
-    it("explains how the owner can free an approval slot when the device is full", async () => {
-      const step = await stepWith({ reason: "full" });
-      expect(step?.text.en).toContain("reached the limit of approved host services");
-      expect(step?.text.zh).toContain("已批准的主机服务已达到上限");
-      for (const locale of ["en", "zh"] as const) {
-        expect(step?.text[locale]).toContain("capybara-device services list");
-        expect(step?.text[locale]).toContain(
-          "capybara-device services revoke <extension>.<service>",
-        );
-      }
-    });
+    expect((await devices()).devices[0]?.step?.text.en).toContain("Cannot read");
   });
 
   it("lists nothing for a person with no devices", async () => {
@@ -436,28 +333,26 @@ describe("add", () => {
     expect(c.requests).toEqual([]);
   });
 
-  it("adds as pending when consent is missing, and the page shows the dialog step", async () => {
+  it("adds as pending when consent is missing, and the page shows the settings step", async () => {
     c.failEnsure(new DeviceAccessError("host_consent_missing", "allow it"));
     expect(await add("claude")).toEqual({ invalidate: ["devices", "usage"] });
     expect((await store.addedAgents(OWNER)).map((a) => a.kind)).toEqual(["claude"]);
     const d = (await devices()).devices[0];
-    expect(d?.step?.text.en).toContain("in the dialog");
+    expect(d?.step?.text.en).toContain("enable host services");
     expect(d?.agents[0]?.status).toBe("pending");
   });
 
   it("adds as pending under a never answer without asking the device", async () => {
-    (c.devices[0] as PersonalDeviceView).hostServices = "never";
+    (c.devices[0] as PersonalDeviceView).hostServices = false;
     expect(await add("claude")).toEqual({ invalidate: ["devices", "usage"] });
     expect(c.ensured).toEqual([]);
     expect((await devices()).devices[0]?.agents[0]?.status).toBe("pending");
   });
 
-  it("asks the device when it has not reported its consent yet (hostServices null)", async () => {
-    expect((c.devices[0] as PersonalDeviceView).hostServices).toBeNull();
-    daemon([detection("claude")]);
-    expect(await add("claude")).toEqual({ invalidate: ["devices", "usage"] });
-    expect(c.ensured.length).toBe(1);
-    expect((await devices()).devices[0]?.step).toBeUndefined();
+  it("does not start the service with unknown consent", async () => {
+    (c.devices[0] as PersonalDeviceView).hostServices = null;
+    await add("claude");
+    expect(c.ensured).toEqual([]);
   });
 
   describe("a start that waits for the owner's dialog", () => {
@@ -603,13 +498,13 @@ describe("remove and defaults", () => {
       kind: "claude",
       model: "claude-big",
       effort: "high",
-      mode: "default",
+      mode: "manual",
     });
     expect(set).toEqual({ invalidate: ["devices", "usage"] });
     expect((await store.addedAgents(OWNER))[0]?.defaults).toEqual({
       model: "claude-big",
       effort: "high",
-      mode: "default",
+      mode: "manual",
     });
     await act("setDefaults", { deviceId: MAC, kind: "claude", model: "claude-big", effort: "" });
     expect((await store.addedAgents(OWNER))[0]?.defaults).toEqual({ model: "claude-big" });

@@ -26,7 +26,6 @@ export interface Text {
 export interface Step {
   text: Text;
   command?: string;
-  signingRequestId?: string;
 }
 
 export interface ChoiceView {

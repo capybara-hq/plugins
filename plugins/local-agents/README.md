@@ -37,14 +37,8 @@ the web or the mobile app, while it runs on their Mac with their own login (loca
 
 ## Requirements
 
-- **A protocol 8 capybara-device on macOS** connected through `device-local`, with a signing
-  key enrolled by the owner. Sign the service start on the device page and retry.
-- **The owner's consent** covers the service files on this computer. An upgrade that changes
-  those files requires new consent. When offered, select “Allow on this computer” on the
-  Local agents page to sign from the device page. You can also answer the machine dialog or
-  run `capybara-device prompts list` and then `capybara-device prompts allow` on the computer.
-  If the owner chose Never, only the owner can change it with `capybara-device services enable`
-  on the computer.
+- **A protocol 9 capybara-device on macOS** connected through `device-local`, with host
+  services enabled by the owner in device settings.
 - **The agents' CLIs on the login `PATH`, installed and logged in by the person:**
 
   | Agent | Binary | Oldest supported | Driven through |
@@ -65,24 +59,18 @@ the web or the mobile app, while it runs on their Mac with their own login (loca
   - Codex: `default`, `untrusted`, `read-only`, `full-access`;
   - Antigravity: `default`, `accept-edits`, `auto`, `plan`, `yolo`.
 
-  The last mode of each agent skips all prompts. Starting it requires a signature covering
-  the mode, initiator and working directory. The daemon asks the machine to verify that
-  signature before starting the CLI. Granting a permission requires a separate signature
-  for the specific conversation, request and option. Denials need no signature.
-  The daemon records a start intent before spending a single-use signature so it can
-  recognize a retry after a crash. Only a valid machine verdict can start the agent.
-  A replay refusal fails the turn and asks the person for a fresh signature.
-- **Agent-initiated sessions** require a signed delegation. The daemon verifies it on
-  resume, on each message and before dispatching queued work. It checks for revocation
-  every five seconds and sets a separate expiry timer. Expiry, revocation or loss of
-  verification stops the process tree and discards queued work.
-  Capybara's command review and network rules do not apply to these agents.
-- **Free mode** uses the signed device workspace (`~/.capybara/workspace/<deviceId>`) for
-  modes that skip prompts. Other person-started modes use the person's home directory.
-  The working directory determines where the agent starts. It does not sandbox the CLI.
-- **Consent is to exact files.** The device starts the service only on the files its owner
-  allowed. The kernel admits a start only for the person's own personal device, with the
-  extension enabled and the machine owner's consent given.
+  The last mode of each agent skips prompts and requires an explicit owner decision for a
+  human launch. Switching modes stops the local session and starts it again in the new mode.
+- **Agent-initiated work** always needs a live delegation, even in a safer mode. The daemon
+  checks the kernel admission at arrival and again at dispatch. An agent cannot use a tree
+  launched by a person. Only the owner can answer a pending request for the exact tree,
+  turn, request and option. An instant messaging card can only deny.
+- **Every launch** needs a fresh tree ID, including after restart. A matching renewal keeps
+  the process running. The earlier of wall expiry and the remaining monotonic budget stops
+  the tree offline. A stop cancels queued work and leaves a durable terminal record.
+- **Free mode** starts in `~/.capybara/workspace/<deviceId>`. Project directories must
+  be canonical and within the selected root. The root chooses the starting directory and
+  provides no sandbox.
 - **The daemon's socket** is reachable by the machine user's own processes (mode 0600). A program
   the person runs, an agent's own commands included, could talk to it. That is within the spec's
   trust model: everything on the person's machine runs as the person.
@@ -102,6 +90,9 @@ The service's state directory (under the device's directory, named by capybara-d
 
 - `sessions/<conversation>/meta.json`: the agent kind, working directory, options and the agent's
   own session id. A later message resumes the session after a restart.
+- `trees/<hash>.json`: each tree's placement, deadline and recorded process IDs with start times.
+  Terminal records survive conversation deletion to reject delayed launches. Startup reconciles
+  recorded processes before serving requests.
 - `sessions/<conversation>/events.jsonl`: the conversation's events as mirrored (the transcript).
 - `outbox.jsonl` (plus `.cursor` and `.epoch`): events not yet taken by the device, kept across
   restarts and capped at 10,000.

@@ -197,7 +197,7 @@ export const dec = new TextDecoder();
 
 export function fakeCtx() {
   const devices: PersonalDeviceView[] = [
-    { deviceId: MAC, name: "Mac", online: true, hostServices: null },
+    { deviceId: MAC, name: "Mac", online: true, hostServices: true },
   ];
   const ensured: { person: unknown; deviceId: string; spec: DeviceServiceSpec }[] = [];
   const requests: { person: unknown; deviceId: string; body: Record<string, unknown> }[] = [];
@@ -293,6 +293,6 @@ export const detection = (kind: AgentKind, over: Partial<AgentDetection> = {}): 
   loggedIn: true,
   models: [{ id: `${kind}-big`, label: `${kind} big` }],
   efforts: ["low", "high"],
-  modes: [{ id: "default", label: "Default" }],
+  modes: [{ id: kind === "claude" ? "manual" : "default", label: "Default" }],
   ...over,
 });

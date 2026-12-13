@@ -6,10 +6,16 @@ import {
   type DeviceServiceStatus,
   defineExtension,
   deviceServiceFilesDigest,
+  parseMachineConsent,
+  parseRefreshAck,
+  parseTreeStop,
   type SandboxHandle,
-  type SandboxPermissionSupport,
 } from "@capybara-hq/plugin-sdk";
-import { DEVICE_DIAL_IN_PROTOCOL, parseDeviceFrame } from "@capybara-hq/plugin-sdk/device-protocol";
+import {
+  DEVICE_DIAL_IN_PROTOCOL,
+  parseDeviceFrame,
+  parseOpResult,
+} from "@capybara-hq/plugin-sdk/device-protocol";
 
 /**
  * Test-only `device-provider@1` over the dial-in channel for the local agents kernel test (core's
@@ -20,7 +26,7 @@ import { DEVICE_DIAL_IN_PROTOCOL, parseDeviceFrame } from "@capybara-hq/plugin-s
  * `FakeDialInMachine` answers them with `fakeHostServiceHandler` from `@capybara-hq/testing`. A
  * `consent_needed` answer is `DeviceAccessError("host_consent_missing")`. The machine's
  * `{ op: "service.event", name, seq, body }` frames go to `ctx.devices.serviceEvent` and are
- * acked (`service.event.ack`) once stored. The hello body is a protocol 8 `DeviceHello` (parsed strictly
+ * acked (`service.event.ack`) once stored. The hello body is a protocol 9 `DeviceHello` (parsed strictly
  * with `parseDeviceFrame`); its consent revision and escalation claim are kept in `ctx.kv` for
  * the report and the permission support.
  */
@@ -99,8 +105,13 @@ export default defineExtension({
     };
 
     const provider: DeviceProvider = {
-      concurrentExec: true,
-      networkAllowlist: true,
+      declarations: {
+        owner: true,
+        outsideSandbox: true,
+        hostServices: true,
+        privateHosts: false,
+        egressAllowlist: false,
+      },
       async report(device): Promise<DeviceReport> {
         const hello = await readHello(device.deviceId);
         return {
@@ -111,17 +122,6 @@ export default defineExtension({
           reset: false,
         };
       },
-      async permissionSupport(h): Promise<SandboxPermissionSupport> {
-        const hello = await readHello(h.id);
-        return {
-          version: 2,
-          boundary: "operation",
-          restricted: { filesystem: true, network: true, native: true, concurrentScopes: true },
-          network: { openPublic: false, allowlist: true, perOperationHosts: true },
-          outsideSandbox: hello?.outsideSandbox ?? false,
-          background: false,
-        };
-      },
       dialIn: {
         async onHello(deviceId, hello) {
           const body = parseDeviceFrame(hello, "hello");
@@ -129,7 +129,7 @@ export default defineExtension({
             `hello:${deviceId}`,
             JSON.stringify({
               revision: String(body.consent.revision),
-              outsideSandbox: body.permissionSupport.outsideSandbox,
+              outsideSandbox: body.consent.outsideSandbox,
             } satisfies Hello),
             { ttlSeconds: 3600 },
           );
@@ -152,7 +152,7 @@ export default defineExtension({
             { timeoutMs: TIMEOUT_MS, signal: ctx.signal },
           );
         },
-        onClose() {},
+        async onClose() {},
       },
       async createFileSystem({ name, signal }) {
         const id = deviceIdOfName(name);
@@ -170,8 +170,8 @@ export default defineExtension({
         await relay(id, "create", { name }, signal);
         return { id };
       },
-      async resume(h, signal) {
-        return (await relayHandle(h, "resume", signal)) === "gone" ? "gone" : "resumed";
+      async resume(h, opts, signal) {
+        return (await relayHandle(h, "resume", signal, opts)) === "gone" ? "gone" : "resumed";
       },
       async suspend(h, signal) {
         await relayHandle(h, "suspend", signal);
@@ -182,19 +182,28 @@ export default defineExtension({
       async destroyByName(name, signal) {
         await relay(deviceIdOfName(name), "destroyByName", { name }, signal);
       },
-      async killAll(h, signal) {
-        await relayHandle(h, "killAll", signal);
+      async kill(h, args, signal) {
+        return parseOpResult("kill", await relayHandle(h, "kill", signal, args));
       },
-      async killTagged(h, tags, signal) {
-        await relayHandle(h, "killTagged", signal, { tags });
+      async refreshDeadline(h, refresh, signal) {
+        return parseRefreshAck(await relayHandle(h, "refreshDeadline", signal, refresh), refresh);
       },
+      async stopTree(h, tree, signal) {
+        return parseTreeStop(await relayHandle(h, "stopTree", signal, tree), tree);
+      },
+      async lowerCeiling(device, lower, signal) {
+        return parseMachineConsent(await relay(device.deviceId, "lowerCeiling", lower, signal));
+      },
+      startBackground: unsupported,
+      backgroundStatus: unsupported,
+      backgroundTail: unsupported,
       exec: unsupported,
       readFile: unsupported,
       writeFile: unsupported,
       stat: unsupported,
       list: unsupported,
       scan: unsupported,
-      async ensureService(h, spec, signal, opts) {
+      async ensureService(h, spec, opts, signal) {
         if (opts?.ifRunning === true)
           return (await serviceCall(
             h.id,
@@ -232,7 +241,7 @@ export default defineExtension({
             name,
             body: b64(body),
             timeoutMs: opts.timeoutMs,
-            approvals: opts.approvals,
+            ...(opts.admission && { admission: opts.admission }),
           },
           opts.signal,
         )) as { body?: unknown } | null;

@@ -8,7 +8,13 @@ import {
   RESTART_INTERRUPTED_MESSAGE,
   RESUME_FAILED_MESSAGE,
 } from "../../daemon/sessions.js";
-import { rawRequest, removeDir, startTestDaemon, type TestDaemon, turnEnded } from "./helpers.js";
+import {
+  admittedRequest,
+  removeDir,
+  startTestDaemon,
+  type TestDaemon,
+  turnEnded,
+} from "./helpers.js";
 
 const stateDir = mkdtempSync(join(tmpdir(), "cla-restart-"));
 let current: TestDaemon | undefined;
@@ -25,7 +31,7 @@ const boot = async (registry: FakeRegistry) => {
 describe("restart", () => {
   it("closes the requests a restart left open as expired, and refuses a late answer", async () => {
     let d = await boot(new FakeRegistry());
-    await rawRequest(d.socketPath, {
+    await admittedRequest(d.socketPath, {
       op: "start",
       conversationId: "r3",
       kind: "claude",
@@ -48,7 +54,7 @@ describe("restart", () => {
     await d.events.next(turnEnded("r3"));
     const states = d.events.bodies.filter((b) => b.state !== undefined).length;
     expect(
-      await rawRequest(d.socketPath, {
+      await admittedRequest(d.socketPath, {
         op: "answer",
         conversationId: "r3",
         requestId,
@@ -59,7 +65,7 @@ describe("restart", () => {
     await d.stop();
     // a second restart closes nothing again
     d = await boot(new FakeRegistry());
-    await rawRequest(d.socketPath, '{"capybara":"roll-check"}');
+    await admittedRequest(d.socketPath, '{"capybara":"roll-check"}');
     expect(
       d.events.bodies.filter((b) =>
         (b.events ?? []).some((e) => e.type === "external_request_closed"),
@@ -70,7 +76,7 @@ describe("restart", () => {
   it("resumes an idle session on the next message, or reports the session lost", async () => {
     let r = new FakeRegistry();
     let d = await boot(r);
-    await rawRequest(d.socketPath, {
+    await admittedRequest(d.socketPath, {
       op: "start",
       conversationId: "r1",
       kind: "claude",
@@ -85,7 +91,7 @@ describe("restart", () => {
     r = new FakeRegistry();
     d = await boot(r);
     expect(
-      await rawRequest(d.socketPath, {
+      await admittedRequest(d.socketPath, {
         op: "send",
         conversationId: "r1",
         text: "two",
@@ -101,7 +107,7 @@ describe("restart", () => {
     // an agent that cannot resume: the person sees a failed turn, the call an error
     r = new FakeRegistry({ resumable: false });
     d = await boot(r);
-    const reply = await rawRequest(d.socketPath, {
+    const reply = await admittedRequest(d.socketPath, {
       op: "send",
       conversationId: "r1",
       text: "three",
@@ -118,7 +124,7 @@ describe("restart", () => {
   it("emits a failed turn for a turn the restart interrupted", async () => {
     const r = new FakeRegistry();
     let d = await boot(r);
-    await rawRequest(d.socketPath, {
+    await admittedRequest(d.socketPath, {
       op: "start",
       conversationId: "r2",
       kind: "codex",
@@ -139,12 +145,14 @@ describe("restart", () => {
       error: RESTART_INTERRUPTED_MESSAGE,
     });
     await d.events.next(turnEnded("r2"));
-    expect(await rawRequest(d.socketPath, '{"capybara":"roll-check"}')).toEqual({ busy: false });
+    expect(await admittedRequest(d.socketPath, '{"capybara":"roll-check"}')).toEqual({
+      busy: false,
+    });
     // a request of the interrupted turn died with its process: an answer is refused, and no
     // agent is started just to take it
     const states = d.events.bodies.filter((b) => b.state !== undefined).length;
     expect(
-      await rawRequest(d.socketPath, {
+      await admittedRequest(d.socketPath, {
         op: "answer",
         conversationId: "r2",
         requestId: "r2-t1-r",

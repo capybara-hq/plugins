@@ -78,16 +78,16 @@ function parseTable(stdout: string): ProcessTable {
 /** The process table, without blocking the daemon (bounded: an empty table after 5 s). */
 function processTable(): Promise<ProcessTable> {
   return new Promise((resolve) => {
-    execFile("ps", PS_ARGS, { encoding: "utf8", timeout: 5000, env: PS_ENV }, (_e, out) =>
-      resolve(parseTable(typeof out === "string" ? out : "")),
+    execFile("/bin/ps", PS_ARGS, { encoding: "utf8", timeout: 5000, env: PS_ENV }, (err, out) =>
+      resolve(parseTable(!err && typeof out === "string" ? out : "")),
     );
   });
 }
 
-/** The process table, blocking (only for the exit hook, which cannot wait). */
+/** The process table, blocking for the initial durable record and the exit hook. */
 function processTableSync(): ProcessTable {
-  const r = spawnSync("ps", PS_ARGS, { encoding: "utf8", timeout: 5000, env: PS_ENV });
-  return parseTable(r.stdout ?? "");
+  const r = spawnSync("/bin/ps", PS_ARGS, { encoding: "utf8", timeout: 5000, env: PS_ENV });
+  return parseTable(r.status === 0 ? r.stdout : "");
 }
 
 /** `pid` and its descendants in `table` (parents before children). */
@@ -124,6 +124,19 @@ export function treePids(pid: number): number[] {
  * the pids that are gone (or whose start time changed), so the record names only processes seen
  * alive as descendants at most a second ago.
  */
+type Child = ChildProcessWithoutNullStreams;
+const observers = new WeakMap<Child, (pids: [number, string][]) => void>();
+export function recordProcess(child: Child, save: (pids: [number, string][]) => void) {
+  if (child.pid === undefined) throw Error("Missing agent process.");
+  const tree = provenTree(processTableSync(), child.pid);
+  const start = tree.get(child.pid);
+  if (!start) throw Error("Could not verify the agent process.");
+  leaderStarts.set(child, start);
+  const known = descendants.get(child);
+  for (const [pid, birth] of tree) if (pid !== child.pid) known?.set(pid, birth);
+  save([...tree]);
+  observers.set(child, save);
+}
 const descendants = new Map<ChildProcessWithoutNullStreams, Proven>();
 /** The start time of each tracked process itself, once a listing showed it. */
 const leaderStarts = new Map<ChildProcessWithoutNullStreams, string>();
@@ -139,15 +152,25 @@ function recordTrees(): Promise<void> {
   recording ??= (async () => {
     if (descendants.size === 0) return;
     const table = await processTable();
-    if (table.size === 0) return; // ps failed: keep what is known, prune nothing
+    if (!table.has(process.pid)) return; // ps failed: keep what is known, prune nothing
     for (const [child, known] of descendants) {
+      const previous = JSON.stringify([...known]);
       // gone, or reused by another process since: no longer ours
       for (const [p, start] of known) if (table.get(p)?.start !== start) known.delete(p);
       if (child.pid === undefined || exited(child)) continue;
       const own = table.get(child.pid)?.start;
       if (own !== undefined && !leaderStarts.has(child)) leaderStarts.set(child, own);
+      if (!own || own !== leaderStarts.get(child)) continue;
       for (const [p, start] of provenTree(table, child.pid))
         if (p !== child.pid) known.set(p, start);
+      if (previous !== JSON.stringify([...known])) {
+        try {
+          observers.get(child)?.([[child.pid, own], ...known]);
+        } catch {
+          // A failed journal update revokes this tree. Continue tracking the other trees.
+          observers.delete(child);
+        }
+      }
     }
   })().finally(() => {
     recording = undefined;
@@ -267,7 +290,7 @@ export function spawnAgent(
   child.once("exit", () => {
     running.delete(child);
     // what it started and left behind goes too (a stop already ended the tree: nothing is left)
-    if (descendants.has(child)) void sweep(child);
+    if (descendants.has(child)) void sweep(child).catch(() => undefined);
   });
   // a process that could not start, or a signal that could not be sent: never thrown at the daemon
   child.on("error", () => {
@@ -294,28 +317,40 @@ export function spawned(child: ChildProcessWithoutNullStreams): Promise<void> {
 const exited = (child: ChildProcessWithoutNullStreams): boolean =>
   child.exitCode !== null || child.signalCode !== null;
 
-/**
- * Signals the proven processes SIGTERM, then SIGKILL after `graceMs` to those still running as
- * the same processes (start time checked again) and what they started meanwhile.
- */
+/** Match each saved PID to its original birth time before including its current descendants. */
+function survivors(table: ProcessTable, known: Proven): Proven {
+  if (!table.has(process.pid)) throw Error("Cannot confirm agent process exit.");
+  const left: Proven = new Map();
+  for (const [pid, start] of known) {
+    if (pid <= 1 || pid === process.pid || table.get(pid)?.start !== start) continue;
+    for (const [p, s] of provenTree(table, pid)) left.set(p, s);
+  }
+  return left;
+}
+
 async function endPids(pids: Proven, graceMs: number): Promise<void> {
-  if (pids.size === 0) return;
-  signal([...pids.keys()], "SIGTERM");
-  const deadline = Date.now() + graceMs;
-  while (Date.now() < deadline && [...pids.keys()].some(pidAlive))
-    await new Promise((r) => setTimeout(r, 25));
-  if (![...pids.keys()].some(pidAlive)) return;
-  const table = await processTable();
-  const left = new Set<number>();
-  for (const [p, start] of pids)
-    if (table.get(p)?.start === start) for (const q of treeIn(table, p)) left.add(q);
-  signal([...left], "SIGKILL");
+  if (!pids.size) return;
+  const until = performance.now() + graceMs;
+  let signalled = false;
+  for (;;) {
+    pids = survivors(await processTable(), pids);
+    if (!pids.size) return;
+    const force = performance.now() >= until;
+    if (!signalled || force) signal([...pids.keys()].reverse(), force ? "SIGKILL" : "SIGTERM");
+    signalled = true;
+    if (performance.now() > until + 5000) throw Error("Agent processes have not exited.");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+export async function reapRecorded(pids: [number, string][]) {
+  await endPids(new Map(pids), 500);
 }
 
 /** Ends what an exited process left running (its recorded descendants), then forgets it. */
 async function sweep(child: ChildProcessWithoutNullStreams, graceMs = 500): Promise<void> {
   if (!descendants.has(child)) return;
   const table = await processTable();
+  if (!table.has(process.pid)) throw Error("Cannot verify descendants.");
   const left = recordedIn(table, child);
   descendants.delete(child);
   leaderStarts.delete(child);
@@ -335,9 +370,11 @@ export async function killTree(
 ): Promise<void> {
   const pid = child.pid;
   if (pid === undefined) return;
+  observers.delete(child);
   running.delete(child);
   if (exited(child)) return sweep(child, graceMs);
   const table = await processTable();
+  if (!table.has(process.pid)) throw Error("Cannot verify agent tree.");
   // the child is not reaped yet (no exit seen), so its pid is still its own; its start time, once
   // recorded, must match too
   const own = leaderStarts.get(child);

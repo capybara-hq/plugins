@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { agyUsageReport } from "../../../daemon/drivers/agy.js";
 import { RealRegistry } from "../../../daemon/drivers/registry.js";
 import type { AgentDetection, AgentReply } from "../../../daemon/protocol.js";
-import { eventTypes, rawRequest, removeDir, startTestDaemon, turnEnded } from "../helpers.js";
+import { admittedRequest, eventTypes, removeDir, startTestDaemon, turnEnded } from "../helpers.js";
 import { alive, type FakeMachine, fakeMachine, until } from "./helpers.js";
 
 let machine: FakeMachine | undefined;
@@ -210,13 +210,13 @@ describe("daemon with the real drivers", () => {
     });
     const d = await startTestDaemon({ registry, home: machine.dir });
     try {
-      const detect = (await rawRequest(d.socketPath, { op: "detect" })) as Extract<
+      const detect = (await admittedRequest(d.socketPath, { op: "detect" })) as Extract<
         AgentReply,
         { agents: unknown }
       >;
       expect(detect.agents.every((a) => a.installed && a.loggedIn)).toBe(true);
       expect(
-        await rawRequest(d.socketPath, {
+        await admittedRequest(d.socketPath, {
           op: "start",
           conversationId: "real-1",
           kind: "codex",
@@ -229,13 +229,13 @@ describe("daemon with the real drivers", () => {
       expect(eventTypes(d.events, "real-1")).toEqual(["external_message", "external_turn"]);
       expect(machine.starts().at(-1)).toMatchObject({
         name: "codex",
-        cwd: machine.dir,
+        cwd: join(machine.dir, ".capybara/workspace/device"),
         capybaraEnv: [],
       });
 
       // a turn still running when the daemon exits: its agent's process tree goes with it
       rmSync(pidFile, { force: true });
-      await rawRequest(d.socketPath, {
+      await admittedRequest(d.socketPath, {
         op: "start",
         conversationId: "real-2",
         kind: "claude",

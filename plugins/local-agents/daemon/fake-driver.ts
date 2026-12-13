@@ -35,7 +35,7 @@ export function fakeDetection(kind: AgentKind): AgentDetection {
     loggedIn: true,
     models: FAKE_MODELS,
     efforts: ["low", "high"],
-    modes: [{ id: "default", label: "Default" }],
+    modes: [{ id: kind === "claude" ? "manual" : "default", label: "Default" }],
   };
 }
 
@@ -120,13 +120,15 @@ export class FakeDriver implements Driver {
       this.registry.failNextStart = false;
       throw new Error("The fake agent could not start.");
     }
+    opts.checkTurn?.();
     this.cwd = opts.cwd;
     this.sessionId = `fake-${opts.conversationId}`;
     this.sink({ type: "session", sessionId: this.sessionId });
     void this.runTurn(opts.text);
   }
 
-  async send(text: string, interrupt: boolean): Promise<void> {
+  async send(text: string, interrupt: boolean, checkTurn?: () => void): Promise<void> {
+    checkTurn?.();
     if (interrupt) {
       const pending = this.pendingAnswer;
       this.pendingAnswer = undefined;
@@ -153,6 +155,7 @@ export class FakeDriver implements Driver {
   async resume(sessionId: string, opts: DriverSessionOptions): Promise<boolean> {
     if (!this.registry.resumable) return false;
     this.sessionId = sessionId;
+    opts.checkTurn?.();
     this.cwd = opts.cwd;
     return true;
   }
@@ -197,8 +200,8 @@ export class FakeDriver implements Driver {
         requestId: `${id}-r`,
         title: "Allow this command?",
         options: [
-          { id: "allow", label: { zh: "允许", en: "Allow" } },
-          { id: "deny", label: { zh: "拒绝", en: "Deny" } },
+          { id: "allow", decision: "allow", label: { zh: "允许", en: "Allow" } },
+          { id: "deny", decision: "deny", label: { zh: "拒绝", en: "Deny" } },
         ],
       });
       const picked = await choice;

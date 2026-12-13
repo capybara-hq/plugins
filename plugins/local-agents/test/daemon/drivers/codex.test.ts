@@ -1,9 +1,22 @@
 import { mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { CodexDriver, codexPolicy, codexUsageReport } from "../../../daemon/drivers/codex.js";
+import {
+  CodexDriver,
+  codexAsk,
+  codexPolicy,
+  codexUsageReport,
+} from "../../../daemon/drivers/codex.js";
 import { toExternalEvents } from "../../../daemon/events.js";
-import { alive, type FakeMachine, fakeMachine, isRequest, Recorder, until } from "./helpers.js";
+import {
+  alive,
+  type FakeMachine,
+  fakeMachine,
+  isRequest,
+  Recorder,
+  testLaunch,
+  until,
+} from "./helpers.js";
 
 let machine: FakeMachine | undefined;
 let driver: CodexDriver | undefined;
@@ -23,6 +36,7 @@ const open = (env: Record<string, string> = {}) => {
 };
 
 const startOpts = (cwd: string, text: string, mode = "default") => ({
+  launch: testLaunch,
   conversationId: "c1",
   cwd,
   text,
@@ -52,15 +66,16 @@ describe("codex driver", () => {
     await d.start(startOpts(m.dir, "ask please"));
     const req = await rec.next(isRequest);
     expect(req.title).toBe("Allow this command?");
-    const [event] = toExternalEvents(req, "Codex");
+    const [event] = toExternalEvents(req, { treeId: "tree", turnId: "turn" });
     if (event?.type !== "external_request") throw Error();
-    expect(event.payload.options[0]?.signing?.scope).toMatchObject({
-      action: expect.stringContaining("rm -rf build"),
-      cwd: "/p",
-    });
-    expect(event.payload.options[2]?.signing).toBeUndefined();
+    expect(event.payload.options.map((o) => o.answer?.decision)).toEqual([
+      "allow",
+      "allow-session",
+      "deny",
+      "cancel",
+    ]);
     expect(req.detail).toContain("rm -rf build");
-    expect(req.options.map((o) => o.id)).toEqual(["accept", "accept-session", "decline"]);
+    expect(req.options.map((o) => o.id)).toEqual(["accept", "accept-session", "decline", "abort"]);
     await d.answer(req.requestId, "accept-session");
     expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
     expect(rec.messages()).toEqual(["answered: acceptForSession"]);
@@ -73,15 +88,12 @@ describe("codex driver", () => {
   it("checks a queued turn again at dispatch", async () => {
     const { rec, d, m } = open();
     let checked = false;
-    await d.start({
-      ...startOpts(m.dir, "ask"),
-      beforeQueuedTurn: async () => {
-        checked = true;
-        throw Error("revoked");
-      },
-    });
+    await d.start(startOpts(m.dir, "ask"));
     const req = await rec.next(isRequest);
-    await d.send("queued", false);
+    await d.send("queued", false, () => {
+      checked = true;
+      throw Error("revoked");
+    });
     expect(checked).toBe(false);
     await d.answer(req.requestId, "decline");
     expect(await rec.turn(2)).toMatchObject({ state: "failed", error: "revoked" });
@@ -107,14 +119,18 @@ describe("codex driver", () => {
 
     const rec2 = new Recorder();
     driver = new CodexDriver({ env: m.env }, rec2.sink);
-    expect(await driver.resume(sessionId, { conversationId: "c1", cwd: m.dir })).toBe(true);
+    expect(
+      await driver.resume(sessionId, { launch: testLaunch, conversationId: "c1", cwd: m.dir }),
+    ).toBe(true);
     await driver.send("two", false);
     await rec2.turn(1);
     expect(rec2.messages()).toEqual(["echo: two"]);
 
     const rec3 = new Recorder();
     const other = new CodexDriver({ env: m.env }, rec3.sink);
-    expect(await other.resume("thr_unknown", { conversationId: "c2", cwd: m.dir })).toBe(false);
+    expect(
+      await other.resume("thr_unknown", { launch: testLaunch, conversationId: "c2", cwd: m.dir }),
+    ).toBe(false);
     expect(rec3.events).toEqual([]);
   });
 
@@ -149,25 +165,16 @@ describe("codex driver", () => {
     await until(() => !alive(child));
   });
 
-  it("asks again after a restart of the app server with new request and item ids", async () => {
+  it("rejects a lazy relaunch after stop without a fresh tree", async () => {
     const { rec, d, m } = open();
     await d.start(startOpts(m.dir, "ask one"));
     const first = await rec.next(isRequest);
     await d.answer(first.requestId, "accept");
     await rec.turn(1);
-    const firstMessage = rec.events.find((e) => e.type === "message");
+
     await d.stop();
-    const from = rec.events.length;
-    await d.send("ask two", false);
-    const second = await rec.next(isRequest, from);
-    expect(second.requestId).not.toBe(first.requestId);
-    await d.answer(second.requestId, "decline");
-    await rec.turn(2);
-    const secondMessage = rec.events.slice(from).find((e) => e.type === "message");
-    expect(secondMessage).toBeDefined();
-    expect((secondMessage as { messageId: string }).messageId).not.toBe(
-      (firstMessage as { messageId: string }).messageId,
-    );
+    await expect(d.send("ask two", false)).rejects.toThrow(/fresh tree/);
+    expect(m.starts()).toHaveLength(1);
   });
 
   it("shows a permissions request and answers with the person's grant", async () => {
@@ -209,7 +216,13 @@ describe("codex driver", () => {
       join(m.dir, "config.toml"),
       'approval_policy = "never"\nsandbox_mode = "danger-full-access"',
     );
-    await d.start({ conversationId: "c1", cwd: m.dir, messageId: "m1", text: "hi" });
+    await d.start({
+      launch: testLaunch,
+      conversationId: "c1",
+      cwd: m.dir,
+      messageId: "m1",
+      text: "hi",
+    });
     await rec.turn(1);
     expect(JSON.parse(readFileSync(join(m.dir, "effective.json"), "utf8"))).toEqual({
       approvalPolicy: "on-request",
@@ -285,5 +298,46 @@ describe("codex driver", () => {
         reason: "Codex reported no usage limits for this login.",
       },
     );
+  });
+});
+
+describe("Codex decisions", () => {
+  it("preserves MCP elicitation actions without granting form approval", () => {
+    const ask = (params: Record<string, unknown>) =>
+      codexAsk("mcpServer/elicitation/request", params)?.options.map((o) => [
+        o.id,
+        o.decision,
+        o.result,
+      ]);
+    const refusals = [
+      ["decline", "deny", expect.objectContaining({ action: "decline" })],
+      ["cancel", "cancel", expect.objectContaining({ action: "cancel" })],
+    ];
+    expect(ask({ mode: "form" })).toEqual(refusals);
+    expect(ask({ mode: "url", url: "https://example.org" })).toEqual([
+      ["accept", "allow", expect.objectContaining({ action: "accept" })],
+      ...refusals,
+    ]);
+  });
+  it.each([
+    "item/commandExecution/requestApproval",
+    "item/fileChange/requestApproval",
+    "execCommandApproval",
+    "applyPatchApproval",
+  ])("keeps decline and abort distinct for %s", (method) => {
+    const opts = codexAsk(method, {})?.options;
+    const modern = method.startsWith("item/");
+    expect(opts?.map((o) => [o.id, o.decision])).toEqual([
+      ["accept", "allow"],
+      ["accept-session", "allow-session"],
+      ["decline", "deny"],
+      ["abort", "cancel"],
+    ]);
+    expect(opts?.[2]?.result).toMatchObject({
+      decision: modern ? "decline" : { denied: expect.anything() },
+    });
+    expect(opts?.[3]?.result).toEqual({ decision: modern ? "cancel" : "abort" });
+    expect(opts?.[2]?.label.zh).toContain("继续");
+    expect(opts?.[3]?.label.zh).toContain("停止本轮");
   });
 });

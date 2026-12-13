@@ -44,6 +44,10 @@ export const COPY = {
   effort: { zh: "强度", en: "Effort" },
   mode: { zh: "权限模式", en: "Permission mode" },
   agentDefault: { zh: "智能体自带的默认值", en: "The agent's own default" },
+  modeRestart: {
+    zh: "切换模式会停止当前本地智能体会话，并以新模式重新启动。",
+    en: "Switching modes stops this local agent session and starts it again in the new mode.",
+  },
   noPrompts: { zh: "不询问任何权限", en: "asks no permissions" },
   save: { zh: "保存", en: "Save" },
   cancel: { zh: "取消", en: "Cancel" },

@@ -1,0 +1,320 @@
+import { randomUUID } from "node:crypto";
+import { localAgentModePolicy, type ServiceAdmission } from "@capybara-hq/plugin-sdk";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { FakeRegistry } from "../../daemon/fake-driver.js";
+import { parseRequest } from "../../daemon/main.js";
+import { Expiry, TreeStore } from "../../daemon/trees.js";
+import { rawRequest, removeDir, startTestDaemon, type TestDaemon, turnEnded } from "./helpers.js";
+
+let d: TestDaemon;
+let registry: FakeRegistry;
+beforeEach(async () => {
+  registry = new FakeRegistry();
+  d = await startTestDaemon({ registry });
+});
+afterEach(async () => {
+  await d.stop();
+  removeDir(d.stateDir);
+});
+const frame = (over: Partial<ServiceAdmission> = {}): ServiceAdmission => ({
+  service: "local-agents.agents",
+  placementId: "placement",
+  treeId: randomUUID(),
+  orgId: "org",
+  accountId: "owner",
+  deviceId: "device",
+  conversationId: "c",
+  agent: "claude",
+  initiator: "person",
+  root: process.cwd(),
+  cwd: process.cwd(),
+  mode: "manual",
+  action: { kind: "launch", messageId: "m" },
+  ...over,
+});
+const start = {
+  op: "start",
+  kind: "claude",
+  conversationId: "c",
+  cwd: process.cwd(),
+  text: "hello",
+  messageId: "m",
+};
+const send = { op: "send", conversationId: "c", text: "next", messageId: "n", interrupt: false };
+const turn = { kind: "turn", messageId: "n" } as const;
+const call = (req: unknown, a?: unknown) => rawRequest(d.socketPath, req, a);
+const control = (value: unknown) => rawRequest(d.socketPath, undefined, value);
+const work = (a: ServiceAdmission) => ({
+  service: a.service,
+  placementId: a.placementId,
+  treeId: a.treeId,
+});
+const deadline = (ms = 60000, revision = 1) => ({
+  revision,
+  lineageId: "grant",
+  expiresAt: Date.now() + ms,
+  remainingMs: ms,
+});
+
+it.each([
+  ["claude", ["manual", "acceptEdits", "auto", "plan"], "bypassPermissions"],
+  ["codex", ["read-only", "default", "untrusted"], "full-access"],
+  ["agy", ["default", "accept-edits", "auto", "plan"], "yolo"],
+] as const)(
+  "checks every supported %s mode against the authenticated initiator",
+  async (agent, safe, elevated) => {
+    expect(localAgentModePolicy(agent, "person").mode).toBe(safe[0]);
+    expect(localAgentModePolicy(agent, "agent").mode).toBe(elevated);
+    for (const mode of [...safe, elevated]) {
+      for (const initiator of ["person", "agent"] as const) {
+        expect(localAgentModePolicy(agent, initiator, mode)).toMatchObject({
+          requiresGrant: initiator === "agent",
+          elevated: mode === elevated,
+        });
+        const a = frame({
+          agent,
+          mode,
+          initiator,
+          conversationId: randomUUID(),
+          ...(initiator === "agent" && { deadline: deadline() }),
+        });
+        expect(
+          await call({ ...start, kind: agent, mode, conversationId: a.conversationId }, a),
+        ).toEqual({ ok: true });
+      }
+    }
+  },
+);
+
+it("rejects unadmitted, stale and mismatched calls before creating a driver", async () => {
+  for (const extra of [
+    { initiator: "person" },
+    { approvals: [] },
+    { admission: frame() },
+    { proof: {} },
+    { op: "set-mode" },
+  ])
+    expect(
+      typeof parseRequest(new TextEncoder().encode(JSON.stringify({ ...start, ...extra }))),
+    ).toBe("string");
+  for (const a of [
+    undefined,
+    frame({ agent: "agy", mode: "default" }),
+    frame({ action: turn }),
+    frame({ conversationId: "other" }),
+    frame({ mode: "plan" }),
+  ])
+    expect(await call(start, a)).toMatchObject({ ok: false });
+  for (const a of [
+    frame({ initiator: "agent" }),
+    frame({ action: { kind: "set-mode", messageId: "m" } }),
+    frame({
+      initiator: "agent",
+      deadline: deadline(),
+      action: { kind: "set-mode", messageId: "m" },
+    }),
+  ])
+    await expect(call(start, a)).rejects.toThrow();
+  expect(registry.drivers).toHaveLength(0);
+});
+
+it("never lends a person yolo tree to an agent even with a different live grant", async () => {
+  const a = frame({ mode: "bypassPermissions" });
+  expect(await call({ ...start, mode: a.mode }, a)).toEqual({ ok: true });
+  for (const extra of [
+    { initiator: "agent", deadline: deadline() },
+    { accountId: "other" },
+    { placementId: "other" },
+    { deviceId: "other" },
+    { treeId: "other" },
+    { mode: "plan" },
+    { root: "/" },
+  ]) {
+    expect(await call(send, { ...a, ...extra, action: turn })).toMatchObject({ ok: false });
+  }
+  expect(registry.drivers[0]?.sent).toEqual(["hello"]);
+});
+
+it("fences even an unseen tree across restarts and echoes repeated stops", async () => {
+  const a = frame();
+  const stop = { kind: "stopTree", ...work(a) };
+  expect(await control(stop)).toEqual(work(a));
+  const stateDir = d.stateDir;
+  await d.stop();
+  d = await startTestDaemon({ stateDir, registry });
+  expect(await control(stop)).toEqual(work(a));
+  expect(await call(start, a)).toMatchObject({ ok: false });
+  expect(await call(start, frame())).toEqual({ ok: true });
+});
+
+it("refreshes only a live matching lineage and checks delegated turns against the installed revision", async () => {
+  const a = frame({ initiator: "agent", deadline: deadline(), mode: "auto" });
+  expect(await call({ ...start, mode: a.mode }, a)).toEqual({ ok: true });
+  const next = deadline(90000, 2);
+  const refresh = { kind: "refreshDeadline", work: work(a), deadline: next };
+  expect(await call(send, { ...a, action: turn, deadline: next })).toMatchObject({ ok: false });
+  expect(await control({ ...refresh, deadline: { ...next, lineageId: "other" } })).toMatchObject({
+    ok: false,
+  });
+  for (let i = 0; i < 2; i++)
+    expect(await control(refresh)).toEqual({ work: work(a), lineageId: "grant", revision: 2 });
+  expect(await call(send, { ...a, action: turn })).toMatchObject({ ok: false });
+  expect(await call(send, { ...a, action: turn, deadline: next })).toEqual({ ok: true });
+  expect(
+    await call(
+      { ...send, messageId: "p" },
+      { ...a, initiator: "person", action: { ...turn, messageId: "p" }, deadline: next },
+    ),
+  ).toEqual({ ok: true });
+  expect(registry.drivers).toHaveLength(1);
+  expect(await control({ kind: "stopTree", ...work(a) })).toEqual(work(a));
+  expect(await control(refresh)).toMatchObject({ ok: false });
+});
+
+it("expires offline and only resumes under a new explicit launch", async () => {
+  const a = frame({ initiator: "agent", mode: "auto", deadline: deadline(400) });
+  expect(await call({ ...start, mode: a.mode }, a)).toEqual({ ok: true });
+  await d.events.next(turnEnded("c"));
+  const driver = registry.drivers[0];
+  if (!driver) throw Error("missing driver");
+  const stop = vi.spyOn(driver, "stop");
+  await vi.waitFor(() => expect(stop).toHaveBeenCalled());
+  expect(await call(send, { ...a, action: turn })).toMatchObject({ ok: false });
+  expect(await call(send, frame({ action: { kind: "launch", messageId: "n" } }))).toEqual({
+    ok: true,
+  });
+  expect(registry.drivers).toHaveLength(2);
+});
+
+it("binds answers to the exact option, decision, live tree and current turn", async () => {
+  const a = frame();
+  expect(await call({ ...start, text: "ask" }, a)).toEqual({ ok: true });
+  const b = await d.events.next((b) => !!b.events?.some((e) => e.type === "external_request"));
+  const payload = b.events?.find((e) => e.type === "external_request")?.payload;
+  expect(payload).toMatchObject({ turnId: "m", treeId: a.treeId });
+  const requestId = String(payload?.requestId);
+  const req = { op: "answer", conversationId: "c", requestId, optionId: "allow" };
+  const action = {
+    kind: "answer",
+    turnId: "m",
+    requestId,
+    optionId: "allow",
+    decision: "allow",
+    route: "web",
+  };
+  for (const extra of [
+    { turnId: "n" },
+    { optionId: "deny" },
+    { requestId: "other" },
+    { decision: "deny" },
+  ])
+    expect(await call(req, { ...a, action: { ...action, ...extra } })).toMatchObject({ ok: false });
+  await expect(call(req, { ...a, action: { ...action, route: "im" } })).rejects.toThrow();
+  expect(await call(req, { ...a, action })).toEqual({ ok: true });
+  await d.events.next(turnEnded("c"));
+  expect(await call(req, { ...a, action })).toMatchObject({ ok: false, code: "request_closed" });
+});
+
+it("uses the earlier clock even after wall clock rollback and delayed dispatch", () => {
+  const wall = vi.spyOn(Date, "now").mockReturnValue(10000);
+  const mono = vi.spyOn(performance, "now").mockReturnValue(250);
+  try {
+    const budget = new Expiry(deadline(1000), 100);
+    expect(budget.left()).toBe(850);
+    wall.mockReturnValue(10999);
+    expect(budget.left()).toBe(1);
+    wall.mockReturnValue(9000);
+    mono.mockReturnValue(1100);
+    expect(() => budget.check()).toThrow(/expired/);
+    expect(() => new Expiry(deadline(1000), 100)).toThrow(/expired/);
+  } finally {
+    wall.mockRestore();
+    mono.mockRestore();
+  }
+});
+
+it("does not extend a delegated tree on replay or a person turn", async () => {
+  const a = frame({ initiator: "agent", deadline: deadline() });
+  expect(await call({ ...start, mode: a.mode }, a)).toEqual({ ok: true });
+  const refresh = { kind: "refreshDeadline", work: work(a), deadline: deadline(90000, 2) };
+  expect(await control(refresh)).toMatchObject({ revision: 2 });
+  expect(await control({ ...refresh, deadline: a.deadline })).toMatchObject({ ok: false });
+  expect(
+    await control({
+      ...refresh,
+      deadline: { ...refresh.deadline, expiresAt: refresh.deadline.expiresAt + 1 },
+    }),
+  ).toMatchObject({ ok: false });
+  expect(await call(send)).toMatchObject({ ok: false });
+  expect(
+    await call(send, { ...a, initiator: "person", deadline: undefined, action: turn }),
+  ).toMatchObject({ ok: false });
+  expect(await control({ kind: "stopTree", ...work(a) })).toEqual(work(a));
+  expect(await call({ ...start, mode: a.mode }, a)).toMatchObject({ ok: false });
+});
+
+it("accepts only an exact owner denial over IM on a live delegated tree", async () => {
+  const a = frame({ initiator: "agent", deadline: deadline() });
+  expect(await call({ ...start, mode: a.mode, text: "ask" }, a)).toEqual({ ok: true });
+  const b = await d.events.next((b) => !!b.events?.some((e) => e.type === "external_request"));
+  const requestId = String(b.events?.find((e) => e.type === "external_request")?.payload.requestId);
+  const req = { op: "answer", conversationId: "c", requestId, optionId: "deny" };
+  const action = {
+    kind: "answer",
+    requestId,
+    turnId: "m",
+    optionId: "deny",
+    decision: "deny",
+    route: "im",
+  };
+  const owner = { ...a, initiator: "person", action };
+  expect(await call(req)).toMatchObject({ ok: false });
+  await expect(call(req, { ...a, action })).rejects.toThrow();
+  expect(await call(req, { ...owner, treeId: "different" })).toMatchObject({ ok: false });
+  expect(await call(req, { ...owner, deadline: undefined })).toMatchObject({ ok: false });
+  expect(await call(req, owner)).toEqual({ ok: true });
+  await d.events.next(turnEnded("c"));
+});
+
+it("stops even when the fence write fails and withholds the echo until a durable retry", async () => {
+  const a = frame();
+  expect(await call(start, a)).toEqual({ ok: true });
+  const driver = registry.drivers[0];
+  if (!driver) throw Error("missing driver");
+  const stop = vi.spyOn(driver, "stop");
+  const controlFrame = { kind: "stopTree", ...work(a) };
+  const fence = vi.spyOn(TreeStore.prototype, "fence").mockImplementationOnce(() => {
+    throw Error("write failed");
+  });
+  try {
+    expect(await control(controlFrame)).toMatchObject({ ok: false });
+    expect(stop).toHaveBeenCalled();
+    expect(await call(send, { ...a, action: turn })).toMatchObject({ ok: false });
+    expect(await control(controlFrame)).toEqual(work(a));
+  } finally {
+    fence.mockRestore();
+  }
+});
+
+it("fences a launch waiting inside the driver before the first delivery", async () => {
+  const a = frame();
+  let release!: () => void;
+  registry.startGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const launching = call(start, a);
+  try {
+    await vi.waitFor(() => expect(registry.drivers).toHaveLength(1));
+    const driver = registry.drivers[0];
+    if (!driver) throw Error("missing driver");
+    const stop = vi.spyOn(driver, "stop");
+    const stopping = control({ kind: "stopTree", ...work(a) });
+    await vi.waitFor(() => expect(stop).toHaveBeenCalled());
+    release();
+    expect(await launching).toMatchObject({ ok: false });
+    expect(await stopping).toEqual(work(a));
+    expect(driver.sent).toEqual([]);
+  } finally {
+    release();
+  }
+});

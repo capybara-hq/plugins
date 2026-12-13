@@ -66,13 +66,18 @@ const DELTA_MAX_CHARS = 16 * 1024;
 type Label = { zh: string; en: string };
 const ALLOW: Label = { zh: "允许", en: "Allow" };
 const ALLOW_SESSION: Label = { zh: "本会话内都允许", en: "Allow for this session" };
-const DENY: Label = { zh: "拒绝", en: "Deny" };
+const DENY: Label = { zh: "拒绝并继续", en: "Deny and continue" };
 
 /** One server request as the person sees it: each option carries the result it answers with. */
 export interface CodexAsk {
   title: string;
   detail: string;
-  options: { id: string; label: Label; result: unknown }[];
+  options: {
+    id: string;
+    decision: import("@capybara-hq/plugin-sdk").AnswerDecision;
+    label: Label;
+    result: unknown;
+  }[];
 }
 
 const join = (...parts: (string | undefined | null | false)[]): string =>
@@ -103,9 +108,30 @@ export function codexAsk(method: string, params: Json): CodexAsk | undefined {
         title: "Allow this command?",
         detail: join(reason, str(params.command), str(params.cwd) && `in ${str(params.cwd)}`),
         options: [
-          { id: "accept", label: ALLOW, result: { decision: "accept" } },
-          { id: "accept-session", label: ALLOW_SESSION, result: { decision: "acceptForSession" } },
-          { id: "decline", label: DENY, result: { decision: "decline" } },
+          {
+            id: "accept",
+            decision: "allow" as const,
+            label: ALLOW,
+            result: { decision: "accept" },
+          },
+          {
+            id: "accept-session",
+            decision: "allow-session" as const,
+            label: ALLOW_SESSION,
+            result: { decision: "acceptForSession" },
+          },
+          {
+            id: "decline",
+            decision: "deny" as const,
+            label: DENY,
+            result: { decision: "decline" },
+          },
+          {
+            id: "abort",
+            decision: "cancel",
+            label: { zh: "拒绝并停止本轮", en: "Deny and stop this turn" },
+            result: { decision: "cancel" },
+          },
         ],
       };
     case "item/fileChange/requestApproval":
@@ -116,9 +142,30 @@ export function codexAsk(method: string, params: Json): CodexAsk | undefined {
           str(params.grantRoot) && `write access under ${str(params.grantRoot)}`,
         ),
         options: [
-          { id: "accept", label: ALLOW, result: { decision: "accept" } },
-          { id: "accept-session", label: ALLOW_SESSION, result: { decision: "acceptForSession" } },
-          { id: "decline", label: DENY, result: { decision: "decline" } },
+          {
+            id: "accept",
+            decision: "allow" as const,
+            label: ALLOW,
+            result: { decision: "accept" },
+          },
+          {
+            id: "accept-session",
+            decision: "allow-session" as const,
+            label: ALLOW_SESSION,
+            result: { decision: "acceptForSession" },
+          },
+          {
+            id: "decline",
+            decision: "deny" as const,
+            label: DENY,
+            result: { decision: "decline" },
+          },
+          {
+            id: "abort",
+            decision: "cancel",
+            label: { zh: "拒绝并停止本轮", en: "Deny and stop this turn" },
+            result: { decision: "cancel" },
+          },
         ],
       };
     case "item/permissions/requestApproval": {
@@ -129,13 +176,24 @@ export function codexAsk(method: string, params: Json): CodexAsk | undefined {
         title: "Allow these extra permissions?",
         detail: join(reason, summarize(granted, 4000), str(params.cwd) && `in ${str(params.cwd)}`),
         options: [
-          { id: "grant-turn", label: ALLOW, result: { permissions: granted, scope: "turn" } },
+          {
+            id: "grant-turn",
+            decision: "allow" as const,
+            label: ALLOW,
+            result: { permissions: granted, scope: "turn" },
+          },
           {
             id: "grant-session",
+            decision: "allow-session" as const,
             label: ALLOW_SESSION,
             result: { permissions: granted, scope: "session" },
           },
-          { id: "deny", label: DENY, result: { permissions: {}, scope: "turn" } },
+          {
+            id: "deny",
+            decision: "deny" as const,
+            label: DENY,
+            result: { permissions: {}, scope: "turn" },
+          },
         ],
       };
     }
@@ -152,16 +210,29 @@ export function codexAsk(method: string, params: Json): CodexAsk | undefined {
             : undefined,
         ),
         options: [
-          { id: "approve", label: ALLOW, result: { decision: "approved" } },
           {
-            id: "approve-session",
+            id: "accept",
+            decision: "allow" as const,
+            label: ALLOW,
+            result: { decision: "approved" },
+          },
+          {
+            id: "accept-session",
+            decision: "allow-session" as const,
             label: ALLOW_SESSION,
             result: { decision: "approved_for_session" },
           },
           {
-            id: "deny",
+            id: "decline",
+            decision: "deny" as const,
             label: DENY,
             result: { decision: { denied: { rejection: "The person denied this request." } } },
+          },
+          {
+            id: "abort",
+            decision: "cancel",
+            label: { zh: "拒绝并停止本轮", en: "Deny and stop this turn" },
+            result: { decision: "abort" },
           },
         ],
       };
@@ -182,10 +253,16 @@ export function codexAsk(method: string, params: Json): CodexAsk | undefined {
         options: [
           ...choices.map((label, i) => ({
             id: `choice-${i}`,
+            decision: "choice" as const,
             label: { zh: label, en: label },
             result: { answers: { [qid]: { answers: [label] } } },
           })),
-          { id: "skip", label: { zh: "不回答", en: "Skip" }, result: { answers: {} } },
+          {
+            id: "skip",
+            decision: "choice" as const,
+            label: { zh: "不回答", en: "Skip" },
+            result: { answers: {} },
+          },
         ],
       };
     }
@@ -200,14 +277,21 @@ export function codexAsk(method: string, params: Json): CodexAsk | undefined {
             ? [
                 {
                   id: "accept",
+                  decision: "allow" as const,
                   label: { zh: "已完成", en: "Done" },
                   result: { action: "accept", content: null, _meta: null },
                 },
               ]
             : []),
-          { id: "decline", label: DENY, result: { action: "decline", content: null, _meta: null } },
+          {
+            id: "decline",
+            decision: "deny" as const,
+            label: DENY,
+            result: { action: "decline", content: null, _meta: null },
+          },
           {
             id: "cancel",
+            decision: "cancel" as const,
             label: { zh: "取消", en: "Cancel" },
             result: { action: "cancel", content: null, _meta: null },
           },
@@ -219,8 +303,18 @@ export function codexAsk(method: string, params: Json): CodexAsk | undefined {
         title: `Codex asks: ${method}`,
         detail: summarize(params, 4000),
         options: [
-          { id: "accept", label: ALLOW, result: { decision: "accept" } },
-          { id: "decline", label: DENY, result: { decision: "decline" } },
+          {
+            id: "accept",
+            decision: "allow" as const,
+            label: ALLOW,
+            result: { decision: "accept" },
+          },
+          {
+            id: "decline",
+            decision: "deny" as const,
+            label: DENY,
+            result: { decision: "decline" },
+          },
         ],
       };
   }
@@ -321,6 +415,7 @@ export class CodexDriver extends BaseDriver {
 
   protected async beginTurn(text: string): Promise<void> {
     const peer = this.peer ?? (await this.launch());
+    this.checkDelivery();
     this.lastError = undefined;
     const effort = this.opts?.effort;
     const model = this.opts?.model;
@@ -381,6 +476,7 @@ export class CodexDriver extends BaseDriver {
     if (opts === undefined) throw new Error("This conversation has not started.");
     const policy = codexPolicy(opts.mode);
     const file = this.binary();
+    this.claimLaunch();
     const epoch = this.epoch;
     this.nonce = newNonce();
     // a process that dies while it is opened fails the open, not the turn
@@ -397,7 +493,7 @@ export class CodexDriver extends BaseDriver {
       },
       this.ms(INIT_TIMEOUT_MS),
       (proc) => {
-        this.proc = proc;
+        this.recordLaunch(proc);
       },
     );
     const settings = {
@@ -537,7 +633,7 @@ export class CodexDriver extends BaseDriver {
         : this.opts
           ? { cwd: this.opts.cwd }
           : {}),
-      options: ask.options.map(({ id: optionId, label }) => ({ id: optionId, label })),
+      options: ask.options.map(({ id, label, decision }) => ({ id, label, decision })),
     });
   }
 }
