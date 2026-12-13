@@ -175,6 +175,13 @@ const plugin = defineExtension({
           zh: "保存命令标识与待执行的停止请求，暂停和副本重启后仍有效",
         },
       },
+      {
+        value: "stop_receipts",
+        purpose: {
+          en: "Preserves exact stop acknowledgements after command history is pruned",
+          zh: "清理命令历史后，保留每个已停止命令的确认记录",
+        },
+      },
     ],
   },
   config: { deployment: DeploymentConfig },

@@ -9,7 +9,11 @@ export function historyDatabase() {
   const pools: ReturnType<typeof createDb>[] = [];
   beforeAll(async () => {
     pg = await startTestPostgres();
-    const migration = ["0001_command_history.sql", "0002_command_fences.sql"]
+    const migration = [
+      "0001_command_history.sql",
+      "0002_command_fences.sql",
+      "0003_stop_receipts_and_cleanup.sql",
+    ]
       .map((name) => readFileSync(new URL(`../migrations/${name}`, import.meta.url), "utf8"))
       .join("\n");
     const admin = createDb(pg.url, 1, undefined, {

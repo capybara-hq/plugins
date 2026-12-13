@@ -5,6 +5,7 @@ import {
   DEVICE_BACKGROUND_TAIL_MAX_BYTES,
   DEVICE_BACKGROUND_TAIL_MIN_BYTES,
   type DeviceProvider,
+  DeviceReplacementRequiredError,
   type DeviceReport,
   DeviceRequestNotSentError,
   type DeviceServiceStatus,
@@ -44,7 +45,7 @@ import {
   type StartRequest,
   updateNetwork,
 } from "./e2b-api.js";
-import { commandHistory, MissingBindingError } from "./history.js";
+import { CLEANUP_TIMEOUT_MS, commandHistory, MissingBindingError } from "./history.js";
 import {
   checkListPath,
   finishList,
@@ -546,6 +547,8 @@ interface RunOpts {
 }
 
 interface RunResult {
+  /** envd delivered an end event or a verified cold reboot ended the process. */
+  ended: boolean;
   exitCode: number | null;
   stdout: Buffer;
   stderr: Buffer;
@@ -1079,10 +1082,17 @@ export function createE2BSandbox(
     await killing;
     await lateKill;
     grace?.cancel();
-    if (wedged && o.recover) await o.recover().catch(() => undefined);
+    const ended = wedged
+      ? !!o.recover &&
+        (await o.recover().then(
+          () => true,
+          () => false,
+        ))
+      : exitCode !== undefined;
     timer?.cancel();
     o.signal.removeEventListener("abort", onAbort);
     const result = {
+      ended,
       stdout: Buffer.concat(out),
       stderr: Buffer.concat(err),
       truncated,
@@ -1144,10 +1154,9 @@ export function createE2BSandbox(
     });
     const target = targetOf({ ...r.data, sandboxID: r.data?.sandboxID ?? id });
     if (target.sandboxId !== id) throw new Error("E2B connected a different sandbox.");
-    if (survivorSignal) {
-      if (r.status !== 201 || (await inspectState(id, signal)) !== "running")
-        throw new Error("E2B cold restart is unconfirmed.");
-    } else await drainStops(target, signal);
+    if (r.status !== 201 || (await inspectState(id, signal)) !== "running")
+      throw new Error("E2B cold restart is unconfirmed.");
+    if (!survivorSignal) await drainStops(target, signal);
     return target;
   };
 
@@ -1302,6 +1311,7 @@ export function createE2BSandbox(
     signal: AbortSignal,
     order: PolicyOrder,
   ) => {
+    if (order.cleanup) await cleanupAfterUpdate(id, order.ticket, signal, true);
     const policy = policyOf(rules);
     const applied = appliedNetworkOf(await sandboxInfo(id, signal));
     if (sameNetwork(applied, policy)) return history.checkOrder(id, order, false);
@@ -1333,10 +1343,29 @@ export function createE2BSandbox(
         { cause: e },
       );
     }
+    if (cut) await cleanupAfterUpdate(id, order.ticket, signal, false);
+    else await history.settle(id, order.ticket);
     deps.log.info("device-e2b: sandbox network updated", { sandboxId: id, network: policy.kind });
-    // Again after the update, for whatever was started in between.
-    if (cut) await killRunningWork(id, signal);
-    await history.settle(id, order.ticket);
+  };
+
+  // Persist the definite PUT result before observing caller cancellation. A fresh
+  // policy call can repeat the owed sweep, even if the network already matches.
+  const cleanupAfterUpdate = async (
+    id: string,
+    ticket: string,
+    signal: AbortSignal,
+    retry: boolean,
+  ) => {
+    const bounded = AbortSignal.any([signal, AbortSignal.timeout(CLEANUP_TIMEOUT_MS)]);
+    await history.claimCleanup(id, ticket, retry);
+    try {
+      await killRunningWork(id, bounded);
+      bounded.throwIfAborted();
+    } catch (error) {
+      await history.settle(id, ticket, true);
+      throw error;
+    }
+    await history.settle(id, ticket);
   };
 
   /**
@@ -1364,7 +1393,8 @@ export function createE2BSandbox(
    */
   const killRunningWork = async (id: string, signal: AbortSignal) => {
     const t = await targetIfRunning(id, signal);
-    if (t === undefined) return;
+    if (t === undefined)
+      throw new DeviceRequestNotSentError("E2B paused during network cleanup. Retry on resume.");
     const r = await fileOp(
       t,
       {
@@ -1376,7 +1406,7 @@ export function createE2BSandbox(
     );
     if (r.exitCode !== 0) {
       signal.throwIfAborted();
-      await reboot(id);
+      await reboot(id, signal);
       return;
     }
     // the services run as their own user: root ends every process of it (the kernel's next
@@ -1513,7 +1543,10 @@ export function createE2BSandbox(
         );
       return;
     }
-    await retirement(id, signal);
+    if (!(await retirement(id, signal)))
+      throw new DeviceReplacementRequiredError(
+        "A paused E2B snapshot needs cold replacement on the retained file system.",
+      );
     throw new SandboxGoneError(
       "The previous E2B instance was retired. Rebuild on the retained file system.",
     );
@@ -1526,6 +1559,10 @@ export function createE2BSandbox(
         try {
           await requireActive(id, signal);
         } catch (error) {
+          if (error instanceof DeviceReplacementRequiredError)
+            throw new DeviceRequestNotSentError("E2B needs cold replacement before dispatch.", {
+              cause: new SandboxGoneError("The old instance cannot resume.", { cause: error }),
+            });
           if (error instanceof SandboxGoneError && !isE2BNotFound(error.cause))
             throw new DeviceRequestNotSentError("The E2B device is restarting. Retry shortly.", {
               cause: error,
@@ -1617,7 +1654,7 @@ export function createE2BSandbox(
       timeoutMs: req.timeoutMs,
       signal,
       kill: killer(t, ctl),
-      // 重启也失败时只记日志（错误信息来自 API 正文与状态码，不含 apiKey 与访问令牌），照常返回本次结果
+      // Log a failed recovery without recording a terminal status or exposing the VM response.
       recover: () =>
         reboot(h.id)
           .then(() => undefined)
@@ -1626,12 +1663,13 @@ export function createE2BSandbox(
               "device-e2b: sandbox reboot failed; the stuck command may still be running",
               {
                 sandboxId: h.id,
-                err: (e instanceof Error ? e.message : String(e)).slice(0, 500),
+                err: e instanceof E2BHttpError ? `HTTP ${e.status}` : "unconfirmed",
               },
             );
+            throw e;
           }),
     });
-    if (!r.aborted && r.exitCode !== null) await history.finish(h.id, req.tag);
+    if (r.ended) await history.finish(h.id, req.tag);
     const hint = r.exitCode !== 0 && !r.aborted ? privateHint(req.command) : undefined;
     const stderr = decodeOutput(r.stderr, r.truncated);
     return {
@@ -1779,6 +1817,8 @@ export function createE2BSandbox(
     if (r.aborted) throw abortReason(signal);
     if (r.exitCode !== 0) throw new Error(`cannot read the status of ${tag}: ${stderrOf(r)}`);
     const status = execStatus(parseStatusAnswer(r.stdout.toString("utf8")));
+    if (state === "stopped" && status.state !== "exited")
+      return { state: "exited", exitCode: null } as const;
     if (state === "pending" && !(status.state === "exited" && status.exitCode !== null))
       return { state: "running" } as const;
     if (status.state === "exited" && state === "launched") await history.finish(h.id, tag);

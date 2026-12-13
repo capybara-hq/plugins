@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   utimesSync,
   writeFileSync,
@@ -112,6 +113,24 @@ describe("background script", () => {
   it("keeps at most maxOut bytes and says more was dropped", async () => {
     const { tag } = await run("printf 0123456789", 4);
     expect(tail(tag, 0, 100)).toEqual({ stdout: "0123", stderr: "", nextByte: 4, truncated: true });
+  });
+
+  it("writes the entire managed stream even when multiple chunks exceed the tail cap", async () => {
+    const tag = newTag();
+    const outputPath = join(realpathSync(scratch), "full-output");
+    py("launch", {
+      tag,
+      argv: ["python3", "-c", "import sys; sys.stdout.write('a' * 150000 + 'end')"],
+      maxOut: 65536,
+      background: { outputPath, retainUntilMs: Date.now() + 60000 },
+    });
+    await expect
+      .poll(() => parseStatusAnswer(py("status", { tag })).state, { timeout: 10000 })
+      .toBe("exited");
+    expect(tail(tag, 0, 65536)).toMatchObject({ stdout: "a".repeat(65536), truncated: true });
+    const bytes = readFileSync(outputPath, "utf8");
+    expect(bytes).toHaveLength(150003);
+    expect(bytes).toEqual(`${"a".repeat(150000)}end`);
   });
 
   it("a tag nothing remembers is unknown; a .ran marker says it ran", () => {

@@ -14,6 +14,7 @@ import { dirname } from "node:path";
 import {
   CLOCK_SKEW_MS,
   deviceExecTag,
+  isDeviceReplacementRequired,
   isDeviceRequestNotSent,
   isFileSystemGoneError,
   isSandboxGoneError,
@@ -530,7 +531,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
         outputPath: path,
         retainUntilMs: Date.now() + 60000,
       };
-      const req = { ...request(), background };
+      const req = { ...request(), background, maxOutputBytes: 3 };
       await expect(
         sbx.startBackground(
           h,
@@ -547,8 +548,8 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       const output = await next.readFile(h, path, { signal: sig(), maxBytes: 100 });
       expect(dec.decode(output?.data)).toBe("ready");
       expect(
-        (await next.backgroundTail(h, { tag: req.tag, fromByte: 0, maxBytes: 100 }, sig())).stdout,
-      ).toBe("ready");
+        await next.backgroundTail(h, { tag: req.tag, fromByte: 0, maxBytes: 100 }, sig()),
+      ).toMatchObject({ stdout: "rea", truncated: true });
     });
 
     it("rejects a write through a linked directory when only its lexical root is writable", async () => {
@@ -717,15 +718,90 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       },
     );
 
-    it("does not infer a cold stop from an already paused legacy VM", async () => {
-      const h = await provision(sbx);
-      await sbx.suspend(h, sig());
+    it("requires authorized cold replacement before acknowledging destruction of a legacy snapshot", async () => {
+      const name = sbxName();
+      const h = await provision(sbx, limits(), name);
+      const tag = newExecTag();
+      await sbx.writeFile(h, "/workspace/kept", enc.encode("kept"), sig());
+      const vm = fake.sandboxes.get(h.id);
+      if (!vm) throw new Error("Missing fixture");
+      vm.state = "paused";
+      vm.pausedWithMemory = true;
       await db().deleteFrom("instances").where("sandbox_id", "=", h.id).execute();
-      expect(await sbx.kill(h, { tags: [newExecTag()] }, sig())).toEqual({
-        killed: [],
-        stopped: [],
-      });
+      const recordDestruction = vi.fn();
+      const destroy = () => make().destroy(h, sig(), FENCE).then(recordDestruction);
+      expect(await sbx.resume(h, sig())).toBe("gone");
+      await expect(destroy()).rejects.toSatisfy(isDeviceReplacementRequired);
+      expect(recordDestruction).not.toHaveBeenCalled();
+      expect(await sbx.kill(h, { tags: [tag] }, sig())).toEqual({ killed: [], stopped: [] });
+      expect(vm.state).toBe("paused");
+      expect(fake.reboots.has(h.id)).toBe(false);
+
+      const create = () =>
+        make().create({ name, fence: FENCE, limits: limits(), fileSystem: h, signal: sig() });
+      await expect(create()).rejects.toSatisfy(isDeviceRequestNotSent);
+      expect(fake.reboots.get(h.id)).toBe(1);
+      expect((await make().kill(h, { tags: [tag] }, sig())).stopped).toEqual([tag]);
+      const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + CLOCK_SKEW_MS + 1);
+      try {
+        expect(await create()).toEqual(h);
+        expect(
+          dec.decode(
+            (await make().readFile(h, "/workspace/kept", { signal: sig(), maxBytes: 100 }))?.data,
+          ),
+        ).toBe("kept");
+        await destroy();
+        expect(recordDestruction).toHaveBeenCalledOnce();
+        expect((await make().kill(h, { tags: [tag] }, sig())).stopped).toEqual([tag]);
+      } finally {
+        now.mockRestore();
+      }
+    });
+
+    it("repeats an old unseen stop after pruning and restart without waking a suspended VM", async () => {
+      const org = db.org(randomUUID());
+      const before = make({}, fake, org);
+      const h = await provision(before);
+      const stamp = Date.now() - 10 * 86400000;
+      const tag = deviceExecTag(stamp, randomUUID());
+      const other = deviceExecTag(stamp - 1, randomUUID());
+      expect((await before.kill(h, { tags: [tag] }, sig())).stopped).toEqual([tag]);
+      await before.real.exec(h, request(), sig());
+      expect(
+        await org().selectFrom("commands").select("tag").where("tag", "=", tag).execute(),
+      ).toEqual([]);
+      const receipts = (scope: typeof org) =>
+        scope().selectFrom("stop_receipts").select("tag").where("tag", "=", tag).execute();
+      expect(await receipts(org)).toEqual([{ tag }]);
+      expect(await receipts(db.org(randomUUID()))).toEqual([]);
+      await before.suspend(h, sig());
+      const calls = fake.calls.length;
+      const after = make({}, fake, org);
+      expect(await after.kill(h, { tags: [tag] }, sig())).toEqual({ killed: [], stopped: [tag] });
+      expect(fake.calls).toHaveLength(calls);
+      // A generic watermark does not prove a stop for another tag issued before it.
+      expect((await after.kill(h, { tags: [other, tag] }, sig())).stopped).toEqual([tag]);
       expect(fake.sandboxes.get(h.id)?.state).toBe("paused");
+      await after.destroyFileSystem(h, sig());
+      expect(await receipts(org)).toEqual([]);
+    });
+
+    it("a confirmed cancellation dominates a stranded launch marker", async () => {
+      const h = await provision(sbx);
+      const req = request();
+      fake.failNext({ path: /\/connect$/ }, 503, "busy");
+      await expect(sbx.startBackground(h, req, sig())).rejects.toThrow(/503/);
+      const records = fake.hostPath(h.id, backgroundDir);
+      await mkdir(records, { recursive: true });
+      await writeFile(`${records}/${req.tag}.start`, "1");
+      expect(await make().backgroundStatus(h, { tag: req.tag }, sig())).toEqual({
+        state: "running",
+      });
+      expect((await sbx.kill(h, { tags: [req.tag] }, sig())).stopped).toEqual([req.tag]);
+      expect(await make().backgroundStatus(h, { tag: req.tag }, sig())).toEqual({
+        state: "exited",
+        exitCode: null,
+      });
     });
 
     it("prunes old terminal records behind a durable watermark and keeps pending admissions", async () => {
@@ -1312,6 +1388,50 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       }
     });
 
+    it("a fresh replica finishes the failed second sweep after a confirmed narrowing PUT", async () => {
+      const first = make();
+      first.rules = open;
+      const h = await provision(first);
+      let count = 0;
+      const sweep = (c: FakeE2BCall) => argsOf(c).includes("capybara-kill-all");
+      fake.failNext(
+        { path: /^\/process\.Process\/Start$/, when: (c) => sweep(c) && ++count === 2 },
+        503,
+        "busy",
+      );
+      first.rules = instanceRules();
+      await expect(first.stat(h, "/workspace", sig())).rejects.toThrow(/503/);
+      expect(count).toBe(2);
+      expect(fake.sandboxes.get(h.id)?.allowInternetAccess).toBe(false);
+      const from = fake.calls.length;
+      const puts = networkUpdates.get(h.id)?.length;
+      expect(await make().stat(h, "/workspace", sig())).not.toBeNull();
+      expect(networkUpdates.get(h.id)).toHaveLength(puts ?? 0);
+      expect(fake.calls.slice(from).filter(sweep)).toHaveLength(1);
+      await make().stat(h, "/workspace", sig());
+      expect(fake.calls.slice(from).filter(sweep)).toHaveLength(1);
+    });
+
+    it("reclaims an expired cleanup claim without taking over a live owner or replaying a PUT", async () => {
+      const first = make();
+      const h = await provision(first);
+      const claim = (until: number) =>
+        db()
+          .updateTable("instances")
+          .where("sandbox_id", "=", h.id)
+          .set({ policy_cleanup: true, policy_writer: randomUUID(), cleanup_until_ms: until })
+          .execute();
+      const from = fake.calls.length;
+      await claim(Date.now() + 60000);
+      await expect(make().stat(h, "/workspace", sig())).rejects.toSatisfy(isDeviceRequestNotSent);
+      expect(fake.calls).toHaveLength(from);
+      await claim(Date.now() - 1);
+      expect(await make().stat(h, "/workspace", sig())).not.toBeNull();
+      const calls = fake.calls.slice(from);
+      expect(calls.filter((c) => argsOf(c).includes("capybara-kill-all"))).toHaveLength(1);
+      expect(networkUpdates.get(h.id)).toBeUndefined();
+    });
+
     it("fences an ambiguous upstream PUT across replica replacement", async () => {
       const proxy = await proxyOf(fake, (method, path) =>
         method === "PUT" && path.endsWith("/network")
@@ -1688,19 +1808,24 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
 
     it("times out: kills the command and its children, resolves timedOut", async () => {
       const started = Date.now();
-      const r = await run("echo started; sleep 30 & sleep 30; echo never", { timeoutMs: 500 });
+      const tag = newExecTag();
+      const r = await run("echo started; sleep 30 & sleep 30; echo never", { timeoutMs: 500, tag });
       expect(r.timedOut).toBe(true);
       expect(r.exitCode).toBeNull();
       expect(r.stdout).toContain("started");
       expect(Date.now() - started).toBeLessThan(5000);
       await waitFor(() => fake.running(h.id).length === 0);
-      // 沙箱仍可用
+      expect(await make().backgroundStatus(h, { tag }, sig())).toEqual({
+        state: "exited",
+        exitCode: null,
+      });
       expect((await run("echo ok")).stdout).toBe("ok\n");
     });
 
     it("abort mid-run kills the command and resolves exitCode null, timedOut false", async () => {
       const ac = new AbortController();
-      const p = run("echo begin; sleep 30", { signal: ac.signal });
+      const tag = newExecTag();
+      const p = run("echo begin; sleep 30", { signal: ac.signal, tag });
       await waitFor(() => fake.running(h.id).length > 0);
       const pids = fake.running(h.id).map((x) => x.pid);
       await new Promise((r) => setTimeout(r, 200));
@@ -1708,6 +1833,10 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       const r = await p;
       expect(r).toMatchObject({ exitCode: null, timedOut: false, stdout: "begin\n" });
       await waitFor(() => pids.every((pid) => !fake.alive(pid)));
+      expect(await make().backgroundStatus(h, { tag }, sig())).toEqual({
+        state: "exited",
+        exitCode: null,
+      });
     });
 
     it("kill script cannot run → reboots the sandbox (pause + connect memory:false), all processes die", async () => {
@@ -1718,13 +1847,18 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
         "envd busy",
       );
       const started = Date.now();
-      const r = await run("echo go; sleep 30 & sleep 30", { timeoutMs: 500 });
+      const tag = newExecTag();
+      const r = await run("echo go; sleep 30 & sleep 30", { timeoutMs: 500, tag });
       expect(r).toMatchObject({ timedOut: true, exitCode: null, stdout: "go\n" });
       expect(Date.now() - started).toBeLessThan(8000);
       expect(fake.reboots.get(h.id)).toBe(r0 + 1);
       expect(fake.sandboxes.get(h.id)?.state).toBe("running");
       expect(warns.join("\n")).toMatch(/rebooting/);
       await waitFor(() => fake.running(h.id).length === 0);
+      expect(await make().backgroundStatus(h, { tag }, sig())).toEqual({
+        state: "exited",
+        exitCode: null,
+      });
       expect((await run("echo ok")).stdout).toBe("ok\n");
     });
 
@@ -1752,7 +1886,9 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
           500,
           "control plane down",
         );
-        const r = await run("echo go; sleep 2", { timeoutMs: 300 });
+        const tag = newExecTag();
+        const r = await run("echo go; sleep 2", { timeoutMs: 300, tag });
+        expect(await make().backgroundStatus(h, { tag }, sig())).toEqual({ state: "running" });
         expect(r).toMatchObject({ timedOut: true, exitCode: null, stdout: "go\n" });
         const log = warns.join("\n");
         expect(log).toMatch(/reboot failed/);

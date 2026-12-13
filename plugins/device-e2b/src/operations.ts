@@ -186,6 +186,15 @@ def supervise(req, ready, lock):
                 if not data:
                     sel.unregister(key.fileobj)
                     continue
+                # The managed artifact holds both complete streams. Only tail reads
+                # are bounded and marked truncated when the spool reaches its cap.
+                if out is not None:
+                    view = memoryview(data)
+                    while view:
+                        written = out.write(view)
+                        if not written:
+                            raise OSError("Could not write managed output")
+                        view = view[written:]
                 room = cap - used
                 if len(data) > room:
                     dropped = True
@@ -193,8 +202,6 @@ def supervise(req, ready, lock):
                 if not data:
                     continue
                 used += len(data)
-                if out is not None:
-                    out.write(data)
                 spool.write(key.data + struct.pack(">I", len(data)) + data)
     if out is not None:
         os.fsync(out.fileno())

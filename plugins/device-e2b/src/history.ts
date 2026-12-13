@@ -9,6 +9,10 @@ import {
 
 type Db = ExtensionContext["db"];
 export class MissingBindingError extends Error {}
+// A sweep has a shorter local deadline. Allow two skew windows before
+// recovering one whose replica vanished while it still held the claim.
+export const CLEANUP_TIMEOUT_MS = 90_000;
+const cleanupDeadline = () => Date.now() + CLEANUP_TIMEOUT_MS + 2 * CLOCK_SKEW_MS;
 const KEEP_MS = 7 * 24 * 60 * 60 * 1000;
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 
@@ -21,6 +25,8 @@ interface Binding {
   policy_ticket: string | null;
   policy_value: string | null;
   policy_writer: string | null;
+  policy_cleanup: boolean;
+  cleanup_until_ms: string | null;
 }
 
 /** Short transactions serialize the command journal. No VM I/O runs under the row lock. */
@@ -88,6 +94,12 @@ export function commandHistory(db: () => Db, apiUrl: string) {
     if (candidates.length) {
       watermark = Math.max(watermark, ...candidates.map((r) => Number(r.issued_ms)));
       await change(tx, id).set({ watermark_ms: watermark }).execute();
+      const stopped = candidates.filter((row) => row.disposition === "stopped");
+      if (stopped.length)
+        await tx
+          .insertInto("stop_receipts")
+          .values(stopped.map(({ tag }) => ({ ...key(id), tag })))
+          .execute();
       await tx
         .deleteFrom("commands")
         .where("endpoint", "=", endpoint)
@@ -103,14 +115,19 @@ export function commandHistory(db: () => Db, apiUrl: string) {
     return watermark;
   };
   const reservePolicy = async (tx: Db, b: Binding, id: string, policy: string) => {
-    if (b.policy_writer)
+    if (
+      b.policy_writer &&
+      !(b.policy_cleanup && b.cleanup_until_ms !== null && Number(b.cleanup_until_ms) <= Date.now())
+    )
       throw new DeviceRequestNotSentError(
         "E2B network update is unconfirmed. Retry once the writer has settled.",
       );
     const ticket = randomUUID();
     const value = hash(policy);
-    await change(tx, id).set({ policy_ticket: ticket, policy_value: value }).execute();
-    return { ticket, value };
+    await change(tx, id)
+      .set({ policy_ticket: ticket, policy_value: value, policy_writer: null })
+      .execute();
+    return { ticket, value, cleanup: b.policy_cleanup };
   };
   return {
     get,
@@ -161,17 +178,39 @@ export function commandHistory(db: () => Db, apiUrl: string) {
     order: (id: string, value: string) => locked(id, (tx, b) => reservePolicy(tx, b, id, value)),
     checkOrder: (id: string, order: { ticket: string; value: string }, write: boolean) =>
       locked(id, async (tx, b) => {
-        if (b.policy_writer || (b.policy_ticket !== order.ticket && b.policy_value !== order.value))
+        if (
+          b.policy_writer ||
+          b.policy_cleanup ||
+          (b.policy_ticket !== order.ticket && b.policy_value !== order.value)
+        )
           throw new DeviceRequestNotSentError(
             "E2B network rules were superseded or are still changing.",
           );
         if (write) await change(tx, id).set({ policy_writer: order.ticket }).execute();
       }),
-    async settle(id: string, ticket: string) {
-      await change(db(), id)
-        .set({ policy_writer: null })
+    // Either transition this writer from a successful PUT, or claim an owed
+    // sweep on a fresh policy ticket. Neither path may displace an active owner.
+    claimCleanup: (id: string, ticket: string, retry: boolean) =>
+      locked(id, async (tx, b) => {
+        const canClaim = retry
+          ? b.policy_cleanup && !b.policy_writer && b.policy_ticket === ticket
+          : !b.policy_cleanup && b.policy_writer === ticket;
+        if (!canClaim) throw new DeviceRequestNotSentError("E2B network cleanup was superseded.");
+        await change(tx, id)
+          .set({
+            policy_cleanup: true,
+            policy_writer: ticket,
+            cleanup_until_ms: cleanupDeadline(),
+          })
+          .execute();
+      }),
+    async settle(id: string, ticket: string, cleanupOwed = false) {
+      const row = await change(db(), id)
+        .set({ policy_writer: null, policy_cleanup: cleanupOwed, cleanup_until_ms: null })
         .where("policy_writer", "=", ticket)
-        .execute();
+        .returning("sandbox_id")
+        .executeTakeFirst();
+      if (!row) throw new DeviceRequestNotSentError("E2B network writer was superseded.");
     },
     admit: (id: string, req: ExecRequest, background: boolean, policy: string) =>
       locked(id, async (tx, b) => {
@@ -249,7 +288,7 @@ export function commandHistory(db: () => Db, apiUrl: string) {
           return (deviceExecTagTime(tag) ?? Infinity) <= Number(b.watermark_ms)
             ? "too_old"
             : "unknown";
-        if (row.disposition === "stopped") return "finished";
+        if (row.disposition === "stopped") return "stopped";
         return row.finished ? "finished" : row.launched_at ? "launched" : "pending";
       }),
     cancel: (id: string, tags: string[]) =>
@@ -259,7 +298,19 @@ export function commandHistory(db: () => Db, apiUrl: string) {
         const pending = new Set(
           prior.filter((row) => row.disposition !== "stopped").map((row) => String(row.tag)),
         );
-        const unseen = tags.filter((tag) => !existing.has(tag));
+        const missing = tags.filter((tag) => !existing.has(tag));
+        const receipts =
+          missing.length && Number(b.watermark_ms) >= 0
+            ? await tx
+                .selectFrom("stop_receipts")
+                .select("tag")
+                .where("endpoint", "=", endpoint)
+                .where("sandbox_id", "=", id)
+                .where("tag", "in", missing)
+                .execute()
+            : [];
+        const acknowledged = new Set(receipts.map((r) => r.tag));
+        const unseen = missing.filter((tag) => !acknowledged.has(tag));
         if (unseen.length)
           await tx
             .insertInto("commands")

@@ -186,7 +186,9 @@ restart):
   later narrowing. A writer reserves the instance before an unconditional E2B network update. Other calls receive
   a retryable refusal until that write settles. E2B offers no conditional write. If the writer dies or loses the
   response, the provider leaves the instance unavailable until the outstanding write is reconciled. Clearing that
-  record on a timeout could allow a delayed write to reopen the network.
+  record on a timeout could allow a delayed write to reopen the network. After a confirmed narrowing update,
+  any interrupted cleanup is owed separately. The next caller repeats that sweep before starting work, even if
+  the policy already matches. A crashed cleanup worker's claim expires after its deadline and clock-skew allowance.
 
 E2B's network control ([docs](https://docs.e2b.dev/sandbox/internet-access); the allowlist mapping was verified against the live
 API on 2026-11-14, the field names against the `e2b@2.58.0` SDK's `SandboxNetworkConfig` / `SandboxNetworkUpdateConfig`):
@@ -316,14 +318,15 @@ sandbox user in the exec wrapper (`setsid`, the in-sandbox `timeout` a few secon
 `/tmp/.capybara-exec-<tag>-<uuid>`, an environment marker that finds processes which left the session). There is no staged runtime,
 no root agent and no operation record: the microVM is the sandbox.
 
-- **Command history requires database access.** Review the `instances` and `commands` tables on upgrade. They store
+- **Command history requires database access.** Review `instances`, `commands` and `stop_receipts` on upgrade. They store
   endpoint and request digests, VM id, kernel device name, org when available, tag, times, launch and stop state.
   Command text and output stay out of the database. Short row locks order admission, cancellation and network changes.
 - **Upgrade and retained files.** A VM without a visible binding cannot be deleted or adopted from metadata.
   An authorized handle first reserves a retirement record. A binding hidden by row-level security prevents this
   reservation. A running legacy VM is paused without memory. Only a kernel-authorized create can rebuild it on
-  the same files, cold-connecting an already paused VM to discard any memory snapshot. The device stays unavailable
-  if that stop cannot be verified. After rebuilding, allow two minutes for command clock skew and retry. The provider
+  the same files, cold-connecting an already paused VM to discard any memory snapshot. Until then, a request to
+  destroy that legacy snapshot reports `DeviceReplacementRequiredError` and all stop obligations remain open.
+  The device stays unavailable if that stop cannot be verified. After rebuilding, allow two minutes for command clock skew and retry. The provider
   refuses earlier tags, including the boundary millisecond, even after restart. Keep the API endpoint stable. Changing
   domains, aliases or endpoint paths changes the binding identity and can require this restart.
 - **Launch and status.** An admitted command remains unresolved until launch or cancellation. The background supervisor
@@ -333,12 +336,13 @@ no root agent and no operation record: the microVM is the sandbox.
   record reads `exited` with an unknown exit code.
 - **Retention.** The VM keeps command markers, exit records, supervisor pids and stream-tagged output under
   `/var/lib/capybara/bg`. The newest 64 finished spools plus all managed spools with a future retention deadline survive
-  pruning. Managed commands also write combined bytes up to `maxOutputBytes` to the supplied output path. An expired
-  retention deadline prevents a new launch. File-system-only pauses preserve both copies. Tail reads use combined byte
+  pruning. Managed commands write the complete combined stream to the supplied output path. The `maxOutputBytes`
+  cap applies only to the tail spool. An expired retention deadline prevents a new launch. File-system-only pauses preserve both copies. Tail reads use combined byte
   offsets and avoid splitting UTF-8 characters.
 - **Database pruning.** New admissions remove batches of up to 256 terminal records older than seven days after advancing
   a durable watermark through their issue times. Pending work and future retention deadlines take priority. An absent
   tag at or below that watermark reads `too_old` and cannot start. Eviction alone never proves that a command stopped.
+  Pruning preserves a separate receipt for each confirmed stop until its VM binding is removed.
 - **Cancellation.** `kill` persists stop requests before touching the VM. Unseen tags and retries receive durable
   acknowledgements in `stopped`. A paused VM stays paused, with any admitted tags pending until proven stopped.
   On resume, root-owned barriers under `/var/lib/capybara/stops` are synced before sweeping matching processes,
