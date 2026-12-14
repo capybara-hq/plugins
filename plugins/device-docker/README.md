@@ -255,7 +255,9 @@ setting of its own, and its labels carry none; the container is the sandbox.
   tokens are refused before Docker is contacted. The proxy rejects lower generations with `StaleFenceError`
   both when issuing a ticket and when publishing the rules. Within one generation, tickets order changes
   across replicas, including unchanged rules. A restarted proxy invalidates old tickets. A call recovering a
-  missing or stopped proxy or replacing its image uses the first ticket, behind ordinary calls of that generation.
+  missing or stopped proxy without a ticket, or deliberately upgrading the image, uses the first ticket
+  behind ordinary calls of that generation. Before starting or unpausing a sandbox, the provider checks
+  any existing ticket against the live proxy. A ticket from a previous proxy process cannot wake it.
   The named proxy is the sole writer of the generation on `<name>-egress-conf`. It flushes and atomically
   replaces the generation record in the same serialized operation as the policy swap. The record survives
   instance replacement. A fenced lifecycle check may start the proxy alone to read the record.
@@ -385,7 +387,10 @@ registering the tag on the proxy's history volume. The sandbox mounts this volum
 paused container recovers before registration. A Docker 409 before launch retries only the launch.
 
 - **Launch and status.** Background start waits for the supervisor to confirm that Bash started. A repeated
-  confirmed launch returns the original time. An unresolved registration stays pending (`running`) until
+  confirmed launch returns the original time and retains the command's private grants. A newer generation
+  still publishes its public policy and revokes uncovered connections. The same generation cannot use a
+  duplicate tag to replace the current policy. A failed fence write leaves no new registration.
+  An unresolved registration stays pending (`running`) until
   launch or cancellation and cannot be reused. The device's background volume holds launch and exit records.
   Status never starts the sandbox. A missing instance throws `SandboxGoneError`.
 - **Output.** The supervisor writes the full combined output to a managed task's supplied `outputPath`.

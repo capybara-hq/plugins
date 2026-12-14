@@ -158,6 +158,7 @@ export interface DockerSandboxConfig {
  */
 export interface DockerSandboxTestOptions {
   beforeReservation?: () => Promise<void>;
+  afterReservation?: () => Promise<void>;
   beforeRecoveryReservation?: () => Promise<void>;
   beforeStop?: () => Promise<void>;
   beforeApply?: () => Promise<void>;
@@ -1030,11 +1031,11 @@ export function createDockerSandbox(
     await ensureSharedNetwork(signal);
     // an internal network of an earlier version keeps a host gateway: only a recreate replaces it
     if (!(await ensureInternalNetwork(name, signal))) return false;
-    const remake = async (): Promise<boolean | "replaced"> => {
+    const remake = async (): Promise<boolean> => {
       if (!(await egressConfOk(name, signal))) return false;
       // a concurrent auto-start may create it at the same moment: a name conflict is fine
       try {
-        return (await createEgress(name, signal, true, fence)) ? "replaced" : false;
+        return await createEgress(name, signal, true, fence);
       } catch (e) {
         if (!signal.aborted && !(await egressRunning(name, signal))) return false;
         throw e;
@@ -1051,6 +1052,8 @@ export function createDockerSandbox(
       }
     };
     const c = await inspectProxy();
+    // A lost proxy invalidates outstanding tickets. Only a deliberate upgrade may
+    // use the first slot of its replacement.
     if (c === null) return remake();
     // A proxy on another image than the configured one (an older build, or an earlier build under
     // the same tag) is replaced: only the proxy container, on the same config volume and networks.
@@ -1064,6 +1067,7 @@ export function createDockerSandbox(
         await api
           .json("DELETE", `/containers/${enc(n.egress)}`, { query: { force: true }, signal })
           .catch(ignore(404));
+        return (await remake()) ? "replaced" : false;
       }
       return remake();
     }
@@ -1520,10 +1524,7 @@ export function createDockerSandbox(
       },
       signal,
     );
-    if (
-      reply.created !== false &&
-      reply.digest !== egressAllowDigest({ ...config, hosts: config.hosts })
-    ) {
+    if (reply.digest !== egressAllowDigest({ ...config, hosts: config.hosts })) {
       throw new Error(
         "device-docker: the egress proxy acknowledged different rules than the ones sent",
       );
@@ -1554,7 +1555,9 @@ export function createDockerSandbox(
   async function reserveRunning(h: SandboxHandle, token: number, signal: AbortSignal) {
     await test.beforeReservation?.();
     try {
-      return await reserve(h.id, token, signal);
+      const ticket = await reserve(h.id, token, signal);
+      await test.afterReservation?.();
+      return ticket;
     } catch (e) {
       // Recovery may replace an older image. Only a newly fenced initial ticket can proceed.
       if (
@@ -1639,6 +1642,12 @@ export function createDockerSandbox(
     if (reservation && (!ticket || proxy === "replaced")) {
       await test.beforeRecoveryReservation?.();
       ticket = await reserve(h.id, reservation.token, signal, true);
+    } else if (ticket && (c.State.Paused || !c.State.Running)) {
+      // Another holder may have suspended both containers and recovered just the
+      // proxy after our reservation. Validate the original epoch without reissuing.
+      const reply = await egressControl(h.id, "reserve", { token: ticket.token, ticket }, signal);
+      if (reply.validated !== true)
+        throw new Error("The proxy did not validate the original ticket.");
     }
     try {
       // A `docker pause`d container still reports Running, but exec answers 409: unpause it.

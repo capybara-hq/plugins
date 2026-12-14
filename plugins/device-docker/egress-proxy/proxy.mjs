@@ -771,11 +771,17 @@ export function createEgressState(cfg = {}) {
     }
   }
 
-  function commitFence(token) {
+  function stageFence(token) {
     if (fencePath && token > persisted) {
       mkdirSync(fenceDir, { recursive: true, mode: 0o700 });
       const temp = `${fencePath}.tmp`;
       writeFileSync(temp, String(token), { mode: 0o600, flush: true });
+      return temp;
+    }
+  }
+
+  function commitFence(token, temp) {
+    if (temp) {
       renameSync(temp, fencePath);
       // After rename we must never serve an older generation, even on a disk error.
       try {
@@ -867,15 +873,36 @@ export function createEgressState(cfg = {}) {
     if (existsSync(join(cfg.tagsDir, `${tag}.stopped`))) {
       throw new Error("This command tag has already been stopped.");
     }
+    const path = join(cfg.tagsDir, tag);
+    let fd;
     try {
-      writeFileSync(join(cfg.tagsDir, tag), now, { flag: "wx", mode: 0o600, flush: true });
+      fd = openSync(path, "wx", 0o600);
+    } catch (e) {
+      if (e?.code !== "EEXIST") throw e;
+      return { created: false, startedAt: readFileSync(path, "utf8") };
+    }
+    try {
+      try {
+        writeFileSync(fd, now);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
       syncTags();
       return { created: true, startedAt: now };
     } catch (e) {
-      if (e?.code !== "EEXIST") throw e;
-      return { created: false, startedAt: readTag(tag) ?? now };
+      rollbackTag(tag);
+      throw e;
     }
   };
+
+  // Only the serialized apply that created this inode can roll it back. No launch
+  // has been acknowledged yet. Stop barriers and prior registrations stay intact.
+  function rollbackTag(tag) {
+    if (!cfg.tagsDir) return;
+    rmSync(join(cfg.tagsDir, tag));
+    syncTags();
+  }
 
   /** The command's record, moved to the newest place (created when `create`). */
   const tagRecord = (tag, create) => {
@@ -926,7 +953,24 @@ export function createEgressState(cfg = {}) {
     }
   };
 
+  function checkTicket(token, ticket) {
+    if (
+      ticket?.token !== token ||
+      ticket.epoch !== epoch ||
+      !Number.isSafeInteger(ticket.sequence) ||
+      ticket.sequence < 1 ||
+      ticket.sequence > issued
+    )
+      throw new Error("Stale network policy ticket.");
+  }
+
   return {
+    validate(token, ticket) {
+      checkFence(token);
+      checkTicket(token, ticket);
+      if (token === fence && ticket.sequence <= applied)
+        throw new Error("Stale network policy ticket.");
+    },
     reserve(token, initial = false) {
       checkFence(token);
       return { token, epoch, sequence: initial ? 1 : ++issued };
@@ -1074,35 +1118,35 @@ export function createEgressState(cfg = {}) {
         const digest = allowDigest(next);
         // The ticket belongs to this process only. A proxy restart starts closed.
         // Overlapping commands with the same public policy may still register.
-        if (
-          ticket !== undefined &&
-          (ticket?.token !== token ||
-            ticket.epoch !== epoch ||
-            !Number.isSafeInteger(ticket.sequence) ||
-            ticket.sequence < 1 ||
-            ticket.sequence > issued ||
-            (token === fence &&
-              ticket.sequence <= applied &&
-              (digest !== policy.digest ||
-                (tag === null &&
-                  hosts !== undefined &&
-                  JSON.stringify(hosts) !== JSON.stringify(instanceHosts)))))
-        ) {
-          throw new Error("Stale network policy ticket.");
+        if (ticket !== undefined) {
+          checkTicket(token, ticket);
+          if (
+            token === fence &&
+            ticket.sequence <= applied &&
+            (digest !== policy.digest ||
+              (tag === null &&
+                hosts !== undefined &&
+                JSON.stringify(hosts) !== JSON.stringify(instanceHosts)))
+          )
+            throw new Error("Stale network policy ticket.");
         }
         const replacement =
           digest === policy.digest ? policy : makePolicy(next.mode, next.hosts, next.deniedCidrs);
-        let registered = null;
-        if (tag !== null) {
-          registered = registerTag(tag);
-          // A retried tag cannot replace the network of subsequent commands.
-          if (!registered.created) return { digest: policy.digest, ...registered };
-        }
-        // No await between comparison, durable publication, in-memory swap and revocation.
+        // Deduplicate the launch independently of publishing a newer generation.
+        // Never let a replay at the same generation restore a superseded public policy.
         const previous = token === fence ? applied : 0;
-        commitFence(token);
+        const temp = stageFence(token);
+        const registered = tag === null ? null : registerTag(tag);
+        if (registered?.created === false && token === fence && digest !== policy.digest)
+          throw new Error("Stale network policy on a repeated command.");
+        try {
+          commitFence(token, temp);
+        } catch (e) {
+          if (registered?.created) rollbackTag(tag);
+          throw e;
+        }
         if (tag === null) instanceHosts = hosts ?? instanceHosts;
-        else tagRecord(tag, true).hosts = hosts ?? [];
+        else if (registered.created) tagRecord(tag, true).hosts = hosts ?? [];
         applied = Math.max(previous, ticket?.sequence ?? ++issued);
         if (digest !== policy.digest) {
           policy = replacement;
@@ -1155,7 +1199,10 @@ export function createControlServer(state) {
       }
       if (req?.op === "reserve") {
         try {
-          reply({ ok: true, ticket: state.reserve(req.token, req.initial) });
+          if (req.ticket !== undefined) {
+            state.validate(req.token, req.ticket);
+            reply({ ok: true, validated: true });
+          } else reply({ ok: true, ticket: state.reserve(req.token, req.initial) });
         } catch (e) {
           reply({ ok: false, error: e.message, current: e.current });
         }
@@ -2206,7 +2253,7 @@ export function createSocksProxy(cfg) {
  * array, default empty) are the public network until the first apply: the default reaches nothing
  * public (fail closed); PORT (default 3128) for the HTTP proxy; SOCKS_PORT (default 1080) for the
  * SOCKS listener; DENIED_CIDRS (JSON array, default empty) for the deployment's extra denied
- * ranges; FENCE (default 0) for the token the instance was created with (status only);
+ * ranges; FENCE (default 0) for the initial generation lower bound;
  * CONTROL_SOCKET (default /run/egress/control.sock) for the control listener, which listens before
  * the proxy ports do; TAGS_DIR (default /config/tags, on the instance's config volume) for the
  * records of the commands that ran; EXIT_DIR (default /bg, the device's background records volume, read

@@ -1,5 +1,13 @@
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmdirSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, type Server } from "node:http";
 import {
   type AddressInfo,
@@ -672,6 +680,55 @@ describe("control socket", () => {
     });
     expect(restarted.report("tag-2").startedAt).toBeNull();
   });
+
+  it("a repeated tag advances the generation, revokes tunnels and preserves private access", async () => {
+    const tagsDir = join(dir(), "tags");
+    const state = newState([], { tagsDir });
+    const first = await state.apply(1, cfgOf([A]), ["10.1.2.3"], "repeat");
+    const { http } = await start(state);
+    const tunnel = await connectTunnel(http, A);
+    const again = await state.apply(2, cfgOf([]), ["10.9.8.7"], "repeat");
+    expect(again).toEqual({
+      created: false,
+      startedAt: first.startedAt,
+      digest: allowDigest(cfgOf([])),
+    });
+    await tunnel.closed;
+    expect(state.privateHostsOf("repeat")).toEqual([{ host: "10.1.2.3", port: null }]);
+    await expect(state.apply(2, cfgOf([A]), [], "repeat")).rejects.toThrow(/stale/i);
+    expect(state.policy.allowHosts).toEqual([]);
+    await state.apply(3, cfgOf([]), [], "repeat");
+    expect(newState([], { tagsDir }).fence).toBe(3);
+  });
+
+  it.each(["write", "rename"])(
+    "a failed fence %s leaves no phantom tag on restart",
+    async (failure) => {
+      const tagsDir = join(dir(), "tags");
+      const state = newState([], { tagsDir });
+      const retained = await state.apply(1, cfgOf([]), [], "kept");
+      state.stop(["stopped"]);
+      const file = join(tagsDir, ".network-fence", "current");
+      const blocked = failure === "write" ? `${file}.tmp` : file;
+      if (failure === "rename") renameSync(file, `${file}.saved`);
+      mkdirSync(blocked);
+      try {
+        await expect(state.apply(2, cfgOf([A]), [], "fresh")).rejects.toThrow();
+        await expect(state.apply(2, cfgOf([A]), [], "kept")).rejects.toThrow();
+      } finally {
+        rmdirSync(blocked);
+        if (failure === "rename") renameSync(`${file}.saved`, file);
+      }
+      expect(state.fence).toBe(1);
+      expect(state.policy.allowHosts).toEqual([]);
+      const restarted = newState([], { tagsDir });
+      expect(restarted.report("fresh").startedAt).toBeNull();
+      expect(restarted.report("kept").startedAt).toBe(retained.startedAt);
+      expect(restarted.isStopped("stopped")).toBe(true);
+      expect((await restarted.apply(2, cfgOf([A]), [], "fresh")).created).toBe(true);
+      expect((await restarted.apply(2, cfgOf([A]), [], "fresh")).created).toBe(false);
+    },
+  );
 
   it("checks the generation inside publication and recovers only its high-water mark", async () => {
     const tagsDir = join(dir(), "tags");

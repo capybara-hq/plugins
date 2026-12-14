@@ -758,6 +758,72 @@ with open(sys.argv[1]) as f:
       const curl = (host: string, port = 8080) =>
         `curl -sS -m 5 -o - -w ' %{http_code}' http://${host}:${port}/`;
 
+      it.each(["stopped", "running", "lost"])(
+        "does not wake the sandbox with a pre-suspension ticket (proxy %s)",
+        async (proxyState) => {
+          const { h: old, name } = await newDevice(sbx);
+          const paused = barrier();
+          const release = barrier();
+          const first = makeProvider({
+            afterReservation: async () => {
+              paused.resolve();
+              await release.promise;
+            },
+          });
+          const delayed = first.resume(old, { rules: rules({ publicNetwork: "open" }) }, sig());
+          try {
+            try {
+              await Promise.race([paused.promise, delayed]);
+              if (proxyState !== "lost")
+                await sbx.stat(
+                  { ...old, networkFence: { token: 2 } },
+                  { path: "/workspace", rules: rules() },
+                  sig(),
+                );
+              await sbx.suspend(old, sig());
+              if (proxyState === "running") await sbx.kill(old, { tags: [newExecTag()] }, sig());
+              if (proxyState === "lost") await docker("rm", "-f", `${name}-egress`);
+            } finally {
+              release.resolve();
+            }
+            if (proxyState === "lost")
+              await expect(delayed).rejects.toThrow(/stale network policy ticket/i);
+            else await expect(delayed).rejects.toMatchObject({ staleFence: true, current: 2 });
+            expect((await docker("inspect", "-f", "{{.State.Running}}", name)).trim()).toBe(
+              "false",
+            );
+          } finally {
+            await dispose(name);
+          }
+        },
+      );
+
+      it("a repeated background tag narrows without a second launch", async () => {
+        const { h: old, name } = await newDevice(sbx);
+        let launches = 0;
+        const provider = makeProvider({
+          beforeLaunch: async () => {
+            launches++;
+          },
+        });
+        try {
+          const req = request("sleep 60", { publicNetwork: "open" });
+          const first = await provider.startBackground(old, req, sig());
+          const current = { ...old, networkFence: { token: 2 } };
+          expect(
+            await provider.startBackground(current, { ...req, rules: rules() }, sig()),
+          ).toEqual(first);
+          expect(launches).toBe(1);
+          const stale = () => provider.stat(old, { path: "/workspace", rules: req.rules }, sig());
+          await expect(stale()).rejects.toMatchObject({ staleFence: true, current: 2 });
+          await docker("stop", "-t", "1", `${name}-egress`);
+          await expect(stale()).rejects.toMatchObject({ staleFence: true, current: 2 });
+          await provider.kill(current, { tags: [req.tag] }, sig());
+        } finally {
+          await dispose(name);
+        }
+      });
+
       it.each(["beforeReservation", "beforeApply"] as const)(
         "rejects an older generation delayed at %s, even through recovery and replacement",
         async (phase) => {

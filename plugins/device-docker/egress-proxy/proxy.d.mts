@@ -60,6 +60,7 @@ export interface EgressEntry {
 }
 
 export interface EgressState {
+  validate(token: number, ticket: { token: number; epoch: string; sequence: number }): void;
   reserve(token: number, initial?: boolean): { token: number; epoch: string; sequence: number };
   retire(tag: string): void;
   live(tag: string): boolean;
