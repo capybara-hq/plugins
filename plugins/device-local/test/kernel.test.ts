@@ -197,7 +197,9 @@ describe("device-local in a kernel", () => {
       () => "accepted",
       (e: unknown) => String(e),
     );
-    expect(refused).toContain("local.invalid_hello");
+    // Protocol 9 validates the entire hello at the gateway, before plugin admission.
+    // The direct handler tests cover the plugin's local.invalid_hello refusal.
+    expect(refused).toMatch(/closed before ready: 4400\b/);
     const rows = await sql`
       SELECT 1 FROM plugin_device_local.connections WHERE device_id = ${signedIn.deviceId}
     `.execute(raw);
