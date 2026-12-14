@@ -2,6 +2,7 @@ import {
   DeviceAccessError,
   type DialInChannel,
   FileSystemGoneError,
+  type HostServiceStop,
   type OperationRules,
   SandboxGoneError,
   SandboxOperationOutcomeUnknownError,
@@ -196,6 +197,7 @@ export type ServiceBody =
       placement?: ServicePlacement;
     }
   | ({ op: "service.network" } & ServiceNetworkSnapshot)
+  | ({ op: "service.stopHost" } & HostServiceStop)
   | { op: "service.stop"; name: string }
   | { op: "service.status"; name: string }
   | {

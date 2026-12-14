@@ -505,6 +505,74 @@ describe("device-local services", () => {
     });
   });
 
+  it("stops only the original host placement and verifies its receipt on the admitted socket", async () => {
+    const { connections, provider, dial } = setup();
+    const stop = {
+      service: "local-agents.agents",
+      placementId: "01900000-0000-7000-8000-000000000001",
+      machineId: "01900000-0000-7000-8000-000000000002",
+    };
+    const other = "01900000-0000-7000-8000-000000000003";
+    const connection = connections.get(DEVICE);
+    if (!connection) throw new Error("missing connection");
+    const bind = (machineId: string, connectionId: string) =>
+      connections.set(DEVICE, { ...connection, machineId, connectionId });
+    const run = (input = stop) => {
+      dial.sent.length = 0;
+      return provider.stopHostService?.(HANDLE, input, signal());
+    };
+    bind(stop.machineId, "original");
+    dial.state.answer = () => ({ ok: true, result: stop });
+    await expect(run()).resolves.toEqual(stop);
+    expect(dial.ops()).toEqual(["service.stopHost"]);
+    expect(dial.sent[0]?.body).toEqual({ op: "service.stopHost", ...stop });
+    expect(dial.sent[0]?.expectedConnectionId).toBe("original");
+    for (const result of [
+      {},
+      { ...stop, service: "other.service" },
+      { ...stop, machineId: other },
+      { ...stop, placementId: other },
+      { ...stop, generation: 3 },
+    ]) {
+      dial.state.answer = () => ({ ok: true, result });
+      await expect(run()).rejects.toThrow(/invalid answer/);
+      expect(dial.ops()).toEqual(["service.stopHost"]);
+    }
+    dial.state.answer = () => ({
+      ok: false,
+      error: { kind: "unsupported", message: "unknown placement" },
+    });
+    await expect(run()).rejects.toThrow();
+    expect(dial.ops()).toEqual(["service.stopHost"]);
+    for (const [machineId, connectionId] of [
+      [other, "original"],
+      [stop.machineId, "replacement"],
+    ] as const) {
+      bind(stop.machineId, "original");
+      dial.state.answer = () => {
+        bind(machineId, connectionId);
+        return { ok: true, result: stop };
+      };
+      await expect(run()).rejects.toThrow();
+      expect(dial.ops()).toEqual(["service.stopHost"]);
+    }
+    bind(stop.machineId, "original");
+    dial.state.answer = () => {
+      throw new DeviceOfflineError(DEVICE);
+    };
+    await expect(run()).rejects.toBeInstanceOf(DeviceOfflineError);
+    expect(dial.ops()).toEqual(["service.stopHost"]);
+    bind(stop.machineId, "");
+    await expect(run()).rejects.toThrow();
+    expect(dial.sent).toEqual([]);
+    bind(other, "new");
+    await expect(run()).rejects.toThrow();
+    expect(dial.sent).toEqual([]);
+    bind(stop.machineId, "original");
+    await expect(run({ ...stop, placementId: "" })).rejects.toThrow();
+    expect(dial.sent).toEqual([]);
+  });
+
   it("serviceStatus and stopService send their ops", async () => {
     const { m, provider } = setup();
     await provider.ensureService?.(HANDLE, SPEC, { rules }, signal());

@@ -12,6 +12,7 @@ import {
   type ExtensionContext,
   isDeviceOfflineError,
   parseExecRequest,
+  parseHostServiceStop,
   parseLowerCeiling,
   parseLowerCeilingAck,
   parseRefresh,
@@ -559,6 +560,32 @@ export function createDeviceLocalProvider(
           `The service files for ${spec.name} do not fit in one frame of the connected machine. Use a smaller service.`,
         );
       return await send(files);
+    },
+
+    async stopHostService(h, input, signal) {
+      signal.throwIfAborted();
+      const stop = parseHostServiceStop(input);
+      const local = await checkAdmission(h);
+      const { machineId, connectionId } = local.connection;
+      if (!connectionId || machineId !== stop.machineId)
+        throw new DeviceRequestNotSentError("The original host service enrollment is unavailable");
+      const receipt = await serviceCall(
+        ctx.dialIn,
+        local.id,
+        { op: "service.stopHost", ...stop },
+        { expectedConnectionId: connectionId, deadlineMs: SERVICE_OP_DEADLINE_MS, signal },
+        (result) => parseHostServiceStop(result, stop),
+      );
+      const current = await checkAdmission(local);
+      if (
+        current.connection.machineId !== machineId ||
+        current.connection.connectionId !== connectionId
+      )
+        throw new SandboxOperationOutcomeUnknownError(
+          "The host service connection changed during stop",
+        );
+      signal.throwIfAborted();
+      return receipt;
     },
 
     async stopService(h, name, signal) {
