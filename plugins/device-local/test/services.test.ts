@@ -374,6 +374,27 @@ describe("device-local services", () => {
     await expect(request()).resolves.toEqual(new Uint8Array());
   });
 
+  it("leaves lease timing to the endpoints and covers the kernel dispatch budget", async () => {
+    const { dial, store } = setup();
+    const provider = createDeviceLocalProvider(
+      { dialIn: dial.channel, log: fakeLog().log },
+      store,
+      {
+        now: () => {
+          throw new Error("unexpected relay clock read");
+        },
+      },
+    );
+    const ack = { service: "browser.browser", epoch: "epoch-1", revision: 1 };
+    const snapshot = { ...ack, expiresAt: 1, scopes: [] };
+    const signal = new AbortController().signal;
+    dial.state.answer = () => ({ ok: true, result: ack });
+    await expect(provider.syncServiceNetwork?.(HANDLE, snapshot, signal)).resolves.toEqual(ack);
+    expect(dial.sent[0]?.timeoutMs).toBeGreaterThan(40_000);
+    expect(dial.sent[0]?.signal).toBe(signal);
+    expect(dial.sent[0]?.body).toEqual({ op: "service.network", ...snapshot });
+  });
+
   it("relays kernel scopes and routes separately and fences receipts", async () => {
     const { connections, dial, provider } = setup();
     helloWith(connections, ["projects"]);
@@ -381,7 +402,7 @@ describe("device-local services", () => {
     const ack = { service: "browser.browser", epoch: "epoch-1", revision: 1 };
     const snapshot = {
       ...ack,
-      expiresAt: Date.now() + 30000,
+      expiresAt: Date.now() + 50_000,
       scopes: [{ ...route, hosts: ["10.77.0.2:8080"] }],
     };
     const sync = (input = snapshot) => provider.syncServiceNetwork?.(HANDLE, input, signal());
@@ -390,12 +411,13 @@ describe("device-local services", () => {
       calls.push(req.body);
       return { ok: true, result: ack };
     };
-    await expect(sync({ ...snapshot, expiresAt: 1 })).rejects.toThrow();
+    await expect(sync({ ...snapshot, expiresAt: -1 })).rejects.toThrow();
     await expect(sync({ ...snapshot, epoch: "stale" })).rejects.toThrow();
     await expect(sync({ ...snapshot, scopes: [{ ...route, hosts: ["*:80"] }] })).rejects.toThrow();
     expect(calls).toEqual([]);
     await expect(sync()).resolves.toEqual(ack);
     expect(calls).toEqual([{ op: "service.network", ...snapshot }]);
+    expect(dial.sent[0]?.timeoutMs).toBe(60_000);
     dial.state.answer = () => ({ ok: true, result: { ...ack, revision: 2 } });
     await expect(sync()).rejects.toThrow();
     dial.state.answer = () => {

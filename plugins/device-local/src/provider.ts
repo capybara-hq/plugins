@@ -25,7 +25,6 @@ import {
   type SandboxHandle,
   SandboxOperationOutcomeUnknownError,
   type SandboxRoots,
-  SERVICE_NETWORK_MAX_LEASE_MS,
   ToolError,
 } from "@capybara-hq/plugin-sdk";
 import {
@@ -564,17 +563,15 @@ export function createDeviceLocalProvider(
       if (l.connection.consent.epoch !== snapshot.epoch)
         throw new SandboxGoneError("Service network enrollment changed");
       const id = l.connection.connectionId;
-      const start = performance.now();
-      const remaining = snapshot.expiresAt - now();
-      if (!(remaining > 0 && remaining <= SERVICE_NETWORK_MAX_LEASE_MS))
-        throw new TypeError("Invalid service network lease");
+      // The kernel budgets preparation and dispatch and the device enforces the lease.
+      // Preserve the absolute expiry across clocks and pass through the kernel's cancellation.
       const ack = await serviceCall(
         ctx.dialIn,
         l.id,
         { op: "service.network", ...snapshot },
         {
           expectedConnectionId: id,
-          deadlineMs: Math.min(remaining, SERVICE_OP_DEADLINE_MS),
+          deadlineMs: SERVICE_OP_DEADLINE_MS,
           signal,
         },
         (result) => parseServiceNetworkAck(result, snapshot),
@@ -582,9 +579,7 @@ export function createDeviceLocalProvider(
       const current = await checkAdmission(l);
       if (
         current.connection.consent.epoch !== snapshot.epoch ||
-        current.connection.connectionId !== id ||
-        now() >= snapshot.expiresAt ||
-        performance.now() - start >= remaining
+        current.connection.connectionId !== id
       )
         throw new SandboxGoneError("Stale service network receipt");
       signal.throwIfAborted();
