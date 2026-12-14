@@ -60,7 +60,7 @@ export const UUID_RE = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
  */
 /** The background script for the records directory `dir` (tests use another one). */
 export const backgroundScript = (dir: string = BACKGROUND_DIR): string => `
-import datetime, fcntl, json, os, re, selectors, signal, struct, subprocess, sys, time
+import datetime, fcntl, json, os, re, selectors, signal, socket, struct, subprocess, sys, time
 
 D = ${JSON.stringify(dir)}
 KEEP = ${BACKGROUND_KEEP}
@@ -178,7 +178,7 @@ def drain():
         time.sleep(0.01)
 
 
-def supervise(req, ready, lock):
+def supervise(req, ready, lock, launcher):
     tag = req["tag"]
     cap = req["maxOut"]
     os.makedirs(S, mode=0o700, exist_ok=True)
@@ -194,13 +194,19 @@ def supervise(req, ready, lock):
             raise RuntimeError("Cannot supervise the command's process tree")
     out = artifact(req)
     argv = req["argv"]
+    result = sender = None
     if req.get("wrapper"):
-        argv = [*argv, str(os.getpid())]
+        argv = [*argv, str(os.getpid()), *launcher]
+        # A single datagram records the command result before the wrapper's
+        # cleanup. The wrapper can finish its sweep even if the reader dies.
+        result, sender = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
     deadline = time.monotonic() + req["timeoutMs"] / 1000 if "timeoutMs" in req else None
     proc = subprocess.Popen(
-        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        argv, stdin=sender if sender is not None else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         start_new_session=not linux
     )
+    if sender is not None:
+        sender.close()
     durable(tag, ".launched", datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"))
     os.close(lock)
     try:
@@ -266,6 +272,16 @@ def supervise(req, ready, lock):
         os.fsync(out.fileno())
         out.close()
     code = proc.wait()
+    if timed_out and result is not None:
+        # A killed sweep is not a command timeout. Only publish the earlier
+        # result after draining the process tree and both output pipes.
+        result.setblocking(False)
+        try:
+            code = int(result.recv(4))
+            timed_out = False
+        except (BlockingIOError, ConnectionResetError):
+            # An empty datagram socket after writer exit on Linux and Darwin.
+            pass
     if dropped:
         open(path(tag, ".trunc"), "w").close()
     record = {"code": code if code >= 0 else None}
@@ -297,6 +313,12 @@ def launch(req):
     os.fsync(parent)
     os.close(parent)
     prune()
+    # A fast command can finish while the parent is still awaiting its launch
+    # receipt. Identify that one process for the wrapper's local cleanup only.
+    launcher = ()
+    if req.get("wrapper") and sys.platform == "linux":
+        with open("/proc/self/stat", "rb") as f:
+            launcher = (str(os.getpid()), f.read().rsplit(b")", 1)[1].split()[19].decode())
     rd, wr = os.pipe()
     if os.fork() != 0:
         os.close(wr)
@@ -313,7 +335,7 @@ def launch(req):
     if os.fork() != 0:
         os._exit(0)
     try:
-        supervise(req, wr, lock)
+        supervise(req, wr, lock, launcher)
     finally:
         try:
             os.unlink(path(tag, ".pid"))

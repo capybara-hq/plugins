@@ -21,6 +21,7 @@ import {
   parseStatusAnswer,
   parseTailAnswer,
 } from "../src/operations.js";
+import { execArgs, execControlPath, SYSTEM_PATH } from "../src/provider.js";
 
 /**
  * The background supervisor and its readers (`backgroundScript`, standard-library python3) run
@@ -68,6 +69,39 @@ const tail = (tag: string, from: number, max: number) =>
   parseTailAnswer(py("tail", { tag, from, max }));
 
 describe("background script", () => {
+  it.runIf(process.platform === "linux")(
+    "the exit sweep preserves an outstanding launch handshake",
+    () => {
+      const tag = newTag();
+      const ctl = execControlPath(tag);
+      const argv = [
+        "/usr/bin/setsid",
+        ...execArgs(ctl, "exit 124", 5000, SYSTEM_PATH, dir, scratch),
+      ];
+      // Keep the original marked launcher alive through the full post-exit sweep.
+      const program = `${backgroundScript(dir)}
+end = time.monotonic() + 10
+while not os.path.exists(path(req["tag"], ".exit")) and time.monotonic() < end:
+    time.sleep(0.01)
+`;
+      const launch = spawnSync("python3", ["-I", "-c", program, "launch"], {
+        input: JSON.stringify({
+          tag,
+          argv,
+          wrapper: true,
+          maxOut: 1024,
+          timeoutMs: 5000,
+          stopDir: scratch,
+        }),
+        encoding: "utf8",
+        env: { ...process.env, CAPYBARA_EXEC: ctl },
+      });
+      expect(launch.signal).toBeNull();
+      expect(parseLaunchAnswer(launch.stdout).launched).toBe(true);
+      expect(parseStatusAnswer(py("status", { tag }))).toEqual({ state: "exited", code: 124 });
+    },
+  );
+
   it("distinguishes a supervised deadline after the command closes both output streams", async () => {
     const tag = newTag();
     py("launch", {

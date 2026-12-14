@@ -458,6 +458,54 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       maxOutputBytes: 1024,
     });
 
+    it("preserves ordinary exits when the post-exit sweep crosses the deadline", async () => {
+      const path = fakeSystemPath();
+      const dir = path.slice(0, path.indexOf(":"));
+      // Hold the session sweep after the wrapper has collected the command result.
+      await writeFile(
+        `${dir}/pgrep`,
+        '#!/bin/sh\necho arrived >> "$(dirname "$0")/sweeps"\nexec sleep 30\n',
+        {
+          mode: 0o755,
+        },
+      );
+      const provider = make({}, fake, db, path);
+      const h = await provision(provider);
+      for (const exitCode of [124, 137]) {
+        const req = request();
+        await provider.startBackground(
+          h,
+          {
+            ...req,
+            command: `printf done; exit ${exitCode}`,
+            timeoutMs: 1000,
+          },
+          sig(),
+        );
+        const next = make();
+        await expect
+          .poll(
+            async () => {
+              const s = await next.backgroundStatus(h, { tag: req.tag }, sig());
+              return s.state === "exited" && (s.exitCode !== null || s.timedOut === true);
+            },
+            { timeout: 10000 },
+          )
+          .toBe(true);
+        expect(readFileSync(`${dir}/sweeps`, "utf8")).toBe(
+          "arrived\n".repeat(exitCode === 124 ? 1 : 2),
+        );
+        expect(await next.backgroundStatus(h, { tag: req.tag }, sig())).toEqual({
+          state: "exited",
+          exitCode,
+        });
+        expect(
+          (await next.backgroundTail(h, { tag: req.tag, fromByte: 0, maxBytes: 1024 }, sig()))
+            .stdout,
+        ).toBe("done");
+      }
+    });
+
     it("distinguishes background timeout from ordinary exit 124 or 137 after reconnect", async () => {
       const h = await provision(sbx);
       const next = make();

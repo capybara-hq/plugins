@@ -284,7 +284,8 @@ export const EXEC_MARKER = "CAPYBARA_EXEC";
 const marked = (wrapperCleanup: boolean) =>
   'm() { for p in $(cd /proc 2>/dev/null && echo [0-9]*); do [ "$p" = "$$" ] && continue; ' +
   (wrapperCleanup
-    ? 'if [ -n "$supervisor" ]; then [ "$p" = "$wrapper" ] && continue; [ "$p" = "$supervisor" ] && continue; fi; '
+    ? 'if [ -n "$supervisor" ]; then [ "$p" = "$wrapper" ] && continue; [ "$p" = "$supervisor" ] && continue; ' +
+      'if [ "$p" = "$launcher" ] && [ "$(cut -d " " -f22 "/proc/$p/stat" 2>/dev/null)" = "$birth" ]; then continue; fi; fi; '
     : "") +
   'tr "\\0" "\\n" < "/proc/$p/environ" 2>/dev/null | grep -q"x$1" -- "$2" && echo "$p"; done; }; ';
 
@@ -330,15 +331,18 @@ const EXEC_WRAPPER =
   '( : > "$5/$g.ran" ) 2>/dev/null; ' +
   'if [ -e "$c.kill" ] || [ -e "$6/$g" ]; then exit 137; fi; ' +
   't=$(command -v timeout) || { rm -f "$c.pid"; exit 127; }; ' +
-  'PATH=$u; "$t" -s KILL "$3" /bin/bash -c "$2"; s=$?; PATH=$4; ' +
+  // For background commands the wrapper has a private result socket on fd 0.
+  // The command gets /dev/null as before and never inherits that socket.
+  'PATH=$u; if [ -n "$7" ]; then "$t" -s KILL "$3" /bin/bash -c "$2" </dev/null; s=$?; ' +
+  'printf "%s" "$s" >&0; else "$t" -s KILL "$3" /bin/bash -c "$2"; s=$?; fi; PATH=$4; ' +
   "if [ $s -eq 124 ] || [ $s -eq 137 ]; then " +
   'for p in $(pgrep -s $$); do [ "$p" = $$ ] || kill -9 "$p" 2>/dev/null; done; ' +
   // a fresh shell without the marker: /proc/<pid>/environ of this shell and of its forks keeps
   // the marker even after unset, so the scan would find (and kill) itself
   // A command can exit 124 or 137 on its own. Only this local sweep must leave
-  // the wrapper and its direct supervisor alive to record that exit. Targeted
+  // the wrapper, supervisor and launch handshake alive to record that exit. Targeted
   // stops and machine-wide cleanup continue to include both marked processes.
-  `env -u ${EXEC_MARKER} /bin/sh -c 'wrapper=$1; supervisor=$2; ${killMarked(true)}km F "$0"' "${EXEC_MARKER}=$c" "$$" "$7"; fi; ` +
+  `env -u ${EXEC_MARKER} /bin/sh -c 'wrapper=$1; supervisor=$2; launcher=$3; birth=$4; ${killMarked(true)}km F "$0"' "${EXEC_MARKER}=$c" "$$" "$7" "$8" "$9"; fi; ` +
   'rm -f "$c.pid"; exit $s';
 
 /** `exec` 交给 envd 的 `setsid` 参数（导出供测试直接经 envd 启动，模拟「内核崩溃后无人看管」）。 */
