@@ -439,6 +439,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       if (!gone) running = { launch: starting, pid, ctx };
       const workspace = opts.env[SERVICE_WORKSPACE_ENV];
       session = new BrowserSession(ctx, {
+        canShare: (owner) => owner === undefined || scopes.isShared(owner),
         proxy: plan.proxy,
         clock,
         usage: state,
@@ -684,6 +685,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       url.password = proxy.password;
       const s = new BrowserSession(ctx, {
         tabPrefix: `p${randomUUID()}-`,
+        canShare: () => false,
         loopbackPorts: (root) => (root === conversationId ? ports : undefined),
         proxy: url.href,
         clock,
@@ -1011,9 +1013,10 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
           const { service, epoch, revision } = input;
           scopes
             .apply(input)
-            .then(() =>
-              sock.end(encodeServiceMessage(encodeServiceNetworkAck({ service, epoch, revision }))),
-            )
+            .then(() => {
+              live?.sharingChanged();
+              sock.end(encodeServiceMessage(encodeServiceNetworkAck({ service, epoch, revision })));
+            })
             .catch(() => sock.destroy());
         } else if (first?.kind === "stream" && Object.keys(first).length === 1) kind = "stream";
         else {

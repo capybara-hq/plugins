@@ -85,6 +85,10 @@ export class PrivateContexts<T extends Context> {
     this.blocked.clear();
   };
 
+  isShared(id: string) {
+    return !this.blocked.has(id) && !this.needsReplacement.has(id) && !this.active.has(id);
+  }
+
   get(id: string) {
     if (this.idle.has(id)) this.expireIdle();
     if (this.blocked.has(id) || this.needsReplacement.has(id)) invalid();

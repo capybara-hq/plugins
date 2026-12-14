@@ -1084,6 +1084,8 @@ export class BrowserSession {
   /** Device notes (no page: the browser build) for the next reply of any conversation. */
   private readonly unreportedAll: string[] = [];
   private readonly tabPrefix: string;
+  private readonly canShare: (owner: string | undefined) => boolean;
+  private readonly refusedPages = new WeakSet<Page>();
   private nextId = 1;
   /** Each owned tab's owner (an unowned tab has no entry). */
   private readonly owners = new Map<string, TabOwner>();
@@ -1189,6 +1191,7 @@ export class BrowserSession {
     ctx: BrowserContext,
     opts: {
       tabPrefix?: string;
+      canShare?: (owner: string | undefined) => boolean;
       proxy?: string | undefined;
       clock?: Clock;
       workspace?: string | undefined;
@@ -1216,6 +1219,7 @@ export class BrowserSession {
   ) {
     this.ctx = ctx;
     this.tabPrefix = opts.tabPrefix ?? "t";
+    this.canShare = opts.canShare ?? (() => true);
     this.proxy = opts.proxy;
     this.workspace = opts.workspace;
     this.downloadsTmp = opts.downloadsTmp;
@@ -1384,6 +1388,17 @@ export class BrowserSession {
   /** Whether the tab is loading a document. */
   isLoading(tabId: string | undefined): boolean {
     return tabId !== undefined && this.loadingTabs.has(tabId);
+  }
+
+  /** A denied navigation can leave an error page containing the private URL in the
+   * shared profile. Do not offer that tab to other conversations, even by stale ID. */
+  canTransfer(tabId: string): boolean {
+    const page = this.pageById(tabId);
+    return !!page && !this.refusedPages.has(page) && this.canShare(this.owners.get(tabId)?.owner);
+  }
+
+  sharingChanged() {
+    this.emit({ type: "state" });
   }
 
   tabs(): (TabInfo & { owner?: string; root?: string; active: boolean })[] {
@@ -1644,7 +1659,10 @@ export class BrowserSession {
   adopt(conversationId: string, root: string, tabId: string): "ok" | "in_use" | "cap" {
     const page = this.tabById(tabId);
     const before = this.owners.get(tabId);
-    if (isStartBlank({ owner: before?.owner, url: page.url() }))
+    if (
+      (before?.owner !== conversationId && !this.canTransfer(tabId)) ||
+      isStartBlank({ owner: before?.owner, url: page.url() })
+    )
       throw new ActionError("failed", "Use browser_tabs list to find a tab you can adopt.");
     if (before?.owner === conversationId) {
       this.setActive(conversationId, tabId);
@@ -3425,7 +3443,13 @@ export class BrowserSession {
     }
     for (const c of this.collectors) if (c.conv === owner?.owner) c.pending.push(probe);
     return probe.then((refused) => {
-      if (refused && r !== undefined) this.logs.get(page)?.blocked(r);
+      if (refused && r !== undefined) {
+        this.logs.get(page)?.blocked(r);
+        if (r.isNavigationRequest() && !this.refusedPages.has(page)) {
+          this.refusedPages.add(page);
+          this.sharingChanged();
+        }
+      }
       return refused;
     });
   }
@@ -4447,7 +4471,7 @@ export class BrowserSession {
         own.push(`${id}${active}: ${info.title || "(no title)"} ${info.url}`);
         continue;
       }
-      if (isStartBlank({ owner: o?.owner, url: p.url() })) continue;
+      if (!this.canTransfer(id) || isStartBlank({ owner: o?.owner, url: p.url() })) continue;
       const title = clip(this.titles.get(id) ?? "", OTHER_TITLE_CHARS) || "(no title)";
       const line = `${id}: ${title} ${bareUrl(clip(p.url(), MAX_URL_CHARS))}`;
       if (o !== undefined && o.root === root) tree.push(line);
