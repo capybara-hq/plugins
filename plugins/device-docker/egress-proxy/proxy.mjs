@@ -773,7 +773,9 @@ export function createEgressState(cfg = {}) {
   /** Applies run one after another (a later one waits for the earlier to finish). */
   let chain = Promise.resolve();
   const epoch = randomUUID();
-  let issued = 0;
+  // Recovery always uses the first slot, even when it reaches the proxy
+  // after ordinary reservations. Only unchanged rules can reuse that slot.
+  let issued = 1;
   let applied = 0;
   // Persist both the entry and its parent before acknowledging a barrier.
   function syncTags() {
@@ -884,8 +886,7 @@ export function createEgressState(cfg = {}) {
 
   return {
     reserve(initial = false) {
-      if (initial && applied > 0) throw new Error("Stale network policy ticket.");
-      return { epoch, sequence: ++issued };
+      return { epoch, sequence: initial ? 1 : ++issued };
     },
     retire,
     live(tag) {
@@ -1036,7 +1037,10 @@ export function createEgressState(cfg = {}) {
             ticket.sequence < 1 ||
             ticket.sequence > issued ||
             (ticket.sequence <= applied &&
-              (digest !== policy.digest || (tag === null && hosts !== undefined))))
+              (digest !== policy.digest ||
+                (tag === null &&
+                  hosts !== undefined &&
+                  JSON.stringify(hosts) !== JSON.stringify(instanceHosts)))))
         ) {
           throw new Error("Stale network policy ticket.");
         }

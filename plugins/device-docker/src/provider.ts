@@ -157,6 +157,8 @@ export interface DockerSandboxConfig {
  * the plugin's deployment config cannot (index.ts's deployment schema is strict, extra keys throw).
  */
 export interface DockerSandboxTestOptions {
+  beforeRecoveryReservation?: () => Promise<void>;
+  beforeStop?: () => Promise<void>;
   beforeApply?: () => Promise<void>;
   beforeLaunch?: () => Promise<void>;
   beforeVerify?: () => Promise<void>;
@@ -1016,16 +1018,16 @@ export function createDockerSandbox(
     signal: AbortSignal,
     /** The instance's create-time token, for a proxy made again (§5.2). */
     fence = 0,
-  ): Promise<boolean> => {
+  ): Promise<boolean | "replaced"> => {
     const n = sandboxResourceNames(name);
     await ensureSharedNetwork(signal);
     // an internal network of an earlier version keeps a host gateway: only a recreate replaces it
     if (!(await ensureInternalNetwork(name, signal))) return false;
-    const remake = async (): Promise<boolean> => {
+    const remake = async (): Promise<boolean | "replaced"> => {
       if (!(await egressConfOk(name, signal))) return false;
       // a concurrent auto-start may create it at the same moment: a name conflict is fine
       try {
-        return await createEgress(name, signal, true, fence);
+        return (await createEgress(name, signal, true, fence)) ? "replaced" : false;
       } catch (e) {
         if (!signal.aborted && !(await egressRunning(name, signal))) return false;
         throw e;
@@ -1219,7 +1221,7 @@ export function createDockerSandbox(
       if (isStatus(e, 409)) throw new NotRunningError(container, { cause: e });
       if (!o.signal.aborted) throw e;
       // 启动请求已发出才被中止：命令可能已经在跑，照样杀掉
-      await o.kill?.().catch(() => undefined);
+      await o.kill?.();
       return {
         exitCode: null,
         stdout: Buffer.alloc(0),
@@ -1258,6 +1260,7 @@ export function createDockerSandbox(
 
     let grace: { cancel(): void } | undefined;
     let killing: Promise<void> | undefined;
+    let stopFailure: Error | undefined;
     const stop = () => {
       if (stopping) return;
       stopping = true;
@@ -1267,7 +1270,9 @@ export function createDockerSandbox(
       if (o.kill)
         killing = o
           .kill()
-          .catch(() => undefined)
+          .catch((cause) => {
+            stopFailure = new Error("Cannot confirm foreground command cancellation.", { cause });
+          })
           .finally(cut);
       else socket.destroy();
     };
@@ -1293,6 +1298,7 @@ export function createDockerSandbox(
     timer?.cancel();
     grace?.cancel();
     o.signal.removeEventListener("abort", onAbort);
+    if (stopFailure) throw stopFailure;
     const result = {
       stdout: Buffer.concat(out),
       stderr: Buffer.concat(err),
@@ -1317,7 +1323,7 @@ export function createDockerSandbox(
         if (!s.Running) return { ...result, exitCode: s.ExitCode };
         if (Date.now() >= deadline) {
           if (!o.kill) throw new Error("sandbox command did not report an exit status");
-          await o.kill().catch(() => undefined);
+          await o.kill();
           return { ...result, timedOut: true, exitCode: null };
         }
         await sleep(50, o.signal);
@@ -1325,7 +1331,7 @@ export function createDockerSandbox(
     } catch (e) {
       // 输出都收齐了才被中止：按「执行中被中止」返回（进程若还在就杀掉）
       if (o.signal.aborted) {
-        await o.kill?.().catch(() => undefined);
+        await o.kill?.();
         return { ...result, aborted: true, exitCode: null };
       }
       throw e;
@@ -1394,41 +1400,6 @@ export function createDockerSandbox(
       }
       return await fn();
     }
-  }
-
-  /**
-   * Before a use of a running instance: its egress proxy must run, on the configured image. A
-   * proxy that is missing, stopped or on another image is made again in place
-   * ({@link ensureEgressRunning}), the sandbox container untouched; it starts closed, so a use
-   * applies its rules right after. One that only a recreate can replace answers `SandboxGoneError`
-   * (the kernel recreates the instance on the same files). A stopped or missing sandbox container
-   * is left to the resume that follows.
-   */
-  async function healEgress(h: SandboxHandle, signal: AbortSignal) {
-    let c: { State: { Running: boolean }; Config: { Labels: Record<string, string> | null } };
-    try {
-      c = await api.json("GET", `/containers/${enc(h.id)}/json`, { signal });
-    } catch (e) {
-      if (isStatus(e, 404)) return;
-      throw e;
-    }
-    if (!c.State.Running) return;
-    const labels = c.Config.Labels ?? {};
-    if (!sameIncarnation(h, labels)) return;
-    let proxy: ProxyContainer | null = null;
-    try {
-      proxy = await api.json<ProxyContainer>(
-        "GET",
-        `/containers/${enc(sandboxResourceNames(h.id).egress)}/json`,
-        { signal },
-      );
-    } catch (e) {
-      if (!isStatus(e, 404)) throw e;
-    }
-    if (proxy?.State.Running && !proxyStale(proxy, await configuredEgressImage(signal))) return;
-    const ok = await ensureEgressRunning(h.id, signal, labelFence(labels) ?? 0);
-    if (!ok) throw new SandboxGoneError(`the egress proxy of ${h.id} cannot be rebuilt in place`);
-    return true;
   }
 
   /**
@@ -1574,17 +1545,24 @@ export function createDockerSandbox(
   ) {
     checkRules(rules);
     const ticket = await reserveRunning(h, signal);
-    const replaced = await healEgress(h, signal);
-    const info = await checkIncarnation(h, signal);
-    if (!info.State.Running || info.State.Paused || !ticket) {
-      if ((await resume(h, signal)) === "gone") throw new SandboxGoneError("The sandbox is gone.");
-    }
-    // An intentional image upgrade can seed an unused replacement. A later
-    // policy on that proxy wins even if recovery of this call stalls.
-    const order =
-      ticket && replaced ? await reserve(h, signal, true) : (ticket ?? (await reserve(h, signal)));
+    const result = await recover(h, signal);
+    if (result === "gone") throw new SandboxGoneError("The sandbox is gone.");
+    const order = await recoveryOrder(h, signal, ticket, result);
     await test.beforeApply?.();
     return applyRules(h.id, rules, signal, tag, keepPrivate, order);
+  }
+
+  async function recoveryOrder(
+    h: SandboxHandle,
+    signal: AbortSignal,
+    ticket: unknown,
+    result: "resumed" | "replaced",
+  ) {
+    if (ticket && result !== "replaced") return ticket;
+    // A call that found no proxy or intentionally replaced it must never
+    // reserve ahead of a newer policy already admitted during recovery.
+    await test.beforeRecoveryReservation?.();
+    return reserve(h, signal, true);
   }
 
   async function resume(
@@ -1596,6 +1574,16 @@ export function createDockerSandbox(
     if (rules !== undefined) checkRules(rules);
     const ticket =
       rules && handleFence(h) !== undefined ? await reserveRunning(h, signal) : undefined;
+    const result = await recover(h, signal);
+    if (result === "gone") return result;
+    if (rules !== undefined) {
+      const order = await recoveryOrder(h, signal, ticket, result);
+      await applyRules(h.id, rules, signal, undefined, false, order);
+    }
+    return "resumed";
+  }
+
+  async function recover(h: SandboxHandle, signal: AbortSignal) {
     let c: {
       State: { Running: boolean; Paused?: boolean };
       Config: { Labels: Record<string, string> | null };
@@ -1614,7 +1602,8 @@ export function createDockerSandbox(
     // An internal network made by an earlier version (a host gateway on the bridge), or a lost
     // proxy without its volume, answers "gone" as well: the kernel recreates the instance on the
     // same files.
-    if (!(await ensureEgressRunning(h.id, signal, labelFence(labels) ?? 0))) return "gone";
+    const proxy = await ensureEgressRunning(h.id, signal, labelFence(labels) ?? 0);
+    if (!proxy) return "gone";
     try {
       // A `docker pause`d container still reports Running, but exec answers 409: unpause it.
       if (c.State.Paused) await unpause(h.id, signal);
@@ -1623,10 +1612,7 @@ export function createDockerSandbox(
       if (isStatus(e, 404)) return "gone";
       throw e;
     }
-    // the restarted proxy is closed until it gets rules: never older ones than these
-    if (rules !== undefined)
-      await applyRules(h.id, rules, signal, undefined, false, ticket ?? (await reserve(h, signal)));
-    return "resumed";
+    return proxy === "replaced" ? "replaced" : "resumed";
   }
 
   const stderrOf = (r: RunResult) => r.stderr.toString("utf8").trim().slice(0, 500);
@@ -1701,9 +1687,7 @@ export function createDockerSandbox(
         maxOutputBytes: req.maxOutputBytes,
         timeoutMs: req.timeoutMs,
         signal,
-        kill: async () => {
-          await killTags(h, [req.tag], AbortSignal.timeout(15000));
-        },
+        kill: () => abortCommand(h, req.tag),
         incarnation: h,
       });
     });
@@ -1721,7 +1705,7 @@ export function createDockerSandbox(
   /** Runs one of the background script's ops in the container, as the sandbox user. */
   const backgroundOp = (
     h: SandboxHandle,
-    op: "launch" | "status" | "tail" | "verify",
+    op: "launch" | "status" | "tail" | "verify" | "cancel",
     request: unknown,
     signal: AbortSignal,
     o: Pick<RunOpts, "cwd" | "env"> = {},
@@ -1851,6 +1835,28 @@ export function createDockerSandbox(
     return parseTailAnswer(r.stdout.toString("utf8"));
   };
 
+  // The caller's signal is already aborted. Retry both lost delivery and
+  // incomplete verification independently. If the proxy is unreachable,
+  // notify this supervisor directly while still owing the durable stop.
+  async function abortCommand(h: SandboxHandle, tag: string) {
+    let failure: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const result = await killTags(h, [tag], AbortSignal.timeout(5000));
+        if (result.stopped.includes(tag)) return;
+        failure = new Error("The command stop is unverified.");
+      } catch (e) {
+        failure = e;
+      }
+      if (attempt === 0) {
+        await backgroundOp(h, "cancel", { tag }, AbortSignal.timeout(3000)).catch(() =>
+          log?.warn("Direct command cancellation failed. Retrying the durable stop."),
+        );
+      }
+    }
+    throw new Error("Retry cancellation of the foreground command.", { cause: failure });
+  }
+
   /** Record cancellation first. Never restart siblings if proof is unavailable. */
   const killTags = async (
     h: SandboxHandle,
@@ -1867,6 +1873,7 @@ export function createDockerSandbox(
     if (!(await ensureEgressRunning(h.id, signal, fence))) {
       throw new Error("The command history volume is unavailable.");
     }
+    await test.beforeStop?.();
     const reply = await egressControl(h.id, "stop", { tags: stopped }, signal);
     if (JSON.stringify(reply.stopped) !== JSON.stringify(stopped)) {
       throw new Error("The egress proxy did not record every stop.");

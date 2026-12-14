@@ -252,8 +252,10 @@ setting of its own, and its labels carry none; the container is the sandbox.
   the plugin applies the call's rules through the proxy's control socket (`node proxy.mjs control apply`, run through the Docker
   exec API; the socket is on a tmpfs only the proxy container reaches). The public network replaces the one in force: **the most
   recent rules received win**, for the whole instance. The running proxy issues an ordered ticket before the
-  provider checks the containers. Every apply advances the ordering even if the network stays the same.
-  A delayed ticket cannot undo a later change. Restarting the proxy invalidates its tickets. A narrower network closes every connection the new rules no longer cover
+  provider checks the containers. Applying unchanged rules also fences delayed changes. Restarting the
+  proxy invalidates its tickets. A call recovering a missing or stopped proxy or replacing its image uses
+  the first ticket of that incarnation. It cannot overwrite a policy applied while recovery was in progress.
+  A narrower network closes every connection the new rules no longer cover
   (HTTP forward, CONNECT, SOCKS, also those still resolving or connecting) before the call answers, so it applies at once to running
   background commands and device services. Nothing but the records of the commands that ran is persisted: a proxy that restarts is
   closed again until the next apply, never wider than the latest rules. `refuseOpenNetwork` makes every call carrying the open
@@ -382,14 +384,16 @@ paused container recovers before registration. A Docker 409 before launch retrie
   confirmed launch returns the original time. An unresolved registration stays pending (`running`) until
   launch or cancellation and cannot be reused. The device's background volume holds launch and exit records.
   Status never starts the sandbox. A missing instance throws `SandboxGoneError`.
-- **Output.** The supervisor retains up to `maxOutputBytes` combined. It frames stdout and stderr for
-  `backgroundTail` and writes the same bytes to a managed task's supplied `outputPath`. Expired retention
+- **Output.** The supervisor writes the full combined output to a managed task's supplied `outputPath`.
+  It frames up to `maxOutputBytes` of stdout and stderr for `backgroundTail`. Expired retention
   is refused. The newest 64 spools and every spool within its retention period survive pruning.
 - **Stops.** The proxy persists cancellation, including unseen tags, and retires private access and open
   connections. A Linux child subreaper holds a lock on the registration through the final cancellation
   check, launch and reaping of all descendants. A frozen supervisor or failed verification leaves a retry
   owed. An abnormal supervisor death leaves an active marker on tmpfs until a cold stop. Only confirmed
-  tags appear in `stopped`. A retry can confirm the same stop without killing anything else.
+  tags appear in `stopped`. A foreground abort retries an unconfirmed stop independently of its caller
+  and sends a fallback cancellation marker directly to the supervisor. If the durable stop still cannot
+  be confirmed, the provider reports an error. A retry can confirm the stop without killing anything else.
 - **Trust domain.** The commands run as the same uid as the records and the proxy credentials: an agent command can read or forge
   `/var/lib/capybara/bg/*` and the tag in its proxy credentials. That only misattributes its own device's records (a forged tag's
   asks, a wrong exit code); it never widens what a call may reach (the proxy admits a private host only from the list the

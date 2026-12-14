@@ -393,6 +393,70 @@ describe.skipIf(!dockerAvailable)(
         expect((await sbx.exec(h, request("cat /workspace/retried"), sig())).stdout).toBe("FB");
       });
 
+      it("waits for a shared status lock and launches exactly once", async () => {
+        const req = request("printf x >>/workspace/starts");
+        const registration = `/var/lib/capybara/history/tags/${req.tag}`;
+        const shell = (script: string) =>
+          docker("exec", "-u", "1000", h.id, "sh", "-c", script, "sh", registration);
+        const first = makeProvider({
+          beforeLaunch: async () => {
+            await docker(
+              "exec",
+              "-d",
+              "-u",
+              "1000",
+              h.id,
+              "/usr/bin/python3",
+              "-I",
+              "-c",
+              `
+import os, sys, fcntl, time
+with open(sys.argv[1]) as f:
+    fcntl.flock(f, fcntl.LOCK_SH)
+    open("/tmp/reader-ready","x").close()
+    deadline = time.monotonic()+30
+    while not os.path.exists("/tmp/reader-release") and time.monotonic() < deadline:
+        time.sleep(0.01)
+`,
+              registration,
+            );
+            await poll(
+              "reader",
+              async () =>
+                (await shell("test ! -f /tmp/reader-ready || echo ready")).trim() || undefined,
+            );
+          },
+        });
+        const launch = first.startBackground(h, req, sig());
+        try {
+          const waiter = poll(
+            "exclusive waiter",
+            async () =>
+              (
+                await shell(
+                  'grep -E -- "-> FLOCK .*WRITE .*:$(stat -c %i "$1") " /proc/locks || true',
+                )
+              ).trim() || undefined,
+          );
+          await Promise.race([
+            waiter,
+            launch.then(() => {
+              throw new Error("Launch did not wait for the reader");
+            }),
+          ]);
+        } finally {
+          await shell("touch /tmp/reader-release");
+        }
+        await launch;
+        await poll("command exit", async () =>
+          (await sbx.backgroundStatus(h, { tag: req.tag }, sig())).state === "exited"
+            ? true
+            : undefined,
+        );
+        await sbx.startBackground(h, req, sig());
+        expect(await shell("cat /workspace/starts")).toBe("x");
+      });
+
       it("keeps a delayed launch unresolved and refuses a duplicate until the supervisor confirms", async () => {
         const admitted = barrier();
         const launch = barrier();
@@ -478,7 +542,8 @@ describe.skipIf(!dockerAvailable)(
       });
 
       it("keeps a managed artifact and tail across pruning and resume, refusing expired retention", async () => {
-        const req = request("printf managed");
+        const req = request('python3 -c \'print("x" * 100000 + "END", end="")\'');
+        req.maxOutputBytes = 65_536;
         const outputPath = "/workspace/tasks/managed.log";
         const background = { outputPath, taskId: "bt_abcdef", retainUntilMs: Date.now() - 1 };
         await expect(sbx.startBackground(h, { ...req, background }, sig())).rejects.toThrow(
@@ -504,14 +569,14 @@ describe.skipIf(!dockerAvailable)(
         await sbx.suspend(h, sig());
         await sbx.resume(h, { rules: rules() }, sig());
         expect(
-          (await sbx.backgroundTail(h, { tag, fromByte: 0, maxBytes: 100 }, sig())).stdout,
-        ).toBe("managed");
+          await sbx.backgroundTail(h, { tag, fromByte: 0, maxBytes: 65_536 }, sig()),
+        ).toMatchObject({ stdout: "x".repeat(65_536), truncated: true });
         const file = await sbx.readFile(
           h,
-          { path: outputPath, maxBytes: 100, rules: rules() },
+          { path: outputPath, maxBytes: 110_000, rules: rules() },
           sig(),
         );
-        expect(new TextDecoder().decode(file?.data)).toBe("managed");
+        expect(new TextDecoder().decode(file?.data)).toBe(`${"x".repeat(100_000)}END`);
       });
 
       it("runs a background command: status, tail windows split by stream, kill, a repeated start", async () => {
@@ -692,6 +757,38 @@ describe.skipIf(!dockerAvailable)(
 
       const curl = (host: string, port = 8080) =>
         `curl -sS -m 5 -o - -w ' %{http_code}' http://${host}:${port}/`;
+
+      it.each(["stat", "resume"] as const)(
+        "fences a recovering %s before its first reservation",
+        async (op) => {
+          await docker("stop", "-t", "1", `${h.id}-egress`);
+          const recovered = barrier();
+          const release = barrier();
+          const first = makeProvider({
+            beforeRecoveryReservation: async () => {
+              recovered.resolve();
+              await release.promise;
+            },
+          });
+          const open = rules({ publicNetwork: "open" });
+          const delayed =
+            op === "stat"
+              ? first.stat(h, { path: "/workspace", rules: open }, sig())
+              : first.resume(h, { rules: open }, sig());
+          try {
+            await Promise.race([recovered.promise, delayed]);
+            await sbx.stat(h, { path: "/workspace", rules: rules() }, sig());
+          } finally {
+            release.resolve();
+          }
+          await expect(delayed).rejects.toThrow(/stale/i);
+          expect(
+            JSON.parse(
+              await docker("exec", `${h.id}-egress`, "node", "/app/proxy.mjs", "control", "status"),
+            ),
+          ).toMatchObject({ mode: "allowlist", hosts: [] });
+        },
+      );
 
       it("fences a delayed widening behind a second provider's no-op narrowing", async () => {
         const reserved = barrier();

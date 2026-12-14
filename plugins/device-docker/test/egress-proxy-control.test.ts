@@ -683,6 +683,20 @@ describe("control socket", () => {
     expect(fresh.policy.allowHosts).toEqual([]);
   });
 
+  it("keeps a late recovery reservation behind every ordinary policy", async () => {
+    const state = newState([]);
+    const ordinary = state.reserve();
+    const initial = state.reserve(true);
+    await state.apply(cfgOf([A]), [], null, initial);
+    await state.apply(cfgOf([]), [], null, ordinary);
+    await expect(state.apply(cfgOf([A]), [], null, state.reserve(true))).rejects.toThrow(/stale/i);
+    await expect(state.apply(cfgOf([]), ["10.1.2.3"], null, state.reserve(true))).rejects.toThrow(
+      /stale/i,
+    );
+    await state.apply(cfgOf([]), [], "parallel", state.reserve(true));
+    expect(state.policy.allowHosts).toEqual([]);
+  });
+
   it("a lost stop reply leaves both admitted and unseen tags blocked across proxy replacement", async () => {
     const tagsDir = join(dir(), "tags");
     const state = newState([A], { tagsDir });

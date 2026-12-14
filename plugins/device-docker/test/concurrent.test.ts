@@ -146,6 +146,52 @@ describe.skipIf(!dockerAvailable)("device-docker concurrent exec", { timeout: 12
     }
   });
 
+  it("retries a lost abort and incomplete verification while leaving a sibling alive", async () => {
+    const h = await create();
+    const stop = new AbortController();
+    const sibling = new AbortController();
+    let attempts = 0;
+    let probes = 0;
+    const first = createDockerSandbox(
+      {
+        endpoint: proxy.endpoint,
+        runtime: "runc",
+        network: netName,
+        egressProxyImage: images.egressImage,
+      },
+      {
+        beforeStop: async () => {
+          if (++attempts === 1) throw new Error("lost stop");
+        },
+        beforeVerify: async () => {
+          if (++probes === 1) throw new Error("lost verification");
+        },
+      },
+    );
+    const a = first.exec(h, {
+      command: "sleep 315 & sleep 316",
+      timeoutMs: 60000,
+      maxOutputBytes: 1000,
+      signal: stop.signal,
+      tag: newExecTag(),
+      actor,
+    });
+    const b = exec(h, "sleep 317", { signal: sibling.signal });
+    try {
+      await waitUntil(async () => (await count(h, "^sleep 31[567]")) === 3, 15000);
+      stop.abort();
+      expect(await a).toMatchObject({ exitCode: null, timedOut: false });
+      expect(attempts).toBe(3);
+      expect(await count(h, "^sleep 31[56]")).toBe(0);
+      expect(await count(h, "^sleep 317")).toBe(1);
+    } finally {
+      stop.abort();
+      sibling.abort();
+      await Promise.allSettled([a, b]);
+      await sbx.destroy(h, sig(), null);
+    }
+  });
+
   it("kill matches whole tags: tags differing in the last digit stay distinct", async () => {
     const h = await create();
     try {

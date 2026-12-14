@@ -721,6 +721,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
         );
         await docker("rm", "-f", tmp);
         try {
+          expect(await other.resume(h, sig())).toBe("resumed");
           expect(
             (
               await other.exec(h, {
@@ -735,6 +736,8 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
           expect(JSON.parse(await docker("inspect", `${name}-egress`))[0].Config.Image).toBe(
             `${images.egressImage}-other`,
           );
+          await docker("stop", "-t", "1", name);
+          expect(await sbx.resume(h, sig())).toBe("resumed");
           expect((await sh(h.id, get)).stdout).toBe("hello-egress");
           expect(JSON.parse(await docker("inspect", `${name}-egress`))[0].Config.Image).toBe(
             images.egressImage,

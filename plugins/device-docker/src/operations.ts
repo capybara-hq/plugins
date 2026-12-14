@@ -113,6 +113,22 @@ def drain():
         time.sleep(0.01)
 
 
+def write_all(stream, data):
+    remaining = memoryview(data)
+    while remaining:
+        count = stream.write(remaining)
+        if not count:
+            raise IOError("Incomplete command output write")
+        remaining = remaining[count:]
+
+
+def cancel(req):
+    try:
+        open(path(req["tag"], ".cancel"), "x").close()
+    except FileExistsError:
+        pass
+
+
 def supervise(req, ready=None):
     tag = req["tag"]
     managed = req.get("background", {})
@@ -123,7 +139,9 @@ def supervise(req, ready=None):
     # sandbox marker can release this lock while its supervisor is alive.
     if not req.get("orphan"):
         registration = open(H + tag, "rb")
-        fcntl.flock(registration, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # A status reader can briefly hold a shared lock. Recheck the
+        # durable stop after acquiring exclusive ownership below.
+        fcntl.flock(registration, fcntl.LOCK_EX)
     os.makedirs(R, mode=0o700, exist_ok=True)
     with open(path(tag, ".active"), "x") as f:
         f.write(str(os.getpid()))
@@ -131,7 +149,7 @@ def supervise(req, ready=None):
         f.write(str(os.getpid()))
     code = None
     dropped = False
-    stopped = lambda: exists(H + tag + ".stopped")
+    stopped = lambda: exists(H + tag + ".stopped") or exists(path(tag, ".cancel"))
     try:
         with ExitStack() as stack:
             if stopped():
@@ -172,14 +190,14 @@ def supervise(req, ready=None):
                     if not data:
                         sel.unregister(key.fileobj)
                         continue
+                    if managed:
+                        write_all(artifact, data)
                     if len(data) > room:
                         dropped = True
                         data = data[:room]
                     if data:
                         room -= len(data)
-                        spool.write(key.data + struct.pack(">I", len(data)) + data)
-                        if managed:
-                            artifact.write(data)
+                        write_all(spool, key.data + struct.pack(">I", len(data)) + data)
     finally:
         drain()
         if dropped:
@@ -325,7 +343,7 @@ op = sys.argv[1]
 if op == "exec":
     sys.exit(supervise(json.loads(sys.argv[2])))
 req = json.loads(sys.stdin.readline() or "{}")
-result = {"launch": launch, "status": status, "tail": tail, "verify": verify}[op](req)
+result = {"cancel": cancel, "launch": launch, "status": status, "tail": tail, "verify": verify}[op](req)
 print(json.dumps({"ok": True, "launch": result} if op == "launch" else result))
 `;
 
