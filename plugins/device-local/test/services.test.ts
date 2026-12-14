@@ -455,6 +455,30 @@ describe("device-local services", () => {
     });
   });
 
+  it("rejects a host consent refusal on a scoped request without replay", async () => {
+    const { provider, dial } = setup();
+    const name = "browser.browser";
+    const route = { conversationId: "a", scopeId: "01900000-0000-7000-8000-000000000001" };
+    dial.state.answer = () => ({
+      ok: false,
+      error: {
+        kind: "consent_needed",
+        reason: "disabled",
+        message: "disabled",
+        key: name,
+        digest: deviceServiceFilesDigest(SPEC.files),
+      },
+    });
+    await expect(
+      provider.serviceRequest?.(HANDLE, name, new Uint8Array(), {
+        route,
+        timeoutMs: 1000,
+        signal: signal(),
+      }),
+    ).rejects.toThrow(/invalid answer/);
+    expect(dial.ops()).toEqual(["service.request"]);
+  });
+
   it("serviceRequest decodes the reply body", async () => {
     const { m, provider } = setup();
     await provider.ensureService?.(HANDLE, SPEC, { rules }, signal());

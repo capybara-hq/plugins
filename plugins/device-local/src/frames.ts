@@ -225,7 +225,11 @@ function matchesConsentRefusal(body: ServiceBody, key: unknown, digest: unknown)
   if (typeof digest !== "string" || digest.length !== 71 || !/^sha256:[0-9a-f]{64}$/.test(digest))
     return false;
   if (body.op === "service.request")
-    return key === body.name && (!body.admission || key === body.admission.service);
+    return (
+      body.route === undefined &&
+      key === body.name &&
+      (!body.admission || key === body.admission.service)
+    );
   return (
     body.op === "service.ensure" &&
     "host" in body &&
