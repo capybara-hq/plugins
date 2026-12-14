@@ -1,5 +1,12 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.10
+
+### Patch Changes
+
+- 6888147: Deliver replies to a running Codex turn so an asynchronous question can be answered without stopping the session.
+- c13d35a: Show the default permission mode in local agent controls when the owner has not selected one.
+
 ## 0.1.0-rc.9
 
 ### Patch Changes

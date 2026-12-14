@@ -26,7 +26,7 @@ export {
  * stay with the host. The directory and login providers have separate grants. */
 export default defineExtension({
   name: "slack",
-  version: "0.1.0-rc.26",
+  version: "0.1.0-rc.27",
   sdk: "^0.1.0-rc.130",
   provides: [
     {

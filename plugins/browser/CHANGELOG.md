@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-browser
 
+## 0.1.0-rc.33
+
+### Patch Changes
+
+- 2190ffe: Keep private sessions and blocked navigation tabs out of other conversations' tab menus and reject attempts to move them.
+
 ## 0.1.0-rc.32
 
 ### Minor Changes

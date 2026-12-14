@@ -1,5 +1,12 @@
 # @capybara-hq/plugin-slack
 
+## 0.1.0-rc.27
+
+### Patch Changes
+
+- 274b1c5: Use distinct buttons for approval, form entry, web navigation and account linking in Slack, Lark and Telegram.
+- 274b1c5: Use the host channel broker for Slack credentials, Socket Mode, webhook verification, setup checks and file uploads.
+
 ## 0.1.0-rc.26
 
 ### Patch Changes

@@ -1,5 +1,12 @@
 # @capybara-hq/plugin-lark
 
+## 0.1.0-rc.25
+
+### Patch Changes
+
+- 274b1c5: Use distinct buttons for approval, form entry, web navigation and account linking in Slack, Lark and Telegram.
+- 274b1c5: Require explicit platform credential consent for the directory's login-app tenant check. Keep the existing channel transport.
+
 ## 0.1.0-rc.24
 
 ### Patch Changes
