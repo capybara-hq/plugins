@@ -406,7 +406,8 @@ paused container recovers before registration. A Docker 409 before launch retrie
   duplicate tag to replace the current policy. The tag records a digest of its fence and public and
   private rules. The provider samples local interface addresses on every publication. A retry can
   add denied addresses and close existing connections. Earlier denials remain until a fresh policy
-  replaces them. Before the first policy installation after a proxy restart,
+  replaces them. If the retained list exceeds 64 KiB, the proxy closes both IP families until
+  the next fresh publication. Before the first policy installation after a proxy restart,
   a retry at the retained generation can confirm the original launch while the proxy stays closed.
   A failed fence write leaves no new registration.
   An unresolved registration stays pending (`running`) until

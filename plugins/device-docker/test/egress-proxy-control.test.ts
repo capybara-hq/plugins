@@ -5,6 +5,7 @@ import {
   readFileSync,
   renameSync,
   rmdirSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -726,7 +727,22 @@ describe("control socket", () => {
     const stale = state.reserve(2);
     const current = cfgOf([B, A], ["10.1.2.3/32", "fd00::9/128"]);
     expect(addressClass("10.1.2.3", state.policy.denied)).toBe("private");
+    let destroyed = 0;
+    const socket = (remoteAddress?: string) =>
+      Object.assign(new EventEmitter(), {
+        remoteAddress,
+        destroy: () => {
+          destroyed++;
+        },
+      }) as unknown as Socket;
+    const client = socket();
+    const upstream = socket("10.1.2.3");
+    const entry = state.admit("10.1.2.3", client, undefined, { tag: "retry", port: 80 });
+    entry.private = true;
+    expect(state.keep(entry, upstream)).toBe(true);
     const retry = await state.apply(2, current, hosts, "retry", state.reserve(2));
+    expect(destroyed).toBe(2);
+    expect(state.connections).toBe(0);
     const effective = allowDigest(cfgOf([A, B], [...current.deniedCidrs, "10.1.2.4/32"]));
     expect(retry).toMatchObject({ created: false, startedAt: first.startedAt, digest: effective });
     expect(state.privateHostsOf("retry")).toEqual([{ host: "10.1.2.3", port: null }]);
@@ -752,6 +768,40 @@ describe("control socket", () => {
     const restarted = newState([], { tagsDir });
     await expect(restarted.apply(2, cfgOf([B]), [], "original")).rejects.toThrow(/stale/i);
     expect(restarted.policy.allowHosts).toEqual([]);
+  });
+
+  it("binds a higher-generation retry to its accepted rules across restart without replacing the launch inode", async () => {
+    const tagsDir = join(dir(), "tags");
+    const state = newState([], { tagsDir });
+    const first = await state.apply(1, cfgOf([A]), ["10.1.2.3"], "kept");
+    const inode = statSync(join(tagsDir, "kept")).ino;
+    await state.apply(2, cfgOf([]), [], "kept");
+    for (const proxy of [state, newState([], { tagsDir })]) {
+      await expect(proxy.apply(2, cfgOf([]), ["10.9.8.7"], "kept")).rejects.toThrow(/stale/i);
+      await expect(proxy.apply(2, cfgOf([A]), [], "kept")).rejects.toThrow(/stale/i);
+      expect(await proxy.apply(2, cfgOf([]), [], "kept")).toMatchObject({
+        created: false,
+        startedAt: first.startedAt,
+      });
+    }
+    expect(statSync(join(tagsDir, "kept")).ino).toBe(inode);
+  });
+
+  it("bounds retained denials and closes both address families when the receipt would overflow", async () => {
+    const state = newState([], { tagsDir: join(dir(), "tags") });
+    const old = Array.from(
+      { length: 4096 },
+      (_, i) => `10.11.${Math.floor(i / 256)}.${i % 256}/32`,
+    );
+    await state.apply(1, cfgOf([A], old), [], "retry");
+    const reply = await state.apply(1, cfgOf([A], ["10.20.30.40/32"]), [], "retry");
+    expect(Buffer.byteLength(JSON.stringify(reply))).toBeLessThan(128 * 1024);
+    expect(state.policy.deniedCidrs).toHaveLength(3);
+    for (const address of ["10.11.0.1", "10.20.30.40", "8.8.8.8", "2606:4700:4700::1111"]) {
+      expect(addressClass(address, state.policy.denied)).toBe("closed");
+    }
+    await state.apply(1, cfgOf([A]), [], "fresh");
+    expect(addressClass("8.8.8.8", state.policy.denied)).toBe("public");
   });
 
   it("a repeated tag advances the generation, revokes tunnels and preserves private access", async () => {

@@ -766,12 +766,28 @@ export function createEgressState(cfg = {}) {
   const fencePath = fenceDir && join(fenceDir, "current");
   let fence = cfg.fence ?? 0;
   let persisted = -1;
+  // At most one tag advances a generation. Bind its rules in the same atomic
+  // rename as the high-water mark. The launch inode is held by the supervisor.
+  let advancingTag = null;
   if (fencePath) {
     try {
       const raw = readFileSync(fencePath, "utf8");
-      persisted = Number(raw);
-      if (!isFence(persisted) || String(persisted) !== raw)
-        throw new Error("Invalid persisted network fence.");
+      if (raw.startsWith("{")) {
+        const record = JSON.parse(raw);
+        if (
+          typeof record.tag !== "string" ||
+          !TAG_RE.test(record.tag) ||
+          typeof record.authority !== "string" ||
+          !/^[a-f0-9]{64}$/.test(record.authority)
+        )
+          throw new Error("Invalid persisted network fence binding.");
+        persisted = record.token;
+        advancingTag = record;
+      } else {
+        persisted = Number(raw);
+        if (String(persisted) !== raw) throw new Error("Invalid persisted network fence.");
+      }
+      if (!isFence(persisted)) throw new Error("Invalid persisted network fence.");
       fence = Math.max(fence, persisted);
     } catch (e) {
       // Only a volume never initialized for fencing may lack the record.
@@ -786,16 +802,16 @@ export function createEgressState(cfg = {}) {
     }
   }
 
-  function stageFence(token) {
+  function stageFence(token, binding) {
     if (fencePath && token > persisted) {
       mkdirSync(fenceDir, { recursive: true, mode: 0o700 });
       const temp = `${fencePath}.tmp`;
-      writeFileSync(temp, String(token), { mode: 0o600, flush: true });
+      writeFileSync(temp, JSON.stringify(binding ?? token), { mode: 0o600, flush: true });
       return temp;
     }
   }
 
-  function commitFence(token, temp) {
+  function commitFence(token, temp, binding) {
     if (temp) {
       renameSync(temp, fencePath);
       // After rename we must never serve an older generation, even on a disk error.
@@ -805,6 +821,7 @@ export function createEgressState(cfg = {}) {
         process.exit(1);
       }
       persisted = token;
+      advancingTag = binding;
     }
     fence = token;
   }
@@ -891,7 +908,7 @@ export function createEgressState(cfg = {}) {
     cfg.exitDir !== undefined && existsSync(join(cfg.exitDir, `${tag}.ran`));
 
   /** Writes the record of `tag` unless there is one: its time and whether this call wrote it. */
-  const registerTag = (tag, token, authority) => {
+  const registerTag = (tag, token, authority, next, hosts) => {
     const now = new Date().toISOString();
     if (cfg.tagsDir === undefined) return { created: true, startedAt: now };
     mkdirSync(cfg.tagsDir, { recursive: true, mode: 0o700 });
@@ -910,9 +927,14 @@ export function createEgressState(cfg = {}) {
         !prior ||
         typeof prior.startedAt !== "string" ||
         !isFence(prior.token) ||
-        (prior.token === token && prior.authority !== authority)
-      ) {
-        throw new Error("Stale network policy on a repeated command.");
+        prior.token > token
+      )
+        throw new Error("Invalid command registration.");
+      if (token === fence) {
+        const binding =
+          advancingTag?.token === token && advancingTag.tag === tag ? advancingTag : prior;
+        if (binding.authority !== rulesDigest(binding.token, next, hosts))
+          throw new Error("Stale network policy on a repeated command.");
       }
       return { created: false, startedAt: prior.startedAt };
     }
@@ -1169,9 +1191,10 @@ export function createEgressState(cfg = {}) {
         // Deduplicate the launch independently of publishing a newer generation.
         // Never let a replay at the same generation restore a superseded public policy.
         const previous = token === fence ? applied : 0;
-        const temp = stageFence(token);
-        const registered =
-          tag === null ? null : registerTag(tag, token, rulesDigest(token, next, hosts));
+        const binding =
+          tag === null ? null : { token, tag, authority: rulesDigest(token, next, hosts) };
+        const temp = stageFence(token, binding);
+        const registered = binding && registerTag(tag, token, binding.authority, next, hosts);
         if (registered?.created === false && token === fence) {
           if (recoveryBaseline) {
             // Docker bridge addresses can change between creation and restart. Refresh
@@ -1192,16 +1215,22 @@ export function createEgressState(cfg = {}) {
             const current = new Set(next.deniedCidrs);
             const extra = policy.deniedCidrs.filter((cidr) => !current.has(cidr));
             if (extra.length) {
-              retainedDeniedCidrs = extra;
-              next.deniedCidrs.push(...extra);
+              // Keep the reply below the provider's 128 KiB control limit.
+              // On overflow close both families until a fresh publication.
+              retainedDeniedCidrs =
+                Buffer.byteLength(JSON.stringify(extra)) > 64 * 1024
+                  ? ["0.0.0.0/0", "::/0"]
+                  : extra;
+              next.deniedCidrs.push(...retainedDeniedCidrs);
               digest = allowDigest(next);
             }
           }
         }
-        const replacement =
-          digest === policy.digest ? policy : makePolicy(next.mode, next.hosts, next.deniedCidrs);
+        let replacement;
         try {
-          commitFence(token, temp);
+          replacement =
+            digest === policy.digest ? policy : makePolicy(next.mode, next.hosts, next.deniedCidrs);
+          commitFence(token, temp, binding);
         } catch (e) {
           if (registered?.created) rollbackTag(tag);
           throw e;
