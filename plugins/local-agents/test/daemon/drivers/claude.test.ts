@@ -2,7 +2,15 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CLAUDE_MODES, ClaudeDriver, claudeArgs } from "../../../daemon/drivers/claude.js";
-import { alive, type FakeMachine, fakeMachine, isRequest, Recorder, until } from "./helpers.js";
+import {
+  alive,
+  type FakeMachine,
+  fakeMachine,
+  isRequest,
+  Recorder,
+  testLaunch,
+  until,
+} from "./helpers.js";
 
 let machine: FakeMachine | undefined;
 let driver: ClaudeDriver | undefined;
@@ -22,6 +30,7 @@ const open = (env: Record<string, string> = {}) => {
 };
 
 const startOpts = (cwd: string, text: string) => ({
+  launch: testLaunch,
   conversationId: "c1",
   cwd,
   text,
@@ -35,7 +44,13 @@ describe("claude driver", () => {
   it("overrides a hostile local mode before the first prompt", async () => {
     const { d, m, rec } = open();
     writeFileSync(join(m.dir, "settings.json"), JSON.stringify({ mode: "bypassPermissions" }));
-    await d.start({ conversationId: "c1", cwd: m.dir, messageId: "m1", text: "hello" });
+    await d.start({
+      launch: testLaunch,
+      conversationId: "c1",
+      cwd: m.dir,
+      messageId: "m1",
+      text: "hello",
+    });
     await rec.turn(1);
     expect(readFileSync(join(m.dir, "effective-mode"), "utf8")).toBe("manual");
   });
@@ -106,7 +121,9 @@ describe("claude driver", () => {
 
     const rec2 = new Recorder();
     driver = new ClaudeDriver({ env: m.env }, rec2.sink);
-    expect(await driver.resume(sessionId, { conversationId: "c1", cwd: m.dir })).toBe(true);
+    expect(
+      await driver.resume(sessionId, { launch: testLaunch, conversationId: "c1", cwd: m.dir }),
+    ).toBe(true);
     await driver.send("two", false);
     expect(await rec2.turn(1)).toEqual({ type: "turn", state: "ended" });
     expect(rec2.messages()).toEqual(["echo: two"]);
@@ -116,7 +133,11 @@ describe("claude driver", () => {
   it("a session the CLI does not know fails the turn with the CLI's message", async () => {
     const { rec, d, m } = open();
     expect(
-      await d.resume("0f7f1d1e-0000-4000-8000-000000000000", { conversationId: "c1", cwd: m.dir }),
+      await d.resume("0f7f1d1e-0000-4000-8000-000000000000", {
+        launch: testLaunch,
+        conversationId: "c1",
+        cwd: m.dir,
+      }),
     ).toBe(true);
     await d.send("two", false);
     const t = await rec.turn(1);
@@ -142,7 +163,9 @@ describe("claude driver", () => {
     await expect(driver.start(startOpts(machine.dir, "hi"))).rejects.toThrow(
       "Claude Code is not installed on this computer: no `claude` on the login PATH.",
     );
-    expect(await driver.resume("x", { conversationId: "c1", cwd: machine.dir })).toBe(false);
+    expect(
+      await driver.resume("x", { launch: testLaunch, conversationId: "c1", cwd: machine.dir }),
+    ).toBe(false);
     expect(rec.events).toEqual([]);
   });
 
@@ -166,20 +189,15 @@ describe("claude driver", () => {
     expect(rec.events.length).toBe(before);
   });
 
-  it("asks again after a restart of the agent process with a new request id", async () => {
+  it("rejects a lazy relaunch after stop without a fresh tree", async () => {
     const { rec, d, m } = open();
     await d.start(startOpts(m.dir, "ask one"));
     const first = await rec.next(isRequest);
     await d.answer(first.requestId, "allow");
     await rec.turn(1);
     await d.stop();
-    const from = rec.events.length;
-    await d.send("ask two", false);
-    const second = await rec.next(isRequest, from);
-    expect(second.requestId).not.toBe(first.requestId);
-    await d.answer(second.requestId, "deny");
-    expect(await rec.turn(2)).toEqual({ type: "turn", state: "ended" });
-    expect(m.starts().at(-1)?.argv).toContain("--resume");
+    await expect(d.send("ask two", false)).rejects.toThrow(/fresh tree/);
+    expect(m.starts()).toHaveLength(1);
   });
 
   it("lines that are not protocol objects are skipped", async () => {

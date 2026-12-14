@@ -26,7 +26,6 @@ export interface Text {
 export interface Step {
   text: Text;
   command?: string;
-  signingRequestId?: string;
 }
 
 export interface ChoiceView {
@@ -69,6 +68,7 @@ export interface DeviceView {
   step?: Step;
   /** A start of the device's service is waiting for the owner on the machine. */
   starting?: boolean;
+  restarting?: boolean;
   agents: AgentView[];
 }
 
@@ -101,3 +101,8 @@ export interface UsageResult {
   usage: UsageView[];
   refreshing: boolean;
 }
+
+export const RESTARTING = {
+  zh: "正在重启本地智能体服务…",
+  en: "Restarting the local agent service…",
+};

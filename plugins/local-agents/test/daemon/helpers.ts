@@ -1,8 +1,12 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { connect, createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { encodeServiceMessage, ServiceMessageDecoder } from "@capybara-hq/plugin-sdk";
+import {
+  encodeServiceMessage,
+  localAgentModePolicy,
+  ServiceMessageDecoder,
+} from "@capybara-hq/plugin-sdk";
 import { type Daemon, type DaemonOptions, startDaemon } from "../../daemon/main.js";
 import type { AgentReply } from "../../daemon/protocol.js";
 
@@ -27,7 +31,10 @@ export interface EventSink {
 }
 
 /** A stand-in for the device's event socket: collects every frame the daemon writes. */
-export async function startEventSink(dir: string): Promise<EventSink> {
+export async function startEventSink(
+  dir: string,
+  onEvent?: (body: Body) => void,
+): Promise<EventSink> {
   const bodies: Body[] = [];
   const seqs: number[] = [];
   const waiters: { pred: (b: Body) => boolean; done: (b: Body) => void }[] = [];
@@ -42,6 +49,7 @@ export async function startEventSink(dir: string): Promise<EventSink> {
         const body = JSON.parse(Buffer.from(frame.body, "base64").toString("utf8")) as Body;
         seqs.push(frame.seq);
         bodies.push(body);
+        onEvent?.(body);
         for (const w of [...waiters]) {
           if (w.pred(body)) {
             waiters.splice(waiters.indexOf(w), 1);
@@ -80,17 +88,19 @@ export interface TestDaemon {
 
 /** A daemon on a fresh state directory (or `stateDir`) writing to a fresh event sink. */
 export async function startTestDaemon(
-  opts: Partial<DaemonOptions> & { stateDir?: string } = {},
+  opts: Partial<DaemonOptions> & { stateDir?: string; onEvent?: (body: Body) => void } = {},
 ): Promise<TestDaemon> {
-  const stateDir = opts.stateDir ?? mkdtempSync(join(tmpdir(), "cla-"));
+  const stateDir = realpathSync(opts.stateDir ?? mkdtempSync(join(tmpdir(), "cla-")));
   const sockDir = mkdtempSync(join(tmpdir(), "cls-"));
-  const events = await startEventSink(sockDir);
+  const events = await startEventSink(sockDir, opts.onEvent);
   const socketPath = join(sockDir, "sock");
   const daemon = await startDaemon({
     socketPath,
     stateDir,
+    placementId: "placement",
     eventSocketPath: events.socketPath,
     log: () => undefined,
+    home: stateDir,
     ...opts,
   });
   return {
@@ -114,19 +124,27 @@ export function removeDir(dir: string): void {
 export function rawRequest<T = AgentReply>(
   socketPath: string,
   body: unknown,
-  approvals?: unknown[],
+  admission?: unknown,
+  route?: unknown,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     const sock = connect(socketPath);
     const decoder = new ServiceMessageDecoder();
     let reply: T | undefined;
     sock.on("connect", () => {
-      sock.write(encodeServiceMessage(enc.encode(JSON.stringify({ kind: "request", approvals }))));
       sock.write(
         encodeServiceMessage(
-          typeof body === "string" ? enc.encode(body) : enc.encode(JSON.stringify(body)),
+          enc.encode(
+            JSON.stringify(body === undefined ? admission : { kind: "request", admission, route }),
+          ),
         ),
       );
+      if (body !== undefined)
+        sock.write(
+          encodeServiceMessage(
+            typeof body === "string" ? enc.encode(body) : enc.encode(JSON.stringify(body)),
+          ),
+        );
     });
     sock.on("data", (chunk: Buffer) => {
       for (const m of decoder.push(chunk)) reply = JSON.parse(dec.decode(m)) as T;
@@ -148,3 +166,62 @@ export function eventTypes(events: EventSink, conversationId: string): string[] 
 
 export const turnEnded = (conversationId: string) => (b: Body) =>
   b.conversationId === conversationId && b.state === "idle";
+
+/** Simulate the kernel for the original conversation scenarios. Raw wire tests use rawRequest. */
+const bindings = new Map<
+  string,
+  { treeId: string; turnId: string; cwd: string; agent: string; mode: string }
+>();
+export async function admittedRequest<T = AgentReply>(
+  socket: string,
+  body: unknown,
+  launchTreeId?: string,
+): Promise<T> {
+  const req = body as Record<string, string>;
+  const key = `${socket}/${req.conversationId}`;
+  if (!["start", "answer", "send"].includes(req.op ?? "") || !req.conversationId) {
+    if (req.op === "stop" || req.op === "delete") bindings.delete(key);
+    return rawRequest<T>(socket, body);
+  }
+  const active = bindings.get(key);
+  const agent = req.kind ?? "claude";
+  const current = active ?? {
+    treeId: launchTreeId ?? crypto.randomUUID(),
+    turnId: req.messageId ?? "closed",
+    cwd: req.cwd === null ? "~/.capybara/workspace/device" : (req.cwd ?? process.cwd()),
+    agent,
+    mode: req.mode ?? localAgentModePolicy(agent, "person").mode,
+  };
+  const action =
+    req.op === "answer"
+      ? {
+          kind: "answer",
+          requestId: req.requestId,
+          optionId: req.optionId,
+          decision: req.optionId,
+          route: "web",
+          turnId: current.turnId,
+        }
+      : { kind: req.op === "send" && active ? "turn" : "launch", messageId: req.messageId };
+  if (req.messageId) {
+    current.turnId = req.messageId;
+    bindings.set(key, current);
+  }
+  const answer = await rawRequest<T>(socket, body, {
+    service: "local-agents.agents",
+    placementId: "placement",
+    treeId: current.treeId,
+    orgId: "org",
+    accountId: "owner",
+    deviceId: "device",
+    conversationId: req.conversationId,
+    agent: current.agent,
+    initiator: "person",
+    root: current.cwd,
+    cwd: current.cwd,
+    mode: current.mode,
+    action,
+  });
+  if (!active && (answer as AgentReply).ok === false) bindings.delete(key);
+  return answer;
+}

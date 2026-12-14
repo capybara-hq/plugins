@@ -11,9 +11,11 @@ import { connect, type Socket } from "node:net";
 import {
   DEVICE_SERVICE_EVENT_MAX_BODY,
   EXTERNAL_EVENT_LIMITS,
+  EXTERNAL_OPTION_ID_RE,
   type ExternalConversationState,
   type ExternalEvent,
   encodeServiceEventFrame,
+  parseExternalEvents,
 } from "@capybara-hq/plugin-sdk";
 import type { DeviceReportBody, DriverEvent } from "./protocol.js";
 
@@ -32,6 +34,14 @@ const ENVELOPE_BYTES = 4096;
  * the numbering: ids only grow within one epoch, and a new state directory (or a cursor that
  * cannot be read) starts a new epoch, so a receiver compares ids only within the same epoch.
  */
+export type TreeEnded = Extract<ExternalEvent, { type: "tree_ended" }>;
+function terminal(body: EventBody) {
+  if (!("events" in body)) return;
+  const event = body.events.find((e) => e.type === "tree_ended");
+  if (!event) return;
+  const { service, placementId, treeId } = event.payload;
+  return JSON.stringify([service, placementId, treeId]);
+}
 export type EventBody =
   | { conversationId: string; id?: number; epoch?: string; events: ExternalEvent[] }
   | { conversationId: string; id?: number; epoch?: string; state: ExternalConversationState }
@@ -131,21 +141,29 @@ function messageEvents(messageId: string, text: string): ExternalEvent[] {
   }
 }
 
-/** The options of a request: at most the limit, with every id once after `safeId`. */
-function uniqueOptions<T extends { id: string }>(options: T[]): T[] {
+/** The options of a request: at most the limit, with every id once without rewriting it. */
+export function uniqueOptions<T extends { id: string; decision: string }>(options: T[]): T[] {
   const seen = new Set<string>();
   const out: T[] = [];
   for (const o of options) {
-    const id = safeId(o.id, EXTERNAL_EVENT_LIMITS.optionIdChars);
+    const id = o.id;
+    if (!EXTERNAL_OPTION_ID_RE.test(id)) throw Error("Invalid option id.");
     if (seen.has(id)) continue;
     seen.add(id);
     out.push(o);
   }
-  return out.slice(0, EXTERNAL_EVENT_LIMITS.options);
+  const shown = out.slice(0, EXTERNAL_EVENT_LIMITS.options);
+  const refusal = (o: T) => o.decision === "deny" || o.decision === "cancel";
+  const fallback = out.find(refusal);
+  if (fallback && !shown.some(refusal)) shown[shown.length - 1] = fallback;
+  return shown;
 }
 
 /** The external events of one driver event (none for session and delta events). */
-export function toExternalEvents(e: DriverEvent, agent = "Local agent"): ExternalEvent[] {
+export function toExternalEvents(
+  e: DriverEvent,
+  binding?: { treeId: string; turnId: string },
+): ExternalEvent[] {
   switch (e.type) {
     case "message":
       return messageEvents(e.messageId, e.text);
@@ -164,31 +182,20 @@ export function toExternalEvents(e: DriverEvent, agent = "Local agent"): Externa
       ];
     }
     case "request": {
+      if (!binding) throw Error("Missing request binding.");
       const detail = e.detail === undefined ? undefined : trimText(e.detail);
       return [
         {
           type: "external_request",
           payload: {
             requestId: safeId(e.requestId, 128),
+            treeId: binding.treeId,
+            turnId: binding.turnId,
             title: trimTitle(e.title),
             ...(detail !== undefined && { detail }),
             options: uniqueOptions(e.options).map((o) => ({
-              id: safeId(o.id, EXTERNAL_EVENT_LIMITS.optionIdChars),
-              ...((o.requiresSignature ??
-                !/^(deny|decline|cancel|skip|choice-[0-9]+)$/.test(o.id)) && {
-                signing: {
-                  text: "allow-request",
-                  scope: {
-                    agent,
-                    action: e.command ? `run ${clip(e.command, 240)}` : trimTitle(e.title),
-                    choice: o.label.en === "Allow" ? "Allow once" : clip(o.label.en, 80),
-                    cwd: e.cwd ? clip(e.cwd, 512) : "the session directory",
-                    requestId: safeId(e.requestId, 128),
-                    optionId: safeId(o.id, EXTERNAL_EVENT_LIMITS.optionIdChars),
-                    conversationId: "$conversationId",
-                  },
-                },
-              }),
+              id: o.id,
+              answer: { decision: o.decision },
               label: {
                 zh: clip(o.label.zh, EXTERNAL_EVENT_LIMITS.titleChars),
                 en: clip(o.label.en, EXTERNAL_EVENT_LIMITS.titleChars),
@@ -199,11 +206,12 @@ export function toExternalEvents(e: DriverEvent, agent = "Local agent"): Externa
       ];
     }
     case "turn": {
+      if (!binding) throw Error("Missing turn binding.");
       const error = e.error === undefined ? undefined : trimText(e.error);
       return [
         {
           type: "external_turn",
-          payload: { state: e.state, ...(error !== undefined && { error }) },
+          payload: { ...binding, state: e.state, ...(error !== undefined && { error }) },
         },
       ];
     }
@@ -382,6 +390,14 @@ export class EventEmitter {
   private writes: Promise<void> = Promise.resolve();
   private seq = 0;
   private nextN = 1;
+  // If the daemon crashed between outbox append and journal compaction, reuse that entry.
+  private readonly terminal = new Set<string>();
+  private recovering = false;
+  resumeDelivery() {
+    this.recovering = false;
+    this.compactIfNeeded();
+    this.kick();
+  }
   private epoch = "";
   /** Lines in the outbox file, delivered ones included. */
   private fileLines = 0;
@@ -442,7 +458,8 @@ export class EventEmitter {
   }
 
   /** Loads what an earlier process left undelivered and starts delivering it (never waits for it). */
-  async init(): Promise<void> {
+  async init(deferDelivery = false): Promise<void> {
+    this.recovering = deferDelivery;
     if (this.opts.socketPath === undefined) return;
     let cursor = 0;
     let cursorBroken = false;
@@ -466,8 +483,24 @@ export class EventEmitter {
         try {
           const entry = JSON.parse(line) as Entry;
           if (!Number.isSafeInteger(entry.n)) continue;
+          const key = terminal(entry.body);
+          if (key) this.terminal.add(key);
           last = Math.max(last, entry.n);
-          if (entry.n > cursor) this.pending.push(entry);
+          if (entry.n <= cursor) continue;
+          if ("events" in entry.body) {
+            // Protocol 8 requests have no tree or turn. Never invent a binding or
+            // replay signing options. Recovery closes open requests under fresh IDs.
+            entry.body.events = entry.body.events.filter((event) => {
+              if (event.type !== "external_request") return true;
+              try {
+                parseExternalEvents([event]);
+                return true;
+              } catch {
+                return false;
+              }
+            });
+          }
+          this.pending.push(entry);
         } catch {
           // a torn last line is lost, never fatal
         }
@@ -486,7 +519,12 @@ export class EventEmitter {
   private enforceCap(): void {
     const over = this.pending.length - this.max;
     if (over <= 0) return;
-    this.pending.splice(0, over);
+    let remaining = over;
+    this.pending = this.pending.filter(({ body }) => {
+      if (remaining <= 0 || terminal(body)) return true;
+      remaining--;
+      return false;
+    });
     if (!this.capLogged) {
       this.capLogged = true;
       this.opts.log?.(
@@ -507,7 +545,13 @@ export class EventEmitter {
     this.appending += 1;
     const step = this.writes.then(async () => {
       try {
-        await appendFile(this.opts.outboxFile, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+        const key = terminal(body);
+        if (key && this.terminal.has(key)) return;
+        await appendFile(this.opts.outboxFile, `${JSON.stringify(entry)}\n`, {
+          mode: 0o600,
+          flush: !!key,
+        });
+        if (key) this.terminal.add(key);
         this.fileLines += 1;
         this.pending.push(entry);
       } finally {
@@ -518,7 +562,7 @@ export class EventEmitter {
       this.kick();
     });
     this.writes = step.catch((e: unknown) => this.opts.log?.(`event outbox: ${String(e)}`));
-    return step.catch(() => undefined);
+    return terminal(body) ? step : step.catch(() => undefined);
   }
 
   /**
@@ -558,7 +602,7 @@ export class EventEmitter {
 
   private kick(): void {
     this.wake?.();
-    if (this.delivering || this.closed || this.pending.length === 0) return;
+    if (this.recovering || this.delivering || this.closed || this.pending.length === 0) return;
     this.delivering = true;
     void this.deliver().finally(() => {
       this.delivering = false;
@@ -588,13 +632,17 @@ export class EventEmitter {
       wait = base;
       const entry = this.pending[0];
       if (entry === undefined) break;
-      await this.opts.beforeWrite?.(entry.body);
-      const written = await new Promise<boolean>((resolve) =>
-        sock.write(frame(++this.seq, entry.body), (err) => resolve(err == null)),
-      );
-      if (!written) {
-        this.drop(sock);
-        continue;
+      // An obsolete request may be the last entry. Consume its number in order
+      // without sending an empty batch or reusing its ID after compaction.
+      if (!("events" in entry.body) || entry.body.events.length > 0) {
+        await this.opts.beforeWrite?.(entry.body);
+        const written = await new Promise<boolean>((resolve) =>
+          sock.write(frame(++this.seq, entry.body), (err) => resolve(err == null)),
+        );
+        if (!written) {
+          this.drop(sock);
+          continue;
+        }
       }
       // the cap may have dropped it (and others) while it was being written: remove by identity
       const at = this.pending.indexOf(entry);
@@ -617,6 +665,7 @@ export class EventEmitter {
 
   /** Rewrites the outbox file without delivered or dropped lines when that is worth it. */
   private compactIfNeeded(): void {
+    if (this.recovering) return;
     const stale = this.fileLines - this.pending.length;
     if (stale <= 0) return;
     if (

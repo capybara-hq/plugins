@@ -16,9 +16,9 @@ import type {
   UiOrgActionArgs,
   UiOrgQueryArgs,
 } from "@capybara-hq/plugin-sdk";
+import { localAgentModePolicy } from "@capybara-hq/plugin-sdk";
 import type { AgentDetection, AgentKind, UsageReport } from "../daemon/protocol.js";
-import { needsSignature } from "../daemon/protocol.js";
-import { daemonRequest, refusalOf, within } from "./device-link.js";
+import { daemonRequest, isRestarting, refusalOf, restarting, within } from "./device-link.js";
 import { DETECT_FRESH_MS, parseDetections, parseUsageReport, usageHint } from "./mirror.js";
 import {
   ACTION_ADD,
@@ -31,6 +31,7 @@ import {
   PAGE,
   QUERY_DEVICES,
   QUERY_USAGE,
+  RESTARTING,
   type Step,
   type Text,
   type UsageResult,
@@ -45,27 +46,18 @@ const PROBE_TIMEOUT_MS = 30_000;
 
 const text = (zh: string, en: string): Text => ({ zh, en });
 
-/** The machine asks its owner in a dialog; a machine without a display lists it as a prompt. */
-const STEP_DIALOG: Step = {
-  text: text(
-    "请在这台电脑弹出的对话框中允许本地智能体。没有图形界面的电脑上运行 capybara-device prompts list。",
-    "Allow local agents in the dialog on this computer. On a computer without a display, run capybara-device prompts list.",
-  ),
-};
-
 /** The device program is too old for host services, or the machine is not a Mac. */
 const STEP_UPDATE_DEVICE: Step = {
   text: text(
-    "这台设备上的 capybara-device 不支持本地智能体：需要 macOS 上的 capybara-device 0.1.0-rc.57 或更新版本。请在这台电脑上更新 capybara-device，然后重新连接。",
-    "This device's capybara-device cannot run local agents: they need capybara-device 0.1.0-rc.57 or later on macOS. Update capybara-device on that computer, then connect it again.",
+    "这台设备上的 capybara-device 不支持本地智能体：需要 macOS 上支持协议 9 的 capybara-device。请在这台电脑上更新 capybara-device，然后重新连接。",
+    "This device's capybara-device cannot run local agents: they need capybara-device with protocol 9 support on macOS. Update capybara-device on that computer, then connect it again.",
   ),
 };
 
-/** The machine's owner refused host services for every plugin (`hostServices` is `never`). */
-const STEP_SERVICES_NEVER: Step = {
+const STEP_DISABLED: Step = {
   text: text(
-    "这台电脑的所有者选择了不再询问。只有电脑所有者可以更改此设置，请让其在这台电脑上运行 capybara-device services enable，然后重试。",
-    "The owner of this computer chose Never. Only the owner can change this by running capybara-device services enable on this computer. Then try again.",
+    "请让电脑所有者在设备设置中开启主机服务，然后重试。",
+    "Ask the owner to enable host services in the device settings, then try again.",
   ),
 };
 
@@ -175,103 +167,17 @@ const STARTING_GUARD_MS = 120_000;
 /** How a start of the host service ended (see `startService`). */
 type StartOutcome = { ok: true } | { refused: Blocked } | { error: unknown };
 
-function consentStep(b: Blocked, hostServices: PersonalDeviceView["hostServices"]): Step {
-  switch (b.reason) {
-    case "never":
-      return STEP_SERVICES_NEVER;
-    case "changed":
-      return {
-        text: text(
-          "插件已更新，需要电脑所有者重新授权。请重试，并让所有者在这台电脑上确认。",
-          "The plugin was updated and needs the owner's approval again. Try again and have the owner approve it on this computer.",
-        ),
-      };
-    case "timeout":
-      return b.prompt === undefined
+export function stepOfBlocked(b: Blocked): Step {
+  switch (b.code) {
+    case "host_consent_missing":
+      return b.reason === "unreadable"
         ? {
             text: text(
-              "授权请求已超时。请在电脑所有者方便确认时重试。没有图形界面的电脑上可以运行 capybara-device prompts list 查看待处理请求。",
-              "The approval request timed out. Try again when the owner can answer. On a computer without a display, run capybara-device prompts list to see waiting requests.",
+              "无法读取主机服务设置，请检查这台电脑上的设备设置。",
+              "Cannot read the host service settings. Check the device settings on this computer.",
             ),
           }
-        : {
-            text: text(
-              "这台电脑上有一条授权请求等待处理。电脑所有者可以在本机终端或通过 SSH 运行以下命令来批准。",
-              "An approval request is waiting on this computer. The owner can approve it by running the following command in a terminal on this computer or over SSH.",
-            ),
-            command: `capybara-device prompts allow ${b.prompt}`,
-          };
-    case "not-now":
-      return {
-        text: text(
-          "电脑所有者选择了「暂不」。大约 5 分钟后重试，电脑就可以再次询问。",
-          'The owner chose "Not now". Try again in about 5 minutes so the computer can ask again.',
-        ),
-      };
-    case "declined":
-      return {
-        text: text(
-          "刚才的授权请求被拒绝或无人应答。请等几分钟再试。",
-          "The last approval request was declined or went unanswered. Try again in a few minutes.",
-        ),
-      };
-    case "revoked":
-      return {
-        text: text(
-          "本地智能体的授权已被撤销。请重试，让电脑所有者重新授权。",
-          "Approval for local agents was revoked. Try again so the owner can approve them on this computer.",
-        ),
-      };
-    case "unreadable":
-      return {
-        text: text(
-          "无法读取这台电脑的授权记录。请在电脑上检查授权文件。",
-          "The approval record cannot be read. Check the consent file on this computer.",
-        ),
-      };
-    case "full":
-      return {
-        text: text(
-          "这台电脑上已批准的主机服务已达到上限。电脑所有者可以运行 capybara-device services list 查看服务，再运行 capybara-device services revoke <extension>.<service> 撤销其中一项授权，然后重试。",
-          "This computer has reached the limit of approved host services. The owner can remove one with capybara-device services revoke <extension>.<service> (see capybara-device services list), then try again.",
-        ),
-      };
-    case "rate_limited":
-      return {
-        text: text(
-          "这台电脑上的授权请求过多。请稍后重试。",
-          "There have been too many approval requests on this computer. Try again later.",
-        ),
-      };
-    case "pending":
-      return {
-        text: text(
-          "这台电脑上正显示一条授权请求。请让电脑所有者处理。",
-          "An approval request is open on this computer. Ask the owner to answer it there.",
-        ),
-      };
-    default:
-      return b.reason === undefined && hostServices === "never" ? STEP_SERVICES_NEVER : STEP_DIALOG;
-  }
-}
-
-/** The localized next step for a refusal of the device link. */
-export function stepOfBlocked(b: Blocked, hostServices: PersonalDeviceView["hostServices"]): Step {
-  switch (b.code) {
-    case "signature_required":
-    case "host_consent_missing": {
-      const step =
-        b.code === "signature_required"
-          ? { text: text("请在设备页面签名后重试。", "Sign on the device page, then try again.") }
-          : consentStep(b, hostServices);
-      if (
-        b.signingRequestId &&
-        hostServices !== "never" &&
-        !["never", "full", "unreadable", "allowed-late"].includes(b.reason ?? "")
-      )
-        return { ...step, signingRequestId: b.signingRequestId };
-      return step;
-    }
+        : STEP_DISABLED;
     case "capability_missing":
       return STEP_UPDATE_DEVICE;
     default:
@@ -280,11 +186,10 @@ export function stepOfBlocked(b: Blocked, hostServices: PersonalDeviceView["host
 }
 
 /** A refusal that holds the agents back until the person acts (the add is kept as pending). */
-const isPending = (code: string) =>
-  code === "host_consent_missing" || code === "signature_required";
+const isPending = (code: string) => code === "host_consent_missing";
 
 /** An action refused with the fix: the host shows the toast, and nothing is invalidated. */
-const refuse = (t: Text): UiActionResult => ({ toast: t });
+const refuse = (t: Text) => ({ toast: t, tone: "error" }) as const;
 const stepText = (s: Step): Text => ({
   zh: s.command === undefined ? s.text.zh : `${s.text.zh} ${s.command}`,
   en: s.command === undefined ? s.text.en : `${s.text.en} ${s.command}`,
@@ -293,6 +198,7 @@ const STARTING: Text = text(
   "正在启动，请在这台电脑上确认。",
   "Starting; confirm on this computer.",
 );
+const ROTATING: UiActionResult = { toast: RESTARTING, invalidate: [QUERY_DEVICES, QUERY_USAGE] };
 const DONE: UiActionResult = { invalidate: [QUERY_DEVICES, QUERY_USAGE] };
 
 const record = (x: unknown): x is Record<string, unknown> =>
@@ -337,11 +243,13 @@ export function createPage(deps: PageDeps) {
       store.usage(owner, ids),
     ]);
     const starting = await store.claimedWithin(owner, ids, STARTING_CLAIM, STARTING_GUARD_MS);
-    let asked = starting.length > 0;
+    const rotating = new Set(devices.filter(restarting).map((d) => d.deviceId));
+    let asked = starting.length > 0 || rotating.size > 0;
     const blockedBy = new Map<string, Blocked | null>();
     await Promise.all(
       devices.map(async (d) => {
         // a start waits for the owner's dialog: another ensure now could ask the owner again
+        if (rotating.has(d.deviceId)) return;
         if (starting.includes(d.deviceId)) {
           blockedBy.set(
             d.deviceId,
@@ -357,11 +265,12 @@ export function createPage(deps: PageDeps) {
           kinds,
           usage,
         );
+        if (r.restarting) rotating.add(d.deviceId);
         blockedBy.set(d.deviceId, r.blocked);
         asked ||= r.asked;
       }),
     );
-    return { owner, devices, added, states: states0, usage, blockedBy, asked, starting };
+    return { owner, devices, added, states: states0, usage, blockedBy, asked, starting, rotating };
   }
 
   function agentView(
@@ -374,7 +283,7 @@ export function createPage(deps: PageDeps) {
     const modes = (detect?.modes ?? []).map((m) => ({
       id: m.id,
       label: m.label,
-      noPrompts: needsSignature(m.id),
+      noPrompts: localAgentModePolicy(kind, "person", m.id).elevated,
     }));
     const view: AgentView = {
       kind,
@@ -388,10 +297,8 @@ export function createPage(deps: PageDeps) {
     };
     if (detect?.version !== undefined) view.version = detect.version;
     if (added === undefined) return view;
-    if (blocked !== null)
-      return { ...view, status: "pending", step: stepOfBlocked(blocked, device.hostServices) };
-    if (device.hostServices === "never")
-      return { ...view, status: "pending", step: STEP_SERVICES_NEVER };
+    if (blocked !== null) return { ...view, status: "pending", step: stepOfBlocked(blocked) };
+    if (device.hostServices !== true) return { ...view, status: "pending", step: STEP_DISABLED };
     // nothing known yet (the consent, or what is installed): checking, with no step to take
     if (detect === undefined) return { ...view, status: "unknown" };
     const fix = fixFor(kind, detect);
@@ -400,7 +307,7 @@ export function createPage(deps: PageDeps) {
   }
 
   async function devicesQuery(a: UiOrgQueryArgs): Promise<DevicesResult> {
-    const { devices, added, states, blockedBy, asked, starting } = await load(a);
+    const { devices, added, states, blockedBy, asked, starting, rotating } = await load(a);
     const out: DeviceView[] = devices.map((d) => {
       const state = states.find((s) => s.deviceId === d.deviceId);
       const blocked = blockedBy.get(d.deviceId) ?? null;
@@ -421,9 +328,17 @@ export function createPage(deps: PageDeps) {
           ),
         ),
       };
+      if (rotating.has(d.deviceId)) {
+        view.restarting = true;
+        for (const agent of view.agents) {
+          delete agent.step;
+          if (agent.status !== "not_added") agent.status = "unknown";
+        }
+        return view;
+      }
       if (starting.includes(d.deviceId)) view.starting = true;
-      if (d.online && blocked !== null) view.step = stepOfBlocked(blocked, d.hostServices);
-      else if (d.online && d.hostServices === "never") view.step = STEP_SERVICES_NEVER;
+      if (d.online && blocked !== null) view.step = stepOfBlocked(blocked);
+      else if (d.online && d.hostServices !== true) view.step = STEP_DISABLED;
       return view;
     });
     return { devices: out, refreshing: asked };
@@ -542,9 +457,10 @@ export function createPage(deps: PageDeps) {
     const device = await deviceOf(a, deviceId);
     if (device === undefined) return refuse(NOT_YOUR_DEVICE);
     if ((await store.addedAgent(owner, deviceId, kind)) !== undefined) return DONE;
+    if (restarting(device)) return ROTATING;
     if (!device.online) return refuse(OFFLINE);
     // the owner refused host services: kept as pending until they enable them on the machine
-    if (device.hostServices === "never") {
+    if (device.hostServices !== true) {
       await store.addAgent(owner, deviceId, kind);
       return DONE;
     }
@@ -562,7 +478,7 @@ export function createPage(deps: PageDeps) {
         return DONE;
       }
       // refused with its own fix: an old or non-macOS capybara-device, or the refusal's message
-      const step = stepOfBlocked(refused, device.hostServices);
+      const step = stepOfBlocked(refused);
       return refuse(
         refused.code === "capability_missing"
           ? { zh: step.text.zh, en: `${step.text.en} (${refused.message})` }
@@ -570,6 +486,7 @@ export function createPage(deps: PageDeps) {
       );
     }
     if ("error" in started) {
+      if (isRestarting(started.error)) return ROTATING;
       log.warn("local-agents: the device's service did not start for an add", {
         orgId: a.orgId,
         deviceId,
@@ -581,6 +498,7 @@ export function createPage(deps: PageDeps) {
     try {
       detected = await detectNow(a, deviceId);
     } catch (e) {
+      if (isRestarting(e)) return ROTATING;
       log.warn("local-agents: detect failed for an add", {
         orgId: a.orgId,
         deviceId,
@@ -679,7 +597,8 @@ export function createPage(deps: PageDeps) {
     const targets =
       typeof deviceId === "string" ? devices.filter((d) => d.deviceId === deviceId) : devices;
     if (typeof deviceId === "string" && targets.length === 0) return refuse(NOT_YOUR_DEVICE);
-    const online = targets.filter((d) => d.online);
+    const online = targets.filter((d) => d.online && !restarting(d));
+    if (!online.length && targets.some(restarting)) return ROTATING;
     if (typeof deviceId === "string" && online.length === 0)
       return refuse(
         text(
@@ -688,6 +607,11 @@ export function createPage(deps: PageDeps) {
         ),
       );
     const results = await Promise.allSettled(online.map((d) => refreshDevice(a, d)));
+    if (
+      targets.some(restarting) ||
+      results.some((r) => r.status === "rejected" && isRestarting(r.reason))
+    )
+      return ROTATING;
     const starting = results.some((r) => r.status === "fulfilled" && r.value === "starting");
     for (const r of results)
       if (r.status === "rejected")

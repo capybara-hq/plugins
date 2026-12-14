@@ -3,7 +3,6 @@ import {
   DeviceAccessError,
   type ExternalEvent,
   type PersonalDeviceView,
-  type SignedApproval,
 } from "@capybara-hq/plugin-sdk";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentKind, UsageReport } from "../daemon/protocol.js";
@@ -35,10 +34,8 @@ const call = (p = person()): ConversationTargetCall => ({
 let store: MemStore;
 let c: ReturnType<typeof fakeCtx>;
 let now: number;
-const pending = new Map<string, string>();
 
 beforeEach(() => {
-  pending.clear();
   store = new MemStore();
   now = Date.parse("2026-12-04T10:00:00Z");
   store.clock = () => now;
@@ -47,15 +44,6 @@ beforeEach(() => {
 
 const target = (backgroundWaitMs?: number) =>
   createTarget({
-    kv: {
-      get: async (key) => pending.get(key) ?? null,
-      set: async (key, value) => {
-        pending.set(key, value);
-      },
-      del: async (key) => {
-        pending.delete(key);
-      },
-    },
     store,
     deviceAccess: c.deviceAccess,
     conversations: c.conversations,
@@ -87,7 +75,7 @@ describe("targets", () => {
     ["claude", "bypassPermissions"],
     ["codex", "full-access"],
     ["agy", "yolo"],
-  ] as const)("offers signed %s mode with a project and person scope", async (kind, id) => {
+  ] as const)("offers a typed %s launch", async (kind, id) => {
     add(kind);
     await store.saveDetect(
       { orgId: ORG, accountId: ME },
@@ -96,16 +84,7 @@ describe("targets", () => {
       60000,
     );
     const [agent] = await target().targets(call());
-    expect(agent?.devices[0]?.modes[0]?.signing).toMatchObject({
-      text: "start-mode",
-      scope: {
-        mode: id,
-        root: "$project",
-        modes: [id],
-        roots: ["$project"],
-        initiators: ["person"],
-      },
-    });
+    expect(agent?.devices[0]?.modes[0]?.launch).toEqual({ agent: kind, mode: id });
   });
 
   it("lists only the added kinds, with detect options, readiness and defaults", async () => {
@@ -132,7 +111,13 @@ describe("targets", () => {
           ready: true,
           models: [{ id: "claude-big", label: { zh: "claude big", en: "claude big" } }],
           efforts: ["low", "high"],
-          modes: [{ id: "default", label: { zh: "Default", en: "Default" } }],
+          modes: [
+            {
+              id: "manual",
+              label: { zh: "Default", en: "Default" },
+              launch: { agent: "claude", mode: "manual" },
+            },
+          ],
           defaults: { model: "claude-big" },
         },
       ],
@@ -189,12 +174,12 @@ describe("targets", () => {
     expect(c.requests.map((r) => r.body.op)).toEqual(["detect", "detect", "usage"]);
   });
 
-  it("lists an agent as not ready while a never consent holds the device back", async () => {
+  it("lists an agent as not ready while disabled consent holds the device back", async () => {
     add("claude");
     await store.saveDetect({ orgId: ORG, accountId: ME }, MAC, [detection("claude")], 60_000);
-    (c.devices[0] as PersonalDeviceView).hostServices = "never";
+    (c.devices[0] as PersonalDeviceView).hostServices = false;
     expect((await target().targets(call()))[0]?.devices[0]?.ready).toBe(false);
-    (c.devices[0] as PersonalDeviceView).hostServices = "on";
+    (c.devices[0] as PersonalDeviceView).hostServices = true;
     expect((await target().targets(call()))[0]?.devices[0]?.ready).toBe(true);
   });
 
@@ -233,73 +218,6 @@ describe("conversation calls", () => {
     text: "hello",
     messageId: "m1",
     ...over,
-  });
-
-  it("rotates a refused start request and ignores stale or cancelled answers", async () => {
-    add("claude", MAC, { mode: "bypassPermissions" });
-    c.answer(() => ({
-      ok: false,
-      code: "start_signature_required",
-      error: "This mode needs your signature",
-    }));
-    await target().start(startArgs());
-    const latest = () => {
-      const last = c.mirrored.at(-1);
-      const event = last?.kind === "append" ? last.events[0] : undefined;
-      if (event?.type !== "external_request") throw Error("missing retry");
-      expect(event.payload.options[0]?.signing?.scope).toMatchObject({
-        roots: ["/work/p"],
-        requestId: event.payload.requestId,
-      });
-      return event.payload.requestId;
-    };
-    const answer = (requestId: string, optionId = "start") =>
-      target().answer({
-        ...call(),
-        conversationId: "conv-1",
-        deviceId: MAC,
-        requestId,
-        optionId,
-        approval: { keyId: "test" } as SignedApproval,
-      });
-    const first = latest();
-    await answer(first);
-    const next = latest();
-    expect(next).not.toEqual(first);
-    await answer(first);
-    await answer(next, "cancel");
-    expect(pending.size).toBe(0);
-    await answer(next);
-    expect(c.requests).toHaveLength(2);
-    expect((await store.conversation(ORG, "conv-1"))?.started).toBe(false);
-  });
-
-  it("forwards the approval in the envelope once on start and on answer", async () => {
-    add("claude");
-    const ensure = vi.spyOn(c.deviceAccess, "ensureHostService");
-    const request = vi.spyOn(c.deviceAccess, "hostRequest");
-    const approval = { keyId: "test" } as SignedApproval;
-    const args = { ...startArgs(), mode: "bypassPermissions", approval };
-    await target().start(args);
-    await target().start(args);
-    expect(request).toHaveBeenCalledTimes(1);
-    await target().answer({
-      ...call(),
-      conversationId: "conv-1",
-      deviceId: MAC,
-      requestId: "r",
-      optionId: "allow",
-      approval,
-    });
-    for (const n of [1, 2]) {
-      expect(ensure).toHaveBeenNthCalledWith(n, expect.anything(), SPEC, { approvals: [approval] });
-      expect(request).toHaveBeenNthCalledWith(
-        n,
-        expect.anything(),
-        expect.objectContaining({ approvals: [approval] }),
-      );
-    }
-    expect(c.requests.every((r) => !("approvals" in r.body))).toBe(true);
   });
 
   it("start ensures the host service with the call's person handle and device, then starts the daemon", async () => {
@@ -476,6 +394,96 @@ describe("bounded calls, one writer of state, owed deletions", () => {
     ...over,
   });
 
+  const sendArgs = () => ({
+    ...call(),
+    conversationId: "conv-1",
+    deviceId: MAC,
+    text: "hello",
+    messageId: "m2",
+    interrupt: false,
+  });
+  it.each(["start", "send", "answer"] as const)(
+    "propagates typed rotation before %s without replay or failure events",
+    async (op) => {
+      if (op === "start") add("claude");
+      else await started();
+      const error = new DeviceAccessError("host_service_restarting", "replacing");
+      c.failEnsure(error);
+      const invoke = () =>
+        op === "start"
+          ? target().start({ ...sendArgs(), targetKey: "claude", project: null })
+          : op === "send"
+            ? target().send(sendArgs())
+            : target().answer(answerArgs());
+      await expect(invoke()).rejects.toBe(error);
+      expect(c.requests).toHaveLength(0);
+      c.failEnsure(undefined);
+      c.answer(() => {
+        throw error;
+      });
+      await expect(invoke()).rejects.toBe(error);
+      expect(c.requests).toHaveLength(1);
+      const uncertain = new Error("host_service_restarting");
+      c.answer(() => {
+        throw uncertain;
+      });
+      await expect(invoke()).rejects.toBe(uncertain);
+      expect(c.requests).toHaveLength(2);
+      expect(c.mirrored).toEqual([]);
+    },
+  );
+
+  it.each(["placement_sealed", "reconciliation_pending"] as const)(
+    "maps a pre-acceptance %s response only on the original request",
+    async (reason) => {
+      add("claude");
+      c.answer(() => ({
+        ok: false,
+        code: "service_restarting",
+        reason,
+        error: "private device message",
+      }));
+      const expected = {
+        name: "DeviceAccessError",
+        code: "host_service_restarting",
+        message: "Restarting the local agent service…",
+        cause: { code: "service_restarting", reason },
+      };
+      const launch = { ...sendArgs(), project: null, targetKey: "claude" };
+      await expect(target().start(launch)).rejects.toMatchObject(expected);
+      c.answer(() => ({ ok: true, code: "already_handled" }));
+      expect(await target().start(launch)).toBeUndefined();
+      c.answer(() => ({
+        ok: false,
+        code: "service_restarting",
+        reason,
+        error: "private device message",
+      }));
+      await expect(target().send({ ...sendArgs(), messageId: "m3" })).rejects.toMatchObject(
+        expected,
+      );
+      expect(c.requests.map((r) => r.body.op)).toEqual(["start", "start", "send"]);
+      expect(c.mirrored).toEqual([]);
+    },
+  );
+  it("never infers pre-acceptance from an error string", async () => {
+    await started();
+    c.answer(() => ({ ok: false, error: "service_restarting" }));
+    await target().send(sendArgs());
+    expect(c.requests).toHaveLength(1);
+    expect(c.mirrored[0]).toMatchObject({
+      events: [{ type: "external_turn", payload: { state: "failed" } }],
+    });
+  });
+  it("forwards only the typed tree_gone result for send and answer", async () => {
+    await started();
+    c.answer(() => ({ ok: false, code: "tree_gone", error: "stopped" }));
+    expect(await target().send(sendArgs())).toEqual({ code: "tree_gone" });
+    expect(await target().answer(answerArgs())).toEqual({ code: "tree_gone" });
+    expect(c.requests).toHaveLength(2);
+    expect(c.mirrored).toEqual([]);
+  });
+
   it("targets() answers from the cache while the service is still starting, then asks again", async () => {
     add("claude");
     let started: () => void = () => undefined;
@@ -552,14 +560,14 @@ describe("bounded calls, one writer of state, owed deletions", () => {
   });
   it("shows a failed delivery when the daemon rejects an answer", async () => {
     await started();
-    c.answer(() => ({ ok: false, error: "This answer needs your signature" }));
+    c.answer(() => ({ ok: false, error: "This answer was refused" }));
     await target().answer(answerArgs());
     expect(c.mirrored).toMatchObject([
       {
         events: [
           {
             type: "external_activity",
-            payload: { status: "failed", detail: "This answer needs your signature" },
+            payload: { status: "failed", detail: "This answer was refused" },
           },
         ],
       },
@@ -660,6 +668,44 @@ describe("the mirror of device events", () => {
       { kind: "append", orgId: ORG, conversationId: "conv-1", events: [message("a1", "Hello")] },
       { kind: "state", orgId: ORG, conversationId: "conv-1", state: "idle" },
     ]);
+  });
+
+  it("awaits a delayed draft refusal before the next draft and keeps the durable cursor intact", async () => {
+    await startConv();
+    const m = mirror();
+    const frame = { conversationId: "conv-1", epoch: "ep-aaaaaaaa" };
+    await m(event({ ...frame, id: 1, state: "running" }));
+    const stream = vi
+      .spyOn(c.conversations, "streamExternalText")
+      .mockImplementationOnce(async () => {
+        await Promise.resolve();
+        throw new Error("private broker details");
+      });
+    const draft = (text: string) => event({ ...frame, id: 2, delta: { messageId: "a1", text } });
+    await m(draft("private draft"));
+    expect(c.logs).toEqual([
+      {
+        level: "warn",
+        msg: "local-agents: partial text not streamed",
+        fields: { orgId: ORG, deviceId: MAC, seq: 1 },
+      },
+    ]);
+    expect(await store.conversation(ORG, frame.conversationId)).toMatchObject({
+      frameEpoch: frame.epoch,
+      lastFrameId: 1,
+    });
+
+    await m(draft("Hel"));
+    await m(draft("lo"));
+    expect(stream.mock.calls.map(([a]) => a.text)).toEqual(["private draft", "Hel", "lo"]);
+    const events = [message("a1", "Hello")];
+    await m(event({ ...frame, id: 2, events }));
+    expect(c.mirrored.slice(1)).toMatchObject([
+      { kind: "text", text: "Hel" },
+      { kind: "text", text: "lo" },
+      { kind: "append", events },
+    ]);
+    expect((await store.conversation(ORG, frame.conversationId))?.lastFrameId).toBe(2);
   });
 
   it("drops a body the daemon sent again after a crash (same epoch and id), from the stored pair", async () => {

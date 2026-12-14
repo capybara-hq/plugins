@@ -1,10 +1,10 @@
 // What the three drivers share: the turn queue (one turn at a time, later messages wait, an
-// interrupt cancels the running turn first), one turn event per turn, the agent process restarted
-// on the next message after it stopped or died, and nothing reported after `stop`.
+// interrupt cancels the running turn first), one process per tree and no dispatch after stop.
 
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { realpathSync } from "node:fs";
+import { localAgentModePolicy } from "@capybara-hq/plugin-sdk";
 import type {
   AgentKind,
   Driver,
@@ -12,8 +12,9 @@ import type {
   DriverSessionOptions,
   DriverSink,
   DriverStartOptions,
+  DriverTurn,
 } from "../protocol.js";
-import { type Env, findExecutable, killTree, lastLine } from "./process.js";
+import { type Env, findExecutable, killTree, lastLine, MissingLaunchHelper } from "./process.js";
 
 export const AGENT_LABELS: Record<AgentKind, string> = {
   claude: "Claude Code",
@@ -25,12 +26,6 @@ export const AGENT_BINARIES: Record<AgentKind, string> = {
   claude: "claude",
   codex: "codex",
   agy: "agy",
-};
-
-export const SAFE_MODE: Readonly<Record<AgentKind, string>> = {
-  claude: "manual",
-  codex: "read-only",
-  agy: "default",
 };
 
 /** Check the actual path at launch, including after process loss. Never normalize away "..". */
@@ -69,7 +64,7 @@ export abstract class BaseDriver implements Driver {
   /** A turn runs in the agent. */
   protected busy = false;
   /** Messages waiting for the running turn to end. */
-  private readonly queue: string[] = [];
+  private readonly queue: { text: string; turn: DriverTurn | undefined }[] = [];
   /** Moves on at every stop: what an older process reports is dropped. */
   protected epoch = 0;
   private idleWaiters: (() => void)[] = [];
@@ -101,7 +96,7 @@ export abstract class BaseDriver implements Driver {
 
   /** Reports an event of the process started in `epoch` (dropped once the driver moved on). */
   protected emit(e: DriverEvent, epoch = this.epoch): void {
-    if (epoch === this.epoch) this.sink(e);
+    if (epoch === this.epoch) this.sink(e, this.currentTurn?.messageId);
   }
 
   /** Ends the running turn and starts the next queued one. */
@@ -110,13 +105,17 @@ export abstract class BaseDriver implements Driver {
     this.busy = false;
     this.endedSeq = this.turnSeq;
     this.onTurnEnded();
-    this.sink({ type: "turn", state, ...(error !== undefined && { error }) });
+    this.sink(
+      { type: "turn", state, ...(error !== undefined && { error }) },
+      this.currentTurn?.messageId,
+    );
+    this.currentTurn = undefined;
     for (const w of this.idleWaiters.splice(0)) w();
     const next = this.queue.shift();
     if (next === undefined) return;
     // its send already returned: a failure to begin it is its failed turn
     const dispatchEpoch = this.epoch;
-    void this.runTurn(next, true).catch((e: unknown) => {
+    void this.runTurn(next.text, next.turn).catch((e: unknown) => {
       if (this.epoch !== dispatchEpoch) return;
       this.busy = true;
       this.endTurn("failed", errorText(e));
@@ -127,56 +126,69 @@ export abstract class BaseDriver implements Driver {
   protected processExited(epoch: number, why: string): void {
     if (epoch !== this.epoch) return;
     this.proc = undefined;
+    const failed = this.busy;
     this.onProcessGone();
-    // the running turn fails; a queued one starts a new process (and fails only if that does)
+    this.queue.length = 0;
     this.endTurn("failed", `${AGENT_LABELS[this.kind]} stopped: ${lastLine(why)}`, epoch);
+    this.opts?.launch?.exited(failed ? "failed" : "exited");
   }
 
   async start(opts: DriverStartOptions): Promise<void> {
     this.opts = {
-      ...(opts.beforeQueuedTurn && { beforeQueuedTurn: opts.beforeQueuedTurn }),
+      ...(opts.launch && { launch: opts.launch }),
       conversationId: opts.conversationId,
       cwd: opts.cwd,
       ...(opts.model !== undefined && { model: opts.model }),
       ...(opts.effort !== undefined && { effort: opts.effort }),
-      mode: opts.mode ?? SAFE_MODE[this.kind],
+      mode: localAgentModePolicy(this.kind, "person", opts.mode).mode,
     };
-    await this.runTurn(opts.text);
+    await this.runTurn(opts.text, {
+      messageId: opts.messageId,
+      ...(opts.checkTurn && { checkTurn: opts.checkTurn }),
+    });
   }
 
   async resume(sessionId: string, opts: DriverSessionOptions): Promise<boolean> {
-    this.opts = { ...opts, mode: opts.mode ?? SAFE_MODE[this.kind] };
+    this.opts = { ...opts, mode: localAgentModePolicy(this.kind, "person", opts.mode).mode };
     this.sessionId = sessionId;
     try {
       return await this.reattach();
-    } catch {
+    } catch (error) {
       await this.stop();
+      if (error instanceof MissingLaunchHelper) throw error;
       return false;
     }
   }
 
-  async send(text: string, interrupt: boolean): Promise<void> {
+  async send(text: string, interrupt: boolean, turn?: DriverTurn): Promise<void> {
     if (this.opts === undefined) throw new Error("This conversation has not started.");
     if (!this.busy) {
-      await this.runTurn(text);
+      await this.runTurn(text, turn);
       return;
     }
     if (!interrupt) {
-      this.queue.push(text);
+      this.queue.push({ text, turn });
       return;
     }
-    this.queue.unshift(text);
+    this.queue.unshift({ text, turn });
     const epoch = this.epoch;
     await this.cancelTurn().catch(() => undefined);
-    if (await this.waitIdle(this.ms(INTERRUPT_WAIT_MS))) return;
-    if (epoch !== this.epoch || !this.busy) return;
-    // the agent did not end the turn: its process goes, the next turn starts a new one
+    const idle = await this.waitIdle(this.ms(INTERRUPT_WAIT_MS));
+    if (epoch !== this.epoch) throw Error("The agent process stopped during interruption.");
+    if (idle || !this.busy) return;
+    // An interrupted process cannot transfer its admission to another process.
+    this.queue.length = 0;
     const proc = this.proc;
     this.epoch += 1;
     this.proc = undefined;
     this.onProcessGone();
-    if (proc !== undefined) await killTree(proc);
-    this.endTurn("ended");
+    try {
+      if (proc !== undefined) await killTree(proc);
+    } finally {
+      this.endTurn("failed", "The local agent did not respond to interruption.");
+      this.opts?.launch?.exited("interrupted");
+    }
+    throw Error("The agent process stopped. Please resend the message.");
   }
 
   async stop(): Promise<void> {
@@ -205,15 +217,31 @@ export abstract class BaseDriver implements Driver {
     });
   }
 
-  private async runTurn(text: string, queued = false): Promise<void> {
-    const epoch = this.epoch;
+  private currentTurn: DriverTurn | undefined;
+  private launched = false;
+  protected claimLaunch() {
+    if (this.launched || !this.opts?.launch) throw Error("A fresh tree admission is required.");
+    this.opts.launch.claim();
+    this.launched = true;
+  }
+  protected recordLaunch(proc: ChildProcessWithoutNullStreams) {
+    this.proc = proc;
+    try {
+      this.opts?.launch?.record(proc);
+    } catch (e) {
+      void killTree(proc).catch(() => undefined);
+      throw e;
+    }
+  }
+  protected checkDelivery() {
+    this.currentTurn?.checkTurn?.();
+  }
+  private async runTurn(text: string, turn: DriverTurn | undefined): Promise<void> {
     const seq = ++this.turnSeq;
     this.busy = true;
     try {
-      if (queued && this.opts?.beforeQueuedTurn) {
-        await this.opts.beforeQueuedTurn();
-        if (epoch !== this.epoch || seq !== this.turnSeq) return;
-      }
+      this.currentTurn = turn;
+      this.checkDelivery();
       await this.beginTurn(text);
     } catch (e) {
       // the turn already reported its end (its process died meanwhile): one event is enough

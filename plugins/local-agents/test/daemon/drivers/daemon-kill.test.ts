@@ -1,8 +1,8 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildDaemon } from "../../../daemon/build.js";
 import {
   killTree,
@@ -10,7 +10,7 @@ import {
   runCommand,
   spawnAgent,
 } from "../../../daemon/drivers/process.js";
-import { rawRequest } from "../helpers.js";
+import { admittedRequest, startTestDaemon } from "../helpers.js";
 import { alive, type FakeMachine, fakeMachine, until } from "./helpers.js";
 
 let machine: FakeMachine | undefined;
@@ -30,7 +30,7 @@ afterEach(() => {
 });
 
 describe("the daemon as the device runs it", () => {
-  it("a SIGKILL of the daemon's process group ends every agent it started", async () => {
+  it("ends the private agent group on daemon SIGKILL before any recovery", async () => {
     outDir = mkdtempSync(join(tmpdir(), "cla-svc-"));
     await buildDaemon(join(outDir, "service"));
     machine = fakeMachine(["claude"]);
@@ -43,17 +43,18 @@ describe("the daemon as the device runs it", () => {
       env: {
         ...machine.env,
         FAKE_CHILD_PID_FILE: pidFile,
+        CAPYBARA_SERVICE_PLACEMENT: "placement",
         CAPYBARA_SERVICE_SOCKET: socketPath,
         CAPYBARA_SERVICE_STATE: join(outDir, "state"),
       },
     });
     await until(() => existsSync(socketPath));
     expect(
-      await rawRequest(socketPath, {
+      await admittedRequest(socketPath, {
         op: "start",
         conversationId: "k1",
         kind: "claude",
-        cwd: null,
+        cwd: machine.dir,
         text: "hold",
         messageId: "k1-m1",
       }),
@@ -61,10 +62,24 @@ describe("the daemon as the device runs it", () => {
     await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8") !== "");
     const child = Number(readFileSync(pidFile, "utf8"));
     expect(alive(child)).toBe(true);
+    const trees = join(outDir, "state", "trees");
+    const record = readdirSync(trees).find((name) => name.endsWith(".json"));
+    if (!record) throw Error("Missing tree record");
+    const leader = JSON.parse(readFileSync(join(trees, record), "utf8")).group.pgid;
+    expect(alive(leader)).toBe(true);
 
     // the device's last step: SIGKILL to the group (no handler of the daemon runs)
     process.kill(-(daemon.pid as number), "SIGKILL");
-    await until(() => !alive(child));
+    await until(() => daemon?.signalCode === "SIGKILL");
+    await vi.waitFor(() => expect([alive(leader), alive(child)]).toEqual([false, false]), {
+      timeout: 5000,
+    });
+    const replacement = await startTestDaemon({ stateDir: join(outDir, "state") });
+    try {
+      expect(alive(child)).toBe(false);
+    } finally {
+      await replacement.stop();
+    }
   });
 });
 
@@ -72,21 +87,27 @@ describe("what an exited probe leaves behind", () => {
   it("a probe's child that outlives it is ended once the probe returns", async () => {
     outDir = mkdtempSync(join(tmpdir(), "cla-orphan-"));
     const pidFile = join(outDir, "orphan.pid");
+    const release = join(outDir, "release");
     // the probe starts a child that does not hold its pipes, then exits on its own
     const script = [
       'const { spawn } = require("node:child_process");',
       'const fs = require("node:fs");',
       'const c = spawn("sleep", ["30"], { stdio: "ignore" });',
+      `fs.watch(${JSON.stringify(outDir)}, () => { if (fs.existsSync(${JSON.stringify(release)})) process.exit(0); });`,
       `fs.writeFileSync(${JSON.stringify(pidFile)}, String(c.pid));`,
-      "setTimeout(() => process.exit(0), 1500);",
     ].join("\n");
-    const r = await runCommand(process.execPath, ["-e", script], {
+    const probe = runCommand(process.execPath, ["-e", script], {
       env: { PATH: process.env.PATH },
       cwd: outDir,
       timeoutMs: 10_000,
     });
-    expect(r.code).toBe(0);
+    // A fixed delay can expire before the first process snapshot on a busy worker.
+    await until(() => existsSync(pidFile) && Number(readFileSync(pidFile, "utf8")) > 1);
     const orphan = Number(readFileSync(pidFile, "utf8"));
+    expect(alive(orphan)).toBe(true);
+    await rec.recordNow();
+    writeFileSync(release, "");
+    expect((await probe).code).toBe(0);
     await until(() => !alive(orphan));
   });
 });

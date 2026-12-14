@@ -1,14 +1,17 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseExternalEvents } from "@capybara-hq/plugin-sdk";
 import { afterEach, describe, expect, it } from "vitest";
 import { FakeRegistry } from "../../daemon/fake-driver.js";
+import { RESTART_INTERRUPTED_MESSAGE, RESUME_FAILED_MESSAGE } from "../../daemon/sessions.js";
 import {
-  REQUEST_CLOSED_MESSAGE,
-  RESTART_INTERRUPTED_MESSAGE,
-  RESUME_FAILED_MESSAGE,
-} from "../../daemon/sessions.js";
-import { rawRequest, removeDir, startTestDaemon, type TestDaemon, turnEnded } from "./helpers.js";
+  admittedRequest,
+  removeDir,
+  startTestDaemon,
+  type TestDaemon,
+  turnEnded,
+} from "./helpers.js";
 
 const stateDir = mkdtempSync(join(tmpdir(), "cla-restart-"));
 let current: TestDaemon | undefined;
@@ -25,7 +28,7 @@ const boot = async (registry: FakeRegistry) => {
 describe("restart", () => {
   it("closes the requests a restart left open as expired, and refuses a late answer", async () => {
     let d = await boot(new FakeRegistry());
-    await rawRequest(d.socketPath, {
+    await admittedRequest(d.socketPath, {
       op: "start",
       conversationId: "r3",
       kind: "claude",
@@ -48,18 +51,18 @@ describe("restart", () => {
     await d.events.next(turnEnded("r3"));
     const states = d.events.bodies.filter((b) => b.state !== undefined).length;
     expect(
-      await rawRequest(d.socketPath, {
+      await admittedRequest(d.socketPath, {
         op: "answer",
         conversationId: "r3",
         requestId,
         optionId: "allow",
       }),
-    ).toMatchObject({ ok: false, code: "request_closed" });
+    ).toMatchObject({ ok: false, code: "tree_gone" });
     expect(d.events.bodies.filter((b) => b.state !== undefined)).toHaveLength(states);
     await d.stop();
     // a second restart closes nothing again
     d = await boot(new FakeRegistry());
-    await rawRequest(d.socketPath, '{"capybara":"roll-check"}');
+    await admittedRequest(d.socketPath, '{"capybara":"roll-check"}');
     expect(
       d.events.bodies.filter((b) =>
         (b.events ?? []).some((e) => e.type === "external_request_closed"),
@@ -70,7 +73,7 @@ describe("restart", () => {
   it("resumes an idle session on the next message, or reports the session lost", async () => {
     let r = new FakeRegistry();
     let d = await boot(r);
-    await rawRequest(d.socketPath, {
+    await admittedRequest(d.socketPath, {
       op: "start",
       conversationId: "r1",
       kind: "claude",
@@ -85,7 +88,7 @@ describe("restart", () => {
     r = new FakeRegistry();
     d = await boot(r);
     expect(
-      await rawRequest(d.socketPath, {
+      await admittedRequest(d.socketPath, {
         op: "send",
         conversationId: "r1",
         text: "two",
@@ -101,31 +104,55 @@ describe("restart", () => {
     // an agent that cannot resume: the person sees a failed turn, the call an error
     r = new FakeRegistry({ resumable: false });
     d = await boot(r);
-    const reply = await rawRequest(d.socketPath, {
-      op: "send",
-      conversationId: "r1",
-      text: "three",
-      messageId: "r1-m3",
-      interrupt: false,
-    });
+    const reply = await admittedRequest(
+      d.socketPath,
+      {
+        op: "send",
+        conversationId: "r1",
+        text: "three",
+        messageId: "r1-m3",
+        interrupt: false,
+      },
+      "resume",
+    );
     expect(reply).toEqual({ ok: false, error: RESUME_FAILED_MESSAGE, reported: true });
     const failed = d.events.bodies
       .flatMap((b) => b.events ?? [])
       .find((e) => e.type === "external_turn");
-    expect(failed?.payload).toEqual({ state: "failed", error: RESUME_FAILED_MESSAGE });
+    expect(parseExternalEvents([failed])).toEqual([failed]);
+    expect(failed?.payload).toEqual({
+      treeId: "resume",
+      turnId: "r1-m3",
+      state: "failed",
+      error: RESUME_FAILED_MESSAGE,
+    });
   });
 
-  it("emits a failed turn for a turn the restart interrupted", async () => {
+  it("fails each interrupted turn with its original admission identity after restart", async () => {
     const r = new FakeRegistry();
     let d = await boot(r);
-    await rawRequest(d.socketPath, {
-      op: "start",
-      conversationId: "r2",
-      kind: "codex",
-      cwd: null,
-      text: "hold on",
-      messageId: "r2-m1",
-    });
+    await admittedRequest(
+      d.socketPath,
+      {
+        op: "start",
+        conversationId: "r2",
+        kind: "codex",
+        cwd: null,
+        text: "hold on",
+        messageId: "r2-m1",
+      },
+      "interrupted",
+    );
+    for (const messageId of ["r2-m2", "r2-m3"])
+      expect(
+        await admittedRequest(d.socketPath, {
+          op: "send",
+          conversationId: "r2",
+          messageId,
+          text: "hold queued",
+          interrupt: false,
+        }),
+      ).toEqual({ ok: true });
     await d.stop(); // the turn never ended: the process went away with it
 
     const after = new FakeRegistry();
@@ -134,23 +161,33 @@ describe("restart", () => {
       (b.events ?? []).some((e) => e.type === "external_turn"),
     );
     expect(failed.conversationId).toBe("r2");
-    expect(failed.events?.[0]?.payload).toEqual({
-      state: "failed",
-      error: RESTART_INTERRUPTED_MESSAGE,
-    });
     await d.events.next(turnEnded("r2"));
-    expect(await rawRequest(d.socketPath, '{"capybara":"roll-check"}')).toEqual({ busy: false });
+    const turns = d.events.bodies
+      .flatMap((b) => b.events ?? [])
+      .filter((e) => e.type === "external_turn");
+    expect(parseExternalEvents(turns)).toEqual(turns);
+    expect(turns.map((e) => e.payload)).toEqual(
+      ["r2-m1", "r2-m2", "r2-m3"].map((turnId) => ({
+        treeId: "interrupted",
+        turnId,
+        state: "failed",
+        error: RESTART_INTERRUPTED_MESSAGE,
+      })),
+    );
+    expect(await admittedRequest(d.socketPath, '{"capybara":"roll-check"}')).toEqual({
+      busy: false,
+    });
     // a request of the interrupted turn died with its process: an answer is refused, and no
     // agent is started just to take it
     const states = d.events.bodies.filter((b) => b.state !== undefined).length;
     expect(
-      await rawRequest(d.socketPath, {
+      await admittedRequest(d.socketPath, {
         op: "answer",
         conversationId: "r2",
         requestId: "r2-t1-r",
         optionId: "allow",
       }),
-    ).toEqual({ ok: false, error: REQUEST_CLOSED_MESSAGE, code: "request_closed" });
+    ).toMatchObject({ ok: false, code: "tree_gone" });
     expect(after.drivers).toHaveLength(0);
     expect(d.events.bodies.filter((b) => b.state !== undefined)).toHaveLength(states);
     // the daemon still writes its outbox: it stops before its state directory goes

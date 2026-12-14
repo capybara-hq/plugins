@@ -3,7 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { FakeRegistry } from "../../daemon/fake-driver.js";
-import { rawRequest, removeDir, startEventSink, startTestDaemon, turnEnded } from "./helpers.js";
+import {
+  admittedRequest,
+  removeDir,
+  startEventSink,
+  startTestDaemon,
+  turnEnded,
+} from "./helpers.js";
 
 describe("event outbox", () => {
   it("requests succeed and the daemon starts while the event socket is unreachable, and queued events flow once it is back", async () => {
@@ -16,7 +22,7 @@ describe("event outbox", () => {
     });
     try {
       // the device's event socket does not exist yet: start returns, the roll check answers
-      const reply = await rawRequest(d.socketPath, {
+      const reply = await admittedRequest(d.socketPath, {
         op: "start",
         conversationId: "o1",
         kind: "claude",
@@ -25,7 +31,7 @@ describe("event outbox", () => {
         messageId: "o1-m1",
       });
       expect(reply).toEqual({ ok: true });
-      expect(await rawRequest(d.socketPath, { op: "detect" })).toMatchObject({ ok: true });
+      expect(await admittedRequest(d.socketPath, { op: "detect" })).toMatchObject({ ok: true });
 
       const sink = await startEventSink(sockDir);
       try {

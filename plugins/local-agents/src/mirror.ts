@@ -215,15 +215,15 @@ export function createMirror(deps: MirrorDeps): (e: ServiceEvent) => Promise<voi
       const d = body.delta;
       if (!record(d) || typeof d.messageId !== "string" || typeof d.text !== "string") return;
       try {
-        conversations.streamExternalText({
+        await conversations.streamExternalText({
           orgId: e.orgId,
           conversationId,
           messageId: d.messageId,
           text: d.text,
         });
-      } catch (err) {
-        // a lost hint is harmless: the final text arrives as a message
-        log.warn("local-agents: partial text not streamed", { ...where, err: String(err) });
+      } catch {
+        // The final message arrives separately. Keep draft text and broker errors out of logs.
+        log.warn("local-agents: partial text not streamed", where);
       }
       return;
     }

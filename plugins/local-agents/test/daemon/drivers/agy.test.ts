@@ -2,7 +2,15 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { AgyDriver } from "../../../daemon/drivers/agy.js";
-import { alive, type FakeMachine, fakeMachine, isRequest, Recorder, until } from "./helpers.js";
+import {
+  alive,
+  type FakeMachine,
+  fakeMachine,
+  isRequest,
+  Recorder,
+  testLaunch,
+  until,
+} from "./helpers.js";
 
 let machine: FakeMachine | undefined;
 let driver: AgyDriver | undefined;
@@ -22,6 +30,7 @@ const open = (env: Record<string, string> = {}) => {
 };
 
 const startOpts = (cwd: string, text: string, mode = "accept-edits") => ({
+  launch: testLaunch,
   conversationId: "c1",
   cwd,
   text,
@@ -34,7 +43,13 @@ describe("agy driver", () => {
   it("overrides a hostile local mode before the first prompt", async () => {
     const { d, m, rec } = open();
     writeFileSync(join(m.dir, "settings.json"), JSON.stringify({ mode: "yolo" }));
-    await d.start({ conversationId: "c1", cwd: m.dir, messageId: "m1", text: "hello" });
+    await d.start({
+      launch: testLaunch,
+      conversationId: "c1",
+      cwd: m.dir,
+      messageId: "m1",
+      text: "hello",
+    });
     await rec.turn(1);
     expect(readFileSync(join(m.dir, "effective-mode"), "utf8")).toBe("default");
   });
@@ -58,7 +73,7 @@ describe("agy driver", () => {
     expect(m.starts()[0]?.argv).toEqual(["acp", "--dangerously-skip-permissions"]);
     const other = new AgyDriver({ env: m.env }, new Recorder().sink);
     await expect(other.start(startOpts(m.dir, "hello", "bypassPermissions"))).rejects.toThrow(
-      'Antigravity has no mode "bypassPermissions".',
+      "Unsupported mode for this agent",
     );
   });
 
@@ -69,13 +84,13 @@ describe("agy driver", () => {
     expect(req.title).toBe("Run rm -rf build");
     expect(req.detail).toContain("rm -rf build");
     expect(req.options).toEqual([
-      { requiresSignature: true, id: "proceed_once", label: { zh: "允许", en: "Allow" } },
+      { decision: "allow", id: "proceed_once", label: { zh: "允许", en: "Allow" } },
       {
-        requiresSignature: true,
+        decision: "allow-session",
         id: "proceed_always",
         label: { zh: "始终允许", en: "Always allow" },
       },
-      { requiresSignature: false, id: "cancel", label: { zh: "拒绝", en: "Reject" } },
+      { decision: "deny", id: "cancel", label: { zh: "拒绝", en: "Reject" } },
     ]);
     await d.answer(req.requestId, "proceed_always");
     expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
@@ -105,13 +120,17 @@ describe("agy driver", () => {
 
     const rec2 = new Recorder();
     driver = new AgyDriver({ env: m.env }, rec2.sink);
-    expect(await driver.resume(sessionId, { conversationId: "c1", cwd: m.dir })).toBe(true);
+    expect(
+      await driver.resume(sessionId, { launch: testLaunch, conversationId: "c1", cwd: m.dir }),
+    ).toBe(true);
     await driver.send("two", false);
     await rec2.turn(1);
     expect(rec2.messages()).toEqual(["echo: two"]);
 
     const other = new AgyDriver({ env: m.env }, new Recorder().sink);
-    expect(await other.resume("agy_unknown", { conversationId: "c2", cwd: m.dir })).toBe(false);
+    expect(
+      await other.resume("agy_unknown", { launch: testLaunch, conversationId: "c2", cwd: m.dir }),
+    ).toBe(false);
   });
 
   it("a new process uses new request and message ids", async () => {
@@ -126,7 +145,9 @@ describe("agy driver", () => {
     // a new driver (as after a daemon restart) resumes the session
     const rec2 = new Recorder();
     driver = new AgyDriver({ env: m.env }, rec2.sink);
-    expect(await driver.resume(sessionId, { conversationId: "c1", cwd: m.dir })).toBe(true);
+    expect(
+      await driver.resume(sessionId, { launch: testLaunch, conversationId: "c1", cwd: m.dir }),
+    ).toBe(true);
     await driver.send("ask two", false);
     const second = await rec2.next(isRequest);
     expect(second.requestId).not.toBe(first.requestId);

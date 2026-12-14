@@ -3,41 +3,53 @@
 // what a driver reports into external events in order, keeps the running flag the roll check reads,
 // and picks up after a restart of the daemon.
 
-import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type {
+  AnswerDecision,
   ExternalConversationState,
   ExternalEvent,
   ExternalRequestCloseReason,
-  SignedApproval,
+  RefreshAck,
+  ServiceAdmission,
+  ServiceControlEnvelope,
+  TreeStop,
 } from "@capybara-hq/plugin-sdk";
-import { checkDirectory, SAFE_MODE } from "./drivers/base.js";
-import { checkMode } from "./drivers/registry.js";
+import { localAgentModePolicy } from "@capybara-hq/plugin-sdk";
+import { recordProcess } from "./drivers/process.js";
 import { DeltaCoalescer, type EventEmitter, toExternalEvents } from "./events.js";
-import type { AgentKind, AgentRegistry, AgentRequest, Driver, DriverEvent } from "./protocol.js";
-import { needsSignature } from "./protocol.js";
-import {
-  authorize,
-  NEED_SIGNATURE,
-  reverify,
-  StartSignatureRequired,
-  startIntent,
-} from "./verify.js";
+import type {
+  AgentKind,
+  AgentRegistry,
+  AgentRequest,
+  Driver,
+  DriverEvent,
+  DriverSessionOptions,
+} from "./protocol.js";
+import { Expiry, ServiceRestarting, sameTree, TreeStore, targetOf } from "./trees.js";
+import { admittedDirectory } from "./workspace.js";
 
 /** The longest conversation id a session is kept for (it names a directory). */
 export const MAX_CONVERSATION_ID = 160;
 
-/** The last message ids a session remembers, so a retried call is a no-op. */
+export class TreeGone extends Error {
+  constructor() {
+    super("The local agent process has stopped.");
+  }
+}
+// Per-conversation recent receipt cache. A miss proves nothing about acceptance.
+// The kernel must never redispatch accepted or uncertain messages, even past this
+// window or after replacement. Tree and placement fences apply independently.
 const HANDLED_MAX = 100;
+type Receipt = { messageId: string; work: TreeStop };
+type DispatchResult = undefined | "already_handled";
+type EndReason = import("./events.js").TreeEnded["payload"]["reason"];
 
-/** A request sent and not yet answered or closed, with the turn of this process that raised it. */
 export interface OpenRequest {
   requestId: string;
-  turn: number;
-  /** Only options the driver presented as non-granting may be answered unsigned. */
-  unsigned?: string[];
+  turnId: string;
+  options: { id: string; decision: AnswerDecision }[];
 }
 
 /** Open requests a session keeps at most (a turn rarely has more than one). */
@@ -67,17 +79,20 @@ export interface SessionMeta {
   cwd: string | null;
   model?: string;
   effort?: string;
-  mode?: string;
-  /** Set only after machine verification. Pre-signing sessions lack this marker. */
-  signed?: boolean;
-  delegatedUntil?: number;
-  delegation?: SignedApproval;
+  mode: string;
+  orgId: string;
+  accountId: string;
+  deviceId: string;
   /** The agent's own session id, set once the driver reports it. */
   driverSessionId?: string;
   /** A turn is running (written before the driver is called, cleared when the turn ends). */
   running: boolean;
+  /** Every accepted, unfinished turn, independent of queue order and receipt eviction. */
+  pendingTurns: { treeId: string; turnId: string }[];
+  /** Pre-binding journals recorded only the count. */
+  outstanding?: number;
   /** The last message ids handled, newest last. */
-  handled: string[];
+  handled: (Receipt | string)[];
   /**
    * The ids of the requests sent to the conversation and not yet answered or closed (as sent,
    * after `safeId`): closed with `external_request_closed` once nobody can answer them.
@@ -114,7 +129,7 @@ export const isRequestClosed = (e: unknown): boolean =>
 export class SessionStore {
   private readonly root: string;
 
-  constructor(stateDir: string) {
+  constructor(readonly stateDir: string) {
     this.root = join(stateDir, "sessions");
   }
 
@@ -135,10 +150,16 @@ export class SessionStore {
 
   async read(conversationId: string): Promise<SessionMeta | undefined> {
     try {
-      return JSON.parse(
+      const meta = JSON.parse(
         await readFile(join(this.dir(conversationId), "meta.json"), "utf8"),
       ) as SessionMeta;
-    } catch {
+      // Protocol 8 persisted a CLI session ID without an owner binding. Only
+      // recovery can close its outstanding work. Never adopt it for a new owner.
+      if (!meta.orgId || !meta.accountId || !meta.deviceId)
+        throw Error("This session has no owner binding. Start a new conversation.");
+      return meta;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
       return undefined;
     }
   }
@@ -181,28 +202,21 @@ interface Live {
   driver: Driver;
   /** Driver events and the calls that change a session run one after another. */
   chain: Promise<unknown>;
-  deleted: boolean;
+  binding: ServiceAdmission;
+  expiry: Expiry | undefined;
   requests: Map<string, Extract<DriverEvent, { type: "request" }>>;
   revoked?: boolean;
-  cancelWatch?: () => void;
-  /**
-   * Turns asked for and not yet ended (a send queued behind a running turn, or one that
-   * interrupts it, makes two): the session is idle only when none is left.
-   */
-  turns: number;
-  /**
-   * The turns of this process, numbered from 1: how many were asked for, how many ended, and the
-   * one new requests belong to (an interrupting message's turn at once; a queued one once the
-   * turns before it ended). Turn ends arrive in the order the turns were asked for.
-   */
-  asked: number;
-  ended: number;
-  current: number;
+  stopping?: Promise<void>;
+  endReason?: EndReason;
+  retryMs?: number;
+  timer?: NodeJS.Timeout;
+  activeTurnId?: string;
 }
 
 export interface SessionManagerOptions {
   store: SessionStore;
-  eventSocketPath?: string | undefined;
+  placementId?: string | undefined;
+
   emitter: EventEmitter;
   registry: AgentRegistry;
   /** The home directory free mode runs in (default the person's own). */
@@ -215,7 +229,7 @@ export class SessionManager {
   private readonly store: SessionStore;
   private readonly emitter: EventEmitter;
   private readonly registry: AgentRegistry;
-  private readonly eventSocketPath: string | undefined;
+  private readonly trees: TreeStore;
   private readonly home: string;
   private readonly log: (message: string) => void;
   /** Partial text, coalesced and sent live (never through the durable outbox). */
@@ -225,7 +239,12 @@ export class SessionManager {
     this.store = opts.store;
     this.emitter = opts.emitter;
     this.registry = opts.registry;
-    this.eventSocketPath = opts.eventSocketPath;
+    this.trees = new TreeStore(
+      opts.store.stateDir,
+      opts.placementId,
+      (conversationId, event) => this.emitter.emit({ conversationId, events: [event] }),
+      opts.log,
+    );
     this.home = opts.home ?? homedir();
     this.log = opts.log ?? (() => undefined);
     this.deltas = new DeltaCoalescer((body) => {
@@ -242,9 +261,18 @@ export class SessionManager {
    */
   async close(): Promise<void> {
     this.closed = true;
+    this.trees.close();
     this.deltas.close();
     const lives = [...this.live.values()];
-    for (const live of lives) live.cancelWatch?.();
+    for (const live of lives) {
+      live.revoked = true;
+      clearTimeout(live.timer);
+      try {
+        this.trees.fence(live.binding);
+      } catch {
+        this.log("Could not persist tree fence on shutdown.");
+      }
+    }
     await Promise.all(
       lives.map((l) =>
         l.driver.stop().catch((e: unknown) => this.log(`stop on close: ${String(e)}`)),
@@ -260,15 +288,18 @@ export class SessionManager {
   }
 
   /**
-   * After a restart: a turn that was running is over (its process died with the daemon), and the
-   * requests it left open are closed as expired (no process holds them any more).
+   * Close pending requests before recovery publishes any terminal notifications.
    */
   async recover(): Promise<void> {
     for (const meta of await this.store.list()) {
       const open = meta.openRequests ?? [];
       if (!meta.running && open.length === 0) continue;
       const wasRunning = meta.running;
+      const pending = meta.pendingTurns;
+      const outstanding = pending?.length ?? meta.outstanding ?? 1;
       meta.running = false;
+      meta.pendingTurns = [];
+      delete meta.outstanding;
       meta.openRequests = [];
       await this.store.write(meta);
       await this.emitExternal(meta.conversationId, [
@@ -276,17 +307,20 @@ export class SessionManager {
           open.map((r) => r.requestId),
           "expired",
         ),
-        ...(wasRunning
-          ? [
-              {
-                type: "external_turn",
-                payload: { state: "failed", error: RESTART_INTERRUPTED_MESSAGE },
-              } as const,
-            ]
-          : []),
       ]);
+      if (wasRunning) {
+        for (let i = 0; i < outstanding; i++)
+          await this.emitExternal(meta.conversationId, [
+            {
+              type: "external_turn",
+              // A legacy journal has no trustworthy binding. Its failure is display only.
+              payload: { ...pending?.[i], state: "failed", error: RESTART_INTERRUPTED_MESSAGE },
+            },
+          ]);
+      }
       if (wasRunning) await this.emitState(meta.conversationId, "idle");
     }
+    await this.trees.recover();
   }
 
   /**
@@ -307,402 +341,405 @@ export class SessionManager {
    * Takes the session's open requests out of its record (the caller closes them): every one, or
    * only those raised by turns up to `upTo`.
    */
-  private takeOpen(live: Live, upTo = Number.POSITIVE_INFINITY): string[] {
+  private takeOpen(live: Live, turnId?: string): string[] {
     const open = live.meta.openRequests ?? [];
-    live.meta.openRequests = open.filter((r) => r.turn > upTo);
-    const closed = open.filter((r) => r.turn <= upTo).map((r) => r.requestId);
+    live.meta.openRequests = open.filter((r) => turnId !== undefined && r.turnId !== turnId);
+    const closed = open.filter((r) => !live.meta.openRequests?.includes(r)).map((r) => r.requestId);
     for (const id of closed) live.requests.delete(id);
     return closed;
   }
 
-  async handle(req: Extract<AgentRequest, { conversationId: string }>): Promise<void> {
-    switch (req.op) {
-      case "start":
-        return this.start(req);
-      case "send":
-        return this.send(req);
-      case "answer":
-        return this.answer(req);
-      case "stop":
-        return this.stop(req.conversationId);
-      case "delete":
-        return this.delete(req.conversationId);
-    }
-  }
+  private readonly calls = new Map<string, Promise<DispatchResult>>();
 
-  /**
-   * A start in flight: a retry of it (same message id) joins it instead of making a second
-   * driver; a start with another message id waits for it, then is that conversation's next
-   * message (or its start, when the one in flight failed).
-   */
-  private readonly starting = new Map<string, { messageId: string; run: Promise<void> }>();
-
-  private start(req: Extract<AgentRequest, { op: "start" }>): Promise<void> {
-    const joined = this.starting.get(req.conversationId);
-    if (joined !== undefined) {
-      if (joined.messageId === req.messageId) return joined.run;
-      return joined.run.catch(() => undefined).then(() => this.start(req));
-    }
-    const run = this.startOnce(req).finally(() => this.starting.delete(req.conversationId));
-    this.starting.set(req.conversationId, { messageId: req.messageId, run });
+  /** Serialize calls per conversation. A stop control fences dispatch immediately, even during a launch. */
+  handle(
+    req: Extract<AgentRequest, { conversationId: string }>,
+    a?: ServiceAdmission,
+    receipt = performance.now(),
+  ): Promise<DispatchResult> {
+    const id = req.conversationId;
+    const run = (this.calls.get(id) ?? Promise.resolve())
+      .catch(() => undefined)
+      .then(async () => {
+        if (this.closed) throw Error("Service is closing.");
+        if (req.op === "delete" || req.op === "stop") {
+          const live = this.live.get(id);
+          if (live) await this.terminate(live, "cancelled");
+          if (req.op === "delete") await this.store.remove(id);
+          return;
+        }
+        if (!a || a.conversationId !== id) throw Error("Missing or mismatched admission.");
+        this.trees.validate(a);
+        if (req.op === "answer") {
+          await this.answer(req, a, receipt);
+          return;
+        }
+        return this.dispatch(req, a, receipt);
+      })
+      .finally(() => {
+        if (this.calls.get(id) === run) this.calls.delete(id);
+      });
+    this.calls.set(id, run);
     return run;
   }
 
-  private async startOnce(req: Extract<AgentRequest, { op: "start" }>): Promise<void> {
-    const existing =
-      this.live.get(req.conversationId)?.meta ?? (await this.store.read(req.conversationId));
-    if (existing !== undefined) {
-      // the id is recorded only once the driver accepted the start: a retry after success is a no-op
-      if (existing.handled.includes(req.messageId)) return;
-      // an earlier start was taken but its caller never learned it (the reply was lost): this
-      // start carries the conversation's next message
-      return this.send({
-        op: "send",
-        conversationId: req.conversationId,
-        text: req.text,
-        messageId: req.messageId,
-        interrupt: false,
-      });
+  private assertLive(live: Live) {
+    if (this.closed || live.revoked || this.live.get(live.meta.conversationId) !== live)
+      throw Error("The tree has stopped.");
+    live.expiry?.check();
+  }
+
+  private identity(live: Live, a: ServiceAdmission) {
+    const original = live.binding;
+    if (
+      !sameTree(original, a) ||
+      original.orgId !== a.orgId ||
+      original.accountId !== a.accountId ||
+      original.deviceId !== a.deviceId ||
+      original.conversationId !== a.conversationId ||
+      original.agent !== a.agent ||
+      original.mode !== a.mode ||
+      original.root !== a.root ||
+      original.cwd !== a.cwd ||
+      (a.initiator === "agent" &&
+        (original.initiator !== "agent" || a.taskId !== original.taskId)) ||
+      live.expiry?.deadline.lineageId !== a.deadline?.lineageId
+    )
+      throw Error("Admission does not match this live tree.");
+  }
+  private check(live: Live, a: ServiceAdmission, budget: Expiry | undefined, accepted = false) {
+    this.identity(live, a);
+    this.assertLive(live);
+    const d = live.expiry?.deadline;
+    const covered = accepted && d && a.deadline && d.revision > a.deadline.revision;
+    if (!covered) {
+      if (d?.revision !== a.deadline?.revision || d?.expiresAt !== a.deadline?.expiresAt)
+        throw Error("Wrong deadline.");
+      budget?.check();
     }
-    const mode = req.mode ?? SAFE_MODE[req.kind];
-    checkMode(req.kind, mode);
-    req = { ...req, mode };
-    const protectedStart = needsSignature(mode) || req.initiator === "agent";
-    const intent = protectedStart
-      ? await startIntent(this.store.dir(req.conversationId), req)
-      : undefined;
-    const grant = protectedStart
-      ? await authorize(this.eventSocketPath, req, this.home).catch(async (error) => {
-          await intent?.clear();
-          if (req.initiator !== "agent") throw new StartSignatureRequired(NEED_SIGNATURE);
-          throw error;
-        })
-      : {};
-    const meta: SessionMeta = {
-      conversationId: req.conversationId,
-      kind: req.kind,
-      cwd: req.cwd,
-      ...grant,
-      ...(req.model !== undefined && { model: req.model }),
-      ...(req.effort !== undefined && { effort: req.effort }),
-      ...(req.mode !== undefined && { mode: req.mode }),
-      running: true,
-      handled: [],
-    };
-    checkDirectory(meta.cwd ?? this.home);
-    await this.store.write(meta);
-    await intent?.clear();
-    const live = this.open(
-      meta,
-      this.registry.create(req.kind, (e) => this.onDriverEvent(live, e)),
+    admittedDirectory(a, live.meta.cwd, this.home);
+  }
+
+  private async dispatch(
+    req: Extract<AgentRequest, { op: "start" | "send" }>,
+    a: ServiceAdmission,
+    receipt: number,
+  ): Promise<DispatchResult> {
+    const { action } = a;
+    if ((action.kind !== "launch" && action.kind !== "turn") || action.messageId !== req.messageId)
+      throw Error("Wrong action or message.");
+    if (
+      req.op === "start" &&
+      (req.kind !== a.agent ||
+        localAgentModePolicy(req.kind, a.initiator, req.mode).mode !== a.mode)
+    )
+      throw Error("Wrong agent or mode.");
+    if (localAgentModePolicy(a.agent, a.initiator, a.mode).requiresGrant && !a.deadline)
+      throw Error("Missing delegation.");
+    const id = req.conversationId;
+    const current = this.live.get(id);
+    const existing = current?.meta ?? (await this.store.read(id));
+    if (
+      existing &&
+      (existing.orgId !== a.orgId ||
+        existing.accountId !== a.accountId ||
+        existing.deviceId !== a.deviceId ||
+        existing.kind !== a.agent ||
+        (req.op === "start" && req.cwd !== existing.cwd))
+    )
+      throw Error("Session identity mismatch.");
+    const previous = existing?.handled.find(
+      (r) => (typeof r === "string" ? r : r.messageId) === req.messageId,
     );
-    await this.emitState(meta.conversationId, "running");
-    live.turns = 1;
-    live.asked = 1;
-    live.current = 1;
-    await this.exclusive(live, async () => {
-      try {
-        this.watch(live);
-        this.checkLive(live);
-        await live.driver.start({
-          beforeQueuedTurn: () => this.admitTurn(live),
-          conversationId: meta.conversationId,
-          cwd: meta.cwd ?? this.home,
-          ...(req.model !== undefined && { model: req.model }),
-          ...(req.effort !== undefined && { effort: req.effort }),
-          ...(req.mode !== undefined && { mode: req.mode }),
-          text: req.text,
-          messageId: req.messageId,
-        });
-      } catch (e) {
-        // the session never began: forget it, so a retry of the same start starts again
-        live.cancelWatch?.();
-        live.deleted = true;
-        this.live.delete(meta.conversationId);
-        await live.driver.stop().catch(() => undefined);
-        await this.store.remove(meta.conversationId);
-        await this.emitExternal(meta.conversationId, [
-          {
-            type: "external_turn",
-            payload: { state: "failed", error: e instanceof Error ? e.message : String(e) },
-          },
-        ]);
-        await this.emitState(meta.conversationId, "idle");
-        throw reported(e);
-      }
-      meta.handled = [req.messageId];
-      await this.store.write(meta);
-    });
-  }
-
-  private async send(req: Extract<AgentRequest, { op: "send" }>): Promise<void> {
-    const live = await this.ensure(req.conversationId);
-    await this.exclusive(live, async () => {
-      if (live.meta.handled.includes(req.messageId)) return;
-      await this.admitTurn(live);
-      live.meta.handled = [...live.meta.handled, req.messageId].slice(-HANDLED_MAX);
-      live.meta.running = true;
-      const idle = live.turns === 0;
-      live.turns += 1;
-      live.asked += 1;
-      // an interrupting message's turn, or one with nothing before it, runs now
-      if (req.interrupt || idle) live.current = live.asked;
-      await this.store.write(live.meta);
-      // an interrupt ends the running turn: what it asked is answered by the new message
-      if (req.interrupt) await this.closeRequests(live, "superseded");
-      await this.emitState(live.meta.conversationId, "running");
-      try {
-        this.watch(live);
-        this.checkLive(live);
-        await live.driver.send(req.text, req.interrupt);
-      } catch (e) {
-        await this.failTurn(live, e);
-        throw reported(e);
-      }
-    });
-  }
-
-  /**
-   * Passes the person's answer to the agent that asked. A request lives only in its running agent
-   * process: a session that is not running here (stopped, restarted) holds none, so it is never
-   * resumed for an answer. An answer no agent waits for is refused ({@link requestClosed}) and
-   * changes nothing; the state goes back to `running` only when the agent took the answer.
-   */
-  private async answer(req: Extract<AgentRequest, { op: "answer" }>): Promise<void> {
-    const live = this.live.get(req.conversationId);
-    if (live === undefined) {
-      if ((await this.store.read(req.conversationId)) === undefined)
-        throw new Error(NOT_FOUND_MESSAGE);
-      throw requestClosed();
+    if (current && sameTree(current.binding, a)) this.identity(current, a);
+    if (action.kind === "launch" && previous) {
+      if (typeof previous === "string") throw Error("Cannot verify the original tree receipt.");
+      if (sameTree(previous.work, a)) return;
+      // A separate receipt never grants or stops the tree that accepted the message.
+      await this.trees.unused(a);
+      return "already_handled";
     }
+    if (action.kind === "turn") {
+      if (!current || current.revoked || !sameTree(current.binding, a)) {
+        if (previous) throw Error("A previous tree already accepted this message.");
+        throw new TreeGone();
+      }
+      if (previous || current.meta.pendingTurns.some((t) => t.turnId === req.messageId)) return;
+      if (req.op !== "send") throw Error("A launch cannot replace a live tree.");
+      const budget = a.deadline ? new Expiry(a.deadline, receipt) : undefined;
+      this.check(current, a, budget);
+      await this.exclusive(current, async () => {
+        if (current.revoked) throw new TreeGone();
+        this.check(current, a, budget, true);
+        const meta = current.meta;
+        meta.handled = [...meta.handled, { messageId: req.messageId, work: targetOf(a) }].slice(
+          -HANDLED_MAX,
+        );
+        meta.running = true;
+        meta.pendingTurns.push({ treeId: a.treeId, turnId: req.messageId });
+        await this.store.write(meta);
+        if (req.interrupt) await this.closeRequests(current, "superseded");
+        await this.emitState(id, "running");
+        try {
+          this.check(current, a, budget, true);
+          await current.driver.send(req.text, req.interrupt, {
+            messageId: req.messageId,
+            checkTurn: this.guard(current, a, budget, req.messageId),
+          });
+        } catch (e) {
+          if (!current.revoked) await this.failTurn(current, req.messageId, e);
+          throw reported(e);
+        }
+      });
+      return;
+    }
+    if (current) {
+      if (!current.revoked || sameTree(current.binding, a))
+        throw Error("A launch requires a fresh tree.");
+      try {
+        await this.terminate(current, "expired");
+      } catch {
+        throw new ServiceRestarting("reconciliation_pending");
+      }
+    }
+    if (!existing && req.op !== "start") throw Error(NOT_FOUND_MESSAGE);
+    if (existing && existing.mode !== a.mode && a.initiator !== "person")
+      throw Error("Only the owner can change modes.");
+    const budget = a.deadline ? new Expiry(a.deadline, receipt) : undefined;
+    const meta: SessionMeta = existing ?? {
+      conversationId: id,
+      kind: a.agent,
+      orgId: a.orgId,
+      accountId: a.accountId,
+      deviceId: a.deviceId,
+      cwd: req.op === "start" ? req.cwd : null,
+      ...(req.op === "start" && req.model !== undefined && { model: req.model }),
+      ...(req.op === "start" && req.effort !== undefined && { effort: req.effort }),
+      mode: a.mode,
+      handled: [],
+      pendingTurns: [],
+      running: false,
+    };
+    budget?.check();
+    this.trees.claim(a);
+    let cwd: string;
+    try {
+      cwd = admittedDirectory(a, meta.cwd, this.home, true);
+    } catch (e) {
+      this.trees.fence(a, "failed");
+      await this.trees.finish(a);
+      throw e;
+    }
+    meta.mode = a.mode;
+    meta.running = true;
+    meta.pendingTurns = [{ treeId: a.treeId, turnId: req.messageId }];
+    meta.handled = [...meta.handled, { messageId: req.messageId, work: targetOf(a) }].slice(
+      -HANDLED_MAX,
+    );
+    const live: Live = {
+      meta,
+      driver: this.registry.create(meta.kind, (e, turnId) => this.onDriverEvent(live, e, turnId)),
+      binding: a,
+      expiry: budget,
+      chain: Promise.resolve(),
+      requests: new Map(),
+    };
+    this.live.set(id, live);
+    this.schedule(live);
+    const checkTurn = this.guard(live, a, budget, req.messageId);
+    const opts: DriverSessionOptions = {
+      conversationId: id,
+      cwd,
+      mode: a.mode,
+      checkTurn,
+      ...(meta.model !== undefined && { model: meta.model }),
+      ...(meta.effort !== undefined && { effort: meta.effort }),
+      launch: {
+        claim: () => this.check(live, a, budget),
+        record: (child) => {
+          // The helper handshake yields to stop and expiry before the gate opens.
+          this.check(live, a, budget, true);
+          recordProcess(child, (processes) => {
+            if (live.revoked) return;
+            try {
+              const leader = processes[0];
+              if (!leader) throw Error("Missing agent group.");
+              this.trees.update(a, { processes, group: { pgid: leader[0], start: leader[1] } });
+              this.assertLive(live);
+            } catch (e) {
+              this.retire(live, "failed");
+              throw e;
+            }
+          });
+        },
+        exited: (reason) => this.retire(live, reason),
+      },
+    };
+    try {
+      await this.exclusive(live, async () => {
+        await this.store.write(meta);
+        await this.emitState(id, "running");
+        this.check(live, a, budget);
+        if (existing) {
+          if (!meta.driverSessionId || !(await live.driver.resume(meta.driverSessionId, opts)))
+            throw Error(RESUME_FAILED_MESSAGE);
+          this.check(live, a, budget, true);
+          await live.driver.send(req.text, false, { messageId: req.messageId, checkTurn });
+        } else await live.driver.start({ ...opts, text: req.text, messageId: req.messageId });
+      });
+    } catch (e) {
+      if (!live.revoked) {
+        try {
+          await this.exclusive(live, () => this.failTurn(live, req.messageId, e));
+        } finally {
+          live.endReason ??= "failed";
+          await this.terminate(live, "expired");
+        }
+        if (!existing) await this.store.remove(id);
+      }
+      throw reported(e);
+    }
+  }
+
+  private guard(live: Live, a: ServiceAdmission, budget: Expiry | undefined, id: string) {
+    return () => {
+      this.check(live, a, budget, true);
+      if (a.action.kind === "answer" || a.action.messageId !== id) throw Error("Wrong turn.");
+      live.activeTurnId = id;
+    };
+  }
+
+  private async answer(
+    req: Extract<AgentRequest, { op: "answer" }>,
+    a: ServiceAdmission,
+    receipt: number,
+  ) {
+    const live = this.live.get(req.conversationId);
+    if (!live || live.revoked || !sameTree(live.binding, a)) throw new TreeGone();
+    const budget = a.deadline ? new Expiry(a.deadline, receipt) : undefined;
     await this.exclusive(live, async () => {
-      if (live.deleted) throw requestClosed();
+      if (live.revoked) throw new TreeGone();
+      this.check(live, a, budget);
+      const { action } = a;
       const pending = live.meta.openRequests?.find((r) => r.requestId === req.requestId);
       const original = live.requests.get(req.requestId);
-      if (!pending || !original) throw requestClosed();
-      if (!pending.unsigned?.includes(req.optionId)) {
-        await this.admitTurn(live);
-        try {
-          await authorize(this.eventSocketPath, req, this.home);
-        } catch (error) {
-          // The kernel has already resolved the old card. Bind a fresh signing ask to
-          // the same waiting CLI request without letting an old answer resolve it.
-          live.requests.delete(req.requestId);
-          pending.requestId = randomUUID();
-          live.requests.set(pending.requestId, original);
-          await this.store.write(live.meta);
-          await this.emitExternal(
-            req.conversationId,
-            toExternalEvents({ ...original, requestId: pending.requestId }, live.meta.kind),
-          );
-          throw error;
-        }
-      }
-      this.checkLive(live);
+      if (!pending || !original || pending.turnId !== live.activeTurnId) throw requestClosed();
+      if (
+        a.initiator !== "person" ||
+        action.kind !== "answer" ||
+        action.turnId !== pending.turnId ||
+        action.requestId !== req.requestId ||
+        action.optionId !== req.optionId ||
+        (action.route === "im" && action.decision !== "deny") ||
+        !pending.options.some((o) => o.id === req.optionId && o.decision === action.decision)
+      )
+        throw Error("Answer does not match the pending option.");
       if (!(await live.driver.answer(original.requestId, req.optionId))) throw requestClosed();
       live.requests.delete(req.requestId);
-      const open = live.meta.openRequests ?? [];
-      if (open.some((r) => r.requestId === req.requestId)) {
-        live.meta.openRequests = open.filter((r) => r.requestId !== req.requestId);
-        await this.store.write(live.meta);
-      }
-      await this.emitState(live.meta.conversationId, "running");
+      live.meta.openRequests = (live.meta.openRequests ?? []).filter((r) => r !== pending);
+      await this.store.write(live.meta);
+      await this.emitState(req.conversationId, "running");
     });
   }
 
-  private async stop(conversationId: string): Promise<void> {
-    const live = this.live.get(conversationId);
-    if (live === undefined) {
-      if ((await this.store.read(conversationId)) === undefined) throw new Error(NOT_FOUND_MESSAGE);
-      return; // stored but not running: nothing to stop
-    }
-    // taken before the driver stops: a turn end it may still report closes nothing as expired
-    const open = this.takeOpen(live);
-    live.cancelWatch?.();
-    await live.driver.stop();
-    this.deltas.drop(conversationId);
-    await this.exclusive(live, async () => {
-      await this.closeRequests(live, "cancelled", open);
-      if (!live.meta.running) return;
-      // a stopped driver reports nothing more: the turns are over once it is stopped
-      live.turns = 1;
-      live.ended = live.asked - 1;
-      await this.endTurn(live, { type: "turn", state: "ended" });
-    });
-  }
-
-  /** Ends the session and removes its directory; a session that is not there is no error. */
-  private async delete(conversationId: string): Promise<void> {
-    this.deltas.drop(conversationId);
-    const live = this.live.get(conversationId);
-    if (live !== undefined) {
-      live.cancelWatch?.();
-      live.deleted = true;
-      this.live.delete(conversationId);
-      await live.driver.stop().catch((e: unknown) => this.log(`stop on delete: ${String(e)}`));
-      await live.chain.catch(() => undefined);
-    }
-    await this.store.remove(conversationId);
-  }
-
-  /** The live session of a stored conversation, resumed from its driver session when needed. */
-  private readonly resuming = new Map<string, Promise<Live>>();
-
-  private ensure(conversationId: string): Promise<Live> {
-    const known = this.live.get(conversationId);
-    if (known !== undefined) return Promise.resolve(known);
-    // concurrent calls share one resume, and none sees the driver before it is resumed
-    const joined = this.resuming.get(conversationId);
-    if (joined !== undefined) return joined;
-    const run = this.resume(conversationId).finally(() => this.resuming.delete(conversationId));
-    this.resuming.set(conversationId, run);
-    return run;
-  }
-
-  // The verify socket has no revocation push. Poll while the process exists and
-  // enforce the local deadline independently, even if the verifier stalls.
-  private watch(live: Live) {
-    const until = live.meta.delegatedUntil;
-    if (until === undefined || live.cancelWatch || live.revoked) return;
-    let cancelled = false;
-    let deadline: NodeJS.Timeout;
-    let poll: NodeJS.Timeout;
-    const expire = () => {
-      const left = until - Date.now();
-      if (left <= 0) {
-        void this.invalidate(live);
-        return;
+  async control(c: ServiceControlEnvelope, receipt: number): Promise<TreeStop | RefreshAck> {
+    const work = targetOf(c.kind === "stopTree" ? c : c.work);
+    const live = [...this.live.values()].find((l) => sameTree(l.binding, work));
+    if (c.kind === "stopTree") {
+      // An incoming placement cannot have accepted a tree before installation.
+      if (!this.trees.awaitingInstallation(work)) {
+        if (live) {
+          live.endReason ??= "interrupted";
+          await this.terminate(live, "expired");
+        } else {
+          this.trees.fence(work);
+          await this.trees.confirm(work);
+          await this.trees.finish(work);
+        }
       }
-      deadline = setTimeout(expire, Math.min(left, 2_147_483_647));
-      deadline.unref();
-    };
-    const check = async () => {
-      try {
-        await this.admitTurn(live);
-      } catch {
-        return;
-      }
-      if (!cancelled) schedule();
-    };
-    const schedule = () => {
-      poll = setTimeout(check, 5000);
-      poll.unref();
-    };
-    live.cancelWatch = () => {
-      cancelled = true;
-      clearTimeout(deadline);
-      clearTimeout(poll);
-      delete live.cancelWatch;
-    };
-    schedule();
-    expire();
-  }
-
-  // A deadline or a background revocation check can fire during any awaited operation.
-  private checkLive(live: Live) {
-    if (live.revoked || this.closed || live.deleted) throw Error(NEED_SIGNATURE);
-    this.checkSession(live.meta);
-  }
-
-  private async admitTurn(live: Live) {
-    try {
-      this.checkLive(live);
-      if (live.meta.delegation) await reverify(this.eventSocketPath, live.meta.delegation);
-      this.checkLive(live);
-    } catch (error) {
-      await this.invalidate(live);
-      throw error;
+      return this.trees.acknowledgeStop(work);
     }
-  }
-
-  private async invalidate(live: Live) {
-    if (live.revoked || live.deleted || this.closed) return;
-    live.revoked = true;
-    live.cancelWatch?.();
-    this.deltas.drop(live.meta.conversationId);
-    // stop() clears the driver's queue synchronously, before waiting for the process tree.
-    await live.driver
-      .stop()
-      .catch((error: unknown) => this.log(`stop on revocation: ${String(error)}`));
-    // A caller can already hold the session lock.
-    void this.exclusive(live, async () => {
-      if (live.deleted || this.closed) return;
-      await this.closeRequests(live, "expired");
-      if (!live.meta.running) return;
-      live.turns = 1;
-      live.ended = live.asked - 1;
-      await this.failTurn(
-        live,
-        Error("The delegation expired or was revoked. Start a new conversation."),
-      );
-    }).catch((e: unknown) => this.log(`end revoked session: ${String(e)}`));
-  }
-
-  private checkSession(meta: SessionMeta) {
+    this.trees.require(work);
+    if (!live?.expiry) throw Error("No matching live grant.");
+    this.assertLive(live);
+    const old = live.expiry.deadline;
+    const { lineageId, revision, expiresAt } = c.deadline;
     if (
-      (needsSignature(meta.mode) && !meta.signed) ||
-      (meta.delegatedUntil !== undefined && (!meta.delegation || meta.delegatedUntil <= Date.now()))
+      old.lineageId !== lineageId ||
+      revision < old.revision ||
+      expiresAt < old.expiresAt ||
+      (revision === old.revision && expiresAt !== old.expiresAt)
     )
-      throw Error(NEED_SIGNATURE);
-  }
-
-  private async resume(conversationId: string): Promise<Live> {
-    const meta = await this.store.read(conversationId);
-    if (meta === undefined) throw new Error(NOT_FOUND_MESSAGE);
-    this.checkSession(meta);
-    meta.mode ??= SAFE_MODE[meta.kind];
-    checkMode(meta.kind, meta.mode);
-    checkDirectory(meta.cwd ?? this.home);
-    const live: Live = {
-      meta,
-      driver: this.registry.create(meta.kind, (e) => this.onDriverEvent(live, e)),
-      chain: Promise.resolve(),
-      deleted: false,
-      requests: new Map(),
-      turns: 0,
-      asked: 0,
-      ended: 0,
-      current: 0,
-    };
-    await this.admitTurn(live);
-    this.watch(live);
-    this.checkLive(live);
-    const resumed =
-      meta.driverSessionId === undefined
-        ? false
-        : await live.driver.resume(meta.driverSessionId, {
-            beforeQueuedTurn: () => this.admitTurn(live),
-            conversationId,
-            cwd: meta.cwd ?? this.home,
-            ...(meta.model !== undefined && { model: meta.model }),
-            ...(meta.effort !== undefined && { effort: meta.effort }),
-            ...(meta.mode !== undefined && { mode: meta.mode }),
-          });
-    if (!resumed || live.revoked) {
-      live.cancelWatch?.();
-      await this.emitExternal(conversationId, [
-        { type: "external_turn", payload: { state: "failed", error: RESUME_FAILED_MESSAGE } },
-      ]);
-      throw reported(new Error(RESUME_FAILED_MESSAGE));
+      throw Error("Wrong deadline successor.");
+    if (revision > old.revision) {
+      const next = new Expiry(c.deadline, receipt);
+      this.trees.update(work, { deadline: c.deadline });
+      this.assertLive(live);
+      live.expiry = next;
+      this.schedule(live);
     }
-    this.live.set(conversationId, live);
-    return live;
+    this.assertLive(live);
+    return { work, lineageId, revision };
   }
 
-  private open(meta: SessionMeta, driver: Driver): Live {
-    const live: Live = {
-      meta,
-      driver,
-      chain: Promise.resolve(),
-      deleted: false,
-      requests: new Map(),
-      turns: 0,
-      asked: 0,
-      ended: 0,
-      current: 0,
-    };
-    this.live.set(meta.conversationId, live);
-    return live;
+  private schedule(live: Live) {
+    clearTimeout(live.timer);
+    if (!live.expiry || live.revoked || this.closed) return;
+    const left = live.expiry.left();
+    if (left <= 0) {
+      this.retire(live);
+      return;
+    }
+    live.timer = setTimeout(() => this.schedule(live), Math.min(1000, Math.ceil(left)));
+    live.timer.unref();
+  }
+
+  private retire(live: Live, reason: EndReason = "expired") {
+    live.endReason ??= reason;
+    void this.terminate(live, "expired").catch(() =>
+      this.log("Could not confirm agent tree exit."),
+    );
+  }
+
+  private async terminate(live: Live, reason: ExternalRequestCloseReason) {
+    if (live.stopping) return live.stopping;
+    live.revoked = true;
+    live.endReason ??= reason === "cancelled" ? "interrupted" : "expired";
+    clearTimeout(live.timer);
+    const id = live.meta.conversationId;
+    this.deltas.drop(id);
+    live.stopping = (async () => {
+      // Even a failed journal write must stop execution. Never acknowledge it as durable.
+      try {
+        this.trees.fence(live.binding, live.endReason);
+      } finally {
+        await live.driver.stop();
+      }
+      await this.trees.confirm(live.binding);
+      await this.exclusive(live, async () => {
+        if (this.closed) return;
+        await this.closeRequests(live, reason);
+        if (reason === "cancelled" && live.activeTurnId)
+          await this.endTurn(live, { type: "turn", state: "ended" }, live.activeTurnId);
+        for (const { turnId } of [...live.meta.pendingTurns])
+          await this.failTurn(
+            live,
+            turnId,
+            "The agent process stopped. Please resend the message.",
+          );
+        await this.trees.finish(live.binding);
+      });
+      this.live.delete(id);
+    })().catch((e: unknown) => {
+      delete live.stopping;
+      if (!this.closed) {
+        live.retryMs = Math.min(30000, (live.retryMs ?? 250) * 2);
+        live.timer = setTimeout(() => this.retire(live), live.retryMs);
+        live.timer.unref();
+      }
+      throw e;
+    });
+    return live.stopping;
   }
 
   /** Runs `fn` after the calls and driver events queued before it. */
@@ -712,36 +749,43 @@ export class SessionManager {
     return run;
   }
 
-  private onDriverEvent(live: Live, e: DriverEvent): void {
+  private onDriverEvent(live: Live, e: DriverEvent, turnId?: string): void {
     if (live.revoked) return;
     if (e.type === "delta") {
       // live text, best effort: coalesced and never queued behind (or ahead of) durable events
-      if (!live.deleted && !this.closed)
-        this.deltas.offer(live.meta.conversationId, e.messageId, e.text);
+      if (!this.closed) this.deltas.offer(live.meta.conversationId, e.messageId, e.text);
       return;
     }
     // the whole text goes out durably now: what still waits of its partial text is stale
     if (e.type === "message") this.deltas.drop(live.meta.conversationId, e.messageId);
+    if (e.type === "turn" && live.activeTurnId === turnId) delete live.activeTurnId;
     void this.exclusive(live, async () => {
-      if (live.deleted || this.closed || live.revoked) return;
+      if (this.closed || (live.revoked && e.type !== "turn" && e.type !== "session")) return;
       switch (e.type) {
         case "session":
           live.meta.driverSessionId = e.sessionId;
           await this.store.write(live.meta);
           return;
         case "turn":
-          await this.endTurn(live, e);
+          if (turnId) await this.endTurn(live, e, turnId);
           return;
         case "request": {
-          const events = toExternalEvents(e, live.meta.kind);
+          if (!turnId || turnId !== live.activeTurnId) return;
+          const events = toExternalEvents(e, { treeId: live.binding.treeId, turnId });
           for (const event of events) {
             if (event.type !== "external_request") continue;
             const { requestId, options } = event.payload;
             live.requests.set(requestId, e);
-            const unsigned = options.filter((o) => !o.signing).map((o) => o.id);
+
             live.meta.openRequests = [
               ...(live.meta.openRequests ?? []).filter((r) => r.requestId !== requestId),
-              { requestId, turn: live.current, unsigned },
+              {
+                requestId,
+                turnId,
+                options: options.flatMap((o) =>
+                  o.answer ? [{ id: o.id, decision: o.answer.decision }] : [],
+                ),
+              },
             ];
             if (live.meta.openRequests.length > OPEN_REQUESTS_MAX) {
               const dropped = live.meta.openRequests.shift();
@@ -759,28 +803,37 @@ export class SessionManager {
     }).catch((err: unknown) => this.log(`driver event: ${String(err)}`));
   }
 
-  private async endTurn(live: Live, e: Extract<DriverEvent, { type: "turn" }>): Promise<void> {
+  private async endTurn(
+    live: Live,
+    e: Extract<DriverEvent, { type: "turn" }>,
+    turnId: string,
+  ): Promise<void> {
+    const pending = live.meta.pendingTurns;
+    const index = pending.findIndex((t) => t.turnId === turnId && t.treeId === live.binding.treeId);
+    if (index < 0) return;
+    if (live.activeTurnId === turnId) delete live.activeTurnId;
     this.deltas.drop(live.meta.conversationId);
-    // a request lives only in its turn: one the ending turn left open can never be answered;
-    // a later turn's (one that interrupted it) stays open
-    const ending = ++live.ended;
-    if (live.current <= ending) live.current = ending + 1;
-    await this.closeRequests(live, "expired", this.takeOpen(live, ending));
-    await this.emitExternal(live.meta.conversationId, toExternalEvents(e));
-    live.turns = Math.max(0, live.turns - 1);
-    // another turn asked for meanwhile still runs
-    if (live.turns > 0) return;
-    live.meta.running = false;
+    await this.closeRequests(live, "expired", this.takeOpen(live, turnId));
+    await this.emitExternal(
+      live.meta.conversationId,
+      toExternalEvents(e, { treeId: live.binding.treeId, turnId }),
+    );
+    pending.splice(index, 1);
+    live.meta.running = pending.length > 0;
     await this.store.write(live.meta);
-    await this.emitState(live.meta.conversationId, "idle");
+    if (!live.meta.running) await this.emitState(live.meta.conversationId, "idle");
   }
 
-  private async failTurn(live: Live, cause: unknown): Promise<void> {
-    await this.endTurn(live, {
-      type: "turn",
-      state: "failed",
-      error: cause instanceof Error ? cause.message : String(cause),
-    });
+  private async failTurn(live: Live, turnId: string, cause: unknown): Promise<void> {
+    await this.endTurn(
+      live,
+      {
+        type: "turn",
+        state: "failed",
+        error: cause instanceof Error ? cause.message : String(cause),
+      },
+      turnId,
+    );
   }
 
   private async emitExternal(conversationId: string, events: ExternalEvent[]): Promise<void> {

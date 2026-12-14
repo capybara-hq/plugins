@@ -229,7 +229,7 @@ readJsonLines(
         return;
       case "interrupt":
         ok();
-        interrupted?.resolve();
+        if (!process.env.FAKE_IGNORE_INTERRUPT) interrupted?.resolve();
         return;
       default:
         send({
