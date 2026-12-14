@@ -1,4 +1,6 @@
 import {
+  CHANNEL_EXTENSION_POINT,
+  type Channel,
   configJsonSchema,
   type InboundEvent,
   isPlatformOnly,
@@ -64,12 +66,12 @@ const waitFor = async <T>(fn: () => T | undefined, ms = 5000, what = "condition"
 };
 const dm = { chatId: "oc_dm", chatType: "dm" as const };
 
-/** 起一条长连接；返回收到的事件与停止函数。 */
-async function connect(onEvent?: (e: InboundEvent) => Promise<void>) {
+/** Start the selected channel and collect events until shutdown. */
+async function connect(onEvent?: (e: InboundEvent) => Promise<void>, provider = channel()) {
   const events: InboundEvent[] = [];
   const ac = new AbortController();
   const before = lark.connectionsOpened();
-  const done = channel().connect({
+  const done = provider.connect({
     connectionId: "conn-1",
     config: config(),
     signal: ac.signal,
@@ -515,6 +517,37 @@ describe("sendFile", () => {
 });
 
 describe("connect (long connection)", () => {
+  it("keeps the marked login app on the original channel socket without a broker", async () => {
+    expect(
+      plugin.permissions?.credentialPlacements?.find((p) => p.id === "login-app")
+        ?.platformCredential,
+    ).toBe(true);
+    expect(plugin.permissions?.channelCredentials).toBeUndefined();
+    expect(plugin.permissions?.fullAccess?.rawEgress).toBeDefined();
+    let registered: Channel | undefined;
+    const ctx = {
+      config: { apiUrl: lark.url },
+      log,
+      net: { fetch },
+      provide(point: unknown, implementation: unknown) {
+        if (point === CHANNEL_EXTENSION_POINT) registered = implementation as Channel;
+      },
+    };
+    await plugin.setup(ctx as unknown as Parameters<typeof plugin.setup>[0]);
+    if (!registered) throw new Error("Lark channel was not registered");
+    const { events } = await connect(undefined, registered);
+    const id = lark.pushEvent(
+      larkMessageEvent({
+        openId: "ou_alice",
+        chatId: "oc_direct",
+        chatType: "p2p",
+        text: "direct socket",
+      }),
+    );
+    expect((await lark.waitForAck(id, 5000)).code).toBe(200);
+    expect(events).toMatchObject([{ text: "direct socket" }]);
+  });
+
   it("the profile lookup's token refresh stays within the 1 s budget (event acked promptly)", async () => {
     const { events } = await connect();
     lark.revokeTokens();
