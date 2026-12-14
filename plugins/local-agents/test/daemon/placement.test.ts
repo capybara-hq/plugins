@@ -85,18 +85,27 @@ it("never takes placement from request bytes and retires only the prior bucket",
     expect(files()).toHaveLength(2);
   }
 });
-it("reserves the last slot once, seals durably and still acknowledges cleanup", async () => {
-  new TreeStore(stateDir, "p");
-  // Seed the same terminal files without thousands of fsync calls.
-  for (let n = 1; n < LOCAL_AGENT_PLACEMENT_TREE_LIMIT; n++) {
-    const w = work("p", `reserved-${n}`);
-    const hash = createHash("sha256").update(JSON.stringify(w)).digest("hex");
-    writeFileSync(
-      join(stateDir, "trees", `${hash}.json`),
-      JSON.stringify({ work: w, stopped: true, processes: [] }),
-    );
-  }
+it("uses the SDK placement limit and a separate 4096-entry cleanup budget", () => {
+  const store = new TreeStore(stateDir, "p");
+  expect(LOCAL_AGENT_PLACEMENT_TREE_LIMIT).toBe(4096);
+  expect(store.placementLimit).toBe(LOCAL_AGENT_PLACEMENT_TREE_LIMIT);
+  expect(store.cleanupLimit).toBe(4096);
+});
+
+it("reserves the last slot once, seals durably and still acknowledges cleanup", async ({
+  onTestFinished,
+}) => {
+  const limit = 8;
+  const capacity = vi.spyOn(TreeStore.prototype, "placementLimit", "get").mockReturnValue(limit);
+  onTestFinished(() => {
+    capacity.mockRestore();
+  });
   let d = await boot("p");
+  for (let n = 1; n < limit; n++) {
+    const id = `reserved-${n}`;
+    expect(await stop(d, "p", id)).toEqual(work("p", id));
+  }
+  expect(files()).toHaveLength(limit - 1);
   const results = await Promise.all([start(d, "p", "lastA"), start(d, "p", "lastB")]);
   expect(results.filter((r) => r.ok)).toHaveLength(1);
   const id = results[0]?.ok ? "lastA" : "lastB";
@@ -127,7 +136,7 @@ it("reserves the last slot once, seals durably and still acknowledges cleanup", 
   });
   expect(await start(d, "p", "unused", id)).toEqual({ ok: true, code: "already_handled" });
   expect(await start(d, "p", id)).toEqual({ ok: true });
-  expect(files()).toHaveLength(LOCAL_AGENT_PLACEMENT_TREE_LIMIT);
+  expect(files()).toHaveLength(limit);
   expect(registry.drivers).toHaveLength(1);
   d = await boot("replacement");
   expect(await start(d, "replacement", "unknown")).toEqual({ ok: true });
@@ -263,11 +272,18 @@ it("preserves fenced cleanup debt across rotation and restart and blocks only it
   expect(readdirSync(join(stateDir, "cleanup"))).toHaveLength(0);
 });
 
-it("retains the previous bucket when all cleanup slots are occupied", async () => {
+it("retains the previous bucket when all cleanup slots are occupied", async ({
+  onTestFinished,
+}) => {
+  const limit = 8;
+  const capacity = vi.spyOn(TreeStore.prototype, "cleanupLimit", "get").mockReturnValue(limit);
+  onTestFinished(() => {
+    capacity.mockRestore();
+  });
   const trees = new TreeStore(stateDir, "p");
   trees.claim(admission("p", "waiting"));
   const dir = join(stateDir, "cleanup");
-  for (let i = 0; i < 4096; i++) {
+  for (let i = 0; i < limit; i++) {
     const w = work("old", `unresolved-${i}`);
     const hash = createHash("sha256").update(JSON.stringify(w)).digest("hex");
     writeFileSync(
@@ -281,6 +297,7 @@ it("retains the previous bucket when all cleanup slots are occupied", async () =
       }),
     );
   }
+  const originalDebts = readdirSync(dir).sort();
   const spy = vi.spyOn(TreeStore.prototype, "confirm").mockRejectedValue(Error("unconfirmed"));
   const logs: string[] = [];
   try {
@@ -295,12 +312,12 @@ it("retains the previous bucket when all cleanup slots are occupied", async () =
       code: "service_restarting",
       reason: "reconciliation_pending",
     });
-    expect(logs.some((m) => m.includes("4096 cleanup slots"))).toBe(true);
+    expect(logs.some((m) => m.includes(`${limit} cleanup slots`))).toBe(true);
     for (let i = 0; i < 2; i++)
       expect(await stop(daemon, "q", "unseen")).toEqual(work("q", "unseen"));
     expect(await stop(daemon, "p", "unseen")).toMatchObject({ ok: false });
     expect(files()).toHaveLength(1);
-    expect(readdirSync(dir)).toHaveLength(4096);
+    expect(readdirSync(dir).sort()).toEqual(originalDebts);
     expect(JSON.parse(readFileSync(join(stateDir, "placement.json"), "utf8")).id).toBe("p");
     expect(registry.drivers).toHaveLength(0);
     await daemon.stop();
@@ -314,7 +331,7 @@ it("retains the previous bucket when all cleanup slots are occupied", async () =
       spy.mockResolvedValueOnce(undefined);
       await vi.advanceTimersByTimeAsync(5000);
       expect(() => retry.claim(admission("q", "blocked"))).not.toThrow();
-      expect(readdirSync(dir)).toHaveLength(4096);
+      expect(readdirSync(dir)).toHaveLength(limit);
       expect(JSON.parse(readFileSync(join(stateDir, "placement.json"), "utf8")).id).toBe("q");
     } finally {
       retry.close();

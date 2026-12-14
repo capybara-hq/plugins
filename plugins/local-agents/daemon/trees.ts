@@ -45,8 +45,14 @@ export function sameTree(a: TreeStop, b: TreeStop) {
 }
 
 /** Keep terminal records outside the session so deleting a conversation cannot reopen a tree. */
-const CLEANUP_LIMIT = 4096;
 export class TreeStore {
+  get placementLimit(): number {
+    return LOCAL_AGENT_PLACEMENT_TREE_LIMIT;
+  }
+  get cleanupLimit(): number {
+    return 4096;
+  }
+
   private readonly debts: string;
   private readonly pending = new Map<string, string | undefined>();
   private paused = false;
@@ -106,7 +112,7 @@ export class TreeStore {
       this.log("Placement journal damaged. Sealing this placement until replacement.");
     if (!this.bucket && this.placement) this.install(this.placement, markerDamaged);
     this.count = this.slots();
-    if (this.count >= LOCAL_AGENT_PLACEMENT_TREE_LIMIT && this.bucket) this.seal();
+    if (this.count >= this.placementLimit && this.bucket) this.seal();
     this.initialized = true;
   }
   private slots() {
@@ -217,7 +223,7 @@ export class TreeStore {
     this.atomic(this.path(r.work, dir), r, dir);
   }
   private reserve(r: TreeRecord) {
-    if (this.sealed || this.count >= LOCAL_AGENT_PLACEMENT_TREE_LIMIT)
+    if (this.sealed || this.count >= this.placementLimit)
       throw new ServiceRestarting("placement_sealed");
     try {
       this.save(r);
@@ -226,7 +232,7 @@ export class TreeStore {
       throw e;
     }
     this.count++;
-    if (this.count >= LOCAL_AGENT_PLACEMENT_TREE_LIMIT) this.seal();
+    if (this.count >= this.placementLimit) this.seal();
   }
   async unused(a: ServiceAdmission) {
     if (this.awaitingInstallation(a)) return;
@@ -405,7 +411,10 @@ export class TreeStore {
     const occupied = readdirSync(this.debts).filter(
       (f) => f.endsWith(".json") || f.endsWith(".bad"),
     ).length;
-    if (occupied >= CLEANUP_LIMIT || occupied + transfer.length + damaged.length > CLEANUP_LIMIT) {
+    if (
+      occupied >= this.cleanupLimit ||
+      occupied + transfer.length + damaged.length > this.cleanupLimit
+    ) {
       this.paused = true;
       this.log(
         `Placement rotation paused: ${occupied} cleanup slots occupied, ${transfer.length + damaged.length} unresolved trees waiting.`,
