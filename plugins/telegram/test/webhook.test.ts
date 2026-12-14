@@ -233,8 +233,12 @@ describe("Channel.webhook", () => {
     const { kv, data } = memoryKv();
     tg.failNext("getMe", { status: 500, description: "Internal Server Error" });
     const result = await handle(kv, { update_id: 24, ...telegramPrivateMessage(user, "z") });
-    expect(result).toMatchObject({ kind: "events", ack: { status: 200 } });
-    expect(result.kind === "events" && result.events).toHaveLength(1);
+    expect(result).toMatchObject({
+      kind: "events",
+      ack: { status: 200 },
+      events: [{ type: "message", text: "z", mentionsBot: false, target: { chatType: "dm" } }],
+    });
+    expect(tg.calls.filter((c) => c.method.toLowerCase() === "getme")).toHaveLength(1);
     expect(data.has(`bot/${BOT_ID}`)).toBe(false);
     expect(JSON.stringify([result, logs])).not.toContain("s3cr3t");
     await handle(kv, { update_id: 25, ...telegramPrivateMessage(user, "next") });
@@ -254,11 +258,20 @@ describe("Channel.webhook", () => {
     const { kv } = memoryKv();
     expect(await handle(kv, { update_id: 26, message })).toEqual({
       kind: "events",
-      events: [],
+      events: [
+        expect.objectContaining({
+          type: "message",
+          messageId: "-100:10",
+          text: message.text,
+          mentionsBot: false,
+          target: { chatId: "-100", chatType: "group" },
+        }),
+      ],
       ack: { status: 200 },
     });
     const next = await handle(kv, { update_id: 27, message });
-    expect(next.kind === "events" && next.events).toHaveLength(1);
+    expect(next).toMatchObject({ kind: "events", events: [{ mentionsBot: true }] });
+    expect(tg.calls.filter((c) => c.method.toLowerCase() === "getme")).toHaveLength(2);
   });
 
   it("turns a card button press into an event and answers the callback query", async () => {

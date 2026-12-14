@@ -123,7 +123,8 @@ function readText(
  * rules"): `message` updates, and `callback_query` updates (card button clicks, parsed by
  * `parseCallback`, only when `tokens` is given; the caller answers the query); bot senders,
  * ephemeral messages (`message_id` 0), service messages, media without a caption and group
- * messages that neither mention the bot nor reply to it are dropped.
+ * messages known to neither mention the bot nor reply to it are dropped. With no identity
+ * after a failed webhook lookup, keep the message unaddressed and leave filtering to the kernel.
  *
  * In a group, a reply continues the thread of its parent when the plugin recorded that parent;
  * otherwise it starts a new one. Every forwarded group message is recorded (a new root maps to its
@@ -170,19 +171,18 @@ export async function updateToInbound(
   };
   const base = { type: "message" as const, messageId: `${chatKey}:${messageId}`, sender, text };
 
-  if (dm) {
+  if (!bot || dm) {
     return {
       ...base,
-      target: { chatId: chatKey, chatType: "dm" },
-      mentionsBot: true,
+      target: { chatId: chatKey, chatType: dm ? "dm" : "group" },
+      mentionsBot: bot !== undefined,
     };
   }
 
   // A reply to the topic's creation service message is not a reply to a person.
   const parent = obj(message.reply_to_message);
   const parentId = parent && !parent.forum_topic_created ? int(parent.message_id) : undefined;
-  const replyToBot =
-    bot !== undefined && parentId !== undefined && obj(parent?.from)?.id === bot.id;
+  const replyToBot = parentId !== undefined && obj(parent?.from)?.id === bot.id;
   if (!addressed && !replyToBot) return null;
 
   const threadId =

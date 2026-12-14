@@ -2,4 +2,4 @@
 "@capybara-hq/plugin-telegram": patch
 ---
 
-Keep direct messages when a webhook bot identity lookup fails and retry the lookup on the next update.
+Preserve webhook messages without assuming a mention or reply when the bot identity lookup fails. Retry the lookup on the next update.
