@@ -1067,7 +1067,18 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
             };
             if (bg) {
               const started = await sbx.startBackground(h, req, sig());
-              expect(await sbx.startBackground(h, req, sig())).toEqual(started);
+              // Simulate an extra local address in the deny set between the two calls.
+              const retry = createDockerSandbox(
+                { ...cfg, deniedCidrs: ["192.0.2.17/32"] },
+                {
+                  labels: { [TEST_LABEL]: RUN },
+                  egressTestHosts: {
+                    "allowed.example.com": targetIp,
+                    "denied.example.com": targetIp,
+                  },
+                },
+              );
+              expect(await retry.startBackground(h, req, sig())).toEqual(started);
               await expect
                 .poll(async () => (await sbx.backgroundStatus(h, { tag: req.tag }, sig())).state)
                 .toBe("exited");

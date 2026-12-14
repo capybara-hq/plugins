@@ -102,7 +102,13 @@ export interface EgressState {
     privateHosts?: unknown,
     tag?: string | null,
     ticket?: { token: number; epoch: string; sequence: number },
-  ): Promise<{ digest: string; created?: boolean; startedAt?: string; closedReplay?: true }>;
+  ): Promise<{
+    digest: string;
+    created?: boolean;
+    startedAt?: string;
+    closedReplay?: true;
+    retainedDeniedCidrs?: string[];
+  }>;
 }
 
 export interface AllowConfig {
