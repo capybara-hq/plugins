@@ -223,6 +223,10 @@ export function createDeviceLocalProvider(
     signal.throwIfAborted();
     const requested = [...tags];
     parseDeviceFrame({ op: "kill", args: { tags: requested } }, "req");
+    // Protocol 8 operation IDs have no protocol 9 start fence. Never infer
+    // that a legacy command stopped from a new tombstone for its ID.
+    if (requested.some((tag) => deviceExecTagTime(tag) === null))
+      throw new TypeError("Invalid command tag: expected a lowercase UUIDv7");
     const admitted = await checkAdmission(h);
     const killed: string[] = [],
       stopped: string[] = [];

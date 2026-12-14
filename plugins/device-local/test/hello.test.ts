@@ -291,6 +291,22 @@ describe("host service events", () => {
     await s.frame(event());
     expect(s.dial.sent[0]?.expectedConnectionId).toBe("connection-1");
   });
+  it("never acknowledges a kernel-only network access event", async () => {
+    const s = setup();
+    await s.say(hello());
+    await s.frame({
+      type: "service.network.access",
+      service: "browser.browser",
+      epoch: "epoch-1",
+      revision: 1,
+      scopeId: "01900000-0000-7000-8000-000000000001",
+      hostIndex: 0,
+      operationId: "01900000-0000-7000-8000-000000000002",
+    });
+    expect(s.dial.sent).toEqual([]);
+    expect(s.events).toEqual([]);
+    expect(s.changed).toEqual([DEVICE]);
+  });
   it("logs a malformed service event acknowledgement", async () => {
     const s = setup();
     await s.say(hello());

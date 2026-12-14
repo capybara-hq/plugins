@@ -403,7 +403,13 @@ describe("device-local services", () => {
     const snapshot = {
       ...ack,
       expiresAt: Date.now() + 50_000,
-      scopes: [{ ...route, hosts: ["10.77.0.2:8080"] }],
+      scopes: [
+        {
+          ...route,
+          hosts: ["10.77.0.2:8080"],
+          loopbackPorts: [{ port: 8808, expiresAt: Date.now() + 30_000 }],
+        },
+      ],
     };
     const sync = (input = snapshot) => provider.syncServiceNetwork?.(HANDLE, input, signal());
     const calls: unknown[] = [];
@@ -413,7 +419,9 @@ describe("device-local services", () => {
     };
     await expect(sync({ ...snapshot, expiresAt: -1 })).rejects.toThrow();
     await expect(sync({ ...snapshot, epoch: "stale" })).rejects.toThrow();
-    await expect(sync({ ...snapshot, scopes: [{ ...route, hosts: ["*:80"] }] })).rejects.toThrow();
+    await expect(
+      sync({ ...snapshot, scopes: [{ ...route, hosts: ["*:80"], loopbackPorts: [] }] }),
+    ).rejects.toThrow();
     expect(calls).toEqual([]);
     await expect(sync()).resolves.toEqual(ack);
     expect(calls).toEqual([{ op: "service.network", ...snapshot }]);

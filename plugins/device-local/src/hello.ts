@@ -305,6 +305,8 @@ export function createDialInHandler(
         ctx.log.warn("dropped an invalid frame from a machine", { deviceId, error: errMsg(e) });
         return;
       }
+      // Network access events and their receipts belong to the gateway.
+      if (event.type !== "consent") return;
       await change(deviceId, (s) => {
         if (!s.connection || !isRecorded(s.connection, conn)) return { result: undefined };
         const stored = s.connection.consent;

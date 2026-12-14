@@ -338,6 +338,16 @@ describe("protocol 9 relay", () => {
       DeviceOfflineError,
     );
   });
+  it("rejects a legacy protocol 8 operation ID without sending a stop or claiming a tombstone", async () => {
+    const { provider, h, dial } = await setup();
+    const legacy = "af".repeat(32);
+    dial.state.answer = () => ok({ killed: [], stopped: [legacy] });
+    await expect(provider.kill(h, { tags: [legacy] }, signal())).rejects.toThrow(/tag.*UUIDv7/);
+    await expect(provider.kill(h, { tags: [tag(), legacy] }, signal())).rejects.toThrow(
+      /tag.*UUIDv7/,
+    );
+    expect(dial.ops()).toEqual(["create"]);
+  });
   it("requires exact terminal receipts and never treats killed as stopped", async () => {
     const { provider, h, dial } = await setup();
     const tags = [tag(), tag(), tag()];
