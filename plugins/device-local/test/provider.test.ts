@@ -69,7 +69,20 @@ async function setup() {
       fence: { token },
     });
   const h = await create();
-  return { dial, provider, fileSystem, h, create, rows, connections, handler, conn, hello, name };
+  return {
+    store,
+    dial,
+    provider,
+    fileSystem,
+    h,
+    create,
+    rows,
+    connections,
+    handler,
+    conn,
+    hello,
+    name,
+  };
 }
 
 describe("protocol 9 relay", () => {
@@ -185,6 +198,48 @@ describe("protocol 9 relay", () => {
     await expect(provider.exec(h, request(), signal())).rejects.toBeInstanceOf(SandboxGoneError);
     expect(dial.ops()).toEqual(["create", "create"]);
   });
+  it.each(["suspend", "resume"] as const)(
+    "serializes %s with replacement while the relay resolves the same holder",
+    async (op) => {
+      const { provider, h, dial, store, create } = await setup();
+      const other = createDeviceLocalProvider({ dialIn: dial.channel, log: fakeLog().log }, store);
+      const original = dial.channel.request.bind(dial.channel);
+      let release!: () => void, entered!: () => void;
+      const held = new Promise<void>((r) => {
+        release = r;
+      });
+      const pending = new Promise<void>((r) => {
+        entered = r;
+      });
+      dial.channel.request = async (device, body, opts) => {
+        if ((body as { op: string }).op === op) {
+          entered();
+          await held;
+        }
+        return original(device, body, opts);
+      };
+      dial.state.answer = ({ op }) =>
+        ok(op === "resume" ? { state: "resumed" } : op === "create" ? { roots: ROOTS } : null);
+      const running =
+        op === "resume"
+          ? provider.resume(h, { rules: RULES }, signal())
+          : provider.suspend(h, signal());
+      const result = running.catch((error) => error);
+      await pending;
+      try {
+        await expect(other.destroy(h, signal(), { token: 2 })).rejects.toThrow(/in progress|busy/);
+        await expect(create(3)).rejects.toThrow();
+        expect(dial.ops()).toEqual(["create"]);
+      } finally {
+        release();
+        await result;
+      }
+      await other.destroy(h, signal(), { token: 2 });
+      await create(3);
+      expect(dial.ops()).toEqual(["create", op, "destroy", "create"]);
+      expect(dial.sent[1]?.expectedConnectionId).toBe("connection");
+    },
+  );
   it("pins dispatch even when the connection is replaced between admission and queueing", async () => {
     const { dial, provider, h, connections, conn, hello, handler } = await setup();
     dial.state.answer = async (req) => {

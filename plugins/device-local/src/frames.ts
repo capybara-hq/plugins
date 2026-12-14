@@ -220,13 +220,13 @@ export class ServiceOpRefusedError extends ToolError {
 }
 
 function serviceFailure(
-  error: { kind?: unknown; message?: unknown; key?: unknown; reason?: unknown; prompt?: unknown },
+  error: { kind?: unknown; message?: unknown; key?: unknown; digest?: unknown; reason?: unknown },
   op: string,
 ): Error {
   const message = typeof error.message === "string" ? capped(error.message) : "no message";
   switch (error.kind) {
     case "consent_needed":
-      if ((error.reason !== "disabled" && error.reason !== "unreadable") || "prompt" in error)
+      if (error.reason !== "disabled" && error.reason !== "unreadable")
         return invalidAnswer(op, "invalid consent refusal");
       return new DeviceAccessError(
         "host_consent_missing",
@@ -286,8 +286,17 @@ export async function serviceCall<T>(
       !["consent_needed", "invalid", "unsupported", "denied", "files_needed", "error"].includes(
         e.kind,
       ) ||
-      Object.keys(e).length !== (consent ? 3 : 2) ||
-      (consent && !Object.hasOwn(e, "reason"))
+      Object.keys(e).length !== (consent ? 5 : 2) ||
+      (consent &&
+        (!Object.hasOwn(e, "reason") ||
+          !Object.hasOwn(e, "key") ||
+          !Object.hasOwn(e, "digest") ||
+          body.op !== "service.ensure" ||
+          !("host" in body) ||
+          body.host !== true ||
+          e.key !== body.spec.name ||
+          typeof e.digest !== "string" ||
+          e.digest !== body.filesDigest))
     )
       throw invalidAnswer(body.op, "unexpected service error fields");
     throw serviceFailure(e, body.op);

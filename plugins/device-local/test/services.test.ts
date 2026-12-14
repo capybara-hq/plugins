@@ -662,13 +662,42 @@ describe("device-local services", () => {
     expect(m.requests).toEqual([]);
   });
 
+  it("rejects mismatched, incomplete and extended host refusal identities", async () => {
+    const { provider, dial, connections } = setup();
+    helloWith(connections, ["hostServices"]);
+    const base = { kind: "consent_needed", reason: "disabled", message: "no" };
+    const full = { ...base, key: SPEC.name, digest: deviceServiceFilesDigest(SPEC.files) };
+    for (const error of [
+      base,
+      { ...full, key: "wrong.host" },
+      { ...full, digest: "wrong" },
+      { ...full, extra: true },
+    ]) {
+      dial.state.answer = () => ({ ok: false, error });
+      await expect(
+        provider.ensureService?.(HANDLE, { ...SPEC, host: true }, { rules, placement }, signal()),
+      ).rejects.toThrow(/invalid answer/);
+    }
+    dial.state.answer = () => ({ ok: false, error: full });
+    await expect(provider.ensureService?.(HANDLE, SPEC, { rules }, signal())).rejects.toThrow(
+      /invalid answer/,
+    );
+    expect(dial.sent).toHaveLength(5);
+  });
+
   it("passes strict host consent refusals and retries only files_needed", async () => {
     const { provider, dial, connections } = setup();
     helloWith(connections, ["hostServices"]);
     for (const reason of ["disabled", "unreadable", "pending"]) {
       dial.state.answer = () => ({
         ok: false,
-        error: { kind: "consent_needed", reason, message: "no" },
+        error: {
+          kind: "consent_needed",
+          reason,
+          message: "no",
+          key: SPEC.name,
+          digest: deviceServiceFilesDigest(SPEC.files),
+        },
       });
       const failure = provider.ensureService?.(
         HANDLE,

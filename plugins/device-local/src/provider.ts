@@ -256,6 +256,40 @@ export function createDeviceLocalProvider(
     return { killed, stopped };
   };
 
+  // Capture the admitted holder before waiting on the lifecycle lock, then revalidate
+  // both identities under it. The channel can still be resolving the same socket when a
+  // different replica reserves a replacement, so keep the lock through the reply.
+  const transition = async <Op extends "resume" | "suspend">(
+    h: SandboxHandle,
+    op: Op,
+    args: object,
+    signal: AbortSignal,
+  ) => {
+    signal.throwIfAborted();
+    const l = localHandle(h);
+    if (!l) return;
+    const admitted = await store.change(h.id, ({ binding, connection }) => {
+      if (binding?.generation !== l.generation || binding.status !== "active")
+        return { result: undefined };
+      if (!connection) throw new DeviceOfflineError(h.id);
+      return { result: connection.connectionId };
+    });
+    if (admitted === undefined) return;
+    return store.lifecycle(h.id, async ({ binding, connection }) => {
+      if (
+        binding?.generation !== l.generation ||
+        binding.status !== "active" ||
+        connection?.connectionId !== admitted
+      )
+        return;
+      return call(h.id, op, args, {
+        expectedConnectionId: admitted,
+        signal,
+        deadlineMs: OP_DEADLINE_MS,
+      });
+    });
+  };
+
   const destroy = async (
     id: string,
     generation: string | undefined,
@@ -329,20 +363,13 @@ export function createDeviceLocalProvider(
       return { id, roots, generation };
     },
     async resume(h, { rules }, signal) {
-      signal.throwIfAborted();
-      const l = localHandle(h);
-      if (!l) return "gone";
-      const b = await store.binding(h.id);
-      if (b?.generation !== l.generation || b.status !== "active") return "gone";
-      const { state } = await send(h, "resume", { rules }, signal);
+      const result = await transition(h, "resume", { rules }, signal);
+      if (!result) return "gone";
       await checkAdmission(h);
-      return state;
+      return result.state;
     },
     async suspend(h, signal) {
-      signal.throwIfAborted();
-      const b = await store.binding(h.id);
-      if (b && b.status === "active" && localHandle(h)?.generation === b.generation)
-        await send(h, "suspend", {}, signal);
+      await transition(h, "suspend", {}, signal);
     },
     async destroy(h, signal, fence) {
       signal.throwIfAborted();
