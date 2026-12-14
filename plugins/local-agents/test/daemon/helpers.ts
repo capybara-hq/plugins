@@ -125,6 +125,7 @@ export function rawRequest<T = AgentReply>(
   socketPath: string,
   body: unknown,
   admission?: unknown,
+  route?: unknown,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     const sock = connect(socketPath);
@@ -134,7 +135,7 @@ export function rawRequest<T = AgentReply>(
       sock.write(
         encodeServiceMessage(
           enc.encode(
-            JSON.stringify(body === undefined ? admission : { kind: "request", admission }),
+            JSON.stringify(body === undefined ? admission : { kind: "request", admission, route }),
           ),
         ),
       );

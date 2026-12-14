@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
-import { localAgentModePolicy, type ServiceAdmission } from "@capybara-hq/plugin-sdk";
+import {
+  localAgentModePolicy,
+  parseServiceRequestEnvelope,
+  type ServiceAdmission,
+} from "@capybara-hq/plugin-sdk";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AGY_MODES } from "../../daemon/drivers/agy.js";
 import { CLAUDE_MODES } from "../../daemon/drivers/claude.js";
@@ -433,4 +437,36 @@ it("reports stale turns and answers as tree_gone with a live successor or failed
   expect(await call({ ...send, messageId: "replacement" }, next)).toEqual({ ok: true });
   await expired();
   expect(registry.drivers[1]?.sent).toEqual(["next"]);
+});
+
+it("rejects network routes before any host operation, with or without admission", async () => {
+  const route = { conversationId: "c", scopeId: randomUUID() };
+  expect(
+    parseServiceRequestEnvelope(
+      new TextEncoder().encode(JSON.stringify({ kind: "request", route })),
+    ),
+  ).toEqual({ kind: "request", route });
+  const detect = vi.spyOn(registry, "detect");
+  const usage = vi.spyOn(registry, "usage");
+  const handle = vi.spyOn(d.daemon.sessions, "handle");
+  for (const admission of [undefined, frame()]) {
+    for (const body of [
+      start,
+      send,
+      { op: "detect" },
+      { op: "usage", kind: "claude" },
+      { op: "stop", conversationId: "c" },
+      { op: "delete", conversationId: "c" },
+    ]) {
+      expect(await rawRequest(d.socketPath, body, admission, route)).toEqual({
+        ok: false,
+        error: "Invalid service envelope.",
+      });
+    }
+  }
+  expect(handle).not.toHaveBeenCalled();
+  expect(detect).not.toHaveBeenCalled();
+  expect(usage).not.toHaveBeenCalled();
+  expect(registry.drivers).toHaveLength(0);
+  expect(d.events.bodies).toEqual([]);
 });

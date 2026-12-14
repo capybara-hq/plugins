@@ -255,7 +255,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
             return;
           }
           const first = parseServiceRequestEnvelope(raw);
-          if (!first) {
+          // Network routes are for sandbox services. Never route a host operation.
+          if (!first || first.route !== undefined) {
             handled = true;
             write(sock, fail("Invalid service envelope."));
             sock.end();
