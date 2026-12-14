@@ -591,10 +591,14 @@ describe("private hosts per command", () => {
     const d = mkdtempSync(join(tmpdir(), "egress-exit-"));
     writeFileSync(join(d, "done-tag.exit"), '{"code": 3}');
     writeFileSync(join(d, "killed-tag.exit"), '{"code": null}');
+    writeFileSync(join(d, "timeout-tag.exit"), '{"code": null, "timedOut": true}');
+    writeFileSync(join(d, "invalid-tag.exit"), '{"code": 124, "timedOut": true}');
     writeFileSync(join(d, "bad-tag.exit"), "{");
     const state = createEgressState({ exitDir: d, log: quiet });
     expect(state.report("done-tag").exit).toEqual({ code: 3 });
     expect(state.report("killed-tag").exit).toEqual({ code: null });
+    expect(state.report("timeout-tag").exit).toEqual({ code: null, timedOut: true });
+    expect(state.report("invalid-tag").exit).toBeNull();
     expect(state.report("bad-tag").exit).toBeNull();
     expect(state.report("other-tag").exit).toBeNull();
   });

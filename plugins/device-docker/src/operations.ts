@@ -148,6 +148,7 @@ def supervise(req, ready=None):
     with open(path(tag, ".pid"), "w") as f:
         f.write(str(os.getpid()))
     code = None
+    timed_out = False
     dropped = False
     stopped = lambda: exists(H + tag + ".stopped") or exists(path(tag, ".cancel"))
     try:
@@ -198,6 +199,14 @@ def supervise(req, ready=None):
                     if data:
                         room -= len(data)
                         write_all(spool, key.data + struct.pack(">I", len(data)) + data)
+            # The deadline must actually end the child. A completed command may
+            # still have open output pipes in a descendant.
+            if ready is not None and code is None and not stopped() and time.monotonic() >= end:
+                code = proc.poll()
+                if code is None:
+                    proc.kill()
+                    code = proc.wait()
+                    timed_out = code == -signal.SIGKILL and not stopped()
     finally:
         drain()
         if dropped:
@@ -205,6 +214,7 @@ def supervise(req, ready=None):
         tmp = path(tag, ".exit.tmp")
         with open(tmp, "w") as f:
             json.dump({"code": code if ready is not None and code is not None and code >= 0 else None,
+                       **({"timedOut": True} if timed_out and not stopped() else {}),
                        "retainUntilMs": retain}, f)
             f.flush()
             os.fsync(f.fileno())
@@ -268,7 +278,9 @@ def status(req):
         return {"state": "running"}
     try:
         with open(path(tag, ".exit")) as f:
-            return {"state": "exited", "code": json.load(f)["code"]}
+            record = json.load(f)
+            return {"state": "exited", "code": record["code"],
+                    **({"timedOut": record["timedOut"]} if "timedOut" in record else {})}
     except FileNotFoundError:
         pass
     if launched or stopped:
@@ -350,7 +362,7 @@ print(json.dumps({"ok": True, "launch": result} if op == "launch" else result))
 /** The status script's answer ({@link BACKGROUND_SCRIPT} `status`). */
 export type StatusAnswer =
   | { state: "running" }
-  | { state: "exited"; code: number | null }
+  | { state: "exited"; code: number | null; timedOut?: true }
   | { state: "none" };
 
 function lastJsonLine(stdout: string, what: string): unknown {
@@ -369,7 +381,11 @@ export function parseStatusAnswer(stdout: string): StatusAnswer {
   if (v?.state === "none") return { state: "none" };
   if (v?.state === "exited") {
     const code = v.code;
-    if (code === null || (typeof code === "number" && Number.isSafeInteger(code))) {
+    if (code === null && v.timedOut === true) return { state: "exited", code, timedOut: true };
+    if (
+      v.timedOut === undefined &&
+      (code === null || (typeof code === "number" && Number.isSafeInteger(code)))
+    ) {
       return { state: "exited", code };
     }
   }
@@ -402,7 +418,13 @@ export function execStatus(
 ): ExecStatus {
   const net = network === undefined ? {} : { network };
   if (answer.state === "running") return { state: "running", ...net };
-  if (answer.state === "exited") return { state: "exited", exitCode: answer.code, ...net };
+  if (answer.state === "exited")
+    return {
+      state: "exited",
+      exitCode: answer.code,
+      ...(answer.timedOut && { timedOut: true }),
+      ...net,
+    };
   return known ? { state: "running", ...net } : { state: "unknown" };
 }
 

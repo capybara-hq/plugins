@@ -854,13 +854,15 @@ export function createEgressState(cfg = {}) {
   };
   /**
    * The exit record of a background command, from the device's records volume (mounted read only
-   * at `exitDir`, the sandbox user's own files): `{ code }`, or null when there is none. It is
+   * at `exitDir`, the sandbox user's own files): `{ code, timedOut? }`, or null when there is none. It is
    * readable while the sandbox is stopped.
    */
   const readExit = (tag) => {
     if (cfg.exitDir === undefined) return null;
     try {
-      const code = JSON.parse(readFileSync(join(cfg.exitDir, `${tag}.exit`), "utf8"))?.code;
+      const { code, timedOut } = JSON.parse(readFileSync(join(cfg.exitDir, `${tag}.exit`), "utf8"));
+      if (timedOut !== undefined)
+        return timedOut === true && code === null ? { code, timedOut } : null;
       return code === null || Number.isSafeInteger(code) ? { code } : null;
     } catch {
       return null;

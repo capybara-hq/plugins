@@ -1693,7 +1693,7 @@ export function createDockerSandbox(
         { tag },
         AbortSignal.timeout(EGRESS_APPLY_TIMEOUT_MS),
       );
-      const exit = reply.exit as { code?: unknown } | null | undefined;
+      const exit = reply.exit as { code?: unknown; timedOut?: unknown } | null | undefined;
       return {
         network: networkReport(reply),
         stopped: reply.stopped === true,
@@ -1702,8 +1702,12 @@ export function createDockerSandbox(
         exit:
           exit !== null &&
           exit !== undefined &&
-          (exit.code === null || Number.isSafeInteger(exit.code))
-            ? { code: exit.code as number | null }
+          (exit.code === null || Number.isSafeInteger(exit.code)) &&
+          (exit.timedOut === undefined || (exit.timedOut === true && exit.code === null))
+            ? {
+                code: exit.code as number | null,
+                ...(exit.timedOut && { timedOut: true as const }),
+              }
             : undefined,
       };
     } catch {
@@ -1854,7 +1858,7 @@ export function createDockerSandbox(
         throw new Error("Command history is unavailable.");
       }
       const { known, exit, launched, stopped } = await reportOf(h, tag);
-      if (exit !== undefined) return { state: "exited", exitCode: exit.code } as const;
+      if (exit !== undefined) return execStatus({ state: "exited", ...exit }, known);
       if (known && (State.Running || (!launched && !stopped))) return { state: "running" } as const;
       return known
         ? ({ state: "exited", exitCode: null } as const)

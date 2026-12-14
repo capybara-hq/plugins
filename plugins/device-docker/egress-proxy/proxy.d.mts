@@ -81,7 +81,7 @@ export interface EgressState {
     asks: string[];
     privateAccess: string[];
     startedAt: string | null;
-    exit: { code: number | null } | null;
+    exit: { code: number | null; timedOut?: true } | null;
     launched: boolean;
   };
   admit(

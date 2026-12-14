@@ -653,6 +653,39 @@ with open(sys.argv[1]) as f:
         expect((await sbx.backgroundStatus(h, { tag: fg }, sig())).state).toBe("exited");
       });
 
+      it("records a timeout only when the supervisor ends the command, including across suspension", async () => {
+        const timeout = newExecTag();
+        const cancelled = newExecTag();
+        const exits = new Map([
+          [newExecTag(), 124],
+          [newExecTag(), 137],
+        ]);
+        await sbx.startBackground(
+          h,
+          { ...request("exec sleep 60", {}, timeout), timeoutMs: 250 },
+          sig(),
+        );
+        await sbx.startBackground(h, request("exec sleep 60", {}, cancelled), sig());
+        expect((await sbx.kill(h, { tags: [cancelled] }, sig())).stopped).toEqual([cancelled]);
+        for (const [tag, code] of exits)
+          await sbx.startBackground(h, request(`exit ${code}`, {}, tag), sig());
+        const check = async () => {
+          for (const tag of [timeout, cancelled, ...exits.keys()]) {
+            const status = await poll("terminal status", async () => {
+              const s = await sbx.backgroundStatus(h, { tag }, sig());
+              return s.state === "exited" ? s : undefined;
+            });
+            expect(status.exitCode).toBe(exits.get(tag) ?? null);
+            expect(status.timedOut).toBe(tag === timeout ? true : undefined);
+          }
+        };
+        await check();
+        await sbx.suspend(h, sig());
+        await check();
+        expect(JSON.parse(await docker("inspect", h.id))[0].State.Running).toBe(false);
+        expect(await sbx.resume(h, { rules: rules() }, sig())).toBe("resumed");
+      });
+
       it("kills only the exact UUIDv7 tag", async () => {
         const ab = newExecTag();
         const abcd = ab.slice(0, -1) + (ab.endsWith("0") ? "1" : "0");
