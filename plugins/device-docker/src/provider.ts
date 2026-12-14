@@ -1752,9 +1752,11 @@ export function createDockerSandbox(
         incarnation: h,
       });
     });
-    const { network } = await reportOf(h, req.tag);
+    const { network, stopped, exit } = await reportOf(h, req.tag);
+    // A stopped wrapper uses 137 when its child has no numeric exit. A command
+    // that exited 137 itself has a numeric supervisor record, even on a late stop.
     return {
-      exitCode: r.exitCode,
+      exitCode: stopped && exit?.code === null && r.exitCode === 137 ? null : r.exitCode,
       stdout: decodeOutput(r.stdout, r.truncated),
       stderr: decodeOutput(r.stderr, r.truncated),
       truncated: r.truncated,

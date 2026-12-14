@@ -275,11 +275,12 @@ export function commandHistory(db: () => Db, apiUrl: string) {
       if (!accepted) throw new Error("This command admission expired or was stopped.");
     },
     async finish(id: string, tag: string) {
-      await update(db(), id)
+      const row = await update(db(), id)
         .set({ finished: true })
         .where("tag", "=", tag)
-        .where("disposition", "=", "admitted")
-        .execute();
+        .returning("disposition")
+        .executeTakeFirst();
+      return row?.disposition === "pending" || row?.disposition === "stopped";
     },
     state: (id: string, tag: string) =>
       locked(id, async (tx, b) => {

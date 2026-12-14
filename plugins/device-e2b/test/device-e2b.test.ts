@@ -359,6 +359,31 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       await expect(replacement.real.exec(h, command, sig())).rejects.toThrow(/stopped/);
     });
 
+    it("distinguishes a tagged foreground kill from an ordinary exit 137", async () => {
+      const h = await provision(sbx);
+      const req = {
+        actor: ACTOR,
+        rules: instanceRules(),
+        tag: newExecTag(),
+        command: "printf out; printf err >&2; touch /tmp/fg-ready; exec sleep 60",
+        timeoutMs: 61000,
+        maxOutputBytes: 100,
+      };
+      const running = sbx.real.exec(h, req, sig());
+      await waitFor(() => existsSync(fake.hostPath(h.id, "/tmp/fg-ready")));
+      expect((await sbx.kill(h, { tags: [req.tag] }, sig())).stopped).toEqual([req.tag]);
+      expect(await running).toMatchObject({
+        exitCode: null,
+        timedOut: false,
+        stdout: "out",
+        stderr: "err",
+      });
+      await expect(sbx.real.exec(h, req, sig())).rejects.toThrow(/stopped/);
+      expect(
+        await sbx.real.exec(h, { ...req, tag: newExecTag(), command: "exit 137" }, sig()),
+      ).toMatchObject({ exitCode: 137, timedOut: false });
+    });
+
     it("a paused cancellation survives replica loss and drains before the next work call", async () => {
       const h = await provision(sbx);
       const live = newExecTag();

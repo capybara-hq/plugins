@@ -231,7 +231,7 @@ def supervise(req, ready=None):
             open(path(tag, ".trunc"), "w").close()
         tmp = path(tag, ".exit.tmp")
         with open(tmp, "w") as f:
-            json.dump({"code": code if ready is not None and code is not None and code >= 0 else None,
+            json.dump({"code": code if code is not None and code >= 0 else None,
                        **({"timedOut": True} if timed_out and not stopped() else {}),
                        "retainUntilMs": retain}, f)
             f.flush()

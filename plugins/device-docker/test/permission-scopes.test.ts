@@ -376,6 +376,27 @@ describe.skipIf(!dockerAvailable)(
         await dispose(name);
       });
 
+      it("distinguishes a tagged foreground kill from an ordinary exit 137", async () => {
+        const req = request("printf out; printf err >&2; touch /workspace/fg-ready; exec sleep 60");
+        const running = sbx.exec(h, req, sig());
+        await poll("foreground readiness", async () =>
+          (await sbx.stat(h, { path: "/workspace/fg-ready", rules: rules() }, sig()))
+            ? true
+            : undefined,
+        );
+        expect((await sbx.kill(h, { tags: [req.tag] }, sig())).stopped).toEqual([req.tag]);
+        expect(await running).toMatchObject({
+          exitCode: null,
+          timedOut: false,
+          stdout: "out",
+          stderr: "err",
+        });
+        await expect(sbx.exec(h, req, sig())).rejects.toThrow(/stopped/);
+        expect(
+          await sbx.exec(h, { ...req, tag: newExecTag(), command: "exit 137" }, sig()),
+        ).toMatchObject({ exitCode: 137, timedOut: false });
+      });
+
       it("reuses admission on a Docker 409 before either launch", async () => {
         const provider = makeProvider({
           beforeLaunch: async () => {

@@ -561,6 +561,7 @@ interface RunOpts {
 interface RunResult {
   /** envd delivered an end event or a verified cold reboot ended the process. */
   ended: boolean;
+  killedBySignal?: boolean;
   exitCode: number | null;
   stdout: Buffer;
   stderr: Buffer;
@@ -979,6 +980,7 @@ export function createE2BSandbox(
     let stopping = false;
     let pid: number | undefined;
     let exitCode: number | null | undefined;
+    let killedBySignal = false;
     const collect = (kind: "out" | "err", b64: string) => {
       const data = Buffer.from(b64, "base64");
       const room = o.maxOutputBytes - used;
@@ -1081,7 +1083,10 @@ export function createE2BSandbox(
           } else if ("data" in e) {
             if (e.data.stdout) collect("out", e.data.stdout);
             if (e.data.stderr) collect("err", e.data.stderr);
-          } else if ("end" in e) exitCode = exitCodeOf(e.end);
+          } else if ("end" in e) {
+            exitCode = exitCodeOf(e.end);
+            killedBySignal = !e.end.exited && e.end.status === "signal: killed";
+          }
         },
         conn.signal,
         o.stdin !== undefined,
@@ -1114,7 +1119,7 @@ export function createE2BSandbox(
     if (timedOut || aborted) return { ...result, exitCode: null };
     if (streamError !== undefined) throw streamError;
     if (exitCode === undefined) throw new Error("E2B process stream ended without an exit status");
-    return { ...result, exitCode };
+    return { ...result, exitCode, killedBySignal };
   }
 
   /**
@@ -1681,11 +1686,13 @@ export function createE2BSandbox(
             throw e;
           }),
     });
-    if (r.ended) await history.finish(h.id, req.tag);
+    // Only a recorded cancellation and a signal together identify a tagged kill.
+    // Preserve ordinary numeric exits and unrelated signals.
+    const cancelled = r.ended && (await history.finish(h.id, req.tag));
     const hint = r.exitCode !== 0 && !r.aborted ? privateHint(req.command) : undefined;
     const stderr = decodeOutput(r.stderr, r.truncated);
     return {
-      exitCode: r.exitCode,
+      exitCode: cancelled && r.killedBySignal ? null : r.exitCode,
       stdout: decodeOutput(r.stdout, r.truncated),
       stderr:
         hint === undefined
