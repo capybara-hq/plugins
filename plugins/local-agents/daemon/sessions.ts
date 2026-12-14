@@ -147,9 +147,14 @@ export class SessionStore {
 
   async read(conversationId: string): Promise<SessionMeta | undefined> {
     try {
-      return JSON.parse(
+      const meta = JSON.parse(
         await readFile(join(this.dir(conversationId), "meta.json"), "utf8"),
       ) as SessionMeta;
+      // Protocol 8 persisted a CLI session ID without an owner binding. Only
+      // recovery can close its outstanding work. Never adopt it for a new owner.
+      if (!meta.orgId || !meta.accountId || !meta.deviceId)
+        throw Error("This session has no owner binding. Start a new conversation.");
+      return meta;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
       return undefined;

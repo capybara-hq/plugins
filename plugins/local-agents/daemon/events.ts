@@ -15,6 +15,7 @@ import {
   type ExternalConversationState,
   type ExternalEvent,
   encodeServiceEventFrame,
+  parseExternalEvents,
 } from "@capybara-hq/plugin-sdk";
 import type { DeviceReportBody, DriverEvent } from "./protocol.js";
 
@@ -484,7 +485,21 @@ export class EventEmitter {
           const key = terminal(entry.body);
           if (key) this.terminal.add(key);
           last = Math.max(last, entry.n);
-          if (entry.n > cursor) this.pending.push(entry);
+          if (entry.n <= cursor) continue;
+          if ("events" in entry.body) {
+            // Protocol 8 requests have no tree or turn. Never invent a binding or
+            // replay signing options. Recovery closes open requests under fresh IDs.
+            entry.body.events = entry.body.events.filter((event) => {
+              if (event.type !== "external_request") return true;
+              try {
+                parseExternalEvents([event]);
+                return true;
+              } catch {
+                return false;
+              }
+            });
+          }
+          this.pending.push(entry);
         } catch {
           // a torn last line is lost, never fatal
         }
@@ -616,13 +631,17 @@ export class EventEmitter {
       wait = base;
       const entry = this.pending[0];
       if (entry === undefined) break;
-      await this.opts.beforeWrite?.(entry.body);
-      const written = await new Promise<boolean>((resolve) =>
-        sock.write(frame(++this.seq, entry.body), (err) => resolve(err == null)),
-      );
-      if (!written) {
-        this.drop(sock);
-        continue;
+      // An obsolete request may be the last entry. Consume its number in order
+      // without sending an empty batch or reusing its ID after compaction.
+      if (!("events" in entry.body) || entry.body.events.length > 0) {
+        await this.opts.beforeWrite?.(entry.body);
+        const written = await new Promise<boolean>((resolve) =>
+          sock.write(frame(++this.seq, entry.body), (err) => resolve(err == null)),
+        );
+        if (!written) {
+          this.drop(sock);
+          continue;
+        }
       }
       // the cap may have dropped it (and others) while it was being written: remove by identity
       const at = this.pending.indexOf(entry);

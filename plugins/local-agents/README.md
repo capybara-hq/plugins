@@ -117,6 +117,13 @@ The service's state directory (under the device's directory, named by capybara-d
 - `outbox.jsonl` (plus `.cursor` and `.epoch`): events not yet taken by the device, kept across
   restarts and capped at 10,000.
 
+On upgrade from protocol 8, recovery expires pending requests and reports an interrupted
+turn without starting the CLI. An old session has no owner binding and cannot be resumed.
+Start a new conversation with a fresh admission. The daemon ignores old signatures and
+`start.intent` files. It drops unbound permission requests from the outgoing queue because
+a new tree and turn cannot be inferred safely. Other queued events retain their epoch and
+IDs. The device owns legacy host process records and verifies retirement independently.
+
 Deleting the conversation removes its session directory. If the device is offline, the deletion
 is retried, and it is delivered on the next contact with that device.
 

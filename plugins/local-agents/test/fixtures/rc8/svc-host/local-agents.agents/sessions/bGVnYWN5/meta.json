@@ -1,0 +1,35 @@
+{
+  "conversationId": "legacy",
+  "kind": "claude",
+  "cwd": "/tmp",
+  "signed": true,
+  "delegatedUntil": 4102444800000,
+  "delegation": {
+    "statement": {
+      "v": 1,
+      "orgId": "org",
+      "deviceId": "device",
+      "keysEpoch": "epoch",
+      "origin": "https://example.com",
+      "kind": "delegation",
+      "service": "local-agents.agents",
+      "scope": { "modes": ["yolo"], "initiators": ["agent"], "roots": ["/tmp"] },
+      "subject": "test",
+      "lifetime": "conversation",
+      "conversationId": "legacy",
+      "nonce": "AAAAAAAAAAAAAAAAAAAAAA",
+      "issuedAt": 1767225600000,
+      "expiresAt": 4102444800000
+    },
+    "keyId": "test-key",
+    "signature": { "type": "app", "signature": "AQID" }
+  },
+  "mode": "yolo",
+  "running": true,
+  "handled": ["first", "queued"],
+  "driverSessionId": "legacy-cli",
+  "openRequests": [
+    { "requestId": "delivered", "turn": 1, "unsigned": ["deny"] },
+    { "requestId": "pending", "turn": 1, "unsigned": ["deny"] }
+  ]
+}
