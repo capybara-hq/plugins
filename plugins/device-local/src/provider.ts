@@ -236,7 +236,9 @@ export function createDeviceLocalProvider(
     const cap = await frameCapacity(ctx.dialIn, h.id);
     const batchSize = Math.floor((cap - 1024) / (2 * 67));
     if (batchSize < 1)
-      throw new ToolError("The negotiated frame cannot carry a stop acknowledgement");
+      throw new ToolError(
+        "The negotiated frame cannot carry a stop acknowledgement. Ask the administrator to check the device frame limit.",
+      );
     for (let i = 0; i < requested.length; i += batchSize) {
       const batch = requested.slice(i, i + batchSize);
       await checkAdmission(h);
@@ -253,7 +255,9 @@ export function createDeviceLocalProvider(
       const expected = new Set(batch);
       for (const list of [result.killed, result.stopped]) {
         if (list.some((tag) => !expected.has(tag)) || new Set(list).size !== list.length)
-          throw new ToolError("The machine returned an invalid stop acknowledgement");
+          throw new ToolError(
+            "The machine returned an invalid stop acknowledgement. Check the command status before taking further action.",
+          );
       }
       killed.push(...result.killed);
       stopped.push(...result.stopped);
@@ -421,7 +425,9 @@ export function createDeviceLocalProvider(
     async backgroundTail(h, args, signal) {
       const tail = await send(h, "backgroundTail", args, signal);
       if (tail.nextByte < args.fromByte || tail.nextByte - args.fromByte > args.maxBytes)
-        throw new ToolError("Invalid output cursor from the machine");
+        throw new ToolError(
+          "Invalid output cursor from the machine. Retry the read from the last confirmed offset.",
+        );
       return tail;
     },
     kill,
@@ -433,7 +439,7 @@ export function createDeviceLocalProvider(
       if (!r) return null;
       const data = bytesOf(r.dataB64);
       if (data.length > limit || b64Of(data) !== r.dataB64)
-        throw new ToolError("Invalid file data from the machine");
+        throw new ToolError("Invalid file data from the machine. Retry the file read.");
       return { data, truncated: r.truncated };
     },
     async writeFile(h, { path, bytes, rules }, signal) {
