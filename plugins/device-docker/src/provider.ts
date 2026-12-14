@@ -1260,20 +1260,13 @@ export function createDockerSandbox(
 
     let grace: { cancel(): void } | undefined;
     let killing: Promise<void> | undefined;
-    let stopFailure: Error | undefined;
     const stop = () => {
       if (stopping) return;
       stopping = true;
       const cut = () => {
         grace = after(KILL_GRACE_MS, () => socket.destroy());
       };
-      if (o.kill)
-        killing = o
-          .kill()
-          .catch((cause) => {
-            stopFailure = new Error("Cannot confirm foreground command cancellation.", { cause });
-          })
-          .finally(cut);
+      if (o.kill) killing = o.kill().finally(cut);
       else socket.destroy();
     };
     const timer =
@@ -1284,6 +1277,8 @@ export function createDockerSandbox(
             stop();
           });
     const onAbort = () => {
+      // Stop verification may outlast the command deadline.
+      timer?.cancel();
       aborted = true;
       stop();
     };
@@ -1298,7 +1293,6 @@ export function createDockerSandbox(
     timer?.cancel();
     grace?.cancel();
     o.signal.removeEventListener("abort", onAbort);
-    if (stopFailure) throw stopFailure;
     const result = {
       stdout: Buffer.concat(out),
       stderr: Buffer.concat(err),
@@ -1839,14 +1833,12 @@ export function createDockerSandbox(
   // incomplete verification independently. If the proxy is unreachable,
   // notify this supervisor directly while still owing the durable stop.
   async function abortCommand(h: SandboxHandle, tag: string) {
-    let failure: unknown;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const result = await killTags(h, [tag], AbortSignal.timeout(5000));
         if (result.stopped.includes(tag)) return;
-        failure = new Error("The command stop is unverified.");
-      } catch (e) {
-        failure = e;
+      } catch {
+        log?.warn("Could not deliver or verify the foreground stop.");
       }
       if (attempt === 0) {
         await backgroundOp(h, "cancel", { tag }, AbortSignal.timeout(3000)).catch(() =>
@@ -1854,7 +1846,9 @@ export function createDockerSandbox(
         );
       }
     }
-    throw new Error("Retry cancellation of the foreground command.", { cause: failure });
+    // The kernel reconciles unconfirmed tags through kill(). An aborted
+    // exec must still resolve with the output collected before the stop.
+    log?.warn("Foreground stop remains unverified. Retry cancellation of the exact tag.");
   }
 
   /** Record cancellation first. Never restart siblings if proof is unavailable. */

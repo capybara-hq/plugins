@@ -392,8 +392,9 @@ paused container recovers before registration. A Docker 409 before launch retrie
   check, launch and reaping of all descendants. A frozen supervisor or failed verification leaves a retry
   owed. An abnormal supervisor death leaves an active marker on tmpfs until a cold stop. Only confirmed
   tags appear in `stopped`. A foreground abort retries an unconfirmed stop independently of its caller
-  and sends a fallback cancellation marker directly to the supervisor. If the durable stop still cannot
-  be confirmed, the provider reports an error. A retry can confirm the stop without killing anything else.
+  and sends a fallback cancellation marker directly to the supervisor. A started command returns the
+  captured output on abort, even if verification fails. The kernel still owes cancellation until
+  `kill` confirms the exact tag in `stopped`.
 - **Trust domain.** The commands run as the same uid as the records and the proxy credentials: an agent command can read or forge
   `/var/lib/capybara/bg/*` and the tag in its proxy credentials. That only misattributes its own device's records (a forged tag's
   asks, a wrong exit code); it never widens what a call may reach (the proxy admits a private host only from the list the
