@@ -146,13 +146,11 @@ or the device is recreated**; the timeout is pushed to at least "command timeout
   UTF-8 character boundary. envd sends a keepalive event every 50 seconds, so a command with no output for a long time is not disconnected by an intermediate proxy.
 - **readFile / stat**: small `head -c` / `stat` scripts run in the sandbox as the sandbox user (permissions and symlinks are resolved as the sandbox user). A missing file → null,
   and readFile on a directory also returns null.
-- **list / scan** (projects): a `python3 -I` script (`src/listing.ts`, the same file as the Docker plugin's; it follows the rules of core's local device docker mode) runs in the sandbox as the
-  sandbox user under `timeout -s KILL 30` with `PATH=/usr/local/bin:/usr/bin:/bin`, the normalized path passed as argv. The reachable area is `/workspace` (core spec 2026-11-14 project root §4.2; the kernel scopes a cloud device's projects to it): a path
-  outside it, also through a link, is refused with `ProjectPathRefusedError` and a fixed reason (en / zh) the kernel answers as `device.project_refused`, and the owner
-  browse (`browse`: `stat` / `list` / `scan`, what the kernel adds projects through) refuses such a path the same way before anything runs, so the device page
-  explains the refusal when the project is added; a link whose target leaves it is not a directory. `scan` walks breadth-first, at most 500 directories, two levels below the
-  base, without following links. An abort returns at once; the read-only script ends at its time limit at worst. A template without python3 or timeout gets a clear error (the
-  published template has both), and so does a listing that hits the 30 s limit.
+- **Project discovery.** Use `list` and `scan` only within `/workspace`. Paths outside it, including through links, raise `ProjectPathRefusedError` (`device.project_refused`).
+  Ordinary `stat` validates the sandbox path shape without that project restriction.
+  The sandbox user runs `src/listing.ts`'s Python script with `python3 -I`, a normalized path argument, `PATH=/usr/local/bin:/usr/bin:/bin` and a 30-second timeout.
+  `scan` walks breadth-first through at most 500 directories and two levels below the base without following links.
+  Abort returns immediately. The script requires Python 3 and `timeout`.
 - **writeFile**: envd's upload endpoint opens the target as root and follows symlinks, so writing to the target directly could bypass permissions with something like `/workspace/l -> /etc`.
   So the plugin only transfers the bytes to a root-only staging directory `/opt/capybara/upload/<uuid>` (`/opt/capybara` owned by root, 0700), then runs as root
   `runuser -u sandbox -- sh -c 'mkdir -p …; cat > target' < staging file`: root only opens the staging file, while creating the directory and writing the target are both resolved as the

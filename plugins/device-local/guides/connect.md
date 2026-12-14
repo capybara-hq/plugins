@@ -67,6 +67,17 @@ program, which deletes only its credential file. The device's workspace
 (`~/.capybara/workspace/<device id>`) and its internal directory (`~/.capybara/devices/<device id>`)
 stay on your computer; delete them yourself when you no longer need them.
 
+## If an upgrade is waiting for old work to stop
+
+The program normally checks and stops old work automatically. If the upgrade is still
+waiting, restart the original computer and reconnect with the original enrollment so the
+platform can verify the reboot. Restarting the connection program alone is insufficient.
+
+If verification is impossible, only the owner can confirm **Retire old work on this device**
+on the device page. Capybara can't confirm the old computer stopped. Only continue if it is
+wiped, turned off or no longer yours. Old commands are never re-run. Retirement records
+that uncertainty. Enroll the device afresh afterward.
+
 ## Devices from before this provider
 
 Devices created before this provider stay bound to the old built-in `@local` provider and are

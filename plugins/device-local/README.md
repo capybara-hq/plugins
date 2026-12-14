@@ -55,6 +55,17 @@ The member guide `guides/connect.md` (place `device-connection`): `npm install -
 (this also starts the service). Alternatively run `capybara-device start -c <device id>` in the foreground. Dial-in limits are the kernel's
 `CAPYBARA_DEVICES__DIAL_IN__*` settings.
 
+## If an upgrade is waiting for old work to stop
+
+The program normally checks and stops old work automatically. If the upgrade is still
+waiting, restart the original computer and reconnect with the original enrollment so the
+platform can verify the reboot. Restarting the connection program alone is insufficient.
+
+If verification is impossible, only the owner can confirm **Retire old work on this device**
+on the device page. Capybara can't confirm the old computer stopped. Only continue if it is
+wiped, turned off or no longer yours. Old commands are never re-run. Retirement records
+that uncertainty. Enroll the device afresh afterward.
+
 ## Devices from before this plugin
 
 Devices made before this plugin stay bound to the kernel's old `@local` provider and read as
