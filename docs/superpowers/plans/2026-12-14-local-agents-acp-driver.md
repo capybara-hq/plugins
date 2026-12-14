@@ -43,6 +43,8 @@ table (T1).
 3. Legacy Kimi is never executed (P6).
 4. Descriptors map exactly the SDK table; the daemon refuses kinds or modes the SDK lacks (P3).
 5. Replay isolation and no new session after a failed resume (P2).
+6. Every launch states the admitted mode explicitly (argv flag or session setting, never a tool
+   default), and agent-initiated launches fail closed above `testedUpTo` (P2, P3).
 
 ## Tasks and waves
 
@@ -116,7 +118,12 @@ given options, load replay, resume, errors, delayed cancel, self mode changes).
   - `stopReason` mapping; `-32000` → not-logged-in error with the descriptor's steps; a failed
     prompt is never resent; unknown agent requests get `-32601`;
   - launch goes through `spawnAgent(..., record)` (gate), `claimLaunch` once; a second launch on
-    the same driver throws "A fresh tree admission is required."
+    the same driver throws "A fresh tree admission is required.";
+  - explicit mode: for a descriptor with `sessionMode`, the mode is set after `session/new`,
+    `resume` and `load` even when the fake reports it as current already;
+  - untested version: with the installed version above `testedUpTo`, an agent-role launch,
+    relaunch and resume are refused before spawn with the spec's message; a person launch
+    proceeds; replacing the binary (new mtime) re-reads the version before the next launch
 - [ ] Implement by moving the protocol parts of `agy.ts` (peer setup, update handling, request
   mapping) into `AcpDriver` and generalizing them per the spec's Part 2. Remove `stripEnv`
   variables from the agent environment at spawn. stderr tail at most 1 KiB, last line only.
@@ -134,6 +141,9 @@ Files: create `daemon/agents/agy.ts`; modify `daemon/drivers/registry.ts`, `daem
   --status` mapping (0 → true, 1 → false, other → null), `yolo` adds
   `--dangerously-skip-permissions`, minimum 1.5.30, `agy usage --json` parsing (fixture output
   from the real-machine run in P8; until then the parser returns `unsupported` on unknown shapes).
+  A table-driven `launch-modes.test.ts` asserts, for every ACP kind and every SDK mode, the exact
+  argv and the session settings of a launch against the fake agent, and that every descriptor mode
+  has an explicit mode flag, a `sessionMode`, or both (no mode relies on a tool default).
 - [ ] Implement the agy descriptor (spec Part 3) and switch the registry to `AcpDriver` for ACP
   kinds. Delete `agy.ts` and its old `-p /usage` parser.
 
@@ -152,7 +162,8 @@ Files: create `daemon/agents/copilot.ts`, `test/daemon/drivers/copilot.test.ts`.
 
 Files: create `daemon/agents/qwen.ts`, `test/daemon/drivers/qwen.test.ts`.
 
-- [ ] Tests first: every mode launches with `--approval-mode <mode>`; never `--experimental-acp`;
+- [ ] Tests first: every mode launches with `--approval-mode <mode>`, `default` included; never
+  `--experimental-acp`;
   options `proceed_always`, `proceed_always_project`, `proceed_always_user` and
   `proceed_once_and_switch_to_default` dropped; `proceed_once` → allow, `cancel` → deny;
   `authRequired` → not logged in; floor 0.6.1; login `null`.
@@ -185,7 +196,10 @@ Files: `src/target.ts`, `src/page.ts`, `src/client/copy.ts`, `src/client/page.ts
   copy and `launch` from `localAgentModePolicy`; outdated, legacy, identity-mismatch and unknown-
   login states produce the spec's behaviors (not offered / unavailable with steps / startable with
   the unknown note); person-only and Copilot policy notes appear in capability text; nothing calls
-  the policy with the agent role for a kind without `agentDefault`.
+  the policy with the agent role for a kind without `agentDefault`; every place the plugin shows a
+  mode id (mode options, page, capability cards, activity and request text the driver writes)
+  shows its tier label next to it (Kimi `yolo` → Auto / 自动, agy `yolo` → Full access /
+  完全访问); "newer than tested: agents blocked" appears for such versions.
 - [ ] Implement. zh and en copy for every new string (zh uses 智能体, never the Latin word agent).
   Layout stays as is; the interaction design pass may move things later.
 
@@ -194,6 +208,10 @@ Files: `src/target.ts`, `src/page.ts`, `src/client/copy.ts`, `src/client/page.ts
 - [ ] On the maintainer's Mac (setup steps in the spec), run the spec's Real-machine checklist for
   agy, Copilot, Qwen and Kimi with a dev daemon in a scratch directory and a separate HOME where
   the tool allows it. Record versions, option ids, kinds, names, mode prompts and error texts.
+- [ ] Verify the tier of every non-`full` mode one by one, Claude Code and Codex included (Codex
+  `default` = workspace-write with on-request approvals may be `auto`, not `edits`). This evidence
+  gates core T1; a different tier goes back to T1 as a table edit. This step needs only the
+  installed CLIs and a terminal, not P1–P7: run it first, before core T1 merges.
 - [ ] Set each descriptor's `minVersion` and `testedUpTo`; mark verified session-scoped options;
   fill the error patterns; replace placeholder fixtures with recorded shapes (no credentials).
   Any tier that differs from the SDK table stops here and goes back to core T1 as a table change.
