@@ -10,8 +10,9 @@ import {
 } from "@capybara-hq/testing";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { encodeActionValue } from "../src/actions.js";
-import { createSlackChannel, PROFILE_CACHE_TTL_SECONDS, SlackConnection } from "../src/channel.js";
-import { verifySlackSignature } from "../src/webhook.js";
+import { PROFILE_CACHE_TTL_SECONDS, SlackConnection } from "../src/channel.js";
+import { createSlackChannel } from "./broker.js";
+import { verifySlackSignature } from "./signature.js";
 
 const SIGNING_SECRET = "8f742231b10e8888abcd99yyyzzz85a5";
 const log = { info() {}, warn() {}, error() {} };

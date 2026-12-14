@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   cardRecorded,
@@ -114,6 +115,13 @@ const blocksText = (m: FakeSlackMessage) => JSON.stringify(slack.finalBlocks(m) 
 describe("M4 第二段验收：Slack（双副本）", () => {
   it("covers Slack binding, streaming, web approval, failover, sign-in and directory sync", async () => {
     h = await createDualReplicaHarness({
+      channelFixture: {
+        plugin: "slack",
+        entry: SLACK,
+        version: JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"))
+          .version,
+        origin: new URL(slack.apiUrl).origin,
+      },
       resolveFrom: PLUGIN_DIR,
       extensions: [MODEL_FAKE, FAKE_IM, SLACK],
       pgUrl: pgc.url,

@@ -19,7 +19,7 @@ export const SlackDirectory = z.object({
   teamId: ui(
     z
       .string()
-      .regex(/^T[A-Z0-9]+$/, "must be a Slack workspace team id such as T0123ABCD")
+      .refine((v) => /^T[A-Z0-9]+$/.test(v), "must be a Slack workspace team id such as T0123ABCD")
       .optional(),
     {
       label: { zh: "工作区 ID", en: "Workspace ID" },
@@ -35,14 +35,17 @@ export const SlackDirectory = z.object({
       en: "Identifies the Slack workspace whose members are synced into the organization.",
     },
   }),
-  botToken: ui(secret(z.string().regex(/^xoxb-/, "must be a bot token starting with xoxb-")), {
-    label: { zh: "机器人令牌", en: "Bot token" },
-    help: {
-      zh: "选填，仅用于成员同步；聊天用的令牌在新建渠道连接时填。",
-      en: "Optional, only for member sync. The tokens for chat go into the channel connection you create under Channels.",
+  botToken: ui(
+    secret(z.string().refine((v) => /^xoxb-/.test(v), "must be a bot token starting with xoxb-")),
+    {
+      label: { zh: "机器人令牌", en: "Bot token" },
+      help: {
+        zh: "选填，仅用于成员同步；聊天用的令牌在新建渠道连接时填。",
+        en: "Optional, only for member sync. The tokens for chat go into the channel connection you create under Channels.",
+      },
+      placeholder: "xoxb-…",
     },
-    placeholder: "xoxb-…",
-  })
+  )
     .optional()
     .meta({
       purpose: {

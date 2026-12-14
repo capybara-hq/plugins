@@ -1,10 +1,8 @@
 import { ChannelSendError, type ChannelSendFailure } from "@capybara-hq/plugin-sdk";
 
 /**
- * `@slack/web-api` 的错误 → {@link ChannelSendError}。按 `code` 鸭子类型判断（不用 instanceof）。
- * WebClient 建成「不重试、限流直接拒绝」（`retryConfig.retries = 0`、`rejectRateLimitedCalls`），重试由内核做。
- * 平台错误码见 https://docs.slack.dev/reference/methods/chat.postMessage 与
- * https://docs.slack.dev/reference/methods/chat.update （2026-10-20 查阅）。消息里只有错误码，不带凭据。
+ * Map brokered Web API errors to ChannelSendError. Only the Slack error code
+ * reaches the message. The kernel owns retries, including rate limits.
  */
 
 const RETRYABLE: Record<string, true> = {

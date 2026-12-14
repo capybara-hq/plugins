@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   createDb,
@@ -80,6 +81,13 @@ const cookieHeader = (jar: Jar) => [...jar].map(([k, v]) => `${k}=${v}`).join(";
 describe("Slack 登录与通讯录接内核（双副本）", () => {
   it("Sign in with Slack → 通讯录同步加入同一账号 → 私聊机器人被识别为该账号", async () => {
     h = await createDualReplicaHarness({
+      channelFixture: {
+        plugin: "slack",
+        entry: SLACK,
+        version: JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"))
+          .version,
+        origin: new URL(slack.apiUrl).origin,
+      },
       resolveFrom: PLUGIN_DIR,
       extensions: [MODEL_FAKE, SLACK],
       pgUrl: pgc.url,

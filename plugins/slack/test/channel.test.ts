@@ -10,8 +10,9 @@ import {
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { z } from "zod";
 import { decodeActionValue } from "../src/actions.js";
-import { createSlackChannel } from "../src/channel.js";
+import { createSlackChannel as provider } from "../src/channel.js";
 import plugin from "../src/index.js";
+import { createSlackChannel } from "./broker.js";
 
 let slack: FakeSlackServer;
 const log = { info() {}, warn() {}, error() {} };
@@ -83,7 +84,9 @@ describe("plugin manifest", () => {
     expect(plugin.provides).toEqual(["channel@1", "identity-source@1", "directory@1"]);
     expect(plugin.permissions).toMatchObject({
       kv: true,
-      fullAccess: { rawEgress: { purpose: { zh: expect.any(String), en: expect.any(String) } } },
+      channelCredentials: expect.arrayContaining([
+        expect.objectContaining({ scheme: "slack-socket" }),
+      ]),
       network: ["slack.com", "wss-primary.slack.com", "files.slack.com"],
       setupChecks: ["bot-token", "bot-scopes", "app-token"],
     });
@@ -304,7 +307,8 @@ describe("send / update", () => {
     });
     const f = slack.messages.at(-1);
     expect(f?.blocks ?? []).toEqual([]);
-    expect(f?.text).toBe("Results\n\n• *a* — `1`");
+    // FormData serializes line breaks as CRLF on the wire.
+    expect(f?.text).toBe("Results\r\n\r\n• *a* — `1`");
     expect(messageId).toBe(`D1:${f?.ts}`);
 
     // An edit Slack rejects for its blocks is retried as text too.
@@ -317,7 +321,7 @@ describe("send / update", () => {
       signal: signal(),
       locale: "en",
     });
-    expect(slack.finalText(f as never)).toBe("Results\n\n• *a* — `1`\n• *b* — 2");
+    expect(slack.finalText(f as never)).toBe("Results\r\n\r\n• *a* — `1`\r\n• *b* — 2");
   });
 });
 
@@ -796,4 +800,12 @@ describe("connect (Socket Mode)", () => {
     expect((err as Error).message).toMatch(/invalid_auth/);
     expect((err as Error).message).not.toContain("xapp-wrong");
   });
+});
+
+it("refuses raw connection credentials when the host broker is absent", async () => {
+  const before = slack.calls.length;
+  await expect(provider({ log }).verify({ config: config(), signal: signal() })).rejects.toThrow(
+    "brokered bot token",
+  );
+  expect(slack.calls).toHaveLength(before);
 });

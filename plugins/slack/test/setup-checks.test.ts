@@ -8,12 +8,8 @@ import {
 } from "@capybara-hq/plugin-sdk";
 import { type FakeSlackServer, startFakeSlack } from "@capybara-hq/testing";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import plugin, {
-  appTokenCheck,
-  botScopesCheck,
-  botTokenCheck,
-  REQUIRED_BOT_SCOPES,
-} from "../src/index.js";
+import plugin, { REQUIRED_BOT_SCOPES } from "../src/index.js";
+import { appTokenCheck, botScopesCheck, botTokenCheck } from "./broker.js";
 
 /**
  * The setup checks of the slack-app guide (spec 2026-11-09-setup-guides-v2-design.md §10) against
@@ -120,7 +116,7 @@ describe("bot-token", () => {
   it("ok: Slack accepted the token, naming the workspace", async () => {
     const r = await run(botTokenCheck(opts()), args(tokens()));
     expect(r.status).toBe("ok");
-    expect(r.reason?.en).toBe("Slack accepted the bot token for workspace Fake Team (T1).");
+    expect(r.reason?.en).toBe("Slack accepted the bot token for workspace T1.");
     expect(slack.calls.at(-1)).toMatchObject({ method: "auth.test", token: slack.botToken });
   });
 
@@ -184,19 +180,19 @@ describe("bot-token", () => {
     expect(r.reason?.en).toContain("org-wide");
   });
 
-  it("a workspace name with control or bidi characters is cleaned", async () => {
+  it("a workspace name with control or bidi characters stays in the host", async () => {
     slack.failNext("auth.test", {
       body: { ok: true, team: "Ac‮me\n", team_id: "T1", user_id: "UBOT", bot_id: "B1" },
     });
     const r = await run(botTokenCheck(opts()), args(tokens()));
-    expect(r.reason?.en).toBe("Slack accepted the bot token for workspace Acme (T1).");
+    expect(r.reason?.en).toBe("Slack accepted the bot token for workspace T1.");
   });
 
   it("an unknown error code is unknown and a malformed one is not echoed", async () => {
     slack.failNext("auth.test", { error: "xoxb-secret-value <b>" });
     const r = await run(botTokenCheck(opts()), args(tokens()));
     expect(r.status).toBe("unknown");
-    expect(r.reason?.en).toContain("unknown_error");
+    expect(r.reason?.en).toContain("unavailable");
   });
 
   it("no bot token is failing; a connector target is unknown", async () => {
