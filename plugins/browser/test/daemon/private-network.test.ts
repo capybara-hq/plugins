@@ -104,12 +104,13 @@ it("keeps both live conversations, the shared profile, their viewers and replace
   const nav = (url: string) => ({ op: "navigate", url });
   const login = nav("http://public.test/");
   const target = nav("http://10.77.0.2:8080/");
-  const viewer = (c: string) => openViewer(path, { maxWidth: 640, maxHeight: 900 }, conv(c, "a"));
+  const viewer = (c: string, browserScopeId: string | null) =>
+    openViewer(path, { maxWidth: 640, maxHeight: 900 }, { ...conv(c, "a"), browserScopeId });
   try {
     const initial = control(1, bindings);
     await expect(sync({ ...initial, service: "wrong.browser" })).rejects.toThrow();
     await expect(call(undefined, initial)).resolves.toMatchObject({ ok: false });
-    const sharedViewer = await viewer("a");
+    const sharedViewer = await viewer("a", null);
     await sharedViewer.next((m) => m.t === "state");
     await expect(sync(initial)).resolves.toEqual({ service, epoch, revision: 1 });
     await sharedViewer.closed;
@@ -145,17 +146,17 @@ it("keeps both live conversations, the shared profile, their viewers and replace
       ok: true,
     });
     await expect(call(a, { op: "click_at", x: 25, y: 80 })).resolves.toMatchObject({ ok: true });
-    const override = await viewer("b");
+    const override = await viewer("b", b.scopeId);
     override.send({ t: "takeover", scopeId: a.scopeId } as never);
     await override.closed;
-    const v = await viewer("a");
+    const v = await viewer("a", a.scopeId);
     await v.next((m) => m.t === "state" && m.shown === tabId);
     v.send({ t: "takeover" });
     await v.next((m) => m.t === "state" && m.control === "user");
     await expect(call(a, login)).resolves.toMatchObject({ error: "taken_over" });
     v.send({ t: "handback" });
     await v.after((m) => m.t === "state" && m.control === "agent");
-    const vb = await viewer("b");
+    const vb = await viewer("b", b.scopeId);
     await vb.next((m) => m.t === "state");
     vb.send({ t: "show", tabId });
     vb.send({ t: "tab", action: "adopt", tabId });
@@ -198,6 +199,91 @@ it("keeps both live conversations, the shared profile, their viewers and replace
     shared.close();
   }
 }, 60000);
+
+it("fences the first viewer frame and returns only an explicitly withdrawn scope to shared use", async () => {
+  const A = await proxy("A", "10.77.0.2:8080");
+  const B = await proxy("B", "10.77.0.3:8080");
+  const shared = await proxy("shared");
+  const clock = new ShiftClock();
+  const d = await startTestDaemon({
+    clock,
+    env: { ...TEST_ENV, HTTPS_PROXY: shared.config.server },
+  });
+  const path = d.socketPath;
+  const viewer = (browserScopeId: string | null | undefined) =>
+    openViewer(path, { maxWidth: 640, maxHeight: 900 }, { ...conv("a"), browserScopeId });
+  const refused = async (scope: string | null | undefined) => {
+    const v = await viewer(scope);
+    try {
+      await Promise.race([v.closed, v.next(() => true)]);
+      expect(v.messages).toEqual([]);
+    } finally {
+      await v.close();
+    }
+  };
+  const nav = { op: "navigate", url: "http://public.test/" };
+  const routed = (route: ServiceNetworkRoute) =>
+    rawRequest(path, { ...conv(route.conversationId), ...nav }, { kind: "request", route });
+  const publicA = () => rawRequest(path, { ...conv("a"), ...nav });
+  const Bscope = { ...b, proxy: B.config, idleExpiresAt: clock.now() + idleMs };
+  const publish = (revision: number, scopes: ServiceNetworkBinding[]) =>
+    exchange(path, { ...control(revision, scopes), expiresAt: clock.now() + 55000 });
+  try {
+    await refused(undefined);
+    await refused(a.scopeId);
+    await publish(1, [{ ...a, proxy: A.config, idleExpiresAt: clock.now() + idleMs }, Bscope]);
+    await refused(null);
+    await refused(undefined);
+    await refused(b.scopeId);
+    await expect(
+      rawRequest(
+        path,
+        { ...conv("a"), ...nav, browserScopeId: a.scopeId },
+        { kind: "request", route: a },
+      ),
+    ).resolves.toMatchObject({ ok: false });
+    const forged = await viewer(a.scopeId);
+    forged.send({ t: "takeover", browserScopeId: b.scopeId } as never);
+    await forged.closed;
+    const active = await viewer(a.scopeId);
+    await active.next((m) => m.t === "state");
+    const replacement = {
+      ...a,
+      scopeId: randomUUID(),
+      proxy: { ...A.config, password: randomUUID() },
+      idleExpiresAt: clock.now() + 40000,
+    };
+    await publish(2, [replacement, Bscope]);
+    await active.closed;
+    await refused(a.scopeId);
+    const before = await routed(b);
+    if (!before.ok || !before.page) throw new Error("missing B page");
+    clock.advance(41000);
+    await expect(publicA()).resolves.toMatchObject({ ok: false });
+    await refused(null);
+    await publish(3, [Bscope]);
+    await expect(publicA()).resolves.toMatchObject({ page: { title: "shared:guest" } });
+    await expect(
+      routed({ conversationId: "a", scopeId: replacement.scopeId }),
+    ).resolves.toMatchObject({ ok: false });
+    await refused(replacement.scopeId);
+    const fresh = await viewer(null);
+    await fresh.next((m) => m.t === "state" && m.tabs.length === 1);
+    await fresh.close();
+    await expect(routed(b)).resolves.toMatchObject({
+      page: { tabId: before.page.tabId, title: "B:guest" },
+    });
+    await expect(
+      publish(4, [{ ...replacement, idleExpiresAt: clock.now() + idleMs }, Bscope]),
+    ).rejects.toThrow();
+  } finally {
+    await d.stop();
+    removeDir(d.stateDir);
+    A.close();
+    B.close();
+    shared.close();
+  }
+}, 90000);
 
 it("fences expiry, delayed teardown, enrollment changes and replay without reopening a lost scope", async () => {
   let now = Date.now();
@@ -361,7 +447,11 @@ it("expires each binding before accepting a late touch, even if the timer has no
   await expect(publish(4, { ...late, scopeId: randomUUID() })).rejects.toThrow();
   const fresh = { ...late, proxy: { ...proxy, password: randomUUID() } };
   await expect(publish(5, fresh)).rejects.toThrow();
-  await publish(6, { ...fresh, scopeId: randomUUID() });
+  await manager.apply({ ...control(6, [other]), kind: "network" });
+  expect(manager.get("a")).toBeUndefined();
+  expect(manager.get("b")).toBe(kept);
+  await expect(publish(7, late)).rejects.toThrow();
+  await publish(8, { ...fresh, scopeId: randomUUID() });
   expect(manager.get("a")).not.toBe(original);
   expect(manager.get("b")).toBe(kept);
   await manager.close();
@@ -470,7 +560,11 @@ it("restricts loopback per tab, keeps popups private, cancels downloads and expi
       },
       { timeout: 5000 },
     );
-    const viewer = await openViewer(d.socketPath, { maxWidth: 640, maxHeight: 900 }, conv("a"));
+    const viewer = await openViewer(
+      d.socketPath,
+      { maxWidth: 640, maxHeight: 900 },
+      { ...conv("a"), browserScopeId: a.scopeId },
+    );
     await viewer.next((m) => m.t === "state" && m.tabs.length === 2);
     const visible = JSON.stringify([replies, viewer.messages.filter((m) => m.t !== "frame")]);
     for (const secret of [
@@ -563,7 +657,11 @@ it("keeps shared child tabs together but retires an idle private login even with
     await expect(rawRequest(d.socketPath, { ...conv("a"), ...login })).resolves.toMatchObject({
       ok: false,
     });
-    const stale = await openViewer(d.socketPath, { maxWidth: 640, maxHeight: 900 }, conv("a"));
+    const stale = await openViewer(
+      d.socketPath,
+      { maxWidth: 640, maxHeight: 900 },
+      { ...conv("a"), browserScopeId: a.scopeId },
+    );
     await stale.closed;
     expect(stale.messages).toEqual([]);
     idleExpiresAt = clock.now() + idleMs;

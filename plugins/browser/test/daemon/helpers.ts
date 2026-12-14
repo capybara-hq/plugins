@@ -7,6 +7,7 @@ import {
   DEVICE_SERVICE_MACH_CHROMIUM,
   DEVICE_SERVICE_MACH_ENV,
   encodeServiceMessage,
+  encodeViewerContext,
   ServiceMessageDecoder,
 } from "@capybara-hq/plugin-sdk";
 import { type Daemon, type DaemonOptions, startDaemon } from "../../daemon/main.js";
@@ -191,7 +192,7 @@ export interface TestViewer {
 export function openViewer(
   socketPath: string,
   hello: { maxWidth: number; maxHeight: number },
-  of: RequestConversation | null = CONV,
+  of: (RequestConversation & { browserScopeId?: string | null | undefined }) | null = CONV,
 ): Promise<TestViewer> {
   return new Promise((resolve, reject) => {
     const sock = connect(socketPath);
@@ -232,7 +233,19 @@ export function openViewer(
     }
     sock.on("connect", () => {
       send(sock, { kind: "stream" });
-      if (of !== null) send(sock, { kind: "viewer", ...of });
+      if (of !== null) {
+        const browserScopeId = Object.hasOwn(of, "browserScopeId") ? of.browserScopeId : null;
+        sock.write(
+          encodeServiceMessage(
+            encodeViewerContext({
+              kind: "viewer",
+              conversationId: of.conversationId,
+              rootConversationId: of.rootConversationId,
+              ...(browserScopeId === undefined ? {} : { browserScopeId }),
+            }),
+          ),
+        );
+      }
       send(sock, { t: "hello", ...hello });
       resolve(viewer);
     });

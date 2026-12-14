@@ -175,12 +175,14 @@ export class PrivateContexts<T extends Context> {
     this.blocked.clear();
     if (this.timer !== undefined) this.clock.cancel(this.timer);
     this.idle = limits;
-    for (const id of limits.keys()) this.needsReplacement.delete(id);
     this.lease = { expiresAt, deadline };
     this.watermark.digest = hash;
     this.lost = false;
     this.expire();
     if (this.lost || !this.watermark.digest) invalid();
+    // A confirmed full snapshot explicitly returns omitted conversations to
+    // shared use. Their retired IDs and proxy credentials stay fenced.
+    this.needsReplacement.clear();
   }
 
   async forget(matches: (scope: T) => boolean) {

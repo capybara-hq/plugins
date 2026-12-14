@@ -862,6 +862,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     const scope = scopes.get(body.conversationId);
     if (
       overrides(raw) ||
+      Object.hasOwn(raw, "browserScopeId") ||
       route?.scopeId !== scope?.binding.scopeId ||
       (route && route.conversationId !== body.conversationId)
     )
@@ -963,6 +964,19 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     let opened = false;
     let viewerChain: Promise<void> = Promise.resolve();
 
+    // Pin the admitted object as well as its scope ID. A fresh publication
+    // can replace the proxy while Chromium is starting or a frame is queued.
+    const viewerCurrent = () => {
+      if (sock.destroyed || !context) return false;
+      try {
+        if ((scopes.get(context.conversationId) ?? shared) === target) return true;
+      } catch {
+        // An expired or partially installed scope cannot serve this stream.
+      }
+      sock.destroy();
+      return false;
+    };
+
     const end = () => {
       sockets.delete(sock);
       streams.delete(sock);
@@ -1021,6 +1035,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
         // a deleted conversation's viewer (the kernel closes it too) is never served
         if (
           ctx === null ||
+          !Object.hasOwn(ctx, "browserScopeId") ||
           overrides(parse(raw) as object) ||
           deletedTree(ctx.conversationId) !== undefined ||
           deletedTree(ctx.rootConversationId) !== undefined
@@ -1030,6 +1045,10 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
         }
         try {
           const scope = scopes.get(ctx.conversationId);
+          if (ctx.browserScopeId !== (scope?.binding.scopeId ?? null)) {
+            sock.destroy();
+            return;
+          }
           if (scope) scope.deletionRoot = ctx.rootConversationId;
           target = scope ?? shared;
         } catch {
@@ -1051,7 +1070,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
         if (target !== shared) target.state.viewerOpened();
         viewerChain = target.browser().then(
           (session) => {
-            if (sock.destroyed) return;
+            if (!viewerCurrent()) return;
             viewer = new ViewerSession({
               browser: session,
               state: target.state,
@@ -1061,6 +1080,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
               frameMaxBytes: frameCap,
               transport: {
                 send: (m) => {
+                  if (!viewerCurrent()) return true;
                   // a message above the service limit is dropped, never thrown
                   let dropped = false;
                   const ok = write(sock, m, () => {
@@ -1069,7 +1089,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
                   return ok || dropped || sock.destroyed;
                 },
                 sendFrame: (frame) => {
-                  if (sock.destroyed) return true;
+                  if (!viewerCurrent()) return true;
                   // the frame cap keeps it far below the service message limit
                   return sock.write(encodeServiceMessage(frame));
                 },
@@ -1127,19 +1147,14 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       }
       const msg = parse(raw) as ViewerIn | undefined;
       if (!msg || typeof msg !== "object" || typeof msg.t !== "string") return;
-      if (overrides(msg)) {
+      if (overrides(msg) || Object.hasOwn(msg, "browserScopeId")) {
         sock.destroy();
         return;
       }
       // the browser this stream opened with; a failed launch leaves no viewer (input is dropped)
       viewerChain = viewerChain
         .then(() => {
-          if (
-            !sock.destroyed &&
-            context &&
-            (scopes.get(context.conversationId) ?? shared) === target
-          )
-            return viewer?.handle(msg);
+          if (viewerCurrent()) return viewer?.handle(msg);
         })
         .catch(() => undefined);
     };

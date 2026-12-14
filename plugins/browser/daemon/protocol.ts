@@ -11,7 +11,8 @@
 //   conversation acts only on its own tabs and has its own active tab.
 // - A stream connection (`{"kind":"stream"}`) is one viewer. Its first stream message is the
 //   kernel's viewer context (`parseViewerContext` of @capybara-hq/plugin-sdk: the ticket's
-//   conversation and its root); a stream whose first message is not is closed, and a later
+//   conversation, its root and an explicit shared null or exact private browserScopeId).
+//   Missing or mismatched scope closes the stream before any reply. A later
 //   message of that shape (the panel's) is never read as context. The viewer sees its tree: the
 //   tabs its conversation and the tree's other conversations own. The viewer's next message is
 //   `hello`; the daemon answers at once with a full `state` message and a first frame, then
