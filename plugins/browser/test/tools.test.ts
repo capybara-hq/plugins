@@ -110,7 +110,7 @@ function fake(
         reported.push({ hosts, url: opts?.url });
         reportedServices.push(opts?.service);
       },
-      requestSiteAccess(_call, ask) {
+      async requestSiteAccess(_call, ask) {
         siteAsks.push(ask);
       },
       async siteGrants(scope) {
@@ -235,6 +235,26 @@ describe("browser tools", () => {
       { op: "pdf", name: "report", landscape: true },
     ]);
     expect(f.sent.map((r) => r.conversationId)).toEqual(["conv", "conv", "conv"]);
+  });
+
+  it("propagates a rejected site access request before claiming approval is pending", async () => {
+    const f = fake(() => ({
+      ok: false,
+      error: "site_access",
+      message: "Approval needed.",
+      blockedHosts: [],
+      siteAccess: {
+        action: "evaluate",
+        origin: "https://fixture.example",
+        detail: "document.title",
+      },
+    }));
+    const failure = new Error("Site approval could not be recorded");
+    f.deps.deviceAccess.requestSiteAccess = async () => {
+      throw failure;
+    };
+    await expect(f.run("browser_evaluate", { expression: "document.title" })).rejects.toBe(failure);
+    expect(f.sent).toHaveLength(1);
   });
 
   it("reports one validated browser site crossing and presents the pending action", async () => {
@@ -517,6 +537,24 @@ describe("browser tools", () => {
         url: PAGE.url,
       },
     ]);
+  });
+
+  it("reports the exact private host and port after failed navigation without escalating", async () => {
+    const target = { host: "10.42.0.7", port: 8080, layer: "address" } as const;
+    const f = fake(() => ({
+      ok: false,
+      error: "blocked",
+      message: "Private host blocked",
+      blockedHosts: [target],
+    }));
+    await expect(f.run("browser_navigate", { url: "http://10.42.0.7:8080/path" })).rejects.toThrow(
+      "Private host blocked",
+    );
+    expect(f.reported).toEqual([{ hosts: [target], url: undefined }]);
+    expect(f.reportedServices).toEqual(["browser"]);
+    expect(f.siteAsks).toEqual([]);
+    expect(f.sent).toHaveLength(1);
+    expect(f.sent[0]).not.toHaveProperty("outsideSandbox");
   });
 
   it("reports a loopback refusal with port and class to the kernel", async () => {

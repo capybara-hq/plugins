@@ -81,7 +81,7 @@ function fake(answer: (req: ToolRequest) => ToolReply | Error) {
         return new TextEncoder().encode(JSON.stringify(a));
       },
       reportBlockedHosts() {},
-      requestSiteAccess() {},
+      async requestSiteAccess() {},
       async siteGrants() {
         return [];
       },

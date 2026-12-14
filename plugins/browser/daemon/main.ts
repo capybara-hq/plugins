@@ -7,8 +7,8 @@ import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import {
   encodeServiceMessage,
+  LOOPBACK_MAX_PORTS_PER_SERVICE,
   parseConversationDeleted,
-  parseLoopbackPorts,
   parseViewerContext,
   ServiceMessageDecoder,
 } from "@capybara-hq/plugin-sdk";
@@ -727,7 +727,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     if (deletedIn() !== undefined) return fail(CONVERSATION_DELETED_MESSAGE);
     if (req.loopbackPorts !== undefined || refresh) {
       try {
-        setLoopback(root, parseLoopbackPorts(req.loopbackPorts ?? [], "loopbackPorts"));
+        setLoopback(root, parseLoopbackPorts(req.loopbackPorts));
       } catch (e) {
         return fail(e instanceof Error ? e.message : String(e));
       }
@@ -996,4 +996,17 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       }
     },
   };
+}
+
+function parseLoopbackPorts(value: unknown): number[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > LOOPBACK_MAX_PORTS_PER_SERVICE)
+    throw new TypeError(`loopbackPorts must list at most ${LOOPBACK_MAX_PORTS_PER_SERVICE} ports`);
+  const ports = new Set<number>();
+  for (const port of value) {
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || ports.has(port))
+      throw new TypeError("loopbackPorts must list distinct integer ports from 1 to 65535");
+    ports.add(port);
+  }
+  return [...ports].sort((a, b) => a - b);
 }
