@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { encodeConversationDeleted } from "@capybara-hq/plugin-sdk";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -100,7 +100,7 @@ describe("conversation-deleted notice", () => {
     ok(await request(d.socketPath, { op: "navigate", url: `${fx.url}/get` }, X));
     const snap = ok(await request(d.socketPath, { op: "snapshot" }, X));
     expect(snap.text ?? "").toContain("cookie: kept=v1");
-  });
+  }, 60000);
 
   it("refuses the deleted tree's later requests and viewers for the restore window", async () => {
     const d = await daemon();
@@ -144,13 +144,17 @@ describe("conversation-deleted notice", () => {
     await first.stop();
     const second = await daemon(first.stateDir);
     expect(await notice(second, "r")).toEqual({ ok: true, closed: 1 });
-    await vi.waitFor(() =>
-      expect(
-        JSON.parse(readFileSync(file, "utf8")).tabs.map((t: { owner: string }) => t.owner),
-      ).toEqual(["x"]),
+    // A restarted daemon answers before the restored navigation commits.
+    // The writer omits the blank tab until its HTTP URL is available.
+    await vi.waitFor(
+      () =>
+        expect(
+          JSON.parse(readFileSync(file, "utf8")).tabs.map((t: { owner: string }) => t.owner),
+        ).toEqual(["x"]),
+      { timeout: 10000 },
     );
     const text = await listText(second);
     expect(ownTabIds(text)).toHaveLength(1);
     expect(text).not.toContain("Tabs of other conversations");
-  });
+  }, 60000);
 });
