@@ -2,7 +2,7 @@
 
 Coding agents installed on the person's own computer (Claude Code, Codex, Antigravity) as
 conversation targets: the person picks one on the new conversation page and chats with it from
-the web or the mobile app, while it runs on their Mac with their own login (local agents spec,
+the web or the mobile app, while it runs on their computer with their own login (local agents spec,
 `docs/superpowers/specs/2026-12-01-local-agents-design.md` in capybara-hq/core, Part 4).
 
 ## What it does
@@ -37,8 +37,12 @@ the web or the mobile app, while it runs on their Mac with their own login (loca
 
 ## Requirements
 
-- **A protocol 9 capybara-device on macOS** connected through `device-local`, with host
+- **A protocol 9 capybara-device on macOS or Linux** connected through `device-local`, with host
   services enabled by the owner in device settings.
+- **A system launch helper.** The daemon uses `/usr/bin/perl` with its POSIX module.
+  On Linux only, if Perl is absent, it can use `/usr/bin/python3` in isolated mode.
+  It never searches the login `PATH` for a helper. If neither supported helper is available
+  the daemon refuses to launch the agent.
 - **The agents' CLIs on the login `PATH`, installed and logged in by the person:**
 
   | Agent | Binary | Oldest supported | Driven through |
@@ -77,10 +81,18 @@ the web or the mobile app, while it runs on their Mac with their own login (loca
   processes running as the same user. Even in a safe mode, an approved command with socket
   access could forge an admission or refresh its own deadline. The design treats code running
   as the machine user as trusted within that boundary.
+- **Service containment.** The reviewed host service must keep its entire process tree
+  within the supervisor's isolation boundary. It must never reparent work or create a
+  detached session to escape supervision. Linux can use a per-service cgroup or process
+  tracking. On macOS, the supervisor relies on recorded process trees, verified PIDs and
+  birth times, and exact stop receipts. User commands that independently background work
+  before it can be tracked may leave survivors on macOS. A verified reboot of the original
+  machine provides the strongest evidence that those processes are gone.
 - **Process lifetime.** Probes stay in the daemon's process group. Each session CLI has a
-  private group. A fixed shell script waits on a dedicated pipe until the daemon has recorded
-  its group and birth time, then executes the absolute CLI path with the original argument
-  vector. A watcher in that group stops it when its pipe to the daemon closes, even on a
+  private process group in the service session. A fixed shell script waits on a dedicated
+  pipe until the daemon records the group leader's PID, birth time and process group ID.
+  It then executes the absolute CLI path with the original argument vector.
+  A watcher in that group stops it when its pipe to the daemon closes, even on a
   hard crash. Restart also reconciles recorded survivors. A process that creates its own session
   before sampling may evade tracking. Unconfirmed stops are retried without acknowledging success.
 - **Placement.** Only the supervisor selects the placement. Each placement admits at most
@@ -90,8 +102,9 @@ the web or the mobile app, while it runs on their Mac with their own login (loca
   4096 cleanup slots are occupied, rotation waits for capacity and retries automatically.
   A quarantined tree journal may belong to any conversation. All new launches pause until
   the unidentified record is reconciled, including across service restarts and replacements.
-- **Durable stop receipts.** Before echoing a confirmed `stopTree`, including a tree known
-  never to have started, the daemon writes
+- **Durable stop receipts.** The daemon durably fences the queue and confirms the
+  recorded process tree and group have exited. Before echoing a confirmed `stopTree`,
+  including a tree known never to have started, the daemon writes
   `<CAPYBARA_SERVICE_STATE>/.cap-tree-stops/<sha256(placementId)>/<sha256(treeId)>`.
   Each hash is lowercase hexadecimal over the UTF-8 ID. Directories have mode `0700` and
   files have mode `0600`. The file contains compact UTF-8 JSON in the exact key order

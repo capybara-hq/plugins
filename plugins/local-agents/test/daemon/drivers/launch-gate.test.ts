@@ -1,6 +1,6 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -9,7 +9,9 @@ import {
   processRecordForTests,
   reapRecorded,
   recordProcess,
+  selectGroupHelper,
   spawnAgent,
+  spawned,
 } from "../../../daemon/drivers/process.js";
 import { alive, until } from "./helpers.js";
 
@@ -48,28 +50,137 @@ it("exits on gate EOF if the daemon crashes before recording the group", async (
   expect(existsSync(marker)).toBe(false);
 });
 
-it("passes quoted arguments literally, leaving stdin available after durable recording", async () => {
-  const arg = "a b ' \" $HOME `echo abc`";
-  const marker = join(dir, "args");
+it("only selects an installed system helper and permits Python only on Linux", () => {
+  for (const platform of ["linux", "darwin"] as const) {
+    expect(selectGroupHelper(platform, () => true)).toBe("/usr/bin/perl");
+    expect(() => selectGroupHelper(platform, () => false)).toThrow(
+      /Missing local agent launch helper.*perl/,
+    );
+  }
+  const onlyPython = (file: string) => file === "/usr/bin/python3";
+  expect(selectGroupHelper("linux", onlyPython)).toBe("/usr/bin/python3");
+  expect(() => selectGroupHelper("darwin", onlyPython)).toThrow(/perl/);
+});
+
+const helpers = (["/usr/bin/perl", "/usr/bin/python3"] as const).filter((file) => existsSync(file));
+it.each(helpers)(
+  "keeps the session and records the private group before exec via %s",
+  async (helper) => {
+    const args = ["a b ' \" $HOME `echo abc`", "two\nlines", "--not-an-option"];
+    const marker = join(dir, "args");
+    const journal = join(dir, "journal");
+    const proc = spawnAgent(
+      process.execPath,
+      [
+        "-e",
+        `
+      const fs = require("node:fs");
+      const leader = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+      process.stdin.once("data", b => {
+        fs.writeFileSync(process.argv[1], JSON.stringify({pid:process.pid, leader, args:process.argv.slice(3), input:String(b)}));
+      });
+    `,
+        marker,
+        journal,
+        ...args,
+      ],
+      { cwd: dir, env: {} },
+      (child) =>
+        recordProcess(child, ([leader]) => {
+          if (!existsSync(journal)) writeFileSync(journal, JSON.stringify(leader), { flush: true });
+        }),
+      helper,
+    );
+    try {
+      await spawned(proc);
+      const pid = proc.pid;
+      if (!pid) throw Error("Missing group leader");
+      const ps = (id: number, field: string) =>
+        execFileSync("/bin/ps", ["-o", `${field}=`, "-p", String(id)], { encoding: "utf8" }).trim();
+      expect(Number(ps(pid, "pgid"))).toBe(pid);
+      expect(ps(pid, "pgid")).not.toBe(ps(process.pid, "pgid"));
+      expect(Number(ps(pid, "ppid"))).toBe(process.pid);
+      // Darwin redacts ps's session pointer. getsid compares the actual kernel IDs.
+      if (existsSync("/usr/bin/python3")) {
+        const ids = execFileSync(
+          "/usr/bin/python3",
+          [
+            "-I",
+            "-S",
+            "-c",
+            "import os,sys; print(os.getsid(int(sys.argv[1])),os.getsid(os.getppid()))",
+            String(pid),
+          ],
+          { encoding: "utf8" },
+        )
+          .trim()
+          .split(" ");
+        expect(ids[0]).toBe(ids[1]);
+      } else if (process.platform === "linux") {
+        expect(ps(pid, "sid")).toBe(ps(process.pid, "sid"));
+      } else {
+        expect(ps(pid, "stat")).not.toContain("s");
+      }
+      const birth = await processRecordForTests.startOf(pid);
+      expect(birth).toBeTruthy();
+      const exited = once(proc, "exit");
+      proc.stdin.end("protocol");
+      expect((await exited)[0]).toBe(0);
+      expect(JSON.parse(readFileSync(marker, "utf8"))).toEqual({
+        pid,
+        leader: [pid, birth],
+        args,
+        input: "protocol",
+      });
+    } finally {
+      await killTree(proc);
+    }
+  },
+);
+
+it("withholds execution when durable recording fails", async () => {
+  const marker = join(dir, "ran");
   const proc = spawnAgent(
     process.execPath,
-    [
-      "-e",
-      "process.stdin.once('data',b=>require('fs').writeFileSync(process.argv[1],JSON.stringify([process.argv[2],String(b)])))",
-      marker,
-      arg,
-    ],
+    ["-e", "require('fs').writeFileSync(process.argv[1],'ran')", marker],
     { cwd: dir, env: {} },
-    (child) => {
-      recordProcess(child, () => {
-        expect(existsSync(marker)).toBe(false);
-      });
+    () => {
+      throw Error("recording failed");
     },
   );
+  const exited = once(proc, "exit");
+  await expect(spawned(proc)).rejects.toThrow("recording failed");
+  expect((await exited)[0]).not.toBe(0);
+  expect(existsSync(marker)).toBe(false);
+});
+
+it("stops background and nohup children in the agent group", async () => {
+  const file = join(dir, "pids");
+  const proc = spawnAgent(
+    "/bin/sh",
+    [
+      "-c",
+      `
+    sleep 30 </dev/null >/dev/null 2>&1 &
+    first=$!
+    nohup sleep 30 </dev/null >/dev/null 2>&1 &
+    echo "$first $!" > "$1"
+    wait
+  `,
+      "sh",
+      file,
+    ],
+    { cwd: dir, env: { PATH: "/usr/bin:/bin" } },
+    (c) => recordProcess(c, () => {}),
+  );
   try {
-    proc.stdin.end("protocol");
-    await once(proc, "exit");
-    expect(JSON.parse(readFileSync(marker, "utf8"))).toEqual([arg, "protocol"]);
+    await spawned(proc);
+    await until(() => existsSync(file) && readFileSync(file, "utf8").includes("\n"));
+    const children = readFileSync(file, "utf8").trim().split(" ").map(Number);
+    expect(children).toHaveLength(2);
+    expect(children.every(alive)).toBe(true);
+    await killTree(proc);
+    await until(() => children.every((pid) => !alive(pid)));
   } finally {
     await killTree(proc);
   }
@@ -130,6 +241,11 @@ it("reports EPERM as an unconfirmed exit and does not spin", async () => {
 it("isolates the gate from shell hooks while preserving the CLI environment", async () => {
   const marker = join(dir, "hooks");
   const env = {
+    PERL5OPT: "-MThisMustNeverBeLoaded",
+    PERL5LIB: dir,
+    PERLLIB: dir,
+    PERL_UNICODE: "invalid",
+    PYTHONHOME: dir,
     ENV: "/tmp/ignored $ENV",
     BASH_ENV: "/tmp/ignored ' file",
     "BASH_FUNC_read%%": "() { exit 99; }",

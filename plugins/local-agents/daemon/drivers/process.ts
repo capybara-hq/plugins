@@ -9,7 +9,7 @@ import {
 } from "node:child_process";
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
-import type { Writable } from "node:stream";
+import type { Readable, Writable } from "node:stream";
 
 export type Env = Record<string, string | undefined>;
 
@@ -283,6 +283,8 @@ const groups = new Map<Child, AgentGroup>();
 // The watcher has no protocol descriptors. Only this daemon holds the other end
 // of fd 4, so a hard crash also stops the private group without another boot.
 const GATE = `
+printf g >&5 || exit 125
+exec 5>&-
 IFS= read -r ready <&3 && [ "$ready" = go ] || exit 125
 exec 3<&-
 ( IFS= read -r ignored <&4; kill -KILL 0 ) </dev/null >/dev/null 2>&1 &
@@ -290,16 +292,106 @@ exec 4<&-
 exec "$@"
 `;
 
+const PERL = "/usr/bin/perl";
+const PYTHON = "/usr/bin/python3";
+type Helper = typeof PERL | typeof PYTHON;
+
+function executable(path: string): boolean {
+  try {
+    accessSync(path, constants.X_OK);
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export class MissingLaunchHelper extends Error {}
+
+export function selectGroupHelper(platform: NodeJS.Platform, available = executable): Helper {
+  if (available(PERL)) return PERL;
+  if (platform === "linux" && available(PYTHON)) return PYTHON;
+  throw new MissingLaunchHelper(
+    platform === "linux"
+      ? "Missing local agent launch helper. Install Perl at /usr/bin/perl or Python 3 at /usr/bin/python3."
+      : "Missing local agent launch helper. This machine needs Perl at /usr/bin/perl.",
+  );
+}
+
+// Node's detached option creates a session. Change only the group, then replace
+// the helper with the gate in the same process. Never evaluate arguments as code.
+function groupArgs(helper: Helper): string[] {
+  return helper === PERL
+    ? [
+        "-MPOSIX",
+        "-e",
+        "POSIX::setpgid(0,0) or die; getpgrp() == $$ or die; exec { $ARGV[0] } @ARGV or die;",
+        "--",
+      ]
+    : ["-I", "-S", "-c", "import os,sys; os.setpgid(0,0); os.execv(sys.argv[1],sys.argv[1:])"];
+}
+
+const launches = new WeakMap<Child, Promise<void>>();
+
+// The gate signals on its own pipe only after setpgid and exec. A lost
+// handshake, a revoked admission or a failed journal write must close fd 3.
+async function releaseGate(child: Child, record: (proc: Child) => void): Promise<void> {
+  const ready = child.stdio.at(5) as Readable;
+  const gate = child.stdio[3] as Writable;
+  gate.on("error", () => undefined);
+  const timeout = setTimeout(() => ready.destroy(Error("Agent launch helper timed out.")), 10000);
+  try {
+    for await (const chunk of ready) {
+      if (String(chunk) !== "g" || exited(child)) break;
+      record(child);
+      gate.end("go\n");
+      return;
+    }
+    throw Error("The launch helper could not create the agent process group.");
+  } catch (error) {
+    gate.destroy();
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 function gateOptions(env: Env) {
   const clean: Env = {};
   const restore: string[] = [];
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined) continue;
-    if (key.startsWith("BASH_FUNC_") || key === "ENV" || key === "BASH_ENV")
+    if (
+      key.startsWith("PERL") ||
+      key.startsWith("PYTHON") ||
+      key.startsWith("BASH_FUNC_") ||
+      key === "ENV" ||
+      key === "BASH_ENV"
+    )
       restore.push(`${key}=${value}`);
     else clean[key] = value;
   }
   return { env: clean, argv: restore.length ? ["/usr/bin/env", ...restore] : [] };
+}
+
+function spawnGrouped(
+  file: string,
+  args: string[],
+  opts: { cwd: string; env: Env },
+  helper = selectGroupHelper(process.platform),
+): Child {
+  if (file.includes("=")) throw Error("CLI path cannot contain an equals sign.");
+  if (!isAbsolute(file)) throw Error("Expected absolute CLI path.");
+  const gate = gateOptions(opts.env);
+  return spawn(
+    helper,
+    [...groupArgs(helper), "/bin/sh", "-c", GATE, "sh", ...gate.argv, file, ...args],
+    {
+      cwd: opts.cwd,
+      env: gate.env,
+      detached: false,
+      stdio: ["pipe", "pipe", "pipe", "pipe", "pipe", "pipe"],
+    },
+  );
 }
 
 export function spawnAgent(
@@ -307,24 +399,16 @@ export function spawnAgent(
   args: string[],
   opts: { cwd: string; env: Env },
   record?: (proc: Child) => void,
+  helper?: Helper,
 ): Child {
   if (!exitHookInstalled) {
     exitHookInstalled = true;
     // the daemon going away takes every agent process tree with it
     process.on("exit", () => killRecordedSync());
   }
-  if (record && file.includes("=")) throw Error("CLI path cannot contain an equals sign.");
-  if (record && !isAbsolute(file)) throw Error("Expected absolute CLI path.");
-  const options = { cwd: opts.cwd, env: opts.env as NodeJS.ProcessEnv };
-  const gateEnv = record ? gateOptions(opts.env) : undefined;
-  const child: Child = gateEnv
-    ? spawn("/bin/sh", ["-c", GATE, "sh", ...gateEnv.argv, file, ...args], {
-        cwd: opts.cwd,
-        env: gateEnv.env,
-        detached: true,
-        stdio: ["pipe", "pipe", "pipe", "pipe", "pipe"],
-      })
-    : spawn(file, args, { ...options, detached: false, stdio: "pipe" });
+  const child: Child = record
+    ? spawnGrouped(file, args, opts, helper)
+    : spawn(file, args, { ...opts, detached: false, stdio: "pipe" });
   running.add(child);
   track(child);
   child.once("exit", () => {
@@ -339,25 +423,22 @@ export function spawnAgent(
   });
   // a closed pipe must not throw out of the daemon
   child.stdin.on("error", () => undefined);
-  if (record) {
+  if (record && child.pid !== undefined) {
     const lifetime = child.stdio[4] as Writable;
     lifetime.on("error", () => undefined);
     child.once("exit", () => lifetime.destroy());
-    const gate = child.stdio[3] as Writable;
-    gate.on("error", () => undefined);
-    try {
-      record(child);
-      gate.end("go\n");
-    } catch (e) {
-      gate.destroy();
-      throw e;
-    }
+    const launch = releaseGate(child, record);
+    launches.set(child, launch);
+    // Direct users may observe exit instead of awaiting spawned().
+    void launch.catch(() => undefined);
   }
   return child;
 }
 
 /** Resolves once the process is running, or rejects with the reason it could not start. */
 export function spawned(child: ChildProcessWithoutNullStreams): Promise<void> {
+  const launch = launches.get(child);
+  if (launch) return launch;
   return new Promise((resolve, reject) => {
     if (child.pid !== undefined) {
       resolve();

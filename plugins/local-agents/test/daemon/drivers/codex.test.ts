@@ -7,6 +7,7 @@ import {
   codexPolicy,
   codexUsageReport,
 } from "../../../daemon/drivers/codex.js";
+import { selectGroupHelper } from "../../../daemon/drivers/process.js";
 import { toExternalEvents } from "../../../daemon/events.js";
 import {
   alive,
@@ -47,6 +48,23 @@ const startOpts = (cwd: string, text: string, mode = "default") => ({
 });
 
 describe("codex driver", () => {
+  it("preserves the missing helper diagnostic on resume without running the CLI", async () => {
+    const { d, m } = open();
+    await expect(
+      d.resume("known", {
+        cwd: m.dir,
+        conversationId: "c1",
+        launch: {
+          ...testLaunch,
+          claim() {
+            selectGroupHelper("linux", () => false);
+          },
+        },
+      }),
+    ).rejects.toThrow(/Missing local agent launch helper.*python3/);
+    expect(m.starts()).toEqual([]);
+  });
+
   it("starts a thread and reports the session, partial text, message and turn end", async () => {
     const { rec, d, m } = open();
     await d.start(startOpts(m.dir, "hello"));

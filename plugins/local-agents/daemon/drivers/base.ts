@@ -14,7 +14,7 @@ import type {
   DriverStartOptions,
   DriverTurn,
 } from "../protocol.js";
-import { type Env, findExecutable, killTree, lastLine } from "./process.js";
+import { type Env, findExecutable, killTree, lastLine, MissingLaunchHelper } from "./process.js";
 
 export const AGENT_LABELS: Record<AgentKind, string> = {
   claude: "Claude Code",
@@ -153,8 +153,9 @@ export abstract class BaseDriver implements Driver {
     this.sessionId = sessionId;
     try {
       return await this.reattach();
-    } catch {
+    } catch (error) {
       await this.stop();
+      if (error instanceof MissingLaunchHelper) throw error;
       return false;
     }
   }

@@ -556,7 +556,9 @@ export class SessionManager {
       ...(meta.effort !== undefined && { effort: meta.effort }),
       launch: {
         claim: () => this.check(live, a, budget),
-        record: (child) =>
+        record: (child) => {
+          // The helper handshake yields to stop and expiry before the gate opens.
+          this.check(live, a, budget, true);
           recordProcess(child, (processes) => {
             if (live.revoked) return;
             try {
@@ -568,7 +570,8 @@ export class SessionManager {
               this.retire(live, "failed");
               throw e;
             }
-          }),
+          });
+        },
         exited: (reason) => this.retire(live, reason),
       },
     };
