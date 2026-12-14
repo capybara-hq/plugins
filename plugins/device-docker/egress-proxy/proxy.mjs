@@ -603,6 +603,21 @@ export function allowDigest(c) {
   return createHash("sha256").update(canonical).digest("hex");
 }
 
+// An admission is stable across changes to Docker's local interfaces. The
+// effective policy digest above still includes every denial installed on the wire.
+function rulesDigest(token, config, hosts = []) {
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        token,
+        mode: config.mode,
+        hosts: sortedUnique(config.hosts),
+        privateHosts: sortedUnique(hosts.map(({ host, port }) => JSON.stringify([host, port]))),
+      }),
+    )
+    .digest("hex");
+}
+
 /** Whether `v` is a valid fence token: a non-negative safe integer. */
 export function isFence(v) {
   return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
@@ -847,7 +862,9 @@ export function createEgressState(cfg = {}) {
   const readTag = (tag) => {
     if (cfg.tagsDir === undefined) return null;
     try {
-      return readFileSync(join(cfg.tagsDir, tag), "utf8") || null;
+      const raw = readFileSync(join(cfg.tagsDir, tag), "utf8");
+      // Older timestamp-only records still prove a launch, never a rule match.
+      return raw.startsWith("{") ? JSON.parse(raw).startedAt : raw || null;
     } catch {
       return null;
     }
@@ -874,7 +891,7 @@ export function createEgressState(cfg = {}) {
     cfg.exitDir !== undefined && existsSync(join(cfg.exitDir, `${tag}.ran`));
 
   /** Writes the record of `tag` unless there is one: its time and whether this call wrote it. */
-  const registerTag = (tag) => {
+  const registerTag = (tag, token, authority) => {
     const now = new Date().toISOString();
     if (cfg.tagsDir === undefined) return { created: true, startedAt: now };
     mkdirSync(cfg.tagsDir, { recursive: true, mode: 0o700 });
@@ -887,11 +904,21 @@ export function createEgressState(cfg = {}) {
       fd = openSync(path, "wx", 0o600);
     } catch (e) {
       if (e?.code !== "EEXIST") throw e;
-      return { created: false, startedAt: readFileSync(path, "utf8") };
+      const raw = readFileSync(path, "utf8");
+      const prior = raw.startsWith("{") ? JSON.parse(raw) : null;
+      if (
+        !prior ||
+        typeof prior.startedAt !== "string" ||
+        !isFence(prior.token) ||
+        (prior.token === token && prior.authority !== authority)
+      ) {
+        throw new Error("Stale network policy on a repeated command.");
+      }
+      return { created: false, startedAt: prior.startedAt };
     }
     try {
       try {
-        writeFileSync(fd, now);
+        writeFileSync(fd, JSON.stringify({ startedAt: now, token, authority }));
         fsyncSync(fd);
       } finally {
         closeSync(fd);
@@ -1123,7 +1150,7 @@ export function createEgressState(cfg = {}) {
         if (tag !== null && (typeof tag !== "string" || !TAG_RE.test(tag))) {
           throw new Error("The command tag must be 1 to 64 lowercase letters, digits or hyphens.");
         }
-        const digest = allowDigest(next);
+        let digest = allowDigest(next);
         // The ticket belongs to this process only. A proxy restart starts closed.
         // Overlapping commands with the same public policy may still register.
         if (ticket !== undefined) {
@@ -1138,13 +1165,13 @@ export function createEgressState(cfg = {}) {
           )
             throw new Error("Stale network policy ticket.");
         }
-        const replacement =
-          digest === policy.digest ? policy : makePolicy(next.mode, next.hosts, next.deniedCidrs);
+        let retainedDeniedCidrs;
         // Deduplicate the launch independently of publishing a newer generation.
         // Never let a replay at the same generation restore a superseded public policy.
         const previous = token === fence ? applied : 0;
         const temp = stageFence(token);
-        const registered = tag === null ? null : registerTag(tag);
+        const registered =
+          tag === null ? null : registerTag(tag, token, rulesDigest(token, next, hosts));
         if (registered?.created === false && token === fence) {
           if (recoveryBaseline) {
             // Docker bridge addresses can change between creation and restart. Refresh
@@ -1154,9 +1181,25 @@ export function createEgressState(cfg = {}) {
             applied = Math.max(applied, ticket?.sequence ?? ++issued);
             return { ...registered, closedReplay: true, digest: policy.digest };
           }
-          if (digest !== policy.digest)
-            throw new Error("Stale network policy on a repeated command.");
+          if (digest !== policy.digest) {
+            // A replay cannot undo an intervening policy change or open an
+            // address. Keep prior denials until a fresh publication replaces them.
+            if (
+              rulesDigest(token, next) !==
+              rulesDigest(token, { mode: policy.mode, hosts: policy.allowHosts })
+            )
+              throw new Error("Stale network policy on a repeated command.");
+            const current = new Set(next.deniedCidrs);
+            const extra = policy.deniedCidrs.filter((cidr) => !current.has(cidr));
+            if (extra.length) {
+              retainedDeniedCidrs = extra;
+              next.deniedCidrs.push(...extra);
+              digest = allowDigest(next);
+            }
+          }
         }
+        const replacement =
+          digest === policy.digest ? policy : makePolicy(next.mode, next.hosts, next.deniedCidrs);
         try {
           commitFence(token, temp);
         } catch (e) {
@@ -1176,7 +1219,7 @@ export function createEgressState(cfg = {}) {
         for (const entry of [...registry]) {
           if (!covers(entry, policy)) revoke(entry);
         }
-        return { digest, ...registered };
+        return { digest, ...registered, ...(retainedDeniedCidrs && { retainedDeniedCidrs }) };
       });
       chain = run.catch(() => undefined);
       return run;

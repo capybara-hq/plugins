@@ -147,7 +147,10 @@ describe.skipIf(!dockerAvailable)(
     let images: TestImages;
     let proxy: SocketProxy;
     let sbx: DockerSandboxProvider;
-    let makeProvider: (hooks?: Parameters<typeof createDockerSandbox>[1]) => DockerSandboxProvider;
+    let makeProvider: (
+      hooks?: Parameters<typeof createDockerSandbox>[1],
+      deniedCidrs?: string[],
+    ) => DockerSandboxProvider;
     const echoIp = ECHO_IP;
     const netName = `capybara-sandbox-perm-${RUN}`;
     const metadataNet = `${netName}-metadata`;
@@ -270,10 +273,11 @@ describe.skipIf(!dockerAvailable)(
       held.port = (held.server.address() as AddressInfo).port;
       const hostIp = await machineAddress(images.egressImage, netName);
       // a new provider object each time: nothing in memory is shared between two of them
-      makeProvider = (hooks = {}) =>
+      makeProvider = (hooks = {}, deniedCidrs) =>
         createDockerSandbox(
           {
             endpoint: proxy.endpoint,
+            deniedCidrs,
             runtime: "runc",
             network: netName,
             egressProxyImage: images.egressImage,
@@ -836,7 +840,7 @@ with open(sys.argv[1]) as f:
         const done = newExecTag();
         const fg = newExecTag();
         await sbx.startBackground(h, request("echo kept; sleep 60", {}, bg), sig());
-        await sbx.startBackground(h, request("echo out; exit 3", {}, done), sig());
+        const first = await sbx.startBackground(h, request("echo out; exit 3", {}, done), sig());
         await poll("the exit", async () =>
           (await sbx.backgroundStatus(h, { tag: done }, sig())).state === "exited"
             ? true
@@ -870,8 +874,9 @@ with open(sys.argv[1]) as f:
         ).toMatchObject({
           stdout: "out\n",
         });
-        const again = await sbx.startBackground(h, request("echo second", {}, done), sig());
-        expect(again.startedAt).toBeTypeOf("string");
+        const retry = makeProvider({}, ["192.0.2.17/32"]);
+        const again = await retry.startBackground(h, request("echo second", {}, done), sig());
+        expect(again).toEqual(first);
         expect(
           await sbx.backgroundTail(h, { tag: done, fromByte: 0, maxBytes: 100 }, sig()),
         ).toMatchObject({

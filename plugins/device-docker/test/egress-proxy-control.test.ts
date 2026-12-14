@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
+  addressClass,
   allowDigest,
   allowHostError,
   controlRequest,
@@ -672,7 +673,9 @@ describe("control socket", () => {
     expect(first).toMatchObject({ created: true });
     const again = await state.apply(0, cfgOf([A]), [], "tag-1");
     expect(again).toMatchObject({ created: false, startedAt: first.startedAt });
-    expect(readFileSync(join(tagsDir, "tag-1"), "utf8")).toBe(first.startedAt);
+    expect(JSON.parse(readFileSync(join(tagsDir, "tag-1"), "utf8")).startedAt).toBe(
+      first.startedAt,
+    );
     // a proxy that restarts has no rules in memory but still knows the tag
     const restarted = newState([], { tagsDir });
     expect(restarted.report("tag-1")).toEqual({
@@ -708,6 +711,47 @@ describe("control socket", () => {
     await state.apply(2, cfgOf([B]));
     await expect(state.apply(2, cfgOf([A]), [], "retry")).rejects.toThrow(/stale/i);
     expect(state.policy.allowHosts).toEqual([B]);
+  });
+
+  it("refreshes interface denials at the same fence without replaying a tag or restoring grants", async () => {
+    const state = newState([], { tagsDir: join(dir(), "tags") });
+    const hosts = ["10.1.2.3"];
+    const first = await state.apply(
+      2,
+      cfgOf([A, B], ["10.1.2.4/32"]),
+      hosts,
+      "retry",
+      state.reserve(2),
+    );
+    const stale = state.reserve(2);
+    const current = cfgOf([B, A], ["10.1.2.3/32", "fd00::9/128"]);
+    expect(addressClass("10.1.2.3", state.policy.denied)).toBe("private");
+    const retry = await state.apply(2, current, hosts, "retry", state.reserve(2));
+    const effective = allowDigest(cfgOf([A, B], [...current.deniedCidrs, "10.1.2.4/32"]));
+    expect(retry).toMatchObject({ created: false, startedAt: first.startedAt, digest: effective });
+    expect(state.privateHostsOf("retry")).toEqual([{ host: "10.1.2.3", port: null }]);
+    for (const address of ["10.1.2.3", "10.1.2.4", "fd00::9"]) {
+      expect(addressClass(address, state.policy.denied)).toBe("closed");
+    }
+    await expect(state.apply(2, cfgOf([A, B]), hosts, "retry", stale)).rejects.toThrow(/stale/i);
+    await expect(state.apply(2, current, ["10.9.8.7"], "retry", state.reserve(2))).rejects.toThrow(
+      /stale/i,
+    );
+    await expect(
+      state.apply(2, cfgOf([A, B, C]), hosts, "retry", state.reserve(2)),
+    ).rejects.toThrow(/stale/i);
+    expect(state.policy.digest).toBe(effective);
+  });
+
+  it("rejects changed tag rules even when the current policy matches them or the proxy restarted", async () => {
+    const tagsDir = join(dir(), "tags");
+    const state = newState([], { tagsDir });
+    await state.apply(2, cfgOf([A]), [], "original");
+    await state.apply(2, cfgOf([B]), [], "other");
+    await expect(state.apply(2, cfgOf([B]), [], "original")).rejects.toThrow(/stale/i);
+    const restarted = newState([], { tagsDir });
+    await expect(restarted.apply(2, cfgOf([B]), [], "original")).rejects.toThrow(/stale/i);
+    expect(restarted.policy.allowHosts).toEqual([]);
   });
 
   it("a repeated tag advances the generation, revokes tunnels and preserves private access", async () => {
