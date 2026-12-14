@@ -1,5 +1,19 @@
 # @capybara-hq/plugin-browser
 
+## 0.1.0-rc.32
+
+### Minor Changes
+
+- 5c55866: Open an isolated temporary browser profile for each conversation with private site access. Keep its login and viewer available during the lease and close them when access ends or changes.
+  
+  After 30 minutes without a trusted request or verified viewer input, the private profile closes and its login is lost. Leaving the viewer open or a handoff unanswered does not extend access. Returning requires a fresh private scope and a new sign-in. A viewer only shows tabs in its own browser profile, so a child conversation using the shared browser remains visible there.
+
+### Patch Changes
+
+- 5c55866: Wait for the kernel to record a site access request before telling the user approval is pending. Surface recording failures through the tool call.
+- 5c55866: Pair browser live-view tickets with the current session proof and refresh the pair on reconnect. Refresh local ports only after a successful mint. Ship with the matching kernel and web release.
+- 5c55866: Require the cumulative SDK release 0.1.0-rc.130 for the updated device and extension contracts.
+
 ## 0.1.0-rc.31
 
 ### Patch Changes

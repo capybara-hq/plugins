@@ -281,7 +281,7 @@ export function createArkProvider(defaults: ArkDefaults): ModelProvider {
 /** Volcengine Ark model provider plugin: chat (thinking, encrypted replay), embeddings, images. */
 export default defineExtension({
   name: "ark",
-  version: "0.1.0-rc.20",
+  version: "0.1.0-rc.21",
   sdk: "^0.1.0-rc.130",
   // The model provider contract currently requires server full access.
   provides: [

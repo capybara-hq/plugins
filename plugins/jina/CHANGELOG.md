@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-jina
 
+## 0.1.0-rc.18
+
+### Patch Changes
+
+- 5c55866: Require the cumulative SDK release 0.1.0-rc.130 for the updated device and extension contracts.
+
 ## 0.1.0-rc.17
 
 ### Patch Changes

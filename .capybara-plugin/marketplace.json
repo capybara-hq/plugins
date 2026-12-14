@@ -10,7 +10,7 @@
   "plugins": [
     {
       "name": "anthropic",
-      "version": "0.1.0-rc.18",
+      "version": "0.1.0-rc.19",
       "summary": {
         "en": "Use Anthropic's Claude models.",
         "zh": "接入 Anthropic 的 Claude 模型。"
@@ -40,14 +40,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-anthropic",
-          "version": "0.1.0-rc.18",
-          "integrity": "sha512-GgHJIdsGQyElwsbOLoSYYZQKj9dGCRpdTe9W25lHJ232o9hq9aG7unm8EvhlxUzA89MP+tB/2YfzMYU0n1Umpg=="
+          "version": "0.1.0-rc.19",
+          "integrity": "sha512-xV/0Sy/0FCZjz1Z3Pn/Ni4aGEOpb2vi7XAU781XMl2JWteSyK2dTdNB0iDXAEqM3yUyweciYxFahfH8Fshx11g=="
         }
       }
     },
     {
       "name": "connector-mcp",
-      "version": "0.1.0-rc.19",
+      "version": "0.1.0-rc.20",
       "summary": {
         "en": "Connect remote MCP servers so agents can use their tools and resources.",
         "zh": "连接远程 MCP 服务，把它的工具和资源交给智能体使用。"
@@ -65,14 +65,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-connector-mcp",
-          "version": "0.1.0-rc.19",
-          "integrity": "sha512-bGvnvbmGvMwYk/pEccy/uMjAvcPUaYQmMzc2r6pFlwyBAVKzZ67XGdvf2nstoDTNdU+089wzSlwKws35w30XTw=="
+          "version": "0.1.0-rc.20",
+          "integrity": "sha512-QENWGzXQK+utHKi+ZvEUfjNEQ/XpV5f3irFvTTBPdKlam255o2xAVr/37h8pwGSdjva5RZB1zpDO6GuV4BSDkQ=="
         }
       }
     },
     {
       "name": "connector-openapi",
-      "version": "0.1.0-rc.19",
+      "version": "0.1.0-rc.20",
       "summary": {
         "en": "Connect OpenAPI HTTP services and turn their operations into tools for agents.",
         "zh": "连接 OpenAPI HTTP 服务，将其接口转为智能体可用的工具。"
@@ -90,14 +90,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-connector-openapi",
-          "version": "0.1.0-rc.19",
-          "integrity": "sha512-eP+L1lJsQaEhkXb4AOF+4TwT4wHsFUxAJyzcls5+9T2KUhiUcK+2RF8HEbQa1zcy0A7yp7vEwM6s0FLWciVQFQ=="
+          "version": "0.1.0-rc.20",
+          "integrity": "sha512-MftF3TL0mZPnAif+RLCDP1+5hnmqHXsb0o2Bxa0arg03hrWnigiyaKeVLXQDkA60F7ZPxXFTGE8LEpJbdcddMQ=="
         }
       }
     },
     {
       "name": "lark",
-      "version": "0.1.0-rc.23",
+      "version": "0.1.0-rc.24",
       "summary": {
         "en": "Connect Lark bots, web sign-in, and directory sync.",
         "zh": "接入飞书机器人、网页登录与组织通讯录同步。"
@@ -141,14 +141,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-lark",
-          "version": "0.1.0-rc.23",
-          "integrity": "sha512-+RRKpe3B33xwmwQyRZKDaTdkgehYaaqBhqipTvIgjLwFhCn560f8r5fyYA7v6h0M/fpLA+WD2yCB8Mg1l0Y7ZQ=="
+          "version": "0.1.0-rc.24",
+          "integrity": "sha512-zD5gey3g3XV6cJjK+r7mPzPOLnDxhpBhf+3qDnLWNP2/B1HRNDK4csOSXDKqwEJ33JLN5LxvuZJcMajEg8pLqQ=="
         }
       }
     },
     {
       "name": "object-store-s3",
-      "version": "0.1.0-rc.16",
+      "version": "0.1.0-rc.17",
       "summary": {
         "en": "Store platform files and attachments on any S3-compatible object storage service.",
         "zh": "为平台接入兼容 S3 的对象存储，用于保存文件与附件。"
@@ -181,14 +181,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-object-store-s3",
-          "version": "0.1.0-rc.16",
-          "integrity": "sha512-Ak9qoM//ede78bqY/ApsJpprja/bntWYRM3bWRiYyTQ7YO7Yf1EKx8sylYfvQUYq6ceDyEd9uy6YqvNmZmKOQg=="
+          "version": "0.1.0-rc.17",
+          "integrity": "sha512-UunnSL0QVRswO6LDPnYzUqWu8Sa2nYoFxz1C5T/9WiqTW5F9vlbnRAUtRP5ty6uZGjIhO+OySqy0tLI3MI5W5Q=="
         }
       }
     },
     {
       "name": "openai",
-      "version": "0.1.0-rc.19",
+      "version": "0.1.0-rc.20",
       "summary": {
         "en": "Use OpenAI models.",
         "zh": "接入 OpenAI 模型。"
@@ -219,14 +219,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-openai",
-          "version": "0.1.0-rc.19",
-          "integrity": "sha512-Pclv5TyToyFDc4AXxpXc3Ncr/0V37P3toEGceGIQyyYPNevgyePb8LyqkwdmS40zsGKZVvKgGYr/0tZhW3RSVA=="
+          "version": "0.1.0-rc.20",
+          "integrity": "sha512-5mCTJD/5NJn0e+RITkFEH+810Q18QuMhZ0LNYDHa2YdATspPDE93KxAYW9Ftil0erlE8M4Jkd9hd5MI9RPjnSQ=="
         }
       }
     },
     {
       "name": "openai-compatible",
-      "version": "0.1.0-rc.20",
+      "version": "0.1.0-rc.21",
       "summary": {
         "en": "Use OpenAI-compatible model services such as vLLM and Qwen.",
         "zh": "接入兼容 OpenAI 接口的模型服务（如 vLLM、千问等）。"
@@ -252,14 +252,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-openai-compatible",
-          "version": "0.1.0-rc.20",
-          "integrity": "sha512-kbHAfw7Clp8L4yKXme2MfT8T2UwvXmq29J3e9Pu9R/pBC4BDfuy1DBdj4s7MPZDJfcVqr3SAO4Z3qGo24QYb1g=="
+          "version": "0.1.0-rc.21",
+          "integrity": "sha512-HnR4/+iWcAVwUlkTBcI3cV1N/cPXa3Bfj6f9n4sfAzFattrcRGILHzXCM7hHPgs1pcZQrmDHpQrLom8FrvjYEQ=="
         }
       }
     },
     {
       "name": "slack",
-      "version": "0.1.0-rc.25",
+      "version": "0.1.0-rc.26",
       "summary": {
         "en": "Connect Slack bots, web sign-in, and directory sync.",
         "zh": "接入 Slack 机器人、网页登录与组织通讯录同步。"
@@ -306,14 +306,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-slack",
-          "version": "0.1.0-rc.25",
-          "integrity": "sha512-ecMqLRTW8KxpBB0oS1py0pmfVkMaGRhagbNVc1nZV0fwhQ6/tmazq6XfPYSL7txQvJz+J28L1a6AuPPEbbsP0A=="
+          "version": "0.1.0-rc.26",
+          "integrity": "sha512-D+yAdParcROYgd5/lkrpdxWmRsiWEwEWYNjkus63/aZBUwcPouKoCau3vqOW4TKXQ/F2TUWPhV3D+fXWemkXJA=="
         }
       }
     },
     {
       "name": "todo",
-      "version": "0.1.0-rc.23",
+      "version": "0.1.0-rc.24",
       "summary": {
         "en": "Give agents a per-conversation todo list tool.",
         "zh": "为智能体提供按对话管理的待办清单工具。"
@@ -339,14 +339,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-todo",
-          "version": "0.1.0-rc.23",
-          "integrity": "sha512-Yy2/wRg3YVIFFadA/jmU91Bi0WdikkyZA8xlxp9NsJQv6KlhWO9IWp3PRyqsxPJzIa6Hgy3dBeWtP10SpNKJ2A=="
+          "version": "0.1.0-rc.24",
+          "integrity": "sha512-DK8LsrpTgIzvq8Nls9vNKp4Fh+gKNwjQ4jbomZ6H7DIdjL+o8OZ39dJPkIn0+noys2dUYuYyS0IOIUgFSLj0fA=="
         }
       }
     },
     {
       "name": "jina",
-      "version": "0.1.0-rc.17",
+      "version": "0.1.0-rc.18",
       "summary": {
         "en": "Let agents search the web and read pages (Jina).",
         "zh": "让智能体搜索网页、读取网页内容（Jina）。"
@@ -380,14 +380,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-jina",
-          "version": "0.1.0-rc.17",
-          "integrity": "sha512-vwmmdJLWHQG62q/0Ep+06w9mzDxOfsfKnQmFyWaikja+IeEr+LulHUxn0rcpd0i8TtsDA9asMlTIShzIUGb3RA=="
+          "version": "0.1.0-rc.18",
+          "integrity": "sha512-HrVQN+ZB7NVkGtcFYRb8kc+FR+7bK/SwMoEtLhl1lyStdxc9kFWksTKZJi79frGImeSgCyF76D33hMSl8rmemw=="
         }
       }
     },
     {
       "name": "ark",
-      "version": "0.1.0-rc.20",
+      "version": "0.1.0-rc.21",
       "summary": {
         "en": "Use Volcengine Ark chat, embedding, and image generation models.",
         "zh": "接入火山方舟的对话、嵌入与图片生成模型。"
@@ -410,7 +410,8 @@
           "permissions.network:ark.cn-beijing.volces.com",
           "permissions.network:ark.cn-shanghai.volcengineapi.com",
           "permissions.network:ark.cn-shanghai.volces.com",
-          "provides:model-provider@2"
+          "provides:model-provider@2",
+          "setup.check:ark-endpoints"
         ],
         "sensitive": [
           "config.deployment.secret:apiKey",
@@ -423,14 +424,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-ark",
-          "version": "0.1.0-rc.20",
-          "integrity": "sha512-t8EC8TZxfEQ9MjGfnbZrqPbAp43DiSq5n6iRYSnDwqaKspVxfD9XQPhl/NcS50AgMyuDasmjcJh5dakf5qsMOg=="
+          "version": "0.1.0-rc.21",
+          "integrity": "sha512-zbi1S5sPso+8XtRgPw6mbyS14zDsvqJtwa7FFvMCx/npQkbB4zqqQMA3nJojrB1xbujR9qoK2KBls0ZWXpNb7A=="
         }
       }
     },
     {
       "name": "bailian",
-      "version": "0.1.0-rc.21",
+      "version": "0.1.0-rc.22",
       "summary": {
         "en": "Use Alibaba Cloud Model Studio (Bailian) chat, embedding, and image generation models.",
         "zh": "接入阿里云百炼的对话、嵌入与图片生成模型。"
@@ -472,14 +473,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-bailian",
-          "version": "0.1.0-rc.21",
-          "integrity": "sha512-mXk13tfhIU/ewUOdga7TQlPWA8J9HcpXfH8lDPtZ1TSbjxwKgAOTs07pEvelqPNHyLrM/RvFYE63/RRrUq8SZQ=="
+          "version": "0.1.0-rc.22",
+          "integrity": "sha512-xwf0qgfM4ujj11Aeuoa38U14h4GezrQ9HAOPHJRoYmWz34pqRKgqIPI5ymIxEBGObtX4mWfJNBHMfoM1LPCfUQ=="
         }
       }
     },
     {
       "name": "deepseek",
-      "version": "0.1.0-rc.18",
+      "version": "0.1.0-rc.19",
       "summary": {
         "en": "Use DeepSeek chat models.",
         "zh": "接入 DeepSeek 对话模型。"
@@ -506,14 +507,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-deepseek",
-          "version": "0.1.0-rc.18",
-          "integrity": "sha512-GGq9eaByfSqn6lPFOPXJDSw9OqyFIUlhmENgyTPGiNxxsDnHBeketc7kF2M3zozYSce/fx+Dr7xG6ZbMdq0jUA=="
+          "version": "0.1.0-rc.19",
+          "integrity": "sha512-9LfbtKwyBhGzePmivEHkKa44rrYjmlObU6MMvj1zVyF6X39NCIzIqYeL8/m1jTwRPze70gZe20fJdCEzNf+1OA=="
         }
       }
     },
     {
       "name": "telegram",
-      "version": "0.1.0-rc.20",
+      "version": "0.1.0-rc.21",
       "summary": {
         "en": "Connect a Telegram bot so members can chat with agents.",
         "zh": "接入 Telegram 机器人，在对话中与智能体互动。"
@@ -537,14 +538,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-telegram",
-          "version": "0.1.0-rc.20",
-          "integrity": "sha512-8aLScLGl/f3lPZIHHd7kUblL59L0Zibo9S3nc6ONCOlAfS0v4AkydtE3aeT4QTNuwCyP94OBOqR+jVsvdxvk8A=="
+          "version": "0.1.0-rc.21",
+          "integrity": "sha512-BrTh9xfFgQAgz+fS6tyXp+zU8R+GitfZd7rITikOgU2tRw2mwloNF8GaZu04iRPqsDFcr5IVcfHFPwzkP4UXvg=="
         }
       }
     },
     {
       "name": "theme-cyberpunk",
-      "version": "0.1.0-rc.23",
+      "version": "0.1.0-rc.24",
       "summary": {
         "en": "Apply a cyberpunk theme with custom visuals and optional sound effects.",
         "zh": "提供赛博朋克风格的平台主题、界面动效与可选音效。"
@@ -576,8 +577,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-theme-cyberpunk",
-          "version": "0.1.0-rc.23",
-          "integrity": "sha512-nFXsl/T+/uHI7r4j7T/6v4x+b8b5whunO/ASKz3CwG7/FiwT1c3cXYcdagDjLVkeqISf5vytaQMZWlPNl006RA=="
+          "version": "0.1.0-rc.24",
+          "integrity": "sha512-I4oOKIZwLZkRLukuWPgmtYozcaHT+1Nk4j5M4Y1J3CQ5CjGcQSPlxGWn5afbnFx+lrqAhl1vklPlsIE4C5Zokw=="
         }
       }
     },
@@ -608,7 +609,7 @@
     },
     {
       "name": "github",
-      "version": "0.1.0-rc.6",
+      "version": "0.1.0-rc.7",
       "summary": {
         "en": "Let agents work with GitHub repositories, issues, pull requests, and Actions as each connected member.",
         "zh": "让智能体以成员本人身份处理 GitHub 仓库、议题、拉取请求与工作流。"
@@ -626,14 +627,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-github",
-          "version": "0.1.0-rc.6",
-          "integrity": "sha512-cPTet5N+FRlbkeSZYSwL6wDvFa032PGFKe2jwBueeC16aB2g+lMvFK43rpQy4QsBv0Kzlg8SxZ70FcGlFvPFhQ=="
+          "version": "0.1.0-rc.7",
+          "integrity": "sha512-fxKsFUmdqKwngz9zmfutlTVMLs8FJVuJuITzL+CoThvfUHrTjTyEf5wJytMb5D8IRjH/n0KbC7drh70t823WIg=="
         }
       }
     },
     {
       "name": "memory",
-      "version": "0.1.0-rc.17",
+      "version": "0.1.0-rc.18",
       "summary": {
         "en": "Let agents remember each member across conversations, with search and a memory page.",
         "zh": "让智能体跨对话记住每位成员的偏好与信息，并支持检索管理。"
@@ -690,14 +691,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-memory",
-          "version": "0.1.0-rc.17",
-          "integrity": "sha512-kNGuQSIC6BybeudRvp1YficfQxTamVgHNtO2WGXPVuNQWpMjyNSZOjMflxFMFGvL+B5iYfoof8qtHl8aalXZXQ=="
+          "version": "0.1.0-rc.18",
+          "integrity": "sha512-p8HIynFhoOnhjyPE1mfLECSpHjBY6fPcA4hwNI0peEIJZu6jE4tMbWc9DB+FXDgSynS9/N02/mH3wrgHop3PUw=="
         }
       }
     },
     {
       "name": "file-preview",
-      "version": "0.1.0-rc.9",
+      "version": "0.1.0-rc.10",
       "summary": {
         "en": "Preview code, documents, spreadsheets, PDFs, SVGs, and archives inline in conversations.",
         "zh": "在对话中直接预览代码、文档、表格、PDF、SVG 和压缩包。"
@@ -744,14 +745,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-file-preview",
-          "version": "0.1.0-rc.9",
-          "integrity": "sha512-CLFAaPSguFbdht8+uac03BKz7zBSMAO4mOjlGv+p+QWFZOkYOs43bJUMTo+lGYRFedMRHuWtTkrvRBdsgOr43Q=="
+          "version": "0.1.0-rc.10",
+          "integrity": "sha512-B0D2L4O6AieEim1EsEzl77WHJD1RXsaSC2UWBPqJMi8GtAczdCtGeVhvxY4hA9tmOefIru5fjqjgoJFAhA/XqQ=="
         }
       }
     },
     {
       "name": "push-apns",
-      "version": "0.1.0-rc.7",
+      "version": "0.1.0-rc.8",
       "summary": {
         "en": "Send push notifications to iOS apps via Apple Push Notification service.",
         "zh": "通过 Apple 推送服务向 iOS 应用发送通知。"
@@ -784,14 +785,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-push-apns",
-          "version": "0.1.0-rc.7",
-          "integrity": "sha512-ra+y540BI1JKmljiS1jtuObgjwONqwyrdBrl1LSthHbt0t94B0DbAXLQDT78pWZyvxfcubiKGC2Uau5E5wyWFg=="
+          "version": "0.1.0-rc.8",
+          "integrity": "sha512-zwR4Ho7C0h7Gjr6Hs854IYf9la42QIbLrvGquYRn3BiFaLFK8XHfrx+w9iQ5IB4lNg75CBH11O9p+/1M7P+6Uw=="
         }
       }
     },
     {
       "name": "push-fcm",
-      "version": "0.1.0-rc.7",
+      "version": "0.1.0-rc.8",
       "summary": {
         "en": "Send push notifications to mobile apps via Firebase Cloud Messaging.",
         "zh": "通过 Firebase 云消息服务向移动应用发送推送通知。"
@@ -822,14 +823,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-push-fcm",
-          "version": "0.1.0-rc.7",
-          "integrity": "sha512-9XX20+TDnqBGDl4UFQNyyAp//+vMmrcCxoFaIgeUuRiBQ0F0XU57LEmuNnEE06I0eIQlsfWNLKulYWMaHMEsrA=="
+          "version": "0.1.0-rc.8",
+          "integrity": "sha512-JAFp8++xozUtdVQlANeGgMRAvp2p86bzdw2D3YKQ17nj0LYV5J0GNNUcSwMkxUQcFH5P4zVKsMaGIZfZdqScwQ=="
         }
       }
     },
     {
       "name": "push-jpush",
-      "version": "0.1.0-rc.6",
+      "version": "0.1.0-rc.7",
       "summary": {
         "en": "Send push notifications to Android devices in mainland China via JPush and vendor channels.",
         "zh": "通过极光及主流国产厂商通道向中国大陆 Android 手机发送推送通知。"
@@ -866,14 +867,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-push-jpush",
-          "version": "0.1.0-rc.6",
-          "integrity": "sha512-fuqXhVYnS6UNXiC9G+0IEVvxAmhB4H3NbgKaxTkWtBFe3nttEIdPSf4dzF9eXxl4MuRHPcBmloSqXeT8w8QdMA=="
+          "version": "0.1.0-rc.7",
+          "integrity": "sha512-r63frUW9Cn40j60LMjw19E1+M9LdqER0D3GKhyw3aGGa8XOQwUerx2lHszgp2HlLQt4/Q54DbT2k5yaX1hExpA=="
         }
       }
     },
     {
       "name": "google",
-      "version": "0.1.0-rc.9",
+      "version": "0.1.0-rc.10",
       "summary": {
         "en": "Enable Google sign-in and let agents access Gmail, Drive, Calendar, Docs, Sheets, Slides, and BigQuery.",
         "zh": "支持 Google 账号登录，并让智能体访问 Gmail、云盘、日历与文档等服务。"
@@ -912,14 +913,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-google",
-          "version": "0.1.0-rc.9",
-          "integrity": "sha512-JSD5ItPLi94uqiJqIUL6c2IcSR8Lf+iZ5emOmdkh0h+Cfp67j+46D7PPCdMhmd6Zu4zdeRe9ol84HQIVSV+GHA=="
+          "version": "0.1.0-rc.10",
+          "integrity": "sha512-1upUxMUVJnmP8uke0l9NrIQasb9givFEDSg6Sc3dDsVpFysMqh3WJBYQFDkhLiUEWGI9VvtgaQ5vgjnIHAfimw=="
         }
       }
     },
     {
       "name": "device-docker",
-      "version": "0.1.0-rc.41",
+      "version": "0.1.0-rc.42",
       "summary": {
         "en": "Give agents isolated workspaces running in Docker containers.",
         "zh": "在 Docker 容器里为智能体提供隔离的工作环境。"
@@ -940,21 +941,21 @@
           "config.deployment:runtime",
           "config.deployment:volumeDriver",
           "permissions.fullaccess.rawegress",
-          "provides:device-provider@1"
+          "provides:device-provider@2"
         ],
-        "sensitive": ["permissions.fullaccess.rawegress", "provides:device-provider@1"]
+        "sensitive": ["permissions.fullaccess.rawegress", "provides:device-provider@2"]
       },
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-docker",
-          "version": "0.1.0-rc.41",
-          "integrity": "sha512-0ZvOp2ICjK11x2llp0RMkwUJt3ctDDAvWhxg6oww99lF6Bs7VMnFw7sp8YB/LLZF0NutMgtlBWljSSg4FrhXZw=="
+          "version": "0.1.0-rc.42",
+          "integrity": "sha512-om8Gp/9a4bp/iy9ksLbGOylHXdnvfhRX4SItZDgyiaXdgtUc0NucW2bFTisEhyrBz8IFZE86FobyaSvu+FMHag=="
         }
       }
     },
     {
       "name": "device-e2b",
-      "version": "0.1.0-rc.41",
+      "version": "0.1.0-rc.42",
       "summary": {
         "en": "Give agents isolated workspaces in E2B cloud or self-hosted sandboxes.",
         "zh": "在 E2B 云端或自托管沙箱中为智能体提供隔离的工作环境。"
@@ -974,25 +975,28 @@
           "config.deployment:template",
           "config.deployment:timeoutSeconds",
           "permissions.net.privateendpoints:e2b",
-          "provides:device-provider@1"
+          "provides:device-provider@2",
+          "table:commands",
+          "table:instances",
+          "table:stop_receipts"
         ],
         "sensitive": [
           "config.deployment.secret:apiKey",
           "permissions.net.privateendpoints:e2b",
-          "provides:device-provider@1"
+          "provides:device-provider@2"
         ]
       },
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-e2b",
-          "version": "0.1.0-rc.41",
-          "integrity": "sha512-+SHDZikE4qRUdxXFaGGacpIBWvbYF/2BLS17gRWU8kn4mpJnYIAsaVEfxzioRn/tPNhsTja8eBDC/3psXdrLOw=="
+          "version": "0.1.0-rc.42",
+          "integrity": "sha512-pILEDv42uwcoXabiKkco2TEm6sxLSivQKU7z/gMFhjlhh8V+jWTG6WA8NcgxI9jORdAusklKXxjC6y3dunlqQA=="
         }
       }
     },
     {
       "name": "device-local",
-      "version": "0.1.0-rc.30",
+      "version": "0.1.0-rc.31",
       "summary": {
         "en": "Let members connect their own computers as devices for agents.",
         "zh": "让成员将自己的电脑接入平台，作为智能体的工作设备。"
@@ -1005,24 +1009,25 @@
       "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/device-local#readme",
       "permissions": {
         "keys": [
-          "permissions.dialin:capybara-device/8",
-          "provides:device-provider@1",
+          "permissions.dialin:capybara-device/9",
+          "provides:device-provider@2",
           "table:bindings",
-          "table:connections"
+          "table:connections",
+          "table:file_systems"
         ],
-        "sensitive": ["provides:device-provider@1"]
+        "sensitive": ["provides:device-provider@2"]
       },
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-local",
-          "version": "0.1.0-rc.30",
-          "integrity": "sha512-FgSeiBUhQqxPa7EYvZ6DSVlITOnXrb5TxAhp9Rz+Auq/iU+8JzndJ2hdq1DZXe0jUD6uqKWsGZgCiitMgPNP1g=="
+          "version": "0.1.0-rc.31",
+          "integrity": "sha512-Qq3fZHaXcp38YSIm/FwRWi8Q4gPIZDkOdmlcdf/OgMaTTweWELpFMglaqp1gqbHuo6cimT6uibH7xVva33CrnQ=="
         }
       }
     },
     {
       "name": "atlassian",
-      "version": "0.1.0-rc.4",
+      "version": "0.1.0-rc.5",
       "summary": {
         "en": "Let agents work with Jira, Confluence, and Bitbucket as each connected member.",
         "zh": "让智能体以成员本人身份访问 Jira、Confluence 和 Bitbucket。"
@@ -1040,14 +1045,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-atlassian",
-          "version": "0.1.0-rc.4",
-          "integrity": "sha512-BgvNwY7+1CQwqdhqWUftE0e3VqJXLsxR9MMZ6U35vuZmr/k1FI5LA8Qe3TVmLSh9tjEcQQYQ/PF72bXCtzqQMw=="
+          "version": "0.1.0-rc.5",
+          "integrity": "sha512-J5YtTj6vd8rstHpSYC+hBO1h58PfogU6GT6FiEhmYI8MvlM5mLw6TboDJQCrEScXSS5OO83XlkbNfhHylk3zCQ=="
         }
       }
     },
     {
       "name": "browser",
-      "version": "0.1.0-rc.31",
+      "version": "0.1.0-rc.32",
       "summary": {
         "en": "Let agents use a real browser on the device, with live viewing and manual takeover.",
         "zh": "让智能体在设备中操作真实浏览器，支持实时查看与人工接管。"
@@ -1165,14 +1170,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-browser",
-          "version": "0.1.0-rc.31",
-          "integrity": "sha512-80Tx6CHFcA9bGqspMyTdax3Z4E7dqVDQVViJQf6OGi68KUtCex/cYlqAszr5t8PgIdkNwbVRnUmN6EG+X5wn6g=="
+          "version": "0.1.0-rc.32",
+          "integrity": "sha512-AnMrUSo3E5Fqhwzwp064p/C4ohVJFGfrxriMYr1apFkrJrrfWBodmHgPGhPE8jhT7IQz/XoHYMkAMGpOlT1tWw=="
         }
       }
     },
     {
       "name": "collab",
-      "version": "0.1.0-rc.18",
+      "version": "0.1.0-rc.19",
       "summary": {
         "en": "Manage projects, requirements, tasks, bugs, and decisions with people and agents together.",
         "zh": "让人与智能体共同管理项目、需求、任务、缺陷与决策产物。"
@@ -1293,14 +1298,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-collab",
-          "version": "0.1.0-rc.18",
-          "integrity": "sha512-LK3cW5OfxQNypKTd9LbDbupPsnOBX/iK1GG2hroNHxt1Ygm9HZY5TKv2vQztWmkMcSdR/jM98MBM7ZTzBpPdWA=="
+          "version": "0.1.0-rc.19",
+          "integrity": "sha512-Zo9HE5GRDIplbPWomhVKYRu/ZCdPvFCI+XeMNoM1kwOhusWm5dDKC4UgN5FRijZqn8tCFQPSTgMV2MPxF2LhCA=="
         }
       }
     },
     {
       "name": "local-agents",
-      "version": "0.1.0-rc.8",
+      "version": "0.1.0-rc.9",
       "summary": {
         "en": "Use Claude Code, Codex and Antigravity on your own computer as conversation targets.",
         "zh": "在自己的电脑上使用 Claude Code、Codex、Antigravity，作为会话的对话对象。"
@@ -1316,7 +1321,6 @@
           "permissions.client",
           "permissions.deviceaccess.host:agents",
           "permissions.deviceaccess:agents",
-          "permissions.kv",
           "provides:conversation-target@1",
           "table:added_agents",
           "table:agent_usage",
@@ -1337,8 +1341,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-local-agents",
-          "version": "0.1.0-rc.8",
-          "integrity": "sha512-S/TeiW+4iunCVAyvLec+yjE4nGy0BcfLf5y86geHOsg9oOJnLT0fe87JfUplRI96cqbr+XiKF2hyh3JlGv3ieA=="
+          "version": "0.1.0-rc.9",
+          "integrity": "sha512-kJ3pB3nynqsU7pcProYhRdQpDKaLMJfFur/bx5CMLKcjy7RPWJKzbwpX2ZaIqTmYuPpkFs/jafRvGOc4FcqWBw=="
         }
       }
     }
