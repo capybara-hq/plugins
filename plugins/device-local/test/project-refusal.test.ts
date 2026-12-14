@@ -17,7 +17,7 @@ const failure = (error: Record<string, unknown>) => {
 describe("project refusals", () => {
   it("maps each refusal code to fixed text, never the machine's message", () => {
     for (const refusal of ["other-connection", "denied"] as const) {
-      for (const op of ["list", "scan", "browseList", "browseScan"]) {
+      for (const op of ["list", "scan"]) {
         const e = failureOf(
           failure({ kind: "project_refused", message: "<b>evil</b>", refusal }),
           op,
@@ -47,7 +47,7 @@ describe("project refusals", () => {
     expect(isProjectPathRefusedError(denied)).toBe(false);
   });
 
-  it("the protocol 6 outside-reach code is no protocol 8 refusal", () => {
+  it("the protocol 6 outside-reach code is no protocol 9 refusal", () => {
     expect(() =>
       parseDeviceFrame(
         { ok: false, error: { kind: "project_refused", message: "x", refusal: "outside-reach" } },

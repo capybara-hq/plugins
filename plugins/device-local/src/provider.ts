@@ -1,40 +1,37 @@
 import {
+  CLOCK_SKEW_MS,
   DEVICE_SERVICE_MAX_MESSAGE,
   DeviceAccessError,
+  type DeviceFence,
   DeviceOfflineError,
   type DeviceProvider,
-  type DeviceServiceNetwork,
   type DeviceServiceStatus,
-  type DeviceSignedResult,
+  deviceExecTagTime,
   deviceServiceFilesDigest,
-  type ExecResult,
   type ExtensionContext,
-  type FileSystemHandle,
   isDeviceOfflineError,
-  parseSandboxBrowseScope,
-  parseSandboxOperationScope,
-  parseSandboxPreparationScope,
-  type SandboxBackground,
-  type SandboxBrowse,
-  type SandboxBrowseScope,
+  parseExecRequest,
+  parseLowerCeiling,
+  parseLowerCeilingAck,
+  parseRefresh,
+  parseRefreshAck,
+  parseServiceAdmission,
+  parseServicePlacement,
+  parseTreeStop,
   SandboxGoneError,
   type SandboxHandle,
-  type SandboxLimits,
-  type SandboxOperation,
-  type SandboxOperationScope,
-  SandboxPermissionUnsupportedError,
-  type SandboxPreparation,
-  type SandboxPreparationScope,
+  SandboxOperationOutcomeUnknownError,
   type SandboxRoots,
-  SandboxScopeValidationError,
-  StaleFenceError,
   ToolError,
 } from "@capybara-hq/plugin-sdk";
-import type { BackgroundReadOutputResult } from "@capybara-hq/plugin-sdk/device-protocol";
-import { createInstanceBindings } from "./bindings.js";
+import {
+  type DeviceOp,
+  parseDeviceFrame,
+  parseDeviceServiceRules,
+} from "@capybara-hq/plugin-sdk/device-protocol";
+import { activate, checkFence, reserve, retire } from "./bindings.js";
 import {
   EXEC_DEADLINE_MARGIN_MS,
-  HOST_SERVICE_ENSURE_DEADLINE_MS,
   machineCall,
   OP_DEADLINE_MS,
   parseServiceAck,
@@ -77,21 +74,11 @@ export async function frameCapacity(
   return cap.maxFrameBytes;
 }
 
-/** The most bytes one managed-output read or tail carries (the background contract's bound). */
-const OUTPUT_READ_BYTES = 65_536;
-
 const NAME_PREFIX = "cap-device-";
 
-/**
- * The handle of a device's instance on its machine: the device id (one instance per device), the
- * roots the machine reported at `create`, the org's limits the kernel created it with, and the
- * generation bound at `create`. The limits in force are the binding's stored ones (`update`
- * replaces them; the kernel keeps the handle as `create` returned it): `limits` here only stands
- * for a binding row that stores none.
- */
 export interface LocalDeviceHandle extends SandboxHandle {
   roots: SandboxRoots;
-  limits: SandboxLimits;
+
   generation: string;
 }
 
@@ -104,48 +91,11 @@ export const deviceIdOfName = (name: string): string | undefined =>
 /** The handle's local fields, or undefined when it is not one this provider made. */
 function localHandle(h: SandboxHandle): LocalDeviceHandle | undefined {
   const l = h as Partial<LocalDeviceHandle>;
-  return l.roots && l.limits && typeof l.generation === "string"
-    ? (h as LocalDeviceHandle)
-    : undefined;
+  return l.roots && typeof l.generation === "string" ? (h as LocalDeviceHandle) : undefined;
 }
-
-const sameRoots = (a: SandboxRoots, b: SandboxRoots): boolean =>
-  a.workspace === b.workspace && a.skills === b.skills && a.tmp === b.tmp;
 
 const bytesOf = (b64: string): Uint8Array => new Uint8Array(Buffer.from(b64, "base64"));
 const b64Of = (data: Uint8Array): string => Buffer.from(data).toString("base64");
-
-/** A raw method: a protocol 8 machine runs work only under an admitted operation scope. */
-const refuseRaw =
-  (method: string) =>
-  async (..._args: unknown[]): Promise<never> => {
-    throw new SandboxPermissionUnsupportedError(
-      `${method} without an operation scope is not available on a connected machine; run it through an admitted operation scope`,
-    );
-  };
-
-/**
- * The scope of a device with an owner: it must carry the operation's rules, with write roots (never
- * the whole instance) and the public network open. Anything else is the kernel's scope error
- * (`SandboxScopeValidationError`), refused before a request is built or sent; the protocol 8
- * request parser would refuse it as a bare protocol error.
- */
-function requireOwnerRules(scope: SandboxOperationScope): SandboxOperationScope {
-  const { rules } = scope;
-  if (rules === undefined)
-    throw new SandboxScopeValidationError(
-      "A connected machine takes the operation's rules (scope.rules), not a filesystem and network scope",
-    );
-  if (rules.writeRoots === "instance")
-    throw new SandboxScopeValidationError(
-      "A connected machine takes write roots in the operation's rules, never the whole instance",
-    );
-  if (rules.publicNetwork !== "open")
-    throw new SandboxScopeValidationError(
-      "A connected machine keeps the public network open; its rules cannot carry an allowlist",
-    );
-  return scope;
-}
 
 /** An absolute path the machine reported: a string starting with `/`, without NUL. */
 const isAbsolutePath = (v: unknown): v is string =>
@@ -219,428 +169,245 @@ function requireLocal(h: SandboxHandle): LocalDeviceHandle {
   return l;
 }
 
-/** The provider without its report, permission support and dial-in handler (Task 17's parts). */
-export type DeviceLocalLifecycle = Omit<DeviceProvider, "report" | "permissionSupport" | "dialIn">;
+export type DeviceLocalLifecycle = Omit<DeviceProvider, "report" | "dialIn">;
 
-/**
- * `device-provider@1` for devices served by a machine connected with `capybara-device`: every
- * operation runs on the device's machine through `ctx.dialIn` (protocol 8), with the operation's
- * rules (`scope.rules`) passed to the machine as the kernel sent them. The file system is the
- * device's directories on the machine, which belong to the machine's owner: `createFileSystem`
- * touches nothing and `destroyFileSystem` only forgets the device's rows. Deleting the device
- * revokes the machine's credential in the kernel; the machine then deletes only its credential
- * file, and the workspace (`~/.capybara/workspace/<device id>`) and internal directory
- * (`~/.capybara/devices/<device id>`) stay for the owner to delete.
- *
- * Every instance generation is bound before use ({@link createInstanceBindings}): `create` binds a
- * new one, `resume` re-verifies the bound one. `suspend` and `destroy` end the generation's tracked
- * background work on the machine (files kept), so the kernel's idle suspension and limits recreate
- * never leave machine work running untracked; neither fails while the machine is offline (the next
- * `resume` or `create` ends it before anything else runs).
- */
 export function createDeviceLocalProvider(
   ctx: Pick<ExtensionContext, "dialIn" | "log"> & Partial<Pick<ExtensionContext, "devices">>,
   store: DeviceLocalStore,
   opts: { now?: () => number } = {},
 ): DeviceLocalLifecycle {
   const call = machineCall(ctx.dialIn);
-  const bindings = createInstanceBindings(call, store, opts.now);
-  /**
-   * Before a call on an existing instance reaches the machine: the handle is this provider's and
-   * the device has a bound generation that is the handle's (`SandboxGoneError` otherwise: the
-   * kernel recreates the instance). Nothing is sent. Only stops (`stopService`,
-   * `background.stop`) skip it, so ending work never waits for a binding.
-   */
-  const checkAdmission = async (h: SandboxHandle): Promise<LocalDeviceHandle> => {
+  const now = opts.now ?? Date.now;
+  const checkAdmission = async (h: SandboxHandle) => {
     const l = requireLocal(h);
-    const binding = await store.binding(l.id);
-    if (!binding)
-      throw new SandboxGoneError("The device's machine holds no instance generation for it");
-    if (binding.generation !== l.generation)
-      throw new SandboxGoneError("The device's machine no longer holds this instance generation");
+    const b = await store.binding(l.id);
+    if (b?.status !== "active" || b.generation !== l.generation)
+      throw new SandboxGoneError("The device no longer holds this instance generation");
     return l;
   };
-  /** One operation under its admitted scope, sent to the machine unchanged (its rules too). */
-  const scopedCall = async (
-    h: LocalDeviceHandle,
-    op: Parameters<typeof call>[1],
-    scope: SandboxOperationScope | SandboxBrowseScope | SandboxPreparationScope,
-    args: Record<string, unknown>,
-    opts: Parameters<typeof call>[3],
-  ) => {
-    await checkAdmission(h);
-    return await call(h.id, op, { ...args, scope }, opts);
-  };
-
-  /**
-   * The machine's `create`: it drops the bound generation's tracked background work (exact stops
-   * by reference, files kept) and answers the device directory's roots. The only protocol 8
-   * operation that ends a generation's work without stopping the program.
-   */
-  const machineCreate = async (
-    deviceId: string,
-    limits: SandboxLimits,
-    signal: AbortSignal,
-  ): Promise<SandboxRoots> =>
-    (
-      (await call(deviceId, "create", { limits }, { deadlineMs: OP_DEADLINE_MS, signal })) as {
-        roots: SandboxRoots;
-      }
-    ).roots;
-
-  /**
-   * `suspend` / `destroy`: ends the generation's background work when the machine is online. A
-   * failure is logged, never thrown: the kernel treats every background task of a suspended or
-   * destroyed instance as finished, and the next `resume` or `create` ends what is left first.
-   */
-  const endGenerationWork = async (
+  const send = async <Op extends DeviceOp>(
     h: SandboxHandle,
+    op: Op,
+    args: object,
     signal: AbortSignal,
-    why: "suspend" | "destroy",
-  ): Promise<void> => {
+    deadlineMs = OP_DEADLINE_MS,
+  ) => {
     signal.throwIfAborted();
-    const l = localHandle(h);
-    if (!l) return;
-    try {
-      // an older handle never ends the live generation's work: only the device's bound one
-      const b = await store.binding(l.id);
-      if (b?.generation !== l.generation) return;
-      if (!(await ctx.dialIn.online(l.id))) return;
-      await machineCreate(l.id, b.limits ?? l.limits, signal);
-    } catch (e) {
-      if (signal.aborted) throw e;
-      if (!isDeviceOfflineError(e))
-        ctx.log.warn(`could not end the device's work on its machine at ${why}`, {
-          deviceId: l.id,
-          error: e instanceof Error ? e.message : String(e),
-        });
+    const l = await checkAdmission(h);
+    return call(l.id, op, args, { signal, deadlineMs });
+  };
+  const checkStart = (tag: string) => {
+    const time = deviceExecTagTime(tag);
+    if (time === null || time > now() + CLOCK_SKEW_MS)
+      throw new TypeError("Expected a lowercase UUIDv7 tag within the clock skew limit");
+  };
+
+  const kill: DeviceProvider["kill"] = async (h, { tags }, signal) => {
+    signal.throwIfAborted();
+    const requested = [...tags];
+    parseDeviceFrame({ op: "kill", args: { tags: requested } }, "req");
+    await checkAdmission(h);
+    const killed: string[] = [],
+      stopped: string[] = [];
+    // Allow room for both arrays even when every requested command is running.
+    const cap = await frameCapacity(ctx.dialIn, h.id);
+    const batchSize = Math.floor((cap - 1024) / (2 * 67));
+    if (batchSize < 1)
+      throw new ToolError("The negotiated frame cannot carry a stop acknowledgement");
+    for (let i = 0; i < requested.length; i += batchSize) {
+      const batch = requested.slice(i, i + batchSize);
+      const result = await send(h, "kill", { tags: batch }, signal);
+      const expected = new Set(batch);
+      for (const list of [result.killed, result.stopped]) {
+        if (list.some((tag) => !expected.has(tag)) || new Set(list).size !== list.length)
+          throw new ToolError("The machine returned an invalid stop acknowledgement");
+      }
+      killed.push(...result.killed);
+      stopped.push(...result.stopped);
     }
+    await checkAdmission(h);
+    return { killed, stopped };
   };
 
-  /**
-   * Before an operation reaches the machine: the handle's generation must be the device's bound
-   * one and its binding attested by the machine's last hello. Otherwise the machine will never
-   * serve it again (a newer generation, or the program restarted unbound, typically after an
-   * upgrade): `SandboxGoneError`, on which the kernel recreates the instance (a new generation
-   * bound under the machine's current runtime). Nothing is sent to the machine.
-   */
-  const assertLive = async (h: SandboxHandle): Promise<LocalDeviceHandle> => {
-    const l = requireLocal(h);
-    const b = await store.binding(l.id);
-    if (!b || b.generation !== l.generation)
-      throw new SandboxGoneError("The device's machine no longer holds this instance generation");
-    if (b.unattested)
-      throw new SandboxGoneError(
-        "The machine restarted without this instance's binding (for example after an upgrade)",
-      );
-    // the limits in force: the binding's, which `update` replaces
-    return b.limits ? { ...l, limits: b.limits } : l;
-  };
-
-  /** The limits the handle's generation enforces now: its binding's, else the handle's own. */
-  const limitsInForce = async (l: LocalDeviceHandle): Promise<SandboxLimits> => {
-    const b = await store.binding(l.id);
-    return b?.generation === l.generation && b.limits ? b.limits : l.limits;
-  };
-
-  /** Refuses a lifecycle call whose fence token is lower than the device's stored one. */
-  const assertFence = async (
-    deviceId: string,
-    fence: { token: number } | null | undefined,
-    op: string,
-  ): Promise<void> => {
-    if (fence === null || fence === undefined) return;
-    const held = (await store.binding(deviceId))?.fenceToken;
-    if (held !== undefined && held > fence.token)
-      throw new StaleFenceError(
-        `device-local: the device ${deviceId} holds fence ${held}; ${op} carries ${fence.token}`,
-        { current: held },
-      );
-  };
-
-  /** The scoped native methods of one operation, relayed under `prefix` with their scope. */
-  const native = (
-    h: LocalDeviceHandle,
-    scope: SandboxOperationScope | SandboxBrowseScope | SandboxPreparationScope,
-    prefix: "" | "prepare" | "browse",
-    factorySignal: AbortSignal,
-  ): Omit<Required<SandboxOperation>, "exec"> => {
-    const send = (op: string, args: Record<string, unknown>, signal: AbortSignal) =>
-      scopedCall(
-        h,
-        (prefix ? prefix + op.charAt(0).toUpperCase() + op.slice(1) : op) as never,
-        scope,
-        args,
-        { deadlineMs: OP_DEADLINE_MS, signal: AbortSignal.any([factorySignal, signal]) },
-      );
-    return {
-      readFile: async (path, o) => {
-        const cap = await frameCapacity(ctx.dialIn, h.id);
-        const maxBytes = Math.min(o.maxBytes, maxReadBytes(cap));
-        const r = (await send("readFile", { path, maxBytes }, o.signal)) as {
-          dataB64: string;
-          truncated: boolean;
-        } | null;
-        return r === null ? null : { data: bytesOf(r.dataB64), truncated: r.truncated };
-      },
-      writeFile: async (path, data, signal) => {
-        const cap = await frameCapacity(ctx.dialIn, h.id);
-        if (data.byteLength > maxReadBytes(cap))
-          throw new ToolError(
-            `The file is too large to send to the connected machine in one piece (${data.byteLength} bytes, at most ${maxReadBytes(cap)}); use smaller writes, or ask a platform admin to raise the dial-in frame limit`,
-          );
-        await send("writeFile", { path, dataB64: b64Of(data) }, signal);
-      },
-      stat: async (path, signal) =>
-        (await send("stat", { path }, signal)) as Awaited<ReturnType<SandboxOperation["stat"]>>,
-      list: async (path, o) =>
-        (await send("list", { path, limit: o.limit }, o.signal)) as Awaited<
-          ReturnType<NonNullable<SandboxOperation["list"]>>
-        >,
-      scan: async (base, o) =>
-        (await send("scan", { base }, o.signal)) as Awaited<
-          ReturnType<NonNullable<SandboxOperation["scan"]>>
-        >,
-    };
-  };
-
-  const background: SandboxBackground = {
-    start: async (h, input, args) => {
-      const scope = requireOwnerRules(parseSandboxOperationScope(input));
-      const l = await assertLive(h);
-      // the machine knows its bound generation: the kernel's generation never goes on the wire
-      const { signal, instanceGeneration: _generation, ...rest } = args;
-      signal.throwIfAborted();
-      return (await scopedCall(l, "backgroundStart", scope, rest, {
-        deadlineMs: args.timeoutMs + EXEC_DEADLINE_MARGIN_MS,
-        signal,
-      })) as Awaited<ReturnType<SandboxBackground["start"]>>;
-    },
-    status: async (h, ref, signal) => {
-      await checkAdmission(h);
-      return (await call(
-        h.id,
-        "backgroundStatus",
-        { ref },
-        { deadlineMs: OP_DEADLINE_MS, signal },
-      )) as Awaited<ReturnType<SandboxBackground["status"]>>;
-    },
-    readOutput: async (h, ref, o) => {
-      o.signal.throwIfAborted();
-      const cap = await frameCapacity(ctx.dialIn, h.id);
-      const maxBytes = Math.min(o.maxBytes, OUTPUT_READ_BYTES, maxReadBytes(cap));
-      await checkAdmission(h);
-      const r = (await call(
-        h.id,
-        "backgroundReadOutput",
-        { ref, offset: o.offset, maxBytes },
-        { deadlineMs: OP_DEADLINE_MS, signal: o.signal },
-      )) as BackgroundReadOutputResult;
-      if ("unavailable" in r) return r;
-      return {
-        data: bytesOf(r.dataB64),
-        offset: r.offset,
-        nextOffset: r.nextOffset,
-        totalBytes: r.totalBytes,
-      };
-    },
-    tail: async (h, ref, o) => {
-      const cap = await frameCapacity(ctx.dialIn, h.id);
-      await checkAdmission(h);
-      const r = (await call(
-        h.id,
-        "backgroundTail",
-        { ref, maxBytes: Math.min(o.maxBytes, OUTPUT_READ_BYTES, maxReadBytes(cap)) },
-        { deadlineMs: OP_DEADLINE_MS, signal: o.signal },
-      )) as { dataB64: string; truncated: boolean } | { unavailable: "lost" | "expired" };
-      return "unavailable" in r ? r : { data: bytesOf(r.dataB64), truncated: r.truncated };
-    },
-    stop: async (h, ref, o) =>
-      (await call(
-        h.id,
-        "backgroundStop",
-        { ref, graceMs: o.graceMs },
-        { deadlineMs: OP_DEADLINE_MS, signal: o.signal },
-      )) as Awaited<ReturnType<SandboxBackground["stop"]>>,
+  const destroy = async (
+    id: string,
+    generation: string | undefined,
+    signal: AbortSignal,
+    fence: DeviceFence | null,
+  ) => {
+    signal.throwIfAborted();
+    const b = await store.binding(id);
+    if (!b || (generation !== undefined && generation !== b.generation)) return;
+    checkFence(b, fence);
+    if (b.status !== "retired")
+      await call(id, "destroy", {}, { signal, deadlineMs: OP_DEADLINE_MS });
+    await retire(store, id, b.generation, fence);
   };
 
   return {
-    concurrentExec: true,
-    networkAllowlist: true,
-    sessionIsolation: false,
-
-    operation: async (h, input, signal) => {
-      const scope = requireOwnerRules(parseSandboxOperationScope(input));
-      const l = await assertLive(h);
-      const methods = native(l, scope, "", signal);
-      return {
-        ...methods,
-        exec: async (args) => {
-          const { signal: callSignal, ...rest } = args;
-          const combined = AbortSignal.any([signal, callSignal]);
-          combined.throwIfAborted();
-          // the machine's private-network report (`asks`, `privateAccess`) passes on as parsed
-          return (await scopedCall(l, "exec", scope, rest, {
-            deadlineMs: args.timeoutMs + EXEC_DEADLINE_MARGIN_MS,
-            signal: combined,
-          })) as ExecResult;
-        },
-      };
+    declarations: {
+      owner: true,
+      outsideSandbox: true,
+      privateHosts: true,
+      egressAllowlist: false,
+      hostServices: true,
     },
-    prepare: async (h, input, signal) => {
-      const scope = parseSandboxPreparationScope(input);
-      const l = await assertLive(h);
-      const n = native(l, scope, "prepare", signal);
-      return {
-        readFile: n.readFile,
-        writeFile: n.writeFile,
-        stat: n.stat,
-      } satisfies SandboxPreparation;
-    },
-    browse: async (h, input, signal) => {
-      const scope = parseSandboxBrowseScope(input);
-      const l = await assertLive(h);
-      const n = native(l, scope, "browse", signal);
-      return { stat: n.stat, list: n.list, scan: n.scan } satisfies SandboxBrowse;
-    },
-    revokeOperation: async (h, ref, signal) => {
-      await call(h.id, "revokeOperation", { ref }, { deadlineMs: OP_DEADLINE_MS, signal });
-    },
-    // Owed operations belong to the device even when it has no bound instance.
-    async deliverSigned({ deviceId }, op, signal) {
-      return (await call(deviceId, "signed", op, {
-        deadlineMs: OP_DEADLINE_MS,
-        signal,
-      })) as DeviceSignedResult;
-    },
-    background,
-
-    async createFileSystem(args): Promise<FileSystemHandle> {
-      args.signal.throwIfAborted();
-      const id = deviceIdOfName(args.name);
-      if (id === undefined) throw new Error(`not a device name: ${args.name}`);
+    async createFileSystem({ name, signal }) {
+      signal.throwIfAborted();
+      const id = deviceIdOfName(name);
+      if (!id) throw new Error("Invalid device name");
       return { id };
     },
-
-    /**
-     * The device is deleted: its rows go (connection and binding). The files are the machine
-     * owner's: nothing is sent to the machine (never a machine stop).
-     */
     async destroyFileSystem(fs, signal) {
       signal.throwIfAborted();
       await store.forget(fs.id);
     },
-
-    async destroyFileSystemByName(_name, signal) {
+    async destroyFileSystemByName(name, signal) {
       signal.throwIfAborted();
+      const id = deviceIdOfName(name);
+      if (id) await store.forget(id);
     },
-
-    /**
-     * Asks the machine for a new instance (it ends the older generation's background work), then
-     * commits and binds the next generation before the handle is handed out.
-     */
-    async create(args): Promise<LocalDeviceHandle> {
-      const id = args.fileSystem.id;
-      if (deviceIdOfName(args.name) !== id)
-        throw new Error(`instance ${args.name} does not belong to file system ${id}`);
-      // a stale holder is refused before the machine is asked (a read: the commit below compares
-      // again in its locked transaction); without a fence (an older kernel) nothing is compared
-      // and the new generation stores 0
-      const fence = args.fence?.token;
-      await assertFence(id, args.fence, "create");
-      const roots = await machineCreate(id, args.limits, args.signal);
-      const binding = await bindings.bindNew(id, args.signal, { limits: args.limits, fence });
-      return { id, roots, limits: args.limits, generation: binding.generation };
-    },
-
-    /**
-     * Applies new limits to the running generation without recreating it, a store write only:
-     * every command carries its operation's rules instead, and the next `ensureService` sends the
-     * stored network, on which the machine restarts a running service started with another. A
-     * network widening (every enforced host still allowed) is stored with the new resources and
-     * `updated`; a narrowing or a call without a fence answers `recreate`, since a running
-     * service could still reach a removed host. A token lower than the stored one is refused with
-     * `StaleFenceError`, checked and stored in one step.
-     */
-    async update(h, limits, signal, fence) {
+    async create({
+      name,
+      fileSystem: { id },
+      limits,
+      rules,
+      fence,
+      signal,
+    }): Promise<LocalDeviceHandle> {
       signal.throwIfAborted();
-      const l = requireLocal(h);
-      if (fence === undefined) return "recreate";
-      const answer = await store.updateLimits(l.id, l.generation, limits, fence.token, l.limits);
-      if (answer === "gone")
-        throw new SandboxGoneError("The device's machine no longer holds this instance generation");
-      return answer;
+      if (deviceIdOfName(name) !== id)
+        throw new Error("The instance does not belong to this file system");
+      const { args } = parseDeviceFrame({ op: "create", args: { limits, rules } }, "req");
+      const { generation, connectionId } = await reserve(store, id, fence, now);
+      const { roots } = await call(id, "create", args, { signal, deadlineMs: OP_DEADLINE_MS });
+      await activate(store, id, generation, connectionId);
+      return { id, roots, generation };
     },
-
-    /**
-     * Needs the machine online. Ends any background work a suspension could not reach (the machine
-     * was offline then), then re-verifies the generation's binding. `gone` (the kernel recreates the
-     * instance) when the handle is not this provider's, the machine's hello did not attest the
-     * generation (unattested: answered at once, with no round trip), the device directory's roots
-     * changed (a new login into another directory), or the generation can never be bound
-     * again.
-     */
-    async resume(h, signal) {
+    async resume(h, { rules }, signal) {
       signal.throwIfAborted();
       const l = localHandle(h);
       if (!l) return "gone";
-      if (!(await ctx.dialIn.online(l.id))) throw new DeviceOfflineError(l.id);
-      const current = await store.binding(l.id);
-      if (current?.generation !== l.generation) return "gone";
-      // the machine came back without this binding (its program restarted unbound, typically
-      // upgraded to another runtime): it never serves the generation again, so nothing is asked
-      if (current.unattested) return "gone";
-      const roots = await machineCreate(l.id, current.limits ?? l.limits, signal);
-      if (!sameRoots(roots, l.roots)) return "gone";
-      return (await bindings.rebind(l.id, l.generation, signal)) === "bound" ? "resumed" : "gone";
+      const b = await store.binding(h.id);
+      if (b?.generation !== l.generation || b.status !== "active") return "gone";
+      const { state } = await send(h, "resume", { rules }, signal);
+      await checkAdmission(h);
+      return state;
     },
-
     async suspend(h, signal) {
-      await endGenerationWork(h, signal, "suspend");
+      signal.throwIfAborted();
+      const b = await store.binding(h.id);
+      if (b && b.status === "active" && localHandle(h)?.generation === b.generation)
+        await send(h, "suspend", {}, signal);
     },
-
     async destroy(h, signal, fence) {
       signal.throwIfAborted();
       const l = localHandle(h);
-      // a stale holder never ends the work of the generation a newer holder uses
-      if (l && (await store.binding(l.id))?.generation === l.generation)
-        await assertFence(l.id, fence, "destroy");
-      await endGenerationWork(h, signal, "destroy");
+      if (l) await destroy(h.id, l.generation, signal, fence);
     },
-
-    /**
-     * No handle, so no limits to send with the machine's `create`: nothing to do. The next
-     * `create` ends the older generation's work before it binds a new one.
-     */
-    async destroyByName(_name, signal) {
+    async destroyByName(name, signal, fence) {
       signal.throwIfAborted();
+      const id = deviceIdOfName(name);
+      if (id) await destroy(id, undefined, signal, fence);
     },
-
-    /** A protocol 8 machine has no broad kill: the kernel revokes exact operations instead. */
-    async killAll(_h, signal) {
+    async exec(h, req, signal) {
       signal.throwIfAborted();
-    },
-
-    async killTagged(_h, _tags, signal) {
+      const { tag } = req;
+      checkStart(tag);
+      const { args } = parseDeviceFrame({ op: "exec", args: req }, "req");
+      await checkAdmission(h);
       signal.throwIfAborted();
+      try {
+        return await call(h.id, "exec", args, {
+          signal,
+          deadlineMs: req.timeoutMs + EXEC_DEADLINE_MARGIN_MS,
+        });
+      } catch (error) {
+        if (!signal.aborted) throw error;
+        // The channel drops a cancelled response. Confirm that the exact tag is fenced
+        // before reporting an interrupted command, even if the original frame was delayed.
+        const result = await kill(h, { tags: [tag] }, AbortSignal.timeout(4000));
+        if (!result.stopped.includes(tag))
+          throw new SandboxOperationOutcomeUnknownError(
+            "The machine has not confirmed the aborted command stopped",
+          );
+        return { stdout: "", stderr: "", exitCode: null, timedOut: false, truncated: false };
+      }
+    },
+    async startBackground(h, req, signal) {
+      signal.throwIfAborted();
+      const parsed = parseExecRequest(req);
+      checkStart(parsed.tag);
+      return send(h, "backgroundStart", parsed, signal, parsed.timeoutMs + EXEC_DEADLINE_MARGIN_MS);
+    },
+    backgroundStatus: (h, args, signal) => send(h, "backgroundStatus", args, signal),
+    backgroundTail: (h, args, signal) => send(h, "backgroundTail", args, signal),
+    kill,
+    async readFile(h, { path, maxBytes, rules }, signal) {
+      signal.throwIfAborted();
+      const cap = await frameCapacity(ctx.dialIn, h.id);
+      const limit = Math.min(maxBytes, maxReadBytes(cap));
+      const r = await send(h, "readFile", { path, maxBytes: limit, rules }, signal);
+      if (!r) return null;
+      const data = bytesOf(r.dataB64);
+      if (data.length > limit || b64Of(data) !== r.dataB64)
+        throw new ToolError("Invalid file data from the machine");
+      return { data, truncated: r.truncated };
+    },
+    async writeFile(h, { path, bytes, rules }, signal) {
+      signal.throwIfAborted();
+      const cap = await frameCapacity(ctx.dialIn, h.id);
+      if (bytes.byteLength > maxReadBytes(cap))
+        throw new ToolError("The file is too large for the connected machine. Use smaller writes.");
+      await send(h, "writeFile", { path, dataB64: b64Of(bytes), rules }, signal);
+    },
+    stat: (h, args, signal) => send(h, "stat", args, signal),
+    list: (h, path, { signal, limit }) => send(h, "list", { path, limit }, signal),
+    scan: (h, base, { signal }) => send(h, "scan", { base }, signal),
+    async refreshDeadline(h, input, signal) {
+      const refresh = parseRefresh(input);
+      const result = await send(h, "refreshDeadline", refresh, signal);
+      await checkAdmission(h);
+      return parseRefreshAck(result, refresh);
+    },
+    async stopTree(h, input, signal) {
+      const tree = parseTreeStop(input);
+      const result = await send(h, "stopTree", tree, signal);
+      await checkAdmission(h);
+      return parseTreeStop(result, tree);
+    },
+    async lowerCeiling({ deviceId, orgId }, input, signal) {
+      signal.throwIfAborted();
+      const lower = parseLowerCeiling(input);
+      const c = await store.connectionOf(deviceId, orgId);
+      if (
+        !c ||
+        c.consent.epoch !== lower.epoch ||
+        (lower.revision !== c.consent.revision + 1 && lower.revision !== c.consent.revision)
+      )
+        throw new Error("The local consent has changed");
+      const expected = { ...c.consent, ...lower };
+      if (lower.revision === c.consent.revision) parseLowerCeilingAck(c.consent, expected);
+      const reply = await call(deviceId, "lowerCeiling", lower, {
+        signal,
+        deadlineMs: OP_DEADLINE_MS,
+      });
+      const current = await store.connectionOf(deviceId, orgId);
+      if (current?.connectionId !== c.connectionId)
+        throw new Error("The connection changed during the reduction");
+      return parseLowerCeilingAck(reply, expected);
     },
 
-    /**
-     * Starts the service on the machine (or finds it running) with the network the generation
-     * enforces now (the binding's limits, which `update` replaces), which the machine compares
-     * with the running service's and restarts it on a change (from the spec it launched).
-     * `ifRunning` starts nothing: a stopped service answers `stopped`.
-     *
-     * A host spec (`spec.host`) goes only to a machine that announced `hostServices` (else
-     * `DeviceAccessError` `capability_missing`, nothing sent), with `host: true` on the body and
-     * no `env`: the kernel's host gate decided before the call, and the machine starts it only on
-     * files its owner allowed (else `consent_needed`, a `DeviceAccessError`
-     * `host_consent_missing` naming what the owner does on the computer). Loopback ports the
-     * kernel names are never sent: a device with an owner reaches localhost without grants.
-     */
-    async ensureService(h, spec, signal, o) {
-      const l = requireLocal(h);
-      const inForce = (await limitsInForce(l)).network;
+    async ensureService(h, spec, o, signal) {
+      signal.throwIfAborted();
+      const l = await checkAdmission(h);
+      const rules = parseDeviceServiceRules(o.rules);
+      if (rules.privateHosts.length)
+        throw new TypeError("A service baseline cannot include private host grants");
+      const placement = parseServicePlacement(o.placement, {
+        host: spec.host,
+        ifRunning: o.ifRunning,
+      });
       const features = (await store.state(l.id)).connection?.features ?? [];
       const host = spec.host === true && !o?.ifRunning;
       if (host && !features.includes("hostServices"))
@@ -650,7 +417,6 @@ export function createDeviceLocalProvider(
           "capability_missing",
           "This machine's capybara-device does not offer host services (they need macOS or Linux); update capybara-device on that machine, then retry",
         );
-      const network: DeviceServiceNetwork = { kind: inForce.kind, hosts: [...inForce.hosts] };
       const ensure = async (
         body: Extract<Parameters<typeof serviceCall>[2], { op: "service.ensure" }>,
       ) => {
@@ -658,12 +424,8 @@ export function createDeviceLocalProvider(
         return await serviceCall(
           ctx.dialIn,
           l.id,
-          { ...body, ...(o?.approvals && { approvals: o.approvals }) },
-          // a host start may wait for the owner's dialog on the machine
-          {
-            deadlineMs: "host" in body ? HOST_SERVICE_ENSURE_DEADLINE_MS : SERVICE_OP_DEADLINE_MS,
-            signal,
-          },
+          body,
+          { deadlineMs: SERVICE_OP_DEADLINE_MS, signal },
           (result) => statusOf(result, spec.name),
         );
       };
@@ -672,14 +434,14 @@ export function createDeviceLocalProvider(
         return await ensure({
           op: "service.ensure",
           spec: { name: spec.name },
-          network,
+          rules,
           ifRunning: true,
         });
       const filesDigest = deviceServiceFilesDigest(spec.files);
       const send = (files?: Record<string, string>) =>
         ensure({
           op: "service.ensure",
-          network,
+          rules,
           spec: {
             name: spec.name,
             entry: spec.entry,
@@ -690,14 +452,12 @@ export function createDeviceLocalProvider(
           },
           filesDigest,
           ...(host && { host: true as const }),
+          ...(placement && { placement }),
         });
-      // The digest goes first, so a machine that holds these files starts without them crossing
-      // the relay (`files_needed` asks for them); an older machine, which does not know the digest
-      // and answers `invalid`, gets the files once.
       try {
         return await send();
       } catch (e) {
-        if (!(e instanceof ServiceOpRefusedError)) throw e;
+        if (!(e instanceof ServiceOpRefusedError) || e.refusal !== "files_needed") throw e;
       }
       // Encoded only now that the machine asked for them, and checked against the frame capacity
       // of the machine's connection, which would otherwise drop the oversized frame.
@@ -708,16 +468,15 @@ export function createDeviceLocalProvider(
         size += files[path].length + path.length;
       }
       const cap = await frameCapacity(ctx.dialIn, l.id);
-      const approvalBytes = o?.approvals ? Buffer.byteLength(JSON.stringify(o.approvals)) : 0;
-      if (size + approvalBytes + FRAME_ENVELOPE_BYTES > cap)
+      if (size + FRAME_ENVELOPE_BYTES > cap)
         throw new ToolError(
-          `The service files for ${spec.name} (${size} bytes encoded, ${approvalBytes} bytes of approvals) do not fit in one frame of the connected machine (${cap} bytes); raise CAPYBARA_DEVICES__DIAL_IN__MAX_FRAME_BYTES on the deployment and the machine, or use a smaller service`,
+          `The service files for ${spec.name} do not fit in one frame of the connected machine. Use a smaller service.`,
         );
       return await send(files);
     },
 
     async stopService(h, name, signal) {
-      const l = requireLocal(h);
+      const l = await checkAdmission(h);
       await serviceCall(
         ctx.dialIn,
         l.id,
@@ -739,6 +498,14 @@ export function createDeviceLocalProvider(
     },
 
     async serviceRequest(h, name, body, o) {
+      const admission = o.admission === undefined ? undefined : parseServiceAdmission(o.admission);
+      if (
+        admission &&
+        (admission.service !== name ||
+          admission.deviceId !== h.id ||
+          !(await store.connectionOf(h.id, admission.orgId)))
+      )
+        throw new TypeError("Service admission does not match the device, organization or service");
       const l = await checkAdmission(h);
       return await serviceCall(
         ctx.dialIn,
@@ -748,7 +515,7 @@ export function createDeviceLocalProvider(
           name,
           body: b64Of(body),
           timeoutMs: o.timeoutMs,
-          ...(o.approvals && { approvals: o.approvals }),
+          ...(admission && { admission }),
         },
         { deadlineMs: o.timeoutMs + EXEC_DEADLINE_MARGIN_MS, signal: o.signal },
         serviceReply,
@@ -759,12 +526,5 @@ export function createDeviceLocalProvider(
       const l = await checkAdmission(h);
       return await ctx.dialIn.openStream(l.id, { service: target.service }, { signal });
     },
-
-    exec: refuseRaw("exec"),
-    readFile: refuseRaw("readFile"),
-    writeFile: refuseRaw("writeFile"),
-    stat: refuseRaw("stat"),
-    list: refuseRaw("list"),
-    scan: refuseRaw("scan"),
   };
 }

@@ -1,72 +1,18 @@
-import {
-  DEVICE_SERVICE_EVENT_MAX_BODY,
-  isSandboxGoneError,
-  type MachineConsent,
-  type SandboxPermissionSupport,
-} from "@capybara-hq/plugin-sdk";
+import { DEVICE_SERVICE_EVENT_MAX_BODY, type MachineConsent } from "@capybara-hq/plugin-sdk";
 import { describe, expect, it } from "vitest";
-import {
-  createDeviceLocalProvider,
-  createDialInHandler,
-  type LocalDeviceHandle,
-  reportFor,
-  revisionOf,
-  supportFor,
-  viaOf,
-} from "../src/index.js";
-import {
-  consentOf,
-  fakeDialIn,
-  fakeLog,
-  LIMITS,
-  memoryStore,
-  ROOTS,
-  rejection,
-  SUPPORT,
-  scopeOf,
-  signal,
-} from "./fakes.js";
+import { createDeviceLocalProvider, createDialInHandler, revisionOf } from "../src/index.js";
+import { consentOf, fakeDialIn, fakeLog, memoryStore, ROOTS, signal } from "./fakes.js";
 
 const DEVICE = "dev-1";
 const ORG = "org-1";
-const HASH = (c: string) => c.repeat(64);
-const RUNTIME = { runtimeHash: HASH("a"), helperHash: HASH("b"), imageFingerprint: HASH("c") };
-const OUTSIDE: SandboxPermissionSupport = { ...SUPPORT, outsideSandbox: true };
-
-const UNBOUND_SUPPORT: SandboxPermissionSupport = {
-  version: 2,
-  boundary: "operation",
-  restricted: null,
-  network: { openPublic: false, allowlist: false, perOperationHosts: false },
-  outsideSandbox: false,
-  background: false,
-  unavailableReason: "The instance is not bound yet",
-};
-
-/** A hello body of a program bound to `generation` (null: unbound). */
-function hello(
-  generation: string | null,
-  over: { consent?: MachineConsent; runtime?: Partial<typeof RUNTIME> } & Record<
-    string,
-    unknown
-  > = {},
-) {
-  const { consent = consentOf(), runtime, ...rest } = over;
-  return {
-    keysRevision: { epoch: "enrollment", revision: 1 },
-    roots: ROOTS,
-    sessionIsolation: false,
-    features: ["networkReport", "projects"],
-    home: "/home/me",
-    permissionSupport: generation === null ? UNBOUND_SUPPORT : OUTSIDE,
-    consent,
-    instanceGeneration: generation,
-    ...(generation !== null && {
-      runtimeIdentity: { ...RUNTIME, ...runtime, instanceGeneration: generation },
-    }),
-    ...rest,
-  };
-}
+const hello = (over: Record<string, unknown> = {}) => ({
+  roots: ROOTS,
+  sessionIsolation: false,
+  features: ["networkReport", "projects"],
+  home: "/home/me",
+  consent: consentOf(),
+  ...over,
+});
 
 /** A `consent` event: the owner changed the consent on the machine while connected. */
 const consentEvent = (consent: MachineConsent) => ({ type: "consent", consent });
@@ -100,61 +46,12 @@ function setup() {
     },
     store,
   );
-  /** Commits and installs `generation` as a create's binding answer would. */
-  const install = async (
-    generation: string,
-    over: { runtime?: Partial<typeof RUNTIME>; support?: SandboxPermissionSupport } = {},
-  ) => {
-    const previous = (await store.binding(DEVICE))?.generation ?? null;
-    const bindingId = `binding-${generation}`;
-    expect(
-      await store.commitBinding(
-        {
-          deviceId: DEVICE,
-          instanceId: DEVICE,
-          generation,
-          bindingId,
-          previousGeneration: previous,
-          status: "awaiting-device",
-        },
-        previous,
-      ),
-    ).toBe(true);
-    expect(
-      await store.installBinding(
-        DEVICE,
-        generation,
-        bindingId,
-        {
-          runtimeIdentity: { ...RUNTIME, ...over.runtime, instanceGeneration: generation },
-          permissionSupport: over.support ?? OUTSIDE,
-        },
-        viaOf((await store.state(DEVICE)).connection),
-      ),
-    ).toBe(true);
+  const install = async (generation: string) => {
+    rows.set(DEVICE, { deviceId: DEVICE, generation, status: "active" });
   };
-  const handle = (generation: string): LocalDeviceHandle => ({
-    id: DEVICE,
-    roots: ROOTS,
-    limits: LIMITS,
-    generation,
-  });
   const revision = async () => {
     const s = await store.state(DEVICE);
     return revisionOf(s.connection, s.binding);
-  };
-  /**
-   * Whether an operation on `generation`'s handle is gone (`SandboxGoneError`) before anything
-   * reaches the machine: the kernel then recreates the instance.
-   */
-  const operationGone = async (generation: string) => {
-    const dial = fakeDialIn();
-    const provider = createDeviceLocalProvider({ dialIn: dial.channel, log }, store);
-    const e = await rejection(
-      provider.operation?.(handle(generation), scopeOf({}, DEVICE), signal()) ?? Promise.resolve(),
-    );
-    expect(dial.sent).toEqual([]);
-    return isSandboxGoneError(e);
   };
   /** The connection hellos, frames and closes arrive on (the kernel's machine and connection). */
   const conn = { orgId: ORG, machineId: "machine-1", connectionId: "connection-1" };
@@ -175,9 +72,9 @@ function setup() {
     infos,
     handler,
     install,
-    handle,
+
     revision,
-    operationGone,
+
     say,
     frame,
     close,
@@ -186,73 +83,27 @@ function setup() {
 }
 
 describe("hello validation", () => {
-  const keys = [{ keyId: "owner", fingerprint: "aaaa-bbbb-cccc-dddd" }];
-  it("accepts pinned keys and refuses unknown key fields", async () => {
-    const s = setup();
-    expect(await s.say(hello(null, { keys: [{ ...keys[0], extra: true }] }))).toMatchObject({
-      ok: false,
-      code: "local.invalid_hello",
-    });
-    expect(await s.say(hello(null, { keys }))).toEqual({ ok: true });
-  });
-  it("only reports strict security events from the current connection and preserves consent", async () => {
-    const s = setup();
-    await s.say(hello(null));
-    const before = await s.revision();
-    s.changed.length = 0;
-    for (const event of [
-      { type: "keys", keys, keysRevision: { epoch: "enrollment", revision: 2 } },
-      { type: "signature.refused", kind: "host-call", reason: "rate_limited" },
-    ]) {
-      await s.frame({ ...event, extra: true });
-      await s.handler.onFrame?.(DEVICE, event, { ...s.conn, connectionId: "old" });
-      expect(s.changed).toEqual([]);
-      await s.frame(event);
-      expect(s.changed.splice(0)).toEqual([DEVICE]);
-    }
-    expect(await s.revision()).not.toEqual(before);
-    expect(s.connections.get(DEVICE)?.consent).toEqual(consentOf());
-    await s.frame({ type: "keys", keys, keysRevision: { epoch: "enrollment", revision: 1 } });
-    expect(s.changed).toEqual([]);
-  });
-
-  it("reports a key change while offline on the same machine's next hello alone", async () => {
-    const s = setup();
-    await s.say(hello(null));
-    const before = await s.revision();
-    await s.close("offline");
-    s.conn.connectionId = "reconnected";
-    const updated = hello(null, { keysRevision: { epoch: "enrollment", revision: 2 } });
-    expect(await s.say(updated)).toEqual({ ok: true });
-    expect(await s.revision()).not.toBe(before);
-    expect(s.changed).toEqual([DEVICE, DEVICE]);
-    s.conn.connectionId = "again";
-    await s.say(updated);
-    expect(s.changed).toEqual([DEVICE, DEVICE]);
-    await s.say(hello(null, { keysRevision: { epoch: "new", revision: 2 } }));
-    expect(s.changed).toEqual([DEVICE, DEVICE, DEVICE]);
-  });
   it("a hello that does not parse strictly is refused with local.invalid_hello and nothing is stored", async () => {
     const s = setup();
     const bodies: unknown[] = [
       null,
       "hello",
       [],
-      { ...hello(null), extra: true },
-      hello(null, { keysRevision: undefined }),
-      hello(null, { keysRevision: { epoch: "enrollment", revision: 1, extra: true } }),
+      { ...hello(), extra: true },
+      hello({ keys: [] }),
+      hello({ keysRevision: { epoch: "enrollment", revision: 1, extra: true } }),
       // protocol 6 fields are unknown keys now
-      { ...hello(null), mode: "os" },
-      { ...hello(null), ownerCeiling: { version: 3, sequence: 1 } },
-      { ...hello(null), consent: undefined },
-      { ...hello(null), consent: { ...consentOf(), outsideSandbox: "always" } },
-      { ...hello(null), roots: { ...ROOTS, workspace: "relative" } },
-      // an unbound program cannot claim anything it would run
-      { ...hello(null), permissionSupport: OUTSIDE },
-      // a generation this provider never makes
-      hello("not-a-number"),
-      hello("1", { runtime: { runtimeHash: "short" } }),
-      { ...hello("1"), runtimeIdentity: { ...RUNTIME, instanceGeneration: "2" } },
+      { ...hello(), mode: "os" },
+      { ...hello(), ownerCeiling: { version: 3, sequence: 1 } },
+      { ...hello(), consent: undefined },
+      { ...hello(), consent: { ...consentOf(), outsideSandbox: "always" } },
+      { ...hello(), roots: { ...ROOTS, workspace: "relative" } },
+      hello({
+        instanceGeneration: null,
+        permissionSupport: {},
+        keysRevision: { epoch: "enrollment", revision: 1 },
+      }),
+      hello({ consent: { ...consentOf(), services: [] } }),
     ];
     for (const body of bodies) {
       const r = await s.say(body);
@@ -269,14 +120,14 @@ describe("hello validation", () => {
   it("a malformed home directory is dropped, never stored", async () => {
     const s = setup();
     for (const home of [`/${"a".repeat(5000)}`, "relative/home", 42]) {
-      expect(await s.say(hello(null, { home }))).toEqual({ ok: true });
+      expect(await s.say(hello({ home }))).toEqual({ ok: true });
       expect(s.connections.get(DEVICE)?.home).toBeNull();
     }
   });
 
   it("refuses a hello that claims another organization", async () => {
     const s = setup();
-    const refused = await s.say({ ...hello(null), orgId: "org-2" });
+    const refused = await s.say({ ...hello(), orgId: "org-2" });
     expect(refused).toMatchObject({ ok: false, code: "local.organization_mismatch" });
     expect(s.infos).toContainEqual({
       msg: "refused a machine's hello",
@@ -287,10 +138,10 @@ describe("hello validation", () => {
 
   it("refuses to replace a connection recorded in another organization", async () => {
     const s = setup();
-    expect(await s.say(hello(null))).toEqual({ ok: true });
+    expect(await s.say(hello())).toEqual({ ok: true });
     const stored = s.connections.get(DEVICE);
     expect(stored?.orgId).toBe(ORG);
-    const refused = await s.handler.onHello(DEVICE, hello(null), signal(), {
+    const refused = await s.handler.onHello(DEVICE, hello(), signal(), {
       ...s.conn,
       orgId: "org-2",
       machineId: "foreign-machine",
@@ -301,7 +152,7 @@ describe("hello validation", () => {
 
   it("a device id that is not one of the kernel's is refused", async () => {
     const s = setup();
-    const r = await s.handler.onHello("../etc", hello(null), signal(), s.conn);
+    const r = await s.handler.onHello("../etc", hello(), signal(), s.conn);
     expect(r).toMatchObject({ ok: false, code: "local.invalid_hello" });
     expect(s.connections.size).toBe(0);
   });
@@ -309,7 +160,7 @@ describe("hello validation", () => {
   it("a hello the kernel names no machine or connection for is refused", async () => {
     const s = setup();
     for (const conn of [undefined, { machineId: "", connectionId: "c" }, { machineId: "m" }]) {
-      const r = await s.handler.onHello(DEVICE, hello(null), signal(), conn as never);
+      const r = await s.handler.onHello(DEVICE, hello(), signal(), conn as never);
       expect(r).toMatchObject({ ok: false, code: "local.invalid_hello" });
     }
     expect(s.connections.size).toBe(0);
@@ -317,13 +168,13 @@ describe("hello validation", () => {
 
   it("a first hello is stored and tells the kernel the report changed", async () => {
     const s = setup();
-    expect(await s.say(hello(null))).toEqual({ ok: true });
+    expect(await s.say(hello())).toEqual({ ok: true });
     expect(s.changed).toEqual([DEVICE]);
     expect(s.connections.get(DEVICE)).toMatchObject({
       roots: ROOTS,
       home: "/home/me",
       features: ["networkReport", "projects"],
-      instanceGeneration: null,
+
       machineId: "machine-1",
       connectionId: "connection-1",
       machineEpoch: 0,
@@ -331,187 +182,62 @@ describe("hello validation", () => {
     });
   });
 
-  it("accepts a protocol 8 hello without mode and stores no mode", async () => {
-    const s = setup();
-    const body = hello("100");
-    expect("mode" in body).toBe(false);
-    await s.install("100");
-    expect(await s.say(body)).toEqual({ ok: true });
-    expect(s.connections.get(DEVICE)).not.toHaveProperty("mode");
-  });
-
-  it("hello stores consent and reports it", async () => {
-    const s = setup();
-    await s.install("100");
-    const consent = consentOf({
-      revision: 4,
-      outsideSandbox: "never",
-      hostServices: "on",
-      services: [{ id: "agents.claude", digest: `sha256:${HASH("9")}` }],
-    });
-    expect(await s.say(hello("100", { consent }))).toEqual({ ok: true });
-    expect(s.connections.get(DEVICE)?.consent).toEqual(consent);
-    expect(s.changed).toEqual([DEVICE]);
-    // the consent is part of the report revision: another consent in the next hello moves it
-    const revision = await s.revision();
-    expect(await s.say(hello("100", { consent: { ...consent, revision: 5 } }))).toEqual({
-      ok: true,
-    });
-    expect(await s.revision()).not.toBe(revision);
-    expect(s.changed).toEqual([DEVICE, DEVICE]);
-    // and shown in the report, in both languages
-    const report = await reportFor(s.store, { deviceId: DEVICE, orgId: ORG });
-    expect(report.limits).toContainEqual({
-      label: { en: "Outside the sandbox", zh: "沙箱外运行" },
-      value: { en: "off", zh: "关闭" },
-    });
-    expect(report.limits).toContainEqual({
-      label: { en: "Host services", zh: "主机服务" },
-      value: { en: "on", zh: "开启" },
-    });
-    expect(report.limits).toContainEqual({
-      label: { en: "Approved host services", zh: "已批准的主机服务" },
-      value: { en: "1" },
-    });
-  });
-
   it("keeps hostServices in the stored hello features", async () => {
     const s = setup();
     const features = ["networkReport", "projects", "hostServices"];
-    expect(await s.say(hello(null, { features }))).toEqual({ ok: true });
+    expect(await s.say(hello({ features }))).toEqual({ ok: true });
     expect(s.connections.get(DEVICE)?.features).toEqual(features);
   });
 
   it("the same hello twice does not call reportChanged the second time", async () => {
     const s = setup();
-    await s.install("100");
-    expect(await s.say(hello("100"))).toEqual({ ok: true });
+
+    expect(await s.say(hello())).toEqual({ ok: true });
     const revision = await s.revision();
-    expect(await s.say(hello("100"))).toEqual({ ok: true });
+    expect(await s.say(hello())).toEqual({ ok: true });
     expect(s.changed).toEqual([DEVICE]);
     expect(await s.revision()).toBe(revision);
-  });
-
-  it("a hello whose runtime identity differs from the installed binding is refused with local.identity_mismatch", async () => {
-    const s = setup();
-    await s.install("100");
-    const r = await s.say(hello("100", { runtime: { imageFingerprint: HASH("d") } }));
-    expect(r).toMatchObject({ ok: false, code: "local.identity_mismatch" });
-    expect(s.connections.size).toBe(0);
-    expect(s.rows.get(DEVICE)?.unattested).toBeUndefined();
-    expect(s.changed).toEqual([]);
-  });
-
-  it("a hello naming a generation this provider never bound is refused", async () => {
-    const s = setup();
-    await s.install("100");
-    const r = await s.say(hello("101"));
-    expect(r).toMatchObject({ ok: false, code: "local.identity_mismatch" });
-  });
-});
-
-describe("binding attestation", () => {
-  it("an unbound hello marks the installed binding unattested: the instance is gone", async () => {
-    const s = setup();
-    await s.install("100");
-    await s.say(hello("100"));
-    const revision = await s.revision();
-    // the program restarted under a new runtime: it comes back unbound
-    expect(await s.say(hello(null))).toEqual({ ok: true });
-    expect(s.rows.get(DEVICE)?.unattested).toBe(true);
-    expect(await s.revision()).not.toBe(revision);
-    expect(s.changed).toEqual([DEVICE, DEVICE]);
-    // the support stays readable (the kernel records it before a use); the operation is gone
-    expect((await supportFor(s.store, s.handle("100"))).unavailableReason).toBeUndefined();
-    expect(await s.operationGone("100")).toBe(true);
-    // the kernel recreates: the next generation installs attested
-    await s.install("101");
-    expect(s.rows.get(DEVICE)?.unattested).toBeUndefined();
-    expect((await supportFor(s.store, s.handle("101"))).unavailableReason).toBeUndefined();
-    expect(await s.operationGone("101")).toBe(false);
-  });
-
-  it("a bound hello attesting the binding refreshes its support from the hello", async () => {
-    const s = setup();
-    await s.install("100", { support: SUPPORT });
-    await s.say(hello("100"));
-    expect(s.rows.get(DEVICE)?.installed?.permissionSupport).toEqual(OUTSIDE);
-    // the support moved: the revision too
-    expect(s.changed).toEqual([DEVICE]);
   });
 });
 
 describe("consent events", () => {
-  it("a consent event goes through reportChanged and narrows the support", async () => {
-    const s = setup();
-    await s.install("100");
-    await s.say(hello("100", { consent: consentOf({ revision: 1 }) }));
-    expect((await supportFor(s.store, s.handle("100"))).outsideSandbox).toBe(true);
-    const revision = await s.revision();
-    const never = consentOf({ revision: 2, outsideSandbox: "never" });
-    await s.frame(consentEvent(never));
-    expect(s.connections.get(DEVICE)?.consent).toEqual(never);
-    expect(await s.revision()).not.toBe(revision);
-    expect(s.changed).toEqual([DEVICE, DEVICE]);
-    // the same event again is no change
-    await s.frame(consentEvent(never));
-    expect(s.changed).toEqual([DEVICE, DEVICE]);
-    // never: no call may run outside the sandbox; the open internet stays open
-    const narrowed = await supportFor(s.store, s.handle("100"));
-    expect(narrowed.outsideSandbox).toBe(false);
-    expect(narrowed.network.openPublic).toBe(true);
-    const report = await reportFor(s.store, { deviceId: DEVICE, orgId: ORG });
-    expect(report.description.en).toContain("the owner keeps every call in the sandbox");
-    expect(report.changeHint).toBeUndefined();
-  });
-
-  it("off still offers running outside the sandbox: the machine asks its owner first", async () => {
-    const s = setup();
-    await s.install("100");
-    await s.say(hello("100", { consent: consentOf({ outsideSandbox: "off" }) }));
-    expect((await supportFor(s.store, s.handle("100"))).outsideSandbox).toBe(true);
-    const report = await reportFor(s.store, { deviceId: DEVICE, orgId: ORG });
-    expect(report.description.en).toContain("after the owner's yes on the computer");
-  });
-
   it("an older consent revision than the stored one is ignored", async () => {
     const s = setup();
-    await s.install("100");
-    await s.say(hello("100", { consent: consentOf({ revision: 3, outsideSandbox: "never" }) }));
-    await s.frame(consentEvent(consentOf({ revision: 2, outsideSandbox: "on" })));
-    expect(s.connections.get(DEVICE)?.consent?.outsideSandbox).toBe("never");
+
+    await s.say(hello({ consent: consentOf({ revision: 3, outsideSandbox: false }) }));
+    await s.frame(consentEvent(consentOf({ revision: 2, outsideSandbox: true })));
+    expect(s.connections.get(DEVICE)?.consent?.outsideSandbox).toBe(false);
     // the same revision with other contents is no newer consent either
-    await s.frame(consentEvent(consentOf({ revision: 3, outsideSandbox: "on" })));
-    expect(s.connections.get(DEVICE)?.consent?.outsideSandbox).toBe("never");
+    await s.frame(consentEvent(consentOf({ revision: 3, outsideSandbox: true })));
+    expect(s.connections.get(DEVICE)?.consent?.outsideSandbox).toBe(false);
     expect(s.changed).toEqual([DEVICE]);
-    expect((await supportFor(s.store, s.handle("100"))).outsideSandbox).toBe(false);
   });
 
   it("a consent from another consent file is newer whatever its revision", async () => {
     const s = setup();
-    await s.install("100");
-    await s.say(hello("100", { consent: consentOf({ epoch: "a", revision: 9 }) }));
+
+    await s.say(hello({ consent: consentOf({ epoch: "a", revision: 9 }) }));
     // the owner deleted the consent file: the machine starts a new epoch, counting from 1 again
-    const fresh = consentOf({ epoch: "b", revision: 1, outsideSandbox: "never" });
+    const fresh = consentOf({ epoch: "b", revision: 1, outsideSandbox: false });
     await s.frame(consentEvent(fresh));
     expect(s.connections.get(DEVICE)?.consent).toEqual(fresh);
     expect(s.changed).toEqual([DEVICE, DEVICE]);
-    expect((await supportFor(s.store, s.handle("100"))).outsideSandbox).toBe(false);
   });
 
   it("an invalid frame is dropped with a warning and changes nothing", async () => {
     const s = setup();
-    await s.say(hello(null));
+    await s.say(hello());
     for (const frame of [
       null,
-      { type: "other" },
+      { type: "keys" },
+      { type: "signature.refused" },
       // the protocol 6 policy event is not read
       { type: "policy", policy: { allowedDomains: [] }, ownerCeiling: { sequence: 1 } },
       { type: "consent", consent: { ...consentOf(), revision: -1 } },
       { ...consentEvent(consentOf()), extra: 1 },
     ])
       await s.frame(frame);
-    expect(s.warnings).toHaveLength(5);
+    expect(s.warnings).toHaveLength(6);
     expect(s.changed).toEqual([DEVICE]);
   });
 });
@@ -529,7 +255,7 @@ describe("host service events", () => {
 
   it("relays a service event and acks after it is stored", async () => {
     const s = setup();
-    await s.say(hello(null));
+    await s.say(hello());
     let store!: () => void;
     const stored = new Promise<void>((resolve) => {
       store = resolve;
@@ -557,7 +283,7 @@ describe("host service events", () => {
 
   it("logs a malformed service event acknowledgement", async () => {
     const s = setup();
-    await s.say(hello(null));
+    await s.say(hello());
     s.dial.state.answer = () => ({ ok: true, result: false });
     await s.frame(event());
     expect(s.warnings).toHaveLength(1);
@@ -565,7 +291,7 @@ describe("host service events", () => {
 
   it("does not ack when serviceEvent rejects", async () => {
     const s = setup();
-    await s.say(hello(null));
+    await s.say(hello());
     s.devices.serviceEvent = async () => {
       throw new Error("database down");
     };
@@ -576,7 +302,7 @@ describe("host service events", () => {
 
   it("an ack the machine does not take is logged; the event stays stored", async () => {
     const s = setup();
-    await s.say(hello(null));
+    await s.say(hello());
     s.dial.state.answer = () => {
       throw new Error("socket closed");
     };
@@ -588,7 +314,7 @@ describe("host service events", () => {
 
   it("drops a malformed service event with a warning: nothing is stored or acked", async () => {
     const s = setup();
-    await s.say(hello(null));
+    await s.say(hello());
     const malformed = [
       event({ name: "claude" }),
       event({ name: 7 }),
@@ -610,7 +336,7 @@ describe("host service events", () => {
   it("drops a service event from any connection but the recorded one", async () => {
     const s = setup();
     await s.frame(event());
-    await s.say(hello(null));
+    await s.say(hello());
     await s.handler.onFrame?.(DEVICE, event(), {
       orgId: ORG,
       machineId: "machine-1",
@@ -623,16 +349,17 @@ describe("host service events", () => {
 
 describe("machine replacement", () => {
   it("a hello from another machine gets a fresh record and moves the epoch, whatever its consent revision", async () => {
-    for (const revision of [0, 9]) {
+    for (const revision of [1, 9]) {
       const s = setup();
+
+      await s.say(hello({ consent: consentOf({ revision: 7 }) }));
       await s.install("100");
-      await s.say(hello("100", { consent: consentOf({ revision: 7 }) }));
       const before = await s.revision();
       // `capybara-device login` again, on this computer or another: a new machine id
       s.conn.machineId = "machine-2";
       s.conn.connectionId = "connection-2";
-      const fresh = consentOf({ revision, outsideSandbox: "off" });
-      expect(await s.say(hello(null, { consent: fresh }))).toEqual({ ok: true });
+      const fresh = consentOf({ revision, outsideSandbox: false });
+      expect(await s.say(hello({ consent: fresh }))).toEqual({ ok: true });
       expect(s.connections.get(DEVICE)).toMatchObject({
         machineId: "machine-2",
         connectionId: "connection-2",
@@ -640,33 +367,21 @@ describe("machine replacement", () => {
         consent: fresh,
       });
       // the old credential's generation is gone
-      expect(s.rows.get(DEVICE)?.unattested).toBe(true);
+      expect(s.rows.get(DEVICE)?.status).toBe("retired");
       expect(await s.revision()).not.toBe(before);
       expect(s.changed.at(-1)).toBe(DEVICE);
     }
   });
 
-  it("another machine never attests the installed binding, even naming its generation", async () => {
-    const s = setup();
-    await s.install("100");
-    await s.say(hello("100"));
-    s.conn.machineId = "machine-2";
-    expect(await s.say(hello("100", { runtime: { runtimeHash: HASH("f") } }))).toEqual({
-      ok: true,
-    });
-    expect(s.rows.get(DEVICE)?.unattested).toBe(true);
-    expect(await s.operationGone("100")).toBe(true);
-  });
-
   it("replaced: a takeover by the same machine keeps the revision, another machine's hello moves it", async () => {
     const s = setup();
-    await s.install("100");
-    await s.say(hello("100"));
+
+    await s.say(hello());
     const revision = await s.revision();
     // the same machine reconnects: the old connection closes as replaced, the new one says hello
     await s.close("replaced");
     s.conn.connectionId = "connection-2";
-    expect(await s.say(hello("100"))).toEqual({ ok: true });
+    expect(await s.say(hello())).toEqual({ ok: true });
     expect(await s.revision()).toBe(revision);
     expect(s.connections.get(DEVICE)).toMatchObject({
       machineEpoch: 0,
@@ -678,14 +393,14 @@ describe("machine replacement", () => {
     expect(await s.revision()).toBe(revision);
     s.conn.machineId = "machine-2";
     s.conn.connectionId = "connection-3";
-    expect(await s.say(hello(null))).toEqual({ ok: true });
+    expect(await s.say(hello())).toEqual({ ok: true });
     expect(s.connections.get(DEVICE)?.machineEpoch).toBe(1);
     expect(await s.revision()).not.toBe(revision);
   });
 
   it("revoked moves the revision only for the recorded machine; offline changes nothing", async () => {
     const s = setup();
-    await s.say(hello(null));
+    await s.say(hello());
     const revision = await s.revision();
     await s.close("offline");
     // a late close of an older machine
@@ -703,9 +418,9 @@ describe("machine replacement", () => {
 
   it("a consent event from any connection but the recorded one is dropped", async () => {
     const s = setup();
-    await s.say(hello(null, { consent: consentOf({ revision: 1 }) }));
+    await s.say(hello({ consent: consentOf({ revision: 1 }) }));
     const revision = await s.revision();
-    const off = consentEvent(consentOf({ revision: 2, outsideSandbox: "never" }));
+    const off = consentEvent(consentOf({ revision: 2, outsideSandbox: false }));
     await s.handler.onFrame?.(DEVICE, off, {
       orgId: ORG,
       machineId: "machine-1",
@@ -722,118 +437,29 @@ describe("machine replacement", () => {
   });
 });
 
-describe("report and permission support", () => {
-  it("report describes what the device may do in en and zh, never as local or cloud", async () => {
+describe("cleanup", () => {
+  it("awaits revocation storage and surfaces a failed commit", async () => {
     const s = setup();
-    await s.say(hello(null, { consent: consentOf({ outsideSandbox: "never" }) }));
-    const r = await reportFor(s.store, { deviceId: DEVICE, orgId: ORG });
-    expect(r.description).toEqual({
-      en: "Reads the computer except secrets and other connections; writes in the project (if any), workspace and temp; internet and localhost open; private addresses need approval; the owner keeps every call in the sandbox; trusted plugins ask the owner to run programs.",
-      zh: "读取整台电脑（密钥和其他连接除外）；在项目（如有）、工作区和临时目录中写入；可访问互联网和 localhost；访问内网地址需批准；电脑主人让每个调用都留在沙箱内；平台信任的插件运行程序前先征得电脑主人同意。",
+    await s.say(hello());
+    let reject!: (error: Error) => void;
+    const pending = new Promise<never>((_, fail) => {
+      reject = fail;
     });
-    for (const text of [r.description.en, r.description.zh])
-      expect(text).not.toMatch(/\blocal\b|cloud|本机|云|企业|\bagent/i);
-    expect(r.home).toBe("/home/me");
-    expect(r.reset).toBe(false);
-    expect(r.limits).toEqual([
-      { label: { en: "Outside the sandbox", zh: "沙箱外运行" }, value: { en: "off", zh: "关闭" } },
-      {
-        label: { en: "Host services", zh: "主机服务" },
-        value: { en: "asks on the computer first", zh: "先在电脑上询问" },
-      },
-    ]);
+    s.store.change = () => pending;
+    const closing = s.close("revoked");
+    reject(new Error("commit failed"));
+    await expect(closing).rejects.toThrow("commit failed");
   });
-
-  it("report describes running outside the sandbox per approved call and host services on", async () => {
+  it("ignores a delayed revoke of an earlier connection of the same machine", async () => {
     const s = setup();
-    await s.say(hello(null, { consent: consentOf({ outsideSandbox: "on", hostServices: "on" }) }));
-    const r = await reportFor(s.store, { deviceId: DEVICE, orgId: ORG });
-    expect(r.description.en).toContain("outside the sandbox only per approved call");
-    expect(r.description.en).toContain("trusted plugins may run programs as the owner");
-    expect(r.description.zh).toContain("仅在获批的单次调用中在沙箱外运行");
+    await s.say(hello());
+    await s.handler.onClose?.(DEVICE, "revoked", { ...s.conn, connectionId: "previous" });
+    expect(s.changed).toEqual([DEVICE]);
   });
-
-  it("before any hello the report says the computer is not connected", async () => {
-    const s = setup();
-    const r = await reportFor(s.store, { deviceId: DEVICE, orgId: ORG });
-    expect(r.description.en).toContain("Waiting for the computer");
-    expect(r.limits).toEqual([]);
-  });
-
-  it("another org reads the device as never connected", async () => {
-    const s = setup();
-    await s.say(hello(null));
-    const own = await reportFor(s.store, { deviceId: DEVICE, orgId: ORG });
-    const other = await reportFor(s.store, { deviceId: DEVICE, orgId: "org-2" });
-    expect(other.description.en).toContain("Waiting for the computer");
-    expect(other.revision).not.toBe(own.revision);
-    expect(other.home).toBeNull();
-  });
-
-  it("the revision moves with a new generation, a new environment fingerprint and a rewritten support", async () => {
-    const s = setup();
-    await s.say(hello(null));
-    await s.install("100");
-    const first = await s.revision();
-    await s.install("101");
-    const second = await s.revision();
-    expect(second).not.toBe(first);
-    await s.install("102", { runtime: { imageFingerprint: HASH("e") } });
-    const third = await s.revision();
-    expect(third).not.toBe(second);
-    // a resume re-verifying the same generation with another support
-    await s.store.installBinding(
-      DEVICE,
-      "102",
-      "binding-102",
-      {
-        runtimeIdentity: { ...RUNTIME, imageFingerprint: HASH("e"), instanceGeneration: "102" },
-        permissionSupport: SUPPORT,
-      },
-      viaOf((await s.store.state(DEVICE)).connection),
-    );
-    expect(await s.revision()).not.toBe(third);
-  });
-
-  it("permission support is the installed binding's, closed otherwise; operations of a dead generation are gone", async () => {
-    const s = setup();
-    const foreign = await supportFor(s.store, { id: DEVICE });
-    expect(foreign.unavailableReason).toBeDefined();
-    expect((await supportFor(s.store, s.handle("100"))).unavailableReason).toBeDefined();
-    expect(await s.operationGone("100")).toBe(true);
-    await s.store.commitBinding(
-      {
-        deviceId: DEVICE,
-        instanceId: DEVICE,
-        generation: "100",
-        bindingId: "b",
-        previousGeneration: null,
-        status: "awaiting-device",
-      },
-      null,
-    );
-    expect((await supportFor(s.store, s.handle("100"))).unavailableReason).toContain(
-      "not complete",
-    );
-    await s.install("101");
-    // no hello stored yet: closed
-    expect((await supportFor(s.store, s.handle("101"))).unavailableReason).toBeDefined();
-    await s.say(hello("101"));
-    // what the machine attested, the open internet included
-    expect(await supportFor(s.store, s.handle("101"))).toEqual(OUTSIDE);
-    // a machine's own loopback claim is never reported: the device has no loopback grants
-    const claim = { ...OUTSIDE, network: { ...OUTSIDE.network, loopbackPorts: true } };
-    await s.install("102", { support: claim });
-    await s.say(hello("102", { permissionSupport: claim }));
-    expect((await supportFor(s.store, s.handle("102"))).network.loopbackPorts).toBeUndefined();
-    // an older handle: the machine holds the newer generation, so its operations are gone
-    expect(await s.operationGone("100")).toBe(true);
-    expect(await s.operationGone("102")).toBe(false);
-  });
-
   it("deleting the device forgets its rows", async () => {
     const s = setup();
-    await s.say(hello(null));
+    await s.say(hello());
+
     await s.install("100");
     const dial = fakeDialIn();
     const provider = createDeviceLocalProvider(

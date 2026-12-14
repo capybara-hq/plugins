@@ -8,15 +8,10 @@ import {
   type ExtensionContext,
   type MachineConsent,
 } from "@capybara-hq/plugin-sdk";
-import {
-  type DeviceHello,
-  type DeviceRuntimeIdentity,
-  parseDeviceFrame,
-} from "@capybara-hq/plugin-sdk/device-protocol";
+import { type DeviceHello, parseDeviceFrame } from "@capybara-hq/plugin-sdk/device-protocol";
 import { OP_DEADLINE_MS, parseServiceAck, serviceCall } from "./frames.js";
 import { reportMoved } from "./report.js";
 import {
-  type Binding,
   type Connection,
   ConnectionOrganizationMismatch,
   type DeviceChange,
@@ -27,15 +22,12 @@ import {
 /** A hello refusal: the kernel closes the connection with `code: message` (shown to the owner). */
 export interface HelloRefusal {
   ok: false;
-  code: "local.invalid_hello" | "local.identity_mismatch" | "local.organization_mismatch";
+  code: "local.invalid_hello" | "local.organization_mismatch";
   message: string;
 }
 
 /** The kernel's device ids are UUIDs; anything else is not one of ours. */
 const DEVICE_ID = /^[A-Za-z0-9_-]{1,128}$/;
-/** Generations this provider binds: decimal integers (`nextGeneration`), at most 16 digits. */
-const GENERATION = /^[0-9]{1,16}$/;
-/** The longest home directory a report carries (`DEVICE_REPORT_LIMITS.homeChars`). */
 const MAX_HOME_CHARS = 4096;
 /** The longest refusal message passed on (the kernel cuts the close reason anyway). */
 const MAX_MESSAGE_CHARS = 200;
@@ -54,29 +46,6 @@ const organizationMismatch = () =>
     "The device connection does not match its authenticated organization. Ask an administrator to check the device before reconnecting.",
   );
 
-const sameRuntime = (a: DeviceRuntimeIdentity, b: DeviceRuntimeIdentity): boolean =>
-  a.runtimeHash === b.runtimeHash &&
-  a.helperHash === b.helperHash &&
-  a.imageFingerprint === b.imageFingerprint;
-
-/**
- * What a strictly parsed hello does to the device's rows, or why it is refused (then nothing is
- * written). Pure: the caller runs it under the device's lock.
- *
- * - **Runtime identity.** A hello naming the generation of the installed binding must attest the
- *   same runtime, helper and environment it was installed under (`local.identity_mismatch`
- *   otherwise), and may not name a generation this provider never committed. A hello that does not
- *   attest the installed binding (unbound: the program restarted, typically upgraded) marks it
- *   unattested: the machine will never serve that generation again, so the instance is gone and
- *   the kernel recreates it (which binds a new generation under the new runtime). One that attests
- *   it refreshes the binding's support with the hello's.
- * - **Machine.** `conn.machineId` is the kernel's id of the signed-in machine (its credential). A
- *   hello from another machine than the stored one (another login, on this computer or another)
- *   gets a fresh connection record: the machine epoch moves on (so the report revision changes)
- *   and it never attests the installed binding (the old credential's generation is gone).
- * - **Consent.** The hello's consent is recorded as the machine reports it: a hello restarts what
- *   the machine said (its consent file is the owner's, kept on the machine).
- */
 export function decideHello(
   s: DeviceState,
   deviceId: string,
@@ -85,37 +54,9 @@ export function decideHello(
 ): HelloRefusal | DeviceChange<undefined> {
   const stored = s.connection;
   if (stored && stored.orgId !== conn.orgId) return organizationMismatch();
-  const gen = hello.instanceGeneration;
-  if (gen !== null && !GENERATION.test(gen))
-    return refuse(
-      "local.invalid_hello",
-      "The hello's instance generation is not a decimal integer",
-    );
   if (hello.home !== undefined && hello.home.length > MAX_HOME_CHARS)
     return refuse("local.invalid_hello", "The hello's home directory is too long");
-  const b = s.binding;
-  if (gen !== null && b && BigInt(gen) > BigInt(b.generation))
-    return refuse(
-      "local.identity_mismatch",
-      "The machine names an instance generation this deployment never bound; sign in again",
-    );
   const sameMachine = stored !== null && stored.machineId === conn.machineId;
-  const installed = b?.status === "installed" ? b.installed : undefined;
-  // no stored record (an unreadable one) cannot tell another machine apart: only the runtime check
-  const namesInstalled =
-    (stored === null || sameMachine) && installed !== undefined && gen === b?.generation;
-  if (
-    namesInstalled &&
-    hello.runtimeIdentity &&
-    !sameRuntime(hello.runtimeIdentity, installed.runtimeIdentity)
-  )
-    return refuse(
-      "local.identity_mismatch",
-      "The machine's runtime identity differs from the one its instance was bound under",
-    );
-
-  // the same machine keeps its epoch; a fresh record (the first machine, or another one replacing
-  // it) moves it on
   const epoch = sameMachine ? stored.machineEpoch : stored ? stored.machineEpoch + 1 : 0;
 
   const connection: Connection = {
@@ -128,29 +69,20 @@ export function decideHello(
     home: hello.home ?? null,
     sessionIsolation: hello.sessionIsolation,
     features: [...(hello.features ?? [])],
-    permissionSupport: hello.permissionSupport,
     consent: hello.consent,
-    keysRevision: hello.keysRevision,
-    instanceGeneration: gen,
-    runtimeIdentity: hello.runtimeIdentity ?? null,
   };
-
-  let binding: Binding | undefined;
-  if (b && installed) {
-    if (namesInstalled && hello.runtimeIdentity) {
-      const { unattested: _attested, ...kept } = b;
-      binding = {
-        ...kept,
-        installed: { ...installed, permissionSupport: hello.permissionSupport },
-      };
-    } else if (!b.unattested) {
-      binding = { ...b, unattested: true };
-    }
-  }
-  return { result: undefined, connection, ...(binding && { binding }) };
+  const retire =
+    !sameMachine ||
+    stored.roots.workspace !== hello.roots.workspace ||
+    stored.roots.tmp !== hello.roots.tmp ||
+    stored.roots.skills !== hello.roots.skills;
+  return {
+    result: undefined,
+    connection,
+    ...(retire && s.binding && { binding: { ...s.binding, status: "retired" } }),
+  };
 }
 
-/** A connection and its organization, authenticated by the kernel. */
 const validConnection = (conn: unknown): conn is DialInConnectionInfo => {
   const c = conn as Partial<DialInConnectionInfo> | null | undefined;
   return (
@@ -206,28 +138,20 @@ export function parseServiceEventFrame(frame: unknown): ServiceEventFrame {
   return { name: f.name, seq: f.seq, body };
 }
 
-/** Whether two consents are the same report (epoch, revision, answers and approved services). */
+/** Whether two consents are the same report (epoch, revision and switches). */
 const sameConsent = (a: MachineConsent, b: MachineConsent): boolean =>
   a.epoch === b.epoch &&
   a.revision === b.revision &&
   a.outsideSandbox === b.outsideSandbox &&
-  a.hostServices === b.hostServices &&
-  a.services.length === b.services.length &&
-  a.services.every((s, i) => s.id === b.services[i]?.id && s.digest === b.services[i]?.digest);
+  a.hostServices === b.hostServices;
 
-/** Whether `conn` is the connection whose hello the stored record holds. */
 const isRecorded = (c: Connection, conn: DialInConnectionInfo | undefined): boolean =>
-  c.machineId === conn?.machineId && c.connectionId === conn?.connectionId;
+  c.orgId === conn?.orgId &&
+  c.machineId === conn.machineId &&
+  c.connectionId === conn?.connectionId;
 
-/**
- * The provider's dial-in handler for `capybara-device/8`. The machine is not trusted: every hello
- * and event body is parsed strictly (`parseDeviceFrame`, {@link parseServiceEventFrame}) and
- * checked against the stored binding before anything is stored. When the device's report revision
- * moved, the kernel is told (`ctx.devices.reportChanged`) after the write committed; it reads the
- * report and the permission support from the stored rows (no machine round trip: the connection
- * is not ready yet during a hello). A host service event goes to `ctx.devices.serviceEvent` and is
- * acknowledged to the machine (`ctx.dialIn`) only once the kernel stored it.
- */
+/** Commit the authenticated hello before notifying the kernel. Acknowledge service events
+ * only after the kernel stores them. */
 export function createDialInHandler(
   ctx: {
     devices: Pick<DevicesCtx, "reportChanged" | "serviceEvent">;
@@ -376,21 +300,8 @@ export function createDialInHandler(
         ctx.log.warn("dropped an invalid frame from a machine", { deviceId, error: errMsg(e) });
         return;
       }
-      // The gateway already mirrors pinned keys and audits refusals. Neither changes consent.
-      if (event.type === "signature.refused") {
-        const { connection } = await store.state(deviceId);
-        if (connection && isRecorded(connection, conn)) await tell(deviceId);
-        return;
-      }
       await change(deviceId, (s) => {
         if (!s.connection || !isRecorded(s.connection, conn)) return { result: undefined };
-        if (event.type === "keys") {
-          const previous = s.connection.keysRevision;
-          const { keysRevision } = event;
-          if (previous?.epoch === keysRevision.epoch && previous.revision >= keysRevision.revision)
-            return { result: undefined };
-          return { result: undefined, connection: { ...s.connection, keysRevision } };
-        }
         const stored = s.connection.consent;
         // newer: another consent file (its epoch: the machine's counting restarted), or a higher
         // revision of the same one
@@ -417,20 +328,16 @@ export function createDialInHandler(
      * machine moves the epoch, {@link decideHello}). A deleted device's rows go with its file
      * system (`destroyFileSystem`).
      */
-    onClose(deviceId, reason, conn) {
+    async onClose(deviceId, reason, conn) {
       if (reason !== "revoked") return;
-      // the kernel awaits a returned promise only to log its failure; it never throws here
-      return change(deviceId, (s) =>
-        s.connection && s.connection.machineId === conn?.machineId
+      await change(deviceId, (s) =>
+        s.connection && isRecorded(s.connection, conn)
           ? {
               result: undefined,
               connection: { ...s.connection, machineEpoch: s.connection.machineEpoch + 1 },
+              ...(s.binding && { binding: { ...s.binding, status: "retired" } }),
             }
           : { result: undefined },
-      ).then(
-        () => undefined,
-        (e: unknown) =>
-          ctx.log.warn("could not record a revoked machine", { deviceId, error: errMsg(e) }),
       );
     },
   };

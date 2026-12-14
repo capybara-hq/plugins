@@ -1,15 +1,5 @@
-import {
-  type MachineConsent,
-  parseMachineConsent,
-  type SandboxLimits,
-  validateAllowHost,
-} from "@capybara-hq/plugin-sdk";
-import {
-  type DeviceFeature,
-  type DeviceRuntimeIdentity,
-  parseDeviceFrame,
-  parseSandboxPermissionSupport,
-} from "@capybara-hq/plugin-sdk/device-protocol";
+import { type MachineConsent, parseMachineConsent } from "@capybara-hq/plugin-sdk";
+import type { DeviceFeature } from "@capybara-hq/plugin-sdk/device-protocol";
 import { type Kysely, sql, type Transaction } from "kysely";
 import {
   type Binding,
@@ -17,19 +7,12 @@ import {
   ConnectionOrganizationMismatch,
   type DeviceRows,
   type DeviceState,
-  type InstalledBinding,
 } from "./store.js";
 
 // biome-ignore lint/suspicious/noExplicitAny: ctx.db is an untyped Kysely switched to the schema
 type Db = Kysely<any> | Transaction<any>;
 type Row = Record<string, unknown>;
 
-const HASH = /^[a-f0-9]{64}$/;
-/**
- * Every feature the protocol defines, once: a feature the SDK adds fails the type check here
- * until it is listed, so a stored connection never loses a feature its hello announced.
- */
-// capybara:allow-module-state a frozen record of the protocol's known features, never written
 const KNOWN_FEATURES: Readonly<Record<DeviceFeature, true>> = Object.freeze({
   networkReport: true,
   projects: true,
@@ -54,68 +37,6 @@ export function storedFeatures(raw: unknown): DeviceFeature[] {
 /** Values a json column gives back: pg parses jsonb itself, a string is parsed here. */
 const json = (v: unknown): unknown => (typeof v === "string" ? JSON.parse(v) : v);
 
-/** A stored runtime identity, or null when it is not a complete one. */
-function identityOf(v: unknown): DeviceRuntimeIdentity | null {
-  const o = json(v) as Record<string, unknown> | null;
-  if (!o || typeof o !== "object") return null;
-  const { runtimeHash, helperHash, imageFingerprint, instanceGeneration } = o;
-  if (
-    typeof runtimeHash !== "string" ||
-    !HASH.test(runtimeHash) ||
-    typeof helperHash !== "string" ||
-    !HASH.test(helperHash) ||
-    typeof imageFingerprint !== "string" ||
-    !HASH.test(imageFingerprint) ||
-    typeof instanceGeneration !== "string"
-  )
-    return null;
-  return { runtimeHash, helperHash, imageFingerprint, instanceGeneration };
-}
-
-/** The installed facts of a row, or undefined when any of them is unreadable (fail closed). */
-function installedOf(r: Row): InstalledBinding | undefined {
-  const runtimeIdentity = identityOf(r.runtime_identity);
-  if (!runtimeIdentity) return undefined;
-  try {
-    return {
-      runtimeIdentity,
-      permissionSupport: parseSandboxPermissionSupport(json(r.permission_support)),
-    };
-  } catch {
-    return undefined;
-  }
-}
-
-const isCount = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
-
-/**
- * Stored limits, or undefined when they are not complete valid ones (the handle's create-time
- * limits then stand, which the kernel gave the generation).
- */
-function limitsOf(v: unknown): SandboxLimits | undefined {
-  const o = json(v) as Record<string, unknown> | null;
-  if (!o || typeof o !== "object") return undefined;
-  const n = o.network as Record<string, unknown> | null;
-  if (
-    !isCount(o.cpu) ||
-    !isCount(o.memoryMb) ||
-    !isCount(o.diskMb) ||
-    !n ||
-    typeof n !== "object" ||
-    (n.kind !== "open-public" && n.kind !== "allowlist") ||
-    !Array.isArray(n.hosts) ||
-    !n.hosts.every((h) => typeof h === "string" && validateAllowHost(h).length === 0)
-  )
-    return undefined;
-  return {
-    cpu: o.cpu,
-    memoryMb: o.memoryMb,
-    diskMb: o.diskMb,
-    network: { kind: n.kind, hosts: [...(n.hosts as string[])] },
-  };
-}
-
-/** A stored fence token (pg returns bigint as a string), or undefined. */
 function tokenOf(v: unknown): number | undefined {
   if (v === null || v === undefined) return undefined;
   const t = Number(v);
@@ -124,73 +45,38 @@ function tokenOf(v: unknown): number | undefined {
 
 function bindingOf(r: Row | undefined): Binding | null {
   if (!r) return null;
-  const installed = r.status === "installed" ? installedOf(r) : undefined;
-  const limits = limitsOf(r.limits);
   const fenceToken = tokenOf(r.fence_token);
   return {
     deviceId: String(r.device_id),
-    instanceId: String(r.instance_id),
     generation: String(r.generation),
-    bindingId: String(r.binding_id),
-    previousGeneration: r.previous_generation === null ? null : String(r.previous_generation),
-    // an installed row whose facts are unreadable admits nothing until a binding answer again
-    status: installed ? "installed" : "awaiting-device",
-    ...(installed && { installed }),
-    ...(installed && r.unattested === true && { unattested: true as const }),
-    ...(limits && { limits }),
+    status:
+      r.binding_id !== "protocol-9" || r.unattested === true
+        ? "retired"
+        : r.status === "installed"
+          ? "active"
+          : "pending",
     ...(fenceToken !== undefined && { fenceToken }),
   };
 }
 
-/** Support that admits nothing, for a stored hello support that no longer parses. */
-const UNREADABLE_SUPPORT = parseSandboxPermissionSupport({
-  version: 2,
-  boundary: "operation",
-  restricted: null,
-  network: { openPublic: false, allowlist: false, perOperationHosts: false },
-  outsideSandbox: false,
-  background: false,
-  unavailableReason:
-    "The stored hello is unreadable; the machine reports it again when it reconnects",
-});
-
-/**
- * What the `consent` column stores: the consent and optional keys revision with the connection that
- * reported it. During a rolling upgrade a replica of the previous release may rewrite the row's
- * `connection_id`, roots and support for another hello while it leaves `consent` alone; the
- * connection id kept beside the consent tells such a row apart.
- */
-export const storedConsent = (
-  connectionId: string,
-  consent: MachineConsent,
-  keysRevision?: Connection["keysRevision"],
-) => JSON.stringify({ connectionId, consent, keysRevision });
+export const storedConsent = (connectionId: string, consent: MachineConsent) =>
+  JSON.stringify({ connectionId, consent });
 
 /**
  * The stored consent of the row's connection, or null: none stored (a row written by the previous
  * release), one stored for another connection than the row's `connection_id` (the previous release
  * rewrote the row since), or one that does not parse. The row then reads as no hello yet.
  */
-function consentOf(
-  v: unknown,
-  connectionId: unknown,
-): Pick<Connection, "consent" | "keysRevision"> | null {
+function consentOf(v: unknown, connectionId: unknown): Pick<Connection, "consent"> | null {
   const stored = json(v) as {
     connectionId?: unknown;
     consent?: unknown;
-    keysRevision?: unknown;
   } | null;
   if (typeof stored !== "object" || stored === null || Array.isArray(stored)) return null;
   if (typeof connectionId !== "string" || stored.connectionId !== connectionId) return null;
   try {
     const consent = parseMachineConsent(stored.consent);
-    if (stored.keysRevision === undefined) return { consent };
-    // Reuse the wire validator without persisting the keys themselves.
-    const event = parseDeviceFrame(
-      { type: "keys", keys: [], keysRevision: stored.keysRevision },
-      "event",
-    );
-    return event.type === "keys" ? { consent, keysRevision: event.keysRevision } : null;
+    return { consent };
   } catch {
     return null;
   }
@@ -211,12 +97,6 @@ function connectionOf(r: Row | undefined): Connection | null {
     typeof r.org_id !== "string"
   )
     return null;
-  let permissionSupport = UNREADABLE_SUPPORT;
-  try {
-    permissionSupport = parseSandboxPermissionSupport(json(r.permission_support));
-  } catch {
-    // kept closed
-  }
   return {
     deviceId: String(r.device_id),
     orgId: r.org_id,
@@ -227,10 +107,8 @@ function connectionOf(r: Row | undefined): Connection | null {
     home: typeof r.home === "string" ? r.home : null,
     sessionIsolation: r.session_isolation === true,
     features: storedFeatures(r.features),
-    permissionSupport,
+
     ...consent,
-    instanceGeneration: typeof r.instance_generation === "string" ? r.instance_generation : null,
-    runtimeIdentity: identityOf(r.runtime_identity),
   };
 }
 
@@ -253,10 +131,10 @@ async function writeConnection(db: Db, c: Connection): Promise<void> {
     home: c.home,
     session_isolation: c.sessionIsolation,
     features: c.features,
-    permission_support: JSON.stringify(c.permissionSupport),
-    consent: storedConsent(c.connectionId, c.consent, c.keysRevision),
-    instance_generation: c.instanceGeneration,
-    runtime_identity: c.runtimeIdentity === null ? null : JSON.stringify(c.runtimeIdentity),
+    permission_support: JSON.stringify({}),
+    consent: storedConsent(c.connectionId, c.consent),
+    instance_generation: null,
+    runtime_identity: null,
     updated_at: sql`now()`,
   };
   const { device_id: _key, org_id: orgId, ...update } = values;
@@ -290,15 +168,16 @@ async function writeBinding(db: Db, b: Binding): Promise<void> {
   const values = {
     device_id: b.deviceId,
     org_id: connection.org_id,
-    instance_id: b.instanceId,
+    // Keep the existing non-null columns during rollout. Earlier bindings cannot resume.
+    instance_id: b.deviceId,
     generation: b.generation,
-    binding_id: b.bindingId,
-    previous_generation: b.previousGeneration,
-    status: b.status,
-    runtime_identity: b.installed ? JSON.stringify(b.installed.runtimeIdentity) : null,
-    permission_support: b.installed ? JSON.stringify(b.installed.permissionSupport) : null,
-    unattested: b.unattested === true,
-    limits: b.limits === undefined ? null : JSON.stringify(b.limits),
+    binding_id: "protocol-9",
+    previous_generation: null,
+    status: b.status === "pending" ? "awaiting-device" : "installed",
+    runtime_identity: null,
+    permission_support: null,
+    unattested: b.status === "retired",
+    limits: null,
     fence_token: b.fenceToken ?? null,
     updated_at: sql`now()`,
   };
