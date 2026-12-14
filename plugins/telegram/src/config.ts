@@ -26,7 +26,10 @@ export const TelegramConnection = z.object({
     secret(
       z
         .string()
-        .regex(/^\d+:[A-Za-z0-9_-]+$/, "must be a BotFather bot token such as 123456:ABC-DEF…"),
+        .refine(
+          (v) => /^[0-9]{1,20}:[A-Za-z0-9_-]+$/.test(v),
+          "must be a BotFather bot token such as 123456:ABC-DEF…",
+        ),
     ),
     {
       label: { zh: "机器人令牌", en: "Bot token" },
@@ -41,7 +44,10 @@ export const TelegramConnection = z.object({
     secret(
       z
         .string()
-        .regex(/^[A-Za-z0-9_-]{1,256}$/, "must be 1-256 characters of A-Z, a-z, 0-9, _ and -")
+        .refine(
+          (v) => /^[A-Za-z0-9_-]{1,256}$/.test(v),
+          "must be 1-256 characters of A-Z, a-z, 0-9, _ and -",
+        )
         .optional(),
     ),
     {
@@ -54,12 +60,6 @@ export const TelegramConnection = z.object({
   ),
 });
 export type TelegramConnectionConfig = z.infer<typeof TelegramConnection>;
-
-/**
- * The bot id: the digits before `:` in the token. kv keys are scoped by it (send and update get no
- * connection id), so a token swap never reuses the old bot's records.
- */
-export const botIdOf = (token: string): string => token.slice(0, token.indexOf(":"));
 
 /**
  * Every inbound sender's tenant: Telegram user ids are global, so one person is one identity

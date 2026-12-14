@@ -1,9 +1,11 @@
+import type { ChannelBroker } from "@capybara-hq/plugin-sdk";
 import { ChannelSendError } from "@capybara-hq/plugin-sdk";
 import { type FakeTelegramServer, startFakeTelegram } from "@capybara-hq/testing";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { createTelegramChannel } from "../src/channel.js";
+import { createTelegramChannel as directChannel } from "../src/channel.js";
 import { TEXT_LIMIT, visibleLength } from "../src/html.js";
 import type { Kv } from "../src/threads.js";
+import { createTelegramChannel } from "./broker.js";
 
 let tg: FakeTelegramServer;
 beforeAll(async () => {
@@ -642,4 +644,19 @@ describe("update", () => {
     );
     expect(e.reason).toBe("target_gone");
   });
+});
+
+it("uses only the broker identity for the bot storage partition", async () => {
+  const channel = directChannel({ log });
+  const broker = {
+    credentialPresent: { botToken: true },
+    configVersion: "rotating",
+    request: async () => {
+      throw new Error("unexpected request");
+    },
+  } as unknown as ChannelBroker;
+  await expect(channel.verify({ config, broker, signal: signal() })).rejects.toThrow(
+    "public bot ID",
+  );
+  await expect(channel.verify({ config, signal: signal() })).rejects.toThrow("public bot ID");
 });

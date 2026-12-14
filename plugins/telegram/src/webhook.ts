@@ -1,4 +1,3 @@
-import { timingSafeEqual } from "node:crypto";
 import type {
   ChannelWebhookRequest,
   ChannelWebhookResponse,
@@ -7,21 +6,8 @@ import type {
   Logger,
 } from "@capybara-hq/plugin-sdk";
 import { type TelegramApi, TelegramApiError } from "./api.js";
-import type { TelegramConnectionConfig } from "./config.js";
 import { type BotIdentity, fetchBotIdentity } from "./inbound.js";
 import type { Kv } from "./threads.js";
-
-/**
- * Telegram webhook inbound (spec "Webhook"), the alternative to long polling. Reference (checked
- * 2026-11-08): https://core.telegram.org/bots/api#setwebhook. Telegram POSTs one JSON `Update` per
- * request and, when `setWebhook` got a `secret_token`, sends it in `X-Telegram-Bot-API-Secret-Token`;
- * any non-2xx answer makes Telegram redeliver. The kernel puts no auth on the route: that header is
- * the only proof a request comes from Telegram, so no secret configured means every request is
- * rejected. The update goes through the long-poll parser, so `messageId`s and dedupe match.
- */
-
-/** The secret header, lowercase as the kernel passes header names. */
-export const SECRET_HEADER = "x-telegram-bot-api-secret-token";
 
 /** TTL of the cached bot identity (`bot/<bot id>` in plugin kv), in seconds. */
 export const BOT_IDENTITY_TTL_SECONDS = 3600;
@@ -34,33 +20,12 @@ const obj = (v: unknown): Record<string, unknown> | undefined =>
     ? (v as Record<string, unknown>)
     : undefined;
 
-/**
- * Compares the secret header with the configured secret in constant time. Only the length can show
- * through timing (`timingSafeEqual` needs equal lengths); Telegram's secrets are short and the
- * length alone reveals nothing usable.
- */
-function secretMatches(header: string | undefined, secret: string | undefined): boolean {
-  if (secret === undefined || secret === "" || header === undefined) return false;
-  const got = Buffer.from(header, "utf8");
-  const want = Buffer.from(secret, "utf8");
-  return got.length === want.length && timingSafeEqual(got, want);
-}
-
-/**
- * One webhook request → kernel result. The secret is checked before the body is read: missing or
- * wrong → reject 401 (also when no secret is configured); a body that is not JSON or not an object
- * with an integer `update_id` → reject 400; otherwise `toEvent` (the long-poll parser, resolving
- * the bot identity only now) decides, and an ignored update is acked with no events. A `toEvent`
- * failure propagates: the kernel answers non-2xx and Telegram redelivers.
- */
+/** The host authenticates the secret header before dispatch. A callback failure
+ * propagates so the kernel can withhold the acknowledgement. */
 export async function handleTelegramWebhook(a: {
-  config: TelegramConnectionConfig;
   request: ChannelWebhookRequest;
   toEvent: (update: unknown) => Promise<InboundEvent | null>;
 }): Promise<ChannelWebhookResult> {
-  if (!secretMatches(a.request.headers[SECRET_HEADER], a.config.webhookSecret)) {
-    return { kind: "reject", status: 401 };
-  }
   let update: unknown;
   try {
     update = JSON.parse(new TextDecoder().decode(a.request.body));

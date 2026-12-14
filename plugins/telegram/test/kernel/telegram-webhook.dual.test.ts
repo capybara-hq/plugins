@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   createDb,
@@ -41,6 +42,13 @@ let raw: ReturnType<typeof createDb>;
 beforeAll(async () => {
   tg = await startFakeTelegram();
   h = await createTelegramReplicaHarness({
+    channelFixture: {
+      plugin: "telegram",
+      entry: TELEGRAM,
+      version: JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"))
+        .version,
+      origin: new URL(tg.apiUrl).origin,
+    },
     resolveFrom: PLUGIN_DIR,
     extensions: [MODEL_FAKE, TELEGRAM],
     roles: [["api", "worker"], ["gateway"]],

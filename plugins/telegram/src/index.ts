@@ -1,13 +1,12 @@
 import { CHANNEL_EXTENSION_POINT, defineExtension } from "@capybara-hq/plugin-sdk";
 import { createTelegramChannel } from "./channel.js";
-import { TelegramDeployment } from "./config.js";
+import { TelegramConnection, TelegramDeployment } from "./config.js";
 
 export { createTelegramChannel, type TelegramChannelOptions } from "./channel.js";
 export { TelegramConnection, TelegramDeployment } from "./config.js";
 
 /**
- * Telegram plugin: a `channel@1` bot over the Bot API (long polling or webhook). The bot token comes
- * per channel connection from the kernel.
+ * Telegram plugin: a `channel@1` bot over the Bot API (long polling or webhook). The host holds each connection’s credentials.
  */
 export default defineExtension({
   name: "telegram",
@@ -22,7 +21,54 @@ export default defineExtension({
       },
     },
   ],
+  channelConnectionSchema: TelegramConnection,
   permissions: {
+    channelCredentials: [
+      {
+        scheme: "telegram-bot",
+        operation: "channel.verify",
+        purpose: { en: "Verify the bot identity and capabilities.", zh: "验证机器人身份和能力。" },
+      },
+      {
+        scheme: "telegram-bot",
+        operation: "channel.connect",
+        purpose: {
+          en: "Check webhook state, poll updates and acknowledge button presses.",
+          zh: "检查回调状态、轮询更新并确认按钮点击。",
+        },
+      },
+      {
+        scheme: "telegram-secret-header",
+        operation: "channel.webhook",
+        purpose: {
+          en: "Verify the Telegram webhook secret before dispatch.",
+          zh: "派发事件前验证 Telegram 回调密钥。",
+        },
+      },
+      {
+        scheme: "telegram-bot",
+        operation: "channel.webhook",
+        purpose: {
+          en: "Identify the bot and acknowledge button presses after verification.",
+          zh: "回调验证后识别机器人并确认按钮点击。",
+        },
+      },
+      {
+        scheme: "telegram-bot",
+        operation: "channel.send",
+        purpose: { en: "Post replies to the conversation.", zh: "向会话发送回复。" },
+      },
+      {
+        scheme: "telegram-bot",
+        operation: "channel.update",
+        purpose: { en: "Edit a bot message in the conversation.", zh: "在会话中编辑机器人消息。" },
+      },
+      {
+        scheme: "telegram-bot",
+        operation: "channel.sendFile",
+        purpose: { en: "Send photos and documents.", zh: "发送图片和文档。" },
+      },
+    ],
     net: {
       privateEndpoints: [
         {
@@ -52,16 +98,13 @@ export default defineExtension({
   },
   config: { deployment: TelegramDeployment },
   setup(ctx) {
-    const { apiUrl } = TelegramDeployment.parse(ctx.config ?? {});
     ctx.provide(
       CHANNEL_EXTENSION_POINT,
       createTelegramChannel({
-        apiUrl,
         log: ctx.log,
         get kv() {
           return ctx.kv;
         },
-        fetch: ctx.net.fetch,
       }),
     );
   },

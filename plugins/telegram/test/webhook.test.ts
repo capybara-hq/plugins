@@ -8,10 +8,10 @@ import {
 } from "@capybara-hq/testing";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cardTokenStore } from "../src/actions.js";
-import { createTelegramChannel } from "../src/channel.js";
 import { updateToInbound } from "../src/inbound.js";
 import { type Kv, threadStore } from "../src/threads.js";
-import { BOT_IDENTITY_TTL_SECONDS, handleTelegramWebhook } from "../src/webhook.js";
+import { BOT_IDENTITY_TTL_SECONDS } from "../src/webhook.js";
+import { createTelegramChannel, handleTelegramWebhook } from "./broker.js";
 
 const TOKEN = "444:s3cr3t-hook-token";
 const BOT_ID = 444;

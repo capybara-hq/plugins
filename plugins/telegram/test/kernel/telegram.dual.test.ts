@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   cardRecorded,
@@ -118,6 +119,13 @@ const repliesWith = (chatId: number, text: string) =>
 describe("Telegram plugin in the kernel (dual replica, long polling)", () => {
   it("one poller → bind card → streamed reply → group threads → web approval → question click → anonymous policy → failover", async () => {
     h = await createTelegramReplicaHarness({
+      channelFixture: {
+        plugin: "telegram",
+        entry: TELEGRAM,
+        version: JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"))
+          .version,
+        origin: new URL(tg.apiUrl).origin,
+      },
       resolveFrom: PLUGIN_DIR,
       extensions: [MODEL_FAKE, FAKE_IM, FAKE_ASK, TELEGRAM],
       pgUrl: pgc.url,
