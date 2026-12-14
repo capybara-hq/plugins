@@ -44,13 +44,13 @@ export const UUID_RE = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
  * `/usr/bin/python3 -I -c <this> <op>` with one JSON request (the request is the third argument; stdin carries it only when there is none); every op prints one JSON
  * line.
  *
- * - `launch` `{ tag, argv, maxOut }`: detaches (a double fork with `setsid`, stdio on /dev/null)
+ * - `launch` `{ tag, argv, maxOut, timeoutMs, stopDir }`: detaches (a double fork with `setsid`, stdio on /dev/null)
  *   a supervisor that runs `argv` (the exec wrapper) with the inherited environment and working
  *   directory, pumps its stdout and stderr into `<tag>.spool` as frames (`O` or `E`, a big-endian
  *   32-bit length, the bytes), keeps at most `maxOut` bytes of output (`<tag>.trunc` marks that
- *   more was dropped) and writes `<tag>.exit` last: `{ code }`, null when a signal ended it. Older
+ *   more was dropped) and writes `<tag>.exit` last: `{ code, timedOut? }`, with null code after a signal. Older
  *   finished spools beyond `BACKGROUND_KEEP` are removed first. Prints `{ ok: true }`.
- * - `status` `{ tag }`: `{ state: "exited", code }` when the exit record exists, `running` while
+ * - `status` `{ tag }`: `{ state: "exited", code, timedOut? }` when the exit record exists, `running` while
  *   the wrapper or the supervisor lives (found in /proc), else `{ state: "none", ran }`: `ran`
  *   says whether a `.ran` or a start marker of the tag exists. `launch` answers `started` or
  *   `already` (a tag launches once: an exclusive start marker) with `startedAt`.
@@ -60,7 +60,7 @@ export const UUID_RE = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
  */
 /** The background script for the records directory `dir` (tests use another one). */
 export const backgroundScript = (dir: string = BACKGROUND_DIR): string => `
-import datetime, fcntl, json, os, re, selectors, struct, subprocess, sys, time
+import datetime, fcntl, json, os, re, selectors, signal, struct, subprocess, sys, time
 
 D = ${JSON.stringify(dir)}
 KEEP = ${BACKGROUND_KEEP}
@@ -156,6 +156,28 @@ def artifact(req):
     return os.fdopen(fd, "wb", buffering=0)
 
 
+def drain():
+    # Only signal direct children. They cannot be reaped or have their pid
+    # reused between discovery and kill. Repeat for each new generation adopted.
+    while True:
+        try:
+            if os.waitpid(-1, os.WNOHANG)[0]:
+                continue
+        except ChildProcessError:
+            return
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                with open("/proc/" + pid + "/stat", "rb") as f:
+                    parent = f.read().rsplit(b")", 1)[1].split()[1]
+                if int(parent) == os.getpid():
+                    os.kill(int(pid), signal.SIGKILL)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+        time.sleep(0.01)
+
+
 def supervise(req, ready, lock):
     tag = req["tag"]
     cap = req["maxOut"]
@@ -163,9 +185,21 @@ def supervise(req, ready, lock):
     os.makedirs(R, mode=0o700, exist_ok=True)
     with open(path(tag, ".pid"), "w") as f:
         f.write(str(os.getpid()))
+    # The VM supervisor owns the command deadline. The shell's longer
+    # timeout remains a backstop if this supervisor goes away.
+    linux = sys.platform == "linux"
+    if linux:
+        import ctypes
+        if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+            raise RuntimeError("Cannot supervise the command's process tree")
     out = artifact(req)
+    argv = req["argv"]
+    if req.get("wrapper"):
+        argv = [*argv, str(os.getpid())]
+    deadline = time.monotonic() + req["timeoutMs"] / 1000 if "timeoutMs" in req else None
     proc = subprocess.Popen(
-        req["argv"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        start_new_session=not linux
     )
     durable(tag, ".launched", datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"))
     os.close(lock)
@@ -179,9 +213,34 @@ def supervise(req, ready, lock):
     sel.register(proc.stderr, selectors.EVENT_READ, b"E")
     used = 0
     dropped = False
+    timed_out = False
     with open(path(tag, ".spool"), "ab", buffering=0) as spool:
-        while sel.get_map():
-            for key, _ in sel.select():
+        while sel.get_map() or proc.poll() is None:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                deadline = None
+                # The pipes may still be held by descendants of a completed
+                # command. Only a live wrapper killed here proves a timeout.
+                if proc.poll() is None:
+                    if linux:
+                        proc.kill()
+                    else:
+                        # The offline fake uses a private session on macOS.
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    timed_out = proc.wait() == -signal.SIGKILL
+                if linux:
+                    drain()
+                continue
+            if not sel.get_map():
+                try:
+                    proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    pass
+                continue
+            for key, _ in sel.select(remaining):
                 data = os.read(key.fileobj.fileno(), 65536)
                 if not data:
                     sel.unregister(key.fileobj)
@@ -209,10 +268,10 @@ def supervise(req, ready, lock):
     code = proc.wait()
     if dropped:
         open(path(tag, ".trunc"), "w").close()
-    tmp = path(tag, ".exit.tmp")
-    with open(tmp, "w") as f:
-        json.dump({"code": code if code >= 0 else None}, f)
-    os.rename(tmp, path(tag, ".exit"))
+    record = {"code": code if code >= 0 else None}
+    if timed_out and not os.path.exists(os.path.join(req["stopDir"], tag)):
+        record["timedOut"] = True
+    durable(tag, ".exit", json.dumps(record))
     try:
         os.unlink(path(tag, ".pid"))  # no longer running: the exit record says how it ended
     except OSError:
@@ -305,7 +364,9 @@ def status(req):
     tag = req["tag"]
     try:
         with open(path(tag, ".exit")) as f:
-            return {"state": "exited", "code": json.load(f)["code"]}
+            record = json.load(f)
+            return {"state": "exited", "code": record["code"],
+                    **({"timedOut": record["timedOut"]} if "timedOut" in record else {})}
     except (OSError, ValueError, KeyError):
         pass
     if os.path.exists(path(tag, ".start")) and not os.path.exists(path(tag, ".launched")):
@@ -401,7 +462,7 @@ export function parseLaunchAnswer(stdout: string): { launched: boolean; startedA
 
 export type StatusAnswer =
   | { state: "running" }
-  | { state: "exited"; code: number | null }
+  | { state: "exited"; code: number | null; timedOut?: true }
   | { state: "none"; ran: boolean };
 
 function lastJsonLine(stdout: string, what: string): unknown {
@@ -420,7 +481,11 @@ export function parseStatusAnswer(stdout: string): StatusAnswer {
   if (v?.state === "none" && typeof v.ran === "boolean") return { state: "none", ran: v.ran };
   if (v?.state === "exited") {
     const code = v.code;
-    if (code === null || (typeof code === "number" && Number.isSafeInteger(code))) {
+    if (code === null && v.timedOut === true) return { state: "exited", code, timedOut: true };
+    if (
+      v.timedOut === undefined &&
+      (code === null || (typeof code === "number" && Number.isSafeInteger(code)))
+    ) {
       return { state: "exited", code };
     }
   }
@@ -457,7 +522,8 @@ export function parseKilled(stdout: string, asked: readonly string[]): string[] 
  */
 export function execStatus(answer: StatusAnswer): ExecStatus {
   if (answer.state === "running") return { state: "running" };
-  if (answer.state === "exited") return { state: "exited", exitCode: answer.code };
+  if (answer.state === "exited")
+    return { state: "exited", exitCode: answer.code, ...(answer.timedOut && { timedOut: true }) };
   return answer.ran ? { state: "exited", exitCode: null } : { state: "unknown" };
 }
 

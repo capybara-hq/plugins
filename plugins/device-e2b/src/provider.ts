@@ -281,18 +281,23 @@ export const EXEC_MARKER = "CAPYBARA_EXEC";
  * entry matching the pattern as a whole line (`grep -F` / `grep -E`). Prints nothing without
  * `/proc` (only on test machines).
  */
-const MARKED =
+const marked = (wrapperCleanup: boolean) =>
   'm() { for p in $(cd /proc 2>/dev/null && echo [0-9]*); do [ "$p" = "$$" ] && continue; ' +
+  (wrapperCleanup
+    ? 'if [ -n "$supervisor" ]; then [ "$p" = "$wrapper" ] && continue; [ "$p" = "$supervisor" ] && continue; fi; '
+    : "") +
   'tr "\\0" "\\n" < "/proc/$p/environ" 2>/dev/null | grep -q"x$1" -- "$2" && echo "$p"; done; }; ';
 
 /**
  * Shell function `km F|E <pattern>`: SIGKILLs the marked processes, rescanning for children forked
  * meanwhile; exits the script with 1 when some are still there (the caller then reboots).
  */
-const KILL_MARKED =
-  `${MARKED}km() { for _ in 1 2 3; do l=$(m "$1" "$2"); [ -z "$l" ] && return 0; ` +
+const killMarked = (wrapperCleanup: boolean) =>
+  `${marked(wrapperCleanup)}km() { for _ in 1 2 3; do l=$(m "$1" "$2"); [ -z "$l" ] && return 0; ` +
   'for p in $l; do kill -9 "$p" 2>/dev/null; done; sleep 0.05; done; ' +
   '[ -z "$(m "$1" "$2")" ] || exit 1; }; ';
+
+const KILL_MARKED = killMarked(false);
 
 /**
  * The PATH every provider-run script and lookup uses: root-owned system directories only. The
@@ -330,7 +335,10 @@ const EXEC_WRAPPER =
   'for p in $(pgrep -s $$); do [ "$p" = $$ ] || kill -9 "$p" 2>/dev/null; done; ' +
   // a fresh shell without the marker: /proc/<pid>/environ of this shell and of its forks keeps
   // the marker even after unset, so the scan would find (and kill) itself
-  `env -u ${EXEC_MARKER} /bin/sh -c '${KILL_MARKED}km F "$0"' "${EXEC_MARKER}=$c"; fi; ` +
+  // A command can exit 124 or 137 on its own. Only this local sweep must leave
+  // the wrapper and its direct supervisor alive to record that exit. Targeted
+  // stops and machine-wide cleanup continue to include both marked processes.
+  `env -u ${EXEC_MARKER} /bin/sh -c 'wrapper=$1; supervisor=$2; ${killMarked(true)}km F "$0"' "${EXEC_MARKER}=$c" "$$" "$7"; fi; ` +
   'rm -f "$c.pid"; exit $s';
 
 /** `exec` 交给 envd 的 `setsid` 参数（导出供测试直接经 envd 启动，模拟「内核崩溃后无人看管」）。 */
@@ -1755,6 +1763,9 @@ export function createE2BSandbox(
               ...execArgs(ctl, req.command, req.timeoutMs, systemPath, bgDir, stopDir),
             ],
             maxOut: req.maxOutputBytes,
+            timeoutMs: req.timeoutMs,
+            stopDir,
+            wrapper: true,
             background: req.background,
           },
           signal,
@@ -1819,7 +1830,12 @@ export function createE2BSandbox(
     const status = execStatus(parseStatusAnswer(r.stdout.toString("utf8")));
     if (state === "stopped" && status.state !== "exited")
       return { state: "exited", exitCode: null } as const;
-    if (state === "pending" && !(status.state === "exited" && status.exitCode !== null))
+    // A lost launch reply can leave admission pending even after the VM
+    // recorded the deadline. A bare null exit still carries no proof.
+    if (
+      state === "pending" &&
+      !(status.state === "exited" && (status.exitCode !== null || status.timedOut))
+    )
       return { state: "running" } as const;
     if (status.state === "exited" && state === "launched") await history.finish(h.id, tag);
     if (status.state === "unknown" && (state === "launched" || state === "finished"))

@@ -68,6 +68,42 @@ const tail = (tag: string, from: number, max: number) =>
   parseTailAnswer(py("tail", { tag, from, max }));
 
 describe("background script", () => {
+  it("distinguishes a supervised deadline after the command closes both output streams", async () => {
+    const tag = newTag();
+    py("launch", {
+      tag,
+      argv: ["/bin/sh", "-c", "exec >/dev/null 2>&1; exec sleep 2"],
+      maxOut: 1024,
+      timeoutMs: 100,
+      stopDir: scratch,
+    });
+    await expect
+      .poll(() => execStatus(parseStatusAnswer(py("status", { tag }))))
+      .toEqual({ state: "exited", exitCode: null, timedOut: true });
+  });
+
+  it("cancellation wins over timeout when a stop barrier arrives during execution", async () => {
+    const tag = newTag();
+    py("launch", {
+      tag,
+      argv: ["/bin/sh", "-c", 'touch "$1"; exec sleep 2', "test", join(scratch, tag)],
+      maxOut: 1024,
+      timeoutMs: 500,
+      stopDir: scratch,
+    });
+    await expect
+      .poll(() => execStatus(parseStatusAnswer(py("status", { tag }))))
+      .toEqual({ state: "exited", exitCode: null });
+    expect(existsSync(join(scratch, tag))).toBe(true);
+  });
+
+  it("rejects contradictory timeout evidence", () => {
+    for (const code of [124, 137, 0])
+      expect(() =>
+        parseStatusAnswer(JSON.stringify({ state: "exited", code, timedOut: true })),
+      ).toThrow();
+  });
+
   it("records the exit code and spools both streams, in the order they arrived", async () => {
     const { tag, code } = await run(
       "printf out1; sleep 0.1; printf err1 >&2; sleep 0.1; printf out2; exit 3",

@@ -458,6 +458,39 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       maxOutputBytes: 1024,
     });
 
+    it("distinguishes background timeout from ordinary exit 124 or 137 after reconnect", async () => {
+      const h = await provision(sbx);
+      const next = make();
+      for (const exitCode of [124, 137, null]) {
+        const req = request();
+        await sbx.startBackground(
+          h,
+          {
+            ...req,
+            command: exitCode === null ? "exec sleep 30" : `exit ${exitCode}`,
+            timeoutMs: exitCode === null ? 250 : 5000,
+          },
+          sig(),
+        );
+        await expect
+          .poll(() => next.backgroundStatus(h, { tag: req.tag }, sig()), { timeout: 10000 })
+          .toEqual({ state: "exited", exitCode, ...(exitCode === null && { timedOut: true }) });
+        if (exitCode === null) {
+          // Lose the launch reply in the DB while the VM retains the timeout receipt.
+          await db()
+            .updateTable("commands")
+            .set({ launched_at: null, finished: false })
+            .where("tag", "=", req.tag)
+            .execute();
+          expect(await make().backgroundStatus(h, { tag: req.tag }, sig())).toEqual({
+            state: "exited",
+            exitCode: null,
+            timedOut: true,
+          });
+        }
+      }
+    });
+
     it("retries admission after a failed connect without announcing a launch that never happened", async () => {
       const h = await provision(sbx);
       const req = request();

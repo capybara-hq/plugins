@@ -341,6 +341,11 @@ sandbox user in the exec wrapper (`setsid`, the in-sandbox `timeout` a few secon
   A start marker without a receipt never authorizes another launch or a successful acknowledgement. A paused VM stays
   paused on status and tail reads. An outstanding admission reads `running`, and an ended command without an exit
   record reads `exited` with an unknown exit code.
+- **Background deadlines.** The VM supervisor uses a monotonic clock and adopts descendants on Linux
+  (`PR_SET_CHILD_SUBREAPER`). A confirmed deadline kill records `timedOut: true` and a null exit code
+  unless a cancellation barrier is present. Commands that exit 124 or 137 keep those codes. The
+  in-sandbox `timeout` command retains its five seconds of extra grace as a backup. Its exit code
+  alone cannot establish a timeout.
 - **Retention.** The VM keeps command markers, exit records, supervisor pids and stream-tagged output under
   `/var/lib/capybara/bg`. The newest 64 finished spools plus all managed spools with a future retention deadline survive
   pruning. Managed commands write the complete combined stream to the supplied output path. The `maxOutputBytes`
