@@ -1083,6 +1083,7 @@ export class BrowserSession {
   private readonly unreported = new Map<string, string[]>();
   /** Device notes (no page: the browser build) for the next reply of any conversation. */
   private readonly unreportedAll: string[] = [];
+  private readonly tabPrefix: string;
   private nextId = 1;
   /** Each owned tab's owner (an unowned tab has no entry). */
   private readonly owners = new Map<string, TabOwner>();
@@ -1187,6 +1188,7 @@ export class BrowserSession {
   constructor(
     ctx: BrowserContext,
     opts: {
+      tabPrefix?: string;
       proxy?: string | undefined;
       clock?: Clock;
       workspace?: string | undefined;
@@ -1213,6 +1215,7 @@ export class BrowserSession {
     },
   ) {
     this.ctx = ctx;
+    this.tabPrefix = opts.tabPrefix ?? "t";
     this.proxy = opts.proxy;
     this.workspace = opts.workspace;
     this.downloadsTmp = opts.downloadsTmp;
@@ -1808,7 +1811,7 @@ export class BrowserSession {
 
   private track(page: Page): void {
     if (this.ids.has(page)) return;
-    const id = `t${this.nextId++}`;
+    const id = `${this.tabPrefix}${this.nextId++}`;
     this.ids.set(page, id);
     this.pages.set(id, page);
     this.logs.set(page, new PageLogs(page));

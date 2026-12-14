@@ -136,17 +136,28 @@ export function request(
 }
 
 /** One request body exactly as given (a request without conversation fields included). */
-export function rawRequest(socketPath: string, req: unknown): Promise<ToolReply> {
+export function rawRequest(
+  socketPath: string,
+  req: unknown,
+  envelope: unknown = { kind: "request" },
+): Promise<ToolReply> {
+  return exchange<ToolReply>(socketPath, envelope, req);
+}
+export function exchange<T = unknown>(
+  socketPath: string,
+  envelope: unknown,
+  req?: unknown,
+): Promise<T> {
   return new Promise((resolve, reject) => {
     const sock = connect(socketPath);
     const decoder = new ServiceMessageDecoder();
-    let reply: ToolReply | undefined;
+    let reply: T | undefined;
     sock.on("connect", () => {
-      send(sock, { kind: "request" });
-      send(sock, req);
+      send(sock, envelope);
+      if (req !== undefined) send(sock, req);
     });
     sock.on("data", (chunk: Buffer) => {
-      for (const m of decoder.push(chunk)) reply = JSON.parse(dec.decode(m)) as ToolReply;
+      for (const m of decoder.push(chunk)) reply = JSON.parse(dec.decode(m)) as T;
     });
     sock.on("error", reject);
     sock.on("close", () => {

@@ -3,14 +3,20 @@
 // is one viewer, whose first stream message is the kernel's viewer context. Takeover is decided
 // here, for every conversation of the device at once (§9, §10).
 
+import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import {
   encodeServiceMessage,
+  encodeServiceNetworkAck,
   LOOPBACK_MAX_PORTS_PER_SERVICE,
   parseConversationDeleted,
+  parseServiceNetworkEnvelope,
+  parseServiceRequestEnvelope,
   parseViewerContext,
   ServiceMessageDecoder,
+  type ServiceNetworkBinding,
+  type ServiceNetworkRoute,
 } from "@capybara-hq/plugin-sdk";
 import type { BrowserContext } from "playwright-core";
 import {
@@ -38,6 +44,7 @@ import {
 import { restoreCookies, saveCookies } from "./cookie-file.js";
 import { downloadedBytes, installingMessage } from "./install-progress.js";
 import { LoopbackFile } from "./loopback.js";
+import { PrivateContexts } from "./private-contexts.js";
 import {
   BROWSER_CRASHED_MESSAGE,
   BROWSER_RESTARTED_NOTE,
@@ -316,7 +323,10 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   /** Sessions whose browser crashed: a request that ran on one answers BROWSER_CRASHED_MESSAGE. */
   const crashed = new WeakSet<BrowserSession>();
   /** The viewer streams (a crash ends them: each viewer is bound to its browser's session). */
-  const streams = new Set<Socket>();
+  const streams = new Map<Socket, { id: string; root: string; state: DaemonState }>();
+  function disconnect(id: string) {
+    for (const [sock, stream] of streams) if (stream.id === id) sock.destroy();
+  }
 
   /** Resolves with `value`, or undefined once `ms` passed. */
   function within<T>(value: Promise<T>, ms: number): Promise<T | undefined> {
@@ -421,7 +431,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
         // the crashed browser's leftover processes (its group) go with it
         if (pid !== undefined) killChromium(pid);
         // each viewer shows the crashed session: the panel reconnects to the next one
-        for (const s of streams) s.destroy();
+        for (const [s, stream] of streams) if (stream.state === state) s.destroy();
         opts.onBrowserGone?.();
       });
       pid = await within(browserProcessId(ctx), BROWSER_CLOSE_GRACE_MS);
@@ -617,11 +627,120 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       clock.schedule(() => opts.onSealed?.(), SEALED_EXIT_GRACE_MS);
   });
 
+  const shared = {
+    state,
+    browser,
+    browserFor,
+    get live() {
+      return live;
+    },
+  };
+  type Target = typeof shared;
+
+  function isolated(binding: ServiceNetworkBinding) {
+    let session: BrowserSession | undefined;
+    let ctx: BrowserContext | undefined;
+    let starting: Promise<BrowserSession> | undefined;
+    let closed = false;
+    const state = new DaemonState({
+      clock,
+      onIdle: () => {},
+      onConversationIdle: (id) => {
+        void session?.closeConversation(id);
+      },
+    });
+    const { proxy, conversationId } = binding;
+    // An empty Playwright profile creates a fresh temporary directory. No shared
+    // cookies, saved tabs, loopback grants or inherited proxy bypass list.
+    const start = async () => {
+      ctx = await launch({
+        ...plan,
+        profileDir: "",
+        proxy: undefined,
+        proxyAuth: proxy,
+        args: [...plan.args.filter((arg) => !arg.startsWith("--proxy-")), "--disable-quic"],
+        env: {
+          ...plan.env,
+          HTTP_PROXY: "",
+          HTTPS_PROXY: "",
+          ALL_PROXY: "",
+          NO_PROXY: "",
+          http_proxy: "",
+          https_proxy: "",
+          all_proxy: "",
+          no_proxy: "",
+        },
+      });
+      ctx.on("close", () => {
+        if (!closed) {
+          closed = true;
+          disconnect(conversationId);
+          void scopes.forget((s) => s.binding === binding).catch(() => undefined);
+        }
+      });
+      if (closed) throw new Error("Private browser retired");
+      const url = new URL(proxy.server);
+      url.username = proxy.username;
+      url.password = proxy.password;
+      const s = new BrowserSession(ctx, {
+        tabPrefix: `p${randomUUID()}-`,
+        proxy: url.href,
+        clock,
+        usage: state,
+        parks: state,
+        singleProcess: plan.build === "chromium-headless-shell",
+        downloadsTmp: plan.downloadsTmp,
+        ...(opts.navigationTimeoutMs === undefined
+          ? {}
+          : { navigationTimeoutMs: opts.navigationTimeoutMs }),
+      });
+      session = s;
+      await s.ready;
+      state.onChange(() => {
+        if (state.control === "agent") void s.setProfile().catch(() => undefined);
+      });
+      return s;
+    };
+    const browser = (): Promise<BrowserSession> => {
+      if (closed) return Promise.reject(new Error("Private browser retired"));
+      starting ??= start();
+      return starting;
+    };
+    return {
+      binding,
+      // The root is only for cleanup. It cannot select a context or a tab.
+      deletionRoot: undefined as string | undefined,
+      state,
+      browser,
+      get live() {
+        return session;
+      },
+      browserFor: () => browser().catch(() => fail("Private browser unavailable.")),
+      async close() {
+        closed = true;
+        await starting?.catch(() => undefined);
+        state.dispose();
+        await ctx?.close();
+        await session?.close();
+      },
+    };
+  }
+  const scopes: PrivateContexts<ReturnType<typeof isolated>> = new PrivateContexts(
+    clock,
+    isolated,
+    disconnect,
+  );
+  const overrides = (value: object) =>
+    ["scopeId", "route", "proxy", "network", "scopes", "binding", "admission"].some((k) =>
+      Object.hasOwn(value, k),
+    );
+
   /**
    * Handoff bookkeeping from the plugin server, for the request's conversation: not agent input,
    * so allowed during a takeover. Never opens a tab.
    */
   async function handoffOp(
+    { state, browserFor }: Target,
     req: Extract<ToolRequest, { op: "handoff_notice" | "handoff_clear" }>,
   ): Promise<ToolReply> {
     if (typeof req.callId !== "string" || req.callId === "")
@@ -654,6 +773,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
    * reply that does. A poll never starts the browser: without one the watch is unknown.
    */
   async function watchOp(
+    { state, browserFor, live }: Target,
     req: Extract<ToolRequest, { op: "watch_start" | "watch_poll" | "watch_end" }>,
   ): Promise<ToolReply> {
     if (typeof req.watchId !== "string" || req.watchId === "")
@@ -704,7 +824,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     );
   };
 
-  async function handleRequest(raw: unknown): Promise<ToolReply> {
+  async function handleRequest(raw: unknown, route?: ServiceNetworkRoute): Promise<ToolReply> {
     if (
       typeof raw !== "object" ||
       raw === null ||
@@ -714,7 +834,18 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     }
     // no compatibility with a plugin server that does not name the conversation (pre-0.1.0)
     if (!namesConversation(raw)) return fail(NO_CONVERSATION_MESSAGE);
-    const req = raw as ToolRequest;
+    const body = raw as ToolRequest;
+    const scope = scopes.get(body.conversationId);
+    if (
+      overrides(raw) ||
+      route?.scopeId !== scope?.binding.scopeId ||
+      (route && route.conversationId !== body.conversationId)
+    )
+      return fail("Invalid browser conversation route.");
+    if (scope && body.op !== "loopback_ports") scope.deletionRoot ??= body.rootConversationId;
+    const target = scope ?? shared;
+    const { state } = target;
+    const req = scope ? { ...body, rootConversationId: body.conversationId } : body;
     // the panel's refresh names a conversation, not its tree: the root the daemon knows for it
     const refresh = req.op === "loopback_ports";
     const root = refresh
@@ -722,10 +853,12 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       : req.rootConversationId;
     const conv = req.conversationId;
     const deletedIn = () =>
-      deletedTree(conv) ?? deletedTree(req.rootConversationId) ?? deletedTree(root);
+      deletedTree(conv) ??
+      deletedTree(body.rootConversationId) ??
+      deletedTree(scope?.deletionRoot ?? root);
     // a deleted tree's set is never saved again (a refresh read before the deletion)
     if (deletedIn() !== undefined) return fail(CONVERSATION_DELETED_MESSAGE);
-    if (req.loopbackPorts !== undefined || refresh) {
+    if (!scope && (req.loopbackPorts !== undefined || refresh)) {
       try {
         setLoopback(root, parseLoopbackPorts(req.loopbackPorts));
       } catch (e) {
@@ -737,9 +870,15 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     state.requestArrived(conv, req.rootConversationId);
     let reply: ToolReply;
     try {
-      reply = await conversationRequest(req);
+      reply = await conversationRequest(req, target);
     } catch (e) {
-      reply = fail(e instanceof ActionError ? e.message : String(e));
+      reply = fail(
+        scope
+          ? "Private browser request failed."
+          : e instanceof ActionError
+            ? e.message
+            : String(e),
+      );
     } finally {
       state.requestFinished(conv);
       // deleted while the request ran: a tab it opened after the notice closes now
@@ -747,13 +886,18 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       if (tree !== undefined) void forgetDeleted(tree).catch(() => undefined);
     }
     // the conversation's own tab count after the request (the result's last line)
-    return { ...reply, tabs: { open: live?.countOf(conv) ?? 0, max: MAX_TABS_PER_CONVERSATION } };
+    if (scopes.get(conv) !== scope) return fail("Browser scope changed.");
+    return {
+      ...reply,
+      tabs: { open: target.live?.countOf(conv) ?? 0, max: MAX_TABS_PER_CONVERSATION },
+    };
   }
 
-  async function conversationRequest(req: ToolRequest): Promise<ToolReply> {
-    if (req.op === "handoff_notice" || req.op === "handoff_clear") return handoffOp(req);
+  async function conversationRequest(req: ToolRequest, target: Target): Promise<ToolReply> {
+    const { state, browserFor } = target;
+    if (req.op === "handoff_notice" || req.op === "handoff_clear") return handoffOp(target, req);
     if (req.op === "watch_start" || req.op === "watch_poll" || req.op === "watch_end")
-      return watchOp(req);
+      return watchOp(target, req);
     // A browser tool call after a handoff notice means that conversation's run moved on: a run
     // aborted while waiting never sends handoff_clear, so the notice would stay up. Other
     // conversations' handoffs stay.
@@ -782,6 +926,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     let kind: "request" | "stream" | undefined;
     /** A stream's viewer context (its first stream message, written by the kernel). */
     let context: { conversationId: string; rootConversationId: string } | undefined;
+    let route: ServiceNetworkRoute | undefined;
+    let target: Target = shared;
     let handled = false;
     let viewer: ViewerSession | undefined;
     // set when this connection counted itself as a viewer: every open is balanced by one close,
@@ -800,17 +946,43 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       if (opened) {
         opened = false;
         state.viewerClosed();
+        if (target !== shared) target.state.viewerClosed();
       }
     };
     sock.on("close", end);
     sock.on("error", () => sock.destroy());
 
     const onMessage = (raw: Uint8Array) => {
+      if (handled || sock.destroyed) return;
       if (kind === undefined) {
         const first = parse(raw) as { kind?: unknown } | undefined;
-        if (first?.kind === "request") kind = "request";
-        else if (first?.kind === "stream") kind = "stream";
-        else sock.destroy();
+        if (first?.kind === "network") {
+          handled = true;
+          const input = parseServiceNetworkEnvelope(raw);
+          if (
+            !input ||
+            input.scopes.some((binding) => deletedTree(binding.conversationId) !== undefined)
+          ) {
+            sock.destroy();
+            return;
+          }
+          const { service, epoch, revision } = input;
+          scopes
+            .apply(input)
+            .then(() =>
+              sock.end(encodeServiceMessage(encodeServiceNetworkAck({ service, epoch, revision }))),
+            )
+            .catch(() => sock.destroy());
+        } else if (first?.kind === "stream" && Object.keys(first).length === 1) kind = "stream";
+        else {
+          const envelope = parseServiceRequestEnvelope(raw);
+          if (!envelope || envelope.admission) {
+            sock.destroy();
+            return;
+          }
+          route = envelope.route;
+          kind = "request";
+        }
         return;
       }
       if (kind === "stream" && context === undefined) {
@@ -821,26 +993,40 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
         // a deleted conversation's viewer (the kernel closes it too) is never served
         if (
           ctx === null ||
+          overrides(parse(raw) as object) ||
           deletedTree(ctx.conversationId) !== undefined ||
           deletedTree(ctx.rootConversationId) !== undefined
         ) {
           sock.destroy();
           return;
         }
+        try {
+          const scope = scopes.get(ctx.conversationId);
+          if (scope) scope.deletionRoot = ctx.rootConversationId;
+          target = scope ?? shared;
+        } catch {
+          sock.destroy();
+          return;
+        }
         context = {
           conversationId: ctx.conversationId,
-          rootConversationId: ctx.rootConversationId,
+          rootConversationId: target === shared ? ctx.rootConversationId : ctx.conversationId,
         };
         const viewerContext = context;
-        streams.add(sock);
+        streams.set(sock, {
+          id: ctx.conversationId,
+          root: ctx.rootConversationId,
+          state: target.state,
+        });
         opened = true;
         state.viewerOpened();
-        browser().then(
+        if (target !== shared) target.state.viewerOpened();
+        viewerChain = target.browser().then(
           (session) => {
             if (sock.destroyed) return;
             viewer = new ViewerSession({
               browser: session,
-              state,
+              state: target.state,
               conversationId: viewerContext.conversationId,
               rootConversationId: viewerContext.rootConversationId,
               clock,
@@ -864,12 +1050,13 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
             });
             // messages that arrived while Chromium was starting were queued on the chain
           },
-          () => sock.destroy(),
+          () => {
+            sock.destroy();
+          },
         );
         return;
       }
       if (kind === "request") {
-        if (handled) return;
         handled = true;
         // the kernel's conversation-deleted notice: closes the tree's tabs and forgets its state
         // (no browser start, no activity, any control state); the profile is never touched
@@ -885,18 +1072,20 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
         // the kernel's roll check: answered from the control state alone (no browser start, no
         // activity), busy while a restart would lose what the person is doing
         if (isRollCheck(body)) {
-          const reason =
-            state.control === "user"
-              ? "the person holds control of the browser"
-              : state.handoffs().some((h) => clock.now() - h.since < HANDOFF_HOLDS_ROLL_MS)
-                ? "a handoff to the person is pending"
-                : undefined;
+          const states = [state, ...Array.from(scopes.values(), (scope) => scope.state)];
+          const reason = states.some((s) => s.control === "user")
+            ? "the person holds control of the browser"
+            : states.some((s) =>
+                  s.handoffs().some((h) => clock.now() - h.since < HANDOFF_HOLDS_ROLL_MS),
+                )
+              ? "a handoff to the person is pending"
+              : undefined;
           write(sock, reason === undefined ? { busy: false } : { busy: true, reason });
           sock.end();
           return;
         }
         state.requestStarted();
-        handleRequest(body)
+        handleRequest(body, route)
           .catch((e): ToolReply => fail(e instanceof ActionError ? e.message : String(e)))
           .then((reply) => {
             write(sock, reply, () => write(sock, fail(REPLY_TOO_LARGE_MESSAGE), () => undefined));
@@ -909,11 +1098,21 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
         return;
       }
       const msg = parse(raw) as ViewerIn | undefined;
-      if (msg === undefined || typeof msg !== "object" || typeof msg.t !== "string") return;
+      if (!msg || typeof msg !== "object" || typeof msg.t !== "string") return;
+      if (overrides(msg)) {
+        sock.destroy();
+        return;
+      }
       // the browser this stream opened with; a failed launch leaves no viewer (input is dropped)
       viewerChain = viewerChain
-        .then(() => current)
-        .then(() => viewer?.handle(msg))
+        .then(() => {
+          if (
+            !sock.destroyed &&
+            context &&
+            (scopes.get(context.conversationId) ?? shared) === target
+          )
+            return viewer?.handle(msg);
+        })
         .catch(() => undefined);
     };
 
@@ -951,6 +1150,16 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
    */
   async function forgetDeleted(conversationId: string): Promise<number> {
     if (!deleted.has(conversationId)) deleted.set(conversationId, clock.now());
+    for (const [sock, stream] of streams)
+      if (stream.id === conversationId || stream.root === conversationId) sock.destroy();
+    let privateClosed = 0;
+    await scopes.forget((s) => {
+      const id = s.binding.conversationId;
+      if (id !== conversationId && s.deletionRoot !== conversationId) return false;
+      if (!deleted.has(id)) deleted.set(id, clock.now());
+      privateClosed += s.live?.countOf(id) ?? 0;
+      return true;
+    });
     const forgotten = state.forgetTree(conversationId);
     if (loopbackByRoot.has(conversationId)) setLoopback(conversationId, undefined);
     if (saved !== undefined) saved = withoutTree(saved, conversationId);
@@ -960,8 +1169,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       (current === undefined
         ? undefined
         : await within(current, NOTICE_LAUNCH_WAIT_MS).catch(() => undefined));
-    if (session === undefined) return 0;
-    return session.forgetTree(conversationId, forgotten);
+    if (session === undefined) return privateClosed;
+    return privateClosed + (await session.forgetTree(conversationId, forgotten));
   }
 
   if (existsSync(opts.socketPath)) unlinkSync(opts.socketPath);
@@ -986,7 +1195,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
         server.close(() => r());
         for (const s of sockets) s.destroy();
       });
-      await stopBrowser();
+      await Promise.all([stopBrowser(), scopes.close()]);
       if (existsSync(opts.socketPath)) {
         try {
           unlinkSync(opts.socketPath);
