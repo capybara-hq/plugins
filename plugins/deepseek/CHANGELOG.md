@@ -1,5 +1,16 @@
 # @capybara-hq/plugin-deepseek
 
+## 0.1.0-rc.19
+
+### Patch Changes
+
+- bb8b0ce: Cancel catalog requests when the caller stops discovery, including Ark endpoint discovery and
+  Anthropic model lookups during streaming. Return throttled Bailian image polls to the kernel
+  with the retry delay instead of repeating them.
+- bb8b0ce: Honor cancellation after empty tool arguments. Report model catalog body timeouts as timeouts.
+  Discard incomplete Ark endpoint pages and explain the isolated discovery fallback during setup.
+- 5c55866: Require the cumulative SDK release 0.1.0-rc.130 for the updated device and extension contracts.
+
 ## 0.1.0-rc.18
 
 ### Patch Changes

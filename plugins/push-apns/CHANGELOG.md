@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-push-apns
 
+## 0.1.0-rc.8
+
+### Patch Changes
+
+- 5c55866: Require the cumulative SDK release 0.1.0-rc.130 for the updated device and extension contracts.
+
 ## 0.1.0-rc.7
 
 ### Patch Changes

@@ -38,7 +38,7 @@ export {
  */
 export default defineExtension({
   name: "slack",
-  version: "0.1.0-rc.25",
+  version: "0.1.0-rc.26",
   sdk: "^0.1.0-rc.130",
   provides: [
     {

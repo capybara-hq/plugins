@@ -1,5 +1,16 @@
 # @capybara-hq/plugin-device-local
 
+## 0.1.0-rc.31
+
+### Minor Changes
+
+- 5c55866: Use device-provider@2 and capybara-device protocol 9. Relay per-operation rules, command cancellation receipts, deadline controls and host service placements. Update the connected computer and deployment together.
+- 5c55866: Relay kernel-issued service network leases, exact receipts and scoped request routes to the enrolled device.
+
+### Patch Changes
+
+- 5c55866: Require the cumulative SDK release 0.1.0-rc.130 for the updated device and extension contracts.
+
 ## 0.1.0-rc.30
 
 ### Minor Changes

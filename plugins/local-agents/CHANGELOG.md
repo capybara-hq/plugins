@@ -1,5 +1,14 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.9
+
+### Patch Changes
+
+- 5c55866: Show an error toast when a local agent action is refused, including when the tool needs sign-in.
+- 5c55866: Await draft delivery and drop rejected drafts with a sanitized warning so later drafts and final messages can still arrive in order.
+- 5c55866: Require protocol 9 admissions for local agent launches, turns and answers. Enforce tree deadlines, stop revoked work and reconcile recorded processes on restart.
+- 5c55866: Require the cumulative SDK release 0.1.0-rc.130 for the updated device and extension contracts.
+
 ## 0.1.0-rc.8
 
 ### Patch Changes

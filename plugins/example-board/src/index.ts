@@ -116,7 +116,7 @@ const sleep = (ms: number, signal: AbortSignal) =>
  */
 export default defineExtension({
   name: "example-board",
-  version: "0.1.0-rc.6",
+  version: "0.1.0-rc.7",
   sdk: "^0.1.0-rc.130",
   provides: [],
   migrations: {

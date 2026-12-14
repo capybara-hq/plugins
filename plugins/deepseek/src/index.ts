@@ -152,7 +152,7 @@ export function createDeepSeekProvider(defaults: DeepSeekDefaults): ModelProvide
 /** DeepSeek model provider plugin: native Chat Completions, thinking mode, `/models` listing. */
 export default defineExtension({
   name: "deepseek",
-  version: "0.1.0-rc.18",
+  version: "0.1.0-rc.19",
   sdk: "^0.1.0-rc.130",
   // The model provider contract currently requires server full access.
   provides: [
