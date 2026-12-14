@@ -1,14 +1,18 @@
 import { randomUUID } from "node:crypto";
-import type {
-  DeviceProvider,
-  DeviceServiceSpec,
-  FileSystemHandle,
-  SandboxHandle,
-  SandboxLimits,
-} from "@capybara-hq/plugin-sdk";
+import type { DeviceServiceSpec, FileSystemHandle, SandboxHandle } from "@capybara-hq/plugin-sdk";
 import { DEVICE_SERVICE_ECHO_SCRIPT, runDeviceServiceConformance } from "@capybara-hq/testing";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createE2BSandbox, DeploymentConfig, providerConfig } from "../src/index.js";
+import {
+  limits as makeLimits,
+  newExecTag,
+  type ShortProvider,
+  shortShapes,
+} from "./call-shapes.js";
+import { historyDatabase } from "./database.js";
+
+const limits = makeLimits();
+
 import { serviceStateDir } from "../src/services.js";
 
 /**
@@ -38,12 +42,6 @@ const BUILD_MS = 35 * 60_000;
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 const actor = { accountId: "live", conversationId: "live" };
-const limits: SandboxLimits = {
-  cpu: 1,
-  memoryMb: 2048,
-  diskMb: 5120,
-  network: { kind: "allowlist", hosts: [] },
-};
 const echo = (name: string, extra: Record<string, Uint8Array> = {}): DeviceServiceSpec => ({
   name,
   runtime: "node",
@@ -108,7 +106,8 @@ const waitFor = async (cond: () => Promise<boolean>, ms = 30_000) => {
 };
 
 describe.skipIf(!READY)("device-e2b services (live)", { timeout: 240_000 }, () => {
-  let sbx: DeviceProvider;
+  const db = historyDatabase();
+  let sbx: ShortProvider;
   const name = `cap-device-live-svc-${randomUUID()}`;
   let fs: FileSystemHandle;
   let h: SandboxHandle;
@@ -125,10 +124,12 @@ describe.skipIf(!READY)("device-e2b services (live)", { timeout: 240_000 }, () =
       timeoutSeconds: 600,
     });
     const log = { info: console.info, warn: console.warn, error: console.error };
-    sbx = createE2BSandbox(
-      providerConfig(cfg),
-      { fetch, log },
-      { onServiceManagerStdin: (svc, bytes) => sent.push({ name: svc, bytes }) },
+    sbx = shortShapes(
+      createE2BSandbox(
+        providerConfig(cfg),
+        { db, fetch, log },
+        { onServiceManagerStdin: (svc, bytes) => sent.push({ name: svc, bytes }) },
+      ),
     );
     fs = await sbx.createFileSystem({ name, limits, signal: AbortSignal.timeout(BUILD_MS) });
     h = await sbx.create({ fence: FENCE, name, limits, fileSystem: fs, signal: sig() });
@@ -144,7 +145,7 @@ describe.skipIf(!READY)("device-e2b services (live)", { timeout: 240_000 }, () =
       timeoutMs: 30_000,
       maxOutputBytes: 64_000,
       signal: sig(),
-      tag: "svc-live",
+      tag: newExecTag(),
       actor,
     });
   /** What the service `id` (running INFO) sees. */
@@ -158,7 +159,11 @@ describe.skipIf(!READY)("device-e2b services (live)", { timeout: 240_000 }, () =
     (await sh("pgrep -fc '[c]apybara-socket-relay' || true")).stdout.trim();
 
   it("passes the device service conformance", async () => {
-    await runDeviceServiceConformance({ provider: sbx, handle: h, dispose: async () => {} });
+    await runDeviceServiceConformance({
+      provider: sbx.real,
+      handle: h,
+      dispose: async () => {},
+    });
   });
 
   it("serviceRequest round-trips an echo service", async () => {
@@ -211,8 +216,7 @@ describe.skipIf(!READY)("device-e2b services (live)", { timeout: 240_000 }, () =
     const started = await sbx.ensureService?.(h, echo("tx.keep"), sig());
     expect(started?.state).toBe("running");
     expect((await sh("echo hi")).stdout).toBe("hi\n");
-    await sbx.killAll(h, sig());
-    await sbx.killTagged(h, ["svc-live"], sig());
+    await sbx.kill(h, { tags: [newExecTag()] }, sig());
     expect(await sbx.serviceStatus?.(h, "tx.keep", sig())).toEqual(started);
     await sbx.suspend(h, sig());
     // a stopped service names no files

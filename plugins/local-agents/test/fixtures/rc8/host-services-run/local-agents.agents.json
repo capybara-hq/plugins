@@ -1,0 +1,7 @@
+{
+  "pid": 999999,
+  "pgid": 999999,
+  "startMs": 1650000000000,
+  "entry": "/tmp/old/daemon.mjs",
+  "token": "0123456789abcdef0123456789abcdef"
+}

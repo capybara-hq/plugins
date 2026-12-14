@@ -14,8 +14,10 @@ import type {
 import type { AgentKind, AgentRequest } from "../daemon/protocol.js";
 import {
   daemonRequest,
+  isRestarting,
   isScopeRefusal,
   refusalOf,
+  restarting,
   SHORT_TIMEOUT_MS,
   within,
 } from "./device-link.js";
@@ -53,6 +55,7 @@ export interface RefreshResult {
   blocked: Blocked | null;
   /** Fresh results are on their way (a probe is asked or still running): read again soon. */
   asked: boolean;
+  restarting?: boolean;
 }
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -103,6 +106,7 @@ export function createRefresher(deps: RefreshDeps) {
     const owner: Owner = { orgId: a.orgId, accountId: a.accountId };
     const deviceId = device.deviceId;
     const blocked = state?.blocked ?? null;
+    if (restarting(device)) return { blocked: null, asked: true, restarting: true };
     if (!device.online) return { blocked, asked: false };
     const at = now().getTime();
     const detectDue = state?.detectExpiresAt == null || state.detectExpiresAt.getTime() <= at;
@@ -147,6 +151,7 @@ export function createRefresher(deps: RefreshDeps) {
       } catch (e) {
         // nothing was asked: the next read may try again at once
         await release(claimed);
+        if (isRestarting(e)) return { blocked: null, asked: true, restarting: true };
         const refused = refusalOf(e);
         if (refused === null) {
           // a handle bound to another device (the first message's call) or already revoked
@@ -170,6 +175,7 @@ export function createRefresher(deps: RefreshDeps) {
         await release(claimed);
         return { blocked: null, asked: false };
       }
+      let rotating = false;
       await Promise.all([
         ...(deliver ? deletes.map((id) => deliverDelete(scope, owner, id)) : []),
         ...asks.map((ask) =>
@@ -184,6 +190,10 @@ export function createRefresher(deps: RefreshDeps) {
             },
             async (e: unknown) => {
               await release([ask.op === "usage" ? `usage-${ask.kind}` : ask.op]);
+              if (isRestarting(e)) {
+                rotating = true;
+                return;
+              }
               log.warn("local-agents: a background probe was not asked", {
                 orgId: a.orgId,
                 deviceId,
@@ -193,7 +203,9 @@ export function createRefresher(deps: RefreshDeps) {
           ),
         ),
       ]);
-      return { blocked: null, asked: due };
+      return rotating
+        ? { blocked: null, asked: true, restarting: true }
+        : { blocked: null, asked: due };
     };
 
     const running = work().catch((e: unknown): RefreshResult => {

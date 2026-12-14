@@ -4,6 +4,7 @@
 
 import {
   DEVICE_SERVICE_EVENT_SOCKET_ENV,
+  DEVICE_SERVICE_PLACEMENT_ENV,
   DEVICE_SERVICE_SOCKET_ENV,
   DEVICE_SERVICE_STATE_ENV,
 } from "@capybara-hq/plugin-sdk";
@@ -32,6 +33,7 @@ async function main(): Promise<void> {
 
   daemon = await startDaemon({
     socketPath,
+    placementId: process.env[DEVICE_SERVICE_PLACEMENT_ENV],
     stateDir,
     eventSocketPath: process.env[DEVICE_SERVICE_EVENT_SOCKET_ENV],
   });

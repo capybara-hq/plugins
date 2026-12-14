@@ -1,5 +1,13 @@
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmdirSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, type Server } from "node:http";
 import {
   type AddressInfo,
@@ -22,7 +30,7 @@ import {
   type EgressState,
   main,
   parseAllowConfig,
-  readAllowFile,
+  parsePrivateHost,
 } from "../egress-proxy/proxy.mjs";
 import { egressAllowDigest } from "../src/provider.js";
 
@@ -102,11 +110,12 @@ const listen = async <T extends Server | NetServer>(s: T): Promise<number> => {
 /** The three test names, pinned to the local upstreams (pinned names skip the address checks). */
 const testHosts = { [A]: "127.0.0.1", [B]: "127.0.0.1", [C]: "127.0.0.1" };
 
-const newState = (hosts: string[], extra: { deniedCidrs?: string[]; configFile?: string } = {}) =>
+const newState = (hosts: string[], extra: { deniedCidrs?: string[]; tagsDir?: string } = {}) =>
   createEgressState({ mode: "allowlist", allowHosts: hosts, testHosts, log: quiet, ...extra });
 
-/** An apply under a fence token (1 unless given): every apply carries one. */
-const apply = (state: EgressState, config: unknown, fence = 1) => state.apply(config, fence);
+/** An apply of the instance's rules (no command tag). */
+const apply = async (state: EgressState, config: unknown, privateHosts: string[] = []) =>
+  (await state.apply(0, config, privateHosts)).digest;
 
 const cfgOf = (hosts: string[], deniedCidrs: string[] = []) => ({
   mode: "allowlist" as const,
@@ -246,14 +255,13 @@ describe("control request validation", () => {
     expect(parseAllowConfig({ mode: "allowlist", hosts: [A] })).toEqual(cfgOf([A]));
   });
 
-  it("refuses the whole list on one bad entry, another mode or an empty list", () => {
+  it("refuses the whole message on one bad entry or another mode; an empty allowlist is fine", () => {
     for (const bad of [
       null,
       [],
       "x",
-      { mode: "open-public", hosts: [A] },
-      { mode: "allowlist", hosts: [] },
-      { mode: "allowlist" },
+      { mode: "open", hosts: [A] },
+      { mode: "allowlist", hosts: "a.example.com" },
       cfgOf([A, "10.0.0.1"]),
       cfgOf([A, "localhost"]),
       cfgOf([A, "printer.local"]),
@@ -265,6 +273,13 @@ describe("control request validation", () => {
     ]) {
       expect(() => parseAllowConfig(bad), JSON.stringify(bad)).toThrow();
     }
+    // nothing public is reachable: the proxy's fail-closed state
+    expect(parseAllowConfig({ mode: "allowlist", hosts: [] })).toEqual(cfgOf([]));
+    expect(parseAllowConfig({ mode: "open-public", hosts: [A] })).toEqual({
+      mode: "open-public",
+      hosts: [],
+      deniedCidrs: [],
+    });
   });
 
   it("host rules follow validateAllowHost", () => {
@@ -305,56 +320,35 @@ describe("apply", () => {
     await expect(connectTunnel(http, A)).rejects.toThrow(/403/);
   });
 
-  it("fence: an apply without a valid token is refused; a lower token is stale and changes nothing", async () => {
-    const d = mkdtempSync(join(tmpdir(), "egress-fence-"));
-    const configFile = join(d, "allow.json");
-    const state = newState([A, B], { configFile });
-    const { http } = await start(state);
-    await expect(state.apply(cfgOf([A]), undefined)).rejects.toThrow(/no valid fence/);
-    await expect(state.apply(cfgOf([A]), -1)).rejects.toThrow(/no valid fence/);
-    await expect(state.apply(cfgOf([A]), 1.5)).rejects.toThrow(/no valid fence/);
-    // a newer holder narrows with token 7
-    await state.apply(cfgOf([A]), 7);
-    const written = readFileSync(configFile, "utf8");
-    const open = await connectTunnel(http, A);
-    // the stale holder's wider list (token 6) never lands: nothing written, swapped or closed
-    await expect(state.apply(cfgOf([A, B]), 6)).rejects.toMatchObject({
-      code: "stale-fence",
-      fence: 7,
-    });
-    expect(readFileSync(configFile, "utf8")).toBe(written);
-    expect(state.policy.allowHosts).toEqual([A]);
-    expect(await open.say("kept")).toBe("echo:kept");
-    open.socket.destroy();
-    await expect(connectTunnel(http, B)).rejects.toThrow(/403/);
-  });
-
-  it("fence: an equal token is the same holder (idempotent); a higher one with the same list stores the token", async () => {
-    const d = mkdtempSync(join(tmpdir(), "egress-fence-"));
-    const configFile = join(d, "allow.json");
-    const state = newState([A], { configFile });
-    const digest = await state.apply(cfgOf([A, B]), 3);
-    expect(await state.apply(cfgOf([A, B]), 3)).toBe(digest);
-    expect(state.fence).toBe(3);
-    expect(await state.apply(cfgOf([B, A]), 9)).toBe(digest);
-    expect(state.fence).toBe(9);
-    expect(readAllowFile(configFile)).toMatchObject({ hosts: [A, B], fence: 9 });
-    // so an older holder's apply of a different list is refused now
-    await expect(state.apply(cfgOf([A, B, C]), 8)).rejects.toMatchObject({ code: "stale-fence" });
-  });
-
-  it("a refused request leaves the list in force", async () => {
+  it("a refused request leaves the rules in force", async () => {
     const state = newState([A]);
     const before = state.policy;
     await expect(apply(state, cfgOf([A, "10.0.0.1"]))).rejects.toThrow(/Invalid allowlist host/);
-    await expect(apply(state, { mode: "allowlist", hosts: [] })).rejects.toThrow(/at least one/);
+    await expect(apply(state, cfgOf([A]), ["bad host"])).rejects.toThrow(/Invalid private host/);
+    await expect(state.apply(0, cfgOf([A]), [], "Not A Tag")).rejects.toThrow(/tag/);
     expect(state.policy).toBe(before);
   });
 
-  it("an open-public proxy takes no list in place", async () => {
-    const state = createEgressState({ mode: "open-public", log: quiet });
-    await expect(apply(state, cfgOf([A]))).rejects.toThrow(/open-public/);
+  it("the public network changes in place both ways, open-public and allowlist", async () => {
+    const state = createEgressState({ mode: "open-public", testHosts, log: quiet });
+    const { http } = await start(state);
+    const t = await connectTunnel(http, B);
+    await apply(state, cfgOf([A]));
+    expect(state.policy.mode).toBe("allowlist");
+    // the open tunnel to B is closed by the narrowing, and B is refused now
+    await t.closed;
+    await expect(connectTunnel(http, B)).rejects.toThrow(/403/);
+    await apply(state, { mode: "open-public", hosts: [], deniedCidrs: [] });
     expect(state.policy.mode).toBe("open-public");
+    const again = await connectTunnel(http, B);
+    expect(await again.say("hi")).toBe("echo:hi");
+    again.socket.destroy();
+  });
+
+  it("starts closed: with no rules applied nothing public is reachable", async () => {
+    const state = createEgressState({ testHosts, log: quiet });
+    const { http } = await start(state);
+    await expect(connectTunnel(http, A)).rejects.toThrow(/403/);
   });
 
   it("a widening keeps every open tunnel (CONNECT, SOCKS, HTTP forward)", async () => {
@@ -510,56 +504,131 @@ describe("apply", () => {
   });
 });
 
-describe("config file and control socket", () => {
-  const dir = () => mkdtempSync(join(tmpdir(), "egress-control-"));
-
-  it("apply writes the config file; restart reads it over the environment and adds the env's denied ranges", async () => {
-    const d = dir();
-    const configFile = join(d, "allow.json");
-    const state = newState([A, B], { configFile });
-    const digest = await apply(state, cfgOf([A], ["203.0.113.0/24"]));
-    expect(JSON.parse(readFileSync(configFile, "utf8"))).toEqual({
-      ...cfgOf([A], ["203.0.113.0/24"]),
-      digest,
-      fence: 1,
+describe("private hosts per command", () => {
+  const fake = (exitDir?: string) => {
+    const state = createEgressState({
+      mode: "allowlist",
+      allowHosts: [],
+      log: quiet,
+      ...(exitDir && { exitDir }),
     });
-    expect(readAllowFile(configFile)).toEqual({ ...cfgOf([A], ["203.0.113.0/24"]), fence: 1 });
+    let destroyed = 0;
+    const sock = (address?: string) =>
+      Object.assign(new EventEmitter(), {
+        ...(address && { remoteAddress: address }),
+        destroy: () => {
+          destroyed++;
+        },
+      }) as unknown as Socket;
+    return { state, sock, destroyed: () => destroyed };
+  };
 
-    const started = main({
-      MODE: "allowlist",
-      // the create-time list, wider than the one applied: the file wins
-      ALLOW_HOSTS: JSON.stringify([A, B]),
-      DENIED_CIDRS: '["198.51.100.0/24"]',
-      PORT: "0",
-      SOCKS_PORT: "0",
-      CONFIG_FILE: configFile,
-      CONTROL_SOCKET: join(d, "control.sock"),
-      // the create-time token: the file's wins
-      FENCE: "0",
-    });
-    try {
-      expect(started.state.policy.allowHosts).toEqual([A]);
-      expect(started.state.fence).toBe(1);
-      expect([...started.state.policy.deniedCidrs].sort()).toEqual([
-        "198.51.100.0/24",
-        "203.0.113.0/24",
-      ]);
-    } finally {
-      started.control.close();
-      started.socks.close();
-      started.http.close();
-    }
+  it("a command holds only its own private hosts; dropping one closes its connection at once", async () => {
+    const { state, sock, destroyed } = fake();
+    await state.apply(0, cfgOf([]), ["10.1.2.3"], "cmd-a");
+    await state.apply(0, cfgOf([]), [], "cmd-b");
+    expect(state.privateHostsOf("cmd-a")).toEqual([{ host: "10.1.2.3", port: null }]);
+    expect(state.privateHostsOf("cmd-b")).toEqual([]);
+    expect(state.privateHostsOf(null)).toEqual([]);
+
+    // a connection of cmd-a, admitted as a private host and connected
+    const entry = state.admit("10.1.2.3", sock(), undefined, { tag: "cmd-a", port: 80 });
+    entry.private = true;
+    expect(state.keep(entry, sock("10.1.2.3"))).toBe(true);
+    // another command's apply does not touch it
+    await state.apply(0, cfgOf([]), [], "cmd-b");
+    expect(destroyed()).toBe(0);
+    // the narrowing of its own hosts closes it before the apply answers
+    await state.apply(0, cfgOf([]), [], "cmd-a");
+    expect(destroyed()).toBe(2);
+    expect(state.connections).toBe(0);
   });
 
-  it("without a config file the start token is FENCE (the create-time token), else 0; a bad one stops the proxy", () => {
+  it("retiring a finished command closes its sockets and keeps its report", async () => {
+    const d = mkdtempSync(join(tmpdir(), "egress-complete-"));
+    const { state, sock, destroyed } = fake(d);
+    await state.apply(0, cfgOf([]), ["10.1.2.3"], "cmd-a");
+    const entry = state.admit("10.1.2.3", sock(), undefined, { tag: "cmd-a", port: 80 });
+    entry.private = true;
+    expect(state.keep(entry, sock("10.1.2.3"))).toBe(true);
+    state.recordAccess("cmd-a", "10.1.2.3");
+    writeFileSync(join(d, "cmd-a.exit"), '{"code":0}');
+    expect(state.report("cmd-a").privateAccess).toEqual(["10.1.2.3"]);
+    expect(state.privateHostsOf("cmd-a")).toEqual([]);
+    expect(destroyed()).toBe(2);
+    expect(state.connections).toBe(0);
+  });
+
+  it("the instance's private hosts (no tag) are what a request without credentials gets", async () => {
+    const { state } = fake();
+    await state.apply(0, cfgOf([]), ["nas:445"], null);
+    expect(state.privateHostsOf(null)).toEqual([{ host: "nas", port: 445 }]);
+    expect(state.privateHostsOf("cmd-a")).toEqual([]);
+  });
+
+  it("an apply without private hosts keeps the instance's; a command's tag without them has none", async () => {
+    const { state } = fake();
+    await state.apply(0, cfgOf([]), ["nas"], null);
+    // a file call: its public network only
+    await state.apply(0, cfgOf([A]));
+    expect(state.privateHostsOf(null)).toEqual([{ host: "nas", port: null }]);
+    expect(state.policy.allowHosts).toEqual([A]);
+    await state.apply(0, cfgOf([]), undefined, "cmd-a");
+    expect(state.privateHostsOf("cmd-a")).toEqual([]);
+    // explicit empty lists replace
+    await state.apply(0, cfgOf([]), [], null);
+    expect(state.privateHostsOf(null)).toEqual([]);
+  });
+
+  it("cloud metadata names are never private hosts", () => {
+    for (const name of ["metadata", "metadata.google.internal", "instance-data:80"]) {
+      expect(parsePrivateHost(name), name).toBeNull();
+    }
+    expect(parsePrivateHost("nas.local:445")).toEqual({ host: "nas.local", port: 445 });
+  });
+
+  it("reports the exit record of a finished background command from the records volume", () => {
+    const d = mkdtempSync(join(tmpdir(), "egress-exit-"));
+    writeFileSync(join(d, "done-tag.exit"), '{"code": 3}');
+    writeFileSync(join(d, "killed-tag.exit"), '{"code": null}');
+    writeFileSync(join(d, "timeout-tag.exit"), '{"code": null, "timedOut": true}');
+    writeFileSync(join(d, "invalid-tag.exit"), '{"code": 124, "timedOut": true}');
+    writeFileSync(join(d, "bad-tag.exit"), "{");
+    const state = createEgressState({ exitDir: d, log: quiet });
+    expect(state.report("done-tag").exit).toEqual({ code: 3 });
+    expect(state.report("killed-tag").exit).toEqual({ code: null });
+    expect(state.report("timeout-tag").exit).toEqual({ code: null, timedOut: true });
+    expect(state.report("invalid-tag").exit).toBeNull();
+    expect(state.report("bad-tag").exit).toBeNull();
+    expect(state.report("other-tag").exit).toBeNull();
+  });
+
+  it("reports what a command was refused and reached, deduplicated and bounded", async () => {
+    const { state } = fake();
+    await state.apply(0, cfgOf([]), [], "cmd-a");
+    for (let i = 0; i < 40; i++) state.recordAsk("cmd-a", `10.0.0.${i}`);
+    state.recordAsk("cmd-a", "10.0.0.1");
+    state.recordAccess("cmd-a", "nas");
+    state.recordAccess("cmd-a", "nas");
+    state.recordAsk(null, "10.9.9.9");
+    const r = state.report("cmd-a");
+    expect(r.asks).toHaveLength(20);
+    expect(new Set(r.asks).size).toBe(20);
+    expect(r.privateAccess).toEqual(["nas"]);
+    expect(state.report("cmd-b")).toMatchObject({ asks: [], privateAccess: [] });
+  });
+});
+
+describe("control socket", () => {
+  const dir = () => mkdtempSync(join(tmpdir(), "egress-control-"));
+
+  it("main starts closed and takes FENCE as the create-time token; a bad one stops the proxy", () => {
     const d = dir();
     const env = {
-      MODE: "allowlist",
-      ALLOW_HOSTS: JSON.stringify([A]),
       PORT: "0",
       SOCKS_PORT: "0",
-      CONFIG_FILE: join(d, "allow.json"),
       CONTROL_SOCKET: join(d, "control.sock"),
+      TAGS_DIR: join(d, "tags"),
     };
     for (const [fence, want] of [
       ["12", 12],
@@ -568,6 +637,8 @@ describe("config file and control socket", () => {
       const started = main({ ...env, ...(fence !== undefined && { FENCE: fence }) });
       try {
         expect(started.state.fence).toBe(want);
+        expect(started.state.policy.mode).toBe("allowlist");
+        expect(started.state.policy.allowHosts).toEqual([]);
       } finally {
         started.control.close();
         started.socks.close();
@@ -577,14 +648,11 @@ describe("config file and control socket", () => {
     expect(() => main({ ...env, FENCE: "-1" })).toThrow(/FENCE/);
   });
 
-  it("without a usable control location the proxy still serves (no in-place changes)", async () => {
+  it("without a usable control location the proxy still serves, closed", async () => {
     const d = dir();
     const started = main({
-      MODE: "allowlist",
-      ALLOW_HOSTS: JSON.stringify([A]),
       PORT: "0",
       SOCKS_PORT: "0",
-      CONFIG_FILE: join(d, "allow.json"),
       CONTROL_SOCKET: join(d, "missing-dir", "control.sock"),
     });
     try {
@@ -596,80 +664,246 @@ describe("config file and control socket", () => {
     }
   });
 
-  it("an unreadable or invalid config file stops the proxy instead of falling back to the environment", () => {
+  it("registers a command's tag once: the record outlives the process and says it ran", async () => {
     const d = dir();
-    const configFile = join(d, "allow.json");
-    writeFileSync(configFile, '{"mode":"allowlist","hosts":["10.0.0.1"]}');
-    const env = {
-      MODE: "allowlist",
-      ALLOW_HOSTS: JSON.stringify([A, B]),
-      PORT: "0",
-      SOCKS_PORT: "0",
-      CONFIG_FILE: configFile,
-      CONTROL_SOCKET: join(d, "control.sock"),
-    };
-    expect(() => main(env)).toThrow(/is invalid/);
-    writeFileSync(configFile, "{");
-    expect(() => main(env)).toThrow(/is invalid/);
-    // a file without a token (an earlier plugin version) stops the proxy too
-    writeFileSync(configFile, JSON.stringify(cfgOf([A])));
-    expect(() => main(env)).toThrow(/no valid fence/);
-    expect(readAllowFile(join(d, "missing.json"))).toBeNull();
+    const tagsDir = join(d, "tags");
+    const state = newState([A], { tagsDir });
+    const first = await state.apply(0, cfgOf([A]), [], "tag-1");
+    expect(first).toMatchObject({ created: true });
+    const again = await state.apply(0, cfgOf([A]), [], "tag-1");
+    expect(again).toMatchObject({ created: false, startedAt: first.startedAt });
+    expect(readFileSync(join(tagsDir, "tag-1"), "utf8")).toBe(first.startedAt);
+    // a proxy that restarts has no rules in memory but still knows the tag
+    const restarted = newState([], { tagsDir });
+    expect(restarted.report("tag-1")).toEqual({
+      asks: [],
+      privateAccess: [],
+      startedAt: first.startedAt,
+      exit: null,
+      launched: false,
+    });
+    expect(restarted.report("tag-2").startedAt).toBeNull();
+  });
+
+  it("acknowledges a closed recovery replay without granting any access", async () => {
+    const tagsDir = join(dir(), "tags");
+    const original = newState([], { tagsDir });
+    const first = await original.apply(2, cfgOf([A]), ["10.1.2.3"], "retry");
+    const state = newState([], { tagsDir });
+    // Host interfaces can change between proxy creation and a retry.
+    const denied = ["192.0.2.17/32"];
+    const delayed = state.reserve(2);
+    expect(
+      await state.apply(2, cfgOf([A], denied), ["10.1.2.3"], "retry", state.reserve(2)),
+    ).toMatchObject({
+      created: false,
+      startedAt: first.startedAt,
+      closedReplay: true,
+      digest: allowDigest(cfgOf([], denied)),
+    });
+    expect(state.policy.digest).toBe(allowDigest(cfgOf([], denied)));
+    expect(state.privateHostsOf("retry")).toEqual([]);
+    expect(state.policy.allowHosts).toEqual([]);
+    await expect(state.apply(2, cfgOf([A]), [], null, delayed)).rejects.toThrow(/stale/i);
+    await state.apply(2, cfgOf([B]));
+    await expect(state.apply(2, cfgOf([A]), [], "retry")).rejects.toThrow(/stale/i);
+    expect(state.policy.allowHosts).toEqual([B]);
+  });
+
+  it("a repeated tag advances the generation, revokes tunnels and preserves private access", async () => {
+    const tagsDir = join(dir(), "tags");
+    const state = newState([], { tagsDir });
+    const first = await state.apply(1, cfgOf([A]), ["10.1.2.3"], "repeat");
+    const { http } = await start(state);
+    const tunnel = await connectTunnel(http, A);
+    const again = await state.apply(2, cfgOf([]), ["10.9.8.7"], "repeat");
+    expect(again).toEqual({
+      created: false,
+      startedAt: first.startedAt,
+      digest: allowDigest(cfgOf([])),
+    });
+    await tunnel.closed;
+    expect(state.privateHostsOf("repeat")).toEqual([{ host: "10.1.2.3", port: null }]);
+    await expect(state.apply(2, cfgOf([A]), [], "repeat")).rejects.toThrow(/stale/i);
+    expect(state.policy.allowHosts).toEqual([]);
+    await state.apply(3, cfgOf([]), [], "repeat");
+    expect(newState([], { tagsDir }).fence).toBe(3);
+  });
+
+  it.each(["write", "rename"])(
+    "a failed fence %s leaves no phantom tag on restart",
+    async (failure) => {
+      const tagsDir = join(dir(), "tags");
+      const state = newState([], { tagsDir });
+      const retained = await state.apply(1, cfgOf([]), [], "kept");
+      state.stop(["stopped"]);
+      const file = join(tagsDir, ".network-fence", "current");
+      const blocked = failure === "write" ? `${file}.tmp` : file;
+      if (failure === "rename") renameSync(file, `${file}.saved`);
+      mkdirSync(blocked);
+      try {
+        await expect(state.apply(2, cfgOf([A]), [], "fresh")).rejects.toThrow();
+        await expect(state.apply(2, cfgOf([A]), [], "kept")).rejects.toThrow();
+      } finally {
+        rmdirSync(blocked);
+        if (failure === "rename") renameSync(`${file}.saved`, file);
+      }
+      expect(state.fence).toBe(1);
+      expect(state.policy.allowHosts).toEqual([]);
+      const restarted = newState([], { tagsDir });
+      expect(restarted.report("fresh").startedAt).toBeNull();
+      expect(restarted.report("kept").startedAt).toBe(retained.startedAt);
+      expect(restarted.isStopped("stopped")).toBe(true);
+      expect((await restarted.apply(2, cfgOf([A]), [], "fresh")).created).toBe(true);
+      expect((await restarted.apply(2, cfgOf([A]), [], "fresh")).created).toBe(false);
+    },
+  );
+
+  it("checks the generation inside publication and recovers only its high-water mark", async () => {
+    const tagsDir = join(dir(), "tags");
+    const state = newState([], { tagsDir });
+    const delayed = state.reserve(1);
+    await state.apply(2, cfgOf([A]));
+    await expect(state.apply(1, cfgOf([A]), [], "late", delayed)).rejects.toMatchObject({
+      current: 2,
+    });
+    await expect(state.apply(3, cfgOf(["bad host"]))).rejects.toThrow();
+    expect(state.fence).toBe(2);
+    expect(state.policy.allowHosts).toEqual([A]);
+    const restarted = newState([], { tagsDir });
+    expect(restarted.fence).toBe(2);
+    expect(restarted.policy.allowHosts).toEqual([]);
+    await expect(restarted.apply(1, cfgOf([B]))).rejects.toMatchObject({ current: 2 });
+    expect((await restarted.apply(2, cfgOf([]), [], "late")).created).toBe(true);
+  });
+
+  it("lets a newer generation narrow even if an older holder reserved later", async () => {
+    const state = newState([]);
+    const newer = state.reserve(2);
+    await state.apply(1, cfgOf([A]), [], null, state.reserve(1));
+    await state.apply(2, cfgOf([]), [], null, newer);
+    expect(state.fence).toBe(2);
+    expect(state.policy.allowHosts).toEqual([]);
+  });
+
+  it("fails closed on a failed write or damaged generation record", async () => {
+    const tagsDir = join(dir(), "tags");
+    const state = newState([], { tagsDir });
+    await state.apply(4, cfgOf([]));
+    const path = join(tagsDir, ".network-fence", "current");
+    mkdirSync(`${path}.tmp`);
+    await expect(state.apply(5, cfgOf([A]))).rejects.toThrow();
+    expect(state.policy.allowHosts).toEqual([]);
+    expect(state.fence).toBe(4);
+    expect(newState([], { tagsDir }).fence).toBe(4);
+    writeFileSync(path, "invalid");
+    expect(() => newState([], { tagsDir })).toThrow(/fence/);
+    unlinkSync(path);
+    expect(() => newState([], { tagsDir })).toThrow();
+  });
+
+  it("invalidates old network tickets on a no-op and on proxy replacement", async () => {
+    const state = newState([]);
+    const old = state.reserve(0);
+    await state.apply(0, cfgOf([]), undefined, null, state.reserve(0));
+    await expect(state.apply(0, cfgOf([A]), [], null, old)).rejects.toThrow(/stale/i);
+    const fresh = newState([]);
+    await expect(fresh.apply(0, cfgOf([A]), [], null, state.reserve(0))).rejects.toThrow(/stale/i);
+    expect(fresh.policy.allowHosts).toEqual([]);
+  });
+
+  it("keeps a late recovery reservation behind every ordinary policy", async () => {
+    const state = newState([]);
+    const ordinary = state.reserve(0);
+    const initial = state.reserve(0, true);
+    await state.apply(0, cfgOf([A]), [], null, initial);
+    await state.apply(0, cfgOf([]), [], null, ordinary);
+    await expect(state.apply(0, cfgOf([A]), [], null, state.reserve(0, true))).rejects.toThrow(
+      /stale/i,
+    );
+    await expect(
+      state.apply(0, cfgOf([]), ["10.1.2.3"], null, state.reserve(0, true)),
+    ).rejects.toThrow(/stale/i);
+    await state.apply(0, cfgOf([]), [], "parallel", state.reserve(0, true));
+    expect(state.policy.allowHosts).toEqual([]);
+  });
+
+  it("a lost stop reply leaves both admitted and unseen tags blocked across proxy replacement", async () => {
+    const tagsDir = join(dir(), "tags");
+    const state = newState([A], { tagsDir });
+    const tags = ["admitted", "unseen"];
+    await state.apply(0, cfgOf([A]), ["10.0.0.1"], "admitted");
+    state.stop(tags);
+    const restarted = newState([], { tagsDir });
+    for (const tag of tags) {
+      await expect(restarted.apply(0, cfgOf([A]), ["10.0.0.1"], tag)).rejects.toThrow(/stopped/);
+    }
+    expect(restarted.stop(tags)).toEqual(tags);
+    expect(restarted.report("unseen").startedAt).toBeNull();
+    expect(restarted.policy.digest).toBe(allowDigest(cfgOf([])));
   });
 
   it("the control socket applies and reports; errors come back as ok:false", async () => {
     const d = dir();
     const path = join(d, "control.sock");
-    const state = newState([A], { configFile: join(d, "allow.json") });
+    const state = newState([A], { tagsDir: join(d, "tags") });
     const control = createControlServer(state);
     servers.push(control);
     await new Promise<void>((r) => control.listen(path, r));
-    const applied = await controlRequest(path, { op: "apply", config: cfgOf([A, B]), fence: 4 });
+    for (const token of [undefined, null, -1, 0.5, "1", Number.MAX_SAFE_INTEGER + 1]) {
+      expect((await controlRequest(path, { op: "reserve", token })).ok).toBe(false);
+      expect((await controlRequest(path, { op: "apply", token, config: cfgOf([B]) })).ok).toBe(
+        false,
+      );
+    }
+    expect(state.policy.allowHosts).toEqual([A]);
+    const applied = await controlRequest(path, { op: "apply", token: 0, config: cfgOf([A, B]) });
     expect(applied).toEqual({ ok: true, digest: allowDigest(cfgOf([A, B])) });
     expect(await controlRequest(path, { op: "status" })).toEqual({
       ok: true,
       mode: "allowlist",
       hosts: [A, B],
       digest: allowDigest(cfgOf([A, B])),
-      fence: 4,
+      fence: 0,
       connections: 0,
     });
-    expect(await controlRequest(path, { op: "apply", config: cfgOf([A]), fence: 3 })).toEqual({
-      ok: false,
-      error: expect.stringMatching(/older fence/),
-      code: "stale-fence",
-      fence: 4,
+    const tagged = await controlRequest(path, {
+      op: "apply",
+      token: 0,
+      config: cfgOf([A]),
+      privateHosts: ["10.1.2.3"],
+      tag: "cmd-1",
     });
-    expect((await controlRequest(path, { op: "apply", config: cfgOf([A]) })).ok).toBe(false);
-    const bad = await controlRequest(path, { op: "apply", config: cfgOf(["bad host"]), fence: 5 });
+    expect(tagged).toMatchObject({ ok: true, created: true });
+    expect(await controlRequest(path, { op: "report", tag: "cmd-1" })).toMatchObject({
+      ok: true,
+      asks: [],
+      privateAccess: [],
+    });
+    expect((await controlRequest(path, { op: "report", tag: "Bad Tag" })).ok).toBe(false);
+    const bad = await controlRequest(path, { op: "apply", token: 0, config: cfgOf(["bad host"]) });
     expect(bad.ok).toBe(false);
     expect(String(bad.error)).toMatch(/Invalid allowlist host/);
     expect((await controlRequest(path, { op: "drop" })).ok).toBe(false);
-    expect(state.policy.allowHosts).toEqual([A, B]);
+    expect(state.policy.allowHosts).toEqual([A]);
   });
 
   it("main listens on the control socket with mode 0600 before the proxy ports", async () => {
     const d = dir();
     const controlPath = join(d, "control.sock");
     const started = main({
-      MODE: "allowlist",
-      ALLOW_HOSTS: JSON.stringify([A]),
       PORT: "0",
       SOCKS_PORT: "0",
-      CONFIG_FILE: join(d, "allow.json"),
+      TAGS_DIR: join(d, "tags"),
       CONTROL_SOCKET: controlPath,
     });
     try {
       if (!started.http.listening) await new Promise((r) => started.http.once("listening", r));
       const { statSync } = await import("node:fs");
       expect(statSync(controlPath).mode & 0o777).toBe(0o600);
-      const r = await controlRequest(controlPath, {
-        op: "apply",
-        config: cfgOf([A, C]),
-        fence: 1,
-      });
+      const r = await controlRequest(controlPath, { op: "apply", token: 0, config: cfgOf([A, C]) });
       expect(r.ok).toBe(true);
-      expect(JSON.parse(readFileSync(join(d, "allow.json"), "utf8")).hosts).toEqual([A, C]);
+      expect(started.state.policy.allowHosts).toEqual([A, C]);
     } finally {
       started.control.close();
       started.socks.close();

@@ -19,7 +19,6 @@
 # - the kernel's Grep / Glob prefer ripgrep (`rg`, so .gitignore and other ignore files are honored)
 #   and fall back to GNU grep / find when it is missing; the image ships it (core#889);
 #   插件中止命令要用 setsid（util-linux）与 pkill（procps）、timeout 与 base64（coreutils）；
-# - /opt/capybara-runtime holds the restricted operation runtime, root-owned 0755 / 0644 (below);
 # - the plugins' list and scan (project root) run a python3 script inside the sandbox (python3 -I and
 #   timeout from /usr/local/bin, /usr/bin or /bin; standard library only): src/listing.ts in both plugins;
 # - capybara-device (core, docker mode) runs this image by a digest it pins
@@ -57,6 +56,9 @@
 #   node_modules), `npm install -g` to npm_config_prefix=/workspace/.cache/npm-global (its bin is on
 #   PATH), and the pnpm versions selected by a project's packageManager field to pnpm's home under
 #   HOME (/workspace/.local/share/pnpm). The corepack shims are symlinks made at build time.
+# - the background commands' records (spools, exit records, start markers; src/operations.ts) live in
+#   /var/lib/capybara/bg, owned by the sandbox user (0700): device-docker mounts the device's `<name>-bg`
+#   volume there, so a tag's record lives as long as the device.
 FROM debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
 
 RUN apt-get update \
@@ -103,7 +105,8 @@ RUN groupadd --gid 1000 sandbox \
   && groupadd --gid 1100 capybara-svc \
   && useradd --uid 1100 --gid 1100 --home-dir /var/lib/capybara/svc --no-create-home \
     --shell /usr/sbin/nologin capybara-svc \
-  && mkdir -p /var/lib/capybara/svc /run/capybara-svc \
+  && mkdir -p /var/lib/capybara/svc /run/capybara-svc /var/lib/capybara/bg \
+  && chown 1000:1000 /var/lib/capybara/bg && chmod 0700 /var/lib/capybara/bg \
   && chown 1100:1100 /var/lib/capybara/svc /run/capybara-svc \
   && chmod 0700 /var/lib/capybara/svc /run/capybara-svc
 
@@ -135,16 +138,6 @@ RUN printf '%s\n' \
   'bitbucket.org ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDQeJzhupRu0u0cdegZIa8e86EG2qOCsIsD1Xw0xSeiPDlCr7kq97NLmMbpKTX6Esc30NuoqEEHCuc7yWtwp8dI76EEEB1VqY9QJq6vk+aySyboD5QF61I/1WeTwu+deCbgKMGbUijeXhtfbxSxm6JwGrXrhBdofTsbKRUsrN1WoNgUa8uqN1Vx6WAJw1JHPhglEGGHea6QICwJOAr/6mrui/oB7pkaWKHj3z7d1IC4KWLtY47elvjbaTlkN04Kc/5LFEirorGYVbt15kAUlqGM65pk6ZBxtaO3+30LVlORZkxOh+LKL/BvbZ/iRNhItLqNyieoQj/uh/7Iv4uyH/cV/0b4WDSd3DptigWq84lJubb9t/DnZlrJazxyDCulTmKdOR7vs9gMTo+uoIrPSb8ScTtvw65+odKAlBj59dhnVp9zd7QUojOpXlL62Aw56U4oO+FALuevvMjiWeavKhJqlR7i5n9srYcrNV7ttmDw7kf/97P5zauIhxcjX+xHv4M=' \
   > /etc/ssh/ssh_known_hosts \
   && chmod 0644 /etc/ssh/ssh_known_hosts
-
-# The restricted operation runtime (permission profiles): the SDK's SANDBOX_RUNTIME_SOURCE.current files
-# (native-files.py, linux-sandbox.py) byte for byte plus the provider's consumer
-# (capybara-operation.py), staged root-owned and read-only; the build fails unless every file
-# matches SHA256SUMS (src/runtime-source.ts; test/permission-scopes.test.ts keeps them in step).
-# Nothing here adds a capability or changes the container profile: the launcher uses Landlock
-# and a seccomp user-notification broker as the unprivileged sandbox user.
-COPY --chown=0:0 runtime/ /opt/capybara-runtime/
-RUN set -eu; cd /opt/capybara-runtime; sha256sum -c SHA256SUMS; \
-  chmod 0755 /opt/capybara-runtime; chmod 0644 /opt/capybara-runtime/*
 
 ENV HOME=/workspace \
   LANG=C.UTF-8 \

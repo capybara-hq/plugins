@@ -21,7 +21,7 @@
     {
       "id": "docker-host",
       "place": "extension-deployment",
-      "capability": "device-provider@1"
+      "capability": "device-provider@2"
     }
   ]
 }

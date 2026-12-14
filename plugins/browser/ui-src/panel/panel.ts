@@ -129,7 +129,7 @@ interface Socket {
 export interface PanelOptions {
   window: Window & typeof globalThis;
   fetch?: typeof fetch;
-  WebSocket?: new (url: string) => Socket;
+  WebSocket?: new (url: string, protocols: string[]) => Socket;
   /** Sends a message to the host page (the embed bridge). */
   post?: (msg: unknown) => void;
   /** Decodes a JPEG into something drawable. */
@@ -158,7 +158,12 @@ export function mountPanel(opts: PanelOptions): void {
   const win = opts.window;
   const doc = win.document;
   const doFetch = opts.fetch ?? win.fetch.bind(win);
-  const SocketCtor = opts.WebSocket ?? (win.WebSocket as unknown as new (url: string) => Socket);
+  const SocketCtor =
+    opts.WebSocket ??
+    (win.WebSocket as unknown as new (
+      url: string,
+      protocols: string[],
+    ) => Socket);
   const post = opts.post ?? ((m: unknown) => win.parent.postMessage(m, "*"));
   const decode =
     opts.decode ??
@@ -172,6 +177,17 @@ export function mountPanel(opts: PanelOptions): void {
 
   let locale: Locale = "en";
   let token = "";
+  let viewerProof = "";
+  let waitingForPair = false;
+  let renewedBinding = false;
+  const acceptPair = (m: Record<string, unknown>) => {
+    token = typeof m.token === "string" ? m.token : "";
+    viewerProof =
+      typeof m.viewerProof === "string" && /^[A-Za-z0-9_-]{43}$/.test(m.viewerProof)
+        ? m.viewerProof
+        : "";
+    if (waitingForPair && started && token && viewerProof) void connect();
+  };
   let started = false;
   let gen = 0;
   let sock: Socket | null = null;
@@ -1119,11 +1135,15 @@ export function mountPanel(opts: PanelOptions): void {
       image = null;
       show("connecting");
     }
+    const embed = token;
+    const proof = viewerProof;
+    waitingForPair = !embed || !proof;
+    if (waitingForPair) return show("offline");
     let ticketUrl: string;
     try {
       const res = await doFetch("stream-ticket", {
         method: "POST",
-        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        headers: { authorization: `Bearer ${embed}`, "content-type": "application/json" },
         body: "{}",
         credentials: "omit",
       });
@@ -1133,15 +1153,27 @@ export function mountPanel(opts: PanelOptions): void {
         error?: { code?: unknown };
       };
       if (mine !== gen) return;
+      // Renewal replaces both values. Never join an earlier ticket to a later proof.
+      if (token !== embed || viewerProof !== proof) return void connect(lookOnly);
       const code = body.code ?? body.error?.code;
+      // A lost Redis binding and a real owner mismatch both fail closed. Request one
+      // fresh embed before leaving a persistent refusal visible.
+      if (res.status === 401 || (res.status === 403 && code === "not_owner" && !renewedBinding)) {
+        renewedBinding = res.status === 403;
+        waitingForPair = true;
+        show("offline");
+        post({ protocol: PROTOCOL, type: "token-expired" });
+        return;
+      }
       if (code === "service_not_running") return show("empty");
       if (!res.ok || typeof body.url !== "string") return show(quiet ? "empty" : "offline");
+      renewedBinding = false;
       ticketUrl = body.url;
     } catch {
       if (mine === gen) show(quiet ? "empty" : "offline");
       return;
     }
-    const ws = new SocketCtor(ticketUrl);
+    const ws = new SocketCtor(ticketUrl, ["capybara.viewer.v2", proof]);
     sock = ws;
     ws.binaryType = "arraybuffer";
     ws.onopen = () => sizeMessage("hello");
@@ -1696,7 +1728,7 @@ export function mountPanel(opts: PanelOptions): void {
     const m = ev.data as Record<string, unknown> | null;
     if (m === null || typeof m !== "object" || m.protocol !== PROTOCOL) return;
     if (m.type === "init") {
-      if (typeof m.token === "string") token = m.token;
+      acceptPair(m);
       locale = m.locale === "zh" ? "zh" : "en";
       applyTheme(m.tokens, m.theme);
       setLabels();
@@ -1707,7 +1739,7 @@ export function mountPanel(opts: PanelOptions): void {
         void connect();
       }
     } else if (m.type === "token" && typeof m.token === "string") {
-      token = m.token;
+      acceptPair(m);
     } else if (m.type === "theme") {
       applyTheme(m.tokens, m.theme);
     } else if (m.type === "panel-mode" && typeof m.full === "boolean") {

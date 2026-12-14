@@ -50,6 +50,7 @@ interface Sent {
 }
 
 function fake(answer: (req: ToolRequest) => ToolReply | Error) {
+  const contexts: unknown[] = [];
   const log: string[] = [];
   const sent: Sent[] = [];
   const deps: BrowserDeps = {
@@ -58,7 +59,8 @@ function fake(answer: (req: ToolRequest) => ToolReply | Error) {
         log.push("ensure");
         return { name: spec.name, state: "running", startedAt: "s1", stateDir: "/s" };
       },
-      async request(_call, req) {
+      async request(original, req) {
+        contexts.push(original);
         const body = JSON.parse(new TextDecoder().decode(req.body)) as ToolRequest;
         const {
           conversationId,
@@ -81,7 +83,7 @@ function fake(answer: (req: ToolRequest) => ToolReply | Error) {
         return new TextEncoder().encode(JSON.stringify(a));
       },
       reportBlockedHosts() {},
-      requestSiteAccess() {},
+      async requestSiteAccess() {},
       async siteGrants() {
         return [];
       },
@@ -109,6 +111,7 @@ function fake(answer: (req: ToolRequest) => ToolReply | Error) {
   );
   return {
     log,
+    contexts,
     sent,
     spec: () => spec as ToolSpec,
     watcher: () => watcher as ToolWatcher,
@@ -241,7 +244,9 @@ describe("browser_wait: the watcher", () => {
 
   it("polls with ifRunning, from the watch context's conversation, and never ensures", async () => {
     const f = fake(() => ok({ watch: { state: "pending" } }));
-    expect(await f.watcher()(ctx())).toBe("pending");
+    const watch = ctx();
+    expect(await f.watcher()(watch)).toBe("pending");
+    expect(f.contexts[0]).toBe(watch);
     expect(f.log).toEqual(["request:watch_poll:ifRunning"]);
     expect(f.sent[0]).toMatchObject({
       op: { op: "watch_poll", watchId: KEY.slice(0, 32) },

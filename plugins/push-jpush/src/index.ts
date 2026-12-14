@@ -21,7 +21,7 @@ export {
 const MANIFEST = Object.freeze({
   name: "push-jpush",
   version: "0.1.0-rc.6",
-  sdk: "^0.1.0-rc.111",
+  sdk: "^0.1.0-rc.130",
 } as const);
 
 export function jpushExtension() {

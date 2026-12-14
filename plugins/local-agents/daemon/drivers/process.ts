@@ -1,9 +1,5 @@
-// How the daemon runs the agents' CLIs: found on the login PATH (never through a shell), kept in
-// the daemon's own process group (the device ends a host service by signalling that group, so an
-// agent and everything it started go with the daemon however it ends), and stopped one at a time
-// by signalling the agent's process tree. A process's descendants are recorded while it runs, so
-// what it started is ended too once it exited (its children are then no longer its children).
-// Every wait is bounded. Also the line and JSON-RPC plumbing the drivers share.
+// Session CLIs run in private process groups. Probes stay in the daemon group.
+// Track descendants too, including those that later leave the group.
 
 import {
   type ChildProcessWithoutNullStreams,
@@ -13,6 +9,7 @@ import {
 } from "node:child_process";
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
+import type { Readable, Writable } from "node:stream";
 
 export type Env = Record<string, string | undefined>;
 
@@ -49,6 +46,7 @@ let exitHookInstalled = false;
 
 /** One process in a `ps` listing: its parent and its start time (as `ps` prints it). */
 interface ProcessInfo {
+  pgid: number;
   ppid: number;
   start: string;
 }
@@ -61,16 +59,20 @@ type ProcessTable = Map<number, ProcessInfo>;
  * process from a later one that reuses its pid: a pid is only ever signalled while its start time
  * is the one recorded when it was seen as a descendant.
  */
-const PS_ARGS = ["-A", "-o", "pid=,ppid=,lstart="];
+const PS_ARGS = ["-A", "-o", "pid=,ppid=,pgid=,lstart="];
 /** A fixed locale and zone, so a start time prints the same in every listing. */
 const PS_ENV = { ...process.env, LC_ALL: "C", TZ: "UTC" };
 
 function parseTable(stdout: string): ProcessTable {
   const table: ProcessTable = new Map();
   for (const line of stdout.split("\n")) {
-    const m = /^\s*(\d+)\s+(\d+)\s+(\S.*\S)\s*$/.exec(line);
+    const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S.*\S)\s*$/.exec(line);
     if (m === null) continue;
-    table.set(Number(m[1]), { ppid: Number(m[2]), start: (m[3] as string).replace(/\s+/g, " ") });
+    table.set(Number(m[1]), {
+      ppid: Number(m[2]),
+      pgid: Number(m[3]),
+      start: (m[4] as string).replace(/\s+/g, " "),
+    });
   }
   return table;
 }
@@ -78,16 +80,16 @@ function parseTable(stdout: string): ProcessTable {
 /** The process table, without blocking the daemon (bounded: an empty table after 5 s). */
 function processTable(): Promise<ProcessTable> {
   return new Promise((resolve) => {
-    execFile("ps", PS_ARGS, { encoding: "utf8", timeout: 5000, env: PS_ENV }, (_e, out) =>
-      resolve(parseTable(typeof out === "string" ? out : "")),
+    execFile("/bin/ps", PS_ARGS, { encoding: "utf8", timeout: 5000, env: PS_ENV }, (err, out) =>
+      resolve(parseTable(!err && typeof out === "string" ? out : "")),
     );
   });
 }
 
-/** The process table, blocking (only for the exit hook, which cannot wait). */
+/** The process table, blocking for the initial durable record and the exit hook. */
 function processTableSync(): ProcessTable {
-  const r = spawnSync("ps", PS_ARGS, { encoding: "utf8", timeout: 5000, env: PS_ENV });
-  return parseTable(r.stdout ?? "");
+  const r = spawnSync("/bin/ps", PS_ARGS, { encoding: "utf8", timeout: 5000, env: PS_ENV });
+  return parseTable(r.status === 0 ? r.stdout : "");
 }
 
 /** `pid` and its descendants in `table` (parents before children). */
@@ -124,6 +126,22 @@ export function treePids(pid: number): number[] {
  * the pids that are gone (or whose start time changed), so the record names only processes seen
  * alive as descendants at most a second ago.
  */
+type Child = ChildProcessWithoutNullStreams;
+const observers = new WeakMap<Child, (pids: [number, string][]) => void>();
+export function recordProcess(child: Child, save: (pids: [number, string][]) => void) {
+  if (child.pid === undefined) throw Error("Missing agent process.");
+  const table = processTableSync();
+  const tree = provenTree(table, child.pid);
+  if (table.get(child.pid)?.pgid !== child.pid) throw Error("Missing private agent group.");
+  const start = tree.get(child.pid);
+  if (!start) throw Error("Could not verify the agent process.");
+  groups.set(child, { pgid: child.pid, start });
+  leaderStarts.set(child, start);
+  const known = descendants.get(child);
+  for (const [pid, birth] of tree) if (pid !== child.pid) known?.set(pid, birth);
+  save([...tree]);
+  observers.set(child, save);
+}
 const descendants = new Map<ChildProcessWithoutNullStreams, Proven>();
 /** The start time of each tracked process itself, once a listing showed it. */
 const leaderStarts = new Map<ChildProcessWithoutNullStreams, string>();
@@ -139,15 +157,25 @@ function recordTrees(): Promise<void> {
   recording ??= (async () => {
     if (descendants.size === 0) return;
     const table = await processTable();
-    if (table.size === 0) return; // ps failed: keep what is known, prune nothing
+    if (!table.has(process.pid)) return; // ps failed: keep what is known, prune nothing
     for (const [child, known] of descendants) {
+      const previous = JSON.stringify([...known]);
       // gone, or reused by another process since: no longer ours
       for (const [p, start] of known) if (table.get(p)?.start !== start) known.delete(p);
       if (child.pid === undefined || exited(child)) continue;
       const own = table.get(child.pid)?.start;
       if (own !== undefined && !leaderStarts.has(child)) leaderStarts.set(child, own);
+      if (!own || own !== leaderStarts.get(child)) continue;
       for (const [p, start] of provenTree(table, child.pid))
         if (p !== child.pid) known.set(p, start);
+      if (previous !== JSON.stringify([...known])) {
+        try {
+          observers.get(child)?.([[child.pid, own], ...known]);
+        } catch {
+          // A failed journal update revokes this tree. Continue tracking the other trees.
+          observers.delete(child);
+        }
+      }
     }
   })().finally(() => {
     recording = undefined;
@@ -221,6 +249,9 @@ function killRecordedSync(): void {
   }
   for (const child of descendants.keys())
     for (const p of recordedIn(table, child).keys()) pids.add(p);
+  for (const g of groups.values()) {
+    if (groupMembers(table, g).length) signal([-g.pgid], "SIGKILL");
+  }
   signal([...pids], "SIGKILL");
 }
 
@@ -238,36 +269,152 @@ export const pidAlive = (pid: number): boolean => {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
   }
 };
 
-/** Starts `file` with `args` (no shell) in the daemon's process group, with piped stdio. */
+export interface AgentGroup {
+  pgid: number;
+  start: string;
+}
+const groups = new Map<Child, AgentGroup>();
+// No part of the executable path or arguments is parsed as shell syntax.
+// The watcher has no protocol descriptors. Only this daemon holds the other end
+// of fd 4, so a hard crash also stops the private group without another boot.
+const GATE = `
+printf g >&5 || exit 125
+exec 5>&-
+IFS= read -r ready <&3 && [ "$ready" = go ] || exit 125
+exec 3<&-
+( IFS= read -r ignored <&4; kill -KILL 0 ) </dev/null >/dev/null 2>&1 &
+exec 4<&-
+exec "$@"
+`;
+
+const PERL = "/usr/bin/perl";
+const PYTHON = "/usr/bin/python3";
+type Helper = typeof PERL | typeof PYTHON;
+
+function executable(path: string): boolean {
+  try {
+    accessSync(path, constants.X_OK);
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export class MissingLaunchHelper extends Error {}
+
+export function selectGroupHelper(platform: NodeJS.Platform, available = executable): Helper {
+  if (available(PERL)) return PERL;
+  if (platform === "linux" && available(PYTHON)) return PYTHON;
+  throw new MissingLaunchHelper(
+    platform === "linux"
+      ? "Missing local agent launch helper. Install Perl at /usr/bin/perl or Python 3 at /usr/bin/python3."
+      : "Missing local agent launch helper. This machine needs Perl at /usr/bin/perl.",
+  );
+}
+
+// Node's detached option creates a session. Change only the group, then replace
+// the helper with the gate in the same process. Never evaluate arguments as code.
+function groupArgs(helper: Helper): string[] {
+  return helper === PERL
+    ? [
+        "-MPOSIX",
+        "-e",
+        "POSIX::setpgid(0,0) or die; getpgrp() == $$ or die; exec { $ARGV[0] } @ARGV or die;",
+        "--",
+      ]
+    : ["-I", "-S", "-c", "import os,sys; os.setpgid(0,0); os.execv(sys.argv[1],sys.argv[1:])"];
+}
+
+const launches = new WeakMap<Child, Promise<void>>();
+
+// The gate signals on its own pipe only after setpgid and exec. A lost
+// handshake, a revoked admission or a failed journal write must close fd 3.
+async function releaseGate(child: Child, record: (proc: Child) => void): Promise<void> {
+  const ready = child.stdio.at(5) as Readable;
+  const gate = child.stdio[3] as Writable;
+  gate.on("error", () => undefined);
+  const timeout = setTimeout(() => ready.destroy(Error("Agent launch helper timed out.")), 10000);
+  try {
+    for await (const chunk of ready) {
+      if (String(chunk) !== "g" || exited(child)) break;
+      record(child);
+      gate.end("go\n");
+      return;
+    }
+    throw Error("The launch helper could not create the agent process group.");
+  } catch (error) {
+    gate.destroy();
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function gateOptions(env: Env) {
+  const clean: Env = {};
+  const restore: string[] = [];
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) continue;
+    if (
+      key.startsWith("PERL") ||
+      key.startsWith("PYTHON") ||
+      key.startsWith("BASH_FUNC_") ||
+      key === "ENV" ||
+      key === "BASH_ENV"
+    )
+      restore.push(`${key}=${value}`);
+    else clean[key] = value;
+  }
+  return { env: clean, argv: restore.length ? ["/usr/bin/env", ...restore] : [] };
+}
+
+function spawnGrouped(
+  file: string,
+  args: string[],
+  opts: { cwd: string; env: Env },
+  helper = selectGroupHelper(process.platform),
+): Child {
+  if (file.includes("=")) throw Error("CLI path cannot contain an equals sign.");
+  if (!isAbsolute(file)) throw Error("Expected absolute CLI path.");
+  const gate = gateOptions(opts.env);
+  return spawn(
+    helper,
+    [...groupArgs(helper), "/bin/sh", "-c", GATE, "sh", ...gate.argv, file, ...args],
+    {
+      cwd: opts.cwd,
+      env: gate.env,
+      detached: false,
+      stdio: ["pipe", "pipe", "pipe", "pipe", "pipe", "pipe"],
+    },
+  );
+}
+
 export function spawnAgent(
   file: string,
   args: string[],
   opts: { cwd: string; env: Env },
-): ChildProcessWithoutNullStreams {
+  record?: (proc: Child) => void,
+  helper?: Helper,
+): Child {
   if (!exitHookInstalled) {
     exitHookInstalled = true;
     // the daemon going away takes every agent process tree with it
     process.on("exit", () => killRecordedSync());
   }
-  const child = spawn(file, args, {
-    cwd: opts.cwd,
-    env: opts.env as NodeJS.ProcessEnv,
-    stdio: ["pipe", "pipe", "pipe"],
-    // never a group of its own: the device's group kill must reach every agent
-    detached: false,
-    shell: false,
-  });
+  const child: Child = record
+    ? spawnGrouped(file, args, opts, helper)
+    : spawn(file, args, { ...opts, detached: false, stdio: "pipe" });
   running.add(child);
   track(child);
   child.once("exit", () => {
     running.delete(child);
     // what it started and left behind goes too (a stop already ended the tree: nothing is left)
-    if (descendants.has(child)) void sweep(child);
+    if (descendants.has(child)) void sweep(child).catch(() => undefined);
   });
   // a process that could not start, or a signal that could not be sent: never thrown at the daemon
   child.on("error", () => {
@@ -276,11 +423,22 @@ export function spawnAgent(
   });
   // a closed pipe must not throw out of the daemon
   child.stdin.on("error", () => undefined);
+  if (record && child.pid !== undefined) {
+    const lifetime = child.stdio[4] as Writable;
+    lifetime.on("error", () => undefined);
+    child.once("exit", () => lifetime.destroy());
+    const launch = releaseGate(child, record);
+    launches.set(child, launch);
+    // Direct users may observe exit instead of awaiting spawned().
+    void launch.catch(() => undefined);
+  }
   return child;
 }
 
 /** Resolves once the process is running, or rejects with the reason it could not start. */
 export function spawned(child: ChildProcessWithoutNullStreams): Promise<void> {
+  const launch = launches.get(child);
+  if (launch) return launch;
   return new Promise((resolve, reject) => {
     if (child.pid !== undefined) {
       resolve();
@@ -294,32 +452,73 @@ export function spawned(child: ChildProcessWithoutNullStreams): Promise<void> {
 const exited = (child: ChildProcessWithoutNullStreams): boolean =>
   child.exitCode !== null || child.signalCode !== null;
 
-/**
- * Signals the proven processes SIGTERM, then SIGKILL after `graceMs` to those still running as
- * the same processes (start time checked again) and what they started meanwhile.
- */
-async function endPids(pids: Proven, graceMs: number): Promise<void> {
-  if (pids.size === 0) return;
-  signal([...pids.keys()], "SIGTERM");
-  const deadline = Date.now() + graceMs;
-  while (Date.now() < deadline && [...pids.keys()].some(pidAlive))
-    await new Promise((r) => setTimeout(r, 25));
-  if (![...pids.keys()].some(pidAlive)) return;
-  const table = await processTable();
-  const left = new Set<number>();
-  for (const [p, start] of pids)
-    if (table.get(p)?.start === start) for (const q of treeIn(table, p)) left.add(q);
-  signal([...left], "SIGKILL");
+/** Match each saved PID to its original birth time before including its current descendants. */
+function survivors(table: ProcessTable, known: Proven): Proven {
+  if (!table.has(process.pid)) throw Error("Cannot confirm agent process exit.");
+  const left: Proven = new Map();
+  for (const [pid, start] of known) {
+    if (pid <= 1 || pid === process.pid || table.get(pid)?.start !== start) continue;
+    for (const [p, s] of provenTree(table, pid)) left.set(p, s);
+  }
+  return left;
+}
+
+// A living leader with a different birth time proves reuse. Without the leader,
+// a surviving member must still belong to the saved session's process group.
+function groupMembers(table: ProcessTable, g: AgentGroup) {
+  const leader = table.get(g.pgid);
+  if (
+    g.pgid <= 1 ||
+    table.get(process.pid)?.pgid === g.pgid ||
+    (leader && (leader.start !== g.start || leader.pgid !== g.pgid))
+  )
+    return [];
+  return [...table].filter(([, p]) => p.pgid === g.pgid).map(([pid]) => pid);
+}
+
+async function endPids(pids: Proven, graceMs: number, group?: AgentGroup): Promise<void> {
+  if (!pids.size && !group) return;
+  const until = performance.now() + graceMs;
+  let signalled = false;
+  for (;;) {
+    const table = await processTable();
+    pids = survivors(table, pids);
+    const members = group ? groupMembers(table, group) : [];
+    for (const pid of members) for (const [p, start] of provenTree(table, pid)) pids.set(p, start);
+    if (!pids.size) return;
+    const force = performance.now() >= until;
+    if (!signalled || force) {
+      const targets = [...pids.keys()].reverse().filter((p) => !members.includes(p));
+      if (group && members.length) targets.push(-group.pgid);
+      let uncertain = false;
+      for (const pid of targets) {
+        try {
+          process.kill(pid, force ? "SIGKILL" : "SIGTERM");
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== "ESRCH") uncertain = true;
+        }
+      }
+      if (uncertain) throw Error("Cannot confirm agent process exit: signal refused.");
+    }
+    signalled = true;
+    if (performance.now() > until + 5000) throw Error("Agent processes have not exited.");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+export async function reapRecorded(pids: [number, string][], group?: AgentGroup) {
+  await endPids(new Map(pids), 500, group);
 }
 
 /** Ends what an exited process left running (its recorded descendants), then forgets it. */
 async function sweep(child: ChildProcessWithoutNullStreams, graceMs = 500): Promise<void> {
   if (!descendants.has(child)) return;
   const table = await processTable();
+  if (!table.has(process.pid)) throw Error("Cannot verify descendants.");
   const left = recordedIn(table, child);
   descendants.delete(child);
   leaderStarts.delete(child);
-  await endPids(left, graceMs);
+  await endPids(left, graceMs, groups.get(child));
+  groups.delete(child);
 }
 
 /**
@@ -331,13 +530,15 @@ async function sweep(child: ChildProcessWithoutNullStreams, graceMs = 500): Prom
  */
 export async function killTree(
   child: ChildProcessWithoutNullStreams,
-  graceMs = 1000,
+  graceMs = 500,
 ): Promise<void> {
   const pid = child.pid;
   if (pid === undefined) return;
+  observers.delete(child);
   running.delete(child);
   if (exited(child)) return sweep(child, graceMs);
   const table = await processTable();
+  if (!table.has(process.pid)) throw Error("Cannot verify agent tree.");
   // the child is not reaped yet (no exit seen), so its pid is still its own; its start time, once
   // recorded, must match too
   const own = leaderStarts.get(child);
@@ -345,7 +546,8 @@ export async function killTree(
   const pids = new Map([...(live ? provenTree(table, pid) : []), ...recordedIn(table, child)]);
   descendants.delete(child);
   leaderStarts.delete(child);
-  await endPids(pids, graceMs);
+  await endPids(pids, graceMs, groups.get(child));
+  groups.delete(child);
 }
 
 /** Ends every agent process this daemon started, and what exited ones left behind. */

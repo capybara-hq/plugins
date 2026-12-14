@@ -7,6 +7,7 @@ import {
   DEVICE_SERVICE_MACH_CHROMIUM,
   DEVICE_SERVICE_MACH_ENV,
   encodeServiceMessage,
+  encodeViewerContext,
   ServiceMessageDecoder,
 } from "@capybara-hq/plugin-sdk";
 import { type Daemon, type DaemonOptions, startDaemon } from "../../daemon/main.js";
@@ -136,17 +137,28 @@ export function request(
 }
 
 /** One request body exactly as given (a request without conversation fields included). */
-export function rawRequest(socketPath: string, req: unknown): Promise<ToolReply> {
+export function rawRequest(
+  socketPath: string,
+  req: unknown,
+  envelope: unknown = { kind: "request" },
+): Promise<ToolReply> {
+  return exchange<ToolReply>(socketPath, envelope, req);
+}
+export function exchange<T = unknown>(
+  socketPath: string,
+  envelope: unknown,
+  req?: unknown,
+): Promise<T> {
   return new Promise((resolve, reject) => {
     const sock = connect(socketPath);
     const decoder = new ServiceMessageDecoder();
-    let reply: ToolReply | undefined;
+    let reply: T | undefined;
     sock.on("connect", () => {
-      send(sock, { kind: "request" });
-      send(sock, req);
+      send(sock, envelope);
+      if (req !== undefined) send(sock, req);
     });
     sock.on("data", (chunk: Buffer) => {
-      for (const m of decoder.push(chunk)) reply = JSON.parse(dec.decode(m)) as ToolReply;
+      for (const m of decoder.push(chunk)) reply = JSON.parse(dec.decode(m)) as T;
     });
     sock.on("error", reject);
     sock.on("close", () => {
@@ -180,7 +192,7 @@ export interface TestViewer {
 export function openViewer(
   socketPath: string,
   hello: { maxWidth: number; maxHeight: number },
-  of: RequestConversation | null = CONV,
+  of: (RequestConversation & { browserScopeId?: string | null | undefined }) | null = CONV,
 ): Promise<TestViewer> {
   return new Promise((resolve, reject) => {
     const sock = connect(socketPath);
@@ -221,7 +233,19 @@ export function openViewer(
     }
     sock.on("connect", () => {
       send(sock, { kind: "stream" });
-      if (of !== null) send(sock, { kind: "viewer", ...of });
+      if (of !== null) {
+        const browserScopeId = Object.hasOwn(of, "browserScopeId") ? of.browserScopeId : null;
+        sock.write(
+          encodeServiceMessage(
+            encodeViewerContext({
+              kind: "viewer",
+              conversationId: of.conversationId,
+              rootConversationId: of.rootConversationId,
+              ...(browserScopeId === undefined ? {} : { browserScopeId }),
+            }),
+          ),
+        );
+      }
       send(sock, { t: "hello", ...hello });
       resolve(viewer);
     });

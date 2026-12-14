@@ -25,13 +25,14 @@ import {
 } from "@capybara-hq/testing";
 import { sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { pgRows, revisionOf, storeOver } from "../src/index.js";
+import { activate, allocateFileSystem, deleteFileSystem, reserve } from "../src/bindings.js";
+import { pgRows, storeOver } from "../src/index.js";
 import { storedConsent } from "../src/pg-rows.js";
-import { consentOf, LIMITS, ROOTS, SUPPORT } from "./fakes.js";
+import { consentOf, ROOTS } from "./fakes.js";
 
 /**
  * device-local in one in-process kernel (api, worker and gateway roles): a fake machine speaking
- * `capybara-device/8` signs in to a device of this provider, says hello and changes its owner's
+ * `capybara-device/9` signs in to a device of this provider, says hello and changes its owner's
  * consent; the kernel stores the provider's report and its revision. Operations against a real
  * capybara-device are the end-to-end test's.
  */
@@ -84,22 +85,11 @@ async function sessionCookie(name: string): Promise<string> {
 
 /** An unbound program's hello body (it just signed in: no instance generation yet). */
 const unboundHello = (consent = consentOf()) => ({
-  keysRevision: { epoch: "enrollment", revision: 0 },
   roots: ROOTS,
   sessionIsolation: false,
   features: ["networkReport", "projects"],
   home: "/home/me",
-  permissionSupport: {
-    version: 2,
-    boundary: "operation",
-    restricted: null,
-    network: { openPublic: false, allowlist: false, perOperationHosts: false },
-    outsideSandbox: false,
-    background: false,
-    unavailableReason: "The instance is not bound yet",
-  },
   consent,
-  instanceGeneration: null,
 });
 
 type DeviceViewJson = {
@@ -129,7 +119,7 @@ describe("device-local in a kernel", () => {
     return { status: r.statusCode, body: (r.json() as { device: DeviceViewJson }).device };
   };
 
-  it("a device signed in with capybara-device/8 reads online and its report revision reaches devices.report_revision", async () => {
+  it("a device signed in with capybara-device/9 reads online and its report revision reaches devices.report_revision", async () => {
     const signedIn = await signInFakeMachine(k, {
       orgId,
       session: cookie,
@@ -161,7 +151,7 @@ describe("device-local in a kernel", () => {
       // the owner refuses running outside the sandbox on the machine
       await machine.send({
         type: "consent",
-        consent: consentOf({ revision: 2, outsideSandbox: "never" }),
+        consent: consentOf({ revision: 2, outsideSandbox: false }),
       });
       const second = await waitFor(async () => {
         const v = await view(signedIn.deviceId);
@@ -180,7 +170,7 @@ describe("device-local in a kernel", () => {
     }
   });
 
-  it("refuses protocol 7 at upgrade and returns the provider code for an invalid generation on protocol 8", async () => {
+  it("refuses protocol 8 at upgrade and rejects a legacy generation field on protocol 9", async () => {
     const signedIn = await signInFakeMachine(k, {
       orgId,
       session: cookie,
@@ -192,11 +182,11 @@ describe("device-local in a kernel", () => {
       FakeDialInMachine.connect({
         url: `ws://127.0.0.1:${k.port}/device/connect`,
         credential: signedIn.credential,
-        protocol: "capybara-device/7",
+        protocol: "capybara-device/8",
         hello: unboundHello(),
       }),
     ).rejects.toThrow(
-      /HTTP 426.*device\.program_outdated.*capybara-device\/8.*capybara-device\/7.*Update/,
+      /HTTP 426.*device\.program_outdated.*capybara-device\/9.*capybara-device\/8.*Update/,
     );
     const refused = await FakeDialInMachine.connect({
       url: `ws://127.0.0.1:${k.port}/device/connect`,
@@ -207,7 +197,9 @@ describe("device-local in a kernel", () => {
       () => "accepted",
       (e: unknown) => String(e),
     );
-    expect(refused).toContain("local.invalid_hello");
+    // Protocol 9 validates the entire hello at the gateway, before plugin admission.
+    // The direct handler tests cover the plugin's local.invalid_hello refusal.
+    expect(refused).toMatch(/closed before ready: 4400\b/);
     const rows = await sql`
       SELECT 1 FROM plugin_device_local.connections WHERE device_id = ${signedIn.deviceId}
     `.execute(raw);
@@ -303,7 +295,7 @@ describe("device-local in a kernel", () => {
         (device_id, org_id, machine_id, connection_id, roots, session_isolation, features,
           permission_support, consent)
         values (${conflict.deviceId}, ${otherOrg}, 'old-machine', 'old-connection',
-          ${JSON.stringify(ROOTS)}::jsonb, false, '{}', ${JSON.stringify(SUPPORT)}::jsonb,
+          ${JSON.stringify(ROOTS)}::jsonb, false, '{}', ${JSON.stringify({})}::jsonb,
           ${storedConsent("old-connection", consentOf())}::jsonb)`.execute(raw);
       await expect(connect(conflict.credential)).rejects.toThrow(/local.organization_mismatch/);
       expect(await readAsOrg(orgId, conflict.deviceId)).toEqual([]);
@@ -320,136 +312,60 @@ describe("device-local in a kernel", () => {
 });
 
 describe("the PG store (the plugin's migrated schema)", () => {
-  const HASH = (c: string) => c.repeat(64);
-  const RUNTIME = { runtimeHash: HASH("a"), helperHash: HASH("b"), imageFingerprint: HASH("c") };
-  const binding = (generation: string, previousGeneration: string | null) => ({
-    deviceId: "pg-dev",
-    instanceId: "pg-dev",
-    generation,
-    bindingId: `b-${generation}`,
-    previousGeneration,
-    status: "awaiting-device" as const,
-  });
-  const installed = (generation: string, support = SUPPORT) => ({
-    runtimeIdentity: { ...RUNTIME, instanceGeneration: generation },
-    permissionSupport: support,
-  });
-
   const seedVia = { machineId: "seed-machine", connectionId: "seed-connection" };
   const seedConnection = (deviceId: string) =>
     sql`INSERT INTO plugin_device_local.connections
       (device_id, org_id, machine_id, connection_id, roots, session_isolation,
         features, permission_support, consent)
       VALUES (${deviceId}, 'org-a', ${seedVia.machineId}, ${seedVia.connectionId},
-        ${JSON.stringify(ROOTS)}::jsonb, false, '{}', ${JSON.stringify(SUPPORT)}::jsonb,
+        ${JSON.stringify(ROOTS)}::jsonb, false, '{}', ${JSON.stringify({})}::jsonb,
         ${storedConsent(seedVia.connectionId, consentOf())}::jsonb)`.execute(raw);
 
-  it("keeps the conditional binding writes, the stored consent and the org binding", async () => {
-    const store = storeOver(pgRows(() => raw.withSchema("plugin_device_local")));
-    expect(await store.binding("pg-dev")).toBeNull();
-    await seedConnection("pg-dev");
-    // only one of two creates racing from the same previous generation commits
-    const raced = await Promise.all([
-      store.commitBinding(binding("100", null), null),
-      store.commitBinding({ ...binding("100", null), bindingId: "other" }, null),
-    ]);
-    expect(raced.filter(Boolean)).toHaveLength(1);
-    const committed = await store.binding("pg-dev");
-    expect(committed?.status).toBe("awaiting-device");
-    // an answer for another binding id never installs
-    expect(await store.installBinding("pg-dev", "100", "nope", installed("100"), seedVia)).toBe(
-      false,
-    );
-    expect(
-      await store.installBinding(
-        "pg-dev",
-        "100",
-        String(committed?.bindingId),
-        installed("100"),
-        seedVia,
-      ),
-    ).toBe(true);
-    expect(await store.binding("pg-dev")).toMatchObject({
-      generation: "100",
-      status: "installed",
-      installed: installed("100"),
+  it("keeps filesystem identity across retries, isolates owners and honors legacy cutover", async () => {
+    const db = () => raw.withSchema("plugin_device_local");
+    const store = storeOver(pgRows(db, "org-a"));
+    const id = "pg-fs";
+    await expect(allocateFileSystem(storeOver(pgRows(db)), id)).rejects.toThrow();
+    const first = await allocateFileSystem(store, id);
+    expect(await allocateFileSystem(store, id)).toEqual(first);
+    await expect(allocateFileSystem(storeOver(pgRows(db, "org-b")), id)).rejects.toThrow();
+    await deleteFileSystem(store, id, first.id);
+    await expect(reserve(store, id, { token: 1 }, Date.now, first.id)).rejects.toMatchObject({
+      name: "FileSystemGoneError",
     });
-    expect((await store.binding("pg-dev"))?.unattested).toBeUndefined();
-
-    // a connection row, written and read back through the jsonb columns
-    await store.change("pg-dev", (s) => ({
-      result: null,
-      connection: {
-        deviceId: "pg-dev",
-        orgId: "org-a",
-        machineId: "machine-1",
-        connectionId: "connection-1",
-        machineEpoch: 0,
-        keysRevision: { epoch: "stored", revision: 9 },
-        roots: ROOTS,
-        home: "/home/me",
-        sessionIsolation: false,
-        features: ["projects", "hostServices"],
-        permissionSupport: SUPPORT,
-        consent: consentOf({
-          revision: 3,
-          hostServices: "on",
-          services: [{ id: "agents.claude", digest: `sha256:${HASH("9")}` }],
-        }),
-        instanceGeneration: "100",
-        runtimeIdentity: { ...RUNTIME, instanceGeneration: "100" },
-      },
-      ...(s.binding && { binding: { ...s.binding, unattested: true as const } }),
-    }));
-    // A connection persisted by a previous plugin version may have an obsolete feature.
-    await sql`UPDATE plugin_device_local.connections
-      SET features = array_append(features, 'retirementProof') WHERE device_id = 'pg-dev'`.execute(
+    const next = await allocateFileSystem(store, id);
+    await deleteFileSystem(store, id, first.id);
+    expect(next).not.toEqual(first);
+    expect(await allocateFileSystem(store, id)).toEqual(next);
+    await seedConnection(id);
+    await expect(reserve(store, id, { token: 1 }, Date.now, id)).rejects.toMatchObject({
+      name: "DeviceOfflineError",
+    });
+    await sql`UPDATE plugin_device_local.file_systems SET legacy=true,fs_id=device_id WHERE device_id=${id}`.execute(
       raw,
     );
-    const before = await store.state("pg-dev");
-    expect(before.binding?.unattested).toBe(true);
-    expect(before.connection).toMatchObject({
-      keysRevision: { epoch: "stored", revision: 9 },
-      machineId: "machine-1",
-      connectionId: "connection-1",
-      roots: ROOTS,
-      // every known feature survives the round trip (hostServices gates host starts)
-      features: ["projects", "hostServices"],
-      consent: consentOf({
-        revision: 3,
-        hostServices: "on",
-        services: [{ id: "agents.claude", digest: `sha256:${HASH("9")}` }],
-      }),
-    });
-    // an answer sent through another machine than the recorded one is never installed
-    expect(
-      await store.installBinding("pg-dev", "100", String(committed?.bindingId), installed("100"), {
-        machineId: "machine-0",
-        connectionId: "connection-0",
-      }),
-    ).toBe(false);
-    expect((await store.state("pg-dev")).binding?.unattested).toBe(true);
-    // a bind answer through the recorded machine attests the binding again
-    await store.installBinding("pg-dev", "100", String(committed?.bindingId), installed("100"), {
-      machineId: "machine-1",
-      connectionId: "connection-1",
-    });
-    const after = await store.state("pg-dev");
-    expect(after.binding?.unattested).toBeUndefined();
-    expect(revisionOf(after.connection, after.binding)).not.toBe(
-      revisionOf(before.connection, before.binding),
-    );
-    // the connection remains visible only in its own org
-    expect((await store.connectionOf("pg-dev", "org-a"))?.orgId).toBe("org-a");
-    expect(await store.connectionOf("pg-dev", "org-b")).toBeNull();
-    await expect(
-      store.change("pg-dev", (s) => ({
-        result: null,
-        ...(s.connection && { connection: { ...s.connection, orgId: "org-b" } }),
-      })),
-    ).rejects.toThrow("The device key is already assigned");
-    expect((await store.state("pg-dev")).connection?.orgId).toBe("org-a");
+    await reserve(store, id, { token: 1 }, Date.now, id);
+    await deleteFileSystem(store, id, id);
+    expect(await store.binding(id)).toBeNull();
+  });
 
+  it("serializes generation changes and keeps a stale create from overwriting the fence", async () => {
+    const store = storeOver(pgRows(() => raw.withSchema("plugin_device_local")));
+    await seedConnection("pg-dev");
+    const [first, second] = await Promise.all(
+      [1, 2].map(() => reserve(store, "pg-dev", { token: 4 }, () => 100)),
+    );
+    expect([first?.generation, second?.generation].sort()).toEqual(["100", "101"]);
+    await expect(activate(store, "pg-dev", "100", seedVia.connectionId)).rejects.toThrow();
+    await activate(store, "pg-dev", "101", seedVia.connectionId);
+    await expect(reserve(store, "pg-dev", { token: 3 }, () => 200)).rejects.toMatchObject({
+      current: 4,
+    });
+    expect(await store.binding("pg-dev")).toMatchObject({
+      generation: "101",
+      status: "active",
+      fenceToken: 4,
+    });
     await store.forget("pg-dev");
     expect(await store.state("pg-dev")).toEqual({ connection: null, binding: null });
   });
@@ -484,11 +400,11 @@ describe("the PG store (the plugin's migrated schema)", () => {
     // the new release stored for the previous connection
     await sql`UPDATE plugin_device_local.connections
       SET connection_id = 'old-release-connection', mode = 'os', roots = '{}'::jsonb,
-          permission_support = ${JSON.stringify(SUPPORT)}::jsonb, owner_report = '{}'::jsonb
+          permission_support = ${JSON.stringify({})}::jsonb, owner_report = '{}'::jsonb
       WHERE device_id = 'pg-overlap'`.execute(raw);
     expect((await store.state("pg-overlap")).connection).toBeNull();
     expect(await store.connectionOf("pg-overlap", "org-a")).toBeNull();
-    // the next protocol 7 hello writes the consent with its own connection again
+    // the next protocol 9 hello writes the consent with its own connection again
     await store.change("pg-overlap", () => ({
       result: null,
       connection: {
@@ -501,10 +417,8 @@ describe("the PG store (the plugin's migrated schema)", () => {
         home: null,
         sessionIsolation: false,
         features: [],
-        permissionSupport: SUPPORT,
+
         consent: consentOf({ revision: 2 }),
-        instanceGeneration: null,
-        runtimeIdentity: null,
       },
     }));
     expect((await store.state("pg-overlap")).connection).toMatchObject({
@@ -512,42 +426,6 @@ describe("the PG store (the plugin's migrated schema)", () => {
       consent: consentOf({ revision: 2 }),
     });
     await store.forget("pg-overlap");
-  });
-
-  it("stores the generation's limits and fence token, refusing a stale update atomically", async () => {
-    const store = storeOver(pgRows(() => raw.withSchema("plugin_device_local")));
-    await seedConnection("pg-dev");
-    const wider = {
-      ...LIMITS,
-      network: { kind: "allowlist" as const, hosts: ["example.com", "example.org"] },
-    };
-    expect(
-      await store.commitBinding(
-        { ...binding("200", null), limits: LIMITS, fenceToken: 4 },
-        null,
-        4,
-      ),
-    ).toBe(true);
-    expect(await store.binding("pg-dev")).toMatchObject({ limits: LIMITS, fenceToken: 4 });
-    // two updates race: the higher token wins whatever the order, the lower one is refused
-    const results = await Promise.allSettled([
-      store.updateLimits("pg-dev", "200", wider, 6, LIMITS),
-      store.updateLimits("pg-dev", "200", wider, 5, LIMITS),
-    ]);
-    expect(results[0]).toEqual({ status: "fulfilled", value: "updated" });
-    expect((await store.binding("pg-dev"))?.fenceToken).toBe(6);
-    expect(await store.binding("pg-dev")).toMatchObject({ limits: wider });
-    await expect(store.updateLimits("pg-dev", "200", LIMITS, 5, LIMITS)).rejects.toMatchObject({
-      staleFence: true,
-      current: 6,
-    });
-    // a create of a stale holder commits nothing
-    await expect(
-      store.commitBinding({ ...binding("201", "200"), fenceToken: 5 }, "200", 5),
-    ).rejects.toMatchObject({ staleFence: true });
-    expect((await store.binding("pg-dev"))?.generation).toBe("200");
-    expect(await store.updateLimits("pg-dev", "199", wider, 7, LIMITS)).toBe("gone");
-    await store.forget("pg-dev");
   });
 });
 
@@ -573,6 +451,12 @@ it("requires an org on every connection and refuses sibling-org reads and writes
         relrowsecurity: true,
         relforcerowsecurity: true,
       },
+      {
+        tablename: "file_systems",
+        policyname: "org_scope",
+        relrowsecurity: true,
+        relforcerowsecurity: true,
+      },
     ]);
     const device = crypto.randomUUID();
     const inScope = <T>(kind: string, org: string, run: (db: typeof pool) => Promise<T>) =>
@@ -590,7 +474,7 @@ it("requires an org on every connection and refuses sibling-org reads and writes
         (device_id, org_id, machine_id, connection_id, roots, session_isolation,
          features, permission_support, consent)
         VALUES (${device}, ${org}, 'machine', 'connection',
-          ${JSON.stringify(ROOTS)}::jsonb, false, '{}', ${JSON.stringify(SUPPORT)}::jsonb,
+          ${JSON.stringify(ROOTS)}::jsonb, false, '{}', ${JSON.stringify({})}::jsonb,
           ${storedConsent("connection", consentOf())}::jsonb)`.execute(db);
 
     await expect(inScope("platform", "", (db) => insert(db, null))).rejects.toMatchObject({
@@ -629,46 +513,15 @@ it("requires an org on every connection and refuses sibling-org reads and writes
         }
       });
     await ownStore(async (store, db) => {
-      expect(
-        await store.commitBinding(
-          {
-            deviceId: device,
-            instanceId: device,
-            generation: "gen",
-            bindingId: "binding",
-            previousGeneration: null,
-            status: "awaiting-device",
-            limits: LIMITS,
-            fenceToken: 1,
-          },
-          null,
-          1,
-        ),
-      ).toBe(true);
-      expect(
-        await store.installBinding(
-          device,
-          "gen",
-          "binding",
-          {
-            runtimeIdentity: {
-              runtimeHash: "a".repeat(64),
-              helperHash: "b".repeat(64),
-              imageFingerprint: "c".repeat(64),
-              instanceGeneration: "gen",
-            },
-            permissionSupport: SUPPORT,
-          },
-          { machineId: "machine", connectionId: "connection" },
-        ),
-      ).toBe(true);
+      const { generation, connectionId } = await reserve(store, device, { token: 1 }, () => 100);
+      await activate(store, device, generation, connectionId);
+      expect(await store.binding(device)).toMatchObject({ status: "active", fenceToken: 1 });
       await db
         .updateTable("connections")
         .set({ roots: "{}" })
         .where("device_id", "=", device)
         .execute();
       expect((await store.state(device)).connection).toBeNull();
-      expect(await store.updateLimits(device, "gen", LIMITS, 2, LIMITS)).toBe("updated");
     });
     expect(await inScope("org", "org-a", connection)).toEqual([{ org_id: "org-a" }]);
     expect(await inScope("org", "org-a", binding)).toEqual([{ org_id: "org-a" }]);

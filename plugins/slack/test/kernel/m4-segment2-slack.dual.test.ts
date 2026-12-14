@@ -43,9 +43,9 @@ const MODEL_FAKE = "@capybara-hq/plugin-model-fake";
  *  2. 未绑定的 alice 私聊 → Block Kit 绑定卡片
  *  3. alice 登录网页，`POST /api/v1/bind/:token` 绑定（查看与确认落在不同副本）
  *  4. 私聊：chat.postMessage 发草稿、chat.update 流式更新、以完整文本定稿
- *  5. 频道里 @ 机器人调用写工具（fake-im 的 post_announcement，默认策略 ask）→ 话题里的审批卡片
- *  6. 非审批人 bob 点「批准一次」→ 被拒并在话题里收到说明，审批仍 pending、工具未执行、卡片未改
- *  7. 发起人 alice 点批准 → 卡片经 chat.update 变为已批准、按钮移除，续跑后最终回复投到同一话题
+ *  5. An announcement needs a review link in its original thread.
+ *  6. Old inline actions cannot approve the request, including a click from Bob.
+ *  7. Alice approves on the web. The thread receives the update and the final reply.
  *  8. SIGKILL 持有 Socket Mode 连接的副本（按对端端口查出进程）→ 另一副本接管；Slack 重投旧消息不重复处理，
  *     新消息（也重投一次）只回复一次
  *  9. Sign in with Slack：alice 的身份经绑定链接建立，未登录时不能直接登录（Ruling A18），登录状态下完成一次后升级；
@@ -112,7 +112,7 @@ const cookieHeader = (jar: Jar) => [...jar].map(([k, v]) => `${k}=${v}`).join(";
 const blocksText = (m: FakeSlackMessage) => JSON.stringify(slack.finalBlocks(m) ?? []);
 
 describe("M4 第二段验收：Slack（双副本）", () => {
-  it("渠道 → 绑定 → 流式对话 → 审批卡片 → 杀副本接管 → Sign in with Slack → 通讯录加入与离职", async () => {
+  it("covers Slack binding, streaming, web approval, failover, sign-in and directory sync", async () => {
     h = await createDualReplicaHarness({
       resolveFrom: PLUGIN_DIR,
       extensions: [MODEL_FAKE, FAKE_IM, SLACK],
@@ -395,7 +395,7 @@ describe("M4 第二段验收：Slack（双副本）", () => {
     await sleep(500);
     expect(postedTo("DUALICE").slice(dmBefore)).toHaveLength(1);
 
-    // ================= 5. 频道里 @ 机器人调用写工具 → 话题里的审批卡片 =================
+    // The group thread carries a review link. Only the signed-in requester can approve.
     const tool = 'tool:plugin__fake-im__post_announcement:{"text":"Office closed on Friday"}';
     await slack.waitForAck(
       push(
@@ -404,40 +404,50 @@ describe("M4 第二段验收：Slack（双副本）", () => {
         ),
       ),
     );
+    const reviewButton = (m: FakeSlackMessage) =>
+      findSlackButton(m.blocks, (b) => !!b.url && new URL(b.url).searchParams.has("approval"));
     const cardMsg = await waitFor(
-      async () =>
-        postedTo("COPS").find((m) =>
-          findSlackButton(m.blocks, (b) => b.action_id === "cap_a_once"),
-        ),
+      async () => postedTo("COPS").find((m) => reviewButton(m)),
       20_000,
-      "approval card",
+      "approval review link",
     );
     expect(cardMsg.threadTs).toBe("200.1");
-    expect(blocksText(cardMsg)).toContain("post_announcement");
-    expect(blocksText(cardMsg)).toContain("Office closed on Friday");
-    const approvalRow = await waitFor(
-      async () =>
-        db
-          .selectFrom("approvals")
-          .select(["id", "status", "requested_for", "decided_by"])
-          .where("org_id", "=", orgId)
-          .executeTakeFirst(),
-      20_000,
-      "approval row",
-    );
-    expect(approvalRow).toMatchObject({ status: "pending", requested_for: aliceId });
+    expect(blocksText(cardMsg)).toContain("Approval required");
+    expect(JSON.stringify(cardMsg)).not.toContain("Office closed on Friday");
+    expect(
+      findSlackButton(cardMsg.blocks, (b) => b.action_id.startsWith("cap_a_")),
+    ).toBeUndefined();
+    const button = reviewButton(cardMsg);
+    if (!button?.url) throw new Error("Missing approval review URL");
+    const link = new URL(button.url);
+    expect(link.origin).toBe(PUBLIC);
+    const approvalId = link.searchParams.get("approval");
+    if (!approvalId) throw new Error("Missing approval ID");
+    const path = `${base}/approvals/${approvalId}`;
+    const review = await call(aliceJar, "GET", path);
+    expect(review.status).toBe(200);
+    expect(review.json.approval).toMatchObject({
+      id: approvalId,
+      status: "pending",
+      requestedFor: aliceId,
+      conversationPath: link.pathname,
+      toolName: "plugin__fake-im__post_announcement",
+      input: { text: "Office closed on Friday" },
+    });
     const approval = () =>
       db
         .selectFrom("approvals")
         .select(["status", "decided_by"])
-        .where("id", "=", approvalRow.id)
+        .where("org_id", "=", orgId)
+        .where("id", "=", approvalId)
         .executeTakeFirstOrThrow();
     expect(im.posts).toEqual([]);
-    const approve = findSlackButton(cardMsg.blocks, (b) => b.action_id === "cap_a_once");
-    if (!approve) throw new Error("no approve button");
     await cardRecorded(db, { kind: "approval" });
-
-    // ================= 6. 非审批人 bob 点批准 → 被拒并说明 =================
+    // Simulate a click from a previously rendered inline card. The current card is link-only.
+    const approve = {
+      actionId: "cap_a_once",
+      value: JSON.stringify(["a", approvalId, "approve", "once"]),
+    };
     const beforeBob = postedTo("COPS").length;
     await slack.waitForAck(
       push(
@@ -458,14 +468,18 @@ describe("M4 第二段验收：Slack（双副本）", () => {
     expect(im.posts).toEqual([]);
     expect(slack.updates.filter((u) => u.channel === "COPS" && u.ts === cardMsg.ts)).toEqual([]);
 
-    // ================= 7. 发起人 alice 批准 → 卡片更新、续跑完成、最终回复投到话题 =================
+    // Slack also delivers a block action for the review link. It only opens the web UI.
     await slack.waitForAck(
       push(
         slack.pushInteractive(
-          slackBlockAction({ id: "UALICE", teamId: "T1", name: "alice" }, cardMsg, approve),
+          slackBlockAction({ id: "UALICE", teamId: "T1", name: "alice" }, cardMsg, button),
         ),
       ),
     );
+    expect(await approval()).toEqual({ status: "pending", decided_by: null });
+    expect(im.posts).toEqual([]);
+    const decision = await call(aliceJar, "POST", `${path}/decision`, { decision: "approve" });
+    expect(decision.status).toBe(200);
     await waitFor(
       async () => blocksText(cardMsg).includes("Approved") || undefined,
       20_000,

@@ -33,7 +33,7 @@ const MAX_TIMEOUT_SECONDS = 86_400;
  * The deployment config (one per deployment). Strict: extra keys are errors, so the test-only
  * options ({@link E2BSandboxTestOptions}) can never be set from plugin config. The removed
  * `openEgress` / `allowOpenEgress` keys fail with a pointer to the network policy: the org's
- * cloud network (`limits.network`) decides, never a deployment key.
+ * cloud network (`OperationRules.publicNetwork`) decides, never a deployment key.
  */
 export const DeploymentConfig = platformOnly(
   z.strictObject(
@@ -110,7 +110,7 @@ export const DeploymentConfig = platformOnly(
       error: (iss) =>
         iss.code === "unrecognized_keys" &&
         (iss.keys.includes("openEgress") || iss.keys.includes("allowOpenEgress"))
-          ? 'openEgress / allowOpenEgress were removed: the org cloud network decides (open-public or an allowlist, sent as limits.network); see the device-e2b README "Network policy".'
+          ? 'openEgress / allowOpenEgress were removed: the org cloud network decides (open-public or an allowlist, sent as OperationRules.publicNetwork); see the device-e2b README "Network policy".'
           : undefined,
     },
   ),
@@ -129,13 +129,13 @@ export function providerConfig(
 }
 
 /**
- * `device-provider@1`: one E2B sandbox per device. The file system is the sandbox kept paused
+ * `device-provider@2`: one E2B sandbox per device. The file system is the sandbox kept paused
  * without memory; an instance is the same sandbox resumed (connect), dropped again by pausing.
  */
 const plugin = defineExtension({
   name: "device-e2b",
   version: "0.1.0-rc.41",
-  sdk: "^0.1.0-rc.116",
+  sdk: "^0.1.0-rc.130",
   provides: [
     {
       value: DEVICE_PROVIDER_EXTENSION_POINT,
@@ -158,11 +158,38 @@ const plugin = defineExtension({
       ],
     },
   },
+  migrations: {
+    path: "../migrations",
+    tables: [
+      {
+        value: "instances",
+        purpose: {
+          en: "Binds each E2B sandbox to the device and deployment that created it",
+          zh: "保存 E2B 沙箱与设备和平台的绑定关系",
+        },
+      },
+      {
+        value: "commands",
+        purpose: {
+          en: "Keeps command tags and pending stops across pauses and replica restarts",
+          zh: "保存命令标识与待执行的停止请求，暂停和副本重启后仍有效",
+        },
+      },
+      {
+        value: "stop_receipts",
+        purpose: {
+          en: "Preserves exact stop acknowledgements after command history is pruned",
+          zh: "清理命令历史后，保留每个已停止命令的确认记录",
+        },
+      },
+    ],
+  },
   config: { deployment: DeploymentConfig },
   setup(ctx) {
     ctx.provide(
       DEVICE_PROVIDER_EXTENSION_POINT,
       createE2BSandbox(providerConfig(ctx.config as z.output<typeof DeploymentConfig>), {
+        db: () => ctx.db,
         fetch: ctx.net.fetch,
         log: ctx.log,
         signal: ctx.signal,

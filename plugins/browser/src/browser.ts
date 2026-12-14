@@ -547,18 +547,18 @@ const isPort = (v: unknown): v is number =>
   typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 65535;
 
 /** The refused hosts reported, then the ok reply, or the failure reply as an actionable ToolError. */
-function finishReply(
+async function finishReply(
   deps: BrowserDeps,
   call: ToolCallContext,
   req: ToolOp,
   reply: ToolReply,
-): OkReply {
+): Promise<OkReply> {
   const tabs = tabCountOf(reply);
   const tail = tabs === undefined ? "" : `\n${tabsLine(tabs)}`;
   if (!reply.ok && reply.error === "site_access") {
     const challenge: unknown = reply.siteAccess;
     if (call.siteAccess === undefined && validSiteChallenge(challenge, req)) {
-      deps.deviceAccess.requestSiteAccess(call, {
+      await deps.deviceAccess.requestSiteAccess(call, {
         service: SERVICE,
         origin: challenge.origin,
         action: challenge.action,

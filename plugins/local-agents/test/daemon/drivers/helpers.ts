@@ -120,3 +120,6 @@ export function alive(pid: number): boolean {
 export async function until(cond: () => boolean): Promise<void> {
   while (!cond()) await new Promise((r) => setTimeout(r, 20));
 }
+
+/** Driver protocol tests supply one launch. Daemon tests exercise the real admission checks. */
+export const testLaunch = { claim() {}, record() {}, exited() {} };

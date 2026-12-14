@@ -20,7 +20,10 @@ class FakeSocket {
   onclose: ((e: { code: number }) => void) | null = null;
   onerror: (() => void) | null = null;
   closed = false;
-  constructor(public url: string) {
+  constructor(
+    public url: string,
+    public protocols: string[] = [],
+  ) {
     FakeSocket.all.push(this);
   }
   send(data: unknown): void {
@@ -89,7 +92,8 @@ function setup(
     /** The device's screen width (default a desktop's). */
     screen?: number;
     dpr?: number;
-    ticket?: () => Response;
+    viewerProof?: string;
+    ticket?: () => Response | Promise<Response>;
     answer?: () => Response | Promise<Response>;
     hosts?: () => Response;
     /** The loopback-ports route's answer, by method (default: `{}`). */
@@ -159,8 +163,8 @@ function setup(
   // timer) while this test runs, and its socket must not be taken for this panel's
   const sockets: FakeSocket[] = [];
   class Mine extends FakeSocket {
-    constructor(url: string) {
-      super(url);
+    constructor(url: string, protocols: string[]) {
+      super(url, protocols);
       sockets.push(this);
     }
   }
@@ -178,6 +182,7 @@ function setup(
         protocol: "capybara-embed/1",
         type: "init",
         token: "tok",
+        viewerProof: opts.viewerProof ?? "a".repeat(43),
         locale: opts.locale ?? "en",
         theme: "dark",
         tokens: {},
@@ -776,6 +781,113 @@ describe("panel", () => {
     expect(sock.sent.filter((m) => m.t === "key")).toEqual([
       { t: "key", frameSeq: 1, controlEpoch: 0, kind: "char", key: "粘贴 text", text: "粘贴 text" },
     ]);
+  });
+
+  it("waits for a proof and offers it separately from the ticket URL", async () => {
+    const s = setup({ viewerProof: "" });
+    expect(s.sockets).toHaveLength(0);
+    expect(s.fetchCalls.some((c) => c.url === "stream-ticket")).toBe(false);
+    const win = s.dom.window;
+    win.dispatchEvent(
+      new win.MessageEvent("message", {
+        source: win,
+        data: {
+          protocol: "capybara-embed/1",
+          type: "token",
+          token: "fresh",
+          viewerProof: "b".repeat(43),
+        },
+      }),
+    );
+    await vi.waitFor(() => expect(s.sockets).toHaveLength(1));
+    expect(s.sock().protocols).toEqual(["capybara.viewer.v2", "b".repeat(43)]);
+    expect(s.sock().url).toBe("wss://app.test/ws?t=1");
+  });
+
+  it("requests at most one replacement pair on a persistent binding refusal", async () => {
+    const s = setup({
+      ticket: () => Response.json({ error: { code: "not_owner" } }, { status: 403 }),
+    });
+    const request = { protocol: "capybara-embed/1", type: "token-expired" };
+    await vi.waitFor(() => expect(s.host).toContainEqual(request));
+    const win = s.dom.window;
+    win.dispatchEvent(
+      new win.MessageEvent("message", {
+        source: win,
+        data: {
+          protocol: "capybara-embed/1",
+          type: "token",
+          token: "new",
+          viewerProof: "c".repeat(43),
+        },
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(s.fetchCalls.filter((c) => c.url === "stream-ticket")).toHaveLength(2),
+    );
+    expect(s.host.filter((m) => (m as { type: string }).type === "token-expired")).toHaveLength(1);
+    expect(s.sockets).toHaveLength(0);
+  });
+
+  it("asks the host for a new pair after embed expiry before reconnecting", async () => {
+    let stale = true;
+    const s = setup({
+      ticket: () =>
+        stale ? new Response("{}", { status: 401 }) : Response.json({ url: "wss://app.test/new" }),
+    });
+    await vi.waitFor(() =>
+      expect(s.host).toContainEqual({ protocol: "capybara-embed/1", type: "token-expired" }),
+    );
+    expect(s.sockets).toHaveLength(0);
+    stale = false;
+    const win = s.dom.window;
+    win.dispatchEvent(
+      new win.MessageEvent("message", {
+        source: win,
+        data: {
+          protocol: "capybara-embed/1",
+          type: "token",
+          token: "new",
+          viewerProof: "c".repeat(43),
+        },
+      }),
+    );
+    await vi.waitFor(() => expect(s.sockets).toHaveLength(1));
+    expect(s.sock().protocols[1]).toBe("c".repeat(43));
+  });
+
+  it("discards a ticket overtaken by renewal and reconnects with the latest pair", async () => {
+    let finish: (res: Response) => void = () => {};
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    let n = 0;
+    const s = setup({
+      ticket: () => (++n === 1 ? pending : Response.json({ url: "wss://app.test/new" })),
+    });
+    const win = s.dom.window;
+    const renew = (c: string) =>
+      win.dispatchEvent(
+        new win.MessageEvent("message", {
+          source: win,
+          data: {
+            protocol: "capybara-embed/1",
+            type: "token",
+            token: c,
+            viewerProof: c.repeat(43),
+          },
+        }),
+      );
+    renew("b");
+    finish(Response.json({ url: "wss://app.test/stale" }));
+    await vi.waitFor(() => expect(s.sockets).toHaveLength(1));
+    expect(s.sock().url).toBe("wss://app.test/new");
+    expect(s.sock().protocols[1]).toBe("b".repeat(43));
+    renew("c");
+    expect(s.sockets).toHaveLength(1);
+    s.sock().drop(1012);
+    await vi.waitFor(() => expect(s.sockets).toHaveLength(2));
+    expect(s.sock().protocols[1]).toBe("c".repeat(43));
   });
 
   it("offers takeover only in the live view", async () => {

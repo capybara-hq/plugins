@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -9,23 +10,20 @@ import {
   statSync,
 } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
 import { dirname } from "node:path";
 import {
-  type DeviceProvider,
+  CLOCK_SKEW_MS,
+  deviceExecTag,
+  isDeviceReplacementRequired,
+  isDeviceRequestNotSent,
   isFileSystemGoneError,
   isSandboxGoneError,
   isSandboxScopeDeniedError,
   type Logger,
   OPEN_PUBLIC_DENIED_CIDRS,
-  type SandboxActor,
-  type SandboxLimits,
-  type SandboxNetworkScope,
-  type SandboxOperationScope,
 } from "@capybara-hq/plugin-sdk";
 import { type FakeE2BCall, type FakeE2BServer, startFakeE2B } from "@capybara-hq/testing";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { envdStart } from "../src/e2b-api.js";
 import {
   createE2BSandbox,
@@ -36,6 +34,16 @@ import {
   publishedImage,
   templateAlias,
 } from "../src/index.js";
+import {
+  ACTOR,
+  instanceRules,
+  limits,
+  newExecTag,
+  type ShortProvider,
+  shortShapes,
+} from "./call-shapes.js";
+import { historyDatabase } from "./database.js";
+import { networkUpdateAt, networkUpdates, proxyOf } from "./fake-e2b-proxy.js";
 import { fakeSystemPath } from "./system-path.js";
 
 /** The fence token every lifecycle call carries here (device update fencing). */
@@ -45,7 +53,14 @@ const FENCE = { token: 1 };
 const systemPath = fakeSystemPath();
 
 /**
- * device-provider@1 on E2B, against the fake E2B (startFakeE2B of @capybara-hq/testing: control plane API +
+ * The records directory of the commands (the real one is under /var/lib, not writable here). A path
+ * under /tmp: the fake E2B maps absolute paths it is given as arguments into the sandbox's root,
+ * while the supervisor script, which carries its directory inside its text, uses it as it is.
+ */
+const backgroundDir = `/tmp/.capybara-bg-test-${randomUUID()}`;
+
+/**
+ * device-provider@2 on E2B, against the fake E2B (startFakeE2B of @capybara-hq/testing: control plane API +
  * envd, commands run on this machine): one E2B sandbox per device, kept by pausing it without
  * memory; template auto-build; gone / plain errors; exec output / timeout / abort kills; file reads
  * and writes, /skills written as root; the network policy mapping (open-public = internet access
@@ -67,21 +82,19 @@ const OPEN_DENIED = [
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 const sig = () => AbortSignal.timeout(20_000);
+const barrier = () => {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+};
 const sbxName = () => `cap-device-${randomUUID()}`;
-const limits = (
-  network: SandboxLimits["network"] = { kind: "allowlist", hosts: [] },
-): SandboxLimits => ({
-  cpu: 1,
-  memoryMb: 2048,
-  diskMb: 5120,
-  network,
-});
 /** The image the template is built from in these tests, and its alias. */
 const IMAGE = publishedImage("0.0.0-test.1");
 const ALIAS = templateAlias(IMAGE);
-const ACTOR: SandboxActor = { accountId: "acc-1", conversationId: "conv-1" };
 /** The holder tag and actor every exec carries. */
-const who = () => ({ tag: randomUUID(), actor: ACTOR });
+const who = () => ({ tag: newExecTag(), actor: ACTOR });
 /** Whether a host process still exists. */
 const alive = (pid: number) => {
   try {
@@ -93,62 +106,9 @@ const alive = (pid: number) => {
 };
 
 /** A file system plus an instance attached to it (what the kernel does before first use). */
-const provision = async (
-  s: DeviceProvider,
-  l: SandboxLimits = limits(),
-  name: string = sbxName(),
-) => {
+const provision = async (s: ShortProvider, l = limits(), name: string = sbxName()) => {
   const fileSystem = await s.createFileSystem({ name, limits: l, signal: sig() });
   return s.create({ fence: FENCE, name, limits: l, fileSystem, signal: sig() });
-};
-
-/**
- * A proxy in front of a fake E2B: `override` may answer a request itself (to play an E2B answer
- * the fake cannot give); everything else is forwarded.
- */
-const proxyOf = async (
-  target: FakeE2BServer,
-  override: (
-    method: string,
-    path: string,
-    body: Buffer,
-  ) => { status: number; body: unknown } | undefined,
-) => {
-  const server = createServer((req, res) => {
-    void (async () => {
-      const chunks: Buffer[] = [];
-      for await (const c of req) chunks.push(c as Buffer);
-      const path = new URL(req.url ?? "/", "http://x").pathname;
-      const own = override(req.method ?? "GET", path, Buffer.concat(chunks));
-      if (own) {
-        res
-          .writeHead(own.status, { "content-type": "application/json" })
-          .end(JSON.stringify(own.body));
-        return;
-      }
-      const headers: Record<string, string> = {};
-      for (const [k, v] of Object.entries(req.headers)) {
-        if (typeof v === "string" && k !== "host" && k !== "content-length") headers[k] = v;
-      }
-      const body = Buffer.concat(chunks);
-      const r = await fetch(target.url + (req.url ?? "/"), {
-        method: req.method ?? "GET",
-        headers,
-        ...(body.byteLength > 0 && { body }),
-      });
-      const out = Buffer.from(await r.arrayBuffer());
-      const resHeaders: Record<string, string> = {};
-      r.headers.forEach((v, k) => {
-        if (k !== "content-length" && k !== "transfer-encoding") resHeaders[k] = v;
-      });
-      res.writeHead(r.status, resHeaders).end(out);
-    })().catch(() => res.destroy());
-  });
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-  return {
-    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
-    close: () => new Promise<void>((r) => server.close(() => r())),
-  };
 };
 
 /** Start 请求里的 process 字段。 */
@@ -166,13 +126,20 @@ const waitFor = async (cond: () => boolean, ms = 5000) => {
 };
 
 describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
+  const db = historyDatabase();
   let fake: FakeE2BServer;
+  let netProxy: Awaited<ReturnType<typeof proxyOf>>;
   let warns: string[];
   const warnFields: (Record<string, unknown> | undefined)[] = [];
-  let sbx: DeviceProvider;
+  let sbx: ShortProvider;
   let cfg: E2BSandboxConfig;
 
-  const make = (over: Partial<E2BSandboxConfig> = {}, server: FakeE2BServer = fake) => {
+  const make = (
+    over: Partial<E2BSandboxConfig> = {},
+    server: FakeE2BServer = fake,
+    database: () => ReturnType<typeof db> = db,
+    path = systemPath,
+  ) => {
     const log: Logger = {
       info: () => undefined,
       warn: (m, f) => {
@@ -181,15 +148,18 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       },
       error: () => undefined,
     };
-    return createE2BSandbox(
-      { ...cfg, apiUrl: server.url, ...over },
-      { fetch, log },
-      { envdUrl: server.url, systemPath },
+    return shortShapes(
+      createE2BSandbox(
+        { ...cfg, apiUrl: server === fake ? netProxy.url : server.url, ...over },
+        { db: database, fetch, log },
+        { envdUrl: server.url, systemPath: path, backgroundDir },
+      ),
     );
   };
 
   beforeAll(async () => {
     fake = await startFakeE2B();
+    netProxy = await proxyOf(fake, () => undefined);
     cfg = {
       apiKey: fake.apiKey,
       apiUrl: fake.url,
@@ -201,6 +171,8 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
     };
   });
   afterAll(async () => {
+    rmSync(backgroundDir, { recursive: true, force: true });
+    await netProxy?.close();
     await fake?.close();
   });
   afterEach(() => {
@@ -354,6 +326,675 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       expect((await sbx.stat(h, "/workspace/f", sig()))?.size).toBe(1);
     });
 
+    it("uses the trusted org and device binding for cancellation across replicas", async () => {
+      const org = randomUUID();
+      const name = sbxName();
+      const first = make({}, fake, db.org(org));
+      const h = await provision(first, limits(), name);
+      const other = make({}, fake, db.org(randomUUID()));
+      const tag = newExecTag();
+      await expect(other.kill(h, { tags: [tag] }, sig())).rejects.toThrow();
+      const replacement = make({}, fake, db.org(org));
+      await expect(
+        replacement.create({
+          fence: FENCE,
+          name: sbxName(),
+          limits: limits(),
+          fileSystem: h,
+          signal: sig(),
+        }),
+      ).rejects.toThrow();
+      const command = {
+        tag,
+        command: "echo authorized",
+        actor: ACTOR,
+        rules: instanceRules(),
+        timeoutMs: 5000,
+        maxOutputBytes: 200,
+      };
+      expect((await replacement.real.exec(h, command, sig())).stdout).toBe("authorized\n");
+      expect(await first.kill(h, { tags: [tag] }, sig())).toMatchObject({ stopped: [tag] });
+      await expect(other.kill(h, { tags: [tag] }, sig())).rejects.toThrow();
+      await expect(other.real.exec(h, { ...command, tag: newExecTag() }, sig())).rejects.toThrow();
+      await expect(replacement.real.exec(h, command, sig())).rejects.toThrow(/stopped/);
+    });
+
+    it("distinguishes a tagged foreground kill from an ordinary exit 137", async () => {
+      const h = await provision(sbx);
+      const req = {
+        actor: ACTOR,
+        rules: instanceRules(),
+        tag: newExecTag(),
+        command: "printf out; printf err >&2; touch /tmp/fg-ready; exec sleep 60",
+        timeoutMs: 61000,
+        maxOutputBytes: 100,
+      };
+      const running = sbx.real.exec(h, req, sig());
+      await waitFor(() => existsSync(fake.hostPath(h.id, "/tmp/fg-ready")));
+      expect((await sbx.kill(h, { tags: [req.tag] }, sig())).stopped).toEqual([req.tag]);
+      expect(await running).toMatchObject({
+        exitCode: null,
+        timedOut: false,
+        stdout: "out",
+        stderr: "err",
+      });
+      await expect(sbx.real.exec(h, req, sig())).rejects.toThrow(/stopped/);
+      expect(
+        await sbx.real.exec(h, { ...req, tag: newExecTag(), command: "exit 137" }, sig()),
+      ).toMatchObject({ exitCode: 137, timedOut: false });
+    });
+
+    it("a paused cancellation survives replica loss and drains before the next work call", async () => {
+      const h = await provision(sbx);
+      const live = newExecTag();
+      const unseen = newExecTag();
+      const req = {
+        command: "sleep 60",
+        tag: live,
+        actor: ACTOR,
+        rules: instanceRules(),
+        timeoutMs: 61000,
+        maxOutputBytes: 100,
+      };
+      await sbx.startBackground(h, req, sig());
+      await sbx.suspend(h, sig());
+      const tags = [live, unseen];
+      expect(await sbx.kill(h, { tags }, sig())).toEqual({ killed: [], stopped: [unseen] });
+      const next = make();
+      expect(await next.kill(h, { tags }, sig())).toEqual({ killed: [], stopped: [unseen] });
+      expect(fake.sandboxes.get(h.id)?.state).toBe("paused");
+      const from = fake.calls.length;
+      await expect(next.startBackground(h, { ...req, tag: unseen }, sig())).rejects.toThrow(
+        /stopped/,
+      );
+      await expect(next.real.exec(h, req, sig())).rejects.toThrow(/stopped/);
+      expect(fake.calls).toHaveLength(from);
+      const run = await next.exec(h, {
+        command: "echo after",
+        timeoutMs: 5000,
+        maxOutputBytes: 100,
+        signal: sig(),
+      });
+      expect(run.stdout).toBe("after\n");
+      const calls = fake.calls.slice(from).map(argsOf);
+      const stopped = calls.findIndex((args) => args.includes("capybara-kill "));
+      expect(stopped).toBeGreaterThanOrEqual(0);
+      expect(calls.findIndex((args) => args.includes("capybara-launch "))).toBeGreaterThan(stopped);
+      expect(await next.kill(h, { tags }, sig())).toEqual({ killed: [], stopped: tags });
+      for (const tag of tags) {
+        const late = { ...req, tag, command: "echo late" };
+        await expect(next.real.exec(h, late, sig())).rejects.toThrow(/stopped/);
+        await expect(next.startBackground(h, late, sig())).rejects.toThrow(/stopped/);
+      }
+      const sibling = await provision(next);
+      expect(
+        (await next.real.exec(sibling, { ...req, tag: unseen, command: "echo other" }, sig()))
+          .stdout,
+      ).toBe("other\n");
+    });
+
+    it("reports a destroyed file system as gone on starts and acknowledges stop after confirmed deletion", async () => {
+      const h = await provision(sbx);
+      const tag = newExecTag();
+      const req = {
+        actor: ACTOR,
+        rules: instanceRules(),
+        command: "true",
+        tag,
+        timeoutMs: 5000,
+        maxOutputBytes: 100,
+      };
+      await sbx.destroyFileSystem(h, sig());
+      expect(await sbx.kill(h, { tags: [tag] }, sig())).toEqual({ killed: [], stopped: [tag] });
+      for (const call of [
+        () => sbx.real.exec(h, req, sig()),
+        () => sbx.startBackground(h, req, sig()),
+      ]) {
+        await expect(call()).rejects.toSatisfy(isSandboxGoneError);
+      }
+    });
+
+    it("confirms a pending cancellation once E2B reports deletion of the bound VM", async () => {
+      const h = await provision(sbx);
+      const tag = newExecTag();
+      await sbx.real.exec(
+        h,
+        {
+          actor: ACTOR,
+          rules: instanceRules(),
+          command: "true",
+          tag,
+          timeoutMs: 5000,
+          maxOutputBytes: 100,
+        },
+        sig(),
+      );
+      await fake.expire(h.id);
+      expect(await sbx.kill(h, { tags: [tag] }, sig())).toEqual({ killed: [], stopped: [tag] });
+      expect(await make().kill(h, { tags: [tag] }, sig())).toEqual({ killed: [], stopped: [tag] });
+    });
+
+    const request = (tag = newExecTag()) => ({
+      command: "printf ready; exit 7",
+      tag,
+      actor: ACTOR,
+      rules: instanceRules(),
+      timeoutMs: 5000,
+      maxOutputBytes: 1024,
+    });
+
+    it("preserves ordinary exits when the post-exit sweep crosses the deadline", async () => {
+      const path = fakeSystemPath();
+      const dir = path.slice(0, path.indexOf(":"));
+      // Hold the session sweep after the wrapper has collected the command result.
+      await writeFile(
+        `${dir}/pgrep`,
+        '#!/bin/sh\necho arrived >> "$(dirname "$0")/sweeps"\nexec sleep 30\n',
+        {
+          mode: 0o755,
+        },
+      );
+      const provider = make({}, fake, db, path);
+      const h = await provision(provider);
+      for (const exitCode of [124, 137]) {
+        const req = request();
+        await provider.startBackground(
+          h,
+          {
+            ...req,
+            command: `printf done; exit ${exitCode}`,
+            timeoutMs: 1000,
+          },
+          sig(),
+        );
+        const next = make();
+        await expect
+          .poll(
+            async () => {
+              const s = await next.backgroundStatus(h, { tag: req.tag }, sig());
+              return s.state === "exited" && (s.exitCode !== null || s.timedOut === true);
+            },
+            { timeout: 10000 },
+          )
+          .toBe(true);
+        expect(readFileSync(`${dir}/sweeps`, "utf8")).toBe(
+          "arrived\n".repeat(exitCode === 124 ? 1 : 2),
+        );
+        expect(await next.backgroundStatus(h, { tag: req.tag }, sig())).toEqual({
+          state: "exited",
+          exitCode,
+        });
+        expect(
+          (await next.backgroundTail(h, { tag: req.tag, fromByte: 0, maxBytes: 1024 }, sig()))
+            .stdout,
+        ).toBe("done");
+      }
+    });
+
+    it("distinguishes background timeout from ordinary exit 124 or 137 after reconnect", async () => {
+      const h = await provision(sbx);
+      const next = make();
+      for (const exitCode of [124, 137, null]) {
+        const req = request();
+        await sbx.startBackground(
+          h,
+          {
+            ...req,
+            command: exitCode === null ? "exec sleep 30" : `exit ${exitCode}`,
+            timeoutMs: exitCode === null ? 250 : 5000,
+          },
+          sig(),
+        );
+        await expect
+          .poll(() => next.backgroundStatus(h, { tag: req.tag }, sig()), { timeout: 10000 })
+          .toEqual({ state: "exited", exitCode, ...(exitCode === null && { timedOut: true }) });
+        if (exitCode === null) {
+          // Lose the launch reply in the DB while the VM retains the timeout receipt.
+          await db()
+            .updateTable("commands")
+            .set({ launched_at: null, finished: false })
+            .where("tag", "=", req.tag)
+            .execute();
+          expect(await make().backgroundStatus(h, { tag: req.tag }, sig())).toEqual({
+            state: "exited",
+            exitCode: null,
+            timedOut: true,
+          });
+        }
+      }
+    });
+
+    it("retries admission after a failed connect without announcing a launch that never happened", async () => {
+      const h = await provision(sbx);
+      const req = request();
+      const from = fake.calls.length;
+      fake.failNext({ path: /\/connect$/ }, 503, "busy");
+      await expect(sbx.startBackground(h, req, sig())).rejects.toThrow(/503/);
+      const next = make();
+      expect(await next.backgroundStatus(h, { tag: req.tag }, sig())).toEqual({ state: "running" });
+      const first = await next.startBackground(h, req, sig());
+      await expect
+        .poll(() => next.backgroundStatus(h, { tag: req.tag }, sig()), { timeout: 10000 })
+        .toEqual({ state: "exited", exitCode: 7 });
+      expect(await sbx.startBackground(h, req, sig())).toEqual(first);
+      expect(
+        fake.calls.slice(from).filter((c) => procOf(c)?.args?.includes("launch")),
+      ).toHaveLength(1);
+      // Simulate the replica dying after envd's response but before recording it.
+      await db()
+        .updateTable("commands")
+        .set({ launched_at: null, finished: false })
+        .where("tag", "=", req.tag)
+        .execute();
+      expect(await make().startBackground(h, req, sig())).toEqual(first);
+      expect(
+        (await sbx.backgroundTail(h, { tag: req.tag, fromByte: 0, maxBytes: 100 }, sig())).stdout,
+      ).toBe("ready");
+    });
+
+    it("does not settle status while a launch is held between admission and the supervisor", async () => {
+      const gate = barrier();
+      const reached = barrier();
+      let block = false;
+      const proxy = await proxyOf(fake, async (method, path) => {
+        if (block && method === "POST" && path.endsWith("/connect")) {
+          block = false;
+          reached.resolve();
+          await gate.promise;
+        }
+        return undefined;
+      });
+      try {
+        const a = make({ apiUrl: proxy.url });
+        const b = make({ apiUrl: proxy.url });
+        const h = await provision(a);
+        const req = request();
+        block = true;
+        const started = a.startBackground(h, req, sig());
+        try {
+          await reached.promise;
+          expect(await b.backgroundStatus(h, { tag: req.tag }, sig())).toEqual({
+            state: "running",
+          });
+        } finally {
+          gate.resolve();
+        }
+        await started;
+        await expect
+          .poll(() => b.backgroundStatus(h, { tag: req.tag }, sig()), { timeout: 10000 })
+          .toEqual({ state: "exited", exitCode: 7 });
+      } finally {
+        gate.resolve();
+        await proxy.close();
+      }
+    });
+
+    it("retains managed artifact bytes on the VM across suspend and rejects expired launches", async () => {
+      const h = await provision(sbx);
+      const path = "/workspace/artifacts/output.log";
+      const background = {
+        taskId: "bt_ab234c",
+        outputPath: path,
+        retainUntilMs: Date.now() + 60000,
+      };
+      const req = { ...request(), background, maxOutputBytes: 3 };
+      await expect(
+        sbx.startBackground(
+          h,
+          { ...req, background: { ...background, retainUntilMs: Date.now() - 1 } },
+          sig(),
+        ),
+      ).rejects.toThrow(/expired/);
+      await sbx.startBackground(h, req, sig());
+      await expect
+        .poll(() => sbx.backgroundStatus(h, { tag: req.tag }, sig()), { timeout: 10000 })
+        .toEqual({ state: "exited", exitCode: 7 });
+      await sbx.suspend(h, sig());
+      const next = make();
+      const output = await next.readFile(h, path, { signal: sig(), maxBytes: 100 });
+      expect(dec.decode(output?.data)).toBe("ready");
+      expect(
+        await next.backgroundTail(h, { tag: req.tag, fromByte: 0, maxBytes: 100 }, sig()),
+      ).toMatchObject({ stdout: "rea", truncated: true });
+    });
+
+    it("rejects a write through a linked directory when only its lexical root is writable", async () => {
+      const h = await provision(sbx);
+      await sbx.real.exec(
+        h,
+        { ...request(), command: "mkdir allowed other && ln -s ../other allowed/link" },
+        sig(),
+      );
+      await expect(
+        sbx.real.writeFile(
+          h,
+          {
+            path: "/workspace/allowed/link/out",
+            bytes: enc.encode("no"),
+            rules: instanceRules({ writeRoots: ["/workspace/allowed"] }),
+          },
+          sig(),
+        ),
+      ).rejects.toSatisfy(isSandboxScopeDeniedError);
+      expect(await sbx.stat(h, "/workspace/other/out", sig())).toBeNull();
+    });
+
+    it.each([true, false])(
+      "rejects protocol-8 IDs before cancellation or cold retirement (bound %s)",
+      async (bound) => {
+        const h = await provision(sbx);
+        if (!bound) await db().deleteFrom("instances").where("sandbox_id", "=", h.id).execute();
+        const calls = fake.calls.length;
+        const valid = newExecTag();
+        const legacy = createHash("sha256").update(randomUUID()).digest("hex");
+        await expect(sbx.kill(h, { tags: [valid, legacy] }, sig())).rejects.toThrow(
+          /invalid.*tag/i,
+        );
+        expect(fake.calls).toHaveLength(calls);
+        expect(fake.sandboxes.get(h.id)?.state).toBe("running");
+        for (const table of ["commands", "stop_receipts"] as const) {
+          expect(
+            await db()
+              .selectFrom(table)
+              .select("tag")
+              .where("tag", "in", [valid, legacy])
+              .execute(),
+          ).toEqual([]);
+        }
+        if (!bound)
+          expect(
+            await db().selectFrom("instances").selectAll().where("sandbox_id", "=", h.id).execute(),
+          ).toEqual([]);
+      },
+    );
+
+    it("retires an unbound VM without deleting files and fences delayed tags across the cold rebuild", async () => {
+      const name = sbxName();
+      const h = await provision(sbx, limits(), name);
+      await sbx.writeFile(h, "/workspace/legacy", enc.encode("kept"), sig());
+      const old = newExecTag();
+      const skew = deviceExecTag(Date.now() + CLOCK_SKEW_MS, randomUUID());
+      await db().deleteFrom("instances").where("sandbox_id", "=", h.id).execute();
+      const before = fake.calls.length;
+      await expect(sbx.destroyFileSystem(h, sig())).rejects.toThrow(/binding/);
+      expect(await sbx.resume(h, sig())).toBe("gone");
+      expect(fake.sandboxes.get(h.id)).toMatchObject({ state: "paused", pausedWithMemory: false });
+      const next = make();
+      expect(await next.kill(h, { tags: [old, skew] }, sig())).toEqual({
+        killed: [],
+        stopped: [old, skew],
+      });
+      const create = () =>
+        next.create({ name, fence: FENCE, limits: limits(), fileSystem: h, signal: sig() });
+      await expect(create()).rejects.toSatisfy(isDeviceRequestNotSent);
+      const b = await db()
+        .selectFrom("instances")
+        .selectAll()
+        .where("sandbox_id", "=", h.id)
+        .executeTakeFirstOrThrow();
+      const boundary = Number(b.cold_through_ms);
+      const now = vi.spyOn(Date, "now").mockReturnValue(boundary + 1);
+      try {
+        const rebuilt = await create();
+        for (const tag of [old, skew, deviceExecTag(boundary, randomUUID())]) {
+          await expect(sbx.real.exec(h, request(tag), sig())).rejects.toThrow(/too old|stopped/);
+          await expect(next.startBackground(rebuilt, request(tag), sig())).rejects.toThrow(
+            /too old|stopped/,
+          );
+          expect((await make().kill(h, { tags: [tag] }, sig())).stopped).toEqual([tag]);
+        }
+        expect(
+          dec.decode(
+            (await next.readFile(rebuilt, "/workspace/legacy", { maxBytes: 100, signal: sig() }))
+              ?.data,
+          ),
+        ).toBe("kept");
+        expect((await next.real.exec(rebuilt, request(), sig())).stdout).toBe("ready");
+      } finally {
+        now.mockRestore();
+      }
+      expect(fake.calls.slice(before).some((c) => c.method === "DELETE")).toBe(false);
+    });
+
+    it("leaves an unverified cold pause unavailable, with no deletion or stop proof", async () => {
+      const h = await provision(sbx);
+      await db().deleteFrom("instances").where("sandbox_id", "=", h.id).execute();
+      fake.failNext({ path: /\/pause$/ }, 500, "unavailable");
+      await expect(sbx.kill(h, { tags: [newExecTag()] }, sig())).rejects.toThrow(/cold-stopped/);
+      expect(fake.sandboxes.get(h.id)?.state).toBe("running");
+      await expect(make().resume(h, sig())).rejects.toSatisfy(isDeviceRequestNotSent);
+      expect(fake.sandboxes.get(h.id)?.state).toBe("running");
+    });
+
+    it("a hidden binding cannot authorize a pause, recreation or deletion", async () => {
+      const a = make({}, fake, db.org(randomUUID()));
+      const b = make({}, fake, db.org(randomUUID()));
+      const name = sbxName();
+      const h = await provision(a, limits(), name);
+      const from = fake.calls.length;
+      await expect(b.resume(h, sig())).rejects.toThrow();
+      await expect(
+        b.create({ name, fileSystem: h, limits: limits(), fence: FENCE, signal: sig() }),
+      ).rejects.toThrow();
+      await expect(b.destroyFileSystem(h, sig())).rejects.toThrow();
+      await expect(b.kill(h, { tags: [newExecTag()] }, sig())).rejects.toThrow();
+      expect(fake.calls.slice(from).filter((c) => c.method !== "GET")).toEqual([]);
+      expect(fake.sandboxes.get(h.id)?.state).toBe("running");
+      // The enforced schema also refuses an empty org at initial reservation.
+      await expect(
+        db
+          .org("")()
+          .insertInto("instances")
+          .values({ endpoint: "test", sandbox_id: randomUUID(), device_name: name })
+          .execute(),
+      ).rejects.toThrow(/row-level security/);
+    });
+
+    it("a second replica cannot rebuild while a previous cold pause is still in flight", async () => {
+      const gate = barrier();
+      const reached = barrier();
+      let block = false;
+      const proxy = await proxyOf(fake, async (method, path) => {
+        if (block && method === "POST" && path.endsWith("/pause")) {
+          block = false;
+          reached.resolve();
+          await gate.promise;
+        }
+        return undefined;
+      });
+      try {
+        const first = make({ apiUrl: proxy.url });
+        const second = make({ apiUrl: proxy.url });
+        const name = sbxName();
+        const h = await provision(first, limits(), name);
+        await db().deleteFrom("instances").where("sandbox_id", "=", h.id).execute();
+        block = true;
+        const retired = first.resume(h, sig());
+        try {
+          await reached.promise;
+          await expect(
+            second.create({ name, fence: FENCE, limits: limits(), fileSystem: h, signal: sig() }),
+          ).rejects.toSatisfy(isDeviceRequestNotSent);
+          expect(fake.sandboxes.get(h.id)?.state).toBe("running");
+        } finally {
+          gate.resolve();
+        }
+        expect(await retired).toBe("gone");
+        expect(fake.sandboxes.get(h.id)?.state).toBe("paused");
+      } finally {
+        gate.resolve();
+        await proxy.close();
+      }
+    });
+
+    it.skipIf(!existsSync("/proc/self/environ"))(
+      "sweeps a detached worker by the original tag and repeats the stop on a fresh provider",
+      async () => {
+        const h = await provision(sbx);
+        const tag = newExecTag();
+        const pidPath = fake.hostPath(h.id, "/tmp/detached.pid");
+        const command = `perl -MPOSIX -e 'POSIX::setsid(); open(STDOUT, ">", "/dev/null"); open(STDERR, ">", "/dev/null"); open(my $f, ">", $ARGV[0]); print $f $$; close $f; exec "sleep", "20"' /tmp/detached.pid & sleep 20`;
+        await sbx.startBackground(h, { ...request(tag), command, timeoutMs: 25000 }, sig());
+        await waitFor(() => existsSync(pidPath) && Number(readFileSync(pidPath, "utf8")) > 0);
+        const pid = Number(readFileSync(pidPath, "utf8"));
+        try {
+          expect(alive(pid)).toBe(true);
+          expect((await sbx.kill(h, { tags: [tag] }, sig())).stopped).toEqual([tag]);
+          await waitFor(
+            () => !alive(pid) || /^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, "utf8")),
+          );
+          expect(await make().kill(h, { tags: [tag] }, sig())).toEqual({
+            killed: [],
+            stopped: [tag],
+          });
+        } finally {
+          if (alive(pid)) process.kill(pid, "SIGKILL");
+        }
+      },
+    );
+
+    it("requires authorized cold replacement before acknowledging destruction of a legacy snapshot", async () => {
+      const name = sbxName();
+      const h = await provision(sbx, limits(), name);
+      const tag = newExecTag();
+      await sbx.writeFile(h, "/workspace/kept", enc.encode("kept"), sig());
+      const vm = fake.sandboxes.get(h.id);
+      if (!vm) throw new Error("Missing fixture");
+      vm.state = "paused";
+      vm.pausedWithMemory = true;
+      await db().deleteFrom("instances").where("sandbox_id", "=", h.id).execute();
+      const recordDestruction = vi.fn();
+      const destroy = () => make().destroy(h, sig(), FENCE).then(recordDestruction);
+      expect(await sbx.resume(h, sig())).toBe("gone");
+      await expect(destroy()).rejects.toSatisfy(isDeviceReplacementRequired);
+      expect(recordDestruction).not.toHaveBeenCalled();
+      expect(await sbx.kill(h, { tags: [tag] }, sig())).toEqual({ killed: [], stopped: [] });
+      expect(vm.state).toBe("paused");
+      expect(fake.reboots.has(h.id)).toBe(false);
+
+      const create = () =>
+        make().create({ name, fence: FENCE, limits: limits(), fileSystem: h, signal: sig() });
+      await expect(create()).rejects.toSatisfy(isDeviceRequestNotSent);
+      expect(fake.reboots.get(h.id)).toBe(1);
+      expect((await make().kill(h, { tags: [tag] }, sig())).stopped).toEqual([tag]);
+      const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + CLOCK_SKEW_MS + 1);
+      try {
+        expect(await create()).toEqual(h);
+        expect(
+          dec.decode(
+            (await make().readFile(h, "/workspace/kept", { signal: sig(), maxBytes: 100 }))?.data,
+          ),
+        ).toBe("kept");
+        await destroy();
+        expect(recordDestruction).toHaveBeenCalledOnce();
+        expect((await make().kill(h, { tags: [tag] }, sig())).stopped).toEqual([tag]);
+      } finally {
+        now.mockRestore();
+      }
+    });
+
+    it("repeats an old unseen stop after pruning and restart without waking a suspended VM", async () => {
+      const org = db.org(randomUUID());
+      const before = make({}, fake, org);
+      const h = await provision(before);
+      const stamp = Date.now() - 10 * 86400000;
+      const tag = deviceExecTag(stamp, randomUUID());
+      const other = deviceExecTag(stamp - 1, randomUUID());
+      expect((await before.kill(h, { tags: [tag] }, sig())).stopped).toEqual([tag]);
+      await before.real.exec(h, request(), sig());
+      expect(
+        await org().selectFrom("commands").select("tag").where("tag", "=", tag).execute(),
+      ).toEqual([]);
+      const receipts = (scope: typeof org) =>
+        scope().selectFrom("stop_receipts").select("tag").where("tag", "=", tag).execute();
+      expect(await receipts(org)).toEqual([{ tag }]);
+      expect(await receipts(db.org(randomUUID()))).toEqual([]);
+      await before.suspend(h, sig());
+      const calls = fake.calls.length;
+      const after = make({}, fake, org);
+      expect(await after.kill(h, { tags: [tag] }, sig())).toEqual({ killed: [], stopped: [tag] });
+      expect(fake.calls).toHaveLength(calls);
+      // A generic watermark does not prove a stop for another tag issued before it.
+      expect((await after.kill(h, { tags: [other, tag] }, sig())).stopped).toEqual([tag]);
+      expect(fake.sandboxes.get(h.id)?.state).toBe("paused");
+      await after.destroyFileSystem(h, sig());
+      expect(await receipts(org)).toEqual([]);
+    });
+
+    it("a confirmed cancellation dominates a stranded launch marker", async () => {
+      const h = await provision(sbx);
+      const req = request();
+      fake.failNext({ path: /\/connect$/ }, 503, "busy");
+      await expect(sbx.startBackground(h, req, sig())).rejects.toThrow(/503/);
+      const records = fake.hostPath(h.id, backgroundDir);
+      await mkdir(records, { recursive: true });
+      await writeFile(`${records}/${req.tag}.start`, "1");
+      expect(await make().backgroundStatus(h, { tag: req.tag }, sig())).toEqual({
+        state: "running",
+      });
+      expect((await sbx.kill(h, { tags: [req.tag] }, sig())).stopped).toEqual([req.tag]);
+      expect(await make().backgroundStatus(h, { tag: req.tag }, sig())).toEqual({
+        state: "exited",
+        exitCode: null,
+      });
+    });
+
+    it("prunes old terminal records behind a durable watermark and keeps pending admissions", async () => {
+      const h = await provision(sbx);
+      const stamp = Date.now() - 10 * 86400000;
+      const tag = deviceExecTag(stamp, randomUUID());
+      const live = deviceExecTag(stamp - 1, randomUUID());
+      fake.failNext({ path: /\/connect$/ }, 503, "busy");
+      await expect(sbx.startBackground(h, request(live), sig())).rejects.toThrow(/503/);
+      await sbx.real.exec(h, request(tag), sig());
+      await sbx.real.exec(h, request(), sig());
+      const b = make();
+      expect(await b.backgroundStatus(h, { tag }, sig())).toEqual({ state: "too_old" });
+      expect(await b.backgroundStatus(h, { tag: live }, sig())).toEqual({ state: "running" });
+      await expect(b.startBackground(h, request(tag), sig())).rejects.toThrow(/too old/);
+      expect((await b.kill(h, { tags: [tag] }, sig())).stopped).toEqual([tag]);
+    });
+
+    it("reboots a running VM once for a verified survivor without recursive drainage", async () => {
+      const h = await provision(sbx);
+      const tag = newExecTag();
+      await sbx.real.exec(h, request(tag), sig());
+      const path = fakeSystemPath();
+      // The first and last process scans report a match without passing a real host PID.
+      await writeFile(`${path.split(":")[0]}/pgrep`, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const recovering = make({}, fake, db, path);
+      expect((await recovering.kill(h, { tags: [tag] }, sig())).stopped).toEqual([tag]);
+      expect(fake.reboots.get(h.id)).toBe(1);
+      expect(await make().kill(h, { tags: [tag] }, sig())).toEqual({ killed: [], stopped: [tag] });
+      expect((await sbx.real.exec(h, request(), sig())).stdout).toBe("ready");
+    });
+
+    it("concurrent background admission is unique across providers and cannot follow an acknowledged stop", async () => {
+      const h = await provision(sbx);
+      const tag = newExecTag();
+      const req = {
+        command: "echo once",
+        tag,
+        actor: ACTOR,
+        rules: instanceRules(),
+        timeoutMs: 5000,
+        maxOutputBytes: 100,
+      };
+      const start = fake.calls.length;
+      const [a, b] = await Promise.all([
+        sbx.startBackground(h, req, sig()),
+        make().startBackground(h, req, sig()),
+      ]);
+      expect(a).toEqual(b);
+      expect(
+        fake.calls.slice(start).filter((c) => procOf(c)?.args?.includes("launch")),
+      ).toHaveLength(1);
+      const first = await sbx.kill(h, { tags: [tag] }, sig());
+      expect(first.stopped).toEqual([tag]);
+      expect(await make().kill(h, { tags: [tag] }, sig())).toEqual({ killed: [], stopped: [tag] });
+      await expect(make().startBackground(h, req, sig())).rejects.toThrow(/stopped/);
+    });
+
     it("suspend / resume; a missing instance is gone, suspend and destroy are no-ops", async () => {
       const h = await provision(sbx);
       await sbx.suspend(h, sig());
@@ -369,8 +1010,9 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
 
     it("destroyFileSystemByName kills every sandbox of the name across pages, legacy names too", async () => {
       const p = await startFakeE2B({ apiKey: fake.apiKey, pageSize: 1 });
+      const viaP = await proxyOf(p, () => undefined);
       try {
-        const s2 = make({}, p);
+        const s2 = make({ apiUrl: viaP.url }, p);
         const name = sbxName();
         const other = await s2.createFileSystem({
           name: sbxName(),
@@ -394,6 +1036,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
         expect(p.sandboxes.has(legacy.id)).toBe(false);
         expect(p.sandboxes.has(other.id)).toBe(true);
       } finally {
+        await viaP.close();
         await p.close();
       }
     });
@@ -452,13 +1095,14 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       const p = await startFakeE2B({ apiKey: fake.apiKey, domain: "evil.com/x?" });
       try {
         const s2 = make({}, p);
+        const name = sbxName();
         const fileSystem = await s2.createFileSystem({
-          name: sbxName(),
+          name,
           limits: limits(),
           signal: sig(),
         });
         await expect(
-          s2.create({ fence: FENCE, name: sbxName(), limits: limits(), fileSystem, signal: sig() }),
+          s2.create({ fence: FENCE, name, limits: limits(), fileSystem, signal: sig() }),
         ).rejects.toThrow(/invalid sandbox domain/);
       } finally {
         await p.close();
@@ -534,15 +1178,509 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
         }),
       ).rejects.toThrow(/invalid E2B sandbox id/);
       await expect(
-        sbx.createFileSystem({
-          name: sbxName(),
-          limits: limits({ kind: "allowlist", hosts: ["10.0.0.1"] }),
-          signal: sig(),
-        }),
-      ).rejects.toThrow(/invalid network host/);
-      await expect(
         sbx.createFileSystem({ name: sbxName(), limits: { ...limits(), cpu: 0 }, signal: sig() }),
       ).rejects.toThrow(/positive/);
+    });
+  });
+
+  describe("rules (the network of a call)", () => {
+    const updates = networkUpdates;
+    let s: ShortProvider;
+    beforeAll(() => {
+      s = make();
+    });
+
+    const allowOnly = (...hosts: string[]) =>
+      instanceRules({ publicNetwork: { allowlist: hosts } });
+    const open = instanceRules({ publicNetwork: "open" });
+    const ALLOW_DENY = ["0.0.0.0/0", ...OPEN_DENIED];
+
+    it("a file system is made closed: no network until the first instance's rules arrive", async () => {
+      const name = sbxName();
+      const fs = await s.createFileSystem({ name, limits: limits(), signal: sig() });
+      expect(fake.sandboxes.get(fs.id)?.allowInternetAccess).toBe(false);
+      expect(createdBody(fake).network).toBeUndefined();
+      expect(updates.get(fs.id)).toBeUndefined();
+    });
+
+    it("create applies the instance's baseline: an allowlist is exactly its hosts, private ranges denied", async () => {
+      const name = sbxName();
+      const fs = await s.createFileSystem({ name, limits: limits(), signal: sig() });
+      const rules = allowOnly("registry.npmjs.org", "*.githubusercontent.com");
+      await s.create({
+        fence: FENCE,
+        name,
+        limits: limits(),
+        rules,
+        fileSystem: fs,
+        signal: sig(),
+      });
+      expect(updates.get(fs.id)).toEqual([
+        {
+          allowOut: ["registry.npmjs.org", "*.githubusercontent.com"],
+          denyOut: ALLOW_DENY,
+        },
+      ]);
+    });
+
+    it("open is internet access with the SDK's closed ranges (private, CGNAT, link-local, metadata) denied", async () => {
+      const h = await provision(s);
+      s.rules = open;
+      await s.exec(h, { command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig() });
+      s.rules = instanceRules();
+      expect(updates.get(h.id)).toEqual([{ allow_internet_access: true, denyOut: OPEN_DENIED }]);
+      for (const cidr of ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"]) {
+        expect(OPEN_DENIED, cidr).toContain(cidr);
+      }
+      expect(OPEN_DENIED.some((c) => c.startsWith("169.254."))).toBe(true);
+    });
+
+    it("the most recent rules win, both ways, and an unchanged network is not sent again", async () => {
+      const h = await provision(s);
+      const run = (rules: ReturnType<typeof instanceRules>) =>
+        s.exec(h, { command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig(), rules });
+      await run(allowOnly("pypi.org"));
+      await run(allowOnly("pypi.org"));
+      await run(open);
+      await run(allowOnly("pypi.org"));
+      await run(instanceRules());
+      expect(updates.get(h.id)).toEqual([
+        { allowOut: ["pypi.org"], denyOut: ALLOW_DENY },
+        { allow_internet_access: true, denyOut: OPEN_DENIED },
+        { allowOut: ["pypi.org"], denyOut: ALLOW_DENY },
+        { allow_internet_access: false },
+      ]);
+    });
+
+    it("resume puts the received rules in force on the resumed VM", async () => {
+      const h = await provision(s);
+      await s.suspend(h, sig());
+      s.rules = allowOnly("pypi.org");
+      expect(await s.resume(h, sig())).toBe("resumed");
+      s.rules = instanceRules();
+      expect(updates.get(h.id)).toEqual([{ allowOut: ["pypi.org"], denyOut: ALLOW_DENY }]);
+    });
+
+    it("without domain allowlist support, an allowlist degrades to none, never to open", async () => {
+      const plain = make({ domainAllowlist: false });
+      const h = await provision(plain);
+      const before = updates.get(h.id)?.length ?? 0;
+      plain.rules = allowOnly("pypi.org");
+      await plain.exec(h, { command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig() });
+      // none is what the VM already has: nothing to send, and the warning says why
+      expect(updates.get(h.id)?.length ?? 0).toBe(before);
+      expect(fake.sandboxes.get(h.id)?.allowInternetAccess).toBe(false);
+      expect(warns.some((w) => /domain allowlists are disabled/.test(w))).toBe(true);
+    });
+
+    /** Whether a host process of the fake mentions `needle` (a supervisor or wrapper still running). */
+    const hostRunning = (needle: string) =>
+      spawnSync("pgrep", ["-f", needle], { encoding: "utf8" }).status === 0;
+
+    it("a narrowing network kills the background commands and the service processes before the call returns", async () => {
+      const h = await provision(s);
+      s.rules = open;
+      const tag = newExecTag();
+      await s.startBackground(
+        h,
+        {
+          command: "sleep 61",
+          timeoutMs: 120_000,
+          maxOutputBytes: 1000,
+          tag,
+          actor: ACTOR,
+          rules: open,
+        },
+        sig(),
+      );
+      await waitFor(() => hostRunning(tag));
+      const from = fake.calls.length;
+      s.rules = allowOnly("pypi.org");
+      const r = await s.exec(h, {
+        command: "echo after",
+        timeoutMs: 5000,
+        maxOutputBytes: 100,
+        signal: sig(),
+      });
+      s.rules = instanceRules();
+      expect(r.stdout).toBe("after\n");
+      // the kill of everything that runs, then the network, then the kill again (what started in
+      // between), then the services, then the call's own command
+      const put = (networkUpdateAt.get(h.id) ?? []).at(-1) as number;
+      const starts = fake.calls
+        .slice(from)
+        .map((c, i) => ({ i: i + from, c }))
+        .filter(({ c }) => c.path === "/process.Process/Start");
+      const all = (word: string) =>
+        starts.filter(({ c }) => new RegExp(`(^| )${word}( |$)`).test(argsOf(c)));
+      const [killBefore, killAfter] = all("capybara-kill-all");
+      const killSvc = all("capybara-kill-services");
+      const own = all("capybara-launch").at(-1);
+      expect(put).toBeGreaterThanOrEqual(from);
+      expect(killBefore?.i, "the kill before the update").toBeLessThan(put);
+      expect(killAfter?.i, "the kill after the update").toBeGreaterThanOrEqual(put);
+      expect(killSvc.length).toBeGreaterThanOrEqual(1);
+      expect(killSvc[0]?.c.user).toBe("root");
+      expect(own?.i, "the call's own command").toBeGreaterThan(killAfter?.i as number);
+      expect(own?.i).toBeGreaterThan(killSvc.at(-1)?.i as number);
+      // and the command is gone when the call has returned
+      expect(hostRunning(tag)).toBe(false);
+      expect((await s.backgroundStatus(h, { tag }, sig())).state).toBe("exited");
+    });
+
+    it("a narrowing network also ends the foreground commands of other sessions", async () => {
+      const h = await provision(s);
+      s.rules = open;
+      const tag = newExecTag();
+      const stop = new AbortController();
+      const other = s.exec(h, {
+        command: "sleep 64.25",
+        timeoutMs: 120_000,
+        maxOutputBytes: 100,
+        tag,
+        signal: stop.signal,
+        rules: open,
+      });
+      await waitFor(() => hostRunning(`capybara-exec .*${tag}`));
+      s.rules = allowOnly("pypi.org");
+      await s.exec(h, { command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig() });
+      s.rules = instanceRules();
+      // the other session's command wrapper is gone when the narrowing call has returned (on this
+      // machine a command that put itself in a process group of its own, as `timeout` does, would
+      // outlive it; on Linux the whole session goes)
+      expect(hostRunning(`capybara-exec .*${tag}`)).toBe(false);
+      stop.abort();
+      await other.catch(() => undefined);
+    });
+
+    it("a widening or an unchanged network kills nothing", async () => {
+      const h = await provision(s);
+      const tag = newExecTag();
+      s.rules = allowOnly("pypi.org");
+      await s.startBackground(
+        h,
+        {
+          command: "sleep 62",
+          timeoutMs: 120_000,
+          maxOutputBytes: 1000,
+          tag,
+          actor: ACTOR,
+          rules: allowOnly("pypi.org"),
+        },
+        sig(),
+      );
+      await waitFor(() => hostRunning(tag));
+      const from = fake.calls.length;
+      for (const rules of [allowOnly("pypi.org"), allowOnly("pypi.org", "example.com"), open]) {
+        s.rules = rules;
+        await s.exec(h, { command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig() });
+      }
+      s.rules = instanceRules();
+      expect(
+        fake.calls.slice(from).some((c) => /(^| )capybara-kill( |$)/.test(argsOf(c))),
+        "no kill",
+      ).toBe(false);
+      expect(hostRunning(tag)).toBe(true);
+      await s.kill(h, { tags: [tag] }, sig());
+    });
+
+    it("a file call puts its rules in force: a narrowing driven by stat kills the background work", async () => {
+      const h = await provision(s);
+      const tag = newExecTag();
+      s.rules = open;
+      await s.startBackground(
+        h,
+        {
+          command: "sleep 63",
+          timeoutMs: 120_000,
+          maxOutputBytes: 1000,
+          tag,
+          actor: ACTOR,
+          rules: open,
+        },
+        sig(),
+      );
+      await waitFor(() => hostRunning(tag));
+      const before = networkUpdates.get(h.id)?.length ?? 0;
+      s.rules = allowOnly("pypi.org");
+      expect(await s.stat(h, "/workspace", sig())).toMatchObject({ isDir: true });
+      s.rules = instanceRules();
+      expect((networkUpdates.get(h.id) ?? []).length).toBeGreaterThan(before);
+      expect(hostRunning(tag)).toBe(false);
+    });
+
+    it("closes the network before it pauses: suspend, destroy and destroyByName", async () => {
+      const h = await provision(s);
+      s.rules = open;
+      await s.exec(h, { command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig() });
+      s.rules = instanceRules();
+      const from = fake.calls.length;
+      await s.suspend(h, sig());
+      const closed = (networkUpdates.get(h.id) ?? []).at(-1);
+      expect(closed).toEqual({ allow_internet_access: false });
+      const closeAt = (networkUpdateAt.get(h.id) ?? []).at(-1) as number;
+      const pauseAt = fake.calls.findIndex(
+        (c, i) => i >= from && c.path === `/sandboxes/${h.id}/pause`,
+      );
+      expect(closeAt).toBeLessThanOrEqual(pauseAt);
+      expect(fake.sandboxes.get(h.id)?.state).toBe("paused");
+      // a resumed VM has no network until the rules of a call put one in force
+      expect(await s.resume(h, sig())).toBe("resumed");
+      expect(fake.sandboxes.get(h.id)?.allowInternetAccess).toBe(false);
+      // destroy closes it too, and a paused sandbox (E2B answers 404 to its network update) pauses fine
+      s.rules = open;
+      await s.exec(h, { command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig() });
+      s.rules = instanceRules();
+      await s.destroy(h, sig(), FENCE);
+      expect(fake.sandboxes.get(h.id)?.allowInternetAccess).toBe(false);
+      await s.destroy(h, sig(), FENCE);
+    });
+
+    it("only host names reach allowOut: an IP or a CIDR in an allowlist is refused before anything is sent", async () => {
+      const h = await provision(s);
+      const before = networkUpdates.get(h.id)?.length ?? 0;
+      for (const bad of [
+        "10.0.0.1",
+        "8.8.8.0/24",
+        "[::1]",
+        "localhost",
+        "Upper.Example.com",
+        "a.internal",
+      ]) {
+        s.rules = allowOnly("pypi.org", bad);
+        // a file call: its rules are not parsed by the SDK first, so the provider's own check is what stops it
+        await expect(s.stat(h, "/workspace", sig()), bad).rejects.toThrow(/invalid allowlist host/);
+      }
+      s.rules = instanceRules();
+      expect(networkUpdates.get(h.id)?.length ?? 0).toBe(before);
+    });
+
+    it("fences a stale widening after a later no-op narrowing returned on another replica", async () => {
+      let hold = false;
+      const gate = barrier();
+      const reached = barrier();
+      const proxy = await proxyOf(fake, async (method, path) => {
+        if (hold && method === "GET" && path.startsWith("/sandboxes/")) {
+          hold = false;
+          reached.resolve();
+          await gate.promise;
+        }
+        return undefined;
+      });
+      try {
+        const a = make({ apiUrl: proxy.url });
+        const b = make({ apiUrl: proxy.url });
+        const h = await provision(a);
+        hold = true;
+        a.rules = open;
+        const widening = a.stat(h, "/workspace", sig());
+        try {
+          await reached.promise;
+          expect(await b.stat(h, "/workspace", sig())).not.toBeNull();
+        } finally {
+          gate.resolve();
+        }
+        await expect(widening).rejects.toThrow(/superseded/);
+        expect(fake.sandboxes.get(h.id)?.allowInternetAccess).toBe(false);
+        expect(networkUpdates.get(h.id) ?? []).toHaveLength(0);
+      } finally {
+        gate.resolve();
+        await proxy.close();
+      }
+    });
+
+    it("will not release work on a matching read while an earlier widening PUT is outstanding", async () => {
+      let hold = false;
+      const gate = barrier();
+      const reached = barrier();
+      const proxy = await proxyOf(fake, async (method, path) => {
+        if (hold && method === "PUT" && path.endsWith("/network")) {
+          hold = false;
+          reached.resolve();
+          await gate.promise;
+        }
+        return undefined;
+      });
+      try {
+        const a = make({ apiUrl: proxy.url });
+        const b = make({ apiUrl: proxy.url });
+        const h = await provision(a);
+        hold = true;
+        a.rules = open;
+        const widening = a.stat(h, "/workspace", sig());
+        try {
+          await reached.promise;
+          await expect(b.stat(h, "/workspace", sig())).rejects.toSatisfy(isDeviceRequestNotSent);
+        } finally {
+          gate.resolve();
+        }
+        await widening;
+        await b.stat(h, "/workspace", sig());
+        expect(fake.sandboxes.get(h.id)?.allowInternetAccess).toBe(false);
+      } finally {
+        gate.resolve();
+        await proxy.close();
+      }
+    });
+
+    it("a fresh replica finishes the failed second sweep after a confirmed narrowing PUT", async () => {
+      const first = make();
+      first.rules = open;
+      const h = await provision(first);
+      let count = 0;
+      const sweep = (c: FakeE2BCall) => argsOf(c).includes("capybara-kill-all");
+      fake.failNext(
+        { path: /^\/process\.Process\/Start$/, when: (c) => sweep(c) && ++count === 2 },
+        503,
+        "busy",
+      );
+      first.rules = instanceRules();
+      await expect(first.stat(h, "/workspace", sig())).rejects.toThrow(/503/);
+      expect(count).toBe(2);
+      expect(fake.sandboxes.get(h.id)?.allowInternetAccess).toBe(false);
+      const from = fake.calls.length;
+      const puts = networkUpdates.get(h.id)?.length;
+      expect(await make().stat(h, "/workspace", sig())).not.toBeNull();
+      expect(networkUpdates.get(h.id)).toHaveLength(puts ?? 0);
+      expect(fake.calls.slice(from).filter(sweep)).toHaveLength(1);
+      await make().stat(h, "/workspace", sig());
+      expect(fake.calls.slice(from).filter(sweep)).toHaveLength(1);
+    });
+
+    it("reclaims an expired cleanup claim without taking over a live owner or replaying a PUT", async () => {
+      const first = make();
+      const h = await provision(first);
+      const claim = (until: number) =>
+        db()
+          .updateTable("instances")
+          .where("sandbox_id", "=", h.id)
+          .set({ policy_cleanup: true, policy_writer: randomUUID(), cleanup_until_ms: until })
+          .execute();
+      const from = fake.calls.length;
+      await claim(Date.now() + 60000);
+      await expect(make().stat(h, "/workspace", sig())).rejects.toSatisfy(isDeviceRequestNotSent);
+      expect(fake.calls).toHaveLength(from);
+      await claim(Date.now() - 1);
+      expect(await make().stat(h, "/workspace", sig())).not.toBeNull();
+      const calls = fake.calls.slice(from);
+      expect(calls.filter((c) => argsOf(c).includes("capybara-kill-all"))).toHaveLength(1);
+      expect(networkUpdates.get(h.id)).toBeUndefined();
+    });
+
+    it("fences an ambiguous upstream PUT across replica replacement", async () => {
+      const proxy = await proxyOf(fake, (method, path) =>
+        method === "PUT" && path.endsWith("/network")
+          ? { status: 504, body: { code: 504, message: "gateway timeout" } }
+          : undefined,
+      );
+      try {
+        const first = make({ apiUrl: proxy.url });
+        const h = await provision(first);
+        first.rules = open;
+        await expect(first.stat(h, "/workspace", sig())).rejects.toThrow(/504/);
+        const second = make({ apiUrl: proxy.url });
+        const from = fake.calls.length;
+        await expect(second.stat(h, "/workspace", sig())).rejects.toSatisfy(isDeviceRequestNotSent);
+        expect(fake.calls.slice(from)).toHaveLength(0);
+      } finally {
+        await proxy.close();
+      }
+    });
+
+    it("a 404 of the network update is gone only when the sandbox is: otherwise an ordinary, retryable error", async () => {
+      const refusing = await proxyOf(fake, (method, path) =>
+        method === "PUT" && /\/network$/.test(path)
+          ? { status: 404, body: { code: 404, message: "sandbox not found" } }
+          : undefined,
+      );
+      try {
+        const s2 = make({ apiUrl: refusing.url });
+        const h = await provision(s2);
+        s2.rules = allowOnly("pypi.org");
+        const e = await s2
+          .exec(h, { command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig() })
+          .catch((x: unknown) => x);
+        expect(isSandboxGoneError(e)).toBe(false);
+        expect((e as Error).message).toMatch(/nothing was applied, retry/);
+        // a sandbox that is really gone answers gone
+        await fake.expire(h.id);
+        const gone = await s2
+          .exec(h, { command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig() })
+          .catch((x: unknown) => x);
+        expect(isSandboxGoneError(gone)).toBe(true);
+      } finally {
+        await refusing.close();
+      }
+    });
+
+    it("declares no private hosts and refuses what it cannot confine", async () => {
+      expect(s.declarations).toEqual({
+        owner: false,
+        outsideSandbox: false,
+        privateHosts: false,
+        egressAllowlist: true,
+        hostServices: false,
+      });
+      const h = await provision(s);
+      const base = { command: "true", timeoutMs: 5000, maxOutputBytes: 10 };
+      await expect(
+        s.exec(h, { ...base, signal: sig(), rules: { ...instanceRules(), outsideSandbox: true } }),
+      ).rejects.toSatisfy(isSandboxScopeDeniedError);
+      await expect(
+        s.exec(h, { ...base, signal: sig(), rules: instanceRules({ writeRoots: ["/workspace"] }) }),
+      ).rejects.toSatisfy(isSandboxScopeDeniedError);
+    });
+
+    it("rejects UUIDv4, malformed and future tags before foreground and background starts", async () => {
+      const h = { id: "missing" };
+      for (const tag of [
+        randomUUID(),
+        "broken",
+        deviceExecTag(Date.now() + 600000, randomUUID()),
+      ]) {
+        const req = {
+          tag,
+          actor: ACTOR,
+          command: "true",
+          timeoutMs: 1000,
+          maxOutputBytes: 100,
+          rules: instanceRules(),
+        };
+        await expect(s.real.exec(h, req, sig())).rejects.toThrow(/tag/);
+        await expect(s.startBackground(h, req, sig())).rejects.toThrow(/tag/);
+      }
+    });
+
+    it("private addresses are refused without an ask", async () => {
+      const h = await provision(s);
+      // the command fails (here: on its own); it names a private address, so the result says why
+      const r = await s.exec(h, {
+        command: "echo refused >&2; exit 7 # curl http://10.0.0.1:8080/",
+        timeoutMs: 5000,
+        maxOutputBytes: 1000,
+        signal: sig(),
+      });
+      expect(r.exitCode).toBe(7);
+      expect(r.stderr).toBe(
+        "refused\nPrivate addresses on this device belong to its hosting provider's infrastructure and are not reachable.\n",
+      );
+      // neither asked nor reported as reached
+      expect(r.network).toBeUndefined();
+      // a failure that names no private address gets no hint, and a success none either
+      const other = await s.exec(h, {
+        command: "echo no >&2; exit 1 # curl http://203.0.113.9/",
+        timeoutMs: 5000,
+        maxOutputBytes: 1000,
+        signal: sig(),
+      });
+      expect(other.stderr).toBe("no\n");
+      const ok = await s.exec(h, {
+        command: "echo fine # http://10.0.0.1/",
+        timeoutMs: 5000,
+        maxOutputBytes: 1000,
+        signal: sig(),
+      });
+      expect(ok.stderr).toBe("");
     });
   });
 
@@ -647,7 +1785,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       try {
         const s = createE2BSandbox(
           { ...cfg, apiUrl: proxy.url, template: undefined },
-          { fetch, log: console },
+          { db, fetch, log: console },
           { envdUrl: p.url, systemPath },
         );
         const e = await s
@@ -677,7 +1815,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       try {
         const s = createE2BSandbox(
           { ...cfg, apiUrl: proxy.url, template: undefined },
-          { fetch, log: console },
+          { db, fetch, log: console },
           { envdUrl: p.url, systemPath },
         );
         await expect(
@@ -711,7 +1849,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       const life = new AbortController();
       const s = createE2BSandbox(
         { ...cfg, apiUrl: p.url, template: undefined },
-        { fetch, log: console, signal: life.signal },
+        { db, fetch, log: console, signal: life.signal },
         { envdUrl: p.url, systemPath },
       );
       const started = s
@@ -726,113 +1864,11 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
     });
   });
 
-  describe("network policy (set when the file system is created)", () => {
-    beforeAll(() => {
-      sbx = make();
-    });
-    const fsWith = (s: DeviceProvider, l: SandboxLimits) =>
-      s.createFileSystem({ name: sbxName(), limits: l, signal: sig() });
-
-    it("an empty allowlist means no network", async () => {
-      const fs = await fsWith(sbx, limits());
-      expect(fake.sandboxes.get(fs.id)?.allowInternetAccess).toBe(false);
-      expect(createdBody().network).toBeUndefined();
-    });
-
-    it("an allowlist allows exactly its hosts (allowOut, IPv4 and IPv6 private / loopback denied)", async () => {
-      const hosts = ["registry.npmjs.org", "*.githubusercontent.com"];
-      const fs = await fsWith(sbx, limits({ kind: "allowlist", hosts }));
-      expect(fake.sandboxes.get(fs.id)?.network).toEqual({
-        allowOut: hosts,
-        denyOut: ["0.0.0.0/0", "fc00::/7", "fe80::/10", "::1/128"],
-      });
-      expect(createdBody().allow_internet_access).toBeUndefined();
-    });
-
-    it("open-public is internet access with the SDK's closed IPv4 classes denied", async () => {
-      const fs = await fsWith(sbx, limits({ kind: "open-public", hosts: ["ignored.example"] }));
-      expect(createdBody().allow_internet_access).toBe(true);
-      // no allowOut: allowed entries take precedence over denied ones on E2B
-      expect(createdBody().network).toEqual({ denyOut: OPEN_DENIED });
-      expect(fake.sandboxes.get(fs.id)?.state).toBe("paused");
-    });
-
-    it("open-public denies every closed IPv4 class: metadata, multicast, reserved and NAT ranges too", () => {
-      for (const cidr of [
-        "10.0.0.0/8",
-        "100.64.0.0/10",
-        "127.0.0.0/8",
-        "168.63.129.16/32",
-        "169.254.0.0/16",
-        "172.16.0.0/12",
-        "192.0.0.0/24",
-        "192.168.0.0/16",
-        "198.18.0.0/15",
-        "224.0.0.0/3",
-      ]) {
-        expect(OPEN_DENIED).toContain(cidr);
-      }
-    });
-
-    it("limits carry no mode: the network alone decides (the instance is the sandbox)", async () => {
-      await fsWith(sbx, limits({ kind: "open-public", hosts: [] }));
-      expect(createdBody().allow_internet_access).toBe(true);
-      expect(createdBody().network).toEqual({ denyOut: OPEN_DENIED });
-    });
-
-    it("an older kernel's limits (tier / egress / allowHosts, no network) are refused", async () => {
-      const before = fake.calls.length;
-      const old = {
-        cpu: 1,
-        memoryMb: 2048,
-        diskMb: 5120,
-        egress: "none",
-        allowHosts: [],
-        tier: "strict",
-        devHosts: [],
-      } as unknown as SandboxLimits;
-      await expect(fsWith(sbx, old)).rejects.toThrow(/no valid network/);
-      const badKind = {
-        ...limits(),
-        network: { kind: "open", hosts: ["pypi.org"] },
-      } as unknown as SandboxLimits;
-      await expect(fsWith(sbx, badKind)).rejects.toThrow(/no valid network/);
-      expect(fake.calls.length).toBe(before);
-    });
-
-    it("validates the allowlist hosts", async () => {
-      await expect(fsWith(sbx, limits({ kind: "allowlist", hosts: ["10.0.0.1"] }))).rejects.toThrow(
-        /invalid network host/,
-      );
-      await expect(
-        fsWith(sbx, limits({ kind: "allowlist", hosts: ["not a host"] })),
-      ).rejects.toThrow(/invalid network host/);
-    });
-
-    it("one template for every network policy", async () => {
-      const allowed = await fsWith(sbx, limits({ kind: "allowlist", hosts: ["pypi.org"] }));
-      const none = await fsWith(sbx, limits());
-      expect(fake.sandboxes.get(allowed.id)?.templateID).toBe(
-        fake.sandboxes.get(none.id)?.templateID,
-      );
-    });
-
-    it("without domain allowlist support, an allowlist degrades to none with a warning", async () => {
-      const fs = await fsWith(
-        make({ domainAllowlist: false }),
-        limits({ kind: "allowlist", hosts: ["pypi.org"] }),
-      );
-      expect(fake.sandboxes.get(fs.id)?.allowInternetAccess).toBe(false);
-      expect(createdBody().network).toBeUndefined();
-      expect(warns.join("\n")).toMatch(/allowlist/);
-    });
-  });
-
   /**
    * E2B's answer for `GET /sandboxes/{id}` (the recorded state and network, as verified live
    * 2026-11-19), which the fake E2B does not serve; undefined for any other request.
    */
-  const sandboxInfo = (method: string, path: string) => {
+  const _sandboxInfo = (method: string, path: string) => {
     const get = /^\/sandboxes\/([^/]+)$/.exec(path);
     if (method !== "GET" || !get?.[1]) return undefined;
     const sb = fake.sandboxes.get(decodeURIComponent(get[1]));
@@ -849,380 +1885,6 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
     };
   };
 
-  describe("appliedNetwork (a pure read of the network the VM enforces)", () => {
-    let proxy: Awaited<ReturnType<typeof proxyOf>>;
-    let s: ReturnType<typeof make>;
-    beforeAll(async () => {
-      proxy = await proxyOf(fake, (method, path) => sandboxInfo(method, path));
-      s = make({ apiUrl: proxy.url });
-    });
-    afterAll(async () => {
-      await proxy?.close();
-    });
-    /** Every call that could change the VM: connect (resume), pause, kill, network writes. */
-    const writes = (id: string) =>
-      fake.calls.filter((c) => c.method !== "GET" && c.path.includes(id)).length;
-    /** A suspended device of the given network, its handle and its write count before the read. */
-    const suspended = async (network: SandboxLimits["network"]) => {
-      const h = await provision(s, limits(network));
-      await s.suspend(h, sig());
-      return { h, before: writes(h.id) };
-    };
-
-    it("no network (an empty allowlist) reads as an empty allowlist", async () => {
-      const { h, before } = await suspended({ kind: "allowlist", hosts: [] });
-      expect(await s.appliedNetwork?.(h, sig())).toEqual({ kind: "allowlist", hosts: [] });
-      expect(writes(h.id)).toBe(before);
-      expect(fake.sandboxes.get(h.id)?.state).toBe("paused");
-    });
-
-    it("an allowlist reads as its hosts", async () => {
-      const hosts = ["registry.npmjs.org", "*.githubusercontent.com"];
-      const { h, before } = await suspended({ kind: "allowlist", hosts });
-      expect(await s.appliedNetwork?.(h, sig())).toEqual({ kind: "allowlist", hosts });
-      expect(writes(h.id)).toBe(before);
-    });
-
-    it("open-public reads as open-public", async () => {
-      const { h, before } = await suspended({ kind: "open-public", hosts: [] });
-      expect(await s.appliedNetwork?.(h, sig())).toEqual({ kind: "open-public", hosts: [] });
-      expect(writes(h.id)).toBe(before);
-    });
-
-    it("an open-public VM of an earlier version reads as unknown and is neither resumed nor re-applied", async () => {
-      const { h, before } = await suspended({ kind: "open-public", hosts: [] });
-      const sb = fake.sandboxes.get(h.id);
-      if (!sb) throw new Error("no sandbox");
-      sb.network = { denyOut: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] };
-      // null: it may allow more than this version's open-public, so the kernel applies the
-      // desired limits again through update
-      expect(await s.appliedNetwork?.(h, sig())).toBeNull();
-      expect(writes(h.id)).toBe(before);
-      expect(sb.state).toBe("paused");
-      expect(sb.network).toEqual({ denyOut: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] });
-    });
-
-    it("reads a running VM without touching it", async () => {
-      const h = await provision(s, limits({ kind: "allowlist", hosts: ["pypi.org"] }));
-      const before = writes(h.id);
-      expect(await s.appliedNetwork?.(h, sig())).toEqual({
-        kind: "allowlist",
-        hosts: ["pypi.org"],
-      });
-      expect(writes(h.id)).toBe(before);
-    });
-
-    it("a missing VM is SandboxGoneError; an aborted signal rejects before any call", async () => {
-      const h = await provision(s, limits());
-      await s.destroyFileSystem({ id: h.id }, sig());
-      const gone = await s.appliedNetwork?.(h, sig()).catch((e: unknown) => e);
-      expect(isSandboxGoneError(gone)).toBe(true);
-      const seen = fake.calls.length;
-      const ac = new AbortController();
-      ac.abort(new Error("stop"));
-      await expect(s.appliedNetwork?.(h, ac.signal)).rejects.toThrow(/stop/);
-      expect(fake.calls.length).toBe(seen);
-    });
-  });
-
-  describe("an open-public VM made with an earlier, shorter deny list", () => {
-    /** Network update bodies the stub accepted, by sandbox id. */
-    const puts = new Map<string, unknown[]>();
-    /** Sandbox ids whose next network update fails with this status. */
-    const failPut = new Map<string, number>();
-    let proxy: Awaited<ReturnType<typeof proxyOf>>;
-    let s: ReturnType<typeof make>;
-    beforeAll(async () => {
-      // E2B's answers for GET /sandboxes/{id} (the recorded policy) and PUT .../network (applied
-      // to the fake's state), as verified live 2026-11-19
-      proxy = await proxyOf(fake, (method, path, body) => {
-        const info = sandboxInfo(method, path);
-        if (info) return info;
-        const put = /^\/sandboxes\/([^/]+)\/network$/.exec(path);
-        if (method !== "PUT" || !put?.[1]) return undefined;
-        const id = decodeURIComponent(put[1]);
-        const sb = fake.sandboxes.get(id);
-        if (sb?.state !== "running")
-          return { status: 404, body: { code: 404, message: "not found" } };
-        const status = failPut.get(id);
-        if (status !== undefined) {
-          failPut.delete(id);
-          return { status, body: { code: status, message: "update failed" } };
-        }
-        const b = JSON.parse(body.toString("utf8")) as {
-          allow_internet_access?: boolean;
-          allowOut?: string[];
-          denyOut?: string[];
-        };
-        puts.set(id, [...(puts.get(id) ?? []), b]);
-        if (b.allow_internet_access === undefined) delete sb.allowInternetAccess;
-        else sb.allowInternetAccess = b.allow_internet_access;
-        sb.network = {
-          ...(b.allowOut && { allowOut: b.allowOut }),
-          ...(b.denyOut && { denyOut: b.denyOut }),
-        };
-        return { status: 204, body: undefined };
-      });
-      s = make({ apiUrl: proxy.url });
-    });
-    afterAll(async () => {
-      await proxy?.close();
-    });
-    /** An open-public VM whose recorded deny list is the earlier, shorter one. */
-    const outdated = async () => {
-      const h = await provision(s, limits({ kind: "open-public", hosts: [] }));
-      const sb = fake.sandboxes.get(h.id);
-      if (!sb) throw new Error("no sandbox");
-      sb.allowInternetAccess = true;
-      sb.network = { denyOut: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] };
-      return h;
-    };
-    const current = { allow_internet_access: true, denyOut: OPEN_DENIED };
-    const instanceScope = (network: SandboxNetworkScope): SandboxOperationScope => ({
-      operationId: `op-${randomUUID()}`,
-      admitBeforeMs: Date.now() + 60_000,
-      deviceId: "dev-1",
-      rootConversationId: "conv-1",
-      profileRevision: 1,
-      ceilingRevision: "c1",
-      profile: "full-access",
-      actor: { accountId: "acc-1", conversationId: "conv-1" },
-      tag: randomUUID(),
-      filesystem: {
-        kind: "scoped",
-        projectRoot: "/workspace",
-        writeRoots: ["/", "/workspace"],
-      },
-      network,
-    });
-
-    it("resume re-applies the current open-public policy", async () => {
-      const h = await outdated();
-      await s.suspend(h, sig());
-      expect(await s.resume(h, sig())).toBe("resumed");
-      expect(puts.get(h.id)).toEqual([current]);
-    });
-
-    it("an operation re-applies it before it runs, never refusing the device for good", async () => {
-      const h = await outdated();
-      await s.suspend(h, sig());
-      const op = await s.operation?.(h, instanceScope({ kind: "open-public" }), sig());
-      // the agent cannot run in the fake: what matters is that the network check passed
-      const e = await op
-        ?.exec({ command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig() })
-        .catch((x: unknown) => x);
-      expect(isSandboxScopeDeniedError(e)).toBe(false);
-      expect(puts.get(h.id)).toEqual([current]);
-    });
-
-    it("a failed re-apply on an operation is an ordinary, retryable error that names the way out", async () => {
-      const h = await outdated();
-      failPut.set(h.id, 500);
-      const op = await s.operation?.(h, instanceScope({ kind: "open-public" }), sig());
-      const e = await op
-        ?.exec({ command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig() })
-        .catch((x: unknown) => x);
-      expect(isSandboxScopeDeniedError(e)).toBe(false);
-      expect(String((e as Error).message)).toMatch(/re-apply|reset/i);
-      // a later attempt succeeds
-      const again = await s.operation?.(h, instanceScope({ kind: "open-public" }), sig());
-      await again
-        ?.exec({ command: "true", timeoutMs: 5000, maxOutputBytes: 10, signal: sig() })
-        .catch(() => undefined);
-      expect(puts.get(h.id)).toEqual([current]);
-    });
-
-    it("update answers recreate when the network update fails (the kernel then offers a file reset)", async () => {
-      const h = await outdated();
-      failPut.set(h.id, 500);
-      expect(await s.update?.(h, limits({ kind: "open-public", hosts: [] }), sig(), FENCE)).toBe(
-        "recreate",
-      );
-    });
-  });
-
-  describe("update (network of a running sandbox)", () => {
-    /** Network update bodies the stub accepted, by sandbox id. */
-    const updates = new Map<string, unknown[]>();
-    /** Sandbox ids whose next network update answers E2B's 404 although connect succeeded. */
-    const vanishOnUpdate = new Set<string>();
-    /** Sandbox ids whose next network update answers this status (E2B's error format). */
-    const failUpdate = new Map<string, number>();
-    let proxy: Awaited<ReturnType<typeof proxyOf>>;
-    let s: ReturnType<typeof make>;
-    beforeAll(async () => {
-      // the fake E2B has no network route: play E2B's answer here (204 when running, E2B's
-      // 404 when paused or missing, as verified on E2B 2026-11-08)
-      proxy = await proxyOf(fake, (method, path, body) => {
-        const m = /^\/sandboxes\/([^/]+)\/network$/.exec(path);
-        if (method !== "PUT" || !m?.[1]) return undefined;
-        const id = decodeURIComponent(m[1]);
-        if (fake.sandboxes.get(id)?.state !== "running" || vanishOnUpdate.delete(id)) {
-          return { status: 404, body: { code: 404, message: `sandbox ${id} not found` } };
-        }
-        const status = failUpdate.get(id);
-        if (status !== undefined) {
-          failUpdate.delete(id);
-          return { status, body: { code: status, message: "update failed" } };
-        }
-        updates.set(id, [...(updates.get(id) ?? []), JSON.parse(body.toString("utf8"))]);
-        return { status: 204, body: undefined };
-      });
-      s = make({ apiUrl: proxy.url });
-    });
-    afterAll(async () => {
-      await proxy?.close();
-    });
-
-    it('declares limitsApplyAt "fileSystem"', () => {
-      expect(s.limitsApplyAt).toBe("fileSystem");
-    });
-
-    it("resumes a suspended sandbox first, then replaces its network", async () => {
-      const h = await provision(s, limits());
-      await s.suspend(h, sig());
-      expect(fake.sandboxes.get(h.id)?.state).toBe("paused");
-      // the stub answers 404 for a paused sandbox, so "updated" means it was resumed first
-      expect(
-        await s.update?.(h, limits({ kind: "allowlist", hosts: ["pypi.org"] }), sig(), FENCE),
-      ).toBe("updated");
-      expect(fake.sandboxes.get(h.id)?.state).toBe("running");
-      expect(
-        await s.update?.(
-          h,
-          limits({ kind: "allowlist", hosts: ["registry.npmjs.org", "*.githubusercontent.com"] }),
-          sig(),
-          FENCE,
-        ),
-      ).toBe("updated");
-      expect(await s.update?.(h, limits(), sig(), FENCE)).toBe("updated");
-      expect(await s.update?.(h, limits({ kind: "allowlist", hosts: [] }), sig(), FENCE)).toBe(
-        "updated",
-      );
-      expect(updates.get(h.id)).toEqual([
-        { allowOut: ["pypi.org"], denyOut: ["0.0.0.0/0", "fc00::/7", "fe80::/10", "::1/128"] },
-        {
-          allowOut: ["registry.npmjs.org", "*.githubusercontent.com"],
-          denyOut: ["0.0.0.0/0", "fc00::/7", "fe80::/10", "::1/128"],
-        },
-        { allow_internet_access: false },
-        { allow_internet_access: false },
-      ]);
-    });
-
-    it("open-public opens the internet with the local ranges denied, and back to an allowlist", async () => {
-      const h = await provision(s, limits());
-      expect(await s.update?.(h, limits({ kind: "open-public", hosts: [] }), sig(), FENCE)).toBe(
-        "updated",
-      );
-      expect(
-        await s.update?.(h, limits({ kind: "allowlist", hosts: ["pypi.org"] }), sig(), FENCE),
-      ).toBe("updated");
-      expect(updates.get(h.id)).toEqual([
-        { allow_internet_access: true, denyOut: OPEN_DENIED },
-        { allowOut: ["pypi.org"], denyOut: ["0.0.0.0/0", "fc00::/7", "fe80::/10", "::1/128"] },
-      ]);
-    });
-
-    it("refuses an older kernel's limits without touching the sandbox", async () => {
-      const h = await provision(s, limits());
-      const connects = () =>
-        fake.calls.filter((c) => c.path === `/v2/sandboxes/${h.id}/connect`).length;
-      const seen = connects();
-      const old = {
-        cpu: 1,
-        memoryMb: 2048,
-        diskMb: 5120,
-        egress: "open",
-        allowHosts: [],
-        tier: "open",
-        devHosts: [],
-      } as unknown as SandboxLimits;
-      await expect(s.update?.(h, old, sig(), FENCE)).rejects.toThrow(/no valid network/);
-      expect(connects()).toBe(seen);
-      expect(updates.get(h.id)).toBeUndefined();
-    });
-
-    it("refuses an unknown network kind without touching the sandbox", async () => {
-      const h = await provision(s, limits());
-      const connects = () =>
-        fake.calls.filter((c) => c.path === `/v2/sandboxes/${h.id}/connect`).length;
-      const seen = connects();
-      const badKind = {
-        ...limits(),
-        network: { kind: "open", hosts: ["pypi.org"] },
-      } as unknown as SandboxLimits;
-      await expect(s.update?.(h, badKind, sig(), FENCE)).rejects.toThrow(/no valid network/);
-      expect(connects()).toBe(seen);
-      expect(updates.get(h.id)).toBeUndefined();
-    });
-
-    it("without domain allowlist support, an allowlist update degrades to none", async () => {
-      const noDomains = make({ apiUrl: proxy.url, domainAllowlist: false });
-      const h = await provision(noDomains, limits());
-      expect(
-        await noDomains.update?.(
-          h,
-          limits({ kind: "allowlist", hosts: ["pypi.org"] }),
-          sig(),
-          FENCE,
-        ),
-      ).toBe("updated");
-      expect(updates.get(h.id)).toEqual([{ allow_internet_access: false }]);
-      expect(warns.join("\n")).toMatch(/allowlist/);
-    });
-
-    it("a sandbox that is gone → SandboxGoneError (at connect or at the network update)", async () => {
-      const a = await provision(s, limits());
-      await fake.expire(a.id);
-      const e1 = await s.update?.(a, limits(), sig(), FENCE).catch((x: unknown) => x);
-      expect(isSandboxGoneError(e1)).toBe(true);
-      const b = await provision(s, limits());
-      vanishOnUpdate.add(b.id);
-      const e2 = await s.update?.(b, limits(), sig(), FENCE).catch((x: unknown) => x);
-      expect(isSandboxGoneError(e2)).toBe(true);
-    });
-
-    it("a failed connect or an auth failure is an ordinary error; a failed update answers recreate", async () => {
-      const h = await provision(s, limits());
-      fake.failNext({ method: "POST", path: /\/connect$/ }, 500, "boom");
-      const e = await s.update?.(h, limits(), sig(), FENCE).catch((x: unknown) => x);
-      expect(e).toBeInstanceOf(Error);
-      expect(isSandboxGoneError(e)).toBe(false);
-      for (const status of [401, 403]) {
-        failUpdate.set(h.id, status);
-        const u = await s.update?.(h, limits(), sig(), FENCE).catch((x: unknown) => x);
-        expect(u).toBeInstanceOf(Error);
-        expect(String((u as Error).message)).toMatch(new RegExp(`HTTP ${status}`));
-        expect(isSandboxGoneError(u)).toBe(false);
-      }
-      // the VM keeps its old policy: the kernel records it unapplied and offers a file reset
-      for (const status of [500, 503]) {
-        failUpdate.set(h.id, status);
-        expect(await s.update?.(h, limits(), sig(), FENCE)).toBe("recreate");
-      }
-      expect(updates.get(h.id)).toBeUndefined();
-    });
-
-    it("abort: an aborted call rejects at once; an abort during resume rejects with its reason", async () => {
-      const h = await provision(s, limits());
-      await s.suspend(h, sig());
-      const before = AbortSignal.abort(new Error("stop early"));
-      await expect(s.update?.(h, limits(), before, FENCE)).rejects.toThrow(/stop early/);
-      const connects = () =>
-        fake.calls.filter((c) => c.path === `/v2/sandboxes/${h.id}/connect`).length;
-      const seen = connects();
-      fake.hangNext({ method: "POST", path: /\/connect$/ });
-      const ac = new AbortController();
-      const p = s.update?.(h, limits(), ac.signal, FENCE);
-      // the hanging connect reached the fake (so the hang is used up, not left for later tests)
-      await waitFor(() => connects() > seen);
-      ac.abort(new Error("stop now"));
-      await expect(p).rejects.toThrow(/stop now/);
-      expect(updates.get(h.id)).toBeUndefined();
-    });
-  });
-
   describe("exec", () => {
     let h: { id: string };
     beforeAll(async () => {
@@ -1230,7 +1892,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       h = await provision(sbx);
     });
 
-    const run = (command: string, over: Partial<Parameters<DeviceProvider["exec"]>[1]> = {}) =>
+    const run = (command: string, over: Partial<Parameters<ShortProvider["exec"]>[1]> = {}) =>
       sbx.exec(h, {
         ...who(),
         command,
@@ -1261,7 +1923,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       expect((await run("pwd", { cwd: "/tmp" })).stdout.trim()).toBe(
         realpathSync(fake.hostPath(h.id, "/tmp")),
       );
-      await expect(run("true", { env: { "A=B": "x" } })).rejects.toThrow(/environment variable/);
+      await expect(run("true", { env: { "A=B": "x" } })).rejects.toThrow(/env names/);
     });
 
     it("extends the sandbox timeout for long commands", async () => {
@@ -1281,19 +1943,24 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
 
     it("times out: kills the command and its children, resolves timedOut", async () => {
       const started = Date.now();
-      const r = await run("echo started; sleep 30 & sleep 30; echo never", { timeoutMs: 500 });
+      const tag = newExecTag();
+      const r = await run("echo started; sleep 30 & sleep 30; echo never", { timeoutMs: 500, tag });
       expect(r.timedOut).toBe(true);
       expect(r.exitCode).toBeNull();
       expect(r.stdout).toContain("started");
       expect(Date.now() - started).toBeLessThan(5000);
       await waitFor(() => fake.running(h.id).length === 0);
-      // 沙箱仍可用
+      expect(await make().backgroundStatus(h, { tag }, sig())).toEqual({
+        state: "exited",
+        exitCode: null,
+      });
       expect((await run("echo ok")).stdout).toBe("ok\n");
     });
 
     it("abort mid-run kills the command and resolves exitCode null, timedOut false", async () => {
       const ac = new AbortController();
-      const p = run("echo begin; sleep 30", { signal: ac.signal });
+      const tag = newExecTag();
+      const p = run("echo begin; sleep 30", { signal: ac.signal, tag });
       await waitFor(() => fake.running(h.id).length > 0);
       const pids = fake.running(h.id).map((x) => x.pid);
       await new Promise((r) => setTimeout(r, 200));
@@ -1301,6 +1968,10 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       const r = await p;
       expect(r).toMatchObject({ exitCode: null, timedOut: false, stdout: "begin\n" });
       await waitFor(() => pids.every((pid) => !fake.alive(pid)));
+      expect(await make().backgroundStatus(h, { tag }, sig())).toEqual({
+        state: "exited",
+        exitCode: null,
+      });
     });
 
     it("kill script cannot run → reboots the sandbox (pause + connect memory:false), all processes die", async () => {
@@ -1311,13 +1982,18 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
         "envd busy",
       );
       const started = Date.now();
-      const r = await run("echo go; sleep 30 & sleep 30", { timeoutMs: 500 });
+      const tag = newExecTag();
+      const r = await run("echo go; sleep 30 & sleep 30", { timeoutMs: 500, tag });
       expect(r).toMatchObject({ timedOut: true, exitCode: null, stdout: "go\n" });
       expect(Date.now() - started).toBeLessThan(8000);
       expect(fake.reboots.get(h.id)).toBe(r0 + 1);
       expect(fake.sandboxes.get(h.id)?.state).toBe("running");
       expect(warns.join("\n")).toMatch(/rebooting/);
       await waitFor(() => fake.running(h.id).length === 0);
+      expect(await make().backgroundStatus(h, { tag }, sig())).toEqual({
+        state: "exited",
+        exitCode: null,
+      });
       expect((await run("echo ok")).stdout).toBe("ok\n");
     });
 
@@ -1345,7 +2021,9 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
           500,
           "control plane down",
         );
-        const r = await run("echo go; sleep 2", { timeoutMs: 300 });
+        const tag = newExecTag();
+        const r = await run("echo go; sleep 2", { timeoutMs: 300, tag });
+        expect(await make().backgroundStatus(h, { tag }, sig())).toEqual({ state: "running" });
         expect(r).toMatchObject({ timedOut: true, exitCode: null, stdout: "go\n" });
         const log = warns.join("\n");
         expect(log).toMatch(/reboot failed/);
@@ -1540,8 +2218,9 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
 
     it("the provider's own scripts run with the system PATH; only the command keeps envd's (#106)", async () => {
       const from = fake.calls.length;
+      const tag = newExecTag();
       await sbx.exec(h, {
-        ...who(),
+        tag,
         command: "true",
         timeoutMs: 5000,
         maxOutputBytes: 10,
@@ -1551,7 +2230,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       await sbx.writeFile(h, "/skills/p/SKILL.md", new TextEncoder().encode("x"), sig());
       await sbx.readFile(h, "/workspace/p.txt", { maxBytes: 10, signal: sig() });
       await sbx.stat(h, "/workspace/p.txt", sig());
-      await sbx.killAll?.(h, sig());
+      await sbx.kill(h, { tags: [tag] }, sig());
       const starts = fake.calls
         .slice(from)
         .filter((c) => c.path === "/process.Process/Start")
@@ -1565,49 +2244,10 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       // the command keeps envd's PATH; setsid and timeout are looked up on the system PATH
       expect(launch[0]?.cmd).toBe("/bin/sh");
       expect(launch[0]?.envs?.PATH).toBeUndefined();
-      expect(launch[0]?.args.at(-1)).toBe(systemPath);
+      expect(launch[0]?.args.at(-3)).toBe(systemPath);
       const scripts = starts.filter((p) => !p.args.includes("capybara-launch"));
       expect(scripts.length).toBeGreaterThanOrEqual(5);
       for (const p of scripts) expect(p.envs?.PATH).toBe(systemPath);
-    });
-
-    it("killAll stops every leftover exec command (also after pause), gone → SandboxGoneError", async () => {
-      await orphan("sleep 41 & sleep 42", 600_000);
-      await orphan("sleep 43", 600_000);
-      await waitFor(() => fake.running(h.id).length === 2);
-      const pids = fake.running(h.id).map((p) => p.pid);
-      await sbx.killAll?.(h, sig());
-      await waitFor(() => pids.every((pid) => !fake.alive(pid)));
-      // 进程的输出管道全部关闭（孙进程也都结束）才会从 running 里消失
-      await waitFor(() => fake.running(h.id).length === 0);
-      const kill = fake.calls.filter((c) => c.path === "/process.Process/Start").at(-1);
-      expect(kill?.user).toBe("sandbox");
-      expect(argsOf(kill as FakeE2BCall)).toContain("capybara-killall");
-
-      // a paused sandbox: killAll connects (resumes) it first; pausing without memory already
-      // ended the command
-      await orphan("sleep 44", 600_000);
-      await waitFor(() => fake.running(h.id).length === 1);
-      const pid = fake.running(h.id)[0]?.pid as number;
-      await sbx.suspend(h, sig());
-      await sbx.killAll?.(h, sig());
-      await waitFor(() => !fake.alive(pid) && fake.running(h.id).length === 0);
-      expect(fake.sandboxes.get(h.id)?.state).toBe("running");
-      // 沙箱照常可用
-      expect(
-        (
-          await sbx.exec(h, {
-            ...who(),
-            command: "echo ok",
-            timeoutMs: 5000,
-            maxOutputBytes: 100,
-            signal: sig(),
-          })
-        ).stdout,
-      ).toBe("ok\n");
-
-      await fake.expire(h.id);
-      await expect(sbx.killAll?.(h, sig())).rejects.toSatisfy(isSandboxGoneError);
     });
   });
 
@@ -1626,14 +2266,12 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
         timeoutMs: o.timeoutMs ?? 15_000,
         maxOutputBytes: 1000,
         signal: o.signal ?? sig(),
-        tag: o.tag ?? randomUUID(),
+        tag: o.tag ?? newExecTag(),
         actor: ACTOR,
       });
 
-    it("declares concurrent exec with killTagged; the control file carries the tag", async () => {
-      expect(sbx.concurrentExec).toBe(true);
-      expect(typeof sbx.killTagged).toBe("function");
-      const tag = randomUUID();
+    it("the control file carries the tag", async () => {
+      const tag = newExecTag();
       await run("true", { tag });
       const start = fake.calls.filter((c) => c.path === "/process.Process/Start").at(-1);
       expect(argsOf(start as FakeE2BCall)).toContain(`/tmp/.capybara-exec-${tag}-`);
@@ -1642,8 +2280,8 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
     it("two sleep 2; date commands overlap", async () => {
       const t0 = Date.now();
       const [a, b] = await Promise.all([
-        run("sleep 2; date +%s", { tag: randomUUID() }),
-        run("sleep 2; date +%s", { tag: randomUUID() }),
+        run("sleep 2; date +%s", { tag: newExecTag() }),
+        run("sleep 2; date +%s", { tag: newExecTag() }),
       ]);
       expect(a.exitCode).toBe(0);
       expect(b.exitCode).toBe(0);
@@ -1651,31 +2289,33 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       expect(Date.now() - t0).toBeLessThan(3900);
     });
 
-    it("killTagged kills one tag's process tree and leaves the other running", async () => {
-      const [ta, tb] = [randomUUID(), randomUUID()];
+    it("kill kills one tag's process tree and leaves the other running", async () => {
+      const [ta, tb] = [newExecTag(), newExecTag()];
       const bStop = new AbortController();
       const a = run("sleep 51 & sleep 52", { tag: ta });
       const b = run("sleep 53; echo never", { tag: tb, signal: bStop.signal });
       await waitFor(() => fake.running(h.id).length === 2);
       const before = fake.running(h.id).map((p) => p.pid);
-      await sbx.killTagged?.(h, [ta], sig());
+      await sbx.kill(h, { tags: [ta] }, sig());
       const ra = await a;
       expect(ra.exitCode).not.toBe(0);
       await waitFor(() => fake.running(h.id).length === 1);
       expect(before.filter((p) => fake.alive(p))).toHaveLength(1);
       const kill = fake.calls.filter((c) => c.path === "/process.Process/Start").at(-1);
       expect(kill?.user).toBe("sandbox");
-      expect(argsOf(kill as FakeE2BCall)).toContain("capybara-killtagged");
+      expect(argsOf(kill as FakeE2BCall)).toContain("capybara-kill");
       bStop.abort();
       expect(await b).toMatchObject({ exitCode: null, timedOut: false });
     });
 
-    it("killTagged matches whole tags: a tag that is a prefix of another kills only its own", async () => {
+    it("kill matches whole tags: tags differing in the last digit stay distinct", async () => {
       const stop = new AbortController();
-      const short = run("sleep 61", { tag: "deadbeef" });
-      const long = run("sleep 62", { tag: "deadbeef-1", signal: stop.signal });
+      const tag = newExecTag();
+      const sibling = tag.slice(0, -1) + (tag.endsWith("0") ? "1" : "0");
+      const short = run("sleep 61", { tag });
+      const long = run("sleep 62", { tag: sibling, signal: stop.signal });
       await waitFor(() => fake.running(h.id).length === 2);
-      await sbx.killTagged?.(h, ["deadbeef"], sig());
+      await sbx.kill(h, { tags: [tag] }, sig());
       expect((await short).exitCode).not.toBe(0);
       await waitFor(() => fake.running(h.id).length === 1);
       stop.abort();
@@ -1684,8 +2324,8 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
 
     it("a timed-out command kills only itself", async () => {
       const [a, b] = await Promise.all([
-        run("sleep 30", { tag: randomUUID(), timeoutMs: 1000 }),
-        run("sleep 3; echo b", { tag: randomUUID() }),
+        run("sleep 30", { tag: newExecTag(), timeoutMs: 1000 }),
+        run("sleep 3; echo b", { tag: newExecTag() }),
       ]);
       expect(a).toMatchObject({ timedOut: true, exitCode: null });
       expect(b).toMatchObject({ exitCode: 0, stdout: "b\n" });
@@ -1695,8 +2335,8 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       await sbx.suspend(h, sig());
       expect(fake.sandboxes.get(h.id)?.state).toBe("paused");
       const [a, b, st] = await Promise.all([
-        run("echo a", { tag: randomUUID() }),
-        run("echo b", { tag: randomUUID() }),
+        run("echo a", { tag: newExecTag() }),
+        run("echo b", { tag: newExecTag() }),
         sbx.stat(h, "/workspace", sig()),
       ]);
       expect(a).toMatchObject({ exitCode: 0, stdout: "a\n" });
@@ -1710,8 +2350,8 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       expect((await run("echo ok")).stdout).toBe("ok\n");
     });
 
-    it("killTagged and exec reject a tag outside SANDBOX_TAG_RE", async () => {
-      await expect(sbx.killTagged?.(h, ["bad tag; rm -rf /"], sig())).rejects.toThrow(/tag/);
+    it("kill and exec reject a tag outside SANDBOX_TAG_RE", async () => {
+      await expect(sbx.kill(h, { tags: ["bad tag; rm -rf /"] }, sig())).rejects.toThrow(/tag/);
       await expect(run("true", { tag: "UPPER" })).rejects.toThrow(/tag/);
     });
   });

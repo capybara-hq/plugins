@@ -100,6 +100,7 @@ export class AgyDriver extends BaseDriver {
 
   protected async beginTurn(text: string): Promise<void> {
     const peer = this.peer ?? (await this.launch());
+    this.checkDelivery();
     const epoch = this.epoch;
     peer
       .request<Json>(
@@ -161,14 +162,19 @@ export class AgyDriver extends BaseDriver {
     if (opts.mode !== undefined && !AGY_MODES.some((m) => m.id === opts.mode))
       throw new Error(`Antigravity has no mode "${opts.mode}".`);
     const file = this.binary();
+    this.claimLaunch();
     const epoch = this.epoch;
     this.nonce = newNonce();
     const args = ["acp", ...(opts.mode === "yolo" ? ["--dangerously-skip-permissions"] : [])];
-    const proc: ChildProcessWithoutNullStreams = spawnAgent(file, args, {
-      cwd: opts.cwd,
-      env: this.ctx.env,
-    });
-    this.proc = proc;
+    const proc: ChildProcessWithoutNullStreams = spawnAgent(
+      file,
+      args,
+      {
+        cwd: opts.cwd,
+        env: this.ctx.env,
+      },
+      (child) => this.recordLaunch(child),
+    );
     try {
       await spawned(proc);
     } catch (e) {
@@ -320,19 +326,38 @@ export class AgyDriver extends BaseDriver {
     }
     this.flushMessage();
     const options = new Map<string, string>();
-    const shown: { id: string; requiresSignature: boolean; label: { zh: string; en: string } }[] =
-      [];
+    const shown: {
+      id: string;
+      decision: import("@capybara-hq/plugin-sdk").AnswerDecision;
+      label: { zh: string; en: string };
+    }[] = [];
     for (const raw of Array.isArray(params.options) ? params.options : []) {
       const o = obj(raw);
       const agentId = str(o?.optionId);
       if (o === undefined || agentId === undefined) continue;
-      const ours = safeId(agentId, 64);
-      if (options.has(ours)) continue;
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(agentId)) continue;
+      if (
+        o.kind !== "allow_once" &&
+        o.kind !== "allow_always" &&
+        o.kind !== "reject_once" &&
+        o.kind !== "reject_always"
+      )
+        continue;
+      const ours = agentId;
+      if (options.has(ours)) {
+        peer.respond(id, { outcome: { outcome: "cancelled" } });
+        return;
+      }
       options.set(ours, agentId);
       const name = str(o.name) ?? agentId;
       shown.push({
         id: ours,
-        requiresSignature: o.kind !== "reject_once" && o.kind !== "reject_always",
+        decision:
+          o.kind === "reject_once" || o.kind === "reject_always"
+            ? "deny"
+            : o.kind === "allow_always"
+              ? "allow-session"
+              : "allow",
         label: { zh: KIND_LABELS[str(o.kind) ?? ""]?.zh ?? name, en: name },
       });
     }

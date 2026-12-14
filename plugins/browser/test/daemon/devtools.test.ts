@@ -345,7 +345,7 @@ it("carries a site decision through extension setup to the exact daemon origin",
     async loopbackPorts() {
       return [];
     },
-    requestSiteAccess(receivedCall, ask) {
+    async requestSiteAccess(receivedCall, ask) {
       expect(receivedCall).toBe(call);
       challenges.push(ask);
     },
@@ -858,4 +858,25 @@ it("stops a cookie clear when its grant expires while looking up the cookies", a
     lookup.mockRestore();
     clock.mockRestore();
   }
+});
+
+it("rejects malformed loopback port updates before changing the daemon grants", async () => {
+  const update = (loopbackPorts: unknown) =>
+    rawRequest(daemon.socketPath, { ...conv("ports"), op: "loopback_ports", loopbackPorts });
+  for (const invalid of [
+    null,
+    "80",
+    ["80"],
+    [0],
+    [-1],
+    [65536],
+    [1.5],
+    [80, 80],
+    Array.from({ length: 33 }, (_, i) => i + 1),
+  ])
+    expect(await update(invalid)).toMatchObject({
+      ok: false,
+      message: expect.stringContaining("loopbackPorts"),
+    });
+  expect(await update([65535, 1])).toMatchObject({ ok: true });
 });

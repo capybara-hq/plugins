@@ -11,9 +11,9 @@ import {
   type DriverSink,
   type UsageReport,
 } from "../protocol.js";
-import { AGY_MODES, AgyDriver } from "./agy.js";
-import { CLAUDE_MODES, ClaudeDriver } from "./claude.js";
-import { CODEX_MODES, CodexDriver } from "./codex.js";
+import { AgyDriver } from "./agy.js";
+import { ClaudeDriver } from "./claude.js";
+import { CodexDriver } from "./codex.js";
 import { type AgentEnvOptions, agentUsage, detectAgent } from "./detect.js";
 import { agentEnv, type Env, killAllAgents } from "./process.js";
 
@@ -54,9 +54,4 @@ export class RealRegistry implements AgentRegistry {
   close(): Promise<void> {
     return killAllAgents();
   }
-}
-
-export function checkMode(kind: AgentKind, mode: string) {
-  const choices = { agy: AGY_MODES, codex: CODEX_MODES, claude: CLAUDE_MODES }[kind];
-  if (!choices.some((choice) => choice.id === mode)) throw Error("Unknown local agent mode.");
 }

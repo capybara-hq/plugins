@@ -1,14 +1,28 @@
 # @capybara-hq/plugin-device-e2b
 
-The E2B implementation of devices (`device-provider@1`): one E2B sandbox per device (E2B cloud or self-hosted E2B). E2B has no volume
+The E2B implementation of devices (`device-provider@2`): one E2B sandbox per device (E2B cloud or self-hosted E2B). E2B has no volume
 separate from a micro-VM, so the device's file system **is** the E2B sandbox kept paused without memory, and an instance is the same sandbox
-resumed through connect. It can run alongside `@capybara-hq/plugin-device-docker` and other device providers (`device-provider@1` is a multi
+resumed through connect. It can run alongside `@capybara-hq/plugin-device-docker` and other device providers (`device-provider@2` is a multi
 point: each device stays bound to the provider that made it), and uses the same image. Renamed from `@capybara-hq/plugin-sandbox-e2b` (no alias:
 devices made by the old plugin read as unavailable and are recreated).
 
 **Device page**: `report` describes the device as an E2B sandbox (microVM) whose files are kept by pausing it, names the metadata-service residual
 (see "Network policy"), lists no limits (the template fixes cpu, memory and disk) and offers a files reset. New devices are made from the short
 `device-connection` guide (`guides/connect.md`): name it and create it.
+
+## Provider declarations
+
+| Declaration | Value | What it means |
+| --- | --- | --- |
+| `owner` | `false` | The platform or org consents when it enables the provider. The sandbox covers the whole instance, with or without a project. |
+| `outsideSandbox` | `false` | Commands stay inside the instance. |
+| `privateHosts` | `false` | Private hosts are refused without asking. See the metadata exception below. |
+| `egressAllowlist` | `true` | Public internet is open or restricted to an allowlist. The org may narrow the platform default. The instance has its own loopback. |
+| `hostServices` | `false` | Services run inside the instance. |
+
+For `kill({ tags })`, `killed` lists live commands actually stopped. Only `stopped` confirms that
+a tag cannot start or continue, even after a lost reply. Retry cancellation for missing tags.
+A `too_old` result leaves the outcome unknown. Never rerun the command.
 
 ## Deployment config
 
@@ -20,14 +34,14 @@ devices made by the old plugin read as unavailable and are recreated).
 | `domain` | `e2b.app` | Sandbox domain: the envd address is `https://49983-<sandbox id>.<domain>`; when the API returns the sandbox's own `domain`, the returned one wins |
 | `timeoutSeconds` | `3600` | Sandbox timeout (60–86400 seconds); when it expires E2B **auto-pauses** (does not delete), see "Lifecycle" |
 | `domainAllowlist` | `true` | Whether E2B supports a per-domain network allowlist; set `false` for self-hosted versions that do not, and an allowlist degrades to no network with a warning |
-| (removed) `openEgress` / `allowOpenEgress` | — | Both fail the strict schema with a pointer to the network policy: the org's cloud network (`limits.network`) decides (see "Network policy") |
+| (removed) `openEgress` / `allowOpenEgress` | — | Both fail the strict schema with a pointer to the network policy: the rules of each call decide the network (see "Network policy") |
 
 ```bash
 export CAPYBARA_EXTENSIONS='["@capybara-hq/plugin-device-e2b"]'
 export CAPYBARA_EXTENSION_CONFIG='{"device-e2b":{"apiKey":"e2b_…"}}'
 ```
 
-The deployment config schema is strict: extra keys are errors. The kernel config `sandbox.image` has no effect on this plugin: `device-provider@1` passes
+The deployment config schema is strict: extra keys are errors. The kernel config `sandbox.image` has no effect on this plugin: `device-provider@2` passes
 the image only to `create`, but on E2B the image is fixed when the file system (the E2B sandbox) is created, from the template.
 
 ## Template (the same image as the Docker plugin)
@@ -79,18 +93,16 @@ Then set `template` to `capybara-sandbox`. Image conventions (the plugin depends
 
 ## Lifecycle
 
-| `device-provider@1` | E2B call |
+| `device-provider@2` | E2B call |
 |---|---|
-| `createFileSystem` | Lists by the metadata `capybara-sandbox-name=<name>` (`GET /v2/sandboxes?metadata=…&state=running,paused`, paginated) and returns an existing sandbox of that name (the kernel may have stopped before recording the handle); otherwise ensures the template (above), `POST /v2/sandboxes` (`templateID`, `metadata`, `timeout`, `autoPause: true`, `autoPauseMemory: false`, `secure: true`, network settings), then pauses it without memory (`POST /sandboxes/{id}/pause` `{memory: false}`); the file system handle is E2B's sandbox id. An older kernel's limits are refused before any E2B call |
-| `create` (instance) | `POST /v2/sandboxes/{id}/connect` `{timeout}` on the file system's sandbox (resumed; a 409 while another resume is in flight is retried); the instance handle carries the same id. E2B's 404 → `FileSystemGoneError` (the files are lost, never replaced by an empty sandbox); other failures, a bare 404 included, are ordinary errors. `image` and `limits` are ignored: they were fixed at `createFileSystem` |
-| `update` (`limitsApplyAt: "fileSystem"`) | Applies the new network policy to the running sandbox without recreating it: connect first (resumes a paused one), then `PUT /sandboxes/{id}/network` (see "Network policy"); returns `"updated"`. E2B's 404 at either step → `SandboxGoneError`; an older kernel's limits are refused before any call |
-| `resume` | `POST /v2/sandboxes/{id}/connect` (a paused one is resumed, and a running one gets its timeout pushed back); 404 → `gone` |
+| `createFileSystem` | Lists by the metadata `capybara-sandbox-name=<name>` (`GET /v2/sandboxes?metadata=…&state=running,paused`, paginated) and returns an existing sandbox of that name (the kernel may have stopped before recording the handle); otherwise ensures the template (above), `POST /v2/sandboxes` (`templateID`, `metadata`, `timeout`, `autoPause: true`, `autoPauseMemory: false`, `secure: true`, `allow_internet_access: false`: a file system is made with no network, the rules of its first instance open what they allow), then pauses it without memory (`POST /sandboxes/{id}/pause` `{memory: false}`); the file system handle is E2B's sandbox id. |
+| `create` (instance) | `POST /v2/sandboxes/{id}/connect` `{timeout}` on the file system's sandbox (resumed; a 409 while another resume is in flight is retried); the instance handle carries the same id. E2B's 404 → `FileSystemGoneError` (the files are lost, never replaced by an empty sandbox); other failures, a bare 404 included, are ordinary errors. `image` and `limits` are ignored: they were fixed at `createFileSystem`. It then puts the instance's baseline `rules` in force (the network, below) |
+| `resume` | `POST /v2/sandboxes/{id}/connect` (a paused one is resumed, and a running one gets its timeout pushed back); 404 → `gone`; the `rules` it receives are put in force on the resumed VM, never an older network than the latest rules |
 | `suspend`, `destroy` (instance) | `POST /sandboxes/{id}/pause` `{memory: false}` (the SDK's `mode: "filesystem"`): every process ends, the files stay, like the Docker plugin stopping or removing its container; a missing one (404) or an already paused one (409) also counts as success |
 | `destroyByName` | Lists running sandboxes by the metadata name and pauses each without memory (files kept) |
-| `destroyFileSystem` / `destroyFileSystemByName` | `DELETE /sandboxes/{id}` (a missing one also counts as success); by name it first lists by metadata (running and paused), which also removes a `sandbox@1` sandbox under a `cap-<conversationId>` name |
+| `destroyFileSystem` / `destroyFileSystemByName` | `DELETE /sandboxes/{id}` (a missing one also counts as success); by name it first lists by metadata (running and paused), and verifies the trusted binding before removal |
 | Inactivity destruction | Nothing to do on E2B's side (the sandbox is already paused) |
-| `killAll` | After connect (a paused one is resumed first; paused without memory, no process comes back), runs a script as the sandbox user that kills every command started through `exec` that is still running (SIGKILL by process group and session); called when the kernel takes over from a crashed previous lock holder |
-| Concurrent use (`concurrentExec`, `killTagged`) | Declares `concurrentExec: true`: envd runs each `process.Start` independently, so the sessions of one device (and their sub-agents) run commands and file operations in its sandbox at the same time. Each exec's control file carries the holder's tag (`/tmp/.capybara-exec-<tag>-<uuid>`, tags checked against `SANDBOX_TAG_RE`); `killTagged` runs a script as the sandbox user that kills only the commands of the given tags. Concurrent `connect` calls are idempotent (a running sandbox only gets its timeout extended); a 409 answered while another call's resume is in flight is retried briefly (5 × 500 ms; to be confirmed on real E2B, see `test/live`). Uploads use UUID names in the staging directory. When a kill cannot run, the reboot fallback (pause + cold `connect`) also ends live siblings' commands (a last resort) |
+| Concurrent use | envd runs each `process.Start` independently, so the sessions of one device (and their sub-agents) run commands and file operations in its sandbox at the same time. Each exec's control file carries the command's tag (`/tmp/.capybara-exec-<tag>-<uuid>`, UUIDv7); `kill({ tags })` rejects any non-UUIDv7 tag before accessing history or retiring a VM. It accepts old UUIDv7 stop receipts and runs a script as the sandbox user that kills only the commands of the given tags and returns durable cancellation acknowledgements for those proven stopped. Concurrent `connect` calls are idempotent (a running sandbox only gets its timeout extended); a 409 answered while another call's resume is in flight is retried briefly (5 × 500 ms; to be confirmed on real E2B, see `test/live`). Uploads use UUID names in the staging directory. A verified survivor requires a cold restart of the running VM, ending sibling commands too |
 | `exec` / file operations | First connect (a paused one is resumed, which is the contract's "auto-start"; the envd access token is fetched. **If no token can be obtained it does not connect and sends no request without a token; it reports `SandboxGoneError` (`resume` returns `gone`), and the kernel tries a new instance once, but `create` reconnects the same E2B sandbox and fails the same way, so the device stays unusable until its files are reset
 or the device is recreated**; the timeout is pushed to at least "command timeout + 120 seconds", and not beyond 24 hours), then calls envd; a connect that returns an E2B-format 404 (`{code: 404, …}`) → `SandboxGoneError`; a bare 404 (a proxy, a misconfigured `apiUrl`), 401 / 5xx / network errors → ordinary errors. pause / delete also treat only an E2B-format 404 as "does not exist" |
 
@@ -112,7 +124,7 @@ or the device is recreated**; the timeout is pushed to at least "command timeout
   `setsid -w /bin/sh -c <wrapper> … timeout -s KILL <timeout + 5 seconds> /bin/bash -c <command>`; the wrapper first writes the session id to
   `/tmp/.capybara-exec-<uuid>.pid`. `setsid` and `timeout` are looked up on the system PATH (`/usr/sbin:/usr/bin:/sbin:/bin`, root-owned) only, never on
   the command's PATH, whose first entry `/workspace/.cache/npm-global/bin` the sandbox user can write; the command keeps envd's PATH, and every other
-  provider-run script (kills, file calls, root writes, runtime staging) gets `PATH` set to the system PATH (#106). The `timeout` inside the sandbox is the backstop: when a kernel replica crashes the timer on the plugin side is gone, disconnecting envd's stream does not end
+  provider-run script (kills, file calls, root writes) gets `PATH` set to the system PATH (#106). The `timeout` inside the sandbox is the backstop: when a kernel replica crashes the timer on the plugin side is gone, disconnecting envd's stream does not end
   the process, and pause then resume would bring the process back; on expiry it kills the process group the command is in.
   On timeout or abort: a kill-processes script runs as the sandbox user, SIGKILLing all processes the command spawned by process group and session (the same as the Docker plugin),
   then every process whose environment carries the command's marker `CAPYBARA_EXEC=<control file>` (set on every exec, so a child that left the
@@ -134,13 +146,11 @@ or the device is recreated**; the timeout is pushed to at least "command timeout
   UTF-8 character boundary. envd sends a keepalive event every 50 seconds, so a command with no output for a long time is not disconnected by an intermediate proxy.
 - **readFile / stat**: small `head -c` / `stat` scripts run in the sandbox as the sandbox user (permissions and symlinks are resolved as the sandbox user). A missing file → null,
   and readFile on a directory also returns null.
-- **list / scan** (projects): a `python3 -I` script (`src/listing.ts`, the same file as the Docker plugin's; it follows the rules of core's local device docker mode) runs in the sandbox as the
-  sandbox user under `timeout -s KILL 30` with `PATH=/usr/local/bin:/usr/bin:/bin`, the normalized path passed as argv. The reachable area is `/workspace` (core spec 2026-11-14 project root §4.2; the kernel scopes a cloud device's projects to it): a path
-  outside it, also through a link, is refused with `ProjectPathRefusedError` and a fixed reason (en / zh) the kernel answers as `device.project_refused`, and the owner
-  browse (`browse`: `stat` / `list` / `scan`, what the kernel adds projects through) refuses such a path the same way before anything runs, so the device page
-  explains the refusal when the project is added; a link whose target leaves it is not a directory. `scan` walks breadth-first, at most 500 directories, two levels below the
-  base, without following links. An abort returns at once; the read-only script ends at its time limit at worst. A template without python3 or timeout gets a clear error (the
-  published template has both), and so does a listing that hits the 30 s limit.
+- **Project discovery.** Use `list` and `scan` only within `/workspace`. Paths outside it, including through links, raise `ProjectPathRefusedError` (`device.project_refused`).
+  Ordinary `stat` validates the sandbox path shape without that project restriction.
+  The sandbox user runs `src/listing.ts`'s Python script with `python3 -I`, a normalized path argument, `PATH=/usr/local/bin:/usr/bin:/bin` and a 30-second timeout.
+  `scan` walks breadth-first through at most 500 directories and two levels below the base without following links.
+  Abort returns immediately. The script requires Python 3 and `timeout`.
 - **writeFile**: envd's upload endpoint opens the target as root and follows symlinks, so writing to the target directly could bypass permissions with something like `/workspace/l -> /etc`.
   So the plugin only transfers the bytes to a root-only staging directory `/opt/capybara/upload/<uuid>` (`/opt/capybara` owned by root, 0700), then runs as root
   `runuser -u sandbox -- sh -c 'mkdir -p …; cat > target' < staging file`: root only opens the staging file, while creating the directory and writing the target are both resolved as the
@@ -148,50 +158,79 @@ or the device is recreated**; the timeout is pushed to at least "command timeout
 - **/skills is read-only**: `/skills` is owned by root (0755) and the sandbox user can only read it. `writeFile("/skills/…")` writes directly as root (`umask 022`,
   file mode 0644); the sandbox user cannot place symlinks in `/skills`, so root's writes cannot be redirected elsewhere.
 
-## Network policy (`limits.network`)
+## Network policy (the rules of a call)
 
-The kernel sends the device's effective sandbox network as `limits.network` (`{ kind: "open-public" | "allowlist", hosts }`; the
-limits carry no mode: the microVM is the sandbox, see "Permission profiles"). This plugin enforces the network and never reads any
-org or device setting. Every network policy uses **the same template** (one image for all); the policy changes only the network. cpu / memory / disk stay those of the template (see
+Every call carries its rules (`OperationRules`): the public network (`"open"` or an allowlist), private hosts and write roots (the
+whole instance: the device has no owner). **device-e2b does not declare `privateHosts`**: private addresses on this device belong
+to E2B's own infrastructure, not to anything of the customer's, so every network policy denies them and nothing is ever asked or
+reported (`network.asks` and `network.privateAccess` stay empty). A command that fails and names a private address in its command
+line gets the documented text appended to its stderr: "Private addresses on this device belong to its hosting provider's
+infrastructure and are not reachable." This plugin enforces the network and never reads any org or device setting. Every network
+policy uses **the same template**; the policy changes only the network. cpu / memory / disk stay those of the template (see
 "Resources").
+
+How it is applied (the VM's network is E2B's `PUT /sandboxes/{id}/network`, which replaces the whole configuration at once with no
+restart):
+
+- **A file system is made closed** (`allow_internet_access: false`): before any rules, nothing is reachable, and a fresh provider
+  object on an existing instance never widens what the VM already has.
+- **The most recent rules win**, for the whole VM. `create`, `resume`, `ensureService`, every command and every file call
+  (`readFile`, `writeFile`, `stat`) read the network the VM applies (`GET /sandboxes/{id}`) and replace it only when it differs from
+  the public network of the call's rules. Every allowlist entry passes `validateAllowHost` first (a name, never an IP or a CIDR).
+  `list` and `scan` carry no rules and change nothing. A 404 of the update is "gone" only when a following `GET` says the sandbox
+  is missing; a sandbox that exists (paused meanwhile) is an ordinary, retryable error and nothing was applied.
+- **Narrowing cuts what runs (`narrows`).** E2B documents nothing about connections that are already open when `denyOut` / `allowOut`
+  change, and this was not verified live: assume they may survive. So when the new network reaches less than the VM's applied one
+  (an unknown applied network, open replaced by an allowlist or none, an allowlist that lost a host or became none), the provider
+  **kills first, then updates, then kills again, and only then lets the call go on**: every command of every session, background
+  and foreground (the wrappers, and anything that left their session, found by the `CAPYBARA_EXEC` environment marker every
+  command carries), and the device service processes (the service user's, as root). The first kill runs while the old network
+  still lets the FINs of the killed connections through; the second catches what was started in between. The call's own command
+  has not started yet. A pid is never killed on the word of a record: only a process whose command line or environment carries
+  the marker is. A widening or an unchanged network kills nothing.
+- **Pause and resume.** E2B cannot update the network of a paused sandbox (404, verified 2026-11-08), so the provider **closes the
+  network before it pauses** (`suspend`, `destroy`, `destroyByName`; best effort, logged when it fails): a VM that resumes, by us or
+  by E2B's own auto-resume after the timeout, has no network until the rules of a call put one in force. Residual window: a VM that
+  E2B pauses by itself at the timeout keeps the network it had; it is narrowed (and its processes, which a pause without memory
+  ended anyway, are gone) by the first call's `applyRules`, milliseconds after the resume and before that call answers.
+- **Ordering across replicas.** Each call records its requested policy digest and a unique id in the database before
+  contacting the VM. Even a matching read must check the latest order. A delayed read cannot widen the VM after a
+  later narrowing. A writer reserves the instance before an unconditional E2B network update. Other calls receive
+  a retryable refusal until that write settles. E2B offers no conditional write. If the writer dies or loses the
+  response, the provider leaves the instance unavailable until the outstanding write is reconciled. Clearing that
+  record on a timeout could allow a delayed write to reopen the network. After a confirmed narrowing update,
+  any interrupted cleanup is owed separately. The next caller repeats that sweep before starting work, even if
+  the policy already matches. A crashed cleanup worker's claim expires after its deadline and clock-skew allowance.
 
 E2B's network control ([docs](https://docs.e2b.dev/sandbox/internet-access); the allowlist mapping was verified against the live
 API on 2026-11-14, the field names against the `e2b@2.58.0` SDK's `SandboxNetworkConfig` / `SandboxNetworkUpdateConfig`):
 
-| `limits.network` | Setting when creating the sandbox | Body of `update` (`PUT /sandboxes/{id}/network`) |
+| Public network of the rules | Setting when creating the sandbox | Body of the network update |
 |---|---|---|
-| `{ kind: "allowlist", hosts: [...] }` with hosts | `network: { allowOut: hosts, denyOut: DENIED }` | `{ allowOut: hosts, denyOut: DENIED }` |
-| `{ kind: "allowlist", hosts: [] }` | `allow_internet_access: false` | `{ allow_internet_access: false }` |
-| `{ kind: "open-public", hosts }` | `allow_internet_access: true, network: { denyOut: OPEN_DENIED }` | `{ allow_internet_access: true, denyOut: OPEN_DENIED }` |
+| an allowlist with hosts | (made closed) | `{ allowOut: hosts, denyOut: DENIED }` |
+| an empty allowlist | `allow_internet_access: false` | `{ allow_internet_access: false }` |
+| `"open"` | (made closed) | `{ allow_internet_access: true, denyOut: OPEN_DENIED }` |
 
-`DENIED` is `["0.0.0.0/0", "fc00::/7", "fe80::/10", "::1/128"]`: all IPv4, plus IPv6 unique-local,
-link-local and loopback.
+`DENIED` combines `0.0.0.0/0` with the full `OPEN_DENIED` list. A previously applied allowlist missing any of these
+ranges is treated as unknown and reapplied before work proceeds.
 
 `OPEN_DENIED` (`OPEN_PUBLIC_DENIED` in `src/e2b-api.ts`) is every IPv4 range the SDK closes in open-public mode, taken from
 plugin-sdk's `OPEN_PUBLIC_DENIED_CIDRS` (private, CGNAT, loopback, link-local and metadata including `168.63.129.16`, multicast,
 broadcast and the reserved and documentation ranges, `198.18.0.0/15` among them), plus `fc00::/7`, `fe80::/10` and `::1/128`.
-`open-public` sends no `allowOut` (E2B's allowed entries take precedence over denied ones) and ignores its `hosts`. The expanded
-list is accepted on create and on `update` (live 2026-11-19). `0.0.0.0/8` is not listed: E2B rejects it as an invalid CIDR (live
-2026-11-14). A connection to `0.1.2.3` from inside an open-public VM does not reach a service, but it is not refused by the VM
+`"open"` sends no `allowOut` (E2B's allowed entries take precedence over denied ones). The expanded list is accepted by E2B (live
+2026-11-19). `0.0.0.0/8` is not listed: E2B rejects it as an invalid CIDR (live
+2026-11-14). A connection to `0.1.2.3` from inside an open VM does not reach a service, but it is not refused by the VM
 either: E2B's network layer accepts the TCP connection and closes it without data (`curl: (52) Empty reply from server`, live
-2026-11-19), so where E2B's layer would send such traffic is E2B's to say; treat `0.0.0.0/8` as a residual next to MMDS. The SDK's
-IPv6 closed ranges are not sent (E2B rejects `::/0`; the microVM has no IPv6 route, below). E2B enforces `denyOut` by resolved destination IPv4 (`curl --resolve example.com:80:10.0.0.1`
+2026-11-19); treat `0.0.0.0/8` as a residual next to MMDS. The SDK's IPv6 closed ranges are not sent (E2B rejects `::/0`; the
+microVM has no IPv6 route, below). E2B enforces `denyOut` by resolved destination IPv4 (`curl --resolve example.com:80:10.0.0.1`
 is refused, verified live 2026-11-14), so a public name that resolves to a private address is refused too.
 
-**Residual: the E2B metadata endpoint (MMDS) is reachable under every network policy.** The sandbox's own Firecracker MMDS at
-`169.254.169.254` is not subject to E2B's egress filter: it answers `GET /latest/meta-data/` (401 without a token) and hands out
-a token with `PUT /latest/api/token` even with `denyOut: ["169.254.169.254/32"]`, with every private range denied, under an
-allowlist and with the network fully closed (`allow_internet_access: false`) — verified live on 2026-11-14. With a session token,
-`GET /` answers 200 with the fields `accessTokenHash`, `address`, `envID` and `instanceID` (field names recorded live on
-2026-11-19, values not). Refusing
-`open-public` therefore removed no exposure, so the plugin maps it (decision D1 of core's 2026-11-15 auto mode hardening spec)
-and states the residual here instead. Deployments for which the MMDS exposure is not acceptable run their devices on the Docker
-plugin, whose egress proxy refuses private and metadata addresses by resolved IP.
+**Design §6.5, [plugins#521](https://github.com/capybara-hq/plugins/issues/521)** — metadata service reachable, returns 401 without a token; full isolation not claimed.
 
-**An older kernel is refused**: one that sends `tier` / `egress` / `allowHosts` (or a `network.kind` this plugin does not know)
-gets an English error instead of a guessed policy, so a plugin upgraded without its kernel never opens the network. This plugin
-version goes together with the approval-only profiles core release (support v2, limits without `mode`); upgrade the kernel and the
-sandbox plugins together.
+The sandbox's own Firecracker metadata endpoint is accessible even with public egress closed.
+The conformance test records this separately from passes and skips. Only an unauthenticated
+401 with an empty body matches the expected residual. Fail on any other status or any data.
+Never request credentials or log response data. Choose Docker if metadata must be blocked.
 
 E2B's allowlist ([docs](https://docs.e2b.dev/sandbox/internet-access), verified 2026-10-21):
 
@@ -230,33 +269,6 @@ E2B's allowlist ([docs](https://docs.e2b.dev/sandbox/internet-access), verified 
   handle sensitive data should set `sandboxToolPolicy` to `ask` in the org settings, and / or set the org's network to an empty
   allowlist (no network at all).
 
-**Limits apply at the file system** (`limitsApplyAt: "fileSystem"`): an instance is the same E2B sandbox resumed, so `create` cannot
-change what `createFileSystem` set. A change of network policy reaches an existing device through **`update`**: the kernel calls it
-under the exclusive lease, right after `resume`, when the device's network differs from what its instance applies. `update` sends `PUT /sandboxes/{id}/network` (the `e2b@2.58.0` SDK's `Sandbox.updateNetwork`), which replaces the whole network
-configuration at once, with no restart: running commands keep running, new connections follow the new rules. Its limits:
-
-- **Only a running sandbox can be updated**: a paused sandbox answers E2B's 404 (verified on E2B 2026-11-08; the live test keeps
-  recording it as `[e2b-live] paused network update: …`). `update` therefore connects first (a paused sandbox is resumed), then sends
-  the update; a 404 after that means the sandbox is gone (`SandboxGoneError`). Limits the plugin cannot read throw before the connect.
-- **Only the network changes.** cpu / memory / disk and the template stay. A new allowlist host needs a change of the device's
-  network list (a host cannot be granted per call: the VM's network policy covers the whole instance).
-- **A failed update answers `"recreate"`** (other than a gone VM, an abort, or a 401 / 403 credential error, which stay
-  errors): the VM keeps its old policy, and the kernel records the limits unapplied and offers a file reset, so the device always
-  has a way forward.
-- Connections already open when the rules narrow are E2B's business; the docs do not say whether they are cut.
-- **No fencing token.** The kernel passes a fence token to `update`, `create`, `destroy` and `destroyByName` (core design
-  `2026-11-23-device-update-fencing-design.md`); this plugin ignores it, because `PUT /sandboxes/{id}/network` replaces the
-  policy unconditionally and sandbox metadata is fixed at creation, so there is nowhere to keep a token the write itself
-  checks. **Residual race**: a kernel replica that lost its lease without noticing can still apply an older network policy after
-  a newer holder's change. The plugin therefore implements **`appliedNetwork`**: a pure read of the policy the VM records
-  (`GET /sandboxes/{id}`; it never connects or resumes the VM and never re-applies anything), with no network reported as an
-  empty allowlist and a policy this version does not recognize (such as an earlier version's open-public deny list) as
-  unknown. At each lifecycle step under the exclusive lease (a resume, a running VM the use holds alone, an instance on kept
-  files) the kernel compares it with the limits it recorded and, when the VM allows more (open public over an allowlist, a
-  host the record does not cover) or the answer is unknown, applies the desired policy again through `update`. A stale
-  policy that lands while the VM keeps running under shared uses stays in force until that next step (at the latest after the
-  kernel's maximum running time, when the VM is suspended and resumed).
-
 **Command time limit**: a single command runs at most `sandbox.limits.maxCommandSeconds`, and no more than the time left in the run it belongs to (`runtime.maxRunSeconds`,
 default 900 seconds, Ruling M20); to run long commands, raise `runtime.maxRunSeconds` to at least `maxCommandSeconds`.
 
@@ -293,7 +305,7 @@ as device-docker's (README "Device services and streams" there; `src/services.ts
   files (checked against the digest, written, the record replaced by a temp file and rename). A restart of an unchanged service
   therefore moves no file bytes. The service's environment also names the device's workspace root
   (`CAPYBARA_SERVICE_WORKSPACE=/workspace`).
-- **Network**: the VM's (E2B applies the egress rules to the whole VM and `update` changes them in place), so an `ifRunning`
+- **Network**: the VM's (E2B applies the egress rules to the whole VM; the rules of every call replace them in place), so an `ifRunning`
   ensure after an allowlist change has nothing to re-apply.
 - **Requests and streams**: the relay runs inline (`node --input-type=module -e <SOCKET_RELAY_SOURCE> <socket>`), an envd process
   with stdin kept open; each message is one `SendInput` call (sent in order), the service's messages arrive on its stdout.
@@ -307,100 +319,53 @@ as device-docker's (README "Device services and streams" there; `src/services.ts
   until `stopService`, a pause or the VM's end; the relay has no idle timeout of its own (a keepalive would have to pass through
   the service protocol).
 
-## Permission profiles (operation contract)
+## Tagged commands
 
-The provider implements the permission operation contract of `device-provider@1`: `permissionSupport`, a
-fresh immutable `operation` per invocation, owner `browse`, trusted `prepare` (skills and
-attachments), `revokeOperation` and exact `background` supervision (`start`, `status`, `tail`,
-`readOutput`, `stop`). It changes nothing about the device: one VM, its OS user, files, installed
-environment and network stay shared, no conversation grant updates the VM's network, and no other
-VM is ever made from copied files.
+Every command carries a UUIDv7 tag (checked against the provider clock, one per command, never reused on a device). `exec` runs it through envd as the
+sandbox user in the exec wrapper (`setsid`, the in-sandbox `timeout` a few seconds after `timeoutMs`, a control path
+`/tmp/.capybara-exec-<tag>-<uuid>`, an environment marker that finds processes which left the session). The microVM is the sandbox.
 
-**The instance is the sandbox** (core `2026-11-19-approval-only-profiles-design.md`, decision 1):
-the microVM is the boundary; its whole filesystem is every operation's scope and its network
-policy (above) is the sandbox network. All three profiles are offered and differ only in who
-approves sensitive commands. There are no directory crossings, no running outside the sandbox and
-no per-call host grants. So:
+- **Command history requires database access.** Review `instances`, `commands` and `stop_receipts` on upgrade. They store
+  endpoint and request digests, VM id, kernel device name, org when available, tag, times, launch and stop state.
+  Command text and output stay out of the database. Short row locks order admission, cancellation and network changes.
+- **Upgrade and retained files.** A VM without a visible binding cannot be deleted or adopted from metadata.
+  An authorized handle first reserves a retirement record. A binding hidden by row-level security prevents this
+  reservation. A running legacy VM is paused without memory. Only a kernel-authorized create can rebuild it on
+  the same files, cold-connecting an already paused VM to discard any memory snapshot. Until then, a request to
+  destroy that legacy snapshot reports `DeviceReplacementRequiredError` and all stop obligations remain open.
+  The device stays unavailable if that stop cannot be verified. After rebuilding, allow two minutes for command clock skew and retry. The provider
+  refuses earlier tags, including the boundary millisecond, even after restart. Keep the API endpoint stable. Changing
+  domains, aliases or endpoint paths changes the binding identity and can require this restart.
+- **Launch and status.** An admitted command remains unresolved until launch or cancellation. The background supervisor
+  writes and syncs a launch receipt after starting the wrapper. A retry can recover this receipt after a lost reply.
+  A start marker without a receipt never authorizes another launch or a successful acknowledgement. A paused VM stays
+  paused on status and tail reads. An outstanding admission reads `running`, and an ended command without an exit
+  record reads `exited` with an unknown exit code.
+- **Background deadlines.** The VM supervisor uses a monotonic clock and adopts descendants on Linux
+  (`PR_SET_CHILD_SUBREAPER`). A confirmed deadline kill records `timedOut: true` and a null exit code
+  unless a cancellation barrier is present. Commands that exit 124 or 137 keep those codes. The
+  in-sandbox `timeout` command retains its five seconds of extra grace as a backup. Its exit code
+  alone cannot establish a timeout.
+- **Retention.** The VM keeps command markers, exit records, supervisor pids and stream-tagged output under
+  `/var/lib/capybara/bg`. The newest 64 finished spools plus all managed spools with a future retention deadline survive
+  pruning. Managed commands write the complete combined stream to the supplied output path. The `maxOutputBytes`
+  cap applies only to the tail spool. An expired retention deadline prevents a new launch. File-system-only pauses preserve both copies. Tail reads use combined byte
+  offsets and avoid splitting UTF-8 characters.
+- **Database pruning.** New admissions remove batches of up to 256 terminal records older than seven days after advancing
+  a durable watermark through their issue times. Pending work and future retention deadlines take priority. An absent
+  tag at or below that watermark reads `too_old` and cannot start. Eviction alone never proves that a command stopped.
+  Pruning preserves a separate receipt for each confirmed stop until its VM binding is removed.
+- **Cancellation.** `kill` persists stop requests before touching the VM. Even while paused, the provider
+  records unseen tags transactionally before returning them in `stopped` and repeats the acknowledgement on retry.
+  Cancellation never resumes a paused VM. Live tags remain pending until their processes are gone.
+  Resume must settle pending stops before admitting work or streams.
+  On resume, root-owned barriers under `/var/lib/capybara/stops` are synced before sweeping matching processes,
+  including detached workers carrying the command marker. A verified survivor on a running VM requires a cold restart
+  that also ends unrelated work. A failed sweep leaves cancellation pending. Confirmed deletion settles all stops.
 
-- `permissionSupport` answers `{ version: 2, boundary: "instance", restricted: null, network: {
-  openPublic: true, allowlist, perOperationHosts: false }, outsideSandbox: false, background: true
-  }`, with `allowlist: false` where `domainAllowlist` is off. It stages the runtime when the VM has
-  none yet and checks its owners, modes and digests; a runtime it cannot trust offers nothing
-  (`background: false`, both network kinds false) and says why in `unavailableReason`. It answers
-  only for a running VM and never resumes one.
-- `operation` and `background.start` run the kernel's whole-instance scope (`filesystem: scoped`
-  with `/` and the working root readable and writable) under every profile: the provider's ordinary
-  exec wrapper (the existing OS user, environment and VM network) behind the admission check, and
-  native file calls through the SDK native helper on `/` as the device user. The VM's network
-  policy covers every operation, so an operation must allow at least what the VM applies, read from
-  `GET /sandboxes/{id}` (no connect): `allowInternetAccess: false` is no network, `network.allowOut`
-  an allowlist, internet access with `network.denyOut` covering this version's `OPEN_DENIED`
-  open-public (field names verified live 2026-11-19). A narrower operation is refused with
-  `SandboxScopeDeniedError` before any VM call, never silently widened. An open-public VM made by
-  an earlier version with a shorter deny list is upgraded, not refused: `resume` and the network
-  check of every operation re-apply the current open-public policy (`PUT /sandboxes/{id}/network`,
-  connecting the VM first). A failed re-apply is an ordinary error, retried on the next use; a
-  file reset also applies the current policy.
-- They refuse before any VM call, with `SandboxPermissionUnsupportedError` and never widened, the
-  escalated pair (device files plus the environment network: an instance has no outside) and any
-  filesystem grant narrower than the whole instance (restricted filters: the SDK launcher needs
-  Landlock ABI 6, which the tested template, `capybara-sandbox-0-1-0-rc-13` with Linux `6.1.189+`
-  and Landlock ABI 2, does not provide).
-
-**Runtime staging.** Templates built before the runtime existed have none, so the provider stages
-it in the VM itself on first use: the SDK's `native-files.py` and `linux-sandbox.py` (unchanged
-bytes) and this provider's agent `runtime/capybara-operation.py` (an adapted copy of
-device-docker's agent without the restricted launch path; embedded in
-`src/operation-agent-source.ts`, regenerate with `node plugins/device-e2b/scripts/gen-agent-source.mjs`)
-are uploaded as root to the root-only `/opt/capybara/upload`, checked by root against `SHA256SUMS`
-and moved with one rename into `/opt/capybara-e2b-runtime/<digest prefix of SHA256SUMS>/` (root, 0755 /
-0644). The directory is named after the digest of every staged file, so each provider version runs
-only its own agent next to its own SDK bytes (an SDK upgrade stages a fresh directory); the agent
-re-checks the SDK files' digests and owners on every launch, and
-`permissionSupport` checks owners, modes and digests before reporting anything.
-
-**Records.** Consume records, tombstones, cancellation markers and background records live in
-`/opt/capybara-e2b-ops` (root, 0711; records 0600) on the VM's disk, so they survive a pause
-(which ends every process) and are out of the device user's reach on the whole instance. Every
-method consumes its operation ID before any effect: a retry with the same method and input is an
-unknown outcome (never a repeat), a different one a validation error. `revokeOperation` writes the
-tombstone first, kills the operation's foreground wrapper and its background execution, and
-reports a retry when the VM rebooted meanwhile. On a paused VM it stays pending (it throws, the
-kernel retries) even past the admission deadline: the provider pauses without memory, but a paused
-VM cannot confirm that nothing of the operation survives (a control plane that restores a memory
-snapshot would bring its processes back), so success waits for a running VM. A native call
-(read, write, list) that passed its admission check before the tombstone was written runs to its
-end: revocation stops executions, not an in-flight native call, as on Docker (the kernel aborts
-the call first).
-
-**Root runs only a verified agent.** Every root run of the agent goes through an inline
-`python3 -I -c` check: `/`, `/opt`, the runtime base and directory and the agent file must be
-root-owned, not group or world writable and of the right type, and the agent's bytes must match the
-provider's pinned digest; only then is the agent executed in the same process. A missing or
-untrusted runtime (for example a planted directory) is restaged, which replaces an untrusted
-directory, and the call is retried once. An aborted or timed-out agent command is killed in the
-VM (envd SIGKILL by pid, also when the abort came before envd reported the pid), never left
-running; an aborted background start's detached supervisor is then stopped by its recorded
-identity. A kill that cannot be confirmed (the signal fails, or the stream stays open past the
-grace period) reboots the VM, as for exec; on the paths that never resume a paused VM (status,
-output, stop, revocation, support) a VM that is not running is left paused and the call reports
-an unknown outcome.
-
-**Background executions** (on the whole instance) use the same design as device-docker: a detached
-supervisor per operation, a root recorder that accepts the supervisor's frames only on the root
-UNIX socket connection whose `SO_PEERCRED` pid, start time, exact argv, stdin token and admitted
-request digest match, an acceptance byte before any launch, and an unacknowledged start kept for
-the same-ID retry only when `bg-start` exited 0 with exactly one result frame. Requests reach the
-agent only on its stdin (envd `SendInput` / `CloseStdin`), never argv or the environment. Status,
-tail, output reads and stop use `GET /sandboxes/{id}` (state and envd token, no connect) and never
-resume a paused VM; work of a previous boot reports `lost`.
-
-Residual trust (as on Docker, "M5"): the work of every conversation shares the device uid, so it can signal or
-ptrace sandbox-user processes such as a background supervisor (the template has no Yama
-restriction); it cannot change root-owned records or runtime files. Stop and revocation end the
-background supervisor and the process group it owns; descendants that escaped it (`setsid`, a
-daemon) survive them, as on Docker. The foreground wrapper also finds escaped processes by their
-environment marker; background work has no such marker. Only a VM pause ends them.
+- **Trust domain.** Commands can inspect or change their own output and exit records. The SQL records and root-owned stop barriers stay outside the sandbox user’s control. That only
+  misattributes its own device's tags (a wrong exit code, a missing marker); it never widens the network, which is E2B's.
+- Directory-scoped program and file writes and `outsideSandbox` are refused with `SandboxScopeDeniedError`.
 
 ## Resources (`limits.cpu` / `memoryMb` / `diskMb`)
 
@@ -438,30 +403,23 @@ The third parameter of `createE2BSandbox(config, { log }, testOptions)` can be p
 ## Tests
 
 - `test/device-e2b.test.ts`: against `startFakeE2B` from `@capybara-hq/testing` (control plane API + envd, Connect stream protocol,
-  commands really run in a local temp directory), covering each method, error mapping (404 → gone, 401 / 5xx → ordinary errors), abort, kill on timeout,
-  file reads and writes and the way `/skills` is written, the network policy mapping (an allowlist, an empty allowlist as no network,
-  `open-public` as internet access with `OPEN_DENIED` covering the SDK's closed IPv4 classes, an older kernel's limits refused before any E2B call), `update` (against a stub of
-  `PUT /sandboxes/{id}/network` in front of the fake, which has no network route: resume first, the bodies, gone and refused cases), and the reboot backstop when killing fails / the output stream does not end (the fake server's `memory: false` connect ends all processes);
-  file systems and instances (files survive destroy and recreate, connect 404 → `FileSystemGoneError`, pause drops memory, cleanup by name), and the template
-  auto-build (built once from the image, polled until ready, an existing alias reused, a not-ready alias rebuilt, a failed build not memoised).
-- `test/permission-scopes.test.ts`: the staged runtime bytes (SDK files unchanged, the embedded
-  agent equal to `runtime/capybara-operation.py` and its digest), the envd stdin calls, and every
-  path that must refuse before any VM call (the escalated pair and narrower grants, a malformed scope, foreign
-  references, preparation roots, browsing inside the records, output bounds) or must never resume a
-  paused VM (status, tail, output, stop, support, revocation).
-- `test/live/permission-scopes.live.test.ts`: real E2B (same switches as below): support v2 and
-  the template's kernel facts, `runSandboxPermissionConformance` and `runSandboxNativeConformance`
-  (through whole-instance operations) on the actual provider, every profile's OS rights and VM
-  network (positive and negative) without a network update, the escalated pair refused,
-  consume-once, revocation, overlap orders, background executions, records out of reach,
-  preparation, browsing, and a paused VM never resumed. One VM, deleted and asserted absent at the
-  end.
+  commands really run in a local temp directory; `test/fake-e2b-proxy.ts` adds the `GET /sandboxes/{id}` and
+  `PUT /sandboxes/{id}/network` routes the fake lacks), covering each method, error mapping (404 → gone, 401 / 5xx → ordinary errors),
+  abort, kill by tag on timeout, file reads and writes and the way `/skills` is written, the rules of a call (a file system made closed,
+  the baseline of `create`, an allowlist and `open` with `OPEN_DENIED`, the most recent rules winning both ways, `resume`, an
+  allowlist degrading to none without domain allowlists, `private addresses are refused without an ask`), and the reboot backstop when
+  killing fails / the output stream does not end; file systems and instances (files survive destroy and recreate, connect 404 →
+  `FileSystemGoneError`, pause drops memory, cleanup by name), and the template auto-build.
+- `test/background-script.test.ts`: the background supervisor and its readers run for real with python3 (the framed spool, the exit
+  record, windows split by stream and never inside a UTF-8 character, the cap, the `.ran` marker).
+- `test/live/permission-scopes.live.test.ts`: real E2B (same switches as below): `runDeviceProviderConformance` (from
+  `@capybara-hq/testing`) on the actual provider, and a private address refused with the documented text and no ask.
 - `test/live`: real E2B, run only when `CAPYBARA_TEST_E2B_API_KEY` is set (optionally `CAPYBARA_TEST_E2B_TEMPLATE`, unset to exercise the auto-build,
   and `CAPYBARA_TEST_E2B_API_URL` / `CAPYBARA_TEST_E2B_DOMAIN`), otherwise skipped: the template, the file system created paused, the sandbox user, files, `/skills` read-only (including a write through a symlink being
-  rejected), the network allowlist, `open-public` (a public host reachable, private / loopback / CGNAT / link-local destinations
-  refused, at create and by `update`), the metadata endpoint staying reachable under every policy (the documented residual), output truncation, kill on timeout (including nohup child processes), abort, long periods with no output, a
+  rejected), the network allowlist, `open` (a public host reachable, private / loopback / CGNAT / link-local destinations
+  refused, at create and by the next call's rules), the metadata endpoint staying reachable under every policy (the documented residual), output truncation, kill on timeout (including nohup child processes), abort, long periods with no output, a
   child process that escaped the session being killed by its environment marker,
-  files surviving instance destroy, whether a paused sandbox's network rules can change, `destroyFileSystem` → `FileSystemGoneError`. The file header lists the "assumptions that can only be confirmed on real E2B"; check them one by one on the first run.
+  files surviving instance destroy, `destroyFileSystem` → `FileSystemGoneError`. The file header lists the "assumptions that can only be confirmed on real E2B"; check them one by one on the first run.
 
 ## Icon
 
@@ -469,3 +427,10 @@ The third parameter of `createE2BSandbox(config, { log }, testOptions)` can be p
 (e2b-symbol-fire-orange-s.svg). It is a trademark of its owner, used only to identify the service
 this plugin connects to; the plugin is not affiliated with or endorsed by the owner. The artwork is
 unchanged except for removing editor metadata and setting a square viewBox.
+
+The live conformance job needs a public HTTP streaming endpoint in
+`CAPYBARA_TEST_E2B_HELD_URL`. Forward it to 127.0.0.1 on `CAPYBARA_TEST_E2B_HELD_PORT` on the test
+machine. Preserve the query string, flush responses immediately and propagate disconnects. The
+listener reports heartbeats only. An enabled live job fails without this control. The MMDS check
+uses only the unauthenticated status and body length. The expected empty 401 is a documented
+exception under design §6.5 and provides no evidence of isolation from MMDS.

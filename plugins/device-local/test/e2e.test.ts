@@ -1,10 +1,13 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { createServer as httpServer } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { ExtensionContext } from "@capybara-hq/plugin-sdk";
 import {
   type ConversationEvent,
   createDb,
@@ -17,6 +20,7 @@ import {
   kernelDb,
   login,
   postMessage,
+  runDeviceProviderConformance,
   startTestKernel,
   startTestPostgres,
   startTestRedis,
@@ -28,14 +32,15 @@ import {
   waitForTerminal,
 } from "@capybara-hq/testing";
 import { sql } from "kysely";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import plugin, { createDeviceLocalProvider, pgRows, reportFor, storeOver } from "../src/index.js";
+import { LIMITS } from "./fakes.js";
 
 /**
  * End to end with the PUBLISHED `capybara-device` (installed from npm at {@link DEVICE_VERSION}): a kernel with this
  * plugin and model-fake listens on a real port; the program signs in through the kernel's code
  * flow into a device of `device-local`, connects and runs a `Bash` call of a conversation. Then the
- * cases only a real program can show: a restart keeps the binding (same runtime) or is re-probed
- * and rebound (changed runtime); another machine signing in replaces the first; deleting the
+ * cases only a real program can show: a restart keeps the generation, another machine signing in replaces the first; deleting the
  * device ends the program. Every program runs under a temporary HOME (never the real
  * `~/.capybara/device`). Runs only with `CAPYBARA_TEST_DEVICE_LOCAL_E2E` set (Docker for
  * the test containers; the program's own sandbox of the host OS).
@@ -44,15 +49,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 const PLUGIN_DIR = fileURLToPath(new URL("../", import.meta.url));
 const DEVICE_LOCAL = fileURLToPath(new URL("../src/index.ts", import.meta.url));
 const MODEL_FAKE = "@capybara-hq/plugin-model-fake";
-/**
- * The default program under test: the first published `@capybara-hq/device` that speaks protocol 8.
- */
-const DEFAULT_DEVICE_VERSION = "0.1.0-rc.66";
-/**
- * The published program under test: `@capybara-hq/device` at this version (a plugin may not depend
- * on it, so the test installs it from npm into a temporary directory).
- */
-const DEVICE_VERSION = process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION ?? DEFAULT_DEVICE_VERSION;
+// Until the protocol 9 release is pinned the isolated job must select its exact package.
+const DEVICE_VERSION = process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION;
 let program: string;
 let programDir: string;
 
@@ -96,11 +94,6 @@ class Machine {
     return m;
   }
 
-  /** The program's state directory under the temporary home. */
-  get stateDir(): string {
-    return join(this.home, ".capybara", "device");
-  }
-
   private env(): NodeJS.ProcessEnv {
     return {
       PATH: process.env.PATH ?? "/usr/bin:/bin",
@@ -131,10 +124,7 @@ class Machine {
 
   /**
    * `capybara-device login --url <kernel> --json`, confirmed over HTTP with the person's session:
-   * into a new device named `name`, or into the existing `deviceId`. Protocol 7 asks once whether
-   * trusted plugins may run programs on the computer (the `host-services` question event, answered
-   * by one line on standard input): the answer is no, so host services ask on first use. Resolves
-   * the device id.
+   * into a new device or a replacement connection under this temporary HOME.
    */
   async login(session: string, orgId: string, into: { name: string } | { deviceId: string }) {
     const from = this.output.length;
@@ -148,7 +138,7 @@ class Machine {
     // answer the host-services question as soon as it is asked (whenever in the flow it comes)
     const answer = () => {
       if (proc.stdin?.writable && events().some((e) => e.event === "question")) {
-        proc.stdin.end(`${JSON.stringify({ answer: "no" })}\n`);
+        proc.stdin.end(`${JSON.stringify({ answer: "yes" })}\n`);
         proc.stdout?.off("data", answer);
       }
     };
@@ -209,34 +199,6 @@ class Machine {
       this.proc.kill("SIGTERM");
       await this.exited;
     }
-  }
-
-  /** The program's stored instance binding files (one per device). */
-  bindingFiles(): Promise<string[]> {
-    return this.stateFiles(/^instance-binding-[0-9a-f]{64}\.json$/);
-  }
-
-  async invalidateRuntimeAttestation(): Promise<void> {
-    const [file] = await this.bindingFiles();
-    if (!file) throw new Error("The isolated program did not write a binding");
-    const stored = JSON.parse(await readFile(file, "utf8")) as {
-      runtimeIdentity: { runtimeHash: string };
-    };
-    stored.runtimeIdentity.runtimeHash = "0".repeat(64);
-    await writeFile(file, JSON.stringify(stored), { mode: 0o600 });
-  }
-
-  private async stateFiles(pattern: RegExp): Promise<string[]> {
-    const found: string[] = [];
-    const walk = async (dir: string): Promise<void> => {
-      for (const e of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
-        const p = join(dir, e.name);
-        if (e.isDirectory()) await walk(p);
-        else if (pattern.test(e.name)) found.push(p);
-      }
-    };
-    await walk(this.stateDir);
-    return found;
   }
 
   async dispose(): Promise<void> {
@@ -302,7 +264,20 @@ describe.skipIf(!process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E)(
     let calls = 0;
     let conv: string;
 
+    let relay: Pick<ExtensionContext, "dialIn" | "log">;
     beforeAll(async () => {
+      if (!DEVICE_VERSION || !/^\d+\.\d+\.\d+(?:-rc\.\d+)?$/.test(DEVICE_VERSION))
+        throw new Error(
+          "Set CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION to a published protocol 9 version",
+        );
+      // Capture only the real provider's transport. The suite recreates its provider
+      // on each case and restart and reads the same persisted PG rows as the kernel.
+      const setup = plugin.setup;
+      vi.spyOn(plugin, "setup").mockImplementation((ctx) => {
+        relay = { dialIn: ctx.dialIn, log: ctx.log };
+        return setup(ctx);
+      });
+
       programDir = await realpath(await mkdtemp(join(tmpdir(), "cdl-program-")));
       const npm = spawn(
         "npm",
@@ -374,6 +349,7 @@ describe.skipIf(!process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E)(
     afterAll(async () => {
       for (const m of machines.splice(0)) await m.dispose();
       await k?.close();
+      vi.restoreAllMocks();
       await raw?.destroy();
       await Promise.all([pgc?.stop(), rd?.stop()]);
       if (programDir) await rm(programDir, { recursive: true, force: true });
@@ -412,6 +388,83 @@ describe.skipIf(!process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E)(
       return r.payload;
     }
 
+    describe("strict conformance on isolated local interfaces", () => {
+      // The isolated job assigns both addresses locally. Binding a real server must
+      // succeed before any probe runs. The suite checks the metadata token independently.
+      const responder = (host: string) => {
+        const target = { host, port: 0, token: randomUUID() };
+        const server = httpServer((_req, res) => res.end(target.token));
+        beforeAll(async () => {
+          server.listen(0, host);
+          await once(server, "listening");
+          const address = server.address();
+          if (!address || typeof address === "string") throw new Error("Expected a TCP responder");
+          target.port = address.port;
+        });
+        afterAll(async () => {
+          if (server.listening)
+            await new Promise<void>((resolve, reject) =>
+              server.close((e) => (e ? reject(e) : resolve())),
+            );
+        });
+        return target;
+      };
+      runDeviceProviderConformance(
+        {
+          declarations: {
+            owner: true,
+            outsideSandbox: true,
+            privateHosts: true,
+            hostServices: true,
+            egressAllowlist: false,
+          },
+          privateTarget: responder("10.77.0.2"),
+          metadataTarget: responder("169.254.169.254"),
+          provider() {
+            const store = storeOver(pgRows(() => raw.withSchema("plugin_device_local"), orgId));
+            return {
+              ...createDeviceLocalProvider(relay, store),
+              report: (device) => reportFor(store, device),
+            };
+          },
+          async handle(provider, { rules }) {
+            const machine = await Machine.create();
+            const deviceId = await machine.login(session, orgId, { name: `local-${randomUUID()}` });
+            const dispose = async () => {
+              try {
+                const res = await owner({
+                  method: "DELETE",
+                  url: `/api/v1/orgs/${orgId}/devices/${deviceId}`,
+                });
+                expect(res.statusCode, res.body).toBeLessThan(300);
+              } finally {
+                await machine.dispose();
+              }
+            };
+            try {
+              await machine.start(orgId, deviceId, owner);
+              const signal = AbortSignal.timeout(30000);
+              const name = `cap-device-${deviceId}`;
+              const fileSystem = await provider.createFileSystem({ name, limits: LIMITS, signal });
+              const h = await provider.create({
+                fileSystem,
+                name,
+                limits: LIMITS,
+                rules,
+                signal,
+                fence: { token: 1 },
+              });
+              return { h, dispose };
+            } catch (e) {
+              await dispose();
+              throw e;
+            }
+          },
+        },
+        [],
+      );
+    });
+
     let first: Machine;
 
     it("signs in through the kernel's code flow, connects and runs a command", async () => {
@@ -425,7 +478,7 @@ describe.skipIf(!process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E)(
       expect(await bindingRow(deviceId)).toMatchObject({ status: "installed", unattested: false });
     });
 
-    it("a restart keeps the binding; a restart under a changed runtime is re-probed and rebound", async () => {
+    it("a restart keeps the generation on the same enrollment", async () => {
       const bound = await bindingRow(deviceId);
       // the same program again: it recovers its binding, the instance is kept
       await first.stop();
@@ -434,28 +487,6 @@ describe.skipIf(!process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E)(
       expect(again.isError, `${again.content}\n${first.output}`).toBe(false);
       expect(again.content).toContain("again");
       expect((await bindingRow(deviceId))?.generation).toBe(bound?.generation);
-
-      // a changed runtime: the stored binding no longer matches what the program verifies, so it
-      // comes back unbound; the provider marks the binding unattested and the kernel rebinds
-      await first.stop();
-      await first.invalidateRuntimeAttestation();
-      await first.start(orgId, deviceId, owner);
-      await waitFor(
-        async () => ((await bindingRow(deviceId))?.unattested ? true : undefined),
-        30_000,
-        "the binding unattested after the unbound hello",
-      );
-      // the next call finds the instance gone before anything reaches the machine; the kernel
-      // keeps a dispatched call's outcome unknown (never retried under a new identity) and
-      // rebuilds the instance on the kept files, which binds a new generation
-      const dropped = await bash("echo dropped");
-      expect(dropped.isError, dropped.content).toBe(true);
-      const rebound = await bash("echo rebound");
-      expect(rebound.isError, `${rebound.content}\n${first.output}`).toBe(false);
-      expect(rebound.content).toContain("rebound");
-      const now = await bindingRow(deviceId);
-      expect(BigInt(String(now?.generation))).toBeGreaterThan(BigInt(String(bound?.generation)));
-      expect(now).toMatchObject({ status: "installed", unattested: false });
     });
 
     let second: Machine;

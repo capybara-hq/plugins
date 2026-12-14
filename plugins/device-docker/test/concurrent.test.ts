@@ -1,12 +1,14 @@
-import { randomUUID } from "node:crypto";
-import type {
-  DeviceProvider,
-  SandboxActor,
-  SandboxHandle,
-  SandboxLimits,
-} from "@capybara-hq/plugin-sdk";
+import { createHash, randomUUID } from "node:crypto";
+import type { SandboxHandle } from "@capybara-hq/plugin-sdk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createDockerSandbox } from "../src/index.js";
+import type { ShortProvider } from "./call-shapes.js";
+import {
+  ACTOR as actor,
+  createDockerSandboxShort as createDockerSandbox,
+  instanceRules,
+  limits,
+  newExecTag,
+} from "./call-shapes.js";
 import {
   buildTestImages,
   cleanupTestResources,
@@ -23,27 +25,19 @@ const FENCE = { token: 1 };
 
 /**
  * Concurrent use of one Docker sandbox (sub-agents spec §10.6, §10.7): tagged exec commands run
- * side by side, `killTagged` kills only one holder's commands, a timeout kills only its own
+ * side by side, `kill` kills only one holder's commands, a timeout kills only its own
  * command, and concurrent auto-start of a stopped container succeeds for every call. Real Docker
  * through the socket proxy; skipped without Docker.
  */
 
 const RUN = randomUUID().slice(0, 8);
 const sig = () => AbortSignal.timeout(120_000);
-const actor: SandboxActor = { accountId: "acc-1", conversationId: "conv-1" };
-/** An empty allowlist means no network. */
-const limits = (hosts: string[] = []): SandboxLimits => ({
-  cpu: 1,
-  memoryMb: 512,
-  diskMb: 1024,
-  network: { kind: "allowlist", hosts },
-});
 
 describe.skipIf(!dockerAvailable)("device-docker concurrent exec", { timeout: 120_000 }, () => {
   let images: TestImages;
   let proxy: SocketProxy;
   const netName = `capybara-sandbox-test-${RUN}`;
-  let sbx: DeviceProvider;
+  let sbx: ShortProvider;
 
   beforeAll(async () => {
     [images, proxy] = await Promise.all([
@@ -76,7 +70,8 @@ describe.skipIf(!dockerAvailable)("device-docker concurrent exec", { timeout: 12
       fence: FENCE,
       name,
       image: images.sandboxImage,
-      limits: limits(hosts),
+      limits: limits(),
+      rules: instanceRules({ publicNetwork: { allowlist: hosts } }),
       fileSystem,
       signal: sig(),
     });
@@ -91,7 +86,7 @@ describe.skipIf(!dockerAvailable)("device-docker concurrent exec", { timeout: 12
       timeoutMs: o.timeoutMs ?? 60_000,
       maxOutputBytes: 10_000,
       signal: o.signal ?? sig(),
-      tag: o.tag ?? randomUUID(),
+      tag: o.tag ?? newExecTag(),
       actor,
     });
   const count = async (h: SandboxHandle, pattern: string) =>
@@ -104,9 +99,8 @@ describe.skipIf(!dockerAvailable)("device-docker concurrent exec", { timeout: 12
     }
   };
 
-  it("declares concurrent exec with killTagged", () => {
-    expect(sbx.concurrentExec).toBe(true);
-    expect(typeof sbx.killTagged).toBe("function");
+  it("kills by tag", () => {
+    expect(typeof sbx.kill).toBe("function");
   });
 
   it("two sleep 2; date +%s%N commands overlap", async () => {
@@ -114,8 +108,8 @@ describe.skipIf(!dockerAvailable)("device-docker concurrent exec", { timeout: 12
     try {
       const t0 = Date.now();
       const [a, b] = await Promise.all([
-        exec(h, "sleep 2; date +%s%N", { tag: randomUUID() }),
-        exec(h, "sleep 2; date +%s%N", { tag: randomUUID() }),
+        exec(h, "sleep 2; date +%s%N", { tag: newExecTag() }),
+        exec(h, "sleep 2; date +%s%N", { tag: newExecTag() }),
       ]);
       expect(a.exitCode).toBe(0);
       expect(b.exitCode).toBe(0);
@@ -128,10 +122,10 @@ describe.skipIf(!dockerAvailable)("device-docker concurrent exec", { timeout: 12
     }
   });
 
-  it("killTagged kills one tag's process tree and leaves the other running", async () => {
+  it("kill kills one tag's process tree and leaves the other running", async () => {
     const h = await create();
     try {
-      const [ta, tb] = [randomUUID(), randomUUID()];
+      const [ta, tb] = [newExecTag(), newExecTag()];
       const bStop = new AbortController();
       const a = exec(h, "sleep 301 & sleep 302", { tag: ta });
       const b = exec(h, "sleep 303; echo never", {
@@ -140,7 +134,7 @@ describe.skipIf(!dockerAvailable)("device-docker concurrent exec", { timeout: 12
         signal: bStop.signal,
       });
       await waitUntil(async () => (await count(h, "^sleep 30[123]")) === 3, 15_000);
-      await sbx.killTagged?.(h, [ta], sig());
+      await sbx.kill(h, { tags: [ta] }, sig());
       const ra = await a;
       expect(ra.exitCode).not.toBe(0);
       expect(await count(h, "^sleep 30[12]")).toBe(0);
@@ -152,14 +146,77 @@ describe.skipIf(!dockerAvailable)("device-docker concurrent exec", { timeout: 12
     }
   });
 
-  it("killTagged matches whole tags: a tag that is a prefix of another kills only its own", async () => {
+  it.each(["lost first stop", "all verifications fail"] as const)(
+    "preserves foreground abort output and a live sibling when %s",
+    async (fault) => {
+      const tag = newExecTag();
+      const h = await create();
+      const stop = new AbortController();
+      const sibling = new AbortController();
+      let attempts = 0;
+      let probes = 0;
+      const first = createDockerSandbox(
+        {
+          endpoint: proxy.endpoint,
+          runtime: "runc",
+          network: netName,
+          egressProxyImage: images.egressImage,
+        },
+        {
+          beforeStop: async () => {
+            if (++attempts === 1 && fault === "lost first stop") throw new Error("lost stop");
+          },
+          beforeVerify: async () => {
+            if (++probes === 1 || fault === "all verifications fail")
+              throw new Error("lost verification");
+          },
+        },
+      );
+      const a = first.exec(h, {
+        command: "printf captured; printf warning >&2; sleep 315 & sleep 316",
+        timeoutMs: 60000,
+        maxOutputBytes: 1000,
+        signal: stop.signal,
+        tag,
+        actor,
+      });
+      const b = exec(h, "sleep 317", { signal: sibling.signal });
+      try {
+        await waitUntil(async () => (await count(h, "^sleep 31[567]")) === 3, 15000);
+        stop.abort();
+        expect(await a).toMatchObject({
+          exitCode: null,
+          timedOut: false,
+          stdout: "captured",
+          stderr: "warning",
+        });
+        expect(attempts).toBe(3);
+        expect(await count(h, "^sleep 31[56]")).toBe(0);
+        if (fault === "all verifications fail") {
+          expect(probes).toBe(3);
+          expect(await first.kill(h, { tags: [tag] }, sig())).toEqual({ killed: [], stopped: [] });
+          expect((await sbx.kill(h, { tags: [tag] }, sig())).stopped).toEqual([tag]);
+        }
+        expect(await count(h, "^sleep 317")).toBe(1);
+      } finally {
+        stop.abort();
+        sibling.abort();
+        await Promise.allSettled([a, b]);
+        await sbx.destroy(h, sig(), null);
+      }
+    },
+  );
+
+  it("kill matches whole tags: tags differing in the last digit stay distinct", async () => {
     const h = await create();
     try {
       const stop = new AbortController();
-      const short = exec(h, "sleep 311", { tag: "deadbeef" });
-      const long = exec(h, "sleep 312", { tag: "deadbeef-1", signal: stop.signal });
+      const tag = newExecTag();
+      const sibling = tag.slice(0, -1) + (tag.endsWith("0") ? "1" : "0");
+      const short = exec(h, "sleep 311", { tag });
+      const long = exec(h, "sleep 312", { tag: sibling, signal: stop.signal });
       await waitUntil(async () => (await count(h, "^sleep 31[12]")) === 2, 15_000);
-      await sbx.killTagged?.(h, ["deadbeef"], sig());
+      await sbx.kill(h, { tags: [tag] }, sig());
       expect((await short).exitCode).not.toBe(0);
       expect(await count(h, "^sleep 311")).toBe(0);
       expect(await count(h, "^sleep 312")).toBe(1);
@@ -174,8 +231,8 @@ describe.skipIf(!dockerAvailable)("device-docker concurrent exec", { timeout: 12
     const h = await create();
     try {
       const [a, b] = await Promise.all([
-        exec(h, "sleep 30", { tag: randomUUID(), timeoutMs: 1500 }),
-        exec(h, "sleep 4; echo b", { tag: randomUUID() }),
+        exec(h, "sleep 30", { tag: newExecTag(), timeoutMs: 1500 }),
+        exec(h, "sleep 4; echo b", { tag: newExecTag() }),
       ]);
       expect(a).toMatchObject({ timedOut: true, exitCode: null });
       expect(b).toMatchObject({ exitCode: 0, stdout: "b\n" });
@@ -189,8 +246,8 @@ describe.skipIf(!dockerAvailable)("device-docker concurrent exec", { timeout: 12
     try {
       await docker("stop", "-t", "1", h.id, `${h.id}-egress`);
       const [a, b, s] = await Promise.all([
-        exec(h, "echo a", { tag: randomUUID() }),
-        exec(h, "echo b", { tag: randomUUID() }),
+        exec(h, "echo a", { tag: newExecTag() }),
+        exec(h, "echo b", { tag: newExecTag() }),
         sbx.stat(h, "/workspace", sig()),
       ]);
       expect(a).toMatchObject({ exitCode: 0, stdout: "a\n" });
@@ -201,9 +258,21 @@ describe.skipIf(!dockerAvailable)("device-docker concurrent exec", { timeout: 12
     }
   });
 
-  it("killTagged rejects a tag outside SANDBOX_TAG_RE", async () => {
+  it("rejects a mixed kill batch containing a protocol-8 operation ID before any tombstone", async () => {
+    const h = await create();
+    try {
+      const tag = newExecTag();
+      const legacy = createHash("sha256").update(randomUUID()).digest("hex");
+      await expect(sbx.kill(h, { tags: [tag, legacy] }, sig())).rejects.toThrow(/invalid.*tag/i);
+      expect((await exec(h, "echo admitted", { tag })).stdout).toBe("admitted\n");
+    } finally {
+      await sbx.destroyFileSystemByName(h.id, sig());
+    }
+  });
+
+  it("kill rejects a tag outside SANDBOX_TAG_RE", async () => {
     const h = { id: "cap-not-created" };
-    await expect(sbx.killTagged?.(h, ["bad tag; rm -rf /"], sig())).rejects.toThrow(/tag/);
+    await expect(sbx.kill(h, { tags: ["bad tag; rm -rf /"] }, sig())).rejects.toThrow(/tag/);
     await expect(
       sbx.exec(h, {
         command: "true",

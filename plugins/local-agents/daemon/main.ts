@@ -9,6 +9,7 @@ import {
   encodeServiceMessage,
   isRollCheck,
   parseConversationDeleted,
+  parseServiceControlEnvelope,
   parseServiceRequestEnvelope,
   ServiceMessageDecoder,
   type ServiceRequestEnvelope,
@@ -21,7 +22,6 @@ import {
   type AgentRequest,
   type DeviceReportBody,
   isAgentKind,
-  unattendedMode,
 } from "./protocol.js";
 import {
   isReported,
@@ -29,12 +29,14 @@ import {
   MAX_CONVERSATION_ID,
   SessionManager,
   SessionStore,
+  TreeGone,
 } from "./sessions.js";
-import { StartSignatureRequired } from "./verify.js";
+import { ServiceRestarting } from "./trees.js";
 
 export interface DaemonOptions {
   /** The unix socket to listen on (`CAPYBARA_SERVICE_SOCKET`). */
   socketPath: string;
+  placementId?: string | undefined;
   /** The service state directory (`CAPYBARA_SERVICE_STATE`): the sessions live here. */
   stateDir: string;
   /** The device's event socket (`CAPYBARA_SERVICE_EVENT_SOCKET`); events are dropped without it. */
@@ -56,26 +58,23 @@ export interface Daemon {
 const ENC = new TextEncoder();
 const DEC = new TextDecoder();
 
-const fail = (e: unknown): AgentReply => ({
-  ok: false,
-  error: e instanceof Error ? e.message : String(e),
-  ...(isReported(e) && { reported: true as const }),
-  ...(isRequestClosed(e) && { code: "request_closed" as const }),
-  ...(e instanceof StartSignatureRequired && { code: "start_signature_required" as const }),
-});
+const fail = (e: unknown): AgentReply =>
+  e instanceof ServiceRestarting
+    ? { ok: false, code: "service_restarting", reason: e.reason, error: e.message }
+    : {
+        ok: false,
+        error: e instanceof Error ? e.message : String(e),
+        ...(e instanceof TreeGone && { code: "tree_gone" as const }),
+        ...(isReported(e) && { reported: true as const }),
+        ...(isRequestClosed(e) && { code: "request_closed" as const }),
+      };
 
 const str = (x: unknown): x is string => typeof x === "string" && x !== "";
 /** A conversation id: its bytes name its session directory, so its length is bounded. */
 const convId = (x: unknown): x is string => str(x) && x.length <= MAX_CONVERSATION_ID;
 
 /** Reads a request body into a typed request, or the reason it is not one. */
-export function parseRequest(
-  raw: Uint8Array,
-  bundled?: ServiceRequestEnvelope["approvals"],
-): AgentRequest | string {
-  // The machine may carry deferred records alongside the current call. They are
-  // neither authority for this request nor part of its durable start intent.
-  const approvals = bundled?.filter((approval) => !approval.rememberOnly);
+export function parseRequest(raw: Uint8Array): AgentRequest | string {
   let x: unknown;
   try {
     x = JSON.parse(DEC.decode(raw));
@@ -84,26 +83,31 @@ export function parseRequest(
   }
   if (typeof x !== "object" || x === null) return "The request must be a JSON object.";
   const r = x as Record<string, unknown>;
+  const only = (...keys: string[]) =>
+    Object.keys(r).every((key) => key === "op" || keys.includes(key));
+  if (r.background !== undefined && typeof r.background !== "boolean") return "Invalid background.";
   switch (r.op) {
     case "detect":
+      if (!only("background")) return "Invalid detect.";
       return { op: "detect", ...(r.background === true && { background: true }) };
     case "usage":
-      return isAgentKind(r.kind)
+      return only("kind", "background") && isAgentKind(r.kind)
         ? { op: "usage", kind: r.kind, ...(r.background === true && { background: true }) }
         : "usage needs a known kind.";
     case "start":
+      if (
+        !only("conversationId", "messageId", "kind", "cwd", "mode", "model", "effort", "text") ||
+        (r.model !== undefined && !str(r.model)) ||
+        (r.effort !== undefined && !str(r.effort))
+      )
+        return "Invalid start.";
       if (!convId(r.conversationId) || !isAgentKind(r.kind) || !str(r.messageId))
         return "start needs conversationId, kind and messageId.";
       if (r.mode !== undefined && !str(r.mode)) return "Invalid mode.";
-      if (r.initiator !== undefined && r.initiator !== "agent" && r.initiator !== "person")
-        return "Invalid initiator.";
       if (typeof r.text !== "string") return "start needs text.";
       if (r.cwd !== null && !str(r.cwd)) return "start needs cwd (a path, or null for free mode).";
       return {
         op: "start",
-        ...(approvals && { approvals }),
-        ...(r.initiator === "agent" && { initiator: "agent", mode: unattendedMode[r.kind] }),
-        ...(str(r.taskId) && { taskId: r.taskId }),
         conversationId: r.conversationId,
         kind: r.kind,
         cwd: r.cwd as string | null,
@@ -114,6 +118,11 @@ export function parseRequest(
         messageId: r.messageId,
       };
     case "send":
+      if (
+        !only("conversationId", "messageId", "text", "interrupt") ||
+        typeof r.interrupt !== "boolean"
+      )
+        return "Invalid send.";
       if (!convId(r.conversationId) || !str(r.messageId) || typeof r.text !== "string")
         return "send needs conversationId, messageId and text.";
       return {
@@ -124,18 +133,18 @@ export function parseRequest(
         interrupt: r.interrupt === true,
       };
     case "answer":
+      if (!only("conversationId", "requestId", "optionId")) return "Invalid answer.";
       if (!convId(r.conversationId) || !str(r.requestId) || !str(r.optionId))
         return "answer needs conversationId, requestId and optionId.";
       return {
         op: "answer",
-        ...(approvals && { approvals }),
         conversationId: r.conversationId,
         requestId: r.requestId,
         optionId: r.optionId,
       };
     case "stop":
     case "delete":
-      return convId(r.conversationId)
+      return only("conversationId") && convId(r.conversationId)
         ? { op: r.op, conversationId: r.conversationId }
         : `${r.op} needs conversationId.`;
     default:
@@ -155,16 +164,17 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     log,
   });
   const sessions = new SessionManager({
+    placementId: opts.placementId,
     store: new SessionStore(opts.stateDir),
     emitter,
-    eventSocketPath: opts.eventSocketPath,
     registry,
     ...(opts.home !== undefined && { home: opts.home }),
     log,
   });
-  // queued events of an earlier process go out in the background: the daemon listens either way
-  await emitter.init();
+  // Reconcile pending terminal notices before delivery can compact their journal evidence.
+  await emitter.init(true);
   await sessions.recover();
+  emitter.resumeDelivery();
 
   /** Background probes in flight, by what they measure: a second ask joins the running one. */
   const probes = new Map<string, Promise<void>>();
@@ -177,7 +187,13 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     probes.set(key, p);
   };
 
-  async function handle(req: AgentRequest): Promise<AgentReply> {
+  async function handle(
+    req: AgentRequest,
+    envelope: ServiceRequestEnvelope,
+    receipt: number,
+  ): Promise<AgentReply> {
+    if (envelope.admission && !["start", "send", "answer"].includes(req.op))
+      throw Error("Unexpected admission.");
     switch (req.op) {
       case "detect":
         if (req.background === true) {
@@ -194,9 +210,10 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
           return { ok: true };
         }
         return { ok: true, usage: await registry.usage(req.kind) };
-      default:
-        await sessions.handle(req);
-        return { ok: true };
+      default: {
+        const code = await sessions.handle(req, envelope.admission, receipt);
+        return code ? { ok: true, code } : { ok: true };
+      }
     }
   }
 
@@ -212,6 +229,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     const decoder = new ServiceMessageDecoder();
     let envelope: ServiceRequestEnvelope | undefined;
     let handled = false;
+    let receipt = 0;
     sock.on("data", (chunk: Buffer) => {
       let messages: Uint8Array[];
       try {
@@ -221,22 +239,39 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
         return;
       }
       for (const raw of messages) {
+        if (handled) return;
         if (!envelope) {
+          receipt = performance.now();
+          const control = parseServiceControlEnvelope(raw);
+          if (control) {
+            handled = true;
+            void sessions
+              .control(control, receipt)
+              .then(
+                (r) => write(sock, r),
+                (e) => write(sock, fail(e)),
+              )
+              .finally(() => sock.end());
+            return;
+          }
           const first = parseServiceRequestEnvelope(raw);
-          if (!first) {
+          // Network routes are for sandbox services. Never route a host operation.
+          if (!first || first.route !== undefined) {
+            handled = true;
+            write(sock, fail("Invalid service envelope."));
             sock.end();
             return;
           }
           envelope = first;
           continue;
         }
-        if (handled) continue;
+
         handled = true;
         // the kernel's conversation-deleted notice: sent to sandbox services; a host service gets
         // none (the plugin's `delete` request removes a session), so this only keeps the daemon
         // correct if one ever comes
         const deleted = parseConversationDeleted(raw);
-        if (deleted !== null) {
+        if (!envelope.admission && deleted !== null) {
           sessions
             .handle({ op: "delete", conversationId: deleted.conversationId })
             .then(() => write(sock, { ok: true }))
@@ -244,15 +279,17 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
             .finally(() => sock.end());
           continue;
         }
-        if (isRollCheck(raw)) {
+        if (!envelope.admission && isRollCheck(raw)) {
           const reason = sessions.busyReason();
           write(sock, reason === undefined ? { busy: false } : { busy: true, reason });
           sock.end();
           continue;
         }
-        const req = parseRequest(raw, envelope.approvals);
+        const req = parseRequest(raw);
         const reply =
-          typeof req === "string" ? Promise.resolve(fail(req)) : handle(req).catch(fail);
+          typeof req === "string"
+            ? Promise.resolve(fail(req))
+            : handle(req, envelope, receipt).catch(fail);
         void reply.then((r) => {
           write(sock, r);
           sock.end();
@@ -265,10 +302,15 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   const server: Server = createServer(onConnection);
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(opts.socketPath, () => {
-      server.off("error", reject);
-      resolve();
-    });
+    const mask = process.umask(0o177);
+    try {
+      server.listen(opts.socketPath, () => {
+        server.off("error", reject);
+        resolve();
+      });
+    } finally {
+      process.umask(mask);
+    }
   });
   chmodSync(opts.socketPath, 0o600);
 

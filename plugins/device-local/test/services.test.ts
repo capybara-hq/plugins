@@ -4,33 +4,27 @@ import {
   DeviceOfflineError,
   type DeviceStream,
   deviceServiceFilesDigest,
-  isSandboxGoneError,
-  signedApprovalRefusalMessage,
 } from "@capybara-hq/plugin-sdk";
 import { DEVICE_SERVICE_ARGV_PROBE, runDeviceServiceConformance } from "@capybara-hq/testing";
 import { describe, expect, it } from "vitest";
 import {
   type Connection,
   createDeviceLocalProvider,
-  HOST_SERVICE_ENSURE_DEADLINE_MS,
   type LocalDeviceHandle,
-  SERVICE_OP_DEADLINE_MS,
 } from "../src/index.js";
 import {
-  APPROVAL,
   consentOf,
   fakeDialIn,
   fakeLog,
-  LIMITS,
   memoryStore,
   ROOTS,
+  RULES,
   rejection,
-  SUPPORT,
   signal,
 } from "./fakes.js";
 
 const DEVICE = "dev-1";
-const HANDLE: LocalDeviceHandle = { id: DEVICE, roots: ROOTS, limits: LIMITS, generation: "1" };
+const HANDLE: LocalDeviceHandle = { id: DEVICE, roots: ROOTS, generation: "1" };
 const DEVICE_DIR = "/home/me/.capybara/devices/dev-1";
 const STATE_DIR = `${DEVICE_DIR}/services/tx.echo`;
 
@@ -43,11 +37,11 @@ type Body = Record<string, unknown>;
  * and the entry runs from the code directory (the conformance argv probe answers that path).
  * `codeDir` overrides the reported code directory (invalid answers).
  */
-function serviceMachine(opts: { oldMachine?: boolean; preIds?: boolean; codeDir?: unknown } = {}) {
+function serviceMachine(opts: { codeDir?: unknown } = {}) {
   const digests = new Set<string>();
   const running = new Map<
     string,
-    { startedAt: string; network: unknown; entry: string; digest?: string | undefined }
+    { startedAt: string; rules: unknown; entry: string; digest?: string | undefined }
   >();
   const codeDirOf = (name: string): unknown =>
     opts.codeDir !== undefined ? opts.codeDir : `${DEVICE_DIR}/svc-files/${name}`;
@@ -78,19 +72,8 @@ function serviceMachine(opts: { oldMachine?: boolean; preIds?: boolean; codeDir?
             };
           return { ok: true, result: status(spec.name) };
         }
-        // a capybara-device from before service ids refuses one by its old name rule
-        if (opts.preIds)
-          return {
-            ok: false,
-            error: {
-              kind: "invalid",
-              message: `Invalid device service name "${spec.name}": 1 to 32 characters, a lower-case letter then letters, digits and -`,
-            },
-          };
-        if (opts.oldMachine && !spec.files)
-          return { ok: false, error: { kind: "invalid", message: "spec.files must be an object" } };
         const digest = body.filesDigest as string | undefined;
-        if (!opts.oldMachine && !running.has(spec.name) && body.ifRunning !== true) {
+        if (!running.has(spec.name) && body.ifRunning !== true) {
           if (spec.files) {
             if (digest) digests.add(digest);
           } else if (!digest || !digests.has(digest))
@@ -99,7 +82,7 @@ function serviceMachine(opts: { oldMachine?: boolean; preIds?: boolean; codeDir?
         if (!running.has(spec.name) && body.ifRunning !== true)
           running.set(spec.name, {
             startedAt: new Date().toISOString(),
-            network: body.network,
+            rules: body.rules,
             entry: spec.entry ?? "",
             digest,
           });
@@ -130,19 +113,17 @@ function serviceMachine(opts: { oldMachine?: boolean; preIds?: boolean; codeDir?
 /** The handle's generation, committed as its create would (with no limits or fence stored). */
 const BINDING = {
   deviceId: DEVICE,
-  instanceId: DEVICE,
   generation: HANDLE.generation,
-  bindingId: "b-1",
-  previousGeneration: null,
-  status: "awaiting-device" as const,
+  status: "active" as const,
 };
+const rules = { ...RULES, privateHosts: [] };
+const placement = { placementId: "placement", generation: 3 };
 
-function setup(
-  opts: { oldMachine?: boolean; preIds?: boolean; codeDir?: unknown; bound?: boolean } = {},
-) {
+function setup(opts: { codeDir?: unknown; bound?: boolean } = {}) {
   const m = serviceMachine(opts);
   const dial = fakeDialIn((req) => m.answer(req.body as Body));
   const { store, connections, rows } = memoryStore();
+  helloWith(connections, ["projects"]);
   if (opts.bound !== false) rows.set(DEVICE, structuredClone(BINDING));
   const provider = createDeviceLocalProvider({ dialIn: dial.channel, log: fakeLog().log }, store);
   return { m, dial, provider, store, connections };
@@ -160,10 +141,7 @@ function helloWith(connections: Map<string, Connection>, features: Connection["f
     home: "/Users/me",
     sessionIsolation: false,
     features,
-    permissionSupport: { ...SUPPORT, outsideSandbox: true },
-    consent: consentOf({ hostServices: "on" }),
-    instanceGeneration: HANDLE.generation,
-    runtimeIdentity: null,
+    consent: consentOf({ hostServices: true }),
   });
 }
 
@@ -177,70 +155,9 @@ const SPEC = {
 };
 
 describe("device-local services", () => {
-  it("relays 32 approvals unchanged on both ensure attempts and the service request", async () => {
-    const { provider, m, connections } = setup();
-    helloWith(connections, ["hostServices"]);
-    const approvals = Array.from({ length: 32 }, (_, i) => ({ ...APPROVAL, keyId: `key-${i}` }));
-    await provider.ensureService?.(HANDLE, { ...SPEC, host: true }, signal(), { approvals });
-    await provider.serviceRequest?.(HANDLE, SPEC.name, new Uint8Array(), {
-      timeoutMs: 1000,
-      signal: signal(),
-      approvals,
-    });
-    expect(m.requests.map((r) => r.approvals)).toEqual([approvals, approvals, approvals]);
-  });
-
-  it("rejects malformed service approvals before sending", async () => {
-    const { provider, m } = setup();
-    const approvals = [{ ...APPROVAL, extra: true }];
-    await expect(provider.ensureService?.(HANDLE, SPEC, signal(), { approvals })).rejects.toThrow(
-      TypeError,
-    );
-    expect(m.requests).toEqual([]);
-  });
-
-  it("preserves the signature refusal on a denied host start without a files retry", async () => {
-    const { provider, dial, connections } = setup();
-    helloWith(connections, ["hostServices"]);
-    const message = signedApprovalRefusalMessage(
-      { reason: "missing", kind: "host-service" },
-      "sign first",
-    );
-    dial.state.answer = () => ({ ok: false, error: { kind: "denied", message } });
-    await expect(
-      provider.ensureService?.(HANDLE, { ...SPEC, host: true }, signal()),
-    ).rejects.toMatchObject({ name: "SandboxScopeDeniedError", message });
-    expect(dial.sent).toHaveLength(1);
-  });
-
-  it("refuses more than 32 approvals before either service call", async () => {
-    const { provider, m } = setup();
-    const approvals = Array(33).fill(APPROVAL);
-    await expect(provider.ensureService?.(HANDLE, SPEC, signal(), { approvals })).rejects.toThrow(
-      /32/,
-    );
-    await expect(
-      provider.serviceRequest?.(HANDLE, SPEC.name, new Uint8Array(), {
-        timeoutMs: 1000,
-        signal: signal(),
-        approvals,
-      }),
-    ).rejects.toThrow(/32/);
-    expect(m.requests).toEqual([]);
-  });
-  it("a machine from before service ids answers an actionable update, not a retry", async () => {
-    const { m, provider } = setup({ preIds: true });
-    await expect(provider.ensureService?.(HANDLE, SPEC, signal())).rejects.toMatchObject({
-      name: "SandboxPermissionUnsupportedError",
-      message: expect.stringMatching(/update capybara-device on that machine/),
-    });
-    // refused once, never retried with the files
-    expect(m.requests).toHaveLength(1);
-  });
-
   it("ensureService sends service.ensure with base64 files and the device network", async () => {
     const { m, provider } = setup();
-    const status = await provider.ensureService?.(HANDLE, SPEC, signal());
+    const status = await provider.ensureService?.(HANDLE, SPEC, { rules }, signal());
     expect(status).toMatchObject({ name: "tx.echo", state: "running", stateDir: STATE_DIR });
     expect(m.requests).toHaveLength(2);
     expect(m.requests[0]).not.toHaveProperty("spec.files");
@@ -254,16 +171,16 @@ describe("device-local services", () => {
         env: { A: "b" },
       },
       filesDigest: deviceServiceFilesDigest(SPEC.files),
-      network: { kind: "allowlist", hosts: ["example.com"] },
+      rules,
     });
   });
 
   it("a digest hit starts without sending files", async () => {
     const { m, provider } = setup();
-    await provider.ensureService?.(HANDLE, SPEC, signal());
+    await provider.ensureService?.(HANDLE, SPEC, { rules }, signal());
     await provider.stopService?.(HANDLE, "tx.echo", signal());
     m.requests.length = 0;
-    const status = await provider.ensureService?.(HANDLE, SPEC, signal());
+    const status = await provider.ensureService?.(HANDLE, SPEC, { rules }, signal());
     expect(status?.state).toBe("running");
     expect(m.requests).toHaveLength(1);
     expect(m.requests[0]).toMatchObject({ filesDigest: deviceServiceFilesDigest(SPEC.files) });
@@ -278,39 +195,61 @@ describe("device-local services", () => {
       ]),
     );
     const { m, provider } = setup();
-    await provider.ensureService?.(HANDLE, { ...SPEC, files }, signal());
+    await provider.ensureService?.(HANDLE, { ...SPEC, files }, { rules }, signal());
     expect(m.requests[0]).toMatchObject({ filesDigest: DEVICE_SERVICE_FILES_DIGEST_VECTOR.digest });
-  });
-
-  it("an old machine's invalid answer to the files-less ensure is retried once with files", async () => {
-    const { m, provider } = setup({ oldMachine: true });
-    const status = await provider.ensureService?.(HANDLE, SPEC, signal());
-    expect(status?.state).toBe("running");
-    expect(m.requests).toHaveLength(2);
-    expect(m.requests[1]).toHaveProperty("spec.files");
   });
 
   it("ensureService with ifRunning sends only the name and starts nothing", async () => {
     const { m, provider } = setup();
-    const status = await provider.ensureService?.(HANDLE, SPEC, signal(), { ifRunning: true });
+    const status = await provider.ensureService?.(
+      HANDLE,
+      SPEC,
+      { rules, ifRunning: true },
+      signal(),
+    );
     expect(status?.state).toBe("stopped");
     expect(m.requests).toEqual([
       {
         op: "service.ensure",
         spec: { name: "tx.echo" },
-        network: { kind: "allowlist", hosts: ["example.com"] },
+        rules,
         ifRunning: true,
       },
     ]);
   });
 
+  it("never retries contradictory or extended service failures", async () => {
+    const { dial, provider } = setup();
+    const error = { kind: "files_needed", message: "files" };
+    for (const reply of [
+      { ok: false, error, result: {} },
+      { ok: false, error, extra: 1 },
+      { ok: false, error: { ...error, extra: 1 } },
+      {
+        ok: false,
+        error: { kind: "consent_needed", reason: "disabled", message: "no", key: "bad" },
+      },
+    ]) {
+      dial.sent.length = 0;
+      dial.state.answer = () => reply;
+      await expect(provider.ensureService?.(HANDLE, SPEC, { rules }, signal())).rejects.toThrow(
+        /invalid answer/,
+      );
+      expect(dial.sent).toHaveLength(1);
+    }
+  });
   it("an ifRunning ensure is never retried with files", async () => {
     const { dial, provider } = setup();
     for (const kind of ["files_needed", "invalid"]) {
       dial.sent.length = 0;
       dial.state.answer = () => ({ ok: false, error: { kind, message: "no" } });
       const e = await rejection(
-        provider.ensureService?.(HANDLE, SPEC, signal(), { ifRunning: true }) as Promise<unknown>,
+        provider.ensureService?.(
+          HANDLE,
+          SPEC,
+          { rules, ifRunning: true },
+          signal(),
+        ) as Promise<unknown>,
       );
       expect(e).toBeInstanceOf(Error);
       expect(dial.sent).toHaveLength(1);
@@ -320,7 +259,7 @@ describe("device-local services", () => {
   it("keeps the machine's code directory and the running files' digest in the status", async () => {
     const codeDir = "/home/me/.capybara/devices/dev-1/services/echo/code";
     const { provider } = setup({ codeDir });
-    const status = await provider.ensureService?.(HANDLE, SPEC, signal());
+    const status = await provider.ensureService?.(HANDLE, SPEC, { rules }, signal());
     expect(status).toEqual({
       name: "tx.echo",
       state: "running",
@@ -331,7 +270,12 @@ describe("device-local services", () => {
     });
     // an ifRunning ensure (the kernel's look before a launch review) carries it too
     expect(
-      await provider.ensureService?.(HANDLE, { ...SPEC, files: {} }, signal(), { ifRunning: true }),
+      await provider.ensureService?.(
+        HANDLE,
+        { ...SPEC, files: {} },
+        { rules, ifRunning: true },
+        signal(),
+      ),
     ).toHaveProperty("filesDigest", deviceServiceFilesDigest(SPEC.files));
     expect(await provider.serviceStatus?.(HANDLE, "tx.echo", signal())).toHaveProperty(
       "codeDir",
@@ -349,24 +293,15 @@ describe("device-local services", () => {
     }
   });
 
-  it("counts signed approvals against the file retry frame capacity", async () => {
-    const { m, dial, provider } = setup();
-    dial.state.capacity = 128 * 1024;
-    const spec = { ...SPEC, files: { "echo.mjs": new Uint8Array(48 * 1024 - 128) } };
-    const approvals = [APPROVAL, APPROVAL];
-    await expect(provider.ensureService?.(HANDLE, spec, signal(), { approvals })).rejects.toThrow(
-      /frame/,
-    );
-    expect(m.requests).toHaveLength(1);
-  });
-
   it("refuses service files larger than the connection's frame capacity before sending", async () => {
     const { m, dial, provider } = setup();
     dial.state.capacity = 128 * 1024;
     const big = { ...SPEC, files: { "echo.mjs": new Uint8Array(200 * 1024) } };
-    const e = await rejection(provider.ensureService?.(HANDLE, big, signal()) as Promise<unknown>);
+    const e = await rejection(
+      provider.ensureService?.(HANDLE, big, { rules }, signal()) as Promise<unknown>,
+    );
     expect((e as Error).message).toMatch(/frame/i);
-    expect((e as Error).message).toMatch(/MAX_FRAME_BYTES/);
+
     // Only the digest-first ensure went out; the files never did.
     expect(m.requests).toHaveLength(1);
     expect(m.requests[0]).not.toHaveProperty("spec.files");
@@ -407,7 +342,9 @@ describe("device-local services", () => {
       ].map((over) => ({ ok: true, result: { ...stopped, ...over } })),
     ]) {
       dial.state.answer = () => reply;
-      await expect(provider.ensureService?.(HANDLE, SPEC, signal())).rejects.toThrow(/invalid/);
+      await expect(provider.ensureService?.(HANDLE, SPEC, { rules }, signal())).rejects.toThrow(
+        /invalid/,
+      );
       await expect(provider.serviceStatus?.(HANDLE, SPEC.name, signal())).rejects.toThrow(
         /invalid/,
       );
@@ -437,9 +374,124 @@ describe("device-local services", () => {
     await expect(request()).resolves.toEqual(new Uint8Array());
   });
 
+  it("leaves lease timing to the endpoints and covers the kernel dispatch budget", async () => {
+    const { dial, store } = setup();
+    const provider = createDeviceLocalProvider(
+      { dialIn: dial.channel, log: fakeLog().log },
+      store,
+      {
+        now: () => {
+          throw new Error("unexpected relay clock read");
+        },
+      },
+    );
+    const ack = { service: "browser.browser", epoch: "epoch-1", revision: 1 };
+    const snapshot = { ...ack, expiresAt: 1, scopes: [] };
+    const signal = new AbortController().signal;
+    dial.state.answer = () => ({ ok: true, result: ack });
+    await expect(provider.syncServiceNetwork?.(HANDLE, snapshot, signal)).resolves.toEqual(ack);
+    expect(dial.sent[0]?.timeoutMs).toBeGreaterThan(40_000);
+    expect(dial.sent[0]?.signal).toBe(signal);
+    expect(dial.sent[0]?.body).toEqual({ op: "service.network", ...snapshot });
+  });
+
+  it("relays kernel scopes and routes separately and fences receipts", async () => {
+    const { connections, dial, provider } = setup();
+    helloWith(connections, ["projects"]);
+    const route = { conversationId: "a", scopeId: "01900000-0000-7000-8000-000000000001" };
+    const ack = { service: "browser.browser", epoch: "epoch-1", revision: 1 };
+    const snapshot = {
+      ...ack,
+      expiresAt: Date.now() + 50_000,
+      scopes: [
+        {
+          ...route,
+          idleExpiresAt: Date.now() + 30 * 60_000,
+          hosts: ["10.77.0.2:8080"],
+          loopbackPorts: [{ port: 8808, expiresAt: Date.now() + 30_000 }],
+        },
+      ],
+    };
+    const sync = (input = snapshot) => provider.syncServiceNetwork?.(HANDLE, input, signal());
+    const calls: unknown[] = [];
+    dial.state.answer = (req) => {
+      calls.push(req.body);
+      return { ok: true, result: ack };
+    };
+    await expect(sync({ ...snapshot, expiresAt: -1 })).rejects.toThrow();
+    await expect(sync({ ...snapshot, epoch: "stale" })).rejects.toThrow();
+    await expect(
+      sync({
+        ...snapshot,
+        scopes: [{ ...route, idleExpiresAt: 0, hosts: ["10.77.0.2:8080"], loopbackPorts: [] }],
+      }),
+    ).rejects.toThrow();
+    await expect(
+      sync({
+        ...snapshot,
+        scopes: [{ ...route, idleExpiresAt: 1, hosts: ["*:80"], loopbackPorts: [] }],
+      }),
+    ).rejects.toThrow();
+    expect(calls).toEqual([]);
+    await expect(sync()).resolves.toEqual(ack);
+    expect(calls).toEqual([{ op: "service.network", ...snapshot }]);
+    expect(dial.sent[0]?.timeoutMs).toBe(60_000);
+    dial.state.answer = () => ({ ok: true, result: { ...ack, revision: 2 } });
+    await expect(sync()).rejects.toThrow();
+    dial.state.answer = () => {
+      helloWith(connections, ["projects"]);
+      Object.assign(connections.get(DEVICE) ?? {}, { connectionId: "new" });
+      return { ok: true, result: ack };
+    };
+    await expect(sync()).rejects.toThrow();
+    dial.state.answer = (req) => {
+      calls.push(req.body);
+      return { ok: true, result: { body: "" } };
+    };
+    const opts = { route, timeoutMs: 1000, signal: signal() };
+    await expect(
+      provider.serviceRequest?.(HANDLE, ack.service, new Uint8Array(), {
+        ...opts,
+        admission: {} as never,
+      }),
+    ).rejects.toThrow();
+    await provider.serviceRequest?.(HANDLE, ack.service, new Uint8Array(), opts);
+    expect(calls.at(-1)).toEqual({
+      op: "service.request",
+      name: ack.service,
+      body: "",
+      timeoutMs: 1000,
+      route,
+    });
+  });
+
+  it("rejects a host consent refusal on a scoped request without replay", async () => {
+    const { provider, dial } = setup();
+    const name = "browser.browser";
+    const route = { conversationId: "a", scopeId: "01900000-0000-7000-8000-000000000001" };
+    dial.state.answer = () => ({
+      ok: false,
+      error: {
+        kind: "consent_needed",
+        reason: "disabled",
+        message: "disabled",
+        key: name,
+        digest: deviceServiceFilesDigest(SPEC.files),
+      },
+    });
+    await expect(
+      provider.serviceRequest?.(HANDLE, name, new Uint8Array(), {
+        route,
+        timeoutMs: 1000,
+        signal: signal(),
+      }),
+    ).rejects.toThrow(/invalid answer/);
+    expect(dial.ops()).toEqual(["service.request"]);
+  });
+
   it("serviceRequest decodes the reply body", async () => {
     const { m, provider } = setup();
-    await provider.ensureService?.(HANDLE, SPEC, signal());
+    await provider.ensureService?.(HANDLE, SPEC, { rules }, signal());
     const out = await provider.serviceRequest?.(HANDLE, "tx.echo", new Uint8Array([9, 8]), {
       timeoutMs: 1234,
       signal: signal(),
@@ -453,9 +505,77 @@ describe("device-local services", () => {
     });
   });
 
+  it("stops only the original host placement and verifies its receipt on the admitted socket", async () => {
+    const { connections, provider, dial } = setup();
+    const stop = {
+      service: "local-agents.agents",
+      placementId: "01900000-0000-7000-8000-000000000001",
+      machineId: "01900000-0000-7000-8000-000000000002",
+    };
+    const other = "01900000-0000-7000-8000-000000000003";
+    const connection = connections.get(DEVICE);
+    if (!connection) throw new Error("missing connection");
+    const bind = (machineId: string, connectionId: string) =>
+      connections.set(DEVICE, { ...connection, machineId, connectionId });
+    const run = (input = stop) => {
+      dial.sent.length = 0;
+      return provider.stopHostService?.(HANDLE, input, signal());
+    };
+    bind(stop.machineId, "original");
+    dial.state.answer = () => ({ ok: true, result: stop });
+    await expect(run()).resolves.toEqual(stop);
+    expect(dial.ops()).toEqual(["service.stopHost"]);
+    expect(dial.sent[0]?.body).toEqual({ op: "service.stopHost", ...stop });
+    expect(dial.sent[0]?.expectedConnectionId).toBe("original");
+    for (const result of [
+      {},
+      { ...stop, service: "other.service" },
+      { ...stop, machineId: other },
+      { ...stop, placementId: other },
+      { ...stop, generation: 3 },
+    ]) {
+      dial.state.answer = () => ({ ok: true, result });
+      await expect(run()).rejects.toThrow(/invalid answer/);
+      expect(dial.ops()).toEqual(["service.stopHost"]);
+    }
+    dial.state.answer = () => ({
+      ok: false,
+      error: { kind: "unsupported", message: "unknown placement" },
+    });
+    await expect(run()).rejects.toThrow();
+    expect(dial.ops()).toEqual(["service.stopHost"]);
+    for (const [machineId, connectionId] of [
+      [other, "original"],
+      [stop.machineId, "replacement"],
+    ] as const) {
+      bind(stop.machineId, "original");
+      dial.state.answer = () => {
+        bind(machineId, connectionId);
+        return { ok: true, result: stop };
+      };
+      await expect(run()).rejects.toThrow();
+      expect(dial.ops()).toEqual(["service.stopHost"]);
+    }
+    bind(stop.machineId, "original");
+    dial.state.answer = () => {
+      throw new DeviceOfflineError(DEVICE);
+    };
+    await expect(run()).rejects.toBeInstanceOf(DeviceOfflineError);
+    expect(dial.ops()).toEqual(["service.stopHost"]);
+    bind(stop.machineId, "");
+    await expect(run()).rejects.toThrow();
+    expect(dial.sent).toEqual([]);
+    bind(other, "new");
+    await expect(run()).rejects.toThrow();
+    expect(dial.sent).toEqual([]);
+    bind(stop.machineId, "original");
+    await expect(run({ ...stop, placementId: "" })).rejects.toThrow();
+    expect(dial.sent).toEqual([]);
+  });
+
   it("serviceStatus and stopService send their ops", async () => {
     const { m, provider } = setup();
-    await provider.ensureService?.(HANDLE, SPEC, signal());
+    await provider.ensureService?.(HANDLE, SPEC, { rules }, signal());
     expect((await provider.serviceStatus?.(HANDLE, "tx.echo", signal()))?.state).toBe("running");
     await provider.stopService?.(HANDLE, "tx.echo", signal());
     expect(m.requests.map((r) => r.op)).toEqual([
@@ -473,7 +593,14 @@ describe("device-local services", () => {
     dial.state.openStream = async () => stream;
     const s = signal();
     expect(await provider.openStream?.(HANDLE, { service: "tx.echo" }, s)).toBe(stream);
-    expect(dial.streams).toEqual([{ deviceId: DEVICE, body: { service: "tx.echo" }, signal: s }]);
+    expect(dial.streams).toEqual([
+      {
+        expectedConnectionId: "connection-1",
+        deviceId: DEVICE,
+        body: { service: "tx.echo" },
+        signal: s,
+      },
+    ]);
   });
 
   it("an offline machine surfaces DeviceOfflineError unchanged", async () => {
@@ -485,26 +612,13 @@ describe("device-local services", () => {
       throw new DeviceOfflineError(DEVICE);
     };
     const e1 = await rejection(
-      provider.ensureService?.(HANDLE, SPEC, signal()) as Promise<unknown>,
+      provider.ensureService?.(HANDLE, SPEC, { rules }, signal()) as Promise<unknown>,
     );
     expect(e1).toBeInstanceOf(DeviceOfflineError);
     const e2 = await rejection(
       provider.openStream?.(HANDLE, { service: "tx.echo" }, signal()) as Promise<unknown>,
     );
     expect(e2).toBeInstanceOf(DeviceOfflineError);
-  });
-
-  it("maps typed machine failures to actionable errors", async () => {
-    const { dial, provider } = setup();
-    dial.state.answer = () => ({
-      ok: false,
-      error: { kind: "unsupported", message: "no services" },
-    });
-    const e = await rejection(
-      provider.serviceStatus?.(HANDLE, "tx.echo", signal()) as Promise<unknown>,
-    );
-    expect((e as Error).message).toContain("no services");
-    expect((e as Error).name).toMatch(/Unsupported/);
   });
 
   it("maps denied, invalid and other machine failures", async () => {
@@ -538,70 +652,8 @@ describe("device-local services", () => {
     }
   });
 
-  it("after update, an ensure sends the stored network, so the machine restarts a running service", async () => {
-    const { m, provider, store } = setup({ bound: false });
-    // the handle's generation, committed by its create with the create's limits and fence token
-    await store.commitBinding(
-      {
-        deviceId: DEVICE,
-        instanceId: DEVICE,
-        generation: HANDLE.generation,
-        bindingId: "b-1",
-        previousGeneration: null,
-        status: "awaiting-device",
-        limits: LIMITS,
-        fenceToken: 1,
-      },
-      null,
-    );
-    await provider.ensureService?.(HANDLE, SPEC, signal());
-    const wider = { kind: "allowlist" as const, hosts: ["example.com", "example.org"] };
-    expect(
-      await provider.update?.(HANDLE, { ...LIMITS, network: wider }, signal(), { token: 2 }),
-    ).toBe("updated");
-    m.requests.length = 0;
-    // the kernel's refresh right after the panel's allow: an ifRunning ensure on the same handle
-    await provider.ensureService?.(HANDLE, SPEC, signal(), { ifRunning: true });
-    expect(m.requests).toEqual([
-      { op: "service.ensure", spec: { name: "tx.echo" }, network: wider, ifRunning: true },
-    ]);
-    // a stale holder's update changes nothing the next ensure sends
-    await expect(provider.update?.(HANDLE, LIMITS, signal(), { token: 1 })).rejects.toMatchObject({
-      staleFence: true,
-    });
-    m.requests.length = 0;
-    await provider.ensureService?.(HANDLE, SPEC, signal());
-    expect(m.requests[0]).toMatchObject({ network: wider });
-  });
-
-  it("never sends loopback ports: a device with an owner reaches localhost without grants", async () => {
-    const { m, provider, connections } = setup();
-    helloWith(connections, ["networkReport", "projects", "hostServices"]);
-    await provider.ensureService?.(HANDLE, SPEC, signal(), { loopbackPorts: [5173] });
-    await provider.ensureService?.(HANDLE, SPEC, signal(), {
-      ifRunning: true,
-      loopbackPorts: [5173],
-    });
-    expect(m.requests.length).toBeGreaterThan(1);
-    for (const r of m.requests) {
-      expect(r.network).toEqual({ kind: "allowlist", hosts: ["example.com"] });
-      expect(r).not.toHaveProperty("projectReach");
-    }
-  });
-
   it("a service call of an older generation is gone before anything is sent", async () => {
-    const { m, provider, store } = setup({ bound: false });
-    await store.commitBinding(
-      {
-        deviceId: DEVICE,
-        instanceId: DEVICE,
-        generation: HANDLE.generation,
-        bindingId: "b-1",
-        previousGeneration: null,
-        status: "awaiting-device",
-      },
-      null,
-    );
+    const { m, provider } = setup();
     const older = { ...HANDLE, generation: "0" } as LocalDeviceHandle;
     await expect(
       provider.serviceRequest?.(older, SPEC.name, new Uint8Array(), {
@@ -621,52 +673,20 @@ describe("device-local services", () => {
     const { m, provider, connections } = setup();
     helloWith(connections, ["networkReport", "projects", "hostServices"]);
     const host = { ...SPEC, host: true as const };
-    const status = await provider.ensureService?.(HANDLE, host, signal());
+    const status = await provider.ensureService?.(HANDLE, host, { rules, placement }, signal());
     expect(status?.state).toBe("running");
     const sent = {
       op: "service.ensure",
       spec: { name: "tx.echo", entry: "echo.mjs", args: ["--x"] },
       filesDigest: deviceServiceFilesDigest(SPEC.files),
-      network: { kind: "allowlist", hosts: ["example.com"] },
+      rules,
       host: true,
+      placement,
     };
     expect(m.requests).toEqual([
       sent,
       { ...sent, spec: { ...sent.spec, files: { "echo.mjs": "AQID" } } },
     ]);
-  });
-
-  it("a host start waits long enough for the owner's dialog; every other service op keeps the short deadline", async () => {
-    expect(HOST_SERVICE_ENSURE_DEADLINE_MS).toBeGreaterThanOrEqual(100_000);
-    const { dial, provider, connections } = setup();
-    helloWith(connections, ["networkReport", "projects", "hostServices"]);
-    const deadlines = () =>
-      dial.sent.map((r) => [(r.body as Body).op, (r.body as Body).host === true, r.timeoutMs]);
-    await provider.ensureService?.(HANDLE, { ...SPEC, host: true }, signal());
-    // both the digest-first send and the retry with files are host starts
-    expect(deadlines()).toEqual([
-      ["service.ensure", true, HOST_SERVICE_ENSURE_DEADLINE_MS],
-      ["service.ensure", true, HOST_SERVICE_ENSURE_DEADLINE_MS],
-    ]);
-    dial.sent.length = 0;
-    await provider.ensureService?.(HANDLE, { ...SPEC, name: "tx.other" }, signal());
-    await provider.ensureService?.(HANDLE, { ...SPEC, host: true }, signal(), { ifRunning: true });
-    await provider.serviceStatus?.(HANDLE, SPEC.name, signal());
-    await provider.stopService?.(HANDLE, SPEC.name, signal());
-    expect(dial.sent.length).toBeGreaterThan(3);
-    for (const [op, host, timeoutMs] of deadlines()) {
-      expect(host, String(op)).toBe(false);
-      expect(timeoutMs, String(op)).toBeLessThanOrEqual(SERVICE_OP_DEADLINE_MS);
-    }
-    expect(
-      deadlines()
-        .filter(([op]) => op === "service.ensure")
-        .map(([, , t]) => t),
-    ).toEqual(
-      deadlines()
-        .filter(([op]) => op === "service.ensure")
-        .map(() => SERVICE_OP_DEADLINE_MS),
-    );
   });
 
   it("starts a host service on a stored connection that announced hostServices", async () => {
@@ -678,7 +698,12 @@ describe("device-local services", () => {
     connections.clear();
     await store.change(DEVICE, () => ({ result: null, ...(stored && { connection: stored }) }));
     expect((await store.state(DEVICE)).connection?.features).toContain("hostServices");
-    const status = await provider.ensureService?.(HANDLE, { ...SPEC, host: true }, signal());
+    const status = await provider.ensureService?.(
+      HANDLE,
+      { ...SPEC, host: true },
+      { rules, placement },
+      signal(),
+    );
     expect(status?.state).toBe("running");
     expect(m.requests[0]).toMatchObject({ op: "service.ensure", host: true });
   });
@@ -690,9 +715,18 @@ describe("device-local services", () => {
       connections.clear();
       if (features) helloWith(connections, features);
       const e = await rejection(
-        provider.ensureService?.(HANDLE, { ...SPEC, host: true }, signal()) as Promise<unknown>,
+        provider.ensureService?.(
+          HANDLE,
+          { ...SPEC, host: true },
+          { rules, placement },
+          signal(),
+        ) as Promise<unknown>,
       );
       // the kernel's code for a device that cannot run host services, passed on as is
+      if (!features) {
+        expect(e).toBeInstanceOf(DeviceOfflineError);
+        continue;
+      }
       expect(e).toBeInstanceOf(DeviceAccessError);
       expect(e).toMatchObject({
         name: "DeviceAccessError",
@@ -706,167 +740,201 @@ describe("device-local services", () => {
   it("an ifRunning ensure of a host spec sends the name only, whatever the machine announced", async () => {
     const { m, provider, connections } = setup();
     helloWith(connections, ["networkReport"]);
-    const status = await provider.ensureService?.(HANDLE, { ...SPEC, host: true }, signal(), {
-      ifRunning: true,
-    });
+    const status = await provider.ensureService?.(
+      HANDLE,
+      { ...SPEC, host: true },
+      { rules, ifRunning: true },
+      signal(),
+    );
     expect(status?.state).toBe("stopped");
     expect(m.requests).toEqual([
       {
         op: "service.ensure",
         spec: { name: "tx.echo" },
-        network: { kind: "allowlist", hosts: ["example.com"] },
+        rules,
         ifRunning: true,
       },
     ]);
   });
-
-  /** The refusal of a host start the machine answers `consent_needed` with `extra`. */
-  const consentRefusal = async (extra: Record<string, unknown>) => {
-    const { dial, provider, connections } = setup();
+  it("requires placement only on a host start and rejects outside-sandbox rules", async () => {
+    const { provider, connections, m } = setup();
     helloWith(connections, ["hostServices"]);
-    dial.state.answer = () => ({
-      ok: false,
-      error: {
-        kind: "consent_needed",
-        message: "the owner has not allowed these files",
-        key: "tx.echo",
-        digest: deviceServiceFilesDigest(SPEC.files),
-        ...extra,
-      },
-    });
-    const e = await rejection(
-      provider.ensureService?.(HANDLE, { ...SPEC, host: true }, signal()) as Promise<unknown>,
-    );
-    // refused, never retried with the files
-    expect(dial.sent).toHaveLength(1);
-    return e as DeviceAccessError;
-  };
-
-  it("consent_needed with prompt maps to host_consent_missing naming prompts allow", async () => {
-    const e = await consentRefusal({ reason: "timeout", prompt: "0a1b2c3d" });
-    expect(e).toBeInstanceOf(DeviceAccessError);
-    expect(e).toMatchObject({ name: "DeviceAccessError", code: "host_consent_missing" });
-    // the SDK's own `details` (constructor opts), the only part of the refusal the kernel reads
-    // (duck-typed, a provider may carry another SDK copy) to word the model's text
-    expect(e.details).toEqual({ reason: "timeout", prompt: "0a1b2c3d" });
-    expect(Object.hasOwn(e, "details")).toBe(true);
-    expect(e).not.toHaveProperty("reason");
-    expect(e.message).toContain("capybara-device prompts allow 0a1b2c3d");
-    expect(e.message).toContain("tx.echo");
-  });
-
-  it("consent_needed with reason never names services enable", async () => {
-    const e = await consentRefusal({ reason: "never" });
-    expect(e).toMatchObject({ code: "host_consent_missing", details: { reason: "never" } });
-    expect(e.message).toContain("capybara-device services enable");
-    expect(e.message).not.toContain("prompts allow");
-  });
-
-  it("consent_needed with reason full names services revoke", async () => {
-    const e = await consentRefusal({ reason: "full" });
-    expect(e).toMatchObject({ code: "host_consent_missing", details: { reason: "full" } });
-    expect(e.message).toContain("capybara-device services revoke");
-  });
-
-  it("each known reason passes through unchanged in details", async () => {
-    const reasons = [
-      "never",
-      "not-now",
-      "timeout",
-      "declined",
-      "changed",
-      "revoked",
-      "full",
-      "rate_limited",
-      "pending",
-    ];
-    const texts = new Set<string>();
-    for (const reason of reasons) {
-      const e = await consentRefusal({ reason });
-      expect(e).toBeInstanceOf(DeviceAccessError);
-      expect(e.details).toEqual({ reason });
-      expect(e.message).not.toContain("services allow");
-      texts.add(e.message);
-    }
-    expect(texts.size).toBe(reasons.length);
-  });
-
-  it("consent_needed with reason rate_limited keeps it in details", async () => {
-    const e = await consentRefusal({ reason: "rate_limited" });
-    expect(e).toBeInstanceOf(DeviceAccessError);
-    expect(e.details).toEqual({ reason: "rate_limited" });
-    expect(e.message).toContain("retry in a few minutes");
-  });
-
-  it("consent_needed with reason pending names the open question", async () => {
-    const e = await consentRefusal({ reason: "pending", prompt: "0a1b2c3d" });
-    expect(e.details).toEqual({ reason: "pending", prompt: "0a1b2c3d" });
-    expect(e).toBeInstanceOf(DeviceAccessError);
-    expect(e).toMatchObject({
-      code: "host_consent_missing",
-      details: { reason: "pending" },
-      message:
-        "A question about this is open on the computer right now; the owner can answer it there.",
-    });
-  });
-
-  it.each(["some-future-reason", "constructor"])(
-    "relays an unrecognized reason (%s) with generic approval guidance",
-    async (reason) => {
-      const e = await consentRefusal({ reason, prompt: "0a1b2c3d" });
-      expect(e).toBeInstanceOf(DeviceAccessError);
-      expect(e).toMatchObject({
-        code: "host_consent_missing",
-        details: { reason, prompt: "0a1b2c3d" },
-        message: "Ask the owner to check the approval prompts on this computer, then try again.",
-      });
-    },
-  );
-
-  it("consent_needed with a missing or malformed field is an invalid answer", async () => {
-    for (const extra of [
-      {},
-      { reason: "" },
-      { reason: 7 },
-      { reason: "timeout", prompt: 12 },
-      { reason: "timeout", prompt: "x; rm -rf ~" },
-      // only the machine's own form: eight lowercase hex characters
-      { reason: "timeout", prompt: "abc_DEF" },
-      { reason: "timeout", prompt: "0A1B2C3D" },
-    ]) {
-      const e = await consentRefusal(extra);
-      expect(e, JSON.stringify(extra)).not.toBeInstanceOf(DeviceAccessError);
-      expect((e as Error).message).toMatch(/invalid answer to service\.ensure/);
-      expect((e as Error).message).not.toContain("rm -rf");
-    }
-  });
-
-  it("with no binding, every service call but a stop is gone before anything is sent", async () => {
-    const { m, provider } = setup({ bound: false });
-    const gone = async (p: Promise<unknown> | undefined) => {
-      const e = await rejection(p as Promise<unknown>);
-      expect(isSandboxGoneError(e)).toBe(true);
-    };
-    await gone(provider.ensureService?.(HANDLE, SPEC, signal()));
-    await gone(provider.ensureService?.(HANDLE, SPEC, signal(), { ifRunning: true }));
-    await gone(provider.serviceStatus?.(HANDLE, SPEC.name, signal()));
-    await gone(
-      provider.serviceRequest?.(HANDLE, SPEC.name, new Uint8Array(), {
-        signal: signal(),
-        timeoutMs: 100,
-      }),
-    );
-    await gone(provider.openStream?.(HANDLE, { service: SPEC.name }, signal()));
+    const host = { ...SPEC, host: true as const };
+    for (const [spec, opts] of [
+      [host, { rules }],
+      [SPEC, { rules, placement }],
+      [host, { rules, placement, ifRunning: true }],
+      [host, { rules, placement: { ...placement, generation: 0 } }],
+      [SPEC, { rules: { ...rules, outsideSandbox: true } }],
+      [SPEC, { rules: RULES }],
+    ] as const)
+      await expect(provider.ensureService?.(HANDLE, spec, opts, signal())).rejects.toThrow();
     expect(m.requests).toEqual([]);
-    await provider.stopService?.(HANDLE, SPEC.name, signal());
-    expect(m.requests).toEqual([{ op: "service.stop", name: SPEC.name }]);
   });
 
+  it("rejects mismatched, incomplete and extended host refusal identities", async () => {
+    const { provider, dial, connections } = setup();
+    helloWith(connections, ["hostServices"]);
+    const base = { kind: "consent_needed", reason: "disabled", message: "no" };
+    const full = { ...base, key: SPEC.name, digest: deviceServiceFilesDigest(SPEC.files) };
+    for (const error of [
+      base,
+      { ...full, key: "wrong.host" },
+      { ...full, digest: "wrong" },
+      { ...full, extra: true },
+    ]) {
+      dial.state.answer = () => ({ ok: false, error });
+      await expect(
+        provider.ensureService?.(HANDLE, { ...SPEC, host: true }, { rules, placement }, signal()),
+      ).rejects.toThrow(/invalid answer/);
+    }
+    dial.state.answer = () => ({ ok: false, error: full });
+    await expect(provider.ensureService?.(HANDLE, SPEC, { rules }, signal())).rejects.toThrow(
+      /invalid answer/,
+    );
+    expect(dial.sent).toHaveLength(5);
+  });
+
+  it("passes strict host consent refusals and retries only files_needed", async () => {
+    const { provider, dial, connections } = setup();
+    helloWith(connections, ["hostServices"]);
+    for (const reason of ["disabled", "unreadable", "pending"]) {
+      dial.state.answer = () => ({
+        ok: false,
+        error: {
+          kind: "consent_needed",
+          reason,
+          message: "no",
+          key: SPEC.name,
+          digest: deviceServiceFilesDigest(SPEC.files),
+        },
+      });
+      const failure = provider.ensureService?.(
+        HANDLE,
+        { ...SPEC, host: true },
+        { rules, placement },
+        signal(),
+      );
+      if (reason === "pending") await expect(failure).rejects.toThrow(/invalid answer/);
+      else
+        await expect(failure).rejects.toMatchObject({
+          code: "host_consent_missing",
+          details: { reason },
+        });
+    }
+    dial.state.answer = () => ({ ok: false, error: { kind: "invalid", message: "bad request" } });
+    await expect(provider.ensureService?.(HANDLE, SPEC, { rules }, signal())).rejects.toThrow();
+    expect(dial.sent).toHaveLength(4);
+  });
+
+  it("translates a withdrawn switch on a request without replaying or trusting refusal metadata", async () => {
+    const { provider, connections, dial } = setup();
+    helloWith(connections, ["hostServices"]);
+    const name = "local-agents.agents";
+    const admission = {
+      service: "local-agents.agents",
+      treeId: "tree",
+      placementId: placement.placementId,
+      orgId: "org-1",
+      deviceId: DEVICE,
+      accountId: "a",
+      conversationId: "c",
+      initiator: "person",
+      agent: "claude",
+      mode: "manual",
+      root: "/work",
+      cwd: "/work",
+      action: { kind: "launch", messageId: "m" },
+    } as const;
+    await provider.ensureService?.(
+      HANDLE,
+      { ...SPEC, name, host: true },
+      { rules, placement },
+      signal(),
+    );
+    const refusal = {
+      kind: "consent_needed",
+      message: "disabled",
+      key: name,
+      digest: deviceServiceFilesDigest(SPEC.files),
+      reason: "disabled",
+    };
+    const request = (error: object, admit: boolean) => {
+      dial.sent.length = 0;
+      dial.state.answer = () => ({ ok: false, error });
+      return provider.serviceRequest?.(HANDLE, name, new Uint8Array([1]), {
+        signal: signal(),
+        timeoutMs: 5000,
+        ...(admit && { admission }),
+      });
+    };
+    for (const admit of [true, false]) {
+      for (const reason of ["disabled", "unreadable"]) {
+        await expect(request({ ...refusal, reason }, admit)).rejects.toMatchObject({
+          code: "host_consent_missing",
+          details: { reason },
+        });
+        expect(dial.ops()).toEqual(["service.request"]);
+      }
+      for (const failure of [
+        { ...refusal, key: "wrong.name" },
+        { ...refusal, digest: `sha256:${"A".repeat(64)}` },
+        { ...refusal, digest: `sha256:${"a".repeat(65)}` },
+        { ...refusal, digest: "short" },
+        { ...refusal, extra: true },
+        { ...refusal, reason: "pending" },
+      ]) {
+        await expect(request(failure, admit)).rejects.toThrow(/invalid answer/);
+        expect(dial.ops()).toEqual(["service.request"]);
+      }
+    }
+  });
+  it("relays trusted admission separately and refuses a different identity", async () => {
+    const { connections, dial, provider } = setup();
+    helloWith(connections, ["hostServices"]);
+    dial.state.answer = () => ({ ok: true, result: { body: "AQ==" } });
+    const admission = {
+      service: "local-agents.agents",
+      treeId: "tree",
+      placementId: "p",
+      orgId: "org-1",
+      deviceId: DEVICE,
+      accountId: "a",
+      conversationId: "c",
+      initiator: "person",
+      agent: "claude",
+      mode: "manual",
+      root: "/work",
+      cwd: "/work",
+      action: { kind: "launch", messageId: "m" },
+    } as const;
+    const opts = { admission, timeoutMs: 1000, signal: signal() };
+    const body = new Uint8Array([1]);
+    await provider.serviceRequest?.(HANDLE, admission.service, body, opts);
+    expect(dial.sent[0]?.body).toEqual({
+      op: "service.request",
+      name: admission.service,
+      body: "AQ==",
+      timeoutMs: 1000,
+      admission,
+    });
+    for (const override of [{ deviceId: "other" }, { orgId: "other" }]) {
+      await expect(
+        provider.serviceRequest?.(HANDLE, admission.service, body, {
+          ...opts,
+          admission: { ...admission, ...override },
+        }),
+      ).rejects.toThrow();
+    }
+    await expect(provider.serviceRequest?.(HANDLE, "other.service", body, opts)).rejects.toThrow();
+    expect(dial.sent).toHaveLength(1);
+  });
   it("passes the device service conformance", async () => {
     const { provider } = setup();
     await runDeviceServiceConformance({
       provider,
       handle: HANDLE,
+      rules,
       dispose: async () => {},
     });
   });

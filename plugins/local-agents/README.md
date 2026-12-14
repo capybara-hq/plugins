@@ -2,7 +2,7 @@
 
 Coding agents installed on the person's own computer (Claude Code, Codex, Antigravity) as
 conversation targets: the person picks one on the new conversation page and chats with it from
-the web or the mobile app, while it runs on their Mac with their own login (local agents spec,
+the web or the mobile app, while it runs on their computer with their own login (local agents spec,
 `docs/superpowers/specs/2026-12-01-local-agents-design.md` in capybara-hq/core, Part 4).
 
 ## What it does
@@ -19,7 +19,10 @@ the web or the mobile app, while it runs on their Mac with their own login (loca
 - **The mirror.** The daemon reports completed messages, tool activity, permission requests and
   turn ends as service events. The plugin mirrors them into the external conversation. Partial
   text is coalesced (at most one live frame every 300 ms per message, 6 a second for the whole
-  daemon) and sent only while nothing durable waits, so it never delays real events.
+  daemon) and sent only while nothing durable waits. The mirror awaits each
+  `ctx.conversations.streamExternalText` call to preserve draft order. If the call fails, the
+  mirror logs a warning without the draft or error details and drops that draft without retrying.
+  Drafts never advance the durable cursor. The final message arrives separately.
 - **Permission requests go to the person.** A request the agent raises becomes a card in the
   conversation and an inbox item. The person's answer goes back to the agent. The plugin never
   decides one itself. A request nobody can answer any more is closed
@@ -34,14 +37,12 @@ the web or the mobile app, while it runs on their Mac with their own login (loca
 
 ## Requirements
 
-- **A protocol 8 capybara-device on macOS** connected through `device-local`, with a signing
-  key enrolled by the owner. Sign the service start on the device page and retry.
-- **The owner's consent** covers the service files on this computer. An upgrade that changes
-  those files requires new consent. When offered, select “Allow on this computer” on the
-  Local agents page to sign from the device page. You can also answer the machine dialog or
-  run `capybara-device prompts list` and then `capybara-device prompts allow` on the computer.
-  If the owner chose Never, only the owner can change it with `capybara-device services enable`
-  on the computer.
+- **A protocol 9 capybara-device on macOS or Linux** connected through `device-local`, with host
+  services enabled by the owner in device settings.
+- **A system launch helper.** The daemon uses `/usr/bin/perl` with its POSIX module.
+  On Linux only, if Perl is absent, it can use `/usr/bin/python3` in isolated mode.
+  It never searches the login `PATH` for a helper. If neither supported helper is available
+  the daemon refuses to launch the agent.
 - **The agents' CLIs on the login `PATH`, installed and logged in by the person:**
 
   | Agent | Binary | Oldest supported | Driven through |
@@ -62,35 +63,58 @@ the web or the mobile app, while it runs on their Mac with their own login (loca
   - Codex: `default`, `untrusted`, `read-only`, `full-access`;
   - Antigravity: `default`, `accept-edits`, `auto`, `plan`, `yolo`.
 
-  The last mode of each agent skips all prompts. Starting it requires a signature covering
-  the mode, initiator and working directory. The daemon asks the machine to verify that
-  signature before starting the CLI. Granting a permission requires a separate signature
-  for the specific conversation, request and option. Denials need no signature.
-  The daemon records a start intent before spending a single-use signature so it can
-  recognize a retry after a crash. Only a valid machine verdict can start the agent.
-  A replay refusal fails the turn and asks the person for a fresh signature.
-- **Agent-initiated sessions** require a signed delegation. The daemon verifies it on
-  resume, on each message and before dispatching queued work. It checks for revocation
-  every five seconds and sets a separate expiry timer. Expiry, revocation or loss of
-  verification stops the process tree and discards queued work.
-  Capybara's command review and network rules do not apply to these agents.
-- **Free mode** uses the signed device workspace (`~/.capybara/workspace/<deviceId>`) for
-  modes that skip prompts. Other person-started modes use the person's home directory.
-  The working directory determines where the agent starts. It does not sandbox the CLI.
-- **Consent is to exact files.** The device starts the service only on the files its owner
-  allowed. The kernel admits a start only for the person's own personal device, with the
-  extension enabled and the machine owner's consent given.
-- **The daemon's socket** is reachable by the machine user's own processes (mode 0600). A program
-  the person runs, an agent's own commands included, could talk to it. That is within the spec's
-  trust model: everything on the person's machine runs as the person.
-- **Stopping kills the agent's process tree.** Every agent stays in the daemon's process group,
-  so the device's group kill ends them with the daemon. The daemon also records each agent's
-  descendants, so it can end what an exited agent or probe left behind. A process that leaves
-  the group on purpose (`setsid`, a daemonizing tool) escapes these kills. The device cannot
-  guarantee more (spec call 5).
+  The last mode of each agent skips prompts and requires an explicit owner decision for a
+  human launch. Switching modes stops the local session and starts it again in the new mode.
+- **Agent-initiated work** always needs a live delegation, even in a safer mode. The daemon
+  checks the kernel admission at arrival and again at dispatch. An agent cannot use a tree
+  launched by a person. Only the owner can answer a pending request for the exact tree,
+  turn, request and option. An instant messaging card can only deny.
+- **Every launch** needs a fresh tree ID, including after restart. A matching renewal keeps
+  the process running. The earlier of wall expiry and the remaining monotonic budget stops
+  the tree offline. A stop cancels queued work and leaves a durable terminal record.
+- **Free mode** starts in `~/.capybara/workspace/<deviceId>`. Project directories must
+  be canonical and within the selected root. The root chooses the starting directory and
+  provides no sandbox.
+- **The daemon's socket** is created with owner-only permissions. Other processes of that
+  user may still be able to connect. Whether Codex or Antigravity can connect from safe modes
+  depends on the CLI's operating system sandbox policy. File permissions alone cannot isolate
+  processes running as the same user. Even in a safe mode, an approved command with socket
+  access could forge an admission or refresh its own deadline. The design treats code running
+  as the machine user as trusted within that boundary.
+- **Service containment.** The reviewed host service must keep its entire process tree
+  within the supervisor's isolation boundary. It must never reparent work or create a
+  detached session to escape supervision. Linux can use a per-service cgroup or process
+  tracking. On macOS, the supervisor relies on recorded process trees, verified PIDs and
+  birth times, and exact stop receipts. User commands that independently background work
+  before it can be tracked may leave survivors on macOS. A verified reboot of the original
+  machine provides the strongest evidence that those processes are gone.
+- **Process lifetime.** Probes stay in the daemon's process group. Each session CLI has a
+  private process group in the service session. A fixed shell script waits on a dedicated
+  pipe until the daemon records the group leader's PID, birth time and process group ID.
+  It then executes the absolute CLI path with the original argument vector.
+  A watcher in that group stops it when its pipe to the daemon closes, even on a
+  hard crash. Restart also reconciles recorded survivors. A process that creates its own session
+  before sampling may evade tracking. Unconfirmed stops are retried without acknowledging success.
+- **Placement.** Only the supervisor selects the placement. Each placement admits at most
+  4096 distinct tree IDs including unknown stops. Once sealed it accepts cleanup and controls
+  for existing work. Rotation fences old trees and retains cleanup records for unconfirmed
+  exits. Those block recovery of the affected conversation until cleanup succeeds. When all
+  4096 cleanup slots are occupied, rotation waits for capacity and retries automatically.
+  A quarantined tree journal may belong to any conversation. All new launches pause until
+  the unidentified record is reconciled, including across service restarts and replacements.
+- **Durable stop receipts.** The daemon durably fences the queue and confirms the
+  recorded process tree and group have exited. Before echoing a confirmed `stopTree`,
+  including a tree known never to have started, the daemon writes
+  `<CAPYBARA_SERVICE_STATE>/.cap-tree-stops/<sha256(placementId)>/<sha256(treeId)>`.
+  Each hash is lowercase hexadecimal over the UTF-8 ID. Directories have mode `0700` and
+  files have mode `0600`. The file contains compact UTF-8 JSON in the exact key order
+  `{"service":…,"placementId":…,"treeId":…}`, without a trailing newline. The daemon flushes
+  a temporary file, renames it and syncs the directory before replying. A failed write
+  withholds the acknowledgement. The device can verify the receipt while host services are
+  disabled. Only the device removes receipts after confirmed placement retirement. The daemon
+  never uses receipts for admission or recovery.
 - **The daemon reads no credentials.** It never reads `~/.claude`, `~/.codex` or Antigravity's
-  files. It runs the binaries found on the login `PATH` (absolute entries only), never through a
-  shell, and hides Capybara's own `CAPYBARA_*` variables from the agents. The usage report may
+  files. It runs the binaries found on the login `PATH` (absolute entries only) and hides Capybara's own `CAPYBARA_*` variables from the agents. The usage report may
   include the login email the agent itself reports. It is shown only on the person's own page.
 
 ## What the daemon keeps on the device
@@ -99,9 +123,19 @@ The service's state directory (under the device's directory, named by capybara-d
 
 - `sessions/<conversation>/meta.json`: the agent kind, working directory, options and the agent's
   own session id. A later message resumes the session after a restart.
+- `trees/<hash>.json`: each tree's placement, deadline and recorded process IDs with start times.
+  Terminal records survive conversation deletion to reject delayed launches. Startup reconciles
+  recorded processes before serving requests.
 - `sessions/<conversation>/events.jsonl`: the conversation's events as mirrored (the transcript).
 - `outbox.jsonl` (plus `.cursor` and `.epoch`): events not yet taken by the device, kept across
   restarts and capped at 10,000.
+
+On upgrade from protocol 8, recovery expires pending requests and reports an interrupted
+turn without starting the CLI. An old session has no owner binding and cannot be resumed.
+Start a new conversation with a fresh admission. The daemon ignores old signatures and
+`start.intent` files. It drops unbound permission requests from the outgoing queue because
+a new tree and turn cannot be inferred safely. Other queued events retain their epoch and
+IDs. The device owns legacy host process records and verifies retirement independently.
 
 Deleting the conversation removes its session directory. If the device is offline, the deletion
 is retried, and it is delivered on the next contact with that device.

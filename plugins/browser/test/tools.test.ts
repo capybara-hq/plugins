@@ -63,6 +63,7 @@ function fake(
   starts: string[] = ["2026-11-24T00:00:00Z"],
 ) {
   let ensures = 0;
+  const contexts: unknown[] = [];
   const log: string[] = [];
   /** The operations sent (without the conversation fields, see `sent`). */
   const requests: ToolOp[] = [];
@@ -88,7 +89,8 @@ function fake(
         const startedAt = starts[Math.min(ensures++, starts.length - 1)] ?? null;
         return { name: spec.name, state: "running", startedAt, stateDir: "/s" };
       },
-      async request(_call, req) {
+      async request(original, req) {
+        contexts.push(original);
         const body = JSON.parse(new TextDecoder().decode(req.body)) as ToolRequest;
         log.push(`request:${req.service}:${body.op}`);
         sent.push(body);
@@ -110,7 +112,7 @@ function fake(
         reported.push({ hosts, url: opts?.url });
         reportedServices.push(opts?.service);
       },
-      requestSiteAccess(_call, ask) {
+      async requestSiteAccess(_call, ask) {
         siteAsks.push(ask);
       },
       async siteGrants(scope) {
@@ -140,6 +142,7 @@ function fake(
   return {
     deps,
     log,
+    contexts,
     requests,
     sent,
     reported,
@@ -235,6 +238,26 @@ describe("browser tools", () => {
       { op: "pdf", name: "report", landscape: true },
     ]);
     expect(f.sent.map((r) => r.conversationId)).toEqual(["conv", "conv", "conv"]);
+  });
+
+  it("propagates a rejected site access request before claiming approval is pending", async () => {
+    const f = fake(() => ({
+      ok: false,
+      error: "site_access",
+      message: "Approval needed.",
+      blockedHosts: [],
+      siteAccess: {
+        action: "evaluate",
+        origin: "https://fixture.example",
+        detail: "document.title",
+      },
+    }));
+    const failure = new Error("Site approval could not be recorded");
+    f.deps.deviceAccess.requestSiteAccess = async () => {
+      throw failure;
+    };
+    await expect(f.run("browser_evaluate", { expression: "document.title" })).rejects.toBe(failure);
+    expect(f.sent).toHaveLength(1);
   });
 
   it("reports one validated browser site crossing and presents the pending action", async () => {
@@ -517,6 +540,24 @@ describe("browser tools", () => {
         url: PAGE.url,
       },
     ]);
+  });
+
+  it("reports the exact private host and port after failed navigation without escalating", async () => {
+    const target = { host: "10.42.0.7", port: 8080, layer: "address" } as const;
+    const f = fake(() => ({
+      ok: false,
+      error: "blocked",
+      message: "Private host blocked",
+      blockedHosts: [target],
+    }));
+    await expect(f.run("browser_navigate", { url: "http://10.42.0.7:8080/path" })).rejects.toThrow(
+      "Private host blocked",
+    );
+    expect(f.reported).toEqual([{ hosts: [target], url: undefined }]);
+    expect(f.reportedServices).toEqual(["browser"]);
+    expect(f.siteAsks).toEqual([]);
+    expect(f.sent).toHaveLength(1);
+    expect(f.sent[0]).not.toHaveProperty("outsideSandbox");
   });
 
   it("reports a loopback refusal with port and class to the kernel", async () => {
@@ -977,11 +1018,12 @@ describe("browser_handoff", () => {
       { op: "handoff_notice", callId: "call-1", message: "Please sign in." },
     ]);
 
-    const r = await f.run(
-      "browser_handoff",
-      { message: "Please sign in." },
-      call({ resume: { state: first.state, answer: { done: true }, outcome: "answered" } }),
-    );
+    const resumed = call({
+      resume: { state: first.state, answer: { done: true }, outcome: "answered" },
+    });
+    const r = await f.run("browser_handoff", { message: "Please sign in." }, resumed);
+    expect(f.contexts[1]).toBe(resumed);
+    expect(f.contexts[2]).toBe(resumed);
     expect(f.requests.slice(1).map((q) => q.op)).toEqual(["handoff_clear", "snapshot"]);
     // Done hands the browser back (a takeover the person still holds ends before the snapshot)
     expect(f.requests[1]).toEqual({ op: "handoff_clear", callId: "call-1", handback: true });
