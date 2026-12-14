@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import {
+  deviceServiceFilesDigest,
+  parseMachineConsent,
   parseRefresh,
   parseServiceAdmission,
   parseServicePlacement,
@@ -34,6 +36,7 @@ import { sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildUi } from "../build-ui.js";
 import { FakeRegistry } from "../daemon/fake-driver.js";
+import { serviceSpecLoader } from "../src/service.js";
 import { rawRequest, removeDir, startTestDaemon, type TestDaemon } from "./daemon/helpers.js";
 import { fakeDeviceHello } from "./fixtures/fake-dial-in/hello.js";
 
@@ -54,7 +57,7 @@ let rd: TestContainer;
 let raw: ReturnType<typeof createDb>;
 let db: KernelSchemaDb;
 let k: TestKernel;
-const services: TestDaemon[] = [];
+const services = new Set<TestDaemon>();
 const machines: FakeDialInMachine[] = [];
 
 beforeAll(async () => {
@@ -127,7 +130,13 @@ async function connectMachine(credential: string, deviceId: string) {
   let seq = 0;
   let service: TestDaemon | undefined;
   let installed: string | undefined;
-  const host = fakeHostServiceHandler(deviceId, "local-agents", () => ({}));
+  const { id: machineId, consent } = await db
+    .selectFrom("device_machines")
+    .select(["id", "consent"])
+    .where("device_id", "=", deviceId)
+    .where("revoked_at", "is", null)
+    .executeTakeFirstOrThrow();
+  const host = fakeHostServiceHandler(deviceId, "local-agents", undefined, machineId);
   machine.onRequest(async (body) => {
     const b = body as Record<string, unknown>;
     if (b.op === "service.ensure" && b.host === true && !b.ifRunning) {
@@ -147,10 +156,20 @@ async function connectMachine(credential: string, deviceId: string) {
               body: b64json(body),
             }),
         });
-        services.push(service);
+        services.add(service);
       }
       if (service && placement.placementId !== installed)
         throw Error("Unexpected replacement in kernel fixture.");
+      return response;
+    }
+    if (b.op === "service.stopHost") {
+      const response = await host(body);
+      if (service && (response as { ok?: boolean }).ok && b.placementId === installed) {
+        await service.stop();
+        services.delete(service);
+        removeDir(service.stateDir);
+        service = undefined;
+      }
       return response;
     }
     if (!service) return host(body);
@@ -162,6 +181,8 @@ async function connectMachine(credential: string, deviceId: string) {
       return rawRequest(service.socketPath, undefined, control);
     }
     if (b.op !== "service.request" || b.name !== SERVICE_ID) return host(body);
+    const checked = await host(body);
+    if (!(checked as { ok?: boolean }).ok) return checked;
     const payload = Buffer.from(String(b.body), "base64").toString("utf8");
     const req = JSON.parse(payload);
     const admission = b.admission === undefined ? undefined : parseServiceAdmission(b.admission);
@@ -169,7 +190,7 @@ async function connectMachine(credential: string, deviceId: string) {
     const reply = await rawRequest(service.socketPath, payload, admission);
     return { ok: true, result: { body: b64json(reply) } };
   });
-  return { machine, daemon };
+  return { daemon, machineId, epoch: parseMachineConsent(consent).epoch };
 }
 
 describe("local-agents in a kernel", () => {
@@ -182,7 +203,7 @@ describe("local-agents in a kernel", () => {
   });
 
   async function addClaude(defaults: { mode?: string } = {}) {
-    const orgId = await createOrg(owner, "Manual");
+    const orgId = await createOrg(owner, `Manual-${randomUUID().slice(0, 8)}`);
     await enable(owner, orgId, "fake-dial-in");
     await enable(owner, orgId, "local-agents");
 
@@ -194,7 +215,27 @@ describe("local-agents in a kernel", () => {
     });
     const { deviceId } = signedIn;
     setFakeHostConsent(deviceId, SERVICE_ID, true);
-    const { daemon } = await connectMachine(signedIn.credential, deviceId);
+    const { daemon, machineId, epoch } = await connectMachine(signedIn.credential, deviceId);
+    // Match core's host fixture. The machine ceiling and both owner decisions are independent.
+    const spec = await serviceSpecLoader()();
+    for (const kind of ["hostServices", "service"] as const)
+      await db
+        .insertInto("device_owner_consents")
+        .values({
+          org_id: orgId,
+          device_id: deviceId,
+          account_id: ownerId,
+          id: randomUUID(),
+          machine_id: machineId,
+          epoch,
+          kind,
+          decision: JSON.stringify({ accountId: ownerId }),
+          ...(kind === "service" && {
+            service: SERVICE_ID,
+            files_digest: deviceServiceFilesDigest(spec.files),
+          }),
+        })
+        .execute();
     // the plugin page adds agents (Task 6); here the row is written directly
     await sql`
       INSERT INTO plugin_local_agents.added_agents (org_id, account_id, device_id, kind, defaults)

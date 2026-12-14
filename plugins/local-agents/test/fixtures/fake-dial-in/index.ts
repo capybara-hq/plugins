@@ -6,9 +6,11 @@ import {
   type DeviceServiceStatus,
   defineExtension,
   deviceServiceFilesDigest,
+  parseHostServiceStop,
   parseMachineConsent,
   parseRefreshAck,
   parseTreeStop,
+  SandboxGoneError,
   type SandboxHandle,
 } from "@capybara-hq/plugin-sdk";
 import {
@@ -18,7 +20,7 @@ import {
 } from "@capybara-hq/plugin-sdk/device-protocol";
 
 /**
- * Test-only `device-provider@1` over the dial-in channel for the local agents kernel test (core's
+ * Test-only `device-provider@2` over the dial-in channel for the local agents kernel test (core's
  * `fake-dial-in` test fixture is not published, and a plugin test loads no other plugin). A
  * machine connecting with {@link PROTOCOL} serves the device: every operation is relayed through
  * `ctx.dialIn.request` as `{ op, args }`, the device service ops as `capybara-device` takes them
@@ -35,6 +37,8 @@ const NAME_PREFIX = "cap-device-";
 const TIMEOUT_MS = 30_000;
 
 interface Hello {
+  machineId: string;
+  connectionId: string;
   revision: string;
   outsideSandbox: boolean;
 }
@@ -89,8 +93,13 @@ export default defineExtension({
       deviceId: string,
       body: Record<string, unknown>,
       signal: AbortSignal,
+      expectedConnectionId?: string,
     ): Promise<unknown> => {
-      const answer = await ctx.dialIn.request(deviceId, body, { timeoutMs: TIMEOUT_MS, signal });
+      const answer = await ctx.dialIn.request(deviceId, body, {
+        timeoutMs: TIMEOUT_MS,
+        signal,
+        ...(expectedConnectionId && { expectedConnectionId }),
+      });
       if (!isRecord(answer)) throw new Error("the machine sent no service answer");
       if (answer.ok === true) return answer.result;
       const error = isRecord(answer.error) ? answer.error : {};
@@ -123,11 +132,13 @@ export default defineExtension({
         };
       },
       dialIn: {
-        async onHello(deviceId, hello) {
+        async onHello(deviceId, hello, _signal, connection) {
           const body = parseDeviceFrame(hello, "hello");
           await ctx.kv.set(
             `hello:${deviceId}`,
             JSON.stringify({
+              machineId: connection.machineId,
+              connectionId: connection.connectionId,
               revision: String(body.consent.revision),
               outsideSandbox: body.consent.outsideSandbox,
             } satisfies Hello),
@@ -223,6 +234,21 @@ export default defineExtension({
           },
           signal,
         )) as DeviceServiceStatus;
+      },
+      async stopHostService(h, input, signal) {
+        const stop = parseHostServiceStop(input);
+        const hello = await readHello(h.id);
+        if (!hello || hello.machineId !== stop.machineId)
+          throw new SandboxGoneError("Host stop enrollment changed");
+        const result = await serviceCall(
+          h.id,
+          { op: "service.stopHost", ...stop },
+          signal,
+          hello.connectionId,
+        );
+        if ((await readHello(h.id))?.connectionId !== hello.connectionId)
+          throw new SandboxGoneError("Host stop connection changed");
+        return parseHostServiceStop(result, stop);
       },
       async stopService(h, name, signal) {
         await serviceCall(h.id, { op: "service.stop", name }, signal);
