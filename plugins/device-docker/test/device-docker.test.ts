@@ -111,8 +111,21 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
     return p.create({ fence: FENCE, ...o, fileSystem });
   };
 
-  const sh = async (id: string, command: string, timeoutMs = 30_000) =>
-    sbx.exec(
+  // Simulate a bridge address appearing between publications on any Docker host.
+  const changedBridge = () => {
+    const provider = createDockerSandbox(
+      { ...cfg, deniedCidrs: ["192.0.2.17/32"] },
+      {
+        labels: { [TEST_LABEL]: RUN },
+        egressTestHosts: { "allowed.example.com": targetIp, "denied.example.com": targetIp },
+      },
+    );
+    provider.rules = sbx.rules;
+    return provider;
+  };
+
+  const sh = async (id: string, command: string, timeoutMs = 30_000, provider = sbx) =>
+    provider.exec(
       { id, networkFence: FENCE },
       { ...who(), command, timeoutMs, maxOutputBytes: 1_000_000, signal: sig() },
     );
@@ -1067,17 +1080,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
             };
             if (bg) {
               const started = await sbx.startBackground(h, req, sig());
-              // Simulate an extra local address in the deny set between the two calls.
-              const retry = createDockerSandbox(
-                { ...cfg, deniedCidrs: ["192.0.2.17/32"] },
-                {
-                  labels: { [TEST_LABEL]: RUN },
-                  egressTestHosts: {
-                    "allowed.example.com": targetIp,
-                    "denied.example.com": targetIp,
-                  },
-                },
-              );
+              const retry = changedBridge();
               expect(await retry.startBackground(h, req, sig())).toEqual(started);
               await expect
                 .poll(async () => (await sbx.backgroundStatus(h, { tag: req.tag }, sig())).state)
@@ -1102,7 +1105,9 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
       try {
         await sbx.writeFile(h, "/workspace/keep.txt", enc.encode("kept"), sig());
         await docker("pause", name, `${name}-egress`);
-        expect((await sh(h.id, "cat /workspace/keep.txt")).stdout).toBe("kept");
+        expect((await sh(h.id, "cat /workspace/keep.txt", 30_000, changedBridge())).stdout).toBe(
+          "kept",
+        );
         const st = JSON.parse(await docker("inspect", name, `${name}-egress`)) as {
           State: { Paused: boolean };
         }[];
@@ -1110,8 +1115,11 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
         expect((await sh(h.id, "curl -sS --max-time 10 http://allowed.example.com/")).stdout).toBe(
           "hello-egress",
         );
-        await docker("pause", name);
-        expect(await sbx.stat(h, "/workspace/keep.txt", sig())).toEqual({ size: 4, isDir: false });
+        await docker("pause", name, `${name}-egress`);
+        expect(await changedBridge().stat(h, "/workspace/keep.txt", sig())).toEqual({
+          size: 4,
+          isDir: false,
+        });
         await docker("pause", name);
         expect(await sbx.resume(h, sig())).toBe("resumed");
         expect((await sh(h.id, "echo ok")).stdout).toBe("ok\n");

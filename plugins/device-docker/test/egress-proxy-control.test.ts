@@ -749,7 +749,12 @@ describe("control socket", () => {
     for (const address of ["10.1.2.3", "10.1.2.4", "fd00::9"]) {
       expect(addressClass(address, state.policy.denied)).toBe("closed");
     }
-    await expect(state.apply(2, cfgOf([A, B]), hosts, "retry", stale)).rejects.toThrow(/stale/i);
+    await expect(state.apply(2, cfgOf([A]), hosts, "retry", stale)).rejects.toThrow(/stale/i);
+    expect(await state.apply(2, cfgOf([A, B]), hosts, "retry", stale)).toMatchObject({
+      created: false,
+      startedAt: first.startedAt,
+      digest: effective,
+    });
     await expect(state.apply(2, current, ["10.9.8.7"], "retry", state.reserve(2))).rejects.toThrow(
       /stale/i,
     );
@@ -904,6 +909,24 @@ describe("control socket", () => {
     const fresh = newState([]);
     await expect(fresh.apply(0, cfgOf([A]), [], null, state.reserve(0))).rejects.toThrow(/stale/i);
     expect(fresh.policy.allowHosts).toEqual([]);
+  });
+
+  it("accepts bridge churn on a recovery ticket without reopening either bridge", async () => {
+    const state = newState([], { tagsDir: join(dir(), "tags") });
+    const recovery = state.reserve(2, true);
+    const hosts = ["10.2.3.4"];
+    await state.apply(2, cfgOf([A], ["10.1.2.4/32"]), hosts, null, state.reserve(2));
+    const next = cfgOf([A], ["10.1.2.5/32"]);
+    const result = await state.apply(2, next, [], "fresh", recovery);
+    expect(result.created).toBe(true);
+    await state.apply(2, next, undefined, null, recovery);
+    await state.apply(2, next, hosts, null, recovery);
+    for (const address of ["10.1.2.4", "10.1.2.5"]) {
+      expect(addressClass(address, state.policy.denied)).toBe("closed");
+    }
+    await expect(state.apply(2, next, [], null, recovery)).rejects.toThrow(/stale/i);
+    await expect(state.apply(2, cfgOf([B]), [], "other", recovery)).rejects.toThrow(/stale/i);
+    expect(state.policy.allowHosts).toEqual([A]);
   });
 
   it("keeps a late recovery reservation behind every ordinary policy", async () => {

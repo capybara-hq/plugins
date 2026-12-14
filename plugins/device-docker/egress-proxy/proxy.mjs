@@ -1172,60 +1172,61 @@ export function createEgressState(cfg = {}) {
         if (tag !== null && (typeof tag !== "string" || !TAG_RE.test(tag))) {
           throw new Error("The command tag must be 1 to 64 lowercase letters, digits or hyphens.");
         }
-        let digest = allowDigest(next);
-        // The ticket belongs to this process only. A proxy restart starts closed.
-        // Overlapping commands with the same public policy may still register.
-        if (ticket !== undefined) {
-          checkTicket(token, ticket);
+        // Recovery reserves sequence 1 even when this proxy has already applied
+        // later tickets. Only kernel rules decide whether a ticket is superseded.
+        if (ticket !== undefined) checkTicket(token, ticket);
+        const overlap = token === fence && ticket !== undefined && ticket.sequence <= applied;
+        const currentRules = { mode: policy.mode, hosts: policy.allowHosts };
+        if (overlap) {
+          // Commands carry their own private grants. File calls leave the
+          // instance grants alone. Only an explicit instance update replaces them.
+          const instanceUpdate = tag === null && hosts !== undefined;
           if (
-            token === fence &&
-            ticket.sequence <= applied &&
-            (digest !== policy.digest ||
-              (tag === null &&
-                hosts !== undefined &&
-                JSON.stringify(hosts) !== JSON.stringify(instanceHosts)))
+            rulesDigest(token, next, instanceUpdate ? hosts : []) !==
+            rulesDigest(token, currentRules, instanceUpdate ? instanceHosts : [])
           )
             throw new Error("Stale network policy ticket.");
         }
-        let retainedDeniedCidrs;
-        // Deduplicate the launch independently of publishing a newer generation.
-        // Never let a replay at the same generation restore a superseded public policy.
         const previous = token === fence ? applied : 0;
         const binding =
           tag === null ? null : { token, tag, authority: rulesDigest(token, next, hosts) };
         const temp = stageFence(token, binding);
         const registered = binding && registerTag(tag, token, binding.authority, next, hosts);
-        if (registered?.created === false && token === fence) {
-          if (recoveryBaseline) {
-            // Docker bridge addresses can change between creation and restart. Refresh
-            // the denials while keeping all public and private grants closed.
-            policy = makePolicy("allowlist", [], next.deniedCidrs);
-            // Keep older tickets behind this observation.
-            applied = Math.max(applied, ticket?.sequence ?? ++issued);
-            return { ...registered, closedReplay: true, digest: policy.digest };
-          }
-          if (digest !== policy.digest) {
-            // A replay cannot undo an intervening policy change or open an
-            // address. Keep prior denials until a fresh publication replaces them.
-            if (
-              rulesDigest(token, next) !==
-              rulesDigest(token, { mode: policy.mode, hosts: policy.allowHosts })
-            )
-              throw new Error("Stale network policy on a repeated command.");
-            const current = new Set(next.deniedCidrs);
-            const extra = policy.deniedCidrs.filter((cidr) => !current.has(cidr));
-            if (extra.length) {
-              // Keep the reply below the provider's 128 KiB control limit.
-              // On overflow close both families until a fresh publication.
-              retainedDeniedCidrs =
-                Buffer.byteLength(JSON.stringify(extra)) > 64 * 1024
-                  ? ["0.0.0.0/0", "::/0"]
-                  : extra;
-              next.deniedCidrs.push(...retainedDeniedCidrs);
-              digest = allowDigest(next);
-            }
+        const replay = registered?.created === false && token === fence;
+        if (
+          replay &&
+          !recoveryBaseline &&
+          !overlap &&
+          rulesDigest(token, next) !== rulesDigest(token, currentRules)
+        )
+          throw new Error("Stale network policy on a repeated command.");
+
+        // Neither a late ticket nor a repeated launch may reopen an address.
+        // A fresh publication can replace this union with its current denials.
+        let retainedDeniedCidrs;
+        if (overlap || replay) {
+          const current = new Set(next.deniedCidrs);
+          const extra = policy.deniedCidrs.filter((cidr) => !current.has(cidr));
+          if (extra.length) {
+            // Keep the reply below the provider's 128 KiB control limit.
+            // On overflow close both families until a fresh publication.
+            retainedDeniedCidrs =
+              Buffer.byteLength(JSON.stringify(extra)) > 64 * 1024 ? ["0.0.0.0/0", "::/0"] : extra;
+            next.deniedCidrs.push(...retainedDeniedCidrs);
           }
         }
+        if (replay && recoveryBaseline) {
+          // After restart, acknowledge the retained tag with all grants closed.
+          policy = makePolicy("allowlist", [], next.deniedCidrs);
+          applied = Math.max(applied, ticket?.sequence ?? ++issued);
+          return {
+            ...registered,
+            closedReplay: true,
+            digest: policy.digest,
+            ...(retainedDeniedCidrs && { retainedDeniedCidrs }),
+          };
+        }
+        const digest = allowDigest(next);
         let replacement;
         try {
           replacement =
