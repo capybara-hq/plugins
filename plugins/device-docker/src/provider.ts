@@ -164,6 +164,7 @@ export interface DockerSandboxTestOptions {
   beforeApply?: () => Promise<void>;
   beforeLaunch?: () => Promise<void>;
   beforeVerify?: () => Promise<void>;
+  beforeReport?: () => Promise<void>;
   /** Extra labels on every container, volume and network the plugin creates (tests clean up by them). */
   labels?: Record<string, string>;
   /**
@@ -1685,14 +1686,14 @@ export function createDockerSandbox(
   };
 
   /** What the egress proxy knows of a command's private-network use (never fails the caller). */
-  const reportOf = async (h: SandboxHandle, tag: string) => {
+  const reportOf = async (
+    h: SandboxHandle,
+    tag: string,
+    signal = AbortSignal.timeout(EGRESS_APPLY_TIMEOUT_MS),
+  ) => {
     try {
-      const reply = await egressControl(
-        h.id,
-        "report",
-        { tag },
-        AbortSignal.timeout(EGRESS_APPLY_TIMEOUT_MS),
-      );
+      await test.beforeReport?.();
+      const reply = await egressControl(h.id, "report", { tag }, signal);
       const exit = reply.exit as { code?: unknown; timedOut?: unknown } | null | undefined;
       return {
         network: networkReport(reply),
@@ -1752,11 +1753,18 @@ export function createDockerSandbox(
         incarnation: h,
       });
     });
-    const { network, stopped, exit } = await reportOf(h, req.tag);
-    // A stopped wrapper uses 137 when its child has no numeric exit. A command
-    // that exited 137 itself has a numeric supervisor record, even on a late stop.
+    // The wrapper also returns 137 when it has no numeric child exit. Retry
+    // only the read, within the original report budget. Without evidence an
+    // ambiguous wrapper status cannot establish a numeric command exit.
+    const budget = AbortSignal.timeout(EGRESS_APPLY_TIMEOUT_MS);
+    let report = await reportOf(h, req.tag, budget);
+    if (r.exitCode === 137 && report.exit === undefined && !budget.aborted) {
+      const retry = await reportOf(h, req.tag, budget);
+      if (retry.exit !== undefined) report = retry;
+    }
+    const { network, exit } = report;
     return {
-      exitCode: stopped && exit?.code === null && r.exitCode === 137 ? null : r.exitCode,
+      exitCode: r.exitCode === 137 && exit?.code !== 137 ? null : r.exitCode,
       stdout: decodeOutput(r.stdout, r.truncated),
       stderr: decodeOutput(r.stderr, r.truncated),
       truncated: r.truncated,

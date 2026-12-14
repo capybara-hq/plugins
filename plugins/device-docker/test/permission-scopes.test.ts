@@ -378,7 +378,13 @@ describe.skipIf(!dockerAvailable)(
 
       it("distinguishes a tagged foreground kill from an ordinary exit 137", async () => {
         const req = request("printf out; printf err >&2; touch /workspace/fg-ready; exec sleep 60");
-        const running = sbx.exec(h, req, sig());
+        let reports = 0;
+        const flaky = makeProvider({
+          beforeReport: async () => {
+            if (++reports === 1) throw new Error("report lost after kill");
+          },
+        });
+        const running = flaky.exec(h, req, sig());
         await poll("foreground readiness", async () =>
           (await sbx.stat(h, { path: "/workspace/fg-ready", rules: rules() }, sig()))
             ? true
@@ -391,10 +397,24 @@ describe.skipIf(!dockerAvailable)(
           stdout: "out",
           stderr: "err",
         });
+        expect(reports).toBe(2);
         await expect(sbx.exec(h, req, sig())).rejects.toThrow(/stopped/);
         expect(
           await sbx.exec(h, { ...req, tag: newExecTag(), command: "exit 137" }, sig()),
         ).toMatchObject({ exitCode: 137, timedOut: false });
+      });
+
+      it("keeps the result inconclusive when both wrapper exit reports are lost", async () => {
+        const offline = makeProvider({
+          beforeReport: async () => {
+            throw new Error("offline");
+          },
+        });
+        expect(await offline.exec(h, request("printf out; exit 137"), sig())).toMatchObject({
+          exitCode: null,
+          timedOut: false,
+          stdout: "out",
+        });
       });
 
       it("reuses admission on a Docker 409 before either launch", async () => {
@@ -830,7 +850,7 @@ with open(sys.argv[1]) as f:
         const stopped = {
           [bg]: { state: "exited", exitCode: null },
           [done]: { state: "exited", exitCode: 3 },
-          [fg]: { state: "exited", exitCode: null },
+          [fg]: { state: "exited", exitCode: 0 },
         };
         for (const [tag, want] of Object.entries(stopped)) {
           expect(await sbx.backgroundStatus(h, { tag }, sig()), tag).toMatchObject(want);
