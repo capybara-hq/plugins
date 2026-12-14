@@ -1,14 +1,21 @@
 // Codex, driven through `codex app-server` (verified against codex-cli 0.171.0-alpha.13.2 and the
 // protocol types it generates with `codex app-server generate-ts`): JSON-RPC over stdio, one JSON
 // object per line without a `jsonrpc` member. `initialize` + `initialized`, then `thread/start`
-// or `thread/resume`, `turn/start` per message and `turn/interrupt`. The server streams
+// or `thread/resume`, `turn/start`, `turn/steer` (0.177.4) and `turn/interrupt`. The server streams
 // `item/agentMessage/delta`, `item/started`, `item/completed` and `turn/completed`, and asks for
 // approvals with `item/commandExecution/requestApproval` and `item/fileChange/requestApproval`.
 // Usage: `account/rateLimits/read` and `account/read` (no model call).
 
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { safeId } from "../events.js";
-import type { ChoiceOption, DriverSink, UsageReport, UsageWindow } from "../protocol.js";
+import type {
+  ChoiceOption,
+  DriverEvent,
+  DriverSink,
+  DriverTurn,
+  UsageReport,
+  UsageWindow,
+} from "../protocol.js";
 import { BaseDriver, type DriverContext, errorText, newNonce } from "./base.js";
 import { checkValue } from "./claude.js";
 import {
@@ -17,6 +24,7 @@ import {
   JsonRpcPeer,
   killTree,
   percent,
+  RpcError,
   spawnAgent,
   spawned,
   summarize,
@@ -54,7 +62,7 @@ const CLIENT_INFO = { name: "capybara-local-agents", title: "Capybara", version:
 
 const INIT_TIMEOUT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 60_000;
-const INTERRUPT_REQUEST_TIMEOUT_MS = 5_000;
+const TURN_CONTROL_TIMEOUT_MS = 5_000;
 
 type Json = Record<string, unknown>;
 const obj = (x: unknown): Json | undefined =>
@@ -392,9 +400,16 @@ function completedDetail(item: Json): string | undefined {
   return undefined;
 }
 
+type Terminal = Extract<DriverEvent, { type: "turn" }>;
+interface CodexTurn {
+  id?: string;
+  steered: string[];
+  terminal?: Terminal;
+}
+
 export class CodexDriver extends BaseDriver {
   private peer: JsonRpcPeer | undefined;
-  private turnId: string | undefined;
+  private active: CodexTurn | undefined;
   private readonly requests = new Map<
     string,
     { rpcId: number | string; peer: JsonRpcPeer; results: Map<string, unknown> }
@@ -418,6 +433,8 @@ export class CodexDriver extends BaseDriver {
     this.lastError = undefined;
     const effort = this.opts?.effort;
     const model = this.opts?.model;
+    const active: CodexTurn = { steered: [] };
+    this.active = active;
     const r = await peer.request<Json>(
       "turn/start",
       {
@@ -428,16 +445,60 @@ export class CodexDriver extends BaseDriver {
       },
       this.ms(REQUEST_TIMEOUT_MS),
     );
-    this.turnId = str(obj(obj(r)?.turn)?.id) ?? this.turnId;
+    // A completion can arrive in the same stdout chunk as the start response.
+    const id = str(obj(obj(r)?.turn)?.id);
+    if (id) active.id = id;
+  }
+
+  override async send(text: string, interrupt: boolean, turn?: DriverTurn): Promise<void> {
+    const active = this.active;
+    const peer = this.peer;
+    if (interrupt || !this.busy || !turn?.checkSteer || !peer || !active?.id)
+      return super.send(text, interrupt, turn);
+
+    const epoch = this.epoch;
+    turn.checkSteer();
+    let result: unknown;
+    try {
+      result = await peer.request(
+        "turn/steer",
+        {
+          threadId: this.sessionId,
+          expectedTurnId: active.id,
+          input: [{ type: "text", text, text_elements: [] }],
+        },
+        this.ms(TURN_CONTROL_TIMEOUT_MS),
+      );
+    } catch (error) {
+      // Only an explicit refusal establishes non-delivery. The turn may already
+      // have ended, in which case the usual send path starts the next one.
+      if (!(error instanceof RpcError) || epoch !== this.epoch || peer !== this.peer) throw error;
+      return super.send(text, false, turn);
+    }
+    if (obj(result)?.turnId !== active.id) throw Error("Codex did not confirm the steered turn.");
+    if (this.epoch !== epoch) return;
+    // Completion may precede the acknowledgement. Always use the captured
+    // turn, never a successor that happens to be running when the RPC settles.
+    if (active.terminal) super.reportTurn(active.terminal, turn.messageId);
+    else active.steered.push(turn.messageId);
+  }
+
+  protected override reportTurn(event: Terminal): void {
+    super.reportTurn(event);
+    const active = this.active;
+    if (!active) return;
+    active.terminal = event;
+    for (const id of active.steered) super.reportTurn(event, id);
   }
 
   protected async cancelTurn(): Promise<void> {
-    if (this.peer === undefined || this.turnId === undefined) return;
+    const turnId = this.active?.id;
+    if (this.peer === undefined || turnId === undefined) return;
     await this.peer.request(
       "turn/interrupt",
-      { threadId: this.sessionId, turnId: this.turnId },
+      { threadId: this.sessionId, turnId },
       // the base driver waits for the turn's end (and kills the process) after this
-      this.ms(INTERRUPT_REQUEST_TIMEOUT_MS),
+      this.ms(TURN_CONTROL_TIMEOUT_MS),
     );
   }
 
@@ -452,7 +513,7 @@ export class CodexDriver extends BaseDriver {
     this.requests.clear();
     this.partial.clear();
     this.titles.clear();
-    this.turnId = undefined;
+    this.active = undefined;
   }
 
   async answer(requestId: string, optionId: string): Promise<boolean> {
@@ -584,6 +645,7 @@ export class CodexDriver extends BaseDriver {
       }
       case "turn/completed": {
         const turn = obj(params.turn);
+        if (this.active?.id && turn?.id !== this.active.id) return;
         const status = str(turn?.status);
         if (status === "failed") {
           const why = str(obj(turn?.error)?.message) ?? this.lastError ?? "Codex failed the turn.";
