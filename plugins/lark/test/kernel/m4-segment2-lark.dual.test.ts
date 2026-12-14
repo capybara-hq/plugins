@@ -42,9 +42,9 @@ const MODEL_FAKE = "@capybara-hq/plugin-model-fake";
  *  2. 未绑定的 alice 私聊 → 绑定卡片（链接按钮）
  *  3. alice 登录网页，`POST /api/v1/bind/:token` 绑定（查看与确认落在不同副本；身份 `lark:t1` + open_id）
  *  4. 私聊：发卡片草稿、PATCH 流式更新、以完整文本定稿
- *  5. 群里 @ 机器人调用写工具（fake-im 的 post_announcement，默认策略 ask）→ 话题里的审批卡片
- *  6. 非审批人 bob 点「批准一次」→ 被拒并在话题里收到说明，审批仍 pending、工具未执行、卡片未改
- *  7. 发起人 alice 点批准 → 卡片经 PATCH 变为已批准、按钮移除，续跑后最终回复投到同一话题
+ *  5. An announcement needs a review link in its original thread.
+ *  6. Old inline actions cannot approve the request, including a click from Bob.
+ *  7. Alice approves on the web. The thread receives the update and the final reply.
  *  8. SIGKILL 持有长连接的副本（按对端端口查出进程）→ 另一副本接管；Lark 重推旧消息不重复处理，
  *     新消息（也重推一次）只回复一次
  *  9. Lark 登录（OAuth + PKCE）：alice 未登录时不能直接登录（Ruling A18），登录状态下完成一次后升级；carol 得到新账号
@@ -111,7 +111,7 @@ const cookieHeader = (jar: Jar) => [...jar].map(([k, v]) => `${k}=${v}`).join(";
 const finalText = (m: FakeLarkMessage) => lark.cardText(lark.finalCard(m));
 
 describe("M4 第二段验收：Lark（双副本）", () => {
-  it("渠道 → 绑定 → 流式对话 → 审批卡片 → 杀副本接管 → Lark 登录 → 通讯录加入与离职", async () => {
+  it("covers Lark binding, streaming, web approval, failover, sign-in and directory sync", async () => {
     h = await createDualReplicaHarness({
       resolveFrom: PLUGIN_DIR,
       extensions: [MODEL_FAKE, FAKE_IM, LARK],
@@ -390,7 +390,7 @@ describe("M4 第二段验收：Lark（双副本）", () => {
     await sleep(500);
     expect(postedTo("oc_dm_alice").slice(dmBefore)).toHaveLength(1);
 
-    // ================= 5. 群里 @ 机器人调用写工具 → 话题里的审批卡片 =================
+    // The group thread carries a review link. Only the signed-in requester can approve.
     const tool = 'tool:plugin__fake-im__post_announcement:{"text":"Office closed on Friday"}';
     await lark.waitForAck(
       push(
@@ -406,38 +406,46 @@ describe("M4 第二段验收：Lark（双副本）", () => {
         ),
       ),
     );
+    const reviewButton = (m: FakeLarkMessage) =>
+      findLarkButton(m.card, (b) => !!b.url && new URL(b.url).searchParams.has("approval"));
     const cardMsg = await waitFor(
-      async () =>
-        postedTo("oc_ops").find((m) => findLarkButton(m.card, (b) => b.text === "Approve once")),
+      async () => postedTo("oc_ops").find((m) => reviewButton(m)),
       20_000,
-      "approval card",
+      "approval review link",
     );
     expect(cardMsg).toMatchObject({ rootId: "om_mention_1", replyInThread: true });
-    expect(lark.cardText(cardMsg.card)).toContain("post\\_announcement");
-    expect(lark.cardText(cardMsg.card)).toContain("Office closed on Friday");
-    const approvalRow = await waitFor(
-      async () =>
-        db
-          .selectFrom("approvals")
-          .select(["id", "status", "requested_for", "decided_by"])
-          .where("org_id", "=", orgId)
-          .executeTakeFirst(),
-      20_000,
-      "approval row",
-    );
-    expect(approvalRow).toMatchObject({ status: "pending", requested_for: aliceId });
+    expect(lark.cardText(cardMsg.card)).toContain("Approval required");
+    expect(JSON.stringify(cardMsg)).not.toContain("Office closed on Friday");
+    expect(findLarkButton(cardMsg.card, (b) => b.value !== undefined)).toBeUndefined();
+    const link = new URL(reviewButton(cardMsg)?.url ?? "");
+    expect(link.origin).toBe(PUBLIC);
+    const approvalId = link.searchParams.get("approval");
+    if (!approvalId) throw new Error("Missing approval ID");
+    const path = `${base}/approvals/${approvalId}`;
+    const review = await call(aliceJar, "GET", path);
+    expect(review.status).toBe(200);
+    expect(review.json.approval).toMatchObject({
+      id: approvalId,
+      status: "pending",
+      requestedFor: aliceId,
+      conversationPath: link.pathname,
+      toolName: "plugin__fake-im__post_announcement",
+      input: { text: "Office closed on Friday" },
+    });
     const approval = () =>
       db
         .selectFrom("approvals")
         .select(["status", "decided_by"])
-        .where("id", "=", approvalRow.id)
+        .where("org_id", "=", orgId)
+        .where("id", "=", approvalId)
         .executeTakeFirstOrThrow();
     expect(im.posts).toEqual([]);
-    const approve = findLarkButton(cardMsg.card, (b) => b.text === "Approve once");
-    if (!approve) throw new Error("no approve button");
     await cardRecorded(db, { kind: "approval" });
-
-    // ================= 6. 非审批人 bob 点批准 → 被拒并说明 =================
+    // Simulate a click from a previously rendered inline card. The current card is link-only.
+    const approve = {
+      text: "Approve once",
+      value: { cap: JSON.stringify(["a", "g", approvalId, "approve", "once"]) },
+    };
     const beforeBob = postedTo("oc_ops").length;
     const bobClick = await lark.waitForAck(
       push(lark.pushEvent(larkCardAction({ openId: "ou_bob", tenantKey: "t1" }, cardMsg, approve))),
@@ -455,13 +463,26 @@ describe("M4 第二段验收：Lark（双副本）", () => {
     expect(im.posts).toEqual([]);
     expect(lark.updates.filter((u) => u.messageId === cardMsg.messageId)).toEqual([]);
 
-    // ================= 7. 发起人 alice 批准 → 卡片更新、续跑完成、最终回复投到话题 =================
+    const beforeAlice = postedTo("oc_ops").length;
     const click = await lark.waitForAck(
       push(
         lark.pushEvent(larkCardAction({ openId: "ou_alice", tenantKey: "t1" }, cardMsg, approve)),
       ),
     );
     expect(click.code).toBe(200);
+    const denied = await waitFor(
+      async () =>
+        postedTo("oc_ops")
+          .slice(beforeAlice)
+          .find((m) => finalText(m).includes("You can't handle this request.")),
+      15_000,
+      "inline approval refused",
+    );
+    expect(denied).toMatchObject({ rootId: "om_mention_1", replyInThread: true });
+    expect(await approval()).toEqual({ status: "pending", decided_by: null });
+    expect(im.posts).toEqual([]);
+    const decision = await call(aliceJar, "POST", `${path}/decision`, { decision: "approve" });
+    expect(decision.status).toBe(200);
     await waitFor(
       async () => finalText(cardMsg).includes("Approved") || undefined,
       20_000,

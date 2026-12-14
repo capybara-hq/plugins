@@ -43,7 +43,7 @@ const MODEL_FAKE = "@capybara-hq/plugin-model-fake";
  *  (d) a group mention is answered as a reply to it; a reply to the bot's reply continues the same
  *      conversation;
  *  (e) a write tool (fake-im's `post_announcement`, policy ask) → approval card in the group thread →
- *      the button click → the card is edited to approved, the final reply arrives once, the
+ *      web approval → the card is edited to approved, the final reply arrives once, the
  *      callback query is answered;
  *  (h) a single-select question (the fixture tool `fake-ask.pick`) → the kernel's fixed text and the
  *      card arrive as one message with option buttons → the click → that message is edited once to
@@ -116,7 +116,7 @@ const repliesWith = (chatId: number, text: string) =>
   sentTo(chatId).filter((m) => finalText(m) === text);
 
 describe("Telegram plugin in the kernel (dual replica, long polling)", () => {
-  it("one poller → bind card → streamed reply → group threads → approval click → question click → anonymous policy → failover", async () => {
+  it("one poller → bind card → streamed reply → group threads → web approval → question click → anonymous policy → failover", async () => {
     h = await createTelegramReplicaHarness({
       resolveFrom: PLUGIN_DIR,
       extensions: [MODEL_FAKE, FAKE_IM, FAKE_ASK, TELEGRAM],
@@ -326,38 +326,68 @@ describe("Telegram plugin in the kernel (dual replica, long polling)", () => {
     expect(await threadsIn(OPS.id)).toHaveLength(1);
     expect(await countEvents(groupConv, "user_message")).toBe(2);
 
-    // ================= (e) approval card in the group thread → click → approved, final reply ====
+    // ================= (e) approval link in the group thread → web approval, final reply ====
     const tool = 'tool:plugin__fake-im__post_announcement:{"text":"Office closed on Friday"}';
     tg.push(telegramGroupMessage(OPS, ALICE, tool, { messageId: 3003, mention: tg.bot.username }));
+    const reviewButton = (m: FakeTelegramMessage) =>
+      findTelegramButton(
+        m.replyMarkup,
+        (b) => !!b.url && new URL(b.url).searchParams.has("approval"),
+      );
     const cardMsg = await waitFor(
-      async () =>
-        sentTo(OPS.id).find(
-          (m) =>
-            findTelegramButton(
-              m.replyMarkup,
-              (b) => b.callback_data?.startsWith("cb:") === true,
-            ) !== undefined,
-        ),
+      async () => sentTo(OPS.id).find((m) => reviewButton(m)),
       20_000,
-      "approval card",
+      "approval review link",
     );
     expect(cardMsg.replyToMessageId).toBe(3003);
-    expect(cardMsg.text).toContain("post_announcement");
-    expect(cardMsg.text).toContain("Office closed on Friday");
+    expect(cardMsg.text).toContain("Approval required");
+    expect(JSON.stringify(cardMsg)).not.toContain("Office closed on Friday");
+    expect(
+      findTelegramButton(cardMsg.replyMarkup, (b) => b.callback_data !== undefined),
+    ).toBeUndefined();
+    const link = new URL(reviewButton(cardMsg)?.url ?? "");
+    expect(link.origin).toBe(PUBLIC);
+    const approvalId = link.searchParams.get("approval");
+    if (!approvalId) throw new Error("Missing approval ID");
+    const path = `${base}/approvals/${approvalId}`;
+    const review = await call(aliceJar, "GET", path);
+    expect(review.status).toBe(200);
+    expect(review.json.approval).toMatchObject({
+      id: approvalId,
+      status: "pending",
+      requestedFor: aliceId,
+      conversationPath: link.pathname,
+      toolName: "plugin__fake-im__post_announcement",
+      input: { text: "Office closed on Friday" },
+    });
+    const approval = () =>
+      db
+        .selectFrom("approvals")
+        .select(["status", "decided_by"])
+        .where("org_id", "=", orgId)
+        .where("id", "=", approvalId)
+        .executeTakeFirstOrThrow();
     expect(im.posts).toEqual([]);
-
-    const approve = findTelegramButton(cardMsg.replyMarkup, (b) => b.text === "Approve once");
-    if (!approve?.callback_data) throw new Error("no approve button");
     await cardRecorded(db, { kind: "approval" });
+    // A stale callback still gets an acknowledgement, but cannot approve anything.
     const queryId = "cbq-approve-1";
     tg.push(
       telegramCallback(
         ALICE,
         { chatId: OPS.id, messageId: cardMsg.messageId },
-        approve.callback_data,
+        "cb:expired_approval",
         { id: queryId },
       ),
     );
+    await waitFor(
+      async () => tg.callbackAnswers.includes(queryId) || undefined,
+      10_000,
+      "callback answered",
+    );
+    expect(await approval()).toEqual({ status: "pending", decided_by: null });
+    expect(im.posts).toEqual([]);
+    const decision = await call(aliceJar, "POST", `${path}/decision`, { decision: "approve" });
+    expect(decision.status).toBe(200);
     await waitFor(
       async () => finalText(cardMsg).includes("Approved") || undefined,
       20_000,
@@ -366,17 +396,13 @@ describe("Telegram plugin in the kernel (dual replica, long polling)", () => {
     expect(
       findTelegramButton(latest(cardMsg).replyMarkup, (b) => b.callback_data !== undefined),
     ).toBe(undefined);
+    expect(await approval()).toEqual({ status: "approved", decided_by: aliceId });
     const finalReply = await waitFor(
       async () => repliesWith(OPS.id, "Tool result: Announcement posted (post_1).")[0],
       20_000,
       "final reply in the thread",
     );
     expect(finalReply.replyToMessageId).toBe(3003);
-    await waitFor(
-      async () => tg.callbackAnswers.includes(queryId) || undefined,
-      10_000,
-      "callback answered",
-    );
     // Barrier: the approval thread's run (it waits for the approval and continues after it) is
     // over, so no further reply for it can come
     const approvalThread = await db
