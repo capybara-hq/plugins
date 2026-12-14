@@ -72,19 +72,36 @@ const add = (kind: AgentKind, deviceId = MAC, defaults = {}) =>
 
 describe("targets", () => {
   it.each([
-    ["claude", "bypassPermissions"],
-    ["codex", "full-access"],
-    ["agy", "yolo"],
-  ] as const)("offers a typed %s launch", async (kind, id) => {
-    add(kind);
-    await store.saveDetect(
-      { orgId: ORG, accountId: ME },
-      MAC,
-      [detection(kind, { modes: [{ id, label: id }] })],
-      60000,
-    );
+    ["claude", "bypassPermissions", "manual"],
+    ["codex", "full-access", "read-only"],
+    ["agy", "yolo", "default"],
+  ] as const)(
+    "offers a typed %s launch and includes the person's default even when detection omits it",
+    async (kind, id, mode) => {
+      add(kind);
+      await store.saveDetect(
+        { orgId: ORG, accountId: ME },
+        MAC,
+        [detection(kind, { modes: [{ id, label: id }] })],
+        60000,
+      );
+      const [agent] = await target().targets(call());
+      const device = agent?.devices[0];
+      expect(device?.modes[0]?.launch).toEqual({ agent: kind, mode: id });
+      expect(device?.defaults.mode).toBe(mode);
+      expect(device?.modes).toContainEqual(
+        expect.objectContaining({ id: mode, launch: { agent: kind, mode } }),
+      );
+    },
+  );
+
+  it("preserves the person's explicit mode and other settings", async () => {
+    const defaults = { mode: "default", model: "codex-big", effort: "high" };
+    add("codex", MAC, defaults);
+    await store.saveDetect({ orgId: ORG, accountId: ME }, MAC, [detection("codex")], 60000);
     const [agent] = await target().targets(call());
-    expect(agent?.devices[0]?.modes[0]?.launch).toEqual({ agent: kind, mode: id });
+    expect(agent?.devices[0]?.defaults).toEqual(defaults);
+    expect(agent?.devices[0]?.modes.map((m) => m.id)).toEqual(["default"]);
   });
 
   it("lists only the added kinds, with detect options, readiness and defaults", async () => {
@@ -118,7 +135,7 @@ describe("targets", () => {
               launch: { agent: "claude", mode: "manual" },
             },
           ],
-          defaults: { model: "claude-big" },
+          defaults: { model: "claude-big", mode: "manual" },
         },
       ],
     });
@@ -131,10 +148,12 @@ describe("targets", () => {
   });
 
   it("reports an offline device as ready null and asks it nothing", async () => {
-    add("codex");
+    add("codex", MAC, { mode: "" });
     (c.devices[0] as PersonalDeviceView).online = false;
     const list = await target().targets(call());
     expect(list[0]?.devices[0]?.ready).toBeNull();
+    expect(list[0]?.devices[0]?.defaults.mode).toBe("read-only");
+    expect(list[0]?.devices[0]?.modes.map((m) => m.id)).toEqual(["read-only"]);
     expect(c.ensured).toEqual([]);
     expect(c.requests).toEqual([]);
   });
