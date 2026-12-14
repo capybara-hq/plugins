@@ -365,7 +365,7 @@ export function createS3ObjectStore(
      * The object's canonical URI (`s3://<bucket>/<key>`): unsigned and stable, no credentials — the
      * kernel puts it in model-visible text where a kernel-known file must be identified.
      */
-    uri(key) {
+    async uri(key) {
       return `s3://${Bucket}/${key}`;
     },
 

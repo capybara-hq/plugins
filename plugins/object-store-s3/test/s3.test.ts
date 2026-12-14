@@ -59,6 +59,10 @@ async function upload(
   return fetch(u.url, { method: "POST", headers: u.headers, body: form });
 }
 
+it("resolves the stable unsigned object URI", async () => {
+  await expect(store.uri?.("t1/a.txt")).resolves.toBe(`s3://${s3.bucket}/t1/a.txt`);
+});
+
 describe("contentDisposition", () => {
   it("filename* 按 RFC 5987 编码 '()*，ASCII 兜底替换引号、反斜杠与 %", () => {
     expect(contentDisposition("inline", "a'b (1)*.png")).toBe(
