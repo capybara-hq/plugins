@@ -1232,9 +1232,6 @@ with open(sys.argv[1]) as f:
       it("rejects stale generations and independently checks the replaced instance identity", async () => {
         const { h: old, name: oldName } = await newDevice(sbx);
         try {
-          const before = JSON.parse(
-            await docker("exec", `${old.id}-egress`, "node", "/app/proxy.mjs", "control", "status"),
-          );
           // another holder (a higher fence) recreates the instance under the same name
           const fileSystem = { id: oldName };
           const fresh = await sbx.create({
@@ -1246,6 +1243,11 @@ with open(sys.argv[1]) as f:
             signal: sig(),
           });
           expect(fresh.id).toBe(old.id);
+          // Replacement can change host interface addresses. Compare the new proxy
+          // with itself before and after the stale calls.
+          const before = JSON.parse(
+            await docker("exec", `${old.id}-egress`, "node", "/app/proxy.mjs", "control", "status"),
+          );
           const open = rules({ publicNetwork: { allowlist: ["example.org"] } });
           const spec = {
             name: "test.echo",

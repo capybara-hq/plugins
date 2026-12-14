@@ -1147,8 +1147,10 @@ export function createEgressState(cfg = {}) {
         const registered = tag === null ? null : registerTag(tag);
         if (registered?.created === false && token === fence) {
           if (recoveryBaseline) {
-            // Acknowledge only the retained registration. The provider independently
-            // checks the launch receipt. Keep older tickets behind this observation.
+            // Docker bridge addresses can change between creation and restart. Refresh
+            // the denials while keeping all public and private grants closed.
+            policy = makePolicy("allowlist", [], next.deniedCidrs);
+            // Keep older tickets behind this observation.
             applied = Math.max(applied, ticket?.sequence ?? ++issued);
             return { ...registered, closedReplay: true, digest: policy.digest };
           }

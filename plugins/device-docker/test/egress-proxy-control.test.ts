@@ -690,15 +690,18 @@ describe("control socket", () => {
     const original = newState([], { tagsDir });
     const first = await original.apply(2, cfgOf([A]), ["10.1.2.3"], "retry");
     const state = newState([], { tagsDir });
+    // Host interfaces can change between proxy creation and a retry.
+    const denied = ["192.0.2.17/32"];
     const delayed = state.reserve(2);
-    expect(await state.apply(2, cfgOf([A]), ["10.1.2.3"], "retry", state.reserve(2))).toMatchObject(
-      {
-        created: false,
-        startedAt: first.startedAt,
-        closedReplay: true,
-        digest: allowDigest(cfgOf([])),
-      },
-    );
+    expect(
+      await state.apply(2, cfgOf([A], denied), ["10.1.2.3"], "retry", state.reserve(2)),
+    ).toMatchObject({
+      created: false,
+      startedAt: first.startedAt,
+      closedReplay: true,
+      digest: allowDigest(cfgOf([], denied)),
+    });
+    expect(state.policy.digest).toBe(allowDigest(cfgOf([], denied)));
     expect(state.privateHostsOf("retry")).toEqual([]);
     expect(state.policy.allowHosts).toEqual([]);
     await expect(state.apply(2, cfgOf([A]), [], null, delayed)).rejects.toThrow(/stale/i);
