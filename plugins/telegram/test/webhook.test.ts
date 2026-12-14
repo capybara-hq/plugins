@@ -229,13 +229,36 @@ describe("Channel.webhook", () => {
     expect(tg.calls.filter((c) => c.method.toLowerCase() === "getme")).toHaveLength(2);
   });
 
-  it("throws (so Telegram redelivers) when getMe fails, without leaking the token", async () => {
+  it("keeps direct messages on getMe failure and retries identity on the next update", async () => {
+    const { kv, data } = memoryKv();
     tg.failNext("getMe", { status: 500, description: "Internal Server Error" });
-    const p = handle(memoryKv().kv, { update_id: 24, ...telegramPrivateMessage(user, "z") });
-    await expect(p).rejects.toThrow();
-    await p.catch((e: unknown) => {
-      expect(String(e instanceof Error ? e.message : e)).not.toContain("s3cr3t");
+    const result = await handle(kv, { update_id: 24, ...telegramPrivateMessage(user, "z") });
+    expect(result).toMatchObject({ kind: "events", ack: { status: 200 } });
+    expect(result.kind === "events" && result.events).toHaveLength(1);
+    expect(data.has(`bot/${BOT_ID}`)).toBe(false);
+    expect(JSON.stringify([result, logs])).not.toContain("s3cr3t");
+    await handle(kv, { update_id: 25, ...telegramPrivateMessage(user, "next") });
+    expect(data.has(`bot/${BOT_ID}`)).toBe(true);
+  });
+
+  it("acks without assuming a group mention or reply when getMe fails", async () => {
+    tg.failNext("getMe", { status: 500, description: "Internal Server Error" });
+    const message = {
+      message_id: 10,
+      chat: { id: -100, type: "group" },
+      from: user,
+      text: "@hook_bot hi",
+      entities: [{ type: "mention", offset: 0, length: 9 }],
+      reply_to_message: { message_id: 9, from: { id: BOT_ID } },
+    };
+    const { kv } = memoryKv();
+    expect(await handle(kv, { update_id: 26, message })).toEqual({
+      kind: "events",
+      events: [],
+      ack: { status: 200 },
     });
+    const next = await handle(kv, { update_id: 27, message });
+    expect(next.kind === "events" && next.events).toHaveLength(1);
   });
 
   it("turns a card button press into an event and answers the callback query", async () => {

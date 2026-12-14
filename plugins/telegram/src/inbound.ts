@@ -132,7 +132,7 @@ function readText(
  */
 export async function updateToInbound(
   update: unknown,
-  bot: BotIdentity,
+  bot: BotIdentity | undefined,
   threads: ThreadStore,
   tokens?: CardTokenStore,
 ): Promise<InboundEvent | null> {
@@ -152,11 +152,9 @@ export async function updateToInbound(
   const isText = typeof message.text === "string";
   const rawText = str(message.text) ?? str(message.caption);
   if (rawText === undefined) return null;
-  const { text, addressed } = readText(
-    rawText,
-    isText ? message.entities : message.caption_entities,
-    bot,
-  );
+  const { text, addressed } = bot
+    ? readText(rawText, isText ? message.entities : message.caption_entities, bot)
+    : { text: rawText, addressed: false };
   if (text === "") return null;
 
   const chatType = chat.type;
@@ -183,7 +181,8 @@ export async function updateToInbound(
   // A reply to the topic's creation service message is not a reply to a person.
   const parent = obj(message.reply_to_message);
   const parentId = parent && !parent.forum_topic_created ? int(parent.message_id) : undefined;
-  const replyToBot = parentId !== undefined && obj(parent?.from)?.id === bot.id;
+  const replyToBot =
+    bot !== undefined && parentId !== undefined && obj(parent?.from)?.id === bot.id;
   if (!addressed && !replyToBot) return null;
 
   const threadId =

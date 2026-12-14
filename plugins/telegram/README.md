@@ -178,6 +178,8 @@ A connection can instead receive updates over HTTPS, when the deployment exposes
 
 3. To go back to long polling, call [`deleteWebhook`](https://core.telegram.org/bots/api#deletewebhook) (long polling refuses to start while a webhook is set) and switch the connection back to long polling.
 
+On a webhook cache miss the plugin calls `getMe` once. If the lookup fails, direct messages still reach the kernel. The plugin ignores group messages whose mention or reply it cannot verify and returns an empty acknowledgement. The next update retries the lookup. Cancellation and failed event delivery still prevent acknowledgement.
+
 Both modes parse updates the same way (same message and click ids), so the kernel's dedupe drops a redelivery that arrives across a mode switch. The kernel acks (200) only after it accepted the update; a non-2xx makes Telegram retry.
 
 Trade-off: the webhook contract gives the plugin no hook after the kernel accepted the update, so a card click is answered with `answerCallbackQuery` **before** the event is handed over.

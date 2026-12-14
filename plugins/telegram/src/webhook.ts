@@ -76,14 +76,15 @@ export async function handleTelegramWebhook(a: {
 /**
  * The bot identity the parser needs (the @handle to strip, the id replies point at): the kv copy
  * when it is readable, else `getMe` (then cached). kv failures only cost a `getMe`; a `getMe`
- * failure throws, so the kernel answers non-2xx and Telegram redelivers the update.
+ * failure leaves the identity unknown for this update. Do not cache a failed lookup or retry
+ * it in the same webhook. Cancellation still stops the delivery.
  */
 export async function webhookBotIdentity(
   api: Pick<TelegramApi, "call">,
   kv: Kv | undefined,
   botId: string,
   signal: AbortSignal,
-): Promise<BotIdentity> {
+): Promise<BotIdentity | undefined> {
   const key = `bot/${botId}`;
   if (kv) {
     try {
@@ -101,7 +102,13 @@ export async function webhookBotIdentity(
       // Unreadable or kv down: ask Telegram.
     }
   }
-  const bot = await fetchBotIdentity(api, signal);
+  let bot: BotIdentity;
+  try {
+    bot = await fetchBotIdentity(api, signal);
+  } catch {
+    signal.throwIfAborted();
+    return undefined;
+  }
   if (kv) {
     try {
       await kv.set(key, JSON.stringify(bot), { ttlSeconds: BOT_IDENTITY_TTL_SECONDS });
