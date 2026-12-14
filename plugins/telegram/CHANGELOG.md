@@ -1,5 +1,13 @@
 # @capybara-hq/plugin-telegram
 
+## 0.1.0-rc.22
+
+### Patch Changes
+
+- 274b1c5: Use distinct buttons for approval, form entry, web navigation and account linking in Slack, Lark and Telegram.
+- 274b1c5: Use host-managed Telegram credentials and webhook authentication, keeping thread and button storage keyed by the public bot ID.
+- 274b1c5: Preserve webhook messages without assuming a mention or reply when the bot identity lookup fails. Retry the lookup on the next update.
+
 ## 0.1.0-rc.21
 
 ### Patch Changes

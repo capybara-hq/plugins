@@ -13,7 +13,7 @@ import { registerBrowserTools } from "./tools.js";
  */
 export default defineExtension({
   name: "browser",
-  version: "0.1.0-rc.32",
+  version: "0.1.0-rc.33",
   sdk: "^0.1.0-rc.130",
   provides: [],
   ui: [
