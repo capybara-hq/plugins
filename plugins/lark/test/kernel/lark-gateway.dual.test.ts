@@ -17,6 +17,7 @@ import {
 } from "@capybara-hq/testing";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { ACCEPTED_PATH, REPLAY_MESSAGE_ID } from "./fixtures/gated-lark.js";
+import { loginAppGrant } from "./login-app-grant.js";
 
 const PLUGIN_DIR = fileURLToPath(new URL("../../", import.meta.url));
 const LARK = fileURLToPath(new URL("./fixtures/gated-lark.ts", import.meta.url));
@@ -83,6 +84,7 @@ beforeAll(async () => {
   const address = platform.address();
   if (!address || typeof address === "string") throw new Error("No fake platform port");
   harness = await createDualReplicaHarness({
+    sourceFixtureGrant: loginAppGrant(LARK),
     resolveFrom: PLUGIN_DIR,
     extensions: [MODEL_FAKE, LARK],
     roles: [["api", "worker"], ["gateway"]],

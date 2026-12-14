@@ -24,6 +24,7 @@ import {
   waitFor,
 } from "@capybara-hq/testing";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { loginAppGrant } from "./login-app-grant.js";
 
 /** The plugin's directory: extensions named by package resolve from here. */
 const PLUGIN_DIR = fileURLToPath(new URL("../../", import.meta.url));
@@ -91,6 +92,7 @@ const finalText = (m: FakeLarkMessage) => lark.cardText(lark.finalCard(m));
 describe("Lark 插件接内核（双副本）", () => {
   it("binds, streams, refuses inline approval and updates the thread after web approval", async () => {
     h = await createDualReplicaHarness({
+      sourceFixtureGrant: loginAppGrant(LARK),
       resolveFrom: PLUGIN_DIR,
       extensions: [MODEL_FAKE, FAKE_IM, LARK],
       pgUrl: pgc.url,
