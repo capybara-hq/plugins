@@ -1533,17 +1533,11 @@ export function createDockerSandbox(
     ) {
       throw new Error("Invalid retained command acknowledgement.");
     }
-    // An equal-generation replay may keep extra denials. The acknowledgement
+    // A recovery ticket or equal-generation replay may keep extra denials. The acknowledgement
     // must still include all current interface and deployment ranges.
     const extra = reply.retainedDeniedCidrs;
     if (extra !== undefined) {
-      if (
-        tag === undefined ||
-        reply.created !== false ||
-        reply.closedReplay === true ||
-        !Array.isArray(extra) ||
-        !extra.every((range) => typeof range === "string")
-      ) {
+      if (!Array.isArray(extra) || !extra.every((range) => typeof range === "string")) {
         throw new Error("Invalid retained network denials.");
       }
       config.deniedCidrs.push(...extra);
