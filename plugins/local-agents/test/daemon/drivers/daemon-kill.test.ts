@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -87,21 +87,27 @@ describe("what an exited probe leaves behind", () => {
   it("a probe's child that outlives it is ended once the probe returns", async () => {
     outDir = mkdtempSync(join(tmpdir(), "cla-orphan-"));
     const pidFile = join(outDir, "orphan.pid");
+    const release = join(outDir, "release");
     // the probe starts a child that does not hold its pipes, then exits on its own
     const script = [
       'const { spawn } = require("node:child_process");',
       'const fs = require("node:fs");',
       'const c = spawn("sleep", ["30"], { stdio: "ignore" });',
+      `fs.watch(${JSON.stringify(outDir)}, () => { if (fs.existsSync(${JSON.stringify(release)})) process.exit(0); });`,
       `fs.writeFileSync(${JSON.stringify(pidFile)}, String(c.pid));`,
-      "setTimeout(() => process.exit(0), 1500);",
     ].join("\n");
-    const r = await runCommand(process.execPath, ["-e", script], {
+    const probe = runCommand(process.execPath, ["-e", script], {
       env: { PATH: process.env.PATH },
       cwd: outDir,
       timeoutMs: 10_000,
     });
-    expect(r.code).toBe(0);
+    // A fixed delay can expire before the first process snapshot on a busy worker.
+    await until(() => existsSync(pidFile) && Number(readFileSync(pidFile, "utf8")) > 1);
     const orphan = Number(readFileSync(pidFile, "utf8"));
+    expect(alive(orphan)).toBe(true);
+    await rec.recordNow();
+    writeFileSync(release, "");
+    expect((await probe).code).toBe(0);
     await until(() => !alive(orphan));
   });
 });
