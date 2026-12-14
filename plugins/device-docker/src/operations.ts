@@ -179,14 +179,11 @@ def supervise(req, ready=None):
                 sel.register(proc.stdout, selectors.EVENT_READ, b"O")
                 sel.register(proc.stderr, selectors.EVENT_READ, b"E")
                 room = req["maxOut"]
-            while not stopped() and time.monotonic() < end:
-                if ready is None or not sel.get_map():
-                    try:
-                        code = proc.wait(timeout=0.05)
-                        break
-                    except subprocess.TimeoutExpired:
-                        continue
-                for key, _ in sel.select(0.05):
+
+            def pump(timeout):
+                nonlocal dropped, room
+                events = sel.select(timeout)
+                for key, _ in events:
                     data = os.read(key.fileobj.fileno(), 65536)
                     if not data:
                         sel.unregister(key.fileobj)
@@ -199,6 +196,16 @@ def supervise(req, ready=None):
                     if data:
                         room -= len(data)
                         write_all(spool, key.data + struct.pack(">I", len(data)) + data)
+                return bool(events)
+
+            while not stopped() and time.monotonic() < end:
+                if ready is None or not sel.get_map():
+                    try:
+                        code = proc.wait(timeout=0.05)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                pump(0.05)
             # The deadline must actually end the child. A completed command may
             # still have open output pipes in a descendant.
             if ready is not None and code is None and not stopped() and time.monotonic() >= end:
@@ -207,6 +214,17 @@ def supervise(req, ready=None):
                     proc.kill()
                     code = proc.wait()
                     timed_out = code == -signal.SIGKILL and not stopped()
+            if ready is not None and sel.get_map():
+                # Reap inherited writers before reading the remaining pipe buffers.
+                # After the tree is gone both descriptors should yield data or EOF.
+                # Publish a recovered exit code only once the final writes succeed.
+                recovered, code = code, None
+                drain()
+                while sel.get_map():
+                    if not pump(0):
+                        dropped = True
+                        break
+                code = recovered
     finally:
         drain()
         if dropped:

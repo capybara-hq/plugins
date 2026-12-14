@@ -11,8 +11,9 @@ import {
   type SandboxLimits,
 } from "@capybara-hq/plugin-sdk";
 import { runDeviceProviderConformance } from "@capybara-hq/testing";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDockerSandbox, type DockerSandboxProvider } from "../src/index.js";
+import * as operations from "../src/operations.js";
 import { newExecTag } from "./call-shapes.js";
 import {
   buildTestImages,
@@ -651,6 +652,67 @@ with open(sys.argv[1]) as f:
         const r = await sbx.exec(h, request("true", {}, fg), sig());
         expect(r.exitCode).toBe(0);
         expect((await sbx.backgroundStatus(h, { tag: fg }, sig())).state).toBe("exited");
+      });
+
+      it("drains queued output when an artifact write spans the deadline", async () => {
+        // Gate the first artifact write until the leader has queued both final
+        // markers and exited. Advance the clock without reaping the leader.
+        const script = operations.BACKGROUND_SCRIPT.replace(
+          "    remaining = memoryview(data)",
+          `    if data == b"head":
+        open("/tmp/release-final", "x").close()
+        os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOWAIT)
+        time.monotonic = lambda: float("inf")
+    remaining = memoryview(data)`,
+        );
+        const tag = newExecTag();
+        const outputPath = "/workspace/tasks/drained.log";
+        const launch = vi.spyOn(operations, "BACKGROUND_SCRIPT", "get").mockReturnValue(script);
+        try {
+          await sbx.startBackground(
+            h,
+            {
+              ...request(
+                "printf head; while [ ! -f /tmp/release-final ]; do :; done; sleep 60 & printf final; printf error >&2; exit 0",
+                {},
+                tag,
+              ),
+              background: { outputPath, taskId: "bt_drainx", retainUntilMs: Date.now() + 300000 },
+            },
+            sig(),
+          );
+        } finally {
+          launch.mockRestore();
+        }
+        const check = async () => {
+          const status = await poll("deadline exit", async () => {
+            const s = await sbx.backgroundStatus(h, { tag }, sig());
+            return s.state === "exited" ? s : undefined;
+          });
+          expect(status.exitCode).toBe(0);
+          expect(status.timedOut).toBeUndefined();
+        };
+        const checkBytes = async () => {
+          const tail = await sbx.backgroundTail(h, { tag, fromByte: 0, maxBytes: 1024 }, sig());
+          expect(tail).toEqual({
+            stdout: "headfinal",
+            stderr: "error",
+            truncated: false,
+            nextByte: 14,
+          });
+          const file = await sbx.readFile(
+            h,
+            { path: outputPath, maxBytes: 1024, rules: rules() },
+            sig(),
+          );
+          expect(new TextDecoder().decode(file?.data)).toMatch(/^head(finalerror|errorfinal)$/);
+        };
+        await check();
+        await checkBytes();
+        await sbx.suspend(h, sig());
+        await check();
+        await sbx.resume(h, { rules: rules() }, sig());
+        await checkBytes();
       });
 
       it("records a timeout only when the supervisor ends the command, including across suspension", async () => {
