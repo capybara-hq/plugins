@@ -23,7 +23,6 @@ import {
   startTestS3,
   type TestContainer,
   type TestS3,
-  UNKNOWN_RESULT_TEXT,
   waitFor,
   waitForTerminal,
 } from "@capybara-hq/testing";
@@ -409,13 +408,15 @@ describe.skipIf(!dockerAvailable)("M5 第二段双副本验收（沙箱 + 产物
     const killedAt = Date.now();
     await h.kill(victimIndex);
 
-    // 存活副本接手：这次调用结果未知（不重复执行），模型收尾
+    // The survivor must report a possibly dispatched command without running it again.
     const r4 = await finished(convId, 5, 60_000);
     expect(r4.evs[0]?.runId).toBe(run.id);
     expect(r4.result).toMatchObject({
       toolKey: "Bash",
       isError: true,
-      content: UNKNOWN_RESULT_TEXT,
+      recovery: "uncertain",
+      content:
+        "This command may have run. Its outcome is unknown. Do not repeat it without checking.",
     });
     expect(ofType(r4.evs, "tool_call_started")).toHaveLength(1);
     const takeoverMs = Date.now() - killedAt;
