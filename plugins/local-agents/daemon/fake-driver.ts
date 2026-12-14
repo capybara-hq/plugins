@@ -17,6 +17,7 @@ import type {
   DriverSessionOptions,
   DriverSink,
   DriverStartOptions,
+  DriverTurn,
   UsageReport,
 } from "./protocol.js";
 
@@ -124,17 +125,17 @@ export class FakeDriver implements Driver {
     this.cwd = opts.cwd;
     this.sessionId = `fake-${opts.conversationId}`;
     this.sink({ type: "session", sessionId: this.sessionId });
-    void this.runTurn(opts.text);
+    void this.runTurn(opts.text, opts.messageId);
   }
 
-  async send(text: string, interrupt: boolean, checkTurn?: () => void): Promise<void> {
-    checkTurn?.();
+  async send(text: string, interrupt: boolean, turn?: DriverTurn): Promise<void> {
+    turn?.checkTurn?.();
     if (interrupt) {
       const pending = this.pendingAnswer;
       this.pendingAnswer = undefined;
       pending?.("interrupted");
     }
-    void this.runTurn(text);
+    void this.runTurn(text, turn?.messageId);
   }
 
   async answer(requestId: string, optionId: string): Promise<boolean> {
@@ -160,7 +161,7 @@ export class FakeDriver implements Driver {
     return true;
   }
 
-  private async runTurn(text: string): Promise<void> {
+  private async runTurn(text: string, turnId: string | undefined): Promise<void> {
     const n = ++this.turn;
     this.sent.push(text);
     const id = `${this.sessionId ?? "fake"}-t${n}`;
@@ -195,15 +196,18 @@ export class FakeDriver implements Driver {
       const choice = new Promise<string>((r) => {
         this.pendingAnswer = r;
       });
-      this.sink({
-        type: "request",
-        requestId: `${id}-r`,
-        title: "Allow this command?",
-        options: [
-          { id: "allow", decision: "allow", label: { zh: "允许", en: "Allow" } },
-          { id: "deny", decision: "deny", label: { zh: "拒绝", en: "Deny" } },
-        ],
-      });
+      this.sink(
+        {
+          type: "request",
+          requestId: `${id}-r`,
+          title: "Allow this command?",
+          options: [
+            { id: "allow", decision: "allow", label: { zh: "允许", en: "Allow" } },
+            { id: "deny", decision: "deny", label: { zh: "拒绝", en: "Deny" } },
+          ],
+        },
+        turnId,
+      );
       const picked = await choice;
       this.pendingAnswer = undefined;
       // `ask-slow-end`: the turn's end waits for `release()` (an interrupted turn ending late)
@@ -223,7 +227,7 @@ export class FakeDriver implements Driver {
       }
       this.sink({ type: "message", messageId: `${id}-m`, text: so });
     } else if (text.startsWith("fail")) {
-      this.sink({ type: "turn", state: "failed", error: "The fake agent failed." });
+      this.sink({ type: "turn", state: "failed", error: "The fake agent failed." }, turnId);
       return;
     } else {
       this.sink({
@@ -232,6 +236,6 @@ export class FakeDriver implements Driver {
         text: long ? "y".repeat(Number(long[1])) : `echo: ${text}`,
       });
     }
-    this.sink({ type: "turn", state: "ended" });
+    this.sink({ type: "turn", state: "ended" }, turnId);
   }
 }

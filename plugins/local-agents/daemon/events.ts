@@ -206,11 +206,12 @@ export function toExternalEvents(
       ];
     }
     case "turn": {
+      if (!binding) throw Error("Missing turn binding.");
       const error = e.error === undefined ? undefined : trimText(e.error);
       return [
         {
           type: "external_turn",
-          payload: { state: e.state, ...(error !== undefined && { error }) },
+          payload: { ...binding, state: e.state, ...(error !== undefined && { error }) },
         },
       ];
     }

@@ -90,9 +90,12 @@ describe("codex driver", () => {
     let checked = false;
     await d.start(startOpts(m.dir, "ask"));
     const req = await rec.next(isRequest);
-    await d.send("queued", false, () => {
-      checked = true;
-      throw Error("revoked");
+    await d.send("queued", false, {
+      messageId: "queued",
+      checkTurn: () => {
+        checked = true;
+        throw Error("revoked");
+      },
     });
     expect(checked).toBe(false);
     await d.answer(req.requestId, "decline");

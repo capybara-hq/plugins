@@ -87,6 +87,9 @@ export interface SessionMeta {
   driverSessionId?: string;
   /** A turn is running (written before the driver is called, cleared when the turn ends). */
   running: boolean;
+  /** Every accepted, unfinished turn, independent of queue order and receipt eviction. */
+  pendingTurns: { treeId: string; turnId: string }[];
+  /** Pre-binding journals recorded only the count. */
   outstanding?: number;
   /** The last message ids handled, newest last. */
   handled: (Receipt | string)[];
@@ -207,9 +210,7 @@ interface Live {
   endReason?: EndReason;
   retryMs?: number;
   timer?: NodeJS.Timeout;
-  turns: number;
-  turnId: string;
-  active: string[];
+  activeTurnId?: string;
 }
 
 export interface SessionManagerOptions {
@@ -294,9 +295,11 @@ export class SessionManager {
       const open = meta.openRequests ?? [];
       if (!meta.running && open.length === 0) continue;
       const wasRunning = meta.running;
-      const outstanding = meta.outstanding ?? 1;
+      const pending = meta.pendingTurns;
+      const outstanding = pending?.length ?? meta.outstanding ?? 1;
       meta.running = false;
-      meta.outstanding = 0;
+      meta.pendingTurns = [];
+      delete meta.outstanding;
       meta.openRequests = [];
       await this.store.write(meta);
       await this.emitExternal(meta.conversationId, [
@@ -310,7 +313,8 @@ export class SessionManager {
           await this.emitExternal(meta.conversationId, [
             {
               type: "external_turn",
-              payload: { state: "failed", error: RESTART_INTERRUPTED_MESSAGE },
+              // A legacy journal has no trustworthy binding. Its failure is display only.
+              payload: { ...pending?.[i], state: "failed", error: RESTART_INTERRUPTED_MESSAGE },
             },
           ]);
       }
@@ -460,7 +464,7 @@ export class SessionManager {
         if (previous) throw Error("A previous tree already accepted this message.");
         throw new TreeGone();
       }
-      if (previous) return;
+      if (previous || current.meta.pendingTurns.some((t) => t.turnId === req.messageId)) return;
       if (req.op !== "send") throw Error("A launch cannot replace a live tree.");
       const budget = a.deadline ? new Expiry(a.deadline, receipt) : undefined;
       this.check(current, a, budget);
@@ -472,20 +476,18 @@ export class SessionManager {
           -HANDLED_MAX,
         );
         meta.running = true;
-        current.turns++;
-        meta.outstanding = current.turns;
+        meta.pendingTurns.push({ treeId: a.treeId, turnId: req.messageId });
         await this.store.write(meta);
         if (req.interrupt) await this.closeRequests(current, "superseded");
         await this.emitState(id, "running");
         try {
           this.check(current, a, budget, true);
-          await current.driver.send(
-            req.text,
-            req.interrupt,
-            this.guard(current, a, budget, req.messageId),
-          );
+          await current.driver.send(req.text, req.interrupt, {
+            messageId: req.messageId,
+            checkTurn: this.guard(current, a, budget, req.messageId),
+          });
         } catch (e) {
-          if (!current.revoked) await this.failTurn(current, e);
+          if (!current.revoked) await this.failTurn(current, req.messageId, e);
           throw reported(e);
         }
       });
@@ -515,6 +517,7 @@ export class SessionManager {
       ...(req.op === "start" && req.effort !== undefined && { effort: req.effort }),
       mode: a.mode,
       handled: [],
+      pendingTurns: [],
       running: false,
     };
     budget?.check();
@@ -529,20 +532,17 @@ export class SessionManager {
     }
     meta.mode = a.mode;
     meta.running = true;
-    meta.outstanding = 1;
+    meta.pendingTurns = [{ treeId: a.treeId, turnId: req.messageId }];
     meta.handled = [...meta.handled, { messageId: req.messageId, work: targetOf(a) }].slice(
       -HANDLED_MAX,
     );
     const live: Live = {
       meta,
-      driver: this.registry.create(meta.kind, (e) => this.onDriverEvent(live, e)),
+      driver: this.registry.create(meta.kind, (e, turnId) => this.onDriverEvent(live, e, turnId)),
       binding: a,
       expiry: budget,
       chain: Promise.resolve(),
       requests: new Map(),
-      turns: 1,
-      turnId: req.messageId,
-      active: [],
     };
     this.live.set(id, live);
     this.schedule(live);
@@ -581,13 +581,13 @@ export class SessionManager {
           if (!meta.driverSessionId || !(await live.driver.resume(meta.driverSessionId, opts)))
             throw Error(RESUME_FAILED_MESSAGE);
           this.check(live, a, budget, true);
-          await live.driver.send(req.text, false, checkTurn);
+          await live.driver.send(req.text, false, { messageId: req.messageId, checkTurn });
         } else await live.driver.start({ ...opts, text: req.text, messageId: req.messageId });
       });
     } catch (e) {
       if (!live.revoked) {
         try {
-          await this.exclusive(live, () => this.failTurn(live, e));
+          await this.exclusive(live, () => this.failTurn(live, req.messageId, e));
         } finally {
           live.endReason ??= "failed";
           await this.terminate(live, "expired");
@@ -602,8 +602,7 @@ export class SessionManager {
     return () => {
       this.check(live, a, budget, true);
       if (a.action.kind === "answer" || a.action.messageId !== id) throw Error("Wrong turn.");
-      if (!live.active.includes(id)) live.active.push(id);
-      live.turnId = id;
+      live.activeTurnId = id;
     };
   }
 
@@ -621,13 +620,7 @@ export class SessionManager {
       const { action } = a;
       const pending = live.meta.openRequests?.find((r) => r.requestId === req.requestId);
       const original = live.requests.get(req.requestId);
-      if (
-        !pending ||
-        !original ||
-        !live.active.includes(pending.turnId) ||
-        pending.turnId !== live.turnId
-      )
-        throw requestClosed();
+      if (!pending || !original || pending.turnId !== live.activeTurnId) throw requestClosed();
       if (
         a.initiator !== "person" ||
         action.kind !== "answer" ||
@@ -723,10 +716,14 @@ export class SessionManager {
       await this.exclusive(live, async () => {
         if (this.closed) return;
         await this.closeRequests(live, reason);
-        if (live.meta.running && reason === "cancelled" && live.active.length > 0)
-          await this.endTurn(live, { type: "turn", state: "ended" });
-        while (live.turns > 0)
-          await this.failTurn(live, "The agent process stopped. Please resend the message.");
+        if (reason === "cancelled" && live.activeTurnId)
+          await this.endTurn(live, { type: "turn", state: "ended" }, live.activeTurnId);
+        for (const { turnId } of [...live.meta.pendingTurns])
+          await this.failTurn(
+            live,
+            turnId,
+            "The agent process stopped. Please resend the message.",
+          );
         await this.trees.finish(live.binding);
       });
       this.live.delete(id);
@@ -749,7 +746,7 @@ export class SessionManager {
     return run;
   }
 
-  private onDriverEvent(live: Live, e: DriverEvent): void {
+  private onDriverEvent(live: Live, e: DriverEvent, turnId?: string): void {
     if (live.revoked) return;
     if (e.type === "delta") {
       // live text, best effort: coalesced and never queued behind (or ahead of) durable events
@@ -758,8 +755,7 @@ export class SessionManager {
     }
     // the whole text goes out durably now: what still waits of its partial text is stale
     if (e.type === "message") this.deltas.drop(live.meta.conversationId, e.messageId);
-    const turnId = live.turnId;
-    const ending = e.type === "turn" ? live.active.shift() : undefined;
+    if (e.type === "turn" && live.activeTurnId === turnId) delete live.activeTurnId;
     void this.exclusive(live, async () => {
       if (this.closed || (live.revoked && e.type !== "turn" && e.type !== "session")) return;
       switch (e.type) {
@@ -768,9 +764,10 @@ export class SessionManager {
           await this.store.write(live.meta);
           return;
         case "turn":
-          await this.endTurn(live, e, ending);
+          if (turnId) await this.endTurn(live, e, turnId);
           return;
         case "request": {
+          if (!turnId || turnId !== live.activeTurnId) return;
           const events = toExternalEvents(e, { treeId: live.binding.treeId, turnId });
           for (const event of events) {
             if (event.type !== "external_request") continue;
@@ -806,28 +803,34 @@ export class SessionManager {
   private async endTurn(
     live: Live,
     e: Extract<DriverEvent, { type: "turn" }>,
-    ending?: string,
+    turnId: string,
   ): Promise<void> {
+    const pending = live.meta.pendingTurns;
+    const index = pending.findIndex((t) => t.turnId === turnId && t.treeId === live.binding.treeId);
+    if (index < 0) return;
+    if (live.activeTurnId === turnId) delete live.activeTurnId;
     this.deltas.drop(live.meta.conversationId);
-    // a request lives only in its turn: one the ending turn left open can never be answered;
-    // a later turn's (one that interrupted it) stays open
-    if (ending) await this.closeRequests(live, "expired", this.takeOpen(live, ending));
-    await this.emitExternal(live.meta.conversationId, toExternalEvents(e));
-    live.turns = Math.max(0, live.turns - 1);
-    // another turn asked for meanwhile still runs
-    live.meta.outstanding = live.turns;
-    if (live.turns > 0) return this.store.write(live.meta);
-    live.meta.running = false;
+    await this.closeRequests(live, "expired", this.takeOpen(live, turnId));
+    await this.emitExternal(
+      live.meta.conversationId,
+      toExternalEvents(e, { treeId: live.binding.treeId, turnId }),
+    );
+    pending.splice(index, 1);
+    live.meta.running = pending.length > 0;
     await this.store.write(live.meta);
-    await this.emitState(live.meta.conversationId, "idle");
+    if (!live.meta.running) await this.emitState(live.meta.conversationId, "idle");
   }
 
-  private async failTurn(live: Live, cause: unknown): Promise<void> {
-    await this.endTurn(live, {
-      type: "turn",
-      state: "failed",
-      error: cause instanceof Error ? cause.message : String(cause),
-    });
+  private async failTurn(live: Live, turnId: string, cause: unknown): Promise<void> {
+    await this.endTurn(
+      live,
+      {
+        type: "turn",
+        state: "failed",
+        error: cause instanceof Error ? cause.message : String(cause),
+      },
+      turnId,
+    );
   }
 
   private async emitExternal(conversationId: string, events: ExternalEvent[]): Promise<void> {

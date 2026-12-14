@@ -162,6 +162,9 @@ export interface DriverStartOptions extends DriverSessionOptions {
   messageId: string;
 }
 
+/** The admission identity travels with its dispatch check, even if the check fails. */
+export type DriverTurn = Pick<DriverStartOptions, "messageId" | "checkTurn">;
+
 /**
  * One agent process of one conversation. Every `start` and every `send` that resolves ends in
  * exactly one `turn` event (a send queued behind a running turn too); a call that throws reports
@@ -171,7 +174,7 @@ export interface Driver {
   /** Starts the first turn; returns once it runs (its events come through the sink). */
   start(opts: DriverStartOptions): Promise<void>;
   /** Queues a turn after the running one, or with `interrupt` cancels that one first. */
-  send(text: string, interrupt: boolean, checkTurn?: () => void): Promise<void>;
+  send(text: string, interrupt: boolean, turn?: DriverTurn): Promise<void>;
   /**
    * Answers an open request of the running turn; false when the agent holds no such request
    * (answered already, or its turn is over), and nothing is sent to the agent then.
@@ -183,7 +186,8 @@ export interface Driver {
   resume(sessionId: string, opts: DriverSessionOptions): Promise<boolean>;
 }
 
-export type DriverSink = (e: DriverEvent) => void;
+/** Turn and request events identify the admitted message, never the CLI's own turn ID. */
+export type DriverSink = (e: DriverEvent, turnId?: string) => void;
 
 /** Detects, measures and creates the drivers of the agents on this machine. */
 export interface AgentRegistry {

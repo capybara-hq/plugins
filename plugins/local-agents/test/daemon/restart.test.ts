@@ -1,6 +1,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseExternalEvents } from "@capybara-hq/plugin-sdk";
 import { afterEach, describe, expect, it } from "vitest";
 import { FakeRegistry } from "../../daemon/fake-driver.js";
 import { RESTART_INTERRUPTED_MESSAGE, RESUME_FAILED_MESSAGE } from "../../daemon/sessions.js";
@@ -103,31 +104,55 @@ describe("restart", () => {
     // an agent that cannot resume: the person sees a failed turn, the call an error
     r = new FakeRegistry({ resumable: false });
     d = await boot(r);
-    const reply = await admittedRequest(d.socketPath, {
-      op: "send",
-      conversationId: "r1",
-      text: "three",
-      messageId: "r1-m3",
-      interrupt: false,
-    });
+    const reply = await admittedRequest(
+      d.socketPath,
+      {
+        op: "send",
+        conversationId: "r1",
+        text: "three",
+        messageId: "r1-m3",
+        interrupt: false,
+      },
+      "resume",
+    );
     expect(reply).toEqual({ ok: false, error: RESUME_FAILED_MESSAGE, reported: true });
     const failed = d.events.bodies
       .flatMap((b) => b.events ?? [])
       .find((e) => e.type === "external_turn");
-    expect(failed?.payload).toEqual({ state: "failed", error: RESUME_FAILED_MESSAGE });
+    expect(parseExternalEvents([failed])).toEqual([failed]);
+    expect(failed?.payload).toEqual({
+      treeId: "resume",
+      turnId: "r1-m3",
+      state: "failed",
+      error: RESUME_FAILED_MESSAGE,
+    });
   });
 
-  it("emits a failed turn for a turn the restart interrupted", async () => {
+  it("fails each interrupted turn with its original admission identity after restart", async () => {
     const r = new FakeRegistry();
     let d = await boot(r);
-    await admittedRequest(d.socketPath, {
-      op: "start",
-      conversationId: "r2",
-      kind: "codex",
-      cwd: null,
-      text: "hold on",
-      messageId: "r2-m1",
-    });
+    await admittedRequest(
+      d.socketPath,
+      {
+        op: "start",
+        conversationId: "r2",
+        kind: "codex",
+        cwd: null,
+        text: "hold on",
+        messageId: "r2-m1",
+      },
+      "interrupted",
+    );
+    for (const messageId of ["r2-m2", "r2-m3"])
+      expect(
+        await admittedRequest(d.socketPath, {
+          op: "send",
+          conversationId: "r2",
+          messageId,
+          text: "hold queued",
+          interrupt: false,
+        }),
+      ).toEqual({ ok: true });
     await d.stop(); // the turn never ended: the process went away with it
 
     const after = new FakeRegistry();
@@ -136,11 +161,19 @@ describe("restart", () => {
       (b.events ?? []).some((e) => e.type === "external_turn"),
     );
     expect(failed.conversationId).toBe("r2");
-    expect(failed.events?.[0]?.payload).toEqual({
-      state: "failed",
-      error: RESTART_INTERRUPTED_MESSAGE,
-    });
     await d.events.next(turnEnded("r2"));
+    const turns = d.events.bodies
+      .flatMap((b) => b.events ?? [])
+      .filter((e) => e.type === "external_turn");
+    expect(parseExternalEvents(turns)).toEqual(turns);
+    expect(turns.map((e) => e.payload)).toEqual(
+      ["r2-m1", "r2-m2", "r2-m3"].map((turnId) => ({
+        treeId: "interrupted",
+        turnId,
+        state: "failed",
+        error: RESTART_INTERRUPTED_MESSAGE,
+      })),
+    );
     expect(await admittedRequest(d.socketPath, '{"capybara":"roll-check"}')).toEqual({
       busy: false,
     });

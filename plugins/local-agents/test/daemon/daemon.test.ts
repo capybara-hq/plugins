@@ -392,6 +392,15 @@ describe("daemon: live text, stale answers and lost replies", () => {
       (b) =>
         b.conversationId === "c-late" && (b.events ?? []).some((e) => e.type === "external_turn"),
     );
+    const events = () =>
+      d.events.bodies.filter((b) => b.conversationId === "c-late").flatMap((b) => b.events ?? []);
+    const treeId = events().find((e) => e.type === "external_request")?.payload.treeId;
+    expect(treeId).toEqual(expect.any(String));
+    const turns = () =>
+      events()
+        .filter((e) => e.type === "external_turn")
+        .map((e) => e.payload);
+    expect(turns()).toEqual([{ state: "ended", treeId, turnId: "c-late-m1" }]);
     // only the old request was closed (superseded by the interrupt); the new one is answerable
     expect(closesOf("c-late")).toEqual([{ requestId: oldRequest, reason: "superseded" }]);
     expect(
@@ -403,6 +412,10 @@ describe("daemon: live text, stale answers and lost replies", () => {
       }),
     ).toEqual({ ok: true });
     await d.events.next(turnEnded("c-late"));
+    expect(turns()).toEqual([
+      { state: "ended", treeId, turnId: "c-late-m1" },
+      { state: "ended", treeId, turnId: "c-late-m2" },
+    ]);
     expect(closesOf("c-late")).toHaveLength(1);
   });
 

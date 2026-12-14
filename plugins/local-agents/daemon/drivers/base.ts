@@ -12,6 +12,7 @@ import type {
   DriverSessionOptions,
   DriverSink,
   DriverStartOptions,
+  DriverTurn,
 } from "../protocol.js";
 import { type Env, findExecutable, killTree, lastLine } from "./process.js";
 
@@ -63,7 +64,7 @@ export abstract class BaseDriver implements Driver {
   /** A turn runs in the agent. */
   protected busy = false;
   /** Messages waiting for the running turn to end. */
-  private readonly queue: { text: string; check: (() => void) | undefined }[] = [];
+  private readonly queue: { text: string; turn: DriverTurn | undefined }[] = [];
   /** Moves on at every stop: what an older process reports is dropped. */
   protected epoch = 0;
   private idleWaiters: (() => void)[] = [];
@@ -95,7 +96,7 @@ export abstract class BaseDriver implements Driver {
 
   /** Reports an event of the process started in `epoch` (dropped once the driver moved on). */
   protected emit(e: DriverEvent, epoch = this.epoch): void {
-    if (epoch === this.epoch) this.sink(e);
+    if (epoch === this.epoch) this.sink(e, this.currentTurn?.messageId);
   }
 
   /** Ends the running turn and starts the next queued one. */
@@ -104,13 +105,17 @@ export abstract class BaseDriver implements Driver {
     this.busy = false;
     this.endedSeq = this.turnSeq;
     this.onTurnEnded();
-    this.sink({ type: "turn", state, ...(error !== undefined && { error }) });
+    this.sink(
+      { type: "turn", state, ...(error !== undefined && { error }) },
+      this.currentTurn?.messageId,
+    );
+    this.currentTurn = undefined;
     for (const w of this.idleWaiters.splice(0)) w();
     const next = this.queue.shift();
     if (next === undefined) return;
     // its send already returned: a failure to begin it is its failed turn
     const dispatchEpoch = this.epoch;
-    void this.runTurn(next.text, next.check).catch((e: unknown) => {
+    void this.runTurn(next.text, next.turn).catch((e: unknown) => {
       if (this.epoch !== dispatchEpoch) return;
       this.busy = true;
       this.endTurn("failed", errorText(e));
@@ -137,7 +142,10 @@ export abstract class BaseDriver implements Driver {
       ...(opts.effort !== undefined && { effort: opts.effort }),
       mode: localAgentModePolicy(this.kind, "person", opts.mode).mode,
     };
-    await this.runTurn(opts.text, opts.checkTurn);
+    await this.runTurn(opts.text, {
+      messageId: opts.messageId,
+      ...(opts.checkTurn && { checkTurn: opts.checkTurn }),
+    });
   }
 
   async resume(sessionId: string, opts: DriverSessionOptions): Promise<boolean> {
@@ -151,17 +159,17 @@ export abstract class BaseDriver implements Driver {
     }
   }
 
-  async send(text: string, interrupt: boolean, check?: () => void): Promise<void> {
+  async send(text: string, interrupt: boolean, turn?: DriverTurn): Promise<void> {
     if (this.opts === undefined) throw new Error("This conversation has not started.");
     if (!this.busy) {
-      await this.runTurn(text, check);
+      await this.runTurn(text, turn);
       return;
     }
     if (!interrupt) {
-      this.queue.push({ text, check });
+      this.queue.push({ text, turn });
       return;
     }
-    this.queue.unshift({ text, check });
+    this.queue.unshift({ text, turn });
     const epoch = this.epoch;
     await this.cancelTurn().catch(() => undefined);
     const idle = await this.waitIdle(this.ms(INTERRUPT_WAIT_MS));
@@ -208,7 +216,7 @@ export abstract class BaseDriver implements Driver {
     });
   }
 
-  private checkCurrent: (() => void) | undefined;
+  private currentTurn: DriverTurn | undefined;
   private launched = false;
   protected claimLaunch() {
     if (this.launched || !this.opts?.launch) throw Error("A fresh tree admission is required.");
@@ -225,13 +233,13 @@ export abstract class BaseDriver implements Driver {
     }
   }
   protected checkDelivery() {
-    this.checkCurrent?.();
+    this.currentTurn?.checkTurn?.();
   }
-  private async runTurn(text: string, check: (() => void) | undefined): Promise<void> {
+  private async runTurn(text: string, turn: DriverTurn | undefined): Promise<void> {
     const seq = ++this.turnSeq;
     this.busy = true;
     try {
-      this.checkCurrent = check;
+      this.currentTurn = turn;
       this.checkDelivery();
       await this.beginTurn(text);
     } catch (e) {

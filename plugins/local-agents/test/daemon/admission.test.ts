@@ -3,6 +3,7 @@ import { statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import {
   localAgentModePolicy,
+  parseExternalEvents,
   parseServiceRequestEnvelope,
   type ServiceAdmission,
 } from "@capybara-hq/plugin-sdk";
@@ -469,4 +470,67 @@ it("rejects network routes before any host operation, with or without admission"
   expect(usage).not.toHaveBeenCalled();
   expect(registry.drivers).toHaveLength(0);
   expect(d.events.bodies).toEqual([]);
+});
+
+function terminalTurns() {
+  const raw = d.events.bodies
+    .flatMap((b) => b.events ?? [])
+    .filter((e) => e.type === "external_turn");
+  expect(parseExternalEvents(raw)).toEqual(raw);
+  return raw.map((e) => e.payload);
+}
+
+it("binds a refused driver start to the admitted message and tree", async () => {
+  const a = frame();
+  registry.failNextStart = true;
+  expect(await call(start, a)).toMatchObject({ ok: false, reported: true });
+  await d.events.next(turnEnded("c"));
+  expect(terminalTurns()).toEqual([
+    { treeId: a.treeId, turnId: "m", state: "failed", error: "The fake agent could not start." },
+  ]);
+});
+
+it("keeps a still-running turn open when a later turn fails first", async () => {
+  const a = frame();
+  expect(await call({ ...start, text: "hold first" }, a)).toEqual({ ok: true });
+  expect(await call({ ...send, text: "fail now" }, { ...a, action: turn })).toEqual({ ok: true });
+  await d.events.next((b) => !!b.events?.some((e) => e.type === "external_turn"));
+  expect(terminalTurns()).toEqual([
+    { treeId: a.treeId, turnId: "n", state: "failed", error: "The fake agent failed." },
+  ]);
+  expect(d.events.bodies.some((b) => b.state === "idle")).toBe(false);
+  registry.release();
+  await d.events.next(turnEnded("c"));
+  expect(terminalTurns()).toEqual([
+    { treeId: a.treeId, turnId: "n", state: "failed", error: "The fake agent failed." },
+    { treeId: a.treeId, turnId: "m", state: "ended" },
+  ]);
+});
+
+it("uses the request's exact admission identity for a cancelled turn", async () => {
+  const a = frame();
+  expect(await call({ ...start, text: "ask first" }, a)).toEqual({ ok: true });
+  const waiting = await d.events.next(
+    (b) => !!b.events?.some((e) => e.type === "external_request"),
+  );
+  expect(waiting.events?.[0]?.payload).toMatchObject({ treeId: a.treeId, turnId: "m" });
+  expect(await call({ op: "stop", conversationId: "c" })).toEqual({ ok: true });
+  await d.events.next(turnEnded("c"));
+  expect(terminalTurns()).toEqual([{ treeId: a.treeId, turnId: "m", state: "ended" }]);
+});
+
+it("keeps a send failure distinct from the active turn", async () => {
+  const a = frame();
+  expect(await call({ ...start, text: "hold initial" }, a)).toEqual({ ok: true });
+  const driver = registry.drivers[0];
+  if (!driver) throw Error("No driver.");
+  vi.spyOn(driver, "send").mockRejectedValueOnce(Error("dispatch failed"));
+  expect(await call(send, { ...a, action: turn })).toMatchObject({ ok: false, reported: true });
+  await d.events.next((b) => !!b.events?.some((e) => e.type === "external_turn"));
+  expect(terminalTurns()).toEqual([
+    { treeId: a.treeId, turnId: "n", state: "failed", error: "dispatch failed" },
+  ]);
+  registry.release();
+  await d.events.next(turnEnded("c"));
+  expect(terminalTurns()[1]).toEqual({ state: "ended", treeId: a.treeId, turnId: "m" });
 });

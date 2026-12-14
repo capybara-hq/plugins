@@ -172,7 +172,11 @@ const bindings = new Map<
   string,
   { treeId: string; turnId: string; cwd: string; agent: string; mode: string }
 >();
-export async function admittedRequest<T = AgentReply>(socket: string, body: unknown): Promise<T> {
+export async function admittedRequest<T = AgentReply>(
+  socket: string,
+  body: unknown,
+  launchTreeId?: string,
+): Promise<T> {
   const req = body as Record<string, string>;
   const key = `${socket}/${req.conversationId}`;
   if (!["start", "answer", "send"].includes(req.op ?? "") || !req.conversationId) {
@@ -182,7 +186,7 @@ export async function admittedRequest<T = AgentReply>(socket: string, body: unkn
   const active = bindings.get(key);
   const agent = req.kind ?? "claude";
   const current = active ?? {
-    treeId: crypto.randomUUID(),
+    treeId: launchTreeId ?? crypto.randomUUID(),
     turnId: req.messageId ?? "closed",
     cwd: req.cwd === null ? "~/.capybara/workspace/device" : (req.cwd ?? process.cwd()),
     agent,
