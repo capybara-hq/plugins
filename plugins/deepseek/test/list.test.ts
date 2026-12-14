@@ -4,7 +4,7 @@ import {
   type FakeResponse,
   startFakeModelServer,
 } from "@capybara-hq/testing";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDeepSeekProvider } from "../src/index.js";
 import { errorJson, MODELS_BODY, recordingNet, refusingNetFetch } from "./fixtures.js";
 
@@ -208,3 +208,33 @@ describe("deepseek listModels", () => {
     expect(isModelError(e) && e.kind).toBe(kind);
   });
 });
+
+it.each(["timeout", "aborted", "server"] as const)(
+  "classifies catalog body failure as %s",
+  async (kind) => {
+    const caller = new AbortController();
+    const local = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(local.signal);
+    try {
+      const netFetch = async () => {
+        return new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              pull() {
+                if (kind !== "server") local.abort(new DOMException("expired", "TimeoutError"));
+                if (kind === "aborted") caller.abort();
+                throw new SyntaxError("interrupted");
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        );
+      };
+      const p = createDeepSeekProvider({ apiKey: "fixture", netFetch });
+      const call = { orgId: "org", signal: caller.signal };
+      await expect(p.listModels(call)).rejects.toMatchObject({ kind });
+    } finally {
+      timeout.mockRestore();
+    }
+  },
+);

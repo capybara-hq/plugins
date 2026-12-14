@@ -247,6 +247,24 @@ describe("ark: stream edge cases and errors", () => {
     expect(checkToolStream(events, done)).toEqual([]);
   });
 
+  it("cancels after the synthetic empty argument delta without completing", async () => {
+    next = () =>
+      sseChat({
+        model: SEED,
+        toolCalls: [{ id: "call_z", name: "ping", args: "" }],
+        finish: "tool_calls",
+        usage,
+      });
+    const controller = new AbortController();
+    const iterator = provider()
+      .stream(req(), { signal: controller.signal })
+      [Symbol.asyncIterator]();
+    expect((await iterator.next()).value).toMatchObject({ type: "tool_call_start" });
+    expect((await iterator.next()).value).toMatchObject({ type: "tool_call_delta", input: "{}" });
+    controller.abort();
+    await expect(iterator.next()).rejects.toMatchObject({ kind: "aborted" });
+  });
+
   it("a call without arguments streams one `{}` delta before message_complete", async () => {
     next = () =>
       sseChat({
@@ -781,4 +799,20 @@ describe.skipIf(!live?.chat)("live", { timeout: 120_000 }, () => {
       expect(done.content.some((b) => b.type === "text")).toBe(true);
     },
   );
+});
+
+it("propagates catalog cancellation to the platform request and skips pre-aborted calls", async () => {
+  const controller = new AbortController();
+  const requests: (AbortSignal | null | undefined)[] = [];
+  const netFetch = async (_url: string, init?: RequestInit): Promise<Response> => {
+    requests.push(init?.signal);
+    controller.abort();
+    throw new TypeError("connection closed");
+  };
+  const provider = createArkProvider({ apiKey: "fixture", net: { fetch: netFetch } });
+  const call = { orgId: "org", signal: controller.signal };
+  await expect(provider.listModels(call)).rejects.toMatchObject({ kind: "aborted" });
+  await expect(provider.listModels(call)).rejects.toMatchObject({ kind: "aborted" });
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.aborted).toBe(true);
 });

@@ -993,3 +993,50 @@ describe("anthropic: errors and edge cases", () => {
     expect(caps["claude-nothink"]).toMatchObject({ vision: false, documents: false });
   });
 });
+
+it("propagates catalog cancellation to the platform request and skips pre-aborted calls", async () => {
+  const controller = new AbortController();
+  const requests: (AbortSignal | null | undefined)[] = [];
+  const netFetch = async (_url: string, init?: RequestInit): Promise<Response> => {
+    requests.push(init?.signal);
+    controller.abort();
+    throw new TypeError("connection closed");
+  };
+  const provider = createAnthropicProvider({
+    apiKey: "fixture",
+    kv: memoryKv(),
+    models: ["claude-opus-5-5"],
+    serverFallbacks: "default",
+    net: { fetch: netFetch },
+  });
+  const call = { orgId: "org", signal: controller.signal };
+  await expect(provider.listModels(call)).rejects.toMatchObject({ kind: "aborted" });
+  await expect(provider.listModels(call)).rejects.toMatchObject({ kind: "aborted" });
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.aborted).toBe(true);
+});
+
+it("cancels a stream's cold model lookup before caching or opening Messages", async () => {
+  const controller = new AbortController();
+  const kv = memoryKv();
+  const requests: string[] = [];
+  let lookupSignal: AbortSignal | null | undefined;
+  const provider = createAnthropicProvider({
+    apiKey: "fixture",
+    kv,
+    serverFallbacks: "default",
+    net: {
+      async fetch(url, init) {
+        requests.push(url);
+        lookupSignal = init?.signal;
+        controller.abort();
+        throw new TypeError("closed");
+      },
+    },
+  });
+  const stream = provider.stream(req(), { signal: controller.signal });
+  await expect(stream[Symbol.asyncIterator]().next()).rejects.toMatchObject({ kind: "aborted" });
+  expect(requests).toEqual(["https://api.anthropic.com/v1/models/claude-haiku-5-5"]);
+  expect(lookupSignal?.aborted).toBe(true);
+  expect(kv.store.size).toBe(0);
+});

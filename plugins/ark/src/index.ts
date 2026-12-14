@@ -2,8 +2,10 @@ import {
   configUrlFetch,
   defineExtension,
   type ExtensionNet,
+  isModelError,
   type Logger,
   MODEL_PROVIDER_EXTENSION_POINT_V2,
+  type ModelCallOptions,
   ModelError,
   type ModelProvider,
   secret,
@@ -189,14 +191,16 @@ export function createArkProvider(defaults: ArkDefaults): ModelProvider {
     (defaults.platformRegion ?? (() => defaults.region))() ?? DEFAULT_REGION;
   const platformDataPlane = () => defaults.baseUrl ?? dataPlane(platformRegion());
   return {
-    async listModels(opts) {
+    async listModels(opts?: ModelCallOptions & { signal?: AbortSignal }) {
+      const signal = opts?.signal;
+      if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
       const { apiKey, baseUrl, region, management } = resolve(defaults, opts?.config);
       const http = configUrlFetch(defaults.net, {
         url: baseUrl,
         platform: platformDataPlane(),
         orgId: opts?.orgId,
       });
-      const catalog = await listArkModels(baseUrl, apiKey, http);
+      const catalog = await listArkModels(baseUrl, apiKey, http, signal);
       if (management === undefined) return catalog.models;
       const warn = (msg: string, fields?: Record<string, unknown>) =>
         defaults.log?.warn(msg, { ...fields, ...(opts?.orgId ? { orgId: opts.orgId } : {}) });
@@ -207,11 +211,20 @@ export function createArkProvider(defaults: ArkDefaults): ModelProvider {
           platform: defaults.controlPlaneUrl ?? controlPlane(platformRegion()),
           orgId: opts?.orgId,
         });
-        const endpoints = await listEndpoints(url, region, management, controlHttp, defaults.now);
+        const endpoints = await listEndpoints(
+          url,
+          region,
+          management,
+          controlHttp,
+          defaults.now,
+          signal,
+        );
         return withEndpoints(catalog, endpoints, warn);
       } catch (e) {
+        if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
         // The models stay usable without the endpoints
         warn("ark: listing inference endpoints failed; listing the models only", {
+          kind: isModelError(e) ? e.kind : "server",
           error: e instanceof Error ? e.message : String(e),
         });
         return catalog.models;
@@ -281,6 +294,15 @@ export default defineExtension({
     },
   ],
   permissions: {
+    setupChecks: [
+      {
+        value: "ark-endpoints",
+        purpose: {
+          en: "Explain when Ark can discover inference endpoints with management keys.",
+          zh: "说明方舟在什么情况下可以使用管理密钥发现推理接入点。",
+        },
+      },
+    ],
     net: {
       privateEndpoints: [
         {
@@ -318,6 +340,34 @@ export default defineExtension({
   },
   config: { deployment: DeploymentConfig },
   setup(ctx) {
+    ctx.setup.check("ark-endpoints", {
+      place: "extension-deployment",
+      async run({ config }) {
+        // Setup checks do not receive the execution tier. Describe the effect of each
+        // tier without probing the management API or reading any credential values.
+        if (
+          typeof config !== "object" ||
+          config === null ||
+          !("management" in config) ||
+          !config.management
+        ) {
+          return {
+            status: "ok",
+            reason: {
+              en: "Ark uses /models without optional management keys.",
+              zh: "未配置可选管理密钥，方舟使用 /models 列出模型。",
+            },
+          };
+        }
+        return {
+          status: "unknown",
+          reason: {
+            en: "In isolated mode, signed endpoint discovery (ListEndpoints) is unavailable. Ark falls back to /models. Data-plane models remain usable. Full access supports signed discovery.",
+            zh: "隔离模式下无法使用管理密钥发现推理接入点（ListEndpoints），方舟回退到 /models，数据面模型仍可使用。完整访问模式支持签名查询。",
+          },
+        };
+      },
+    });
     // Lenient: the platform's config may lack the (overridable) key
     const platform = () => {
       const cfg = CallConfig.safeParse(ctx.config ?? {});

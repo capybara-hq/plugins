@@ -119,14 +119,17 @@ export async function listDeepSeekModels(
   apiKey: string,
   fetchImpl: typeof fetch,
   log?: Pick<Logger, "warn">,
+  signal?: AbortSignal,
 ): Promise<ModelInfo[]> {
+  const timeoutSignal = AbortSignal.timeout(LIST_TIMEOUT_MS);
   let res: Response;
   try {
     res = await fetchImpl(`${baseUrl.replace(/\/+$/, "")}/models`, {
       headers: { authorization: `Bearer ${apiKey}`, accept: "application/json" },
-      signal: AbortSignal.timeout(LIST_TIMEOUT_MS),
+      signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
     });
   } catch (cause) {
+    if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
     if (isNetDeniedError(cause)) throw netDeniedError(cause);
     const timeout = cause instanceof Error && cause.name === "TimeoutError";
     throw new ModelError(timeout ? "timeout" : "network", "DeepSeek: cannot list models", {
@@ -143,6 +146,7 @@ export async function listDeepSeekModels(
     } catch {
       // not JSON: keep the status text
     }
+    if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
     const kind = kindFromStatus(res.status, code);
     const ms = kind === "rate_limited" ? retryAfterMs(res.headers) : undefined;
     throw new ModelError(
@@ -155,8 +159,13 @@ export async function listDeepSeekModels(
   try {
     body = (await res.json()) as { data?: unknown };
   } catch (cause) {
+    if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
+    if (timeoutSignal.aborted)
+      throw new ModelError("timeout", "DeepSeek: model listing timed out", { cause });
     throw new ModelError("server", "DeepSeek: the model list is not valid JSON", { cause });
   }
+  if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
+  if (timeoutSignal.aborted) throw new ModelError("timeout", "DeepSeek: model listing timed out");
   if (!Array.isArray(body.data)) {
     throw new ModelError("server", "DeepSeek: the model list has no data array");
   }

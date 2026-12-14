@@ -344,6 +344,23 @@ describe("stream", () => {
     expect(checkToolStream(events, done)).toEqual([]);
   });
 
+  it("cancels after the synthetic empty argument delta without completing", async () => {
+    const provider = await withGeneration(() =>
+      sseGeneration({
+        toolCalls: [{ id: "call_z", name: "ping", args: "" }],
+        finish: "tool_calls",
+      }),
+    );
+    const controller = new AbortController();
+    const iterator = provider
+      .stream(req({ model: "qwen-flash" }), { signal: controller.signal })
+      [Symbol.asyncIterator]();
+    expect((await iterator.next()).value).toMatchObject({ type: "tool_call_start" });
+    expect((await iterator.next()).value).toMatchObject({ type: "tool_call_delta", input: "{}" });
+    controller.abort();
+    await expect(iterator.next()).rejects.toMatchObject({ kind: "aborted" });
+  });
+
   it("a call without arguments streams one `{}` delta before message_complete", async () => {
     const provider = await withGeneration(() =>
       sseGeneration({
@@ -491,4 +508,20 @@ describe("stream", () => {
     expect(kindOf(error)).toBe("aborted");
     expect(server?.requests).toHaveLength(0);
   });
+});
+
+it("propagates catalog cancellation to the platform request and skips pre-aborted calls", async () => {
+  const controller = new AbortController();
+  const requests: (AbortSignal | null | undefined)[] = [];
+  const netFetch = async (_url: string, init?: RequestInit): Promise<Response> => {
+    requests.push(init?.signal);
+    controller.abort();
+    throw new TypeError("connection closed");
+  };
+  const provider = createBailianProvider({ apiKey: "fixture", net: { fetch: netFetch } });
+  const call = { orgId: "org", signal: controller.signal };
+  await expect(provider.listModels(call)).rejects.toMatchObject({ kind: "aborted" });
+  await expect(provider.listModels(call)).rejects.toMatchObject({ kind: "aborted" });
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.aborted).toBe(true);
 });

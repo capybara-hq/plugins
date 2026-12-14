@@ -292,16 +292,19 @@ export function createAnthropicProvider(opts: AnthropicProviderOptions): ModelPr
   const serverFallbacks = (): ServerFallbacks =>
     typeof opts.serverFallbacks === "function" ? opts.serverFallbacks() : opts.serverFallbacks;
 
-  async function getModel(r: Resolved, id: string): Promise<ModelInfo> {
+  async function getModel(r: Resolved, id: string, signal?: AbortSignal): Promise<ModelInfo> {
+    if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
     const key = modelCacheKey(r.baseUrl, id);
     const cached = await opts.kv.get(key);
+    if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
     if (cached !== null) return JSON.parse(cached) as ModelInfo;
     let info: ModelInfo;
     try {
-      info = mapModelInfo(await r.client.models.retrieve(id));
+      info = mapModelInfo(await r.client.models.retrieve(id, undefined, signal ? { signal } : {}));
     } catch (e) {
-      throw toModelError(e);
+      throw toModelError(e, signal);
     }
+    if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
     await opts.kv.set(key, JSON.stringify(info), { ttlSeconds: MODEL_CACHE_TTL_SECONDS });
     return info;
   }
@@ -310,10 +313,13 @@ export function createAnthropicProvider(opts: AnthropicProviderOptions): ModelPr
    * 部署配置里的模型逐个取。仅跳过「不可重试」的模型错误（例如 id 写错、账号无权访问）并记 warn；
    * 只要有可重试的失败（网络、5xx、429、过载），或一个 id 都没取到，就抛出，避免内核把残缺结果缓存下来。
    */
-  async function listModels(call?: ModelCallOptions): Promise<ModelInfo[]> {
+  async function listModels(
+    call?: ModelCallOptions & { signal?: AbortSignal },
+  ): Promise<ModelInfo[]> {
     const resolved = resolve(opts, call);
     const ids = resolved.models;
-    const settled = await Promise.allSettled(ids.map((id) => getModel(resolved, id)));
+    const settled = await Promise.allSettled(ids.map((id) => getModel(resolved, id, call?.signal)));
+    if (call?.signal?.aborted) throw new ModelError("aborted", "Request aborted");
     const out: ModelInfo[] = [];
     let retryable: ModelError | undefined;
     let firstError: ModelError | undefined;
@@ -345,7 +351,7 @@ export function createAnthropicProvider(opts: AnthropicProviderOptions): ModelPr
     call: ModelCallOptions,
   ): AsyncGenerator<ModelStreamEvent> {
     const r = resolve(opts, call);
-    const info = await getModel(r, req.model);
+    const info = await getModel(r, req.model, signal);
     const declared = new Set(info.parameters.map((d) => d.key));
     const params = Object.fromEntries(Object.entries(req.params).filter(([k]) => declared.has(k)));
     yield* streamMessages(

@@ -4,6 +4,7 @@ import {
   type ExtensionNet,
   type Logger,
   MODEL_PROVIDER_EXTENSION_POINT_V2,
+  type ModelCallOptions,
   ModelError,
   type ModelProvider,
   secret,
@@ -115,13 +116,15 @@ function resolve(
  */
 export function createDeepSeekProvider(defaults: DeepSeekDefaults): ModelProvider {
   return {
-    async listModels(opts) {
+    async listModels(opts?: ModelCallOptions & { signal?: AbortSignal }) {
+      const signal = opts?.signal;
+      if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
       const { apiKey, baseUrl, platform } = resolve(defaults, opts);
       const http = configUrlFetch(
         { fetch: defaults.netFetch },
         { url: baseUrl, platform, orgId: opts?.orgId },
       );
-      return listDeepSeekModels(baseUrl, apiKey, http, defaults.log);
+      return listDeepSeekModels(baseUrl, apiKey, http, defaults.log, signal);
     },
     async *stream(req, opts) {
       let client: OpenAI;

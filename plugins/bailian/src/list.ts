@@ -211,6 +211,7 @@ async function fetchAll(t: Target, signal?: AbortSignal): Promise<RawModel[]> {
   const all: RawModel[] = [];
   for (let page = 1; page <= LIST_MAX_PAGES; page++) {
     const res = await requestJson<ListPage>(t, listPath(page), { method: "GET", signal });
+    signal?.throwIfAborted();
     const models = res.output?.models ?? [];
     all.push(...models);
     const total = res.output?.total;
@@ -223,10 +224,11 @@ async function fetchAll(t: Target, signal?: AbortSignal): Promise<RawModel[]> {
 export async function listBailianModels(
   t: Target,
   log?: Pick<Logger, "warn">,
+  signal?: AbortSignal,
 ): Promise<ModelInfo[]> {
   const out: ModelInfo[] = [];
   const unknownEmbeddings: string[] = [];
-  for (const raw of await fetchAll(t)) {
+  for (const raw of await fetchAll(t, signal)) {
     let m: Mapped;
     try {
       m = mapModel(raw);

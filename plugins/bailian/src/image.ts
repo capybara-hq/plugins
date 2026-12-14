@@ -2,7 +2,6 @@ import {
   type ImageGenerateRequest,
   type ImageGenerateResult,
   type ImageMediaType,
-  isModelError,
   ModelError,
 } from "@capybara-hq/plugin-sdk";
 import type { Target } from "./config.js";
@@ -164,22 +163,11 @@ async function generateTask(
   for (;;) {
     await sleep(wait, opts.signal);
     wait = Math.min(wait * 2, opts.poll.maxMs);
-    let res: TaskResponse;
-    try {
-      res = await requestJson<TaskResponse>(t, `/api/v1/tasks/${encodeURIComponent(id)}`, {
-        method: "GET",
-        signal: opts.signal,
-        errors: ERRORS,
-      });
-    } catch (e) {
-      // A throttled poll is not a failed call: the task runs on; wait longer (still at most
-      // maxMs, still ended by the signal) and poll again
-      if (isModelError(e) && e.kind === "rate_limited") {
-        wait = Math.min(Math.max(wait * 2, e.retryAfterMs ?? 0), opts.poll.maxMs);
-        continue;
-      }
-      throw e;
-    }
+    const res = await requestJson<TaskResponse>(t, `/api/v1/tasks/${encodeURIComponent(id)}`, {
+      method: "GET",
+      signal: opts.signal,
+      errors: ERRORS,
+    });
     const out = res.output ?? {};
     switch (out.task_status) {
       case "PENDING":

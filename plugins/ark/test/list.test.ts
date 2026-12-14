@@ -1,11 +1,17 @@
-import { assertValidDeclarations, isModelError, validateModelCache } from "@capybara-hq/plugin-sdk";
+import {
+  assertValidDeclarations,
+  isModelError,
+  type SetupCheckDefinition,
+  validateModelCache,
+  validateSetupCheckResult,
+} from "@capybara-hq/plugin-sdk";
 import {
   type FakeModelServer,
   type FakeRequest,
   type FakeResponse,
   startFakeModelServer,
 } from "@capybara-hq/testing";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import extension, { createArkProvider } from "../src/index.js";
 import { signV4 } from "../src/sign.js";
@@ -253,6 +259,29 @@ describe("ark listModels with management keys (inference endpoints)", () => {
     await control?.stop();
   });
   const scopes: (string | undefined)[] = [];
+  it("does not return a partial catalog when management discovery is cancelled", async () => {
+    const controller = new AbortController();
+    const requests: string[] = [];
+    let controlSignal: AbortSignal | null | undefined;
+    const p = createArkProvider({
+      apiKey: "fixture",
+      management: MGMT,
+      net: {
+        async fetch(url, init) {
+          requests.push(url);
+          if (url.endsWith("/models")) return Response.json(MODELS_BODY);
+          controlSignal = init?.signal;
+          controller.abort();
+          throw new TypeError("closed");
+        },
+      },
+    });
+    const call = { orgId: "org", signal: controller.signal };
+    await expect(p.listModels(call)).rejects.toMatchObject({ kind: "aborted" });
+    expect(requests).toHaveLength(2);
+    expect(controlSignal?.aborted).toBe(true);
+  });
+
   const provider = (management: typeof MGMT | null = MGMT) =>
     createArkProvider({
       net: {
@@ -484,4 +513,133 @@ describe("ark listModels with management keys (inference endpoints)", () => {
     expect((await provider().listModels()).length).toBe(models.length);
     expect(warnings).toHaveLength(1);
   });
+});
+
+it.each(["timeout", "aborted", "server"] as const)(
+  "classifies catalog body failure as %s",
+  async (kind) => {
+    const caller = new AbortController();
+    const local = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(local.signal);
+    try {
+      const netFetch = async () => {
+        return new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              pull() {
+                if (kind !== "server") local.abort(new DOMException("expired", "TimeoutError"));
+                if (kind === "aborted") caller.abort();
+                throw new SyntaxError("interrupted");
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        );
+      };
+      const p = createArkProvider({ apiKey: "fixture", net: { fetch: netFetch } });
+      const call = { orgId: "org", signal: caller.signal };
+      await expect(p.listModels(call)).rejects.toMatchObject({ kind });
+    } finally {
+      timeout.mockRestore();
+    }
+  },
+);
+
+it.each(["broken", "missing", "timeout", "aborted"] as const)(
+  "discards earlier endpoints on a %s second page",
+  async (kind) => {
+    const caller = new AbortController();
+    const local = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(local.signal);
+    const warn = vi.fn();
+    let pages = 0;
+    try {
+      const p = createArkProvider({
+        apiKey: "fixture",
+        management: { accessKeyId: "fixture", secretAccessKey: "fixture" },
+        log: { warn },
+        net: {
+          async fetch(url) {
+            if (url.endsWith("/models")) return Response.json(MODELS_BODY);
+            if (++pages === 1)
+              return Response.json({
+                Result: {
+                  TotalCount: 101,
+                  Items: Array.from({ length: 100 }, (_, i) =>
+                    endpointItem(`ep-${i}`, "ok", {
+                      name: "deepseek-v4-flash-ga",
+                      version: "260731",
+                    }),
+                  ),
+                },
+              });
+            if (kind === "missing") return Response.json({});
+            return new Response(
+              new ReadableStream<Uint8Array>(
+                {
+                  pull() {
+                    if (kind === "timeout")
+                      local.abort(new DOMException("expired", "TimeoutError"));
+                    if (kind === "aborted") caller.abort();
+                    throw new SyntaxError("interrupted");
+                  },
+                },
+                { highWaterMark: 0 },
+              ),
+            );
+          },
+        },
+      });
+      const call = { orgId: "org", signal: caller.signal };
+      if (kind === "aborted") {
+        await expect(p.listModels(call)).rejects.toMatchObject({ kind: "aborted" });
+        expect(warn).not.toHaveBeenCalled();
+      } else {
+        const models = await p.listModels(call);
+        expect(models.map((m) => m.id)).toContain(SEED);
+        expect(models.some((m) => m.id.startsWith("ep-"))).toBe(false);
+        expect(warn).toHaveBeenCalledTimes(1);
+        if (kind === "timeout") expect(warn.mock.calls[0]?.[1]).toMatchObject({ kind: "timeout" });
+      }
+      expect(pages).toBe(2);
+    } finally {
+      timeout.mockRestore();
+    }
+  },
+);
+
+it("explains the isolated endpoint discovery fallback in the Ark setup check", async () => {
+  const checks = new Map<string, SetupCheckDefinition>();
+  await extension.setup({
+    config: {},
+    provide: () => {},
+    setup: { check: (id: string, def: SetupCheckDefinition) => checks.set(id, def) },
+  } as never);
+  expect(extension.permissions?.setupChecks).toContain("ark-endpoints");
+  const check = checks.get("ark-endpoints");
+  if (!check) throw new Error("missing endpoint check");
+  expect(check.place).toBe("extension-deployment");
+  for (const management of [
+    undefined,
+    { accessKeyId: "fixture-id", secretAccessKey: "fixture-key" },
+  ]) {
+    const config = management ? { management } : {};
+    const result = await check.run({
+      orgId: null,
+      locale: "en",
+      mode: null,
+      config,
+      target: { kind: "extension-deployment", plugin: "ark", config },
+      signal: new AbortController().signal,
+    });
+    expect(validateSetupCheckResult(result)).not.toHaveProperty("problem");
+    expect(JSON.stringify(result)).not.toContain("fixture");
+    if (!management) expect(result.status).toBe("ok");
+    else {
+      expect(result.reason?.en).toMatch(
+        /isolated mode.*endpoint discovery.*unavailable.*\/models/i,
+      );
+      expect(result.reason?.zh).toContain("/models");
+    }
+  }
 });

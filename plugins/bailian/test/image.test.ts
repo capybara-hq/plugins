@@ -273,20 +273,19 @@ describe("generateImage: async text2image task", () => {
     expect(info && validateImageGenerateResult(req, info, res)).toBeNull();
   });
 
-  it("a 429 on a poll lengthens the wait and polling continues", async () => {
-    let polls = 0;
+  it("returns poll throttling to the kernel without retrying or resubmitting", async () => {
+    let requests = 0;
     const provider = await providerWith((r) => {
+      requests++;
       if (r.path === TEXT2IMAGE_PATH) return taskSubmitted("t-429");
-      polls++;
-      if (polls <= 2) {
-        return errorJson(429, "Throttling.RateQuota", "Requests rate limit exceeded");
-      }
-      return taskStatus("t-429", "SUCCEEDED", { results: [{ url: `${images.url}/img/t.png` }] });
+      if (requests > 2) return taskStatus("t-429", "FAILED");
+      return errorJson(429, "Throttling.RateQuota", "Requests rate limit exceeded", {
+        "retry-after": "3",
+      });
     });
-    const { res, error } = await generate(provider, wanxReq());
-    expect(error).toBeUndefined();
-    expect(res?.images).toHaveLength(1);
-    expect(polls).toBe(3);
+    const { error } = await generate(provider, wanxReq());
+    expect(error).toMatchObject({ kind: "rate_limited", retryAfterMs: 3000 });
+    expect(requests).toBe(2);
   });
 
   it("a 429 on the submit is rate_limited", async () => {

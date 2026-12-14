@@ -46,6 +46,7 @@ export async function listEndpoints(
   management: Management,
   http: typeof fetch,
   now: () => Date = () => new Date(),
+  signal?: AbortSignal,
 ): Promise<ArkEndpoint[]> {
   const url = new URL(controlPlaneUrl);
   const out: ArkEndpoint[] = [];
@@ -67,24 +68,32 @@ export async function listEndpoints(
     });
     const target = new URL("/", url);
     for (const [k, v] of Object.entries(query)) target.searchParams.set(k, v);
+    const timeout = AbortSignal.timeout(TIMEOUT_MS);
     let res: Response;
     try {
       res = await http(target, {
         method: "POST",
         headers: { ...signed.headers, accept: "application/json" },
         body,
-        signal: AbortSignal.timeout(TIMEOUT_MS),
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
     } catch (cause) {
-      throw fetchError(cause, "listing endpoints");
+      throw fetchError(cause, "listing endpoints", signal);
     }
     let raw: RawPage = {};
     try {
       raw = (await res.json()) as RawPage;
-    } catch {
-      // not JSON: judged by the status below
+    } catch (cause) {
+      if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
+      if (res.ok) {
+        if (timeout.aborted)
+          throw new ModelError("timeout", "Ark: endpoint listing timed out", { cause });
+        throw new ModelError("server", "Ark: cannot read the endpoint list", { cause });
+      }
+      // A non-JSON error response still carries the HTTP status.
     }
-    const err = raw.ResponseMetadata?.Error;
+    if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
+    const err = raw?.ResponseMetadata?.Error;
     if (!res.ok || err != null) {
       const code = str(err?.Code);
       const kind = res.ok ? "server" : kindFromStatus(res.status, code);
@@ -95,7 +104,10 @@ export async function listEndpoints(
         ms !== undefined ? { retryAfterMs: ms } : {},
       );
     }
-    const items = Array.isArray(raw.Result?.Items) ? (raw.Result?.Items as unknown[]) : [];
+    if (timeout.aborted) throw new ModelError("timeout", "Ark: endpoint listing timed out");
+    const items = raw?.Result?.Items;
+    if (!Array.isArray(items))
+      throw new ModelError("server", "Ark: endpoint list has no items array");
     for (const it of items) {
       if (typeof it !== "object" || it === null) continue;
       const e = it as RawEndpoint;
