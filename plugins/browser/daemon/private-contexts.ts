@@ -8,6 +8,7 @@ import type { Clock } from "./state.js";
 
 interface Context {
   binding: ServiceNetworkBinding;
+  deletionRoot?: string | undefined;
   close(): Promise<void>;
 }
 
@@ -20,14 +21,11 @@ function invalid(): never {
 // The daemon has no restore path. Only a fresh first-frame control can install a binding.
 export class PrivateContexts<T extends Context> {
   private active = new Map<string, T>();
-  private queue = Promise.resolve();
-  private changing = false;
-  private failed = false;
+  private retiring = new Set<Promise<void>>();
+  private blocked = new Set<string>();
+  private watermark?: { epoch: string; revision: number; digest: string };
   private timer: unknown;
   private lease?: {
-    epoch: string;
-    revision: number;
-    digest: string;
     expiresAt: number;
     deadline: number;
   };
@@ -38,12 +36,6 @@ export class PrivateContexts<T extends Context> {
     private make: (binding: ServiceNetworkBinding) => T,
     private disconnect: (conversationId: string) => void,
   ) {}
-
-  private enqueue(fn: () => Promise<void>) {
-    const job = this.queue.then(fn);
-    this.queue = job.catch(() => undefined);
-    return job;
-  }
 
   private remaining() {
     const lease = this.lease;
@@ -60,15 +52,14 @@ export class PrivateContexts<T extends Context> {
       return;
     }
     this.lost = true;
-    const lease = this.lease;
-    void this.enqueue(async () => {
-      if (this.lease === lease) await this.replace([]);
-    }).catch(() => undefined);
+    for (const scope of this.active.values()) this.detach(scope);
+    this.active.clear();
+    this.blocked.clear();
   };
 
   get(id: string) {
-    if (this.failed || this.changing) invalid();
-    if (this.active.has(id) && (this.lost || !(this.remaining() > 0))) {
+    if (this.blocked.has(id)) invalid();
+    if (this.active.has(id) && !(this.remaining() > 0)) {
       this.expire();
       invalid();
     }
@@ -79,81 +70,95 @@ export class PrivateContexts<T extends Context> {
     return this.active.values();
   }
 
-  apply(input: ServiceNetworkEnvelope) {
+  // The supervisor closes the affected proxies and tunnels before sending the
+  // control. Remove access and disconnect viewers synchronously. Chromium may
+  // still be launching, so drain its shutdown separately from the receipt.
+  private detach(scope: T) {
+    const id = scope.binding.conversationId;
+    this.active.delete(id);
+    this.disconnect(id);
+    const final = scope.close().catch(() => undefined);
+    this.retiring.add(final);
+    void final.then(() => this.retiring.delete(final));
+  }
+
+  // Publication has no await point. Only changed conversations lose their
+  // sessions. Unrelated requests continue using their original target.
+  async apply(input: ServiceNetworkEnvelope) {
     const { epoch, revision, expiresAt, scopes } = input;
     const budget = expiresAt - this.clock.now();
+    if (
+      input.service !== "browser.browser" ||
+      !(budget > 0 && budget <= SERVICE_NETWORK_MAX_LEASE_MS)
+    )
+      invalid();
     const deadline = performance.now() + budget;
-    return this.enqueue(async () => {
-      if (
-        this.failed ||
-        input.service !== "browser.browser" ||
-        !(budget > 0 && budget <= SERVICE_NETWORK_MAX_LEASE_MS) ||
-        deadline <= performance.now() ||
-        expiresAt <= this.clock.now()
-      )
-        invalid();
-      const previous = this.lease;
-      const hash = digest(input);
-      const same = previous?.epoch === epoch;
-      const live = same && !this.lost && this.remaining() > 0;
-      if (same && revision <= previous.revision) {
-        if (!live || revision !== previous.revision || previous.digest !== hash) invalid();
-        return;
+    const previous = this.watermark;
+    const live = previous?.epoch === epoch && !this.lost && this.remaining() > 0;
+    const hash = digest(input);
+    if (previous?.epoch === epoch && revision <= previous.revision) {
+      if (!live || revision !== previous.revision || previous.digest !== hash) invalid();
+      return;
+    }
+    this.watermark = { epoch, revision, digest: "" };
+    const keep = new Set<string>();
+    for (const binding of scopes) {
+      const old = this.active.get(binding.conversationId);
+      if (live && old && digest(old.binding) === digest(binding)) keep.add(binding.conversationId);
+    }
+    for (const [id, scope] of this.active) if (!keep.has(id)) this.detach(scope);
+    const additions = scopes.filter((b) => !keep.has(b.conversationId));
+    this.blocked = new Set(additions.map((b) => b.conversationId));
+    try {
+      for (const binding of additions) {
+        this.disconnect(binding.conversationId);
+        this.active.set(binding.conversationId, this.make(binding));
       }
-      if (this.timer !== undefined) this.clock.cancel(this.timer);
-      await this.replace(scopes, live);
-      this.lease = { epoch, revision, digest: hash, expiresAt, deadline };
-      this.lost = false;
-      this.expire();
-      if (this.lost) invalid();
-    });
+    } catch {
+      for (const id of this.blocked) {
+        const scope = this.active.get(id);
+        if (scope) this.detach(scope);
+      }
+      // The prior timer still protects unaffected sessions. Never renew a
+      // partial replacement or acknowledge a retry of the failed revision.
+      invalid();
+    }
+    this.blocked.clear();
+    if (this.timer !== undefined) this.clock.cancel(this.timer);
+    this.lease = { expiresAt, deadline };
+    this.watermark.digest = hash;
+    this.lost = false;
+    this.expire();
+    if (this.lost) invalid();
   }
 
   async forget(matches: (scope: T) => boolean) {
-    await this.enqueue(async () => {
-      const keep = [...this.active.values()].filter((scope) => !matches(scope));
-      if (keep.length === this.active.size) return;
-      if (this.lease) this.lease.digest = "";
-      await this.replace(
-        keep.map((s) => s.binding),
-        true,
-      );
-    });
-  }
-
-  private async replace(bindings: ServiceNetworkBinding[], reuse = false) {
-    this.changing = true;
-    try {
-      const keep = new Map<string, T>();
-      for (const binding of bindings) {
-        const old = this.active.get(binding.conversationId);
-        if (reuse && old && digest(old.binding) === digest(binding))
-          keep.set(binding.conversationId, old);
-        else if (!old) this.disconnect(binding.conversationId);
-      }
-      const retiring: Promise<void>[] = [];
-      for (const [id, scope] of this.active) {
-        if (keep.has(id)) continue;
-        this.disconnect(id);
-        retiring.push(scope.close());
-      }
-      await Promise.all(retiring);
-      for (const binding of bindings)
-        if (!keep.has(binding.conversationId)) keep.set(binding.conversationId, this.make(binding));
-      this.active = keep;
-    } catch {
-      this.failed = true;
-      invalid();
-    } finally {
-      this.changing = false;
+    for (const scope of this.active.values()) {
+      if (!matches(scope)) continue;
+      if (this.watermark) this.watermark.digest = "";
+      this.detach(scope);
     }
   }
 
-  close() {
-    return this.enqueue(async () => {
-      if (this.timer !== undefined) this.clock.cancel(this.timer);
-      this.lost = true;
-      await this.replace([]);
-    });
+  idle(binding: ServiceNetworkBinding) {
+    const id = binding.conversationId;
+    const old = this.active.get(id);
+    if (!old || old.binding !== binding) return;
+    this.detach(old);
+    try {
+      const fresh = this.make(binding);
+      fresh.deletionRoot = old.deletionRoot;
+      this.active.set(id, fresh);
+    } catch {
+      this.blocked.add(id);
+      if (this.watermark) this.watermark.digest = "";
+    }
+  }
+
+  async close() {
+    if (this.timer !== undefined) this.clock.cancel(this.timer);
+    this.lost = true;
+    for (const scope of this.active.values()) this.detach(scope);
+    await Promise.all(this.retiring);
   }
 }

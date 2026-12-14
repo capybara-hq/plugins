@@ -63,6 +63,7 @@ function fake(
   starts: string[] = ["2026-11-24T00:00:00Z"],
 ) {
   let ensures = 0;
+  const contexts: unknown[] = [];
   const log: string[] = [];
   /** The operations sent (without the conversation fields, see `sent`). */
   const requests: ToolOp[] = [];
@@ -88,7 +89,8 @@ function fake(
         const startedAt = starts[Math.min(ensures++, starts.length - 1)] ?? null;
         return { name: spec.name, state: "running", startedAt, stateDir: "/s" };
       },
-      async request(_call, req) {
+      async request(original, req) {
+        contexts.push(original);
         const body = JSON.parse(new TextDecoder().decode(req.body)) as ToolRequest;
         log.push(`request:${req.service}:${body.op}`);
         sent.push(body);
@@ -140,6 +142,7 @@ function fake(
   return {
     deps,
     log,
+    contexts,
     requests,
     sent,
     reported,
@@ -1015,11 +1018,12 @@ describe("browser_handoff", () => {
       { op: "handoff_notice", callId: "call-1", message: "Please sign in." },
     ]);
 
-    const r = await f.run(
-      "browser_handoff",
-      { message: "Please sign in." },
-      call({ resume: { state: first.state, answer: { done: true }, outcome: "answered" } }),
-    );
+    const resumed = call({
+      resume: { state: first.state, answer: { done: true }, outcome: "answered" },
+    });
+    const r = await f.run("browser_handoff", { message: "Please sign in." }, resumed);
+    expect(f.contexts[1]).toBe(resumed);
+    expect(f.contexts[2]).toBe(resumed);
     expect(f.requests.slice(1).map((q) => q.op)).toEqual(["handoff_clear", "snapshot"]);
     // Done hands the browser back (a takeover the person still holds ends before the snapshot)
     expect(f.requests[1]).toEqual({ op: "handoff_clear", callId: "call-1", handback: true });

@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import type { ServiceNetworkBinding, ServiceNetworkRoute } from "@capybara-hq/plugin-sdk";
 import { encodeConversationDeleted } from "@capybara-hq/plugin-sdk";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import { launchChromium } from "../../daemon/chromium.js";
 import { PrivateContexts } from "../../daemon/private-contexts.js";
 import {
   conv,
@@ -10,6 +11,7 @@ import {
   openViewer,
   rawRequest,
   removeDir,
+  ShiftClock,
   startTestDaemon,
   TEST_ENV,
 } from "./helpers.js";
@@ -20,6 +22,10 @@ async function proxy(name: string, allowed?: string) {
   const password = randomUUID();
   const auth = `Basic ${Buffer.from(`${name}:${password}`).toString("base64")}`;
   const seen: string[] = [];
+  let arrived!: (resume: () => void) => void;
+  const held = new Promise<() => void>((r) => {
+    arrived = r;
+  });
   const server = createServer((req, res) => {
     if (allowed && req.headers["proxy-authorization"] !== auth) {
       res.writeHead(407, { "Proxy-Authenticate": 'Basic realm="device"' }).end();
@@ -27,12 +33,24 @@ async function proxy(name: string, allowed?: string) {
     }
     const host = req.headers.host;
     seen.push(host ?? "");
-    if (host !== "public.test" && host !== allowed) {
+    if (host !== "public.test" && host !== "localhost:8808" && host !== allowed) {
       res.writeHead(403).end("<title>denied</title>");
       return;
     }
+    if (req.url?.endsWith("/held")) {
+      arrived(() => res.end("<title>finished</title>"));
+      return;
+    }
+    if (req.url?.endsWith("/download")) {
+      res
+        .writeHead(200, { "Content-Disposition": 'attachment; filename="private.txt"' })
+        .end("private");
+      return;
+    }
     res.writeHead(200, { "Content-Type": "text/html", "Cache-Control": "no-store" });
-    res.end(`<title>${name}:${req.headers.cookie ?? "guest"}</title>
+    res.end(`<title>${name === "scope-secret" ? "private" : name}:${req.headers.cookie ?? "guest"}</title>
+  <button style="position:absolute;left:0;top:120px;width:150px;height:40px" onclick="window.open('/popup')">popup</button>
+  <a href="/download" style="position:absolute;left:0;top:180px;width:150px;height:40px">download</a>
   <input style="position:absolute;left:0;top:0;width:150px;height:40px">
   <button style="position:absolute;left:0;top:60px;width:150px;height:40px" onclick="document.cookie='login='+document.querySelector('input').value;document.title='signed in'">login</button>`);
   });
@@ -42,6 +60,7 @@ async function proxy(name: string, allowed?: string) {
   if (!addr || typeof addr === "string") throw new Error("no proxy");
   return {
     seen,
+    held,
     close: () => {
       server.closeAllConnections();
       server.close();
@@ -218,7 +237,8 @@ it("fences expiry, delayed teardown, enrollment changes and replay without reope
   });
   await new Promise((resolve) => setImmediate(resolve));
   expect(closed).toBe(1);
-  expect(() => contexts.get("a")).toThrow();
+  expect(contexts.get("shared")).toBeUndefined();
+  expect(contexts.get("a")).not.toBe(original);
   finish();
   await changed;
   expect(contexts.get("a")).not.toBe(original);
@@ -235,3 +255,222 @@ it("fences expiry, delayed teardown, enrollment changes and replay without reope
   await contexts.close();
   expect(closed).toBe(4);
 });
+
+it("isolates a failed replacement, keeps the prior expiry and recovers on a higher revision", async () => {
+  const clock = new ShiftClock();
+  let reject = true;
+  const made = vi.fn();
+  const manager = new PrivateContexts(
+    clock,
+    (binding) => {
+      if (reject && binding.conversationId === "b") throw new Error("failed");
+      return {
+        binding,
+        async close() {
+          made(binding.conversationId);
+        },
+      };
+    },
+    () => {},
+  );
+  const proxy = { server: "http://127.0.0.1:1234", username: "a", password: randomUUID() };
+  const first = { ...control(1, [{ ...a, proxy }]), kind: "network" as const };
+  await manager.apply(first);
+  const old = manager.get("a");
+  const second = {
+    ...first,
+    revision: 2,
+    scopes: [...first.scopes, { ...b, proxy: { ...proxy, username: "b" } }],
+  };
+  await expect(manager.apply(second)).rejects.toThrow();
+  expect(manager.get("a")).toBe(old);
+  expect(manager.get("shared")).toBeUndefined();
+  expect(() => manager.get("b")).toThrow();
+  clock.advance(56000);
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(made).toHaveBeenCalledWith("a");
+  reject = false;
+  await manager.apply({ ...second, revision: 3, expiresAt: clock.now() + 55000 });
+  expect(manager.get("b")?.binding.scopeId).toBe(b.scopeId);
+  await manager.close();
+});
+
+it("returns the shared result during slow private teardown and fences revoked in-flight work", async () => {
+  const priv = await proxy("private", "10.77.0.2:8080"),
+    shared = await proxy("shared");
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let detached!: () => void;
+  const closing = new Promise<void>((resolve) => {
+    detached = resolve;
+  });
+  const d = await startTestDaemon({
+    env: { ...TEST_ENV, HTTPS_PROXY: shared.config.server },
+    launch: async (plan) => {
+      const ctx = await launchChromium(plan);
+      if (plan.profileDir === "") {
+        const close = ctx.close.bind(ctx);
+        vi.spyOn(ctx, "close").mockImplementation(async () => {
+          detached();
+          await wait;
+          await close();
+        });
+      }
+      return ctx;
+    },
+  });
+  try {
+    await exchange(d.socketPath, control(1, [{ ...a, proxy: priv.config }]));
+    const slow = (id: string) => ({ op: "navigate", url: "http://public.test/held", ...conv(id) });
+    const sharedResult = rawRequest(d.socketPath, slow("shared"));
+    const privateResult = rawRequest(d.socketPath, slow("a"), { kind: "request", route: a });
+    const [resumeShared, resumePrivate] = await Promise.all([shared.held, priv.held]);
+    const receipt = exchange(d.socketPath, control(2, []));
+    await closing;
+    await expect(receipt).resolves.toEqual({ service, epoch, revision: 2 });
+    resumeShared();
+    resumePrivate();
+    await expect(sharedResult).resolves.toMatchObject({ ok: true, page: { title: "finished" } });
+    await expect(privateResult).resolves.toMatchObject({ ok: false });
+  } finally {
+    release();
+    await d.stop();
+    removeDir(d.stateDir);
+    priv.close();
+    shared.close();
+  }
+}, 60000);
+
+it("restricts loopback per tab, keeps popups private, cancels downloads and expires the open viewer", async () => {
+  const priv = await proxy("scope-secret", "10.77.0.2:8080"),
+    shared = await proxy("shared");
+  const clock = new ShiftClock();
+  const d = await startTestDaemon({
+    clock,
+    env: { ...TEST_ENV, HTTPS_PROXY: shared.config.server },
+  });
+  const replies: unknown[] = [];
+  const request = async (op: object) => {
+    const reply = await rawRequest(
+      d.socketPath,
+      { ...conv("a"), ...op },
+      { kind: "request", route: a },
+    );
+    replies.push(reply);
+    return reply;
+  };
+  try {
+    await exchange(d.socketPath, control(1, [{ ...a, proxy: priv.config }]));
+    const local = { op: "navigate", url: "http://localhost:8808/" };
+    await expect(request({ ...local, loopbackPorts: [] })).resolves.toMatchObject({ ok: false });
+    await expect(request({ ...local, loopbackPorts: [8808] })).resolves.toMatchObject({ ok: true });
+    await expect(request({ op: "loopback_ports", loopbackPorts: [] })).resolves.toMatchObject({
+      ok: true,
+    });
+    await expect(request(local)).resolves.toMatchObject({ ok: false });
+    await expect(
+      rawRequest(d.socketPath, { ...conv("a"), op: "loopback_ports", loopbackPorts: [8808] }),
+    ).resolves.toMatchObject({ ok: false });
+    const open = await request({ op: "navigate", url: "http://public.test/" });
+    if (!open.ok || !open.page) throw new Error("missing page");
+    await request({ op: "click_at", x: 25, y: 140 });
+    await vi.waitFor(
+      async () =>
+        expect(await request({ op: "snapshot" })).toMatchObject({
+          page: { url: "http://public.test/popup" },
+          tabs: { open: 2 },
+        }),
+      { timeout: 5000 },
+    );
+    const sharedTabs = await rawRequest(d.socketPath, {
+      ...conv("child", "a"),
+      op: "tabs",
+      action: "list",
+    });
+    expect(JSON.stringify(sharedTabs)).not.toContain("popup");
+    await request({ op: "click_at", x: 25, y: 190 });
+    await vi.waitFor(
+      async () => {
+        await request({ op: "snapshot" });
+        expect(JSON.stringify(replies)).toContain("was cancelled");
+      },
+      { timeout: 5000 },
+    );
+    const viewer = await openViewer(d.socketPath, { maxWidth: 640, maxHeight: 900 }, conv("a"));
+    await viewer.next((m) => m.t === "state" && m.tabs.length === 2);
+    const visible = JSON.stringify([replies, viewer.messages.filter((m) => m.t !== "frame")]);
+    for (const secret of [
+      priv.config.username,
+      priv.config.password,
+      priv.config.server,
+      a.scopeId,
+    ])
+      expect(visible.includes(secret)).toBe(false);
+    clock.advance(56000);
+    await viewer.closed;
+    await expect(request({ op: "snapshot" })).resolves.toMatchObject({ ok: false });
+  } finally {
+    await d.stop();
+    removeDir(d.stateDir);
+    priv.close();
+    shared.close();
+  }
+}, 60000);
+
+it("keeps shared child tabs together and discards the idle private login after 30 minutes", async () => {
+  const priv = await proxy("private", "10.77.0.2:8080"),
+    shared = await proxy("shared");
+  const clock = new ShiftClock();
+  const d = await startTestDaemon({
+    clock,
+    env: { ...TEST_ENV, HTTPS_PROXY: shared.config.server },
+  });
+  const request = (op: object) =>
+    rawRequest(
+      d.socketPath,
+      { ...conv("a", "private-parent"), ...op },
+      { kind: "request", route: a },
+    );
+  const refresh = (revision: number) =>
+    exchange(d.socketPath, {
+      ...control(revision, [{ ...a, proxy: priv.config }]),
+      expiresAt: clock.now() + 55000,
+    });
+  const login = { op: "navigate", url: "http://public.test/" };
+  try {
+    const child = await rawRequest(d.socketPath, { ...conv("child", "shared-parent"), ...login });
+    if (!child.ok || !child.page) throw new Error("missing child tab");
+    const childId = child.page.tabId;
+    const viewer = await openViewer(
+      d.socketPath,
+      { maxWidth: 640, maxHeight: 900 },
+      conv("shared-parent"),
+    );
+    await viewer.next((m) => m.t === "state" && m.tabs.some((t) => t.id === childId));
+    await viewer.close();
+    await refresh(1);
+    const page = await request(login);
+    if (!page.ok || !page.page) throw new Error("missing private page");
+    const id = page.page.tabId;
+    await request({ op: "type_at", x: 25, y: 20, text: "alice" });
+    await request({ op: "click_at", x: 25, y: 80 });
+    await expect(request(login)).resolves.toMatchObject({
+      page: { tabId: id, title: "private:login=alice" },
+    });
+    // Renew the authority without any tool or viewer activity.
+    for (let i = 2; i <= 46; i++) {
+      clock.advance(40_000);
+      await refresh(i);
+    }
+    const after = await request(login);
+    expect(after).toMatchObject({ page: { title: "private:guest" } });
+    if (after.ok) expect(after.page?.tabId).not.toBe(id);
+  } finally {
+    await d.stop();
+    removeDir(d.stateDir);
+    priv.close();
+    shared.close();
+  }
+}, 90000);

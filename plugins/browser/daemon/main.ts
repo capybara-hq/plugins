@@ -642,12 +642,16 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     let ctx: BrowserContext | undefined;
     let starting: Promise<BrowserSession> | undefined;
     let closed = false;
+    let ports = new Set<number>();
     const state = new DaemonState({
       clock,
-      onIdle: () => {},
-      onConversationIdle: (id) => {
-        void session?.closeConversation(id);
+      idleMs: 30 * 60_000,
+      conversationIdleMs: 30 * 60_000,
+      // A fresh temporary profile after idle has no cookies or login state.
+      onIdle: () => {
+        if (starting && !closed) scopes.idle(binding);
       },
+      onConversationIdle: () => {},
     });
     const { proxy, conversationId } = binding;
     // An empty Playwright profile creates a fresh temporary directory. No shared
@@ -684,6 +688,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       url.password = proxy.password;
       const s = new BrowserSession(ctx, {
         tabPrefix: `p${randomUUID()}-`,
+        loopbackPorts: (root) => (root === conversationId ? ports : undefined),
         proxy: url.href,
         clock,
         usage: state,
@@ -696,6 +701,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       });
       session = s;
       await s.ready;
+      if (closed) throw new Error("Private browser retired");
       state.onChange(() => {
         if (state.control === "agent") void s.setProfile().catch(() => undefined);
       });
@@ -703,13 +709,27 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     };
     const browser = (): Promise<BrowserSession> => {
       if (closed) return Promise.reject(new Error("Private browser retired"));
-      starting ??= start();
+      if (!starting) {
+        shared.state.requestStarted();
+        starting = start();
+        void starting.catch(() => {
+          if (!closed)
+            void scopes.forget((scope) => scope.binding === binding).catch(() => undefined);
+        });
+      }
       return starting;
     };
     return {
       binding,
       // The root is only for cleanup. It cannot select a context or a tab.
       deletionRoot: undefined as string | undefined,
+      // This tab gate can only restrict the device proxy's independently
+      // authenticated, expiring port grants.
+      updatePorts(next: number[]) {
+        const changed = ports.size !== next.length || next.some((p) => !ports.has(p));
+        ports = new Set(next);
+        if (changed) session?.loopbackPortsChanged(conversationId);
+      },
       state,
       browser,
       get live() {
@@ -718,10 +738,11 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       browserFor: () => browser().catch(() => fail("Private browser unavailable.")),
       async close() {
         closed = true;
-        await starting?.catch(() => undefined);
         state.dispose();
-        await ctx?.close();
-        await session?.close();
+        if (starting) shared.state.requestEnded();
+        if (!ctx) await starting?.catch(() => undefined);
+        if (session) await session.close();
+        else await ctx?.close();
       },
     };
   }
@@ -842,7 +863,6 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       (route && route.conversationId !== body.conversationId)
     )
       return fail("Invalid browser conversation route.");
-    if (scope && body.op !== "loopback_ports") scope.deletionRoot ??= body.rootConversationId;
     const target = scope ?? shared;
     const { state } = target;
     const req = scope ? { ...body, rootConversationId: body.conversationId } : body;
@@ -854,19 +874,23 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     const conv = req.conversationId;
     const deletedIn = () =>
       deletedTree(conv) ??
-      deletedTree(body.rootConversationId) ??
+      deletedTree(req.rootConversationId) ??
       deletedTree(scope?.deletionRoot ?? root);
     // a deleted tree's set is never saved again (a refresh read before the deletion)
     if (deletedIn() !== undefined) return fail(CONVERSATION_DELETED_MESSAGE);
-    if (!scope && (req.loopbackPorts !== undefined || refresh)) {
+    if (req.loopbackPorts !== undefined || refresh) {
       try {
-        setLoopback(root, parseLoopbackPorts(req.loopbackPorts));
+        const ports = parseLoopbackPorts(req.loopbackPorts);
+        if (scope) scope.updatePorts(ports);
+        else setLoopback(root, ports);
       } catch (e) {
+        scope?.updatePorts([]);
         return fail(e instanceof Error ? e.message : String(e));
       }
     }
     if (refresh) return { ok: true, blockedHosts: [] };
     // in use from arrival to reply (queued requests and wait included): adopt is refused meanwhile
+    if (scope) state.requestStarted();
     state.requestArrived(conv, req.rootConversationId);
     let reply: ToolReply;
     try {
@@ -881,12 +905,13 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       );
     } finally {
       state.requestFinished(conv);
+      if (scope) state.requestEnded();
       // deleted while the request ran: a tab it opened after the notice closes now
       const tree = deletedIn();
       if (tree !== undefined) void forgetDeleted(tree).catch(() => undefined);
     }
     // the conversation's own tab count after the request (the result's last line)
-    if (scopes.get(conv) !== scope) return fail("Browser scope changed.");
+    if (scope && scopes.get(conv) !== scope) return fail("Browser scope changed.");
     return {
       ...reply,
       tabs: { open: target.live?.countOf(conv) ?? 0, max: MAX_TABS_PER_CONVERSATION },
