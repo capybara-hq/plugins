@@ -58,7 +58,7 @@ describe("device-e2b manifest", () => {
       net: { privateEndpoints: [expect.objectContaining({ alias: "e2b" })] },
     });
     expect(plugin.migrations).toBe("../migrations");
-    expect(plugin.sdk).toBe("^0.1.0-rc.116");
+    expect(plugin.sdk).toBe("^0.1.0-rc.130");
   });
 
   it("declares its capabilities (also without domainAllowlist) and ships the device-connection guide", () => {

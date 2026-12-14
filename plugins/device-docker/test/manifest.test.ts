@@ -59,7 +59,7 @@ describe("device-docker manifest", () => {
       zh: expect.any(String),
       en: expect.any(String),
     });
-    expect(plugin.sdk).toBe("^0.1.0-rc.116");
+    expect(plugin.sdk).toBe("^0.1.0-rc.130");
   });
 
   it("declares what it enforces and ships the device-connection and admin guides in both languages", () => {
