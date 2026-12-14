@@ -14,7 +14,8 @@ contract in `sessions.ts`, `trees.ts`, `base.ts` and `process.ts` is inherited u
 
 **Spec:** core `docs/superpowers/specs/2026-12-14-local-agents-acp-driver-design.md`
 ([on GitHub after merge](https://github.com/capybara-hq/core/blob/main/docs/superpowers/specs/2026-12-14-local-agents-acp-driver-design.md)),
-Parts 2 and 3. The core plan of the same date owns the SDK table (T1).
+Parts 2 and 3, under review in capybara-hq/core#2011. The core plan of the same date owns the SDK
+table (T1).
 
 ## Prerequisites
 
