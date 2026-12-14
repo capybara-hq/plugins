@@ -311,6 +311,17 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     blocked: Blocked | null,
   ): TargetDeviceOptions => {
     const d = state?.detect?.find((x) => x.kind === added.kind);
+    const defaults = { ...added.defaults };
+    const modes = (d?.modes ?? []).slice(0, 50);
+    if (!defaults.mode) {
+      const { mode } = localAgentModePolicy(added.kind, "person");
+      defaults.mode = mode;
+      // A cold or incomplete detection cache must still offer the selected mode.
+      if (!modes.some((m) => m.id === mode)) {
+        if (modes.length === 50) modes.pop();
+        modes.push({ id: mode, label: mode });
+      }
+    }
     // a machine whose owner refused host services keeps the agent from running
     const ready =
       !device.online || restarting(device)
@@ -323,11 +334,11 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       ready,
       models: (d?.models ?? []).slice(0, 200).map(option),
       efforts: (d?.efforts ?? []).slice(0, 50),
-      modes: (d?.modes ?? []).slice(0, 50).map((m) => ({
+      modes: modes.map((m) => ({
         ...option(m),
         launch: { agent: added.kind, mode: localAgentModePolicy(added.kind, "person", m.id).mode },
       })),
-      defaults: added.defaults,
+      defaults,
     };
   };
 
