@@ -11,17 +11,19 @@ describe("uri", () => {
     forcePathStyle: true,
   };
 
-  it("names the object it holds, unsigned and stable", () => {
+  it("names the object it holds, unsigned and stable", async () => {
     const store = createS3ObjectStore(config, { fetch });
-    expect(store.uri?.("kernel/org-1/attachments/abc")).toBe(
+    await expect(store.uri?.("kernel/org-1/attachments/abc")).resolves.toBe(
       "s3://capybara/kernel/org-1/attachments/abc",
     );
     // no credentials, no signature, no public endpoint: a plain object identifier
-    expect(store.uri?.("kernel/org-1/attachments/abc")).not.toContain("?");
+    await expect(store.uri?.("kernel/org-1/attachments/abc")).resolves.not.toContain("?");
   });
 
-  it("follows the configured bucket", () => {
+  it("follows the configured bucket", async () => {
     const store = createS3ObjectStore({ ...config, bucket: "other" }, { fetch });
-    expect(store.uri?.("deployment/logo.svg")).toBe("s3://other/deployment/logo.svg");
+    await expect(store.uri?.("deployment/logo.svg")).resolves.toBe(
+      "s3://other/deployment/logo.svg",
+    );
   });
 });
