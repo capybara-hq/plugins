@@ -1900,7 +1900,10 @@ export function createDockerSandbox(
     signal: AbortSignal,
   ): Promise<{ killed: string[]; stopped: string[] }> => {
     signal.throwIfAborted();
-    for (const t of tags) if (!SANDBOX_TAG_RE.test(t)) throw new Error("invalid sandbox tag");
+    // A UUIDv7 tombstone cannot prove that a protocol-8 operation stopped.
+    for (const tag of tags) {
+      if (deviceExecTagTime(tag) === null) throw new Error("Invalid sandbox tag. Expected UUIDv7.");
+    }
     if (tags.length === 0) return { killed: [], stopped: [] };
     const stopped = [...new Set(tags)];
     if (tags.length > 1000) throw new Error("Too many command tags.");

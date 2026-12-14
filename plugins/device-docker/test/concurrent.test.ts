@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { SandboxHandle } from "@capybara-hq/plugin-sdk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { ShortProvider } from "./call-shapes.js";
@@ -255,6 +255,18 @@ describe.skipIf(!dockerAvailable)("device-docker concurrent exec", { timeout: 12
       expect(s).toEqual(expect.objectContaining({ isDir: true }));
     } finally {
       await sbx.destroy(h, sig(), null);
+    }
+  });
+
+  it("rejects a mixed kill batch containing a protocol-8 operation ID before any tombstone", async () => {
+    const h = await create();
+    try {
+      const tag = newExecTag();
+      const legacy = createHash("sha256").update(randomUUID()).digest("hex");
+      await expect(sbx.kill(h, { tags: [tag, legacy] }, sig())).rejects.toThrow(/invalid.*tag/i);
+      expect((await exec(h, "echo admitted", { tag })).stdout).toBe("admitted\n");
+    } finally {
+      await sbx.destroyFileSystemByName(h.id, sig());
     }
   });
 

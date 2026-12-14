@@ -28,3 +28,5 @@ orders network changes across replicas and retires private access at command com
 Docker requires the lifecycle fence at creation and `SandboxHandle.networkFence` on every later
 rules-bearing call. The proxy rejects stale generations at publication and keeps its highest
 generation across restarts and instance replacement.
+
+`kill` rejects non-UUIDv7 tags before recording any stop in the batch.

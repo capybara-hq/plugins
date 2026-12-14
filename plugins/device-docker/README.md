@@ -391,7 +391,9 @@ paused container recovers before registration. A Docker 409 before launch retrie
 - **Output.** The supervisor writes the full combined output to a managed task's supplied `outputPath`.
   It frames up to `maxOutputBytes` of stdout and stderr for `backgroundTail`. Expired retention
   is refused. The newest 64 spools and every spool within its retention period survive pruning.
-- **Stops.** The proxy persists cancellation, including unseen tags, and retires private access and open
+- **Stops.** `kill` rejects a batch containing any non-UUIDv7 tag before contacting Docker. A command
+  tombstone cannot prove that a protocol-8 operation stopped. The proxy persists cancellation,
+  including unseen tags, and retires private access and open
   connections. A Linux child subreaper holds a lock on the registration through the final cancellation
   check, launch and reaping of all descendants. A frozen supervisor or failed verification leaves a retry
   owed. An abnormal supervisor death leaves an active marker on tmpfs until a cold stop. Only confirmed
