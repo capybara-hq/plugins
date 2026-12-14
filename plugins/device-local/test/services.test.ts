@@ -406,6 +406,7 @@ describe("device-local services", () => {
       scopes: [
         {
           ...route,
+          idleExpiresAt: Date.now() + 30 * 60_000,
           hosts: ["10.77.0.2:8080"],
           loopbackPorts: [{ port: 8808, expiresAt: Date.now() + 30_000 }],
         },
@@ -420,7 +421,16 @@ describe("device-local services", () => {
     await expect(sync({ ...snapshot, expiresAt: -1 })).rejects.toThrow();
     await expect(sync({ ...snapshot, epoch: "stale" })).rejects.toThrow();
     await expect(
-      sync({ ...snapshot, scopes: [{ ...route, hosts: ["*:80"], loopbackPorts: [] }] }),
+      sync({
+        ...snapshot,
+        scopes: [{ ...route, idleExpiresAt: 0, hosts: ["10.77.0.2:8080"], loopbackPorts: [] }],
+      }),
+    ).rejects.toThrow();
+    await expect(
+      sync({
+        ...snapshot,
+        scopes: [{ ...route, idleExpiresAt: 1, hosts: ["*:80"], loopbackPorts: [] }],
+      }),
     ).rejects.toThrow();
     expect(calls).toEqual([]);
     await expect(sync()).resolves.toEqual(ack);
