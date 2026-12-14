@@ -679,3 +679,60 @@ it("keeps shared child tabs together but retires an idle private login even with
     shared.close();
   }
 }, 90000);
+
+it("hides pre-approval and private tabs from another panel and starts that owner conversation signed out", async () => {
+  const host = "10.77.0.2:8080";
+  const A = await proxy("A", host),
+    B = await proxy("B", host),
+    shared = await proxy("shared");
+  const d = await startTestDaemon({ env: { ...TEST_ENV, HTTPS_PROXY: shared.config.server } });
+  const path = d.socketPath;
+  const call = (c: string, op: object, route?: ServiceNetworkRoute) =>
+    rawRequest(path, { ...conv(c), ...op }, { kind: "request", route });
+  const nav = { op: "navigate", url: `http://${host}/` };
+  const viewer = (id: string, browserScopeId: string | null) =>
+    openViewer(path, { maxWidth: 640, maxHeight: 900 }, { ...conv(id), browserScopeId });
+  try {
+    // The first navigation leaves a blocked page in the shared Chromium.
+    const start = await call("a", { op: "navigate", url: "http://public.test/" });
+    if (!start.ok || !start.page) throw new Error("missing initial page");
+    const old = start.page.tabId;
+    await expect(call("a", nav)).resolves.toMatchObject({ ok: false, error: "blocked" });
+    const first = { ...a, proxy: A.config };
+    await exchange(path, control(1, [first]));
+    const page = await call("a", nav, a);
+    if (!page.ok || !page.page) throw new Error("missing private page");
+    const id = page.page.tabId;
+    expect(id).not.toBe(old);
+    await call("a", { op: "type_at", x: 25, y: 20, text: "alice" }, a);
+    await call("a", { op: "click_at", x: 25, y: 80 }, a);
+    await expect(call("a", nav, a)).resolves.toMatchObject({
+      page: { tabId: id, title: "A:login=alice" },
+    });
+    const v = await viewer("b", null);
+    expect(await v.next((m) => m.t === "state")).toMatchObject({ otherTabs: [] });
+    for (const tabId of [old, id]) {
+      v.send({ t: "tab", action: "adopt", tabId });
+      await expect(call("b", { op: "tabs", action: "adopt", tabId })).resolves.toMatchObject({
+        ok: false,
+      });
+      expect(JSON.stringify(await call("b", { op: "tabs", action: "list" }))).not.toContain(tabId);
+    }
+    await exchange(path, control(2, [first, { ...b, proxy: B.config }]));
+    await v.closed;
+    const vb = await viewer("b", b.scopeId);
+    expect(await vb.next((m) => m.t === "state")).toMatchObject({ otherTabs: [] });
+    vb.send({ t: "tab", action: "adopt", tabId: id });
+    await expect(call("b", nav, b)).resolves.toMatchObject({ page: { title: "B:guest" } });
+    await expect(call("a", nav, a)).resolves.toMatchObject({
+      page: { tabId: id, title: "A:login=alice" },
+    });
+    expect(vb.messages.some((m) => m.t === "state" && m.shown === id)).toBe(false);
+  } finally {
+    await d.stop();
+    removeDir(d.stateDir);
+    A.close();
+    B.close();
+    shared.close();
+  }
+});

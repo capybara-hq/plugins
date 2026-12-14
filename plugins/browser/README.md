@@ -331,6 +331,10 @@ shared by every conversation, the tabs are not.
   owner's next result says so. The panel's 其他对话 / Other conversations menu does the same with
   移到此对话 / Move here, also while only watching. Refused while the owner is in use (a request in
   flight or a pending handoff, long wait or held dialog).
+  Only shared-profile tabs can move. Other conversations cannot list or adopt a private tab,
+  a tab that hit a network refusal during navigation, or a shared tab whose owner currently
+  has a private context. Remembering a destination on the device lets another conversation
+  open it in a separate context with its own cookies. Sign in again there.
 - **Caps and eviction.** At most 10 tabs in the browser and 6 per conversation. At the device cap
   the daemon first closes the least recently used tab of a conversation that is not in use and has
   made no request for 5 minutes (its non-active tabs before its active one) and tells that

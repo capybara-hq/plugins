@@ -823,7 +823,7 @@ export class ViewerSession {
       tabs,
       ...(this.shown === undefined ? {} : { shown: this.shown }),
       otherTabs: all
-        .filter((t) => t.root !== this.root && !isStartBlank(t))
+        .filter((t) => t.root !== this.root && this.browser.canTransfer(t.id) && !isStartBlank(t))
         .map((t) => ({ id: t.id, title: t.title, url: t.url })),
       loading: this.browser.isLoading(this.shown),
       secure: shownTab?.url.startsWith("https:") ?? false,
