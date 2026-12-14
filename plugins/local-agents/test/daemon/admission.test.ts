@@ -185,17 +185,25 @@ it("refreshes only a live matching lineage and checks delegated turns against th
 });
 
 it("expires offline and only resumes under a new explicit launch", async () => {
-  const a = frame({ initiator: "agent", mode: "auto", deadline: deadline(400) });
+  const grant = deadline();
+  const a = frame({ initiator: "agent", mode: "auto", deadline: grant });
   expect(await call({ ...start, mode: a.mode }, a)).toEqual({ ok: true });
   await d.events.next(turnEnded("c"));
   const driver = registry.drivers[0];
   if (!driver) throw Error("missing driver");
   const stop = vi.spyOn(driver, "stop");
-  await vi.waitFor(() => expect(stop).toHaveBeenCalled());
-  const terminal = await d.events.next((b) => !!b.events?.some((e) => e.type === "tree_ended"));
-  expect(terminal.events).toEqual([
-    { type: "tree_ended", payload: { ...work(a), reason: "expired" } },
-  ]);
+  // Advance only after the turn and spy are ready. A busy worker can otherwise
+  // miss the stop while the initial idle event is still crossing the socket.
+  const wall = vi.spyOn(Date, "now").mockReturnValue(grant.expiresAt);
+  try {
+    const terminal = await d.events.next((b) => !!b.events?.some((e) => e.type === "tree_ended"));
+    expect(stop).toHaveBeenCalledOnce();
+    expect(terminal.events).toEqual([
+      { type: "tree_ended", payload: { ...work(a), reason: "expired" } },
+    ]);
+  } finally {
+    wall.mockRestore();
+  }
   expect(await call(send, { ...a, action: turn })).toMatchObject({ ok: false });
   expect(await call(send, frame({ action: { kind: "launch", messageId: "n" } }))).toEqual({
     ok: true,
