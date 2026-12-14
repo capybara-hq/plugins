@@ -725,6 +725,68 @@ describe("device-local services", () => {
     expect(dial.sent).toHaveLength(4);
   });
 
+  it("translates a withdrawn switch on a request without replaying or trusting refusal metadata", async () => {
+    const { provider, connections, dial } = setup();
+    helloWith(connections, ["hostServices"]);
+    const name = "local-agents.agents";
+    const admission = {
+      service: "local-agents.agents",
+      treeId: "tree",
+      placementId: placement.placementId,
+      orgId: "org-1",
+      deviceId: DEVICE,
+      accountId: "a",
+      conversationId: "c",
+      initiator: "person",
+      agent: "claude",
+      mode: "manual",
+      root: "/work",
+      cwd: "/work",
+      action: { kind: "launch", messageId: "m" },
+    } as const;
+    await provider.ensureService?.(
+      HANDLE,
+      { ...SPEC, name, host: true },
+      { rules, placement },
+      signal(),
+    );
+    const refusal = {
+      kind: "consent_needed",
+      message: "disabled",
+      key: name,
+      digest: deviceServiceFilesDigest(SPEC.files),
+      reason: "disabled",
+    };
+    const request = (error: object, admit: boolean) => {
+      dial.sent.length = 0;
+      dial.state.answer = () => ({ ok: false, error });
+      return provider.serviceRequest?.(HANDLE, name, new Uint8Array([1]), {
+        signal: signal(),
+        timeoutMs: 5000,
+        ...(admit && { admission }),
+      });
+    };
+    for (const admit of [true, false]) {
+      for (const reason of ["disabled", "unreadable"]) {
+        await expect(request({ ...refusal, reason }, admit)).rejects.toMatchObject({
+          code: "host_consent_missing",
+          details: { reason },
+        });
+        expect(dial.ops()).toEqual(["service.request"]);
+      }
+      for (const failure of [
+        { ...refusal, key: "wrong.name" },
+        { ...refusal, digest: `sha256:${"A".repeat(64)}` },
+        { ...refusal, digest: `sha256:${"a".repeat(65)}` },
+        { ...refusal, digest: "short" },
+        { ...refusal, extra: true },
+        { ...refusal, reason: "pending" },
+      ]) {
+        await expect(request(failure, admit)).rejects.toThrow(/invalid answer/);
+        expect(dial.ops()).toEqual(["service.request"]);
+      }
+    }
+  });
   it("relays trusted admission separately and refuses a different identity", async () => {
     const { connections, dial, provider } = setup();
     helloWith(connections, ["hostServices"]);

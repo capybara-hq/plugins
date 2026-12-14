@@ -240,6 +240,27 @@ describe("protocol 9 relay", () => {
       expect(dial.sent[1]?.expectedConnectionId).toBe("connection");
     },
   );
+  it.each(["suspend", "resume"] as const)(
+    "rejects %s as not sent when the same machine reconnects before the lifecycle lock",
+    async (op) => {
+      const { provider, h, dial, store, handler, conn, hello, rows } = await setup();
+      const generation = rows.get(h.id)?.generation;
+      const locked = store.lifecycle;
+      store.lifecycle = async (device, fn) => {
+        expect(
+          await handler.onHello(device, hello, signal(), { ...conn, connectionId: "new-socket" }),
+        ).toEqual({ ok: true });
+        return locked(device, fn);
+      };
+      const result =
+        op === "suspend"
+          ? provider.suspend(h, signal())
+          : provider.resume(h, { rules: RULES }, signal());
+      await expect(result).rejects.toMatchObject({ notSent: true });
+      expect(rows.get(h.id)).toMatchObject({ status: "active", generation });
+      expect(dial.ops()).toEqual(["create"]);
+    },
+  );
   it("pins dispatch even when the connection is replaced between admission and queueing", async () => {
     const { dial, provider, h, connections, conn, hello, handler } = await setup();
     dial.state.answer = async (req) => {

@@ -5,6 +5,7 @@ import {
   type DeviceFence,
   DeviceOfflineError,
   type DeviceProvider,
+  DeviceRequestNotSentError,
   type DeviceServiceStatus,
   deviceExecTagTime,
   deviceServiceFilesDigest,
@@ -280,12 +281,11 @@ export function createDeviceLocalProvider(
     });
     if (admitted === undefined) return;
     return store.lifecycle(h.id, async ({ binding, connection }) => {
-      if (
-        binding?.generation !== l.generation ||
-        binding.status !== "active" ||
-        connection?.connectionId !== admitted
-      )
-        return;
+      if (binding?.generation !== l.generation || binding.status !== "active") return;
+      if (connection?.connectionId !== admitted)
+        throw new DeviceRequestNotSentError(
+          "The machine reconnected before the power request could be sent",
+        );
       return call(h.id, op, args, {
         expectedConnectionId: admitted,
         signal,

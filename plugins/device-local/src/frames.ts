@@ -219,6 +219,22 @@ export class ServiceOpRefusedError extends ToolError {
   }
 }
 
+// A request refusal describes a running service whose files may have changed
+// since ensure. Its reported digest is never evidence for placement or a grant.
+function matchesConsentRefusal(body: ServiceBody, key: unknown, digest: unknown): boolean {
+  if (typeof digest !== "string" || digest.length !== 71 || !/^sha256:[0-9a-f]{64}$/.test(digest))
+    return false;
+  if (body.op === "service.request")
+    return key === body.name && (!body.admission || key === body.admission.service);
+  return (
+    body.op === "service.ensure" &&
+    "host" in body &&
+    body.host === true &&
+    key === body.spec.name &&
+    digest === body.filesDigest
+  );
+}
+
 function serviceFailure(
   error: { kind?: unknown; message?: unknown; key?: unknown; digest?: unknown; reason?: unknown },
   op: string,
@@ -291,12 +307,7 @@ export async function serviceCall<T>(
         (!Object.hasOwn(e, "reason") ||
           !Object.hasOwn(e, "key") ||
           !Object.hasOwn(e, "digest") ||
-          body.op !== "service.ensure" ||
-          !("host" in body) ||
-          body.host !== true ||
-          e.key !== body.spec.name ||
-          typeof e.digest !== "string" ||
-          e.digest !== body.filesDigest))
+          !matchesConsentRefusal(body, e.key, e.digest)))
     )
       throw invalidAnswer(body.op, "unexpected service error fields");
     throw serviceFailure(e, body.op);
