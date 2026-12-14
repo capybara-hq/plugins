@@ -251,9 +251,12 @@ export async function listArkModels(
     body = (await res.json()) as { data?: unknown };
   } catch (cause) {
     if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
+    if (timeoutSignal.aborted)
+      throw new ModelError("timeout", "Ark: model listing timed out", { cause });
     throw new ModelError("server", "Ark: the model list is not JSON", { cause });
   }
   if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
+  if (timeoutSignal.aborted) throw new ModelError("timeout", "Ark: model listing timed out");
   if (!Array.isArray(body.data)) {
     throw new ModelError("server", "Ark: the model list has no data array");
   }

@@ -247,6 +247,24 @@ describe("ark: stream edge cases and errors", () => {
     expect(checkToolStream(events, done)).toEqual([]);
   });
 
+  it("cancels after the synthetic empty argument delta without completing", async () => {
+    next = () =>
+      sseChat({
+        model: SEED,
+        toolCalls: [{ id: "call_z", name: "ping", args: "" }],
+        finish: "tool_calls",
+        usage,
+      });
+    const controller = new AbortController();
+    const iterator = provider()
+      .stream(req(), { signal: controller.signal })
+      [Symbol.asyncIterator]();
+    expect((await iterator.next()).value).toMatchObject({ type: "tool_call_start" });
+    expect((await iterator.next()).value).toMatchObject({ type: "tool_call_delta", input: "{}" });
+    controller.abort();
+    await expect(iterator.next()).rejects.toMatchObject({ kind: "aborted" });
+  });
+
   it("a call without arguments streams one `{}` delta before message_complete", async () => {
     next = () =>
       sseChat({

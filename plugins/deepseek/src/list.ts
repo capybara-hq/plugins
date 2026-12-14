@@ -160,9 +160,12 @@ export async function listDeepSeekModels(
     body = (await res.json()) as { data?: unknown };
   } catch (cause) {
     if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
+    if (timeoutSignal.aborted)
+      throw new ModelError("timeout", "DeepSeek: model listing timed out", { cause });
     throw new ModelError("server", "DeepSeek: the model list is not valid JSON", { cause });
   }
   if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
+  if (timeoutSignal.aborted) throw new ModelError("timeout", "DeepSeek: model listing timed out");
   if (!Array.isArray(body.data)) {
     throw new ModelError("server", "DeepSeek: the model list has no data array");
   }

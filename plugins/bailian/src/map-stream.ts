@@ -295,7 +295,10 @@ export async function* streamGeneration(
       if (c.name === "")
         throw new ModelError("invalid_request", `Tool call #${i} has no function name`);
       // A call without arguments streamed no fragment: announce its input once, as `{}`
-      if (c.args.trim() === "") yield { type: "tool_call_delta", id: c.id, input: "{}" };
+      if (c.args.trim() === "") {
+        yield { type: "tool_call_delta", id: c.id, input: "{}" };
+        if (signal.aborted) throw aborted();
+      }
       content.push({
         type: "tool_call",
         id: c.id,
@@ -303,6 +306,7 @@ export async function* streamGeneration(
         input: parseArguments(c.args, c.name),
       });
     }
+    if (signal.aborted) throw aborted();
     yield {
       type: "message_complete",
       content,

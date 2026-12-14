@@ -344,6 +344,23 @@ describe("stream", () => {
     expect(checkToolStream(events, done)).toEqual([]);
   });
 
+  it("cancels after the synthetic empty argument delta without completing", async () => {
+    const provider = await withGeneration(() =>
+      sseGeneration({
+        toolCalls: [{ id: "call_z", name: "ping", args: "" }],
+        finish: "tool_calls",
+      }),
+    );
+    const controller = new AbortController();
+    const iterator = provider
+      .stream(req({ model: "qwen-flash" }), { signal: controller.signal })
+      [Symbol.asyncIterator]();
+    expect((await iterator.next()).value).toMatchObject({ type: "tool_call_start" });
+    expect((await iterator.next()).value).toMatchObject({ type: "tool_call_delta", input: "{}" });
+    controller.abort();
+    await expect(iterator.next()).rejects.toMatchObject({ kind: "aborted" });
+  });
+
   it("a call without arguments streams one `{}` delta before message_complete", async () => {
     const provider = await withGeneration(() =>
       sseGeneration({
