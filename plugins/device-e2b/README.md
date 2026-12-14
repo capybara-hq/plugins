@@ -10,6 +10,20 @@ devices made by the old plugin read as unavailable and are recreated).
 (see "Network policy"), lists no limits (the template fixes cpu, memory and disk) and offers a files reset. New devices are made from the short
 `device-connection` guide (`guides/connect.md`): name it and create it.
 
+## Provider declarations
+
+| Declaration | Value | What it means |
+| --- | --- | --- |
+| `owner` | `false` | The platform or org consents when it enables the provider. The sandbox covers the whole instance, with or without a project. |
+| `outsideSandbox` | `false` | Commands stay inside the instance. |
+| `privateHosts` | `false` | Private hosts are refused without asking. See the metadata exception below. |
+| `egressAllowlist` | `true` | Public internet is open or restricted to an allowlist. The org may narrow the platform default. The instance has its own loopback. |
+| `hostServices` | `false` | Services run inside the instance. |
+
+For `kill({ tags })`, `killed` lists live commands actually stopped. Only `stopped` confirms that
+a tag cannot start or continue, even after a lost reply. Retry cancellation for missing tags.
+A `too_old` result leaves the outcome unknown. Never rerun the command.
+
 ## Deployment config
 
 | Key | Default | Description |
@@ -215,14 +229,10 @@ is refused, verified live 2026-11-14), so a public name that resolves to a priva
 
 **Design §6.5, [plugins#521](https://github.com/capybara-hq/plugins/issues/521)** — metadata service reachable, returns 401 without a token; full isolation not claimed.
 
-**Exception to "metadata closed for the whole instance" (spec §6.5, the documented residual): the E2B metadata endpoint (MMDS) is reachable under every network policy.** The sandbox's own Firecracker MMDS at
-`169.254.169.254` is not subject to E2B's egress filter: it answers `GET /latest/meta-data/` (401 without a token) and hands out
-a token with `PUT /latest/api/token` even with `denyOut: ["169.254.169.254/32"]`, with every private range denied, under an
-allowlist and with the network fully closed (`allow_internet_access: false`) — verified live on 2026-11-14. With a session token,
-`GET /` answers 200 with the fields `accessTokenHash`, `address`, `envID` and `instanceID` (field names recorded live on
-2026-11-19, values not). So no E2B network setting removes the exposure; the plugin states the residual here (decision D1 of
-core's 2026-11-15 auto mode hardening spec). Deployments for which it is not acceptable run their devices on the Docker plugin,
-whose egress proxy refuses private and metadata addresses by resolved IP.
+The sandbox's own Firecracker metadata endpoint is accessible even with public egress closed.
+The conformance test records this separately from passes and skips. Only an unauthenticated
+401 with an empty body matches the expected residual. Fail on any other status or any data.
+Never request credentials or log response data. Choose Docker if metadata must be blocked.
 
 E2B's allowlist ([docs](https://docs.e2b.dev/sandbox/internet-access), verified 2026-10-21):
 
@@ -315,8 +325,7 @@ as device-docker's (README "Device services and streams" there; `src/services.ts
 
 Every command carries a UUIDv7 tag (checked against the provider clock, one per command, never reused on a device). `exec` runs it through envd as the
 sandbox user in the exec wrapper (`setsid`, the in-sandbox `timeout` a few seconds after `timeoutMs`, a control path
-`/tmp/.capybara-exec-<tag>-<uuid>`, an environment marker that finds processes which left the session). There is no staged runtime,
-no root agent and no operation record: the microVM is the sandbox.
+`/tmp/.capybara-exec-<tag>-<uuid>`, an environment marker that finds processes which left the session). The microVM is the sandbox.
 
 - **Command history requires database access.** Review `instances`, `commands` and `stop_receipts` on upgrade. They store
   endpoint and request digests, VM id, kernel device name, org when available, tag, times, launch and stop state.
@@ -343,8 +352,10 @@ no root agent and no operation record: the microVM is the sandbox.
   a durable watermark through their issue times. Pending work and future retention deadlines take priority. An absent
   tag at or below that watermark reads `too_old` and cannot start. Eviction alone never proves that a command stopped.
   Pruning preserves a separate receipt for each confirmed stop until its VM binding is removed.
-- **Cancellation.** `kill` persists stop requests before touching the VM. Unseen tags and retries receive durable
-  acknowledgements in `stopped`. A paused VM stays paused, with any admitted tags pending until proven stopped.
+- **Cancellation.** `kill` persists stop requests before touching the VM. Even while paused, the provider
+  records unseen tags transactionally before returning them in `stopped` and repeats the acknowledgement on retry.
+  Cancellation never resumes a paused VM. Live tags remain pending until their processes are gone.
+  Resume must settle pending stops before admitting work or streams.
   On resume, root-owned barriers under `/var/lib/capybara/stops` are synced before sweeping matching processes,
   including detached workers carrying the command marker. A verified survivor on a running VM requires a cold restart
   that also ends unrelated work. A failed sweep leaves cancellation pending. Confirmed deletion settles all stops.

@@ -13,6 +13,20 @@ so it can run alongside other device providers; each device stays bound to the p
 container was created with (and the disk when a volume driver sizes the workspace volume), and offers a files reset. New devices are made from the
 short `device-connection` guide (`guides/connect.md`): name it and create it.
 
+## Provider declarations
+
+| Declaration | Value | What it means |
+| --- | --- | --- |
+| `owner` | `false` | The platform or org consents when it enables the provider. The sandbox covers the whole instance, with or without a project. |
+| `outsideSandbox` | `false` | Commands stay inside the instance. |
+| `privateHosts` | `true` | Ask on first access to an exact private host. The proxy blocks cloud metadata even for approved hosts. |
+| `egressAllowlist` | `true` | Public internet is open or restricted to an allowlist. The org may narrow the platform default. The instance has its own loopback. |
+| `hostServices` | `false` | Services run inside the instance. |
+
+For `kill({ tags })`, `killed` lists live commands actually stopped. Only `stopped` confirms that
+a tag cannot start or continue, even after a lost reply. Retry cancellation for missing tags.
+A `too_old` result leaves the outcome unknown. Never rerun the command.
+
 ## Deployment config
 
 | Key | Default | Description |
@@ -23,7 +37,7 @@ short `device-connection` guide (`guides/connect.md`): name it and create it.
 | `egressProxyImage` | `ghcr.io/capybara-hq/capybara-sandbox-egress:<plugin version>` | Egress proxy image (`egress-proxy/Dockerfile`); set it to use your own build (the offline route below) |
 | `volumeDriver` | (unset, uses local) | Driver for the workspace volume; when set, `DriverOpts.size=<diskMb>M` is passed (at `createFileSystem`) |
 | `deniedCidrs` | (unset) | The deployment's own public or corporate ranges (IPv4 / IPv6 CIDRs such as `203.0.113.0/24`, at most 256; a single address is `/32` or `/128`) that every egress proxy refuses whatever a call's private hosts list, on top of its built-in list; invalid entries fail the config. Passed to the proxy as `DENIED_CIDRS` and with every rules apply. See [Network and egress](#network-and-egress) |
-| `refuseOpenNetwork` | `false` | Locked-down deployments: when on, every `create`, `resume`, `ensureService` and work call whose rules carry the open public network fails with an English error naming `extensionConfig."device-docker".refuseOpenNetwork`; the device network then has to be an allowlist (the platform or org ceiling). See [Network and egress](#network-and-egress) |
+| `refuseOpenNetwork` | `false` | Locked-down deployments: when on, every `create`, `resume`, `ensureService` and work call whose rules carry the open public network fails with an English error naming `extensionConfig."device-docker".refuseOpenNetwork`; the device network then has to be an allowlist. See [Network and egress](#network-and-egress) |
 
 ```bash
 export CAPYBARA_EXTENSION_CONFIG='{"device-docker":{"endpoint":"tcp://127.0.0.1:2375"}}'
