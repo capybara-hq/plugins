@@ -4,4 +4,4 @@
 "@capybara-hq/plugin-telegram": patch
 ---
 
-Label approval links "Review request" in Slack, Lark and Telegram while keeping the account linking label for account links.
+Use distinct buttons for approval, form entry, web navigation and account linking in Slack, Lark and Telegram.

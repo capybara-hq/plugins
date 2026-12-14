@@ -78,6 +78,8 @@ const T = {
     connectText: (app: string) => `**${app}** needs to be connected.`,
     bind: "Link account",
     review: "Review request",
+    input: "Fill in details",
+    open: "Open on web",
     morePending: (n: number) => `and ${n} more waiting on the web`,
     approvalStates: {
       pending: "Pending",
@@ -118,6 +120,8 @@ const T = {
     connectText: (app: string) => `需要连接 **${app}**。`,
     bind: "绑定账号",
     review: "审阅请求",
+    input: "填写信息",
+    open: "在网页打开",
     morePending: (n: number) => `另有 ${n} 项待处理，请到网页查看`,
     approvalStates: {
       pending: "待审批",
@@ -468,7 +472,7 @@ function renderOne(card: ChannelCard, locale: Locale, chat: ChatKind): Rendered 
           md(escapePlain(card.text)),
           ...actions(
             [],
-            link("purpose" in card && card.purpose === "review" ? t.review : t.bind, card.url),
+            link(t[linkLabelKey("purpose" in card ? card.purpose : undefined)], card.url),
           ),
         ],
         headline: card.text,
@@ -567,4 +571,8 @@ export function renderUpdate(message: OutboundMessage, locale: Locale, chat: Cha
 /** 发送用：拆分后每张卡片仍须在请求体上限内。 */
 export function checkSize(card: LarkCard): void {
   if (contentBytes(card) > CONTENT_BYTES_LIMIT) throw tooLarge();
+}
+
+function linkLabelKey(purpose: unknown) {
+  return purpose === "review" || purpose === "input" || purpose === "open" ? purpose : "bind";
 }
