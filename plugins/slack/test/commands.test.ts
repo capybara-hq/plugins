@@ -1,8 +1,9 @@
 import type { ChannelWebhookResult, InboundEvent } from "@capybara-hq/plugin-sdk";
 import { type FakeSlackServer, signSlackWebhook, startFakeSlack } from "@capybara-hq/testing";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { createSlackChannel, SlackConnection } from "../src/channel.js";
+import { SlackConnection } from "../src/channel.js";
 import { parseSlashCommand, SLASH_REPLIES, slashCommandText } from "../src/commands.js";
+import { createSlackChannel } from "./broker.js";
 
 const SIGNING_SECRET = "8f742231b10e8888abcd99yyyzzz85a5";
 const log = { info() {}, warn() {}, error() {} };

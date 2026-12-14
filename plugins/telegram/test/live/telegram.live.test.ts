@@ -1,7 +1,7 @@
 import { deflateSync } from "node:zlib";
 import type { ChannelCard, ChannelTarget } from "@capybara-hq/plugin-sdk";
 import { describe, expect, it } from "vitest";
-import { createTelegramChannel } from "../../src/channel.js";
+import { createTelegramChannel } from "../broker.js";
 
 /**
  * Telegram live acceptance (the parts that need no human):

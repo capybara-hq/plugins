@@ -31,6 +31,9 @@ const T = {
     web: "在网页上查看",
     connect: "连接",
     bind: "绑定账号",
+    review: "审阅请求",
+    input: "填写信息",
+    open: "在网页打开",
   },
   en: {
     once: "Approve once",
@@ -40,6 +43,9 @@ const T = {
     web: "Open on web",
     connect: "Connect",
     bind: "Link account",
+    review: "Review request",
+    input: "Fill in details",
+    open: "Open on web",
   },
 } as const;
 
@@ -244,7 +250,7 @@ async function keyboard(
     case "connect":
       return [urlButton(t.connect, card.url)];
     case "bind":
-      return [urlButton(t.bind, card.url)];
+      return [urlButton(t[linkLabelKey("purpose" in card ? card.purpose : undefined)], card.url)];
     case "progress":
       // one link per row: pending actions first, then the run on the web
       return [
@@ -312,4 +318,8 @@ export async function renderCards(
     });
   }
   return posts;
+}
+
+function linkLabelKey(purpose: unknown) {
+  return purpose === "review" || purpose === "input" || purpose === "open" ? purpose : "bind";
 }

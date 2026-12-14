@@ -17,6 +17,7 @@ import {
   waitFor,
 } from "@capybara-hq/testing";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { loginAppGrant } from "./login-app-grant.js";
 
 /** The plugin's directory: extensions named by package resolve from here. */
 const PLUGIN_DIR = fileURLToPath(new URL("../../", import.meta.url));
@@ -76,6 +77,7 @@ const cookieHeader = (jar: Jar) => [...jar].map(([k, v]) => `${k}=${v}`).join(";
 describe("Lark 登录与通讯录接内核（双副本）", () => {
   it("Lark 登录 → 通讯录同步加入同一账号 → 私聊机器人被识别为该账号", async () => {
     h = await createDualReplicaHarness({
+      sourceFixtureGrant: loginAppGrant(LARK),
       resolveFrom: PLUGIN_DIR,
       extensions: [MODEL_FAKE, LARK],
       pgUrl: pgc.url,

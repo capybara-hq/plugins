@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   createDb,
@@ -68,6 +69,13 @@ beforeAll(async () => {
     redeliverUnacked: true,
   });
   h = await createDualReplicaHarness({
+    channelFixture: {
+      plugin: "slack",
+      entry: SLACK,
+      version: JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"))
+        .version,
+      origin: new URL(slack.apiUrl).origin,
+    },
     resolveFrom: PLUGIN_DIR,
     extensions: [MODEL_FAKE, SLACK],
     roles: [["api", "worker"], ["gateway"]],

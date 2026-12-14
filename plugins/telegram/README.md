@@ -26,8 +26,7 @@ Verified live on 2026-11-08 against a real bot: verify, send, edit, a 5000-chara
    bot (`/cmd@botname`) and replies to the bot's messages, but **not** a plain `@botname` mention, although
    BotFather's description says otherwise (verified live 2026-11-10;
    [Bot API: privacy mode](https://core.telegram.org/bots/features#privacy-mode)). With it off the bot receives
-   every group message; the plugin still forwards only mentions of the bot and replies to it, everything else
-   is dropped. Telegram applies a privacy change to a group only after the bot is removed from the group and
+   every group message. Only confirmed mentions and replies to the bot can start a group conversation. Telegram applies a privacy change to a group only after the bot is removed from the group and
    added again. `verify` logs a warning while privacy mode is on. Private chats work either way.
 3. **Groups** (`/setjoingroups`): enable it if people should add the bot to groups, disable it for a private-only bot.
 4. **Topics in private chats**: leave the bot's topic mode off. It is not supported (see [Behavior](#behavior)); `verify` warns when it is on.
@@ -177,6 +176,8 @@ A connection can instead receive updates over HTTPS, when the deployment exposes
    ```
 
 3. To go back to long polling, call [`deleteWebhook`](https://core.telegram.org/bots/api#deletewebhook) (long polling refuses to start while a webhook is set) and switch the connection back to long polling.
+
+On a webhook cache miss the plugin calls `getMe` once. If the lookup fails, the plugin preserves the original message and hands it to the kernel with `mentionsBot: false` and no reply thread. Direct messages still work. The kernel accepts the event and skips bot processing for unaddressed group messages. The next update retries the lookup. Cancellation and failed event delivery still prevent acknowledgement.
 
 Both modes parse updates the same way (same message and click ids), so the kernel's dedupe drops a redelivery that arrives across a mode switch. The kernel acks (200) only after it accepted the update; a non-2xx makes Telegram retry.
 

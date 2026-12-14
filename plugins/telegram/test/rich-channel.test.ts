@@ -3,8 +3,8 @@ import type { AddressInfo } from "node:net";
 import { ChannelSendError } from "@capybara-hq/plugin-sdk";
 import { type FakeTelegramServer, startFakeTelegram } from "@capybara-hq/testing";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { createTelegramChannel } from "../src/channel.js";
 import type { Kv } from "../src/threads.js";
+import { createTelegramChannel } from "./broker.js";
 
 /**
  * Tables go out as rich messages (sendRichMessage / editMessageText with rich_message). The core

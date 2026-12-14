@@ -1,5 +1,6 @@
 import {
   type Channel,
+  type ChannelBroker,
   type ChannelSendArgs,
   ChannelSendError,
   type ChannelSendFileArgs,
@@ -8,9 +9,9 @@ import {
   type Logger,
 } from "@capybara-hq/plugin-sdk";
 import { cardTokenStore } from "./actions.js";
-import { TelegramApiError, telegramApi } from "./api.js";
+import { TelegramApiError, type TelegramMethod, telegramApi } from "./api.js";
 import { cardHeadline, renderCards, type TelegramPost } from "./cards.js";
-import { botIdOf, connectionTenant, TelegramConnection } from "./config.js";
+import { connectionTenant, TelegramConnection } from "./config.js";
 import { toChannelSendError } from "./errors.js";
 import { fitHtml, markdownToTelegramHtml, splitHtml } from "./html.js";
 import { chatMigration, updateToInbound } from "./inbound.js";
@@ -29,9 +30,6 @@ export const MIN_EDIT_INTERVAL_MS = 3000;
 export const FILE_LIMITS = { maxBytes: 50_000_000, imageMaxBytes: 10_000_000 } as const;
 
 export interface TelegramChannelOptions {
-  /** Bot API root (default https://api.telegram.org; tests point it at the fake). */
-  apiUrl: string;
-  fetch: ExtensionContext["net"]["fetch"];
   log: Logger;
   /** Plugin kv (`ctx.kv`): the long-polling offset and thread records, keyed by bot id. */
   kv?: ExtensionContext["kv"];
@@ -102,19 +100,19 @@ const richOf = (message: ChannelSendArgs["message"]) =>
     : undefined;
 
 export function createTelegramChannel(o: TelegramChannelOptions): Channel {
-  const apiFor = (config: unknown, signal?: AbortSignal) => {
-    const c = TelegramConnection.parse(config);
-    const botId = botIdOf(c.botToken);
+  const apiFor = (broker: ChannelBroker | undefined, signal?: AbortSignal) => {
+    const botId = broker?.identity?.botId;
+    if (!broker || typeof botId !== "string" || !/^[0-9]{1,20}$/.test(botId))
+      throw new Error("Telegram requires a public bot ID");
     const api = telegramApi({
-      apiUrl: o.apiUrl,
-      fetch: o.fetch,
-      token: c.botToken,
+      broker,
       ...(o.requestTimeoutMs !== undefined && { timeoutMs: o.requestTimeoutMs }),
     });
     return {
       api,
       botId,
-      call: <T>(m: string, p?: Record<string, unknown>) => api.call<T>(m, p, signal),
+      broker,
+      call: <T>(m: TelegramMethod, p?: Record<string, unknown>) => api.call<T>(m, p, signal),
     };
   };
 
@@ -172,7 +170,7 @@ export function createTelegramChannel(o: TelegramChannelOptions): Channel {
 
   /** Sends one rich message; undefined when Telegram refused it for its content (fall back). */
   async function sendRich(
-    api: { call<T>(m: string, p?: Record<string, unknown>): Promise<T> },
+    api: { call<T>(m: TelegramMethod, p?: Record<string, unknown>): Promise<T> },
     target: ChannelTarget,
     html: string,
     extra: Record<string, unknown>,
@@ -201,7 +199,7 @@ export function createTelegramChannel(o: TelegramChannelOptions): Channel {
   }
 
   async function sendOne(
-    api: { call<T>(m: string, p?: Record<string, unknown>): Promise<T> },
+    api: { call<T>(m: TelegramMethod, p?: Record<string, unknown>): Promise<T> },
     target: ChannelTarget,
     post: TelegramPost,
     extra: Record<string, unknown>,
@@ -266,8 +264,8 @@ export function createTelegramChannel(o: TelegramChannelOptions): Channel {
    * One file as one message: an image as a photo, once more as a document when Telegram refuses
    * the picture (never a file as a photo); a file as a document. No caption.
    */
-  async function sendFile({ config, target, file, signal }: ChannelSendFileArgs) {
-    const { api, botId } = apiFor(config);
+  async function sendFile({ broker, target, file, signal }: ChannelSendFileArgs) {
+    const { api, botId } = apiFor(broker);
     const { extra, record } = await threading(botId, target);
     const fields: Record<string, string> = { chat_id: target.chatId };
     if (extra.reply_parameters) fields.reply_parameters = JSON.stringify(extra.reply_parameters);
@@ -326,8 +324,8 @@ export function createTelegramChannel(o: TelegramChannelOptions): Channel {
       files: { ...FILE_LIMITS },
     },
 
-    async verify({ config, signal }) {
-      const { call } = apiFor(config, signal);
+    async verify({ broker, signal }) {
+      const { call } = apiFor(broker, signal);
       const me = await call<Me | undefined>("getMe");
       if (typeof me?.id !== "number" || !me.username) {
         throw new Error("Telegram getMe returned no bot user");
@@ -353,23 +351,10 @@ export function createTelegramChannel(o: TelegramChannelOptions): Channel {
       };
     },
 
-    async connect({ connectionId, config, onEvent, signal }) {
-      const c = TelegramConnection.parse(config);
-      const botId = botIdOf(c.botToken);
+    async connect({ connectionId, broker, onEvent, signal }) {
+      const { api, botId, broker: authority } = apiFor(broker);
       const pollTimeoutSec = o.pollTimeoutSec ?? 25;
-      const api = telegramApi({
-        apiUrl: o.apiUrl,
-        fetch: o.fetch,
-        token: c.botToken,
-        ...(o.requestTimeoutMs !== undefined && { timeoutMs: o.requestTimeoutMs }),
-      });
-      // getUpdates holds the request for up to pollTimeoutSec: its client must wait longer.
-      const pollApi = telegramApi({
-        apiUrl: o.apiUrl,
-        fetch: o.fetch,
-        token: c.botToken,
-        timeoutMs: pollTimeoutSec * 1000 + 10_000,
-      });
+      const pollApi = telegramApi({ broker: authority, timeoutMs: pollTimeoutSec * 1000 + 10_000 });
       await runLongPolling({
         api,
         pollApi,
@@ -386,19 +371,9 @@ export function createTelegramChannel(o: TelegramChannelOptions): Channel {
     },
 
     webhook: {
-      // The kernel validated `config`; parsing again only narrows its type. Nothing reaches
-      // Telegram (getMe, answerCallbackQuery) before the secret check passed.
-      async handle({ connectionId, config, request, signal }) {
-        const c = TelegramConnection.parse(config);
-        const botId = botIdOf(c.botToken);
-        const api = telegramApi({
-          apiUrl: o.apiUrl,
-          fetch: o.fetch,
-          token: c.botToken,
-          ...(o.requestTimeoutMs !== undefined && { timeoutMs: o.requestTimeoutMs }),
-        });
+      async handle({ connectionId, broker, request, signal }) {
+        const { api, botId } = apiFor(broker);
         return handleTelegramWebhook({
-          config: c,
           request,
           toEvent: async (update) => {
             const migration = chatMigration(update);
@@ -423,8 +398,8 @@ export function createTelegramChannel(o: TelegramChannelOptions): Channel {
       },
     },
 
-    async send({ config, target, message, locale, signal }) {
-      const { call, botId } = apiFor(config, signal);
+    async send({ broker, target, message, locale, signal }) {
+      const { call, botId } = apiFor(broker, signal);
       const rich = richOf(message);
       const posts = rich === undefined ? await render(message, locale, botId) : [];
       if (rich === undefined && posts.length === 0) {
@@ -449,8 +424,8 @@ export function createTelegramChannel(o: TelegramChannelOptions): Channel {
 
     sendFile,
 
-    async update({ config, messageId, message, locale, signal }) {
-      const { call, botId } = apiFor(config, signal);
+    async update({ broker, messageId, message, locale, signal }) {
+      const { call, botId } = apiFor(broker, signal);
       const { chatId, messageId: id } = parseMessageId(messageId);
       // A reply with a table is edited into a rich message (Telegram turns a text message into a
       // rich one and back on edit); refused content falls back to the plain HTML edit below.

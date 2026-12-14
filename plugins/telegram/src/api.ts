@@ -1,14 +1,8 @@
-/**
- * A minimal Bot API client (https://core.telegram.org/bots/api, "Making requests", read
- * 2026-11-08): `POST <apiUrl>/bot<token>/<method>` with a JSON body; the answer is
- * `{ ok: true, result }` or `{ ok: false, error_code, description, parameters? }`.
- *
- * The token sits in the URL path, so the URL is never put into an error, log line or `cause`, and
- * fetch errors (which may describe the request) are dropped: every {@link TelegramApiError} is built
- * from the method name and Telegram's JSON envelope only. No retries here; the kernel retries.
- * Uploads (`sendPhoto`, `sendDocument`) take the same path with a multipart body.
- */
+import type { ChannelApiRequest, ChannelBroker } from "@capybara-hq/plugin-sdk";
+export type TelegramMethod = Extract<ChannelApiRequest, { platform: "telegram" }>["method"];
 
+/** The host constructs the URL and attaches credentials. Only Bot API envelopes
+ * cross the boundary. Keep transport failures and multipart bodies out of errors. */
 export interface TelegramApiErrorInit {
   /** HTTP status, when an answer arrived. */
   status?: number;
@@ -71,14 +65,18 @@ export interface TelegramUploadFile {
 
 export interface TelegramApi {
   /** Calls a Bot API method; resolves to `result`, rejects with {@link TelegramApiError}. */
-  call<T>(method: string, params?: Record<string, unknown>, signal?: AbortSignal): Promise<T>;
+  call<T>(
+    method: TelegramMethod,
+    params?: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<T>;
   /**
    * Calls a Bot API method with a `multipart/form-data` body: the string `fields` (objects
    * JSON-encoded by the caller, as the Bot API expects) and one file. Same answers and errors as
    * {@link call}, with its own (longer) timeout.
    */
   upload<T>(
-    method: string,
+    method: TelegramMethod,
     fields: Record<string, string>,
     file: TelegramUploadFile,
     signal?: AbortSignal,
@@ -96,20 +94,17 @@ interface Envelope {
 const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
 
 export function telegramApi(o: {
-  apiUrl: string;
-  fetch: (url: string, init?: RequestInit) => Promise<Response>;
-  token: string;
+  broker: Pick<ChannelBroker, "request">;
   timeoutMs?: number;
   /** One upload's timeout (default 115 s: a 50 MB document over a slow link). */
   uploadTimeoutMs?: number;
 }): TelegramApi {
-  const base = o.apiUrl.replace(/\/+$/, "");
   const timeoutMs = o.timeoutMs ?? 15_000;
   const uploadTimeoutMs = o.uploadTimeoutMs ?? 115_000;
 
   async function request<T>(
-    method: string,
-    init: { headers?: Record<string, string>; body: string | FormData },
+    method: TelegramMethod,
+    payload: Record<string, unknown> | FormData | undefined,
     ms: number,
     signal?: AbortSignal,
   ): Promise<T> {
@@ -117,12 +112,11 @@ export function telegramApi(o: {
     let res: Response;
     let text: string;
     try {
-      res = await o.fetch(`${base}/bot${o.token}/${method}`, {
-        method: "POST",
-        ...(init.headers && { headers: init.headers }),
-        body: init.body,
-        signal: signal ? AbortSignal.any([signal, timer]) : timer,
-      });
+      res = await o.broker.request(
+        { platform: "telegram", method },
+        payload,
+        signal ? AbortSignal.any([signal, timer]) : timer,
+      );
       // The body is read inside this try: a timeout, abort or reset after the headers is a
       // network failure like one before them.
       text = await res.text();
@@ -155,19 +149,11 @@ export function telegramApi(o: {
   }
 
   return {
-    call<T>(method: string, params?: Record<string, unknown>, signal?: AbortSignal) {
-      return request<T>(
-        method,
-        {
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(params ?? {}),
-        },
-        timeoutMs,
-        signal,
-      );
+    call<T>(method: TelegramMethod, params?: Record<string, unknown>, signal?: AbortSignal) {
+      return request<T>(method, params, timeoutMs, signal);
     },
     upload<T>(
-      method: string,
+      method: TelegramMethod,
       fields: Record<string, string>,
       file: TelegramUploadFile,
       signal?: AbortSignal,
@@ -181,7 +167,7 @@ export function telegramApi(o: {
         new Blob([file.data as Uint8Array<ArrayBuffer>], { type: file.contentType }),
         file.name,
       );
-      return request<T>(method, { body: form }, uploadTimeoutMs, signal);
+      return request<T>(method, form, uploadTimeoutMs, signal);
     },
   };
 }

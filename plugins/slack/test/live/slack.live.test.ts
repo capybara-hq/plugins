@@ -5,9 +5,9 @@ import type {
   InboundEvent,
 } from "@capybara-hq/plugin-sdk";
 import { afterAll, describe, expect, it } from "vitest";
-import { createSlackChannel } from "../../src/channel.js";
 import { createSlackDirectory } from "../../src/directory.js";
 import { createSlackIdentitySource } from "../../src/identity.js";
+import { createSlackChannel } from "../broker.js";
 
 /** The in-process source as these tests drive it: a synchronous URL and a plain identity. */
 type InProcessSource = Omit<IdentitySource, "authorizeUrl" | "callback"> & {
@@ -16,7 +16,7 @@ type InProcessSource = Omit<IdentitySource, "authorizeUrl" | "callback"> & {
 };
 const inProcess = (s: IdentitySource) => s as InProcessSource;
 
-import { appTokenCheck, botScopesCheck, botTokenCheck } from "../../src/setup-checks.js";
+import { appTokenCheck, botScopesCheck, botTokenCheck } from "../broker.js";
 
 /**
  * Slack 真实平台验收（不需要人操作的部分）：

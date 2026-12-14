@@ -8,10 +8,10 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cardTokenStore } from "../src/actions.js";
 import type { TelegramApi } from "../src/api.js";
-import { createTelegramChannel } from "../src/channel.js";
 import { OFFSET_TTL_SECONDS, runLongPolling } from "../src/poll.js";
 import type { Kv } from "../src/threads.js";
 import { threadStore } from "../src/threads.js";
+import { createTelegramChannel } from "./broker.js";
 
 const TOKEN = "333:s3cr3t-poll-token";
 const BOT_ID = 333;

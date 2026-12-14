@@ -405,3 +405,23 @@ describe("renderCards: progress card", () => {
     expect(p?.replyMarkup).toBeUndefined();
   });
 });
+
+it.each([
+  ["en", "Review request", "Fill in details", "Open on web", "Link account"],
+  ["zh", "审阅请求", "填写信息", "在网页打开", "绑定账号"],
+] as const)("labels links by purpose in %s", async (locale, review, input, open, bind) => {
+  const url = "https://cap.example/open";
+  const link = { kind: "bind", text: "Open", url } as const;
+  const reviewLink = { ...link, purpose: "review" } as const;
+  const inputLink = { ...link, purpose: "input" } as const;
+  const openLink = { ...link, purpose: "open" } as const;
+  for (const [card, expected] of [
+    [reviewLink, review],
+    [inputLink, input],
+    [openLink, open],
+    [link, bind],
+  ] as const) {
+    const [post] = await renderCards([card], locale, setup().tokens, log);
+    expect(post?.replyMarkup?.inline_keyboard.flat()).toEqual([{ text: expected, url }]);
+  }
+});

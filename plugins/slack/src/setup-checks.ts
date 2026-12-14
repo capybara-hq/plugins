@@ -1,5 +1,4 @@
 import type {
-  ExtensionNet,
   SetupCheckArgs,
   SetupCheckDefinition,
   SetupCheckResult,
@@ -13,8 +12,7 @@ import { workspaceTokenProblem } from "./config.js";
  *
  * Contract: read only (`auth.test`, `apps.connections.open`; the socket is never opened), one
  * request per run, `signal` on every request, no retries, and never a token in a reason or fix:
- * the texts carry only Slack error codes (checked against {@link ERROR_CODE_RE}), the workspace
- * name and id, and scope names.
+ * the texts carry only host-checked Slack error codes, the workspace ID, and scope names.
  */
 
 /** The bot scopes of the manifests in `guides/slack-app.md` (both modes ask for the same set). */
@@ -32,62 +30,27 @@ export const REQUIRED_BOT_SCOPES = [
   "users:read.email",
 ] as const;
 
-export interface SlackSetupCheckOptions {
-  fetch: ExtensionNet["fetch"];
-  /** The Web API root, read at each run (deployment config `apiUrl`, hot). */
-  apiUrl: () => string;
-}
-
 type Text = { en: string; zh: string };
 
 /** What one Web API call answered, without the token or any response text beyond these fields. */
 type CallResult =
-  | { kind: "ok"; body: Record<string, unknown>; headers: Headers }
+  | { kind: "ok"; body: Record<string, unknown>; scopes: readonly string[] }
   | { kind: "error"; code: string }
-  | { kind: "http"; status: number }
   | { kind: "network" };
 
-/** A Slack error code is lowercase words; anything else is not echoed into a result. */
-const ERROR_CODE_RE = /^[a-z][a-z0-9_.]{0,63}$/;
-
-async function slackCall(
-  fetch: ExtensionNet["fetch"],
-  apiUrl: string,
-  method: string,
-  token: string,
-  signal: AbortSignal,
-): Promise<CallResult> {
-  let res: Response;
+async function slackCall(args: SetupCheckArgs): Promise<CallResult> {
+  if (args.target.kind !== "channel-connection" || !args.target.probe) return { kind: "network" };
   try {
-    res = await fetch(new URL(method, apiUrl).href, {
-      method: "POST",
-      headers: {
-        "content-type": "application/x-www-form-urlencoded",
-        authorization: `Bearer ${token}`,
-      },
-      body: "",
-      redirect: "manual",
-      signal,
-    });
+    const r = await args.target.probe(args.signal);
+    if (!r.ok) return { kind: "error", code: r.error ?? "unavailable" };
+    return {
+      kind: "ok",
+      body: { bot_id: r.botId, team_id: r.teamId, is_enterprise_install: r.enterpriseInstall },
+      scopes: r.scopes ?? [],
+    };
   } catch {
     return { kind: "network" };
   }
-  if (res.status !== 200) {
-    await res.body?.cancel().catch(() => undefined);
-    return { kind: "http", status: res.status };
-  }
-  let body: unknown;
-  try {
-    body = await res.json();
-  } catch {
-    return { kind: "network" };
-  }
-  if (typeof body !== "object" || body === null) return { kind: "error", code: "invalid_response" };
-  const b = body as Record<string, unknown>;
-  if (b.ok === true) return { kind: "ok", body: b, headers: res.headers };
-  const code =
-    typeof b.error === "string" && ERROR_CODE_RE.test(b.error) ? b.error : "unknown_error";
-  return { kind: "error", code };
 }
 
 const unknown = (reason: Text): SetupCheckResult => ({ status: "unknown", reason });
@@ -123,17 +86,6 @@ function notAnswered(r: Exclude<CallResult, { kind: "ok" }>): SetupCheckResult {
       en: "Could not reach Slack (network error or timeout); check again later.",
       zh: "无法连接 Slack（网络错误或超时），请稍后再检查。",
     });
-  if (r.kind === "http") {
-    if (r.status === 429)
-      return unknown({
-        en: "Slack is rate limiting requests; check again in a minute.",
-        zh: "Slack 正在限流，请一分钟后再检查。",
-      });
-    return unknown({
-      en: `Slack answered HTTP ${r.status}; check again later.`,
-      zh: `Slack 返回 HTTP ${r.status}，请稍后再检查。`,
-    });
-  }
   if (r.code === "ratelimited" || r.code === "rate_limited")
     return unknown({
       en: "Slack is rate limiting requests; check again in a minute.",
@@ -202,18 +154,6 @@ function plain(s: unknown, max = 80): string | undefined {
   return t === "" ? undefined : t;
 }
 
-/** The connection config fields the checks read (the config as `channel@1` verify receives it). */
-function tokens(args: SetupCheckArgs): { botToken?: string; appToken?: string } | undefined {
-  if (args.target.kind !== "channel-connection") return undefined;
-  const c = args.target.config;
-  if (typeof c !== "object" || c === null) return {};
-  const x = c as Record<string, unknown>;
-  return {
-    ...(typeof x.botToken === "string" && x.botToken !== "" && { botToken: x.botToken }),
-    ...(typeof x.appToken === "string" && x.appToken !== "" && { appToken: x.appToken }),
-  };
-}
-
 const NOT_A_CONNECTION = unknown({
   en: "This check applies to Slack channel connections only.",
   zh: "此检查只适用于 Slack 渠道连接。",
@@ -227,14 +167,14 @@ const NO_BOT_TOKEN = failing(
 );
 
 /** `bot-token`: `auth.test` with the connection's bot token. */
-export function botTokenCheck(opts: SlackSetupCheckOptions): SetupCheckDefinition {
+export function botTokenCheck(): SetupCheckDefinition {
   return {
     place: "channel-connection",
     async run(args) {
-      const t = tokens(args);
-      if (t === undefined) return NOT_A_CONNECTION;
-      if (t.botToken === undefined) return NO_BOT_TOKEN;
-      const r = await slackCall(opts.fetch, opts.apiUrl(), "auth.test", t.botToken, args.signal);
+      if (args.target.kind !== "channel-connection") return NOT_A_CONNECTION;
+      const t = args.target.credentialPresent;
+      if (!t?.botToken) return NO_BOT_TOKEN;
+      const r = await slackCall(args);
       if (r.kind !== "ok") {
         return (r.kind === "error" && botTokenRefused(r.code)) || notAnswered(r);
       }
@@ -261,9 +201,7 @@ export function botTokenCheck(opts: SlackSetupCheckOptions): SetupCheckDefinitio
             zh: "从 Install App 复制 Bot User OAuth Token（xoxb-…）填进「机器人令牌」。",
           },
         );
-      const teamId = plain(r.body.team_id, 32) ?? "";
-      const team = plain(r.body.team);
-      const where = team !== undefined ? `${team} (${teamId})` : teamId;
+      const where = plain(r.body.team_id, 32) ?? "";
       return {
         status: "ok",
         reason: {
@@ -279,18 +217,18 @@ export function botTokenCheck(opts: SlackSetupCheckOptions): SetupCheckDefinitio
  * `bot-scopes`: the scopes Slack reports for the bot token (`x-oauth-scopes` on `auth.test`)
  * against {@link REQUIRED_BOT_SCOPES}; extra scopes are fine.
  */
-export function botScopesCheck(opts: SlackSetupCheckOptions): SetupCheckDefinition {
+export function botScopesCheck(): SetupCheckDefinition {
   return {
     place: "channel-connection",
     async run(args) {
-      const t = tokens(args);
-      if (t === undefined) return NOT_A_CONNECTION;
-      if (t.botToken === undefined)
+      if (args.target.kind !== "channel-connection") return NOT_A_CONNECTION;
+      const t = args.target.credentialPresent;
+      if (!t?.botToken)
         return unknown({
           en: "No bot token is set yet, so the scopes cannot be read.",
           zh: "还没有填写机器人令牌，无法读取权限。",
         });
-      const r = await slackCall(opts.fetch, opts.apiUrl(), "auth.test", t.botToken, args.signal);
+      const r = await slackCall(args);
       if (r.kind !== "ok") {
         if (r.kind === "error" && (REFUSED.has(r.code) || r.code === "not_allowed_token_type"))
           return unknown({
@@ -299,18 +237,12 @@ export function botScopesCheck(opts: SlackSetupCheckOptions): SetupCheckDefiniti
           });
         return notAnswered(r);
       }
-      const header = r.headers.get("x-oauth-scopes");
-      if (header === null)
+      if (!r.scopes.length)
         return unknown({
           en: "Slack did not report the token's scopes; check again later.",
           zh: "Slack 没有返回令牌的权限，请稍后再检查。",
         });
-      const granted = new Set(
-        header
-          .split(",")
-          .map((s) => s.trim())
-          .filter((s) => s !== ""),
-      );
+      const granted = new Set(r.scopes);
       const missing = REQUIRED_BOT_SCOPES.filter((s) => !granted.has(s));
       if (missing.length > 0)
         return failing(
@@ -340,18 +272,18 @@ const APP_TOKEN_FIX: Text = {
  * `app-token`: Socket Mode `apps.connections.open` with the connection's app-level token
  * (long connection mode only). Only the answer is read: the WebSocket URL is dropped unopened.
  */
-export function appTokenCheck(opts: SlackSetupCheckOptions): SetupCheckDefinition {
+export function appTokenCheck(): SetupCheckDefinition {
   return {
     place: "channel-connection",
     async run(args) {
-      const t = tokens(args);
-      if (t === undefined) return NOT_A_CONNECTION;
+      if (args.target.kind !== "channel-connection") return NOT_A_CONNECTION;
+      const t = args.target.credentialPresent;
       if (args.mode !== null && args.mode !== "long_connection")
         return unknown({
           en: "Webhook mode does not use an app-level token.",
           zh: "Webhook 模式不使用应用级令牌。",
         });
-      if (t.appToken === undefined)
+      if (!t?.appToken)
         return failing(
           {
             en: "No app-level token is set; Socket Mode needs one.",
@@ -359,13 +291,7 @@ export function appTokenCheck(opts: SlackSetupCheckOptions): SetupCheckDefinitio
           },
           APP_TOKEN_FIX,
         );
-      const r = await slackCall(
-        opts.fetch,
-        opts.apiUrl(),
-        "apps.connections.open",
-        t.appToken,
-        args.signal,
-      );
+      const r = await slackCall(args);
       if (r.kind === "ok")
         return {
           status: "ok",

@@ -2,8 +2,9 @@ import { createServer, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { type FakeTelegramServer, startFakeTelegram } from "@capybara-hq/testing";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { TelegramApiError, telegramApi } from "../src/api.js";
+import { TelegramApiError } from "../src/api.js";
 import { toChannelSendError } from "../src/errors.js";
+import { telegramApi } from "./broker.js";
 
 let fake: FakeTelegramServer;
 beforeEach(async () => {

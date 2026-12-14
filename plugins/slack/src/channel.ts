@@ -1,16 +1,18 @@
 import { createHash } from "node:crypto";
 import {
   type Channel,
+  type ChannelApiRequest,
+  type ChannelBroker,
   ChannelSendError,
   type ChannelTarget,
+  type ChannelUploadReference,
   type ExtensionContext,
   type InboundEvent,
+  isChannelSendError,
   type Logger,
   secret,
   ui,
 } from "@capybara-hq/plugin-sdk";
-import { LogLevel, type Logger as SlackLogger, SocketModeClient } from "@slack/socket-mode";
-import { type FetchFunction, WebClient } from "@slack/web-api";
 import { z } from "zod";
 import { parseBlockActions } from "./actions.js";
 import { renderSend, renderUpdate, type SlackPost } from "./blocks.js";
@@ -28,7 +30,6 @@ import {
   platformErrorCode,
   toChannelSendError,
   toUploadSendError,
-  uploadStatusError,
 } from "./errors.js";
 import { eventToInbound, type SlackProfile, userInfoProfile } from "./inbound.js";
 import { handleSlackWebhook, type SlackEnvelope, type SlashOutcome } from "./webhook.js";
@@ -46,7 +47,7 @@ export const SlackConnection = z.object({
     secret(
       z
         .string()
-        .regex(/^xapp-/, "must be an app-level token starting with xapp-")
+        .refine((v) => /^xapp-/.test(v), "must be an app-level token starting with xapp-")
         .optional(),
     ),
     {
@@ -59,14 +60,17 @@ export const SlackConnection = z.object({
       inboundModes: ["long_connection"],
     },
   ),
-  botToken: ui(secret(z.string().regex(/^xoxb-/, "must be a bot token starting with xoxb-")), {
-    label: { zh: "机器人令牌", en: "Bot token" },
-    help: {
-      zh: "xoxb-…（Install App → Bot User OAuth Token）。",
-      en: "xoxb-… (Install App → Bot User OAuth Token).",
+  botToken: ui(
+    secret(z.string().refine((v) => /^xoxb-/.test(v), "must be a bot token starting with xoxb-")),
+    {
+      label: { zh: "机器人令牌", en: "Bot token" },
+      help: {
+        zh: "xoxb-…（Install App → Bot User OAuth Token）。",
+        en: "xoxb-… (Install App → Bot User OAuth Token).",
+      },
+      placeholder: "xoxb-…",
     },
-    placeholder: "xoxb-…",
-  }),
+  ),
   signingSecret: ui(secret(z.string().min(1).optional()), {
     label: { zh: "签名密钥", en: "Signing secret" },
     help: {
@@ -76,12 +80,13 @@ export const SlackConnection = z.object({
     inboundModes: ["webhook"],
   }),
 });
-type SlackConnectionConfig = z.infer<typeof SlackConnection>;
+type SlackMethod = Extract<ChannelApiRequest, { platform: "slack" }>["method"];
+function authority(broker?: ChannelBroker) {
+  if (!broker?.credentialPresent.botToken) throw new Error("Slack requires a brokered bot token");
+  return broker;
+}
 
 export interface SlackChannelOptions {
-  /** Web API 根地址（默认 https://slack.com/api/；测试指向假 Slack）。 */
-  apiUrl: string;
-  fetch: ExtensionContext["net"]["fetch"];
   log: Logger;
   /** 单次 Web API 请求超时（默认 15 秒）。 */
   requestTimeoutMs?: number;
@@ -215,56 +220,53 @@ interface SocketEnvelope {
   body: unknown;
 }
 
-/**
- * Slack `channel@1`：入站走 Socket Mode（`@slack/socket-mode`，显式 ack），出站走 Web API（`@slack/web-api`）。
- *
- * - 确认：每个信封在 `onEvent` resolve 之后才 ack；`onEvent` reject 时不 ack（Slack 重投：立即、约 1 分钟、
- *   约 5 分钟后共 3 次，https://docs.slack.dev/apis/events-api/ ）；忽略的事件直接 ack。
- * - 重连：关闭 SDK 自带的自动重连（其重连路径里 `apps.connections.open` 失败会成为未处理的 Promise 拒绝），
- *   由本循环负责：Slack 回收连接（`disconnect` 消息）或网络断开后重新 `start()`，连续短命的连接按指数退避
- *   （带抖动）；`start()` 失败、收到 `link_disabled`（应用关闭了 Socket Mode）或连续 5 次短命时抛错（带原因），
- *   内核记 `last_error` 并退避重试。
- * - 出站：WebClient 不重试、限流直接拒绝，失败映射为 `ChannelSendError`（见 errors.ts），由内核重试。
- *   Slack 的 chat.postMessage 没有幂等参数，`idempotencyKey` 忽略（内核按事件序号续投，不靠平台去重）。
- * - 超长文本拆成多条按序发送，返回最后一条的 id；编辑超长抛 `too_large`。
- */
+/** The host owns credentials, discovery and heartbeat. Use the iterator to
+ * bind slash commands to verified envelopes. Only ack accepted events. */
 export function createSlackChannel(opts: SlackChannelOptions): Channel {
-  const { apiUrl, log } = opts;
-  const timeout = opts.requestTimeoutMs ?? 15_000;
+  const { log } = opts;
+  const timeout = opts.requestTimeoutMs ?? 15000;
   const reconnectBase = opts.reconnectBaseMs ?? 1000;
-  const slackLogger: SlackLogger = {
-    debug() {},
-    info: (...m: unknown[]) => log.info(`slack: ${m.map(String).join(" ")}`),
-    warn: (...m: unknown[]) => log.warn(`slack: ${m.map(String).join(" ")}`),
-    error: (...m: unknown[]) => log.error(`slack: ${m.map(String).join(" ")}`),
-    setLevel() {},
-    getLevel: () => LogLevel.INFO,
-    setName() {},
-  };
-  const transport: FetchFunction = (url, init) => opts.fetch(String(url), init);
-  const clientOptions = {
-    slackApiUrl: apiUrl,
-    retryConfig: { retries: 0 },
-    rejectRateLimitedCalls: true,
-    timeout,
-    fetch: transport,
-  };
-  const web = (token: string, signal?: AbortSignal) => {
-    const fetchWithSignal: FetchFunction = signal
-      ? (url, init) =>
-          transport(url, {
-            ...init,
-            signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal,
-          })
-      : transport;
-    return new WebClient(token, {
-      ...clientOptions,
-      logger: slackLogger,
-      fetch: fetchWithSignal,
-    });
-  };
-  const parse = (config: unknown): SlackConnectionConfig => SlackConnection.parse(config);
-
+  const web = (broker: ChannelBroker, signal: AbortSignal) => ({
+    async apiCall(method: SlackMethod, body?: Record<string, unknown>) {
+      let response: Response;
+      try {
+        response = await broker.request(
+          { platform: "slack", method },
+          body,
+          AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
+        );
+      } catch {
+        throw Object.assign(new Error("Slack request failed"), {
+          code: "slack_webapi_request_error",
+        });
+      }
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        const retry = response.headers.get("retry-after");
+        throw Object.assign(
+          new Error("Slack HTTP error"),
+          response.status === 429
+            ? {
+                code: "slack_webapi_rate_limited_error",
+                ...(retry && { retryAfter: Number(retry) }),
+              }
+            : { code: "slack_webapi_http_error", statusCode: response.status },
+        );
+      }
+      const result = (await response.json()) as Record<string, unknown>;
+      if (result.ok !== true) {
+        const error =
+          typeof result.error === "string" && /^[a-z][a-z0-9_.]{0,63}$/.test(result.error)
+            ? result.error
+            : "unknown_error";
+        throw Object.assign(new Error("Slack rejected request"), {
+          code: "slack_webapi_platform_error",
+          data: { error },
+        });
+      }
+      return result;
+    },
+  });
   /**
    * The speaker's profile from `users.info` (`include_locale=true`), cached in kv per team and user
    * for {@link PROFILE_CACHE_TTL_SECONDS} (shared by every replica and connection of the team;
@@ -272,7 +274,7 @@ export function createSlackChannel(opts: SlackChannelOptions): Channel {
    * (rate limit, timeout, kv down) leaves the fields out and caches nothing.
    */
   const lookupProfile = async (
-    botToken: string,
+    broker: ChannelBroker,
     teamId: string,
     userId: string,
     signal: AbortSignal,
@@ -290,7 +292,7 @@ export function createSlackChannel(opts: SlackChannelOptions): Channel {
     let profile: SlackProfile | undefined;
     try {
       const s = AbortSignal.any([signal, AbortSignal.timeout(PROFILE_TIMEOUT_MS)]);
-      const r = (await web(botToken, s).apiCall("users.info", {
+      const r = (await web(broker, s).apiCall("users.info", {
         user: userId,
         include_locale: true,
       })) as { user?: unknown };
@@ -320,7 +322,7 @@ export function createSlackChannel(opts: SlackChannelOptions): Channel {
    * the same payload yields the same event and dedupe works across a mode switch).
    */
   const toEvent = async (
-    c: SlackConnectionConfig,
+    c: ChannelBroker,
     botUserId: string,
     { type, body }: SlackEnvelope,
     signal: AbortSignal,
@@ -331,19 +333,14 @@ export function createSlackChannel(opts: SlackChannelOptions): Channel {
       if (cand.kind === "directory") return cand.event;
       // The event's own user_profile wins for the name and avatar; users.info adds the time zone
       // and language it lacks
-      const looked = await lookupProfile(
-        c.botToken,
-        cand.event.sender.tenantId,
-        cand.userId,
-        signal,
-      );
+      const looked = await lookupProfile(c, cand.event.sender.tenantId, cand.userId, signal);
       const p = looked || cand.profile ? { ...looked, ...cand.profile } : undefined;
       return { ...cand.event, sender: withProfile(cand.event.sender, p) };
     }
     const a = parseBlockActions(body);
     if (!a) return null;
     const p =
-      (await lookupProfile(c.botToken, a.sender.tenantId, a.sender.externalId, signal)) ??
+      (await lookupProfile(c, a.sender.tenantId, a.sender.externalId, signal)) ??
       (a.username !== undefined ? { displayName: a.username } : undefined);
     return {
       type: "card_action",
@@ -355,26 +352,26 @@ export function createSlackChannel(opts: SlackChannelOptions): Channel {
     };
   };
 
-  /** kv key of a connection's bot user id; includes a token hash so a new token misses. */
-  const botUserKey = (connectionId: string, botToken: string) =>
-    `bot-user/${connectionId}/${createHash("sha256").update(botToken).digest("hex").slice(0, 16)}`;
-  const rememberBotUser = async (connectionId: string, botToken: string, id: string) => {
+  /** kv key of a connection's bot user id; changes with the broker configuration. */
+  const botUserKey = (connectionId: string, broker: ChannelBroker) =>
+    `bot-user/${connectionId}/${createHash("sha256").update(broker.configVersion).digest("hex").slice(0, 16)}`;
+  const rememberBotUser = async (connectionId: string, broker: ChannelBroker, id: string) => {
     await opts.kv
-      ?.set(botUserKey(connectionId, botToken), id, { ttlSeconds: BOT_USER_CACHE_TTL_SECONDS })
+      ?.set(botUserKey(connectionId, broker), id, { ttlSeconds: BOT_USER_CACHE_TTL_SECONDS })
       .catch(() => {});
   };
   /** The bot user id from the kv cache, or `auth.test` on a miss (then cached for an hour). */
-  const botUserIdOf = async (connectionId: string, botToken: string, signal: AbortSignal) => {
-    const hit = await opts.kv?.get(botUserKey(connectionId, botToken)).catch(() => null);
+  const botUserIdOf = async (connectionId: string, broker: ChannelBroker, signal: AbortSignal) => {
+    const hit = await opts.kv?.get(botUserKey(connectionId, broker)).catch(() => null);
     if (hit) return hit;
     let id: string | undefined;
     try {
-      id = ((await web(botToken, signal).apiCall("auth.test")) as { user_id?: string }).user_id;
+      id = ((await web(broker, signal).apiCall("auth.test")) as { user_id?: string }).user_id;
     } catch (e) {
       throw describe(e, "auth.test");
     }
     if (!id) throw new Error("Slack auth.test returned no bot user");
-    await rememberBotUser(connectionId, botToken, id);
+    await rememberBotUser(connectionId, broker, id);
     return id;
   };
 
@@ -385,10 +382,11 @@ export function createSlackChannel(opts: SlackChannelOptions): Channel {
    * wrong guess only makes the reply fail as `target_gone`).
    */
   const isBotDm = async (
-    c: SlackConnectionConfig,
+    c: ChannelBroker,
     connectionId: string,
     userId: string,
     channelId: string,
+    triggerId: string,
     signal: AbortSignal,
   ): Promise<boolean> => {
     const key = `dm/${connectionId}/${userId}`;
@@ -396,7 +394,7 @@ export function createSlackChannel(opts: SlackChannelOptions): Channel {
     if (hit) return hit === channelId;
     try {
       const s = AbortSignal.any([signal, AbortSignal.timeout(COMMAND_CALL_TIMEOUT_MS)]);
-      const r = (await web(c.botToken, s).apiCall("conversations.open", { users: userId })) as {
+      const r = (await web(c, s).apiCall("conversations.open", { trigger_id: triggerId })) as {
         channel?: { id?: string };
       };
       const id = r.channel?.id;
@@ -418,11 +416,9 @@ export function createSlackChannel(opts: SlackChannelOptions): Channel {
    * Mode redelivery of the same command (same `trigger_id`) reuses the cached echo.
    */
   const postEcho = async (
-    c: SlackConnectionConfig,
+    c: ChannelBroker,
     connectionId: string,
-    channelId: string,
     triggerId: string,
-    text: string,
     signal: AbortSignal,
   ): Promise<{ ts: string } | { error: string }> => {
     const key = `cmd-echo/${connectionId}/${createHash("sha256").update(triggerId).digest("hex").slice(0, 32)}`;
@@ -430,10 +426,9 @@ export function createSlackChannel(opts: SlackChannelOptions): Channel {
     if (hit) return { ts: hit };
     try {
       const s = AbortSignal.any([signal, AbortSignal.timeout(COMMAND_CALL_TIMEOUT_MS)]);
-      const r = (await web(c.botToken, s).apiCall("chat.postMessage", {
-        channel: channelId,
-        text,
-      })) as { ts?: string };
+      const r = (await web(c, s).apiCall("chat.postMessage", { trigger_id: triggerId })) as {
+        ts?: string;
+      };
       if (!r.ts) return { error: "no_ts" };
       await opts.kv?.set(key, r.ts, { ttlSeconds: COMMAND_ECHO_TTL_SECONDS }).catch(() => {});
       return { ts: r.ts };
@@ -450,7 +445,7 @@ export function createSlackChannel(opts: SlackChannelOptions): Channel {
    * lands in its thread. Anything that cannot be served gets an ephemeral hint and no event.
    */
   const toCommand = async (
-    c: SlackConnectionConfig,
+    c: ChannelBroker,
     connectionId: string,
     body: unknown,
     signal: AbortSignal,
@@ -459,13 +454,13 @@ export function createSlackChannel(opts: SlackChannelOptions): Channel {
     if (!cmd) return { event: null, response: undefined };
     const text = slashCommandText(cmd.command, cmd.text);
     if (text === null) return { event: null, response: ephemeral(SLASH_REPLIES.usage) };
-    const profile = lookupProfile(c.botToken, cmd.teamId, cmd.userId, signal).then(
+    const profile = lookupProfile(c, cmd.teamId, cmd.userId, signal).then(
       (p) => p ?? (cmd.userName !== undefined ? { displayName: cmd.userName } : undefined),
     );
     const sender = { externalId: cmd.userId, tenantId: cmd.teamId };
     if (cmd.channelId.startsWith("D")) {
       const [own, p] = await Promise.all([
-        isBotDm(c, connectionId, cmd.userId, cmd.channelId, signal),
+        isBotDm(c, connectionId, cmd.userId, cmd.channelId, cmd.triggerId, signal),
         profile,
       ]);
       if (!own) return { event: null, response: ephemeral(SLASH_REPLIES.wrongDm) };
@@ -481,9 +476,8 @@ export function createSlackChannel(opts: SlackChannelOptions): Channel {
         response: ephemeral(escapeSlack(typedCommand(cmd))),
       };
     }
-    const echoText = `<@${cmd.userId}>: ${escapeSlack(typedCommand(cmd))}`;
     const [echo, p] = await Promise.all([
-      postEcho(c, connectionId, cmd.channelId, cmd.triggerId, echoText, signal),
+      postEcho(c, connectionId, cmd.triggerId, signal),
       profile,
     ]);
     if ("error" in echo) {
@@ -524,11 +518,11 @@ export function createSlackChannel(opts: SlackChannelOptions): Channel {
       files: { maxBytes: SLACK_FILE_MAX_BYTES, imageMaxBytes: SLACK_FILE_MAX_BYTES },
     },
 
-    async verify({ config, signal }) {
-      const c = parse(config);
+    async verify({ broker, signal }) {
+      const c = authority(broker);
       let r: { user_id?: string; user?: string; team_id?: string; is_enterprise_install?: boolean };
       try {
-        r = (await web(c.botToken, signal).apiCall("auth.test")) as typeof r;
+        r = (await web(c, signal).apiCall("auth.test")) as typeof r;
       } catch (e) {
         throw describe(e, "auth.test");
       }
@@ -539,21 +533,20 @@ export function createSlackChannel(opts: SlackChannelOptions): Channel {
       return { botUserId: r.user_id, botName: r.user ?? r.user_id, tenantId: r.team_id };
     },
 
-    async connect({ connectionId, config, onEvent, signal }) {
-      const c = parse(config);
+    async connect({ connectionId, broker, onEvent, signal }) {
+      const c = authority(broker);
       // A plain Error: the supervisor records it as last_error and backs off
-      if (c.appToken === undefined) throw new Error(SOCKET_MODE_NEEDS_APP_TOKEN);
-      const appToken = c.appToken;
+      if (!c.credentialPresent.appToken) throw new Error(SOCKET_MODE_NEEDS_APP_TOKEN);
       let botUserId: string;
       try {
-        const r = (await web(c.botToken, signal).apiCall("auth.test")) as { user_id?: string };
+        const r = (await web(c, signal).apiCall("auth.test")) as { user_id?: string };
         if (!r.user_id) throw new Error("no bot user");
         botUserId = r.user_id;
       } catch (e) {
         if (signal.aborted) return;
         throw describe(e, "auth.test");
       }
-      await rememberBotUser(connectionId, c.botToken, botUserId);
+      await rememberBotUser(connectionId, c, botUserId);
 
       const handle = async ({ ack, type, body }: SocketEnvelope) => {
         let event: InboundEvent | null = null;
@@ -590,60 +583,45 @@ export function createSlackChannel(opts: SlackChannelOptions): Channel {
         });
       };
 
-      // 中止后最多等 3 秒完成关闭握手（只建一次，不随每轮重连累积计时器）
-      const abortedGrace = new Promise<void>((r) => {
-        if (signal.aborted) r();
-        else signal.addEventListener("abort", () => r(), { once: true });
-      }).then(() => pause(3000, new AbortController().signal));
       let shortLived = 0;
       while (!signal.aborted) {
         const startedAt = Date.now();
         let disconnectReason: string | undefined;
-        const client = new SocketModeClient({
-          appToken,
-          autoReconnectEnabled: false,
-          logger: slackLogger,
-          clientOptions: { ...clientOptions },
+        const opened = await c.openSocket(signal).catch((e) => {
+          if (signal.aborted) return;
+          throw describe(e, "Socket Mode connection");
         });
-        const closed = new Promise<void>((r) => {
-          client.on("disconnected", () => r());
-        });
-        client.on("slack_event", (env: SocketEnvelope) => {
-          void handle(env);
-        });
-        // Slack 的 disconnect 消息（refresh_requested / warning / link_disabled）SDK 不转发，自己从原始帧里读原因
-        client.on("ws_message", (data: unknown) => {
-          if (typeof data !== "string" || !data.includes('"disconnect"')) return;
-          try {
-            const m = JSON.parse(data) as { type?: unknown; reason?: unknown };
-            if (m.type === "disconnect" && typeof m.reason === "string")
-              disconnectReason = m.reason;
-          } catch {
-            // 不是 JSON：SDK 自己会忽略
-          }
-        });
-        const stop = () => {
-          void client.disconnect().catch(() => {});
-        };
-        signal.addEventListener("abort", stop, { once: true });
+        if (!opened) return;
+        const { socket } = opened;
         try {
-          try {
-            await client.start();
-          } catch (e) {
+          if (opened.platform !== "slack") throw new Error("Unexpected socket provider");
+          if (signal.aborted) return;
+          for await (const raw of socket) {
             if (signal.aborted) return;
-            await client.disconnect().catch(() => {});
-            throw describe(e, "Socket Mode connection");
+            if (typeof raw !== "string") continue;
+            let frame: Record<string, unknown>;
+            try {
+              frame = JSON.parse(raw);
+            } catch {
+              continue;
+            }
+            if (!frame || typeof frame.type !== "string") continue;
+            if (frame.type === "disconnect") {
+              if (typeof frame.reason === "string") disconnectReason = frame.reason;
+              break;
+            }
+            const id = frame.envelope_id;
+            if (typeof id !== "string" || !id) continue;
+            await handle({
+              type: frame.type,
+              body: frame.payload,
+              async ack(payload = {}) {
+                if (!signal.aborted) socket.send(JSON.stringify({ envelope_id: id, payload }));
+              },
+            });
           }
-          // 中止发生在 apps.connections.open 进行中时，stop() 当时还没有 socket 可关：这里补关
-          if (signal.aborted) {
-            await Promise.race([client.disconnect().catch(() => {}), abortedGrace]);
-            return;
-          }
-          await Promise.race([closed, abortedGrace]);
         } finally {
-          signal.removeEventListener("abort", stop);
-          client.removeAllListeners("slack_event");
-          client.removeAllListeners("ws_message");
+          socket.close();
         }
         if (signal.aborted) return;
         if (disconnectReason === "link_disabled") {
@@ -673,12 +651,11 @@ export function createSlackChannel(opts: SlackChannelOptions): Channel {
     },
 
     webhook: {
-      async handle({ connectionId, config, request, signal }) {
-        const c = parse(config);
+      async handle({ connectionId, broker, request, signal }) {
+        const c = authority(broker);
         return handleSlackWebhook({
-          config: c,
           request,
-          botUserId: () => botUserIdOf(connectionId, c.botToken, signal),
+          botUserId: () => botUserIdOf(connectionId, c, signal),
           command: async (body) => {
             try {
               return await toCommand(c, connectionId, body, signal);
@@ -709,9 +686,9 @@ export function createSlackChannel(opts: SlackChannelOptions): Channel {
     // Ruling R5: chat.postMessage has no idempotency parameter, so `idempotencyKey` is ignored. If a
     // replica dies between this send and the kernel's advance, the resend after recovery shows a
     // second copy of the card; a decision made on the first copy is not reflected back onto it.
-    async send({ config, target, message, signal, locale }) {
-      const c = parse(config);
-      const client = web(c.botToken, signal);
+    async send({ broker, target, message, signal, locale }) {
+      const c = authority(broker);
+      const client = web(c, signal);
       const threadTs = threadTsOf(target);
       let last: string | undefined;
       const post = async (p: SlackPost) => {
@@ -756,9 +733,9 @@ export function createSlackChannel(opts: SlackChannelOptions): Channel {
     // thread). `kind` makes no difference (Slack shows images inline either way); `idempotencyKey`
     // is ignored (Ruling R5). The signed URL is a credential: it is sent no token and never appears in
     // an error or a log. No retries here; the kernel retries.
-    async sendFile({ config, target, file, signal }) {
-      const c = parse(config);
-      const client = web(c.botToken, signal);
+    async sendFile({ broker, target, file, signal }) {
+      const c = authority(broker);
+      const client = web(c, signal);
       const name = slackFileName(file.name);
       let upload: { upload_url?: unknown; file_id?: unknown };
       try {
@@ -769,30 +746,27 @@ export function createSlackChannel(opts: SlackChannelOptions): Channel {
       } catch (e) {
         throw toUploadSendError(e);
       }
-      const { upload_url: url, file_id: id } = upload;
-      if (typeof url !== "string" || url === "" || typeof id !== "string" || id === "") {
+      const { upload_url: reference, file_id: id } = upload;
+      if (
+        typeof reference !== "string" ||
+        reference === "" ||
+        typeof id !== "string" ||
+        id === ""
+      ) {
         throw new ChannelSendError("Slack returned no upload URL", {
           retryable: false,
           reason: "rejected",
         });
       }
-      let res: Response;
       try {
-        res = await opts.fetch(url, {
-          method: "POST",
-          headers: { "content-type": "application/octet-stream" },
-          body: file.data,
-          signal,
-        });
-      } catch {
-        // No cause: a fetch error may carry the URL
+        await c.upload(reference as ChannelUploadReference, file.data, signal);
+      } catch (error) {
+        if (isChannelSendError(error)) throw error;
         throw new ChannelSendError(
           signal.aborted ? "files upload aborted" : "files upload failed (network)",
           { retryable: true },
         );
       }
-      await res.body?.cancel().catch(() => undefined);
-      if (!res.ok) throw uploadStatusError(res.status, res.headers.get("retry-after"));
       const threadTs = threadTsOf(target);
       let done: unknown;
       try {
@@ -808,13 +782,13 @@ export function createSlackChannel(opts: SlackChannelOptions): Channel {
       return ts === undefined ? {} : { messageId: `${target.chatId}:${ts}` };
     },
 
-    async update({ config, messageId, message, signal, locale }) {
+    async update({ broker, messageId, message, signal, locale }) {
       const p = renderUpdate(message, locale);
       const { channel, ts } = parseMessageId(messageId);
-      const c = parse(config);
+      const c = authority(broker);
       const edit = async (q: SlackPost) => {
         try {
-          await web(c.botToken, signal).apiCall("chat.update", {
+          await web(c, signal).apiCall("chat.update", {
             channel,
             ts,
             text: q.text,

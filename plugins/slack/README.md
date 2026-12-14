@@ -218,6 +218,13 @@ Notes for operators:
 
 ## Commands
 
+**Outside a DM, the echo posts the command arguments publicly in the conversation.**
+Do not include secrets or private data in a slash command.
+
+For brokered Socket Mode, read envelopes through the socket's async iterator. The host records
+slash commands on iterator reads only. A message listener registered with `addEventListener`
+alone grants no DM check or echo.
+
 The kernel parses commands from the message text: `/new` (DM: start a new conversation), `/device [name]`
 (DM: list or set your default device) and `/<skill> args` (invoke a skill). The Slack client,
 however, treats any message starting with `/` as a slash command and refuses names no app registered

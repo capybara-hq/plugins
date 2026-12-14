@@ -10,7 +10,8 @@ import {
 } from "@capybara-hq/testing";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { encodeActionValue } from "../src/actions.js";
-import { createSlackChannel, PROFILE_CACHE_TTL_SECONDS } from "../src/channel.js";
+import { PROFILE_CACHE_TTL_SECONDS } from "../src/channel.js";
+import { createSlackChannel } from "./broker.js";
 
 /**
  * Sender time zone and language (channel@1 `InboundSender.timeZone` / `locale`) from `users.info`
@@ -90,7 +91,9 @@ beforeAll(async () => {
     });
     let text = await upstream.text();
     if (method === "users.info" && upstream.ok) {
-      const params = new URLSearchParams(body.toString());
+      const params = await new Response(new Uint8Array(body), {
+        headers: { "content-type": req.headers["content-type"] ?? "" },
+      }).formData();
       const json = JSON.parse(text) as { ok: boolean; user?: { id: string } };
       const extra = json.user ? PLATFORM_USERS[json.user.id] : undefined;
       if (json.ok && json.user && extra) {

@@ -3,8 +3,9 @@ import {
   DIRECTORY_EXTENSION_POINT,
   defineExtension,
   IDENTITY_SOURCE_EXTENSION_POINT,
+  SLACK_SOCKET_PROFILE,
 } from "@capybara-hq/plugin-sdk";
-import { createSlackChannel } from "./channel.js";
+import { createSlackChannel, SlackConnection } from "./channel.js";
 import { SlackDeployment, SlackPlatform } from "./config.js";
 import { createSlackDirectory } from "./directory.js";
 import { createSlackIdentitySource } from "./identity.js";
@@ -21,21 +22,8 @@ export {
   REQUIRED_BOT_SCOPES,
 } from "./setup-checks.js";
 
-/**
- * Slack 插件：三种能力共用一个身份键（`slack:<team id>` + Slack user id）。
- * - `channel@1`（机器人）：经 Socket Mode 收事件（无需公网回调地址）、经 Web API 发消息，卡片渲染为 Block Kit。
- *   Webhook inbound mode (Events API / Interactivity Request URLs, signed with the connection's
- *   `signingSecret`) is the alternative to Socket Mode.
- *   凭据（应用级令牌、机器人令牌）由内核按渠道连接配置传入。
- * - `identity-source@1`（Sign in with Slack，OpenID Connect）：部署级 `clientId` / `clientSecret`,
- *   enabled in the extension page's Sign-in section (or `login-sources.update`).
- * - `directory@1`（通讯录，`users.list`）：the overridable `directory.teamId` / `directory.botToken`.
- * - Setup checks (`permissions.setupChecks`): the live rows of the `slack-app` guide, read only.
- * 凭据都由内核按配置传入，故不需要 `secrets` 权限。`permissions.network` 只展示：OIDC 与 Web API 都在
- * `slack.com`；Socket Mode 的 WSS 主机由 Slack 分配（如 `wss-primary.slack.com`、`wss-backup.slack.com`、
- * `wss-111.slack.com`），清单不支持通配，列出主要的一个。File uploads (`sendFile`) POST to the signed URL
- * Slack returns on `files.slack.com`.
- */
+/** Socket discovery, connection credentials, webhook verification and signed uploads
+ * stay with the host. The directory and login providers have separate grants. */
 export default defineExtension({
   name: "slack",
   version: "0.1.0-rc.26",
@@ -63,7 +51,73 @@ export default defineExtension({
       },
     },
   ],
+  channelConnectionSchema: SlackConnection,
   permissions: {
+    channelCredentials: [
+      {
+        scheme: "slack-bot",
+        operation: "channel.verify",
+        purpose: { en: "Verify the workspace bot.", zh: "验证工作区机器人。" },
+      },
+      ...(["channel.connect", "channel.webhook"] as const).map((operation) => ({
+        scheme: "slack-bot" as const,
+        operation,
+        purpose: {
+          en: "Identify speakers, check command DMs and publicly echo command arguments in the conversation.",
+          zh: "识别发言者、核对命令私聊并在会话中公开回显命令参数。",
+        },
+      })),
+      {
+        scheme: "slack-socket",
+        operation: "channel.connect",
+        profile: SLACK_SOCKET_PROFILE,
+        purpose: {
+          en: "Open Socket Mode to receive and acknowledge events.",
+          zh: "通过 Socket Mode 接收并确认事件。",
+        },
+      },
+      {
+        scheme: "slack-signature",
+        operation: "channel.webhook",
+        purpose: {
+          en: "Verify Slack request signatures before dispatch.",
+          zh: "派发前验证 Slack 请求签名。",
+        },
+      },
+      {
+        scheme: "slack-bot",
+        operation: "channel.send",
+        purpose: { en: "Post replies to the conversation.", zh: "向会话发送回复。" },
+      },
+      {
+        scheme: "slack-bot",
+        operation: "channel.update",
+        purpose: { en: "Edit bot messages.", zh: "编辑机器人消息。" },
+      },
+      {
+        scheme: "slack-bot",
+        operation: "channel.sendFile",
+        purpose: { en: "Upload and share attachments.", zh: "上传和分享附件。" },
+      },
+      {
+        scheme: "slack-bot",
+        operation: "channel.setup.bot-token",
+        purpose: { en: "Check the workspace bot token.", zh: "检查工作区机器人令牌。" },
+      },
+      {
+        scheme: "slack-bot",
+        operation: "channel.setup.bot-scopes",
+        purpose: { en: "Check the granted Slack scopes.", zh: "检查授予的 Slack 权限。" },
+      },
+      {
+        scheme: "slack-app-probe",
+        operation: "channel.setup.app-token",
+        purpose: {
+          en: "Check Socket Mode without opening a socket.",
+          zh: "不建立连接，仅检查 Socket Mode。",
+        },
+      },
+    ],
     // Isolated sign-in: the kernel exchanges the code with the client secret at Slack and verifies
     // the ID token against Slack's JWKS; the team and user come from Slack's namespaced claims.
     identityPolicy: {
@@ -177,14 +231,6 @@ export default defineExtension({
         en: "Caches Slack member profiles so platform replicas can identify speakers without repeated lookups.",
       },
     },
-    fullAccess: {
-      rawEgress: {
-        purpose: {
-          zh: "打开 Slack Socket Mode 所需的 WebSocket，持续接收入站事件并向 Slack 确认。",
-          en: "Opens the WebSocket required by Slack Socket Mode to receive inbound events and acknowledge them to Slack.",
-        },
-      },
-    },
   },
   config: { deployment: SlackDeployment },
   setup(ctx) {
@@ -192,8 +238,6 @@ export default defineExtension({
     ctx.provide(
       CHANNEL_EXTENSION_POINT,
       createSlackChannel({
-        apiUrl,
-        fetch: ctx.net.fetch,
         log: ctx.log,
         get kv() {
           return ctx.kv;
@@ -221,13 +265,8 @@ export default defineExtension({
         }),
       }),
     );
-    // ctx.config is a getter: read the API root at each check run
-    const checks = {
-      fetch: ctx.net.fetch,
-      apiUrl: () => SlackPlatform.parse(ctx.config ?? {}).apiUrl,
-    };
-    ctx.setup.check("bot-token", botTokenCheck(checks));
-    ctx.setup.check("bot-scopes", botScopesCheck(checks));
-    ctx.setup.check("app-token", appTokenCheck(checks));
+    ctx.setup.check("bot-token", botTokenCheck());
+    ctx.setup.check("bot-scopes", botScopesCheck());
+    ctx.setup.check("app-token", appTokenCheck());
   },
 });
