@@ -146,6 +146,67 @@ describe.skipIf(!dockerAvailable)("device-docker concurrent exec", { timeout: 12
     }
   });
 
+  it.each(["lost first stop", "all verifications fail"] as const)(
+    "preserves foreground abort output and a live sibling when %s",
+    async (fault) => {
+      const tag = newExecTag();
+      const h = await create();
+      const stop = new AbortController();
+      const sibling = new AbortController();
+      let attempts = 0;
+      let probes = 0;
+      const first = createDockerSandbox(
+        {
+          endpoint: proxy.endpoint,
+          runtime: "runc",
+          network: netName,
+          egressProxyImage: images.egressImage,
+        },
+        {
+          beforeStop: async () => {
+            if (++attempts === 1 && fault === "lost first stop") throw new Error("lost stop");
+          },
+          beforeVerify: async () => {
+            if (++probes === 1 || fault === "all verifications fail")
+              throw new Error("lost verification");
+          },
+        },
+      );
+      const a = first.exec(h, {
+        command: "printf captured; printf warning >&2; sleep 315 & sleep 316",
+        timeoutMs: 60000,
+        maxOutputBytes: 1000,
+        signal: stop.signal,
+        tag,
+        actor,
+      });
+      const b = exec(h, "sleep 317", { signal: sibling.signal });
+      try {
+        await waitUntil(async () => (await count(h, "^sleep 31[567]")) === 3, 15000);
+        stop.abort();
+        expect(await a).toMatchObject({
+          exitCode: null,
+          timedOut: false,
+          stdout: "captured",
+          stderr: "warning",
+        });
+        expect(attempts).toBe(3);
+        expect(await count(h, "^sleep 31[56]")).toBe(0);
+        if (fault === "all verifications fail") {
+          expect(probes).toBe(3);
+          expect(await first.kill(h, { tags: [tag] }, sig())).toEqual({ killed: [], stopped: [] });
+          expect((await sbx.kill(h, { tags: [tag] }, sig())).stopped).toEqual([tag]);
+        }
+        expect(await count(h, "^sleep 317")).toBe(1);
+      } finally {
+        stop.abort();
+        sibling.abort();
+        await Promise.allSettled([a, b]);
+        await sbx.destroy(h, sig(), null);
+      }
+    },
+  );
+
   it("kill matches whole tags: tags differing in the last digit stay distinct", async () => {
     const h = await create();
     try {

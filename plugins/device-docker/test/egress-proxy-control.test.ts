@@ -497,8 +497,13 @@ describe("apply", () => {
 });
 
 describe("private hosts per command", () => {
-  const fake = () => {
-    const state = createEgressState({ mode: "allowlist", allowHosts: [], log: quiet });
+  const fake = (exitDir?: string) => {
+    const state = createEgressState({
+      mode: "allowlist",
+      allowHosts: [],
+      log: quiet,
+      ...(exitDir && { exitDir }),
+    });
     let destroyed = 0;
     const sock = (address?: string) =>
       Object.assign(new EventEmitter(), {
@@ -527,6 +532,21 @@ describe("private hosts per command", () => {
     expect(destroyed()).toBe(0);
     // the narrowing of its own hosts closes it before the apply answers
     await state.apply(cfgOf([]), [], "cmd-a");
+    expect(destroyed()).toBe(2);
+    expect(state.connections).toBe(0);
+  });
+
+  it("retiring a finished command closes its sockets and keeps its report", async () => {
+    const d = mkdtempSync(join(tmpdir(), "egress-complete-"));
+    const { state, sock, destroyed } = fake(d);
+    await state.apply(cfgOf([]), ["10.1.2.3"], "cmd-a");
+    const entry = state.admit("10.1.2.3", sock(), undefined, { tag: "cmd-a", port: 80 });
+    entry.private = true;
+    expect(state.keep(entry, sock("10.1.2.3"))).toBe(true);
+    state.recordAccess("cmd-a", "10.1.2.3");
+    writeFileSync(join(d, "cmd-a.exit"), '{"code":0}');
+    expect(state.report("cmd-a").privateAccess).toEqual(["10.1.2.3"]);
+    expect(state.privateHostsOf("cmd-a")).toEqual([]);
     expect(destroyed()).toBe(2);
     expect(state.connections).toBe(0);
   });
@@ -651,6 +671,30 @@ describe("control socket", () => {
       launched: false,
     });
     expect(restarted.report("tag-2").startedAt).toBeNull();
+  });
+
+  it("invalidates old network tickets on a no-op and on proxy replacement", async () => {
+    const state = newState([]);
+    const old = state.reserve();
+    await state.apply(cfgOf([]), undefined, null, state.reserve());
+    await expect(state.apply(cfgOf([A]), [], null, old)).rejects.toThrow(/stale/i);
+    const fresh = newState([]);
+    await expect(fresh.apply(cfgOf([A]), [], null, state.reserve())).rejects.toThrow(/stale/i);
+    expect(fresh.policy.allowHosts).toEqual([]);
+  });
+
+  it("keeps a late recovery reservation behind every ordinary policy", async () => {
+    const state = newState([]);
+    const ordinary = state.reserve();
+    const initial = state.reserve(true);
+    await state.apply(cfgOf([A]), [], null, initial);
+    await state.apply(cfgOf([]), [], null, ordinary);
+    await expect(state.apply(cfgOf([A]), [], null, state.reserve(true))).rejects.toThrow(/stale/i);
+    await expect(state.apply(cfgOf([]), ["10.1.2.3"], null, state.reserve(true))).rejects.toThrow(
+      /stale/i,
+    );
+    await state.apply(cfgOf([]), [], "parallel", state.reserve(true));
+    expect(state.policy.allowHosts).toEqual([]);
   });
 
   it("a lost stop reply leaves both admitted and unseen tags blocked across proxy replacement", async () => {

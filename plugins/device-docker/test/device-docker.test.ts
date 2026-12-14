@@ -721,6 +721,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
         );
         await docker("rm", "-f", tmp);
         try {
+          expect(await other.resume(h, sig())).toBe("resumed");
           expect(
             (
               await other.exec(h, {
@@ -735,6 +736,8 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
           expect(JSON.parse(await docker("inspect", `${name}-egress`))[0].Config.Image).toBe(
             `${images.egressImage}-other`,
           );
+          await docker("stop", "-t", "1", name);
+          expect(await sbx.resume(h, sig())).toBe("resumed");
           expect((await sh(h.id, get)).stdout).toBe("hello-egress");
           expect(JSON.parse(await docker("inspect", `${name}-egress`))[0].Config.Image).toBe(
             images.egressImage,
@@ -952,7 +955,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
     });
   });
 
-  it("when the kill exec itself cannot start (pid limit), the container is restarted with a warn", async () => {
+  it("at the pid limit the supervisor stops its tree without restarting the container", async () => {
     const warns: string[] = [];
     const logged = createDockerSandbox(
       cfg,
@@ -978,8 +981,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
       expect((await sh(h.id, "ps -eo args | grep -c '^sleep 1000' || true")).stdout).toBe("0\n");
       const kept = await sbx.readFile(h, "/workspace/keep.txt", { maxBytes: 10, signal: sig() });
       expect(kept && dec.decode(kept.data)).toBe("kept");
-      // the restart also ends every other command in the container: the operator is told
-      expect(warns).toContainEqual(expect.stringMatching(/restart/));
+      expect(warns).not.toContainEqual(expect.stringMatching(/restart/));
     } finally {
       await sbx.destroy(h, sig(), null);
     }
@@ -1040,6 +1042,41 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
       }
     });
 
+    it.each(["pause", "stop"])(
+      "launches exactly once when only the sandbox needs recovery after %s",
+      async (action) => {
+        const name = sbxName();
+        const h = await newSandbox(sbx, {
+          name,
+          image: images.sandboxImage,
+          limits: limits(),
+          signal: sig(),
+        });
+        try {
+          for (const bg of [false, true]) {
+            await docker(action, ...(action === "stop" ? ["-t", "1"] : []), name);
+            const req = {
+              ...who(),
+              command: "echo once >> /workspace/count",
+              rules: allow(),
+              maxOutputBytes: 100,
+              timeoutMs: 5000,
+            };
+            if (bg) {
+              const started = await sbx.startBackground(h, req, sig());
+              expect(await sbx.startBackground(h, req, sig())).toEqual(started);
+              await expect
+                .poll(async () => (await sbx.backgroundStatus(h, { tag: req.tag }, sig())).state)
+                .toBe("exited");
+            } else expect((await sbx.real.exec(h, req, sig())).exitCode).toBe(0);
+          }
+          expect((await sh(name, "cat /workspace/count")).stdout).toBe("once\nonce\n");
+        } finally {
+          await sbx.destroy(h, sig(), null);
+        }
+      },
+    );
+
     it("a docker-paused container (Running but frozen) is unpaused by resume and by exec / file calls", async () => {
       const name = sbxName();
       const h = await newSandbox(sbx, {
@@ -1093,8 +1130,14 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
   describe("commands left behind by a crashed kernel replica (fix wave S2 I2)", () => {
     /** 以 exec 的命令行在容器里启动一条命令、不等它（模拟发起它的内核副本崩溃：没有人再按 timeoutMs 杀它）。 */
     const orphan = async (id: string, command: string, timeoutMs: number) => {
-      const ctl = `/tmp/.capybara-exec-${randomUUID()}`;
-      await docker("exec", "-d", "-u", "1000:1000", id, ...execArgv(ctl, command, timeoutMs));
+      await docker(
+        "exec",
+        "-d",
+        "-u",
+        "1000:1000",
+        id,
+        ...execArgv(newExecTag(), command, timeoutMs, true),
+      );
     };
     const count = async (id: string, pattern: string) =>
       Number((await sh(id, `pgrep -fc -- ${JSON.stringify(pattern)} || true`)).stdout.trim());

@@ -186,9 +186,9 @@ CAPYBARA_EXTENSION_CONFIG__DEVICE_DOCKER__RUNTIME=runc
 | `suspend` | Stops the sandbox container and the egress proxy (files stay on the volumes). **Processes are not preserved**: all background processes in the sandbox end and `/tmp` (tmpfs) is cleared (the background records are on the `-bg` volume and stay) |
 | `resume` | Starts or unpauses the container. A missing container, stale handle or missing command history answers `gone`. The egress proxy starts closed and receives the current rules before use. A stale proxy image is replaced on the same volumes and networks. |
 | Auto-start | When `exec` / `startBackground` / `readFile` / `writeFile` / `stat` find the container still exists but is not running (Docker returns 409: the host or daemon restarted, someone ran `docker pause` on it…), they recover it the way `resume` does (egress proxy and network in place; unpause a paused one, start a stopped one), apply the call's rules and retry once (the `device-provider@2` contract: the kernel trusts only the `running` it recorded itself). `backgroundStatus`, `backgroundTail` and `kill` never start a stopped instance |
-| Concurrent use | The sessions of one device (and their sub-agents) run commands and file operations in its sandbox at the same time (independent `docker exec` instances; the socket proxy rules are unchanged). Each exec's control file carries the command's tag (`/tmp/.capybara-exec-<tag>-<uuid>`, tags checked against `SANDBOX_TAG_RE`); `kill({ tags })` kills only those commands. Concurrent auto-starts of a stopped container are idempotent (`start` answers 304; a concurrent egress proxy create answers 409, tolerated). Concurrent commands share the container's `PidsLimit` (1024) and memory. When the kill exec itself cannot start, the container restarts, which also ends live siblings' commands (a last resort) |
-| `exec` | `docker exec` (sandbox user, bash); the `actor` argument is not used (phase 1); on timeout or abort it SIGKILLs the command and all processes it spawned by session. Commands run through `/usr/bin/setsid` and `timeout -s KILL <timeout + 5 seconds>`, `timeout` looked up on the system PATH (`/usr/sbin:/usr/bin:/sbin:/bin`, root-owned) inside the wrapper, never on the image's PATH, whose first entry `/workspace/.cache/npm-global/bin` the sandbox user can write; the command itself keeps the image's PATH, and every other provider-run script (kills, file calls, the root `/skills` write) gets the system PATH (#106): when a kernel replica crashes (the timer on the plugin side is gone, and a dropped connection does not end the command) the time limit inside the sandbox is the backstop. When the exec used to kill processes cannot itself start (for example the process count has hit its limit), it falls back to restarting the whole container (`restart?t=0`): files are all on the volumes, `/tmp` is cleared, and the remaining processes in the sandbox all end. When output is truncated it backs up to a full UTF-8 character boundary |
-| `readFile` / `writeFile` / `stat` | Run small `head` / `stat` scripts in the container as the sandbox user (permissions and symlinks are resolved as the sandbox user, and the volume is not written as root through the daemon) |
+| Concurrent use | Commands and file calls may overlap. The proxy records cancellation per tag. A failed stop stays pending and never restarts the container or its siblings. |
+| `exec` | A Python supervisor starts Bash as uid 1000 with the supplied working directory and environment. The supervisor enforces an in-container timeout even if the calling replica dies. It adopts detached descendants and drains the process tree on cancellation or exit. |
+| `readFile` / `writeFile` / `stat` | File calls run in the container as the sandbox user. Only a direct write to `/skills` uses the separate root mount. |
 | `list` / `scan` (projects) | A `python3 -I` script (`src/listing.ts`, the same file as the E2B plugin's; it follows the rules of core's local device docker mode) run in the container as the sandbox user under `timeout -s KILL 30` with `PATH=/usr/local/bin:/usr/bin:/bin` (never the writable `/workspace/.cache/npm-global/bin`), the normalized path passed as argv. The reachable area is `/workspace` (core spec 2026-11-14 project root §4.2; the kernel scopes a cloud device's projects to it): a path outside it, also through a link, is refused with `ProjectPathRefusedError` and a fixed reason (en / zh) the kernel answers as `device.project_refused`, and the owner browse (`browse`: `stat` / `list` / `scan`, what the kernel adds projects through) refuses such a path the same way before anything runs, so the device page explains the refusal when the project is added; a link whose target leaves it is not a directory. `scan` walks breadth-first, at most 500 directories, two levels below the base, without following links. An abort returns at once; the read-only script ends at its time limit at worst. Needs python3 and timeout in the image (a clear error otherwise; so is a listing that hits the 30 s limit) |
 
 Resources for each device (`<name>` = `cap-device-<device id>`): the instance is the container `<name>`, the egress proxy `<name>-egress` and the
@@ -251,7 +251,11 @@ setting of its own, and its labels carry none; the container is the sandbox.
 - **The proxy starts closed** (an empty allowlist, no private host). Before each work call, `ensureService`, `create` and `resume`
   the plugin applies the call's rules through the proxy's control socket (`node proxy.mjs control apply`, run through the Docker
   exec API; the socket is on a tmpfs only the proxy container reaches). The public network replaces the one in force: **the most
-  recent rules received win**, for the whole instance. A narrower network closes every connection the new rules no longer cover
+  recent rules received win**, for the whole instance. The running proxy issues an ordered ticket before the
+  provider checks the containers. Applying unchanged rules also fences delayed changes. Restarting the
+  proxy invalidates its tickets. A call recovering a missing or stopped proxy or replacing its image uses
+  the first ticket of that incarnation. It cannot overwrite a policy applied while recovery was in progress.
+  A narrower network closes every connection the new rules no longer cover
   (HTTP forward, CONNECT, SOCKS, also those still resolving or connecting) before the call answers, so it applies at once to running
   background commands and device services. Nothing but the records of the commands that ran is persisted: a proxy that restarts is
   closed again until the next apply, never wider than the latest rules. `refuseOpenNetwork` makes every call carrying the open
@@ -342,7 +346,7 @@ Services are keyed by their id `<extension>.<name>` (the kernel namespaces every
 - **Operation roots**: `/var/lib/capybara/svc` and `/run/capybara-svc` are refused as read and write roots of an operation
   (`protectedRoot`), so no reviewed command scope names a service's state or socket.
 - **Runtime files**: `/run/capybara-svc/<id>/` (0700): `pid` (pid, process start time, boot id, `startedAt`), `sock` (the
-  socket, `CAPYBARA_SERVICE_SOCKET`), `lock`, `log`, `tmp/` (`TMPDIR`). `/run/capybara-svc` is a tmpfs owned by `capybara-svc`, so a stop, a suspension, a restart fallback or a recreate
+  socket, `CAPYBARA_SERVICE_SOCKET`), `lock`, `log`, `tmp/` (`TMPDIR`). `/run/capybara-svc` is a tmpfs owned by `capybara-svc`, so a stop, a suspension or a recreate
   wipes them; a pid record also counts only while its process runs with the recorded start time, so it never claims a dead or
   reused pid.
 - **Environment**: the instance's (with its egress proxy variables `HTTP_PROXY` / `HTTPS_PROXY` = `http://<proxy>:3128`, so a
@@ -354,9 +358,8 @@ Services are keyed by their id `<extension>.<name>` (the kernel namespaces every
   files (checked against the digest, written, the record replaced by a temp file and rename). A restart of an unchanged service
   therefore moves no file bytes. The service's environment also names the device's workspace root
   (`CAPYBARA_SERVICE_WORKSPACE=/workspace`).
-- **Network changes**: the egress proxy enforces the device's allowlist live (an in-place apply swaps the list and closes every
-  connection the new list does not cover; a change of kind recreates the container, and the service with it), so an `ifRunning`
-  ensure after an allowlist change has nothing to re-apply.
+- **Network changes** apply in place to services, including changes between an allowlist and the open public
+  network. The proxy closes connections the new rules no longer allow.
 - **Suspend / destroy**: `docker stop` and the container's removal end the service with every process.
 - **Requests and streams**: an exec of the socket relay, run inline (`node --input-type=module -e <SOCKET_RELAY_SOURCE> <socket>`,
   so every instance has it whatever image it was made from), with stdin attached: the relay connects to the socket, says `ready`
@@ -373,41 +376,32 @@ Services are keyed by their id `<extension>.<name>` (the kernel namespaces every
 
 ## Tagged commands
 
-Every command carries a UUIDv7 tag (checked against the provider clock, one per command, never reused on a device). `exec` runs it as `docker exec` as the
-sandbox user (uid 1000) in the exec wrapper (`setsid`, the in-sandbox `timeout` a few seconds after `timeoutMs`, a control path
-`/tmp/.capybara-exec-<tag>-<uuid>`), with `cwd` and `env`, under the command's own proxy credentials. There is no staged runtime, no
-root agent and no operation record: the instance is the sandbox. Work calls (`exec`, `startBackground`, `readFile`, `writeFile`,
-`stat`, `ensureService`, `resume`) first check the handle's incarnation (a replacement under the same name answers
-`SandboxGoneError` before anything reaches its egress proxy), then apply their rules.
+Every command carries a fresh UUIDv7 tag. The provider validates the handle before applying the rules and
+registering the tag on the proxy's history volume. The sandbox mounts this volume read-only. A stopped or
+paused container recovers before registration. A Docker 409 before launch retries only the launch.
 
-- **Records live as long as the device.** The egress proxy writes a file per tag on the device's egress volume the first time it
-  applies a call's rules for it (the record that the tag ran and when). The device's `<name>-bg` volume, mounted in the sandbox at
-  `/var/lib/capybara/bg` (and read only in the proxy at `/bg`), holds each background command's exit record, start marker and pid
-  (a few bytes per tag, never removed; only the commands that run have a pid record, and only spools are listed when old output is pruned) and its output spool (the newest 64 finished spools are kept: older output is gone and
-  `backgroundTail` of it answers empty; the exit record stays). Nothing is in tmpfs.
-- **`startBackground`** applies the rules and then launches a small supervisor (`BACKGROUND_SCRIPT` in `src/operations.ts`, inline
-  python3 standard library, as the sandbox user) once per tag: the launch is guarded by an exclusive start marker, so a repeated
-  start answers the first registration time, even if the original replica died before launch. It never reruns the command. The supervisor double-forks,
-  outlives the exec's connection and runs the wrapper; it spools the output as stream-tagged frames (at most `maxOutputBytes`) and
-  writes the exit code last.
-- **`backgroundStatus`** is `running` while the wrapper or the supervisor lives (found in `/proc`), `exited` with the code once the
-  exit record exists (null when a signal ended it or the container stopped under it), and `unknown` for a tag the proxy never
-  recorded. On a stopped instance nothing of the sandbox starts: the plugin starts only the egress proxy (closed, as a resume would
-  find it, and left running) and reads the tag's record and exit code from it, so `unknown` still means "never ran". `backgroundTail`
-  reads a window of the spool by combined byte offset, split by stream and never inside a UTF-8 character; a stopped instance
-  answers empty. A missing container throws `SandboxGoneError`.
-- **`kill({ tags })`** persists stop records in the proxy volume, including for unseen tags, removes their private hosts
-  and closes their connections. Both registration and the sandbox wrapper check these records before launching work.
-  `killed` reports observed live commands. `stopped` acknowledges durable cancellation and repeats on retry.
-  When the kill script cannot start at the process limit, a container restart ends every command in it.
-- **Foreground tags** have a registration record in the proxy volume and a `.ran` marker in the background volume.
+- **Launch and status.** Background start waits for the supervisor to confirm that Bash started. A repeated
+  confirmed launch returns the original time. An unresolved registration stays pending (`running`) until
+  launch or cancellation and cannot be reused. The device's background volume holds launch and exit records.
+  Status never starts the sandbox. A missing instance throws `SandboxGoneError`.
+- **Output.** The supervisor writes the full combined output to a managed task's supplied `outputPath`.
+  It frames up to `maxOutputBytes` of stdout and stderr for `backgroundTail`. Expired retention
+  is refused. The newest 64 spools and every spool within its retention period survive pruning.
+- **Stops.** The proxy persists cancellation, including unseen tags, and retires private access and open
+  connections. A Linux child subreaper holds a lock on the registration through the final cancellation
+  check, launch and reaping of all descendants. A frozen supervisor or failed verification leaves a retry
+  owed. An abnormal supervisor death leaves an active marker on tmpfs until a cold stop. Only confirmed
+  tags appear in `stopped`. A foreground abort retries an unconfirmed stop independently of its caller
+  and sends a fallback cancellation marker directly to the supervisor. A started command returns the
+  captured output on abort, even if verification fails. The kernel still owes cancellation until
+  `kill` confirms the exact tag in `stopped`.
 - **Trust domain.** The commands run as the same uid as the records and the proxy credentials: an agent command can read or forge
   `/var/lib/capybara/bg/*` and the tag in its proxy credentials. That only misattributes its own device's records (a forged tag's
   asks, a wrong exit code); it never widens what a call may reach (the proxy admits a private host only from the list the
   kernel applied for that tag).
-- **Private hosts are per command.** A host revoked for the instance still reaches work that is already running under its tag
-  until that tag ends; the kernel owes a kill of the tags holding a revoked host (plan Task 4). New commands carry the new rules.
-- A write root other than the whole instance, `outsideSandbox` and an `owner` approval are refused with `SandboxScopeDeniedError`.
+- **Private hosts are per command.** The proxy retires the grant and connections at exit and keeps the
+  network report. A revocation while work runs requires cancellation of the affected tags.
+- Commands and file writes require `writeRoots: "instance"`. Directory scopes and `outsideSandbox` are refused.
 
 ## Test-only options
 
@@ -419,9 +413,7 @@ The second parameter of `createDockerSandbox(config, testOptions)` can be passed
 - `egressTestResolve`: the egress proxy's resolver answers these host names with the given IPs, with no exemption (the answer is
   judged like any resolved address), so a test can allowlist a name that resolves into a closed class. Passed in through
   `CAPYBARA_EGRESS_TEST_RESOLVE`.
-- `backgroundLaunchBarrier` (a file a background supervisor waits for after it recorded itself and before its final admission
-  check) and `afterRevokeKill` (runs inside `revokeOperation` between the kill and the final tombstone): readiness hooks for the
-  start/revoke, start/stop and restart race tests.
+- `beforeApply`, `beforeLaunch` and `beforeVerify` let race tests hold one provider at each boundary.
 
 ## Tests
 

@@ -12,8 +12,7 @@ import {
  * The scripts and parsers behind the tagged commands of `device-provider@2` (core spec
  * 2026-12-06 §6.4): foreground and background commands, their status, tail and kill.
  *
- * A command is the exec wrapper (provider.ts `execArgv`) under a control path
- * `/tmp/.capybara-exec-<tag>-<uuid>`, run as the sandbox user by `docker exec`. A foreground command
+ * A command runs as the sandbox user through `docker exec`. A foreground command
  * keeps the exec attached. A background command runs under a small supervisor (BACKGROUND_SCRIPT)
  * that the exec only starts: it outlives the exec's connection, spools the command's output as
  * framed chunks and records its exit code under BACKGROUND_DIR. The egress proxy records
@@ -29,7 +28,7 @@ export const BACKGROUND_DIR = "/var/lib/capybara/bg";
 
 /**
  * The newest finished background commands whose output spool a start keeps; older spools are
- * removed (their `tail` then answers empty). The exit records, start markers and pids are a few
+ * removed after any managed retention expires. The exit records and start markers are a few
  * bytes each and are never removed: a tag's record lives as long as the device.
  */
 export const BACKGROUND_KEEP = 64;
@@ -38,79 +37,20 @@ export const BACKGROUND_KEEP = 64;
 export const NETWORK_REPORT_MAX = EXEC_NETWORK_REPORT_MAX;
 
 /**
- * Kills the process tree under a session leader `k <pid>`: first the leader's direct children by
- * process group (`timeout` makes its own group), then its own group and session.
- */
-export const KILL_TREE =
-  'k() { for t in $(pgrep -P "$1"); do kill -9 -"$t" 2>/dev/null; done; ' +
-  'kill -9 -"$1" 2>/dev/null; pkill -9 -s "$1" 2>/dev/null; }; ';
-
-/**
- * The forced pass `x <pattern>` over every exec whose command line matches: each match is stopped
- * (SIGSTOP) before any is killed, then its tree is killed as above. The exec's own process is the
- * outer `setsid -w` (a session leader, so setsid forks the wrapper and waits): were the wrapper
- * killed first, that parent would wake and exit with the signal number (9) as an ordinary exit
- * code, and the result would read as a command that failed rather than one that was killed
- * (plugins#184). Stopped, it cannot run until its own SIGKILL ends it, whatever order the matches
- * come in.
- */
-export const KILL_MATCHES =
-  'x() { qs=$(pgrep -f -- "$1"); [ -n "$qs" ] || return 0; kill -STOP $qs 2>/dev/null; ' +
-  'for q in $qs; do k "$q"; kill -9 "$q" 2>/dev/null; done; }; ';
-
-/** The shape of the uuid that ends a control path. */
-const UUID_RE = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
-
-/**
- * Kills the running commands of the tags that are the script's arguments (`kill`): their control
- * paths are `/tmp/.capybara-exec-<tag>-<uuid>`, so the wrapper's command line matches
- * `capybara-exec /tmp/[.]capybara-exec-<tag>-<uuid> ` with the uuid's exact shape: a tag that is a
- * prefix of another (`ab` of `ab-cd`) never matches the other's commands. Other tags keep running.
- * Prints the tags that were running (one per line) and returns when the supervisors of the killed
- * background commands have ended too (at most two seconds), so a status asked right after reads
- * `exited`. Tags are checked against `SANDBOX_TAG_RE` before they get here.
- */
-export const KILL_TAGS_SCRIPT =
-  `${KILL_TREE}${KILL_MATCHES}u='${UUID_RE}'; ` +
-  'for t in "$@"; do if pgrep -f -- "capybara-exec /tmp/[.]capybara-exec-$t-$u( |\\$)" >/dev/null; ' +
-  'then echo "$t"; fi; done; ' +
-  'w=$(printf "%s|" "$@" | sed "s/|$//"); ' +
-  'x "capybara-exec /tmp/[.]capybara-exec-($w)-$u( |\\$)"; ' +
-  'for t in "$@"; do p=$(cat "' +
-  BACKGROUND_DIR +
-  '/run/$t.pid" 2>/dev/null); [ -n "$p" ] || continue; i=0; ' +
-  'while [ -d "/proc/$p" ] && ! grep -q "^State:.Z" "/proc/$p/status" 2>/dev/null && [ $i -lt 40 ]; ' +
-  "do sleep 0.05; i=$((i+1)); done; done; exit 0";
-
-/**
- * The background supervisor and its readers, one standard-library python3 program run as
- * `/usr/bin/python3 -I -c <this> <op>` with one JSON request line on stdin (the exec's stdin is not closed: one line is read); every op prints one JSON
- * line.
- *
- * - `launch` `{ tag, argv, maxOut }`: detaches (a double fork with `setsid`, stdio on /dev/null)
- *   a supervisor that runs `argv` (the exec wrapper) with the inherited environment and working
- *   directory, pumps its stdout and stderr into `<tag>.spool` as frames (`O` or `E`, a big-endian
- *   32-bit length, the bytes), keeps at most `maxOut` bytes of output (`<tag>.trunc` marks that
- *   more was dropped) and writes `<tag>.exit` last: `{ code }`, null when a signal ended it. A tag
- *   launches once: the exclusive `<tag>.start` marker makes a second launch (a repeated start, a
- *   start retried after the first replica died) a no-op. Older finished spools beyond
- *   `BACKGROUND_KEEP` are removed first (their exit records stay). Prints `{ ok, launch }`
- *   with `launch` `started` or `already`.
- * - `status` `{ tag }`: `{ state: "exited", code }` when the exit record exists, `running` while
- *   the wrapper or the supervisor lives (found in /proc), else `{ state: "none", launched }`
- *   (`launched`: the start marker exists, so a supervisor was meant to run).
- * - `tail` `{ tag, from, max }`: the window of the retained output starting at combined byte
- *   `from`, at most `max` bytes, ending before a UTF-8 character that would be split inside either
- *   stream: `{ stdout, stderr, next, truncated }`.
+ * Both launch paths use the same Linux child subreaper. Even a double fork into a
+ * new session is adopted here when its parent dies. A stop is complete only after
+ * waitpid proves there are no children. A crashed or frozen supervisor leaves its
+ * active marker on tmpfs, so cancellation stays owed until a cold stop.
  */
 export const BACKGROUND_SCRIPT = `
-import json, os, re, selectors, struct, subprocess, sys, time
+import ctypes, fcntl, json, os, selectors, signal, struct, subprocess, sys, time
+from contextlib import ExitStack
 
 D = ${JSON.stringify(BACKGROUND_DIR)}
 KEEP = ${BACKGROUND_KEEP}
-UUID = ${JSON.stringify(UUID_RE)}
-S = os.path.join(D, "spool")  # output spools: bounded, so listing them stays cheap
-R = os.path.join(D, "run")  # pids of running supervisors: only the commands that run
+S = os.path.join(D, "spool")
+R = os.path.join(D, "run")
+H = "/var/lib/capybara/history/tags/"
 
 
 def path(tag, ext):
@@ -118,83 +58,170 @@ def path(tag, ext):
         return os.path.join(S, tag + ext)
     if ext == ".pid":
         return os.path.join(R, tag + ext)
+    if ext == ".active":
+        return "/tmp/.capybara-active-" + tag
     return os.path.join(D, tag + ext)
 
 
+def exists(name):
+    try:
+        os.lstat(name)
+        return True
+    except FileNotFoundError:
+        return False
+
+
 def prune():
-    # only the output spools are listed (the directory holds just those, a bounded few), and only a
-    # spool beyond the newest KEEP is looked into: removed when its command has finished
-    try:
-        spools = [n for n in os.listdir(S) if n.endswith(".spool")]
-    except OSError:
-        return
-    if len(spools) <= KEEP:
-        return
-    spools.sort(key=lambda n: os.stat(os.path.join(S, n)).st_mtime)
-    for n in spools[: len(spools) - KEEP]:
-        tag = n[: -len(".spool")]
-        if not os.path.exists(path(tag, ".exit")):
-            continue  # still running
-        for ext in (".spool", ".trunc"):
+    spools = []
+    for entry in os.scandir(S):
+        if entry.name.endswith(".spool"):
             try:
-                os.unlink(path(tag, ext))
-            except OSError:
-                pass  # only the output goes: the exit record and the markers stay
+                spools.append((entry.stat().st_mtime_ns, entry.name[:-6]))
+            except FileNotFoundError:
+                pass
+    for _, tag in sorted(spools)[:-KEEP]:
+        try:
+            with open(path(tag, ".exit")) as f:
+                if json.load(f).get("retainUntilMs", 0) > time.time() * 1000:
+                    continue
+            for ext in (".spool", ".trunc"):
+                if exists(path(tag, ext)):
+                    os.unlink(path(tag, ext))
+        except (OSError, ValueError, AttributeError):
+            pass
 
 
-def supervise(req):
-    tag = req["tag"]
-    cap = req["maxOut"]
-    os.makedirs(S, mode=0o700, exist_ok=True)
-    os.makedirs(R, mode=0o700, exist_ok=True)
-    with open(path(tag, ".pid"), "w") as f:
-        f.write(str(os.getpid()))
-    proc = subprocess.Popen(
-        req["argv"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-    )
-    sel = selectors.DefaultSelector()
-    sel.register(proc.stdout, selectors.EVENT_READ, b"O")
-    sel.register(proc.stderr, selectors.EVENT_READ, b"E")
-    used = 0
-    dropped = False
-    with open(path(tag, ".spool"), "ab", buffering=0) as spool:
-        while sel.get_map():
-            for key, _ in sel.select():
-                data = os.read(key.fileobj.fileno(), 65536)
-                if not data:
-                    sel.unregister(key.fileobj)
-                    continue
-                room = cap - used
-                if len(data) > room:
-                    dropped = True
-                    data = data[: max(room, 0)]
-                if not data:
-                    continue
-                used += len(data)
-                spool.write(key.data + struct.pack(">I", len(data)) + data)
-    code = proc.wait()
-    if dropped:
-        open(path(tag, ".trunc"), "w").close()
-    tmp = path(tag, ".exit.tmp")
-    with open(tmp, "w") as f:
-        json.dump({"code": code if code >= 0 else None}, f)
-    os.rename(tmp, path(tag, ".exit"))
+def drain():
+    # Only signal direct children. They cannot be reaped or have their pid
+    # reused between discovery and kill. Repeat for each new generation adopted.
+    while True:
+        try:
+            if os.waitpid(-1, os.WNOHANG)[0]:
+                continue
+        except ChildProcessError:
+            return
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                with open("/proc/" + pid + "/stat", "rb") as f:
+                    parent = f.read().rsplit(b")", 1)[1].split()[1]
+                if int(parent) == os.getpid():
+                    os.kill(int(pid), signal.SIGKILL)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+        time.sleep(0.01)
+
+
+def write_all(stream, data):
+    remaining = memoryview(data)
+    while remaining:
+        count = stream.write(remaining)
+        if not count:
+            raise IOError("Incomplete command output write")
+        remaining = remaining[count:]
+
+
+def cancel(req):
     try:
-        os.unlink(path(tag, ".pid"))  # no longer running: the exit record says how it ended
-    except OSError:
+        open(path(req["tag"], ".cancel"), "x").close()
+    except FileExistsError:
         pass
 
 
-def launch(req):
-    os.makedirs(D, mode=0o700, exist_ok=True)
-    # A crash after admission leaves an uncertain outcome. Never reclaim its tag.
+def supervise(req, ready=None):
+    tag = req["tag"]
+    managed = req.get("background", {})
+    retain = managed.get("retainUntilMs", 0)
+    if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        raise RuntimeError("Cannot supervise the command's process tree")
+    # The proxy owns the inode. Neither a workspace rename nor deleting a
+    # sandbox marker can release this lock while its supervisor is alive.
+    if not req.get("orphan"):
+        registration = open(H + tag, "rb")
+        # A status reader can briefly hold a shared lock. Recheck the
+        # durable stop after acquiring exclusive ownership below.
+        fcntl.flock(registration, fcntl.LOCK_EX)
+    os.makedirs(R, mode=0o700, exist_ok=True)
+    with open(path(tag, ".active"), "x") as f:
+        f.write(str(os.getpid()))
+    with open(path(tag, ".pid"), "w") as f:
+        f.write(str(os.getpid()))
+    code = None
+    dropped = False
+    stopped = lambda: exists(H + tag + ".stopped") or exists(path(tag, ".cancel"))
     try:
-        os.close(os.open(path(req["tag"], ".start"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-    except FileExistsError:
-        return "already"
-    prune()
+        with ExitStack() as stack:
+            if stopped():
+                raise RuntimeError("Command already stopped")
+            if managed and retain <= time.time() * 1000:
+                raise RuntimeError("Output retention has expired")
+            if ready is not None:
+                os.makedirs(S, mode=0o700, exist_ok=True)
+                prune()
+                spool = stack.enter_context(open(path(tag, ".spool"), "xb", buffering=0))
+                if managed:
+                    target = managed["outputPath"]
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    artifact = stack.enter_context(open(target, "xb", buffering=0))
+            if stopped():
+                raise RuntimeError("Command already stopped")
+            end = time.monotonic() + req["seconds"]
+            proc = subprocess.Popen(["/bin/bash", "-c", req["command"]], start_new_session=True,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if ready is not None else None,
+                stderr=subprocess.PIPE if ready is not None else None)
+            open(path(tag, ".ran"), "x").close()
+            if ready is not None:
+                os.write(ready, b"1")
+                os.close(ready)
+                sel = stack.enter_context(selectors.DefaultSelector())
+                sel.register(proc.stdout, selectors.EVENT_READ, b"O")
+                sel.register(proc.stderr, selectors.EVENT_READ, b"E")
+                room = req["maxOut"]
+            while not stopped() and time.monotonic() < end:
+                if ready is None or not sel.get_map():
+                    try:
+                        code = proc.wait(timeout=0.05)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                for key, _ in sel.select(0.05):
+                    data = os.read(key.fileobj.fileno(), 65536)
+                    if not data:
+                        sel.unregister(key.fileobj)
+                        continue
+                    if managed:
+                        write_all(artifact, data)
+                    if len(data) > room:
+                        dropped = True
+                        data = data[:room]
+                    if data:
+                        room -= len(data)
+                        write_all(spool, key.data + struct.pack(">I", len(data)) + data)
+    finally:
+        drain()
+        if dropped:
+            open(path(tag, ".trunc"), "w").close()
+        tmp = path(tag, ".exit.tmp")
+        with open(tmp, "w") as f:
+            json.dump({"code": code if ready is not None and code is not None and code >= 0 else None,
+                       "retainUntilMs": retain}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path(tag, ".exit"))
+        os.unlink(path(tag, ".pid"))
+        os.unlink(path(tag, ".active"))
+    return code if code is not None and code >= 0 else 137
+
+
+def launch(req):
+    read, write = os.pipe()
     if os.fork() != 0:
+        os.close(write)
+        if os.read(read, 1) != b"1":
+            raise RuntimeError("Supervisor did not confirm launch")
         return "started"
+    os.close(read)
     os.setsid()
     null = os.open(os.devnull, os.O_RDWR)
     for fd in (0, 1, 2):
@@ -202,54 +229,51 @@ def launch(req):
     if os.fork() != 0:
         os._exit(0)
     try:
-        supervise(req)
+        supervise(req, write)
     finally:
         os._exit(0)
 
 
-def wrapper_alive(tag):
-    pat = re.compile("^/tmp/\\\\.capybara-exec-" + re.escape(tag) + "-" + UUID + "$")
+def active(tag):
     try:
-        pids = os.listdir("/proc")
-    except OSError:
-        return False
-    for pid in pids:
-        if not pid.isdigit():
-            continue
-        try:
-            with open("/proc/" + pid + "/cmdline", "rb") as f:
-                argv = f.read().split(b"\\0")
-        except OSError:
-            continue
-        for i in range(len(argv) - 1):
-            if argv[i] == b"capybara-exec" and pat.match(argv[i + 1].decode("latin1")):
-                return True
-    return False
+        with open(H + tag, "rb") as registration:
+            fcntl.flock(registration, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except FileNotFoundError:
+        pass
+    return exists(path(tag, ".active"))
 
 
-def supervisor_alive(tag):
-    try:
-        with open(path(tag, ".pid")) as f:
-            pid = f.read().strip()
-        with open("/proc/" + pid + "/cmdline", "rb") as f:
-            if b"def supervise(req)" not in f.read():
-                return False
-        with open("/proc/" + pid + "/status") as f:
-            return "State:\\tZ" not in f.read()
-    except (OSError, ValueError):
-        return False
+def verify(req):
+    pending = set(req["tags"])
+    end = time.monotonic() + 2
+    while pending:
+        for tag in list(pending):
+            if exists(H + tag + ".stopped") and not active(tag):
+                pending.remove(tag)
+        if not pending or time.monotonic() >= end:
+            break
+        time.sleep(0.025)
+    return [t for t in req["tags"] if t not in pending]
 
 
 def status(req):
     tag = req["tag"]
+    # Read the irreversible evidence before testing liveness. Otherwise a
+    # launch in between could look like an already completed command.
+    launched = exists(path(tag, ".ran"))
+    stopped = exists(H + tag + ".stopped")
+    if active(tag):
+        return {"state": "running"}
     try:
         with open(path(tag, ".exit")) as f:
             return {"state": "exited", "code": json.load(f)["code"]}
-    except (OSError, ValueError, KeyError):
+    except FileNotFoundError:
         pass
-    if wrapper_alive(tag) or supervisor_alive(tag):
-        return {"state": "running"}
-    return {"state": "none", "launched": os.path.exists(path(tag, ".start")) or os.path.exists(path(tag, ".ran"))}
+    if launched or stopped:
+        return {"state": "exited", "code": None}
+    return {"state": "none"}
 
 
 def incomplete(b):
@@ -315,9 +339,11 @@ def tail(req):
     }
 
 
-req = json.loads(sys.stdin.readline() or "{}")
 op = sys.argv[1]
-result = {"launch": launch, "status": status, "tail": tail}[op](req)
+if op == "exec":
+    sys.exit(supervise(json.loads(sys.argv[2])))
+req = json.loads(sys.stdin.readline() or "{}")
+result = {"cancel": cancel, "launch": launch, "status": status, "tail": tail, "verify": verify}[op](req)
 print(json.dumps({"ok": True, "launch": result} if op == "launch" else result))
 `;
 
@@ -325,7 +351,7 @@ print(json.dumps({"ok": True, "launch": result} if op == "launch" else result))
 export type StatusAnswer =
   | { state: "running" }
   | { state: "exited"; code: number | null }
-  | { state: "none"; launched: boolean };
+  | { state: "none" };
 
 function lastJsonLine(stdout: string, what: string): unknown {
   const line = stdout.trim().split("\n").pop() ?? "";
@@ -340,7 +366,7 @@ function lastJsonLine(stdout: string, what: string): unknown {
 export function parseStatusAnswer(stdout: string): StatusAnswer {
   const v = lastJsonLine(stdout, "status") as Record<string, unknown> | null;
   if (v?.state === "running") return { state: "running" };
-  if (v?.state === "none") return { state: "none", launched: v.launched === true };
+  if (v?.state === "none") return { state: "none" };
   if (v?.state === "exited") {
     const code = v.code;
     if (code === null || (typeof code === "number" && Number.isSafeInteger(code))) {
@@ -365,16 +391,6 @@ export function parseTailAnswer(stdout: string): ExecTail {
   throw new Error("device-docker: the sandbox's tail script gave an unreadable answer");
 }
 
-/** The tags a kill script printed, restricted to the tags asked for. */
-export function parseKilled(stdout: string, asked: readonly string[]): string[] {
-  const out: string[] = [];
-  for (const line of stdout.split("\n")) {
-    const t = line.trim();
-    if (asked.includes(t) && !out.includes(t)) out.push(t);
-  }
-  return out;
-}
-
 /**
  * The status of a tag from what the sandbox and the egress proxy know. `answer` is the status
  * script's, `known` whether the proxy has the tag's record (it ran on this instance).
@@ -387,7 +403,7 @@ export function execStatus(
   const net = network === undefined ? {} : { network };
   if (answer.state === "running") return { state: "running", ...net };
   if (answer.state === "exited") return { state: "exited", exitCode: answer.code, ...net };
-  return known ? { state: "exited", exitCode: null, ...net } : { state: "unknown" };
+  return known ? { state: "running", ...net } : { state: "unknown" };
 }
 
 /**

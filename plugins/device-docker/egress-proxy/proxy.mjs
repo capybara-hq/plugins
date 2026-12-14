@@ -46,9 +46,20 @@
 // knows the command ran: a second apply of a registered tag answers `created: false`.
 //
 // Dependency-free, Node >= 22. Error text reaches the model (through curl / pip output): English.
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  watch,
+  writeFileSync,
+} from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { BlockList, connect, createServer as createNetServer, isIP } from "node:net";
@@ -761,6 +772,22 @@ export function createEgressState(cfg = {}) {
   const registry = new Set();
   /** Applies run one after another (a later one waits for the earlier to finish). */
   let chain = Promise.resolve();
+  const epoch = randomUUID();
+  // Recovery always uses the first slot, even when it reaches the proxy
+  // after ordinary reservations. Only unchanged rules can reuse that slot.
+  let issued = 1;
+  let applied = 0;
+  // Persist both the entry and its parent before acknowledging a barrier.
+  function syncTags() {
+    for (const directory of [cfg.tagsDir, join(cfg.tagsDir, "..")]) {
+      const fd = openSync(directory, "r");
+      try {
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+    }
+  }
 
   /** The time the command `tag` was first registered (the record on the volume), or null. */
   const readTag = (tag) => {
@@ -786,14 +813,9 @@ export function createEgressState(cfg = {}) {
     }
   };
 
-  /**
-   * Whether a background command was ever launched for `tag` (its start marker on the records
-   * volume), or a foreground one (its `.ran` marker): a tag with a marker ran, whatever the proxy's own record says (the proxy's volume may
-   * be newer than the device's files).
-   */
+  /** The supervisor publishes this only after the child has started. */
   const readLaunched = (tag) =>
-    cfg.exitDir !== undefined &&
-    (existsSync(join(cfg.exitDir, `${tag}.start`)) || existsSync(join(cfg.exitDir, `${tag}.ran`)));
+    cfg.exitDir !== undefined && existsSync(join(cfg.exitDir, `${tag}.ran`));
 
   /** Writes the record of `tag` unless there is one: its time and whether this call wrote it. */
   const registerTag = (tag) => {
@@ -805,6 +827,7 @@ export function createEgressState(cfg = {}) {
     }
     try {
       writeFileSync(join(cfg.tagsDir, tag), now, { flag: "wx", mode: 0o600, flush: true });
+      syncTags();
       return { created: true, startedAt: now };
     } catch (e) {
       if (e?.code !== "EEXIST") throw e;
@@ -826,7 +849,18 @@ export function createEgressState(cfg = {}) {
     tags.set(tag, fresh);
     return fresh;
   };
-  const hostsOf = (tag) => (tag === null ? instanceHosts : (tagRecord(tag, false)?.hosts ?? []));
+  const retire = (tag) => {
+    const record = tagRecord(tag, false);
+    if (record) record.hosts = [];
+    for (const entry of [...registry]) if (entry.tag === tag) revoke(entry);
+  };
+  const hostsOf = (tag) => {
+    if (tag === null) return instanceHosts;
+    const record = tagRecord(tag, false);
+    if (record?.hosts.length && cfg.exitDir && existsSync(join(cfg.exitDir, `${tag}.exit`)))
+      retire(tag);
+    return record?.hosts ?? [];
+  };
 
   const covers = (entry, p) => {
     // pinned test names are exempt from the address checks, as at admission
@@ -851,8 +885,18 @@ export function createEgressState(cfg = {}) {
   };
 
   return {
+    reserve(initial = false) {
+      return { epoch, sequence: initial ? 1 : ++issued };
+    },
+    retire,
+    live(tag) {
+      return readLaunched(tag) && !existsSync(join(cfg.exitDir, `${tag}.exit`));
+    },
+    isStopped(tag) {
+      return !!cfg.tagsDir && existsSync(join(cfg.tagsDir, `${tag}.stopped`));
+    },
     // The same event loop admits starts and writes their stop barriers. The sandbox mounts
-    // this volume read-only. Its wrapper checks the barrier after it is visible to the kill scan.
+    // this volume read-only. Its supervisor holds the registration lock across launch.
     stop(tags) {
       if (
         !cfg.tagsDir ||
@@ -866,12 +910,9 @@ export function createEgressState(cfg = {}) {
       const stopped = [...new Set(tags)];
       for (const tag of stopped) {
         writeFileSync(join(cfg.tagsDir, `${tag}.stopped`), "", { mode: 0o600, flush: true });
-        const record = tagRecord(tag, false);
-        if (record) record.hosts = [];
+        retire(tag);
       }
-      for (const entry of [...registry]) {
-        if (entry.tag !== null && stopped.includes(entry.tag)) revoke(entry);
-      }
+      syncTags();
       return stopped;
     },
     get policy() {
@@ -913,12 +954,14 @@ export function createEgressState(cfg = {}) {
      * @param {string} tag
      */
     report(tag) {
+      const exit = readExit(tag);
+      if (exit !== null) retire(tag);
       const r = tagRecord(tag, false);
       return {
         asks: [...(r?.asks ?? [])],
         privateAccess: [...(r?.access ?? [])],
         startedAt: readTag(tag),
-        exit: readExit(tag),
+        exit,
         launched: readLaunched(tag),
       };
     },
@@ -975,7 +1018,7 @@ export function createEgressState(cfg = {}) {
      * @param {unknown} [privateHosts] absent: the instance's hosts stay (a call without a tag)
      * @param {unknown} [tag]
      */
-    apply(raw, privateHosts = undefined, tag = null) {
+    apply(raw, privateHosts = undefined, tag = null, ticket = undefined) {
       const run = chain.then(async () => {
         const next = parseAllowConfig(raw);
         // without `privateHosts` the instance's hosts stay (a file call carries no private hosts
@@ -983,6 +1026,23 @@ export function createEgressState(cfg = {}) {
         const hosts = privateHosts === undefined ? undefined : parsePrivateHosts(privateHosts);
         if (tag !== null && (typeof tag !== "string" || !TAG_RE.test(tag))) {
           throw new Error("The command tag must be 1 to 64 lowercase letters, digits or hyphens.");
+        }
+        const digest = allowDigest(next);
+        // The ticket belongs to this process only. A proxy restart starts closed.
+        // Overlapping commands with the same public policy may still register.
+        if (
+          ticket !== undefined &&
+          (ticket?.epoch !== epoch ||
+            !Number.isSafeInteger(ticket.sequence) ||
+            ticket.sequence < 1 ||
+            ticket.sequence > issued ||
+            (ticket.sequence <= applied &&
+              (digest !== policy.digest ||
+                (tag === null &&
+                  hosts !== undefined &&
+                  JSON.stringify(hosts) !== JSON.stringify(instanceHosts)))))
+        ) {
+          throw new Error("Stale network policy ticket.");
         }
         let registered = null;
         if (tag === null) instanceHosts = hosts ?? instanceHosts;
@@ -992,7 +1052,7 @@ export function createEgressState(cfg = {}) {
           if (!registered.created) return { digest: policy.digest, ...registered };
           tagRecord(tag, true).hosts = hosts ?? [];
         }
-        const digest = allowDigest(next);
+        applied = Math.max(applied, ticket?.sequence ?? ++issued);
         if (digest !== policy.digest) {
           policy = makePolicy(next.mode, next.hosts, next.deniedCidrs);
           log(
@@ -1042,6 +1102,14 @@ export function createControlServer(state) {
         reply({ ok: false, error: "The control request is not JSON." });
         return;
       }
+      if (req?.op === "reserve") {
+        try {
+          reply({ ok: true, ticket: state.reserve(req.initial) });
+        } catch (e) {
+          reply({ ok: false, error: e.message });
+        }
+        return;
+      }
       if (req?.op === "status") {
         const p = state.policy;
         reply({
@@ -1059,12 +1127,23 @@ export function createControlServer(state) {
           reply({ ok: false, error: "The report request carries no valid tag." });
           return;
         }
-        reply({ ok: true, ...state.report(req.tag) });
+        reply({
+          ok: true,
+          ...state.report(req.tag),
+          ...(state.isStopped(req.tag) && { stopped: true }),
+        });
         return;
       }
       if (req?.op === "stop") {
         try {
-          reply({ ok: true, stopped: state.stop(req.tags) });
+          const live =
+            Array.isArray(req.tags) && req.tags.length <= 1000
+              ? req.tags.filter(
+                  (t) =>
+                    typeof t === "string" && TAG_RE.test(t) && !state.isStopped(t) && state.live(t),
+                )
+              : [];
+          reply({ ok: true, stopped: state.stop(req.tags), ...(live.length && { live }) });
         } catch (e) {
           reply({ ok: false, error: String(e?.message ?? e) });
         }
@@ -1075,7 +1154,10 @@ export function createControlServer(state) {
         return;
       }
       try {
-        reply({ ok: true, ...(await state.apply(req.config, req.privateHosts, req.tag ?? null)) });
+        reply({
+          ok: true,
+          ...(await state.apply(req.config, req.privateHosts, req.tag ?? null, req.ticket)),
+        });
       } catch (e) {
         reply({ ok: false, error: String(e?.message ?? e) });
       }
@@ -1159,7 +1241,7 @@ async function controlMain(args, env) {
   const path = env.CONTROL_SOCKET || DEFAULT_CONTROL_SOCKET;
   const op = args[0];
   try {
-    if (op !== "apply" && op !== "status" && op !== "report" && op !== "stop") {
+    if (op !== "reserve" && op !== "apply" && op !== "status" && op !== "report" && op !== "stop") {
       throw new Error("usage: control apply|status|report");
     }
     const request = op === "status" ? { op } : { op, ...JSON.parse(await readLine(process.stdin)) };
@@ -2106,6 +2188,15 @@ export function main(env = process.env) {
     tagsDir: env.TAGS_DIR || DEFAULT_TAGS_DIR,
     exitDir: env.EXIT_DIR || DEFAULT_EXIT_DIR,
   });
+  // Drop connections even when no caller polls status. Admission also checks
+  // the exit marker synchronously, including during the notification gap.
+  const exitDir = env.EXIT_DIR || DEFAULT_EXIT_DIR;
+  if (existsSync(exitDir)) {
+    const watcher = watch(exitDir, (_, file) => {
+      if (file?.endsWith(".exit")) state.retire(file.slice(0, -5));
+    });
+    watcher.unref();
+  }
   const port = Number(env.PORT ?? 3128);
   const socksPort = Number(env.SOCKS_PORT ?? 1080);
   const http = createEgressProxy({ state, lookup });
