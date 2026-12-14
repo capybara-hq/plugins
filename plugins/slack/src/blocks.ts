@@ -73,6 +73,7 @@ const T = {
     connect: "Connect",
     connectText: (app: string) => `*${app}* needs to be connected.`,
     bind: "Link account",
+    review: "Review request",
     morePending: (n: number) => `and ${n} more waiting on the web`,
     approvalStates: {
       pending: "Pending",
@@ -111,6 +112,7 @@ const T = {
     connect: "连接",
     connectText: (app: string) => `需要连接 *${app}*。`,
     bind: "绑定账号",
+    review: "审阅请求",
     morePending: (n: number) => `另有 ${n} 项待处理，请到网页查看`,
     approvalStates: {
       pending: "待审批",
@@ -458,7 +460,16 @@ function cardBlocks(card: ChannelCard, locale: Locale): Block[] {
         actions([link("cap_link_connect", t.connect, card.url)]),
       ];
     case "bind":
-      return [section(esc(card.text)), actions([link("cap_link_bind", t.bind, card.url)])];
+      return [
+        section(esc(card.text)),
+        actions([
+          link(
+            "cap_link_bind",
+            "purpose" in card && card.purpose === "review" ? t.review : t.bind,
+            card.url,
+          ),
+        ]),
+      ];
     case "progress":
       return progressBlocks(card, locale);
     default:

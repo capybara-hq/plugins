@@ -31,6 +31,7 @@ const T = {
     web: "在网页上查看",
     connect: "连接",
     bind: "绑定账号",
+    review: "审阅请求",
   },
   en: {
     once: "Approve once",
@@ -40,6 +41,7 @@ const T = {
     web: "Open on web",
     connect: "Connect",
     bind: "Link account",
+    review: "Review request",
   },
 } as const;
 
@@ -244,7 +246,9 @@ async function keyboard(
     case "connect":
       return [urlButton(t.connect, card.url)];
     case "bind":
-      return [urlButton(t.bind, card.url)];
+      return [
+        urlButton("purpose" in card && card.purpose === "review" ? t.review : t.bind, card.url),
+      ];
     case "progress":
       // one link per row: pending actions first, then the run on the web
       return [

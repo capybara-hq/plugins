@@ -704,3 +704,20 @@ describe("tables", () => {
     expect(posts).toEqual([{ text: "```\n| a |\n|---|\n| 1 |\n```" }]);
   });
 });
+
+it.each([
+  ["en", "Review request", "Link account"],
+  ["zh", "审阅请求", "绑定账号"],
+] as const)("labels review links separately from account links in %s", (locale, review, bind) => {
+  const url = "https://cap.example/open";
+  const link = { kind: "bind", text: "Open", url } as const;
+  const reviewLink = { ...link, purpose: "review" } as const;
+  for (const [card, expected] of [
+    [reviewLink, review],
+    [link, bind],
+  ] as const) {
+    expect(buttons(renderCard(card, locale) as Block[]).map((b) => [b.text.text, b.url])).toEqual([
+      [expected, url],
+    ]);
+  }
+});
