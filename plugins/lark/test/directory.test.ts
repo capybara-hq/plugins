@@ -6,6 +6,7 @@ import {
   LARK_DIRECTORY_PLACEMENT,
   LARK_LOGIN_APP_PLACEMENT,
 } from "../src/directory.js";
+import larkPlugin from "../src/index.js";
 
 const LOGIN_APP = { appId: "cli_0000000000000001", appSecret: "login-app-secret-3c4d" };
 
@@ -452,4 +453,21 @@ describe("Lark directory@1 with brokered app credentials (isolated)", () => {
     expect(d.configured?.(isolated(lark), { "directory.appSecret": false })).toBe(false);
     expect(d.configured?.({ directory: {} }, present)).toBe(false);
   });
+});
+
+it("limits platform credentials to the login tenant check without changing the channel transport", () => {
+  const permissions = larkPlugin.permissions;
+  expect(permissions?.credentialPlacements?.filter((p) => p.platformCredential)).toEqual([
+    expect.objectContaining({
+      id: LARK_LOGIN_APP_PLACEMENT,
+      operation: "directory.listMembers",
+      method: "GET",
+      destination: { kind: "config-url", field: "apiUrl" },
+      pathPrefix: "/open-apis/tenant/v2/tenant/query",
+      exchange: expect.objectContaining({
+        path: "/open-apis/auth/v3/tenant_access_token/internal",
+      }),
+    }),
+  ]);
+  expect(permissions?.channelCredentials).toBeUndefined();
 });

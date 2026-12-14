@@ -88,6 +88,7 @@ export default defineExtension({
       },
       {
         id: "login-app",
+        platformCredential: true,
         operation: "directory.listMembers",
         scheme: "credential-exchange",
         destination: { kind: "config-url", field: "apiUrl" },
