@@ -8,6 +8,8 @@ import {
   SandboxScopeDeniedError,
   SandboxWorkUnsettledError,
   type ServiceAdmission,
+  type ServiceNetworkRoute,
+  type ServiceNetworkSnapshot,
   type ServicePlacement,
   ToolError,
 } from "@capybara-hq/plugin-sdk";
@@ -191,10 +193,12 @@ export type ServiceBody =
       host?: true;
       placement?: ServicePlacement;
     }
+  | ({ op: "service.network" } & ServiceNetworkSnapshot)
   | { op: "service.stop"; name: string }
   | { op: "service.status"; name: string }
   | {
       op: "service.request";
+      route?: ServiceNetworkRoute;
       admission?: ServiceAdmission;
       name: string;
       body: string;

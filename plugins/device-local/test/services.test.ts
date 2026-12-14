@@ -353,6 +353,57 @@ describe("device-local services", () => {
     await expect(request()).resolves.toEqual(new Uint8Array());
   });
 
+  it("relays kernel scopes and routes separately and fences receipts", async () => {
+    const { connections, dial, provider } = setup();
+    helloWith(connections, ["projects"]);
+    const route = { conversationId: "a", scopeId: "01900000-0000-7000-8000-000000000001" };
+    const ack = { service: "browser.browser", epoch: "epoch-1", revision: 1 };
+    const snapshot = {
+      ...ack,
+      expiresAt: Date.now() + 30000,
+      scopes: [{ ...route, hosts: ["10.77.0.2:8080"] }],
+    };
+    const sync = (input = snapshot) => provider.syncServiceNetwork?.(HANDLE, input, signal());
+    const calls: unknown[] = [];
+    dial.state.answer = (req) => {
+      calls.push(req.body);
+      return { ok: true, result: ack };
+    };
+    await expect(sync({ ...snapshot, expiresAt: 1 })).rejects.toThrow();
+    await expect(sync({ ...snapshot, epoch: "stale" })).rejects.toThrow();
+    await expect(sync({ ...snapshot, scopes: [{ ...route, hosts: ["*:80"] }] })).rejects.toThrow();
+    expect(calls).toEqual([]);
+    await expect(sync()).resolves.toEqual(ack);
+    expect(calls).toEqual([{ op: "service.network", ...snapshot }]);
+    dial.state.answer = () => ({ ok: true, result: { ...ack, revision: 2 } });
+    await expect(sync()).rejects.toThrow();
+    dial.state.answer = () => {
+      helloWith(connections, ["projects"]);
+      Object.assign(connections.get(DEVICE) ?? {}, { connectionId: "new" });
+      return { ok: true, result: ack };
+    };
+    await expect(sync()).rejects.toThrow();
+    dial.state.answer = (req) => {
+      calls.push(req.body);
+      return { ok: true, result: { body: "" } };
+    };
+    const opts = { route, timeoutMs: 1000, signal: signal() };
+    await expect(
+      provider.serviceRequest?.(HANDLE, ack.service, new Uint8Array(), {
+        ...opts,
+        admission: {} as never,
+      }),
+    ).rejects.toThrow();
+    await provider.serviceRequest?.(HANDLE, ack.service, new Uint8Array(), opts);
+    expect(calls.at(-1)).toEqual({
+      op: "service.request",
+      name: ack.service,
+      body: "",
+      timeoutMs: 1000,
+      route,
+    });
+  });
+
   it("serviceRequest decodes the reply body", async () => {
     const { m, provider } = setup();
     await provider.ensureService?.(HANDLE, SPEC, { rules }, signal());

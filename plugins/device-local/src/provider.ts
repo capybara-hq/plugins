@@ -16,12 +16,16 @@ import {
   parseRefresh,
   parseRefreshAck,
   parseServiceAdmission,
+  parseServiceNetworkAck,
+  parseServiceNetworkRoute,
+  parseServiceNetworkSnapshot,
   parseServicePlacement,
   parseTreeStop,
   SandboxGoneError,
   type SandboxHandle,
   SandboxOperationOutcomeUnknownError,
   type SandboxRoots,
+  SERVICE_NETWORK_MAX_LEASE_MS,
   ToolError,
 } from "@capybara-hq/plugin-sdk";
 import {
@@ -497,7 +501,43 @@ export function createDeviceLocalProvider(
       );
     },
 
+    async syncServiceNetwork(h, input, signal) {
+      signal.throwIfAborted();
+      const snapshot = parseServiceNetworkSnapshot(input);
+      const l = await checkAdmission(h);
+      const connection = async () => {
+        const c = (await store.state(l.id)).connection;
+        if (!c || c.consent.epoch !== snapshot.epoch)
+          throw new SandboxGoneError("Service network enrollment changed");
+        return c.connectionId;
+      };
+      const id = await connection();
+      const start = performance.now();
+      const remaining = snapshot.expiresAt - now();
+      if (!(remaining > 0 && remaining <= SERVICE_NETWORK_MAX_LEASE_MS))
+        throw new TypeError("Invalid service network lease");
+      const ack = await serviceCall(
+        ctx.dialIn,
+        l.id,
+        { op: "service.network", ...snapshot },
+        { deadlineMs: Math.min(remaining, SERVICE_OP_DEADLINE_MS), signal },
+        (result) => parseServiceNetworkAck(result, snapshot),
+      );
+      await checkAdmission(l);
+      if (
+        (await connection()) !== id ||
+        now() >= snapshot.expiresAt ||
+        performance.now() - start >= remaining
+      )
+        throw new SandboxGoneError("Stale service network receipt");
+      signal.throwIfAborted();
+      return ack;
+    },
+
     async serviceRequest(h, name, body, o) {
+      const route = o.route === undefined ? undefined : parseServiceNetworkRoute(o.route);
+      if (route && o.admission !== undefined)
+        throw new TypeError("Cannot mix network routing with host admission");
       const admission = o.admission === undefined ? undefined : parseServiceAdmission(o.admission);
       if (
         admission &&
@@ -515,6 +555,7 @@ export function createDeviceLocalProvider(
           name,
           body: b64Of(body),
           timeoutMs: o.timeoutMs,
+          ...(route && { route }),
           ...(admission && { admission }),
         },
         { deadlineMs: o.timeoutMs + EXEC_DEADLINE_MARGIN_MS, signal: o.signal },
