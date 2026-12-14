@@ -1922,8 +1922,14 @@ for path in [d, os.path.dirname(d)]:
   const killTags = async (h: SandboxHandle, tags: string[], signal: AbortSignal) => {
     signal.throwIfAborted();
     const requested = [...new Set(tags)];
-    if (tags.length > 1000 || requested.some((tag) => !SANDBOX_TAG_RE.test(tag)))
-      throw new Error("Invalid sandbox tags");
+    if (tags.length > 1000) throw new Error("Too many command tags.");
+    // Only protocol-9 command tags have an issuance time and can earn stop receipts.
+    // Old UUIDv7 receipts remain valid even after the command history is pruned.
+    const issued = requested.map((tag) => {
+      const time = deviceExecTagTime(tag);
+      if (time === null) throw new Error("Invalid sandbox tag. Expected UUIDv7.");
+      return { tag, time };
+    });
     if (!requested.length) return { killed: [], stopped: [] };
     let pending: Set<string>;
     try {
@@ -1936,7 +1942,7 @@ for path in [d, os.path.dirname(d)]:
         const through = Number((await history.get(h.id))?.cold_through_ms ?? -1);
         return {
           killed: [],
-          stopped: cold ? requested.filter((t) => (deviceExecTagTime(t) ?? 0) <= through) : [],
+          stopped: cold ? issued.filter(({ time }) => time <= through).map(({ tag }) => tag) : [],
         };
       } catch (error) {
         if (error instanceof SandboxGoneError && isE2BNotFound(error.cause))

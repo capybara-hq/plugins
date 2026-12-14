@@ -29,3 +29,5 @@ preserves the entire artifact beyond the tail cap. A fresh replica can finish cl
 confirmed network change. Cross-replica network updates reject stale policies. An ambiguous
 outstanding update leaves the device unavailable until reconciled. Directory-scoped writes are
 refused. A verified survivor of a targeted stop may require a cold restart of the running VM.
+
+`kill` rejects non-UUIDv7 tags before accessing history or retiring a VM. Old UUIDv7 stop receipts remain valid.

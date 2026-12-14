@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -572,6 +572,35 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       ).rejects.toSatisfy(isSandboxScopeDeniedError);
       expect(await sbx.stat(h, "/workspace/other/out", sig())).toBeNull();
     });
+
+    it.each([true, false])(
+      "rejects protocol-8 IDs before cancellation or cold retirement (bound %s)",
+      async (bound) => {
+        const h = await provision(sbx);
+        if (!bound) await db().deleteFrom("instances").where("sandbox_id", "=", h.id).execute();
+        const calls = fake.calls.length;
+        const valid = newExecTag();
+        const legacy = createHash("sha256").update(randomUUID()).digest("hex");
+        await expect(sbx.kill(h, { tags: [valid, legacy] }, sig())).rejects.toThrow(
+          /invalid.*tag/i,
+        );
+        expect(fake.calls).toHaveLength(calls);
+        expect(fake.sandboxes.get(h.id)?.state).toBe("running");
+        for (const table of ["commands", "stop_receipts"] as const) {
+          expect(
+            await db()
+              .selectFrom(table)
+              .select("tag")
+              .where("tag", "in", [valid, legacy])
+              .execute(),
+          ).toEqual([]);
+        }
+        if (!bound)
+          expect(
+            await db().selectFrom("instances").selectAll().where("sandbox_id", "=", h.id).execute(),
+          ).toEqual([]);
+      },
+    );
 
     it("retires an unbound VM without deleting files and fences delayed tags across the cold rebuild", async () => {
       const name = sbxName();
