@@ -72,13 +72,17 @@ const a = { conversationId: "a", scopeId: randomUUID() };
 const b = { conversationId: "b", scopeId: randomUUID() };
 const service = "browser.browser",
   epoch = "enrollment";
-const control = (revision: number, scopes: ServiceNetworkBinding[]) => ({
+const idleMs = 30 * 60_000;
+const control = (
+  revision: number,
+  scopes: (Omit<ServiceNetworkBinding, "idleExpiresAt"> & { idleExpiresAt?: number })[],
+) => ({
   kind: "network",
   service,
   epoch,
   revision,
   expiresAt: Date.now() + 55000,
-  scopes,
+  scopes: scopes.map((binding) => ({ idleExpiresAt: Date.now() + idleMs, ...binding })),
 });
 
 it("keeps both live conversations, the shared profile, their viewers and replacement credentials separate", async () => {
@@ -233,7 +237,7 @@ it("fences expiry, delayed teardown, enrollment changes and replay without reope
   const changed = contexts.apply({
     ...first,
     revision: 3,
-    scopes: [{ ...binding, scopeId: randomUUID() }],
+    scopes: [{ ...binding, idleExpiresAt: now + idleMs, scopeId: randomUUID() }],
   });
   await new Promise((resolve) => setImmediate(resolve));
   expect(closed).toBe(1);
@@ -280,7 +284,10 @@ it("isolates a failed replacement, keeps the prior expiry and recovers on a high
   const second = {
     ...first,
     revision: 2,
-    scopes: [...first.scopes, { ...b, proxy: { ...proxy, username: "b" } }],
+    scopes: [
+      ...first.scopes,
+      { ...b, idleExpiresAt: clock.now() + idleMs, proxy: { ...proxy, username: "b" } },
+    ],
   };
   await expect(manager.apply(second)).rejects.toThrow();
   expect(manager.get("a")).toBe(old);
@@ -292,6 +299,71 @@ it("isolates a failed replacement, keeps the prior expiry and recovers on a high
   reject = false;
   await manager.apply({ ...second, revision: 3, expiresAt: clock.now() + 55000 });
   expect(manager.get("b")?.binding.scopeId).toBe(b.scopeId);
+  await manager.close();
+});
+
+it("does not reset the monotonic idle cutoff on renewal after wall clock rollback", async () => {
+  let now = Date.now();
+  const close = vi.fn(async () => {});
+  const manager = new PrivateContexts(
+    { now: () => now, schedule: () => 0, cancel: () => {} },
+    (binding) => ({ binding, close }),
+    () => {},
+  );
+  const proxy = { server: "http://127.0.0.1:1234", username: "a", password: randomUUID() };
+  const first = {
+    ...control(1, [{ ...a, proxy, idleExpiresAt: now + 5000 }]),
+    kind: "network" as const,
+  };
+  const mono = vi.spyOn(performance, "now").mockReturnValue(0);
+  try {
+    await manager.apply(first);
+    now -= 1000;
+    mono.mockReturnValue(4999);
+    await manager.apply({ ...first, revision: 2 });
+    expect(manager.get("a")).toBeDefined();
+    mono.mockReturnValue(5000);
+    expect(() => manager.get("a")).toThrow();
+    expect(close).toHaveBeenCalledTimes(1);
+  } finally {
+    mono.mockRestore();
+    await manager.close();
+  }
+});
+
+it("expires each binding before accepting a late touch, even if the timer has not run", async () => {
+  let now = Date.now();
+  const close = vi.fn(async () => {});
+  const manager = new PrivateContexts(
+    { now: () => now, schedule: () => 0, cancel: () => {} },
+    (binding) => ({ binding, close }),
+    () => {},
+  );
+  const proxy = { server: "http://127.0.0.1:1234", username: "a", password: randomUUID() };
+  const first = { ...a, proxy, idleExpiresAt: now + 5000 };
+  const other = { ...b, proxy: { ...proxy, password: randomUUID() }, idleExpiresAt: now + 20000 };
+  const publish = (revision: number, binding: ServiceNetworkBinding) =>
+    manager.apply({ ...control(revision, [binding, other]), kind: "network" });
+  await publish(1, first);
+  const original = manager.get("a");
+  const kept = manager.get("b");
+  now += 4000;
+  const touched = { ...first, idleExpiresAt: now + 5000 };
+  await publish(2, touched);
+  expect(manager.get("a")).toBe(original);
+  now += 5000;
+  const late = { ...first, idleExpiresAt: now + 5000 };
+  await expect(publish(3, late)).rejects.toThrow();
+  expect(close).toHaveBeenCalledTimes(1);
+  expect(() => manager.get("a")).toThrow();
+  expect(manager.get("b")).toBe(kept);
+  now -= 1000;
+  await expect(publish(4, { ...late, scopeId: randomUUID() })).rejects.toThrow();
+  const fresh = { ...late, proxy: { ...proxy, password: randomUUID() } };
+  await expect(publish(5, fresh)).rejects.toThrow();
+  await publish(6, { ...fresh, scopeId: randomUUID() });
+  expect(manager.get("a")).not.toBe(original);
+  expect(manager.get("b")).toBe(kept);
   await manager.close();
 });
 
@@ -408,7 +480,14 @@ it("restricts loopback per tab, keeps popups private, cancels downloads and expi
       a.scopeId,
     ])
       expect(visible.includes(secret)).toBe(false);
-    clock.advance(56000);
+    // A passive viewer and port refresh do not outlive the idle deadline,
+    // even with a valid service lease and an open page.
+    await exchange(
+      d.socketPath,
+      control(2, [{ ...a, proxy: priv.config, idleExpiresAt: clock.now() + 20000 }]),
+    );
+    await request({ op: "loopback_ports", loopbackPorts: [] });
+    clock.advance(21000);
     await viewer.closed;
     await expect(request({ op: "snapshot" })).resolves.toMatchObject({ ok: false });
   } finally {
@@ -419,23 +498,28 @@ it("restricts loopback per tab, keeps popups private, cancels downloads and expi
   }
 }, 60000);
 
-it("keeps shared child tabs together and discards the idle private login after 30 minutes", async () => {
+it("keeps shared child tabs together but retires an idle private login even with a pending handoff", async () => {
+  const fresh = await proxy("fresh", "10.77.0.2:8080");
+  const next = { ...a, scopeId: randomUUID() };
   const priv = await proxy("private", "10.77.0.2:8080"),
     shared = await proxy("shared");
   const clock = new ShiftClock();
+  const retired = vi.fn();
   const d = await startTestDaemon({
     clock,
+    launch: async (plan) => {
+      const ctx = await launchChromium(plan);
+      if (plan.profileDir === "") ctx.on("close", retired);
+      return ctx;
+    },
     env: { ...TEST_ENV, HTTPS_PROXY: shared.config.server },
   });
-  const request = (op: object) =>
-    rawRequest(
-      d.socketPath,
-      { ...conv("a", "private-parent"), ...op },
-      { kind: "request", route: a },
-    );
-  const refresh = (revision: number) =>
+  const request = (op: object, route: ServiceNetworkRoute = a) =>
+    rawRequest(d.socketPath, { ...conv("a", "private-parent"), ...op }, { kind: "request", route });
+  let idleExpiresAt = clock.now() + idleMs;
+  const refresh = (revision: number, route = a, config = priv.config) =>
     exchange(d.socketPath, {
-      ...control(revision, [{ ...a, proxy: priv.config }]),
+      ...control(revision, [{ ...route, proxy: config, idleExpiresAt }]),
       expiresAt: clock.now() + 55000,
     });
   const login = { op: "navigate", url: "http://public.test/" };
@@ -459,17 +543,40 @@ it("keeps shared child tabs together and discards the idle private login after 3
     await expect(request(login)).resolves.toMatchObject({
       page: { tabId: id, title: "private:login=alice" },
     });
-    // Renew the authority without any tool or viewer activity.
-    for (let i = 2; i <= 46; i++) {
+    await expect(
+      request({ op: "handoff_notice", callId: "park", message: "Sign in" }),
+    ).resolves.toMatchObject({ ok: true });
+    idleExpiresAt = clock.now() + idleMs;
+    await refresh(2);
+    await expect(
+      request({ ...login, idleExpiresAt: Number.MAX_SAFE_INTEGER }),
+    ).resolves.toMatchObject({ ok: false });
+    // No viewer. The pending handoff must not extend the private login.
+    for (let i = 3; i <= 46; i++) {
       clock.advance(40_000);
       await refresh(i);
     }
-    const after = await request(login);
-    expect(after).toMatchObject({ page: { title: "private:guest" } });
+    expect(retired).not.toHaveBeenCalled();
+    clock.advance(41_000);
+    await vi.waitFor(() => expect(retired).toHaveBeenCalledTimes(1), { timeout: 15000 });
+    await expect(request(login)).resolves.toMatchObject({ ok: false });
+    await expect(rawRequest(d.socketPath, { ...conv("a"), ...login })).resolves.toMatchObject({
+      ok: false,
+    });
+    const stale = await openViewer(d.socketPath, { maxWidth: 640, maxHeight: 900 }, conv("a"));
+    await stale.closed;
+    expect(stale.messages).toEqual([]);
+    idleExpiresAt = clock.now() + idleMs;
+    await expect(refresh(47)).rejects.toThrow();
+    await refresh(48, next, fresh.config);
+    await expect(request(login)).resolves.toMatchObject({ ok: false });
+    const after = await request(login, next);
+    expect(after).toMatchObject({ page: { title: "fresh:guest" } });
     if (after.ok) expect(after.page?.tabId).not.toBe(id);
   } finally {
     await d.stop();
     removeDir(d.stateDir);
+    fresh.close();
     priv.close();
     shared.close();
   }

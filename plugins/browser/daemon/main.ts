@@ -645,12 +645,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     let ports = new Set<number>();
     const state = new DaemonState({
       clock,
-      idleMs: 30 * 60_000,
-      conversationIdleMs: 30 * 60_000,
-      // A fresh temporary profile after idle has no cookies or login state.
-      onIdle: () => {
-        if (starting && !closed) scopes.idle(binding);
-      },
+      // PrivateContexts enforces the kernel deadline independently of parks.
+      onIdle: () => {},
       onConversationIdle: () => {},
     });
     const { proxy, conversationId } = binding;
@@ -752,9 +748,16 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     disconnect,
   );
   const overrides = (value: object) =>
-    ["scopeId", "route", "proxy", "network", "scopes", "binding", "admission"].some((k) =>
-      Object.hasOwn(value, k),
-    );
+    [
+      "scopeId",
+      "idleExpiresAt",
+      "route",
+      "proxy",
+      "network",
+      "scopes",
+      "binding",
+      "admission",
+    ].some((k) => Object.hasOwn(value, k));
 
   /**
    * Handoff bookkeeping from the plugin server, for the request's conversation: not agent input,
