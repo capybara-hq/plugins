@@ -643,21 +643,22 @@ export class SessionManager {
 
   async control(c: ServiceControlEnvelope, receipt: number): Promise<TreeStop | RefreshAck> {
     const work = targetOf(c.kind === "stopTree" ? c : c.work);
-    // Before this supervisor placement is installed it cannot have accepted a tree.
-    if (c.kind === "stopTree" && this.trees.awaitingInstallation(work)) return work;
-    this.trees.require(work);
     const live = [...this.live.values()].find((l) => sameTree(l.binding, work));
     if (c.kind === "stopTree") {
-      if (live) {
-        live.endReason ??= "interrupted";
-        await this.terminate(live, "expired");
-      } else {
-        this.trees.fence(work);
-        await this.trees.confirm(work);
-        await this.trees.finish(work);
+      // An incoming placement cannot have accepted a tree before installation.
+      if (!this.trees.awaitingInstallation(work)) {
+        if (live) {
+          live.endReason ??= "interrupted";
+          await this.terminate(live, "expired");
+        } else {
+          this.trees.fence(work);
+          await this.trees.confirm(work);
+          await this.trees.finish(work);
+        }
       }
-      return work;
+      return this.trees.acknowledgeStop(work);
     }
+    this.trees.require(work);
     if (!live?.expiry) throw Error("No matching live grant.");
     this.assertLive(live);
     const old = live.expiry.deadline;

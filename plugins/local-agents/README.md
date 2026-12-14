@@ -90,6 +90,16 @@ the web or the mobile app, while it runs on their Mac with their own login (loca
   4096 cleanup slots are occupied, rotation waits for capacity and retries automatically.
   A quarantined tree journal may belong to any conversation. All new launches pause until
   the unidentified record is reconciled, including across service restarts and replacements.
+- **Durable stop receipts.** Before echoing a confirmed `stopTree`, including a tree known
+  never to have started, the daemon writes
+  `<CAPYBARA_SERVICE_STATE>/.cap-tree-stops/<sha256(placementId)>/<sha256(treeId)>`.
+  Each hash is lowercase hexadecimal over the UTF-8 ID. Directories have mode `0700` and
+  files have mode `0600`. The file contains compact UTF-8 JSON in the exact key order
+  `{"service":…,"placementId":…,"treeId":…}`, without a trailing newline. The daemon flushes
+  a temporary file, renames it and syncs the directory before replying. A failed write
+  withholds the acknowledgement. The device can verify the receipt while host services are
+  disabled. Only the device removes receipts after confirmed placement retirement. The daemon
+  never uses receipts for admission or recovery.
 - **The daemon reads no credentials.** It never reads `~/.claude`, `~/.codex` or Antigravity's
   files. It runs the binaries found on the login `PATH` (absolute entries only) and hides Capybara's own `CAPYBARA_*` variables from the agents. The usage report may
   include the login email the agent itself reports. It is shown only on the person's own page.

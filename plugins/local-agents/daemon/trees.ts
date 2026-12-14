@@ -3,6 +3,7 @@ import {
   closeSync,
   existsSync,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -123,6 +124,29 @@ export class TreeStore {
     } finally {
       closeSync(fd);
     }
+  }
+  /** Device-readable evidence only. The supervisor owns retirement and deletion. */
+  acknowledgeStop(work: TreeStop): TreeStop {
+    const hash = (id: string) => createHash("sha256").update(id, "utf8").digest("hex");
+    const root = join(this.state, ".cap-tree-stops");
+    const dir = join(root, hash(work.placementId));
+    for (const path of [root, dir]) {
+      mkdirSync(path, { recursive: true, mode: 0o700 });
+      const stat = lstatSync(path);
+      if (!stat.isDirectory() || (stat.mode & 0o777) !== 0o700)
+        throw Error("Unsafe stop receipt directory.");
+    }
+    // Sync both links even on retry after a previous directory sync failed.
+    this.syncDirectory(this.state);
+    this.syncDirectory(root);
+    const receipt = targetOf(work);
+    const file = join(dir, hash(work.treeId));
+    // A failed rename can leave a staging file. Never follow a link or reuse a public file.
+    const tmp = lstatSync(`${file}.tmp`, { throwIfNoEntry: false });
+    if (tmp && (!tmp.isFile() || tmp.nlink !== 1 || (tmp.mode & 0o777) !== 0o600))
+      throw Error("Unsafe stop receipt staging file.");
+    this.atomic(file, receipt, dir);
+    return receipt;
   }
   private install(id: string, sealed = false) {
     this.atomic(join(this.state, "placement.json"), { id, sealed }, this.state);

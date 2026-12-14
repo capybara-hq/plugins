@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -51,6 +54,15 @@ const start = (d: TestDaemon, p: string, t: string, conversationId = t, messageI
   );
 const stop = (d: TestDaemon, p: string, t: string) =>
   rawRequest(d.socketPath, undefined, { kind: "stopTree", ...work(p, t) });
+const digest = (id: string) => createHash("sha256").update(id, "utf8").digest("hex");
+const receiptRoot = () => join(stateDir, ".cap-tree-stops");
+const receiptDir = (p: string) => join(receiptRoot(), digest(p));
+const receiptPath = (p: string, t: string) => join(receiptDir(p), digest(t));
+function expectReceipt(p: string, t: string) {
+  expect(readFileSync(receiptPath(p, t))).toEqual(Buffer.from(JSON.stringify(work(p, t)), "utf8"));
+  for (const dir of [receiptRoot(), receiptDir(p)]) expect(statSync(dir).mode & 0o777).toBe(0o700);
+  expect(statSync(receiptPath(p, t)).mode & 0o777).toBe(0o600);
+}
 const boot = async (placementId?: string) => {
   await daemon?.stop();
   daemon = await startTestDaemon({ stateDir, registry, placementId });
@@ -103,9 +115,11 @@ it("reserves the last slot once, seals durably and still acknowledges cleanup", 
   ).toHaveLength(0);
   expect(await stop(d, "p", id)).toEqual(work("p", id));
   expect(await stop(d, "p", "unknown")).toEqual(work("p", "unknown"));
+  expectReceipt("p", "unknown");
   d = await boot("p");
   expect(await stop(d, "p", id)).toEqual(work("p", id));
   expect(await stop(d, "p", "unknown")).toEqual(work("p", "unknown"));
+  expectReceipt("p", "unknown");
   expect(await start(d, "p", "unknown")).toMatchObject({
     ok: false,
     code: "service_restarting",
@@ -360,6 +374,7 @@ it("echoes only the incoming placement's stops during a failed rotation and retr
   expect(logs.some((m) => m.includes("recovery paused"))).toBe(true);
   expect(await start(daemon, "q", "waiting")).toMatchObject(reconciling);
   expect(await stop(daemon, "q", "unknown")).toEqual(work("q", "unknown"));
+  expectReceipt("q", "unknown");
   expect(await stop(daemon, "p", "unknown")).toMatchObject({ ok: false });
   expect(files()).toEqual([]);
   rmSync(obstruction, { recursive: true });
@@ -397,4 +412,64 @@ it("does not infer an empty incoming placement when marker quarantine fails", as
   expect(await stop(d, "p", "unknown")).toMatchObject({ ok: false });
   expect(files()).toEqual([]);
   expect(registry.drivers).toHaveLength(0);
+});
+
+it("persists exact pre-launch stop receipts before echo and leaves them to the device across replacement", async () => {
+  let d = await boot("old-id");
+  for (let i = 0; i < 2; i++) {
+    expect(await stop(d, "old-id", "not_seen")).toEqual(work("old-id", "not_seen"));
+    expectReceipt("old-id", "not_seen");
+    expect(readdirSync(receiptDir("old-id"))).toEqual([digest("not_seen")]);
+  }
+  expect(await start(d, "old-id", "not_seen")).toMatchObject({ ok: false });
+  for (const p of ["old-id", "new-id"]) {
+    d = await boot(p);
+    expectReceipt("old-id", "not_seen");
+  }
+  expect(await stop(d, "new-id", "not_seen")).toEqual(work("new-id", "not_seen"));
+  expectReceipt("new-id", "not_seen");
+  expectReceipt("old-id", "not_seen");
+});
+
+it("never publishes a receipt for an unconfirmed exit or a foreign placement", async () => {
+  const d = await boot("p");
+  expect(await start(d, "p", "live")).toEqual({ ok: true });
+  expect(await stop(d, "other", "live")).toMatchObject({ ok: false });
+  expect(existsSync(receiptPath("other", "live"))).toBe(false);
+  const confirm = vi
+    .spyOn(TreeStore.prototype, "confirm")
+    .mockRejectedValue(Error("exit uncertain"));
+  try {
+    expect(await stop(d, "p", "live")).toMatchObject({ ok: false });
+    expect(existsSync(receiptPath("p", "live"))).toBe(false);
+  } finally {
+    confirm.mockRestore();
+  }
+  expect(await stop(d, "p", "live")).toEqual(work("p", "live"));
+  expectReceipt("p", "live");
+});
+
+it("withholds the echo when publication fails and retries a dead tree without relaunching", async () => {
+  const d = await boot("p");
+  expect(await start(d, "p", "live")).toEqual({ ok: true });
+  mkdirSync(receiptPath("p", "live"), { recursive: true, mode: 0o700 });
+  expect(await stop(d, "p", "live")).toMatchObject({ ok: false });
+  expect(await start(d, "p", "live", "live", "another")).toMatchObject({ ok: false });
+  rmSync(receiptPath("p", "live"), { recursive: true });
+  expect(await stop(d, "p", "live")).toEqual(work("p", "live"));
+  expectReceipt("p", "live");
+  expect(readdirSync(receiptDir("p"))).toEqual([digest("live")]);
+  expect(registry.drivers).toHaveLength(1);
+});
+
+it("does not follow a linked staging file or treat receipt contents as a tree journal", async () => {
+  mkdirSync(receiptDir("p"), { recursive: true, mode: 0o700 });
+  const file = receiptPath("p", "absent");
+  writeFileSync(file, "untrusted", { mode: 0o600 });
+  symlinkSync(file, `${file}.tmp`);
+  const d = await boot("p");
+  expect(files()).toEqual([]);
+  expect(await stop(d, "p", "absent")).toMatchObject({ ok: false });
+  expect(readFileSync(file, "utf8")).toBe("untrusted");
+  expect(files()).toHaveLength(1);
 });
