@@ -440,6 +440,76 @@ describe("protocol 9 relay", () => {
     dial.state.answer = () => ok({ ...tree, placementId: "other" });
     await expect(provider.stopTree?.(h, tree, signal())).rejects.toThrow();
   });
+  it("relays two ordered reductions across a stale hello and a lost second receipt", async () => {
+    const { provider, connections, dial } = await setup();
+    const ref = { orgId, deviceId: id, handle: null };
+    const original = connections.get(id);
+    if (!original) throw new Error("Missing connection");
+    const stale = consentOf({ hostServices: true });
+    const first = { epoch: stale.epoch, revision: 2, outsideSandbox: false } as const;
+    const second = { epoch: stale.epoch, revision: 3, hostServices: false } as const;
+    const result1 = { ...stale, ...first };
+    const result2 = { ...result1, ...second };
+    const send = (lower: typeof first | typeof second) =>
+      provider.lowerCeiling?.(ref, lower, signal());
+    connections.set(id, { ...original, consent: stale });
+    dial.sent.length = 0;
+    dial.state.answer = () => ok(result1);
+    await expect(send(first)).resolves.toEqual(result1);
+    dial.state.answer = () => {
+      throw new DeviceOfflineError(id);
+    };
+    await expect(send(second)).rejects.toBeInstanceOf(DeviceOfflineError);
+    expect(dial.ops()).toEqual(["lowerCeiling", "lowerCeiling"]);
+    // The next socket still reports revision 1. The device has already completed both.
+    connections.set(id, { ...original, connectionId: "retry", consent: stale });
+    dial.state.answer = () => ok(result2);
+    await expect(send(second)).resolves.toEqual(result2);
+    expect(dial.sent.at(-1)).toMatchObject({
+      expectedConnectionId: "retry",
+      body: { op: "lowerCeiling", args: second },
+    });
+    expect(connections.get(id)?.consent).toEqual(stale);
+  });
+
+  it("accepts historical reduction receipts without overwriting newer local settings", async () => {
+    const { provider, connections, dial } = await setup();
+    const ref = { orgId, deviceId: id, handle: null };
+    const original = connections.get(id);
+    if (!original) throw new Error("Missing connection");
+    const current = consentOf({ revision: 7, outsideSandbox: true, hostServices: false });
+    connections.set(id, { ...original, consent: current });
+    const lower = { epoch: current.epoch, revision: 2, outsideSandbox: false } as const;
+    const historical = consentOf({ ...lower, hostServices: true });
+    const send = () => provider.lowerCeiling?.(ref, lower, signal());
+    dial.state.answer = () => ok(historical);
+    await expect(send()).resolves.toEqual(historical);
+    expect(connections.get(id)?.consent).toEqual(current);
+    for (const result of [
+      current,
+      { ...historical, revision: 3 },
+      { ...historical, epoch: "old" },
+      { ...historical, outsideSandbox: true, hostServices: false },
+      lower,
+      { ...historical, extra: true },
+    ]) {
+      dial.state.answer = () => ok(result);
+      await expect(send()).rejects.toThrow();
+    }
+    for (const changed of [
+      { connectionId: "new" },
+      { machineId: "replacement" },
+      { consent: consentOf({ epoch: "other" }) },
+    ]) {
+      connections.set(id, { ...original, consent: current });
+      dial.state.answer = () => {
+        connections.set(id, { ...original, consent: current, ...changed });
+        return ok(historical);
+      };
+      await expect(send()).rejects.toThrow();
+    }
+  });
+
   it("binds reductions to the enrolled organization and verifies the full resulting maxima", async () => {
     const { provider, h, dial } = await setup();
     const ref = { orgId, deviceId: id, handle: h };

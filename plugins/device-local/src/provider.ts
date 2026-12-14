@@ -462,23 +462,37 @@ export function createDeviceLocalProvider(
       signal.throwIfAborted();
       const lower = parseLowerCeiling(input);
       const c = await store.connectionOf(deviceId, orgId);
-      if (
-        !c ||
-        c.consent.epoch !== lower.epoch ||
-        (lower.revision !== c.consent.revision + 1 && lower.revision !== c.consent.revision)
-      )
+      if (!c?.connectionId || c.consent.epoch !== lower.epoch)
         throw new Error("The local consent has changed");
-      const expected = { ...c.consent, ...lower };
-      if (lower.revision === c.consent.revision) parseLowerCeilingAck(c.consent, expected);
+      const { connectionId, machineId, consent } = c;
+      const expected = { ...consent, ...lower };
+      if (lower.revision === consent.revision) parseLowerCeilingAck(consent, expected);
       const reply = await call(deviceId, "lowerCeiling", lower, {
-        expectedConnectionId: c.connectionId,
+        expectedConnectionId: connectionId,
         signal,
         deadlineMs: OP_DEADLINE_MS,
       });
       const current = await store.connectionOf(deviceId, orgId);
-      if (current?.connectionId !== c.connectionId)
+      if (
+        current?.connectionId !== connectionId ||
+        current.machineId !== machineId ||
+        current.consent.epoch !== lower.epoch
+      )
         throw new Error("The connection changed during the reduction");
-      return parseLowerCeilingAck(reply, expected);
+      signal.throwIfAborted();
+      if (lower.revision === consent.revision || lower.revision === consent.revision + 1)
+        return parseLowerCeilingAck(reply, expected);
+      // A hello may predate multiple reductions or follow a later local change.
+      // The wire parser already validated the full report. Only the kernel's
+      // persisted expectation can verify an untouched switch across this gap.
+      if (
+        reply.epoch !== lower.epoch ||
+        reply.revision !== lower.revision ||
+        (lower.outsideSandbox === false && reply.outsideSandbox) ||
+        (lower.hostServices === false && reply.hostServices)
+      )
+        throw new TypeError("Ceiling acknowledgement does not match the issued reduction");
+      return reply;
     },
 
     async ensureService(h, spec, o, signal) {
