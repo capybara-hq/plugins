@@ -13,7 +13,7 @@ export { JinaDeployment } from "./config.js";
 export default defineExtension({
   name: "jina",
   version: "0.1.0-rc.17",
-  sdk: "^0.1.0-rc.121",
+  sdk: "^0.1.0-rc.130",
   // These web provider contracts currently require server full access.
   provides: [
     {

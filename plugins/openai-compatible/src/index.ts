@@ -316,7 +316,7 @@ function platformOf(config: unknown): PlatformDefaults {
 export default defineExtension({
   name: PROVIDER,
   version: "0.1.0-rc.20",
-  sdk: "^0.1.0-rc.106",
+  sdk: "^0.1.0-rc.130",
   // The model provider contract currently requires server full access.
   provides: [
     {

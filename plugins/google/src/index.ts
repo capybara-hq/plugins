@@ -28,7 +28,7 @@ export { clientCheck, discoveryCheck } from "./setup-checks.js";
 const MANIFEST = Object.freeze({
   name: "google",
   version: "0.1.0-rc.9",
-  sdk: "^0.1.0-rc.115",
+  sdk: "^0.1.0-rc.130",
 } as const);
 
 /**
