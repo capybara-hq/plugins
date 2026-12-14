@@ -798,6 +798,37 @@ with open(sys.argv[1]) as f:
         },
       );
 
+      it("a confirmed retry first after proxy restart keeps the original launch and stays closed", async () => {
+        const { h, name } = await newDevice(sbx);
+        let launches = 0;
+        const provider = makeProvider({
+          beforeLaunch: async () => {
+            launches++;
+          },
+        });
+        const current = { ...h, networkFence: { token: 2 } };
+        const req = request("sleep 60", { publicNetwork: { allowlist: ["example.org"] } });
+        try {
+          const first = await provider.startBackground(current, req, sig());
+          await docker("stop", "-t", "1", `${name}-egress`);
+          expect(await provider.startBackground(current, req, sig())).toEqual(first);
+          expect(await provider.startBackground(current, req, sig())).toEqual(first);
+          expect(launches).toBe(1);
+          expect(
+            JSON.parse(
+              await docker("exec", `${name}-egress`, "node", "/app/proxy.mjs", "control", "status"),
+            ),
+          ).toMatchObject({ mode: "allowlist", hosts: [], fence: 2 });
+          await expect(provider.startBackground(h, req, sig())).rejects.toMatchObject({
+            staleFence: true,
+            current: 2,
+          });
+          await provider.kill(current, { tags: [req.tag] }, sig());
+        } finally {
+          await dispose(name);
+        }
+      });
+
       it("a repeated background tag narrows without a second launch", async () => {
         const { h: old, name } = await newDevice(sbx);
         let launches = 0;

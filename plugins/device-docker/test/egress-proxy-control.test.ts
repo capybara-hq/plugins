@@ -681,6 +681,28 @@ describe("control socket", () => {
     expect(restarted.report("tag-2").startedAt).toBeNull();
   });
 
+  it("acknowledges a closed recovery replay without granting any access", async () => {
+    const tagsDir = join(dir(), "tags");
+    const original = newState([], { tagsDir });
+    const first = await original.apply(2, cfgOf([A]), ["10.1.2.3"], "retry");
+    const state = newState([], { tagsDir });
+    const delayed = state.reserve(2);
+    expect(await state.apply(2, cfgOf([A]), ["10.1.2.3"], "retry", state.reserve(2))).toMatchObject(
+      {
+        created: false,
+        startedAt: first.startedAt,
+        closedReplay: true,
+        digest: allowDigest(cfgOf([])),
+      },
+    );
+    expect(state.privateHostsOf("retry")).toEqual([]);
+    expect(state.policy.allowHosts).toEqual([]);
+    await expect(state.apply(2, cfgOf([A]), [], null, delayed)).rejects.toThrow(/stale/i);
+    await state.apply(2, cfgOf([B]));
+    await expect(state.apply(2, cfgOf([A]), [], "retry")).rejects.toThrow(/stale/i);
+    expect(state.policy.allowHosts).toEqual([B]);
+  });
+
   it("a repeated tag advances the generation, revokes tunnels and preserves private access", async () => {
     const tagsDir = join(dir(), "tags");
     const state = newState([], { tagsDir });

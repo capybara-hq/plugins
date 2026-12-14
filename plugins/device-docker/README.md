@@ -389,7 +389,9 @@ paused container recovers before registration. A Docker 409 before launch retrie
 - **Launch and status.** Background start waits for the supervisor to confirm that Bash started. A repeated
   confirmed launch returns the original time and retains the command's private grants. A newer generation
   still publishes its public policy and revokes uncovered connections. The same generation cannot use a
-  duplicate tag to replace the current policy. A failed fence write leaves no new registration.
+  duplicate tag to replace the current policy. Before the first policy installation after a proxy restart,
+  a retry at the retained generation can confirm the original launch while the proxy stays closed.
+  A failed fence write leaves no new registration.
   An unresolved registration stays pending (`running`) until
   launch or cancellation and cannot be reused. The device's background volume holds launch and exit records.
   Status never starts the sandbox. A missing instance throws `SandboxGoneError`.

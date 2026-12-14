@@ -825,6 +825,12 @@ export function createEgressState(cfg = {}) {
   // after ordinary reservations. Only unchanged rules can reuse that slot.
   let issued = 1;
   let applied = 0;
+  // Recovery remembers admission, never the old public or private grants.
+  let recoveryBaseline =
+    persisted === fence &&
+    policy.mode === "allowlist" &&
+    policy.allowHosts.length === 0 &&
+    instanceHosts.length === 0;
   // Persist both the entry and its parent before acknowledging a barrier.
   function syncTags(children = []) {
     for (const directory of [...children, cfg.tagsDir, join(cfg.tagsDir, "..")]) {
@@ -1137,14 +1143,23 @@ export function createEgressState(cfg = {}) {
         const previous = token === fence ? applied : 0;
         const temp = stageFence(token);
         const registered = tag === null ? null : registerTag(tag);
-        if (registered?.created === false && token === fence && digest !== policy.digest)
-          throw new Error("Stale network policy on a repeated command.");
+        if (registered?.created === false && token === fence) {
+          if (recoveryBaseline) {
+            // Acknowledge only the retained registration. The provider independently
+            // checks the launch receipt. Keep older tickets behind this observation.
+            applied = Math.max(applied, ticket?.sequence ?? ++issued);
+            return { ...registered, closedReplay: true, digest: policy.digest };
+          }
+          if (digest !== policy.digest)
+            throw new Error("Stale network policy on a repeated command.");
+        }
         try {
           commitFence(token, temp);
         } catch (e) {
           if (registered?.created) rollbackTag(tag);
           throw e;
         }
+        recoveryBaseline = false;
         if (tag === null) instanceHosts = hosts ?? instanceHosts;
         else if (registered.created) tagRecord(tag, true).hosts = hosts ?? [];
         applied = Math.max(previous, ticket?.sequence ?? ++issued);

@@ -1524,7 +1524,19 @@ export function createDockerSandbox(
       },
       signal,
     );
-    if (reply.digest !== egressAllowDigest({ ...config, hosts: config.hosts })) {
+    // The first retries after a restart acknowledge a retained tag while leaving
+    // recovery closed. All policy installations must acknowledge the requested digest.
+    if (
+      reply.closedReplay === true &&
+      (tag === undefined || reply.created !== false || typeof reply.startedAt !== "string")
+    ) {
+      throw new Error("Invalid retained command acknowledgement.");
+    }
+    const expected =
+      reply.closedReplay === true
+        ? egressAllowDigest({ mode: "allowlist", hosts: [], deniedCidrs: config.deniedCidrs })
+        : egressAllowDigest(config);
+    if (reply.digest !== expected) {
       throw new Error(
         "device-docker: the egress proxy acknowledged different rules than the ones sent",
       );
