@@ -492,3 +492,19 @@ describe("stream", () => {
     expect(server?.requests).toHaveLength(0);
   });
 });
+
+it("propagates catalog cancellation to the platform request and skips pre-aborted calls", async () => {
+  const controller = new AbortController();
+  const requests: (AbortSignal | null | undefined)[] = [];
+  const netFetch = async (_url: string, init?: RequestInit): Promise<Response> => {
+    requests.push(init?.signal);
+    controller.abort();
+    throw new TypeError("connection closed");
+  };
+  const provider = createBailianProvider({ apiKey: "fixture", net: { fetch: netFetch } });
+  const call = { orgId: "org", signal: controller.signal };
+  await expect(provider.listModels(call)).rejects.toMatchObject({ kind: "aborted" });
+  await expect(provider.listModels(call)).rejects.toMatchObject({ kind: "aborted" });
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.aborted).toBe(true);
+});

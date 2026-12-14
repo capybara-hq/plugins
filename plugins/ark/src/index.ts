@@ -4,6 +4,7 @@ import {
   type ExtensionNet,
   type Logger,
   MODEL_PROVIDER_EXTENSION_POINT_V2,
+  type ModelCallOptions,
   ModelError,
   type ModelProvider,
   secret,
@@ -189,14 +190,16 @@ export function createArkProvider(defaults: ArkDefaults): ModelProvider {
     (defaults.platformRegion ?? (() => defaults.region))() ?? DEFAULT_REGION;
   const platformDataPlane = () => defaults.baseUrl ?? dataPlane(platformRegion());
   return {
-    async listModels(opts) {
+    async listModels(opts?: ModelCallOptions & { signal?: AbortSignal }) {
+      const signal = opts?.signal;
+      if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
       const { apiKey, baseUrl, region, management } = resolve(defaults, opts?.config);
       const http = configUrlFetch(defaults.net, {
         url: baseUrl,
         platform: platformDataPlane(),
         orgId: opts?.orgId,
       });
-      const catalog = await listArkModels(baseUrl, apiKey, http);
+      const catalog = await listArkModels(baseUrl, apiKey, http, signal);
       if (management === undefined) return catalog.models;
       const warn = (msg: string, fields?: Record<string, unknown>) =>
         defaults.log?.warn(msg, { ...fields, ...(opts?.orgId ? { orgId: opts.orgId } : {}) });
@@ -207,9 +210,17 @@ export function createArkProvider(defaults: ArkDefaults): ModelProvider {
           platform: defaults.controlPlaneUrl ?? controlPlane(platformRegion()),
           orgId: opts?.orgId,
         });
-        const endpoints = await listEndpoints(url, region, management, controlHttp, defaults.now);
+        const endpoints = await listEndpoints(
+          url,
+          region,
+          management,
+          controlHttp,
+          defaults.now,
+          signal,
+        );
         return withEndpoints(catalog, endpoints, warn);
       } catch (e) {
+        if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
         // The models stay usable without the endpoints
         warn("ark: listing inference endpoints failed; listing the models only", {
           error: e instanceof Error ? e.message : String(e),

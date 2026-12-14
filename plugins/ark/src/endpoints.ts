@@ -46,6 +46,7 @@ export async function listEndpoints(
   management: Management,
   http: typeof fetch,
   now: () => Date = () => new Date(),
+  signal?: AbortSignal,
 ): Promise<ArkEndpoint[]> {
   const url = new URL(controlPlaneUrl);
   const out: ArkEndpoint[] = [];
@@ -67,13 +68,14 @@ export async function listEndpoints(
     });
     const target = new URL("/", url);
     for (const [k, v] of Object.entries(query)) target.searchParams.set(k, v);
+    const timeout = AbortSignal.timeout(TIMEOUT_MS);
     let res: Response;
     try {
       res = await http(target, {
         method: "POST",
         headers: { ...signed.headers, accept: "application/json" },
         body,
-        signal: AbortSignal.timeout(TIMEOUT_MS),
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
     } catch (cause) {
       throw fetchError(cause, "listing endpoints");
@@ -84,6 +86,7 @@ export async function listEndpoints(
     } catch {
       // not JSON: judged by the status below
     }
+    signal?.throwIfAborted();
     const err = raw.ResponseMetadata?.Error;
     if (!res.ok || err != null) {
       const code = str(err?.Code);

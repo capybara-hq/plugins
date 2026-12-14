@@ -3,6 +3,7 @@ import {
   type ExtensionNet,
   type Logger,
   MODEL_PROVIDER_EXTENSION_POINT_V2,
+  type ModelCallOptions,
   ModelError,
   type ModelProvider,
 } from "@capybara-hq/plugin-sdk";
@@ -88,12 +89,14 @@ export function createBailianProvider(
   deps: BailianDeps = {},
 ): ModelProvider {
   return {
-    async listModels(opts) {
+    async listModels(opts?: ModelCallOptions & { signal?: AbortSignal }) {
+      const signal = opts?.signal;
+      if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
       const t = resolveTarget(defaults, opts?.config, defaults.net, opts?.orgId);
       try {
-        return await listBailianModels(t, deps.log);
+        return await listBailianModels(t, deps.log, signal);
       } catch (e) {
-        throw toModelError(e);
+        throw toModelError(e, signal);
       }
     },
     async *stream(req, opts) {

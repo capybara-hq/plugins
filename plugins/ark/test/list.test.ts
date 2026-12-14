@@ -253,6 +253,29 @@ describe("ark listModels with management keys (inference endpoints)", () => {
     await control?.stop();
   });
   const scopes: (string | undefined)[] = [];
+  it("does not return a partial catalog when management discovery is cancelled", async () => {
+    const controller = new AbortController();
+    const requests: string[] = [];
+    let controlSignal: AbortSignal | null | undefined;
+    const p = createArkProvider({
+      apiKey: "fixture",
+      management: MGMT,
+      net: {
+        async fetch(url, init) {
+          requests.push(url);
+          if (url.endsWith("/models")) return Response.json(MODELS_BODY);
+          controlSignal = init?.signal;
+          controller.abort();
+          throw new TypeError("closed");
+        },
+      },
+    });
+    const call = { orgId: "org", signal: controller.signal };
+    await expect(p.listModels(call)).rejects.toMatchObject({ kind: "aborted" });
+    expect(requests).toHaveLength(2);
+    expect(controlSignal?.aborted).toBe(true);
+  });
+
   const provider = (management: typeof MGMT | null = MGMT) =>
     createArkProvider({
       net: {

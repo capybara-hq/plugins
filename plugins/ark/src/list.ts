@@ -228,23 +228,32 @@ export async function listArkModels(
   baseUrl: string,
   apiKey: string,
   http: typeof fetch,
+  signal?: AbortSignal,
 ): Promise<ArkCatalog> {
+  const timeoutSignal = AbortSignal.timeout(LIST_TIMEOUT_MS);
   let res: Response;
   try {
     res = await http(`${baseUrl}/models`, {
       headers: { authorization: `Bearer ${apiKey}`, accept: "application/json" },
-      signal: AbortSignal.timeout(LIST_TIMEOUT_MS),
+      signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
     });
   } catch (cause) {
+    if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
     throw fetchError(cause, "listing models");
   }
-  if (!res.ok) throw await httpError(res, "listing models");
+  if (!res.ok) {
+    const error = await httpError(res, "listing models");
+    if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
+    throw error;
+  }
   let body: { data?: unknown };
   try {
     body = (await res.json()) as { data?: unknown };
   } catch (cause) {
+    if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
     throw new ModelError("server", "Ark: the model list is not JSON", { cause });
   }
+  if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
   if (!Array.isArray(body.data)) {
     throw new ModelError("server", "Ark: the model list has no data array");
   }
