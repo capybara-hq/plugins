@@ -59,6 +59,7 @@ export const EXEC_DEADLINE_MARGIN_MS = 5000;
 export const OP_DEADLINE_MS = 30_000;
 
 interface CallOptions {
+  expectedConnectionId: string;
   deadlineMs: number;
   signal: AbortSignal;
 }
@@ -88,6 +89,7 @@ async function relayRequest(
 ): Promise<unknown> {
   opts.signal.throwIfAborted();
   return await dialIn.request(deviceId, body, {
+    expectedConnectionId: opts.expectedConnectionId,
     timeoutMs: opts.deadlineMs,
     signal: opts.signal,
   });
@@ -272,6 +274,22 @@ export async function serviceCall<T>(
     if (!e || typeof e.kind !== "string" || typeof e.message !== "string") {
       throw invalidAnswer(body.op, "invalid error body");
     }
+    const consent = e.kind === "consent_needed";
+    if (
+      Array.isArray(res) ||
+      Array.isArray(e) ||
+      Object.keys(res).length !== 2 ||
+      !Object.hasOwn(res, "ok") ||
+      !Object.hasOwn(res, "error") ||
+      !Object.hasOwn(e, "kind") ||
+      !Object.hasOwn(e, "message") ||
+      !["consent_needed", "invalid", "unsupported", "denied", "files_needed", "error"].includes(
+        e.kind,
+      ) ||
+      Object.keys(e).length !== (consent ? 3 : 2) ||
+      (consent && !Object.hasOwn(e, "reason"))
+    )
+      throw invalidAnswer(body.op, "unexpected service error fields");
     throw serviceFailure(e, body.op);
   }
   // Service failures have their own kinds, but successes use the strict device envelope.

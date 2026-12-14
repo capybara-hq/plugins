@@ -52,9 +52,11 @@ function bindingOf(r: Row | undefined): Binding | null {
     status:
       r.binding_id !== "protocol-9" || r.unattested === true
         ? "retired"
-        : r.status === "installed"
-          ? "active"
-          : "pending",
+        : r.destroying === true
+          ? "destroying"
+          : r.status === "installed"
+            ? "active"
+            : "pending",
     ...(fenceToken !== undefined && { fenceToken }),
   };
 }
@@ -176,6 +178,7 @@ async function writeBinding(db: Db, b: Binding): Promise<void> {
     status: b.status === "pending" ? "awaiting-device" : "installed",
     runtime_identity: null,
     permission_support: null,
+    destroying: b.status === "destroying",
     unattested: b.status === "retired",
     limits: null,
     fence_token: b.fenceToken ?? null,
@@ -201,16 +204,89 @@ const lockDevice = (trx: Db, deviceId: string) =>
  * advisory lock on the device (no lock outlives its transaction, nothing is held in memory).
  */
 // biome-ignore lint/suspicious/noExplicitAny: ctx.db is an untyped Kysely switched to the schema
-export function pgRows(getDb: () => Kysely<any>): DeviceRows {
+export function pgRows(getDb: () => Kysely<any>, fixtureOrgId?: string): DeviceRows {
   return {
     read: (deviceId) => readIn(getDb(), deviceId),
-    change: (deviceId, fn) =>
+    async deviceOfFileSystem(id) {
+      const row = await getDb()
+        .selectFrom("file_systems")
+        .select("device_id")
+        .where("fs_id", "=", id)
+        .executeTakeFirst();
+      return row?.device_id;
+    },
+    // Serialize only lifecycle dispatch. A second transaction can still reserve a destroy
+    // fence and stop admission. A process crash releases this lock without a timer.
+    lifecycle: (deviceId, fn) =>
+      getDb()
+        .transaction()
+        .execute(async (trx) => {
+          const lock = await sql<{
+            held: boolean;
+          }>`SELECT pg_try_advisory_xact_lock(hashtextextended(${`device-local:lifecycle:${deviceId}`},0)) AS held`.execute(
+            trx,
+          );
+          if (!lock.rows[0]?.held)
+            throw new Error("Another device lifecycle request is in progress");
+          return fn(await readIn(trx, deviceId));
+        }),
+    change: (deviceId, fn, withFileSystem) =>
       getDb()
         .transaction()
         .execute(async (trx) => {
           await lockDevice(trx, deviceId);
           const state = await readIn(trx, deviceId);
+          if (withFileSystem) {
+            const scope = await sql<{
+              org: string | null;
+            }>`SELECT CASE WHEN current_setting('capybara.scope',true)='org' THEN nullif(current_setting('capybara.org_id',true),'') END AS org`.execute(
+              trx,
+            );
+            const scoped = scope.rows[0]?.org ?? fixtureOrgId;
+            if (scoped) state.scopedOrgId = scoped;
+            const fs = await trx
+              .selectFrom("file_systems")
+              .selectAll()
+              .where("device_id", "=", deviceId)
+              .executeTakeFirst();
+            if (fs)
+              state.fileSystem = {
+                id: fs.fs_id,
+                orgId: fs.org_id,
+                deleted: fs.deleted,
+                legacy: fs.legacy,
+              };
+            const owner = state.connection?.orgId ?? scoped;
+            if (
+              (scoped && state.connection && scoped !== state.connection.orgId) ||
+              (owner && fs && owner !== fs.org_id)
+            )
+              throw new ConnectionOrganizationMismatch("File system ownership mismatch");
+          }
           const c = fn(state);
+          if (c.fileSystem) {
+            const fs = c.fileSystem;
+            const values = { fs_id: fs.id, legacy: fs.legacy, deleted: fs.deleted };
+            if (state.fileSystem)
+              await trx
+                .updateTable("file_systems")
+                .set(values)
+                .where("device_id", "=", deviceId)
+                .where("org_id", "=", fs.orgId)
+                .executeTakeFirstOrThrow();
+            else
+              await trx
+                .insertInto("file_systems")
+                .values({ ...values, device_id: deviceId, org_id: fs.orgId })
+                .execute();
+            if (fs.deleted) {
+              await trx
+                .deleteFrom("connections")
+                .where("device_id", "=", deviceId)
+                .where("org_id", "=", fs.orgId)
+                .execute();
+            }
+          }
           if (c.connection) await writeConnection(trx, c.connection);
           if (c.binding) await writeBinding(trx, c.binding);
           return c.result;

@@ -26,6 +26,7 @@ export interface SentRequest {
   args: Record<string, unknown>;
   /** The whole relayed body (service ops have no `args`). */
   body: unknown;
+  expectedConnectionId: string | undefined;
   timeoutMs: number;
   signal: AbortSignal | undefined;
 }
@@ -53,7 +54,12 @@ export function fakeDialIn(
       throw new Error("openStream not expected");
     },
   };
-  const streams: { deviceId: string; body: unknown; signal: AbortSignal }[] = [];
+  const streams: {
+    expectedConnectionId: string | undefined;
+    deviceId: string;
+    body: unknown;
+    signal: AbortSignal;
+  }[] = [];
   const channel: DialInChannel = {
     async request(deviceId, frame, opts) {
       const body = frame as { op: DeviceOp; args: Record<string, unknown> };
@@ -62,6 +68,7 @@ export function fakeDialIn(
         op: body.op,
         args: body.args,
         body: frame,
+        expectedConnectionId: opts.expectedConnectionId,
         timeoutMs: opts.timeoutMs,
         signal: opts.signal,
       };
@@ -78,7 +85,12 @@ export function fakeDialIn(
     },
     async stop() {},
     async openStream(deviceId, body, opts) {
-      streams.push({ deviceId, body, signal: opts.signal });
+      streams.push({
+        expectedConnectionId: opts.expectedConnectionId,
+        deviceId,
+        body,
+        signal: opts.signal,
+      });
       return await state.openStream(deviceId, body);
     },
   };
@@ -116,12 +128,34 @@ export function memoryRows() {
   // a connection read back keeps the known features only, as the PG rows' column does
   const readBack = (c: Connection | undefined): Connection | null =>
     c === undefined ? null : { ...structuredClone(c), features: storedFeatures(c.features) };
+  const fileSystems = new Map<string, import("../src/store.js").FileSystemRecord>();
+  const busy = new Set<string>();
   const api: DeviceRows = {
+    async lifecycle(id, fn) {
+      if (busy.has(id)) throw new Error("Lifecycle busy");
+      busy.add(id);
+      try {
+        return await fn(await api.read(id));
+      } finally {
+        busy.delete(id);
+      }
+    },
+    async deviceOfFileSystem(id) {
+      return [...fileSystems].find(([, fs]) => fs.id === id)?.[0];
+    },
     async read(deviceId) {
       return { connection: readBack(connections.get(deviceId)), binding: copy(rows.get(deviceId)) };
     },
-    async change(deviceId, fn) {
-      const c = fn(await api.read(deviceId));
+    async change(deviceId, fn, withFileSystem) {
+      const fs = fileSystems.get(deviceId);
+      const c = fn({
+        ...(await api.read(deviceId)),
+        ...(withFileSystem && { scopedOrgId: "org-1", ...(fs && { fileSystem: fs }) }),
+      });
+      if (c.fileSystem) {
+        fileSystems.set(deviceId, c.fileSystem);
+        if (c.fileSystem.deleted) await api.forget(deviceId);
+      }
       if (c.connection) {
         const previous = connections.get(deviceId);
         if (previous && previous.orgId !== c.connection.orgId)

@@ -3,6 +3,7 @@ import {
   CLOCK_SKEW_MS,
   DeviceOfflineError,
   deviceExecTag,
+  FileSystemGoneError,
   SandboxGoneError,
   SandboxOperationOutcomeUnknownError,
 } from "@capybara-hq/plugin-sdk";
@@ -68,10 +69,88 @@ async function setup() {
       fence: { token },
     });
   const h = await create();
-  return { dial, provider, h, create, rows, connections, handler, conn, hello, name };
+  return { dial, provider, fileSystem, h, create, rows, connections, handler, conn, hello, name };
 }
 
 describe("protocol 9 relay", () => {
+  it.each(["handle", "name"])(
+    "reserves destroy by %s before dispatch and keeps interrupted cleanup retryable",
+    async (path) => {
+      const { provider, h, name, create, dial, rows } = await setup();
+      const destroy = () =>
+        path === "handle"
+          ? provider.destroy(h, signal(), { token: 4 })
+          : provider.destroyByName(name, signal(), { token: 4 });
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      dial.state.answer = async () => {
+        await held;
+        throw new Error("lost receipt");
+      };
+      const pending = destroy();
+      while (dial.sent.length < 2) await new Promise((resolve) => setImmediate(resolve));
+      try {
+        expect(rows.get(id)).toMatchObject({ status: "destroying", fenceToken: 4 });
+        await expect(create(3)).rejects.toMatchObject({ current: 4 });
+        await expect(create(5)).rejects.toThrow();
+        await expect(provider.exec(h, request(), signal())).rejects.toBeInstanceOf(
+          SandboxGoneError,
+        );
+      } finally {
+        release();
+        await expect(pending).rejects.toThrow("lost receipt");
+      }
+      dial.state.answer = () => ok(null);
+      await destroy();
+      expect(rows.get(id)).toMatchObject({ status: "retired", fenceToken: 4 });
+      expect(dial.sent.map((r) => r.expectedConnectionId)).toEqual([
+        "connection",
+        "connection",
+        "connection",
+      ]);
+    },
+  );
+  it("distinguishes deleted filesystem identities from offline devices, even across another hello", async () => {
+    const { provider, create, fileSystem, handler, hello, conn, name } = await setup();
+    const allocate = (name: string) =>
+      provider.createFileSystem({ name, limits: LIMITS, signal: signal() });
+    expect(await allocate(name)).toEqual(fileSystem);
+    await provider.destroyFileSystem(fileSystem, signal());
+    await expect(create()).rejects.toBeInstanceOf(FileSystemGoneError);
+    const replacement = await allocate(name);
+    expect(replacement).not.toEqual(fileSystem);
+    await handler.onHello(id, hello, signal(), conn);
+    await expect(create()).rejects.toBeInstanceOf(FileSystemGoneError);
+    await provider.destroyFileSystem(fileSystem, signal());
+    expect(await allocate(name)).toEqual(replacement);
+    const fresh = "cap-device-conformance-abcdef";
+    const fs = await allocate(fresh);
+    const start = () =>
+      provider.create({
+        name: fresh,
+        fileSystem: fs,
+        limits: LIMITS,
+        rules: RULES,
+        signal: signal(),
+        fence: { token: 1 },
+      });
+    await expect(start()).rejects.toBeInstanceOf(DeviceOfflineError);
+    await provider.destroyFileSystem(fs, signal());
+    await expect(start()).rejects.toBeInstanceOf(FileSystemGoneError);
+    await provider.destroyFileSystemByName(fresh, signal());
+  });
+  it("checks both endpoints of the requested tail window", async () => {
+    const { provider, h, dial } = await setup();
+    for (const nextByte of [9, 10, 14, 15, 999]) {
+      dial.state.answer = () => ok({ stdout: "", stderr: "", nextByte, truncated: true });
+      const read = provider.backgroundTail(h, { tag: tag(), fromByte: 10, maxBytes: 4 }, signal());
+      if (nextByte === 10 || nextByte === 14)
+        await expect(read).resolves.toMatchObject({ nextByte });
+      else await expect(read).rejects.toThrow(/cursor/);
+    }
+  });
   it("owns a protocol 9 device and sends explicit rules at create and resume", async () => {
     const { dial, provider, h } = await setup();
     expect(DEVICE_DIAL_IN_PROTOCOL).toBe("capybara-device/9");
@@ -105,6 +184,17 @@ describe("protocol 9 relay", () => {
     expect(await provider.resume(h, { rules: RULES }, signal())).toBe("gone");
     await expect(provider.exec(h, request(), signal())).rejects.toBeInstanceOf(SandboxGoneError);
     expect(dial.ops()).toEqual(["create", "create"]);
+  });
+  it("pins dispatch even when the connection is replaced between admission and queueing", async () => {
+    const { dial, provider, h, connections, conn, hello, handler } = await setup();
+    dial.state.answer = async (req) => {
+      await handler.onHello(id, hello, signal(), { ...conn, connectionId: "next" });
+      if (req.expectedConnectionId !== connections.get(id)?.connectionId)
+        throw new DeviceOfflineError(id);
+      return ok(result);
+    };
+    await expect(provider.exec(h, request(), signal())).rejects.toBeInstanceOf(DeviceOfflineError);
+    expect(dial.sent.at(-1)?.expectedConnectionId).toBe("connection");
   });
   it("keeps request rules, actor, tag and deadline intact across the relay", async () => {
     const { provider, h, dial } = await setup();

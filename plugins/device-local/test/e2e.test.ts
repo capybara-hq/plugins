@@ -421,7 +421,7 @@ describe.skipIf(!process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E)(
           privateTarget: responder("10.77.0.2"),
           metadataTarget: responder("169.254.169.254"),
           provider() {
-            const store = storeOver(pgRows(() => raw.withSchema("plugin_device_local")));
+            const store = storeOver(pgRows(() => raw.withSchema("plugin_device_local"), orgId));
             return {
               ...createDeviceLocalProvider(relay, store),
               report: (device) => reportFor(store, device),

@@ -217,6 +217,7 @@ export function createDialInHandler(
     }
     const { connection } = await store.state(deviceId);
     if (!connection || !isRecorded(connection, conn)) return;
+    const expectedConnectionId = connection.connectionId;
     const { name, seq, body } = event;
     try {
       await ctx.devices.serviceEvent({ deviceId, service: name, seq, body });
@@ -235,7 +236,11 @@ export function createDialInHandler(
         deviceId,
         { op: "service.event.ack", name, seq },
         // the channel bounds the wait by the deadline; only the instance's revoke cuts it short
-        { deadlineMs: OP_DEADLINE_MS, signal: ctx.signal ?? new AbortController().signal },
+        {
+          expectedConnectionId,
+          deadlineMs: OP_DEADLINE_MS,
+          signal: ctx.signal ?? new AbortController().signal,
+        },
         parseServiceAck,
       );
     } catch (e) {

@@ -281,6 +281,16 @@ describe("host service events", () => {
     expect(s.changed).toEqual([DEVICE]);
   });
 
+  it("pins a delayed event receipt to its authenticated source", async () => {
+    const s = setup();
+    await s.say(hello());
+    s.devices.serviceEvent = async () => {
+      s.conn.connectionId = "replacement";
+      await s.say(hello());
+    };
+    await s.frame(event());
+    expect(s.dial.sent[0]?.expectedConnectionId).toBe("connection-1");
+  });
   it("logs a malformed service event acknowledgement", async () => {
     const s = setup();
     await s.say(hello());
@@ -466,7 +476,7 @@ describe("cleanup", () => {
       { dialIn: dial.channel, log: fakeLog().log },
       s.store,
     );
-    await provider.destroyFileSystem({ id: DEVICE }, signal());
+    await provider.destroyFileSystemByName(`cap-device-${DEVICE}`, signal());
     expect(s.connections.size).toBe(0);
     expect(s.rows.size).toBe(0);
     expect(dial.sent).toEqual([]);

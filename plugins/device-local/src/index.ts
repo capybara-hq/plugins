@@ -89,6 +89,13 @@ const plugin = defineExtension({
         },
       },
       {
+        value: "file_systems",
+        purpose: {
+          zh: "保存每台设备的文件系统标识与删除状态",
+          en: "Tracks the current filesystem identity and deletion state for each device",
+        },
+      },
+      {
         value: "bindings",
         purpose: {
           zh: "保存每台电脑上设备的实例世代和围栏令牌",

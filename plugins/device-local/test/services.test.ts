@@ -123,6 +123,7 @@ function setup(opts: { codeDir?: unknown; bound?: boolean } = {}) {
   const m = serviceMachine(opts);
   const dial = fakeDialIn((req) => m.answer(req.body as Body));
   const { store, connections, rows } = memoryStore();
+  helloWith(connections, ["projects"]);
   if (opts.bound !== false) rows.set(DEVICE, structuredClone(BINDING));
   const provider = createDeviceLocalProvider({ dialIn: dial.channel, log: fakeLog().log }, store);
   return { m, dial, provider, store, connections };
@@ -217,6 +218,26 @@ describe("device-local services", () => {
     ]);
   });
 
+  it("never retries contradictory or extended service failures", async () => {
+    const { dial, provider } = setup();
+    const error = { kind: "files_needed", message: "files" };
+    for (const reply of [
+      { ok: false, error, result: {} },
+      { ok: false, error, extra: 1 },
+      { ok: false, error: { ...error, extra: 1 } },
+      {
+        ok: false,
+        error: { kind: "consent_needed", reason: "disabled", message: "no", key: "bad" },
+      },
+    ]) {
+      dial.sent.length = 0;
+      dial.state.answer = () => reply;
+      await expect(provider.ensureService?.(HANDLE, SPEC, { rules }, signal())).rejects.toThrow(
+        /invalid answer/,
+      );
+      expect(dial.sent).toHaveLength(1);
+    }
+  });
   it("an ifRunning ensure is never retried with files", async () => {
     const { dial, provider } = setup();
     for (const kind of ["files_needed", "invalid"]) {
@@ -440,7 +461,14 @@ describe("device-local services", () => {
     dial.state.openStream = async () => stream;
     const s = signal();
     expect(await provider.openStream?.(HANDLE, { service: "tx.echo" }, s)).toBe(stream);
-    expect(dial.streams).toEqual([{ deviceId: DEVICE, body: { service: "tx.echo" }, signal: s }]);
+    expect(dial.streams).toEqual([
+      {
+        expectedConnectionId: "connection-1",
+        deviceId: DEVICE,
+        body: { service: "tx.echo" },
+        signal: s,
+      },
+    ]);
   });
 
   it("an offline machine surfaces DeviceOfflineError unchanged", async () => {
@@ -563,6 +591,10 @@ describe("device-local services", () => {
         ) as Promise<unknown>,
       );
       // the kernel's code for a device that cannot run host services, passed on as is
+      if (!features) {
+        expect(e).toBeInstanceOf(DeviceOfflineError);
+        continue;
+      }
       expect(e).toBeInstanceOf(DeviceAccessError);
       expect(e).toMatchObject({
         name: "DeviceAccessError",

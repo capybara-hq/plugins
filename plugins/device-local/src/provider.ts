@@ -33,7 +33,14 @@ import {
   parseDeviceFrame,
   parseDeviceServiceRules,
 } from "@capybara-hq/plugin-sdk/device-protocol";
-import { activate, checkFence, reserve, retire } from "./bindings.js";
+import {
+  activate,
+  allocateFileSystem,
+  deleteFileSystem,
+  reserve,
+  reserveDestroy,
+  retire,
+} from "./bindings.js";
 import {
   EXEC_DEADLINE_MARGIN_MS,
   machineCall,
@@ -184,10 +191,13 @@ export function createDeviceLocalProvider(
   const now = opts.now ?? Date.now;
   const checkAdmission = async (h: SandboxHandle) => {
     const l = requireLocal(h);
-    const b = await store.binding(l.id);
+    const { binding: b, connection } = await store.change(l.id, ({ binding, connection }) => ({
+      result: { binding, connection },
+    }));
     if (b?.status !== "active" || b.generation !== l.generation)
       throw new SandboxGoneError("The device no longer holds this instance generation");
-    return l;
+    if (!connection) throw new DeviceOfflineError(l.id);
+    return { ...l, connection };
   };
   const send = async <Op extends DeviceOp>(
     h: SandboxHandle,
@@ -198,7 +208,11 @@ export function createDeviceLocalProvider(
   ) => {
     signal.throwIfAborted();
     const l = await checkAdmission(h);
-    return call(l.id, op, args, { signal, deadlineMs });
+    return call(l.id, op, args, {
+      expectedConnectionId: l.connection.connectionId,
+      signal,
+      deadlineMs,
+    });
   };
   const checkStart = (tag: string) => {
     const time = deviceExecTagTime(tag);
@@ -210,7 +224,7 @@ export function createDeviceLocalProvider(
     signal.throwIfAborted();
     const requested = [...tags];
     parseDeviceFrame({ op: "kill", args: { tags: requested } }, "req");
-    await checkAdmission(h);
+    const admitted = await checkAdmission(h);
     const killed: string[] = [],
       stopped: string[] = [];
     // Allow room for both arrays even when every requested command is running.
@@ -220,7 +234,17 @@ export function createDeviceLocalProvider(
       throw new ToolError("The negotiated frame cannot carry a stop acknowledgement");
     for (let i = 0; i < requested.length; i += batchSize) {
       const batch = requested.slice(i, i + batchSize);
-      const result = await send(h, "kill", { tags: batch }, signal);
+      await checkAdmission(h);
+      const result = await call(
+        h.id,
+        "kill",
+        { tags: batch },
+        {
+          signal,
+          expectedConnectionId: admitted.connection.connectionId,
+          deadlineMs: OP_DEADLINE_MS,
+        },
+      );
       const expected = new Set(batch);
       for (const list of [result.killed, result.stopped]) {
         if (list.some((tag) => !expected.has(tag)) || new Set(list).size !== list.length)
@@ -240,12 +264,23 @@ export function createDeviceLocalProvider(
     fence: DeviceFence | null,
   ) => {
     signal.throwIfAborted();
-    const b = await store.binding(id);
-    if (!b || (generation !== undefined && generation !== b.generation)) return;
-    checkFence(b, fence);
-    if (b.status !== "retired")
-      await call(id, "destroy", {}, { signal, deadlineMs: OP_DEADLINE_MS });
-    await retire(store, id, b.generation, fence);
+    const reserved = await reserveDestroy(store, id, generation, fence);
+    if (!reserved) return;
+    await store.lifecycle(id, async ({ binding, connection }) => {
+      if (
+        binding?.generation !== reserved.generation ||
+        binding.status !== "destroying" ||
+        connection?.connectionId !== reserved.connectionId
+      )
+        throw new SandboxGoneError("Device changed during cleanup");
+      await call(
+        id,
+        "destroy",
+        {},
+        { expectedConnectionId: reserved.connectionId, signal, deadlineMs: OP_DEADLINE_MS },
+      );
+    });
+    await retire(store, id, reserved.generation, fence);
   };
 
   return {
@@ -260,31 +295,37 @@ export function createDeviceLocalProvider(
       signal.throwIfAborted();
       const id = deviceIdOfName(name);
       if (!id) throw new Error("Invalid device name");
-      return { id };
+      return allocateFileSystem(store, id);
     },
     async destroyFileSystem(fs, signal) {
       signal.throwIfAborted();
-      await store.forget(fs.id);
+      const id = await store.deviceOfFileSystem(fs.id);
+      if (id) await deleteFileSystem(store, id, fs.id);
     },
     async destroyFileSystemByName(name, signal) {
       signal.throwIfAborted();
       const id = deviceIdOfName(name);
-      if (id) await store.forget(id);
+      if (id) await deleteFileSystem(store, id);
     },
-    async create({
-      name,
-      fileSystem: { id },
-      limits,
-      rules,
-      fence,
-      signal,
-    }): Promise<LocalDeviceHandle> {
+    async create({ name, fileSystem, limits, rules, fence, signal }): Promise<LocalDeviceHandle> {
       signal.throwIfAborted();
-      if (deviceIdOfName(name) !== id)
-        throw new Error("The instance does not belong to this file system");
+      const id = deviceIdOfName(name);
+      if (!id) throw new Error("The instance does not belong to this file system");
       const { args } = parseDeviceFrame({ op: "create", args: { limits, rules } }, "req");
-      const { generation, connectionId } = await reserve(store, id, fence, now);
-      const { roots } = await call(id, "create", args, { signal, deadlineMs: OP_DEADLINE_MS });
+      const { generation, connectionId } = await reserve(store, id, fence, now, fileSystem.id);
+      const { roots } = await store.lifecycle(id, ({ binding, connection }) => {
+        if (
+          binding?.generation !== generation ||
+          binding.status !== "pending" ||
+          connection?.connectionId !== connectionId
+        )
+          throw new SandboxGoneError("Device changed during creation");
+        return call(id, "create", args, {
+          signal,
+          deadlineMs: OP_DEADLINE_MS,
+          expectedConnectionId: connectionId,
+        });
+      });
       await activate(store, id, generation, connectionId);
       return { id, roots, generation };
     },
@@ -319,10 +360,11 @@ export function createDeviceLocalProvider(
       const { tag } = req;
       checkStart(tag);
       const { args } = parseDeviceFrame({ op: "exec", args: req }, "req");
-      await checkAdmission(h);
+      const l = await checkAdmission(h);
       signal.throwIfAborted();
       try {
         return await call(h.id, "exec", args, {
+          expectedConnectionId: l.connection.connectionId,
           signal,
           deadlineMs: req.timeoutMs + EXEC_DEADLINE_MARGIN_MS,
         });
@@ -345,7 +387,12 @@ export function createDeviceLocalProvider(
       return send(h, "backgroundStart", parsed, signal, parsed.timeoutMs + EXEC_DEADLINE_MARGIN_MS);
     },
     backgroundStatus: (h, args, signal) => send(h, "backgroundStatus", args, signal),
-    backgroundTail: (h, args, signal) => send(h, "backgroundTail", args, signal),
+    async backgroundTail(h, args, signal) {
+      const tail = await send(h, "backgroundTail", args, signal);
+      if (tail.nextByte < args.fromByte || tail.nextByte - args.fromByte > args.maxBytes)
+        throw new ToolError("Invalid output cursor from the machine");
+      return tail;
+    },
     kill,
     async readFile(h, { path, maxBytes, rules }, signal) {
       signal.throwIfAborted();
@@ -393,6 +440,7 @@ export function createDeviceLocalProvider(
       const expected = { ...c.consent, ...lower };
       if (lower.revision === c.consent.revision) parseLowerCeilingAck(c.consent, expected);
       const reply = await call(deviceId, "lowerCeiling", lower, {
+        expectedConnectionId: c.connectionId,
         signal,
         deadlineMs: OP_DEADLINE_MS,
       });
@@ -412,7 +460,7 @@ export function createDeviceLocalProvider(
         host: spec.host,
         ifRunning: o.ifRunning,
       });
-      const features = (await store.state(l.id)).connection?.features ?? [];
+      const features = l.connection.features;
       const host = spec.host === true && !o?.ifRunning;
       if (host && !features.includes("hostServices"))
         // the kernel's own code for a device that cannot run host services: it passes the
@@ -429,7 +477,11 @@ export function createDeviceLocalProvider(
           ctx.dialIn,
           l.id,
           body,
-          { deadlineMs: SERVICE_OP_DEADLINE_MS, signal },
+          {
+            expectedConnectionId: l.connection.connectionId,
+            deadlineMs: SERVICE_OP_DEADLINE_MS,
+            signal,
+          },
           (result) => statusOf(result, spec.name),
         );
       };
@@ -485,7 +537,11 @@ export function createDeviceLocalProvider(
         ctx.dialIn,
         l.id,
         { op: "service.stop", name },
-        { deadlineMs: SERVICE_OP_DEADLINE_MS, signal },
+        {
+          expectedConnectionId: l.connection.connectionId,
+          deadlineMs: SERVICE_OP_DEADLINE_MS,
+          signal,
+        },
         parseServiceAck,
       );
     },
@@ -496,7 +552,7 @@ export function createDeviceLocalProvider(
         ctx.dialIn,
         l.id,
         { op: "service.status", name },
-        { deadlineMs: OP_DEADLINE_MS, signal },
+        { expectedConnectionId: l.connection.connectionId, deadlineMs: OP_DEADLINE_MS, signal },
         (result) => statusOf(result, name),
       );
     },
@@ -505,13 +561,9 @@ export function createDeviceLocalProvider(
       signal.throwIfAborted();
       const snapshot = parseServiceNetworkSnapshot(input);
       const l = await checkAdmission(h);
-      const connection = async () => {
-        const c = (await store.state(l.id)).connection;
-        if (!c || c.consent.epoch !== snapshot.epoch)
-          throw new SandboxGoneError("Service network enrollment changed");
-        return c.connectionId;
-      };
-      const id = await connection();
+      if (l.connection.consent.epoch !== snapshot.epoch)
+        throw new SandboxGoneError("Service network enrollment changed");
+      const id = l.connection.connectionId;
       const start = performance.now();
       const remaining = snapshot.expiresAt - now();
       if (!(remaining > 0 && remaining <= SERVICE_NETWORK_MAX_LEASE_MS))
@@ -520,12 +572,17 @@ export function createDeviceLocalProvider(
         ctx.dialIn,
         l.id,
         { op: "service.network", ...snapshot },
-        { deadlineMs: Math.min(remaining, SERVICE_OP_DEADLINE_MS), signal },
+        {
+          expectedConnectionId: id,
+          deadlineMs: Math.min(remaining, SERVICE_OP_DEADLINE_MS),
+          signal,
+        },
         (result) => parseServiceNetworkAck(result, snapshot),
       );
-      await checkAdmission(l);
+      const current = await checkAdmission(l);
       if (
-        (await connection()) !== id ||
+        current.connection.consent.epoch !== snapshot.epoch ||
+        current.connection.connectionId !== id ||
         now() >= snapshot.expiresAt ||
         performance.now() - start >= remaining
       )
@@ -538,15 +595,15 @@ export function createDeviceLocalProvider(
       const route = o.route === undefined ? undefined : parseServiceNetworkRoute(o.route);
       if (route && o.admission !== undefined)
         throw new TypeError("Cannot mix network routing with host admission");
+      const l = await checkAdmission(h);
       const admission = o.admission === undefined ? undefined : parseServiceAdmission(o.admission);
       if (
         admission &&
         (admission.service !== name ||
           admission.deviceId !== h.id ||
-          !(await store.connectionOf(h.id, admission.orgId)))
+          l.connection.orgId !== admission.orgId)
       )
         throw new TypeError("Service admission does not match the device, organization or service");
-      const l = await checkAdmission(h);
       return await serviceCall(
         ctx.dialIn,
         l.id,
@@ -558,14 +615,22 @@ export function createDeviceLocalProvider(
           ...(route && { route }),
           ...(admission && { admission }),
         },
-        { deadlineMs: o.timeoutMs + EXEC_DEADLINE_MARGIN_MS, signal: o.signal },
+        {
+          expectedConnectionId: l.connection.connectionId,
+          deadlineMs: o.timeoutMs + EXEC_DEADLINE_MARGIN_MS,
+          signal: o.signal,
+        },
         serviceReply,
       );
     },
 
     async openStream(h, target, signal) {
       const l = await checkAdmission(h);
-      return await ctx.dialIn.openStream(l.id, { service: target.service }, { signal });
+      return await ctx.dialIn.openStream(
+        l.id,
+        { service: target.service },
+        { expectedConnectionId: l.connection.connectionId, signal },
+      );
     },
   };
 }

@@ -25,7 +25,7 @@ import {
 } from "@capybara-hq/testing";
 import { sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activate, reserve } from "../src/bindings.js";
+import { activate, allocateFileSystem, deleteFileSystem, reserve } from "../src/bindings.js";
 import { pgRows, storeOver } from "../src/index.js";
 import { storedConsent } from "../src/pg-rows.js";
 import { consentOf, ROOTS } from "./fakes.js";
@@ -319,6 +319,34 @@ describe("the PG store (the plugin's migrated schema)", () => {
         ${JSON.stringify(ROOTS)}::jsonb, false, '{}', ${JSON.stringify({})}::jsonb,
         ${storedConsent(seedVia.connectionId, consentOf())}::jsonb)`.execute(raw);
 
+  it("keeps filesystem identity across retries, isolates owners and honors legacy cutover", async () => {
+    const db = () => raw.withSchema("plugin_device_local");
+    const store = storeOver(pgRows(db, "org-a"));
+    const id = "pg-fs";
+    await expect(allocateFileSystem(storeOver(pgRows(db)), id)).rejects.toThrow();
+    const first = await allocateFileSystem(store, id);
+    expect(await allocateFileSystem(store, id)).toEqual(first);
+    await expect(allocateFileSystem(storeOver(pgRows(db, "org-b")), id)).rejects.toThrow();
+    await deleteFileSystem(store, id, first.id);
+    await expect(reserve(store, id, { token: 1 }, Date.now, first.id)).rejects.toMatchObject({
+      name: "FileSystemGoneError",
+    });
+    const next = await allocateFileSystem(store, id);
+    await deleteFileSystem(store, id, first.id);
+    expect(next).not.toEqual(first);
+    expect(await allocateFileSystem(store, id)).toEqual(next);
+    await seedConnection(id);
+    await expect(reserve(store, id, { token: 1 }, Date.now, id)).rejects.toMatchObject({
+      name: "DeviceOfflineError",
+    });
+    await sql`UPDATE plugin_device_local.file_systems SET legacy=true,fs_id=device_id WHERE device_id=${id}`.execute(
+      raw,
+    );
+    await reserve(store, id, { token: 1 }, Date.now, id);
+    await deleteFileSystem(store, id, id);
+    expect(await store.binding(id)).toBeNull();
+  });
+
   it("serializes generation changes and keeps a stale create from overwriting the fence", async () => {
     const store = storeOver(pgRows(() => raw.withSchema("plugin_device_local")));
     await seedConnection("pg-dev");
@@ -417,6 +445,12 @@ it("requires an org on every connection and refuses sibling-org reads and writes
       },
       {
         tablename: "connections",
+        policyname: "org_scope",
+        relrowsecurity: true,
+        relforcerowsecurity: true,
+      },
+      {
+        tablename: "file_systems",
         policyname: "org_scope",
         relrowsecurity: true,
         relforcerowsecurity: true,
