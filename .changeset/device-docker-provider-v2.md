@@ -5,7 +5,7 @@
 Provide `device-provider@2` (BREAKING: needs the SDK and kernel that ship it; `@1` no longer loads). The
 provider declares `privateHosts` and `egressAllowlist`, no owner. Every call carries its rules: before each
 command, `create`, `resume` and `ensureService` the plugin applies them to the instance's egress proxy,
-which replaces the public network (the most recent rules win), closes the connections a narrower network no
+which replaces the public network (ordered by device generation, then proxy ticket), closes the connections a narrower network no
 longer covers at once, starts closed, and admits a private host only for the command that lists it (never
 metadata, link-local, loopback or the deployment's `deniedCidrs`), reporting refused hosts as `asks` and
 reached ones as `privateAccess`. `exec`, `startBackground`, `backgroundStatus`, `backgroundTail` and
@@ -24,3 +24,7 @@ Rebuild both the sandbox and proxy images together.
 A command supervisor reaps detached descendants before confirming cancellation. A failed targeted stop
 leaves unrelated work running. Managed background output survives pruning until its deadline. The proxy
 orders network changes across replicas and retires private access at command completion.
+
+Docker requires the lifecycle fence at creation and `SandboxHandle.networkFence` on every later
+rules-bearing call. The proxy rejects stale generations at publication and keeps its highest
+generation across restarts and instance replacement.

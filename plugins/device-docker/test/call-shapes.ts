@@ -112,8 +112,10 @@ export function createDockerSandboxShort(
       real.stat(h, { path, rules: self.rules }, signal),
     resume: (h: SandboxHandle, signal: AbortSignal) =>
       real.resume(h, { rules: self.rules }, signal),
-    create: (a: Parameters<ShortProvider["create"]>[0]) =>
-      real.create({ ...a, rules: a.rules ?? self.rules }),
+    create: async (a: Parameters<ShortProvider["create"]>[0]) => ({
+      ...(await real.create({ ...a, rules: a.rules ?? self.rules })),
+      networkFence: a.fence,
+    }),
     ensureService: (
       h: SandboxHandle,
       spec: DeviceServiceSpec,

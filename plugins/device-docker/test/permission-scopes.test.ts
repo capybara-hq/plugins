@@ -169,7 +169,7 @@ describe.skipIf(!dockerAvailable)(
         fileSystem,
         signal: sig(),
       });
-      return { h, name };
+      return { h: { ...h, networkFence: FENCE }, name };
     };
 
     const dispose = async (name: string) => {
@@ -758,6 +758,68 @@ with open(sys.argv[1]) as f:
       const curl = (host: string, port = 8080) =>
         `curl -sS -m 5 -o - -w ' %{http_code}' http://${host}:${port}/`;
 
+      it.each(["beforeReservation", "beforeApply"] as const)(
+        "rejects an older generation delayed at %s, even through recovery and replacement",
+        async (phase) => {
+          const { h: old, name } = await newDevice(sbx, rules({ publicNetwork: "open" }));
+          const paused = barrier();
+          const release = barrier();
+          const first = makeProvider({
+            [phase]: async () => {
+              paused.resolve();
+              await release.promise;
+            },
+          });
+          const open = { path: "/workspace", rules: rules({ publicNetwork: "open" }) };
+          const current = { ...old, networkFence: { token: 5 } };
+          const status = async () =>
+            JSON.parse(
+              await docker("exec", `${name}-egress`, "node", "/app/proxy.mjs", "control", "status"),
+            );
+          try {
+            const delayed = first.stat(old, open, sig());
+            try {
+              await Promise.race([paused.promise, delayed]);
+              await sbx.stat(current, { path: open.path, rules: rules() }, sig());
+            } finally {
+              release.resolve();
+            }
+            await expect(delayed).rejects.toMatchObject({ staleFence: true, current: 5 });
+            expect(await status()).toMatchObject({ mode: "allowlist", hosts: [], fence: 5 });
+            await sbx.suspend(current, sig());
+            await docker("rm", "-f", `${name}-egress`);
+            await expect(first.resume(old, { rules: open.rules }, sig())).rejects.toMatchObject({
+              staleFence: true,
+              current: 5,
+            });
+            expect(await status()).toMatchObject({ mode: "allowlist", hosts: [], fence: 5 });
+            expect((await docker("inspect", "-f", "{{.State.Running}}", name)).trim()).toBe(
+              "false",
+            );
+            await sbx.stat(current, { path: open.path, rules: rules() }, sig());
+            const create = (token: number) =>
+              sbx.create({
+                name,
+                limits: LIMITS,
+                rules: rules(),
+                fileSystem: { id: name },
+                fence: { token },
+                signal: sig(),
+              });
+            await sbx.suspend(current, sig());
+            await expect(create(4)).rejects.toMatchObject({ staleFence: true, current: 5 });
+            expect(await sbx.resume(current, { rules: rules() }, sig())).toBe("resumed");
+            const fresh = await create(6);
+            await expect(
+              first.stat({ ...fresh, networkFence: { token: 5 } }, open, sig()),
+            ).rejects.toMatchObject({ staleFence: true, current: 6 });
+            expect(await status()).toMatchObject({ mode: "allowlist", hosts: [], fence: 6 });
+          } finally {
+            await dispose(name);
+          }
+        },
+      );
+
       it.each(["stat", "resume"] as const)(
         "fences a recovering %s before its first reservation",
         async (op) => {
@@ -975,7 +1037,7 @@ with open(sys.argv[1]) as f:
         await sbx.kill(h, { tags: [tag] }, sig());
       });
 
-      it("a handle of a replaced instance is gone before its rules reach the proxy", async () => {
+      it("rejects stale generations and independently checks the replaced instance identity", async () => {
         const { h: old, name: oldName } = await newDevice(sbx);
         try {
           const before = JSON.parse(
@@ -993,7 +1055,16 @@ with open(sys.argv[1]) as f:
           });
           expect(fresh.id).toBe(old.id);
           const open = rules({ publicNetwork: { allowlist: ["example.org"] } });
+          const spec = {
+            name: "test.echo",
+            runtime: "node" as const,
+            entry: "",
+            args: [],
+            files: {},
+          };
           const calls = [
+            () => sbx.ensureService(old, spec, { rules: open }, sig()),
+            () => sbx.ensureService(old, spec, { rules: open, ifRunning: true }, sig()),
             () => sbx.exec(old, { ...request("true"), rules: open }, sig()),
             () => sbx.startBackground(old, { ...request("true"), rules: open }, sig()),
             () => sbx.stat(old, { path: "/workspace", rules: open }, sig()),
@@ -1008,8 +1079,15 @@ with open(sys.argv[1]) as f:
           ];
           for (const call of calls) {
             const r = await call().catch((e: unknown) => e);
-            expect(r === "gone" || isSandboxGoneError(r), String(r)).toBe(true);
+            expect(r).toMatchObject({ staleFence: true, current: 2 });
           }
+          await expect(
+            sbx.stat(
+              { ...old, networkFence: { token: 2 } },
+              { path: "/workspace", rules: open },
+              sig(),
+            ),
+          ).rejects.toSatisfy(isSandboxGoneError);
           const after = JSON.parse(
             await docker("exec", `${old.id}-egress`, "node", "/app/proxy.mjs", "control", "status"),
           );

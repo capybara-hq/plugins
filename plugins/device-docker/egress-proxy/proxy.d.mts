@@ -20,7 +20,7 @@ export interface EgressProxyConfig {
   deniedCidrs?: string[];
   /** The instance's private hosts until the first untagged apply. */
   privateHosts?: string[];
-  /** The create-time fence token (status only); default 0. */
+  /** The create-time fence lower bound; default 0. */
   fence?: number;
   /** Test only: host name -> pinned IP (exempt from the private address check; allowlist still needs the list). */
   testHosts?: Record<string, string>;
@@ -60,7 +60,7 @@ export interface EgressEntry {
 }
 
 export interface EgressState {
-  reserve(initial?: boolean): { epoch: string; sequence: number };
+  reserve(token: number, initial?: boolean): { token: number; epoch: string; sequence: number };
   retire(tag: string): void;
   live(tag: string): boolean;
   isStopped(tag: string): boolean;
@@ -69,7 +69,7 @@ export interface EgressState {
   readonly testHosts: Record<string, string>;
   /** Admitted connections whose client side has not closed. */
   readonly connections: number;
-  /** The create-time fence token. */
+  /** The current network high-water mark. */
   readonly fence: number;
   /** The private hosts the command `tag` (null: the instance) may reach. */
   privateHostsOf(tag: string | null): readonly PrivateHostEntry[];
@@ -96,10 +96,11 @@ export interface EgressState {
    * digest and, for a tag, whether this call registered it and when it first was.
    */
   apply(
+    token: number,
     config: unknown,
     privateHosts?: unknown,
     tag?: string | null,
-    ticket?: { epoch: string; sequence: number },
+    ticket?: { token: number; epoch: string; sequence: number },
   ): Promise<{ digest: string; created?: boolean; startedAt?: string }>;
 }
 

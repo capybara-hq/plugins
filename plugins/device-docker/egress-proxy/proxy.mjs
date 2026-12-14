@@ -33,15 +33,15 @@
 // socket on a tmpfs only this container reaches; the sandbox reaches the proxy only on its TCP
 // ports) takes the rules of a call from `node proxy.mjs control apply` (one JSON line on stdin),
 // started by the provider through the Docker exec API:
-// `{ config: { mode, hosts, deniedCidrs }, privateHosts, tag? }`. The public network replaces the
-// one in force as a whole (the most recent rules received win), and every admitted connection the
+// `{ token, ticket, config: { mode, hosts, deniedCidrs }, privateHosts, tag? }`. The public network replaces the
+// one in force as a whole (generation first, ticket within that generation), and every admitted connection the
 // new rules no longer cover (resolving, connecting or tunnelling) is closed before the reply, so a
 // narrowing applies at once to running commands and services. `privateHosts` belongs to `tag` (the
 // command: its requests carry the proxy credentials `capybara:<tag>`, see operationTag) or, without
 // a tag, to the instance (requests without credentials: device services, SOCKS). The same call
 // registers the tag, which `control report` answers with the private hosts that command was refused
 // (`asks`) and reached (`privateAccess`), deduplicated, at most 20 each; a report never forgets.
-// Nothing but the tag records is persisted: a proxy that restarts is closed again until the next
+// Only the fence and tag records persist: a proxy that restarts is closed again until the next
 // apply. A tag's record (a file on the instance's config volume, TAGS_DIR) is how the provider
 // knows the command ran: a second apply of a registered tag answers `created: false`.
 //
@@ -56,6 +56,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  renameSync,
   rmSync,
   watch,
   writeFileSync,
@@ -732,7 +733,7 @@ const TAG_RE = /^[a-z0-9-]{1,64}$/;
  * command's tag, whether it was admitted as a private host and, once connected, the upstream
  * address. `apply` closes every entry the new rules do not cover; a connection still resolving or
  * connecting re-checks the rules in force when its upstream connects (`keep`).
- * `fence` is the create-time token (status only). `tagsDir` (the instance's config volume, which
+ * `fence` is the create-time lower bound. `tagsDir` (the instance's config volume, which
  * outlives a restart of the instance) holds one file per command tag the proxy has registered, with
  * the time of the registration: the provider's record that the tag ran. `exitDir` (the device's
  * background records volume, read only) answers the exit code of a finished background command.
@@ -744,7 +745,48 @@ export function createEgressState(cfg = {}) {
   if (cfg.fence !== undefined && !isFence(cfg.fence)) {
     throw new Error("The start fence must be a non-negative safe integer.");
   }
-  const fence = cfg.fence ?? 0;
+  // Docker gives one proxy the device name. Only that process writes this volume.
+  // Never restore policy from disk. A restarted proxy is closed even at an equal fence.
+  const fenceDir = cfg.tagsDir && join(cfg.tagsDir, ".network-fence");
+  const fencePath = fenceDir && join(fenceDir, "current");
+  let fence = cfg.fence ?? 0;
+  let persisted = -1;
+  if (fencePath) {
+    try {
+      const raw = readFileSync(fencePath, "utf8");
+      persisted = Number(raw);
+      if (!isFence(persisted) || String(persisted) !== raw)
+        throw new Error("Invalid persisted network fence.");
+      fence = Math.max(fence, persisted);
+    } catch (e) {
+      // Only a volume never initialized for fencing may lack the record.
+      if (e.code !== "ENOENT" || existsSync(fenceDir)) throw e;
+    }
+  }
+
+  function checkFence(token) {
+    if (!isFence(token)) throw new Error("Invalid network fence.");
+    if (token < fence) {
+      throw Object.assign(new Error("Stale network fence."), { current: fence });
+    }
+  }
+
+  function commitFence(token) {
+    if (fencePath && token > persisted) {
+      mkdirSync(fenceDir, { recursive: true, mode: 0o700 });
+      const temp = `${fencePath}.tmp`;
+      writeFileSync(temp, String(token), { mode: 0o600, flush: true });
+      renameSync(temp, fencePath);
+      // After rename we must never serve an older generation, even on a disk error.
+      try {
+        syncTags([fenceDir]);
+      } catch {
+        process.exit(1);
+      }
+      persisted = token;
+    }
+    fence = token;
+  }
   if (!MODES.includes(mode)) throw new Error(`Unknown egress proxy mode ${JSON.stringify(mode)}.`);
   const testHosts = cfg.testHosts ?? {};
   const log = cfg.log ?? defaultLog;
@@ -778,8 +820,8 @@ export function createEgressState(cfg = {}) {
   let issued = 1;
   let applied = 0;
   // Persist both the entry and its parent before acknowledging a barrier.
-  function syncTags() {
-    for (const directory of [cfg.tagsDir, join(cfg.tagsDir, "..")]) {
+  function syncTags(children = []) {
+    for (const directory of [...children, cfg.tagsDir, join(cfg.tagsDir, "..")]) {
       const fd = openSync(directory, "r");
       try {
         fsyncSync(fd);
@@ -885,8 +927,9 @@ export function createEgressState(cfg = {}) {
   };
 
   return {
-    reserve(initial = false) {
-      return { epoch, sequence: initial ? 1 : ++issued };
+    reserve(token, initial = false) {
+      checkFence(token);
+      return { token, epoch, sequence: initial ? 1 : ++issued };
     },
     retire,
     live(tag) {
@@ -918,7 +961,7 @@ export function createEgressState(cfg = {}) {
     get policy() {
       return policy;
     },
-    /** The create-time fence token (status only). */
+    /** The current network high-water mark. */
     get fence() {
       return fence;
     },
@@ -1007,8 +1050,8 @@ export function createEgressState(cfg = {}) {
       return true;
     },
     /**
-     * Puts the rules of a call in force: the public network replaces the one in force (the most
-     * recent rules win) and `privateHosts` replaces the private hosts of `tag` (the command, which
+     * Puts the rules of a call in force: the public network replaces the one in force (generation
+     * first, ticket within that generation) and `privateHosts` replaces the private hosts of `tag` (the command, which
      * is registered by this) or, without a tag, of the instance. In one turn of the serialized
      * chain: validate everything first (nothing changes on a bad message), swap, close every
      * connection the new rules do not cover, then resolve with the public network's digest and,
@@ -1018,8 +1061,9 @@ export function createEgressState(cfg = {}) {
      * @param {unknown} [privateHosts] absent: the instance's hosts stay (a call without a tag)
      * @param {unknown} [tag]
      */
-    apply(raw, privateHosts = undefined, tag = null, ticket = undefined) {
-      const run = chain.then(async () => {
+    apply(token, raw, privateHosts = undefined, tag = null, ticket = undefined) {
+      const run = chain.then(() => {
+        checkFence(token);
         const next = parseAllowConfig(raw);
         // without `privateHosts` the instance's hosts stay (a file call carries no private hosts
         // of its own to give); a command's tag without them has none
@@ -1032,11 +1076,13 @@ export function createEgressState(cfg = {}) {
         // Overlapping commands with the same public policy may still register.
         if (
           ticket !== undefined &&
-          (ticket?.epoch !== epoch ||
+          (ticket?.token !== token ||
+            ticket.epoch !== epoch ||
             !Number.isSafeInteger(ticket.sequence) ||
             ticket.sequence < 1 ||
             ticket.sequence > issued ||
-            (ticket.sequence <= applied &&
+            (token === fence &&
+              ticket.sequence <= applied &&
               (digest !== policy.digest ||
                 (tag === null &&
                   hosts !== undefined &&
@@ -1044,17 +1090,22 @@ export function createEgressState(cfg = {}) {
         ) {
           throw new Error("Stale network policy ticket.");
         }
+        const replacement =
+          digest === policy.digest ? policy : makePolicy(next.mode, next.hosts, next.deniedCidrs);
         let registered = null;
-        if (tag === null) instanceHosts = hosts ?? instanceHosts;
-        else {
+        if (tag !== null) {
           registered = registerTag(tag);
           // A retried tag cannot replace the network of subsequent commands.
           if (!registered.created) return { digest: policy.digest, ...registered };
-          tagRecord(tag, true).hosts = hosts ?? [];
         }
-        applied = Math.max(applied, ticket?.sequence ?? ++issued);
+        // No await between comparison, durable publication, in-memory swap and revocation.
+        const previous = token === fence ? applied : 0;
+        commitFence(token);
+        if (tag === null) instanceHosts = hosts ?? instanceHosts;
+        else tagRecord(tag, true).hosts = hosts ?? [];
+        applied = Math.max(previous, ticket?.sequence ?? ++issued);
         if (digest !== policy.digest) {
-          policy = makePolicy(next.mode, next.hosts, next.deniedCidrs);
+          policy = replacement;
           log(
             `egress network changed: ${next.mode === "open-public" ? "any public host" : next.hosts.join(", ") || "(no public host)"}; extra denied: ${next.deniedCidrs.join(", ") || "(none)"}`,
           );
@@ -1077,7 +1128,7 @@ const CONTROL_DEADLINE_MS = 30_000;
 
 /**
  * The control listener (not listening): one JSON request line per connection,
- * `{"op":"apply","config":{...},"privateHosts":[...],"tag":T}`, `{"op":"status"}` or
+ * `{"op":"apply","token":N,"ticket":{...},"config":{...},"privateHosts":[...],"tag":T}`, `{"op":"status"}` or
  * `{"op":"report","tag":T}`, answered with one JSON line `{"ok":true,"digest":...}` (status adds
  * `mode`, `hosts` and `fence`; report answers `{"ok":true,"asks":[...],"privateAccess":[...]}`) or
  * `{"ok":false,"error":...}`.
@@ -1104,9 +1155,9 @@ export function createControlServer(state) {
       }
       if (req?.op === "reserve") {
         try {
-          reply({ ok: true, ticket: state.reserve(req.initial) });
+          reply({ ok: true, ticket: state.reserve(req.token, req.initial) });
         } catch (e) {
-          reply({ ok: false, error: e.message });
+          reply({ ok: false, error: e.message, current: e.current });
         }
         return;
       }
@@ -1156,10 +1207,16 @@ export function createControlServer(state) {
       try {
         reply({
           ok: true,
-          ...(await state.apply(req.config, req.privateHosts, req.tag ?? null, req.ticket)),
+          ...(await state.apply(
+            req.token,
+            req.config,
+            req.privateHosts,
+            req.tag ?? null,
+            req.ticket,
+          )),
         });
       } catch (e) {
-        reply({ ok: false, error: String(e?.message ?? e) });
+        reply({ ok: false, error: String(e?.message ?? e), current: e?.current });
       }
     };
     sock.on("data", (chunk) => {

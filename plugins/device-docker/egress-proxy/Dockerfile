@@ -3,7 +3,7 @@
 # (allowlist), PORT (3128), SOCKS_PORT (1080), DENIED_CIDRS, CONTROL_SOCKET (/run/egress/control.sock,
 # on a tmpfs), TAGS_DIR (/config/tags, on the instance's config volume), EXIT_DIR (/bg, the device's background records volume, read only). The device provider applies
 # the rules of every call through the control socket; the proxy starts closed (no public host, no
-# private host) and keeps only the records of the commands that ran on disk.
+# private host) and keeps the network generation and command records on disk.
 #   docker build -t capybara-sandbox-egress:latest plugins/device-docker/egress-proxy
 # Multi-arch: docker buildx build --platform linux/amd64,linux/arm64 -t <registry>/capybara-sandbox-egress:<tag> \
 #   --push plugins/device-docker/egress-proxy

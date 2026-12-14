@@ -285,6 +285,43 @@ describe("resume and auto-start of earlier instances (stub Docker API, no Docker
   const sbx = () => createDockerSandbox(providerConfig(DeploymentConfig.parse({ endpoint })));
   const sig = () => AbortSignal.timeout(5000);
 
+  it("rejects missing fences before any Docker request on every rules-bearing path", async () => {
+    const provider = sbx();
+    const h = { id: ID };
+    const spec = { name: "test.echo", runtime: "node" as const, entry: "", args: [], files: {} };
+    const command = {
+      command: "true",
+      actor: { accountId: "a", conversationId: "c" },
+      tag: newExecTag(),
+      timeoutMs: 1000,
+      maxOutputBytes: 100,
+      rules: OPEN,
+    };
+    const file = { path: "/workspace/x", rules: OPEN };
+    seen.length = 0;
+    for (const call of [
+      () =>
+        provider.create({
+          name: ID,
+          limits: LIMITS,
+          fileSystem: h,
+          rules: OPEN,
+          signal: sig(),
+          fence: undefined as unknown as typeof FENCE,
+        }),
+      () => provider.resume(h, { rules: OPEN }, sig()),
+      () => provider.stat(h, file, sig()),
+      () => provider.readFile(h, { ...file, maxBytes: 1 }, sig()),
+      () => provider.writeFile(h, { ...file, bytes: new Uint8Array() }, sig()),
+      () => provider.exec(h, command, sig()),
+      () => provider.startBackground(h, command, sig()),
+      () => provider.ensureService(h, spec, { rules: OPEN }, sig()),
+      () => provider.ensureService(h, spec, { rules: OPEN, ifRunning: true }, sig()),
+    ])
+      await expect(call()).rejects.toThrow(/network fence/);
+    expect(seen).toEqual([]);
+  });
+
   it("an instance made before device-provider@2 (no or an older generation label) resumes as gone, starting nothing", async () => {
     for (const l of [
       {},
@@ -292,7 +329,9 @@ describe("resume and auto-start of earlier instances (stub Docker API, no Docker
     ]) {
       labels = l;
       seen.length = 0;
-      expect(await sbx().resume({ id: ID }, { rules: ALLOWLIST }, sig())).toBe("gone");
+      expect(await sbx().resume({ id: ID, networkFence: FENCE }, { rules: ALLOWLIST }, sig())).toBe(
+        "gone",
+      );
       expect(seen).toEqual([`GET /containers/${ID}/json`]);
     }
   });
@@ -302,7 +341,7 @@ describe("resume and auto-start of earlier instances (stub Docker API, no Docker
     seen.length = 0;
     const e = await sbx()
       .exec(
-        { id: ID },
+        { id: ID, networkFence: FENCE },
         {
           tag: newExecTag(),
           actor: { accountId: "a", conversationId: "c" },
@@ -322,7 +361,9 @@ describe("resume and auto-start of earlier instances (stub Docker API, no Docker
     labels = { "dev.capybara.sandbox.services": "3" };
     seen.length = 0;
     // the stub answers 500 to the egress proxy calls that follow: not "gone"
-    await expect(sbx().resume({ id: ID }, { rules: ALLOWLIST }, sig())).rejects.toThrow();
+    await expect(
+      sbx().resume({ id: ID, networkFence: FENCE }, { rules: ALLOWLIST }, sig()),
+    ).rejects.toThrow();
     expect(seen.length).toBeGreaterThan(1);
   });
 });

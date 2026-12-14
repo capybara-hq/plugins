@@ -157,6 +157,7 @@ export interface DockerSandboxConfig {
  * the plugin's deployment config cannot (index.ts's deployment schema is strict, extra keys throw).
  */
 export interface DockerSandboxTestOptions {
+  beforeReservation?: () => Promise<void>;
   beforeRecoveryReservation?: () => Promise<void>;
   beforeStop?: () => Promise<void>;
   beforeApply?: () => Promise<void>;
@@ -455,6 +456,12 @@ export function sameIncarnation(h: SandboxHandle, labels: Record<string, string>
 function tokenOf(fence: DeviceFence | null | undefined): number | undefined {
   const t = fence?.token;
   return typeof t === "number" && Number.isSafeInteger(t) && t >= 0 ? t : undefined;
+}
+
+function requireFence(fence: DeviceFence | undefined): number {
+  const token = tokenOf(fence);
+  if (token === undefined) throw new Error("device-docker requires a valid network fence.");
+  return token;
 }
 
 /**
@@ -1143,11 +1150,19 @@ export function createDockerSandbox(
         if (!isStatus(e, 404)) throw e;
       }
     }
-    if (proxy && (await egressRunning(name, signal))) {
-      // a proxy without this version's control answers no token (or no status): its labels count
-      const st = await egressControl(name, "status", undefined, signal).catch(() => null);
-      const f = st?.fence;
-      if (typeof f === "number" && Number.isSafeInteger(f)) best = Math.max(best ?? 0, f);
+    if (proxy && best !== null) {
+      // A suspended or missing proxy may hide a newer generation than either label.
+      // Recover just the closed proxy before a destructive lifecycle call.
+      if (
+        !(await egressRunning(name, signal)) &&
+        !(await ensureEgressRunning(name, signal, best))
+      ) {
+        throw new Error("Cannot verify the persisted network fence.");
+      }
+      const { fence } = await egressControl(name, "status", undefined, signal);
+      if (typeof fence !== "number" || !Number.isSafeInteger(fence) || fence < 0)
+        throw new Error("Invalid proxy fence.");
+      best = Math.max(best, fence);
     }
     return best;
   };
@@ -1389,7 +1404,7 @@ export function createDockerSandbox(
       return await fn();
     } catch (e) {
       if (!(e instanceof NotRunningError)) throw e;
-      if ((await resume(h, signal)) === "gone") {
+      if ((await recover(h, signal)) === "gone") {
         throw new SandboxGoneError(`sandbox container ${h.id} no longer exists`, { cause: e });
       }
       return await fn();
@@ -1412,7 +1427,7 @@ export function createDockerSandbox(
       user: EGRESS_USER,
       // the egress proxy's own image (nothing in the sandbox writes there)
       imagePath: true,
-      // apply: `{ config, privateHosts, tag }`, report: `{ tag }` as one JSON line on stdin
+      // apply: `{ token, ticket, config, privateHosts, tag }`, report: `{ tag }` as one JSON line on stdin
       ...(op !== "status" && { stdin: Buffer.from(`${JSON.stringify(input)}\n`) }),
       maxOutputBytes: 128 * 1024,
       timeoutMs: EGRESS_APPLY_TIMEOUT_MS,
@@ -1427,6 +1442,9 @@ export function createDockerSandbox(
       reply = null;
     }
     if (r.timedOut || r.exitCode !== 0 || reply === null || reply.ok !== true) {
+      if (typeof reply?.current === "number") {
+        throw new StaleFenceError("device-docker: stale network fence", { current: reply.current });
+      }
       const why =
         typeof reply?.error === "string"
           ? reply.error
@@ -1469,9 +1487,11 @@ export function createDockerSandbox(
     deniedCidrs: egressDenied(),
   });
 
+  type Ticket = { token: number };
+
   /**
-   * Puts the rules of a call in force on the instance's egress proxy (never wider than the most
-   * recent rules received: they replace the public network of the instance, and a narrower one
+   * Puts the rules of a call in force on the instance's egress proxy (the highest committed
+   * generation controls the public network of the instance, and a narrower network
    * closes what already runs before the call answers). With a `tag` the private hosts belong to
    * that command and the tag is registered (the record that it ran); without, they are the
    * instance's (device services). Answers whether this call registered the tag and when it was
@@ -1479,11 +1499,11 @@ export function createDockerSandbox(
    */
   const applyRules = async (
     name: string,
+    ticket: Ticket,
     rules: OperationRules,
     signal: AbortSignal,
     tag?: string,
     keepPrivate = false,
-    ticket?: unknown,
   ): Promise<{ created: boolean; startedAt: string }> => {
     checkRules(rules);
     const config = proxyConfig(rules);
@@ -1492,6 +1512,7 @@ export function createDockerSandbox(
       "apply",
       {
         config,
+        token: ticket.token,
         ticket,
         // a file call has no private hosts of its own to give: the instance's stay as they are
         ...(!keepPrivate && { privateHosts: [...rules.privateHosts] }),
@@ -1513,19 +1534,37 @@ export function createDockerSandbox(
     };
   };
 
+  class UnfencedProxyError extends Error {}
+
   // The first shared observation of a call is at the proxy, before the asynchronous
   // Docker checks. A failed apply never takes out a new ticket on a later incarnation.
-  async function reserve(h: SandboxHandle, signal: AbortSignal, initial = false) {
-    const { ticket } = await egressControl(h.id, "reserve", { initial }, signal);
-    if (!ticket) throw new Error("The proxy did not issue a network policy ticket.");
-    return ticket;
+  async function reserve(
+    name: string,
+    token: number,
+    signal: AbortSignal,
+    initial = false,
+  ): Promise<Ticket> {
+    const { ticket } = await egressControl(name, "reserve", { initial, token }, signal);
+    // Never send rules to a legacy proxy that would silently ignore the generation.
+    if (!ticket || typeof ticket !== "object" || !("token" in ticket) || ticket.token !== token)
+      throw new UnfencedProxyError("The proxy did not issue a fenced network policy ticket.");
+    return ticket as Ticket;
   }
 
-  async function reserveRunning(h: SandboxHandle, signal: AbortSignal) {
+  async function reserveRunning(h: SandboxHandle, token: number, signal: AbortSignal) {
+    await test.beforeReservation?.();
     try {
-      return await reserve(h, signal);
+      return await reserve(h.id, token, signal);
     } catch (e) {
-      if (!(e instanceof NotRunningError || e instanceof SandboxGoneError)) throw e;
+      // Recovery may replace an older image. Only a newly fenced initial ticket can proceed.
+      if (
+        !(
+          e instanceof NotRunningError ||
+          e instanceof SandboxGoneError ||
+          e instanceof UnfencedProxyError
+        )
+      )
+        throw e;
       return undefined;
     }
   }
@@ -1538,46 +1577,38 @@ export function createDockerSandbox(
     keepPrivate = false,
   ) {
     checkRules(rules);
-    const ticket = await reserveRunning(h, signal);
-    const result = await recover(h, signal);
-    if (result === "gone") throw new SandboxGoneError("The sandbox is gone.");
-    const order = await recoveryOrder(h, signal, ticket, result);
+    const token = requireFence(h.networkFence);
+    const ticket = await reserveRunning(h, token, signal);
+    const order = await recover(h, signal, { token, ticket });
+    if (order === "gone") throw new SandboxGoneError("The sandbox is gone.");
     await test.beforeApply?.();
-    return applyRules(h.id, rules, signal, tag, keepPrivate, order);
-  }
-
-  async function recoveryOrder(
-    h: SandboxHandle,
-    signal: AbortSignal,
-    ticket: unknown,
-    result: "resumed" | "replaced",
-  ) {
-    if (ticket && result !== "replaced") return ticket;
-    // A call that found no proxy or intentionally replaced it must never
-    // reserve ahead of a newer policy already admitted during recovery.
-    await test.beforeRecoveryReservation?.();
-    return reserve(h, signal, true);
+    return applyRules(h.id, order, rules, signal, tag, keepPrivate);
   }
 
   async function resume(
     h: SandboxHandle,
     signal: AbortSignal,
-    rules?: OperationRules,
+    rules: OperationRules,
   ): Promise<"resumed" | "gone"> {
     signal.throwIfAborted();
-    if (rules !== undefined) checkRules(rules);
+    checkRules(rules);
+    const token = requireFence(h.networkFence);
     const ticket =
-      rules && handleFence(h) !== undefined ? await reserveRunning(h, signal) : undefined;
-    const result = await recover(h, signal);
-    if (result === "gone") return result;
-    if (rules !== undefined) {
-      const order = await recoveryOrder(h, signal, ticket, result);
-      await applyRules(h.id, rules, signal, undefined, false, order);
-    }
+      handleFence(h) !== undefined ? await reserveRunning(h, token, signal) : undefined;
+    const order = await recover(h, signal, { token, ticket });
+    if (order === "gone") return order;
+    await applyRules(h.id, order, rules, signal);
     return "resumed";
   }
 
-  async function recover(h: SandboxHandle, signal: AbortSignal) {
+  type Reservation = { token: number; ticket: Ticket | undefined };
+  function recover(h: SandboxHandle, signal: AbortSignal): Promise<"gone" | undefined>;
+  function recover(
+    h: SandboxHandle,
+    signal: AbortSignal,
+    reservation: Reservation,
+  ): Promise<"gone" | Ticket>;
+  async function recover(h: SandboxHandle, signal: AbortSignal, reservation?: Reservation) {
     let c: {
       State: { Running: boolean; Paused?: boolean };
       Config: { Labels: Record<string, string> | null };
@@ -1589,6 +1620,10 @@ export function createDockerSandbox(
       throw e;
     }
     const labels = c.Config.Labels ?? {};
+    const created = labelFence(labels);
+    if (reservation && created !== null && reservation.token < created) {
+      throw new StaleFenceError("device-docker: stale network fence", { current: created });
+    }
     // a replacement under the same name is not the instance the handle names (§5.3)
     if (!sameIncarnation(h, labels)) return "gone";
     // made before device-provider@2: recreated on the current image (LABEL_SERVICES)
@@ -1596,8 +1631,15 @@ export function createDockerSandbox(
     // An internal network made by an earlier version (a host gateway on the bridge), or a lost
     // proxy without its volume, answers "gone" as well: the kernel recreates the instance on the
     // same files.
-    const proxy = await ensureEgressRunning(h.id, signal, labelFence(labels) ?? 0);
+    const proxy = await ensureEgressRunning(h.id, signal, created ?? 0);
     if (!proxy) return "gone";
+    // Validate against the recovered watermark before waking a suspended sandbox.
+    // The first slot cannot overwrite a policy of the same generation published during recovery.
+    let ticket = reservation?.ticket;
+    if (reservation && (!ticket || proxy === "replaced")) {
+      await test.beforeRecoveryReservation?.();
+      ticket = await reserve(h.id, reservation.token, signal, true);
+    }
     try {
       // A `docker pause`d container still reports Running, but exec answers 409: unpause it.
       if (c.State.Paused) await unpause(h.id, signal);
@@ -1606,7 +1648,7 @@ export function createDockerSandbox(
       if (isStatus(e, 404)) return "gone";
       throw e;
     }
-    return proxy === "replaced" ? "replaced" : "resumed";
+    return ticket;
   }
 
   const stderrOf = (r: RunResult) => r.stderr.toString("utf8").trim().slice(0, 500);
@@ -2193,6 +2235,7 @@ export function createDockerSandbox(
       }
       // refuses the open public network under refuseOpenNetwork before Docker is touched
       checkRules(rules);
+      const token = requireFence(fence);
       const n = sandboxResourceNames(name);
       const v = sandboxResourceNames(fileSystem.id);
       // Docker would create a missing mount source as a new, empty volume: check first
@@ -2209,8 +2252,7 @@ export function createDockerSandbox(
       // replace the instance; the file system stays. Unless it carries a higher fence token than
       // this call: then a newer holder made or updated it, and this create is stale (§5.2; a check
       // then act, Docker has no conditional remove, so the handle's identity check closes the
-      // rest, §5.3). Without a token (an older kernel) the new instance is seeded with 0.
-      const token = tokenOf(fence);
+      // rest, §5.3).
       await refuseStale(name, "create", token, signal, true);
       await removeInstance(name, signal);
       // the pre-isolation service state (the sandbox user's: the agent could read it) goes now;
@@ -2223,10 +2265,11 @@ export function createDockerSandbox(
         await ensureInternalNetwork(name, signal);
         // the proxy retains command records across instance replacement
         await ensureVolume({ Name: n.egressConf, Labels: baseLabels(name, "egress-conf") }, signal);
-        if (!(await createEgress(name, signal, false, token ?? 0))) {
+        if (!(await createEgress(name, signal, false, token))) {
           throw new Error(`device-docker: the egress config volume ${n.egressConf} went away`);
         }
 
+        const ticket = await reserve(name, token, signal, true);
         const memory = limits.memoryMb * MIB;
         // /tmp is tmpfs (it counts against the memory quota): half the memory, at most diskMb.
         const tmpMb = Math.max(16, Math.min(limits.diskMb, Math.floor(limits.memoryMb / 2)));
@@ -2241,7 +2284,7 @@ export function createDockerSandbox(
             Labels: {
               ...baseLabels(name, "sandbox"),
               [LABEL_SERVICES]: SERVICES_VERSION,
-              [LABEL_FENCE]: String(token ?? 0),
+              [LABEL_FENCE]: String(token),
             },
             HostConfig: {
               Runtime: cfg.runtime,
@@ -2300,17 +2343,17 @@ export function createDockerSandbox(
         }
         await start(n.container, signal);
         // the proxy starts closed: the instance's baseline rules open what they allow, nothing more
-        await applyRules(name, rules, signal);
+        await applyRules(name, ticket, rules, signal);
       } catch (e) {
         // No cleanup when aborted: a new lock holder may already use the same name; leftovers go
         // with the next create or destroyByName. The cleanup drops the instance only.
-        if (!signal.aborted) {
+        if (!signal.aborted && !(e instanceof StaleFenceError)) {
           await removeInstance(name, AbortSignal.timeout(60_000)).catch(() => undefined);
         }
         throw e;
       }
       // the handle names this incarnation (§5.3): every later call checks the container's label
-      return { id: name, fence: token ?? 0 } as SandboxHandle;
+      return { id: name, fence: token } as SandboxHandle;
     },
 
     resume: (h, args, signal) => resume(h, signal, args.rules),
@@ -2443,11 +2486,14 @@ export function createDockerSandbox(
       if (spec.host) throw new SandboxScopeDeniedError("This instance cannot start host services.");
       if (opts.ifRunning === true) {
         // never starts anything: a stopped instance has no proxy to give rules to
-        const ticket = await reserveRunning(h, signal);
-        if (ticket) {
-          await checkIncarnation(h, signal);
-          await applyRules(h.id, opts.rules, signal, undefined, false, ticket);
+        const token = requireFence(h.networkFence);
+        const ticket = await reserveRunning(h, token, signal);
+        const { State } = await checkIncarnation(h, signal);
+        if (!ticket) {
+          if (!State.Running) return stoppedService(spec.name);
+          throw new Error("Cannot verify the network fence without a running proxy.");
         }
+        await applyRules(h.id, ticket, opts.rules, signal);
         return manageStatus(h, "ensure", spec.name, signal, {
           stdin: managerRequest(spec, { ifRunning: true }),
         });

@@ -112,7 +112,10 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
   };
 
   const sh = async (id: string, command: string, timeoutMs = 30_000) =>
-    sbx.exec({ id }, { ...who(), command, timeoutMs, maxOutputBytes: 1_000_000, signal: sig() });
+    sbx.exec(
+      { id, networkFence: FENCE },
+      { ...who(), command, timeoutMs, maxOutputBytes: 1_000_000, signal: sig() },
+    );
 
   const inspect = async (name: string) =>
     JSON.parse(await docker("inspect", name))[0] as {
@@ -304,7 +307,7 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
   });
 
   it("a missing instance: resume is gone, file and exec calls throw SandboxGoneError, cleanup succeeds", async () => {
-    const h = { id: sbxName() };
+    const h = { id: sbxName(), networkFence: FENCE };
     expect(await sbx.resume(h, sig())).toBe("gone");
     const gone = async (p: Promise<unknown>) => {
       const e = await p.then(
