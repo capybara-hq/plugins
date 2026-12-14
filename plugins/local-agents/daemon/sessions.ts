@@ -485,6 +485,9 @@ export class SessionManager {
           await current.driver.send(req.text, req.interrupt, {
             messageId: req.messageId,
             checkTurn: this.guard(current, a, budget, req.messageId),
+            ...(a.initiator === "person" && {
+              checkSteer: () => this.check(current, a, budget, true),
+            }),
           });
         } catch (e) {
           if (!current.revoked) await this.failTurn(current, req.messageId, e);

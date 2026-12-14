@@ -99,16 +99,20 @@ export abstract class BaseDriver implements Driver {
     if (epoch === this.epoch) this.sink(e, this.currentTurn?.messageId);
   }
 
+  protected reportTurn(
+    event: Extract<DriverEvent, { type: "turn" }>,
+    id = this.currentTurn?.messageId,
+  ) {
+    this.sink(event, id);
+  }
+
   /** Ends the running turn and starts the next queued one. */
   protected endTurn(state: "ended" | "failed", error?: string, epoch = this.epoch): void {
     if (epoch !== this.epoch || !this.busy) return;
     this.busy = false;
     this.endedSeq = this.turnSeq;
+    this.reportTurn({ type: "turn", state, ...(error !== undefined && { error }) });
     this.onTurnEnded();
-    this.sink(
-      { type: "turn", state, ...(error !== undefined && { error }) },
-      this.currentTurn?.messageId,
-    );
     this.currentTurn = undefined;
     for (const w of this.idleWaiters.splice(0)) w();
     const next = this.queue.shift();

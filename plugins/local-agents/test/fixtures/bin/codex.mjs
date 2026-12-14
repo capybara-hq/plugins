@@ -3,7 +3,7 @@
 // `jsonrpc` member: initialize, account, rate limits, models, threads, turns and approvals). See
 // common.mjs.
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   deferred,
@@ -54,6 +54,26 @@ async function runTurn(threadId, turnId, text) {
       error: { message: "Not logged in. Run `codex login`." },
     });
     completed(threadId, turnId, "failed", { message: "Not logged in. Run `codex login`." });
+    return;
+  }
+  if (text === "async question") {
+    current = { threadId, turnId, interrupted: deferred() };
+    notify("item/completed", {
+      threadId,
+      turnId,
+      item: { type: "agentMessage", id: "call_question", text: "Chinese or English?" },
+    });
+    notify("item/started", {
+      threadId,
+      turnId,
+      item: { type: "dynamicToolCall", id: "sleep", tool: "clock.sleep" },
+    });
+    // The asynchronous question was accepted. Sleep until input arrives or the person interrupts.
+    await current.interrupted.promise;
+    if (current?.turnId === turnId) {
+      current = undefined;
+      completed(threadId, turnId, "interrupted");
+    }
     return;
   }
   if (text.startsWith("hold")) {
@@ -157,6 +177,8 @@ readJsonLines((m) => {
     return;
   }
   const p = m.params ?? {};
+  if (m.method.startsWith("turn/") && process.env.FAKE_TURNS)
+    appendFileSync(process.env.FAKE_TURNS, JSON.stringify(m) + "\n");
   switch (m.method) {
     case "initialize":
       reply(m.id, {
@@ -242,6 +264,40 @@ readJsonLines((m) => {
       const turnId = `turn_${++turnN}`;
       reply(m.id, { turn: { id: turnId, status: "inProgress", items: [] } });
       void runTurn(p.threadId, turnId, p.input.map((i) => i.text).join(""));
+      return;
+    }
+    case "turn/steer": {
+      if (!current || current.threadId !== p.threadId || current.turnId !== p.expectedTurnId) {
+        fail(m.id, "No matching active turn");
+        return;
+      }
+      const { threadId, turnId } = current;
+      const text = p.input[0].text;
+      if (text === "race") {
+        current = undefined;
+        completed(threadId, turnId, "completed");
+        fail(m.id, "Turn already completed");
+        return;
+      }
+      if (text === "refuse") {
+        fail(m.id, "Cannot steer");
+        return;
+      }
+      if (text === "unknown") {
+        reply(m.id, {});
+        return;
+      }
+      if (text !== "late ack") reply(m.id, { turnId });
+      if (text === "keep waiting") return;
+      current = undefined;
+      notify("item/completed", {
+        threadId,
+        turnId,
+        item: { type: "agentMessage", id: "answer", text: "received: " + text },
+      });
+      if (text === "fail") completed(threadId, turnId, "failed", { message: "Failed after input" });
+      else completed(threadId, turnId, "completed");
+      if (text === "late ack") reply(m.id, { turnId });
       return;
     }
     case "turn/interrupt":

@@ -6,6 +6,7 @@ import { parseExternalEvents, type ServiceAdmission } from "@capybara-hq/plugin-
 import { afterEach, expect, it } from "vitest";
 import { processRecordForTests, reapRecorded } from "../../daemon/drivers/process.js";
 import { RealRegistry } from "../../daemon/drivers/registry.js";
+import { SessionStore } from "../../daemon/sessions.js";
 import { TreeStore } from "../../daemon/trees.js";
 import { alive, type FakeMachine, fakeMachine, until } from "./drivers/helpers.js";
 import { rawRequest, removeDir, startTestDaemon, type TestDaemon } from "./helpers.js";
@@ -295,3 +296,151 @@ it.each([
     if (agent === "claude") expect(turns[1]?.payload.error).toContain("No conversation found");
   },
 );
+
+async function waitingCodex(delegated = false) {
+  const m = fakeMachine(["codex"]);
+  fixture = m;
+  const log = join(m.dir, "turns.jsonl");
+  m.env.FAKE_TURNS = log;
+  const d = await startTestDaemon({ registry: new RealRegistry({ env: m.env, home: m.dir }) });
+  daemon = d;
+  const a: ServiceAdmission = {
+    ...admission(m.dir),
+    agent: "codex",
+    mode: delegated ? "read-only" : "full-access",
+    initiator: delegated ? "agent" : "person",
+  };
+  if (!delegated) delete a.deadline;
+  const start = {
+    op: "start",
+    kind: a.agent,
+    mode: a.mode,
+    cwd: a.cwd,
+    conversationId: "c",
+    messageId: "first",
+    text: "async question",
+  };
+  expect(await rawRequest(d.socketPath, start, a)).toEqual({ ok: true });
+  await d.events.next((b) => !!b.events?.some((e) => e.payload.text === "Chinese or English?"));
+  const send = (
+    messageId: string,
+    text: string,
+    interrupt = false,
+    initiator: "person" | "agent" = "person",
+  ) =>
+    rawRequest(
+      d.socketPath,
+      { op: "send", conversationId: "c", messageId, text, interrupt },
+      { ...a, initiator, action: { kind: "turn", messageId } },
+    );
+  const calls = () =>
+    readFileSync(log, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+  const meta = () =>
+    JSON.parse(readFileSync(join(new SessionStore(d.stateDir).dir("c"), "meta.json"), "utf8"));
+  const idle = async () => {
+    await d.events.next((b) => b.state === "idle");
+    expect(meta()).toMatchObject({ pendingTurns: [], running: false });
+  };
+  return { d, send, calls, idle };
+}
+
+it.each(["English", "late ack", "fail"])(
+  "steers a reply into a sleeping Codex turn and settles each admission once (%s)",
+  async (text) => {
+    const { d, send, calls, idle } = await waitingCodex();
+    expect(await send("answer", text)).toEqual({ ok: true });
+    expect(calls().map((c) => c.method)).toEqual(["turn/start", "turn/steer"]);
+    expect(calls()[1].params).toMatchObject({
+      threadId: calls()[0].params.threadId,
+      expectedTurnId: "turn_1",
+      input: [{ type: "text", text }],
+    });
+    await idle();
+    const state = text === "fail" ? "failed" : "ended";
+    expectTurns(d, [
+      ["first", state],
+      ["answer", state],
+    ]);
+    expect(
+      d.events.bodies
+        .flatMap((b) => b.events ?? [])
+        .filter((e) => e.payload.text === `received: ${text}`),
+    ).toHaveLength(1);
+  },
+);
+
+it("starts exactly once after Codex completes before refusing a steer", async () => {
+  const { d, send, calls, idle } = await waitingCodex();
+  expect(await send("answer", "race")).toEqual({ ok: true });
+  await idle();
+  expect(calls().map((c) => c.method)).toEqual(["turn/start", "turn/steer", "turn/start"]);
+  expect(calls()[2].params.input[0].text).toBe("race");
+  expectTurns(d, [
+    ["first", "ended"],
+    ["answer", "ended"],
+  ]);
+});
+
+it("keeps refused input queued and ends accepted steers with the interrupted Codex turn", async () => {
+  const { d, send, calls, idle } = await waitingCodex();
+  for (const id of ["a", "b"]) expect(await send(id, "keep waiting")).toEqual({ ok: true });
+  expect(await send("queued", "refuse")).toEqual({ ok: true });
+  expect(await send("next", "new turn", true)).toEqual({ ok: true });
+  await idle();
+  expect(calls().map((c) => c.method)).toEqual([
+    "turn/start",
+    "turn/steer",
+    "turn/steer",
+    "turn/steer",
+    "turn/interrupt",
+    "turn/start",
+    "turn/start",
+  ]);
+  expect(
+    calls()
+      .slice(-2)
+      .map((c) => c.params.input[0].text),
+  ).toEqual(["new turn", "refuse"]);
+  expectTurns(d, [
+    ["first", "ended"],
+    ["a", "ended"],
+    ["b", "ended"],
+    ["next", "ended"],
+    ["queued", "ended"],
+  ]);
+});
+
+it("queues agent work while a person can steer a delegated Codex turn", async () => {
+  const { d, send, calls, idle } = await waitingCodex(true);
+  expect(await send("queued", "agent", false, "agent")).toEqual({ ok: true });
+  expect(calls().map((c) => c.method)).toEqual(["turn/start"]);
+  expect(await send("owner", "English")).toEqual({ ok: true });
+  await idle();
+  expect(calls().map((c) => c.method)).toEqual(["turn/start", "turn/steer", "turn/start"]);
+  expectTurns(d, [
+    ["first", "ended"],
+    ["owner", "ended"],
+    ["queued", "ended"],
+  ]);
+});
+
+it("does not replay input after an ambiguous steer result", async () => {
+  const { d, send, calls, idle } = await waitingCodex();
+  expect(await send("answer", "unknown")).toMatchObject({ ok: false, reported: true });
+  expect(await send("next", "new turn", true)).toEqual({ ok: true });
+  await idle();
+  expect(calls().map((c) => c.method)).toEqual([
+    "turn/start",
+    "turn/steer",
+    "turn/interrupt",
+    "turn/start",
+  ]);
+  expectTurns(d, [
+    ["answer", "failed"],
+    ["first", "ended"],
+    ["next", "ended"],
+  ]);
+});

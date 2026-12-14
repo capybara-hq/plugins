@@ -163,7 +163,10 @@ export interface DriverStartOptions extends DriverSessionOptions {
 }
 
 /** The admission identity travels with its dispatch check, even if the check fails. */
-export type DriverTurn = Pick<DriverStartOptions, "messageId" | "checkTurn">;
+export type DriverTurn = Pick<DriverStartOptions, "messageId" | "checkTurn"> & {
+  /** Only a person may add input to a live turn. Keep its existing approval binding. */
+  checkSteer?: () => void;
+};
 
 /**
  * One agent process of one conversation. Every `start` and every `send` that resolves ends in
@@ -173,7 +176,7 @@ export type DriverTurn = Pick<DriverStartOptions, "messageId" | "checkTurn">;
 export interface Driver {
   /** Starts the first turn; returns once it runs (its events come through the sink). */
   start(opts: DriverStartOptions): Promise<void>;
-  /** Queues a turn after the running one, or with `interrupt` cancels that one first. */
+  /** Steers or queues input, or cancels the active turn first for an interrupt. */
   send(text: string, interrupt: boolean, turn?: DriverTurn): Promise<void>;
   /**
    * Answers an open request of the running turn; false when the agent holds no such request
