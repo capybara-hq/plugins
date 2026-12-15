@@ -6,6 +6,7 @@ import {
   localAgentModePolicy,
   parseExternalEvents,
   parseServiceRequestEnvelope,
+  SERVICE_DISPATCH_GENERATION_FILE,
   type ServiceAdmission,
 } from "@capybara-hq/plugin-sdk";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -69,7 +70,7 @@ const work = (a: ServiceAdmission) => ({
   placementId: a.placementId,
   treeId: a.treeId,
 });
-const marker = () => join(d.stateDir, ".capybara-dispatch-generation");
+const marker = () => join(d.stateDir, SERVICE_DISPATCH_GENERATION_FILE);
 
 it.each([
   ["claude", ["manual", "acceptEdits", "auto", "plan"], "bypassPermissions"],
@@ -185,7 +186,7 @@ it("keeps running work while offline and accepts a fresh admission after reconne
   expect(stop).toHaveBeenCalledOnce();
 });
 
-it.each(["missing", "rotated", "malformed"])(
+it.each(["missing", "rotated", "malformed", "lifeline closed"])(
   "refuses a gated launch with a %s dispatch generation",
   async (change) => {
     const a = frame();
@@ -196,7 +197,11 @@ it.each(["missing", "rotated", "malformed"])(
     const pending = call(start, a);
     try {
       await vi.waitFor(() => expect(registry.drivers).toHaveLength(1));
-      if (change === "missing") unlinkSync(marker());
+      if (change === "lifeline closed") {
+        d.daemon.sessions.invalidateDispatch();
+        reconnect(d);
+        expect(d.daemon.sessions.dispatchGeneration()).toBeUndefined();
+      } else if (change === "missing") unlinkSync(marker());
       else writeFileSync(marker(), change === "rotated" ? randomUUID() : "malformed");
     } finally {
       release();

@@ -7,6 +7,7 @@ import {
   encodeServiceMessage,
   localAgentModeDigest,
   localAgentModePolicy,
+  SERVICE_DISPATCH_GENERATION_FILE,
   ServiceMessageDecoder,
 } from "@capybara-hq/plugin-sdk";
 import { type Daemon, type DaemonOptions, startDaemon } from "../../daemon/main.js";
@@ -91,7 +92,7 @@ export interface TestDaemon {
 const generations = new Map<string, string>();
 export function reconnect({ socketPath, stateDir }: Pick<TestDaemon, "socketPath" | "stateDir">) {
   const generation = randomUUID();
-  writeFileSync(join(stateDir, ".capybara-dispatch-generation"), generation, { mode: 0o600 });
+  writeFileSync(join(stateDir, SERVICE_DISPATCH_GENERATION_FILE), generation, { mode: 0o600 });
   generations.set(socketPath, generation);
   return generation;
 }

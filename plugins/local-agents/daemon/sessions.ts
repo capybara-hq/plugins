@@ -16,7 +16,11 @@ import type {
   ServiceControlEnvelope,
   TreeStop,
 } from "@capybara-hq/plugin-sdk";
-import { localAgentModeDigest, localAgentModePolicy } from "@capybara-hq/plugin-sdk";
+import {
+  localAgentModeDigest,
+  localAgentModePolicy,
+  SERVICE_DISPATCH_GENERATION_FILE,
+} from "@capybara-hq/plugin-sdk";
 import { recordProcess } from "./drivers/process.js";
 import { DeltaCoalescer, type EventEmitter, toExternalEvents } from "./events.js";
 import type {
@@ -351,12 +355,19 @@ export class SessionManager {
 
   private readonly calls = new Map<string, Promise<DispatchResult>>();
 
+  private dispatchClosed = false;
+
+  invalidateDispatch() {
+    this.dispatchClosed = true;
+  }
+
   // The supervisor publishes this UUID only while dispatch is ready. Keep the
   // captured value on the request, never on the live tree that can outlast it.
   dispatchGeneration(): string | undefined {
+    if (this.dispatchClosed) return undefined;
     try {
       const value = readFileSync(
-        join(this.store.stateDir, ".capybara-dispatch-generation"),
+        join(this.store.stateDir, SERVICE_DISPATCH_GENERATION_FILE),
         "utf8",
       );
       if (/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value))

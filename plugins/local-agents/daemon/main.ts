@@ -318,6 +318,9 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     async close() {
       if (closing) return;
       closing = true;
+      // The device lifeline guard signals SIGTERM on EOF. Fence buffered calls
+      // synchronously, even if the crashed device left its marker behind.
+      sessions.invalidateDispatch();
       await new Promise<void>((r) => {
         server.close(() => r());
         for (const s of sockets) s.destroy();
