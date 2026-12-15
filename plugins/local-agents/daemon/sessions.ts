@@ -515,7 +515,7 @@ export class SessionManager {
       if (!current.revoked || sameTree(current.binding, a))
         throw Error("A launch requires a fresh tree.");
       try {
-        await this.terminate(current, "expired");
+        await this.terminate(current, "interrupted");
       } catch {
         throw new ServiceRestarting("reconciliation_pending");
       }
@@ -609,7 +609,7 @@ export class SessionManager {
           await this.exclusive(live, () => this.failTurn(live, req.messageId, e));
         } finally {
           live.endReason ??= "failed";
-          await this.terminate(live, "expired");
+          await this.terminate(live, "interrupted");
         }
         if (!existing) await this.store.remove(id);
       }
@@ -665,7 +665,7 @@ export class SessionManager {
     if (!this.trees.awaitingInstallation(work)) {
       if (live) {
         live.endReason ??= "interrupted";
-        await this.terminate(live, "expired");
+        await this.terminate(live, "interrupted");
       } else {
         this.trees.fence(work);
         await this.trees.confirm(work);
@@ -677,15 +677,15 @@ export class SessionManager {
 
   private retire(live: Live, reason: EndReason = "interrupted") {
     live.endReason ??= reason;
-    void this.terminate(live, "expired").catch(() =>
+    void this.terminate(live, "interrupted").catch(() =>
       this.log("Could not confirm agent tree exit."),
     );
   }
 
-  private async terminate(live: Live, reason: ExternalRequestCloseReason) {
+  private async terminate(live: Live, reason: "cancelled" | "interrupted") {
     if (live.stopping) return live.stopping;
     live.revoked = true;
-    live.endReason ??= reason === "cancelled" ? "interrupted" : "expired";
+    live.endReason ??= "interrupted";
     clearTimeout(live.timer);
     const id = live.meta.conversationId;
     this.deltas.drop(id);
@@ -699,7 +699,7 @@ export class SessionManager {
       await this.trees.confirm(live.binding);
       await this.exclusive(live, async () => {
         if (this.closed) return;
-        await this.closeRequests(live, reason);
+        await this.closeRequests(live, reason === "cancelled" ? "cancelled" : "expired");
         if (reason === "cancelled" && live.activeTurnId)
           await this.endTurn(live, { type: "turn", state: "ended" }, live.activeTurnId);
         for (const { turnId } of [...live.meta.pendingTurns])
