@@ -2,6 +2,7 @@ import {
   DEVICE_SERVICE_FILES_DIGEST_VECTOR,
   DeviceAccessError,
   DeviceOfflineError,
+  DeviceRequestNotSentError,
   type DeviceStream,
   deviceServiceFilesDigest,
 } from "@capybara-hq/plugin-sdk";
@@ -922,6 +923,32 @@ describe("device-local services", () => {
         timeoutMs: 1000,
         admission,
       });
+      dial.state.answer = () => ({
+        ok: false,
+        error: {
+          kind: "answer_not_sent",
+          message: "The answer was cancelled before dispatch.",
+        },
+      });
+      await expect(
+        provider.serviceRequest?.(HANDLE, admission.service, body, opts),
+      ).rejects.not.toBeInstanceOf(DeviceRequestNotSentError);
+      if (initiator === "person") {
+        const action = {
+          kind: "answer",
+          turnId: "m",
+          requestId: "r",
+          optionId: "yes",
+          decision: "allow",
+          route: "web",
+        } as const;
+        await expect(
+          provider.serviceRequest?.(HANDLE, admission.service, body, {
+            ...opts,
+            admission: { ...admission, action },
+          }),
+        ).rejects.toBeInstanceOf(DeviceRequestNotSentError);
+      }
       for (const override of [
         { deviceId: "other" },
         { orgId: "other" },
@@ -944,7 +971,7 @@ describe("device-local services", () => {
       await expect(
         provider.serviceRequest?.(HANDLE, "other.service", body, opts),
       ).rejects.toThrow();
-      expect(dial.sent).toHaveLength(1);
+      expect(dial.sent).toHaveLength(initiator === "person" ? 3 : 2);
     },
   );
   it("passes the device service conformance", async () => {

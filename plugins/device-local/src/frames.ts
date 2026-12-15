@@ -1,5 +1,6 @@
 import {
   DeviceAccessError,
+  DeviceRequestNotSentError,
   type DialInChannel,
   FileSystemGoneError,
   type HostServiceStop,
@@ -305,9 +306,15 @@ export async function serviceCall<T>(
       !Object.hasOwn(res, "error") ||
       !Object.hasOwn(e, "kind") ||
       !Object.hasOwn(e, "message") ||
-      !["consent_needed", "invalid", "unsupported", "denied", "files_needed", "error"].includes(
-        e.kind,
-      ) ||
+      ![
+        "answer_not_sent",
+        "consent_needed",
+        "invalid",
+        "unsupported",
+        "denied",
+        "files_needed",
+        "error",
+      ].includes(e.kind) ||
       Object.keys(e).length !== (consent ? 5 : 2) ||
       (consent &&
         (!Object.hasOwn(e, "reason") ||
@@ -316,6 +323,15 @@ export async function serviceCall<T>(
           !matchesConsentRefusal(body, e.key, e.digest)))
     )
       throw invalidAnswer(body.op, "unexpected service error fields");
+    if (e.kind === "answer_not_sent") {
+      if (
+        body.op !== "service.request" ||
+        body.admission?.action.kind !== "answer" ||
+        e.message !== "The answer was cancelled before dispatch."
+      )
+        throw invalidAnswer(body.op, "unexpected cancellation");
+      throw new DeviceRequestNotSentError(e.message);
+    }
     throw serviceFailure(e, body.op);
   }
   // Service failures have their own kinds, but successes use the strict device envelope.
