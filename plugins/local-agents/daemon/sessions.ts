@@ -3,6 +3,7 @@
 // what a driver reports into external events in order, keeps the running flag the roll check reads,
 // and picks up after a restart of the daemon.
 
+import { readFileSync } from "node:fs";
 import { appendFile, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -11,12 +12,11 @@ import type {
   ExternalConversationState,
   ExternalEvent,
   ExternalRequestCloseReason,
-  RefreshAck,
   ServiceAdmission,
   ServiceControlEnvelope,
   TreeStop,
 } from "@capybara-hq/plugin-sdk";
-import { localAgentModePolicy } from "@capybara-hq/plugin-sdk";
+import { localAgentModeDigest, localAgentModePolicy } from "@capybara-hq/plugin-sdk";
 import { recordProcess } from "./drivers/process.js";
 import { DeltaCoalescer, type EventEmitter, toExternalEvents } from "./events.js";
 import type {
@@ -27,7 +27,8 @@ import type {
   DriverEvent,
   DriverSessionOptions,
 } from "./protocol.js";
-import { Expiry, ServiceRestarting, sameTree, TreeStore, targetOf } from "./trees.js";
+import { isAgentKind } from "./protocol.js";
+import { ServiceRestarting, sameTree, TreeStore, targetOf } from "./trees.js";
 import { admittedDirectory } from "./workspace.js";
 
 /** The longest conversation id a session is kept for (it names a directory). */
@@ -203,7 +204,6 @@ interface Live {
   /** Driver events and the calls that change a session run one after another. */
   chain: Promise<unknown>;
   binding: ServiceAdmission;
-  expiry: Expiry | undefined;
   requests: Map<string, Extract<DriverEvent, { type: "request" }>>;
   revoked?: boolean;
   stopping?: Promise<void>;
@@ -351,11 +351,31 @@ export class SessionManager {
 
   private readonly calls = new Map<string, Promise<DispatchResult>>();
 
+  // The supervisor publishes this UUID only while dispatch is ready. Keep the
+  // captured value on the request, never on the live tree that can outlast it.
+  dispatchGeneration(): string | undefined {
+    try {
+      const value = readFileSync(
+        join(this.store.stateDir, ".capybara-dispatch-generation"),
+        "utf8",
+      );
+      if (/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value))
+        return value;
+    } catch {
+      // A missing or unreadable marker denies new work during disconnect and recovery.
+    }
+    return undefined;
+  }
+
+  private requireDispatch(generation: string) {
+    if (this.dispatchGeneration() !== generation)
+      throw Error("The device connection changed before dispatch.");
+  }
   /** Serialize calls per conversation. A stop control fences dispatch immediately, even during a launch. */
   handle(
     req: Extract<AgentRequest, { conversationId: string }>,
     a?: ServiceAdmission,
-    receipt = performance.now(),
+    generation?: string,
   ): Promise<DispatchResult> {
     const id = req.conversationId;
     const run = (this.calls.get(id) ?? Promise.resolve())
@@ -369,12 +389,16 @@ export class SessionManager {
           return;
         }
         if (!a || a.conversationId !== id) throw Error("Missing or mismatched admission.");
+        if (!generation) throw Error("The device is not ready for dispatch.");
+        this.requireDispatch(generation);
+        if (localAgentModeDigest(a.agent, a.mode) !== a.modeDigest)
+          throw Error("The agent mode mapping has changed.");
         this.trees.validate(a);
         if (req.op === "answer") {
-          await this.answer(req, a, receipt);
+          await this.answer(req, a, generation);
           return;
         }
-        return this.dispatch(req, a, receipt);
+        return this.dispatch(req, a, generation);
       })
       .finally(() => {
         if (this.calls.get(id) === run) this.calls.delete(id);
@@ -386,7 +410,6 @@ export class SessionManager {
   private assertLive(live: Live) {
     if (this.closed || live.revoked || this.live.get(live.meta.conversationId) !== live)
       throw Error("The tree has stopped.");
-    live.expiry?.check();
   }
 
   private identity(live: Live, a: ServiceAdmission) {
@@ -403,28 +426,23 @@ export class SessionManager {
       original.cwd !== a.cwd ||
       (a.initiator === "agent" &&
         (original.initiator !== "agent" || a.taskId !== original.taskId)) ||
-      live.expiry?.deadline.lineageId !== a.deadline?.lineageId
+      original.modeDigest !== a.modeDigest
     )
       throw Error("Admission does not match this live tree.");
   }
-  private check(live: Live, a: ServiceAdmission, budget: Expiry | undefined, accepted = false) {
+  private check(live: Live, a: ServiceAdmission, generation: string) {
     this.identity(live, a);
     this.assertLive(live);
-    const d = live.expiry?.deadline;
-    const covered = accepted && d && a.deadline && d.revision > a.deadline.revision;
-    if (!covered) {
-      if (d?.revision !== a.deadline?.revision || d?.expiresAt !== a.deadline?.expiresAt)
-        throw Error("Wrong deadline.");
-      budget?.check();
-    }
     admittedDirectory(a, live.meta.cwd, this.home);
+    this.requireDispatch(generation);
   }
 
   private async dispatch(
     req: Extract<AgentRequest, { op: "start" | "send" }>,
     a: ServiceAdmission,
-    receipt: number,
+    generation: string,
   ): Promise<DispatchResult> {
+    if (!isAgentKind(a.agent)) throw Error("Unsupported local agent.");
     const { action } = a;
     if ((action.kind !== "launch" && action.kind !== "turn") || action.messageId !== req.messageId)
       throw Error("Wrong action or message.");
@@ -434,8 +452,6 @@ export class SessionManager {
         localAgentModePolicy(req.kind, a.initiator, req.mode).mode !== a.mode)
     )
       throw Error("Wrong agent or mode.");
-    if (localAgentModePolicy(a.agent, a.initiator, a.mode).requiresGrant && !a.deadline)
-      throw Error("Missing delegation.");
     const id = req.conversationId;
     const current = this.live.get(id);
     const existing = current?.meta ?? (await this.store.read(id));
@@ -466,11 +482,10 @@ export class SessionManager {
       }
       if (previous || current.meta.pendingTurns.some((t) => t.turnId === req.messageId)) return;
       if (req.op !== "send") throw Error("A launch cannot replace a live tree.");
-      const budget = a.deadline ? new Expiry(a.deadline, receipt) : undefined;
-      this.check(current, a, budget);
+      this.check(current, a, generation);
       await this.exclusive(current, async () => {
         if (current.revoked) throw new TreeGone();
-        this.check(current, a, budget, true);
+        this.check(current, a, generation);
         const meta = current.meta;
         meta.handled = [...meta.handled, { messageId: req.messageId, work: targetOf(a) }].slice(
           -HANDLED_MAX,
@@ -481,12 +496,12 @@ export class SessionManager {
         if (req.interrupt) await this.closeRequests(current, "superseded");
         await this.emitState(id, "running");
         try {
-          this.check(current, a, budget, true);
+          this.check(current, a, generation);
           await current.driver.send(req.text, req.interrupt, {
             messageId: req.messageId,
-            checkTurn: this.guard(current, a, budget, req.messageId),
+            checkTurn: this.guard(current, a, generation, req.messageId),
             ...(a.initiator === "person" && {
-              checkSteer: () => this.check(current, a, budget, true),
+              checkSteer: () => this.check(current, a, generation),
             }),
           });
         } catch (e) {
@@ -508,7 +523,6 @@ export class SessionManager {
     if (!existing && req.op !== "start") throw Error(NOT_FOUND_MESSAGE);
     if (existing && existing.mode !== a.mode && a.initiator !== "person")
       throw Error("Only the owner can change modes.");
-    const budget = a.deadline ? new Expiry(a.deadline, receipt) : undefined;
     const meta: SessionMeta = existing ?? {
       conversationId: id,
       kind: a.agent,
@@ -523,7 +537,7 @@ export class SessionManager {
       pendingTurns: [],
       running: false,
     };
-    budget?.check();
+    this.requireDispatch(generation);
     this.trees.claim(a);
     let cwd: string;
     try {
@@ -543,13 +557,11 @@ export class SessionManager {
       meta,
       driver: this.registry.create(meta.kind, (e, turnId) => this.onDriverEvent(live, e, turnId)),
       binding: a,
-      expiry: budget,
       chain: Promise.resolve(),
       requests: new Map(),
     };
     this.live.set(id, live);
-    this.schedule(live);
-    const checkTurn = this.guard(live, a, budget, req.messageId);
+    const checkTurn = this.guard(live, a, generation, req.messageId);
     const opts: DriverSessionOptions = {
       conversationId: id,
       cwd,
@@ -558,10 +570,10 @@ export class SessionManager {
       ...(meta.model !== undefined && { model: meta.model }),
       ...(meta.effort !== undefined && { effort: meta.effort }),
       launch: {
-        claim: () => this.check(live, a, budget),
+        claim: () => this.check(live, a, generation),
         record: (child) => {
-          // The helper handshake yields to stop and expiry before the gate opens.
-          this.check(live, a, budget, true);
+          // The helper waits for durable registration before opening the launch gate.
+          this.check(live, a, generation);
           recordProcess(child, (processes) => {
             if (live.revoked) return;
             try {
@@ -574,6 +586,7 @@ export class SessionManager {
               throw e;
             }
           });
+          this.check(live, a, generation);
         },
         exited: (reason) => this.retire(live, reason),
       },
@@ -582,11 +595,11 @@ export class SessionManager {
       await this.exclusive(live, async () => {
         await this.store.write(meta);
         await this.emitState(id, "running");
-        this.check(live, a, budget);
+        this.check(live, a, generation);
         if (existing) {
           if (!meta.driverSessionId || !(await live.driver.resume(meta.driverSessionId, opts)))
             throw Error(RESUME_FAILED_MESSAGE);
-          this.check(live, a, budget, true);
+          this.check(live, a, generation);
           await live.driver.send(req.text, false, { messageId: req.messageId, checkTurn });
         } else await live.driver.start({ ...opts, text: req.text, messageId: req.messageId });
       });
@@ -604,9 +617,9 @@ export class SessionManager {
     }
   }
 
-  private guard(live: Live, a: ServiceAdmission, budget: Expiry | undefined, id: string) {
+  private guard(live: Live, a: ServiceAdmission, generation: string, id: string) {
     return () => {
-      this.check(live, a, budget, true);
+      this.check(live, a, generation);
       if (a.action.kind === "answer" || a.action.messageId !== id) throw Error("Wrong turn.");
       live.activeTurnId = id;
     };
@@ -615,14 +628,13 @@ export class SessionManager {
   private async answer(
     req: Extract<AgentRequest, { op: "answer" }>,
     a: ServiceAdmission,
-    receipt: number,
+    generation: string,
   ) {
     const live = this.live.get(req.conversationId);
     if (!live || live.revoked || !sameTree(live.binding, a)) throw new TreeGone();
-    const budget = a.deadline ? new Expiry(a.deadline, receipt) : undefined;
     await this.exclusive(live, async () => {
       if (live.revoked) throw new TreeGone();
-      this.check(live, a, budget);
+      this.check(live, a, generation);
       const { action } = a;
       const pending = live.meta.openRequests?.find((r) => r.requestId === req.requestId);
       const original = live.requests.get(req.requestId);
@@ -637,6 +649,7 @@ export class SessionManager {
         !pending.options.some((o) => o.id === req.optionId && o.decision === action.decision)
       )
         throw Error("Answer does not match the pending option.");
+      this.requireDispatch(generation);
       if (!(await live.driver.answer(original.requestId, req.optionId))) throw requestClosed();
       live.requests.delete(req.requestId);
       live.meta.openRequests = (live.meta.openRequests ?? []).filter((r) => r !== pending);
@@ -645,59 +658,24 @@ export class SessionManager {
     });
   }
 
-  async control(c: ServiceControlEnvelope, receipt: number): Promise<TreeStop | RefreshAck> {
-    const work = targetOf(c.kind === "stopTree" ? c : c.work);
+  async control(c: ServiceControlEnvelope): Promise<TreeStop> {
+    const work = targetOf(c);
     const live = [...this.live.values()].find((l) => sameTree(l.binding, work));
-    if (c.kind === "stopTree") {
-      // An incoming placement cannot have accepted a tree before installation.
-      if (!this.trees.awaitingInstallation(work)) {
-        if (live) {
-          live.endReason ??= "interrupted";
-          await this.terminate(live, "expired");
-        } else {
-          this.trees.fence(work);
-          await this.trees.confirm(work);
-          await this.trees.finish(work);
-        }
+    // An incoming placement cannot have accepted a tree before installation.
+    if (!this.trees.awaitingInstallation(work)) {
+      if (live) {
+        live.endReason ??= "interrupted";
+        await this.terminate(live, "expired");
+      } else {
+        this.trees.fence(work);
+        await this.trees.confirm(work);
+        await this.trees.finish(work);
       }
-      return this.trees.acknowledgeStop(work);
     }
-    this.trees.require(work);
-    if (!live?.expiry) throw Error("No matching live grant.");
-    this.assertLive(live);
-    const old = live.expiry.deadline;
-    const { lineageId, revision, expiresAt } = c.deadline;
-    if (
-      old.lineageId !== lineageId ||
-      revision < old.revision ||
-      expiresAt < old.expiresAt ||
-      (revision === old.revision && expiresAt !== old.expiresAt)
-    )
-      throw Error("Wrong deadline successor.");
-    if (revision > old.revision) {
-      const next = new Expiry(c.deadline, receipt);
-      this.trees.update(work, { deadline: c.deadline });
-      this.assertLive(live);
-      live.expiry = next;
-      this.schedule(live);
-    }
-    this.assertLive(live);
-    return { work, lineageId, revision };
+    return this.trees.acknowledgeStop(work);
   }
 
-  private schedule(live: Live) {
-    clearTimeout(live.timer);
-    if (!live.expiry || live.revoked || this.closed) return;
-    const left = live.expiry.left();
-    if (left <= 0) {
-      this.retire(live);
-      return;
-    }
-    live.timer = setTimeout(() => this.schedule(live), Math.min(1000, Math.ceil(left)));
-    live.timer.unref();
-  }
-
-  private retire(live: Live, reason: EndReason = "expired") {
+  private retire(live: Live, reason: EndReason = "interrupted") {
     live.endReason ??= reason;
     void this.terminate(live, "expired").catch(() =>
       this.log("Could not confirm agent tree exit."),

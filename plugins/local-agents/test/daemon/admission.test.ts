@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { statSync, symlinkSync } from "node:fs";
+import { statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  localAgentModeDigest,
   localAgentModePolicy,
   parseExternalEvents,
   parseServiceRequestEnvelope,
@@ -14,8 +15,15 @@ import { CODEX_MODES } from "../../daemon/drivers/codex.js";
 import { uniqueOptions } from "../../daemon/events.js";
 import { FakeRegistry } from "../../daemon/fake-driver.js";
 import { parseRequest } from "../../daemon/main.js";
-import { Expiry, TreeStore } from "../../daemon/trees.js";
-import { rawRequest, removeDir, startTestDaemon, type TestDaemon, turnEnded } from "./helpers.js";
+import { TreeStore } from "../../daemon/trees.js";
+import {
+  rawRequest,
+  reconnect,
+  removeDir,
+  startTestDaemon,
+  type TestDaemon,
+  turnEnded,
+} from "./helpers.js";
 
 let d: TestDaemon;
 let registry: FakeRegistry;
@@ -40,6 +48,7 @@ const frame = (over: Partial<ServiceAdmission> = {}): ServiceAdmission => ({
   root: process.cwd(),
   cwd: process.cwd(),
   mode: "manual",
+  modeDigest: localAgentModeDigest(over.agent ?? "claude", over.mode ?? "manual"),
   action: { kind: "launch", messageId: "m" },
   ...over,
 });
@@ -60,12 +69,7 @@ const work = (a: ServiceAdmission) => ({
   placementId: a.placementId,
   treeId: a.treeId,
 });
-const deadline = (ms = 60000, revision = 1) => ({
-  revision,
-  lineageId: "grant",
-  expiresAt: Date.now() + ms,
-  remainingMs: ms,
-});
+const marker = () => join(d.stateDir, ".capybara-dispatch-generation");
 
 it.each([
   ["claude", ["manual", "acceptEdits", "auto", "plan"], "bypassPermissions"],
@@ -89,7 +93,6 @@ it.each([
           mode,
           initiator,
           conversationId: randomUUID(),
-          ...(initiator === "agent" && { deadline: deadline() }),
         });
         expect(
           await call({ ...start, kind: agent, mode, conversationId: a.conversationId }, a),
@@ -115,15 +118,15 @@ it("rejects unadmitted, stale and mismatched calls before creating a driver", as
     frame({ agent: "agy", mode: "default" }),
     frame({ action: turn }),
     frame({ conversationId: "other" }),
+    frame({ modeDigest: "0".repeat(64) }),
     frame({ mode: "plan" }),
   ])
     expect(await call(start, a)).toMatchObject({ ok: false });
   for (const a of [
-    frame({ initiator: "agent" }),
+    { ...frame({ initiator: "agent" }), deadline: {} },
     frame({ action: { kind: "set-mode", messageId: "m" } }),
     frame({
       initiator: "agent",
-      deadline: deadline(),
       action: { kind: "set-mode", messageId: "m" },
     }),
   ])
@@ -135,7 +138,7 @@ it("never lends a person yolo tree to an agent even with a different live grant"
   const a = frame({ mode: "bypassPermissions" });
   expect(await call({ ...start, mode: a.mode }, a)).toEqual({ ok: true });
   for (const extra of [
-    { initiator: "agent", deadline: deadline() },
+    { initiator: "agent" },
     { accountId: "other" },
     { placementId: "other" },
     { deviceId: "other" },
@@ -157,59 +160,51 @@ it("fences even an unseen tree across restarts and echoes repeated stops", async
   d = await startTestDaemon({ stateDir, registry });
   expect(await control(stop)).toEqual(work(a));
   expect(await call(start, a)).toMatchObject({ ok: false });
+  expect(await call(start, a)).toMatchObject({ ok: false });
+  const startsAfterStop = registry.drivers.length;
+  expect(startsAfterStop).toBe(0);
   expect(await call(start, frame())).toEqual({ ok: true });
 });
 
-it("refreshes only a live matching lineage and checks delegated turns against the installed revision", async () => {
-  const a = frame({ initiator: "agent", deadline: deadline(), mode: "auto" });
-  expect(await call({ ...start, mode: a.mode }, a)).toEqual({ ok: true });
-  const next = deadline(90000, 2);
-  const refresh = { kind: "refreshDeadline", work: work(a), deadline: next };
-  expect(await call(send, { ...a, action: turn, deadline: next })).toMatchObject({ ok: false });
-  expect(await control({ ...refresh, deadline: { ...next, lineageId: "other" } })).toMatchObject({
-    ok: false,
-  });
-  for (let i = 0; i < 2; i++)
-    expect(await control(refresh)).toEqual({ work: work(a), lineageId: "grant", revision: 2 });
-  expect(await call(send, { ...a, action: turn })).toMatchObject({ ok: false });
-  expect(await call(send, { ...a, action: turn, deadline: next })).toEqual({ ok: true });
-  expect(
-    await call(
-      { ...send, messageId: "p" },
-      { ...a, initiator: "person", action: { ...turn, messageId: "p" }, deadline: next },
-    ),
-  ).toEqual({ ok: true });
-  expect(registry.drivers).toHaveLength(1);
-  expect(await control({ kind: "stopTree", ...work(a) })).toEqual(work(a));
-  expect(await control(refresh)).toMatchObject({ ok: false });
-});
-
-it("expires offline and only resumes under a new explicit launch", async () => {
-  const grant = deadline();
-  const a = frame({ initiator: "agent", mode: "auto", deadline: grant });
-  expect(await call({ ...start, mode: a.mode }, a)).toEqual({ ok: true });
-  await d.events.next(turnEnded("c"));
+it("keeps running work while offline and accepts a fresh admission after reconnect", async () => {
+  const a = frame({ initiator: "agent", mode: "auto" });
+  expect(await call({ ...start, mode: a.mode, text: "hold" }, a)).toEqual({ ok: true });
   const driver = registry.drivers[0];
   if (!driver) throw Error("missing driver");
   const stop = vi.spyOn(driver, "stop");
-  // Advance only after the turn and spy are ready. A busy worker can otherwise
-  // miss the stop while the initial idle event is still crossing the socket.
-  const wall = vi.spyOn(Date, "now").mockReturnValue(grant.expiresAt);
-  try {
-    const terminal = await d.events.next((b) => !!b.events?.some((e) => e.type === "tree_ended"));
-    expect(stop).toHaveBeenCalledOnce();
-    expect(terminal.events).toEqual([
-      { type: "tree_ended", payload: { ...work(a), reason: "expired" } },
-    ]);
-  } finally {
-    wall.mockRestore();
-  }
+  unlinkSync(marker());
   expect(await call(send, { ...a, action: turn })).toMatchObject({ ok: false });
-  expect(await call(send, frame({ action: { kind: "launch", messageId: "n" } }))).toEqual({
-    ok: true,
-  });
-  expect(registry.drivers).toHaveLength(2);
+  expect(stop).not.toHaveBeenCalled();
+  registry.release();
+  await d.events.next(turnEnded("c"));
+  reconnect(d);
+  expect(await call(send, { ...a, action: turn })).toEqual({ ok: true });
+  expect(driver.sent).toEqual(["hold", "next"]);
+  unlinkSync(marker());
+  expect(await control({ kind: "stopTree", ...work(a) })).toEqual(work(a));
+  expect(stop).toHaveBeenCalledOnce();
 });
+
+it.each(["missing", "rotated", "malformed"])(
+  "refuses a gated launch with a %s dispatch generation",
+  async (change) => {
+    const a = frame();
+    let release!: () => void;
+    registry.startGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const pending = call(start, a);
+    try {
+      await vi.waitFor(() => expect(registry.drivers).toHaveLength(1));
+      if (change === "missing") unlinkSync(marker());
+      else writeFileSync(marker(), change === "rotated" ? randomUUID() : "malformed");
+    } finally {
+      release();
+    }
+    expect(await pending).toMatchObject({ ok: false });
+    expect(registry.drivers[0]?.sent).toEqual([]);
+  },
+);
 
 it("binds answers to the exact option, decision, live tree and current turn", async () => {
   const a = frame();
@@ -242,46 +237,28 @@ it("binds answers to the exact option, decision, live tree and current turn", as
   expect(await call(req, { ...a, action })).toMatchObject({ ok: false, code: "request_closed" });
 });
 
-it("uses the earlier clock even after wall clock rollback and delayed dispatch", () => {
-  const wall = vi.spyOn(Date, "now").mockReturnValue(10000);
-  const mono = vi.spyOn(performance, "now").mockReturnValue(250);
-  try {
-    const budget = new Expiry(deadline(1000), 100);
-    expect(budget.left()).toBe(850);
-    wall.mockReturnValue(10999);
-    expect(budget.left()).toBe(1);
-    wall.mockReturnValue(9000);
-    mono.mockReturnValue(1100);
-    expect(() => budget.check()).toThrow(/expired/);
-    expect(() => new Expiry(deadline(1000), 100)).toThrow(/expired/);
-  } finally {
-    wall.mockRestore();
-    mono.mockRestore();
-  }
+it("rejects a buffered launch after reconnect", async () => {
+  const a = frame();
+  const stale = reconnect(d);
+  reconnect(d);
+  expect(await rawRequest(d.socketPath, start, a, undefined, stale)).toMatchObject({ ok: false });
+  expect(registry.drivers).toHaveLength(0);
+  expect(await call(start, a)).toEqual({ ok: true });
 });
 
-it("does not extend a delegated tree on replay or a person turn", async () => {
-  const a = frame({ initiator: "agent", deadline: deadline() });
-  expect(await call({ ...start, mode: a.mode }, a)).toEqual({ ok: true });
-  const refresh = { kind: "refreshDeadline", work: work(a), deadline: deadline(90000, 2) };
-  expect(await control(refresh)).toMatchObject({ revision: 2 });
-  expect(await control({ ...refresh, deadline: a.deadline })).toMatchObject({ ok: false });
-  expect(
-    await control({
-      ...refresh,
-      deadline: { ...refresh.deadline, expiresAt: refresh.deadline.expiresAt + 1 },
-    }),
-  ).toMatchObject({ ok: false });
-  expect(await call(send)).toMatchObject({ ok: false });
-  expect(
-    await call(send, { ...a, initiator: "person", deadline: undefined, action: turn }),
-  ).toMatchObject({ ok: false });
-  expect(await control({ kind: "stopTree", ...work(a) })).toEqual(work(a));
-  expect(await call({ ...start, mode: a.mode }, a)).toEqual({ ok: true });
+it("requires a valid generation before claiming a launch", async () => {
+  const a = frame();
+  for (const value of ["", "invalid", `${randomUUID()}\n`]) {
+    writeFileSync(marker(), value);
+    expect(await call(start, a)).toMatchObject({ ok: false });
+  }
+  expect(registry.drivers).toHaveLength(0);
+  reconnect(d);
+  expect(await call(start, a)).toEqual({ ok: true });
 });
 
 it("accepts only an exact owner denial over IM on a live delegated tree", async () => {
-  const a = frame({ initiator: "agent", deadline: deadline() });
+  const a = frame({ initiator: "agent" });
   expect(await call({ ...start, mode: a.mode, text: "ask" }, a)).toEqual({ ok: true });
   const b = await d.events.next((b) => !!b.events?.some((e) => e.type === "external_request"));
   const requestId = String(b.events?.find((e) => e.type === "external_request")?.payload.requestId);
@@ -298,7 +275,11 @@ it("accepts only an exact owner denial over IM on a live delegated tree", async 
   expect(await call(req)).toMatchObject({ ok: false });
   expect(await call(req, { ...a, action })).toMatchObject({ ok: false });
   expect(await call(req, { ...owner, treeId: "different" })).toMatchObject({ ok: false });
-  expect(await call(req, { ...owner, deadline: undefined })).toMatchObject({ ok: false });
+  const stale = reconnect(d);
+  unlinkSync(marker());
+  expect(await call(req, owner)).toMatchObject({ ok: false });
+  reconnect(d);
+  expect(await rawRequest(d.socketPath, req, owner, undefined, stale)).toMatchObject({ ok: false });
   expect(await call(req, owner)).toEqual({ ok: true });
   await d.events.next(turnEnded("c"));
 });
@@ -366,12 +347,12 @@ it("fences a free workspace launch rejected at a symlink and protects the socket
   expect(registry.drivers).toHaveLength(0);
 });
 
-it("deduplicates a handled turn after renewal, and a handled launch after stop", async () => {
-  const a = frame({ initiator: "agent", deadline: deadline() });
+it("deduplicates a handled turn after reconnect, and a handled launch after stop", async () => {
+  const a = frame({ initiator: "agent" });
   const launch = { ...start, mode: a.mode };
   expect(await call(launch, a)).toEqual({ ok: true });
   expect(await call(send, { ...a, action: turn })).toEqual({ ok: true });
-  await control({ kind: "refreshDeadline", work: work(a), deadline: deadline(90000, 2) });
+  reconnect(d);
   expect(await call(send, { ...a, action: turn })).toEqual({ ok: true });
   await control({ kind: "stopTree", ...work(a) });
   expect(await call(launch, a)).toEqual({ ok: true });

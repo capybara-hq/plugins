@@ -2,14 +2,18 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { parseExternalEvents, type ServiceAdmission } from "@capybara-hq/plugin-sdk";
+import {
+  localAgentModeDigest,
+  parseExternalEvents,
+  type ServiceAdmission,
+} from "@capybara-hq/plugin-sdk";
 import { afterEach, expect, it } from "vitest";
 import { processRecordForTests, reapRecorded } from "../../daemon/drivers/process.js";
 import { RealRegistry } from "../../daemon/drivers/registry.js";
 import { SessionStore } from "../../daemon/sessions.js";
 import { TreeStore } from "../../daemon/trees.js";
 import { alive, type FakeMachine, fakeMachine, until } from "./drivers/helpers.js";
-import { rawRequest, removeDir, startTestDaemon, type TestDaemon } from "./helpers.js";
+import { rawRequest, reconnect, removeDir, startTestDaemon, type TestDaemon } from "./helpers.js";
 
 const work = { service: "local-agents.agents", placementId: "placement", treeId: "t" } as const;
 const stop = { kind: "stopTree", ...work };
@@ -22,12 +26,6 @@ function expectTurns(d: TestDaemon, expected: [string, "failed" | "ended", strin
   ).toEqual(expected.map(([turnId, state, treeId = work.treeId]) => ({ treeId, turnId, state })));
   expect(parseExternalEvents(turns)).toEqual(turns);
 }
-const deadline = (revision: number) => ({
-  revision,
-  lineageId: "l",
-  expiresAt: Date.now() + revision * 60000,
-  remainingMs: revision * 60000,
-});
 const admission = (cwd: string): ServiceAdmission => ({
   ...work,
   orgId: "org",
@@ -40,7 +38,7 @@ const admission = (cwd: string): ServiceAdmission => ({
   cwd,
   mode: "manual",
   action: { kind: "launch", messageId: "first" },
-  deadline: deadline(1),
+  modeDigest: localAgentModeDigest("claude", "manual"),
 });
 let daemon: TestDaemon | undefined;
 let fixture: FakeMachine | undefined;
@@ -99,19 +97,13 @@ async function launch(ignoreInterrupt = false) {
   return { d, m, child, leader, record, queue, turn };
 }
 
-it("renews the same PID, drops queued work on revoke and echoes only after descendants exit", async () => {
+it("keeps the same PID, drops queued work on revoke and echoes only after descendants exit", async () => {
   const { d, m, child, leader, record, queue, turn } = await launch();
-  const refresh = { kind: "refreshDeadline", work, deadline: deadline(2) };
-  expect(await rawRequest(d.socketPath, undefined, refresh)).toEqual({
-    work,
-    lineageId: "l",
-    revision: 2,
-  });
+  expect(record()).not.toHaveProperty("deadline");
   expect(record().processes[0]?.[0]).toBe(leader);
   expect(alive(leader)).toBe(true);
   const third = {
     ...turn,
-    deadline: refresh.deadline,
     action: { kind: "turn", messageId: "third" },
   };
   expect(await rawRequest(d.socketPath, { ...queue, messageId: "third" }, third)).toEqual({
@@ -214,11 +206,9 @@ it("rejects the interrupt on timeout and fails every outstanding turn once", asy
   ]);
 });
 
-it("delivers an admitted queued turn across a covering refresh and emits no terminal event on idle", async () => {
+it("delivers an admitted queued turn on the same connection and emits no terminal event on idle", async () => {
   const { d, leader, turn, queue } = await launch();
-  const renewed = deadline(2);
-  await rawRequest(d.socketPath, undefined, { kind: "refreshDeadline", work, deadline: renewed });
-  const a = { ...turn, deadline: renewed, action: { kind: "turn", messageId: "interrupt" } };
+  const a = { ...turn, action: { kind: "turn", messageId: "interrupt" } };
   expect(
     await rawRequest(
       d.socketPath,
@@ -255,7 +245,7 @@ it.each([
     fixture = m;
     const d = await startTestDaemon({ registry: new RealRegistry({ env: m.env, home: m.dir }) });
     daemon = d;
-    const a = { ...admission(m.dir), agent, mode };
+    const a = { ...admission(m.dir), agent, mode, modeDigest: localAgentModeDigest(agent, mode) };
     const start = {
       op: "start",
       kind: agent,
@@ -307,10 +297,10 @@ async function waitingCodex(delegated = false) {
   const a: ServiceAdmission = {
     ...admission(m.dir),
     agent: "codex",
+    modeDigest: localAgentModeDigest("codex", delegated ? "read-only" : "full-access"),
     mode: delegated ? "read-only" : "full-access",
     initiator: delegated ? "agent" : "person",
   };
-  if (!delegated) delete a.deadline;
   const start = {
     op: "start",
     kind: a.agent,
@@ -410,6 +400,20 @@ it("keeps refused input queued and ends accepted steers with the interrupted Cod
     ["b", "ended"],
     ["next", "ended"],
     ["queued", "ended"],
+  ]);
+});
+
+it("drops a queued turn from the previous connection and accepts a new steer", async () => {
+  const { d, send, calls, idle } = await waitingCodex(true);
+  expect(await send("queued", "agent", false, "agent")).toEqual({ ok: true });
+  reconnect(d);
+  expect(await send("owner", "English")).toEqual({ ok: true });
+  await idle();
+  expect(calls().map((c) => c.method)).toEqual(["turn/start", "turn/steer"]);
+  expectTurns(d, [
+    ["first", "ended"],
+    ["owner", "ended"],
+    ["queued", "failed"],
   ]);
 });
 

@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { fakeDeviceHello } from "./fixtures/fake-dial-in/hello.js";
 
 describe("the fake machine's hello", () => {
-  it("is a valid protocol 9 hello body", () => {
+  it("is a valid protocol 10 hello body", () => {
     for (const outside of [true, false]) {
       const parsed = parseDeviceFrame(fakeDeviceHello(outside), "hello");
       expect(parsed.consent.hostServices).toBe(true);

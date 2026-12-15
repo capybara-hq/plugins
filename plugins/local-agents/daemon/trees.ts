@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import type { Deadline, ServiceAdmission, TreeStop } from "@capybara-hq/plugin-sdk";
+import type { ServiceAdmission, TreeStop } from "@capybara-hq/plugin-sdk";
 import { LOCAL_AGENT_PLACEMENT_TREE_LIMIT, parseTreeStop } from "@capybara-hq/plugin-sdk";
 import { type AgentGroup, reapRecorded } from "./drivers/process.js";
 import type { TreeEnded } from "./events.js";
@@ -31,7 +31,6 @@ interface TreeRecord {
   conversationId?: string;
   group?: AgentGroup;
   reason?: TreeEnded["payload"]["reason"];
-  deadline?: Deadline;
   processes: [number, string][];
 }
 
@@ -270,17 +269,13 @@ export class TreeStore {
       stopped: false,
       launching: true,
       processes: [],
-      ...(a.deadline && { deadline: a.deadline }),
     });
   }
-  update(
-    work: TreeStop,
-    change: { deadline: Deadline } | { processes: [number, string][]; group?: AgentGroup },
-  ) {
+  update(work: TreeStop, change: { processes: [number, string][]; group?: AgentGroup }) {
     this.require(work);
     const r = this.read(work);
     if (!r || r.stopped) throw Error("Tree is not live.");
-    this.save({ ...r, ...change, ...("processes" in change && { launching: false }) });
+    this.save({ ...r, ...change, launching: false });
   }
   fence(work: TreeStop, reason: TreeEnded["payload"]["reason"] = "interrupted") {
     this.require(work);
@@ -450,23 +445,5 @@ export class TreeStore {
     this.count = 0;
     this.paused = false;
     rmSync(retired, { recursive: true, force: true });
-  }
-}
-
-/** A duration starts when the envelope arrives, even if its body or dispatch is delayed. */
-export class Expiry {
-  private readonly until: number;
-  constructor(
-    readonly deadline: Deadline,
-    receipt: number,
-  ) {
-    this.until = receipt + deadline.remainingMs;
-    this.check();
-  }
-  left() {
-    return Math.min(this.deadline.expiresAt - Date.now(), this.until - performance.now());
-  }
-  check() {
-    if (!(this.left() > 0)) throw Error("Tree deadline expired.");
   }
 }

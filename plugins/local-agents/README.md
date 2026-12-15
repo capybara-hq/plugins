@@ -37,7 +37,7 @@ the web or the mobile app, while it runs on their computer with their own login 
 
 ## Requirements
 
-- **A protocol 9 capybara-device on macOS or Linux** connected through `device-local`, with host
+- **A protocol 10 capybara-device on macOS or Linux** connected through `device-local`, with host
   services enabled by the owner in device settings.
 - **A system launch helper.** The daemon uses `/usr/bin/perl` with its POSIX module.
   On Linux only, if Perl is absent, it can use `/usr/bin/python3` in isolated mode.
@@ -69,9 +69,10 @@ the web or the mobile app, while it runs on their computer with their own login 
   checks the kernel admission at arrival and again at dispatch. An agent cannot use a tree
   launched by a person. Only the owner can answer a pending request for the exact tree,
   turn, request and option. An instant messaging card can only deny.
-- **Every launch** needs a fresh tree ID, including after restart. A matching renewal keeps
-  the process running. The earlier of wall expiry and the remaining monotonic budget stops
-  the tree offline. A stop cancels queued work and leaves a durable terminal record.
+- **Every launch** needs a fresh tree ID, including after restart. The daemon checks
+  each admitted launch, turn and answer against the active device connection before dispatch.
+  A disconnect leaves running work intact and invalidates queued requests from that connection.
+  A stop cancels queued work and leaves a durable terminal record.
 - **Free mode** starts in `~/.capybara/workspace/<deviceId>`. Project directories must
   be canonical and within the selected root. The root chooses the starting directory and
   provides no sandbox.
@@ -79,7 +80,7 @@ the web or the mobile app, while it runs on their computer with their own login 
   user may still be able to connect. Whether Codex or Antigravity can connect from safe modes
   depends on the CLI's operating system sandbox policy. File permissions alone cannot isolate
   processes running as the same user. Even in a safe mode, an approved command with socket
-  access could forge an admission or refresh its own deadline. The design treats code running
+  access could forge an admission. The design treats code running
   as the machine user as trusted within that boundary.
 - **Service containment.** The reviewed host service must keep its entire process tree
   within the supervisor's isolation boundary. It must never reparent work or create a
@@ -123,7 +124,8 @@ The service's state directory (under the device's directory, named by capybara-d
 
 - `sessions/<conversation>/meta.json`: the agent kind, working directory, options and the agent's
   own session id. A later message resumes the session after a restart.
-- `trees/<hash>.json`: each tree's placement, deadline and recorded process IDs with start times.
+- `.capybara-dispatch-generation`: the device's connection marker, removed on disconnect.
+- `trees/<hash>.json`: each tree's placement and recorded process IDs with start times.
   Terminal records survive conversation deletion to reject delayed launches. Startup reconciles
   recorded processes before serving requests.
 - `sessions/<conversation>/events.jsonl`: the conversation's events as mirrored (the transcript).

@@ -227,7 +227,7 @@ describe("devices", () => {
       "enable host services",
     );
     const old = await stepFor("capability_missing", "update capybara-device");
-    expect(old?.text.en).toContain("capybara-device with protocol 9 support on macOS");
+    expect(old?.text.en).toContain("capybara-device with protocol 10 support on macOS");
     expect(old?.text.en).not.toContain("prompts list");
     expect((await stepFor("no_device", "The device is gone."))?.text.en).toBe(
       "The device is gone.",

@@ -3,7 +3,6 @@ import { fileURLToPath } from "node:url";
 import {
   deviceServiceFilesDigest,
   parseMachineConsent,
-  parseRefresh,
   parseServiceAdmission,
   parseServicePlacement,
   parseTreeStop,
@@ -173,11 +172,8 @@ async function connectMachine(credential: string, deviceId: string) {
       return response;
     }
     if (!service) return host(body);
-    if (b.op === "stopTree" || b.op === "refreshDeadline") {
-      const control =
-        b.op === "stopTree"
-          ? { kind: b.op, ...parseTreeStop(b.args) }
-          : { kind: b.op, ...parseRefresh(b.args) };
+    if (b.op === "stopTree") {
+      const control = { kind: b.op, ...parseTreeStop(b.args) };
       return rawRequest(service.socketPath, undefined, control);
     }
     if (b.op !== "service.request" || b.name !== SERVICE_ID) return host(body);
