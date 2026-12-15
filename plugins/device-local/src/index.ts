@@ -105,8 +105,6 @@ const plugin = defineExtension({
     ],
   },
   setup(ctx) {
-    if (DEVICE_DIAL_IN_PROTOCOL !== "capybara-device/10")
-      throw new Error("Device Local requires an SDK supporting capybara-device/10.");
     const store = storeOver(pgRows(() => ctx.db));
     const provider: DeviceProvider = {
       ...createDeviceLocalProvider(ctx, store),
