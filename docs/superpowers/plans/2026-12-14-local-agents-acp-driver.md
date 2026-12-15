@@ -60,6 +60,7 @@ table (T1).
 | 3 | P5 Qwen descriptor | no | P3 |
 | 3 | P6 Kimi descriptor and legacy guard | **yes**: review alone | P3 |
 | 4 | P7 Target, page and copy | no | P4–P6 |
+| 4 | P9 Login evidence for Claude Code and Codex | no | P1 |
 | 5 | P8 Real-machine checklist, versions, README | maintainer machine | P7 |
 
 P4–P6 touch disjoint files (`daemon/agents/<kind>.ts`, their fixtures and tests) and run in
@@ -82,8 +83,11 @@ tests `test/daemon/drivers/detect.test.ts`.
     marker file when run; assert it is absent);
   - ACP probe: spawns in an empty daemon-owned directory, sends only `initialize`, records
     protocol version, `agentInfo.name` and capabilities; protocol ≠ 1 or name mismatch → not
-    offered; never sends `session/new`; result cached by realpath, size, mtime and version;
-    killed after its time limit.
+    offered; never sends `session/new`; killed after its time limit;
+  - probe cache: keyed by realpath, size, mtime, arguments, host and account configuration (HOME,
+    OS user, in-memory hash of the descriptor's account variables; a test asserts no variable
+    value is stored); a change in any part misses; a failed or timed-out probe is retried after
+    at most 60 s; a cached success is never used in place of the launch's own `initialize`.
 - [ ] Implement `AcpDescriptor` exactly as the spec's Descriptor section, plus `LoginProbe`
   (`{ args, exit: Record<number, boolean> }`), `ModelSource`, `UsageSource`, `OptionRules`,
   `ErrorRules`. Generic `detectAcpAgent(descriptor, env)` following the spec's Detection steps 1–7.
@@ -113,7 +117,9 @@ given options, load replay, resume, errors, delayed cancel, self mode changes).
   - full-tier tree receiving a tool permission request → mirrored as a request plus the activity
     note; nothing answered;
   - options: ids `o1…oN` map back to the exact `optionId`; `allow_always` kept as
-    `allow-session` only when the descriptor marks it session-scoped, else dropped; mode-changing
+    `allow-session` only when the descriptor lists that raw `optionId` as session-scoped for a
+    version range containing the running version; the same option with another id, another
+    version, or only a matching `kind` is dropped; mode-changing
     and unknown options dropped; question options → `choice`; nothing allow or deny left →
     `cancelled` plus activity;
   - cancel: `session/cancel` sent, open requests answered `cancelled` and closed; no turn end
@@ -130,6 +136,14 @@ given options, load replay, resume, errors, delayed cancel, self mode changes).
   - unknown version (R2): `--version` failing, timing out, or printing nothing parseable, and a
     replaced binary whose re-read fails, each refuse an agent-role launch with "version could not
     be checked"; a person launch proceeds with the warning;
+  - mode resolution only goes down: an explicitly requested mode missing from the session's
+    `availableModes` fails the launch (no substitute); an implicit default never picks a mode
+    of a higher tier than the one requested or granted;
+  - explicit no-login evidence: `-32000` / `auth_required` during `initialize`, `session/new`,
+    `resume` or `load`, a descriptor "not logged in" pattern, or a reliable probe that reported
+    logged out each fail the launch before any prompt with the login steps; unknown login starts;
+  - error classes: not logged in, gateway or network, and quota exhausted produce distinct
+    messages; only the first changes `loggedIn`;
   - deadline with a pending request (R4): a turn waiting on a permission request when the
     admitted deadline passes ends with the tree stopped, the request answered `cancelled` to the
     tool and closed as `expired`, no allow sent, and the deadline not extended by the wait
@@ -191,7 +205,8 @@ Node fake for the new implementation.
   - `preExecIdentity` reads at most 256 bytes and returns `legacy` for a Python shebang and for
     paths inside `uv`/`pipx` tool directories; the legacy fixture's marker never appears after
     detection, after a target refresh and after an attempted launch;
-  - `kimi, version 1.52.0` → `legacy`; bare semver ≥ 0.9.0 accepted;
+  - `kimi, version 1.52.0` → `legacy`; bare semver below 2.9.0 → outdated; ≥ 2.9.0 accepted;
+  - `KIMI_CODE_NO_AUTO_UPDATE=1` is in the environment of every Kimi launch and probe;
   - `agentInfo.name` other than `Kimi Code CLI` → not offered and launch refused;
   - modes: `yolo` maps to SDK tier `auto`, `auto` to `full` (via `localAgentModePolicy`);
   - options: `approve_once` → allow; `approve_always` dropped until P8 verifies it is session-scoped, then `allow-session` (Q2);
@@ -217,11 +232,23 @@ Files: `src/target.ts`, `src/page.ts`, `src/client/copy.ts`, `src/client/page.ts
 - [ ] Implement. zh and en copy for every new string (zh uses 智能体, never the Latin word agent).
   Layout stays as is; the interaction design pass may move things later.
 
+### P9. Login evidence for Claude Code and Codex
+
+Files: `daemon/drivers/{claude,codex,detect}.ts`, `test/daemon/drivers/{claude,codex,detect}.test.ts`.
+
+- [ ] Tests first: Claude Code reporting `tokenSource: "none"` with no API key source in the login
+  environment (`ANTHROPIC_API_KEY`, configured key helper) → `loggedIn: false` and a launch fails
+  before the first prompt with the login steps; Codex `account/read` reporting no account → the
+  same; any other or missing answer → `null` and the launch proceeds. No credential file is read.
+- [ ] Implement from the tools' own answers (`initialize` of Claude's control channel, Codex
+  app-server `account/read`), as the spec's "explicit evidence of no login" rule says.
+
 ### P8. Real-machine checklist, versions and README (maintainer machine)
 
 - [ ] On the maintainer's Mac (setup steps in the spec), run the spec's Real-machine checklist for
   agy, Copilot, Qwen and Kimi with a dev daemon in a scratch directory and a separate HOME where
-  the tool allows it. Record versions, option ids, kinds, names, mode prompts and error texts.
+  the tool allows it. Record versions, option ids, kinds, names, mode prompts and error texts,
+  including signed-out evidence, gateway and quota errors.
 - [ ] Verify the tier of every non-`full` mode one by one, Claude Code and Codex included (Codex
   `default` = workspace-write with on-request approvals may be `auto`, not `edits`). This evidence
   gates core T1; a different tier goes back to T1 as a table edit. This step needs only the
