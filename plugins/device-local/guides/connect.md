@@ -2,7 +2,7 @@
 
 Only connect to a platform you trust. Its server can control this computer within the limits
 you allow. Open a terminal on the computer you want to connect. Use macOS or Linux with Node
-22.12 or newer, or WSL on Windows. Upgrade older clients to a version that supports protocol 9
+22.12 or newer, or WSL on Windows. Upgrade older clients to a version that supports protocol 10
 and reconfirm access.
 
 ## 1. Install the program

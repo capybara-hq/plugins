@@ -187,11 +187,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     probes.set(key, p);
   };
 
-  async function handle(
-    req: AgentRequest,
-    envelope: ServiceRequestEnvelope,
-    receipt: number,
-  ): Promise<AgentReply> {
+  async function handle(req: AgentRequest, envelope: ServiceRequestEnvelope): Promise<AgentReply> {
     if (envelope.admission && !["start", "send", "answer"].includes(req.op))
       throw Error("Unexpected admission.");
     switch (req.op) {
@@ -211,7 +207,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
         }
         return { ok: true, usage: await registry.usage(req.kind) };
       default: {
-        const code = await sessions.handle(req, envelope.admission, receipt);
+        const code = await sessions.handle(req, envelope.admission, envelope.dispatchGeneration);
         return code ? { ok: true, code } : { ok: true };
       }
     }
@@ -229,7 +225,6 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     const decoder = new ServiceMessageDecoder();
     let envelope: ServiceRequestEnvelope | undefined;
     let handled = false;
-    let receipt = 0;
     sock.on("data", (chunk: Buffer) => {
       let messages: Uint8Array[];
       try {
@@ -241,12 +236,11 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       for (const raw of messages) {
         if (handled) return;
         if (!envelope) {
-          receipt = performance.now();
           const control = parseServiceControlEnvelope(raw);
           if (control) {
             handled = true;
             void sessions
-              .control(control, receipt)
+              .control(control)
               .then(
                 (r) => write(sock, r),
                 (e) => write(sock, fail(e)),
@@ -256,7 +250,13 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
           }
           const first = parseServiceRequestEnvelope(raw);
           // Network routes are for sandbox services. Never route a host operation.
-          if (!first || first.route !== undefined) {
+          if (
+            !first ||
+            first.route !== undefined ||
+            (first.admission &&
+              (!first.dispatchGeneration ||
+                first.dispatchGeneration !== sessions.dispatchGeneration()))
+          ) {
             handled = true;
             write(sock, fail("Invalid service envelope."));
             sock.end();
@@ -287,9 +287,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
         }
         const req = parseRequest(raw);
         const reply =
-          typeof req === "string"
-            ? Promise.resolve(fail(req))
-            : handle(req, envelope, receipt).catch(fail);
+          typeof req === "string" ? Promise.resolve(fail(req)) : handle(req, envelope).catch(fail);
         void reply.then((r) => {
           write(sock, r);
           sock.end();
@@ -320,6 +318,9 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     async close() {
       if (closing) return;
       closing = true;
+      // The device lifeline guard signals SIGTERM on EOF. Fence buffered calls
+      // synchronously, even if the crashed device left its marker behind.
+      sessions.invalidateDispatch();
       await new Promise<void>((r) => {
         server.close(() => r());
         for (const s of sockets) s.destroy();

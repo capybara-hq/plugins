@@ -50,7 +50,7 @@ function bindingOf(r: Row | undefined): Binding | null {
     deviceId: String(r.device_id),
     generation: String(r.generation),
     status:
-      r.binding_id !== "protocol-9" || r.unattested === true
+      r.binding_id !== "protocol-10" || r.unattested === true
         ? "retired"
         : r.destroying === true
           ? "destroying"
@@ -173,7 +173,7 @@ async function writeBinding(db: Db, b: Binding): Promise<void> {
     // Keep the existing non-null columns during rollout. Earlier bindings cannot resume.
     instance_id: b.deviceId,
     generation: b.generation,
-    binding_id: "protocol-9",
+    binding_id: "protocol-10",
     previous_generation: null,
     status: b.status === "pending" ? "awaiting-device" : "installed",
     runtime_identity: null,

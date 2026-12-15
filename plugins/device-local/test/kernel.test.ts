@@ -32,7 +32,7 @@ import { consentOf, ROOTS } from "./fakes.js";
 
 /**
  * device-local in one in-process kernel (api, worker and gateway roles): a fake machine speaking
- * `capybara-device/9` signs in to a device of this provider, says hello and changes its owner's
+ * `capybara-device/10` signs in to a device of this provider, says hello and changes its owner's
  * consent; the kernel stores the provider's report and its revision. Operations against a real
  * capybara-device are the end-to-end test's.
  */
@@ -119,7 +119,7 @@ describe("device-local in a kernel", () => {
     return { status: r.statusCode, body: (r.json() as { device: DeviceViewJson }).device };
   };
 
-  it("a device signed in with capybara-device/9 reads online and its report revision reaches devices.report_revision", async () => {
+  it("a device signed in with capybara-device/10 reads online and its report revision reaches devices.report_revision", async () => {
     const signedIn = await signInFakeMachine(k, {
       orgId,
       session: cookie,
@@ -170,7 +170,7 @@ describe("device-local in a kernel", () => {
     }
   });
 
-  it("refuses protocol 8 at upgrade and rejects a legacy generation field on protocol 9", async () => {
+  it("refuses protocol 9 at upgrade and rejects a legacy generation field on protocol 10", async () => {
     const signedIn = await signInFakeMachine(k, {
       orgId,
       session: cookie,
@@ -182,11 +182,11 @@ describe("device-local in a kernel", () => {
       FakeDialInMachine.connect({
         url: `ws://127.0.0.1:${k.port}/device/connect`,
         credential: signedIn.credential,
-        protocol: "capybara-device/8",
+        protocol: "capybara-device/9",
         hello: unboundHello(),
       }),
     ).rejects.toThrow(
-      /HTTP 426.*device\.program_outdated.*capybara-device\/9.*capybara-device\/8.*Update/,
+      /HTTP 426.*device\.program_outdated.*capybara-device\/10.*capybara-device\/9.*Update/,
     );
     const refused = await FakeDialInMachine.connect({
       url: `ws://127.0.0.1:${k.port}/device/connect`,
@@ -197,7 +197,7 @@ describe("device-local in a kernel", () => {
       () => "accepted",
       (e: unknown) => String(e),
     );
-    // Protocol 9 validates the entire hello at the gateway, before plugin admission.
+    // Protocol 10 validates the entire hello at the gateway, before plugin admission.
     // The direct handler tests cover the plugin's local.invalid_hello refusal.
     expect(refused).toMatch(/closed before ready: 4400\b/);
     const rows = await sql`
@@ -366,6 +366,10 @@ describe("the PG store (the plugin's migrated schema)", () => {
       status: "active",
       fenceToken: 4,
     });
+    await sql`UPDATE plugin_device_local.bindings SET binding_id='protocol-9' WHERE device_id='pg-dev'`.execute(
+      raw,
+    );
+    expect(await store.binding("pg-dev")).toMatchObject({ status: "retired", fenceToken: 4 });
     await store.forget("pg-dev");
     expect(await store.state("pg-dev")).toEqual({ connection: null, binding: null });
   });
@@ -404,7 +408,7 @@ describe("the PG store (the plugin's migrated schema)", () => {
       WHERE device_id = 'pg-overlap'`.execute(raw);
     expect((await store.state("pg-overlap")).connection).toBeNull();
     expect(await store.connectionOf("pg-overlap", "org-a")).toBeNull();
-    // the next protocol 9 hello writes the consent with its own connection again
+    // the next protocol 10 hello writes the consent with its own connection again
     await store.change("pg-overlap", () => ({
       result: null,
       connection: {
