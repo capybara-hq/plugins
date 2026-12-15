@@ -842,6 +842,7 @@ describe("device-local services", () => {
       initiator: "person",
       agent: "claude",
       mode: "manual",
+      modeDigest: "a".repeat(64),
       root: "/work",
       cwd: "/work",
       action: { kind: "launch", messageId: "m" },
@@ -889,46 +890,63 @@ describe("device-local services", () => {
       }
     }
   });
-  it("relays trusted admission separately and refuses a different identity", async () => {
-    const { connections, dial, provider } = setup();
-    helloWith(connections, ["hostServices"]);
-    dial.state.answer = () => ({ ok: true, result: { body: "AQ==" } });
-    const admission = {
-      service: "local-agents.agents",
-      treeId: "tree",
-      placementId: "p",
-      orgId: "org-1",
-      deviceId: DEVICE,
-      accountId: "a",
-      conversationId: "c",
-      initiator: "person",
-      agent: "claude",
-      mode: "manual",
-      root: "/work",
-      cwd: "/work",
-      action: { kind: "launch", messageId: "m" },
-    } as const;
-    const opts = { admission, timeoutMs: 1000, signal: signal() };
-    const body = new Uint8Array([1]);
-    await provider.serviceRequest?.(HANDLE, admission.service, body, opts);
-    expect(dial.sent[0]?.body).toEqual({
-      op: "service.request",
-      name: admission.service,
-      body: "AQ==",
-      timeoutMs: 1000,
-      admission,
-    });
-    for (const override of [{ deviceId: "other" }, { orgId: "other" }]) {
+  it.each(["person", "agent"] as const)(
+    "relays trusted %s admission separately and refuses a different identity",
+    async (initiator) => {
+      const { connections, dial, provider } = setup();
+      helloWith(connections, ["hostServices"]);
+      dial.state.answer = () => ({ ok: true, result: { body: "AQ==" } });
+      const admission = {
+        service: "local-agents.agents",
+        treeId: "tree",
+        placementId: "p",
+        orgId: "org-1",
+        deviceId: DEVICE,
+        accountId: "a",
+        conversationId: "c",
+        initiator,
+        agent: "claude",
+        mode: "manual",
+        modeDigest: "a".repeat(64),
+        root: "/work",
+        cwd: "/work",
+        action: { kind: "launch", messageId: "m" },
+      } as const;
+      const opts = { admission, timeoutMs: 1000, signal: signal() };
+      const body = new Uint8Array([1]);
+      await provider.serviceRequest?.(HANDLE, admission.service, body, opts);
+      expect(dial.sent[0]?.body).toEqual({
+        op: "service.request",
+        name: admission.service,
+        body: "AQ==",
+        timeoutMs: 1000,
+        admission,
+      });
+      for (const override of [
+        { deviceId: "other" },
+        { orgId: "other" },
+        {
+          deadline: {
+            lineageId: "grant",
+            revision: 1,
+            remainingMs: 30000,
+            expiresAt: Date.now() + 30000,
+          },
+        },
+      ]) {
+        await expect(
+          provider.serviceRequest?.(HANDLE, admission.service, body, {
+            ...opts,
+            admission: { ...admission, ...override },
+          }),
+        ).rejects.toThrow();
+      }
       await expect(
-        provider.serviceRequest?.(HANDLE, admission.service, body, {
-          ...opts,
-          admission: { ...admission, ...override },
-        }),
+        provider.serviceRequest?.(HANDLE, "other.service", body, opts),
       ).rejects.toThrow();
-    }
-    await expect(provider.serviceRequest?.(HANDLE, "other.service", body, opts)).rejects.toThrow();
-    expect(dial.sent).toHaveLength(1);
-  });
+      expect(dial.sent).toHaveLength(1);
+    },
+  );
   it("passes the device service conformance", async () => {
     const { provider } = setup();
     await runDeviceServiceConformance({

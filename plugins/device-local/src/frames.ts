@@ -25,7 +25,7 @@ import {
 import { projectRefusalError } from "./project-refusal.js";
 
 /**
- * The `capybara-device` bodies (protocol 9, `@capybara-hq/plugin-sdk/device-protocol`) over the
+ * The `capybara-device` bodies (protocol 10, `@capybara-hq/plugin-sdk/device-protocol`) over the
  * kernel's dial-in channel: a request body is `{ op, args }`, a response body the operation's
  * result or its typed failure. The kernel relays both without reading them, and the machine is
  * not trusted: every request is checked before it is sent and every answer is parsed strictly
@@ -65,7 +65,7 @@ interface CallOptions {
   signal: AbortSignal;
 }
 
-/** One protocol 9 operation on the device's machine, resolving its validated result. */
+/** One protocol 10 operation on the device's machine, resolving its validated result. */
 export type MachineCall = <Op extends DeviceOp>(
   deviceId: string,
   op: Op,
@@ -75,7 +75,7 @@ export type MachineCall = <Op extends DeviceOp>(
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** An answer the machine sent that is not valid protocol 9: never passed on. */
+/** An answer the machine sent that is not valid protocol 10: never passed on. */
 function invalidAnswer(op: string, error: unknown): ToolError {
   return new ToolError(
     `The connected machine sent an invalid answer to ${op} (${errMsg(error)}); update capybara-device on that machine and retry`,
@@ -137,7 +137,7 @@ export function failureOf(
   const { kind } = error;
   const message = capped(error.message);
   if (kind === "project_refused") {
-    // the parser requires a known code on this kind; without it the answer is not protocol 9
+    // the parser requires a known code on this kind; without it the answer is not protocol 10
     if (error.refusal === undefined) return invalidAnswer(op, "a project refusal without a code");
     return projectRefusalError(error.refusal);
   }
@@ -166,7 +166,7 @@ export function failureOf(
 export const SERVICE_OP_DEADLINE_MS = 60_000;
 
 /**
- * The service op bodies sent beside the protocol 9 operations (capybara-device's `service.*` ops):
+ * The service op bodies sent beside the protocol 10 operations (capybara-device's `service.*` ops):
  * file and request bodies travel as standard base64.
  */
 export type ServiceBody =

@@ -1,8 +1,8 @@
 # @capybara-hq/plugin-device-local
 
 Connect a computer through [capybara-device](https://www.npmjs.com/package/@capybara-hq/device).
-This `device-provider@2` plugin uses `ctx.dialIn` over `capybara-device/9`. Upgrade older clients
-and reconfirm access. Only protocol 9 is accepted.
+This `device-provider@2` plugin uses `ctx.dialIn` over `capybara-device/10`. Upgrade older clients
+and reconfirm access. Only protocol 10 is accepted.
 
 ## Provider declarations
 
@@ -45,8 +45,11 @@ Settings include `keepAwake`. Disabling the provider closes the connection with 
   `stopped` confirms durable cancellation, including unseen tags blocked from starting later.
   Retry missing acknowledgements against the same instance. A lost reply or `too_old` leaves
   the outcome uncertain. Never replay uncertain work.
-- Refresh grant deadlines separately from rules. Stop a delegated process tree by its immutable
-  ID, keeping the service available for unrelated work.
+- Forward the kernel's command authority source unchanged. An automatic grant (`auto`) stays
+  active until withdrawn. A one-time approval (`once`) covers only its command. Command timeouts
+  and service network leases still apply.
+- Stop a delegated process tree by its exact service, placement and tree ID. A replacement
+  connection cannot confirm a stop sent on the previous connection.
 
 ## Connecting a computer
 
@@ -80,4 +83,4 @@ with this plugin, only with `CAPYBARA_TEST_DEVICE_LOCAL_E2E=1` (Docker for the t
 sign-in through the code flow, a `Bash` call, a restart that keeps the binding and one under a
 changed runtime that is rebound, another machine replacing the first, and device deletion. Each
 program runs under a temporary `HOME` (its state in `~/.capybara/device` there). It needs a published `capybara-device`
-that speaks protocol 9.
+that speaks protocol 10.

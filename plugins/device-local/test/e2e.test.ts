@@ -49,7 +49,7 @@ import { LIMITS } from "./fakes.js";
 const PLUGIN_DIR = fileURLToPath(new URL("../", import.meta.url));
 const DEVICE_LOCAL = fileURLToPath(new URL("../src/index.ts", import.meta.url));
 const MODEL_FAKE = "@capybara-hq/plugin-model-fake";
-// Until the protocol 9 release is pinned the isolated job must select its exact package.
+// Until the protocol 10 release is pinned the isolated job must select its exact package.
 const DEVICE_VERSION = process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION;
 let program: string;
 let programDir: string;
@@ -268,7 +268,7 @@ describe.skipIf(!process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E)(
     beforeAll(async () => {
       if (!DEVICE_VERSION || !/^\d+\.\d+\.\d+(?:-rc\.\d+)?$/.test(DEVICE_VERSION))
         throw new Error(
-          "Set CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION to a published protocol 9 version",
+          "Set CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION to a published protocol 10 version",
         );
       // Capture only the real provider's transport. The suite recreates its provider
       // on each case and restart and reads the same persisted PG rows as the kernel.

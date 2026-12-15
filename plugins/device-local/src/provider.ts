@@ -15,8 +15,6 @@ import {
   parseHostServiceStop,
   parseLowerCeiling,
   parseLowerCeilingAck,
-  parseRefresh,
-  parseRefreshAck,
   parseServiceAdmission,
   parseServiceNetworkAck,
   parseServiceNetworkRoute,
@@ -191,7 +189,7 @@ export function createDeviceLocalProvider(
   const call = machineCall(ctx.dialIn);
   const now = opts.now ?? Date.now;
   const checkAdmission = async (h: SandboxHandle) => {
-    const l = requireLocal(h);
+    const l = { ...requireLocal(h) };
     const { binding: b, connection } = await store.change(l.id, ({ binding, connection }) => ({
       result: { binding, connection },
     }));
@@ -199,6 +197,26 @@ export function createDeviceLocalProvider(
       throw new SandboxGoneError("The device no longer holds this instance generation");
     if (!connection) throw new DeviceOfflineError(l.id);
     return { ...l, connection };
+  };
+  // A reply from an old socket cannot prove the current holder's outcome.
+  const verifyHolder = async (admitted: Awaited<ReturnType<typeof checkAdmission>>) => {
+    const { connection: before } = admitted;
+    // Once a command was sent, a missing generation must not invite a retry.
+    const { connection: after } = await checkAdmission(admitted).catch((cause: unknown) => {
+      throw new SandboxOperationOutcomeUnknownError(
+        "The machine could not be verified after dispatch",
+        { cause },
+      );
+    });
+    if (
+      before.orgId !== after.orgId ||
+      before.machineId !== after.machineId ||
+      before.connectionId !== after.connectionId ||
+      before.consent.epoch !== after.consent.epoch
+    )
+      throw new SandboxOperationOutcomeUnknownError(
+        "The machine connection changed during the operation",
+      );
   };
   const send = async <Op extends DeviceOp>(
     h: SandboxHandle,
@@ -209,11 +227,13 @@ export function createDeviceLocalProvider(
   ) => {
     signal.throwIfAborted();
     const l = await checkAdmission(h);
-    return call(l.id, op, args, {
+    const result = await call(l.id, op, args, {
       expectedConnectionId: l.connection.connectionId,
       signal,
       deadlineMs,
     });
+    if (op === "backgroundStart" || op === "stopTree") await verifyHolder(l);
+    return result;
   };
   const checkStart = (tag: string) => {
     const time = deviceExecTagTime(tag);
@@ -225,7 +245,7 @@ export function createDeviceLocalProvider(
     signal.throwIfAborted();
     const requested = [...tags];
     parseDeviceFrame({ op: "kill", args: { tags: requested } }, "req");
-    // Protocol 8 operation IDs have no protocol 9 start fence. Never infer
+    // Protocol 8 operation IDs lack the UUIDv7 start fence. Never infer
     // that a legacy command stopped from a new tombstone for its ID.
     if (requested.some((tag) => deviceExecTagTime(tag) === null))
       throw new TypeError("Invalid command tag: expected a lowercase UUIDv7");
@@ -241,9 +261,9 @@ export function createDeviceLocalProvider(
       );
     for (let i = 0; i < requested.length; i += batchSize) {
       const batch = requested.slice(i, i + batchSize);
-      await checkAdmission(h);
+      await verifyHolder(admitted);
       const result = await call(
-        h.id,
+        admitted.id,
         "kill",
         { tags: batch },
         {
@@ -262,7 +282,7 @@ export function createDeviceLocalProvider(
       killed.push(...result.killed);
       stopped.push(...result.stopped);
     }
-    await checkAdmission(h);
+    await verifyHolder(admitted);
     return { killed, stopped };
   };
 
@@ -392,22 +412,24 @@ export function createDeviceLocalProvider(
     },
     async exec(h, req, signal) {
       signal.throwIfAborted();
-      const { tag } = req;
+      const { tag, timeoutMs } = req;
       checkStart(tag);
       const { args } = parseDeviceFrame({ op: "exec", args: req }, "req");
       const l = await checkAdmission(h);
       signal.throwIfAborted();
       try {
-        return await call(h.id, "exec", args, {
+        const result = await call(l.id, "exec", args, {
           expectedConnectionId: l.connection.connectionId,
           signal,
-          deadlineMs: req.timeoutMs + EXEC_DEADLINE_MARGIN_MS,
+          deadlineMs: timeoutMs + EXEC_DEADLINE_MARGIN_MS,
         });
+        await verifyHolder(l);
+        return result;
       } catch (error) {
         if (!signal.aborted) throw error;
         // The channel drops a cancelled response. Confirm that the exact tag is fenced
         // before reporting an interrupted command, even if the original frame was delayed.
-        const result = await kill(h, { tags: [tag] }, AbortSignal.timeout(4000));
+        const result = await kill(l, { tags: [tag] }, AbortSignal.timeout(4000));
         if (!result.stopped.includes(tag))
           throw new SandboxOperationOutcomeUnknownError(
             "The machine has not confirmed the aborted command stopped",
@@ -452,16 +474,9 @@ export function createDeviceLocalProvider(
     stat: (h, args, signal) => send(h, "stat", args, signal),
     list: (h, path, { signal, limit }) => send(h, "list", { path, limit }, signal),
     scan: (h, base, { signal }) => send(h, "scan", { base }, signal),
-    async refreshDeadline(h, input, signal) {
-      const refresh = parseRefresh(input);
-      const result = await send(h, "refreshDeadline", refresh, signal);
-      await checkAdmission(h);
-      return parseRefreshAck(result, refresh);
-    },
     async stopTree(h, input, signal) {
       const tree = parseTreeStop(input);
       const result = await send(h, "stopTree", tree, signal);
-      await checkAdmission(h);
       return parseTreeStop(result, tree);
     },
     async lowerCeiling({ deviceId, orgId }, input, signal) {

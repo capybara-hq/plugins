@@ -31,13 +31,13 @@ const now = Date.now();
 const tag = () => deviceExecTag(now, randomUUID());
 const request = () => ({
   command: "echo ok",
+  authoritySource: "auto" as const,
   actor: { accountId: "owner", conversationId: "conv" },
   tag: tag(),
   maxOutputBytes: 256,
   timeoutMs: 1000,
   rules: RULES,
 });
-const deadline = { lineageId: "grant", revision: 2, expiresAt: now + 60000, remainingMs: 30000 };
 const tree = { service: "local-agents.agents", placementId: "place", treeId: "tree" };
 const result = { stdout: "ok", stderr: "", exitCode: 0, timedOut: false, truncated: false };
 const ok = (result: unknown) => ({ ok: true, result });
@@ -85,7 +85,7 @@ async function setup() {
   };
 }
 
-describe("protocol 9 relay", () => {
+describe("protocol 10 relay", () => {
   it.each(["handle", "name"])(
     "reserves destroy by %s before dispatch and keeps interrupted cleanup retryable",
     async (path) => {
@@ -164,9 +164,9 @@ describe("protocol 9 relay", () => {
       else await expect(read).rejects.toThrow(/cursor/);
     }
   });
-  it("owns a protocol 9 device and sends explicit rules at create and resume", async () => {
+  it("owns a protocol 10 device and sends explicit rules at create and resume", async () => {
     const { dial, provider, h } = await setup();
-    expect(DEVICE_DIAL_IN_PROTOCOL).toBe("capybara-device/9");
+    expect(DEVICE_DIAL_IN_PROTOCOL).toBe("capybara-device/10");
     expect(provider.declarations).toEqual({
       owner: true,
       outsideSandbox: true,
@@ -272,9 +272,9 @@ describe("protocol 9 relay", () => {
     await expect(provider.exec(h, request(), signal())).rejects.toBeInstanceOf(DeviceOfflineError);
     expect(dial.sent.at(-1)?.expectedConnectionId).toBe("connection");
   });
-  it("keeps request rules, actor, tag and deadline intact across the relay", async () => {
+  it("keeps the command source, rules, actor and tag intact across the relay", async () => {
     const { provider, h, dial } = await setup();
-    const req = { ...request(), deadline };
+    const req = request();
     const startedAt = new Date().toISOString();
     const tail = { stdout: "abc", stderr: "", nextByte: 6, truncated: true };
     dial.state.answer = ({ op }) =>
@@ -289,8 +289,10 @@ describe("protocol 9 relay", () => {
       );
     expect(await provider.exec(h, req, signal())).toEqual(result);
     expect(dial.sent[1]?.body).toEqual({ op: "exec", args: req });
+    expect(dial.sent[1]?.args.authoritySource).toBe("auto");
     const background = {
       ...req,
+      authoritySource: "once" as const,
       tag: tag(),
       background: { taskId: "bt_abcdef", outputPath: "/tmp/log", retainUntilMs: now + 5000 },
     };
@@ -303,6 +305,64 @@ describe("protocol 9 relay", () => {
     ).toEqual(tail);
     expect(dial.sent.slice(3).map((r) => r.args.tag)).toEqual([ref.tag, ref.tag]);
   });
+  it("rejects legacy deadlines, missing or invalid sources and caller-supplied routing", async () => {
+    const { provider, h, dial } = await setup();
+    const missing: Partial<ReturnType<typeof request>> = request();
+    delete missing.authoritySource;
+    for (const args of [
+      missing,
+      { ...missing, authoritySource: "invalid" },
+      { ...request(), orgId: "other" },
+      { ...request(), connectionId: "new" },
+      {
+        ...request(),
+        deadline: { lineageId: "grant", revision: 2, expiresAt: now + 60000, remainingMs: 30000 },
+      },
+    ]) {
+      await expect(provider.exec(h, args as never, signal())).rejects.toThrow();
+      await expect(
+        provider.startBackground(
+          h,
+          {
+            ...args,
+            background: { taskId: "bt_abcdef", outputPath: "/tmp/log", retainUntilMs: now + 5000 },
+          } as never,
+          signal(),
+        ),
+      ).rejects.toThrow();
+    }
+    expect(dial.ops()).toEqual(["create"]);
+  });
+
+  it.each(["connection", "generation"] as const)(
+    "treats a command result as unknown after a %s change",
+    async (change) => {
+      const { provider, h, dial, connections, rows } = await setup();
+      const connection = connections.get(id),
+        binding = rows.get(id);
+      if (!connection || !binding) throw new Error("Missing holder");
+      dial.state.answer = () => {
+        if (change === "connection")
+          connections.set(id, { ...connection, connectionId: "replacement" });
+        else rows.set(id, { ...binding, generation: "replacement" });
+        return ok(result);
+      };
+      await expect(provider.exec(h, request(), signal())).rejects.toBeInstanceOf(
+        SandboxOperationOutcomeUnknownError,
+      );
+      expect(dial.ops()).toEqual(["create", "exec"]);
+    },
+  );
+  it("copies the source before waiting for admission", async () => {
+    const { provider, h, dial } = await setup();
+    dial.state.answer = () => ok(result);
+    const req = request();
+    const pending = provider.exec(h, req, signal());
+    Object.assign(req, { authoritySource: "once" });
+    await pending;
+    expect(dial.sent[1]?.args.authoritySource).toBe("auto");
+  });
+
   it("rejects malformed and future tags, legacy approvals, invalid rules and foreground background options", async () => {
     const { provider, h, dial } = await setup();
     for (const bad of [randomUUID(), "bad", deviceExecTag(now + CLOCK_SKEW_MS + 1, randomUUID())]) {
@@ -422,23 +482,37 @@ describe("protocol 9 relay", () => {
     await expect(provider.exec(h, request(), signal())).rejects.toThrow(/invalid answer/);
     expect(dial.ops()).toHaveLength(4);
   });
-  it("checks exact work, lineage, revision and tree before returning control receipts", async () => {
+  it("requires exact service, placement and tree in stop receipts", async () => {
     const { provider, h, dial } = await setup();
-    for (const work of [tree, { tag: tag() }]) {
-      const refresh = { work, deadline };
-      const ack = { work, lineageId: deadline.lineageId, revision: deadline.revision };
-      dial.state.answer = () => ok(ack);
-      expect(await provider.refreshDeadline?.(h, refresh, signal())).toEqual(ack);
-      expect(dial.sent.at(-1)?.body).toEqual({ op: "refreshDeadline", args: refresh });
-      for (const mismatch of [{ lineageId: "other" }, { revision: 3 }, { work: { tag: tag() } }]) {
-        dial.state.answer = () => ok({ ...ack, ...mismatch });
-        await expect(provider.refreshDeadline?.(h, refresh, signal())).rejects.toThrow();
-      }
-    }
+    expect(provider).not.toHaveProperty("refreshDeadline");
     dial.state.answer = () => ok(tree);
     expect(await provider.stopTree?.(h, tree, signal())).toEqual(tree);
-    dial.state.answer = () => ok({ ...tree, placementId: "other" });
+    for (const mismatch of [
+      { service: "other.agents" },
+      { placementId: "other" },
+      { treeId: "other" },
+    ]) {
+      dial.state.answer = () => ok({ ...tree, ...mismatch });
+      await expect(provider.stopTree?.(h, tree, signal())).rejects.toThrow();
+    }
+  });
+
+  it.each([
+    { orgId: "other" },
+    { connectionId: "new" },
+    { machineId: "replacement" },
+    { consent: consentOf({ epoch: "new" }) },
+  ])("rejects stop receipts after a holder change %o", async (change) => {
+    const { provider, h, dial, connections } = await setup();
+    const initial = connections.get(id);
+    if (!initial) throw new Error("Missing connection");
+    dial.state.answer = ({ op, args }) => {
+      connections.set(id, { ...initial, ...change });
+      return ok(op === "kill" ? { killed: [], stopped: args.tags } : tree);
+    };
     await expect(provider.stopTree?.(h, tree, signal())).rejects.toThrow();
+    connections.set(id, initial);
+    await expect(provider.kill(h, { tags: [tag()] }, signal())).rejects.toThrow();
   });
   it("relays two ordered reductions across a stale hello and a lost second receipt", async () => {
     const { provider, connections, dial } = await setup();

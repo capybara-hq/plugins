@@ -53,7 +53,7 @@ export {
 
 /**
  * `device-provider@2` over the kernel's dial-in channel: a machine signs in with `capybara-device`
- * (protocol `capybara-device/9`) and serves one device; every operation is relayed to it with the
+ * (protocol `capybara-device/10`) and serves one device; every operation is relayed to it with the
  * rules the kernel sent, and the machine reports its owner's consent.
  */
 const plugin = defineExtension({
@@ -105,6 +105,8 @@ const plugin = defineExtension({
     ],
   },
   setup(ctx) {
+    if (DEVICE_DIAL_IN_PROTOCOL !== "capybara-device/10")
+      throw new Error("Device Local requires an SDK supporting capybara-device/10.");
     const store = storeOver(pgRows(() => ctx.db));
     const provider: DeviceProvider = {
       ...createDeviceLocalProvider(ctx, store),

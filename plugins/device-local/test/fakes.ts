@@ -16,7 +16,7 @@ import {
 import { storedFeatures } from "../src/pg-rows.js";
 import { ConnectionOrganizationMismatch } from "../src/store.js";
 
-/** What a fake machine answers one request with: the protocol 9 response body, or a throw. */
+/** What a fake machine answers one request with: the protocol 10 response body, or a throw. */
 export type Answer = { ok: true; result: unknown } | { ok: false; error: unknown } | unknown;
 
 /** One request the fake channel relayed: the body, the device and the options it was sent with. */
