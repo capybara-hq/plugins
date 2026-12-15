@@ -13,7 +13,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LOCAL_AGENT_PLACEMENT_TREE_LIMIT, type ServiceAdmission } from "@capybara-hq/plugin-sdk";
+import {
+  LOCAL_AGENT_PLACEMENT_TREE_LIMIT,
+  localAgentModeDigest,
+  type ServiceAdmission,
+} from "@capybara-hq/plugin-sdk";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { FakeRegistry } from "../../daemon/fake-driver.js";
 import { TreeStore } from "../../daemon/trees.js";
@@ -44,6 +48,7 @@ const admission = (p: string, t: string): ServiceAdmission => ({
   cwd: stateDir,
   agent: "claude",
   mode: "manual",
+  modeDigest: localAgentModeDigest("claude", "manual"),
   action: { kind: "launch", messageId: "m" },
 });
 const start = (d: TestDaemon, p: string, t: string, conversationId = t, messageId = "m") =>

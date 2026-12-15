@@ -10,7 +10,7 @@ import {
   runCommand,
   spawnAgent,
 } from "../../../daemon/drivers/process.js";
-import { admittedRequest, startTestDaemon } from "../helpers.js";
+import { admittedRequest, reconnect, startTestDaemon } from "../helpers.js";
 import { alive, type FakeMachine, fakeMachine, until } from "./helpers.js";
 
 let machine: FakeMachine | undefined;
@@ -49,6 +49,7 @@ describe("the daemon as the device runs it", () => {
       },
     });
     await until(() => existsSync(socketPath));
+    reconnect({ socketPath, stateDir: join(outDir, "state") });
     expect(
       await admittedRequest(socketPath, {
         op: "start",

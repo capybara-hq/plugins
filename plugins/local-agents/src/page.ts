@@ -49,8 +49,8 @@ const text = (zh: string, en: string): Text => ({ zh, en });
 /** The device program is too old for host services, or the machine is not a Mac. */
 const STEP_UPDATE_DEVICE: Step = {
   text: text(
-    "这台设备上的 capybara-device 不支持本地智能体：需要 macOS 上支持协议 9 的 capybara-device。请在这台电脑上更新 capybara-device，然后重新连接。",
-    "This device's capybara-device cannot run local agents: they need capybara-device with protocol 9 support on macOS. Update capybara-device on that computer, then connect it again.",
+    "这台设备上的 capybara-device 不支持本地智能体：需要 macOS 上支持协议 10 的 capybara-device。请在这台电脑上更新 capybara-device，然后重新连接。",
+    "This device's capybara-device cannot run local agents: they need capybara-device with protocol 10 support on macOS. Update capybara-device on that computer, then connect it again.",
   ),
 };
 

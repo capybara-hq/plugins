@@ -1,10 +1,13 @@
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { connect, createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   encodeServiceMessage,
+  localAgentModeDigest,
   localAgentModePolicy,
+  SERVICE_DISPATCH_GENERATION_FILE,
   ServiceMessageDecoder,
 } from "@capybara-hq/plugin-sdk";
 import { type Daemon, type DaemonOptions, startDaemon } from "../../daemon/main.js";
@@ -86,6 +89,14 @@ export interface TestDaemon {
   stop(): Promise<void>;
 }
 
+const generations = new Map<string, string>();
+export function reconnect({ socketPath, stateDir }: Pick<TestDaemon, "socketPath" | "stateDir">) {
+  const generation = randomUUID();
+  writeFileSync(join(stateDir, SERVICE_DISPATCH_GENERATION_FILE), generation, { mode: 0o600 });
+  generations.set(socketPath, generation);
+  return generation;
+}
+
 /** A daemon on a fresh state directory (or `stateDir`) writing to a fresh event sink. */
 export async function startTestDaemon(
   opts: Partial<DaemonOptions> & { stateDir?: string; onEvent?: (body: Body) => void } = {},
@@ -94,6 +105,7 @@ export async function startTestDaemon(
   const sockDir = mkdtempSync(join(tmpdir(), "cls-"));
   const events = await startEventSink(sockDir, opts.onEvent);
   const socketPath = join(sockDir, "sock");
+  reconnect({ stateDir, socketPath });
   const daemon = await startDaemon({
     socketPath,
     stateDir,
@@ -109,6 +121,7 @@ export async function startTestDaemon(
     socketPath,
     events,
     stop: async () => {
+      generations.delete(socketPath);
       await daemon.close();
       await events.close();
       rmSync(sockDir, { recursive: true, force: true });
@@ -126,6 +139,7 @@ export function rawRequest<T = AgentReply>(
   body: unknown,
   admission?: unknown,
   route?: unknown,
+  dispatchGeneration = generations.get(socketPath),
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     const sock = connect(socketPath);
@@ -135,7 +149,16 @@ export function rawRequest<T = AgentReply>(
       sock.write(
         encodeServiceMessage(
           enc.encode(
-            JSON.stringify(body === undefined ? admission : { kind: "request", admission, route }),
+            JSON.stringify(
+              body === undefined
+                ? admission
+                : {
+                    kind: "request",
+                    admission,
+                    route,
+                    ...(admission !== undefined && { dispatchGeneration }),
+                  },
+            ),
           ),
         ),
       );
@@ -220,6 +243,7 @@ export async function admittedRequest<T = AgentReply>(
     root: current.cwd,
     cwd: current.cwd,
     mode: current.mode,
+    modeDigest: localAgentModeDigest(current.agent, current.mode),
     action,
   });
   if (!active && (answer as AgentReply).ok === false) bindings.delete(key);

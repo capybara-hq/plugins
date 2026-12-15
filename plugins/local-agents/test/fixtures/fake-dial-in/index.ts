@@ -8,7 +8,6 @@ import {
   deviceServiceFilesDigest,
   parseHostServiceStop,
   parseMachineConsent,
-  parseRefreshAck,
   parseTreeStop,
   SandboxGoneError,
   type SandboxHandle,
@@ -28,7 +27,7 @@ import {
  * `FakeDialInMachine` answers them with `fakeHostServiceHandler` from `@capybara-hq/testing`. A
  * `consent_needed` answer is `DeviceAccessError("host_consent_missing")`. The machine's
  * `{ op: "service.event", name, seq, body }` frames go to `ctx.devices.serviceEvent` and are
- * acked (`service.event.ack`) once stored. The hello body is a protocol 9 `DeviceHello` (parsed strictly
+ * acked (`service.event.ack`) once stored. The hello body is a protocol 10 `DeviceHello` (parsed strictly
  * with `parseDeviceFrame`); its consent revision and escalation claim are kept in `ctx.kv` for
  * the report and the permission support.
  */
@@ -195,9 +194,6 @@ export default defineExtension({
       },
       async kill(h, args, signal) {
         return parseOpResult("kill", await relayHandle(h, "kill", signal, args));
-      },
-      async refreshDeadline(h, refresh, signal) {
-        return parseRefreshAck(await relayHandle(h, "refreshDeadline", signal, refresh), refresh);
       },
       async stopTree(h, tree, signal) {
         return parseTreeStop(await relayHandle(h, "stopTree", signal, tree), tree);
