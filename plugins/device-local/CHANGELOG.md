@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-device-local
 
+## 0.1.0-rc.32
+
+### Minor Changes
+
+- 4d68544: Require capybara-device protocol 10 and forward the kernel's automatic or one-time command authority. Reject stale stop receipts after a connection change. Upgrade the device program and confirm access again before running work.
+
 ## 0.1.0-rc.31
 
 ### Minor Changes

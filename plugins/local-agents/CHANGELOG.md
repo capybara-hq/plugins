@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.11
+
+### Minor Changes
+
+- bda09f1: Require device protocol 10 and validate each admitted launch, turn and answer against its connection and tree identity. Running work can continue offline until stopped.
+
 ## 0.1.0-rc.10
 
 ### Patch Changes
