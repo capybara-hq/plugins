@@ -44,7 +44,10 @@ table (T1).
 4. Descriptors map exactly the SDK table; the daemon refuses kinds or modes the SDK lacks (P3).
 5. Replay isolation and no new session after a failed resume (P2).
 6. Every launch states the admitted mode explicitly (argv flag or session setting, never a tool
-   default), and agent-initiated launches fail closed above `testedUpTo` (P2, P3).
+   default), and agent-initiated launches fail closed above `testedUpTo` or with an unknown
+   version (P2, P3).
+7. The daemon refuses an admission whose `modeDigest` differs from the digest of the mapping it
+   would apply (P3). Expiry stops a tree waiting on an owner request (P2).
 
 ## Tasks and waves
 
@@ -123,7 +126,13 @@ given options, load replay, resume, errors, delayed cancel, self mode changes).
     `resume` and `load` even when the fake reports it as current already;
   - untested version: with the installed version above `testedUpTo`, an agent-role launch,
     relaunch and resume are refused before spawn with the spec's message; a person launch
-    proceeds; replacing the binary (new mtime) re-reads the version before the next launch
+    proceeds; replacing the binary (new mtime) re-reads the version before the next launch;
+  - unknown version (R2): `--version` failing, timing out, or printing nothing parseable, and a
+    replaced binary whose re-read fails, each refuse an agent-role launch with "version could not
+    be checked"; a person launch proceeds with the warning;
+  - deadline with a pending request (R4): a turn waiting on a permission request when the
+    admitted deadline passes ends with the tree stopped, the request answered `cancelled` to the
+    tool and closed as `expired`, no allow sent, and the deadline not extended by the wait
 - [ ] Implement by moving the protocol parts of `agy.ts` (peer setup, update handling, request
   mapping) into `AcpDriver` and generalizing them per the spec's Part 2. Remove `stripEnv`
   variables from the agent environment at spawn. stderr tail at most 1 KiB, last line only.
@@ -142,8 +151,11 @@ Files: create `daemon/agents/agy.ts`; modify `daemon/drivers/registry.ts`, `daem
   `--dangerously-skip-permissions`, minimum 1.5.30, `agy usage --json` parsing (fixture output
   from the real-machine run in P8; until then the parser returns `unsupported` on unknown shapes).
   A table-driven `launch-modes.test.ts` asserts, for every ACP kind and every SDK mode, the exact
-  argv and the session settings of a launch against the fake agent, and that every descriptor mode
-  has an explicit mode flag, a `sessionMode`, or both (no mode relies on a tool default).
+  argv and the session settings of a launch against the fake agent, taken from the SDK table's
+  `native` mapping (descriptors no longer carry modes). Mode digest (R1): an admission whose
+  `modeDigest` matches `localAgentModeDigest` launches; one computed from an older mapping (change
+  one `launchArgs` element or the `sessionMode` in the test's copy) is refused before spawn with
+  "this mode changed since it was granted", for each ACP kind and for Claude and Codex.
 - [ ] Implement the agy descriptor (spec Part 3) and switch the registry to `AcpDriver` for ACP
   kinds. Delete `agy.ts` and its old `-p /usage` parser.
 
@@ -196,7 +208,9 @@ Files: `src/target.ts`, `src/page.ts`, `src/client/copy.ts`, `src/client/page.ts
   copy and `launch` from `localAgentModePolicy`; outdated, legacy, identity-mismatch and unknown-
   login states produce the spec's behaviors (not offered / unavailable with steps / startable with
   the unknown note); the "may need your confirmation" note appears for every mode below `full`
-  in capability text and mode options, and the Copilot policy note on Copilot; every place the plugin shows a
+  in capability text and mode options, tier `auto` modes add "The vendor decides which actions
+  count as risky; that can change without a tool update." (zh and en), and the Copilot policy
+  note on Copilot; every place the plugin shows a
   mode id (mode options, page, capability cards, activity and request text the driver writes)
   shows its tier label next to it (Kimi `yolo` → Auto / 自动, agy `yolo` → Full access /
   完全访问); "newer than tested: agents blocked" appears for such versions.
