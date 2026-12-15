@@ -4,15 +4,16 @@ import { join } from "node:path";
 import {
   localAgentModeDigest,
   localAgentModePolicy,
+  localAgentSpecs,
   parseExternalEvents,
   parseServiceRequestEnvelope,
   SERVICE_DISPATCH_GENERATION_FILE,
   type ServiceAdmission,
 } from "@capybara-hq/plugin-sdk";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { AGY_MODES } from "../../daemon/drivers/agy.js";
-import { CLAUDE_MODES } from "../../daemon/drivers/claude.js";
-import { CODEX_MODES } from "../../daemon/drivers/codex.js";
+import { AGY_MODES, pickMode } from "../../daemon/drivers/agy.js";
+import { CLAUDE_MODES, claudeArgs } from "../../daemon/drivers/claude.js";
+import { CODEX_MODES, codexPolicy } from "../../daemon/drivers/codex.js";
 import { uniqueOptions } from "../../daemon/events.js";
 import { FakeRegistry } from "../../daemon/fake-driver.js";
 import { parseRequest } from "../../daemon/main.js";
@@ -71,6 +72,36 @@ const work = (a: ServiceAdmission) => ({
   treeId: a.treeId,
 });
 const marker = () => join(d.stateDir, SERVICE_DISPATCH_GENERATION_FILE);
+
+it("matches every shipped driver's modes and native mappings to the SDK digest table", () => {
+  for (const [kind, modes] of Object.entries({
+    claude: CLAUDE_MODES,
+    codex: CODEX_MODES,
+    agy: AGY_MODES,
+  })) {
+    const spec = localAgentSpecs().find((entry) => entry.kind === kind);
+    if (!spec) throw Error(`Missing SDK policy for ${kind}`);
+    expect(modes.map((m) => m.id).sort()).toEqual(spec.modes.map((m) => m.id).sort());
+    for (const { id, native } of spec.modes) {
+      if (kind === "codex") {
+        expect(native).toEqual({ launchArgs: [], settings: codexPolicy(id) });
+      } else if (kind === "claude") {
+        const base = claudeArgs({}, "session", false);
+        expect(claudeArgs({ mode: id }, "session", false)).toEqual([
+          ...base.slice(0, -2),
+          ...native.launchArgs,
+          ...base.slice(-2),
+        ]);
+      } else {
+        expect(native).toEqual(
+          id === "yolo"
+            ? { launchArgs: ["--dangerously-skip-permissions"] }
+            : { launchArgs: [], sessionMode: pickMode(id, undefined) },
+        );
+      }
+    }
+  }
+});
 
 it.each([
   ["claude", ["manual", "acceptEdits", "auto", "plan"], "bypassPermissions"],

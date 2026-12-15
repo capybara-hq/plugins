@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import {
   deviceServiceFilesDigest,
+  localAgentModeDigest,
   parseMachineConsent,
   parseServiceAdmission,
   parseServicePlacement,
@@ -114,6 +115,7 @@ const b64json = (v: unknown): string => Buffer.from(JSON.stringify(v)).toString(
 
 /** What the stand-in daemon received, and the device events it sends back. */
 interface FakeDaemon {
+  beforeLaunch?: (socket: string, payload: string, admission: ServiceAdmission) => Promise<void>;
   ops: Record<string, unknown>[];
 }
 
@@ -182,6 +184,8 @@ async function connectMachine(credential: string, deviceId: string) {
     const payload = Buffer.from(String(b.body), "base64").toString("utf8");
     const req = JSON.parse(payload);
     const admission = b.admission === undefined ? undefined : parseServiceAdmission(b.admission);
+    if (req.op === "start" && admission)
+      await daemon.beforeLaunch?.(service.socketPath, payload, admission);
     daemon.ops.push({ ...req, admission });
     const reply = await rawRequest(service.socketPath, payload, admission);
     return { ok: true, result: { body: b64json(reply) } };
@@ -333,6 +337,34 @@ describe("local-agents in a kernel", () => {
         cwd: null,
         text: "hello there",
       }),
+    ]);
+  });
+
+  it("checks the kernel launch digest on the daemon socket before accepting the original admission", async () => {
+    const { orgId, daemon, first } = await addClaude();
+    const probes: unknown[] = [];
+    daemon.beforeLaunch = async (socket, payload, admission) => {
+      const { modeDigest, ...missing } = admission;
+      probes.push(modeDigest);
+      probes.push(await rawRequest(socket, payload, missing));
+      probes.push(
+        await rawRequest(socket, payload, {
+          ...admission,
+          modeDigest: localAgentModeDigest("claude", "plan"),
+        }),
+      );
+    };
+    const created = await first();
+    expect(created.statusCode, created.body).toBe(201);
+    const { id } = created.json().conversation;
+    await expectMirrored(orgId, id);
+    expect(probes).toEqual([
+      localAgentModeDigest("claude", "manual"),
+      expect.objectContaining({ ok: false, error: "Invalid service envelope." }),
+      expect.objectContaining({ ok: false, error: "The agent mode mapping has changed." }),
+    ]);
+    expect(daemon.ops.filter((o) => o.op === "start")).toMatchObject([
+      { admission: { conversationId: id, agent: "claude", mode: "manual", modeDigest: probes[0] } },
     ]);
   });
 
