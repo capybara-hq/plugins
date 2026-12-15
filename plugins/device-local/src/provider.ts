@@ -261,7 +261,13 @@ export function createDeviceLocalProvider(
       );
     for (let i = 0; i < requested.length; i += batchSize) {
       const batch = requested.slice(i, i + batchSize);
-      await verifyHolder(admitted);
+      try {
+        await verifyHolder(admitted);
+      } catch (error) {
+        if (i === 0)
+          throw new DeviceRequestNotSentError("The machine changed before the first stop batch");
+        throw error;
+      }
       const result = await call(
         admitted.id,
         "kill",

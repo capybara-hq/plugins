@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   CLOCK_SKEW_MS,
   DeviceOfflineError,
+  DeviceRequestNotSentError,
   deviceExecTag,
   FileSystemGoneError,
   SandboxGoneError,
@@ -353,6 +354,20 @@ describe("protocol 10 relay", () => {
       expect(dial.ops()).toEqual(["create", "exec"]);
     },
   );
+  it("reports an unsent stop when the holder changes before the first batch", async () => {
+    const { provider, h, dial, connections } = await setup();
+    const initial = connections.get(id);
+    if (!initial) throw new Error("Missing connection");
+    const capacity = dial.channel.capacity.bind(dial.channel);
+    dial.channel.capacity = async (...args) => {
+      connections.set(id, { ...initial, connectionId: "replacement" });
+      return capacity(...args);
+    };
+    await expect(provider.kill(h, { tags: [tag()] }, signal())).rejects.toBeInstanceOf(
+      DeviceRequestNotSentError,
+    );
+    expect(dial.ops()).toEqual(["create"]);
+  });
   it("copies the source before waiting for admission", async () => {
     const { provider, h, dial } = await setup();
     dial.state.answer = () => ok(result);
