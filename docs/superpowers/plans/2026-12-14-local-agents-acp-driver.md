@@ -182,7 +182,7 @@ Node fake for the new implementation.
   - `kimi, version 1.52.0` → `legacy`; bare semver ≥ 0.9.0 accepted;
   - `agentInfo.name` other than `Kimi Code CLI` → not offered and launch refused;
   - modes: `yolo` maps to SDK tier `auto`, `auto` to `full` (via `localAgentModePolicy`);
-  - options: `approve_once` → allow; `approve_always` → `allow-session` (session-scoped);
+  - options: `approve_once` → allow; `approve_always` dropped until P8 verifies it is session-scoped, then `allow-session` (Q2);
     plan options that leave plan mode dropped; question options → `choice`;
   - `-32000` → not logged in with `kimi login`; the driver never runs `kimi` without arguments.
 - [ ] Implement per spec Part 3.
@@ -195,8 +195,8 @@ Files: `src/target.ts`, `src/page.ts`, `src/client/copy.ts`, `src/client/page.ts
 - [ ] Tests first: `AGENT_TARGETS` lists the six kinds; mode options carry labels from the plugin
   copy and `launch` from `localAgentModePolicy`; outdated, legacy, identity-mismatch and unknown-
   login states produce the spec's behaviors (not offered / unavailable with steps / startable with
-  the unknown note); person-only and Copilot policy notes appear in capability text; nothing calls
-  the policy with the agent role for a kind without `agentDefault`; every place the plugin shows a
+  the unknown note); the "may need your confirmation" note appears for every mode below `full`
+  in capability text and mode options, and the Copilot policy note on Copilot; every place the plugin shows a
   mode id (mode options, page, capability cards, activity and request text the driver writes)
   shows its tier label next to it (Kimi `yolo` → Auto / 自动, agy `yolo` → Full access /
   完全访问); "newer than tested: agents blocked" appears for such versions.
@@ -215,5 +215,5 @@ Files: `src/target.ts`, `src/page.ts`, `src/client/copy.ts`, `src/client/page.ts
 - [ ] Set each descriptor's `minVersion` and `testedUpTo`; mark verified session-scoped options;
   fill the error patterns; replace placeholder fixtures with recorded shapes (no credentials).
   Any tier that differs from the SDK table stops here and goes back to core T1 as a table change.
-- [ ] README: supported tools and versions, install and login steps, person-only note, legacy Kimi.
+- [ ] README: supported tools and versions, install and login steps, "may need your confirmation" below full access, legacy Kimi.
 - [ ] Changeset; plugin PR description lists the evidence per mode (spec: Adding a kind or a mode).
