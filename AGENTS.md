@@ -79,7 +79,7 @@ Package names are always `@capybara-hq/plugin-<name>`; `repository.url` is
 - Connectors (`connector@1`; no stdio MCP):
   [writing-connectors](.agents/skills/writing-connectors/SKILL.md); references `plugins/connector-mcp`,
   `plugins/connector-openapi`.
-- Devices (`device-provider@1`): [writing-device-providers](.agents/skills/writing-device-providers/SKILL.md);
+- Devices (`device-provider@2`): [writing-device-providers](.agents/skills/writing-device-providers/SKILL.md);
   references `plugins/device-docker`, `plugins/device-e2b`. `plugins/device-docker/test/sandbox-proxy/haproxy.cfg`
   must stay byte-identical to core's `docker/sandbox-proxy/haproxy.cfg` (core checks it against the
   commit it pins).
