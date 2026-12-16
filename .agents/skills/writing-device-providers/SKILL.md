@@ -134,7 +134,8 @@ both command launches and all three rules-bearing file calls.
   directories to one conversation. Enforce protected paths even under an approved root. Reads remain
   subject to the machine's fixed exclusions. Ownerless devices use `writeRoots: "instance"`
   even with a project. Reject unsupported confinement with `SandboxScopeDeniedError`
-  before any effect. Reject `outsideSandbox` on baseline, file and sandboxed service calls.
+  before any effect. Reject `outsideSandbox` on `create`, `resume`, file calls and every
+  `ensureService` call, including those for host services.
   Only an authorized owner command may use it, subject to live local consent.
 - **Public egress.** `publicNetwork` is `"open"` or `{ allowlist: string[] }`. Validate
   names with `validateAllowHost`. An empty list closes public egress. Keep direct loopback
@@ -162,6 +163,8 @@ both command launches and all three rules-bearing file calls.
 Keep metadata addresses and hostnames closed regardless of grants. On Docker and local,
 check literals and every resolved address, then dial the checked numeric address. Deny
 link-local, proxy loopback and the host's own addresses even for approved private hosts.
+For a remote Docker endpoint, list the Docker host's addresses in `deniedCidrs`.
+The plugin can discover them automatically only for a local endpoint.
 Keep deployment-denied ranges closed. Document that allowlisted hosts can receive data.
 
 **E2B residual** ([plugins#521](https://github.com/capybara-hq/plugins/issues/521)).
@@ -188,6 +191,7 @@ the exact digest. Implement `stopHostService` and `stopTree` with durable fencin
 exact receipts after verified exit.
 
 **[Browser #1427](https://github.com/capybara-hq/core/issues/1427)** stays sandboxed.
+Only the approved platform Browser revision can receive private network grants.
 Keep private scopes separate by conversation. The local relay validates
 `syncServiceNetwork(h, snapshot, signal)` against the live enrollment and checks the
 acknowledgement and connection before returning. Forward the trusted `serviceRequest`
