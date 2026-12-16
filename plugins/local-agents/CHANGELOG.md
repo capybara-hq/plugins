@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.12
+
+### Patch Changes
+
+- 7f874f8: Test conversation target registration, ordered draft delivery, cancellation during lookup and rejected callbacks without starting a device service. No runtime behavior changes.
+
 ## 0.1.0-rc.11
 
 ### Minor Changes
