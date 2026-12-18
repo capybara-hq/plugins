@@ -148,7 +148,7 @@
     },
     {
       "name": "object-store-s3",
-      "version": "0.1.0-rc.17",
+      "version": "0.1.0-rc.18",
       "summary": {
         "en": "Store platform files and attachments on any S3-compatible object storage service.",
         "zh": "为平台接入兼容 S3 的对象存储，用于保存文件与附件。"
@@ -181,8 +181,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-object-store-s3",
-          "version": "0.1.0-rc.17",
-          "integrity": "sha512-UunnSL0QVRswO6LDPnYzUqWu8Sa2nYoFxz1C5T/9WiqTW5F9vlbnRAUtRP5ty6uZGjIhO+OySqy0tLI3MI5W5Q=="
+          "version": "0.1.0-rc.18",
+          "integrity": "sha512-V9n2/Ah8RwJj1mIP9zgafrKTS84KOGEmcZgCjdJSNzDeRM/gkCUeYwi8ecpe0XUx8NGKbNLffke0vbrmFfcOwA=="
         }
       }
     },
