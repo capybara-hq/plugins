@@ -18,6 +18,7 @@ The official store runs in the isolated tier (permission catalog 15, core#1519 P
 - `put` without a size: `beginMultipart`, `uploadPart` until it reports a count of 0 (the body ended), then `completeMultipart`. The host aborts an unfinished upload itself.
 - Check the call's `signal` before and after every step and let a failed step's error through; the host refuses a step outside the operation.
 - `uri(key)` returns exactly `s3://<bucket>/<key>`; the child sees no deployment config except the bucket while it answers `uri`.
+- During `execute` the child's `ctx.config` is empty (the host holds the whole reviewed config), so a provider never reads config in `execute`.
 - The host accepts the deployment config only with the fields `bucket`, `region`, `endpoint`, `publicEndpoint`, `forcePathStyle`, `accessKeyId`, `secretAccessKey`, all platform-only, and exactly the two keys `secret()` (core `reviewedStorageConfig`). Keep that shape.
 
 The contract and S3 notes below describe what the host implements on the provider's behalf.
