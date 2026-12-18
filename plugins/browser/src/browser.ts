@@ -467,8 +467,12 @@ async function requestBody(
   return new TextEncoder().encode(JSON.stringify(sent));
 }
 
-/** How long a panel's refresh waits for the service to answer again (a grant may restart it). */
-export const LOOPBACK_REFRESH_WAIT_MS = 20_000;
+/**
+ * How long a panel's refresh waits for the service to answer again (a grant may restart it). With
+ * the last {@link REFRESH_REQUEST_MS} request and the kernel's grant refresh (8 s under a route
+ * deadline) it keeps a grant route under the kernel's 30 s route budget.
+ */
+export const LOOPBACK_REFRESH_WAIT_MS = 12_000;
 
 /**
  * Pushes the conversation tree's live loopback ports to the running daemon outside a tool call

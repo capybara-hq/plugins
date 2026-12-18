@@ -169,17 +169,39 @@ describe("browser routes", () => {
       expiresAt: "2026-11-24T00:01:00Z",
     });
     const scope = { orgId: "org", conversationId: "conv", accountId: "acc", service: "browser" };
-    // the ticket does not wait for it: a running daemon gets the tree's live local ports beside
-    // (never started: ifRunning)
-    await vi.waitFor(() =>
-      expect(s.calls).toContainEqual({
-        fn: "request",
-        arg: { ...refreshBody([3999]), ifRunning: true },
-      }),
-    );
+    // inside the route: a running daemon has the tree's live local ports before the ticket
+    // answers (never started: ifRunning)
+    expect(s.calls).toContainEqual({
+      fn: "request",
+      arg: { ...refreshBody([3999]), ifRunning: true },
+    });
     expect(s.calls).toHaveLength(3);
     expect(s.calls).toContainEqual({ fn: "loopbackPorts", arg: scope });
     expect(s.calls).toContainEqual({ fn: "streamTicket", arg: scope });
+  });
+
+  it("stream-ticket answers only after its one refresh request settles, and still on a failed one", async () => {
+    let release: () => void = () => {};
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    const s = setup({
+      async request() {
+        await held;
+        throw new DeviceAccessError("not_running", "The service is not running.");
+      },
+    });
+    let answered = false;
+    const res = s.hit("POST /ui/stream-ticket", {}, conv).then((r) => {
+      answered = true;
+      return r;
+    });
+    await vi.waitFor(() => expect(s.calls.map((c) => c.fn)).toContain("loopbackPorts"));
+    await Promise.resolve();
+    expect(answered).toBe(false);
+    release();
+    // a stopped daemon never fails the ticket: the panel shows its "not running" state
+    expect((await res).status).toBe(200);
   });
 
   it("never sends a refresh for a conversation whose ports cannot be read (no device yet)", async () => {

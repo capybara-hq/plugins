@@ -29,7 +29,7 @@ export interface RouteDeps {
   >;
   /** Where an undelivered loopback refresh is logged. */
   log?: { warn(msg: string, meta?: Record<string, unknown>): void };
-  /** How long a grant or remove waits for the service to take the new set (default 20 s). */
+  /** How long a grant or remove waits for the service to take the new set (default 12 s). */
   loopbackRefreshWaitMs?: number;
   /** The panel's browser bundle (`ui/panel.js`, built by build-ui.ts). */
   panelScript: () => Promise<string | undefined>;
@@ -167,8 +167,9 @@ export function registerRoutes(
         ...scope,
         service: SERVICE,
       });
-      // Refresh ports after a successful mint. Do not wait for or start the daemon.
-      void refreshLoopbackPorts(deps, scope, 0);
+      // Refresh ports after a successful mint, once (wait 0) and inside the route: an isolated
+      // revision's device access ends with the route. Never starts the daemon (ifRunning).
+      await refreshLoopbackPorts(deps, scope, 0);
       return json(200, { url, expiresAt });
     }),
   });
