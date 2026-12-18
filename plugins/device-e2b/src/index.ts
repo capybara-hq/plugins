@@ -58,7 +58,9 @@ export const DeploymentConfig = platformOnly(
       domain: ui(
         z
           .string()
-          .regex(HOSTNAME_RE, {
+          // a refinement, not a pattern: the isolated tier's deployment config gate accepts only
+          // its own patterns (P5.1, capybara-hq/core#1519); the plugin still checks the value
+          .refine((value) => HOSTNAME_RE.test(value), {
             message: "domain must be a lowercase hostname such as e2b.app",
           })
           .default("e2b.app"),

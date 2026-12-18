@@ -3,7 +3,11 @@ const db = (): never => {
 };
 
 import { readFileSync } from "node:fs";
-import { DEVICE_PROVIDER_EXTENSION_POINT, parseDeviceReport } from "@capybara-hq/plugin-sdk";
+import {
+  configJsonSchema,
+  DEVICE_PROVIDER_EXTENSION_POINT,
+  parseDeviceReport,
+} from "@capybara-hq/plugin-sdk";
 import {
   assertExtensionSecretsReachable,
   extensionDeploymentSecretValues,
@@ -162,6 +166,16 @@ describe("device-e2b manifest", () => {
     expect(() =>
       DeploymentConfig.parse({ apiKey: "k", template: "t", timeoutSeconds: 90_000 }),
     ).toThrow();
+  });
+
+  it("deployment config stays inside the isolated tier's schema subset (no pattern)", () => {
+    const schema = JSON.stringify(configJsonSchema(plugin.config?.deployment as never));
+    expect(schema).not.toContain('"pattern"');
+    expect(DeploymentConfig.safeParse({ apiKey: "k", domain: "E2B.app" }).success).toBe(false);
+    expect(DeploymentConfig.safeParse({ apiKey: "k", domain: "e2b" }).success).toBe(false);
+    expect(DeploymentConfig.parse({ apiKey: "k", domain: "sbx.example.com" }).domain).toBe(
+      "sbx.example.com",
+    );
   });
 
   it("the removed openEgress / allowOpenEgress point at the network policy", () => {
