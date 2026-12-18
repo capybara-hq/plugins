@@ -206,7 +206,7 @@ function terminal(progress: StorageProgress, action: StorageStep): StorageInstru
  */
 export default defineExtension({
   name: "object-store-s3",
-  version: "0.1.0-rc.17",
+  version: "0.1.0-rc.18",
   sdk: "^0.1.0-rc.135",
   // Runs isolated: the kernel's host performs every S3 request (permission catalog 15).
   provides: [
