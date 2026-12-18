@@ -14,6 +14,8 @@ const refreshBody = (ports: number[]) => ({
 
 function setup(over: Partial<RouteDeps["deviceAccess"]> = {}, refreshWaitMs = 0) {
   const calls: { fn: string; arg: unknown }[] = [];
+  /** The first argument of each `request`: the panel's viewer scope, never a call. */
+  const targets: unknown[] = [];
   const routes = new Map<string, Handler>();
   const deps: RouteDeps = {
     deviceAccess: {
@@ -42,8 +44,9 @@ function setup(over: Partial<RouteDeps["deviceAccess"]> = {}, refreshWaitMs = 0)
       async revokeLoopbackPort(arg) {
         calls.push({ fn: "revokeLoopbackPort", arg });
       },
-      async request(_call, req) {
+      async request(at, req) {
         const body = JSON.parse(new TextDecoder().decode(req.body)) as Record<string, unknown>;
+        targets.push(at);
         calls.push({ fn: "request", arg: { ...body, ifRunning: req.ifRunning === true } });
         return new TextEncoder().encode(JSON.stringify({ ok: true, blockedHosts: [] }));
       },
@@ -84,7 +87,7 @@ function setup(over: Partial<RouteDeps["deviceAccess"]> = {}, refreshWaitMs = 0)
       caller,
     );
   };
-  return { calls, routes, hit };
+  return { calls, targets, routes, hit };
 }
 
 const conv: RouteCaller = {
@@ -176,6 +179,8 @@ describe("browser routes", () => {
       arg: { ...refreshBody([3999]), ifRunning: true },
     });
     expect(s.calls).toHaveLength(3);
+    // the viewer scope form: exactly the caller's org, account and conversation, no call fields
+    expect(s.targets).toEqual([{ orgId: "org", conversationId: "conv", accountId: "acc" }]);
     expect(s.calls).toContainEqual({ fn: "loopbackPorts", arg: scope });
     expect(s.calls).toContainEqual({ fn: "streamTicket", arg: scope });
   });

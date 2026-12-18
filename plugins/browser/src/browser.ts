@@ -477,8 +477,10 @@ export const LOOPBACK_REFRESH_WAIT_MS = 12_000;
 /**
  * Pushes the conversation tree's live loopback ports to the running daemon outside a tool call
  * (the person's grant or remove in the panel, a panel opening): an `ifRunning` `loopback_ports`
- * request, so nothing is started or resumed. A grant changes the service's network and may
- * restart it: the request is asked again with growing pauses for up to `waitMs` (0: once).
+ * request with the panel route's viewer scope, so nothing is started, resumed or bound. Runs only
+ * inside the panel's route handler: the kernel refuses the scope anywhere else. A grant changes
+ * the service's network and may restart it: the request is asked again with growing pauses for up
+ * to `waitMs` (0: once).
  * Resolves whether the daemon took the set; never throws (the daemon keeps its saved copy, and
  * the tree's next tool call sends the set anyway).
  */
@@ -490,16 +492,8 @@ export async function refreshLoopbackPorts(
   scope: { orgId: string; accountId: string; conversationId: string },
   waitMs: number,
 ): Promise<boolean> {
+  // bounds the pauses between attempts; each request has its own timeout
   const signal = AbortSignal.timeout(waitMs + REFRESH_REQUEST_MS);
-  // the panel's own scope as a call: the kernel checks the account owns the conversation
-  const call: ToolCallContext = {
-    ...scope,
-    ownerAccountId: scope.accountId,
-    agentId: "",
-    rootConversationId: scope.conversationId,
-    callId: "browser-panel-loopback",
-    signal,
-  };
   const until = Date.now() + waitMs;
   let pauseMs = RESTART_PAUSE_FIRST_MS;
   for (;;) {
@@ -522,7 +516,9 @@ export async function refreshLoopbackPorts(
       };
       const body = new TextEncoder().encode(JSON.stringify(sent));
       const reply = parseReply(
-        await deps.deviceAccess.request(call, {
+        // the viewer's own scope, not a call: the kernel admits it only in this route, for its
+        // verified viewer, ifRunning, within the route's budget
+        await deps.deviceAccess.request(scope, {
           service: SERVICE,
           body,
           timeoutMs: REFRESH_REQUEST_MS,
