@@ -1,7 +1,7 @@
 {
   "name": "@capybara-hq/plugin-object-store-s3",
   "version": "0.1.0-rc.17",
-  "description": "Object storage (object-store@1) on any S3-compatible service (AWS S3, MinIO, Ceph, OSS, TOS, ...) using the official @aws-sdk/client-s3",
+  "description": "Object storage (object-store@1) on any S3-compatible service (AWS S3, MinIO, Ceph, OSS, TOS, ...); the kernel's isolated host signs and performs the S3 requests",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -27,10 +27,6 @@
     "build": "tsc -b"
   },
   "dependencies": {
-    "@aws-sdk/client-s3": "^3.1154.0",
-    "@aws-sdk/lib-storage": "^3.1154.0",
-    "@aws-sdk/s3-presigned-post": "^3.1154.0",
-    "@aws-sdk/s3-request-presigner": "^3.1154.0",
     "@capybara-hq/plugin-sdk": "^0.1.0-rc.130",
     "zod": "^4.6.7"
   },
