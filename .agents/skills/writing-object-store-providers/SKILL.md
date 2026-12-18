@@ -1,13 +1,27 @@
 ---
 name: writing-object-store-providers
-description: 'Use when creating or changing an object store extension (provides object-store@1, e.g. plugins/object-store-s3), or when using ctx.storage in an extension: the semantics of each ObjectStore method (range, list pagination, deletePrefix, null when missing), presigned uploads whose size the store must enforce (POST policy key / content-length-range / Content-Type conditions), rejecting keys containing ${, presignGet disposition and responseContentType, publicEndpoint, what the kernel adds (key prefixes, StorageKeyError, TTL clamping, org cleanup), running under the CLI, and tests with SeaweedFS (startTestS3).'
+description: 'Use when creating or changing an object store extension (provides object-store@1, e.g. plugins/object-store-s3), or when using ctx.storage in an extension: the brokered provider (BrokeredObjectStore, its execute step sequences and uri, the config shape the host reviews), the semantics of each ObjectStore method (range, list pagination, deletePrefix, null when missing), presigned uploads whose size the store must enforce (POST policy key / content-length-range / Content-Type conditions), rejecting keys containing ${, presignGet disposition and responseContentType, publicEndpoint, what the kernel adds (key prefixes, StorageKeyError, TTL clamping, org cleanup), running under the CLI, and tests with SeaweedFS (startTestS3).'
 ---
 
 # Writing object store extensions
 
 Object storage holds attachments, artifacts delivered by sandboxes, skill files, plugin packages and extension data. `object-store@1` is a **single-select, brokered** extension point: a deployment installs only one provider, an extension cannot `requires` it and uses it only through `ctx.storage` (the manifest declares `permissions.storage`). For general extension writing see `.agents/skills/writing-extensions`.
 
-Reference implementation: `plugins/object-store-s3` (the official `@aws-sdk/client-s3`; works with the S3-compatible interfaces of AWS S3, MinIO, Ceph, SeaweedFS and OSS / TOS). It is a bootstrap plugin: core pins its version and sha512 and every deployment installs it.
+Reference implementation: `plugins/object-store-s3` (works with the S3-compatible interfaces of AWS S3, MinIO, Ceph, SeaweedFS and OSS / TOS). It is a bootstrap plugin: core pins its version and sha512 and every deployment installs it.
+
+## Brokered provider (`BrokeredObjectStore`)
+
+The official store runs in the isolated tier (permission catalog 15, core#1519 P5.2) and holds no S3 client: `setup` calls `ctx.provide(OBJECT_STORE_EXTENSION_POINT, store)` with a `BrokeredObjectStore` (`transport: "s3"`, `execute(operation, step, signal)`, optional `uri(key)`). The kernel's host builds the caller-facing `ObjectStore` below and signs and performs every S3 request itself, with the reviewed deployment config and the plugin's `ctx.net` (the `object-store` private endpoint alias). The provider only chooses the next step of the current operation; the host derives every argument, keeps pages, parts and upload IDs, and returns an opaque `StorageInstruction` (never a signed URL or a form).
+
+- One terminal step for `head`, `delete`, `get`, `list`, `put` with a size, `presignGet` and `presignPut` (the step named like the method).
+- `deletePrefix`: `listForDeletion` until it completes, a `deletePage` after each page.
+- `put` without a size: `beginMultipart`, `uploadPart` until it reports a count of 0 (the body ended), then `completeMultipart`. The host aborts an unfinished upload itself.
+- Check the call's `signal` before and after every step and let a failed step's error through; the host refuses a step outside the operation.
+- `uri(key)` returns exactly `s3://<bucket>/<key>`; the child sees no deployment config except the bucket while it answers `uri`.
+- During `execute` the child's `ctx.config` is empty (the host holds the whole reviewed config), so a provider never reads config in `execute`.
+- The host accepts the deployment config only with the fields `bucket`, `region`, `endpoint`, `publicEndpoint`, `forcePathStyle`, `accessKeyId`, `secretAccessKey`, all platform-only, and exactly the two keys `secret()` (core `reviewedStorageConfig`). Keep that shape.
+
+The contract and S3 notes below describe what the host implements on the provider's behalf.
 
 ## Contract: `ObjectStore` (SDK `storage.ts`)
 
@@ -47,14 +61,13 @@ The provider only sees full keys; prefixing and isolation are the kernel's (deta
 
 ## Writing notes
 
-- Stateless: build the client from config; no module-level connection or credential caches (multi-replica discipline). Use `secret()` for key fields.
-- Stream uploads / downloads; never read a large object entirely into memory.
+- Stateless: no module-level state (multi-replica discipline); read `ctx.config` at call time, not in `setup`. Use `secret()` for key fields.
 - Error messages carry no credentials or signatures.
-- **The CLI uses your store without a plugin host**: `capybara plugins import` and `capybara bootstrap` run your `setup` with a context offering only `ctx.config` and `ctx.provide` (any other `ctx` member throws), with the deployment config validated by your schema. Keep `setup` to building the store from `ctx.config` and calling `ctx.provide`, or the CLI refuses with "Object storage is not available to the CLI".
+- Keep `setup` to calling `ctx.provide`. The CLI (`capybara plugins import`, `capybara bootstrap`) does not run an isolated store in process: it refuses and points the operator at `/admin/plugins`.
 
 ## Testing
 
+- A brokered provider's tests drive `execute` with a fake `step`: the step sequence of every method (single terminal steps, deletePrefix across pages, multipart put), a step that fails or ends the operation early, abort between steps, `uri`, and the config shape the host reviews. See `plugins/object-store-s3/test/brokered.test.ts`. The S3 behaviour itself (range, pagination, POST policy enforcement, `${` keys, TTL, `publicEndpoint`) is the host's and is tested in core.
 - `startTestS3()` from `@capybara-hq/testing`: the official SeaweedFS image (`TEST_S3_IMAGE`, swap it for a private mirror with `CAPYBARA_TEST_S3_IMAGE`); returns `{ endpoint, region, bucket, accessKey, secretKey }`, accessed path-style.
-- A provider covers at least: put / head / get (including range) / delete, streaming put (with and without size), abort, list pagination, deletePrefix across several batches, presignGet disposition and file name, presignPut with over `maxSize` / a changed key / a changed type rejected by the **store**, `${` keys rejected, the TTL range, and `publicEndpoint`. See `plugins/object-store-s3/test/s3.test.ts`.
 - A plugin that uses `ctx.storage` cannot load `object-store-s3` in its tests (`plugin-test-imports`: a plugin test imports only the SDK, testing, model-fake and itself); load the fake store shipped by `@capybara-hq/testing` (`fakeExtensionDir("fake-object-store")`, configured with what `startTestS3()` returns) next to your plugin.
 - Run: `pnpm exec vitest run plugins/object-store-s3` from the repository root.
