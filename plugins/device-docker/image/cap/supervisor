@@ -10,8 +10,13 @@
 # frames of the same shape: `{"t":"out"|"err",...}`, then exactly one `{"t":"result","ok":...}`,
 # last. stderr is diagnostics only. Each subcommand names the user it must run as (sandbox,
 # capybara-svc or root, by name); any other user is refused. Root frames carry `agentDigest`, the
-# kernel's pin of this tree: before anything else is parsed the tree is hashed again, its
-# ownership and modes checked, and the call refused on any difference.
+# kernel's pin of this tree: the tree is hashed and its ownership and modes checked before the
+# frame is read, and the call is refused on any difference before anything else is parsed.
+#
+# Commands (`exec`, `background.start`) are root verbs: the per-tag supervisor runs as root, sets
+# PR_SET_CHILD_SUBREAPER and drops only the command to its run-as user, so the command can neither
+# signal its supervisor nor leave its subtree. Every record that decides a stop, a settle, a
+# verification or an eviction is written by root under /var/lib/capybara/cmd.
 #
 # Python standard library only, always run with -I; the PATH is fixed below.
 import base64
@@ -28,6 +33,7 @@ import pwd
 import re
 import selectors
 import signal
+import socket
 import stat
 import struct
 import subprocess
@@ -43,8 +49,9 @@ SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 
 AGENT_DIR = "/opt/cap"
 STATE = "/var/lib/capybara"
-BG = STATE + "/bg"
-SPOOL = BG + "/spool"
+# Root-owned command records (0755, files 0644): identity, start marker, exit record, spool.
+CMD = STATE + "/cmd"
+CMD_SPOOL = CMD + "/spool"
 STOPS = STATE + "/stops"
 WATERMARK = STOPS + "/watermark"
 ROOT_STATE = STATE + "/root"
@@ -55,11 +62,13 @@ INCARNATION = RUN_CAP + "/incarnation"
 # The readable copy of the hardened-state record for the non-root subcommands, which cannot read
 # ROOT_STATE. It lives on the per-incarnation tmpfs and binds the same digest and incarnation.
 HARDENED_PUBLIC = RUN_CAP + "/hardened"
+YAMA = "/proc/sys/kernel/yama/ptrace_scope"
 
 SANDBOX = "sandbox"
 SVC = "capybara-svc"
 ROOT = "root"
 CAPYBARA_ACCOUNTS = (SANDBOX, SVC)
+RUN_AS = (SANDBOX,)
 
 # Copies of the SDK's constants (@capybara-hq/plugin-sdk); test/agent-contract.test.ts checks them.
 CLOCK_SKEW_MS = 120_000
@@ -81,11 +90,16 @@ LIST_TIMEOUT_SECONDS = 30
 SPOOL_KEEP = 64
 RECORD_KEEP = 4096
 MAX_KILL_TAGS = 1000
+MAX_LIVE_TAGS = 4096
 KILL_DEADLINE_S = 10.0
 SUPERVISOR_GRACE_S = 3.0
 
+PR_SET_DUMPABLE = 4
+PR_SET_CHILD_SUBREAPER = 36
+
 # The setuid / setgid files the image may hold: Debian trixie's own (shadow, util-linux,
-# openssh) and sudo, which E2B's template adds. Anything else refuses `version`.
+# openssh) and sudo, which E2B's template adds. Anything else refuses `version`, unless it is
+# owned by (setuid) or grouped to (setgid) a capybara account: those grant nothing beyond it.
 SETUID_ALLOWLIST = frozenset([
     "/usr/bin/chage",
     "/usr/bin/chfn",
@@ -105,7 +119,8 @@ SETUID_ALLOWLIST = frozenset([
 SUDO_GROUPS = ("sudo", "wheel", "admin")
 NOLOGIN_SHELLS = frozenset(["/usr/sbin/nologin", "/sbin/nologin", "/bin/false", "/usr/bin/false"])
 NOLOGIN = "/usr/sbin/nologin"
-SKIP_WALK = frozenset(["/proc", "/sys", "/dev"])
+NEVER_WALKED = ("/proc", "/sys", "/dev")
+SU_SERVICES = ("su", "su-l")
 
 TAG_V7 = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z")
 UUID_V4 = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z")
@@ -121,6 +136,14 @@ class Refusal(Exception):
         self.message = message
 
 
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+def prctl(option, arg):
+    if libc.prctl(option, arg, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl failed")
+
+
 # ---------- frames ----------
 
 
@@ -134,11 +157,9 @@ _result_sent = False
 
 def emit(frame):
     data = canonical(frame)
-    buf = struct.pack(">I", len(data)) + data
-    view = memoryview(buf)
+    view = memoryview(struct.pack(">I", len(data)) + data)
     while view:
-        n = os.write(1, view)
-        view = view[n:]
+        view = view[os.write(1, view):]
 
 
 def send_result(ok, payload):
@@ -175,8 +196,7 @@ def bad_constant(_name):
 
 
 def read_frame():
-    head = read_exact(4)
-    (n,) = struct.unpack(">I", head)
+    (n,) = struct.unpack(">I", read_exact(4))
     if n > FRAME_MAX:
         raise Refusal("frame_too_large", "The request frame is larger than 8 MiB + 64 KiB.")
     body = read_exact(n)
@@ -284,7 +304,7 @@ def proc_cmdline(pid):
     try:
         with open("/proc/%d/cmdline" % pid, "rb") as f:
             return f.read().split(b"\0")
-    except (FileNotFoundError, ProcessLookupError):
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
         return None
 
 
@@ -317,6 +337,130 @@ def descendants(snap, root_pid):
     return out
 
 
+# ---------- root-owned directories, written through no-follow descriptors ----------
+
+
+def check_owned_dir(path, mode, code="invalid_state"):
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        raise Refusal(code, path + " is missing.")
+    if (not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_gid != 0
+            or stat.S_IMODE(st.st_mode) != mode):
+        raise Refusal(code, path + " is not a root-owned %o directory." % mode)
+
+
+def open_dir(path):
+    """A descriptor of a root-owned directory, opened without following a link."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        raise Refusal("invalid_state", path + " is not a directory (or is a link).")
+    st = os.fstat(fd)
+    if st.st_uid != 0 or stat.S_IMODE(st.st_mode) & 0o022:
+        os.close(fd)
+        raise Refusal("invalid_state", path + " is not a root-owned directory.")
+    return fd
+
+
+def fsync_fd(fd):
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+
+
+def write_in(dpath, name, data, mode=0o644, exclusive=False):
+    """Writes `name` in a root-owned directory: a temporary file, then link (exclusive) or
+    rename. True unless `exclusive` and it already exists."""
+    dfd = open_dir(dpath)
+    tmp = ".%s.%s.tmp" % (name, uuid.uuid4().hex)
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     mode, dir_fd=dfd)
+        try:
+            os.fchmod(fd, mode)
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if exclusive:
+            try:
+                os.link(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+            except FileExistsError:
+                return False
+            finally:
+                os.unlink(tmp, dir_fd=dfd)
+        else:
+            os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        fsync_fd(dfd)
+        return True
+    finally:
+        os.close(dfd)
+
+
+def open_new_in(dpath, name, mode=0o644):
+    dfd = open_dir(dpath)
+    try:
+        return os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                       mode, dir_fd=dfd)
+    finally:
+        os.close(dfd)
+
+
+def unlink_in(dpath, name):
+    dfd = open_dir(dpath)
+    try:
+        os.unlink(name, dir_fd=dfd)
+    except FileNotFoundError:
+        pass
+    finally:
+        os.close(dfd)
+
+
+def read_json_nofollow(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            return None
+        raise
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            return None
+        try:
+            v = json.loads(f.read(1 << 20).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return None
+    return v if isinstance(v, dict) else None
+
+
+def write_atomic(path, data, mode, uid=0, gid=0):
+    """Replaces a root file (outside the agent's own directories) keeping its owner."""
+    d = os.path.dirname(path)
+    tmp = os.path.join(d, ".%s.%s.tmp" % (os.path.basename(path), uuid.uuid4().hex))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    try:
+        os.fchmod(fd, mode)
+        os.fchown(fd, uid, gid)
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fsync_fd(dfd)
+    finally:
+        os.close(dfd)
+
+
 # ---------- the incarnation and the hardened state ----------
 
 
@@ -341,59 +485,17 @@ def current_incarnation():
     return value
 
 
-def read_json_nofollow(path):
+def require_hardened(incarnation, digest, path=HARDENED_PUBLIC, mode=0o644):
+    """Work runs only after harden on this incarnation and this agent tree."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except (FileNotFoundError, NotADirectoryError):
-        return None
-    except OSError as e:
-        if e.errno == errno.ELOOP:
-            return None
-        raise
-    with os.fdopen(fd, "rb") as f:
-        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-            return None
-        try:
-            v = json.loads(f.read(1 << 20).decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            return None
-    return v if isinstance(v, dict) else None
-
-
-def require_hardened(incarnation):
-    """Non-root subcommands run only after harden on this incarnation and this agent tree."""
-    try:
-        check_root_file(HARDENED_PUBLIC, 0o644, "file")
+        check_root_file(path, mode, "file")
     except FileNotFoundError:
         raise Refusal("not_hardened", "This incarnation is not hardened yet (run harden first).")
     except Refusal:
         raise Refusal("not_hardened", "The hardened-state record is invalid.")
-    rec = read_json_nofollow(HARDENED_PUBLIC)
-    if (rec is None or rec.get("incarnation") != incarnation
-            or rec.get("agentDigest") != tree_digest()):
+    rec = read_json_nofollow(path)
+    if rec is None or rec.get("incarnation") != incarnation or rec.get("agentDigest") != digest:
         raise Refusal("not_hardened", "The hardened-state record does not match this incarnation.")
-
-
-def write_atomic(path, data, mode, uid=0, gid=0):
-    d = os.path.dirname(path)
-    tmp = os.path.join(d, ".%s.%s.tmp" % (os.path.basename(path), uuid.uuid4().hex))
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
-    try:
-        os.fchmod(fd, mode)
-        if os.geteuid() == 0:
-            os.fchown(fd, uid, gid)
-        view = memoryview(data)
-        while view:
-            view = view[os.write(fd, view):]
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
-    dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(dfd)
-    finally:
-        os.close(dfd)
 
 
 # ---------- integrity ----------
@@ -452,23 +554,49 @@ def tree_digest():
     return h.hexdigest()
 
 
-def root_precheck(frame):
+def compare_digest(frame, actual):
     digest = frame.get("agentDigest")
-    actual = tree_digest()
     if not isinstance(digest, str) or not DIGEST.match(digest) or digest != actual:
         raise Refusal("agent_digest_mismatch", "The agent tree does not match the pinned digest.")
-    return actual
+
+
+class Unclear(Exception):
+    """A configuration the checks cannot evaluate: always a refusal."""
+
+
+def passwd_entries():
+    with open("/etc/passwd") as f:
+        return [line.rstrip("\n").split(":") for line in f if line.count(":") >= 6]
+
+
+def shadow_entries():
+    out = {}
+    try:
+        with open("/etc/shadow") as f:
+            for line in f:
+                parts = line.rstrip("\n").split(":")
+                if len(parts) >= 2:
+                    out[parts[0]] = parts[1]
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def locked(field):
+    return field.startswith("!") or field.startswith("*")
+
+
+def password_field(p, shadow):
+    return shadow.get(p[0], "!") if p[1] == "x" else p[1]
 
 
 def account_groups(name):
+    """(uid, primary gid, the groups listing `name` as a member: names and gids)."""
     pw = pwd.getpwnam(name)
-    names = {g.gr_name for g in grp.getgrall() if name in g.gr_mem}
-    gids = {g.gr_gid for g in grp.getgrall() if name in g.gr_mem} | {pw.pw_gid}
-    try:
-        names.add(grp.getgrgid(pw.pw_gid).gr_name)
-    except KeyError:
-        pass
-    return pw.pw_uid, names, gids
+    member = [g for g in grp.getgrall() if name in g.gr_mem]
+    names = {g.gr_name for g in member}
+    gids = {g.gr_gid for g in member}
+    return pw.pw_uid, pw.pw_gid, names, gids
 
 
 def sudoers_files():
@@ -481,9 +609,12 @@ def sudoers_files():
     return files
 
 
-def sudoers_lines(path, seen=None):
-    """The logical lines of a sudoers file and of what it includes (continuations joined)."""
-    seen = set() if seen is None else seen
+def sudoers_lines(path, seen):
+    """The logical lines of a sudoers file and of what it includes (continuations joined).
+
+    A relative include resolves against the including file's directory, as sudo does; an
+    include that does not resolve, or names `%h`, is Unclear.
+    """
     if path in seen:
         return []
     seen.add(path)
@@ -493,13 +624,20 @@ def sudoers_lines(path, seen=None):
     out = []
     for line in raw.split("\n"):
         s = line.strip()
-        m = re.match(r"[#@](include|includedir)\s+(\S+)", s)
+        m = re.match(r"[#@](include|includedir)\s+(.+?)\s*$", s)
         if m:
-            target = m.group(2)
+            target = m.group(2).strip('"')
+            if "%h" in target:
+                raise Unclear(path + ": an include names %h")
+            if not target.startswith("/"):
+                target = os.path.normpath(os.path.join(os.path.dirname(path), target))
             if m.group(1) == "include":
-                if os.path.exists(target):
-                    out.extend(sudoers_lines(target, seen))
-            elif os.path.isdir(target):
+                if not os.path.isfile(target):
+                    raise Unclear(path + ": the include " + target + " does not resolve")
+                out.extend(sudoers_lines(target, seen))
+            else:
+                if not os.path.isdir(target):
+                    raise Unclear(path + ": the includedir " + target + " does not resolve")
                 for name in sorted(os.listdir(target)):
                     if not name.endswith("~") and "." not in name:
                         out.extend(sudoers_lines(os.path.join(target, name), seen))
@@ -514,7 +652,8 @@ def all_sudoers_lines():
     seen = set()
     out = []
     for path in sudoers_files():
-        out.extend(sudoers_lines(path, seen))
+        if os.path.isfile(path):
+            out.extend(sudoers_lines(path, seen))
     return out
 
 
@@ -522,8 +661,12 @@ def sudo_grants(names):
     """A sudoers rule that can grant one of `names` anything (fail closed on what is unclear)."""
     targets = {}
     for n in names:
-        uid, groups, gids = account_groups(n)
-        targets[n] = (uid, groups, gids)
+        uid, gid, groups, gids = account_groups(n)
+        try:
+            groups = groups | {grp.getgrgid(gid).gr_name}
+        except KeyError:
+            pass
+        targets[n] = (uid, groups, gids | {gid})
     aliases = {}
     rules = []
     for path, s in all_sudoers_lines():
@@ -570,28 +713,6 @@ def sudo_grants(names):
     return None
 
 
-def shadow_entries():
-    out = []
-    try:
-        with open("/etc/shadow") as f:
-            for line in f:
-                parts = line.rstrip("\n").split(":")
-                if len(parts) >= 2:
-                    out.append(parts)
-    except FileNotFoundError:
-        pass
-    return out
-
-
-def passwd_entries():
-    with open("/etc/passwd") as f:
-        return [line.rstrip("\n").split(":") for line in f if line.count(":") >= 6]
-
-
-def locked(field):
-    return field.startswith("!") or field.startswith("*")
-
-
 def pam_files():
     if not os.path.isdir("/etc/pam.d"):
         return []
@@ -600,6 +721,72 @@ def pam_files():
 
 
 NULLOK = re.compile(r"[ \t]+nullok(_secure)?(?=\s|$)")
+
+
+def pam_auth_stack(service, seen=None):
+    """The auth entries of a PAM service and everything it includes: (file, control, module,
+    the previous auth entry of the same file). A missing include is Unclear."""
+    seen = set() if seen is None else seen
+    path = service if service.startswith("/") else os.path.join("/etc/pam.d", service)
+    if path in seen:
+        return []
+    seen.add(path)
+    if not os.path.isfile(path):
+        raise Unclear("the PAM file " + path + " does not resolve")
+    out = []
+    prev = None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            s = line.split("#", 1)[0].strip()
+            if not s:
+                continue
+            tokens = s.split()
+            if tokens[0] == "@include":
+                if len(tokens) < 2:
+                    raise Unclear(path + ": an empty @include")
+                out.extend(pam_auth_stack(tokens[1], seen))
+                continue
+            kind = tokens[0].lstrip("-")
+            if kind != "auth" or len(tokens) < 3:
+                continue
+            rest = s.split(None, 1)[1]
+            if rest.startswith("["):
+                end = rest.find("]")
+                if end < 0:
+                    raise Unclear(path + ": an unreadable control")
+                control, after = rest[:end + 1], rest[end + 1:].split()
+            else:
+                control, after = rest.split()[0], rest.split()[1:]
+            if not after:
+                raise Unclear(path + ": an auth entry without a module")
+            module = after[0]
+            if control in ("include", "substack"):
+                out.extend(pam_auth_stack(module, seen))
+                continue
+            entry = (path, control, os.path.basename(module))
+            out.append(entry + (prev,))
+            prev = entry
+    return out
+
+
+def su_stack_problems():
+    """su must not admit anyone without authentication: no pam_rootok, and pam_permit only as
+    Debian's `requisite pam_deny.so` then `required pam_permit.so` tail."""
+    problems = []
+    for service in SU_SERVICES:
+        if not os.path.exists(os.path.join("/etc/pam.d", service)):
+            continue
+        try:
+            for path, control, module, prev in pam_auth_stack(service):
+                if module == "pam_rootok.so":
+                    problems.append(path + ": su admits root without authentication (pam_rootok)")
+                if module == "pam_permit.so" and not (
+                        control == "required" and prev is not None and prev[0] == path
+                        and prev[1] == "requisite" and prev[2] == "pam_deny.so"):
+                    problems.append(path + ": su can succeed through pam_permit")
+        except Unclear as e:
+            problems.append(str(e))
+    return problems
 
 
 def human_accounts():
@@ -611,14 +798,16 @@ def human_accounts():
 def hardened_state_problems():
     """What `harden` fixes and `version` refuses: one line per problem."""
     problems = []
-    shadow = {p[0]: p[1] for p in shadow_entries()}
+    shadow = shadow_entries()
     for p in passwd_entries():
-        field = shadow.get(p[0], p[1]) if p[1] == "x" else p[1]
-        if field == "" or field == "NP":
+        if password_field(p, shadow) in ("", "NP"):
             problems.append("the account " + p[0] + " has an empty password")
-    for path, s in all_sudoers_lines():
-        if "NOPASSWD" in s:
-            problems.append(path + " holds a NOPASSWD rule")
+    try:
+        for path, s in all_sudoers_lines():
+            if "NOPASSWD" in s:
+                problems.append(path + " holds a NOPASSWD rule")
+    except Unclear as e:
+        problems.append(str(e))
     for path in pam_files():
         with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
@@ -634,51 +823,91 @@ def hardened_state_problems():
                                     if p[3].isdigit() and int(p[3]) == gr.gr_gid}
         if members:
             problems.append("the group " + g + " has members")
+    for n in CAPYBARA_ACCOUNTS:
+        _uid, _gid, names, _gids = account_groups(n)
+        if names:
+            problems.append(n + " has supplementary groups: " + ", ".join(sorted(names)))
     for p in human_accounts():
         if p[6] not in NOLOGIN_SHELLS:
             problems.append("the account " + p[0] + " has a login shell")
+    problems.extend(su_stack_problems())
     return problems
+
+
+def ptrace_scope():
+    """(value or None, whether this side may write it)."""
+    try:
+        with open(YAMA) as f:
+            value = int(f.read().strip())
+    except (OSError, ValueError):
+        return None, False
+    try:
+        writable = not (os.statvfs(YAMA).f_flag & os.ST_RDONLY)
+    except OSError:
+        writable = False
+    return value, writable
 
 
 def escalation_problems():
     problems = []
     try:
-        st = os.lstat(ROOT_STATE)
-        if (not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_gid != 0
-                or stat.S_IMODE(st.st_mode) != 0o700):
-            problems.append(ROOT_STATE + " is not a root-owned 0700 directory")
-    except FileNotFoundError:
-        problems.append(ROOT_STATE + " is missing")
+        check_owned_dir(ROOT_STATE, 0o700)
+    except Refusal as r:
+        problems.append(r.message)
     for n in CAPYBARA_ACCOUNTS:
-        uid, groups, gids = account_groups(n)
-        if uid == 0:
-            problems.append(n + " is root")
-        bad = groups & set(SUDO_GROUPS)
-        if bad:
-            problems.append(n + " is in " + ", ".join(sorted(bad)))
-    grant = sudo_grants(CAPYBARA_ACCOUNTS)
+        uid, gid, names, _gids = account_groups(n)
+        if uid == 0 or gid == 0:
+            problems.append(n + " is root or in the root group")
+        if names:
+            problems.append(n + " has supplementary groups: " + ", ".join(sorted(names)))
+    try:
+        grant = sudo_grants(CAPYBARA_ACCOUNTS)
+    except Unclear as e:
+        grant = str(e)
     if grant:
         problems.append(grant)
-    root_pw = [p for p in passwd_entries() if p[0] == "root"]
-    shadow = {p[0]: p[1] for p in shadow_entries()}
-    if not root_pw:
+    shadow = shadow_entries()
+    zero = [p for p in passwd_entries() if p[2] == "0"]
+    if not zero:
         problems.append("no root account")
-    else:
-        field = root_pw[0][1]
-        if field != "x" and not locked(field):
-            problems.append("the root password is not locked")
-        if field == "x" and "root" in shadow and not locked(shadow["root"]):
-            problems.append("the root password is not locked")
+    for p in zero:
+        if not locked(password_field(p, shadow)):
+            problems.append("the uid 0 account " + p[0] + " has no locked password")
+    problems.extend(su_stack_problems())
+    value, writable = ptrace_scope()
+    if value is not None and value < 1 and writable:
+        problems.append("kernel.yama.ptrace_scope is below 1")
     problems.extend(setuid_problems())
     return problems
 
 
+def mount_table():
+    """mount point -> nosuid, from /proc/self/mountinfo (the last mount at a point wins)."""
+    out = {}
+    with open("/proc/self/mountinfo") as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) < 6:
+                continue
+            point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), parts[4])
+            out[point] = "nosuid" in parts[5].split(",")
+    return out
+
+
 def setuid_problems():
-    root_dev = os.lstat("/").st_dev
+    """Setuid / setgid files and file capabilities on every mount except proc, sys, dev and
+    nosuid mounts (where the kernel honours neither)."""
+    mounts = mount_table()
+    sandbox_ids = set()
+    for n in CAPYBARA_ACCOUNTS:
+        pw = pwd.getpwnam(n)
+        sandbox_ids.add((pw.pw_uid, pw.pw_gid))
+    own_uids = {u for u, _ in sandbox_ids}
+    own_gids = {g for _, g in sandbox_ids}
     problems = []
-    stack = ["/"]
+    stack = [("/", mounts.get("/", False))]
     while stack:
-        d = stack.pop()
+        d, nosuid = stack.pop()
         try:
             it = os.scandir(d)
         except OSError:
@@ -686,36 +915,43 @@ def setuid_problems():
         with it:
             for e in it:
                 path = e.path if d != "/" else "/" + e.name
-                if path in SKIP_WALK:
+                if path in NEVER_WALKED:
                     continue
                 try:
                     st = e.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                if st.st_dev != root_dev:
-                    continue
                 if stat.S_ISDIR(st.st_mode):
-                    stack.append(path)
-                elif stat.S_ISREG(st.st_mode):
-                    if st.st_mode & (stat.S_ISUID | stat.S_ISGID) and path not in SETUID_ALLOWLIST:
-                        problems.append(path + " is setuid or setgid")
-                    try:
-                        os.getxattr(path, "security.capability", follow_symlinks=False)
-                        problems.append(path + " carries file capabilities")
-                    except OSError:
-                        pass
+                    stack.append((path, mounts.get(path, nosuid)))
+                    continue
+                if nosuid or not stat.S_ISREG(st.st_mode):
+                    continue
+                if path not in SETUID_ALLOWLIST:
+                    if st.st_mode & stat.S_ISUID and st.st_uid not in own_uids:
+                        problems.append(path + " is setuid")
+                    if st.st_mode & stat.S_ISGID and st.st_gid not in own_gids:
+                        problems.append(path + " is setgid")
+                try:
+                    os.getxattr(path, "security.capability", follow_symlinks=False)
+                    problems.append(path + " carries file capabilities")
+                except OSError:
+                    pass
                 if len(problems) > 20:
                     return problems
     return problems
 
 
-# ---------- records ----------
+# ---------- command records (root-owned) ----------
 
 
-def rec_path(tag, ext):
+def rec_name(tag, ext):
+    return tag + ext
+
+
+def cmd_path(tag, ext):
     if ext in (".spool", ".trunc"):
-        return os.path.join(SPOOL, tag + ext)
-    return os.path.join(BG, tag + ext)
+        return os.path.join(CMD_SPOOL, tag + ext)
+    return os.path.join(CMD, tag + ext)
 
 
 def exists(path):
@@ -740,8 +976,7 @@ def watermark():
         if st.st_uid != 0 or stat.S_IMODE(st.st_mode) & 0o022:
             raise Refusal("invalid_state", "The command watermark is not root-owned.")
         try:
-            v = json.loads(f.read())
-            ms = v["ms"]
+            ms = json.loads(f.read())["ms"]
         except (ValueError, KeyError, TypeError):
             raise Refusal("invalid_state", "The command watermark is unreadable.")
     if not is_int(ms) or ms < 0:
@@ -750,7 +985,7 @@ def watermark():
 
 
 def record(tag):
-    rec = read_json_nofollow(rec_path(tag, ".rec"))
+    rec = read_json_nofollow(cmd_path(tag, ".rec"))
     if rec is None or rec.get("tag") != tag:
         return None
     for k in ("pid", "startTime"):
@@ -773,15 +1008,19 @@ def identity_live(ident, boot=None, inc=None, snap=None):
     return st is not None and st[4] == ident.get("startTime") and st[0] != "Z"
 
 
-def is_supervisor(pid, tag):
+def is_supervisor(pid, tag, snap=None):
+    """A root process running this agent's command supervisor for `tag`."""
+    ids = (snap[pid]["ruid"], snap[pid]["euid"]) if snap and pid in snap else proc_uids(pid)
+    if ids != (0, 0):
+        return False
     argv = proc_cmdline(pid)
     return (argv is not None and len(argv) >= 5 and argv[2] == AGENT_DIR.encode() + b"/supervisor"
             and argv[3] in (b"exec", b"background.start") and argv[4] == tag.encode())
 
 
 def attributable(snap, tag, uids):
-    """Processes of `uids` in the session or group of the tag's command (it is their leader)."""
-    cmd = read_json_nofollow(rec_path(tag, ".cmd"))
+    """Processes of `uids` in the session or group of the tag's command (root's record)."""
+    cmd = read_json_nofollow(cmd_path(tag, ".cmd"))
     if cmd is None or not is_int(cmd.get("pid")) or not is_int(cmd.get("startTime")):
         return set()
     lead = cmd["pid"]
@@ -790,23 +1029,26 @@ def attributable(snap, tag, uids):
             and p["state"] != "Z" and (p["ruid"] in uids or p["euid"] in uids)}
 
 
+def capybara_uids():
+    return {uid_of(SANDBOX), uid_of(SVC)}
+
+
 def command_running(tag, rec, inc):
-    if rec is not None and identity_live(rec, inc=inc):
+    snap = scan_processes()
+    if rec is not None and identity_live(rec, inc=inc, snap=snap) and is_supervisor(
+            rec["pid"], tag, snap):
         return True
-    if exists(rec_path(tag, ".exit")):
+    if exists(cmd_path(tag, ".exit")):
         return False
-    try:
-        uids = {uid_of(SANDBOX), uid_of(SVC)}
-    except KeyError:
-        uids = set()
-    return bool(attributable(scan_processes(), tag, uids))
+    return bool(attributable(snap, tag, capybara_uids()))
 
 
 # ---------- process control (root) ----------
 
 
-def signal_process(pid, expect, uids, sig):
-    """Signals `pid` through a pidfd only while it is still the process `expect` describes."""
+def signal_process(pid, expect, allow, sig):
+    """Signals `pid` through a pidfd only while it is still the process `expect` describes and
+    `allow(pid)` holds."""
     try:
         fd = os.pidfd_open(pid)
     except ProcessLookupError:
@@ -817,10 +1059,7 @@ def signal_process(pid, expect, uids, sig):
         fd = None
     try:
         st = proc_stat(pid)
-        ids = proc_uids(pid)
-        if st is None or ids is None or st[4] != expect["start"]:
-            return False
-        if ids[0] not in uids and ids[1] not in uids:
+        if st is None or st[4] != expect["start"] or not allow(pid):
             return False
         if fd is not None:
             signal.pidfd_send_signal(fd, sig)
@@ -834,8 +1073,17 @@ def signal_process(pid, expect, uids, sig):
             os.close(fd)
 
 
+def of_uid(uids):
+    def allow(pid):
+        ids = proc_uids(pid)
+        return ids is not None and (ids[0] in uids or ids[1] in uids)
+    return allow
+
+
 def freeze_and_kill(select, uids):
-    """Stops every selected process (repeating until no new one appears), then kills them all."""
+    """Stops every selected process of `uids` (repeating until no new one appears), then kills
+    them all."""
+    allow = of_uid(uids)
     frozen = {}
     for _ in range(200):
         snap = scan_processes()
@@ -844,19 +1092,12 @@ def freeze_and_kill(select, uids):
         if not fresh:
             break
         for pid, p in fresh.items():
-            if signal_process(pid, p, uids, signal.SIGSTOP):
-                frozen[pid] = p
-            else:
-                frozen[pid] = None
+            frozen[pid] = p if signal_process(pid, p, allow, signal.SIGSTOP) else None
     killed = 0
     for pid, p in frozen.items():
-        if p is not None and signal_process(pid, p, uids, signal.SIGKILL):
+        if p is not None and signal_process(pid, p, allow, signal.SIGKILL):
             killed += 1
     return killed
-
-
-def capybara_uids():
-    return {uid_of(SANDBOX), uid_of(SVC)}
 
 
 def of_uids(snap, uids):
@@ -865,27 +1106,29 @@ def of_uids(snap, uids):
             and pid != os.getpid() and pid != 1}
 
 
-def live_supervisors(snap, inc, boot, exclude_tombstoned):
-    """tag -> pid of each supervisor whose record is live (and not tombstoned, if asked)."""
+def live_supervisors(snap, inc, boot):
+    """tag -> pid of each verified root supervisor of this incarnation."""
     out = {}
     try:
-        names = os.listdir(BG)
+        names = os.listdir(CMD)
     except FileNotFoundError:
         return out
     for name in names:
-        if not name.endswith(".rec"):
+        if not name.endswith(".rec") or not TAG_V7.match(name[:-4]):
             continue
         tag = name[:-4]
-        if not TAG_V7.match(tag):
-            continue
         rec = record(tag)
-        if rec is None or not identity_live(rec, boot, inc, snap):
-            continue
-        if exclude_tombstoned and tombstoned(tag):
-            continue
-        if is_supervisor(rec["pid"], tag):
+        if rec is not None and identity_live(rec, boot, inc, snap) and is_supervisor(
+                rec["pid"], tag, snap):
             out[tag] = rec["pid"]
     return out
+
+
+def kill_supervisor(tag, pid, snap):
+    p = snap.get(pid)
+    if p is None:
+        return False
+    return signal_process(pid, p, lambda q: is_supervisor(q, tag), signal.SIGKILL)
 
 
 # ---------- subcommands: root ----------
@@ -896,7 +1139,8 @@ def sub_version(ctx):
     problems = escalation_problems() + hardened_state_problems()
     if problems:
         raise Refusal("escalation_possible", "; ".join(problems[:10]))
-    return {"contract": CONTRACT, "treeSha256": ctx.digest}
+    value, _writable = ptrace_scope()
+    return {"contract": CONTRACT, "treeSha256": ctx.digest, "ptraceScope": value}
 
 
 def ensure_incarnation():
@@ -914,73 +1158,79 @@ def ensure_incarnation():
     except Refusal:
         if exists(INCARNATION):
             raise
-    value = str(uuid.uuid4())
-    tmp = RUN_CAP + "/.incarnation." + uuid.uuid4().hex
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
-    try:
-        os.fchmod(fd, 0o644)
-        os.write(fd, value.encode() + b"\n")
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    try:
-        os.link(tmp, INCARNATION)
-    except FileExistsError:
-        pass
-    finally:
-        os.unlink(tmp)
+    write_in(RUN_CAP, "incarnation", str(uuid.uuid4()).encode() + b"\n", 0o644, exclusive=True)
     return current_incarnation()
 
 
 def evict_records(now):
-    """Removes the oldest finished records past RECORD_KEEP after durably raising the watermark."""
+    """Removes the oldest finished root records past RECORD_KEEP after durably raising the
+    watermark. Only root-written records count, never a tag issued after the kernel's `now`."""
     try:
-        names = os.listdir(BG)
+        names = os.listdir(CMD)
     except FileNotFoundError:
         return 0
     finished = []
     for name in names:
-        if name.endswith(".exit") and TAG_V7.match(name[:-5]):
-            tag = name[:-5]
-            ex = read_json_nofollow(rec_path(tag, ".exit"))
-            if ex is None:
-                continue
-            retain = ex.get("retainUntilMs", 0)
-            finished.append((tag_time(tag), tag, retain if is_int(retain) else 0))
+        if not name.endswith(".exit") or not TAG_V7.match(name[:-5]):
+            continue
+        tag = name[:-5]
+        issued = tag_time(tag)
+        if issued > now or record(tag) is None:
+            continue
+        ex = read_json_nofollow(cmd_path(tag, ".exit"))
+        if ex is None:
+            continue
+        retain = ex.get("retainUntilMs", 0)
+        finished.append((issued, tag, retain if is_int(retain) else now + 1))
     finished.sort()
     victims = [(t, tag) for t, tag, retain in finished[:max(0, len(finished) - RECORD_KEEP)]
                if retain <= now]
     if not victims:
         return 0
     mark = max(watermark(), max(t for t, _ in victims))
-    write_atomic(WATERMARK, canonical({"ms": mark}), 0o644)
+    write_in(STOPS, "watermark", canonical({"ms": mark}), 0o644)
     for _, tag in victims:
-        for ext in (".rec", ".cmd", ".ran", ".exit", ".spool", ".trunc"):
-            try:
-                os.unlink(rec_path(tag, ext))
-            except FileNotFoundError:
-                pass
-    for name in os.listdir(STOPS):
-        if name.endswith(".stopped") and TAG_V7.match(name[:-8]) and tag_time(name[:-8]) <= mark:
-            os.unlink(os.path.join(STOPS, name))
+        for ext in (".rec", ".cmd", ".ran", ".exit"):
+            unlink_in(CMD, tag + ext)
+        for ext in (".spool", ".trunc"):
+            unlink_in(CMD_SPOOL, tag + ext)
+        unlink_in(STOPS, tag + ".stopped")
     return len(victims)
 
 
 def sub_settle(ctx):
-    f = fields(ctx.frame, ["now"])
+    f = fields(ctx.frame, ["now", "live"])
     need(is_int(f["now"]) and f["now"] >= 0, "now")
+    need(isinstance(f["live"], list) and len(f["live"]) <= MAX_LIVE_TAGS, "live")
+    for t in f["live"]:
+        check_tag(t)
+    live = set(f["live"])
     inc = ensure_incarnation()
     boot = boot_id()
     uids = capybara_uids()
 
+    def kept(snap):
+        return {t: pid for t, pid in live_supervisors(snap, inc, boot).items()
+                if t in live and not tombstoned(t)}
+
     def select(snap):
         keep = set()
-        for pid in live_supervisors(snap, inc, boot, True).values():
-            keep.add(pid)
+        for pid in kept(snap).values():
             keep |= descendants(snap, pid)
         return of_uids(snap, uids) - keep
 
-    swept = freeze_and_kill(select, uids)
+    swept = 0
+    for _ in range(3):
+        swept += freeze_and_kill(select, uids)
+        snap = scan_processes()
+        keep = kept(snap)
+        doomed = {t: pid for t, pid in live_supervisors(snap, inc, boot).items() if t not in keep}
+        for t, pid in doomed.items():
+            if kill_supervisor(t, pid, snap):
+                swept += 1
+        if not doomed:
+            break
+    swept += freeze_and_kill(select, uids)
     evict_records(f["now"])
     return {"incarnation": inc, "swept": swept}
 
@@ -1036,19 +1286,28 @@ def sub_harden(ctx):
     if rewrite("/etc/passwd", passwd_fix):
         changes.append("nologin shells")
 
-    def empty_groups(text, member_col):
+    def group_fix(text, member_cols):
+        # sudo / wheel / admin lose every member; the capybara accounts leave every group
         lines = text.split("\n")
         for i, line in enumerate(lines):
             parts = line.split(":")
-            if len(parts) > member_col and parts[0] in SUDO_GROUPS and parts[member_col] != "":
-                parts[member_col] = ""
-                lines[i] = ":".join(parts)
+            if len(parts) < 4 or parts[0] == "":
+                continue
+            for col in member_cols:
+                if col >= len(parts):
+                    continue
+                if parts[0] in SUDO_GROUPS:
+                    parts[col] = ""
+                else:
+                    members = [m for m in parts[col].split(",") if m and m not in CAPYBARA_ACCOUNTS]
+                    parts[col] = ",".join(members)
+            lines[i] = ":".join(parts)
         return "\n".join(lines)
 
-    if rewrite("/etc/group", lambda t: empty_groups(t, 3)):
-        changes.append("emptied sudo groups")
-    if os.path.exists("/etc/gshadow") and rewrite("/etc/gshadow", lambda t: empty_groups(t, 3)):
-        changes.append("emptied sudo groups (gshadow)")
+    if rewrite("/etc/group", lambda t: group_fix(t, (3,))):
+        changes.append("group members")
+    if os.path.exists("/etc/gshadow") and rewrite("/etc/gshadow", lambda t: group_fix(t, (2, 3))):
+        changes.append("group members (gshadow)")
 
     def strip_nopasswd(text):
         joined = text.replace("\\\n", "\x00")
@@ -1065,38 +1324,47 @@ def sub_harden(ctx):
         return "\n".join(line if line.lstrip().startswith("#") else NULLOK.sub("", line)
                          for line in text.split("\n"))
 
+    def strip_rootok(text):
+        return "\n".join("# " + line if not line.lstrip().startswith("#")
+                         and re.search(r"\bpam_rootok\.so\b", line) else line
+                         for line in text.split("\n"))
+
     for path in pam_files():
-        if not os.path.islink(path) and rewrite(path, strip_nullok):
+        if os.path.islink(path):
+            continue
+        if rewrite(path, strip_nullok):
             changes.append("removed nullok")
+        if os.path.basename(path) in SU_SERVICES and rewrite(path, strip_rootok):
+            changes.append("removed pam_rootok from su")
+
+    value, writable = ptrace_scope()
+    if value is not None and value < 1 and writable:
+        try:
+            with open(YAMA, "w") as fh:
+                fh.write("1")
+            changes.append("kernel.yama.ptrace_scope=1")
+        except OSError as e:
+            raise Refusal("harden_failed", "Cannot raise kernel.yama.ptrace_scope: "
+                          + errno.errorcode.get(e.errno or 0, "error"))
 
     problems = hardened_state_problems()
     if problems:
         raise Refusal("harden_failed", "; ".join(problems[:10]))
+    problems = escalation_problems()
+    if problems:
+        raise Refusal("escalation_possible", "; ".join(problems[:10]))
     rec = canonical({"agentDigest": ctx.digest, "incarnation": inc})
     try:
         if read_json_nofollow(HARDENED) != json.loads(rec):
-            write_atomic(HARDENED, rec, 0o600)
+            write_in(ROOT_STATE, "hardened", rec, 0o600)
         if read_json_nofollow(HARDENED_PUBLIC) != json.loads(rec):
-            write_atomic(HARDENED_PUBLIC, rec, 0o644)
+            write_in(RUN_CAP, "hardened", rec, 0o644)
     except OSError as e:
         raise Refusal("harden_failed", "Cannot write the hardened-state record: "
                       + errno.errorcode.get(e.errno or 0, "error"))
     for c in changes:
         sys.stderr.write("harden: " + c + "\n")
     return {"hardened": True, "incarnation": inc}
-
-
-def write_tombstone(tag):
-    path = os.path.join(STOPS, tag + ".stopped")
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
-    except FileExistsError:
-        return
-    try:
-        os.fchmod(fd, 0o644)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def sub_kill(ctx):
@@ -1108,12 +1376,7 @@ def sub_kill(ctx):
         check_tag(t)
     tags = list(dict.fromkeys(tags))
     for t in tags:
-        write_tombstone(t)
-    dfd = os.open(STOPS, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(dfd)
-    finally:
-        os.close(dfd)
+        write_in(STOPS, t + ".stopped", b"", 0o644, exclusive=True)
     try:
         inc = current_incarnation()
     except Refusal:
@@ -1124,7 +1387,8 @@ def sub_kill(ctx):
 
     def live_sups(snap):
         return {t: r["pid"] for t, r in recs.items()
-                if r is not None and identity_live(r, boot, inc, snap) and is_supervisor(r["pid"], t)}
+                if r is not None and identity_live(r, boot, inc, snap)
+                and is_supervisor(r["pid"], t, snap)}
 
     def victims(snap):
         out = set()
@@ -1147,13 +1411,13 @@ def sub_kill(ctx):
         if elapsed > KILL_DEADLINE_S:
             break
         if sups and not victims(snap) and elapsed > SUPERVISOR_GRACE_S:
-            for pid in sups.values():
-                if pid in snap:
-                    signal_process(pid, snap[pid], uids, signal.SIGKILL)
+            for t, pid in sups.items():
+                kill_supervisor(t, pid, snap)
         time.sleep(0.02)
     snap = scan_processes()
     sups = live_sups(snap)
-    stopped = [t for t in tags if t not in sups and not attributable(snap, t, uids)]
+    stopped = [t for t in tags if t not in sups and not attributable(snap, t, uids)
+               and not (t in sups and descendants(snap, sups[t]))]
     killed = [t for t in stopped if t in seen_live]
     return {"killed": killed, "stopped": stopped}
 
@@ -1161,12 +1425,23 @@ def sub_kill(ctx):
 def sub_kill_all(ctx):
     fields(ctx.frame, [])
     uids = capybara_uids()
+    try:
+        inc = current_incarnation()
+    except Refusal:
+        inc = None
+    boot = boot_id()
     matched = 0
     start = time.monotonic()
     while True:
-        matched += freeze_and_kill(lambda snap: of_uids(snap, uids), uids)
-        remaining = len(of_uids(scan_processes(), uids))
-        if remaining == 0:
+        snap = scan_processes()
+        # supervisors first, so none starts another command during the sweep
+        for t, pid in live_supervisors(snap, inc, boot).items():
+            if kill_supervisor(t, pid, snap):
+                matched += 1
+        matched += freeze_and_kill(lambda s: of_uids(s, uids), uids)
+        snap = scan_processes()
+        remaining = len(of_uids(snap, uids))
+        if remaining == 0 and not live_supervisors(snap, inc, boot):
             return {"matched": matched, "remaining": 0}
         if time.monotonic() - start > KILL_DEADLINE_S:
             raise Refusal("processes_remain", "%d processes of the sandbox users remain." % remaining)
@@ -1187,14 +1462,16 @@ def sub_proc_verify(ctx):
         inc = None
     boot = boot_id()
     ident = {k: f[k] for k in ("pid", "startTime", "bootId", "incarnation")}
-    rec = record(tag)
-    same_rec = rec is not None and all(rec.get(k) == ident[k] for k in ident)
     snap = scan_processes()
     uids = capybara_uids()
     if identity_live(ident, boot, inc, snap):
         return {"alive": True}
-    left = attributable(snap, tag, uids) if same_rec else set()
-    if left:
+    # whatever the identity given, the tag's own processes must be gone too
+    rec = record(tag)
+    if rec is not None and identity_live(rec, boot, inc, snap) and is_supervisor(
+            rec["pid"], tag, snap):
+        return {"alive": True}
+    if attributable(snap, tag, uids):
         return {"alive": True}
     if f["bootId"] != boot:
         reason = "boot_changed"
@@ -1214,11 +1491,12 @@ def sub_file_commit(ctx):
     sid = ctx.ids[0]
     if not isinstance(sid, str) or not UUID_V4.match(sid):
         raise Refusal("invalid_argument", "A staging id must be a lowercase UUIDv4.")
-    path = os.path.join(STAGING, sid)
+    sfd = open_dir(STAGING)
     fd = None
     try:
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            fd = os.open(sid, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                         dir_fd=sfd)
         except FileNotFoundError:
             raise Refusal("not_found", "The staging file does not exist.")
         except OSError as e:
@@ -1230,9 +1508,10 @@ def sub_file_commit(ctx):
     finally:
         # the staging file goes in every case, and only root can remove it
         try:
-            os.unlink(path)
+            os.unlink(sid, dir_fd=sfd)
         except FileNotFoundError:
             pass
+        os.close(sfd)
         if fd is not None and sys.exc_info()[0] is not None:
             os.close(fd)
     target = check_path(f["target"], "target")
@@ -1243,14 +1522,18 @@ def sub_file_commit(ctx):
         os.close(fd)
 
 
-def drop_to(name):
+def drop_ids(name):
     pw = pwd.getpwnam(name)
+    return pw.pw_uid, pw.pw_gid
+
+
+def drop_to(name, ids=None):
+    uid, gid = drop_ids(name) if ids is None else ids
     os.setgroups([])
-    os.setresgid(pw.pw_gid, pw.pw_gid, pw.pw_gid)
-    os.setresuid(pw.pw_uid, pw.pw_uid, pw.pw_uid)
-    if (os.getresuid() != (pw.pw_uid,) * 3 or os.getresgid() != (pw.pw_gid,) * 3
-            or set(os.getgroups()) - {pw.pw_gid}):
-        raise Refusal("internal", "Could not drop to the sandbox user.")
+    os.setresgid(gid, gid, gid)
+    os.setresuid(uid, uid, uid)
+    if os.getresuid() != (uid,) * 3 or os.getresgid() != (gid,) * 3 or os.getgroups():
+        raise Refusal("internal", "Could not drop to the " + name + " user.")
     try:
         os.setresuid(0, 0, 0)
     except PermissionError:
@@ -1284,6 +1567,8 @@ def os_refusal(e, path):
         return Refusal("link_refused", "A link in the path was refused: " + path)
     if e.errno == errno.ENOTDIR:
         return Refusal("link_refused", "A component of the path is not a directory: " + path)
+    if e.errno == errno.EEXIST:
+        return Refusal("exists", path + " already exists.")
     if e.errno == errno.EISDIR:
         return Refusal("is_directory", path + " is a directory.")
     if e.errno == errno.ENOSPC:
@@ -1291,21 +1576,19 @@ def os_refusal(e, path):
     return Refusal("io_error", "%s: %s" % (path, errno.errorcode.get(e.errno, "error")))
 
 
-def write_target(path, source):
-    """Writes `source` (bytes or a readable fd) to `path` by a walk that follows no link.
-
-    Missing directories are made (0755 under the umask) as the current user. Shared by
-    file.write and file.commit, so both reply the same way.
-    """
+def open_target(path, exclusive=False):
+    """Opens `path` for writing by a walk that follows no link, making missing directories (0755
+    under the umask) as the current user. Shared by file.write, file.commit and the retained
+    output of background commands."""
     parts = path.split("/")[1:]
     if not parts or parts[-1] == "":
         raise Refusal("invalid_argument", "The path names no file.")
     dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         for comp in parts[:-1]:
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
             try:
-                nfd = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                              dir_fd=dfd)
+                nfd = os.open(comp, flags, dir_fd=dfd)
             except FileNotFoundError:
                 try:
                     os.mkdir(comp, 0o755, dir_fd=dfd)
@@ -1314,44 +1597,45 @@ def write_target(path, source):
                 except OSError as e:
                     raise os_refusal(e, path)
                 try:
-                    nfd = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-                                  | os.O_CLOEXEC, dir_fd=dfd)
+                    nfd = os.open(comp, flags, dir_fd=dfd)
                 except OSError as e:
                     raise os_refusal(e, path)
             except OSError as e:
                 raise os_refusal(e, path)
             os.close(dfd)
             dfd = nfd
+        mode = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        mode |= os.O_EXCL if exclusive else os.O_TRUNC
         try:
-            out = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
-                          | os.O_NONBLOCK | os.O_CLOEXEC, 0o644, dir_fd=dfd)
+            out = os.open(parts[-1], mode, 0o644, dir_fd=dfd)
         except OSError as e:
             raise os_refusal(e, path)
     finally:
         os.close(dfd)
+    if not stat.S_ISREG(os.fstat(out).st_mode):
+        os.close(out)
+        raise Refusal("invalid_argument", path + " is not a regular file.")
+    fl = fcntl.fcntl(out, fcntl.F_GETFL)
+    fcntl.fcntl(out, fcntl.F_SETFL, fl & ~os.O_NONBLOCK)
+    return out
+
+
+def write_target(path, source):
+    """Writes `source` (bytes or a readable fd) to `path` (see open_target) and replies."""
+    out = open_target(path)
     try:
-        if not stat.S_ISREG(os.fstat(out).st_mode):
-            raise Refusal("invalid_argument", path + " is not a regular file.")
-        fl = fcntl.fcntl(out, fcntl.F_GETFL)
-        fcntl.fcntl(out, fcntl.F_SETFL, fl & ~os.O_NONBLOCK)
         written = 0
         try:
             if isinstance(source, (bytes, bytearray)):
-                view = memoryview(source)
+                chunks = [source]
+            else:
+                chunks = iter(lambda: os.read(source, 1 << 20), b"")
+            for chunk in chunks:
+                view = memoryview(chunk)
                 while view:
                     n = os.write(out, view)
                     written += n
                     view = view[n:]
-            else:
-                while True:
-                    chunk = os.read(source, 1 << 20)
-                    if not chunk:
-                        break
-                    view = memoryview(chunk)
-                    while view:
-                        n = os.write(out, view)
-                        written += n
-                        view = view[n:]
         except OSError as e:
             raise os_refusal(e, path)
         return {"written": written}
@@ -1537,12 +1821,13 @@ def sub_scan(ctx):
     return out[:MAX_SCAN_RESULTS]
 
 
-# ---------- subcommands: commands (sandbox) ----------
+# ---------- subcommands: commands (root, run as the sandbox user) ----------
 
 
 def exec_request(frame, background):
     optional = ["network"] + (["background"] if background else [])
-    f = fields(frame, ["command", "cwd", "env", "timeoutMs", "maxOutputBytes"], optional)
+    f = fields(frame, ["runAs", "command", "cwd", "env", "timeoutMs", "maxOutputBytes"], optional)
+    need(f["runAs"] in RUN_AS, "runAs")
     need(isinstance(f["command"], str) and f["command"] != "", "command")
     need(isinstance(f["cwd"], str), "cwd")
     check_path(f["cwd"], "cwd")
@@ -1586,10 +1871,12 @@ def sub_exec(ctx, background=False):
     tag = ctx.ids[0]
     check_tag(tag)
     f, net_env, managed = exec_request(ctx.frame, background)
+    check_owned_dir(CMD, 0o755)
+    check_owned_dir(CMD_SPOOL, 0o755)
     issued = tag_time(tag)
     if issued > now_ms() + CLOCK_SKEW_MS:
         raise Refusal("future_tag", "The command tag is issued in the future.")
-    if exists(rec_path(tag, ".rec")):
+    if exists(cmd_path(tag, ".rec")):
         return accepted_reply(tag, False)
     if issued <= watermark():
         raise Refusal("too_old", "The command tag is older than the retained history.")
@@ -1602,7 +1889,7 @@ def sub_exec(ctx, background=False):
     env["CAPYBARA_EXEC"] = tag
     req = {"tag": tag, "command": f["command"], "cwd": f["cwd"], "env": env,
            "timeoutMs": f["timeoutMs"], "maxOut": f["maxOutputBytes"], "managed": managed,
-           "incarnation": ctx.incarnation}
+           "incarnation": ctx.incarnation, "runAs": f["runAs"]}
     read, write = os.pipe()
     if os.fork() != 0:
         os.close(write)
@@ -1619,6 +1906,8 @@ def sub_exec(ctx, background=False):
             return accepted_reply(tag, False)
         if answer == b"stopped":
             raise Refusal("stopped", "This command tag has been stopped.")
+        if answer.startswith(b"state:"):
+            raise Refusal("invalid_state", answer[6:].decode("utf-8", "replace")[:300])
         raise Refusal("launch_failed", "The command did not start: "
                       + answer.decode("utf-8", "replace")[:300])
     os.close(read)
@@ -1629,46 +1918,45 @@ def sub_exec(ctx, background=False):
             os.dup2(null, fd)
         if os.fork() != 0:
             os._exit(0)
-        supervise(req, write)
+        try:
+            supervise(req, write)
+        except Refusal as r:
+            try:
+                os.write(write, ("state:" if r.code == "invalid_state" else "").encode()
+                         + r.message.encode())
+            except OSError:
+                pass
     finally:
         os._exit(0)
 
 
-def exclusive_json(path, obj):
-    tmp = path + "." + uuid.uuid4().hex + ".tmp"
-    with open(tmp, "xb") as f:
-        f.write(canonical(obj))
-        f.flush()
-        os.fsync(f.fileno())
+def open_as(user, path):
+    """Opens a new file at `path` as `user` (a no-follow walk with that user's rights) and hands
+    the descriptor back to this root process."""
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            parent.close()
+            drop_to(user)
+            fd = open_target(path, exclusive=True)
+            socket.send_fds(child, [b"ok"], [fd])
+        except Refusal as r:
+            child.sendall(b"no:" + r.message.encode())
+        except BaseException as e:  # noqa: BLE001 - the parent must always get an answer
+            child.sendall(b"no:" + str(e).encode())
+        finally:
+            os._exit(0)
+    child.close()
     try:
-        os.link(tmp, path)
-        return True
-    except FileExistsError:
-        return False
+        msg, fds, _flags, _addr = socket.recv_fds(parent, 4096, 1)
     finally:
-        os.unlink(tmp)
-
-
-def prune_spools():
-    spools = []
-    for entry in os.scandir(SPOOL):
-        if entry.name.endswith(".spool"):
-            try:
-                spools.append((entry.stat().st_mtime_ns, entry.name[:-6]))
-            except FileNotFoundError:
-                pass
-    for _, tag in sorted(spools)[:-SPOOL_KEEP]:
-        ex = read_json_nofollow(rec_path(tag, ".exit"))
-        if ex is None:
-            continue
-        retain = ex.get("retainUntilMs", 0)
-        if is_int(retain) and retain > now_ms():
-            continue
-        for ext in (".spool", ".trunc"):
-            try:
-                os.unlink(rec_path(tag, ext))
-            except FileNotFoundError:
-                pass
+        parent.close()
+        os.waitpid(pid, 0)
+    if fds:
+        return fds[0]
+    raise Refusal("launch_failed", "Cannot open the output file: "
+                  + msg[3:].decode("utf-8", "replace"))
 
 
 def drain():
@@ -1702,17 +1990,58 @@ def write_all(fd, data):
         view = view[n:]
 
 
+def prune_spools():
+    spools = []
+    dfd = open_dir(CMD_SPOOL)
+    try:
+        for entry in os.scandir(dfd):
+            if entry.name.endswith(".spool") and TAG_V7.match(entry.name[:-6]):
+                try:
+                    spools.append((entry.stat(follow_symlinks=False).st_mtime_ns,
+                                   entry.name[:-6]))
+                except FileNotFoundError:
+                    pass
+    finally:
+        os.close(dfd)
+    for _, tag in sorted(spools)[:-SPOOL_KEEP]:
+        ex = read_json_nofollow(cmd_path(tag, ".exit"))
+        if ex is None:
+            continue
+        retain = ex.get("retainUntilMs", 0)
+        if is_int(retain) and retain > now_ms():
+            continue
+        for ext in (".spool", ".trunc"):
+            unlink_in(CMD_SPOOL, tag + ext)
+
+
+def command_child(uid, gid, user, cwd):
+    """What runs in the command's process before exec: drop to the run-as user, verified."""
+    def setup():
+        os.setgroups([])
+        os.setresgid(gid, gid, gid)
+        os.setresuid(uid, uid, uid)
+        if os.getresuid() != (uid,) * 3 or os.getresgid() != (gid,) * 3 or os.getgroups():
+            raise RuntimeError("the drop to " + user + " did not hold")
+        try:
+            os.setresuid(0, 0, 0)
+        except PermissionError:
+            pass
+        else:
+            raise RuntimeError("root could be regained after the drop")
+        os.chdir(cwd)
+    return setup
+
+
 def supervise(req, ready):
     tag = req["tag"]
     managed = req["managed"]
     retain = managed["retainUntilMs"] if managed else 0
-    if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
-        os.write(ready, b"Cannot supervise the command's process tree.")
-        return
+    prctl(PR_SET_CHILD_SUBREAPER, 1)
     me = os.getpid()
     rec = {"tag": tag, "pid": me, "startTime": proc_stat(me)[4], "bootId": boot_id(),
-           "incarnation": req["incarnation"], "startedAt": iso(), "issuedMs": tag_time(tag)}
-    if not exclusive_json(rec_path(tag, ".rec"), rec):
+           "incarnation": req["incarnation"], "startedAt": iso(), "issuedMs": tag_time(tag),
+           "runAs": req["runAs"]}
+    if not write_in(CMD, tag + ".rec", canonical(rec), 0o644, exclusive=True):
         os.write(ready, b"dup")
         return
     # The record exists before the stop barrier is read: a kill that wrote its tombstone first
@@ -1722,41 +2051,39 @@ def supervise(req, ready):
     timed_out = False
     dropped = False
     launched = False
+    spool = artifact = None
     try:
         if stopped():
             os.write(ready, b"stopped")
             return
-        os.makedirs(SPOOL, mode=0o700, exist_ok=True)
         prune_spools()
-        spool = os.open(rec_path(tag, ".spool"), os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                        | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        artifact = None
+        spool = open_new_in(CMD_SPOOL, tag + ".spool")
         if managed:
-            target = managed["outputPath"]
             try:
-                os.makedirs(os.path.dirname(target), exist_ok=True)
-                artifact = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-                                   | os.O_CLOEXEC, 0o644)
-            except OSError as e:
-                os.write(ready, ("Cannot open the output file: " + e.strerror).encode())
-                os.unlink(rec_path(tag, ".rec"))
-                os.unlink(rec_path(tag, ".spool"))
+                artifact = open_as(req["runAs"], managed["outputPath"])
+            except Refusal as r:
+                os.write(ready, r.message.encode())
+                unlink_in(CMD, tag + ".rec")
+                unlink_in(CMD_SPOOL, tag + ".spool")
                 return
+        uid, gid = drop_ids(req["runAs"])
         end = time.monotonic() + req["timeoutMs"] / 1000
         try:
             proc = subprocess.Popen(["/bin/bash", "-c", req["command"]], start_new_session=True,
-                                    cwd=req["cwd"], env=req["env"], stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        except OSError as e:
+                                    env=req["env"], stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    preexec_fn=command_child(uid, gid, req["runAs"], req["cwd"]))
+        except (OSError, subprocess.SubprocessError) as e:
             # never started: the tag stays unknown and may be started again
-            os.write(ready, ("Cannot start the command: " + e.strerror).encode())
-            for ext in (".rec", ".spool"):
-                os.unlink(rec_path(tag, ext))
+            os.write(ready, ("Cannot start the command: " + str(e)).encode())
+            unlink_in(CMD, tag + ".rec")
+            unlink_in(CMD_SPOOL, tag + ".spool")
             return
         launched = True
-        exclusive_json(rec_path(tag, ".cmd"), {"pid": proc.pid,
-                                               "startTime": proc_stat(proc.pid)[4]})
-        open(rec_path(tag, ".ran"), "x").close()
+        write_in(CMD, tag + ".cmd", canonical({"pid": proc.pid,
+                                               "startTime": proc_stat(proc.pid)[4]}),
+                 0o644, exclusive=True)
+        write_in(CMD, tag + ".ran", b"", 0o644, exclusive=True)
         os.write(ready, b"1")
         os.close(ready)
         ready = None
@@ -1817,17 +2144,15 @@ def supervise(req, ready):
         if launched:
             drain()
             if dropped:
-                open(rec_path(tag, ".trunc"), "w").close()
+                write_in(CMD_SPOOL, tag + ".trunc", b"", 0o644)
             final = code if code is not None and code >= 0 else None
             ex = {"code": final, "retainUntilMs": retain, "finishedAt": iso()}
             if timed_out and not stopped():
                 ex["timedOut"] = True
-            tmp = rec_path(tag, ".exit.tmp")
-            with open(tmp, "w") as fh:
-                fh.write(canonical(ex).decode())
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, rec_path(tag, ".exit"))
+            write_in(CMD, tag + ".exit", canonical(ex), 0o644)
+        for fd in (spool, artifact):
+            if fd is not None:
+                os.close(fd)
         if ready is not None:
             try:
                 os.close(ready)
@@ -1845,13 +2170,13 @@ def sub_status(ctx):
     check_tag(tag)
     # Read the irreversible evidence before testing liveness: a launch in between must not look
     # like an already completed command.
-    launched = exists(rec_path(tag, ".ran"))
+    launched = exists(cmd_path(tag, ".ran"))
     stop = tombstoned(tag)
     rec = record(tag)
     started = {"startedAt": rec["startedAt"]} if rec is not None else {}
     if rec is not None and command_running(tag, rec, ctx.incarnation):
         return {"state": "running", **started}
-    ex = read_json_nofollow(rec_path(tag, ".exit"))
+    ex = read_json_nofollow(cmd_path(tag, ".exit"))
     if ex is not None and (ex.get("code") is None or is_int(ex.get("code"))):
         out = {"state": "exited", "exitCode": ex.get("code"), **started}
         if ex.get("timedOut") is True and ex.get("code") is None:
@@ -1872,8 +2197,8 @@ def incomplete(b):
         c = b[n - back]
         if c & 0xC0 == 0x80:
             continue
-        need_ = 1 if c < 0x80 else 2 if c >> 5 == 6 else 3 if c >> 4 == 14 else 4 if c >> 3 == 30 else 1
-        return n - back if back < need_ else n
+        want = 1 if c < 0x80 else 2 if c >> 5 == 6 else 3 if c >> 4 == 14 else 4 if c >> 3 == 30 else 1
+        return n - back if back < want else n
     return n
 
 
@@ -1889,7 +2214,7 @@ def sub_tail(ctx):
     running = rec is not None and command_running(tag, rec, ctx.incarnation)
     empty = {"chunks": [], "next": frm, "done": not running, "truncated": False}
     try:
-        fd = os.open(rec_path(tag, ".spool"), os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(cmd_path(tag, ".spool"), os.O_RDONLY | os.O_NOFOLLOW)
     except OSError:
         return empty
     with os.fdopen(fd, "rb") as fh:
@@ -1904,9 +2229,9 @@ def sub_tail(ctx):
         off += n
         i += 5 + n
     total = off
-    truncated_file = exists(rec_path(tag, ".trunc"))
+    truncated_file = exists(cmd_path(tag, ".trunc"))
     if frm >= total:
-        return {**empty, "truncated": False}
+        return empty
     end = min(total, frm + mx)
     seg = {b"O": [], b"E": []}
     for o, kind, b in frames:
@@ -1959,24 +2284,24 @@ class Ctx:
     pass
 
 
-# subcommand -> (user, argv ids: "none" | "one" | "many", handler)
+# subcommand -> (user, argv ids: "none" | "one" | "many", needs a hardened incarnation, handler)
 SUBCOMMANDS = {
-    "version": (ROOT, "none", sub_version),
-    "settle": (ROOT, "none", sub_settle),
-    "harden": (ROOT, "none", sub_harden),
-    "kill": (ROOT, "many", sub_kill),
-    "kill.all": (ROOT, "none", sub_kill_all),
-    "proc.verify": (ROOT, "one", sub_proc_verify),
-    "file.commit": (ROOT, "one", sub_file_commit),
-    "exec": (SANDBOX, "one", sub_exec),
-    "background.start": (SANDBOX, "one", sub_background),
-    "status": (SANDBOX, "one", sub_status),
-    "tail": (SANDBOX, "one", sub_tail),
-    "file.read": (SANDBOX, "none", sub_file_read),
-    "file.write": (SANDBOX, "none", sub_file_write),
-    "file.stat": (SANDBOX, "none", sub_file_stat),
-    "list": (SANDBOX, "none", sub_list),
-    "scan": (SANDBOX, "none", sub_scan),
+    "version": (ROOT, "none", False, sub_version),
+    "settle": (ROOT, "none", False, sub_settle),
+    "harden": (ROOT, "none", False, sub_harden),
+    "kill": (ROOT, "many", False, sub_kill),
+    "kill.all": (ROOT, "none", False, sub_kill_all),
+    "proc.verify": (ROOT, "one", False, sub_proc_verify),
+    "file.commit": (ROOT, "one", False, sub_file_commit),
+    "exec": (ROOT, "one", True, sub_exec),
+    "background.start": (ROOT, "one", True, sub_background),
+    "status": (SANDBOX, "one", True, sub_status),
+    "tail": (SANDBOX, "one", True, sub_tail),
+    "file.read": (SANDBOX, "none", True, sub_file_read),
+    "file.write": (SANDBOX, "none", True, sub_file_write),
+    "file.stat": (SANDBOX, "none", True, sub_file_stat),
+    "list": (SANDBOX, "none", True, sub_list),
+    "scan": (SANDBOX, "none", True, sub_scan),
 }
 
 
@@ -1987,6 +2312,8 @@ def on_alarm(*_):
 
 
 def main(argv):
+    # first: no other process of the same user may ptrace this one or read its memory
+    prctl(PR_SET_DUMPABLE, 0)
     inherited = dict(os.environ)
     os.environ.clear()
     os.environ["PATH"] = SYSTEM_PATH
@@ -1995,15 +2322,17 @@ def main(argv):
         raise Refusal("not_isolated", "The supervisor must run with python3 -I.")
     if len(argv) < 2 or argv[1] not in SUBCOMMANDS:
         raise Refusal("unknown_subcommand", "Unknown subcommand.")
-    user, arity, handler = SUBCOMMANDS[argv[1]]
+    user, arity, hardened, handler = SUBCOMMANDS[argv[1]]
     require_user(user)
     ctx = Ctx()
     ctx.inherited_env = inherited
-    ctx.frame = read_frame()
     ctx.digest = None
     if user == ROOT:
-        # N3a: the tree is checked against the kernel's pin before anything else is parsed
-        ctx.digest = root_precheck(ctx.frame)
+        # N3a / I8: the tree is hashed and checked before the frame is read
+        ctx.digest = tree_digest()
+    ctx.frame = read_frame()
+    if user == ROOT:
+        compare_digest(ctx.frame, ctx.digest)
     if ctx.frame.get("v") != FRAME_V:
         raise Refusal("invalid_frame", "The request frame version must be %d." % FRAME_V)
     ids = argv[2:]
@@ -2011,9 +2340,12 @@ def main(argv):
             or (arity == "many" and not 1 <= len(ids) <= MAX_KILL_TAGS)):
         raise Refusal("invalid_argument", "Wrong number of ids for this subcommand.")
     ctx.ids = ids
-    if user != ROOT:
+    if hardened:
         ctx.incarnation = current_incarnation()
-        require_hardened(ctx.incarnation)
+        if user == ROOT:
+            require_hardened(ctx.incarnation, ctx.digest, HARDENED, 0o600)
+        else:
+            require_hardened(ctx.incarnation, tree_digest())
     if argv[1] in ("list", "scan"):
         signal.signal(signal.SIGALRM, on_alarm)
         signal.alarm(LIST_TIMEOUT_SECONDS)

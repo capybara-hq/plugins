@@ -58,7 +58,8 @@
 #   HOME (/workspace/.local/share/pnpm). The corepack shims are symlinks made at build time.
 # - the background commands' records (spools, exit records, start markers; src/operations.ts) live in
 #   /var/lib/capybara/bg, owned by the sandbox user (0700): device-docker mounts the device's `<name>-bg`
-#   volume there, so a tag's record lives as long as the device.
+#   volume there, so a tag's record lives as long as the device. Only the TypeScript provider's
+#   embedded scripts still use it; the /opt/cap contract does not, and it goes with them in P2.
 # - /opt/cap is the in-container agent of image contract v2 (core spec 2026-12-19 docker production
 #   transport §2.4), shared by the Docker transport and the E2B template: `/opt/cap/supervisor
 #   <subcommand> [ids]` (Python 3 standard library, run with -I, fixed PATH) is the one entry
@@ -67,14 +68,16 @@
 #   behind `Init: true`). The tree is root-owned, 0755 directories and 0644 / 0755 files, with no
 #   link at all; its sha256 (`version`'s `treeSha256`) is the pin every root frame carries. It
 #   relies on no ENTRYPOINT / CMD, PID 1, label or /.dockerenv, so capybara-device's docker mode
-#   (`Entrypoint: null`) and E2B (envd as root) run it unchanged. Its state: /var/lib/capybara/bg
-#   (the sandbox user's command records and spools, as above), /var/lib/capybara/stops (root,
+#   (`Entrypoint: null`) and E2B (envd as root) run it unchanged. Commands run under a root
+#   per-tag supervisor (a child subreaper) that drops only the command to `sandbox`. Its state:
+#   /var/lib/capybara/cmd (root, 0755, files 0644: command identities, exit records and, under
+#   cmd/spool, the output spools; written only by root), /var/lib/capybara/stops (root,
 #   0755: stop barriers and the history watermark, readable by the sandbox user),
 #   /var/lib/capybara/root (root, 0700: staging for file.commit and the hardened-state record) and
 #   /run/cap (root, 0755: the incarnation; the kernel profile mounts a root tmpfs there). PAM
-#   carries no `nullok` and no account may join sudo / wheel / admin: `version` refuses an image
-#   where `sandbox` or `capybara-svc` could become root, and `harden` closes what E2B's template
-#   adds after this build (its `user` account).
+#   carries no `nullok`, su no `pam_rootok`, and no account may join sudo / wheel / admin:
+#   `version` refuses an image where `sandbox` or `capybara-svc` could become root, and `harden`
+#   closes what E2B's template adds after this build (its `user` account).
 FROM debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
 
 RUN apt-get update \
@@ -157,17 +160,22 @@ RUN printf '%s\n' \
 
 # The in-container agent of image contract v2 (see /opt/cap above): root-owned, 0755 directories,
 # 0644 / 0755 files, no links; its state directories; and no empty-password login through PAM
-# (Debian's common-auth ships `nullok`, which `version` refuses).
+# (Debian's common-auth ships `nullok`, which `version` refuses) or root's su without a password
+# (`pam_rootok`, likewise refused).
 COPY cap/ /opt/cap/
 RUN chown -R 0:0 /opt/cap \
   && find /opt/cap -type d -exec chmod 0755 {} + \
   && find /opt/cap -type f -exec chmod 0644 {} + \
   && chmod 0755 /opt/cap/supervisor /opt/cap/init \
-  && mkdir -p /var/lib/capybara/root/staging /var/lib/capybara/stops /run/cap \
+  && mkdir -p /var/lib/capybara/root/staging /var/lib/capybara/stops /var/lib/capybara/cmd/spool \
+    /run/cap \
   && chmod 0700 /var/lib/capybara/root /var/lib/capybara/root/staging \
-  && chmod 0755 /var/lib/capybara /var/lib/capybara/stops /run/cap \
+  && chmod 0755 /var/lib/capybara /var/lib/capybara/stops /var/lib/capybara/cmd \
+    /var/lib/capybara/cmd/spool /run/cap \
   && sed -i -E 's/[[:space:]]+nullok(_secure)?([[:space:]]|$)/\2/g' /etc/pam.d/* \
-  && ! grep -rqE '^[^#]*[[:space:]]nullok' /etc/pam.d
+  && ! grep -rqE '^[^#]*[[:space:]]nullok' /etc/pam.d \
+  && sed -i -E 's/^([^#]*pam_rootok\.so.*)$/# \1/' /etc/pam.d/su* \
+  && ! grep -qE '^[^#]*pam_rootok' /etc/pam.d/su*
 
 ENV HOME=/workspace \
   LANG=C.UTF-8 \
