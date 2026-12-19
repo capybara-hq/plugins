@@ -108,6 +108,8 @@ export function createRefresher(deps: RefreshDeps) {
     const blocked = state?.blocked ?? null;
     if (restarting(device)) return { blocked: null, asked: true, restarting: true };
     if (!device.online) return { blocked, asked: false };
+    // a start that did not happen is asked again only by the person (a new prompt on the machine)
+    if (blocked?.code === "not_started") return { blocked, asked: false };
     const at = now().getTime();
     const detectDue = state?.detectExpiresAt == null || state.detectExpiresAt.getTime() <= at;
     const usageDue = kinds.filter((k) => {

@@ -5,6 +5,7 @@ import type {
   LocalizedName,
   PersonalDeviceView,
 } from "@capybara-hq/plugin-sdk";
+import { DeviceAccessError } from "@capybara-hq/plugin-sdk";
 import type { AgentDetection, AgentKind, AgentReply, UsageReport } from "../../daemon/protocol.js";
 import type {
   AddedAgent,
@@ -212,6 +213,8 @@ export function fakeCtx() {
   const logs: { level: string; msg: string; fields?: Record<string, unknown> }[] = [];
   let ensureError: unknown;
   let ensureWait: Promise<unknown> | undefined;
+  /** Whether the host service runs now: `ifRunning` requests are refused `not_running` if not. */
+  let running = true;
   const requestOpts: { op: unknown; timeoutMs: number; ifRunning: boolean }[] = [];
   let reply: (body: Record<string, unknown>) => AgentReply | Promise<AgentReply> = () => ({
     ok: true,
@@ -233,6 +236,7 @@ export function fakeCtx() {
       ensured.push({ person, deviceId, spec });
       if (ensureWait !== undefined) await ensureWait;
       if (ensureError !== undefined) throw ensureError;
+      running = true;
       return { name: "agents", state: "running" as const, startedAt: "t" } as never;
     },
     async hostRequest(
@@ -247,6 +251,8 @@ export function fakeCtx() {
         timeoutMs: req.timeoutMs,
         ifRunning: req.ifRunning === true,
       });
+      if (req.ifRunning === true && !running)
+        throw new DeviceAccessError("not_running", "The host service is not running.");
       return enc.encode(JSON.stringify(await reply(body)));
     },
   };
@@ -282,6 +288,10 @@ export function fakeCtx() {
     /** Every ensure waits for `p` (undefined: none waits). */
     holdEnsure: (p: Promise<unknown> | undefined) => {
       ensureWait = p;
+    },
+    /** Whether the host service runs now (a successful ensure sets it). */
+    setRunning: (v: boolean) => {
+      running = v;
     },
     answer: (fn: typeof reply) => {
       reply = fn;

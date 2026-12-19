@@ -50,6 +50,8 @@ import { AGENT_TARGETS, isKind, labelOf } from "./target.js";
 
 /** The daemon's answer to a probe the person waits for (agy's usage takes 4–8 s). */
 const PROBE_TIMEOUT_MS = 30_000;
+/** A query's look at whether a waiting start is running now: short, a query answers quickly. */
+const START_PROBE_TIMEOUT_MS = 2_000;
 
 const text = (zh: string, en: string): Text => ({ zh, en });
 
@@ -170,12 +172,31 @@ export const START_WAIT_MS = 3_000;
  */
 const STARTING_CLAIM = "starting";
 const STARTING_GUARD_MS = 120_000;
+/**
+ * The longest the machine shows the owner's dialog. A start the action's end cut (an isolated
+ * revision's person handle ends with its invocation) keeps its claim; the page's reads then look
+ * for the running service without asking anything, and past this a start not running is shown
+ * as not started.
+ */
+export const START_DIALOG_MS = 90_000;
+/** A cut start that was not running within {@link START_DIALOG_MS}. */
+export const NOT_STARTED: Blocked = {
+  code: "not_started",
+  message: "The local agents service did not start on the device.",
+};
 
 /** How a start of the host service ended (see `startService`). */
 type StartOutcome = { ok: true } | { refused: Blocked } | { error: unknown };
 
 export function stepOfBlocked(b: Blocked): Step {
   switch (b.code) {
+    case NOT_STARTED.code:
+      return {
+        text: text(
+          "未启动：请在这台电脑上批准后重试。",
+          "Not started: approve on this computer and try again.",
+        ),
+      };
     case "host_consent_missing":
       return b.reason === "unreadable"
         ? {
@@ -242,6 +263,41 @@ export function createPage(deps: PageDeps) {
   });
 
   /**
+   * A start still claimed (`starting`): the running service when it answers (asked with
+   * `ifRunning`, so nothing starts and the owner is not asked), else still waiting, or past
+   * {@link START_DIALOG_MS} (`expired`) not started.
+   */
+  async function settleStart(
+    a: UiOrgQueryArgs,
+    deviceId: string,
+    expired: boolean,
+  ): Promise<"running" | "not_started" | "waiting"> {
+    const owner = ownerOf(a);
+    let reply: Awaited<ReturnType<typeof request>> | undefined;
+    try {
+      reply = await request(
+        { person: a.person, deviceId },
+        { op: "detect" },
+        START_PROBE_TIMEOUT_MS,
+        true,
+      );
+    } catch {
+      // not running (or not reachable now): no answer yet
+    }
+    const agents = reply?.ok && "agents" in reply ? parseDetections(reply.agents) : null;
+    if (agents !== null) {
+      await store.saveDetect(owner, deviceId, agents, DETECT_FRESH_MS);
+      await store.saveBlocked(owner, deviceId, null);
+      await store.releaseClaim(owner, deviceId, STARTING_CLAIM);
+      return "running";
+    }
+    if (!expired) return "waiting";
+    await store.saveBlocked(owner, deviceId, NOT_STARTED);
+    await store.releaseClaim(owner, deviceId, STARTING_CLAIM);
+    return "not_started";
+  }
+
+  /**
    * Everything a query reads, after starting the background work that is due (waited for at most
    * a short bounded time: a query answers from the cache, never after a service start).
    */
@@ -256,7 +312,19 @@ export function createPage(deps: PageDeps) {
       store.deviceStates(owner, ids),
       store.usage(owner, ids),
     ]);
-    const starting = await store.claimedWithin(owner, ids, STARTING_CLAIM, STARTING_GUARD_MS);
+    const claimed = await store.claimedWithin(owner, ids, STARTING_CLAIM, STARTING_GUARD_MS);
+    const fresh = await store.claimedWithin(owner, claimed, STARTING_CLAIM, START_DIALOG_MS);
+    const starting: string[] = [];
+    let settled = false;
+    await Promise.all(
+      claimed.map(async (deviceId) => {
+        const outcome = await settleStart(a, deviceId, !fresh.includes(deviceId));
+        if (outcome === "waiting") starting.push(deviceId);
+        else settled = true;
+      }),
+    );
+    // a settled start changed what the caches hold: read them again below
+    if (settled) states0.splice(0, states0.length, ...(await store.deviceStates(owner, ids)));
     const rotating = new Set(devices.filter(restarting).map((d) => d.deviceId));
     let asked = starting.length > 0 || rotating.size > 0;
     const blockedBy = new Map<string, Blocked | null>();
@@ -422,6 +490,9 @@ export function createPage(deps: PageDeps) {
     // "starting" without a second ensure, which could ask the owner again
     if (!(await store.claimRefresh(owner, deviceId, STARTING_CLAIM, STARTING_GUARD_MS)))
       return undefined;
+    // a new start asked by the person: an earlier "not started" no longer applies
+    const [prior] = await store.deviceStates(owner, [deviceId]);
+    if (prior?.blocked?.code === NOT_STARTED.code) await store.saveBlocked(owner, deviceId, null);
     let detached = false;
     const record = (blocked: Blocked | null) =>
       store.saveBlocked(owner, deviceId, blocked).catch((e: unknown) =>
@@ -446,14 +517,17 @@ export function createPage(deps: PageDeps) {
     })()
       .catch((error: unknown): StartOutcome => ({ error }))
       .then(async (out) => {
-        // only the holder releases; a late failure that is no refusal (timeout, network) is
-        // logged: nobody waits for it any more
-        if ("error" in out && detached)
-          log.warn("local-agents: a start of the device's service failed after the action ended", {
+        // only the holder releases. A start cut after the action answered (an isolated person
+        // handle ends with its invocation; the kernel's start goes on) keeps the claim: the
+        // page's reads settle it (settleStart), so a late allow shows as running
+        if ("error" in out && detached) {
+          log.info("local-agents: a start outlived the action; the page waits for its outcome", {
             orgId: a.orgId,
             deviceId,
             err: out.error instanceof Error ? out.error.message : String(out.error),
           });
+          return out;
+        }
         await store.releaseClaim(owner, deviceId, STARTING_CLAIM).catch(() => undefined);
         return out;
       });
