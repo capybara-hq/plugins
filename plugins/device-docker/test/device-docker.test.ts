@@ -52,8 +52,9 @@ const allow = (hosts: string[] = []) => instanceRules({ publicNetwork: { allowli
 describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
   let images: TestImages;
   let proxy: SocketProxy;
-  // 共用沙箱网络（socket 代理只放行 cap 开头的网络名）；放行目标也接在上面
-  const netName = `capybara-sandbox-test-${RUN}`;
+  // The shared sandbox network (the socket proxy admits only cap- network names); the allowlist
+  // target sits on it too
+  const netName = `cap-sandbox-test-${RUN}`;
   let target: StartedTestContainer;
   let targetIp: string;
   let cfg: DockerSandboxConfig;
@@ -770,7 +771,8 @@ describe.skipIf(!dockerAvailable)("device-docker", { timeout: 120_000 }, () => {
 
   it("the socket proxy refuses Engine API calls the plugin does not need", async () => {
     const base = proxy.endpoint.replace(/^tcp:/, "http:");
-    expect((await fetch(`${base}/_ping`)).status).toBe(200);
+    expect((await fetch(`${base}/v1.44/version`)).status).toBe(200);
+    expect((await fetch(`${base}/_ping`)).status).toBe(403);
     expect((await fetch(`${base}/v1.44/info`)).status).toBe(403);
     expect((await fetch(`${base}/v1.44/containers/json`)).status).toBe(403);
     expect((await fetch(`${base}/v1.44/images/json`)).status).toBe(403);

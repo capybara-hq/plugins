@@ -19,8 +19,8 @@ export {
   sandboxResourceNames,
 } from "./provider.js";
 
-/** The socket proxy only admits network names starting with `cap`. */
-const NETWORK_NAME = /^cap[a-zA-Z0-9_.-]*$/;
+/** The socket proxy only admits network names starting with `cap-`. */
+const NETWORK_NAME = /^cap-[a-zA-Z0-9_.-]+$/;
 
 /** An IPv4 or IPv6 CIDR (`203.0.113.0/24`, `2001:db8::/32`); a single address is `/32` or `/128`. */
 const isCidr = (v: string) => z.cidrv4().safeParse(v).success || z.cidrv6().safeParse(v).success;
@@ -70,15 +70,15 @@ export const DeploymentConfig = platformOnly(
       /**
        * The shared sandbox network: every egress proxy joins it for its outbound leg; created as a
        * bridge with container-to-container traffic disabled when it does not exist. It must start
-       * with `cap` (the socket proxy only admits such network names).
+       * with `cap-` (the socket proxy only admits such network names).
        */
       network: ui(
         z
           .string()
           .regex(NETWORK_NAME, {
-            message: "network must start with 'cap' (the socket proxy only allows cap* networks)",
+            message: "network must start with 'cap-' (the socket proxy only allows cap- networks)",
           })
-          .default("capybara-sandbox"),
+          .default("cap-sandbox"),
         { label: { zh: "沙箱网络", en: "Sandbox network" } },
       ).meta({
         purpose: {

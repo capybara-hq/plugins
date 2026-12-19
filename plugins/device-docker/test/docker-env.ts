@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { GenericContainer, Wait } from "testcontainers";
+import { GenericContainer, type StartedTestContainer, Wait } from "testcontainers";
 
 /**
  * The environment shared by the tests that need Docker: detects Docker / runsc, builds the test
@@ -113,24 +113,49 @@ export async function buildTestImages(): Promise<TestImages> {
   return { sandboxImage, egressImage, remove: async () => undefined };
 }
 
+/**
+ * Where HAProxy's backend server listens: the device-engine guard's Unix socket (capybara-hq/core
+ * `device-engine-guard`, `DEVICE_ENGINE_GUARD_SOCKET`). HAProxy never reaches the Docker socket.
+ */
+export const GUARD_SOCKET_DIR = "/run/capybara-device-engine-guard";
+export const GUARD_SOCKET = `${GUARD_SOCKET_DIR}/guard.sock`;
+
+/** A Node image (the egress proxy's base, pinned by digest) for the fake guard and test clients. */
+export const NODE_IMAGE =
+  "node:24-alpine@sha256:44fce696f38ba8c987c4db89954051000bbd05ffd8d8659ba15ed4a8602e937f";
+
 export interface SocketProxy {
   /** `tcp://host:port`。 */
   endpoint: string;
+  /** The running HAProxy container (tests attach it to their own networks). */
+  container: StartedTestContainer;
   stop(): Promise<void>;
 }
 
+export interface SocketProxyOptions {
+  /**
+   * A Docker volume that holds the backend's socket at `guard.sock` (a fake guard, see
+   * `startFakeGuard`), mounted at `GUARD_SOCKET_DIR`. Without it the Docker socket itself is
+   * mounted at `GUARD_SOCKET`: the guard is core's, so the plugin's tests talk to the Engine
+   * through HAProxy alone.
+   */
+  backendVolume?: string;
+}
+
 /**
- * Starts the socket proxy (the only container that mounts docker.sock) with this directory's copy
- * of capybara-hq/core's docker/sandbox-proxy/haproxy.cfg
+ * Starts the socket proxy with this directory's copy of capybara-hq/core's
+ * docker/sandbox-proxy/haproxy.cfg
  * (https://github.com/capybara-hq/core/tree/main/docker/sandbox-proxy). No check in this
  * repository keeps the copy identical; core's `check:bootstrap --network` (rule
  * `bootstrap-haproxy`) will compare it with core's file.
  */
-export async function startSocketProxy(): Promise<SocketProxy> {
+export async function startSocketProxy(options: SocketProxyOptions = {}): Promise<SocketProxy> {
   const c = await new GenericContainer(SOCKET_PROXY_IMAGE)
     .withUser("root")
     .withBindMounts([
-      { source: "/var/run/docker.sock", target: "/var/run/docker.sock", mode: "rw" },
+      options.backendVolume === undefined
+        ? { source: "/var/run/docker.sock", target: GUARD_SOCKET, mode: "rw" }
+        : { source: options.backendVolume, target: GUARD_SOCKET_DIR, mode: "rw" },
     ])
     .withCopyFilesToContainer([
       {
@@ -143,6 +168,52 @@ export async function startSocketProxy(): Promise<SocketProxy> {
     .start();
   return {
     endpoint: `tcp://${c.getHost()}:${c.getMappedPort(2375)}`,
+    container: c,
+    stop: async () => {
+      await c.stop();
+    },
+  };
+}
+
+/**
+ * A fake guard behind HAProxy: an HTTP server on `guard.sock` in `volume` that answers every
+ * request with 200 and a JSON echo of what reached it: `conn` (a number per backend connection),
+ * `method`, `url` and every `x-capybara-src` value. An upgrade request gets 101 and the echo on
+ * the tunnel.
+ */
+export async function startFakeGuard(volume: string): Promise<{ stop(): Promise<void> }> {
+  const script = `
+const http = require("node:http");
+const fs = require("node:fs");
+const sock = ${JSON.stringify(GUARD_SOCKET)};
+fs.rmSync(sock, { force: true });
+let next = 0;
+const echo = (req) => JSON.stringify({
+  conn: req.socket.capConn,
+  method: req.method,
+  url: req.url,
+  src: req.headersDistinct["x-capybara-src"] ?? [],
+});
+const server = http.createServer((req, res) => {
+  req.resume();
+  req.on("end", () => {
+    res.setHeader("content-type", "application/json");
+    res.end(echo(req));
+  });
+});
+server.on("connection", (s) => { s.capConn = ++next; });
+server.on("upgrade", (req, s) => {
+  s.write("HTTP/1.1 101 UPGRADED\\r\\nConnection: Upgrade\\r\\nUpgrade: tcp\\r\\n\\r\\n" + echo(req));
+  s.end();
+});
+server.listen(sock, () => { fs.chmodSync(sock, 0o666); console.log("ready"); });
+`;
+  const c = await new GenericContainer(NODE_IMAGE)
+    .withBindMounts([{ source: volume, target: GUARD_SOCKET_DIR, mode: "rw" }])
+    .withCommand(["node", "-e", script])
+    .withWaitStrategy(Wait.forLogMessage("ready"))
+    .start();
+  return {
     stop: async () => {
       await c.stop();
     },

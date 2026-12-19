@@ -94,7 +94,7 @@ const waitFor = async (cond: () => Promise<boolean>, ms = 30_000) => {
 describe.skipIf(!dockerAvailable)("device-docker services", { timeout: 120_000 }, () => {
   let images: TestImages;
   let proxy: SocketProxy;
-  const netName = `capybara-sandbox-test-${RUN}`;
+  const netName = `cap-sandbox-test-${RUN}`;
   let sbx: ShortProvider;
   /** Every request written to the service manager's stdin (name, size). */
   const sent: { name: string; bytes: number }[] = [];

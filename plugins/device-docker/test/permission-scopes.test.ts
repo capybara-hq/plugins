@@ -152,7 +152,7 @@ describe.skipIf(!dockerAvailable)(
       deniedCidrs?: string[],
     ) => DockerSandboxProvider;
     const echoIp = ECHO_IP;
-    const netName = `capybara-sandbox-perm-${RUN}`;
+    const netName = `cap-sandbox-perm-${RUN}`;
     const metadataNet = `${netName}-metadata`;
     let metadataProxy: string;
     const made: string[] = [];

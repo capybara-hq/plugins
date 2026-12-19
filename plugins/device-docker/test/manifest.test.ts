@@ -94,11 +94,20 @@ describe("device-docker manifest", () => {
       // gVisor by default: model code from every org must not share the host kernel; runc is an
       // explicit opt-out
       runtime: "runsc",
-      network: "capybara-sandbox",
+      network: "cap-sandbox",
       refuseOpenNetwork: false,
     });
     expect(() => DeploymentConfig.parse({ endpoint: "tcp://x:1", network: "sandboxes" })).toThrow(
-      /start with 'cap'/,
+      /start with 'cap-'/,
+    );
+    // The proxy admits only cap- networks: a name without the dash would pass here and fail there
+    for (const network of ["cap", "capx", "cap-", "capybara-sandbox"]) {
+      expect(() => DeploymentConfig.parse({ endpoint: "tcp://x:1", network }), network).toThrow(
+        /start with 'cap-'/,
+      );
+    }
+    expect(DeploymentConfig.parse({ endpoint: "tcp://x:1", network: "cap-x" }).network).toBe(
+      "cap-x",
     );
     expect(DeploymentConfig.parse({ endpoint: "unix:///run/sandbox-proxy.sock" }).endpoint).toBe(
       "unix:///run/sandbox-proxy.sock",
@@ -212,7 +221,7 @@ describe("the open public network with refuseOpenNetwork (no Docker needed)", ()
     const sbx = createDockerSandbox({
       endpoint: "tcp://127.0.0.1:9",
       runtime: "runc",
-      network: "capybara-sandbox",
+      network: "cap-sandbox",
       egressProxyImage: "e:1",
       refuseOpenNetwork: true,
     });
@@ -234,7 +243,7 @@ describe("the open public network with refuseOpenNetwork (no Docker needed)", ()
     const sbx = createDockerSandbox({
       endpoint: "tcp://127.0.0.1:9",
       runtime: "runc",
-      network: "capybara-sandbox",
+      network: "cap-sandbox",
       egressProxyImage: "e:1",
     });
     await expect(
