@@ -27,6 +27,8 @@ export function fakeSystemPath(): string {
     "setsid",
     'while [ $# -gt 0 ]; do case "$1" in -w|-f|-c|--wait|--fork|--ctty) shift ;; *) break ;; esac; done\nexec "$@"',
   );
+  // One test process at a time drives the fixture system root (macOS has no flock).
+  shim("flock", "exit 0");
   // The fake runs in the developer's login. Its VM has no service user to stop.
   shim(
     "pkill",
@@ -38,3 +40,34 @@ export function fakeSystemPath(): string {
   symlinkSync(timeout, join(dir, "timeout"));
   return `${dir}:${process.env.PATH ?? "/usr/bin:/bin"}`;
 }
+
+/**
+ * A system root for the VM hardening in the fake E2B tests (`E2BSandboxTestOptions.hardening`),
+ * in the state E2B's template build leaves: root and `user` with empty passwords, `user` in
+ * `sudo` with a NOPASSWD rule, and PAM's `nullok`. The developer owns it, so it is the trusted
+ * owner. The shims' directory (see {@link fakeSystemPath}) holds it too.
+ */
+export function fakeHardening(): { root: string; uid: number } {
+  const base = fileURLToPath(new URL("../node_modules/.cache", import.meta.url));
+  mkdirSync(base, { recursive: true });
+  const root = mkdtempSync(join(base, "device-e2b-root-"));
+  for (const d of ["etc/sudoers.d", "etc/pam.d", "run", "usr/bin"]) {
+    mkdirSync(join(root, d), { recursive: true });
+  }
+  const put = (path: string, text: string) => writeFileSync(join(root, path), text);
+  put("etc/passwd", STOCK_PASSWD);
+  put("etc/shadow", "root::20000:0:99999:7:::\nsandbox:!:20000::::::\nuser::20000::::::\n");
+  put("etc/group", "root:x:0:\nsudo:x:27:user\nsandbox:x:1000:\nuser:x:1101:\n");
+  put("etc/gshadow", "root:*::\nsudo:*::user\nsandbox:!::\nuser:!::\n");
+  put(
+    "etc/sudoers",
+    "root\tALL=(ALL:ALL) ALL\n%sudo\tALL=(ALL:ALL) ALL\n@includedir /etc/sudoers.d\nuser ALL=(ALL:ALL) NOPASSWD: ALL\n",
+  );
+  put("etc/sudoers.d/README", "# Files in this directory are read by sudo.\n");
+  put("etc/pam.d/common-auth", "auth\t[success=1 default=ignore]\tpam_unix.so nullok\n");
+  return { root, uid: process.getuid?.() ?? 0 };
+}
+
+/** The `/etc/passwd` of the image with E2B's `user` added. */
+export const STOCK_PASSWD =
+  "root:x:0:0:root:/root:/bin/bash\nsandbox:x:1000:1000::/workspace:/bin/bash\nuser:x:1101:1101::/home/user:/bin/bash\n";

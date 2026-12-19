@@ -126,6 +126,12 @@ export interface E2BSandboxTestOptions {
   /** envd 地址改为这个（假 E2B 按 `E2b-Sandbox-Id` 请求头路由），不按沙箱 id 与域名拼。 */
   envdUrl?: string;
   /**
+   * Where the VM hardening reads and edits the account, sudoers and PAM files, and who owns its
+   * trusted directories, instead of `/` and root (the fake E2B runs commands on the test machine
+   * as the developer).
+   */
+  hardening?: { root: string; uid: number };
+  /**
    * The PATH `list` / `scan` run with instead of the system directories (the fake E2B runs
    * commands on the test machine, where python3 and timeout may live elsewhere).
    */
@@ -218,6 +224,100 @@ for d in "$1" "$2"; do
   chown ${SERVICE_UID}:${SERVICE_UID} -- "$d"
   chmod 0700 -- "$d"
 done`;
+
+/**
+ * The setuid and setgid files a VM may have: the image's (Debian) and the ones E2B's template
+ * build adds (`sudo`, `fusermount3`, `mount.nfs`). Anything else fails the hardening check.
+ */
+// capybara:allow-module-state a read-only list of path constants, never mutated
+const SETID_ALLOWLIST = [
+  "/usr/bin/chage",
+  "/usr/bin/chfn",
+  "/usr/bin/chsh",
+  "/usr/bin/expiry",
+  "/usr/bin/fusermount3",
+  "/usr/bin/gpasswd",
+  "/usr/bin/mount",
+  "/usr/bin/newgrp",
+  "/usr/bin/passwd",
+  "/usr/bin/ssh-agent",
+  "/usr/bin/su",
+  "/usr/bin/sudo",
+  "/usr/bin/umount",
+  "/usr/lib/openssh/ssh-keysign",
+  "/usr/sbin/mount.nfs",
+  "/usr/sbin/unix_chkpwd",
+];
+
+/**
+ * Hardens a VM as root, then verifies the result (`$1` the system root, empty on a VM; `$2` the
+ * uid that owns trusted directories, 0 on a VM). It runs before every sandbox-user command on
+ * every connect, because E2B's template build ends with a stage of its own, after the image's
+ * steps. That stage adds the account `user` (empty password, group `sudo`) with
+ * `user ALL=(ALL:ALL) NOPASSWD: ALL`, and the image's root and PAM's `nullok` leave empty
+ * passwords usable. The sandbox user could otherwise run `su user`, then `sudo`, and become root.
+ *
+ * The script locks every account with an empty password, root included. It locks `user` and
+ * gives it no shell, and empties the groups `sudo`, `admin` and `wheel`. It deletes every
+ * `NOPASSWD` and `!authenticate` line in sudoers, and every `nullok` in PAM. Then it checks all
+ * of that, plus no second uid 0, sudoers including only `/etc/sudoers.d`, and no setuid or setgid
+ * file outside {@link SETID_ALLOWLIST}. Directories that are not root's, or that anyone may write,
+ * are skipped: only root makes a root-owned setuid file there. Files are rewritten in place, so
+ * they keep their owner and mode, and only when they change. A lock serialises concurrent
+ * connects. Any failure exits 3; the caller then refuses the VM.
+ */
+export const HARDEN_SCRIPT = `set -eu
+R=$1 TRUST=$2
+fail() { echo "device-e2b: VM hardening failed: $*" >&2; exit 3; }
+[ -d "$R/run" ] || fail "no /run"
+exec 9>"$R/run/capybara-harden.lock"
+flock 9 || fail "cannot lock"
+tmp=$(mktemp "$R/run/.capybara-harden.XXXXXX") || fail "cannot make a temporary file"
+trap 'rm -f "$tmp"' EXIT
+edit() {
+  f=$1; shift
+  awk "$@" "$f" > "$tmp" || fail "cannot read $f"
+  cmp -s "$tmp" "$f" || cat "$tmp" > "$f" || fail "cannot write $f"
+}
+P=$R/etc/passwd S=$R/etc/shadow G=$R/etc/group GS=$R/etc/gshadow
+for f in "$P" "$S" "$G"; do [ -f "$f" ] || fail "missing $f"; done
+ADM='$1 == "sudo" || $1 == "admin" || $1 == "wheel"'
+edit "$P" -F: -v OFS=: '$2 == "" { $2 = "x" } $1 == "user" { $7 = "/usr/sbin/nologin" } { print }'
+edit "$S" -F: -v OFS=: '$2 == "" || ($1 == "user" && $2 !~ /^[!*]/) { $2 = "!" $2 } { print }'
+edit "$G" -F: -v OFS=: "($ADM) && \\$4 != \\"\\" { \\$4 = \\"\\" } { print }"
+[ ! -f "$GS" ] || edit "$GS" -F: -v OFS=: "($ADM) && (\\$3 != \\"\\" || \\$4 != \\"\\") { \\$3 = \\"\\"; \\$4 = \\"\\" } { print }"
+for f in "$R/etc/sudoers" "$R"/etc/sudoers.d/*; do
+  [ ! -f "$f" ] || edit "$f" '!/NOPASSWD|!authenticate/'
+done
+for f in "$R"/etc/pam.d/* "$R/etc/pam.conf"; do
+  [ ! -f "$f" ] || edit "$f" '/nullok/ { for (i = 1; i <= NF; i++) if ($i == "nullok" || $i == "nullok_secure") $i = "" } { print }'
+done
+awk -F: '$2 == "" { exit 1 }' "$P" "$S" || fail "an account has an empty password"
+awk -F: '$3 == 0 && $1 != "root" { exit 1 }' "$P" || fail "an account other than root has uid 0"
+awk -F: '$1 == "user" && $7 != "/usr/sbin/nologin" { exit 1 }' "$P" || fail "user has a shell"
+awk -F: '$1 == "user" && $2 !~ /^[!*]/ { exit 1 }' "$S" || fail "user is not locked"
+awk -F: "NR == FNR { if ($ADM) { if (\\$4 != \\"\\") bad = 1; g[\\$3] = 1 }; next } (\\$4 in g) && \\$1 != \\"root\\" { bad = 1 } END { exit bad }" "$G" "$P" ||
+  fail "an account is in an admin group"
+[ ! -f "$GS" ] || awk -F: "($ADM) && (\\$3 != \\"\\" || \\$4 != \\"\\") { bad = 1 } END { exit bad }" "$GS" ||
+  fail "an account is in an admin group"
+for f in "$R/etc/sudoers" "$R"/etc/sudoers.d/*; do
+  [ ! -f "$f" ] || awk '/NOPASSWD|!authenticate/ { bad = 1 }
+    /^[[:space:]]*[@#]include/ { if (!($1 ~ /^[@#]includedir$/ && $2 == "/etc/sudoers.d" && NF == 2)) bad = 1 }
+    END { exit bad }' "$f" || fail "$f grants root without a password, or includes another file"
+done
+for f in "$R"/etc/pam.d/* "$R/etc/pam.conf"; do
+  [ ! -f "$f" ] || awk '{ for (i = 1; i <= NF; i++) if ($i == "nullok" || $i == "nullok_secure") bad = 1 } END { exit bad }' "$f" ||
+    fail "$f accepts empty passwords"
+done
+find "\${R:-/}" -xdev \\( -type d \\( ! -uid "$TRUST" -o -perm -0002 \\) -prune \\) -o -type f \\( -perm -4000 -o -perm -2000 \\) -print > "$tmp" ||
+  fail "cannot scan for setuid files"
+while IFS= read -r f; do
+  case " ${SETID_ALLOWLIST.join(" ")} " in
+    *" \${f#"$R"} "*) ;;
+    *) fail "unexpected setuid or setgid file \${f#"$R"}" ;;
+  esac
+done < "$tmp"
+echo hardened`;
 
 /** The manager answered a digest-only start with "send the files" (R27). */
 const FILES_NEEDED = "files-needed" as const;
@@ -721,6 +821,7 @@ export function createE2BSandbox(
         });
         const target = targetOf({ ...r.data, sandboxID: r.data?.sandboxID ?? id });
         if (target.sandboxId !== id) throw new Error("E2B connected a different sandbox.");
+        await harden(target, signal);
         await drainStops(target, signal);
         return target;
       } catch (e) {
@@ -1173,6 +1274,7 @@ export function createE2BSandbox(
     if (target.sandboxId !== id) throw new Error("E2B connected a different sandbox.");
     if (r.status !== 201 || (await inspectState(id, signal)) !== "running")
       throw new Error("E2B cold restart is unconfirmed.");
+    await harden(target, signal);
     if (!survivorSignal) await drainStops(target, signal);
     return target;
   };
@@ -1470,6 +1572,7 @@ export function createE2BSandbox(
     if (info?.state !== "running") return undefined;
     const target = targetOf({ ...info, sandboxID: info.sandboxID ?? id });
     if (target.sandboxId !== id) throw new Error("E2B returned a different sandbox.");
+    await harden(target, signal);
     if (!forStop) await drainStops(target, signal);
     return target;
   };
@@ -1935,6 +2038,33 @@ for path in [d, os.path.dirname(d)]:
       throw new Error("The VM did not confirm that the commands stopped.");
     await history.complete(target.sandboxId, tags);
     return parseKilled(r.stdout.toString("utf8"), tags);
+  };
+
+  /**
+   * Runs {@link HARDEN_SCRIPT} as root on a VM before any sandbox-user command; every target
+   * passes here. A VM that fails it is refused (fail closed): nothing runs on it as the sandbox
+   * user.
+   */
+  const harden = async (t: EnvdTarget, signal: AbortSignal) => {
+    const r = await run(t, {
+      user: ROOT_USER,
+      cmd: "/bin/sh",
+      args: [
+        "-c",
+        HARDEN_SCRIPT,
+        "capybara-harden",
+        test.hardening?.root ?? "",
+        String(test.hardening?.uid ?? 0),
+      ],
+      cwd: "/",
+      maxOutputBytes: STDERR_ROOM,
+      timeoutMs: 30_000,
+      signal,
+    });
+    if (r.aborted) throw abortReason(signal);
+    if (r.exitCode !== 0 || r.stdout.toString("utf8").trim() !== "hardened") {
+      throw new Error(`device-e2b: the VM failed its security hardening: ${stderrOf(r)}`);
+    }
   };
 
   const drainStops = async (target: EnvdTarget, signal: AbortSignal) => {
