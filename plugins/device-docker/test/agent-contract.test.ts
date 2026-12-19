@@ -1107,44 +1107,29 @@ ${body}
 
     it("a stopped dropped child ends the relay with relay_timeout", async () => {
       const c = await ready();
-      const tag = newTag();
-      // the sandbox user stops the sandbox-work child the moment it drops
-      await docker(
-        "exec",
-        "-d",
-        "--user",
-        "sandbox",
+      // a sandbox SIGSTOP on the dropped child before it replies (forced inside the child, so
+      // the interleaving does not depend on a race against the work)
+      const r = await shStatus(
         c,
-        "python3",
-        "-I",
-        "-c",
-        `
-import os, signal, time
-end = time.time() + 120
-known, cand = set(os.listdir("/proc")), set()
-while time.time() < end:
-    now = set(os.listdir("/proc"))
-    for name in now - known:
-        if name.isdigit():
-            try:
-                if b"status\\x00${tag}" in open("/proc/%s/cmdline" % name, "rb").read():
-                    cand.add(int(name))
-            except OSError:
-                pass
-    known = now
-    for pid in list(cand):
-        try:
-            os.kill(pid, signal.SIGSTOP)
-        except PermissionError:
-            continue
-        except ProcessLookupError:
-            cand.discard(pid)
-            continue
-        open("/tmp/stopped-child", "w").write(str(pid))
-        raise SystemExit
-`,
+        "root",
+        `timeout 30 python3 -I -c '
+import importlib.machinery as m, importlib.util as u, os, signal, time
+loader = m.SourceFileLoader("cap", "/opt/cap/supervisor")
+mod = u.module_from_spec(u.spec_from_loader("cap", loader))
+loader.exec_module(mod)
+mod.prctl(4, 0)
+def stopped(ctx):
+    open("/tmp/stopped-child", "w").write(str(os.getpid()))
+    os.kill(os.getpid(), signal.SIGSTOP)
+    return {}
+t = time.monotonic()
+try:
+    mod.run_dropped(None, "status", stopped, "sandbox")
+except mod.Refusal as e:
+    print(e.code, round(time.monotonic() - t) >= mod.RELAY_DEADLINE_S)
+'`,
       );
-      expect(codeOf(await sv(c, "status", [tag], {}))).toBe("relay_timeout");
+      expect([r.code, r.stdout.trim()]).toEqual([0, "relay_timeout True"]);
       const pid = (await sh(c, "root", "cat /tmp/stopped-child")).trim();
       expect((await shStatus(c, "root", `test -e /proc/${pid}/status`)).code).not.toBe(0);
     });
