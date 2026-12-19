@@ -8,12 +8,6 @@
   "version": "0.1.0-rc.21",
   "publisher": "Capybara",
   "icon": "./icon.svg",
-  "setupGuides": [
-    {
-      "id": "ark-endpoints",
-      "place": "extension-deployment"
-    }
-  ],
   "description": {
     "zh": "接入火山方舟的对话、嵌入与图片生成模型。",
     "en": "Use Volcengine Ark chat, embedding, and image generation models."

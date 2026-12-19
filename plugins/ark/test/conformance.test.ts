@@ -562,8 +562,6 @@ describe("ark: embed", () => {
 // come from the account's list, the first ones that answer (at most 5 tried each).
 const LIVE_KEY = process.env.CAPYBARA_TEST_ARK_API_KEY;
 const LIVE_REGION = process.env.CAPYBARA_TEST_ARK_REGION;
-const LIVE_AK = process.env.CAPYBARA_TEST_ARK_ACCESS_KEY_ID;
-const LIVE_SK = process.env.CAPYBARA_TEST_ARK_SECRET_ACCESS_KEY;
 
 interface LivePick {
   provider: ModelProvider;
@@ -768,37 +766,6 @@ describe.skipIf(!live?.chat)("live", { timeout: 120_000 }, () => {
     expect(models.length).toBeGreaterThan(5);
     expect(models.some((m) => m.kind === "embedding")).toBe(true);
   });
-
-  it.skipIf(!LIVE_AK || !LIVE_SK)(
-    "live: management keys list the account's endpoints",
-    async () => {
-      const warnings: string[] = [];
-      const region = LIVE_REGION === "cn-shanghai" ? "cn-shanghai" : "cn-beijing";
-      const provider = createArkProvider({
-        net: { fetch },
-        apiKey: LIVE_KEY ?? "",
-        region,
-        management: { accessKeyId: LIVE_AK ?? "", secretAccessKey: LIVE_SK ?? "" },
-        log: { warn: (msg) => warnings.push(msg) },
-      });
-      const models = await provider.listModels();
-      const endpoints = models.filter((m) => m.id.startsWith("ep-"));
-      console.info(
-        `[plugin-ark] live: ${endpoints.length} endpoint(s) listed (${endpoints.map((m) => m.displayName).join("; ")}); ${warnings.length} warning(s): ${[...new Set(warnings)].join("; ")}`,
-      );
-      expect(warnings).not.toContain(
-        "ark: listing inference endpoints failed; listing the models only",
-      );
-      expect(endpoints.length).toBeGreaterThan(0);
-      // an endpoint answers like its foundation model
-      const ep = endpoints[0];
-      if (ep === undefined) return;
-      const done = complete(
-        await drain(provider, req({ model: ep.id, maxOutputTokens: 64, params: {} })),
-      );
-      expect(done.content.some((b) => b.type === "text")).toBe(true);
-    },
-  );
 });
 
 it("propagates catalog cancellation to the platform request and skips pre-aborted calls", async () => {
