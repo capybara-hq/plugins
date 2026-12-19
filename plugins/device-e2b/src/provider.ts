@@ -529,7 +529,10 @@ const EXEC_WRAPPER =
   // `<tag>.ran` (in the records directory `$5`, on the VM's disk) stays after the command ends: the
   // record that this tag ran in this VM, which outlives a pause. The tag is the control path
   // without its directory and its trailing uuid.
-  'c=$1; u=$PATH; PATH=$4; echo $$ > "$c.pid" 2>/dev/null; ' +
+  // The command's stderr moves to fd 3 and the wrapper's own goes to /dev/null: when a kill
+  // reaches the command before the wrapper, the shell's job report ("Killed") must never land in
+  // the command's output.
+  'exec 3>&2 2>/dev/null; c=$1; u=$PATH; PATH=$4; echo $$ > "$c.pid"; ' +
   // biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansions, not templates
   "g=${c##*/.capybara-exec-}; g=${g%-????????-????-????-????-????????????}; " +
   // (a subshell: a failed redirection of `:` would end this shell, and the directory may be missing)
@@ -538,8 +541,8 @@ const EXEC_WRAPPER =
   't=$(command -v timeout) || { rm -f "$c.pid"; exit 127; }; ' +
   // For background commands the wrapper has a private result socket on fd 0.
   // The command gets /dev/null as before and never inherits that socket.
-  'PATH=$u; if [ -n "$7" ]; then "$t" -s KILL "$3" /bin/bash -c "$2" </dev/null; s=$?; ' +
-  'printf "%s" "$s" >&0; else "$t" -s KILL "$3" /bin/bash -c "$2"; s=$?; fi; PATH=$4; ' +
+  'PATH=$u; if [ -n "$7" ]; then "$t" -s KILL "$3" /bin/bash -c "$2" </dev/null 2>&3 3>&-; s=$?; ' +
+  'printf "%s" "$s" >&0; else "$t" -s KILL "$3" /bin/bash -c "$2" 2>&3 3>&-; s=$?; fi; PATH=$4; ' +
   "if [ $s -eq 124 ] || [ $s -eq 137 ]; then " +
   'for p in $(pgrep -s $$); do [ "$p" = $$ ] || kill -9 "$p" 2>/dev/null; done; ' +
   // a fresh shell without the marker: /proc/<pid>/environ of this shell and of its forks keeps
@@ -576,12 +579,14 @@ export function execArgs(
 }
 
 /**
- * 杀进程用的 shell 函数 `k <会话首进程>`：先按进程组杀它的直接子进程（`timeout` 自成一个进程组），再杀它自己的
- * 进程组与会话（没有 `pkill -s` 的系统上——只在测试机上——靠前两步）。
+ * The shell function `k <session leader>`: lists the leader's direct children first, kills the
+ * leader's own process group (the wrapper) so it can neither report the kill as an ordinary exit
+ * nor print a job report, then each child's process group (`timeout` is its own), then the
+ * session (without `pkill -s`, on test machines only, the first two steps do it).
  */
 const KILL_TREE =
-  'k() { for child in $(pgrep -P "$1"); do kill -9 -"$child" 2>/dev/null; done; ' +
-  'kill -9 -"$1" 2>/dev/null; pkill -9 -s "$1" 2>/dev/null; }; ';
+  'k() { cs=$(pgrep -P "$1"); kill -9 -"$1" 2>/dev/null; ' +
+  'for child in $cs; do kill -9 -"$child" 2>/dev/null; done; pkill -9 -s "$1" 2>/dev/null; }; ';
 
 /**
  * Kills the running commands of the tags that are the script's arguments (`kill`), matching their

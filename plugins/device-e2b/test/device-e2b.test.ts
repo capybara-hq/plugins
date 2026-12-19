@@ -681,6 +681,31 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       ).toMatchObject({ exitCode: 137, timedOut: false });
     });
 
+    it("keeps the shell's job report out of a command's output when only the command is killed", async () => {
+      const h = await provision(sbx);
+      const req = {
+        actor: ACTOR,
+        rules: instanceRules(),
+        tag: newExecTag(),
+        command: "printf err >&2; touch /tmp/job-ready; exec sleep 60",
+        timeoutMs: 61000,
+        maxOutputBytes: 200,
+      };
+      const running = sbx.real.exec(h, req, sig());
+      await waitFor(() => existsSync(fake.hostPath(h.id, "/tmp/job-ready")));
+      // The losing side of a kill race: the command's process group (led by `timeout`) dies while
+      // its wrapper lives. The fake rewrites /tmp in argv, so match the command's start.
+      const pids = spawnSync("ps", ["-eo", "pid,args"], { encoding: "utf8" })
+        .stdout.split("\n")
+        .filter(
+          (l) => /timeout -s KILL \d+ \/bin\/bash -c printf err/.test(l) && l.includes("job-ready"),
+        )
+        .map((l) => l.trim().split(/\s+/)[0]);
+      expect(pids).toHaveLength(1);
+      process.kill(-Number(pids[0]), "SIGKILL");
+      expect(await running).toMatchObject({ exitCode: 137, stderr: "err" });
+    });
+
     it("a paused cancellation survives replica loss and drains before the next work call", async () => {
       const h = await provision(sbx);
       const live = newExecTag();
