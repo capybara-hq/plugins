@@ -33,6 +33,7 @@ import json
 import os
 import pwd
 import re
+import select
 import selectors
 import signal
 import socket
@@ -786,44 +787,33 @@ def pam_auth_stack(service, seen=None):
     return out
 
 
-def jumps(control):
-    """Whether a bracket control holds a numeric jump."""
-    if not control.startswith("["):
-        return False
-    return any(part.split("=", 1)[1].isdigit() for part in control[1:-1].split()
-               if "=" in part)
+# The only auth stack su, su-l and other may have once includes are expanded: Debian's stock
+# common-auth. pam_unix's success skips pam_deny and lands on pam_permit; every failure ends at
+# pam_deny. Any other module, control or order is refused, whatever it would do.
+STOCK_AUTH_STACK = [
+    ("[success=1 default=ignore]", "pam_unix.so"),
+    ("requisite", "pam_deny.so"),
+    ("required", "pam_permit.so"),
+]
 
 
 def stack_problems(stack):
-    """su must not admit anyone without authentication. Only Debian's stock shape may jump or
-    reach pam_permit: `[success=1 default=ignore] pam_unix.so`, then `requisite pam_deny.so`,
-    then `required pam_permit.so`. Anything else that jumps or permits is refused."""
-    problems = []
-
-    def at(i):
-        return stack[i][1:] if 0 <= i < len(stack) else None
-
-    for i, (path, control, module) in enumerate(stack):
-        if module == "pam_rootok.so":
-            problems.append(path + ": su admits root without authentication (pam_rootok)")
-        if jumps(control) and not (
-                control == "[success=1 default=ignore]" and module == "pam_unix.so"
-                and at(i + 1) == ("requisite", "pam_deny.so")
-                and at(i + 2) == ("required", "pam_permit.so")):
-            problems.append(path + ": a PAM jump other than the stock pam_unix one (" + control
-                            + " " + module + ")")
-        if module == "pam_permit.so" and not (
-                control == "required" and at(i - 1) == ("requisite", "pam_deny.so")):
-            problems.append(path + ": su can succeed through pam_permit")
-    return problems
+    """su must not admit anyone without authentication: the auth stack is exactly the stock one
+    (nullok is refused separately)."""
+    shape = [(control, module) for _path, control, module in stack]
+    if shape == STOCK_AUTH_STACK:
+        return []
+    paths = sorted({path for path, _c, _m in stack}) or ["(empty)"]
+    return [", ".join(paths) + ": the su auth stack is not Debian's stock one ("
+            + "; ".join(c + " " + m for c, m in shape)[:200] + ")"]
 
 
 def su_stack_problems():
-    """The su services' auth stacks; a missing service file falls back to `other`, as PAM
-    does (no `other` either: PAM denies)."""
+    """The auth stacks of su, su-l and other; a missing su or su-l falls back to `other`, as
+    PAM does (no `other` either: PAM denies)."""
     problems = []
     analysed = set()
-    for service in SU_SERVICES:
+    for service in SU_SERVICES + ("other",):
         if not os.path.exists(os.path.join("/etc/pam.d", service)):
             service = "other"
             if not os.path.exists("/etc/pam.d/other"):
@@ -1782,6 +1772,8 @@ def drop_to(name, ids=None):
     os.setgroups([])
     os.setresgid(gid, gid, gid)
     os.setresuid(uid, uid, uid)
+    # a credential change resets dumpable to fs.suid_dumpable: set it back at once
+    prctl(PR_SET_DUMPABLE, 0)
     if os.getresuid() != (uid,) * 3 or os.getresgid() != (gid,) * 3 or os.getgroups():
         raise Refusal("internal", "Could not drop to the " + name + " user.")
     try:
@@ -2284,6 +2276,9 @@ def command_child(uid, gid, user, cwd):
         os.setgroups([])
         os.setresgid(gid, gid, gid)
         os.setresuid(uid, uid, uid)
+        # non-dumpable until execve (fs.suid_dumpable may say otherwise); the command itself is
+        # dumpable after exec, as before
+        prctl(PR_SET_DUMPABLE, 0)
         if os.getresuid() != (uid,) * 3 or os.getresgid() != (gid,) * 3 or os.getgroups():
             raise RuntimeError("the drop to " + user + " did not hold")
         try:
@@ -2307,6 +2302,15 @@ def supervise(req, ready):
            "runAs": req["runAs"]}
     if not write_in(CMD, tag + ".rec", canonical(rec), 0o644, exclusive=True):
         os.write(ready, b"dup")
+        return
+    # a settle may have raised the watermark over this tag since sub_exec checked it
+    try:
+        too_old = tag_time(tag) <= watermark()
+    except Refusal:
+        too_old = True
+    if too_old:
+        unlink_in(CMD, tag + ".rec")
+        os.write(ready, b"refuse:too_old:The command tag is older than the retained history.")
         return
     # The record exists before the stop barrier is read: a kill that wrote its tombstone first
     # is seen here, and a kill that comes later finds this record.
@@ -2571,12 +2575,34 @@ SUBCOMMANDS = {
 }
 # The largest reply a dropped child may hand back (file.read's 8 MiB in base64, and framing).
 RELAY_MAX = 2 * FRAME_MAX
+# How long the root dispatcher waits for a dropped child's reply: list and scan have their own
+# timeout (plus a margin); everything else a fixed bound.
+RELAY_DEADLINE_S = 10
+RELAY_MARGIN_S = 5
 
 
 def on_alarm(*_):
     send_result(False, {"code": "timeout", "message": "The operation took longer than %d s."
                         % LIST_TIMEOUT_SECONDS})
     os._exit(1)
+
+
+def relay_reply(data):
+    """The one result frame of a dropped child, held to the request frames' rules: exact
+    length, canonical JSON, no duplicate key, a result with a boolean ok."""
+    try:
+        (n,) = struct.unpack(">I", data[:4])
+        if len(data) != 4 + n:
+            raise ValueError("length")
+        body = data[4:]
+        reply = json.loads(body.decode("utf-8"), object_pairs_hook=no_duplicates,
+                           parse_constant=bad_constant)
+        if (not isinstance(reply, dict) or canonical(reply) != body
+                or reply.get("t") != "result" or not isinstance(reply.get("ok"), bool)):
+            raise ValueError("shape")
+    except (Refusal, ValueError, struct.error, UnicodeDecodeError):
+        raise Refusal("relay_invalid", "The sandbox work gave no well-formed reply.")
+    return reply
 
 
 def run_dropped(ctx, sub, handler, user):
@@ -2607,30 +2633,31 @@ def run_dropped(ctx, sub, handler, user):
         finally:
             os._exit(code)
     os.close(w)
+    # the child is the sandbox user's to stop: its reply has a deadline
+    limit = LIST_TIMEOUT_SECONDS + RELAY_MARGIN_S if sub in ("list", "scan") else RELAY_DEADLINE_S
+    deadline = time.monotonic() + limit
     chunks, size = [], 0
     try:
         while True:
+            left = deadline - time.monotonic()
+            ready = select.select([r], [], [], max(0, left))[0] if left > 0 else []
+            if not ready:
+                os.kill(pid, signal.SIGKILL)
+                raise Refusal("relay_timeout", "The sandbox work did not reply within %d s."
+                              % limit)
             b = os.read(r, 1 << 20)
             if not b:
                 break
             size += len(b)
             if size > RELAY_MAX:
                 os.kill(pid, signal.SIGKILL)
-                raise Refusal("internal", "The sandbox work replied with too much data.")
+                raise Refusal("relay_invalid", "The sandbox work replied with too much data.")
             chunks.append(b)
     finally:
         os.close(r)
         os.waitpid(pid, 0)
     data = b"".join(chunks)
-    try:
-        (n,) = struct.unpack(">I", data[:4])
-        if len(data) != 4 + n:
-            raise ValueError("length")
-        reply = json.loads(data[4:].decode("utf-8"))
-        if reply.get("t") != "result" or not isinstance(reply.get("ok"), bool):
-            raise ValueError("shape")
-    except (ValueError, struct.error, UnicodeDecodeError, AttributeError):
-        raise Refusal("internal", "The sandbox work gave no well-formed reply.")
+    reply = relay_reply(data)
     global _result_sent
     _result_sent = True
     view = memoryview(data)
