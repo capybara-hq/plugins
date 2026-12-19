@@ -143,8 +143,13 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
     it("version answers the contract and the tree digest the kernel pins", async () => {
       const r = await agent(c, "root", "version", [], { agentDigest: digest });
       const v = okValue<{ ptraceScope: unknown }>(r);
-      expect(v).toMatchObject({ contract: CONTRACT, treeSha256: digest });
-      expect(Object.keys(v).sort()).toEqual(["contract", "ptraceScope", "treeSha256"]);
+      expect(v).toMatchObject({ contract: CONTRACT, treeSha256: digest, workspaceChecked: true });
+      expect(Object.keys(v).sort()).toEqual([
+        "contract",
+        "ptraceScope",
+        "treeSha256",
+        "workspaceChecked",
+      ]);
       // Docker: /proc/sys is read only, so the host value is only reported (null without Yama)
       expect(v.ptraceScope === null || Number.isInteger(v.ptraceScope)).toBe(true);
       expect(r.exitCode).toBe(0);
@@ -666,18 +671,55 @@ for d in ("/var/lib/capybara/bg", "/workspace/.forged"):
       expect(codeOf(await agent(c, "sandbox", "status", [newTag()], {}))).toBe("not_hardened");
     });
 
-    it("L6: setuid files count on every mount that allows them", async () => {
-      const c = await ready();
-      const version = () => agent(c, "root", "version", [], { agentDigest: digest });
-      // a root setuid file on the workspace volume (not nosuid)
+    const settleOn = (c: string) =>
+      agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] });
+    const versionOf = (c: string) => agent(c, "root", "version", [], { agentDigest: digest });
+
+    it("L6: version does not walk /workspace and still counts setuid files elsewhere", async () => {
+      const c = await startAgentContainer(image, RUN, { readOnly: false });
+      okValue(await settleOn(c));
+      okValue(await agent(c, "root", "harden", [], { agentDigest: digest }));
+      // a root setuid file on the workspace volume: settle's walk owns it, version skips it
       await sh(c, "root", "cp /bin/true /workspace/rootsuid && chmod u+s /workspace/rootsuid");
-      expect(codeOf(await version())).toBe("escalation_possible");
-      await sh(c, "root", "rm /workspace/rootsuid");
-      // the sandbox user's own setuid file grants nothing beyond the sandbox user
-      await sh(c, "sandbox", "cp /bin/true /workspace/mine && chmod u+s /workspace/mine");
+      expect(okValue(await versionOf(c))).toMatchObject({ workspaceChecked: true });
       // a nosuid tmpfs is not walked
       await sh(c, "root", "cp /bin/true /tmp/rootsuid && chmod u+s /tmp/rootsuid");
-      okValue(await version());
+      okValue(await versionOf(c));
+      // the root file system allows setuid and stays walked on every version
+      await sh(c, "root", "cp /bin/true /var/tmp/rootsuid && chmod u+s /var/tmp/rootsuid");
+      expect(codeOf(await versionOf(c))).toBe("escalation_possible");
+    });
+
+    it("L6: settle refuses a root-owned setuid file in /workspace", async () => {
+      const c = await startAgentContainer(image, RUN);
+      // the sandbox user's own setuid file grants nothing beyond the sandbox user
+      await sh(c, "sandbox", "cp /bin/true /workspace/mine && chmod u+s /workspace/mine");
+      await sh(
+        c,
+        "root",
+        "mkdir -p /workspace/d && cp /bin/true /workspace/d/s && chmod u+s /workspace/d/s",
+      );
+      expect(codeOf(await settleOn(c))).toBe("escalation_possible");
+      expect(codeOf(await agent(c, "root", "harden", [], { agentDigest: digest }))).toBe(
+        "escalation_possible",
+      );
+      expect(okValue(await versionOf(c))).toMatchObject({ workspaceChecked: false });
+      await sh(c, "root", "rm /workspace/d/s");
+      okValue(await settleOn(c));
+      okValue(await agent(c, "root", "harden", [], { agentDigest: digest }));
+      expect(okValue(await versionOf(c))).toMatchObject({ workspaceChecked: true });
+    });
+
+    it("L6: the workspace walk runs once per incarnation, not on every settle", async () => {
+      const c = await ready();
+      await sh(c, "root", "cp /bin/true /workspace/later && chmod u+s /workspace/later");
+      // the same incarnation was walked already
+      okValue(await settleOn(c));
+      expect(okValue(await versionOf(c))).toMatchObject({ workspaceChecked: true });
+      // a restart is a new incarnation (/run/cap is a tmpfs): the walk runs again
+      await docker("restart", "-t", "1", c);
+      expect(okValue(await versionOf(c))).toMatchObject({ workspaceChecked: false });
+      expect(codeOf(await settleOn(c))).toBe("escalation_possible");
     });
 
     it("L7: supplementary groups and pam_rootok fail version until harden removes them", async () => {
