@@ -59,6 +59,22 @@
 # - the background commands' records (spools, exit records, start markers; src/operations.ts) live in
 #   /var/lib/capybara/bg, owned by the sandbox user (0700): device-docker mounts the device's `<name>-bg`
 #   volume there, so a tag's record lives as long as the device.
+# - /opt/cap is the in-container agent of image contract v2 (core spec 2026-12-19 docker production
+#   transport §2.4), shared by the Docker transport and the E2B template: `/opt/cap/supervisor
+#   <subcommand> [ids]` (Python 3 standard library, run with -I, fixed PATH) is the one entry
+#   point, with one length-prefixed canonical JSON request frame on stdin and framed results on
+#   stdout; `/opt/cap/init` is the long-lived process of the kernel profile's Cmd (run as root,
+#   behind `Init: true`). The tree is root-owned, 0755 directories and 0644 / 0755 files, with no
+#   link at all; its sha256 (`version`'s `treeSha256`) is the pin every root frame carries. It
+#   relies on no ENTRYPOINT / CMD, PID 1, label or /.dockerenv, so capybara-device's docker mode
+#   (`Entrypoint: null`) and E2B (envd as root) run it unchanged. Its state: /var/lib/capybara/bg
+#   (the sandbox user's command records and spools, as above), /var/lib/capybara/stops (root,
+#   0755: stop barriers and the history watermark, readable by the sandbox user),
+#   /var/lib/capybara/root (root, 0700: staging for file.commit and the hardened-state record) and
+#   /run/cap (root, 0755: the incarnation; the kernel profile mounts a root tmpfs there). PAM
+#   carries no `nullok` and no account may join sudo / wheel / admin: `version` refuses an image
+#   where `sandbox` or `capybara-svc` could become root, and `harden` closes what E2B's template
+#   adds after this build (its `user` account).
 FROM debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
 
 RUN apt-get update \
@@ -138,6 +154,20 @@ RUN printf '%s\n' \
   'bitbucket.org ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDQeJzhupRu0u0cdegZIa8e86EG2qOCsIsD1Xw0xSeiPDlCr7kq97NLmMbpKTX6Esc30NuoqEEHCuc7yWtwp8dI76EEEB1VqY9QJq6vk+aySyboD5QF61I/1WeTwu+deCbgKMGbUijeXhtfbxSxm6JwGrXrhBdofTsbKRUsrN1WoNgUa8uqN1Vx6WAJw1JHPhglEGGHea6QICwJOAr/6mrui/oB7pkaWKHj3z7d1IC4KWLtY47elvjbaTlkN04Kc/5LFEirorGYVbt15kAUlqGM65pk6ZBxtaO3+30LVlORZkxOh+LKL/BvbZ/iRNhItLqNyieoQj/uh/7Iv4uyH/cV/0b4WDSd3DptigWq84lJubb9t/DnZlrJazxyDCulTmKdOR7vs9gMTo+uoIrPSb8ScTtvw65+odKAlBj59dhnVp9zd7QUojOpXlL62Aw56U4oO+FALuevvMjiWeavKhJqlR7i5n9srYcrNV7ttmDw7kf/97P5zauIhxcjX+xHv4M=' \
   > /etc/ssh/ssh_known_hosts \
   && chmod 0644 /etc/ssh/ssh_known_hosts
+
+# The in-container agent of image contract v2 (see /opt/cap above): root-owned, 0755 directories,
+# 0644 / 0755 files, no links; its state directories; and no empty-password login through PAM
+# (Debian's common-auth ships `nullok`, which `version` refuses).
+COPY cap/ /opt/cap/
+RUN chown -R 0:0 /opt/cap \
+  && find /opt/cap -type d -exec chmod 0755 {} + \
+  && find /opt/cap -type f -exec chmod 0644 {} + \
+  && chmod 0755 /opt/cap/supervisor /opt/cap/init \
+  && mkdir -p /var/lib/capybara/root/staging /var/lib/capybara/stops /run/cap \
+  && chmod 0700 /var/lib/capybara/root /var/lib/capybara/root/staging \
+  && chmod 0755 /var/lib/capybara /var/lib/capybara/stops /run/cap \
+  && sed -i -E 's/[[:space:]]+nullok(_secure)?([[:space:]]|$)/\2/g' /etc/pam.d/* \
+  && ! grep -rqE '^[^#]*[[:space:]]nullok' /etc/pam.d
 
 ENV HOME=/workspace \
   LANG=C.UTF-8 \

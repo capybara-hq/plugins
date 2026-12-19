@@ -76,9 +76,12 @@ export E2B_API_KEY=e2b_…           # for self-hosted, also set E2B_DOMAIN / E2
 mkdir -p /tmp/e2b-build && cd /tmp/e2b-build && npm init -y >/dev/null && npm i e2b@2.58.0
 cat > build.mjs <<'EOF'
 import { readFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { defaultBuildLogger, Template } from "e2b";
 const dockerfile = readFileSync(process.argv[2], "utf8");
-await Template.build(Template().fromDockerfile(dockerfile), "capybara-sandbox", {
+// the Dockerfile's COPY (the /opt/cap agent) reads from the image directory
+const template = Template({ fileContextPath: dirname(process.argv[2]) });
+await Template.build(template.fromDockerfile(dockerfile), "capybara-sandbox", {
   cpuCount: 1,        // matches the kernel's sandbox.cpu default
   memoryMB: 2048,     // matches the kernel's sandbox.memoryMb default
   onBuildLogs: defaultBuildLogger(),
