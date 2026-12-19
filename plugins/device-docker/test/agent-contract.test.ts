@@ -45,6 +45,9 @@ const BAD_DIGEST = "0".repeat(64);
 const newTag = () => deviceExecTag(Date.now(), randomUUID());
 const tagAt = (ms: number) => deviceExecTag(ms, randomUUID());
 /** A test-only helper, added only by a derived test image, never by the production image. */
+/** The supervisor's base PATH for commands: the image's documented tool directories. */
+const BASE_PATH =
+  "/workspace/.cache/npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const DUMPABLE_TARGET = "/usr/local/libexec/capybara-test/dumpable-target";
 
 describe("agent contract constants", () => {
@@ -963,6 +966,35 @@ print(json.dumps(mod.ptrace_attempts(t["pid"], t["addr"], t["size"])))
       okValue(await versionOf(c));
     });
 
+    it("a command finds an npm-global tool through the base PATH", async () => {
+      const c = await ready();
+      await sh(
+        c,
+        "sandbox",
+        "mkdir -p /workspace/.cache/npm-global/bin && printf '#!/bin/sh\\necho found\\n' > /workspace/.cache/npm-global/bin/captool && chmod +x /workspace/.cache/npm-global/bin/captool",
+      );
+      const tag = newTag();
+      okValue(await agent(c, "root", "exec", [tag], execFrame("captool")));
+      await waitExited(c, tag);
+      expect((await tailAll(c, tag)).stdout).toBe("found\n");
+    });
+
+    it("a frame PATH comes first and the base PATH is appended", async () => {
+      const c = await ready();
+      const tag = newTag();
+      okValue(
+        await agent(
+          c,
+          "root",
+          "exec",
+          [tag],
+          execFrame('echo "$PATH"', { env: { PATH: "/opt/first:/opt/second" } }),
+        ),
+      );
+      await waitExited(c, tag);
+      expect((await tailAll(c, tag)).stdout).toBe(`/opt/first:/opt/second:${BASE_PATH}\n`);
+    });
+
     it("commands get a fixed base environment, never the dispatcher's own", async () => {
       const c = await ready();
       const tag = newTag();
@@ -977,9 +1009,7 @@ print(json.dumps(mod.ptrace_attempts(t["pid"], t["addr"], t["size"])))
         ),
       );
       await waitExited(c, tag);
-      expect((await tailAll(c, tag)).stdout).toBe(
-        "unset|/workspace|/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin|C.UTF-8|bar\n",
-      );
+      expect((await tailAll(c, tag)).stdout).toBe(`unset|/workspace|${BASE_PATH}|C.UTF-8|bar\n`);
     });
 
     it("a stopped output opener times out with open_timeout and is killed", async () => {
