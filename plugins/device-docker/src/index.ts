@@ -7,8 +7,10 @@ import {
 } from "@capybara-hq/plugin-sdk";
 import { z } from "zod";
 
-/** The socket proxy only admits network names starting with `cap-`. */
-const NETWORK_NAME = /^cap-[a-zA-Z0-9_.-]+$/;
+// The isolated schema admits only kernel-owned patterns. Export the declarative bounds,
+// refine here for local validation and leave authoritative checking to the host transport.
+const NETWORK_NAME = /^cap-[a-z0-9][a-z0-9_.-]{0,62}$/;
+const IMAGE_REF = /^[a-z0-9][a-z0-9._/:-]*@sha256:[a-f0-9]{64}$/;
 
 /** An IPv4 or IPv6 CIDR (`203.0.113.0/24`, `2001:db8::/32`); a single address is `/32` or `/128`. */
 const isCidr = (v: string) => z.cidrv4().safeParse(v).success || z.cidrv6().safeParse(v).success;
@@ -40,8 +42,11 @@ export const DeploymentConfig = platformOnly(
       network: ui(
         z
           .string()
-          .regex(NETWORK_NAME, {
-            message: "network must start with 'cap-' (the socket proxy only allows cap- networks)",
+          .min(5)
+          .max(67)
+          .refine((name) => NETWORK_NAME.test(name), {
+            message:
+              "Use cap- followed by 1 to 63 lowercase letters, digits, dots, underscores or hyphens, starting with a letter or digit",
           })
           .default("cap-sandbox"),
         { label: { zh: "沙箱网络", en: "Sandbox network" } },
@@ -54,10 +59,8 @@ export const DeploymentConfig = platformOnly(
       sandboxImage: ui(
         z
           .string()
-          .regex(
-            /^(?:[a-z0-9.-]+(?::[0-9]+)?\/)?[a-z0-9]+(?:[._-][a-z0-9]+)*(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)*@sha256:[a-f0-9]{64}$/,
-            "Use a repository pinned by SHA-256 digest",
-          )
+          .min(73)
+          .refine((image) => IMAGE_REF.test(image), "Use a repository pinned by SHA-256 digest")
           .optional(),
         { label: { en: "Sandbox image by digest", zh: "沙箱镜像（摘要）" } },
       ).meta({

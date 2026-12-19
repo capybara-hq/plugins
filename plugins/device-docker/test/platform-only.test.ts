@@ -8,3 +8,8 @@ describe("deployment config classification", () => {
     expect(schema["x-platform-only"]).toBe(true);
   });
 });
+
+it("keeps transport-specific regexes out of the isolated deployment schema", () => {
+  const schema = configJsonSchema(plugin.config?.deployment as never);
+  expect(JSON.stringify(schema)).not.toContain('"pattern":');
+});
