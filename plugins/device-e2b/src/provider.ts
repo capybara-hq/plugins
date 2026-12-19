@@ -1092,63 +1092,87 @@ export function createE2BSandbox(
         return checkTemplateId(found.templateID, "id");
       }
     }
-    deps.log.info("device-e2b: building the E2B template from the published image", {
-      alias,
-      image: cfg.defaultImage,
-    });
-    let req: { templateID?: unknown; buildID?: unknown; public?: unknown } | undefined;
-    try {
-      req = (
-        await api.json<{ templateID?: unknown; buildID?: unknown; public?: unknown }>(
-          "POST",
-          "/v3/templates",
-          {
-            body: { name: alias, cpuCount: TEMPLATE_CPU_COUNT, memoryMB: TEMPLATE_MEMORY_MB },
-            signal,
-          },
-        )
-      ).data;
-    } catch (e) {
-      if (isStatus(e, 403, 409)) throw foreignAlias(e);
-      throw e;
-    }
-    // templates are created private (the build request has no visibility field); refuse one that
-    // is not, rather than run sandboxes from it
-    if (req?.public !== false) throw foreignAlias();
-    const templateId = checkTemplateId(req.templateID, "id");
-    const buildId = checkTemplateId(req.buildID, "build id");
-    const build = `/templates/${enc(templateId)}/builds/${enc(buildId)}`;
     const failed = (detail: string, cause?: unknown) =>
       new Error(
         `E2B template build of ${cfg.defaultImage} (alias ${alias}) failed: ${detail}; ${ownTemplateHint}`,
         { cause },
       );
-    try {
-      await api.json("POST", `/v2${build}`, {
-        body: { fromImage: cfg.defaultImage, steps: [], force: false },
-        signal,
+    /**
+     * One build: request it, trigger it (`force` skips E2B's step cache), poll until ready.
+     * Resolves the template id, or `{ basePull }` when the build failed at its `[base]` step
+     * (pulling the image), which E2B may also answer from a cached earlier failure.
+     */
+    const buildOnce = async (force: boolean): Promise<string | { basePull: string }> => {
+      deps.log.info("device-e2b: building the E2B template from the published image", {
+        alias,
+        image: cfg.defaultImage,
+        force,
       });
-    } catch (e) {
-      if (signal.aborted) throw e;
-      throw failed(e instanceof Error ? e.message : String(e), e);
-    }
-    let logsOffset = 0;
-    for (;;) {
-      const r = await api.json<{
-        status?: string;
-        logEntries?: unknown[];
-        reason?: { message?: string };
-      }>("GET", `${build}/status`, { query: { logsOffset: String(logsOffset) }, signal });
-      logsOffset += Array.isArray(r.data?.logEntries) ? r.data.logEntries.length : 0;
-      const status = r.data?.status;
-      if (status === "ready") break;
-      if (status !== "waiting" && status !== "building") {
-        throw failed(
-          `${String(status)}: ${String(r.data?.reason?.message ?? "no reason given").slice(0, 300)}`,
-        );
+      let req: { templateID?: unknown; buildID?: unknown; public?: unknown } | undefined;
+      try {
+        req = (
+          await api.json<{ templateID?: unknown; buildID?: unknown; public?: unknown }>(
+            "POST",
+            "/v3/templates",
+            {
+              body: { name: alias, cpuCount: TEMPLATE_CPU_COUNT, memoryMB: TEMPLATE_MEMORY_MB },
+              signal,
+            },
+          )
+        ).data;
+      } catch (e) {
+        if (isStatus(e, 403, 409)) throw foreignAlias(e);
+        throw e;
       }
-      await sleep(TEMPLATE_POLL_MS, signal);
+      // templates are created private (the build request has no visibility field); refuse one
+      // that is not, rather than run sandboxes from it
+      if (req?.public !== false) throw foreignAlias();
+      const templateId = checkTemplateId(req.templateID, "id");
+      const buildId = checkTemplateId(req.buildID, "build id");
+      const build = `/templates/${enc(templateId)}/builds/${enc(buildId)}`;
+      try {
+        await api.json("POST", `/v2${build}`, {
+          body: { fromImage: cfg.defaultImage, steps: [], force },
+          signal,
+        });
+      } catch (e) {
+        if (signal.aborted) throw e;
+        throw failed(e instanceof Error ? e.message : String(e), e);
+      }
+      let logsOffset = 0;
+      for (;;) {
+        const r = await api.json<{
+          status?: string;
+          logEntries?: unknown[];
+          reason?: { message?: string; step?: string };
+        }>("GET", `${build}/status`, { query: { logsOffset: String(logsOffset) }, signal });
+        logsOffset += Array.isArray(r.data?.logEntries) ? r.data.logEntries.length : 0;
+        const status = r.data?.status;
+        if (status === "ready") return templateId;
+        if (status !== "waiting" && status !== "building") {
+          const reason = String(r.data?.reason?.message ?? "no reason given").slice(0, 300);
+          if (status === "error" && r.data?.reason?.step === "base") return { basePull: reason };
+          throw failed(`${String(status)}: ${reason}`);
+        }
+        await sleep(TEMPLATE_POLL_MS, signal);
+      }
+    };
+    let built = await buildOnce(false);
+    if (typeof built !== "string") {
+      // E2B caches a failed `[base]` pull under the step's hash and answers every unforced build
+      // of the same image with it (seen with 0.1.0-rc.42): rebuild once without the cache
+      deps.log.warn(
+        "device-e2b: the template build failed pulling its image; rebuilding once without E2B's cache",
+        {
+          alias,
+          image: cfg.defaultImage,
+          reason: built.basePull,
+        },
+      );
+      built = await buildOnce(true);
+      if (typeof built !== "string") throw failed(`error: ${built.basePull}`);
     }
+    const templateId = built;
     deps.log.info("device-e2b: E2B template ready", { alias, templateId });
     return templateId;
   };

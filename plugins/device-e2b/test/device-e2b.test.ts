@@ -2149,9 +2149,91 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
         // not memoised: the next use provisions again (the alias lookup runs a second time)
         const lookups = () => p.calls.filter((c) => c.path === `/templates/aliases/${ALIAS}`);
         expect(lookups()).toHaveLength(1);
+        // a failure at another step than the image pull is never rebuilt with force
+        expect(triggers(p).map((c) => (c.body as { force?: unknown }).force)).toEqual([false]);
         await s.createFileSystem({ name: sbxName(), limits: limits(), signal: sig() });
         expect(lookups()).toHaveLength(2);
         expect(p.sandboxes.size).toBe(1);
+      } finally {
+        await proxy.close();
+      }
+    });
+
+    /** The build triggers (`POST /v2/templates/{id}/builds/{buildId}`) the fake received. */
+    const triggers = (server: FakeE2BServer) =>
+      server.calls.filter(
+        (c) => c.method === "POST" && /^\/v2\/templates\/[^/]+\/builds\//.test(c.path),
+      );
+    /** A provider whose build status answers a failed `[base]` pull `failures` times. */
+    const basePullFailing = async (failures: number) => {
+      p = await startFakeE2B({ apiKey: fake.apiKey });
+      let left = failures;
+      const proxy = await proxyOf(p, (method, path) => {
+        if (!(left > 0 && method === "GET" && path.endsWith("/status"))) return undefined;
+        left--;
+        return {
+          status: 200,
+          body: {
+            status: "error",
+            logEntries: [],
+            reason: {
+              message: "failed to pull image 'img': unable to retrieve image from registry",
+              step: "base",
+            },
+          },
+        };
+      });
+      const logged: { message: string; fields?: Record<string, unknown> | undefined }[] = [];
+      const s = createE2BSandbox(
+        { ...cfg, apiUrl: proxy.url, template: undefined },
+        {
+          db,
+          fetch,
+          log: {
+            info: () => undefined,
+            warn: (message, fields) => logged.push({ message, fields }),
+            error: () => undefined,
+          },
+        },
+        { envdUrl: p.url, hardening: fakeHardening(), systemPath },
+      );
+      return { s, proxy, logged };
+    };
+
+    it("a build failed at the image pull (E2B's cached [base] failure) is rebuilt once with force", async () => {
+      const { s, proxy, logged } = await basePullFailing(1);
+      try {
+        const fs = await s.createFileSystem({ name: sbxName(), limits: limits(), signal: sig() });
+        expect(p.sandboxes.get(fs.id)).toBeDefined();
+        expect(triggers(p).map((c) => (c.body as { force?: unknown }).force)).toEqual([
+          false,
+          true,
+        ]);
+        const warn = logged.find((l) => /rebuilding once without E2B's cache/.test(l.message));
+        expect(warn?.fields).toEqual({
+          alias: ALIAS,
+          image: IMAGE,
+          reason: "failed to pull image 'img': unable to retrieve image from registry",
+        });
+        expect(JSON.stringify(logged)).not.toContain(fake.apiKey);
+      } finally {
+        await proxy.close();
+      }
+    });
+
+    it("a forced rebuild that fails at the image pull again is the template-setting error, with no further build", async () => {
+      const { s, proxy } = await basePullFailing(2);
+      try {
+        const e = await s
+          .createFileSystem({ name: sbxName(), limits: limits(), signal: sig() })
+          .catch((x: unknown) => x);
+        expect(String((e as Error).message)).toMatch(/error: failed to pull image 'img'/);
+        expect(String((e as Error).message)).toMatch(/setting `template`/);
+        expect(triggers(p).map((c) => (c.body as { force?: unknown }).force)).toEqual([
+          false,
+          true,
+        ]);
+        expect(p.sandboxes.size).toBe(0);
       } finally {
         await proxy.close();
       }
