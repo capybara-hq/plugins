@@ -381,7 +381,7 @@ describe.skipIf(!dockerAvailable)("socket proxy ACL (real HAProxy, fake guard)",
     });
   });
 
-  describe("the pause and SecurityOpt rows refuse", () => {
+  describe("the pause and SecurityOpt rows", () => {
     it.each([
       ["POST", "/v1.44/containers/kernel/pause"],
       ["POST", "/v1.44/containers/capx/pause"],
@@ -395,29 +395,61 @@ describe.skipIf(!dockerAvailable)("socket proxy ACL (real HAProxy, fake guard)",
       expect(r.echo).toBeUndefined();
     });
 
+    // An inline seccomp profile as the kernel sends it (core#2312 C4a): a JSON object in the string
+    const PROFILE = `seccomp=${JSON.stringify({
+      defaultAction: "SCMP_ACT_ERRNO",
+      syscalls: [{ names: ["read", "write"], action: "SCMP_ACT_ALLOW" }],
+    })}`;
+    const NNP = "no-new-privileges";
+
     it.each([
-      [["seccomp=unconfined"]],
-      [["apparmor=unconfined"]],
-      [["label=disable"]],
-      [["no-new-privileges:true", "seccomp=unconfined"]],
-      [["no-new-privileges:false"]],
-      [["seccomp=/tmp/profile.json"]],
-    ])("SecurityOpt %j", async (opts) => {
+      ["seccomp unconfined", ["seccomp=unconfined"]],
+      ["apparmor unconfined", ["apparmor=unconfined"]],
+      ["a label option", ["label=disable"]],
+      ["no-new-privileges with seccomp unconfined", [NNP, "seccomp=unconfined"]],
+      ["seccomp unconfined first", ["seccomp=unconfined", NNP]],
+      ["no-new-privileges:false", ["no-new-privileges:false"]],
+      ["a seccomp profile path", [NNP, "seccomp=/tmp/profile.json"]],
+      ["seccomp:unconfined with a colon", [NNP, "seccomp:unconfined"]],
+      ["the profile alone", [PROFILE]],
+      ["no-new-privileges alone", [NNP]],
+      ["no-new-privileges:true alone", ["no-new-privileges:true"]],
+      ["no-new-privileges:true with the profile", ["no-new-privileges:true", PROFILE]],
+      ["an extra apparmor entry", [NNP, PROFILE, "apparmor=unconfined"]],
+      ["an extra label entry", [NNP, PROFILE, "label=disable"]],
+      ["an extra systempaths entry", [NNP, PROFILE, "systempaths=unconfined"]],
+      ["a duplicate no-new-privileges", [NNP, NNP, PROFILE]],
+      ["a duplicate profile", [NNP, PROFILE, PROFILE]],
+      ["two profiles around no-new-privileges", [PROFILE, NNP, PROFILE]],
+      ["an empty list", []],
+    ])("SecurityOpt with %s", async (_label, opts) => {
       const r = await send("POST", "/v1.44/containers/create?name=cap-device-1-g1", {
         body: { Image: "x", HostConfig: { NetworkMode: "none", SecurityOpt: opts } },
       });
       expect(r.status).toBe(403);
+      expect(r.echo).toBeUndefined();
     });
 
-    it("SecurityOpt no-new-privileges alone passes", async () => {
+    it("a duplicate SecurityOpt key", async () => {
+      const opts = JSON.stringify([NNP, PROFILE]);
       const r = await send("POST", "/v1.44/containers/create?name=cap-device-1-g1", {
-        body: {
-          Image: "x",
-          HostConfig: { NetworkMode: "none", SecurityOpt: ["no-new-privileges:true"] },
-        },
+        body: `{"Image":"x","HostConfig":{"NetworkMode":"none","SecurityOpt":${opts},"SecurityOpt":["seccomp=unconfined"]}}`,
       });
-      expect(r.status).toBe(200);
+      expect(r.status).toBe(403);
     });
+
+    it.each([
+      ["no-new-privileges first", [NNP, PROFILE]],
+      ["the profile first", [PROFILE, NNP]],
+    ])(
+      "SecurityOpt exactly no-new-privileges and the inline profile, %s, passes",
+      async (_l, opts) => {
+        const r = await send("POST", "/v1.44/containers/create?name=cap-device-1-g1", {
+          body: { Image: "x", HostConfig: { NetworkMode: "none", SecurityOpt: opts } },
+        });
+        expect(r.status).toBe(200);
+      },
+    );
   });
 
   it("the plugin's own client requests pass HAProxy unencoded, as the guard admits them", async () => {
