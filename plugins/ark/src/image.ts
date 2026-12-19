@@ -35,7 +35,7 @@ function sniff(b64: string): ImageMediaType | null {
 /** One `POST {baseUrl}/images/generations` → one image and its output tokens. */
 async function generateOne(
   baseUrl: string,
-  apiKey: string,
+  apiKey: string | undefined,
   body: Record<string, unknown>,
   signal: AbortSignal,
   http: typeof fetch,
@@ -45,7 +45,7 @@ async function generateOne(
     res = await http(`${baseUrl}/images/generations`, {
       method: "POST",
       headers: {
-        authorization: `Bearer ${apiKey}`,
+        ...(apiKey !== undefined && { authorization: `Bearer ${apiKey}` }),
         "content-type": "application/json",
         accept: "application/json",
       },
@@ -104,7 +104,7 @@ async function generateOne(
  */
 export async function generateImages(
   baseUrl: string,
-  apiKey: string,
+  apiKey: string | undefined,
   req: ImageGenerateRequest,
   signal: AbortSignal,
   http: typeof fetch,

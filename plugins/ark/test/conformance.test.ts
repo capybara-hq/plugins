@@ -15,7 +15,7 @@ import {
 } from "@capybara-hq/testing";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { NOT_ACTIVATED_HINT } from "../src/errors.js";
-import { createArkProvider } from "../src/index.js";
+import plugin, { createArkProvider } from "../src/index.js";
 import { buildRequest } from "../src/map-request.js";
 import {
   arkRoutes,
@@ -23,6 +23,7 @@ import {
   EMBED,
   errorJson,
   SEED,
+  SEEDREAM,
   sseChat,
   usageOf,
   vectorFor,
@@ -815,4 +816,57 @@ it("propagates catalog cancellation to the platform request and skips pre-aborte
   await expect(provider.listModels(call)).rejects.toMatchObject({ kind: "aborted" });
   expect(requests).toHaveLength(1);
   expect(requests[0]?.aborted).toBe(true);
+});
+
+it("claims fresh brokered references for Ark chat, each embedding and image generation", async () => {
+  const server = await startFakeModelServer(arkRoutes());
+  try {
+    const sent: unknown[] = [];
+    let p!: ModelProvider;
+    const config = { region: "cn-beijing" };
+    await plugin.setup({
+      config,
+      provide: (_: unknown, provider: ModelProvider) => {
+        p = provider;
+      },
+      secrets: { configReference: async (id: string) => id + sent.length },
+      net: {
+        fetch(url: string, init: RequestInit, opts: { secretRef?: string }) {
+          const headers = new Headers(init.headers);
+          const path = new URL(url).pathname;
+          sent.push([path, headers.get("authorization"), opts.secretRef]);
+          // Stand in for the broker after recording the child's headers.
+          headers.set("authorization", "Bearer ark-fixture");
+          return fetch(server.url + path, { ...init, headers });
+        },
+      },
+    } as never);
+    const call = {
+      config,
+      credentialPresent: { apiKey: true },
+      signal: new AbortController().signal,
+    };
+    for await (const _ of p.stream(req(), call)) {
+      // Drain the stream.
+    }
+    await p.embed?.({ model: EMBED, input: ["one", "two"] }, call);
+    await p.generateImage?.(
+      {
+        model: SEEDREAM,
+        prompt: "a small red square",
+        size: { width: 2048, height: 2048 },
+        n: 1,
+        params: {},
+      },
+      call,
+    );
+    expect(sent).toEqual([
+      ["/api/v3/chat/completions", null, "chat0"],
+      ["/api/v3/embeddings/multimodal", null, "embed1"],
+      ["/api/v3/embeddings/multimodal", null, "embed2"],
+      ["/api/v3/images/generations", null, "image3"],
+    ]);
+  } finally {
+    await server.stop();
+  }
 });

@@ -226,7 +226,7 @@ export const nameVersionKey = (name: string, version: string) => `${name}\u0000$
  */
 export async function listArkModels(
   baseUrl: string,
-  apiKey: string,
+  apiKey: string | undefined,
   http: typeof fetch,
   signal?: AbortSignal,
 ): Promise<ArkCatalog> {
@@ -234,7 +234,10 @@ export async function listArkModels(
   let res: Response;
   try {
     res = await http(`${baseUrl}/models`, {
-      headers: { authorization: `Bearer ${apiKey}`, accept: "application/json" },
+      headers: {
+        ...(apiKey !== undefined && { authorization: `Bearer ${apiKey}` }),
+        accept: "application/json",
+      },
       signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
     });
   } catch (cause) {
