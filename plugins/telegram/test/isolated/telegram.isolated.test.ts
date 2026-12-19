@@ -79,6 +79,12 @@ const POLL_BOT: FakeTelegramBot = {
   username: "capy_poll_bot",
 };
 const ALICE: TgUser = { id: 7301, first_name: "Alice" };
+/**
+ * The polling bot talks to Bob, never in Alice's chat: the fake numbers a bot's messages per bot
+ * and chat and records no bot on them, so two bots in one chat share message ids and an edit by
+ * one would read as the final text of the other's message.
+ */
+const BOB: TgUser = { id: 7302, first_name: "Bob" };
 
 const engineSocket = process.env.CAPYBARA_TEST_ISOLATION_ENGINE_SOCKET;
 const stateDir = process.env.CAPYBARA_TEST_ISOLATION_STATE_DIRECTORY;
@@ -111,8 +117,8 @@ describe.skipIf(!configured)("telegram on the isolated tier (two replicas)", () 
 
   const finalText = (m: FakeTelegramMessage) =>
     tg.edits.findLast((e) => e.chatId === m.chatId && e.messageId === m.messageId)?.text ?? m.text;
-  const repliesWith = (text: string) =>
-    tg.messages.filter((m) => m.chatId === ALICE.id && finalText(m) === text);
+  const repliesWith = (text: string, chat: TgUser = ALICE) =>
+    tg.messages.filter((m) => m.chatId === chat.id && finalText(m) === text);
   /** Bot API calls the front forwarded for `method` with `bot`'s token (case-insensitive). */
   const brokered = (bot: FakeTelegramBot, method: string) =>
     front.requests.filter(
@@ -188,10 +194,16 @@ describe.skipIf(!configured)("telegram on the isolated tier (two replicas)", () 
     });
     expect(ag.status, ag.body).toBe(201);
     agentId = (ag.json.agent as { id: string }).id;
-    // Alice's Telegram user is bound to the admin (Telegram user ids are global)
+    // Alice's and Bob's Telegram users are bound to the admin (Telegram user ids are global)
     await db
       .insertInto("identities")
-      .values({ source: "telegram:global", external_id: String(ALICE.id), account_id: adminId })
+      .values(
+        [ALICE, BOB].map((u) => ({
+          source: "telegram:global",
+          external_id: String(u.id),
+          account_id: adminId,
+        })),
+      )
       .execute();
   });
 
@@ -363,8 +375,8 @@ describe.skipIf(!configured)("telegram on the isolated tier (two replicas)", () 
       "one poller",
     );
     expect(tg.maxConcurrentPollers(POLL_BOT.token)).toBe(1);
-    tg.push(telegramPrivateMessage(ALICE, "echo:polled"), POLL_BOT.token);
-    await waitFor(async () => repliesWith("polled")[0], 30_000, "reply to a polled update");
+    tg.push(telegramPrivateMessage(BOB, "echo:polled"), POLL_BOT.token);
+    await waitFor(async () => repliesWith("polled", BOB)[0], 30_000, "reply to a polled update");
 
     const polls = new RegExp(`^/bot${POLL_BOT.id}:[^/]+/getupdates`, "i");
     const pids = harness.replicas.map((r) => r.pid);
@@ -384,7 +396,7 @@ describe.skipIf(!configured)("telegram on the isolated tier (two replicas)", () 
 
     await holder.kill();
     // pushed while no replica polls: Telegram keeps it until the next getUpdates
-    tg.push(telegramPrivateMessage(ALICE, "echo:after takeover"), POLL_BOT.token);
+    tg.push(telegramPrivateMessage(BOB, "echo:after takeover"), POLL_BOT.token);
     await waitFor(
       async () => {
         const ports = front.inflightPeerPorts(polls);
@@ -395,11 +407,16 @@ describe.skipIf(!configured)("telegram on the isolated tier (two replicas)", () 
       "the surviving replica polls",
       100,
     );
-    await waitFor(async () => repliesWith("after takeover")[0], 30_000, "reply after takeover");
+    await waitFor(
+      async () => repliesWith("after takeover", BOB)[0],
+      30_000,
+      "reply after takeover",
+    );
     await expect(survivor.expectIsolated(PLUGIN)).resolves.toBeUndefined();
     // the takeover never overlapped the old poll (no 409 conflict on either side)
     expect(tg.maxConcurrentPollers(POLL_BOT.token)).toBe(1);
-    expect(repliesWith("after takeover")).toHaveLength(1);
+    expect(repliesWith("polled", BOB)).toHaveLength(1);
+    expect(repliesWith("after takeover", BOB)).toHaveLength(1);
   });
 
   it("never returns a bot token or the webhook secret", () => {
