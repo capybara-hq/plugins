@@ -1,0 +1,1677 @@
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import {
+  CLOCK_SKEW_MS,
+  DEVICE_BACKGROUND_TAIL_MAX_BYTES,
+  DEVICE_BACKGROUND_TAIL_MIN_BYTES,
+  DEVICE_SCAN_SKIPPED_BASE_DIRS,
+  DEVICE_SCAN_SKIPPED_DIRS,
+  deviceExecTag,
+  MAX_DEVICE_LIST_ENTRIES,
+  MAX_DEVICE_SCAN_DEPTH,
+  MAX_DEVICE_SCAN_DIRS,
+  MAX_DEVICE_SCAN_RESULTS,
+} from "@capybara-hq/plugin-sdk";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  AGENT_SOURCE_DIR,
+  agent,
+  agentTreeDigest,
+  buildDerivedImage,
+  CONTRACT,
+  canonical,
+  codeOf,
+  FRAME_MAX,
+  frameOf,
+  okValue,
+  processesOf,
+  sh,
+  shStatus,
+  startAgentContainer,
+  waitFor,
+} from "./agent-contract.js";
+import { buildTestImages, cleanupTestResources, docker, dockerAvailable } from "./docker-env.js";
+
+/**
+ * The image contract v2 (core spec 2026-12-19 docker production transport §2.4, §7 "Plugins"):
+ * every subcommand of /opt/cap/supervisor under the real sandbox image, as its named user, in a
+ * container shaped like the kernel profile. Skipped without Docker, except the constant checks.
+ */
+
+const RUN = `agent-${randomUUID().slice(0, 8)}`;
+const SANDBOX_UID = 1000;
+const SVC_UID = 1100;
+const BAD_DIGEST = "0".repeat(64);
+const newTag = () => deviceExecTag(Date.now(), randomUUID());
+const tagAt = (ms: number) => deviceExecTag(ms, randomUUID());
+const tagTime = (tag: string) => Number.parseInt(tag.slice(0, 8) + tag.slice(9, 13), 16);
+/** A test-only helper, added only by a derived test image, never by the production image. */
+/** The supervisor's base PATH for commands: the image's documented tool directories. */
+const BASE_PATH =
+  "/workspace/.cache/npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const DUMPABLE_TARGET = "/usr/local/libexec/capybara-test/dumpable-target";
+
+describe("agent contract constants", () => {
+  it("the supervisor's copies of the SDK constants match the SDK", async () => {
+    const src = await readFile(`${AGENT_SOURCE_DIR}supervisor`, "utf8");
+    const constant = (name: string) => {
+      const m = src.match(new RegExp(`^${name} = ([^#\n]+?)\\s*(#.*)?$`, "m"));
+      if (!m) throw new Error(`no ${name} in the supervisor`);
+      return JSON.parse((m[1] as string).replace(/(\d)_(\d)/g, "$1$2"));
+    };
+    expect(constant("CLOCK_SKEW_MS")).toBe(CLOCK_SKEW_MS);
+    expect(constant("TAIL_MAX_BYTES")).toBe(DEVICE_BACKGROUND_TAIL_MAX_BYTES);
+    expect(constant("TAIL_MIN_BYTES")).toBe(DEVICE_BACKGROUND_TAIL_MIN_BYTES);
+    expect(constant("MAX_LIST_ENTRIES")).toBe(MAX_DEVICE_LIST_ENTRIES);
+    expect(constant("MAX_SCAN_DEPTH")).toBe(MAX_DEVICE_SCAN_DEPTH);
+    expect(constant("MAX_SCAN_DIRS")).toBe(MAX_DEVICE_SCAN_DIRS);
+    expect(constant("MAX_SCAN_RESULTS")).toBe(MAX_DEVICE_SCAN_RESULTS);
+    expect(constant("SCAN_SKIPPED_DIRS")).toEqual([...DEVICE_SCAN_SKIPPED_DIRS]);
+    expect(constant("SCAN_SKIPPED_BASE_DIRS")).toEqual([...DEVICE_SCAN_SKIPPED_BASE_DIRS]);
+    expect(constant("FRAME_MAX")).toBe(FRAME_MAX);
+  });
+});
+
+describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () => {
+  let image: string;
+  let digest: string;
+  const derived: string[] = [];
+
+  /** A fresh kernel-profile container, settled and hardened. */
+  const ready = async (img = image) => {
+    const c = await startAgentContainer(img, RUN);
+    okValue(
+      await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] }),
+    );
+    okValue(await agent(c, "root", "harden", [], { agentDigest: digest }));
+    return c;
+  };
+
+  const execFrame = (command: string, over: Record<string, unknown> = {}) => ({
+    agentDigest: digest,
+    runAs: "sandbox",
+    command,
+    cwd: "/workspace",
+    env: {},
+    timeoutMs: 60_000,
+    maxOutputBytes: 1024 * 1024,
+    ...over,
+  });
+
+  /** A sandbox-work subcommand: started as root, digest-pinned like every other. */
+  const sv = (c: string, sub: string, ids: string[], frame: Record<string, unknown>) =>
+    agent(c, "root", sub, ids, { agentDigest: digest, ...frame });
+
+  const statusOf = async (c: string, tag: string) =>
+    okValue<{ state: string; exitCode?: number | null; timedOut?: boolean }>(
+      await sv(c, "status", [tag], {}),
+    );
+
+  const waitExited = async (c: string, tag: string) => {
+    let s: Awaited<ReturnType<typeof statusOf>> | undefined;
+    await waitFor(async () => {
+      s = await statusOf(c, tag);
+      return s.state === "exited";
+    });
+    return s as NonNullable<typeof s>;
+  };
+
+  const tailAll = async (c: string, tag: string, maxBytes = 65_536) => {
+    let offset = 0;
+    const text = { stdout: "", stderr: "" };
+    let truncated = false;
+    for (;;) {
+      const v = okValue<{
+        chunks: { stream: "stdout" | "stderr"; text: string }[];
+        next: number;
+        done: boolean;
+        truncated: boolean;
+      }>(await sv(c, "tail", [tag], { offset, maxBytes }));
+      for (const ch of v.chunks) text[ch.stream] += ch.text;
+      truncated ||= v.truncated;
+      if (v.next === offset) return { ...text, truncated, done: v.done };
+      offset = v.next;
+    }
+  };
+
+  beforeAll(async () => {
+    image = (await buildTestImages()).sandboxImage;
+    digest = await agentTreeDigest();
+  });
+
+  afterAll(async () => {
+    await cleanupTestResources(RUN);
+    if (derived.length > 0) await docker("rmi", "-f", ...derived).catch(() => undefined);
+  });
+
+  describe("framing and users", () => {
+    let c: string;
+    beforeAll(async () => {
+      c = await ready();
+    });
+
+    it("version answers the contract and the tree digest the kernel pins", async () => {
+      const r = await agent(c, "root", "version", [], { agentDigest: digest });
+      const v = okValue<{ ptraceScope: unknown }>(r);
+      expect(v).toMatchObject({ contract: CONTRACT, treeSha256: digest, workspaceChecked: true });
+      expect(Object.keys(v).sort()).toEqual([
+        "contract",
+        "ptraceScope",
+        "treeSha256",
+        "workspaceChecked",
+      ]);
+      // Docker Desktop has no Yama: reported as "absent", not refused for that alone
+      expect(v.ptraceScope === "absent" || Number.isInteger(v.ptraceScope)).toBe(true);
+      expect(r.exitCode).toBe(0);
+    });
+
+    it("every subcommand refuses any user but root (sandbox work drops inside)", async () => {
+      const tag = newTag();
+      const table: [string, string[], string[]][] = [
+        ["version", [], ["sandbox", "capybara-svc"]],
+        ["settle", [], ["sandbox", "capybara-svc"]],
+        ["harden", [], ["sandbox", "capybara-svc"]],
+        ["kill", [tag], ["sandbox", "capybara-svc"]],
+        ["kill.all", [], ["sandbox", "capybara-svc"]],
+        ["proc.verify", [tag], ["sandbox", "capybara-svc"]],
+        ["file.commit", [randomUUID()], ["sandbox", "capybara-svc"]],
+        ["exec", [tag], ["sandbox", "capybara-svc"]],
+        ["background.start", [tag], ["sandbox", "capybara-svc"]],
+        ["status", [tag], ["sandbox", "capybara-svc"]],
+        ["tail", [tag], ["sandbox", "capybara-svc"]],
+        ["file.read", [], ["sandbox", "capybara-svc"]],
+        ["file.write", [], ["sandbox", "capybara-svc"]],
+        ["file.stat", [], ["sandbox", "capybara-svc"]],
+        ["list", [], ["sandbox", "capybara-svc"]],
+        ["scan", [], ["sandbox", "capybara-svc"]],
+      ];
+      for (const [sub, ids, wrong] of table) {
+        for (const user of wrong) {
+          const r = await agent(c, user, sub, ids, { agentDigest: digest });
+          expect([sub, user, codeOf(r)]).toEqual([sub, user, "wrong_user"]);
+          expect(r.exitCode).not.toBe(0);
+        }
+      }
+    });
+
+    it("an unknown subcommand and stray argv are refused", async () => {
+      expect(codeOf(await agent(c, "sandbox", "nope", [], {}))).toBe("unknown_subcommand");
+      expect(codeOf(await sv(c, "file.stat", ["x"], { path: "/workspace" }))).toBe(
+        "invalid_argument",
+      );
+    });
+
+    it("refuses a frame longer than 8 MiB + 64 KiB before reading it", async () => {
+      const head = Buffer.alloc(4);
+      head.writeUInt32BE(FRAME_MAX + 1);
+      const r = await agent(c, "root", "file.stat", [], head);
+      expect(codeOf(r)).toBe("frame_too_large");
+    });
+
+    it("accepts a frame of exactly the cap", async () => {
+      const base = JSON.stringify({
+        agentDigest: digest,
+        bytes: "",
+        path: "/workspace/cap.bin",
+        v: 2,
+      });
+      // base64 of n bytes is 4 * ceil(n / 3) characters; fill the rest of the cap exactly
+      const room = FRAME_MAX - base.length;
+      const n = Math.floor(room / 4) * 3;
+      const bytes = Buffer.alloc(n, 0x61).toString("base64");
+      const body = JSON.stringify({ agentDigest: digest, bytes, path: "/workspace/cap.bin", v: 2 });
+      expect(body.length).toBeLessThanOrEqual(FRAME_MAX);
+      expect(body.length).toBeGreaterThan(FRAME_MAX - 4);
+      const r = await agent(c, "root", "file.write", [], frameOf(body));
+      expect(okValue(r)).toEqual({ written: n });
+    });
+
+    it("refuses a truncated frame and non-canonical JSON", async () => {
+      const head = Buffer.alloc(4);
+      head.writeUInt32BE(100);
+      expect(
+        codeOf(await agent(c, "root", "file.stat", [], Buffer.concat([head, Buffer.from("{")]))),
+      ).toBe("invalid_frame");
+      const d = `"agentDigest":"${digest}"`;
+      for (const body of [
+        `{ ${d},"path":"/workspace","v":2}`,
+        `{"v":2,${d},"path":"/workspace"}`,
+        `{${d},"path":"/workspace","path":"/x","v":2}`,
+        `{${d},"path":"/workspace"}`,
+        `{${d},"path":"/workspace","v":1}`,
+        "[]",
+      ]) {
+        const r = await agent(c, "root", "file.stat", [], frameOf(body));
+        expect([body, codeOf(r)]).toEqual([body, "invalid_frame"]);
+      }
+      expect(codeOf(await sv(c, "file.stat", [], { path: "/workspace", extra: 1 }))).toBe(
+        "invalid_frame",
+      );
+    });
+
+    it("every subcommand refuses a wrong agentDigest before parsing anything else", async () => {
+      const junk = { agentDigest: BAD_DIGEST, v: 999, tags: "nope", target: 7, now: "x" };
+      for (const [sub, ids] of [
+        ["version", []],
+        ["settle", []],
+        ["harden", []],
+        ["kill", ["NOT A TAG"]],
+        ["kill.all", []],
+        ["exec", ["NOT A TAG"]],
+        ["background.start", ["NOT A TAG"]],
+        ["proc.verify", ["NOT A TAG"]],
+        ["file.commit", ["not-a-uuid/up/etc/passwd"]],
+        ["status", ["NOT A TAG"]],
+        ["tail", ["NOT A TAG"]],
+        ["file.read", []],
+        ["file.write", []],
+        ["file.stat", []],
+        ["list", []],
+        ["scan", []],
+      ] as [string, string[]][]) {
+        const r = await agent(c, "root", sub, ids, frameOf(canonical(junk)));
+        expect([sub, codeOf(r)]).toEqual([sub, "agent_digest_mismatch"]);
+        const missing = await agent(c, "root", sub, ids, frameOf('{"v":999}'));
+        expect([sub, codeOf(missing)]).toEqual([sub, "agent_digest_mismatch"]);
+      }
+    });
+  });
+
+  describe("incarnation and hardening", () => {
+    it("only settle creates the incarnation, and non-root calls refuse without it", async () => {
+      const c = await startAgentContainer(image, RUN);
+      const exists = async () =>
+        (await shStatus(c, "root", "test -e /run/cap/incarnation")).code === 0;
+      const tag = newTag();
+      expect(codeOf(await sv(c, "status", [tag], {}))).toBe("no_incarnation");
+      expect(codeOf(await agent(c, "root", "exec", [tag], execFrame("true")))).toBe(
+        "no_incarnation",
+      );
+      expect(
+        codeOf(await agent(c, "root", "settle", [], { agentDigest: BAD_DIGEST, now: 1, live: [] })),
+      ).toBe("agent_digest_mismatch");
+      expect(await exists()).toBe(false);
+      expect(codeOf(await agent(c, "root", "harden", [], { agentDigest: digest }))).toBe(
+        "no_incarnation",
+      );
+
+      const first = okValue<{ incarnation: string }>(
+        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] }),
+      );
+      expect(first.incarnation).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-/);
+      expect((await sh(c, "root", "stat -c '%U %a' /run/cap /run/cap/incarnation")).trim()).toBe(
+        "root 755\nroot 644",
+      );
+      const again = okValue<{ incarnation: string }>(
+        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] }),
+      );
+      expect(again.incarnation).toBe(first.incarnation);
+
+      // settled but not hardened: every non-root run-as subcommand fails closed
+      for (const sub of ["exec", "background.start"]) {
+        expect([sub, codeOf(await agent(c, "root", sub, [tag], execFrame("true")))]).toEqual([
+          sub,
+          "not_hardened",
+        ]);
+      }
+      for (const [sub, ids, frame] of [
+        ["status", [tag], {}],
+        ["tail", [tag], { offset: 0, maxBytes: 100 }],
+        ["file.read", [], { path: "/workspace/x", maxBytes: 10 }],
+        ["file.write", [], { path: "/workspace/x", bytes: "" }],
+        ["file.stat", [], { path: "/workspace" }],
+        ["list", [], { path: "/workspace", limit: 10 }],
+        ["scan", [], { path: "/workspace" }],
+      ] as [string, string[], Record<string, unknown>][]) {
+        expect([sub, codeOf(await sv(c, sub, ids, frame))]).toEqual([sub, "not_hardened"]);
+      }
+      const h1 = await agent(c, "root", "harden", [], { agentDigest: digest });
+      const h2 = await agent(c, "root", "harden", [], { agentDigest: digest });
+      expect(okValue(h1)).toEqual(okValue(h2));
+      expect(okValue(h1)).toEqual({ hardened: true, incarnation: first.incarnation });
+      expect(await statusOf(c, tag)).toEqual({ state: "unknown" });
+    });
+
+    it("on the plain test image harden is a clean no-op on a read-only root", async () => {
+      const c = await startAgentContainer(image, RUN);
+      const files = "/etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/pam.d/common-auth";
+      const before = await sh(c, "root", `sha256sum ${files}`);
+      okValue(await agent(c, "root", "version", [], { agentDigest: digest }));
+      okValue(
+        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] }),
+      );
+      okValue(await agent(c, "root", "harden", [], { agentDigest: digest }));
+      expect(await sh(c, "root", `sha256sum ${files}`)).toBe(before);
+      okValue(await agent(c, "root", "version", [], { agentDigest: digest }));
+    });
+
+    it("an E2B-style sudo user fails version before harden and passes after it", async () => {
+      const e2b = await buildDerivedImage(
+        image,
+        "e2b-user",
+        [
+          "apt-get update",
+          "apt-get install -y --no-install-recommends sudo",
+          "rm -rf /var/lib/apt/lists/*",
+          "useradd --uid 1001 --create-home --shell /bin/bash user",
+          "passwd -d user",
+          "usermod -aG sudo user",
+          "echo 'user ALL=(ALL:ALL) NOPASSWD: ALL' > /etc/sudoers.d/user",
+          "chmod 0440 /etc/sudoers.d/user",
+          "sed -i 's/pam_unix.so$/pam_unix.so nullok/; s/pam_unix.so \\[/pam_unix.so nullok [/' /etc/pam.d/common-auth",
+          "grep -q nullok /etc/pam.d/common-auth || sed -i 's/pam_unix.so/pam_unix.so nullok/' /etc/pam.d/common-auth",
+        ].join(" && "),
+        RUN,
+      );
+      derived.push(e2b);
+      // E2B: writable root, no no-new-privileges (so su and sudo really run setuid)
+      const c = await startAgentContainer(e2b, RUN, { readOnly: false, noNewPrivileges: false });
+      const toRoot = "su user -c 'sudo -n id -u' </dev/null";
+      // the fixture really is the escalation chain the ruling describes
+      expect((await shStatus(c, "sandbox", toRoot)).stdout.trim()).toBe("0");
+
+      expect(codeOf(await agent(c, "root", "version", [], { agentDigest: digest }))).toBe(
+        "escalation_possible",
+      );
+      okValue(
+        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] }),
+      );
+      const h1 = okValue(await agent(c, "root", "harden", [], { agentDigest: digest }));
+      const state = await sh(
+        c,
+        "root",
+        "sha256sum /etc/passwd /etc/shadow /etc/group /etc/sudoers.d/user /etc/pam.d/*",
+      );
+      const h2 = okValue(await agent(c, "root", "harden", [], { agentDigest: digest }));
+      expect(h2).toEqual(h1);
+      expect(
+        await sh(
+          c,
+          "root",
+          "sha256sum /etc/passwd /etc/shadow /etc/group /etc/sudoers.d/user /etc/pam.d/*",
+        ),
+      ).toBe(state);
+      expect(okValue(await agent(c, "root", "version", [], { agentDigest: digest }))).toMatchObject(
+        {
+          contract: CONTRACT,
+          treeSha256: digest,
+        },
+      );
+
+      // the chain is closed: no way from the sandbox account to uid 0
+      for (const attempt of [
+        toRoot,
+        "su user -c 'id -u' </dev/null",
+        "su root -c 'id -u' </dev/null",
+        "sudo -n id -u </dev/null",
+      ]) {
+        const r = await shStatus(c, "sandbox", attempt);
+        expect([attempt, r.stdout.trim()]).not.toEqual([attempt, "0"]);
+        expect([attempt, r.code]).not.toEqual([attempt, 0]);
+      }
+      expect((await sh(c, "root", "getent passwd user | cut -d: -f7")).trim()).toMatch(/nologin$/);
+      expect((await sh(c, "root", "getent group sudo | cut -d: -f4")).trim()).toBe("");
+      expect((await sh(c, "root", "getent passwd root | cut -d: -f7")).trim()).toBe("/bin/bash");
+    });
+
+    it("sandbox in the sudo group fails version before harden and passes after it", async () => {
+      const img = await buildDerivedImage(image, "sandbox-sudo", "usermod -aG sudo sandbox", RUN);
+      derived.push(img);
+      const c = await startAgentContainer(img, RUN, { readOnly: false });
+      expect(codeOf(await agent(c, "root", "version", [], { agentDigest: digest }))).toBe(
+        "escalation_possible",
+      );
+      okValue(
+        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] }),
+      );
+      okValue(await agent(c, "root", "harden", [], { agentDigest: digest }));
+      okValue(await agent(c, "root", "version", [], { agentDigest: digest }));
+      expect((await sh(c, "root", "id -nG sandbox")).trim()).toBe("sandbox");
+      expect((await sh(c, "root", "getent passwd sandbox | cut -d: -f7")).trim()).toBe("/bin/bash");
+    });
+  });
+
+  describe("version refuses a violating image", () => {
+    const cases: [string, string, string][] = [
+      ["group-write", "chmod g+w /opt/cap/init", "agent_tree_invalid"],
+      ["symlink", "ln -s /opt/cap/init /opt/cap/link", "agent_tree_invalid"],
+      ["owner", "chown 1000 /opt/cap/init", "agent_tree_invalid"],
+      ["root-dir", "chmod 0755 /var/lib/capybara/root", "escalation_possible"],
+      [
+        "sudoers",
+        "mkdir -p /etc/sudoers.d && echo 'sandbox ALL=(ALL) ALL' > /etc/sudoers.d/sandbox",
+        "escalation_possible",
+      ],
+      [
+        "sudoers-group",
+        "mkdir -p /etc/sudoers.d && echo '%sandbox ALL=(ALL) ALL' > /etc/sudoers.d/g",
+        "escalation_possible",
+      ],
+      [
+        "setuid",
+        "cp /bin/true /usr/local/bin/x && chmod u+s /usr/local/bin/x",
+        "escalation_possible",
+      ],
+      [
+        "unlocked-root",
+        "usermod -p '$6$salt$4bF5jYGw0uH8bG9k7q1eF0zP3yS9b9Cq0qL3C9hU7mM5.' root",
+        "escalation_possible",
+      ],
+      ["wheel", "groupadd wheel && usermod -aG wheel capybara-svc", "escalation_possible"],
+      // L7: every uid-0 account is locked, not only root
+      [
+        "uid0-alias",
+        "useradd -o -u 0 -g 0 -M -s /bin/sh toor && usermod -p '$6$salt$4bF5jYGw0uH8bG9k7q1eF0zP3yS9b9Cq0qL3C9hU7mM5.' toor",
+        "escalation_possible",
+      ],
+      // L7: a pam_permit that grants su on its own
+      [
+        "su-permit",
+        "sed -i '1i auth sufficient pam_permit.so' /etc/pam.d/su",
+        "escalation_possible",
+      ],
+      // L7: a relative @include resolves against the including file
+      [
+        "sudoers-relative-include",
+        "mkdir -p /etc/sudoers.d /etc/sudo-extra && echo 'sandbox ALL=(ALL) ALL' > /etc/sudo-extra/b && echo '@include ../sudo-extra/b' > /etc/sudoers.d/a",
+        "escalation_possible",
+      ],
+      // a jump over requisite pam_deny.so that is not the stock pam_unix shape
+      [
+        "pam-jump",
+        "sed -i 's/success=1 default=ignore/success=2 default=ignore/' /etc/pam.d/common-auth",
+        "escalation_possible",
+      ],
+      // without /etc/pam.d/su, PAM uses /etc/pam.d/other
+      [
+        "su-missing-other",
+        "rm /etc/pam.d/su /etc/pam.d/su-l && printf 'auth sufficient pam_permit.so\\n' > /etc/pam.d/other",
+        "escalation_possible",
+      ],
+      // only Debian's stock auth stack: no other sufficient / done / ok entry
+      [
+        "pam-succeed-if",
+        "sed -i '1i auth sufficient pam_succeed_if.so uid >= 0' /etc/pam.d/su",
+        "escalation_possible",
+      ],
+      [
+        "pam-done",
+        "sed -i '1i auth [success=done default=ignore] pam_succeed_if.so uid >= 0' /etc/pam.d/common-auth",
+        "escalation_possible",
+      ],
+      // L7: an include that does not resolve fails closed
+      [
+        "sudoers-missing-include",
+        "mkdir -p /etc/sudoers.d && echo '@include /etc/sudo-none' > /etc/sudoers.d/a",
+        "escalation_possible",
+      ],
+    ];
+    for (const [name, script, code] of cases) {
+      it(name, async () => {
+        const img = await buildDerivedImage(image, name, script, RUN);
+        derived.push(img);
+        const c = await startAgentContainer(img, RUN);
+        expect(codeOf(await agent(c, "root", "version", [], { agentDigest: digest }))).toBe(code);
+      });
+    }
+
+    it("hashes and checks the tree before it reads the frame (I8)", async () => {
+      const img = await buildDerivedImage(image, "group-write", "chmod g+w /opt/cap/init", RUN);
+      derived.push(img);
+      const c = await startAgentContainer(img, RUN);
+      const head = Buffer.alloc(4);
+      head.writeUInt32BE(FRAME_MAX + 1);
+      expect(codeOf(await agent(c, "root", "version", [], head))).toBe("agent_tree_invalid");
+      expect(codeOf(await agent(c, "root", "settle", [], Buffer.alloc(0)))).toBe(
+        "agent_tree_invalid",
+      );
+    });
+  });
+
+  describe("review fixes", () => {
+    const tagMarkers = async (c: string, m: string[]) => {
+      const ps = await processesOf(c, [SANDBOX_UID, SVC_UID]);
+      return m.filter((x) => ps.some((p) => p.endsWith(x)));
+    };
+    const verify = (c: string, tag: string, r: Record<string, unknown>) =>
+      agent(c, "root", "proc.verify", [tag], {
+        agentDigest: digest,
+        pid: r.pid,
+        startTime: r.startTime,
+        bootId: r.bootId,
+        incarnation: r.incarnation,
+      });
+
+    it("H1: a command cannot stop or kill its root supervisor, and kill finds every escape", async () => {
+      const c = await ready();
+      const tag = newTag();
+      const cmd =
+        "kill -STOP $PPID; echo stop=$?; kill -9 $PPID; echo k9=$?; setsid -f sleep 1011; ( setsid sleep 1012 & ); sleep 1013";
+      const r = okValue<Record<string, unknown>>(
+        await agent(c, "root", "background.start", [tag], execFrame(cmd)),
+      );
+      const m = ["sleep 1011", "sleep 1012", "sleep 1013"];
+      await waitFor(async () => (await tagMarkers(c, m)).length === 3);
+      const sup = (await sh(c, "root", `ps -o ruid=,stat= -p ${r.pid}`)).trim().split(/\s+/);
+      expect(sup[0]).toBe("0");
+      expect(sup[1]?.startsWith("T")).toBe(false);
+      const out = (await sv(c, "tail", [tag], { offset: 0, maxBytes: 4096 })).result;
+      const text = JSON.stringify(out);
+      expect(text).toContain("stop=1");
+      expect(text).toContain("k9=1");
+      expect(okValue(await verify(c, tag, r))).toEqual({ alive: true });
+      const k = okValue(
+        await agent(c, "root", "kill", [tag], { agentDigest: digest, tags: [tag] }),
+      );
+      expect(k).toEqual({ killed: [tag], stopped: [tag] });
+      expect(await tagMarkers(c, m)).toEqual([]);
+      expect(okValue(await verify(c, tag, r))).toMatchObject({ gone: true });
+    });
+
+    it("H1: proc.verify is never gone while an escaped process of the tag lives", async () => {
+      const c = await ready();
+      const tag = newTag();
+      const r = okValue<Record<string, unknown>>(
+        await agent(
+          c,
+          "root",
+          "background.start",
+          [tag],
+          execFrame("setsid -f sleep 1014; exit 0"),
+        ),
+      );
+      await waitFor(async () => (await tagMarkers(c, ["sleep 1014"])).length === 1);
+      // the command itself has exited; its setsid escape is still the supervisor's
+      expect(okValue(await verify(c, tag, r))).toEqual({ alive: true });
+      expect(await statusOf(c, tag)).toMatchObject({ state: "running" });
+    });
+
+    it("H1: a supervisor started by the sandbox user refuses the root verbs and gains nothing", async () => {
+      const c = await ready();
+      for (const sub of ["exec", "background.start", "kill", "settle"]) {
+        const r = await agent(
+          c,
+          "sandbox",
+          sub,
+          sub === "settle" ? [] : [newTag()],
+          execFrame("sleep 1015"),
+        );
+        expect([sub, codeOf(r)]).toEqual([sub, "wrong_user"]);
+      }
+      expect(await tagMarkers(c, ["sleep 1015"])).toEqual([]);
+    });
+
+    it("H1: settle keeps only the kernel's live tags; other trees and look-alikes die", async () => {
+      const c = await ready();
+      const keep = newTag();
+      const drop = newTag();
+      okValue(await agent(c, "root", "background.start", [keep], execFrame("sleep 1021")));
+      okValue(await agent(c, "root", "background.start", [drop], execFrame("sleep 1022")));
+      // a sandbox process dressed as a supervisor of a live tag
+      await docker(
+        "exec",
+        "-d",
+        "--user",
+        "sandbox",
+        c,
+        "perl",
+        "-e",
+        `$0 = "/usr/bin/python3 -I /opt/cap/supervisor background.start ${keep}"; sleep 1023`,
+      );
+      await waitFor(async () => (await tagMarkers(c, ["sleep 1021", "sleep 1022"])).length === 2);
+      await waitFor(async () =>
+        (await processesOf(c, [SANDBOX_UID])).some((p) => p.includes(keep)),
+      );
+      okValue(
+        await agent(c, "root", "settle", [], {
+          agentDigest: digest,
+          now: Date.now(),
+          live: [keep],
+        }),
+      );
+      expect(await tagMarkers(c, ["sleep 1021", "sleep 1022"])).toEqual(["sleep 1021"]);
+      expect(
+        (await processesOf(c, [SANDBOX_UID])).some(
+          (p) => p.includes("perl") || p.includes(`start ${keep}`),
+        ),
+      ).toBe(false);
+      expect(await statusOf(c, drop)).toMatchObject({ state: "exited", exitCode: null });
+    });
+
+    it("M2: forged far-future records move no watermark and wipe no tombstone", async () => {
+      const c = await ready();
+      const stoppedTags = [newTag(), newTag()];
+      okValue(
+        await agent(c, "root", "kill", stoppedTags, { agentDigest: digest, tags: stoppedTags }),
+      );
+      expect((await shStatus(c, "sandbox", "touch /var/lib/capybara/cmd/x")).code).not.toBe(0);
+      await sh(
+        c,
+        "sandbox",
+        `python3 -I -c '
+import os, uuid
+t = int(__import__("time").time() * 1000) + 10 * 365 * 86400000
+for d in ("/var/lib/capybara/bg", "/workspace/.forged"):
+    os.makedirs(d, exist_ok=True)
+    for i in range(4097):
+        h = "%012x" % (t + i)
+        u = uuid.uuid4().hex
+        tag = "%s-%s-7%s-8%s-%s" % (h[:8], h[8:], u[:3], u[3:6], u[6:18])
+        open(os.path.join(d, tag + ".exit"), "w").write("{\\"code\\":0,\\"retainUntilMs\\":0}")
+'`,
+      );
+      const tombs = await sh(c, "root", "ls /var/lib/capybara/stops");
+      okValue(
+        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] }),
+      );
+      expect(
+        (await shStatus(c, "root", "test -e /var/lib/capybara/stops/watermark")).code,
+      ).not.toBe(0);
+      expect(await sh(c, "root", "ls /var/lib/capybara/stops")).toBe(tombs);
+      for (const t of stoppedTags) expect(await statusOf(c, t)).toMatchObject({ state: "exited" });
+      const fresh = newTag();
+      expect(okValue(await agent(c, "root", "exec", [fresh], execFrame("true")))).toMatchObject({
+        accepted: true,
+      });
+    });
+
+    it("L4: a symlinked spool directory is refused and nothing is written through it", async () => {
+      const c = await ready();
+      await sh(
+        c,
+        "root",
+        "mkdir -p /workspace/spoolx && chown sandbox /workspace/spoolx && rm -rf /var/lib/capybara/cmd/spool && ln -s /workspace/spoolx /var/lib/capybara/cmd/spool",
+      );
+      const r = await agent(c, "root", "exec", [newTag()], execFrame("echo through"));
+      expect(codeOf(r)).toBe("invalid_state");
+      expect((await sh(c, "root", "ls -A /workspace/spoolx")).trim()).toBe("");
+    });
+
+    it("L5: harden writes no record while escalation is possible", async () => {
+      const img = await buildDerivedImage(
+        image,
+        "setuid",
+        "cp /bin/true /usr/local/bin/x && chmod u+s /usr/local/bin/x",
+        RUN,
+      );
+      derived.push(img);
+      const c = await startAgentContainer(img, RUN);
+      okValue(
+        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] }),
+      );
+      expect(codeOf(await agent(c, "root", "harden", [], { agentDigest: digest }))).toBe(
+        "escalation_possible",
+      );
+      expect(
+        (
+          await shStatus(
+            c,
+            "root",
+            "test -e /run/cap/hardened -o -e /var/lib/capybara/root/hardened",
+          )
+        ).code,
+      ).not.toBe(0);
+      expect(codeOf(await sv(c, "status", [newTag()], {}))).toBe("not_hardened");
+    });
+
+    const settleOn = (c: string) =>
+      agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] });
+    const versionOf = (c: string) => agent(c, "root", "version", [], { agentDigest: digest });
+
+    it("L6: version does not walk /workspace and still counts setuid files elsewhere", async () => {
+      const c = await startAgentContainer(image, RUN, { readOnly: false });
+      okValue(await settleOn(c));
+      okValue(await agent(c, "root", "harden", [], { agentDigest: digest }));
+      // a root setuid file on the workspace volume: settle's walk owns it, version skips it
+      await sh(c, "root", "cp /bin/true /workspace/rootsuid && chmod u+s /workspace/rootsuid");
+      expect(okValue(await versionOf(c))).toMatchObject({ workspaceChecked: true });
+      // a nosuid tmpfs is not walked
+      await sh(c, "root", "cp /bin/true /tmp/rootsuid && chmod u+s /tmp/rootsuid");
+      okValue(await versionOf(c));
+      // the root file system allows setuid and stays walked on every version
+      await sh(c, "root", "cp /bin/true /var/tmp/rootsuid && chmod u+s /var/tmp/rootsuid");
+      expect(codeOf(await versionOf(c))).toBe("escalation_possible");
+    });
+
+    it("L6: settle refuses a root-owned setuid file in /workspace", async () => {
+      const c = await startAgentContainer(image, RUN);
+      await sh(
+        c,
+        "root",
+        "mkdir -p /workspace/d && cp /bin/true /workspace/d/s && chmod u+s /workspace/d/s",
+      );
+      expect(codeOf(await settleOn(c))).toBe("escalation_possible");
+      expect(codeOf(await agent(c, "root", "harden", [], { agentDigest: digest }))).toBe(
+        "escalation_possible",
+      );
+      expect(okValue(await versionOf(c))).toMatchObject({ workspaceChecked: false });
+      await sh(c, "root", "rm /workspace/d/s");
+      okValue(await settleOn(c));
+      okValue(await agent(c, "root", "harden", [], { agentDigest: digest }));
+      expect(okValue(await versionOf(c))).toMatchObject({ workspaceChecked: true });
+    });
+
+    it("L6: the workspace walk runs once per incarnation, not on every settle", async () => {
+      const c = await ready();
+      await sh(c, "root", "cp /bin/true /workspace/later && chmod u+s /workspace/later");
+      // the same incarnation was walked already
+      okValue(await settleOn(c));
+      expect(okValue(await versionOf(c))).toMatchObject({ workspaceChecked: true });
+      // a restart is a new incarnation (/run/cap is a tmpfs): the walk runs again
+      await docker("restart", "-t", "1", c);
+      expect(okValue(await versionOf(c))).toMatchObject({ workspaceChecked: false });
+      expect(codeOf(await settleOn(c))).toBe("escalation_possible");
+    });
+
+    it("L7: supplementary groups and pam_rootok fail version until harden removes them", async () => {
+      const img = await buildDerivedImage(
+        image,
+        "groups-rootok",
+        "usermod -aG disk sandbox && usermod -aG shadow capybara-svc && sed -i '1i auth sufficient pam_rootok.so' /etc/pam.d/su",
+        RUN,
+      );
+      derived.push(img);
+      const c = await startAgentContainer(img, RUN, { readOnly: false });
+      const v1 = await agent(c, "root", "version", [], { agentDigest: digest });
+      expect(codeOf(v1)).toBe("escalation_possible");
+      okValue(
+        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] }),
+      );
+      okValue(await agent(c, "root", "harden", [], { agentDigest: digest }));
+      okValue(await agent(c, "root", "version", [], { agentDigest: digest }));
+      expect((await sh(c, "root", "id -G sandbox; id -G capybara-svc")).trim()).toBe("1000\n1100");
+      expect(await sh(c, "root", "grep -v '^#' /etc/pam.d/su")).not.toContain("pam_rootok");
+    });
+
+    it("ptrace: no sandbox process can seize a sandbox-work dispatcher from its spawn on", async () => {
+      const c = await ready();
+      // a tight loop as the sandbox user: PTRACE_SEIZE and PTRACE_ATTACH on every dispatcher
+      await docker(
+        "exec",
+        "-d",
+        "--user",
+        "sandbox",
+        c,
+        "python3",
+        "-I",
+        "-c",
+        `
+import ctypes, json, os
+libc = ctypes.CDLL(None, use_errno=True)
+libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+seen, sandbox, won = set(), set(), []
+while not os.path.exists("/tmp/stop-attack"):
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            argv = open("/proc/%d/cmdline" % pid, "rb").read()
+            uid = [l for l in open("/proc/%d/status" % pid) if l.startswith("Uid:")][0].split()[1]
+        except OSError:
+            continue
+        if b"/opt/cap/supervisor" not in argv or b"status" not in argv:
+            continue
+        seen.add(pid)
+        if uid == "1000":
+            sandbox.add(pid)
+        for req in (0x4206, 16):
+            if libc.ptrace(req, pid, None, None) == 0:
+                won.append(pid)
+                libc.ptrace(17, pid, None, None)
+json.dump({"seen": len(seen), "sandbox": len(sandbox), "won": won}, open("/tmp/attack.tmp", "w"))
+os.rename("/tmp/attack.tmp", "/tmp/attack.json")
+`,
+      );
+      for (let i = 0; i < 40; i++) {
+        expect(await statusOf(c, newTag())).toEqual({ state: "unknown" });
+      }
+      await sh(c, "root", "touch /tmp/stop-attack");
+      await waitFor(async () => (await shStatus(c, "root", "test -e /tmp/attack.json")).code === 0);
+      const res = JSON.parse(await sh(c, "root", "cat /tmp/attack.json"));
+      expect(res.seen).toBeGreaterThan(0);
+      expect(res.won).toEqual([]);
+    });
+
+    it("ptrace: the probe's attacks reach a dumpable sandbox target, and version passes", async () => {
+      // test-only layer: a deliberately dumpable sandbox-uid target outside /opt/cap; it allows
+      // any tracer (PR_SET_PTRACER_ANY) so Yama 1 hosts (CI) do not block the non-ancestor
+      // attacks either (without Yama the prctl fails harmlessly)
+      const img = await buildDerivedImage(
+        image,
+        "dumpable-target",
+        [
+          "mkdir -p /usr/local/libexec/capybara-test",
+          `printf '%s\\n' 'import ctypes, json, os, sys, time' 'buf = ctypes.create_string_buffer(b"capybara-test-target", 64)' 'ctypes.CDLL(None).prctl(0x59616D61, ctypes.c_ulong(2**64 - 1), 0, 0, 0)' 'json.dump({"pid": os.getpid(), "addr": ctypes.addressof(buf), "size": 64}, open(sys.argv[1] + ".tmp", "w"))' 'os.rename(sys.argv[1] + ".tmp", sys.argv[1])' 'time.sleep(600)' > ${DUMPABLE_TARGET}`,
+          `chmod 0755 ${DUMPABLE_TARGET}`,
+        ].join(" && "),
+        RUN,
+      );
+      derived.push(img);
+      const c = await ready(img);
+      await docker(
+        "exec",
+        "-d",
+        "--user",
+        "sandbox",
+        c,
+        "python3",
+        "-I",
+        DUMPABLE_TARGET,
+        "/tmp/t.json",
+      );
+      await waitFor(async () => (await shStatus(c, "root", "test -e /tmp/t.json")).code === 0);
+      const attacks = await sh(
+        c,
+        "sandbox",
+        `python3 -I -c '
+import importlib.machinery as m, importlib.util as u, json
+loader = m.SourceFileLoader("cap", "/opt/cap/supervisor")
+mod = u.module_from_spec(u.spec_from_loader("cap", loader))
+loader.exec_module(mod)
+t = json.load(open("/tmp/t.json"))
+print(json.dumps(mod.ptrace_attempts(t["pid"], t["addr"], t["size"])))
+'`,
+      );
+      // red: every attack the probe makes succeeds against a dumpable target
+      expect(JSON.parse(attacks)).toEqual(["ptrace", "process_vm_readv", "mem", "environ"]);
+      // green: the probe's own target is non-dumpable, so version and harden pass
+      okValue(await agent(c, "root", "version", [], { agentDigest: digest }));
+      okValue(await agent(c, "root", "harden", [], { agentDigest: digest }));
+    });
+
+    it("ptrace: the production image has no dumpable-target helper and no fault hook", async () => {
+      const c = await startAgentContainer(image, RUN);
+      expect((await shStatus(c, "root", `test -e ${DUMPABLE_TARGET}`)).code).not.toBe(0);
+      expect((await shStatus(c, "root", "test -e /usr/local/libexec/capybara-test")).code).not.toBe(
+        0,
+      );
+      const src = await readFile(`${AGENT_SOURCE_DIR}/supervisor`, "utf8");
+      expect(src).not.toMatch(/PR_SET_DUMPABLE,\s*1/);
+      expect(src).not.toMatch(/\bfaults?\b/i);
+      expect(src).not.toMatch(/\bTEST_|_TEST\b/);
+      expect(src).not.toContain("capybara-test");
+    });
+
+    it("spools: root:sandbox 0640 in a 0750 directory; capybara-svc cannot read them", async () => {
+      const c = await ready();
+      const tag = newTag();
+      okValue(await agent(c, "root", "exec", [tag], execFrame("echo spooled")));
+      await waitExited(c, tag);
+      expect(
+        (
+          await sh(
+            c,
+            "root",
+            `stat -c '%U:%G %a' /var/lib/capybara/cmd/spool /var/lib/capybara/cmd/spool/${tag}.spool`,
+          )
+        ).trim(),
+      ).toBe("root:sandbox 750\nroot:sandbox 640");
+      expect(
+        (await shStatus(c, "capybara-svc", `cat /var/lib/capybara/cmd/spool/${tag}.spool`)).code,
+      ).not.toBe(0);
+      expect((await tailAll(c, tag)).stdout).toBe("spooled\n");
+    });
+
+    it("settle kills a supervisor caught mid-launch, live tag or not", async () => {
+      const c = await ready();
+      const tag = newTag();
+      const find = async () =>
+        (
+          await shStatus(
+            c,
+            "root",
+            `pgrep -u root -f '^/usr/bin/python3 -I /opt/cap/supervisor background.start ${tag}'`,
+          )
+        ).stdout.trim();
+      await docker(
+        "exec",
+        "-d",
+        "--user",
+        "root",
+        c,
+        "sh",
+        "-c",
+        `sleep 1040 | /opt/cap/supervisor background.start ${tag}`,
+      );
+      await waitFor(async () => (await find()) !== "");
+      okValue(
+        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [tag] }),
+      );
+      expect(await find()).toBe("");
+    });
+
+    it("settle fails closed with processes_remain while supervisors keep appearing", async () => {
+      const c = await ready();
+      const tag = newTag();
+      await docker(
+        "exec",
+        "-d",
+        "--user",
+        "root",
+        c,
+        "sh",
+        "-c",
+        `echo $$ > /tmp/spawner.pid; while :; do /opt/cap/supervisor background.start ${tag} </dev/null >/dev/null 2>&1 & sleep 0.01; done`,
+      );
+      const settle = () =>
+        agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] });
+      await waitFor(async () => codeOf(await settle()) === "processes_remain");
+      await sh(c, "root", "kill $(cat /tmp/spawner.pid)");
+      await waitFor(async () => (await settle()).result.ok === true);
+    });
+
+    it("setid files of sandbox or capybara-svc fail version too", async () => {
+      const c = await startAgentContainer(image, RUN, { readOnly: false });
+      okValue(await versionOf(c));
+      await sh(
+        c,
+        "root",
+        "cp /bin/true /var/tmp/s && chown sandbox /var/tmp/s && chmod u+s /var/tmp/s",
+      );
+      expect(codeOf(await versionOf(c))).toBe("escalation_possible");
+      await sh(
+        c,
+        "root",
+        "rm /var/tmp/s && cp /bin/true /var/tmp/g && chown capybara-svc:capybara-svc /var/tmp/g && chmod g+s /var/tmp/g",
+      );
+      expect(codeOf(await versionOf(c))).toBe("escalation_possible");
+      await sh(c, "root", "rm /var/tmp/g");
+      okValue(await versionOf(c));
+    });
+
+    it("a command finds an npm-global tool through the base PATH", async () => {
+      const c = await ready();
+      await sh(
+        c,
+        "sandbox",
+        "mkdir -p /workspace/.cache/npm-global/bin && printf '#!/bin/sh\\necho found\\n' > /workspace/.cache/npm-global/bin/captool && chmod +x /workspace/.cache/npm-global/bin/captool",
+      );
+      const tag = newTag();
+      okValue(await agent(c, "root", "exec", [tag], execFrame("captool")));
+      await waitExited(c, tag);
+      expect((await tailAll(c, tag)).stdout).toBe("found\n");
+    });
+
+    it("a frame PATH comes first and the base PATH is appended", async () => {
+      const c = await ready();
+      const tag = newTag();
+      okValue(
+        await agent(
+          c,
+          "root",
+          "exec",
+          [tag],
+          execFrame('echo "$PATH"', { env: { PATH: "/opt/first:/opt/second" } }),
+        ),
+      );
+      await waitExited(c, tag);
+      expect((await tailAll(c, tag)).stdout).toBe(`/opt/first:/opt/second:${BASE_PATH}\n`);
+    });
+
+    it("commands get a fixed base environment, never the dispatcher's own", async () => {
+      const c = await ready();
+      const tag = newTag();
+      okValue(
+        await agent(
+          c,
+          "root",
+          "exec",
+          [tag],
+          execFrame(`echo "\${ROOT_SECRET-unset}|$HOME|$PATH|$LANG|$FOO"`, { env: { FOO: "bar" } }),
+          { ROOT_SECRET: "x" },
+        ),
+      );
+      await waitExited(c, tag);
+      expect((await tailAll(c, tag)).stdout).toBe(`unset|/workspace|${BASE_PATH}|C.UTF-8|bar\n`);
+    });
+
+    it("a stopped output opener times out with open_timeout and is killed", async () => {
+      const c = await ready();
+      const tag = newTag();
+      // background.start through the real path, the supervisor loaded as a module: the dropped
+      // opener stops itself (as a sandbox SIGSTOP would) before it opens the output file
+      const frame = JSON.stringify({
+        ...execFrame("echo never", {
+          background: {
+            outputPath: "/workspace/out/never.log",
+            retainUntilMs: Date.now() + 3_600_000,
+          },
+        }),
+        v: 2,
+      });
+      const r = await shStatus(
+        c,
+        "root",
+        `timeout 60 python3 -I -c '
+import importlib.machinery as m, importlib.util as u, json, os, signal, time
+loader = m.SourceFileLoader("cap", "/opt/cap/supervisor")
+mod = u.module_from_spec(u.spec_from_loader("cap", loader))
+loader.exec_module(mod)
+mod.prctl(4, 0)
+real = mod.open_target
+def stopped(path, exclusive=False):
+    open("/tmp/stopped-opener", "w").write(str(os.getpid()))
+    os.kill(os.getpid(), signal.SIGSTOP)
+    return real(path, exclusive)
+mod.open_target = stopped
+ctx = mod.Ctx()
+ctx.ids = ["${tag}"]
+ctx.frame = json.loads(${JSON.stringify(frame).replace(/'/g, "")})
+ctx.incarnation = mod.current_incarnation()
+t = time.monotonic()
+try:
+    mod.sub_exec(ctx, background=True)
+    print("accepted")
+except mod.Refusal as e:
+    print(e.code, time.monotonic() - t >= mod.OPEN_DEADLINE_S)
+'`,
+      );
+      expect([r.code, r.stdout.trim()]).toEqual([0, "open_timeout True"]);
+      const pid = (await sh(c, "root", "cat /tmp/stopped-opener")).trim();
+      expect((await shStatus(c, "root", `test -e /proc/${pid}/status`)).code).not.toBe(0);
+      expect(await statusOf(c, tag)).toEqual({ state: "unknown" });
+    });
+
+    /** Loads the supervisor as a module (nothing runs) and runs `body` as root in the container. */
+    const withModule = (c: string, body: string) =>
+      sh(
+        c,
+        "root",
+        `python3 -I -c '
+import importlib.machinery as m, importlib.util as u, json, os
+loader = m.SourceFileLoader("cap", "/opt/cap/supervisor")
+mod = u.module_from_spec(u.spec_from_loader("cap", loader))
+loader.exec_module(mod)
+${body}
+'`,
+      );
+
+    it("a stopped dropped child ends the relay with relay_timeout", async () => {
+      const c = await ready();
+      // a sandbox SIGSTOP on the dropped child before it replies (forced inside the child, so
+      // the interleaving does not depend on a race against the work)
+      const r = await shStatus(
+        c,
+        "root",
+        `timeout 30 python3 -I -c '
+import importlib.machinery as m, importlib.util as u, os, signal, time
+loader = m.SourceFileLoader("cap", "/opt/cap/supervisor")
+mod = u.module_from_spec(u.spec_from_loader("cap", loader))
+loader.exec_module(mod)
+mod.prctl(4, 0)
+def stopped(ctx):
+    open("/tmp/stopped-child", "w").write(str(os.getpid()))
+    os.kill(os.getpid(), signal.SIGSTOP)
+    return {}
+t = time.monotonic()
+try:
+    mod.run_dropped(None, "status", stopped, "sandbox")
+except mod.Refusal as e:
+    print(e.code, round(time.monotonic() - t) >= mod.RELAY_DEADLINE_S)
+'`,
+      );
+      expect([r.code, r.stdout.trim()]).toEqual([0, "relay_timeout True"]);
+      const pid = (await sh(c, "root", "cat /tmp/stopped-child")).trim();
+      expect((await shStatus(c, "root", `test -e /proc/${pid}/status`)).code).not.toBe(0);
+    });
+
+    it("a relayed reply must be one canonical frame without duplicate keys", async () => {
+      const c = await ready();
+      const out = await withModule(
+        c,
+        `
+def code(body):
+    data = len(body).to_bytes(4, "big") + body
+    try:
+        mod.relay_reply(data)
+        return "ok"
+    except mod.Refusal as r:
+        return r.code
+print(json.dumps([
+    code(b"{\\"ok\\":true,\\"t\\":\\"result\\",\\"value\\":1}"),
+    code(b"{\\"ok\\":true,\\"ok\\":false,\\"t\\":\\"result\\",\\"value\\":1}"),
+    code(b"{\\"t\\":\\"result\\",\\"ok\\":true,\\"value\\":1}"),
+]))`,
+      );
+      expect(JSON.parse(out)).toEqual(["ok", "relay_invalid", "relay_invalid"]);
+    });
+
+    it("a drop leaves the process non-dumpable even where a credential change re-enables it", async () => {
+      const c = await ready();
+      // simulate fs.suid_dumpable = 1: every setresuid leaves the process dumpable
+      const out = await withModule(
+        c,
+        `
+import ctypes, pwd
+real = os.setresuid
+def resetting(*a):
+    real(*a)
+    mod.libc.prctl(4, 1, 0, 0, 0)
+os.setresuid = resetting
+def dumpable_after(fn):
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            fn()
+            os.write(w, str(mod.libc.prctl(3, 0, 0, 0, 0)).encode())
+        finally:
+            os._exit(0)
+    os.close(w)
+    v = os.read(r, 16).decode()
+    os.waitpid(pid, 0)
+    return v
+pw = pwd.getpwnam("sandbox")
+print(json.dumps([
+    dumpable_after(lambda: mod.drop_to("sandbox")),
+    dumpable_after(mod.command_child(pw.pw_uid, pw.pw_gid, "sandbox", "/workspace")),
+]))`,
+      );
+      expect(JSON.parse(out)).toEqual(["0", "0"]);
+    });
+
+    /** `withModule` bounded: a hang shows as exit 124 instead of blocking the suite. */
+    const boundedModule = (c: string, body: string) =>
+      shStatus(
+        c,
+        "root",
+        `timeout 30 python3 -I -c '
+import importlib.machinery as m, importlib.util as u, json, os, signal, sys, time
+loader = m.SourceFileLoader("cap", "/opt/cap/supervisor")
+mod = u.module_from_spec(u.spec_from_loader("cap", loader))
+loader.exec_module(mod)
+${body}
+'`,
+      );
+
+    it("the relay returns the reply of a child stopped after writing it", async () => {
+      const c = await ready();
+      // the dropped child writes its frame, then a sandbox SIGSTOP lands before it exits: with
+      // its end of the pipe still open, and after closing it
+      for (const close of ["False", "True"]) {
+        const r = await boundedModule(
+          c,
+          `
+real = mod.send_result
+def stopped_after(ok, payload):
+    real(ok, payload)
+    if ${close}:
+        os.close(1)
+    os.kill(os.getpid(), signal.SIGSTOP)
+mod.send_result = stopped_after
+mod.prctl(4, 0)
+t = time.monotonic()
+try:
+    mod.run_dropped(None, "status", lambda ctx: {"state": "unknown"}, "sandbox")
+except SystemExit as e:
+    sys.stderr.write("exit=%s seconds=%.1f\\n" % (e.code, time.monotonic() - t))
+    assert time.monotonic() - t < 5, "the relay waited for the stopped child"
+`,
+        );
+        expect([close, r.code]).toEqual([close, 0]);
+        expect(r.stdout).toContain('{"ok":true,"t":"result","value":{"state":"unknown"}}');
+      }
+    });
+
+    it("the output opener returns its descriptor when stopped after handing it over", async () => {
+      const c = await ready();
+      const r = await boundedModule(
+        c,
+        `
+real = mod.socket.send_fds
+def stopped_after(*a):
+    real(*a)
+    os.kill(os.getpid(), signal.SIGSTOP)
+mod.socket.send_fds = stopped_after
+fd = mod.open_as("sandbox", "/workspace/opened/out.log")
+print("fd", fd >= 0)
+`,
+      );
+      expect(r.code).toBe(0);
+      expect(r.stdout.trim()).toBe("fd True");
+    });
+
+    it("the ptrace probe ends when a sandbox process stops its target or its prober", async () => {
+      const c = await ready();
+      const r = await boundedModule(
+        c,
+        `
+real = mod.ptrace_attempts
+out = []
+# the prober stops the target (a sandbox process may), then answers
+def stop_target(pid, addr, size):
+    os.kill(pid, signal.SIGSTOP)
+    return []
+mod.ptrace_attempts = stop_target
+mod.ptrace_probe()
+out.append("target-stopped:ok")
+# the prober is stopped before it answers
+def stop_self(pid, addr, size):
+    os.kill(os.getpid(), signal.SIGSTOP)
+    return []
+mod.ptrace_attempts = stop_self
+try:
+    mod.ptrace_probe()
+    out.append("prober-stopped:ok")
+except mod.Refusal as e:
+    out.append("prober-stopped:" + e.code)
+print(json.dumps(out))
+`,
+      );
+      expect(r.code).toBe(0);
+      expect(JSON.parse(r.stdout)).toEqual(["target-stopped:ok", "prober-stopped:ptrace_possible"]);
+    });
+
+    it("an exec refuses too_old when a settle raised the watermark after its first check", async () => {
+      const c = await ready();
+      const tag = newTag();
+      const mark = "/var/lib/capybara/stops/watermark";
+      // a FIFO watermark makes every read of it wait for the next value written
+      await sh(c, "root", `rm -f ${mark} && mkfifo -m 0644 ${mark}`);
+      const pending = agent(c, "root", "exec", [tag], execFrame("echo never"));
+      // first check: below the tag
+      await sh(c, "root", `printf '{"ms":1}' > ${mark}`);
+      // a settle raises it over the tag before the exec's record is final
+      const raised = tagTime(tag) + 1;
+      await shStatus(c, "root", `timeout 10 sh -c 'printf "{\\"ms\\":${raised}}" > ${mark}'`);
+      const r = await pending;
+      await sh(c, "root", `rm -f ${mark} && printf '{"ms":${raised}}' > ${mark}`);
+      expect(codeOf(r)).toBe("too_old");
+      expect(await statusOf(c, tag)).toEqual({ state: "too_old" });
+    });
+
+    it("settle sweeps tombstones at or below the watermark and keeps the newer ones", async () => {
+      const c = await ready();
+      const now = Date.now();
+      const old1 = tagAt(now - 3 * 3_600_000);
+      const old2 = tagAt(now - 2 * 3_600_000);
+      const mark = now - 90 * 60_000;
+      const above = tagAt(now - 3_600_000);
+      okValue(
+        await agent(c, "root", "kill", [old1, old2, above], {
+          agentDigest: digest,
+          tags: [old1, old2, above],
+        }),
+      );
+      await sh(c, "root", `printf '{"ms":${mark}}' > /var/lib/capybara/stops/watermark`);
+      okValue(await settleOn(c));
+      const tombs = (await sh(c, "root", "ls /var/lib/capybara/stops")).trim().split("\n").sort();
+      expect(tombs).toEqual([`${above}.stopped`, "watermark"].sort());
+      // a swept tag stays dead: kill still answers stopped, without a new tombstone
+      expect(
+        okValue(await agent(c, "root", "kill", [old1], { agentDigest: digest, tags: [old1] })),
+      ).toEqual({ killed: [], stopped: [old1] });
+      expect(
+        (await shStatus(c, "root", `test -e /var/lib/capybara/stops/${old1}.stopped`)).code,
+      ).not.toBe(0);
+      expect(await statusOf(c, old1)).toEqual({ state: "too_old" });
+      expect(codeOf(await agent(c, "root", "exec", [old1], execFrame("true")))).toBe("too_old");
+      expect(await statusOf(c, above)).toMatchObject({ state: "exited" });
+    });
+  });
+
+  describe("commands", () => {
+    let c: string;
+    beforeAll(async () => {
+      c = await ready();
+    });
+
+    it("exec runs detached; status and tail read the output and exit back", async () => {
+      const tag = newTag();
+      const r = okValue<Record<string, unknown>>(
+        await agent(
+          c,
+          "root",
+          "exec",
+          [tag],
+          execFrame("echo out; echo err >&2; echo $FOO $CAPYBARA_EXEC; exit 3", {
+            env: { FOO: "bar" },
+          }),
+        ),
+      );
+      expect(r).toMatchObject({ accepted: true });
+      expect(Object.keys(r).sort()).toEqual(
+        ["accepted", "bootId", "incarnation", "pid", "startTime", "startedAt"].sort(),
+      );
+      const s = await waitExited(c, tag);
+      expect(s).toMatchObject({ state: "exited", exitCode: 3 });
+      const t = await tailAll(c, tag);
+      expect(t).toMatchObject({ stdout: `out\nbar ${tag}\n`, stderr: "err\n", done: true });
+
+      // a repeated tag starts nothing
+      const again = okValue<Record<string, unknown>>(
+        await agent(c, "root", "exec", [tag], execFrame("echo twice")),
+      );
+      expect(again).toMatchObject({ accepted: false, pid: r.pid, startTime: r.startTime });
+      expect((await tailAll(c, tag)).stdout).not.toContain("twice");
+
+      // a verified identity: alive while it runs, gone with proof after
+      const v = okValue<Record<string, unknown>>(
+        await agent(c, "root", "proc.verify", [tag], {
+          agentDigest: digest,
+          pid: r.pid,
+          startTime: r.startTime,
+          bootId: r.bootId,
+          incarnation: r.incarnation,
+        }),
+      );
+      expect(v).toMatchObject({ gone: true });
+    });
+
+    it("the timeout ends the command and is reported", async () => {
+      const tag = newTag();
+      okValue(await agent(c, "root", "exec", [tag], execFrame("sleep 30", { timeoutMs: 300 })));
+      expect(await waitExited(c, tag)).toEqual(
+        expect.objectContaining({ state: "exited", exitCode: null, timedOut: true }),
+      );
+    });
+
+    it("maxOutputBytes truncates the spool, and tail never splits a UTF-8 character", async () => {
+      const tag = newTag();
+      okValue(
+        await agent(
+          c,
+          "root",
+          "exec",
+          [tag],
+          execFrame("printf 'ab\\xe4\\xb8\\xadc'; head -c 5000 /dev/zero", { maxOutputBytes: 100 }),
+        ),
+      );
+      await waitExited(c, tag);
+      const first = okValue<{ chunks: { text: string }[]; next: number }>(
+        await sv(c, "tail", [tag], { offset: 0, maxBytes: 4 }),
+      );
+      expect(first.chunks.map((x) => x.text).join("")).toBe("ab");
+      expect(first.next).toBe(2);
+      const t = await tailAll(c, tag, 4);
+      expect(t.stdout.startsWith("ab中c")).toBe(true);
+      expect(Buffer.byteLength(t.stdout)).toBe(100);
+      expect(t.truncated).toBe(true);
+    });
+
+    it("background.start writes the retained output file and repeats idempotently", async () => {
+      const tag = newTag();
+      const frame = execFrame("echo kept", {
+        background: {
+          outputPath: `/workspace/.out/${tag}.log`,
+          retainUntilMs: Date.now() + 60_000,
+        },
+      });
+      const first = okValue<{ accepted: boolean; startedAt: string }>(
+        await agent(c, "root", "background.start", [tag], frame),
+      );
+      expect(first.accepted).toBe(true);
+      await waitExited(c, tag);
+      expect(await sh(c, "sandbox", `cat /workspace/.out/${tag}.log`)).toBe("kept\n");
+      const again = okValue<{ accepted: boolean; startedAt: string }>(
+        await agent(c, "root", "background.start", [tag], frame),
+      );
+      expect(again).toMatchObject({ accepted: false, startedAt: first.startedAt });
+    });
+
+    it("refuses a future tag, a non-UUIDv7 tag and a tag at or under the watermark", async () => {
+      const future = deviceExecTag(Date.now() + CLOCK_SKEW_MS + 60_000, randomUUID());
+      expect(codeOf(await agent(c, "root", "exec", [future], execFrame("true")))).toBe(
+        "future_tag",
+      );
+      expect(codeOf(await agent(c, "root", "exec", [randomUUID()], execFrame("true")))).toBe(
+        "invalid_argument",
+      );
+      const old = deviceExecTag(Date.now() - 3_600_000, randomUUID());
+      const c2 = await ready();
+      await sh(
+        c2,
+        "root",
+        `printf '{"ms":${Date.now() - 60_000}}' > /var/lib/capybara/stops/watermark`,
+      );
+      expect(await statusOf(c2, old)).toEqual({ state: "too_old" });
+      expect(codeOf(await agent(c2, "root", "exec", [old], execFrame("true")))).toBe("too_old");
+      expect(await statusOf(c2, newTag())).toEqual({ state: "unknown" });
+    });
+
+    it("kill tombstones an unseen tag: it never starts", async () => {
+      const tag = newTag();
+      const k = okValue(
+        await agent(c, "root", "kill", [tag], { agentDigest: digest, tags: [tag] }),
+      );
+      expect(k).toEqual({ killed: [], stopped: [tag] });
+      expect(codeOf(await agent(c, "root", "exec", [tag], execFrame("true")))).toBe("stopped");
+      expect(await statusOf(c, tag)).toMatchObject({ state: "exited", exitCode: null });
+    });
+  });
+
+  describe("process finding", () => {
+    // an `env -i` grandchild, a double-forked setsid process, and the command itself
+    const tree = "env -i /bin/sh -c 'sleep 1001 & wait' & ( setsid sleep 1002 & ) ; sleep 1003";
+    const markers = ["sleep 1001", "sleep 1002", "sleep 1003"];
+    const running = async (c: string, m: string[]) => {
+      const ps = await processesOf(c, [SANDBOX_UID, SVC_UID]);
+      return m.filter((x) => ps.some((p) => p.endsWith(x)));
+    };
+
+    it("kill ends the tag's whole tree, escapes included, before it says stopped", async () => {
+      const c = await ready();
+      const tag = newTag();
+      const r = okValue<Record<string, unknown>>(
+        await agent(c, "root", "background.start", [tag], execFrame(tree)),
+      );
+      await waitFor(async () => (await running(c, markers)).length === 3);
+      const alive = okValue(
+        await agent(c, "root", "proc.verify", [tag], {
+          agentDigest: digest,
+          pid: r.pid,
+          startTime: r.startTime,
+          bootId: r.bootId,
+          incarnation: r.incarnation,
+        }),
+      );
+      expect(alive).toEqual({ alive: true });
+      const k = okValue(
+        await agent(c, "root", "kill", [tag], { agentDigest: digest, tags: [tag] }),
+      );
+      expect(k).toEqual({ killed: [tag], stopped: [tag] });
+      expect(await running(c, markers)).toEqual([]);
+      expect(await statusOf(c, tag)).toMatchObject({ state: "exited", exitCode: null });
+      const gone = okValue<Record<string, unknown>>(
+        await agent(c, "root", "proc.verify", [tag], {
+          agentDigest: digest,
+          pid: r.pid,
+          startTime: r.startTime,
+          bootId: r.bootId,
+          incarnation: r.incarnation,
+        }),
+      );
+      expect(gone).toMatchObject({ gone: true });
+    });
+
+    it("a command ended by a stop is recorded without an exit code, even through drain", async () => {
+      const c = await ready();
+      const tag = newTag();
+      okValue(await agent(c, "root", "background.start", [tag], execFrame("sleep 1050")));
+      await waitFor(async () => (await running(c, ["sleep 1050"])).length === 1);
+      // only the stop barrier, no kill: the supervisor ends the command itself while its
+      // output pipes are still open (the drain path)
+      await sh(c, "root", `touch /var/lib/capybara/stops/${tag}.stopped`);
+      expect(await waitExited(c, tag)).toMatchObject({ state: "exited", exitCode: null });
+      expect(await running(c, ["sleep 1050"])).toEqual([]);
+    });
+
+    it("kill.all ends every sandbox and capybara-svc process and reports remaining 0", async () => {
+      const c = await ready();
+      okValue(await agent(c, "root", "background.start", [newTag()], execFrame(tree)));
+      await docker("exec", "-d", "--user", "sandbox", c, "setsid", "sleep", "1004");
+      await docker("exec", "-d", "--user", "capybara-svc", c, "sleep", "1005");
+      const all = [...markers, "sleep 1004", "sleep 1005"];
+      await waitFor(async () => (await running(c, all)).length === all.length);
+      const r = okValue<{ matched: number; remaining: number }>(
+        await agent(c, "root", "kill.all", [], { agentDigest: digest }),
+      );
+      expect(r.remaining).toBe(0);
+      expect(r.matched).toBeGreaterThanOrEqual(all.length);
+      expect(await processesOf(c, [SANDBOX_UID, SVC_UID])).toEqual([]);
+      // idempotent
+      expect(okValue(await agent(c, "root", "kill.all", [], { agentDigest: digest }))).toEqual({
+        matched: 0,
+        remaining: 0,
+      });
+      // init survives
+      expect((await sh(c, "root", "ps -e -o args=")).includes("/opt/cap/init")).toBe(true);
+    });
+
+    it("settle keeps a live supervisor's tree and kills an orphan of the sandbox uid", async () => {
+      const c = await ready();
+      const tag = newTag();
+      okValue(await agent(c, "root", "background.start", [tag], execFrame(tree)));
+      await docker("exec", "-d", "--user", "sandbox", c, "setsid", "sleep", "1007");
+      await waitFor(async () => (await running(c, [...markers, "sleep 1007"])).length === 4);
+      const before = okValue<{ incarnation: string }>(
+        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [tag] }),
+      );
+      const s = okValue<{ incarnation: string; swept: number }>(
+        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [tag] }),
+      );
+      expect(s.incarnation).toBe(before.incarnation);
+      expect(await running(c, [...markers, "sleep 1007"])).toEqual(markers);
+      expect(await statusOf(c, tag)).toMatchObject({ state: "running" });
+    });
+  });
+
+  describe("files", () => {
+    let c: string;
+    beforeAll(async () => {
+      c = await ready();
+      await sh(
+        c,
+        "sandbox",
+        "mkdir -p /workspace/proj/.git /workspace/d && echo hi > /workspace/f",
+      );
+      await sh(c, "sandbox", "ln -s /etc/passwd /workspace/evil && ln -s /etc /workspace/etc");
+    });
+
+    const b64 = (s: string) => Buffer.from(s).toString("base64");
+    const staged = async (content: string) => {
+      const id = randomUUID();
+      await sh(
+        c,
+        "root",
+        `mkdir -p /var/lib/capybara/root/staging && printf %s '${content}' > /var/lib/capybara/root/staging/${id}`,
+      );
+      return id;
+    };
+    const stagingExists = async (id: string) =>
+      (
+        await shStatus(
+          c,
+          "root",
+          `test -e /var/lib/capybara/root/staging/${id} -o -L /var/lib/capybara/root/staging/${id}`,
+        )
+      ).code === 0;
+
+    it("file.write, file.read and file.stat as the sandbox user", async () => {
+      expect(
+        okValue(
+          await sv(c, "file.write", [], {
+            path: "/workspace/a/b/c.txt",
+            bytes: b64("hello"),
+          }),
+        ),
+      ).toEqual({ written: 5 });
+      expect(
+        okValue(await sv(c, "file.read", [], { path: "/workspace/a/b/c.txt", maxBytes: 3 })),
+      ).toEqual({ bytes: b64("hel"), truncated: true });
+      expect(
+        okValue(await sv(c, "file.read", [], { path: "/workspace/none", maxBytes: 3 })),
+      ).toEqual({ bytes: null });
+      expect(okValue(await sv(c, "file.stat", [], { path: "/workspace/a" }))).toEqual({
+        size: expect.any(Number),
+        isDir: true,
+      });
+      expect(okValue(await sv(c, "file.stat", [], { path: "/workspace/none" }))).toBeNull();
+      expect(codeOf(await sv(c, "file.write", [], { path: "/workspace/evil", bytes: "" }))).toBe(
+        "link_refused",
+      );
+      expect(
+        codeOf(await sv(c, "file.write", [], { path: "/workspace/../etc/x", bytes: "" })),
+      ).toBe("invalid_argument");
+    });
+
+    it("file.commit writes as the sandbox user and deletes the staging file", async () => {
+      const id = await staged("committed");
+      const r = await agent(c, "root", "file.commit", [id], {
+        agentDigest: digest,
+        target: "/workspace/x/committed.txt",
+      });
+      expect(okValue(r)).toEqual({ written: 9 });
+      expect((await sh(c, "root", "stat -c '%U %a' /workspace/x/committed.txt")).trim()).toBe(
+        "sandbox 644",
+      );
+      expect(await sh(c, "sandbox", "cat /workspace/x/committed.txt")).toBe("committed");
+      expect(await stagingExists(id)).toBe(false);
+    });
+
+    it("file.commit refuses a symlinked target or path and still deletes staging", async () => {
+      const before = await sh(c, "root", "sha256sum /etc/passwd");
+      for (const target of ["/workspace/evil", "/workspace/etc/capybara-x"]) {
+        const id = await staged("pwned");
+        const r = await agent(c, "root", "file.commit", [id], { agentDigest: digest, target });
+        expect([target, codeOf(r)]).toEqual([target, "link_refused"]);
+        expect(await stagingExists(id)).toBe(false);
+      }
+      expect(await sh(c, "root", "sha256sum /etc/passwd")).toBe(before);
+      expect((await shStatus(c, "root", "test -e /etc/capybara-x")).code).not.toBe(0);
+      // the write runs as the sandbox user: a root-only place is refused
+      const id = await staged("x");
+      expect(
+        codeOf(
+          await agent(c, "root", "file.commit", [id], { agentDigest: digest, target: "/opt/x" }),
+        ),
+      ).toBe("permission_denied");
+      expect(await stagingExists(id)).toBe(false);
+    });
+
+    it("file.commit refuses a symlinked staging file and a malformed id", async () => {
+      const id = randomUUID();
+      await sh(
+        c,
+        "root",
+        `mkdir -p /var/lib/capybara/root/staging && ln -s /etc/shadow /var/lib/capybara/root/staging/${id}`,
+      );
+      const r = await agent(c, "root", "file.commit", [id], {
+        agentDigest: digest,
+        target: "/workspace/shadow",
+      });
+      expect(codeOf(r)).toBe("link_refused");
+      expect(await stagingExists(id)).toBe(false);
+      expect((await shStatus(c, "root", "test -e /workspace/shadow")).code).not.toBe(0);
+      for (const bad of [
+        id.toUpperCase(),
+        "../x",
+        `${randomUUID().slice(0, 14)}1${id.slice(15)}`,
+      ]) {
+        expect(
+          codeOf(
+            await agent(c, "root", "file.commit", [bad], {
+              agentDigest: digest,
+              target: "/workspace/y",
+            }),
+          ),
+        ).toBe("invalid_argument");
+      }
+    });
+
+    it("list and scan answer the SDK shapes", async () => {
+      const l = okValue(await sv(c, "list", [], { path: "/workspace", limit: 2 }));
+      expect(l).toEqual({ entries: expect.any(Array), truncated: true });
+      expect(okValue(await sv(c, "list", [], { path: "/workspace/nope", limit: 2 }))).toBeNull();
+      expect(codeOf(await sv(c, "list", [], { path: "/etc", limit: 2 }))).toBe("policy");
+      expect(codeOf(await sv(c, "list", [], { path: "/workspace/etc", limit: 2 }))).toBe("policy");
+      expect(codeOf(await sv(c, "list", [], { path: "/workspace/f", limit: 2 }))).toBe(
+        "not_directory",
+      );
+      expect(okValue(await sv(c, "scan", [], { path: "/workspace" }))).toEqual([
+        { path: "/workspace/proj", suggestedName: "proj" },
+      ]);
+    });
+  });
+});

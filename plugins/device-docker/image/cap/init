@@ -1,0 +1,43 @@
+#!/usr/bin/python3 -I
+# /opt/cap/init: the long-lived process of the kernel profile's Cmd (image contract v2, core spec
+# 2026-12-19 docker production transport §2.4). It does nothing but wait: Docker's `Init: true`
+# (tini) runs in front of it, and it still reaps any child and exits on SIGTERM / SIGINT / SIGHUP,
+# so it is safe as PID 1 where no init is in front. It must not run as `sandbox` or `capybara-svc`:
+# `kill.all` kills every process of those users, and losing this process would stop the container.
+import os
+import pwd
+import signal
+import sys
+
+if not sys.flags.isolated:
+    sys.stderr.write("/opt/cap/init must run with python3 -I\n")
+    sys.exit(2)
+
+for name in ("sandbox", "capybara-svc"):
+    try:
+        if pwd.getpwnam(name).pw_uid in os.getresuid():
+            sys.stderr.write("/opt/cap/init must not run as " + name + "\n")
+            sys.exit(2)
+    except KeyError:
+        pass
+
+
+def reap(*_):
+    while True:
+        try:
+            pid, _status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid == 0:
+            return
+
+
+def stop(*_):
+    os._exit(0)
+
+
+signal.signal(signal.SIGCHLD, reap)
+for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(s, stop)
+while True:
+    signal.pause()
