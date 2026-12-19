@@ -957,7 +957,7 @@
     },
     {
       "name": "device-docker",
-      "version": "0.1.0-rc.42",
+      "version": "0.1.0-rc.43",
       "summary": {
         "en": "Give agents isolated workspaces running in Docker containers.",
         "zh": "在 Docker 容器里为智能体提供隔离的工作环境。"
@@ -985,14 +985,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-docker",
-          "version": "0.1.0-rc.42",
-          "integrity": "sha512-om8Gp/9a4bp/iy9ksLbGOylHXdnvfhRX4SItZDgyiaXdgtUc0NucW2bFTisEhyrBz8IFZE86FobyaSvu+FMHag=="
+          "version": "0.1.0-rc.43",
+          "integrity": "sha512-r22NymV3w3y6LpZp4PfDCvLB0OkWTQecFn8GZddxIT0S5FcVi2hohTVcndGP2z5mGYgDeemIkfiOShWKOYhqrg=="
         }
       }
     },
     {
       "name": "device-e2b",
-      "version": "0.1.0-rc.42",
+      "version": "0.1.0-rc.43",
       "summary": {
         "en": "Give agents isolated workspaces in E2B cloud or self-hosted sandboxes.",
         "zh": "在 E2B 云端或自托管沙箱中为智能体提供隔离的工作环境。"
@@ -1026,8 +1026,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-e2b",
-          "version": "0.1.0-rc.42",
-          "integrity": "sha512-pILEDv42uwcoXabiKkco2TEm6sxLSivQKU7z/gMFhjlhh8V+jWTG6WA8NcgxI9jORdAusklKXxjC6y3dunlqQA=="
+          "version": "0.1.0-rc.43",
+          "integrity": "sha512-lctIECyABoE4q01Ck2Tbl0FS9x+BQgi8Fo7NKwjDoIZwL63EdyzBBGgbtE0asxvx25G3dZym3omBAHxzRxjuAA=="
         }
       }
     },
@@ -1089,7 +1089,7 @@
     },
     {
       "name": "browser",
-      "version": "0.1.0-rc.33",
+      "version": "0.1.0-rc.34",
       "summary": {
         "en": "Let agents use a real browser on the device, with live viewing and manual takeover.",
         "zh": "让智能体在设备中操作真实浏览器，支持实时查看与人工接管。"
@@ -1207,8 +1207,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-browser",
-          "version": "0.1.0-rc.33",
-          "integrity": "sha512-Z2oSuLJYM+kd39vo9Ml5Wn8h3fMGlZOYq7q23Cg2BON3Lt3D5gz4/gqV6YfeAxVyDTDdwAeGWsMR7iosccw/Hg=="
+          "version": "0.1.0-rc.34",
+          "integrity": "sha512-021uKSoFx+wn6+Rjkh8w0jF66x7nqULCYsVVLe2FCBB7W/S50cogzcq/SupC8jZ/zEKD9NtkzQ4S37zyYyzvYQ=="
         }
       }
     },
@@ -1342,7 +1342,7 @@
     },
     {
       "name": "local-agents",
-      "version": "0.1.0-rc.12",
+      "version": "0.1.0-rc.13",
       "summary": {
         "en": "Use Claude Code, Codex and Antigravity on your own computer as conversation targets.",
         "zh": "在自己的电脑上使用 Claude Code、Codex、Antigravity，作为会话的对话对象。"
@@ -1378,8 +1378,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-local-agents",
-          "version": "0.1.0-rc.12",
-          "integrity": "sha512-DJDaduSzdosrWuRNIBLONh0RKcrtf3pMHmQV5dXvXZYyleBQSD8THco/J3pSMoHYPagRbAbUeIGOfMe4RwTyJA=="
+          "version": "0.1.0-rc.13",
+          "integrity": "sha512-7urfYbzv6NE9H8yehRZIHe1w1L9YB+AnOZrJjHk0bj7tqexyrsQQsIh4Y/lhQeka23rW29FMsBmFOShgC4TQjQ=="
         }
       }
     }
