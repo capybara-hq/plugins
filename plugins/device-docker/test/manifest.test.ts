@@ -1,7 +1,11 @@
 import { readFile } from "node:fs/promises";
-import { DEVICE_PROVIDER_EXTENSION_POINT, parseDeviceReport } from "@capybara-hq/plugin-sdk";
+import {
+  configJsonSchema,
+  DEVICE_PROVIDER_EXTENSION_POINT,
+  parseDeviceReport,
+} from "@capybara-hq/plugin-sdk";
 import { expect, it } from "vitest";
-import plugin, { createDockerSandbox, DeploymentConfig } from "../src/index.js";
+import plugin, { createDockerSandbox } from "../src/index.js";
 import { agentTreeDigest, CONTRACT } from "./agent-contract.js";
 
 it("ships the digest of the exact supervisor tree in the revision", async () => {
@@ -16,37 +20,36 @@ it("ships the digest of the exact supervisor tree in the revision", async () => 
 
 it("provides only device-provider@2 without raw access", () => {
   expect(plugin.provides).toEqual([DEVICE_PROVIDER_EXTENSION_POINT]);
-  expect(plugin.permissions?.fullAccess).toBeUndefined();
+  expect(plugin.permissions).toEqual({});
 });
 
-it("accepts only platform transport settings and digest-pinned sandbox overrides", () => {
-  expect(DeploymentConfig.parse({})).toEqual({
-    network: "cap-sandbox",
-    runtime: "runsc",
-    refuseOpenNetwork: false,
+it("exports only declarative bounds to isolated admission, leaving transport checks to the kernel", () => {
+  const schema = configJsonSchema(plugin.config?.deployment as never) as {
+    additionalProperties: boolean;
+    properties: Record<string, Record<string, unknown>>;
+  };
+  expect(schema.additionalProperties).toBe(false);
+  expect(Object.keys(schema.properties).sort()).toEqual([
+    "deniedCidrs",
+    "network",
+    "refuseOpenNetwork",
+    "runtime",
+    "sandboxImage",
+    "volumeDriver",
+  ]);
+  const { network, runtime, sandboxImage, deniedCidrs, refuseOpenNetwork } = schema.properties;
+  expect(runtime).toMatchObject({ type: "string", enum: ["runc", "runsc"], default: "runsc" });
+  expect(network).toMatchObject({
+    type: "string",
+    minLength: 5,
+    maxLength: 67,
+    default: "cap-sandbox",
   });
-  expect(
-    DeploymentConfig.parse({
-      sandboxImage: `registry:5000/team/sandbox@sha256:${"a".repeat(64)}`,
-      deniedCidrs: ["10.0.0.0/8"],
-      volumeDriver: "local",
-      runtime: "runc",
-    }).runtime,
-  ).toBe("runc");
-});
-it.each([
-  { endpoint: "tcp://x:1" },
-  { egressProxyImage: "image" },
-  { network: "capybara" },
-  { network: "cap-UPPER" },
-  { network: "cap-.bad" },
-  { network: `cap-${"a".repeat(64)}` },
-  { deniedCidrs: ["invalid"] },
-  { sandboxImage: "repo:latest" },
-  { sandboxImage: "x@sha256:123" },
-  { sandboxImage: `a b@sha256:${"a".repeat(64)}` },
-])("rejects %j", (bad) => {
-  expect(DeploymentConfig.safeParse({ network: "cap-sandbox", ...bad }).success).toBe(false);
+  expect(sandboxImage).toMatchObject({ type: "string", minLength: 73 });
+  expect(sandboxImage).not.toHaveProperty("maxLength");
+  expect(deniedCidrs).toMatchObject({ type: "array", items: { type: "string" }, maxItems: 256 });
+  expect(deniedCidrs?.items).toEqual({ type: "string" });
+  expect(refuseOpenNetwork).toMatchObject({ type: "boolean", default: false });
 });
 it("matches the transport declarations and refuses every work method locally", async () => {
   const p = createDockerSandbox();

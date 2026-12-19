@@ -14,16 +14,19 @@ extension deployment configuration. Set the proxy route on the kernel via
 `sandbox.dockerEngine.url`. Never expose the proxy publicly. Only the guard needs the
 Engine socket. See the [host setup guide](guides/docker-host.md).
 
-All extension settings are platform-only. The kernel applies the following settings.
+All settings are platform-only. Isolated admission reads the exported JSON schema.
+It does not run the plugin's Zod refinements. The **kernel must validate the effective
+settings before opening a route** (core #2312, C5). Passing admission alone gives no
+assurance that the transport can safely use a value.
 
-| Field | Behavior |
-| --- | --- |
-| `runtime` | Defaults to `runsc`. Isolated placement requires it. Device-only placement can explicitly select `runc`, which shares the host kernel. |
-| `network` | Shared egress bridge, default `cap-sandbox`. Rename old networks without the required `cap-` prefix before upgrading. |
-| `sandboxImage` | Optional offline repository pinned by SHA-256 digest. Tags alone are refused. |
-| `volumeDriver` | Optional workspace driver. Disk quotas require support for the size option. |
-| `deniedCidrs` | Up to 256 extra IPv4 or IPv6 ranges denied in all network modes. |
-| `refuseOpenNetwork` | Require allowlists when true. Defaults to false. |
+| Field | What isolated admission accepts | Required kernel policy |
+| --- | --- | --- |
+| `runtime` | `runsc` (default) or `runc` | Require `runsc` under isolation. Only device-only placement may opt into `runc`, which shares the host kernel. |
+| `network` | Strings of 5–67 characters, including `capybara`. Default `cap-sandbox`. | Require a device egress bridge name with the `cap-` prefix and a valid lowercase suffix. |
+| `sandboxImage` | Optional string of at least 73 characters. Long tag-only references can pass. | Validate the repository and SHA-256 digest and enforce the reviewed image pin. |
+| `volumeDriver` | Optional nonempty string | Use the configured driver. Disk quotas require support for the size option. |
+| `deniedCidrs` | Up to 256 arbitrary strings | Validate each IPv4 or IPv6 CIDR before applying the extra denials in all modes. |
+| `refuseOpenNetwork` | Boolean, default false | Require allowlists when true. |
 
 The provider supports public host allowlists. Private hosts, service management and streams
 are unavailable in this revision. Files survive destroying an instance until its file system
@@ -46,15 +49,17 @@ of the [transport design](https://github.com/capybara-hq/core/blob/main/docs/sup
 Both input fields (`stdin` and skill `bytes`) use canonical standard base64 with required
 padding. The encoded request must fit within 8 MiB + 64 KiB. Absent stdin selects
 `/dev/null`. A present string, including the empty string, selects a pipe. After the verified
-drop, the supervisor writes while draining both output streams, wipes the decoded buffer
-and closes the pipe. Early exit and broken pipes are silent. The supervisor never adds
+drop, the supervisor decodes one bounded block per writable event while draining both
+output streams. It wipes each mutable block and closes the pipe. The non-dumpable root
+process protects frame buffers, the encoded string and transient immutable decoder output. Early exit and broken pipes are silent. The supervisor never adds
 input to argv, environment, process metadata, files, logs, status, tail or result frames.
 Commands can disclose their own input through their output.
 
 Mount the same root-owned skills volume read-only at `/skills` and writable at
 `/opt/capybara/skills` under the root-only directory `/opt/capybara` (0700).
 The supervisor checks both views, rejects traversal and walks components without following
-links. A missing private alias fails closed.
+links. A missing private alias fails closed. For `file.write`, `file.commit` and `skills.sync`,
+the agent checks the opened descriptor before truncation and refuses multiply linked files.
 
 ## Tests
 

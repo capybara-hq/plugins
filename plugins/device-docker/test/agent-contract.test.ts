@@ -135,14 +135,21 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
   };
 
   describe("P2", () => {
-    it("wipes its only decoded buffer on EOF and EPIPE", async () => {
+    it("decodes bounded chunks only on writable events and wipes them on EOF and EPIPE", async () => {
       const c = await ready();
       await sh(
         c,
         "root",
         `python3 -I - <<'PY'
-import base64, os, runpy, selectors
+import base64, binascii, os, runpy, selectors
 ns = runpy.run_path("/opt/cap/supervisor")
+decode = binascii.a2b_base64
+calls = []
+def tracked(chunk, *, strict_mode):
+    assert strict_mode and len(chunk) <= 65536
+    calls.append(len(chunk))
+    return decode(chunk, strict_mode=strict_mode)
+binascii.a2b_base64 = tracked
 for length in [0, 1, 2, 3, 1024, 65537]:
     for broken in (False, True):
         data = os.urandom(length)
@@ -151,15 +158,22 @@ for length in [0, 1, 2, 3, 1024, 65537]:
             os.close(r)
         with selectors.DefaultSelector() as sel:
             pipe = os.fdopen(w, "wb")
+            calls.clear()
             writer = ns["CommandInput"](sel, pipe, base64.b64encode(data).decode())
-            buf = writer.buffer
-            assert buf == data and not os.get_blocking(w)
+            assert not calls and not writer.buffer and not os.get_blocking(w)
+            buffers = []
             got = bytearray()
             while not pipe.closed:
                 writer.pump()
+                if writer.buffer:
+                    buffers.append(writer.buffer)
                 if not broken:
                     got.extend(os.read(r, 65536))
-            assert not any(buf) and not sel.get_map()
+            assert not sel.get_map() and all(not any(buf) for buf in buffers)
+            if length:
+                assert calls
+            if length == 65537 and not broken:
+                assert len(calls) > 1
             if not broken:
                 assert got == data and os.read(r, 1) == b""
                 os.close(r)
@@ -171,7 +185,7 @@ PY`,
       "%s rejects malformed stdin before launch",
       async (sub) => {
         const c = await ready();
-        for (const stdin of [null, 1, "YQ", "YQ===", "YQ==\n", "_w==", "YR==", "!!!!"]) {
+        for (const stdin of ["YWF=", null, 1, "YQ", "YQ===", "YQ==\n", "_w==", "YR==", "!!!!"]) {
           const tag = newTag();
           const reply = await sv(c, sub, [tag], execFrame("true", { stdin }));
           expect(codeOf(reply)).toBe("invalid_frame");
@@ -240,6 +254,42 @@ PY`,
       ]);
       for (const value of [secret, stdin]) expect(evidence).not.toContain(value);
     });
+    it.each(["file.write", "file.commit", "skills.sync"])(
+      "%s refuses hardlinks before truncating an outside file",
+      async (sub) => {
+        const skills = sub === "skills.sync";
+        const c = await ready(image, skills);
+        const root = skills ? "/opt/capybara/skills" : "/workspace";
+        const path = skills ? "/skills/proj/x" : "/workspace/proj/x";
+        await sh(
+          c,
+          skills ? "root" : "sandbox",
+          `cd ${root} && mkdir proj && printf original > outside && ln outside proj/x`,
+        );
+        const id = randomUUID();
+        const staging = `/var/lib/capybara/root/staging/${id}`;
+        if (sub === "file.commit") await sh(c, "root", `printf replacement > ${staging}`);
+        const reply =
+          sub === "file.commit"
+            ? await sv(c, sub, [id], { target: path })
+            : await sv(c, sub, [], { path, bytes: Buffer.from("replacement").toString("base64") });
+        expect([codeOf(reply), await sh(c, "root", `cat ${root}/outside`)]).toEqual([
+          "link_refused",
+          "original",
+        ]);
+        if (sub === "file.commit") await sh(c, "root", `test ! -e ${staging}`);
+        await sh(c, "root", `rm ${root}/proj/x`);
+        expect(
+          okValue(
+            await sv(c, skills ? "skills.sync" : "file.write", [], {
+              path: `${skills ? "/skills" : "/workspace"}/outside`,
+              bytes: "YQ==",
+            }),
+          ),
+        ).toEqual({ written: 1 });
+        expect(await sh(c, "root", `cat ${root}/outside`)).toBe("a");
+      },
+    );
     it("refuses a symlink at the textual write root", async () => {
       const c = await ready();
       await sh(c, "sandbox", "mkdir /workspace/outside; ln -s outside /workspace/allowed");

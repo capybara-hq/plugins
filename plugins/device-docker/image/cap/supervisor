@@ -22,6 +22,7 @@
 #
 # Python standard library only, always run with -I; the PATH is fixed below.
 import base64
+import binascii
 import codecs
 import ctypes
 import datetime
@@ -1874,18 +1875,28 @@ def open_target(path, exclusive=False):
             os.close(dfd)
             dfd = nfd
         mode = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-        mode |= os.O_EXCL if exclusive else os.O_TRUNC
+        # Never truncate until the opened inode has passed both checks below.
+        if exclusive:
+            mode |= os.O_EXCL
         try:
             out = os.open(parts[-1], mode, 0o644, dir_fd=dfd)
         except OSError as e:
             raise os_refusal(e, path)
     finally:
         os.close(dfd)
-    if not stat.S_ISREG(os.fstat(out).st_mode):
+    try:
+        info = os.fstat(out)
+        if not stat.S_ISREG(info.st_mode):
+            raise Refusal("invalid_argument", path + " is not a regular file.")
+        if info.st_nlink != 1:
+            raise Refusal("link_refused", "A link in the path was refused: " + path)
+        if not exclusive:
+            os.ftruncate(out, 0)
+        fl = fcntl.fcntl(out, fcntl.F_GETFL)
+        fcntl.fcntl(out, fcntl.F_SETFL, fl & ~os.O_NONBLOCK)
+    except BaseException:
         os.close(out)
-        raise Refusal("invalid_argument", path + " is not a regular file.")
-    fl = fcntl.fcntl(out, fcntl.F_GETFL)
-    fcntl.fcntl(out, fcntl.F_SETFL, fl & ~os.O_NONBLOCK)
+        raise
     return out
 
 
@@ -2349,36 +2360,28 @@ def command_child(uid, gid, user, cwd):
 
 
 class CommandInput:
-    """One nonblocking writer. Decode directly into the buffer we can erase."""
-
-    sextets = {c: i for i, c in enumerate(
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")}
+    """Decode at most one block per writable event, alongside both output pumps."""
 
     def __init__(self, selector, pipe, encoded):
         self.selector = selector
         self.pipe = pipe
+        self.encoded = encoded
+        self.cursor = 0
+        self.buffer = bytearray()
         self.offset = 0
         os.set_blocking(pipe.fileno(), False)
         selector.register(pipe, selectors.EVENT_WRITE)
-        # canonical_base64 already checked the alphabet, length and padding. A
-        # b64decode followed by bytearray() would leave an immutable plaintext copy.
-        padding = 2 if encoded.endswith("==") else int(encoded.endswith("="))
-        self.buffer = bytearray(len(encoded) // 4 * 3 - padding)
-        bits = carry = pos = 0
-        for c in encoded:
-            if c == "=":
-                break
-            carry = (carry << 6) | self.sextets[c]
-            bits += 6
-            if bits >= 8:
-                bits -= 8
-                self.buffer[pos] = carry >> bits
-                carry &= (1 << bits) - 1
-                pos += 1
 
     def pump(self):
+        if self.offset == len(self.buffer):
+            # The non-dumpable root process protects the frame, encoded string and
+            # transient immutable decoder output. Wipe each mutable block after use.
+            block = self.encoded[self.cursor:self.cursor + 65536]
+            self.buffer = bytearray(binascii.a2b_base64(block, strict_mode=True))
+            self.cursor += len(block)
+            self.offset = 0
         try:
-            chunk = memoryview(self.buffer)[self.offset:self.offset + 65536]
+            chunk = memoryview(self.buffer)[self.offset:]
             self.offset += os.write(self.pipe.fileno(), chunk)
         except BlockingIOError:
             return
@@ -2386,10 +2389,14 @@ class CommandInput:
             self.close()
             return
         if self.offset == len(self.buffer):
-            self.close()
+            if self.cursor == len(self.encoded):
+                self.close()
+            else:
+                self.buffer[:] = bytes(len(self.buffer))
 
     def close(self):
         if not self.pipe.closed:
+            self.encoded = ""
             self.buffer[:] = bytes(len(self.buffer))
             self.selector.unregister(self.pipe)
             self.pipe.close()
