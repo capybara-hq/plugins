@@ -380,6 +380,35 @@ describe.skipIf(!dockerAvailable)("socket proxy ACL (real HAProxy, fake guard)",
     });
   });
 
+  describe("the delete-by-Id row (core#2312 C4b)", () => {
+    const ID = "0123456789abcdef".repeat(4);
+
+    it("DELETE of a full 64-hex Id reaches the guard", async () => {
+      // The kernel sends force=true&v=false; the query takes no part in path matching
+      const path = `/v1.44/containers/${ID}?force=true&v=false`;
+      const r = await send("DELETE", path);
+      expect(r.status).toBe(200);
+      expect(r.echo?.url).toBe(path);
+    });
+
+    it.each([
+      ["GET", `/v1.44/containers/${ID}`],
+      ["POST", `/v1.44/containers/${ID}`],
+      ["GET", `/v1.44/containers/${ID}/json`],
+      ["POST", `/v1.44/containers/${ID}/start`],
+      ["POST", `/v1.44/containers/${ID}/exec`],
+      ["DELETE", `/v1.44/containers/${ID.slice(0, 12)}`],
+      ["DELETE", `/v1.44/containers/${ID}0`],
+      ["DELETE", `/v1.44/containers/${ID.toUpperCase()}`],
+      ["DELETE", `/v1.45/containers/${ID}`],
+      ["DELETE", `/containers/${ID}`],
+    ])("%s %s is refused", async (method, path) => {
+      const r = await send(method, path);
+      expect(r.status).toBe(403);
+      expect(r.echo).toBeUndefined();
+    });
+  });
+
   describe("the pause and SecurityOpt rows", () => {
     it.each([
       ["POST", "/v1.44/containers/kernel/pause"],
