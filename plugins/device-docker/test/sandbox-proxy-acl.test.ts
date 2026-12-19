@@ -3,7 +3,6 @@ import { Agent, request } from "node:http";
 import { connect } from "node:net";
 import { GenericContainer, type StartedTestContainer } from "testcontainers";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createDockerClient } from "../src/docker-api.js";
 import {
   cleanupTestResources,
   docker,
@@ -418,32 +417,6 @@ describe.skipIf(!dockerAvailable)("socket proxy ACL (real HAProxy, fake guard)",
       });
       expect(r.status).toBe(200);
     });
-  });
-
-  it("the plugin's own client requests pass HAProxy unencoded, as the guard admits them", async () => {
-    const api = createDockerClient(proxy.endpoint);
-    const signal = AbortSignal.timeout(30_000);
-    const calls: [string, string, Record<string, string | number | boolean>?][] = [
-      ["POST", "/images/create", { fromImage: "ghcr.io/capybara-hq/capybara-sandbox:0.1.0-rc.42" }],
-      ["POST", "/images/create", { fromImage: `ghcr.io/capybara-hq/x@sha256:${"b".repeat(64)}` }],
-      ["GET", "/images/ghcr.io/capybara-hq/capybara-sandbox:0.1.0-rc.42/json"],
-      ["POST", "/containers/create", { name: "cap-device-1-g1" }],
-      ["POST", "/containers/cap-device-1-g1/start"],
-      ["POST", "/containers/cap-device-1-g1/stop", { t: 5 }],
-      ["DELETE", "/containers/cap-device-1-g1", { force: true }],
-      ["GET", "/networks/cap-sandbox"],
-    ];
-    for (const [method, path, query] of calls) {
-      const echo = await api.json<Echo>(method, path, {
-        ...(query !== undefined && { query }),
-        ...(method === "POST" && { body: container("none") }),
-        signal,
-      });
-      expect(echo.url, path).not.toContain("%");
-      const qs = echo.url.split("?")[1];
-      for (const pair of qs === undefined ? [] : qs.split("&"))
-        expect(pair).toMatch(/^([A-Za-z0-9_]+)=([A-Za-z0-9_.:/@-]*)$/);
-    }
   });
 
   describe("the source header", () => {

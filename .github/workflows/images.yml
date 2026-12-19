@@ -1,7 +1,6 @@
 # Sandbox images: ghcr.io/capybara-hq/capybara-sandbox and capybara-sandbox-egress, linux/amd64 +
-# arm64, tagged with the version of plugins/device-docker (the plugin reads its default image tags
-# from its own version, so a deployment pulls them instead of building). Spec §5.4 of the
-# environments design in capybara-hq/core.
+# arm64, tagged with the version of plugins/device-docker. Production deployments pin the
+# reviewed registry digests of the published images.
 #
 # This is a separate file from release.yml on purpose: tools/checks/test/workflows.test.ts pins that
 # workflow's jobs and permissions. images.yml has its own rules in the same test file.

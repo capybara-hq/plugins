@@ -22,6 +22,7 @@
 #
 # Python standard library only, always run with -I; the PATH is fixed below.
 import base64
+import binascii
 import codecs
 import ctypes
 import datetime
@@ -1874,18 +1875,28 @@ def open_target(path, exclusive=False):
             os.close(dfd)
             dfd = nfd
         mode = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-        mode |= os.O_EXCL if exclusive else os.O_TRUNC
+        # Never truncate until the opened inode has passed both checks below.
+        if exclusive:
+            mode |= os.O_EXCL
         try:
             out = os.open(parts[-1], mode, 0o644, dir_fd=dfd)
         except OSError as e:
             raise os_refusal(e, path)
     finally:
         os.close(dfd)
-    if not stat.S_ISREG(os.fstat(out).st_mode):
+    try:
+        info = os.fstat(out)
+        if not stat.S_ISREG(info.st_mode):
+            raise Refusal("invalid_argument", path + " is not a regular file.")
+        if info.st_nlink != 1:
+            raise Refusal("link_refused", "A link in the path was refused: " + path)
+        if not exclusive:
+            os.ftruncate(out, 0)
+        fl = fcntl.fcntl(out, fcntl.F_GETFL)
+        fcntl.fcntl(out, fcntl.F_SETFL, fl & ~os.O_NONBLOCK)
+    except BaseException:
         os.close(out)
-        raise Refusal("invalid_argument", path + " is not a regular file.")
-    fl = fcntl.fcntl(out, fcntl.F_GETFL)
-    fcntl.fcntl(out, fcntl.F_SETFL, fl & ~os.O_NONBLOCK)
+        raise
     return out
 
 
@@ -1910,6 +1921,21 @@ def write_target(path, source):
         return {"written": written}
     finally:
         os.close(out)
+
+
+def sub_skills_sync(ctx):
+    """One kernel preparation write, through the private alias of the read-only skills volume."""
+    f = fields(ctx.frame, ["path", "bytes"])
+    path = check_path(f["path"])
+    if not path.startswith("/skills/"):
+        raise Refusal("invalid_argument", "Expected a file below /skills.")
+    need(canonical_base64(f["bytes"]), "bytes")
+    check_owned_dir("/opt/capybara", 0o700)
+    check_owned_dir("/opt/capybara/skills", 0o755)
+    check_owned_dir("/skills", 0o755)
+    if not os.path.samefile("/skills", "/opt/capybara/skills"):
+        raise Refusal("invalid_state", "Missing private skills mount.")
+    return write_target("/opt/capybara" + path, base64.b64decode(f["bytes"], validate=True))
 
 
 def sub_file_write(ctx):
@@ -2093,9 +2119,24 @@ def sub_scan(ctx):
 # ---------- subcommands: commands (root, run as the sandbox user) ----------
 
 
+def canonical_base64(value):
+    # validate=True alone allows surplus padding and nonzero unused bits.
+    if not isinstance(value, str) or len(value) % 4:
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9+/]*={0,2}", value):
+        return False
+    if value.endswith("=="):
+        return value[-3] in "AQgw"
+    if value.endswith("="):
+        return value[-2] in "AEIMQUYcgkosw048"
+    return True
+
+
 def exec_request(frame, background):
-    optional = ["network"] + (["background"] if background else [])
+    optional = ["network", "stdin"] + (["background"] if background else [])
     f = fields(frame, ["runAs", "command", "cwd", "env", "timeoutMs", "maxOutputBytes"], optional)
+    if "stdin" in f:
+        need(canonical_base64(f["stdin"]), "stdin")
     need(f["runAs"] in RUN_AS, "runAs")
     need(isinstance(f["command"], str) and f["command"] != "", "command")
     need(isinstance(f["cwd"], str), "cwd")
@@ -2164,6 +2205,7 @@ def sub_exec(ctx, background=False):
     req = {"tag": tag, "command": f["command"], "cwd": f["cwd"], "env": env,
            "timeoutMs": f["timeoutMs"], "maxOut": f["maxOutputBytes"], "managed": managed,
            "incarnation": ctx.incarnation, "runAs": f["runAs"]}
+    req["stdin"] = f.pop("stdin", None)
     read, write = os.pipe()
     if os.fork() != 0:
         os.close(write)
@@ -2317,6 +2359,49 @@ def command_child(uid, gid, user, cwd):
     return setup
 
 
+class CommandInput:
+    """Decode at most one block per writable event, alongside both output pumps."""
+
+    def __init__(self, selector, pipe, encoded):
+        self.selector = selector
+        self.pipe = pipe
+        self.encoded = encoded
+        self.cursor = 0
+        self.buffer = bytearray()
+        self.offset = 0
+        os.set_blocking(pipe.fileno(), False)
+        selector.register(pipe, selectors.EVENT_WRITE)
+
+    def pump(self):
+        if self.offset == len(self.buffer):
+            # The non-dumpable root process protects the frame, encoded string and
+            # transient immutable decoder output. Wipe each mutable block after use.
+            block = self.encoded[self.cursor:self.cursor + 65536]
+            self.buffer = bytearray(binascii.a2b_base64(block, strict_mode=True))
+            self.cursor += len(block)
+            self.offset = 0
+        try:
+            chunk = memoryview(self.buffer)[self.offset:]
+            self.offset += os.write(self.pipe.fileno(), chunk)
+        except BlockingIOError:
+            return
+        except BrokenPipeError:
+            self.close()
+            return
+        if self.offset == len(self.buffer):
+            if self.cursor == len(self.encoded):
+                self.close()
+            else:
+                self.buffer[:] = bytes(len(self.buffer))
+
+    def close(self):
+        if not self.pipe.closed:
+            self.encoded = ""
+            self.buffer[:] = bytes(len(self.buffer))
+            self.selector.unregister(self.pipe)
+            self.pipe.close()
+
+
 def supervise(req, ready):
     tag = req["tag"]
     managed = req["managed"]
@@ -2346,6 +2431,7 @@ def supervise(req, ready):
     dropped = False
     launched = False
     spool = artifact = None
+    pending = None
     try:
         if stopped():
             os.write(ready, b"stopped")
@@ -2364,7 +2450,9 @@ def supervise(req, ready):
         end = time.monotonic() + req["timeoutMs"] / 1000
         try:
             proc = subprocess.Popen(["/bin/bash", "-c", req["command"]], start_new_session=True,
-                                    env=req["env"], stdin=subprocess.DEVNULL,
+                                    env=req["env"],
+                                    stdin=subprocess.PIPE if req["stdin"] is not None
+                                    else subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     preexec_fn=command_child(uid, gid, req["runAs"], req["cwd"]))
         except (OSError, subprocess.SubprocessError) as e:
@@ -2384,12 +2472,20 @@ def supervise(req, ready):
         sel = selectors.DefaultSelector()
         sel.register(proc.stdout, selectors.EVENT_READ, b"O")
         sel.register(proc.stderr, selectors.EVENT_READ, b"E")
+        # Popen returns only after the verified drop and exec. Keep input out of the
+        # record and output paths. Handle backpressure in the same loop as both readers.
+        if proc.stdin is not None:
+            pending = CommandInput(sel, proc.stdin, req.pop("stdin"))
+
         room = req["maxOut"]
 
         def pump(timeout):
             nonlocal dropped, room
             events = sel.select(timeout)
             for key, _ in events:
+                if key.fileobj is proc.stdin:
+                    pending.pump()
+                    continue
                 data = os.read(key.fileobj.fileno(), 65536)
                 if not data:
                     sel.unregister(key.fileobj)
@@ -2405,6 +2501,8 @@ def supervise(req, ready):
             return bool(events)
 
         while not stopped() and time.monotonic() < end:
+            if pending is not None and not proc.stdin.closed and proc.poll() is not None:
+                pending.close()
             if not sel.get_map():
                 try:
                     code = proc.wait(timeout=0.05)
@@ -2428,6 +2526,8 @@ def supervise(req, ready):
             # then read ECHILD as exit code 0)
             proc.kill()
             code = proc.wait()
+        if pending is not None:
+            pending.close()
         if sel.get_map():
             # Reap inherited writers before reading the remaining pipe buffers.
             drain()
@@ -2436,6 +2536,8 @@ def supervise(req, ready):
                     dropped = True
                     break
     finally:
+        if pending is not None:
+            pending.close()
         if launched:
             drain()
             if dropped:
@@ -2589,6 +2691,7 @@ SUBCOMMANDS = {
     "kill": (ROOT, "many", False, sub_kill),
     "kill.all": (ROOT, "none", False, sub_kill_all),
     "proc.verify": (ROOT, "one", False, sub_proc_verify),
+    "skills.sync": (ROOT, "none", True, sub_skills_sync),
     "file.commit": (ROOT, "one", False, sub_file_commit),
     "exec": (ROOT, "one", True, sub_exec),
     "background.start": (ROOT, "one", True, sub_background),

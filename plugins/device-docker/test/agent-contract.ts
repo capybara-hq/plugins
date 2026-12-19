@@ -199,6 +199,8 @@ export async function shStatus(
 export interface AgentContainerOptions {
   /** The kernel profile's read-only root file system (default true). */
   readOnly?: boolean;
+  /** Mount the same skills volume privately and at its public, read-only path. */
+  skills?: boolean;
   /** `no-new-privileges` (default true). */
   noNewPrivileges?: boolean;
 }
@@ -216,7 +218,8 @@ export async function startAgentContainer(
   const id = randomUUID().slice(0, 8);
   const state = `cap-agent-test-${runId}-${id}-state`;
   const ws = `cap-agent-test-${runId}-${id}-ws`;
-  for (const v of [state, ws]) {
+  const skills = `${state}-skills`;
+  for (const v of o.skills ? [state, ws, skills] : [state, ws]) {
     await run("docker", ["volume", "create", "--label", `${TEST_LABEL}=${runId}`, v]);
   }
   const args = [
@@ -238,6 +241,7 @@ export async function startAgentContainer(
     "--entrypoint",
     "/opt/cap/init",
   ];
+  if (o.skills) args.push("-v", `${skills}:/skills:ro`, "-v", `${skills}:/opt/capybara/skills`);
   if (o.readOnly !== false) args.push("--read-only");
   if (o.noNewPrivileges !== false) args.push("--security-opt", "no-new-privileges");
   args.push(image);
