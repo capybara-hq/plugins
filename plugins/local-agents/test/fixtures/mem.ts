@@ -98,6 +98,14 @@ export class MemStore implements Store {
       return at !== undefined && at > this.clock() - withinMs;
     });
   }
+  async claimTimes(o: Owner, deviceIds: string[], what: string) {
+    const out = new Map<string, Date>();
+    for (const id of deviceIds) {
+      const at = this.claims.get(`${this.key(o, id)}/${what}`);
+      if (at !== undefined) out.set(id, new Date(at));
+    }
+    return out;
+  }
   async releaseClaim(o: Owner, deviceId: string, what: string) {
     this.claims.delete(`${this.key(o, deviceId)}/${what}`);
   }

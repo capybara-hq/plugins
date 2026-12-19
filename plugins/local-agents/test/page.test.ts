@@ -12,6 +12,7 @@ import {
   createPage,
   NOT_STARTED,
   registerPage,
+  START_DENIED,
   START_DIALOG_MS,
   START_WAIT_MS,
 } from "../src/page.js";
@@ -519,6 +520,87 @@ describe("add", () => {
       await devices();
       expect(c.ensured.length).toBe(ensured);
       expect((await store.deviceStates(OWNER, [MAC]))[0]?.blocked).toEqual(NOT_STARTED);
+    });
+
+    /** The kernel's record of this plugin's start on the device (`hostServiceStarts`). */
+    const kernelSaw = (state: "waiting" | "denied" | "running", atMs: number) => {
+      const mac = c.devices[0];
+      if (mac === undefined) throw new Error("no device");
+      mac.hostServiceStarts = [{ service: "agents", state, at: new Date(atMs).toISOString() }];
+    };
+    const DENIED_EN = "Denied on this computer: allow it there and try again.";
+
+    it("shows a cut start the owner denied as denied at once, without waiting out the dialog", async () => {
+      await add("claude");
+      c.failEnsure(cutByActionEnd());
+      release();
+      await vi.waitFor(() =>
+        expect(c.logs.some((l) => l.msg.includes("outlived the action"))).toBe(true),
+      );
+      kernelSaw("waiting", now);
+      expect((await devices()).devices[0]?.starting).toBe(true);
+      now += 5_000;
+      kernelSaw("denied", now);
+      const ensured = c.ensured.length;
+      c.requestOpts.length = 0;
+      const r = await devices();
+      expect(r.devices[0]?.starting).toBeUndefined();
+      const claude = r.devices[0]?.agents.find((x) => x.kind === "claude");
+      expect(claude?.status).toBe("pending");
+      expect(claude?.step?.text.en).toBe(DENIED_EN);
+      expect(claude?.step?.text.zh).toBe("已在这台电脑上拒绝启动：请在这台电脑上允许后重试。");
+      expect(await store.claimedWithin(OWNER, [MAC], "starting", 120_000)).toEqual([]);
+      // a later read asks nothing of the owner: only the person asks again
+      await devices();
+      expect(c.ensured.length).toBe(ensured);
+      expect(c.requestOpts.some((o) => !o.ifRunning)).toBe(false);
+      expect((await store.deviceStates(OWNER, [MAC]))[0]?.blocked).toEqual(START_DENIED);
+    });
+
+    it("ignores a denial recorded before this start's claim", async () => {
+      kernelSaw("denied", now - 1_000);
+      await add("claude");
+      c.failEnsure(cutByActionEnd());
+      release();
+      await vi.waitFor(() =>
+        expect(c.logs.some((l) => l.msg.includes("outlived the action"))).toBe(true),
+      );
+      const r = await devices();
+      expect(r.devices[0]?.starting).toBe(true);
+      expect((await store.deviceStates(OWNER, [MAC]))[0]?.blocked ?? null).toBeNull();
+    });
+
+    it("shows a denial within the action's wait as denied, not as host services off", async () => {
+      await add("claude");
+      kernelSaw("denied", now);
+      c.failEnsure(new DeviceAccessError("host_consent_missing", "denied"));
+      release();
+      await vi.waitFor(async () =>
+        expect((await store.deviceStates(OWNER, [MAC]))[0]?.blocked).toEqual(START_DENIED),
+      );
+      const claude = (await devices()).devices[0]?.agents.find((x) => x.kind === "claude");
+      expect(claude?.step?.text.en).toBe(DENIED_EN);
+    });
+
+    it("keeps a disabled machine setting as host services off, even after a denial", async () => {
+      await add("claude");
+      kernelSaw("denied", now);
+      c.failEnsure(
+        new DeviceAccessError("host_consent_missing", "off", { details: { reason: "disabled" } }),
+      );
+      release();
+      await vi.waitFor(async () =>
+        expect((await store.deviceStates(OWNER, [MAC]))[0]?.blocked?.code).toBe(
+          "host_consent_missing",
+        ),
+      );
+    });
+
+    it("a new start by the person clears denied", async () => {
+      await store.saveBlocked(OWNER, MAC, START_DENIED);
+      await act("refreshUsage", { deviceId: MAC });
+      expect((await store.deviceStates(OWNER, [MAC]))[0]?.blocked ?? null).toBeNull();
+      release();
     });
 
     it("a new start by the person clears not started", async () => {
