@@ -1485,6 +1485,18 @@ print(json.dumps(out))
       expect(gone).toMatchObject({ gone: true });
     });
 
+    it("a command ended by a stop is recorded without an exit code, even through drain", async () => {
+      const c = await ready();
+      const tag = newTag();
+      okValue(await agent(c, "root", "background.start", [tag], execFrame("sleep 1050")));
+      await waitFor(async () => (await running(c, ["sleep 1050"])).length === 1);
+      // only the stop barrier, no kill: the supervisor ends the command itself while its
+      // output pipes are still open (the drain path)
+      await sh(c, "root", `touch /var/lib/capybara/stops/${tag}.stopped`);
+      expect(await waitExited(c, tag)).toMatchObject({ state: "exited", exitCode: null });
+      expect(await running(c, ["sleep 1050"])).toEqual([]);
+    });
+
     it("kill.all ends every sandbox and capybara-svc process and reports remaining 0", async () => {
       const c = await ready();
       okValue(await agent(c, "root", "background.start", [newTag()], execFrame(tree)));
