@@ -862,7 +862,7 @@ it("stops a cookie clear when its grant expires while looking up the cookies", a
 
 it("rejects malformed loopback port updates before changing the daemon grants", async () => {
   const update = (loopbackPorts: unknown) =>
-    rawRequest(daemon.socketPath, { ...conv("ports"), op: "loopback_ports", loopbackPorts });
+    rawRequest(daemon.socketPath, { ...conv("ports"), op: "snapshot", loopbackPorts });
   for (const invalid of [
     null,
     "80",

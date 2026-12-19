@@ -170,7 +170,11 @@ describe("browser daemon unreachable pages", () => {
       holdingPorts(CONV, fx.url),
     );
     expect(before.ok ? "ok" : before.message).toBe("ok");
-    const r = await request(d.socketPath, { op: "navigate", url: `${fx.url}/empty` });
+    const r = await request(
+      d.socketPath,
+      { op: "navigate", url: `${fx.url}/empty` },
+      holdingPorts(CONV, fx.url),
+    );
     expect(r).toMatchObject({ ok: false, error: "failed" });
     expect(r.ok ? "" : r.message).toBe(
       `${fx.url}/empty answered 204 with no page to show; the tab shows ${fx.url}/page.`,

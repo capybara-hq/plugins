@@ -78,7 +78,7 @@ A real browser in the person's device for agents (browser use spec,
 
 - Loopback ports: behind the device's proxy, loopback goes through it like every other host
   (Playwright's `<-loopback>`, added to the flag form too). The daemon keeps each root's ports from
-  the last request that carried them, and a context route aborts a loopback request whose page's
+  the latest request (empty if omitted), and a context route aborts a loopback request whose page's
   owner's root does not hold the port (another tree's tab, an unowned page, a service worker),
   recording it as refused (`layer: "address"`, `class: "loopback"`) and sending the tree's viewers
   `{ t: "blocked", port, kind: "loopback" }`. The device opens a granted port to the whole device;
@@ -95,11 +95,9 @@ A real browser in the person's device for agents (browser use spec,
   redirect, a link the agent clicks) is only noted in the reply, never reported for an ask nor
   shown on the panel. A popup's first navigation whose page Playwright does not have yet is
   refused with no note.
-- The ports live in `<state>/loopback-ports.json` (a set older than 24 h is dropped), so the
-  restart a grant causes keeps them. After the person's grant or remove, and when a panel opens,
-  the plugin server sends `loopback_ports` with the tree's live set (`ifRunning`, waiting up to
-  20 s for a restarted service after a grant or remove), so the panel's reload finds the port
-  without the agent's next call; the daemon applies it to the root it knows for the conversation.
+- The daemon never saves ports to disk. Restored tabs need a fresh tool request before they
+  can use local ports. The kernel refreshes device policy through its `device-loopback-refresh`
+  outbox job. Opening the panel, granting a port or revoking it sends no daemon request.
 
 - Long waits (`daemon/watches.ts`): `watch_start` binds a watch to the conversation's active tab
   (refused without one) and latches the first outcome, checked every 500 ms: met, or ended by a

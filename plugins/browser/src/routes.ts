@@ -10,7 +10,7 @@
 import type { DeviceAccessCtx, RouteCaller } from "@capybara-hq/plugin-sdk";
 import { isSiteAction } from "../daemon/protocol.js";
 import { PANEL_HTML } from "../ui-src/panel/page.js";
-import { LOOPBACK_REFRESH_WAIT_MS, refreshLoopbackPorts, SERVICE } from "./browser.js";
+import { SERVICE } from "./browser.js";
 import { isRemoteSiteOrigin } from "./site-access.js";
 
 /** What the routes need: the kernel's device access and the built panel script. */
@@ -23,14 +23,9 @@ export interface RouteDeps {
     | "grantLoopbackPort"
     | "revokeLoopbackPort"
     | "loopbackPorts"
-    | "request"
     | "siteGrants"
     | "revokeSiteGrant"
   >;
-  /** Where an undelivered loopback refresh is logged. */
-  log?: { warn(msg: string, meta?: Record<string, unknown>): void };
-  /** How long a grant or remove waits for the service to take the new set (default 12 s). */
-  loopbackRefreshWaitMs?: number;
   /** The panel's browser bundle (`ui/panel.js`, built by build-ui.ts). */
   panelScript: () => Promise<string | undefined>;
 }
@@ -167,9 +162,6 @@ export function registerRoutes(
         ...scope,
         service: SERVICE,
       });
-      // Refresh ports after a successful mint, once (wait 0) and inside the route: an isolated
-      // revision's device access ends with the route. Never starts the daemon (ifRunning).
-      await refreshLoopbackPorts(deps, scope, 0);
       return json(200, { url, expiresAt });
     }),
   });
@@ -225,10 +217,7 @@ export function registerRoutes(
 
   // the conversation's local ports (loopback port grants): the person's own list, their click on
   // the loopback strip, and their remove (a POST too: the web's /plugin-ui proxy passes only GET
-  // and POST); the kernel checks owner, attendance and ceilings. A grant or remove then pushes
-  // the tree's live set to the daemon, waiting for a service the change restarted, so the panel's
-  // reload finds the port open (or closed) without waiting for the agent's next call.
-  const refreshWait = deps.loopbackRefreshWaitMs ?? LOOPBACK_REFRESH_WAIT_MS;
+  // and POST); the kernel checks owner, attendance and ceilings.
   ctx.http.registerRouter({
     "GET /ui/loopback-ports": data(async (scope) => {
       const ports = await deps.deviceAccess.loopbackPorts({ ...scope, service: SERVICE });
@@ -241,8 +230,7 @@ export function registerRoutes(
       const port = await portOf(req);
       if (port === undefined) return error(400, "invalid_body", BAD_PORT);
       const grant = await deps.deviceAccess.grantLoopbackPort({ ...scope, service: SERVICE, port });
-      const applied = await refreshLoopbackPorts(deps, scope, refreshWait);
-      return json(200, { grant, applied });
+      return json(200, { grant });
     }),
   });
 
@@ -251,8 +239,7 @@ export function registerRoutes(
       const port = await portOf(req);
       if (port === undefined) return error(400, "invalid_body", BAD_PORT);
       await deps.deviceAccess.revokeLoopbackPort({ ...scope, service: SERVICE, port });
-      const applied = await refreshLoopbackPorts(deps, scope, refreshWait);
-      return json(200, { ok: true, applied });
+      return json(200, { ok: true });
     }),
   });
   ctx.http.registerRouter({

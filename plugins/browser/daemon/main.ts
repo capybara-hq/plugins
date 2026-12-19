@@ -43,7 +43,6 @@ import {
 } from "./chromium.js";
 import { restoreCookies, saveCookies } from "./cookie-file.js";
 import { downloadedBytes, installingMessage } from "./install-progress.js";
-import { LoopbackFile } from "./loopback.js";
 import { PrivateContexts } from "./private-contexts.js";
 import {
   BROWSER_CRASHED_MESSAGE,
@@ -175,7 +174,6 @@ const REQUEST_OPS = new Set<string>([
   "wait",
   "screenshot",
   "dialog",
-  "loopback_ports",
 ]);
 
 /** The cap on downloads in progress from BROWSER_DOWNLOAD_MAX_BYTES, else the default. */
@@ -263,20 +261,13 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   let saved = sessionFile.read();
   /** The running browser session, once its launch finished (the tab counts read it). */
   let live: BrowserSession | undefined;
-  /**
-   * The local ports each conversation tree holds, by its root: replaced by every request that
-   * carries `loopbackPorts` (the kernel's live grants, resent whole each time), and kept in
-   * `<state>/loopback-ports.json` so a restart (a grant changes the service's network, which
-   * restarts it) keeps them until the next request or the panel's refresh.
-   */
-  const loopbackFile = new LoopbackFile(opts.stateDir);
-  const loopbackByRoot = loopbackFile.load(clock.now());
-  const setLoopback = (root: string, ports: number[] | undefined) => {
-    const previous = loopbackByRoot.get(root)?.ports;
+  // Only the current request can supply grants. Restored tabs start with none.
+  const loopbackByRoot = new Map<string, ReadonlySet<number>>();
+  const setLoopback = (root: string, ports: number[]) => {
+    const previous = loopbackByRoot.get(root);
     const next = new Set(ports);
-    if (ports === undefined) loopbackByRoot.delete(root);
-    else loopbackByRoot.set(root, { ports: next, at: clock.now() });
-    loopbackFile.save(loopbackByRoot);
+    if (next.size === 0) loopbackByRoot.delete(root);
+    else loopbackByRoot.set(root, next);
     if ((previous?.size ?? 0) !== next.size || [...next].some((port) => !previous?.has(port))) {
       live?.loopbackPortsChanged(root);
     }
@@ -446,7 +437,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
         // a pending long wait's watch is its conversation's park
         parks: state,
         singleProcess: plan.build === "chromium-headless-shell",
-        loopbackPorts: (root) => loopbackByRoot.get(root)?.ports,
+        loopbackPorts: (root) => loopbackByRoot.get(root),
         workspace: workspace === undefined || workspace === "" ? undefined : workspace,
         downloadsTmp: plan.downloadsTmp,
         downloadMaxBytes: downloadMaxBytes(opts.env),
@@ -872,29 +863,23 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     const target = scope ?? shared;
     const { state } = target;
     const req = scope ? { ...body, rootConversationId: body.conversationId } : body;
-    // the panel's refresh names a conversation, not its tree: the root the daemon knows for it
-    const refresh = req.op === "loopback_ports";
-    const root = refresh
-      ? (state.rootOf(req.conversationId) ?? req.conversationId)
-      : req.rootConversationId;
+    const root = req.rootConversationId;
     const conv = req.conversationId;
     const deletedIn = () =>
       deletedTree(conv) ??
-      deletedTree(req.rootConversationId) ??
-      deletedTree(scope?.deletionRoot ?? root);
-    // a deleted tree's set is never saved again (a refresh read before the deletion)
+      deletedTree(root) ??
+      (scope?.deletionRoot === undefined ? undefined : deletedTree(scope.deletionRoot));
     if (deletedIn() !== undefined) return fail(CONVERSATION_DELETED_MESSAGE);
-    if (req.loopbackPorts !== undefined || refresh) {
-      try {
-        const ports = parseLoopbackPorts(req.loopbackPorts);
-        if (scope) scope.updatePorts(ports);
-        else setLoopback(root, ports);
-      } catch (e) {
-        scope?.updatePorts([]);
-        return fail(e instanceof Error ? e.message : String(e));
-      }
+    const update = (ports: number[]) => {
+      if (scope) scope.updatePorts(ports);
+      else setLoopback(root, ports);
+    };
+    try {
+      update(parseLoopbackPorts(req.loopbackPorts));
+    } catch (e) {
+      update([]);
+      return fail(e instanceof Error ? e.message : String(e));
     }
-    if (refresh) return { ok: true, blockedHosts: [] };
     // in use from arrival to reply (queued requests and wait included): adopt is refused meanwhile
     if (scope) state.requestStarted();
     state.requestArrived(conv, req.rootConversationId);
@@ -1207,7 +1192,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       return true;
     });
     const forgotten = state.forgetTree(conversationId);
-    if (loopbackByRoot.has(conversationId)) setLoopback(conversationId, undefined);
+    if (loopbackByRoot.has(conversationId)) setLoopback(conversationId, []);
     if (saved !== undefined) saved = withoutTree(saved, conversationId);
     sessionFile.dropTree(conversationId);
     const session =

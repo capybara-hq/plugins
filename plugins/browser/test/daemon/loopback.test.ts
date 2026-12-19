@@ -1,5 +1,7 @@
+import { existsSync } from "node:fs";
 import { createServer, request as httpRequest, type Server, type ServerResponse } from "node:http";
 import { connect } from "node:net";
+import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { canonicalHost, loopbackGrantHostOf } from "../../daemon/loopback.js";
 import type { RequestConversation } from "../../daemon/protocol.js";
@@ -369,10 +371,10 @@ describe("browser daemon loopback ports", () => {
     expect(
       await request(d.socketPath, { op: "navigate", url: `${app.url}/` }, holding(A, [port])),
     ).toMatchObject({ ok: true, page: { title: "App" } });
-    // absent: the set stays as it was
+    // A missing set cannot reuse the previous grant.
     expect(
       await request(d.socketPath, { op: "navigate", url: `${app.url}/?again` }, A),
-    ).toMatchObject({ ok: true, page: { title: "App" } });
+    ).toMatchObject({ ok: false, error: "blocked" });
     // the grant ended: the next navigation is refused
     expect(
       await request(d.socketPath, { op: "navigate", url: `${app.url}/?gone` }, holding(A, [])),
@@ -453,25 +455,6 @@ describe("browser daemon loopback ports", () => {
       await page.close();
       await v.close();
     }
-  });
-
-  it("applies the panel's refresh to the root the daemon knows for the conversation", async () => {
-    const port = portOf(app.url);
-    const sub = conv("lb-r-sub", "lb-r");
-    // the daemon learns the sub-agent's root from its request
-    await request(d.socketPath, { op: "snapshot" }, holding(sub, []));
-    expect(
-      await request(
-        d.socketPath,
-        { op: "loopback_ports" },
-        holding(conv("lb-r-sub", "lb-r-sub"), [port]),
-      ),
-    ).toMatchObject({ ok: true });
-    // the sub-agent's next call (no set of its own) reaches the port through its root's set
-    expect(await request(d.socketPath, { op: "navigate", url: `${app.url}/` }, sub)).toMatchObject({
-      ok: true,
-      page: { title: "App" },
-    });
   });
 });
 
@@ -681,7 +664,7 @@ describe("loopback hosts as the device's proxy canonicalizes them", () => {
 });
 
 describe("browser daemon loopback ports across a restart", () => {
-  it("keeps the tree's ports when the service restarts", async () => {
+  it("requires fresh grants after a restart", async () => {
     const port = portOf(app.url);
     const env = { HTTPS_PROXY: proxy.url, HTTP_PROXY: proxy.url };
     const first = await startTestDaemon({ env });
@@ -689,10 +672,18 @@ describe("browser daemon loopback ports across a restart", () => {
       const A = conv("lb-restart");
       await request(first.socketPath, { op: "snapshot" }, holding(A, [port]));
       await first.stop();
+      expect(existsSync(join(first.stateDir, "loopback-ports.json"))).toBe(false);
       const second = await startTestDaemon({ env, stateDir: first.stateDir });
       try {
         expect(
           await request(second.socketPath, { op: "navigate", url: `${app.url}/` }, A),
+        ).toMatchObject({ ok: false, error: "blocked" });
+        expect(
+          await request(
+            second.socketPath,
+            { op: "navigate", url: `${app.url}/` },
+            holding(A, [port]),
+          ),
         ).toMatchObject({ ok: true, page: { title: "App" } });
       } finally {
         await second.stop();

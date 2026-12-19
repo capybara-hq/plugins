@@ -290,6 +290,6 @@ export default defineExtension({
     registerBrowserTools(ctx, deps);
     registerHandoffTool(ctx, deps);
     registerDialogTool(ctx, deps);
-    registerRoutes(ctx, { deviceAccess, log: ctx.log, panelScript: panelScriptLoader() });
+    registerRoutes(ctx, { deviceAccess, panelScript: panelScriptLoader() });
   },
 });
