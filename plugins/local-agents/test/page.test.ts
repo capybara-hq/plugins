@@ -8,7 +8,13 @@ import {
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentDetection, AgentKind, UsageReport } from "../daemon/protocol.js";
 import { CALL_BUDGET_MS, START_BUDGET_MS } from "../src/device-link.js";
-import { createPage, registerPage, START_WAIT_MS } from "../src/page.js";
+import {
+  createPage,
+  NOT_STARTED,
+  registerPage,
+  START_DIALOG_MS,
+  START_WAIT_MS,
+} from "../src/page.js";
 import type { DevicesResult, UsageResult } from "../src/page-types.js";
 import {
   BOX,
@@ -89,6 +95,13 @@ function daemon(agents: AgentDetection[], reports: Partial<Record<AgentKind, Usa
     return { ok: true };
   });
 }
+
+/** What an isolated child's call answers when its person handle ended with the action. */
+const cutByActionEnd = () =>
+  Object.assign(new Error("Device access was refused"), {
+    name: "DeviceAccessError",
+    code: "refused",
+  });
 
 const saveDetect = (agents: AgentDetection[]) => store.saveDetect(OWNER, MAC, agents, 60_000);
 
@@ -371,6 +384,8 @@ describe("add", () => {
       );
     beforeEach(() => {
       startWaitMs = 20;
+      // the service runs only once the owner allowed the start
+      c.setRunning(false);
       hold();
     });
 
@@ -428,11 +443,13 @@ describe("add", () => {
       await add("claude");
       const ensured = c.ensured.length;
       c.requests.length = 0;
+      c.requestOpts.length = 0;
       const r = await devices();
       expect(r.refreshing).toBe(true);
       expect(r.devices[0]?.starting).toBe(true);
       expect(c.ensured.length).toBe(ensured);
-      expect(c.requests).toEqual([]);
+      // only a look at whether it runs yet, which starts nothing
+      expect(c.requestOpts.map((o) => [o.op, o.ifRunning])).toEqual([["detect", true]]);
       release();
       await vi.waitFor(async () => expect((await devices()).devices[0]?.starting).toBeUndefined());
     });
@@ -450,15 +467,65 @@ describe("add", () => {
       );
     });
 
-    it("logs a late failure that is no refusal", async () => {
+    it("keeps waiting when the start is cut after the action answered", async () => {
       await add("claude");
-      c.failEnsure(new Error("socket hang up"));
+      // an isolated person handle ends with its invocation: the plugin's call fails, the
+      // kernel's start goes on
+      c.failEnsure(cutByActionEnd());
       release();
       await vi.waitFor(() =>
-        expect(
-          c.logs.some((l) => l.level === "warn" && l.msg.includes("after the action ended")),
-        ).toBe(true),
+        expect(c.logs.some((l) => l.msg.includes("outlived the action"))).toBe(true),
       );
+      expect(await store.claimedWithin(OWNER, [MAC], "starting", 120_000)).toEqual([MAC]);
+      const r = await devices();
+      expect(r.devices[0]?.starting).toBe(true);
+      expect(r.refreshing).toBe(true);
+      expect((await store.deviceStates(OWNER, [MAC]))[0]?.blocked ?? null).toBeNull();
+    });
+
+    it("shows a cut start running once the owner allows it, without a reload", async () => {
+      daemon([detection("claude")]);
+      await add("claude");
+      c.failEnsure(cutByActionEnd());
+      release();
+      await vi.waitFor(() =>
+        expect(c.logs.some((l) => l.msg.includes("outlived the action"))).toBe(true),
+      );
+      expect((await devices()).devices[0]?.starting).toBe(true);
+      // the owner allows later: the kernel's start finished, the service answers
+      c.setRunning(true);
+      const r = await devices();
+      expect(r.devices[0]?.starting).toBeUndefined();
+      expect(r.devices[0]?.agents.find((x) => x.kind === "claude")?.status).toBe("ready");
+      expect(await store.claimedWithin(OWNER, [MAC], "starting", 120_000)).toEqual([]);
+    });
+
+    it("shows a cut start not running after the dialog's limit as not started", async () => {
+      await add("claude");
+      c.failEnsure(cutByActionEnd());
+      release();
+      await vi.waitFor(() =>
+        expect(c.logs.some((l) => l.msg.includes("outlived the action"))).toBe(true),
+      );
+      now += START_DIALOG_MS + 1_000;
+      const ensured = c.ensured.length;
+      const r = await devices();
+      expect(r.devices[0]?.starting).toBeUndefined();
+      const claude = r.devices[0]?.agents.find((x) => x.kind === "claude");
+      expect(claude?.status).toBe("pending");
+      expect(claude?.step?.text.en).toBe("Not started: approve on this computer and try again.");
+      expect(claude?.step?.text.zh).toBe("未启动：请在这台电脑上批准后重试。");
+      // a later read asks nothing of the owner: only the person asks again
+      await devices();
+      expect(c.ensured.length).toBe(ensured);
+      expect((await store.deviceStates(OWNER, [MAC]))[0]?.blocked).toEqual(NOT_STARTED);
+    });
+
+    it("a new start by the person clears not started", async () => {
+      await store.saveBlocked(OWNER, MAC, NOT_STARTED);
+      await act("refreshUsage", { deviceId: MAC });
+      expect((await store.deviceStates(OWNER, [MAC]))[0]?.blocked ?? null).toBeNull();
+      release();
     });
 
     it("answers a refresh button the same way", async () => {
