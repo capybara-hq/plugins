@@ -210,7 +210,11 @@ function listPath(pageNo: number, extra: Record<string, string> = {}): string {
 async function fetchAll(t: Target, signal?: AbortSignal): Promise<RawModel[]> {
   const all: RawModel[] = [];
   for (let page = 1; page <= LIST_MAX_PAGES; page++) {
-    const res = await requestJson<ListPage>(t, listPath(page), { method: "GET", signal });
+    const res = await requestJson<ListPage>(t, listPath(page), {
+      placement: "catalog",
+      method: "GET",
+      signal,
+    });
     signal?.throwIfAborted();
     const models = res.output?.models ?? [];
     all.push(...models);
@@ -252,6 +256,10 @@ export async function findModel(
   id: string,
   signal?: AbortSignal,
 ): Promise<RawModel | null> {
-  const res = await requestJson<ListPage>(t, listPath(1, { model: id }), { method: "GET", signal });
+  const res = await requestJson<ListPage>(t, listPath(1, { model: id }), {
+    placement: "stream-model",
+    method: "GET",
+    signal,
+  });
   return res.output?.models?.find((m) => m.model === id) ?? null;
 }

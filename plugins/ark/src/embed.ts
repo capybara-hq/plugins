@@ -28,7 +28,7 @@ const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v)
  */
 export async function embedTexts(
   baseUrl: string,
-  apiKey: string,
+  apiKey: string | undefined,
   req: EmbedRequest,
   signal: AbortSignal,
   http: typeof fetch,
@@ -60,7 +60,7 @@ export async function embedTexts(
       res = await http(`${baseUrl}/embeddings/multimodal`, {
         method: "POST",
         headers: {
-          authorization: `Bearer ${apiKey}`,
+          ...(apiKey !== undefined && { authorization: `Bearer ${apiKey}` }),
           "content-type": "application/json",
           accept: "application/json",
         },

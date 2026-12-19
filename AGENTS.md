@@ -244,8 +244,8 @@ versions at the end. After resolving the failures, dispatch Release on `main` wi
   `CAPYBARA_TEST_DEVICE_LOCAL_E2E`).
 - Native model platform providers: deepseek `CAPYBARA_TEST_DEEPSEEK_API_KEY` (falls back to
   `CAPYBARA_TEST_OAICOMPAT_API_KEY`); bailian `CAPYBARA_TEST_BAILIAN_API_KEY` with optional `_REGION`
-  and `_WORKSPACE_ID`; ark `CAPYBARA_TEST_ARK_API_KEY` with optional `_REGION`, `_ACCESS_KEY_ID` and
-  `_SECRET_ACCESS_KEY` (the management keys that list `ep-` endpoints). Bailian and ark pick the chat
+  and `_WORKSPACE_ID`; ark `CAPYBARA_TEST_ARK_API_KEY` with optional `_REGION`.
+  Bailian and ark pick the chat
   and embedding models from the platform list; `_CHAT_MODEL` / `_EMBED_MODEL` pin one when set.
 - Keep keys in a local env file outside the repository (`~/.capybara-test.env`), load it only inside
   the test command, and never print it, paste it into a chat or commit it.

@@ -3,8 +3,10 @@ import {
   defineExtension,
   EFFORT_VALUES,
   type Effort,
+  type ExtensionContext,
   type ExtensionNet,
   MODEL_PROVIDER_EXTENSION_POINT_V2,
+  type ModelCallOptions,
   ModelError,
   type ModelInfo,
   type ModelParameter,
@@ -59,6 +61,7 @@ const ModelConfigSchema = z.object({
 export type ModelConfig = z.infer<typeof ModelConfigSchema>;
 
 export interface OpenAIProviderOptions {
+  configReference?: ExtensionContext["secrets"]["configReference"];
   /**
    * Defaults for a call made without a per-call config (a conformance run); an org's call carries
    * its whole effective config and never mixes these in.
@@ -153,37 +156,49 @@ interface Resolved {
  */
 export function createOpenAIProvider(opts: OpenAIProviderOptions): ModelProvider {
   /** The key, endpoint, models and client of this call: the org's whole effective config. */
-  function resolve(call: { config?: unknown; orgId?: string } | undefined): Resolved {
+  function resolve(
+    call: ModelCallOptions | undefined,
+    placement?: "responses" | "edit" | "generate",
+  ): Resolved {
+    const reference = opts.configReference;
     let cfg: CallConfigValue;
     if (call?.config === undefined) {
       // The setup defaults serve only a call without a per-call config
       cfg = {
-        apiKey: opts.apiKey,
-        baseUrl: opts.baseUrl,
+        apiKey: reference ? undefined : opts.apiKey,
+        baseUrl: opts.baseUrl ?? DEFAULT_BASE_URL,
         organization: opts.organization,
         models: opts.models,
         reasoningSummary: opts.reasoningSummary ?? "auto",
         imageModels: opts.imageModels,
       };
     } else {
-      const parsed = CallConfig.safeParse(call.config);
+      const parsed = (reference ? PublicConfig : CallConfig).safeParse(call.config);
       if (!parsed.success) {
         throw new ModelError("invalid_request", "OpenAI: the extension config is invalid");
       }
       cfg = parsed.data;
     }
-    if (cfg.apiKey === undefined || cfg.apiKey === "") {
+    const apiKey = reference ? undefined : cfg.apiKey;
+    if (reference ? placement && !call?.credentialPresent?.apiKey : !apiKey) {
       throw new ModelError("auth", "OpenAI: no API key is configured");
     }
     const baseURL = cfg.baseUrl ?? DEFAULT_BASE_URL;
     const platform = (opts.platformBaseUrl ?? (() => opts.baseUrl))();
     // No OPENAI_* env var is read (isolatedOpenAI): an organization header only when configured
     const client = isolatedOpenAI({
-      apiKey: cfg.apiKey,
+      apiKey: apiKey ?? "unused",
+      ...(reference && { defaultHeaders: { Authorization: null } }),
       baseURL,
       organization: cfg.organization ?? null,
       fetch: configUrlFetch(
-        { fetch: opts.netFetch },
+        {
+          fetch:
+            reference && placement
+              ? async (url, init, options) =>
+                  opts.netFetch(url, init, { ...options, secretRef: await reference(placement) })
+              : opts.netFetch,
+        },
         {
           url: cfg.baseUrl ?? DEFAULT_BASE_URL,
           platform: platform === undefined ? DEFAULT_BASE_URL : [platform, DEFAULT_BASE_URL],
@@ -218,14 +233,17 @@ export function createOpenAIProvider(opts: OpenAIProviderOptions): ModelProvider
       ];
     },
     async generateImage(req, call) {
-      const { client, imageModels } = resolve(call);
+      const { client, imageModels } = resolve(
+        call,
+        req.referenceImages?.length ? "edit" : "generate",
+      );
       if (!imageModels.includes(req.model)) {
         throw new ModelError("invalid_request", `Image model "${req.model}" is not configured`);
       }
       return generateOpenAIImage(client, req, call.signal);
     },
     async *stream(req, call): AsyncGenerator<ModelStreamEvent> {
-      const { client, models, reasoningSummary } = resolve(call);
+      const { client, models, reasoningSummary } = resolve(call, "responses");
       const m = models.find((x) => x.id === req.model);
       if (m === undefined) {
         throw new ModelError("invalid_request", `Model "${req.model}" is not configured`);
@@ -259,7 +277,7 @@ const DeploymentConfig = z.object({
     z
       .string()
       .url()
-      .optional()
+      .default(DEFAULT_BASE_URL)
       .meta({
         purpose: {
           zh: "指定接收对话和图像生成请求的 OpenAI 兼容接口。",
@@ -332,6 +350,8 @@ const DeploymentConfig = z.object({
 });
 
 /** A call's config: the platform may leave the key and models to the orgs. */
+// The isolated client receives only public config. Never parse a credential field there.
+const PublicConfig = DeploymentConfig.omit({ apiKey: true }).partial({ models: true });
 const CallConfig = DeploymentConfig.partial({ apiKey: true, models: true });
 type CallConfigValue = Partial<z.infer<typeof CallConfig>>;
 
@@ -340,7 +360,6 @@ export default defineExtension({
   name: "openai",
   version: "0.1.0-rc.20",
   sdk: "^0.1.0-rc.130",
-  // The model provider contract currently requires server full access.
   provides: [
     {
       value: MODEL_PROVIDER_EXTENSION_POINT_V2,
@@ -351,6 +370,41 @@ export default defineExtension({
     },
   ],
   permissions: {
+    credentialPlacements: [
+      {
+        id: "responses",
+        scheme: "bearer",
+        field: "apiKey",
+        operation: "model-provider.stream",
+        destination: { kind: "config-url", field: "baseUrl" },
+        method: "POST",
+        pathPrefix: "/responses",
+        placement: { kind: "bearer" },
+        purpose: { en: "Stream responses", zh: "流式接收回复" },
+      },
+      {
+        id: "generate",
+        scheme: "bearer",
+        field: "apiKey",
+        operation: "model-provider.generateImage",
+        destination: { kind: "config-url", field: "baseUrl" },
+        method: "POST",
+        pathPrefix: "/images/generations",
+        placement: { kind: "bearer" },
+        purpose: { en: "Generate images", zh: "生成图片" },
+      },
+      {
+        id: "edit",
+        scheme: "bearer",
+        field: "apiKey",
+        operation: "model-provider.generateImage",
+        destination: { kind: "config-url", field: "baseUrl" },
+        method: "POST",
+        pathPrefix: "/images/edits",
+        placement: { kind: "bearer" },
+        purpose: { en: "Edit images", zh: "编辑图片" },
+      },
+    ],
     net: {
       privateEndpoints: [
         {
@@ -374,16 +428,18 @@ export default defineExtension({
   },
   config: { deployment: DeploymentConfig },
   setup(ctx) {
+    const configReference = ctx.secrets?.configReference;
     // Lenient: the platform may leave the overridable key and models empty
-    const platform = () => {
-      const cfg = CallConfig.safeParse(ctx.config ?? {});
+    const platform = (): CallConfigValue | undefined => {
+      const cfg = (configReference ? PublicConfig : CallConfig).safeParse(ctx.config ?? {});
       return cfg.success ? cfg.data : undefined;
     };
     const d = platform();
     ctx.provide(
       MODEL_PROVIDER_EXTENSION_POINT_V2,
       createOpenAIProvider({
-        apiKey: d?.apiKey,
+        configReference,
+        apiKey: configReference ? undefined : d?.apiKey,
         baseUrl: d?.baseUrl,
         organization: d?.organization,
         models: d?.models,

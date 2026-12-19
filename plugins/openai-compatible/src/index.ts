@@ -1,6 +1,7 @@
 import {
   configUrlFetch,
   defineExtension,
+  type ExtensionContext,
   type ExtensionNet,
   MODEL_PROVIDER_EXTENSION_POINT_V2,
   type ModelCacheInfo,
@@ -50,7 +51,13 @@ const EndpointSchema = z.strictObject({
   name: ui(
     z
       .string()
-      .regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, "endpoint name must match [A-Za-z0-9][A-Za-z0-9._-]*"),
+      .refine(
+        (name) =>
+          /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) &&
+          name !== "constructor" &&
+          name !== "prototype",
+        "endpoint name must match [A-Za-z0-9][A-Za-z0-9._-]* and cannot be constructor or prototype",
+      ),
     { label: { zh: "端点名", en: "Name" } },
   ),
   baseUrl: ui(z.string().url(), { label: { zh: "接口地址", en: "API URL" } }),
@@ -109,7 +116,7 @@ const DeploymentShape = z.object({
 
 /** PDF input only on dialects that take it; every `apiKeys` key names a configured endpoint. */
 function checkConfig(
-  cfg: { endpoints?: EndpointConfig[] | undefined; apiKeys: Record<string, string> },
+  cfg: { endpoints?: EndpointConfig[] | undefined; apiKeys?: Record<string, string> },
   ctx: z.RefinementCtx,
 ): void {
   const endpoints = cfg.endpoints ?? [];
@@ -125,7 +132,7 @@ function checkConfig(
     });
   });
   const names = new Set(endpoints.map((e) => e.name));
-  for (const key of Object.keys(cfg.apiKeys)) {
+  for (const key of Object.keys(cfg.apiKeys ?? {})) {
     if (!names.has(key)) {
       ctx.addIssue({
         code: "custom",
@@ -147,9 +154,12 @@ const DeploymentConfig = DeploymentShape.superRefine(checkConfig);
  * A config as a call or setup reads it: the platform may leave the (required, overridable)
  * endpoints empty, leaving them to the orgs (the kernel's load gate relaxes the field).
  */
-const CallConfig = DeploymentShape.partial({ endpoints: true }).superRefine(checkConfig);
+const PartialConfig = DeploymentShape.partial({ endpoints: true });
+const CallConfig = PartialConfig.superRefine(checkConfig);
+const PublicConfig = PartialConfig.omit({ apiKeys: true }).superRefine(checkConfig);
 
 export interface OpenAICompatibleProviderOptions {
+  configReference?: ExtensionContext["secrets"]["configReference"];
   /** The platform's endpoints: used for calls without a per-call config. */
   endpoints?: EndpointConfig[] | undefined;
   /** Endpoint name -> API key, with `endpoints`. */
@@ -167,7 +177,12 @@ interface PlatformDefaults {
 
 /** The platform's endpoints and keys now: live from `platform` when given, else the fixed options. */
 function platformDefaults(opts: OpenAICompatibleProviderOptions): PlatformDefaults {
-  return opts.platform?.() ?? { endpoints: opts.endpoints, apiKeys: opts.apiKeys };
+  return (
+    opts.platform?.() ?? {
+      endpoints: opts.endpoints,
+      apiKeys: opts.configReference ? undefined : opts.apiKeys,
+    }
+  );
 }
 
 interface Endpoint {
@@ -208,15 +223,18 @@ function toEndpoint(cfg: EndpointConfig): Endpoint {
 function resolve(opts: OpenAICompatibleProviderOptions, config: unknown): Resolved {
   if (config === undefined) {
     const d = platformDefaults(opts);
-    return { endpoints: (d.endpoints ?? []).map(toEndpoint), apiKeys: d.apiKeys ?? {} };
+    return {
+      endpoints: (d.endpoints ?? []).map(toEndpoint),
+      apiKeys: opts.configReference ? {} : (d.apiKeys ?? {}),
+    };
   }
-  const parsed = CallConfig.safeParse(config);
+  const parsed = (opts.configReference ? PublicConfig : CallConfig).safeParse(config);
   if (!parsed.success) {
     throw new ModelError("invalid_request", "OpenAI-compatible: the extension config is invalid");
   }
   return {
     endpoints: (parsed.data.endpoints ?? []).map(toEndpoint),
-    apiKeys: parsed.data.apiKeys,
+    apiKeys: opts.configReference ? {} : ((parsed.data as PlatformDefaults).apiKeys ?? {}),
   };
 }
 
@@ -225,15 +243,23 @@ function makeClient(
   cfg: EndpointConfig,
   apiKey: string | undefined,
   orgId: string | undefined,
+  authenticated: boolean,
 ): OpenAI {
   const platform = (platformDefaults(opts).endpoints ?? []).map((endpoint) => endpoint.baseUrl);
+  const net = opts.net ?? NO_NET;
+  const reference = opts.configReference;
+  const fetch: ExtensionNet["fetch"] =
+    reference && authenticated
+      ? async (url, init, options) =>
+          net.fetch(url, init, { ...options, secretRef: await reference("chat") })
+      : (url, init, options) => net.fetch(url, init, options);
   // No OPENAI_* env var is read (isolatedOpenAI): never send a host value to another service
   return isolatedOpenAI({
     baseURL: cfg.baseUrl,
     // The SDK requires a credential: a keyless endpoint (an internal vLLM) gets a placeholder and
     // the Authorization header is removed below
     apiKey: apiKey ?? "unused",
-    fetch: configUrlFetch(opts.net ?? NO_NET, { url: cfg.baseUrl, platform, orgId }),
+    fetch: configUrlFetch({ fetch }, { url: cfg.baseUrl, platform, orgId }),
     ...(apiKey === undefined ? { defaultHeaders: { Authorization: null } } : {}),
     // Retries belong to the kernel's degradation ladder
     maxRetries: 0,
@@ -291,7 +317,13 @@ export function createOpenAICompatibleProvider(
       if (ep === undefined || m === undefined) {
         throw new ModelError("invalid_request", `Model "${req.model}" is not configured`);
       }
-      const client = makeClient(opts, ep.cfg, apiKeys[ep.cfg.name], call.orgId);
+      const client = makeClient(
+        opts,
+        ep.cfg,
+        Object.hasOwn(apiKeys, ep.cfg.name) ? apiKeys[ep.cfg.name] : undefined,
+        call.orgId,
+        call.credentialPresent?.apiKeys === true,
+      );
       yield* streamChat(client, req, {
         signal: call.signal,
         target: {
@@ -307,8 +339,8 @@ export function createOpenAICompatibleProvider(
 }
 
 /** A platform config read leniently; nothing when it is invalid. */
-function platformOf(config: unknown): PlatformDefaults {
-  const parsed = CallConfig.safeParse(config ?? {});
+function platformOf(config: unknown, brokered: boolean): PlatformDefaults {
+  const parsed = (brokered ? PublicConfig : CallConfig).safeParse(config ?? {});
   return parsed.success ? parsed.data : {};
 }
 
@@ -317,7 +349,6 @@ export default defineExtension({
   name: PROVIDER,
   version: "0.1.0-rc.21",
   sdk: "^0.1.0-rc.130",
-  // The model provider contract currently requires server full access.
   provides: [
     {
       value: MODEL_PROVIDER_EXTENSION_POINT_V2,
@@ -328,6 +359,22 @@ export default defineExtension({
     },
   ],
   permissions: {
+    credentialPlacements: [
+      {
+        id: "chat",
+        scheme: "bearer",
+        field: "apiKeys",
+        operation: "model-provider.stream",
+        destination: { kind: "model-endpoint", field: "endpoints" },
+        method: "POST",
+        pathPrefix: "/chat/completions",
+        placement: { kind: "bearer" },
+        purpose: {
+          en: "Authenticate chat only at the selected endpoint",
+          zh: "仅在所选端点验证对话请求",
+        },
+      },
+    ],
     net: {
       privateEndpoints: [
         {
@@ -342,12 +389,14 @@ export default defineExtension({
   },
   config: { deployment: DeploymentConfig },
   setup(ctx) {
+    const configReference = ctx.secrets?.configReference;
     ctx.provide(
       MODEL_PROVIDER_EXTENSION_POINT_V2,
       createOpenAICompatibleProvider({
+        configReference,
         net: ctx.net,
         // Read the platform defaults at call time so changes take effect without a restart.
-        platform: () => platformOf(ctx.config),
+        platform: () => platformOf(ctx.config, configReference !== undefined),
       }),
     );
   },

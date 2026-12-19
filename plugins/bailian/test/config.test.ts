@@ -1,7 +1,12 @@
-import { isModelError, type ModelRequest } from "@capybara-hq/plugin-sdk";
+import {
+  configJsonSchema,
+  isModelError,
+  type ModelProvider,
+  type ModelRequest,
+} from "@capybara-hq/plugin-sdk";
 import { startFakeModelServer } from "@capybara-hq/testing";
 import { describe, expect, it } from "vitest";
-import { resolveTarget } from "../src/config.js";
+import { DeploymentConfig, resolveTarget } from "../src/config.js";
 import { errorFromResponse } from "../src/errors.js";
 import plugin, { baseUrlFor, createBailianProvider } from "../src/index.js";
 import { bailianRoutes } from "./fixtures.js";
@@ -235,4 +240,62 @@ describe("extension", () => {
     expect(plugin.provides).toEqual(["model-provider@2"]);
     expect(plugin.permissions?.network).toContain("dashscope.aliyuncs.com");
   });
+});
+
+it("brokers the selected workspace and restricts the list and stream queries", async () => {
+  const server = await startFakeModelServer(bailianRoutes());
+  try {
+    const sent: unknown[] = [];
+    let provider!: ModelProvider;
+    const config = {
+      region: "eu-central-1",
+      workspaceId: "WS-1",
+      get apiKey(): never {
+        throw new Error("read apiKey");
+      },
+    };
+    await plugin.setup({
+      config,
+      secrets: { configReference: async (id: string) => id },
+      provide: (_: unknown, p: ModelProvider) => {
+        provider = p;
+      },
+      net: {
+        fetch(url: string, init: RequestInit, opts: { secretRef?: string }) {
+          sent.push([url, new Headers(init.headers).get("authorization"), opts.secretRef]);
+          const u = new URL(url);
+          return fetch(server.url + u.pathname + u.search, init);
+        },
+      },
+    } as never);
+    const call = {
+      config,
+      credentialPresent: { apiKey: true },
+      signal: new AbortController().signal,
+    };
+    await provider.listModels(call);
+    expect(await drain(provider.stream(req, call))).toBeUndefined();
+    await expect(
+      provider.listModels({
+        config: { region: "cn-beijing" },
+        credentialPresent: { apiKey: false },
+      }),
+    ).rejects.toMatchObject({ kind: "auth" });
+    const base = "https://ws-1.eu-central-1.maas.aliyuncs.com/api/v1";
+    const list = `${base}/models?page_no=1&page_size=200&supports=inference&language=zh-CN`;
+    expect(sent).toEqual([
+      [list, null, "catalog"],
+      [`${list}&model=qwen-flash`, null, "stream-model"],
+      [`${base}/services/aigc/text-generation/generation`, null, "text"],
+    ]);
+  } finally {
+    await server.stop();
+  }
+});
+
+it("excludes punycode workspace labels and emits no pattern", () => {
+  expect(DeploymentConfig.safeParse({ apiKey: "fixture", workspaceId: "XN--ws" }).success).toBe(
+    false,
+  );
+  expect(JSON.stringify(configJsonSchema(DeploymentConfig))).not.toContain('"pattern"');
 });

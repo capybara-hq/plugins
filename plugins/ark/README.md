@@ -2,7 +2,7 @@
 
 Model provider (`model-provider@2`) for Volcengine Ark chat, embedding and image generation models
 on the data plane (`https://ark.<region>.volces.com/api/v3`). Chat uses the official `openai` SDK (Chat Completions);
-the model list, endpoints, embeddings and images use plain `fetch`.
+model discovery, embeddings and images use `ctx.net`.
 
 ## Config
 
@@ -10,7 +10,7 @@ the model list, endpoints, embeddings and images use plain `fetch`.
 |---|---|
 | `apiKey` | secret; required; org-overridable |
 | `region` | `cn-beijing` (default) or `cn-shanghai`; org-overridable |
-| `management.accessKeyId`, `management.secretAccessKey` | optional, advanced; both secret, so an organization's copy starts without the pair; org-overridable; list custom `ep-` endpoints |
+
 
 The key is required, so a deployment without one shows the provider as needing configuration
 rather than as failing to list its models. The platform may leave it empty for the organizations
@@ -19,7 +19,7 @@ organization following the platform then needs configuration and is never called
 organization copy brings its own key.
 
 An organization that sets its own copy is resolved as a whole: only its values count, so the
-platform's key and management keys never sign an organization's call. A copy without a key fails
+platform's key never authenticates a call made with an organization's copy. A copy without a key fails
 with `auth` before any request.
 
 ## Models
@@ -27,10 +27,7 @@ with `auth` before any request.
 - Listing: `GET /api/v3/models` with the API key returns limits, effort levels, thinking support
   and modalities; models are not activation-aware, so a listed model the account has not activated
   fails with `invalid_request` when called.
-- With the optional management keys the control plane `ListEndpoints` call (signed V4 HMAC-SHA256)
-  adds each running chat inference endpoint as a model with id `ep-...`; kind, limits and
-  parameters come from its foundation model. The keys need `ArkReadOnlyAccess`. Stopped, embedding
-  and custom-model endpoints are skipped.
+- Automatic discovery of `ep-` inference endpoints has been removed. The catalog now contains only models returned by the data plane.
 - `ep-` endpoint ids skip the DeepSeek-only `reasoning_content` replay rule, since a call has no
   endpoint-to-model mapping without a signed request per stream. Ark accepted the absence live;
   multi-turn tool use through a DeepSeek endpoint may still be refused with a 400.
@@ -54,8 +51,7 @@ with `auth` before any request.
 ## Verified live (2026-11-08, cn-beijing)
 
 Conformance suite on `doubao-seed-2-1-pro-260915` with embeddings on `doubao-embedding-vision-251215`
-(`encrypted_content` replay included), and on `deepseek-v4-flash-ga-260731` (caching included). With
-the management keys, three endpoints were listed and a chat call to one answered. On 2026-11-18
+(`encrypted_content` replay included), and on `deepseek-v4-flash-ga-260731` (caching included). On 2026-11-18
 one 1024x1024 image on `doubao-seedream-5-0-flash-260915` (JPEG, base64), and the pixel range
 errors of 5.5, 5.0 pro, 5.0 flash and 4.0 (`20260415`).
 
@@ -63,7 +59,6 @@ errors of 5.5, 5.0 pro, 5.0 flash and 4.0 (`20260415`).
 
 - The 429 and 403 structured code names come from Ark's published list and were not reproduced
   live; a prompt over the context window maps to `invalid_request`.
-- An endpoint over an embedding model not in `/models` is skipped with a warning.
 - A stream that ends without a usage chunk completes with zero usage and a warning.
 
 ## Icon

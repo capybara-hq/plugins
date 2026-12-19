@@ -27,13 +27,19 @@ describe("deployment config", () => {
 });
 
 describe("private endpoint aliases", () => {
-  it("declares separate data-plane and control-plane aliases with bilingual purposes", () => {
+  it("declares only the data-plane alias with a bilingual purpose", () => {
     const endpoints = plugin.permissions?.net?.privateEndpoints ?? [];
-    expect(endpoints.map((e) => e.alias)).toEqual(["llm-gateway", "llm-gateway-control"]);
+    expect(endpoints.map((e) => e.alias)).toEqual(["llm-gateway"]);
     for (const entry of endpoints) {
       expect(entry.alias).toMatch(PRIVATE_ENDPOINT_ALIAS_RE);
       expect(entry.purpose?.zh?.trim().length).toBeGreaterThan(0);
       expect(entry.purpose?.en?.trim().length).toBeGreaterThan(0);
     }
   });
+});
+
+it("removes management credentials, checks and control-plane grants", () => {
+  expect(Object.keys(schema.shape)).toEqual(["apiKey", "region"]);
+  expect(plugin.permissions?.setupChecks).toBeUndefined();
+  expect(JSON.stringify(plugin.permissions)).not.toContain("volcengineapi.com");
 });

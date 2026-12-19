@@ -608,32 +608,3 @@ export function arkRoutes(): (req: FakeRequest) => FakeResponse {
     });
   };
 }
-
-/** One `ListEndpoints` item in the live shape (trimmed). */
-export const endpointItem = (
-  id: string,
-  name: string,
-  model: { name: string; version: string } | null,
-  status = "Running",
-) => ({
-  Id: id,
-  Name: name,
-  Description: "",
-  ProjectName: "default",
-  ModelReference: {
-    FoundationModel: model !== null ? { Name: model.name, ModelVersion: model.version } : null,
-    CustomModelId: model === null ? "cm-123" : "",
-  },
-  EndpointModelType: model !== null ? "FoundationModel" : "CustomModel",
-  Status: status,
-  InferenceDefaultParam: { ThinkingConfig: { Value: "disabled", IsSupported: true } },
-});
-
-/** A `ListEndpoints` response page. */
-export const endpointsPage = (items: unknown[], total: number, page = 1): FakeResponse => ({
-  status: 200,
-  json: {
-    ResponseMetadata: { RequestId: "fixture", Action: "ListEndpoints", Version: "2024-01-01" },
-    Result: { TotalCount: total, PageNumber: page, PageSize: 100, Items: items },
-  },
-});
