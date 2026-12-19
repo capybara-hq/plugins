@@ -9,6 +9,11 @@ import {
 
 type Db = ExtensionContext["db"];
 export class MissingBindingError extends Error {}
+/**
+ * Another call's network update (or its owed sweep) is in flight on the VM. Nothing was recorded
+ * or sent: the caller may wait for it to settle and try again with the same rules.
+ */
+export class NetworkBusyError extends DeviceRequestNotSentError {}
 // A sweep has a shorter local deadline. Allow two skew windows before
 // recovering one whose replica vanished while it still held the claim.
 export const CLEANUP_TIMEOUT_MS = 90_000;
@@ -119,7 +124,7 @@ export function commandHistory(db: () => Db, apiUrl: string) {
       b.policy_writer &&
       !(b.policy_cleanup && b.cleanup_until_ms !== null && Number(b.cleanup_until_ms) <= Date.now())
     )
-      throw new DeviceRequestNotSentError(
+      throw new NetworkBusyError(
         "E2B network update is unconfirmed. Retry once the writer has settled.",
       );
     const ticket = randomUUID();
@@ -178,14 +183,10 @@ export function commandHistory(db: () => Db, apiUrl: string) {
     order: (id: string, value: string) => locked(id, (tx, b) => reservePolicy(tx, b, id, value)),
     checkOrder: (id: string, order: { ticket: string; value: string }, write: boolean) =>
       locked(id, async (tx, b) => {
-        if (
-          b.policy_writer ||
-          b.policy_cleanup ||
-          (b.policy_ticket !== order.ticket && b.policy_value !== order.value)
-        )
-          throw new DeviceRequestNotSentError(
-            "E2B network rules were superseded or are still changing.",
-          );
+        if (b.policy_writer || b.policy_cleanup)
+          throw new NetworkBusyError("E2B network rules are still changing.");
+        if (b.policy_ticket !== order.ticket && b.policy_value !== order.value)
+          throw new DeviceRequestNotSentError("E2B network rules were superseded.");
         if (write) await change(tx, id).set({ policy_writer: order.ticket }).execute();
       }),
     // Either transition this writer from a successful PUT, or claim an owed
