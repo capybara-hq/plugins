@@ -167,7 +167,11 @@ describe("browser daemon blocked hosts", () => {
           { op: "navigate", url: `${fx.url}/refusing` },
           holdingPorts(A, fx.url),
         ),
-        request(d.socketPath, { op: "navigate", url: `${fx.url}/plain?again` }, B),
+        request(
+          d.socketPath,
+          { op: "navigate", url: `${fx.url}/plain?again` },
+          holdingPorts(B, fx.url),
+        ),
       ]);
       expect(a).toMatchObject({
         ok: true,
