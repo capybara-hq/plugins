@@ -1202,6 +1202,98 @@ print(json.dumps([
       expect(JSON.parse(out)).toEqual(["0", "0"]);
     });
 
+    /** `withModule` bounded: a hang shows as exit 124 instead of blocking the suite. */
+    const boundedModule = (c: string, body: string) =>
+      shStatus(
+        c,
+        "root",
+        `timeout 30 python3 -I -c '
+import importlib.machinery as m, importlib.util as u, json, os, signal, sys, time
+loader = m.SourceFileLoader("cap", "/opt/cap/supervisor")
+mod = u.module_from_spec(u.spec_from_loader("cap", loader))
+loader.exec_module(mod)
+${body}
+'`,
+      );
+
+    it("the relay returns the reply of a child stopped after writing it", async () => {
+      const c = await ready();
+      // the dropped child writes its frame, then a sandbox SIGSTOP lands before it exits: with
+      // its end of the pipe still open, and after closing it
+      for (const close of ["False", "True"]) {
+        const r = await boundedModule(
+          c,
+          `
+real = mod.send_result
+def stopped_after(ok, payload):
+    real(ok, payload)
+    if ${close}:
+        os.close(1)
+    os.kill(os.getpid(), signal.SIGSTOP)
+mod.send_result = stopped_after
+mod.prctl(4, 0)
+t = time.monotonic()
+try:
+    mod.run_dropped(None, "status", lambda ctx: {"state": "unknown"}, "sandbox")
+except SystemExit as e:
+    sys.stderr.write("exit=%s seconds=%.1f\\n" % (e.code, time.monotonic() - t))
+    assert time.monotonic() - t < 5, "the relay waited for the stopped child"
+`,
+        );
+        expect([close, r.code]).toEqual([close, 0]);
+        expect(r.stdout).toContain('{"ok":true,"t":"result","value":{"state":"unknown"}}');
+      }
+    });
+
+    it("the output opener returns its descriptor when stopped after handing it over", async () => {
+      const c = await ready();
+      const r = await boundedModule(
+        c,
+        `
+real = mod.socket.send_fds
+def stopped_after(*a):
+    real(*a)
+    os.kill(os.getpid(), signal.SIGSTOP)
+mod.socket.send_fds = stopped_after
+fd = mod.open_as("sandbox", "/workspace/opened/out.log")
+print("fd", fd >= 0)
+`,
+      );
+      expect(r.code).toBe(0);
+      expect(r.stdout.trim()).toBe("fd True");
+    });
+
+    it("the ptrace probe ends when a sandbox process stops its target or its prober", async () => {
+      const c = await ready();
+      const r = await boundedModule(
+        c,
+        `
+real = mod.ptrace_attempts
+out = []
+# the prober stops the target (a sandbox process may), then answers
+def stop_target(pid, addr, size):
+    os.kill(pid, signal.SIGSTOP)
+    return []
+mod.ptrace_attempts = stop_target
+mod.ptrace_probe()
+out.append("target-stopped:ok")
+# the prober is stopped before it answers
+def stop_self(pid, addr, size):
+    os.kill(os.getpid(), signal.SIGSTOP)
+    return []
+mod.ptrace_attempts = stop_self
+try:
+    mod.ptrace_probe()
+    out.append("prober-stopped:ok")
+except mod.Refusal as e:
+    out.append("prober-stopped:" + e.code)
+print(json.dumps(out))
+`,
+      );
+      expect(r.code).toBe(0);
+      expect(JSON.parse(r.stdout)).toEqual(["target-stopped:ok", "prober-stopped:ptrace_possible"]);
+    });
+
     it("an exec refuses too_old when a settle raised the watermark after its first check", async () => {
       const c = await ready();
       const tag = newTag();
