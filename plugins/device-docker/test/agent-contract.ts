@@ -119,7 +119,8 @@ export function okValue<T = Record<string, unknown>>(r: AgentReply): T {
 
 /**
  * Runs `/opt/cap/supervisor <sub> <ids…>` in `container` as `user` (by name), writing `stdin`
- * (a raw buffer, or an object sent as one canonical request frame with `v` added).
+ * (a raw buffer, or an object sent as one canonical request frame with `v` added), with `env`
+ * set in the `docker exec` environment.
  */
 export function agent(
   container: string,
@@ -127,12 +128,14 @@ export function agent(
   sub: string,
   ids: string[],
   stdin: Record<string, unknown> | Buffer,
+  env: Record<string, string> = {},
 ): Promise<AgentReply> {
   const input = Buffer.isBuffer(stdin) ? stdin : frameOf(canonical({ v: FRAME_V, ...stdin }));
   return new Promise((resolve, reject) => {
     const p = spawn("docker", [
       "exec",
       "-i",
+      ...Object.entries(env).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
       "--user",
       user,
       container,
