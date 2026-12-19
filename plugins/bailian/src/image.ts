@@ -113,6 +113,7 @@ async function generateSync(
     { text: req.prompt },
   ];
   const res = await requestJson<MultimodalResponse>(t, MULTIMODAL_PATH, {
+    placement: "image",
     method: "POST",
     body: {
       model: req.model,
@@ -150,6 +151,7 @@ async function generateTask(
   opts: ImageCallOptions,
 ): Promise<{ urls: unknown[]; revisedPrompt?: string }> {
   const submitted = await requestJson<TaskResponse>(t, TEXT2IMAGE_PATH, {
+    placement: "submit",
     method: "POST",
     body: { model: req.model, input: { prompt: req.prompt }, parameters: parametersOf(req) },
     headers: { "X-DashScope-Async": "enable" },
@@ -164,6 +166,7 @@ async function generateTask(
     await sleep(wait, opts.signal);
     wait = Math.min(wait * 2, opts.poll.maxMs);
     const res = await requestJson<TaskResponse>(t, `/api/v1/tasks/${encodeURIComponent(id)}`, {
+      placement: "poll",
       method: "GET",
       signal: opts.signal,
       errors: ERRORS,

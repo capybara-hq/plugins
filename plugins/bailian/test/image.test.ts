@@ -3,6 +3,7 @@ import {
   type ImageGenerateResult,
   isModelError,
   isValidImageGenerationInfo,
+  type ModelProvider,
   validateImageGenerateResult,
 } from "@capybara-hq/plugin-sdk";
 import {
@@ -13,7 +14,7 @@ import {
   startFakeModelServer,
 } from "@capybara-hq/testing";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { type BailianDeps, createBailianProvider } from "../src/index.js";
+import plugin, { type BailianDeps, createBailianProvider } from "../src/index.js";
 import { IMAGE_MODELS } from "../src/tables.js";
 import {
   errorJson,
@@ -515,4 +516,44 @@ describe("generateImage: abort", () => {
     const { error } = await generate(provider, qwenReq(), ac.signal);
     expect(kindOf(error)).toBe("aborted");
   });
+});
+
+it("brokers submission and each poll but never a signed image download", async () => {
+  const result = "https://bucket.oss-cn-beijing.aliyuncs.com/img/t.png";
+  let polls = 0;
+  server = await startFakeModelServer((r) =>
+    r.path === TEXT2IMAGE_PATH
+      ? taskSubmitted("t-1")
+      : ++polls === 1
+        ? taskStatus("t-1", "PENDING")
+        : taskStatus("t-1", "SUCCEEDED", { results: [{ url: result }] }),
+  );
+  const api = server.url;
+  const sent: unknown[] = [];
+  let p!: ModelProvider;
+  await plugin.setup({
+    config: {},
+    provide: (_: unknown, provider: ModelProvider) => {
+      p = provider;
+    },
+    secrets: { configReference: async (id: string) => id + sent.length },
+    net: {
+      fetch(url: string, init: RequestInit, opts: { secretRef?: string }) {
+        const path = new URL(url).pathname;
+        sent.push([path, new Headers(init.headers).get("authorization"), opts.secretRef]);
+        return fetch((url === result ? images.url : api) + path, init);
+      },
+    },
+  } as never);
+  await p.generateImage?.(wanxReq(), {
+    config: {},
+    credentialPresent: { apiKey: true },
+    signal: new AbortController().signal,
+  });
+  expect(sent).toEqual([
+    [TEXT2IMAGE_PATH, null, "submit0"],
+    ["/api/v1/tasks/t-1", null, "poll1"],
+    ["/api/v1/tasks/t-1", null, "poll2"],
+    ["/img/t.png", null, undefined],
+  ]);
 });

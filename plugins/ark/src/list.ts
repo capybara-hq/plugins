@@ -215,7 +215,7 @@ function mapModel(raw: RawModel, id: string, kind: ModelKind): ModelInfo {
  */
 export async function listArkModels(
   baseUrl: string,
-  apiKey: string,
+  apiKey: string | undefined,
   http: typeof fetch,
   signal?: AbortSignal,
 ): Promise<ModelInfo[]> {
@@ -223,7 +223,10 @@ export async function listArkModels(
   let res: Response;
   try {
     res = await http(`${baseUrl}/models`, {
-      headers: { authorization: `Bearer ${apiKey}`, accept: "application/json" },
+      headers: {
+        ...(apiKey !== undefined && { authorization: `Bearer ${apiKey}` }),
+        accept: "application/json",
+      },
       signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
     });
   } catch (cause) {
