@@ -70,8 +70,8 @@
 #   relies on no ENTRYPOINT / CMD, PID 1, label or /.dockerenv, so capybara-device's docker mode
 #   (`Entrypoint: null`) and E2B (envd as root) run it unchanged. Commands run under a root
 #   per-tag supervisor (a child subreaper) that drops only the command to `sandbox`. Its state:
-#   /var/lib/capybara/cmd (root, 0755, files 0644: command identities, exit records and, under
-#   cmd/spool, the output spools; written only by root), /var/lib/capybara/stops (root,
+#   /var/lib/capybara/cmd (root, 0755, files 0644: command identities and exit records, written
+#   only by root; the output spools under cmd/spool, root:sandbox 0750, files 0640), /var/lib/capybara/stops (root,
 #   0755: stop barriers and the history watermark, readable by the sandbox user),
 #   /var/lib/capybara/root (root, 0700: staging for file.commit and the hardened-state record) and
 #   /run/cap (root, 0755: the incarnation; the kernel profile mounts a root tmpfs there). PAM
@@ -170,8 +170,8 @@ RUN chown -R 0:0 /opt/cap \
   && mkdir -p /var/lib/capybara/root/staging /var/lib/capybara/stops /var/lib/capybara/cmd/spool \
     /run/cap \
   && chmod 0700 /var/lib/capybara/root /var/lib/capybara/root/staging \
-  && chmod 0755 /var/lib/capybara /var/lib/capybara/stops /var/lib/capybara/cmd \
-    /var/lib/capybara/cmd/spool /run/cap \
+  && chmod 0755 /var/lib/capybara /var/lib/capybara/stops /var/lib/capybara/cmd /run/cap \
+  && chown 0:1000 /var/lib/capybara/cmd/spool && chmod 0750 /var/lib/capybara/cmd/spool \
   && sed -i -E 's/[[:space:]]+nullok(_secure)?([[:space:]]|$)/\2/g' /etc/pam.d/* \
   && ! grep -rqE '^[^#]*[[:space:]]nullok' /etc/pam.d \
   && sed -i -E 's/^([^#]*pam_rootok\.so.*)$/# \1/' /etc/pam.d/su* \

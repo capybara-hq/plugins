@@ -901,7 +901,11 @@ print(json.dumps(mod.ptrace_attempts(t["pid"], t["addr"], t["size"])))
       const tag = newTag();
       const find = async () =>
         (
-          await shStatus(c, "root", `pgrep -u root -f 'supervisor background.start ${tag}'`)
+          await shStatus(
+            c,
+            "root",
+            `pgrep -u root -f '^/usr/bin/python3 -I /opt/cap/supervisor background.start ${tag}'`,
+          )
         ).stdout.trim();
       await docker(
         "exec",
@@ -993,22 +997,30 @@ print(json.dumps(mod.ptrace_attempts(t["pid"], t["addr"], t["size"])))
         "-c",
         `
 import os, signal, time
+# candidates: new processes running the supervisor for this tag; SIGSTOP fails (EPERM) while
+# they are root and succeeds the moment one drops to the sandbox user: the output opener
 end = time.time() + 120
+known, cand = set(os.listdir("/proc")), set()
 while time.time() < end:
-    for name in os.listdir("/proc"):
-        if not name.isdigit():
-            continue
-        try:
-            argv = open("/proc/%s/cmdline" % name, "rb").read()
-        except OSError:
-            continue
-        if b"background.start\\0${tag}" in argv:
+    now = set(os.listdir("/proc"))
+    for name in now - known:
+        if name.isdigit():
             try:
-                os.kill(int(name), signal.SIGSTOP)
-                open("/tmp/stopped-opener", "w").write(name)
-                raise SystemExit
-            except PermissionError:
+                if b"background.start\\x00${tag}" in open("/proc/%s/cmdline" % name, "rb").read():
+                    cand.add(int(name))
+            except OSError:
                 pass
+    known = now
+    for pid in list(cand):
+        try:
+            os.kill(pid, signal.SIGSTOP)
+        except PermissionError:
+            continue
+        except ProcessLookupError:
+            cand.discard(pid)
+            continue
+        open("/tmp/stopped-opener", "w").write(str(pid))
+        raise SystemExit
 `,
       );
       const deep = `/workspace/${"a/".repeat(1000)}out.log`;
