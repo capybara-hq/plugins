@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -45,7 +46,7 @@ import {
 } from "./call-shapes.js";
 import { historyDatabase } from "./database.js";
 import { networkUpdateAt, networkUpdates, proxyOf } from "./fake-e2b-proxy.js";
-import { fakeHardening, fakeSystemPath, STOCK_PASSWD } from "./system-path.js";
+import { fakeHardening, fakeSystemPath, STOCK_PAM_SU, STOCK_PASSWD } from "./system-path.js";
 
 /** The fence token every lifecycle call carries here (device update fencing). */
 const FENCE = { token: 1 };
@@ -257,6 +258,29 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       expect(read(hard.root, "etc/shadow")).toMatch(/^root:!:/m);
     });
 
+    it("a login account's process after this boot's hardening is the sandbox's own work", async () => {
+      const hard = fakeHardening();
+      const s = make({}, fake, db, systemPath, hard);
+      const h = await provision(s);
+      mkdirSync(join(hard.root, "proc/4242"), { recursive: true });
+      writeFileSync(
+        join(hard.root, "proc/4242/status"),
+        "Name:\tsh\nUid:\t1000\t1000\t1000\t1000\n",
+      );
+      const exec = (command: string) =>
+        s.exec(h, { ...who(), command, timeoutMs: 5000, maxOutputBytes: 100, signal: sig() });
+      expect((await exec("echo ok")).stdout).toBe("ok\n");
+      // a new boot (another id) checks again
+      writeFileSync(
+        join(hard.root, "proc/sys/kernel/random/boot_id"),
+        "00000000-0000-4000-8000-000000000000\n",
+      );
+      const e = await exec("true").catch((x: unknown) => x);
+      expect(String((e as Error).message)).toMatch(
+        /a process of uid 1000 ran before the hardening/,
+      );
+    });
+
     it.each([
       [
         "an unexpected setuid file",
@@ -279,6 +303,93 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
           writeFileSync(join(root, "etc/sudoers"), "@include /tmp/rules\n");
         },
         /includes another file/,
+      ],
+      [
+        "a file with a capability",
+        (root: string) => {
+          writeFileSync(join(root, "usr/bin/capped"), "");
+          writeFileSync(join(root, "usr/bin/capped.cap"), "");
+        },
+        /a file has capabilities: .*\/usr\/bin\/capped cap_setuid=ep/,
+      ],
+      [
+        "no mountinfo",
+        (root: string) => {
+          rmSync(join(root, "proc/self/mountinfo"));
+        },
+        /no mountinfo/,
+      ],
+      [
+        "the sandbox user in group disk",
+        (root: string) => {
+          writeFileSync(join(root, "etc/group"), `${read(root, "etc/group")}disk:x:6:sandbox\n`);
+        },
+        /sandbox or service user is in a supplementary group/,
+      ],
+      [
+        "the service user in a group through gshadow",
+        (root: string) => {
+          writeFileSync(
+            join(root, "etc/gshadow"),
+            `${read(root, "etc/gshadow")}root2:*::capybara-svc\n`,
+          );
+        },
+        /sandbox or service user is in a supplementary group/,
+      ],
+      [
+        "a NOPASSWD rule continued over lines",
+        (root: string) => {
+          writeFileSync(join(root, "etc/sudoers.d/cont"), "user ALL=(ALL) \\\n  NOPASSWD: ALL\n");
+        },
+        /passwordless rule continued over lines/,
+      ],
+      [
+        "sudoers that visudo rejects",
+        (root: string) => {
+          writeFileSync(join(root, "etc/.visudo-fail"), "");
+        },
+        /visudo rejects/,
+      ],
+      [
+        "pam_permit sufficient for su",
+        (root: string) => {
+          writeFileSync(
+            join(root, "etc/pam.d/su"),
+            `auth sufficient pam_permit.so\n${STOCK_PAM_SU}`,
+          );
+        },
+        /pam.d\/su lets an account in without its password/,
+      ],
+      [
+        "pam_wheel trust for sudo",
+        (root: string) => {
+          writeFileSync(
+            join(root, "etc/pam.d/sudo"),
+            "auth\tsufficient\tpam_wheel.so trust\n@include common-auth\n",
+          );
+        },
+        /pam.d\/sudo lets an account in without its password/,
+      ],
+      [
+        "pam_rootok without the normal stack",
+        (root: string) => {
+          writeFileSync(
+            join(root, "etc/pam.d/su"),
+            "auth sufficient pam_rootok.so\nauth required pam_permit.so\n",
+          );
+        },
+        /pam.d\/su lets an account in without its password/,
+      ],
+      [
+        "a login account's process before the boot's first hardening",
+        (root: string) => {
+          mkdirSync(join(root, "proc/4242"), { recursive: true });
+          writeFileSync(
+            join(root, "proc/4242/status"),
+            "Name:\tsh\nUid:\t1000\t1000\t1000\t1000\n",
+          );
+        },
+        /a process of uid 1000 ran before the hardening/,
       ],
       [
         "no account files",

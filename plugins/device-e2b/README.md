@@ -131,11 +131,24 @@ provider first runs a script as root that:
 - deletes every `NOPASSWD` and `!authenticate` line in `/etc/sudoers` and `/etc/sudoers.d`;
 - removes `nullok` from every PAM file.
 
-It then verifies all of that. It also checks that no account other than root has uid 0, that
-sudoers includes only `/etc/sudoers.d`, and that no setuid or setgid file exists outside a fixed
-allowlist (the image's plus E2B's `sudo`, `fusermount3` and `mount.nfs`). A VM that fails the
-check is refused: nothing runs on it as the sandbox user. The template itself is never changed,
-only the VM's disk. The live suite keeps the `su` → `sudo` chain as a regression check.
+It then verifies all of that, and also checks:
+
+- no account other than root has uid 0;
+- the sandbox and service users are in no supplementary group and have their own primary groups;
+- sudoers includes only `/etc/sudoers.d`, has no passwordless rule continued over lines with a
+  backslash, and passes `visudo -c` when visudo exists;
+- the auth stacks of `su`, `su-l`, `sudo`, `sudo-i` and `common-auth` have no `pam_permit` as
+  sufficient, no `pam_wheel trust`, and no `pam_rootok` without the normal stack after it;
+- no setuid or setgid file exists outside a fixed allowlist (the image's plus E2B's `sudo`,
+  `fusermount3` and `mount.nfs`), and no file has a capability. Both checks cover every mount in
+  `/proc/self/mountinfo` that is neither `nosuid` nor a kernel pseudo file system;
+- on the first run of a boot, no process of a login account (uid 1000 or more) exists yet.
+
+A VM that fails the check is refused: nothing runs on it as the sandbox user. The template itself
+is never changed, only the VM's disk. The template must have no start command. The plugin builds
+its template from the image with no steps and no start command, and at boot only root and system
+accounts run. The live suite keeps the `su` → `sudo` chain and an envd-without-token probe as
+regression checks.
 
 ## exec and files
 

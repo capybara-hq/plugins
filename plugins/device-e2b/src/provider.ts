@@ -257,14 +257,25 @@ const SETID_ALLOWLIST = [
  * `user ALL=(ALL:ALL) NOPASSWD: ALL`, and the image's root and PAM's `nullok` leave empty
  * passwords usable. The sandbox user could otherwise run `su user`, then `sudo`, and become root.
  *
+ * On the first run of a boot (no marker with this boot's id in `/run`), any process of a login
+ * account (uid 1000 or more) refuses the VM: something ran as a user before the hardening.
+ *
  * The script locks every account with an empty password, root included. It locks `user` and
  * gives it no shell, and empties the groups `sudo`, `admin` and `wheel`. It deletes every
- * `NOPASSWD` and `!authenticate` line in sudoers, and every `nullok` in PAM. Then it checks all
- * of that, plus no second uid 0, sudoers including only `/etc/sudoers.d`, and no setuid or setgid
- * file outside {@link SETID_ALLOWLIST}. Directories that are not root's, or that anyone may write,
- * are skipped: only root makes a root-owned setuid file there. Files are rewritten in place, so
- * they keep their owner and mode, and only when they change. A lock serialises concurrent
- * connects. Any failure exits 3; the caller then refuses the VM.
+ * `NOPASSWD` and `!authenticate` line in sudoers (refusing such a line inside a rule continued
+ * with a backslash), and every `nullok` in PAM. Then it checks all of that, plus:
+ * - no second uid 0;
+ * - the sandbox and service users in no supplementary group, each with its own primary group;
+ * - sudoers including only `/etc/sudoers.d`, and `visudo -c` passing when visudo exists;
+ * - no `pam_permit` as sufficient, no `pam_wheel trust` and no `pam_rootok` without the normal
+ *   stack after it, in the auth stacks of su and sudo;
+ * - no setuid or setgid file outside {@link SETID_ALLOWLIST}, and no file with a capability, on
+ *   every mount that is neither `nosuid` nor a kernel pseudo file system (`/proc/self/mountinfo`).
+ *
+ * The scans skip directories that are not root's, or that anyone may write: only root can make a
+ * root-owned setuid or capability file there. Files are rewritten in place, so they keep their
+ * owner and mode, and only when they change. A lock serialises concurrent connects. Any failure
+ * exits 3; the caller then refuses the VM.
  */
 export const HARDEN_SCRIPT = `set -eu
 R=$1 TRUST=$2
@@ -273,7 +284,16 @@ fail() { echo "device-e2b: VM hardening failed: $*" >&2; exit 3; }
 exec 9>"$R/run/capybara-harden.lock"
 flock 9 || fail "cannot lock"
 tmp=$(mktemp "$R/run/.capybara-harden.XXXXXX") || fail "cannot make a temporary file"
-trap 'rm -f "$tmp"' EXIT
+mounts=$tmp.m setid=$tmp.s files=$tmp.f caps=$tmp.c
+trap 'rm -f "$tmp" "$mounts" "$setid" "$files" "$caps"' EXIT
+boot=$(cat "$R/proc/sys/kernel/random/boot_id") || fail "no boot id"
+if [ "$(cat "$R/run/capybara-hardened" 2>/dev/null || true)" != "$boot" ]; then
+  for s in "$R"/proc/[0-9]*/status; do
+    [ -f "$s" ] || continue
+    u=$(awk '$1 == "Uid:" { print $2 }' "$s" 2>/dev/null) || continue
+    if [ -n "$u" ] && [ "$u" -ge 1000 ]; then fail "a process of uid $u ran before the hardening"; fi
+  done
+fi
 edit() {
   f=$1; shift
   awk "$@" "$f" > "$tmp" || fail "cannot read $f"
@@ -282,12 +302,18 @@ edit() {
 P=$R/etc/passwd S=$R/etc/shadow G=$R/etc/group GS=$R/etc/gshadow
 for f in "$P" "$S" "$G"; do [ -f "$f" ] || fail "missing $f"; done
 ADM='$1 == "sudo" || $1 == "admin" || $1 == "wheel"'
+OWN='$1 == "${SANDBOX_USER}" || $1 == "${SERVICE_USER}"'
+MEMBER='m[i] == "${SANDBOX_USER}" || m[i] == "${SERVICE_USER}"'
+NOPW='/NOPASSWD|!authenticate/'
 edit "$P" -F: -v OFS=: '$2 == "" { $2 = "x" } $1 == "user" { $7 = "/usr/sbin/nologin" } { print }'
 edit "$S" -F: -v OFS=: '$2 == "" || ($1 == "user" && $2 !~ /^[!*]/) { $2 = "!" $2 } { print }'
 edit "$G" -F: -v OFS=: "($ADM) && \\$4 != \\"\\" { \\$4 = \\"\\" } { print }"
 [ ! -f "$GS" ] || edit "$GS" -F: -v OFS=: "($ADM) && (\\$3 != \\"\\" || \\$4 != \\"\\") { \\$3 = \\"\\"; \\$4 = \\"\\" } { print }"
 for f in "$R/etc/sudoers" "$R"/etc/sudoers.d/*; do
-  [ ! -f "$f" ] || edit "$f" '!/NOPASSWD|!authenticate/'
+  [ -f "$f" ] || continue
+  awk "$NOPW && (c || /\\\\\\\\$/) { bad = 1 } { c = (\\$0 ~ /\\\\\\\\$/) } END { exit bad }" "$f" ||
+    fail "$f has a passwordless rule continued over lines"
+  edit "$f" "!$NOPW"
 done
 for f in "$R"/etc/pam.d/* "$R/etc/pam.conf"; do
   [ ! -f "$f" ] || edit "$f" '/nullok/ { for (i = 1; i <= NF; i++) if ($i == "nullok" || $i == "nullok_secure") $i = "" } { print }'
@@ -300,23 +326,72 @@ awk -F: "NR == FNR { if ($ADM) { if (\\$4 != \\"\\") bad = 1; g[\\$3] = 1 }; nex
   fail "an account is in an admin group"
 [ ! -f "$GS" ] || awk -F: "($ADM) && (\\$3 != \\"\\" || \\$4 != \\"\\") { bad = 1 } END { exit bad }" "$GS" ||
   fail "an account is in an admin group"
+awk -F: "{ n = split(\\$4, m, \\",\\"); for (i = 1; i <= n; i++) if ($MEMBER) bad = 1 } END { exit bad }" "$G" ||
+  fail "the sandbox or service user is in a supplementary group"
+[ ! -f "$GS" ] || awk -F: "{ n = split(\\$3 \\",\\" \\$4, m, \\",\\"); for (i = 1; i <= n; i++) if ($MEMBER) bad = 1 } END { exit bad }" "$GS" ||
+  fail "the sandbox or service user is in a supplementary group"
+awk -F: "NR == FNR { name[\\$3] = \\$1; next } ($OWN) && name[\\$4] != \\$1 { bad = 1 } END { exit bad }" "$G" "$P" ||
+  fail "the sandbox or service user has another account's primary group"
 for f in "$R/etc/sudoers" "$R"/etc/sudoers.d/*; do
-  [ ! -f "$f" ] || awk '/NOPASSWD|!authenticate/ { bad = 1 }
-    /^[[:space:]]*[@#]include/ { if (!($1 ~ /^[@#]includedir$/ && $2 == "/etc/sudoers.d" && NF == 2)) bad = 1 }
-    END { exit bad }' "$f" || fail "$f grants root without a password, or includes another file"
+  [ ! -f "$f" ] || awk "$NOPW { bad = 1 }
+    /^[[:space:]]*[@#]include/ { if (!(\\$1 ~ /^[@#]includedir\\$/ && \\$2 == \\"/etc/sudoers.d\\" && NF == 2)) bad = 1 }
+    END { exit bad }" "$f" || fail "$f grants root without a password, or includes another file"
 done
+if [ -f "$R/etc/sudoers" ] && command -v visudo >/dev/null 2>&1; then
+  visudo -cq -f "$R/etc/sudoers" >/dev/null 2>&1 || fail "visudo rejects $R/etc/sudoers"
+fi
 for f in "$R"/etc/pam.d/* "$R/etc/pam.conf"; do
   [ ! -f "$f" ] || awk '{ for (i = 1; i <= NF; i++) if ($i == "nullok" || $i == "nullok_secure") bad = 1 } END { exit bad }' "$f" ||
     fail "$f accepts empty passwords"
 done
-find "\${R:-/}" -xdev \\( -type d \\( ! -uid "$TRUST" -o -perm -0002 \\) -prune \\) -o -type f \\( -perm -4000 -o -perm -2000 \\) -print > "$tmp" ||
-  fail "cannot scan for setuid files"
+for f in su su-l sudo sudo-i common-auth; do
+  [ ! -f "$R/etc/pam.d/$f" ] || awk '
+    $1 == "auth" && /pam_permit[.]so/ && ($2 == "sufficient" || $2 ~ /success=done/) { bad = 1 }
+    $1 == "auth" && /pam_wheel[.]so/ && /[[:space:]]trust([[:space:]]|$)/ { bad = 1 }
+    $1 == "auth" && /pam_rootok[.]so/ { rootok = 1; next }
+    rootok && (($1 == "@include" && $2 == "common-auth") || ($1 == "auth" && /pam_unix[.]so/)) { stack = 1 }
+    END { if (rootok && !stack) bad = 1; exit bad }' "$R/etc/pam.d/$f" ||
+    fail "/etc/pam.d/$f lets an account in without its password"
+done
+[ -f "$R/proc/self/mountinfo" ] || fail "no mountinfo"
+awk '{ for (i = 7; i < NF; i++) if ($i == "-") { print $5, $6, $(i + 1); break } }' "$R/proc/self/mountinfo" > "$mounts" ||
+  fail "cannot read mountinfo"
+: > "$setid"; : > "$files"
+while read -r mp opts fstype; do
+  case "$fstype" in
+    proc|sysfs|devtmpfs|cgroup|cgroup2|mqueue|autofs|binfmt_misc|rpc_pipefs|securityfs|debugfs|tracefs|bpf|pstore|fusectl|devpts|configfs|efivarfs) continue ;;
+  esac
+  case ",$opts," in *,nosuid,*) continue ;; esac
+  case "$mp" in *\\\\*) fail "a mount point with an escaped name: $mp" ;; esac
+  if [ "$mp" = / ]; then d=\${R:-/}; else d=$R$mp; fi
+  find "$d" -xdev \\( -type d \\( ! -uid "$TRUST" -o -perm -0002 \\) -prune \\) -o -type f \\( -perm -4000 -o -perm -2000 \\) -print >> "$setid" ||
+    fail "cannot scan $mp for setuid files"
+  find "$d" -xdev \\( -type d \\( ! -uid "$TRUST" -o -perm -0002 \\) -prune \\) -o -type f -print0 >> "$files" ||
+    fail "cannot scan $mp for file capabilities"
+done < "$mounts"
 while IFS= read -r f; do
   case " ${SETID_ALLOWLIST.join(" ")} " in
     *" \${f#"$R"} "*) ;;
     *) fail "unexpected setuid or setgid file \${f#"$R"}" ;;
   esac
-done < "$tmp"
+done < "$setid"
+if command -v getcap >/dev/null 2>&1; then
+  xargs -0 getcap < "$files" > "$caps" 2>/dev/null || fail "cannot read file capabilities"
+else
+  python3 -c '
+import errno, os, sys
+for p in sys.stdin.buffer.read().split(bytes(1)):
+    if p:
+        try:
+            os.getxattr(p, "security.capability", follow_symlinks=False)
+            print(p.decode(errors="replace"))
+        except OSError as e:
+            if e.errno not in (errno.ENODATA, errno.ENOENT):
+                raise
+' < "$files" > "$caps" || fail "cannot read file capabilities"
+fi
+if [ -s "$caps" ]; then fail "a file has capabilities: $(head -n 1 "$caps")"; fi
+echo "$boot" > "$R/run/capybara-hardened"
 echo hardened`;
 
 /** The manager answered a digest-only start with "send the files" (R27). */
