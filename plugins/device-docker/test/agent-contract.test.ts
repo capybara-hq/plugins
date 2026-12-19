@@ -834,13 +834,15 @@ os.rename("/tmp/attack.tmp", "/tmp/attack.json")
     });
 
     it("ptrace: the probe's attacks reach a dumpable sandbox target, and version passes", async () => {
-      // test-only layer: a deliberately dumpable sandbox-uid target outside /opt/cap
+      // test-only layer: a deliberately dumpable sandbox-uid target outside /opt/cap; it allows
+      // any tracer (PR_SET_PTRACER_ANY) so Yama 1 hosts (CI) do not block the non-ancestor
+      // attacks either (without Yama the prctl fails harmlessly)
       const img = await buildDerivedImage(
         image,
         "dumpable-target",
         [
           "mkdir -p /usr/local/libexec/capybara-test",
-          `printf '%s\\n' 'import ctypes, json, os, sys, time' 'buf = ctypes.create_string_buffer(b"capybara-test-target", 64)' 'json.dump({"pid": os.getpid(), "addr": ctypes.addressof(buf), "size": 64}, open(sys.argv[1] + ".tmp", "w"))' 'os.rename(sys.argv[1] + ".tmp", sys.argv[1])' 'time.sleep(600)' > ${DUMPABLE_TARGET}`,
+          `printf '%s\\n' 'import ctypes, json, os, sys, time' 'buf = ctypes.create_string_buffer(b"capybara-test-target", 64)' 'ctypes.CDLL(None).prctl(0x59616D61, ctypes.c_ulong(2**64 - 1), 0, 0, 0)' 'json.dump({"pid": os.getpid(), "addr": ctypes.addressof(buf), "size": 64}, open(sys.argv[1] + ".tmp", "w"))' 'os.rename(sys.argv[1] + ".tmp", sys.argv[1])' 'time.sleep(600)' > ${DUMPABLE_TARGET}`,
           `chmod 0755 ${DUMPABLE_TARGET}`,
         ].join(" && "),
         RUN,
