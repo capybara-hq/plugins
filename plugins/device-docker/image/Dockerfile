@@ -177,6 +177,8 @@ RUN chown -R 0:0 /opt/cap \
   && sed -i -E 's/^([^#]*pam_rootok\.so.*)$/# \1/' /etc/pam.d/su* \
   && ! grep -qE '^[^#]*pam_rootok' /etc/pam.d/su*
 
+# PATH: /opt/cap/supervisor carries the same list as its commands' base PATH (COMMAND_PATH);
+# change both together.
 ENV HOME=/workspace \
   LANG=C.UTF-8 \
   COREPACK_HOME=/workspace/.cache/corepack \

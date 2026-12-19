@@ -48,7 +48,10 @@ CONTRACT = 2
 FRAME_V = 2
 FRAME_MAX = 8_454_144  # 8 MiB + 64 KiB
 SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
-COMMAND_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# The commands' base PATH: the image's documented tool directories (the Dockerfile's PATH: the
+# npm-global bin, then the system ones), so tools work without the kernel knowing the layout.
+COMMAND_PATH = ("/workspace/.cache/npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:"
+                "/usr/bin:/sbin:/bin")
 
 AGENT_DIR = "/opt/cap"
 STATE = "/var/lib/capybara"
@@ -2134,6 +2137,9 @@ def sub_exec(ctx, background=False):
     env = {"PATH": COMMAND_PATH, "HOME": pwd.getpwnam(f["runAs"]).pw_dir, "LANG": "C.UTF-8"}
     env.update(net_env)
     env.update(f["env"])
+    # a PATH from the frame comes first; the base PATH is always appended
+    if env["PATH"] != COMMAND_PATH:
+        env["PATH"] = env["PATH"] + ":" + COMMAND_PATH if env["PATH"] else COMMAND_PATH
     # a label for diagnostics only: nothing selects or exempts a process by it
     env["CAPYBARA_EXEC"] = tag
     req = {"tag": tag, "command": f["command"], "cwd": f["cwd"], "env": env,
