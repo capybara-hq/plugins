@@ -102,8 +102,9 @@ The proxy and its config live in capybara-hq/core: [`docker/sandbox-proxy/haprox
 HAProxy (the official image, pinned by digest). Its one backend is the Unix socket of core's `device-engine-guard`
 (`/run/capybara-device-engine-guard/guard.sock`), the only holder of the Docker socket: the guard answers `GET /_capybara/challenge` and
 `GET /_capybara/attest` itself and forwards a business request only on a guard connection that attested. HAProxy deletes any client copy of
-`x-capybara-src` and sets it from the client address, never reuses a backend connection across clients (`http-reuse never`, no retries), and
-ends an exec tunnel after 120 s without data. Two checks:
+`x-capybara-src` and sets it from the client address, never reuses a backend connection across clients (`http-reuse never`, no retries, at most 256 guard connections), waits
+at most 16 min for an answer (an image pull may take 15) and ends an exec tunnel after 120 s without data. The plugin sends every query
+value unencoded (image references, `cap-` names, numbers), because the guard refuses any `%` escape. Two checks:
 
 1. **Paths and names**: every Engine path carries exactly the `/v1.44/` prefix (any other version, or none, gets 403); methods are GET, POST
    and DELETE only (no HEAD). Only the endpoints the plugin actually calls are allowed (container create / inspect / start / stop / kill / restart / pause / unpause / remove,

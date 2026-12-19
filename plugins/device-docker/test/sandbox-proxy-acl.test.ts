@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { Agent, request } from "node:http";
+import { connect } from "node:net";
 import { GenericContainer, type StartedTestContainer } from "testcontainers";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createDockerClient } from "../src/docker-api.js";
 import {
   cleanupTestResources,
   docker,
@@ -302,6 +304,146 @@ describe.skipIf(!dockerAvailable)("socket proxy ACL (real HAProxy, fake guard)",
         expect(r.status).toBe(403);
       },
     );
+  });
+
+  /** A raw request (bytes as given, the write side closed after them): the status and the reply. */
+  const raw = (bytes: string) =>
+    new Promise<{ status: number; text: string }>((resolve, reject) => {
+      const socket = connect(port, host);
+      const chunks: Buffer[] = [];
+      socket.on("data", (c: Buffer) => chunks.push(c));
+      socket.on("error", reject);
+      socket.on("close", () => {
+        const text = Buffer.concat(chunks).toString("utf8");
+        resolve({ status: Number(/^HTTP\/1\.[01] (\d{3})/.exec(text)?.[1] ?? 0), text });
+      });
+      socket.end(bytes);
+    });
+
+  describe("framing, encoding and dot segments are refused", () => {
+    const createLine = "POST /v1.44/containers/create?name=cap-device-1-g1 HTTP/1.1\r\nHost: x\r\n";
+    const body = JSON.stringify(container("none"));
+
+    it("an oversized body", async () => {
+      const big = JSON.stringify(container("none", { Env: [`X=${"a".repeat(40_000)}`] }));
+      const r = await send("POST", "/v1.44/containers/create?name=cap-device-1-g1", { body: big });
+      expect(r.status).toBe(403);
+      expect(r.echo).toBeUndefined();
+    });
+
+    it("an incomplete body (Content-Length past the bytes sent) never opens a guard connection", async () => {
+      // Every backend connection gets the next number: a forwarded partial request would open one
+      const before = (await send("GET", "/v1.44/version")).echo?.conn as number;
+      const r = await raw(
+        `${createLine}Content-Type: application/json\r\nContent-Length: ${body.length + 10}\r\nConnection: close\r\n\r\n${body}`,
+      );
+      // HAProxy waits for the whole body; when the client gives up it closes without an answer
+      expect(r.status === 0 || r.status >= 400).toBe(true);
+      expect(r.text).not.toContain('"conn"');
+      const after = (await send("GET", "/v1.44/version")).echo?.conn as number;
+      expect(after).toBe(before + 1);
+    });
+
+    it.each([
+      ["/v1.44/containers/create?name=cap-device-1-g1"],
+      ["/v1.44/containers/cap-device-1-g1/exec"],
+      ["/v1.44/volumes/create"],
+      ["/v1.44/networks/create"],
+    ])("Transfer-Encoding on %s", async (path) => {
+      const chunked = `${body.length.toString(16)}\r\n${body}\r\n0\r\n\r\n`;
+      const r = await raw(
+        `POST ${path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n${chunked}`,
+      );
+      expect(r.status).toBe(403);
+      expect(r.text).not.toContain('"conn"');
+    });
+
+    it.each([
+      ["GET", "/v1.44/containers/cap-%2e%2e/json"],
+      ["GET", "/v1.44/containers/cap-x%2F..%2F..%2Finfo/json"],
+      ["GET", "/v1.44/images/x%2F..%2F..%2Finfo/json"],
+      ["GET", "/v1.44/images/ghcr.io%2Fa%2Fb/json"],
+      ["GET", "/v1.44/networks/cap-%73andbox"],
+      ["GET", "/%761.44/version"],
+      ["GET", "/v1.44/versio%6e"],
+      ["GET", "/_capybara/attes%74"],
+      // dot segments in the one multi-segment path (image names)
+      ["GET", "/v1.44/images/a/../../info/json"],
+      ["GET", "/v1.44/images/a/../b/json"],
+      ["GET", "/v1.44/images/a/./b/json"],
+      ["GET", "/v1.44/images/a/../json"],
+      ["GET", "/v1.44/images/a//b/json"],
+      ["GET", "/v1.44/containers/cap-x/../../info"],
+    ])("%s %s", async (method, path) => {
+      const r = await send(method, path);
+      expect(r.status).toBe(403);
+      expect(r.echo).toBeUndefined();
+    });
+  });
+
+  describe("the pause and SecurityOpt rows refuse", () => {
+    it.each([
+      ["POST", "/v1.44/containers/kernel/pause"],
+      ["POST", "/v1.44/containers/capx/pause"],
+      ["GET", "/v1.44/containers/cap-device-1-g1/pause"],
+      ["DELETE", "/v1.44/containers/cap-device-1-g1/pause"],
+      ["POST", "/v1.45/containers/cap-device-1-g1/pause"],
+      ["POST", "/containers/cap-device-1-g1/pause"],
+    ])("%s %s", async (method, path) => {
+      const r = await send(method, path);
+      expect(r.status).toBe(403);
+      expect(r.echo).toBeUndefined();
+    });
+
+    it.each([
+      [["seccomp=unconfined"]],
+      [["apparmor=unconfined"]],
+      [["label=disable"]],
+      [["no-new-privileges:true", "seccomp=unconfined"]],
+      [["no-new-privileges:false"]],
+      [["seccomp=/tmp/profile.json"]],
+    ])("SecurityOpt %j", async (opts) => {
+      const r = await send("POST", "/v1.44/containers/create?name=cap-device-1-g1", {
+        body: { Image: "x", HostConfig: { NetworkMode: "none", SecurityOpt: opts } },
+      });
+      expect(r.status).toBe(403);
+    });
+
+    it("SecurityOpt no-new-privileges alone passes", async () => {
+      const r = await send("POST", "/v1.44/containers/create?name=cap-device-1-g1", {
+        body: {
+          Image: "x",
+          HostConfig: { NetworkMode: "none", SecurityOpt: ["no-new-privileges:true"] },
+        },
+      });
+      expect(r.status).toBe(200);
+    });
+  });
+
+  it("the plugin's own client requests pass HAProxy unencoded, as the guard admits them", async () => {
+    const api = createDockerClient(proxy.endpoint);
+    const signal = AbortSignal.timeout(30_000);
+    const calls: [string, string, Record<string, string | number | boolean>?][] = [
+      ["POST", "/images/create", { fromImage: "ghcr.io/capybara-hq/capybara-sandbox:0.1.0-rc.42" }],
+      ["POST", "/images/create", { fromImage: `ghcr.io/capybara-hq/x@sha256:${"b".repeat(64)}` }],
+      ["GET", "/images/ghcr.io/capybara-hq/capybara-sandbox:0.1.0-rc.42/json"],
+      ["POST", "/containers/create", { name: "cap-device-1-g1" }],
+      ["POST", "/containers/cap-device-1-g1/start"],
+      ["POST", "/containers/cap-device-1-g1/stop", { t: 5 }],
+      ["DELETE", "/containers/cap-device-1-g1", { force: true }],
+      ["GET", "/networks/cap-sandbox"],
+    ];
+    for (const [method, path, query] of calls) {
+      const echo = await api.json<Echo>(method, path, {
+        ...(query !== undefined && { query }),
+        ...(method === "POST" && { body: container("none") }),
+        signal,
+      });
+      expect(echo.url, path).not.toContain("%");
+      const qs = echo.url.split("?")[1];
+      for (const pair of qs === undefined ? [] : qs.split("&"))
+        expect(pair).toMatch(/^([A-Za-z0-9_]+)=([A-Za-z0-9_.:/@-]*)$/);
+    }
   });
 
   describe("the source header", () => {
