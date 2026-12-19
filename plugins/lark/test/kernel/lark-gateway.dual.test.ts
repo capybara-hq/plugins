@@ -65,7 +65,7 @@ const platform = createServer(async (req, res) => {
     });
     res.writeHead(upstream.status, { "content-type": "application/json" });
     if (req.url === "/callback/ws/endpoint") {
-      const result = await upstream.json();
+      const result = (await upstream.json()) as { data?: { URL?: string } };
       if (result.data?.URL) {
         const target = new URL(result.data.URL);
         result.data.URL = `ws://${req.headers.host}/ws/${useSecond ? "second" : "first"}${target.search}`;
