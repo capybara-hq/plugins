@@ -44,6 +44,7 @@ const SVC_UID = 1100;
 const BAD_DIGEST = "0".repeat(64);
 const newTag = () => deviceExecTag(Date.now(), randomUUID());
 const tagAt = (ms: number) => deviceExecTag(ms, randomUUID());
+const tagTime = (tag: string) => Number.parseInt(tag.slice(0, 8) + tag.slice(9, 13), 16);
 /** A test-only helper, added only by a derived test image, never by the production image. */
 /** The supervisor's base PATH for commands: the image's documented tool directories. */
 const BASE_PATH =
@@ -485,6 +486,17 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
       [
         "su-missing-other",
         "rm /etc/pam.d/su /etc/pam.d/su-l && printf 'auth sufficient pam_permit.so\\n' > /etc/pam.d/other",
+        "escalation_possible",
+      ],
+      // only Debian's stock auth stack: no other sufficient / done / ok entry
+      [
+        "pam-succeed-if",
+        "sed -i '1i auth sufficient pam_succeed_if.so uid >= 0' /etc/pam.d/su",
+        "escalation_possible",
+      ],
+      [
+        "pam-done",
+        "sed -i '1i auth [success=done default=ignore] pam_succeed_if.so uid >= 0' /etc/pam.d/common-auth",
         "escalation_possible",
       ],
       // L7: an include that does not resolve fails closed
@@ -1075,6 +1087,137 @@ while time.time() < end:
         ).code,
       ).not.toBe(0);
       expect(await statusOf(c, tag)).toEqual({ state: "unknown" });
+    });
+
+    /** Loads the supervisor as a module (nothing runs) and runs `body` as root in the container. */
+    const withModule = (c: string, body: string) =>
+      sh(
+        c,
+        "root",
+        `python3 -I -c '
+import importlib.machinery as m, importlib.util as u, json, os
+loader = m.SourceFileLoader("cap", "/opt/cap/supervisor")
+mod = u.module_from_spec(u.spec_from_loader("cap", loader))
+loader.exec_module(mod)
+${body}
+'`,
+      );
+
+    it("a stopped dropped child ends the relay with relay_timeout", async () => {
+      const c = await ready();
+      const tag = newTag();
+      // the sandbox user stops the sandbox-work child the moment it drops
+      await docker(
+        "exec",
+        "-d",
+        "--user",
+        "sandbox",
+        c,
+        "python3",
+        "-I",
+        "-c",
+        `
+import os, signal, time
+end = time.time() + 120
+known, cand = set(os.listdir("/proc")), set()
+while time.time() < end:
+    now = set(os.listdir("/proc"))
+    for name in now - known:
+        if name.isdigit():
+            try:
+                if b"status\\x00${tag}" in open("/proc/%s/cmdline" % name, "rb").read():
+                    cand.add(int(name))
+            except OSError:
+                pass
+    known = now
+    for pid in list(cand):
+        try:
+            os.kill(pid, signal.SIGSTOP)
+        except PermissionError:
+            continue
+        except ProcessLookupError:
+            cand.discard(pid)
+            continue
+        open("/tmp/stopped-child", "w").write(str(pid))
+        raise SystemExit
+`,
+      );
+      expect(codeOf(await sv(c, "status", [tag], {}))).toBe("relay_timeout");
+      const pid = (await sh(c, "root", "cat /tmp/stopped-child")).trim();
+      expect((await shStatus(c, "root", `test -e /proc/${pid}/status`)).code).not.toBe(0);
+    });
+
+    it("a relayed reply must be one canonical frame without duplicate keys", async () => {
+      const c = await ready();
+      const out = await withModule(
+        c,
+        `
+def code(body):
+    data = len(body).to_bytes(4, "big") + body
+    try:
+        mod.relay_reply(data)
+        return "ok"
+    except mod.Refusal as r:
+        return r.code
+print(json.dumps([
+    code(b"{\\"ok\\":true,\\"t\\":\\"result\\",\\"value\\":1}"),
+    code(b"{\\"ok\\":true,\\"ok\\":false,\\"t\\":\\"result\\",\\"value\\":1}"),
+    code(b"{\\"t\\":\\"result\\",\\"ok\\":true,\\"value\\":1}"),
+]))`,
+      );
+      expect(JSON.parse(out)).toEqual(["ok", "relay_invalid", "relay_invalid"]);
+    });
+
+    it("a drop leaves the process non-dumpable even where a credential change re-enables it", async () => {
+      const c = await ready();
+      // simulate fs.suid_dumpable = 1: every setresuid leaves the process dumpable
+      const out = await withModule(
+        c,
+        `
+import ctypes, pwd
+real = os.setresuid
+def resetting(*a):
+    real(*a)
+    mod.libc.prctl(4, 1, 0, 0, 0)
+os.setresuid = resetting
+def dumpable_after(fn):
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            fn()
+            os.write(w, str(mod.libc.prctl(3, 0, 0, 0, 0)).encode())
+        finally:
+            os._exit(0)
+    os.close(w)
+    v = os.read(r, 16).decode()
+    os.waitpid(pid, 0)
+    return v
+pw = pwd.getpwnam("sandbox")
+print(json.dumps([
+    dumpable_after(lambda: mod.drop_to("sandbox")),
+    dumpable_after(mod.command_child(pw.pw_uid, pw.pw_gid, "sandbox", "/workspace")),
+]))`,
+      );
+      expect(JSON.parse(out)).toEqual(["0", "0"]);
+    });
+
+    it("an exec refuses too_old when a settle raised the watermark after its first check", async () => {
+      const c = await ready();
+      const tag = newTag();
+      const mark = "/var/lib/capybara/stops/watermark";
+      // a FIFO watermark makes every read of it wait for the next value written
+      await sh(c, "root", `rm -f ${mark} && mkfifo -m 0644 ${mark}`);
+      const pending = agent(c, "root", "exec", [tag], execFrame("echo never"));
+      // first check: below the tag
+      await sh(c, "root", `printf '{"ms":1}' > ${mark}`);
+      // a settle raises it over the tag before the exec's record is final
+      const raised = tagTime(tag) + 1;
+      await shStatus(c, "root", `timeout 10 sh -c 'printf "{\\"ms\\":${raised}}" > ${mark}'`);
+      const r = await pending;
+      await sh(c, "root", `rm -f ${mark} && printf '{"ms":${raised}}' > ${mark}`);
+      expect(codeOf(r)).toBe("too_old");
+      expect(await statusOf(c, tag)).toEqual({ state: "too_old" });
     });
 
     it("settle sweeps tombstones at or below the watermark and keeps the newer ones", async () => {
