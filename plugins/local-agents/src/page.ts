@@ -302,6 +302,12 @@ export function createPage(deps: PageDeps) {
     const owner = ownerOf(a);
     const deviceId = device.deviceId;
     if (deniedSince(device, claimedAt)) {
+      log.info("local-agents: a start was refused as denied on the device", {
+        orgId: a.orgId,
+        deviceId,
+        code: START_DENIED.code,
+        inferred: false,
+      });
       await store.saveBlocked(owner, deviceId, START_DENIED);
       await store.releaseClaim(owner, deviceId, STARTING_CLAIM);
       return "denied";
@@ -568,7 +574,17 @@ export function createPage(deps: PageDeps) {
       } catch (e) {
         const found = refusalOf(e);
         if (found === null) return { error: e };
-        const refused = (await deniedNow(found)) ? START_DENIED : found;
+        const inferred = await deniedNow(found);
+        // told apart from a denial the page read observed (settleStart): this one is inferred from
+        // a reasonless consent refusal plus the kernel's record
+        if (inferred)
+          log.info("local-agents: a start was refused as denied on the device", {
+            orgId: a.orgId,
+            deviceId,
+            code: START_DENIED.code,
+            inferred: true,
+          });
+        const refused = inferred ? START_DENIED : found;
         await record(refused);
         return { refused };
       }

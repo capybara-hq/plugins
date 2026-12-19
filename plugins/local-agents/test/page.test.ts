@@ -555,6 +555,11 @@ describe("add", () => {
       expect(c.ensured.length).toBe(ensured);
       expect(c.requestOpts.some((o) => !o.ifRunning)).toBe(false);
       expect((await store.deviceStates(OWNER, [MAC]))[0]?.blocked).toEqual(START_DENIED);
+      // observed in the kernel's record by the read
+      expect(c.logs.find((l) => l.msg.includes("denied on the device"))?.fields).toMatchObject({
+        code: "start_denied",
+        inferred: false,
+      });
     });
 
     it("ignores a denial recorded before this start's claim", async () => {
@@ -579,7 +584,11 @@ describe("add", () => {
         expect((await store.deviceStates(OWNER, [MAC]))[0]?.blocked).toEqual(START_DENIED),
       );
       const claude = (await devices()).devices[0]?.agents.find((x) => x.kind === "claude");
-      expect(claude?.step?.text.en).toBe(DENIED_EN);
+      expect(claude?.step?.text.en).toBe(DENIED_EN); // inferred from a reasonless refusal: the log says so
+      expect(c.logs.find((l) => l.msg.includes("denied on the device"))?.fields).toMatchObject({
+        code: "start_denied",
+        inferred: true,
+      });
     });
 
     it("keeps a disabled machine setting as host services off, even after a denial", async () => {
