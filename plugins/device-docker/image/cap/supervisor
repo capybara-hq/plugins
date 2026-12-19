@@ -101,6 +101,7 @@ MAX_LIVE_TAGS = 4096
 KILL_DEADLINE_S = 10.0
 SUPERVISOR_GRACE_S = 3.0
 OPEN_DEADLINE_S = 5
+PROBE_DEADLINE_S = 5
 
 PR_SET_DUMPABLE = 4
 PR_SET_CHILD_SUBREAPER = 36
@@ -925,6 +926,29 @@ def ptrace_attempts(pid, addr, size):
     return won
 
 
+def reap(pid):
+    """Ends a dropped child before waiting for it: a sandbox process can stop it at any point,
+    so root never waits on one that is still alive."""
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    os.waitpid(pid, 0)
+
+
+def read_to_eof(fd, deadline):
+    """Everything up to EOF on `fd`, or None once `deadline` (monotonic) passes."""
+    out = b""
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
+            return None
+        b = os.read(fd, 4096)
+        if not b:
+            return out
+        out += b
+
+
 def ptrace_probe():
     """Refuses unless a sandbox process cannot reach another, non-dumpable sandbox process, the
     shape of every dispatcher's sandbox work: a target dropped to sandbox from this
@@ -947,7 +971,13 @@ def ptrace_probe():
     os.close(ready_w)
     result_r = result_w = None
     prober = None
+    # both children are the sandbox user's to stop: every wait on them is bounded, and a probe
+    # that cannot finish fails closed
+    deadline = time.monotonic() + PROBE_DEADLINE_S
+    answer = None
     try:
+        if not select.select([ready_r], [], [], PROBE_DEADLINE_S)[0]:
+            raise Refusal("ptrace_possible", "The ptrace probe's target did not start in time.")
         if os.read(ready_r, 1) != b"1":
             raise Refusal("internal", "The ptrace probe target did not start.")
         result_r, result_w = os.pipe()
@@ -962,12 +992,7 @@ def ptrace_probe():
                 os._exit(0)
         os.close(result_w)
         result_w = None
-        answer = b""
-        while True:
-            b = os.read(result_r, 4096)
-            if not b:
-                break
-            answer += b
+        answer = read_to_eof(result_r, deadline)
     finally:
         os.close(ready_r)
         os.close(hold_w)
@@ -975,9 +1000,11 @@ def ptrace_probe():
             if fd is not None:
                 os.close(fd)
         if prober:
-            os.waitpid(prober, 0)
-        os.waitpid(target, 0)
-    if answer in (b"", None):
+            reap(prober)
+        reap(target)
+    if answer is None:
+        raise Refusal("ptrace_possible", "The ptrace probe did not finish in time.")
+    if answer == b"":
         raise Refusal("internal", "The ptrace probe gave no answer.")
     if answer != b"-":
         raise Refusal("ptrace_possible", "A sandbox process can reach another sandbox process: "
@@ -2203,12 +2230,11 @@ def open_as(user, path):
         msg, fds, _flags, _addr = socket.recv_fds(parent, 4096, 1)
     except socket.timeout:
         # a stopped or stuck opener: it may be the sandbox user's doing, so it never blocks us
-        os.kill(pid, signal.SIGKILL)
         raise Refusal("open_timeout", "Opening the output file took longer than %d s."
                       % OPEN_DEADLINE_S)
     finally:
         parent.close()
-        os.waitpid(pid, 0)
+        reap(pid)
     if fds:
         return fds[0]
     raise Refusal("launch_failed", "Cannot open the output file: "
@@ -2642,7 +2668,6 @@ def run_dropped(ctx, sub, handler, user):
             left = deadline - time.monotonic()
             ready = select.select([r], [], [], max(0, left))[0] if left > 0 else []
             if not ready:
-                os.kill(pid, signal.SIGKILL)
                 raise Refusal("relay_timeout", "The sandbox work did not reply within %d s."
                               % limit)
             b = os.read(r, 1 << 20)
@@ -2650,12 +2675,14 @@ def run_dropped(ctx, sub, handler, user):
                 break
             size += len(b)
             if size > RELAY_MAX:
-                os.kill(pid, signal.SIGKILL)
                 raise Refusal("relay_invalid", "The sandbox work replied with too much data.")
             chunks.append(b)
+            # one complete frame is the whole reply: never wait for the child to exit
+            if size >= 4 and size >= 4 + struct.unpack(">I", b"".join(chunks)[:4])[0]:
+                break
     finally:
         os.close(r)
-        os.waitpid(pid, 0)
+        reap(pid)
     data = b"".join(chunks)
     reply = relay_reply(data)
     global _result_sent
