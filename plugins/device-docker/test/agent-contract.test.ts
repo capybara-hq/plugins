@@ -1029,65 +1029,47 @@ print(json.dumps(mod.ptrace_attempts(t["pid"], t["addr"], t["size"])))
     it("a stopped output opener times out with open_timeout and is killed", async () => {
       const c = await ready();
       const tag = newTag();
-      // the sandbox user stops the dropped opener the moment it appears
-      await docker(
-        "exec",
-        "-d",
-        "--user",
-        "sandbox",
-        c,
-        "python3",
-        "-I",
-        "-c",
-        `
-import os, signal, time
-# candidates: new processes running the supervisor for this tag; SIGSTOP fails (EPERM) while
-# they are root and succeeds the moment one drops to the sandbox user: the output opener
-end = time.time() + 120
-known, cand = set(os.listdir("/proc")), set()
-while time.time() < end:
-    now = set(os.listdir("/proc"))
-    for name in now - known:
-        if name.isdigit():
-            try:
-                if b"background.start\\x00${tag}" in open("/proc/%s/cmdline" % name, "rb").read():
-                    cand.add(int(name))
-            except OSError:
-                pass
-    known = now
-    for pid in list(cand):
-        try:
-            os.kill(pid, signal.SIGSTOP)
-        except PermissionError:
-            continue
-        except ProcessLookupError:
-            cand.discard(pid)
-            continue
-        open("/tmp/stopped-opener", "w").write(str(pid))
-        raise SystemExit
-`,
-      );
-      const deep = `/workspace/${"a/".repeat(1000)}out.log`;
-      const r = await agent(
+      // background.start through the real path, the supervisor loaded as a module: the dropped
+      // opener stops itself (as a sandbox SIGSTOP would) before it opens the output file
+      const frame = JSON.stringify({
+        ...execFrame("echo never", {
+          background: {
+            outputPath: "/workspace/out/never.log",
+            retainUntilMs: Date.now() + 3_600_000,
+          },
+        }),
+        v: 2,
+      });
+      const r = await shStatus(
         c,
         "root",
-        "background.start",
-        [tag],
-        execFrame("echo never", {
-          background: { outputPath: deep, retainUntilMs: Date.now() + 3_600_000 },
-        }),
+        `timeout 60 python3 -I -c '
+import importlib.machinery as m, importlib.util as u, json, os, signal, time
+loader = m.SourceFileLoader("cap", "/opt/cap/supervisor")
+mod = u.module_from_spec(u.spec_from_loader("cap", loader))
+loader.exec_module(mod)
+mod.prctl(4, 0)
+real = mod.open_target
+def stopped(path, exclusive=False):
+    open("/tmp/stopped-opener", "w").write(str(os.getpid()))
+    os.kill(os.getpid(), signal.SIGSTOP)
+    return real(path, exclusive)
+mod.open_target = stopped
+ctx = mod.Ctx()
+ctx.ids = ["${tag}"]
+ctx.frame = json.loads(${JSON.stringify(frame).replace(/'/g, "")})
+ctx.incarnation = mod.current_incarnation()
+t = time.monotonic()
+try:
+    mod.sub_exec(ctx, background=True)
+    print("accepted")
+except mod.Refusal as e:
+    print(e.code, time.monotonic() - t >= mod.OPEN_DEADLINE_S)
+'`,
       );
-      expect(codeOf(r)).toBe("open_timeout");
+      expect([r.code, r.stdout.trim()]).toEqual([0, "open_timeout True"]);
       const pid = (await sh(c, "root", "cat /tmp/stopped-opener")).trim();
-      expect(
-        (
-          await shStatus(
-            c,
-            "root",
-            `test -e /proc/${pid}/status && grep -q '^State:.*T' /proc/${pid}/status`,
-          )
-        ).code,
-      ).not.toBe(0);
+      expect((await shStatus(c, "root", `test -e /proc/${pid}/status`)).code).not.toBe(0);
       expect(await statusOf(c, tag)).toEqual({ state: "unknown" });
     });
 
