@@ -10,8 +10,8 @@ import {
 } from "@capybara-hq/testing";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { encodeActionValue, VALUE_KEY } from "../src/actions.js";
-import { createLarkChannel, LarkConnection } from "../src/channel.js";
-import { decryptLarkEvent, verifyLarkSignature } from "../src/webhook.js";
+import { LarkConnection } from "../src/channel.js";
+import { createLarkChannel } from "./broker.js";
 
 const ENCRYPT_KEY = "kudryavtsev-encrypt-key-7d1e";
 const TOKEN = "verification-token";
@@ -72,8 +72,7 @@ const channel = (kv?: ReturnType<typeof memoryKv>) =>
     fetch,
     apiUrl: lark.url,
     log,
-    reconnectBaseMs: 20,
-    statusPollMs: 50,
+
     ...(kv && { kv }),
   });
 const waitFor = async <T>(fn: () => T | undefined, ms = 5000, what = "condition"): Promise<T> => {
@@ -132,7 +131,7 @@ async function connect(ch: ReturnType<typeof createLarkChannel>) {
   const before = lark.connectionsOpened();
   const done = ch.connect({
     connectionId: "conn-1",
-    config: config(),
+    config: config({}),
     signal: ac.signal,
     onEvent: async (e) => {
       events.push(e);
@@ -289,14 +288,13 @@ describe("Lark webhook inbound", () => {
     ).toBe("events");
   });
 
-  it("decryption failure → 400", async () => {
+  it("decryption failure returns a fixed authentication refusal", async () => {
     for (const body of [
       JSON.stringify({ encrypt: "bm90IGEgY2lwaGVydGV4dA==" }),
       encryptLarkWebhook(dmEvent("x"), "a-different-key"),
     ]) {
-      expect(await handle(channel(), request(body))).toEqual({ kind: "reject", status: 400 });
+      expect(await handle(channel(), request(body))).toEqual({ kind: "reject", status: 401 });
     }
-    expect(() => decryptLarkEvent("AAAA", ENCRYPT_KEY)).toThrow();
   });
 
   it("without encryptKey: plaintext with a matching token only; with neither: 401", async () => {
@@ -330,18 +328,13 @@ describe("Lark webhook inbound", () => {
     ).toEqual({ kind: "reject", status: 401 });
   });
 
-  it("verifyLarkSignature: sha256(timestamp + nonce + key + body), constant window", () => {
-    const body = new TextEncoder().encode('{"encrypt":"abc"}');
-    const h = signLarkWebhook(body, ENCRYPT_KEY, { timestamp: 1_700_000_000, nonce: "n1" });
-    expect(verifyLarkSignature(h, body, ENCRYPT_KEY, 1_700_000_000_000)).toBe(true);
-    expect(verifyLarkSignature(h, body, ENCRYPT_KEY, 1_700_000_301_000)).toBe(false);
+  it("refuses an authenticated body with a changed nonce", async () => {
+    const req = request(encryptLarkWebhook(dmEvent("nonce"), ENCRYPT_KEY));
     expect(
-      verifyLarkSignature(
-        { ...h, "x-lark-request-nonce": "n2" },
-        body,
-        ENCRYPT_KEY,
-        1_700_000_000_000,
-      ),
-    ).toBe(false);
+      await handle(channel(), {
+        ...req,
+        headers: { ...req.headers, "x-lark-request-nonce": "changed" },
+      }),
+    ).toEqual({ kind: "reject", status: 401 });
   });
 });

@@ -1,12 +1,16 @@
 import { createHash } from "node:crypto";
-import type { ExtensionNet, SecretReference } from "@capybara-hq/plugin-sdk";
+import type {
+  ChannelApiRequest,
+  ChannelBroker,
+  ExtensionNet,
+  SecretReference,
+} from "@capybara-hq/plugin-sdk";
 
 /**
  * Lark OpenAPI 的最小客户端（发 / 回 / 改消息、机器人信息、企业信息、用户资料、通讯录；`raw` 用于 OAuth 换 token 与用户信息）。
  *
- * 为什么不用 SDK 的 `Client`：长连接用官方 SDK 的 `WSClient`（D8），但 REST 调用需要逐次的 AbortSignal 与超时、
- * 只带错误码的错误（SDK 的 axios 错误带着请求配置，其中有 `Authorization` 头），以及按凭据隔离、可失效重取的
- * tenant token 缓存（SDK 默认把 token 放进模块级缓存，只按 appId 分区：轮换 secret 后仍用旧 token）。
+ * Channel calls always use the broker. The token cache below is for direct directory
+ * and sign-in clients running in a full-access revision.
  *
  * tenant_access_token（https://open.larksuite.com/document/ukTMukTMukTM/ukDNz4SO0MjL5QzM/auth-v3/auth/tenant_access_token_internal ，
  * 2026-10-20 查阅）：最长有效 2 小时，剩余不足 30 分钟时再取会得到新 token（新旧同时有效）。缓存到「过期前 3 分钟」
@@ -35,7 +39,30 @@ export interface LarkBrokeredApp {
 }
 
 /** How a tenant-token call authenticates: app credentials in process, or a brokered app. */
-export type LarkAuth = LarkCredentials | LarkBrokeredApp;
+export type ChannelApp = { appId: string; broker: ChannelBroker; login?: boolean };
+export type LarkAuth = LarkCredentials | LarkBrokeredApp | ChannelApp;
+
+function operation(path: string, login?: boolean): ChannelApiRequest {
+  const platform = "lark";
+  switch (path) {
+    case "/open-apis/bot/v3/info":
+      return { platform, method: "bot.info" };
+    case "/open-apis/tenant/v2/tenant/query":
+      return { platform, method: login ? "login-tenant.query" : "tenant.query" };
+    case "/open-apis/im/v1/messages":
+      return { platform, method: "messages.create" };
+    case "/open-apis/im/v1/files":
+      return { platform, method: "files.create" };
+    case "/open-apis/im/v1/images":
+      return { platform, method: "images.create" };
+  }
+  const id = path.split("/")[5];
+  if (id && path.startsWith("/open-apis/contact/v3/users/"))
+    return { platform, method: "users.get", id };
+  if (id && path.startsWith("/open-apis/im/v1/messages/"))
+    return { platform, method: path.endsWith("/reply") ? "messages.reply" : "messages.update", id };
+  throw new Error("Unsupported Lark operation");
+}
 
 const isBrokered = (a: LarkAuth): a is LarkBrokeredApp => "claim" in a;
 
@@ -103,7 +130,7 @@ export interface LarkApi {
   ): Promise<T>;
   /** Like {@link call} for a multipart POST (image / file upload); own time limit of 115 s. */
   upload<T = Record<string, unknown>>(
-    creds: LarkCredentials,
+    creds: LarkAuth,
     path: string,
     form: FormData,
     o: { signal: AbortSignal; timeoutMs?: number },
@@ -134,6 +161,7 @@ export function createLarkApi(opts: {
     o: LarkCallOptions & { oauth?: boolean },
     token?: string,
     budget?: AbortSignal,
+    channel?: ChannelApp,
     brokered?: { secretRef: SecretReference; orgId?: string | undefined },
   ): Promise<T> {
     const url = new URL(`${base}${path}`);
@@ -141,30 +169,36 @@ export function createLarkApi(opts: {
     const signal = AbortSignal.any([o.signal, budget ?? AbortSignal.timeout(defaultTimeout)]);
     let res: Response;
     try {
-      res = await opts.fetch(
-        url.href,
-        {
-          method: o.method ?? "GET",
-          headers: {
-            ...(o.body !== undefined &&
-              o.form === undefined && { "content-type": "application/json; charset=utf-8" }),
-            ...(token !== undefined && { authorization: `Bearer ${token}` }),
-          },
-          ...(o.form !== undefined
-            ? { body: o.form }
-            : o.body !== undefined && { body: JSON.stringify(o.body) }),
-          signal,
-          redirect: "error",
-        },
-        ...(brokered === undefined
-          ? []
-          : [
-              {
-                secretRef: brokered.secretRef,
-                ...(brokered.orgId !== undefined && { orgId: brokered.orgId }),
+      res = channel
+        ? await channel.broker.request(
+            operation(path, channel.login),
+            o.form ?? (o.body as Record<string, unknown> | undefined),
+            signal,
+          )
+        : await opts.fetch(
+            url.href,
+            {
+              method: o.method ?? "GET",
+              headers: {
+                ...(o.body !== undefined &&
+                  o.form === undefined && { "content-type": "application/json; charset=utf-8" }),
+                ...(token !== undefined && { authorization: `Bearer ${token}` }),
               },
-            ]),
-      );
+              ...(o.form !== undefined
+                ? { body: o.form }
+                : o.body !== undefined && { body: JSON.stringify(o.body) }),
+              signal,
+              redirect: "error",
+            },
+            ...(brokered === undefined
+              ? []
+              : [
+                  {
+                    secretRef: brokered.secretRef,
+                    ...(brokered.orgId !== undefined && { orgId: brokered.orgId }),
+                  },
+                ]),
+          );
     } catch (e) {
       if (o.signal.aborted) throw e;
       throw new LarkNetworkError(
@@ -278,7 +312,7 @@ export function createLarkApi(opts: {
     },
     token: (creds, signal) => token(creds, signal),
     upload<T>(
-      creds: LarkCredentials,
+      creds: LarkAuth,
       path: string,
       form: FormData,
       o: { signal: AbortSignal; timeoutMs?: number },
@@ -292,10 +326,11 @@ export function createLarkApi(opts: {
     },
     async call<T>(creds: LarkAuth, path: string, o: LarkCallOptions): Promise<T> {
       const budget = o.timeoutMs !== undefined ? AbortSignal.timeout(o.timeoutMs) : undefined;
+      if ("broker" in creds) return request<T>(path, o, undefined, budget, creds);
       if (isBrokered(creds)) {
         // The kernel owns the tenant token (exchange, cache, expiry); a reference covers one request.
         const secretRef = await creds.claim();
-        return request<T>(path, o, undefined, budget, { secretRef, orgId: creds.orgId });
+        return request<T>(path, o, undefined, budget, undefined, { secretRef, orgId: creds.orgId });
       }
       const t = await token(creds, o.signal, budget);
       try {

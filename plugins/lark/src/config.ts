@@ -16,13 +16,13 @@ export const REGION_DOMAINS = { lark: "https://open.larksuite.com" } as const;
  */
 export const REGION_ACCOUNTS = { lark: "https://accounts.larksuite.com" } as const;
 
-/**
- * 自建应用的 App ID（开发者后台「凭证与基础信息」）。格式按 SDK `WSClient.start()` 的校验（`cli_` + 16 位十六进制；
- * 不符时它只打日志、什么也不做）。
- */
+/** Lark app IDs have a cli_ prefix and sixteen hexadecimal digits. */
 export const LarkAppId = z
   .string()
-  .regex(/^cli_[0-9a-fA-F]{16}$/, "must be a Lark App ID such as cli_a1b2c3d4e5f60718");
+  .refine(
+    (value) => /^cli_[0-9a-fA-F]{16}$/.test(value),
+    "must be a Lark App ID such as cli_a1b2c3d4e5f60718",
+  );
 
 /**
  * Directory (`directory@1`) credentials: a Lark custom app (the same app as the org's bot connection and

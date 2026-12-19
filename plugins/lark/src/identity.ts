@@ -1,6 +1,7 @@
 import type {
   ExtensionNet,
   ExternalIdentity,
+  IdentityEvidence,
   IdentitySource,
   IdentitySourceTenant,
 } from "@capybara-hq/plugin-sdk";
@@ -74,7 +75,10 @@ export const LARK_TENANT: IdentitySourceTenant = {
  *   合并账号，这里不放宽。邮箱取 `email`，没有时取 `enterprise_email`。
  * 错误消息只带步骤与错误码，不带 client secret、授权码或令牌。
  */
-export function createLarkIdentitySource(fetch: ExtensionNet["fetch"]): IdentitySource {
+export function createLarkIdentitySource(
+  fetch: ExtensionNet["fetch"],
+  exchangeIdentity?: ExtensionNet["exchangeIdentity"],
+): IdentitySource {
   /** 每个开放平台根地址一个客户端（tenant token 缓存；纯性能缓存，随实例存在）。 */
   const apis = new Map<string, LarkApi>();
   const apiOf = (base: string) => {
@@ -91,8 +95,10 @@ export function createLarkIdentitySource(fetch: ExtensionNet["fetch"]): Identity
     tenant: LARK_TENANT,
 
     authorizeUrl({ config, redirectUri, state, codeChallenge, codeChallengeMethod }) {
-      const c = loginConfig(config);
+      const c = exchangeIdentity ? LarkPlatform.parse(config) : loginConfig(config);
+      if (!c.appId) throw new Error("Lark sign-in requires an app ID");
       const u = new URL(`${accountsBaseOf(c)}/open-apis/authen/v1/authorize`);
+      if (exchangeIdentity) u.searchParams.set("response_type", "code");
       u.searchParams.set("client_id", c.appId);
       u.searchParams.set("redirect_uri", redirectUri);
       u.searchParams.set("state", state);
@@ -109,7 +115,14 @@ export function createLarkIdentitySource(fetch: ExtensionNet["fetch"]): Identity
       query,
       signal,
       codeVerifier,
-    }): Promise<ExternalIdentity> {
+      exchange,
+    }): Promise<ExternalIdentity | { evidence: IdentityEvidence }> {
+      if (exchangeIdentity) {
+        if (!exchange) throw new Error("Missing Lark sign-in exchange");
+        const { evidence } = await exchangeIdentity(exchange);
+        signal.throwIfAborted();
+        return { evidence };
+      }
       const c = loginConfig(config);
       if (query.error !== undefined) {
         throw new Error(`Lark authorization failed: ${query.error.slice(0, 100)}`);

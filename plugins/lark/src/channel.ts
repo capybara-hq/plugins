@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   type Channel,
+  type ChannelBroker,
   ChannelSendError,
   type ChannelTarget,
   type ExtensionContext,
@@ -8,21 +9,15 @@ import {
   type Logger,
   secret,
 } from "@capybara-hq/plugin-sdk";
-import {
-  type EventDispatcher,
-  type HttpInstance,
-  LoggerLevel,
-  WSClient,
-} from "@larksuiteoapi/node-sdk";
 import { z } from "zod";
 import { type ChatKind, parseCardAction } from "./actions.js";
-import { createLarkApi, type LarkCredentials } from "./api.js";
+import { type ChannelApp, createLarkApi } from "./api.js";
 import { checkSize, renderSend, renderUpdate } from "./cards.js";
 import { LarkAppId } from "./config.js";
 import { describeError, toChannelSendError } from "./errors.js";
 import { eventToInbound } from "./inbound.js";
 import { assertSameApp, tenantKeyOf } from "./tenant.js";
-import { pause } from "./wait.js";
+
 import { handleLarkWebhook } from "./webhook.js";
 
 /**
@@ -41,7 +36,6 @@ export const LarkConnection = z.object({
   encryptKey: secret(z.string().min(1).optional()),
   verificationToken: secret(z.string().min(1).optional()),
 });
-type LarkConnectionConfig = z.infer<typeof LarkConnection>;
 
 export interface LarkChannelOptions {
   /** 开放平台根地址（默认 https://open.larksuite.com；测试指向假 Lark）。 */
@@ -49,15 +43,9 @@ export interface LarkChannelOptions {
   fetch: ExtensionContext["net"]["fetch"];
   log: Logger;
   /** 部署级网页登录的应用（配了时 verify 核对同一租户的机器人用的是同一个应用）。 */
-  loginApp?: LarkCredentials;
+  loginAppId?: string;
   /** 单次 OpenAPI 请求超时（默认 15 秒）。 */
   requestTimeoutMs?: number;
-  /** 重连退避的基数（默认 1000 毫秒；测试调小）。 */
-  reconnectBaseMs?: number;
-  /** 检查长连接是否仍然连着的间隔（默认 1000 毫秒；测试调小）。 */
-  statusPollMs?: number;
-  /** 等待一次连接建立（取接入点 + 握手）的上限（默认 30 秒）。 */
-  connectTimeoutMs?: number;
   /**
    * Plugin kv (`ctx.kv`) for the per-connection bot open_id cache used by webhook mode. Without it
    * every webhook message event calls the bot info API.
@@ -79,11 +67,6 @@ export const BOT_OPEN_ID_CACHE_TTL_SECONDS = 3600;
  */
 export const MIN_EDIT_INTERVAL_MS = 1500;
 
-/** 活不到这么久的连接算「短命」；连续这么多次失败 / 短命就放弃本轮（抛错，内核记 last_error 并退避）。 */
-const SHORT_LIVED_MS = 10_000;
-const MAX_FAILURES = 5;
-const MAX_RECONNECT_DELAY_MS = 30_000;
-
 /** 用户资料的进程内缓存：纯性能缓存（不是共享状态），每个渠道实例最多 1000 项、10 分钟过期。 */
 const PROFILE_TTL_MS = 10 * 60_000;
 const PROFILE_CACHE_MAX = 1000;
@@ -102,72 +85,6 @@ const MESSAGE_ID = /^om_[A-Za-z0-9_-]+$/;
 const chatKind = (t: ChannelTarget): ChatKind => (t.chatType === "dm" ? "d" : "g");
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/**
- * The SDK uses request to discover the WebSocket endpoint. Return the response body as its axios
- * interceptor does, and keep the connection attempt's signal and timeout.
- */
-function wsHttp(fetch: LarkChannelOptions["fetch"], signal: AbortSignal): HttpInstance {
-  const request = async (o: {
-    url?: string;
-    method?: string;
-    data?: unknown;
-    headers?: Record<string, unknown>;
-    timeout?: number;
-  }) => {
-    const s = AbortSignal.any([signal, AbortSignal.timeout(o.timeout ?? 15_000)]);
-    const headers: Record<string, string> = { "content-type": "application/json; charset=utf-8" };
-    for (const [k, v] of Object.entries(o.headers ?? {})) if (typeof v === "string") headers[k] = v;
-    const res = await fetch(o.url ?? "", {
-      method: (o.method ?? "GET").toUpperCase(),
-      headers,
-      ...(o.data !== undefined && { body: JSON.stringify(o.data) }),
-      signal: s,
-      redirect: "error",
-    });
-    const body: unknown = await res.json().catch(() => undefined);
-    if (body === undefined) throw new Error(`endpoint returned HTTP ${res.status}`);
-    return body;
-  };
-  const via =
-    (method: string) =>
-    (url: string, ...rest: unknown[]) =>
-      request({ url, method, ...(rest[0] !== undefined && { data: rest[0] }) });
-  return {
-    request,
-    get: via("GET"),
-    delete: via("DELETE"),
-    head: via("HEAD"),
-    options: via("OPTIONS"),
-    post: via("POST"),
-    put: via("PUT"),
-    patch: via("PATCH"),
-  } as unknown as HttpInstance;
-}
-
-/**
- * Lark `channel@1`：入站走长连接（官方 SDK `WSClient`），出站走 OpenAPI（见 api.ts）。
- *
- * 长连接（https://open.larksuite.com/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-/use-websocket 、
- * 卡片回调 https://open.larksuite.com/document/uAjLw4CM/ukTMukTMukTM/event-subscription-guide/callback-subscription/configure-callback-request-address ，
- * 2026-10-20 查阅）：仅企业自建应用；每应用最多 50 条连接；推送为集群模式（多个客户端时只有随机一个收到）；
- * 收到消息后须在 3 秒内处理完「且不抛出异常，否则会触发超时重推」。新版卡片回调 `card.action.trigger`
- * 也走长连接（旧版卡片回调不支持）。
- *
- * - 确认：SDK 在事件处理函数返回后自动回一个响应帧——resolve 回 `code: 200`（返回值作为回调响应的 `data`），
- *   throw 回 `code: 500`。所以处理函数 `await onEvent(…)`：resolve 后才返回（= 确认）；reject 时**重新抛出**，
- *   SDK 回 500，Lark 视为处理失败并重推（不会有 200）。忽略的事件直接返回（= 确认）。
- * - 卡片回调：同一机制，返回 undefined（空响应 = 卡片保持不变）；卡片之后由内核经 `update`（PATCH）更新。
- * - 重连：SDK 的自动重连按服务端下发的间隔（默认 2 分钟量级）静默重试，重试失败不会回到调用方，取接入点
- *   回「internal error」（如 App ID 不存在时真实返回 1000040343）时还会无限重试。所以关闭 SDK 自动重连
- *   （`autoReconnect: false`），由本循环负责：连上后每 `statusPollMs` 查一次连接状态，断开就关闭该客户端、
- *   重新建一个；连接前先取 tenant token 与机器人信息，凭据错误立即抛错（不进入重连）。连接失败或连续短命按指数
- *   退避（带抖动），连续 5 次、或接入点明确拒绝（如超过连接数上限 1000040350）时抛错（带原因，不带凭据），
- *   内核记 `last_error` 并退避。ping 与存活检测仍由 SDK 管（`pingTimeout` 30 秒）。
- * - 出站：失败映射为 `ChannelSendError`（见 errors.ts），由内核重试。`idempotencyKey` 原样作为 Lark 的 `uuid`
- *   （1 小时内同一 uuid 至多发出一条）；拆成多条时第 i 条（i ≥ 1）用 `<key>-<i>`（不超过 50 字符）。
- * - 群聊话题：带 `threadId`（根消息 id）时用「回复消息」并 `reply_in_thread: true`，回复进以该消息为根的话题；
- *   私聊与没有话题的群聊直接发到会话。
- */
 /** Lark `file_type` from the (lower-cased) extension; anything else is `stream`. */
 function larkFileType(name: string): string {
   const ext = name.includes(".") ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "";
@@ -211,26 +128,11 @@ export function createLarkChannel(opts: LarkChannelOptions): Channel {
     fetch: opts.fetch,
     timeoutMs: opts.requestTimeoutMs ?? 15_000,
   });
-  const domain = opts.apiUrl.replace(/\/+$/, "");
-  const reconnectBase = opts.reconnectBaseMs ?? 1000;
-  const statusPoll = opts.statusPollMs ?? 1000;
-  const connectTimeout = opts.connectTimeoutMs ?? 30_000;
-  const parse = (config: unknown): LarkConnectionConfig => LarkConnection.parse(config);
-  const creds = (c: LarkConnectionConfig): LarkCredentials => ({
-    appId: c.appId,
-    appSecret: c.appSecret,
-  });
-
-  // SDK 的错误日志多为可恢复的连接问题（本循环会重连并在放弃时抛错），按 warn 记；info 以下丢弃（含消息正文）
-  const sdkLogger = {
-    error: (...m: unknown[]) => log.warn(`lark: ${m.map(String).join(" ")}`),
-    warn: (...m: unknown[]) => log.warn(`lark: ${m.map(String).join(" ")}`),
-    info: () => {},
-    debug: () => {},
-    trace: () => {},
+  const creds = (config: unknown, broker?: ChannelBroker): ChannelApp => {
+    if (!broker?.credentialPresent.appSecret) throw new Error("Lark requires a channel broker");
+    return { appId: LarkAppId.parse((config as { appId?: unknown }).appId), broker };
   };
-
-  const botInfo = async (c: LarkCredentials, signal: AbortSignal) => {
+  const botInfo = async (c: ChannelApp, signal: AbortSignal) => {
     const r = await api.call<{ bot?: { open_id?: unknown; app_name?: unknown } }>(
       c,
       "/open-apis/bot/v3/info",
@@ -247,7 +149,7 @@ export function createLarkChannel(opts: LarkChannelOptions): Channel {
 
   const profiles = new Map<string, { at: number; profile: Profile | undefined }>();
   const lookupProfile = async (
-    c: LarkCredentials,
+    c: ChannelApp,
     scope: string,
     openId: string,
     signal: AbortSignal,
@@ -306,7 +208,7 @@ export function createLarkChannel(opts: LarkChannelOptions): Channel {
    * same payload yields the same event and dedupe works across a mode switch).
    */
   const toEvent = async (
-    c: LarkCredentials,
+    c: ChannelApp,
     connectionId: string,
     botOpenId: string,
     raw: unknown,
@@ -332,18 +234,18 @@ export function createLarkChannel(opts: LarkChannelOptions): Channel {
   };
 
   /** kv key of a connection's bot open_id; includes a credentials hash so a new app misses. */
-  const botKey = (connectionId: string, c: LarkCredentials) =>
+  const botKey = (connectionId: string, c: ChannelApp) =>
     `bot-open-id/${connectionId}/${createHash("sha256")
-      .update(`${c.appId}\u0000${c.appSecret}`)
+      .update(c.broker.configVersion)
       .digest("hex")
       .slice(0, 16)}`;
-  const rememberBot = async (connectionId: string, c: LarkCredentials, openId: string) => {
+  const rememberBot = async (connectionId: string, c: ChannelApp, openId: string) => {
     await opts.kv
       ?.set(botKey(connectionId, c), openId, { ttlSeconds: BOT_OPEN_ID_CACHE_TTL_SECONDS })
       .catch(() => {});
   };
   /** The bot open_id from the kv cache, or the bot info API on a miss (then cached for an hour). */
-  const botOpenIdOf = async (connectionId: string, c: LarkCredentials, signal: AbortSignal) => {
+  const botOpenIdOf = async (connectionId: string, c: ChannelApp, signal: AbortSignal) => {
     const hit = await opts.kv?.get(botKey(connectionId, c)).catch(() => null);
     if (hit) return hit;
     let openId: string;
@@ -372,13 +274,8 @@ export function createLarkChannel(opts: LarkChannelOptions): Channel {
       files: { maxBytes: 31_457_280, imageMaxBytes: 10_485_760 },
     },
 
-    async verify({ config, signal }) {
-      const c = creds(parse(config));
-      try {
-        await api.token(c, signal);
-      } catch (e) {
-        throw describeError(e, "tenant access token");
-      }
+    async verify({ config, broker, signal }) {
+      const c = creds(config, broker);
       let bot: { openId: string; name: string };
       try {
         bot = await botInfo(c, signal);
@@ -387,143 +284,24 @@ export function createLarkChannel(opts: LarkChannelOptions): Channel {
         throw describeError(e, "bot info");
       }
       const tenantKey = await tenantKeyOf(api, c, signal);
-      await assertSameApp(api, opts.loginApp, c.appId, tenantKey, signal);
+      await assertSameApp(
+        api,
+        opts.loginAppId ? { appId: opts.loginAppId, broker: c.broker, login: true } : undefined,
+        c.appId,
+        tenantKey,
+        signal,
+      );
       return { botUserId: bot.openId, botName: bot.name, tenantId: tenantKey };
     },
 
-    async connect({ connectionId, config, onEvent, signal }) {
-      const c = creds(parse(config));
-      let botOpenId: string;
-      try {
-        await api.token(c, signal);
-        botOpenId = (await botInfo(c, signal)).openId;
-      } catch (e) {
-        if (signal.aborted) return;
-        if (e instanceof Error && e.message.startsWith("Lark bot info returned")) throw e;
-        throw describeError(e, "credentials check");
-      }
-      await rememberBot(connectionId, c, botOpenId);
-      // 部署级登录应用可能在建连接之后才配上 / 换过：每次建长连接前再核对一次「同一租户用同一个应用」，不符就抛错
-      // （内核记 last_error 并退避），不进入重连循环
-      if (opts.loginApp !== undefined && opts.loginApp.appId !== c.appId) {
-        try {
-          const tenant = await tenantKeyOf(api, c, signal);
-          await assertSameApp(api, opts.loginApp, c.appId, tenant, signal);
-        } catch (e) {
-          if (signal.aborted) return;
-          throw e;
-        }
-      }
-
-      /** SDK 事件处理入口：resolve = 确认（code 200），throw = 不确认（code 500，Lark 重推）。 */
-      const dispatcher = {
-        invoke: async (raw: unknown): Promise<undefined> => {
-          let event: InboundEvent | null = null;
-          try {
-            event = await toEvent(c, connectionId, botOpenId, raw, signal);
-          } catch (e) {
-            log.warn("lark: could not read an event; acknowledging and skipping it", {
-              connectionId,
-              error: errorText(e),
-            });
-          }
-          if (!event) return undefined;
-          try {
-            await onEvent(event);
-          } catch (e) {
-            log.warn("lark: event not accepted; failing it so Lark redelivers", {
-              connectionId,
-              error: errorText(e),
-            });
-            throw e;
-          }
-          return undefined;
-        },
-      } as unknown as EventDispatcher;
-
-      let failures = 0;
-      while (!signal.aborted) {
-        const startedAt = Date.now();
-        const attempt = new AbortController();
-        const loopSignal = AbortSignal.any([signal, attempt.signal]);
-        let settle: (r: { ok: true } | { ok: false; error: string }) => void = () => {};
-        const settled = new Promise<{ ok: true } | { ok: false; error: string }>((r) => {
-          settle = r;
-        });
-        const client = new WSClient({
-          appId: c.appId,
-          appSecret: c.appSecret,
-          domain,
-          autoReconnect: false,
-          logger: sdkLogger,
-          loggerLevel: LoggerLevel.warn,
-          httpInstance: wsHttp(opts.fetch, loopSignal),
-          handshakeTimeoutMs: 10_000,
-          wsConfig: { pingTimeout: 30 },
-          source: "capybara",
-          onReady: () => settle({ ok: true }),
-          onError: (err: Error) => settle({ ok: false, error: err.message }),
-        });
-        let reason: string | undefined;
-        try {
-          void client.start({ eventDispatcher: dispatcher }).catch((e: unknown) => {
-            settle({ ok: false, error: errorText(e) });
-          });
-          const aborted = new Promise<"aborted">((r) => {
-            if (loopSignal.aborted) r("aborted");
-            else loopSignal.addEventListener("abort", () => r("aborted"), { once: true });
-          });
-          const timedOut = pause(connectTimeout, loopSignal).then(() => "timeout" as const);
-          const first = await Promise.race([settled, aborted, timedOut]);
-          if (signal.aborted) return;
-          if (first === "timeout" || first === "aborted") {
-            reason = "timed out connecting";
-          } else if (!first.ok) {
-            // 接入点明确拒绝（非「internal error」）：配置 / 权限问题，不重试本轮
-            if (/pullConnectConfig failed/.test(first.error)) {
-              const code = /code=(\d+)/.exec(first.error)?.[1];
-              throw new Error(
-                `Lark long connection refused by the endpoint${code !== undefined ? `: code ${code}` : ""}`,
-              );
-            }
-            reason = "could not connect";
-          } else {
-            // 连着：定期查看连接状态，直到断开或中止
-            while (!signal.aborted && client.getConnectionStatus().state === "connected") {
-              await pause(statusPoll, signal);
-            }
-            if (signal.aborted) return;
-            reason = "connection closed";
-          }
-        } finally {
-          attempt.abort();
-          client.close({ force: true });
-        }
-        const shortLived =
-          reason !== "connection closed" || Date.now() - startedAt < SHORT_LIVED_MS;
-        failures = shortLived ? failures + 1 : 0;
-        if (failures >= MAX_FAILURES) {
-          throw new Error(
-            `Lark long connection keeps closing (${failures} times within ${SHORT_LIVED_MS / 1000}s each, last: ${reason})`,
-          );
-        }
-        log.info("lark: long connection lost; reconnecting", { connectionId, reason });
-        // 正常断开（活得够久）立即重连；失败 / 短命的按 base·2^(n-1) 指数退避，乘 0.5–1 的抖动
-        const delay =
-          failures === 0
-            ? 0
-            : Math.min(MAX_RECONNECT_DELAY_MS, reconnectBase * 2 ** (failures - 1)) *
-              (0.5 + Math.random() / 2);
-        if (delay > 0) await pause(Math.round(delay), signal);
-      }
+    async connect() {
+      // Only the gateway may initiate a reviewed Lark long connection.
+      throw new Error("Lark requires the gateway event transport");
     },
-
     webhook: {
-      async handle({ connectionId, config, request, signal }) {
-        const conf = parse(config);
-        const c = creds(conf);
+      async handle({ connectionId, config, broker, request, signal }) {
+        const c = creds(config, broker);
         return handleLarkWebhook({
-          config: conf,
           request,
           botOpenId: () => botOpenIdOf(connectionId, c, signal),
           toEvent: async (payload, botOpenId) => {
@@ -541,8 +319,8 @@ export function createLarkChannel(opts: LarkChannelOptions): Channel {
       },
     },
 
-    async send({ config, target, message, signal, locale, idempotencyKey }) {
-      const c = creds(parse(config));
+    async send({ config, broker, target, message, signal, locale, idempotencyKey }) {
+      const c = creds(config, broker);
       const cards = renderSend(message, locale, chatKind(target));
       for (const card of cards) checkSize(card);
       // 群聊话题 id 必须是根消息的 message_id（om_…）；不合法时不悄悄改发到群里顶层
@@ -596,8 +374,8 @@ export function createLarkChannel(opts: LarkChannelOptions): Channel {
       return { messageId: last };
     },
 
-    async sendFile({ config, target, file, signal, idempotencyKey }) {
-      const c = creds(parse(config));
+    async sendFile({ config, broker, target, file, signal, idempotencyKey }) {
+      const c = creds(config, broker);
       if (
         target.chatType === "group" &&
         target.threadId !== undefined &&
@@ -676,7 +454,7 @@ export function createLarkChannel(opts: LarkChannelOptions): Channel {
       return { messageId: id };
     },
 
-    async update({ config, target, messageId, message, signal, locale }) {
+    async update({ config, broker, target, messageId, message, signal, locale }) {
       const card = renderUpdate(message, locale, chatKind(target));
       if (!MESSAGE_ID.test(messageId)) {
         throw new ChannelSendError("malformed Lark message id", {
@@ -684,7 +462,7 @@ export function createLarkChannel(opts: LarkChannelOptions): Channel {
           reason: "rejected",
         });
       }
-      const c = creds(parse(config));
+      const c = creds(config, broker);
       try {
         await api.call(c, `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`, {
           method: "PATCH",
