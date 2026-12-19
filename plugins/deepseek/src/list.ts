@@ -116,7 +116,7 @@ function mapModel(raw: RawModel & { id: string }): ModelInfo {
 /** Read the endpoint's available models using the platform HTTP client. */
 export async function listDeepSeekModels(
   baseUrl: string,
-  apiKey: string,
+  apiKey: string | undefined,
   fetchImpl: typeof fetch,
   log?: Pick<Logger, "warn">,
   signal?: AbortSignal,
@@ -125,7 +125,10 @@ export async function listDeepSeekModels(
   let res: Response;
   try {
     res = await fetchImpl(`${baseUrl.replace(/\/+$/, "")}/models`, {
-      headers: { authorization: `Bearer ${apiKey}`, accept: "application/json" },
+      headers: {
+        ...(apiKey !== undefined && { authorization: `Bearer ${apiKey}` }),
+        accept: "application/json",
+      },
       signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
     });
   } catch (cause) {

@@ -1,4 +1,5 @@
 import {
+  configJsonSchema,
   isModelError,
   isPlatformOnly,
   type ModelProvider,
@@ -222,4 +223,61 @@ describe("org-overridable endpoints and apiKeys", () => {
     expect(net.mock.calls.at(-1)?.[2]).toEqual({ orgId: ORG });
     expect((err as { kind?: string }).kind).toBe("invalid_request");
   });
+});
+
+it("binds brokered chat to the selected endpoint and leaves keyless calls unauthenticated", async () => {
+  const endpoints = ["a", "b"].map((name) => ({
+    ...platformEndpoint(),
+    name,
+    baseUrl: `https://${name}.example/v1`,
+  }));
+  const config = {
+    endpoints,
+    get apiKeys(): never {
+      throw new Error("read apiKeys");
+    },
+  };
+  const sent: unknown[] = [];
+  let provider!: ModelProvider;
+  const reference = vi.fn(async (id: string) => id);
+  await plugin.setup({
+    config,
+    secrets: { configReference: reference },
+    provide: (_: unknown, p: ModelProvider) => {
+      provider = p;
+    },
+    net: {
+      fetch(url: string, init: RequestInit, opts: { secretRef?: string }) {
+        sent.push([url, new Headers(init.headers).get("authorization"), opts.secretRef]);
+        return fetch(`${server.url}/v1/chat/completions`, init);
+      },
+    },
+  } as never);
+  await provider.listModels({ config, credentialPresent: {} });
+  for (const name of ["a", "b"]) {
+    const call = { config, credentialPresent: { apiKeys: name === "a" } };
+    await drain(provider, req(`${name}/m`), call);
+  }
+  expect(reference).toHaveBeenCalledTimes(1);
+  expect(sent).toEqual([
+    ["https://a.example/v1/chat/completions", null, "chat"],
+    ["https://b.example/v1/chat/completions", null, undefined],
+  ]);
+  expect(plugin.permissions?.credentialPlacements).toMatchObject([
+    {
+      id: "chat",
+      field: "apiKeys",
+      operation: "model-provider.stream",
+      destination: { kind: "model-endpoint", field: "endpoints" },
+      method: "POST",
+      pathPrefix: "/chat/completions",
+      placement: { kind: "bearer" },
+    },
+  ]);
+});
+
+it("validates endpoint names without a pattern in the isolated schema", () => {
+  expect(JSON.stringify(configJsonSchema(plugin.config?.deployment as never))).not.toContain(
+    '"pattern"',
+  );
 });

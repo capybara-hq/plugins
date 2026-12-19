@@ -1,4 +1,9 @@
-import { isModelError, type ModelRequest, type ModelStreamEvent } from "@capybara-hq/plugin-sdk";
+import {
+  isModelError,
+  type ModelProvider,
+  type ModelRequest,
+  type ModelStreamEvent,
+} from "@capybara-hq/plugin-sdk";
 import { type FakeModelServer, startFakeModelServer } from "@capybara-hq/testing";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import plugin, { createOpenAIProvider } from "../src/index.js";
@@ -170,4 +175,39 @@ describe("openai: org-overridable config", () => {
     const e = await failure(p.listModels({ config: { apiKey: "sk", baseUrl: "not a url" } }));
     expect(isModelError(e) && e.kind).toBe("invalid_request");
   });
+});
+
+it("uses brokered references without reading the API key or sending SDK credentials", async () => {
+  const config = {
+    get apiKey(): never {
+      throw new Error("read apiKey");
+    },
+    baseUrl: `${server.url}/v1`,
+    models: [model("org-model")],
+  };
+  let provider!: ModelProvider;
+  const sent: unknown[] = [];
+  await plugin.setup({
+    config,
+    secrets: { configReference: async (id: string) => id },
+    provide: (_: unknown, p: ModelProvider) => {
+      provider = p;
+    },
+    net: {
+      fetch(url: string, init: RequestInit, opts: { secretRef?: string }) {
+        const headers = new Headers(init.headers);
+        sent.push([
+          new URL(url).pathname,
+          headers.get("authorization"),
+          headers.get("x-api-key"),
+          opts.secretRef,
+        ]);
+        return fetch(url, init);
+      },
+    },
+  } as never);
+  const call = { config, credentialPresent: { apiKey: true } };
+  await provider.listModels({ config, credentialPresent: {} });
+  await drain(provider.stream(req(), { signal, ...call }));
+  expect(sent).toEqual([["/v1/responses", null, null, "responses"]]);
 });
