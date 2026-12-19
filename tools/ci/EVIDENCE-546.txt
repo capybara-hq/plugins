@@ -1,0 +1,1 @@
+Temporary: makes the CI plan run the full suite on plugins#555 for the #546 evidence. Dropped before merge.
