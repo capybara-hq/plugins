@@ -62,6 +62,9 @@ INCARNATION = RUN_CAP + "/incarnation"
 # The readable copy of the hardened-state record for the non-root subcommands, which cannot read
 # ROOT_STATE. It lives on the per-incarnation tmpfs and binds the same digest and incarnation.
 HARDENED_PUBLIC = RUN_CAP + "/hardened"
+# This incarnation's walk of /workspace for setid files passed (root, on the per-incarnation tmpfs).
+WORKSPACE_WALKED = RUN_CAP + "/workspace-walked"
+WORKSPACE = "/workspace"
 YAMA = "/proc/sys/kernel/yama/ptrace_scope"
 
 SANDBOX = "sandbox"
@@ -894,10 +897,17 @@ def mount_table():
     return out
 
 
-def setuid_problems():
-    """Setuid / setgid files and file capabilities on every mount except proc, sys, dev and
-    nosuid mounts (where the kernel honours neither)."""
+def setuid_problems(top="/", skipped=(WORKSPACE,)):
+    """Setuid / setgid files and file capabilities under `top` on every mount except proc, sys,
+    dev, `skipped` and nosuid mounts (where the kernel honours neither). /workspace can be large,
+    so `version` skips it: settle and harden walk it once per incarnation (workspace_walked)."""
     mounts = mount_table()
+    inherited = False
+    for point, flag in mounts.items():
+        covers = point == "/" or top == point or top.startswith(point + "/")
+        if covers and (inherited is False or len(point) > len(inherited[0])):
+            inherited = (point, flag)
+    inherited = inherited[1] if inherited else False
     sandbox_ids = set()
     for n in CAPYBARA_ACCOUNTS:
         pw = pwd.getpwnam(n)
@@ -905,7 +915,7 @@ def setuid_problems():
     own_uids = {u for u, _ in sandbox_ids}
     own_gids = {g for _, g in sandbox_ids}
     problems = []
-    stack = [("/", mounts.get("/", False))]
+    stack = [(top, inherited)]
     while stack:
         d, nosuid = stack.pop()
         try:
@@ -915,7 +925,7 @@ def setuid_problems():
         with it:
             for e in it:
                 path = e.path if d != "/" else "/" + e.name
-                if path in NEVER_WALKED:
+                if path in NEVER_WALKED or path in skipped:
                     continue
                 try:
                     st = e.stat(follow_symlinks=False)
@@ -1140,7 +1150,34 @@ def sub_version(ctx):
     if problems:
         raise Refusal("escalation_possible", "; ".join(problems[:10]))
     value, _writable = ptrace_scope()
-    return {"contract": CONTRACT, "treeSha256": ctx.digest, "ptraceScope": value}
+    return {"contract": CONTRACT, "treeSha256": ctx.digest, "ptraceScope": value,
+            "workspaceChecked": workspace_walked()}
+
+
+def workspace_walked(inc=None):
+    """Whether this incarnation's /workspace walk passed (a root record on /run/cap)."""
+    if inc is None:
+        try:
+            inc = current_incarnation()
+        except Refusal:
+            return False
+    try:
+        check_root_file(WORKSPACE_WALKED, 0o644, "file")
+    except (FileNotFoundError, Refusal):
+        return False
+    rec = read_json_nofollow(WORKSPACE_WALKED)
+    return rec is not None and rec.get("incarnation") == inc
+
+
+def walk_workspace(inc):
+    """Walks /workspace for setid files once per incarnation; refuses while one is found."""
+    if workspace_walked(inc):
+        return
+    if os.path.isdir(WORKSPACE):
+        problems = setuid_problems(WORKSPACE, ())
+        if problems:
+            raise Refusal("escalation_possible", "; ".join(problems[:10]))
+    write_in(RUN_CAP, "workspace-walked", canonical({"incarnation": inc}), 0o644)
 
 
 def ensure_incarnation():
@@ -1232,6 +1269,7 @@ def sub_settle(ctx):
             break
     swept += freeze_and_kill(select, uids)
     evict_records(f["now"])
+    walk_workspace(inc)
     return {"incarnation": inc, "swept": swept}
 
 
@@ -1353,6 +1391,7 @@ def sub_harden(ctx):
     problems = escalation_problems()
     if problems:
         raise Refusal("escalation_possible", "; ".join(problems[:10]))
+    walk_workspace(inc)
     rec = canonical({"agentDigest": ctx.digest, "incarnation": inc})
     try:
         if read_json_nofollow(HARDENED) != json.loads(rec):
