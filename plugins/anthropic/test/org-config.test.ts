@@ -263,3 +263,43 @@ describe("anthropic org-overridable config", () => {
     expect(server.requests.length).toBe(before);
   });
 });
+
+it("uses brokered references without reading the API key or sending SDK credentials", async () => {
+  const config = {
+    get apiKey(): never {
+      throw new Error("read apiKey");
+    },
+    baseUrl: server.url,
+    models: ["claude-sonnet-5"],
+  };
+  let provider!: ModelProvider;
+  const sent: unknown[] = [];
+  await plugin.setup({
+    config,
+    kv: memoryKv(),
+    secrets: { configReference: async (id: string) => id },
+    provide: (_: unknown, p: ModelProvider) => {
+      provider = p;
+    },
+    net: {
+      fetch(url: string, init: RequestInit, opts: { secretRef?: string }) {
+        const headers = new Headers(init.headers);
+        sent.push([
+          new URL(url).pathname,
+          headers.get("authorization"),
+          headers.get("x-api-key"),
+          opts.secretRef,
+        ]);
+        return fetch(url, init);
+      },
+    },
+  } as never);
+  const call = { config, credentialPresent: { apiKey: true } };
+  await provider.listModels(call);
+  await drain(provider, req("claude-haiku-5-5"), call);
+  expect(sent).toEqual([
+    ["/v1/models/claude-sonnet-5", null, null, "catalog"],
+    ["/v1/models/claude-haiku-5-5", null, null, "stream-model"],
+    ["/v1/messages", null, null, "messages"],
+  ]);
+});
