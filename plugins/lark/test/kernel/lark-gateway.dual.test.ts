@@ -280,6 +280,14 @@ it("shares Lark sockets between gateways and acks redelivery only after the surv
     blocked.response.writeHead(204).end();
     expect((await first.waitForAck(redelivery)).code).toBe(200);
 
+    // Acceptance precedes the model run. Let the redelivery finish before another
+    // message in the same thread can interrupt or join that run.
+    await waitFor(
+      async () =>
+        first.messages.find((m) => first.cardText(first.finalCard(m)) === "before takeover"),
+      10_000,
+      "reply to the redelivered message",
+    );
     const barrier = first.pushEvent(dm("om_gateway_barrier", "echo:after takeover"));
     expect((await first.waitForAck(barrier)).code).toBe(200);
     await waitFor(
