@@ -186,6 +186,90 @@ describe.skipIf(!READY)("device-e2b live", { timeout: 180_000 }, () => {
     expect(r.stdout).toBe("sandbox\n/workspace\n/workspace\n");
   });
 
+  /**
+   * E2B's template build ends with a stage of its own that adds `user` (empty password, group
+   * `sudo`, `NOPASSWD: ALL`), so the sandbox user could `su user`, then `sudo`, and become root.
+   * The provider hardens every VM before its first sandbox-user command. This is the permanent
+   * regression check of that chain, also after a cold resume (suspend drops memory).
+   */
+  it("the sandbox user cannot become root: su to E2B's user, then sudo, is closed", async () => {
+    const chain = async () => {
+      const r = await run(
+        [
+          "su -s /bin/sh -c 'sudo -n id -u' user </dev/null 2>&1; echo \"user-sudo=$?\"",
+          "su -s /bin/sh -c 'id -u' root </dev/null 2>&1; echo \"root=$?\"",
+          'sudo -n id -u </dev/null 2>&1; echo "sudo=$?"',
+          'getent shadow root user 2>&1; echo "shadow=$?"',
+        ].join("; "),
+      );
+      console.info(`[e2b-live] su/sudo chain: ${JSON.stringify(r.stdout)}`);
+      expect(r.stdout).not.toMatch(/^0$/m);
+      expect(r.stdout).not.toMatch(/(user-sudo|root|sudo)=0$/m);
+      expect(r.stdout).toMatch(/user-sudo=[1-9]/);
+      expect(r.stdout).toMatch(/root=[1-9]/);
+    };
+    await chain();
+    await sbx.suspend(h, sig());
+    expect(await sbx.resume(h, sig())).toBe("resumed");
+    await chain();
+  });
+
+  /**
+   * envd runs as root on port 49983 inside the VM. The provider creates every VM with `secure`, so
+   * envd requires the access token. A sandbox-user process must not run anything as root through
+   * envd without it, and must not find the token in its environment, in files or in envd's /proc.
+   * (A one-off root scan found the token in no file and no /proc entry.) MMDS gives the sandbox user `accessTokenHash` (a hash, not the token): recorded, not refused.
+   */
+  it("the sandbox user cannot use envd as root without the access token, nor read the token", async () => {
+    const probe = `
+import base64, glob, json, os, struct, urllib.error, urllib.request
+E = "http://127.0.0.1:49983"
+def call(method, path, body=None, headers=None):
+    r = urllib.request.Request(E + path, data=body, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            return resp.status
+    except urllib.error.HTTPError as e:
+        return e.code
+root = {"Authorization": "Basic " + base64.b64encode(b"root:").decode()}
+msg = json.dumps({"process": {"cmd": "/usr/bin/id", "args": []}}).encode()
+start = dict(root, **{"Content-Type": "application/connect+json", "Connect-Protocol-Version": "1"})
+out = {
+    "files": call("GET", "/files?path=/etc/shadow", headers=root),
+    "filesUser": call("GET", "/files?path=/etc/shadow&username=root"),
+    "start": call("POST", "/process.Process/Start", bytes(1) + struct.pack(">I", len(msg)) + msg, start),
+    "envKeys": sorted(k for k in os.environ if "TOKEN" in k.upper()),
+    "envdEnviron": [],
+}
+for p in glob.glob("/proc/[0-9]*/cmdline"):
+    try:
+        if open(p, "rb").read().split(bytes(1))[0].endswith(b"/envd"):
+            try:
+                open(p.replace("cmdline", "environ"), "rb").read(1)
+                out["envdEnviron"].append("readable")
+            except OSError:
+                out["envdEnviron"].append("denied")
+    except OSError:
+        pass
+print(json.dumps(out))
+`;
+    const r = await run(`python3 -c '${probe.replaceAll("'", "'\\''")}'`);
+    expect(r.exitCode).toBe(0);
+    const out = JSON.parse(r.stdout) as Record<string, unknown>;
+    console.info(`[e2b-live] envd without the token: ${r.stdout.trim()}`);
+    expect(out.files).toBe(401);
+    expect(out.filesUser).toBe(401);
+    expect(out.start).toBe(401);
+    expect(out.envKeys).toEqual([]);
+    expect(out.envdEnviron).toContain("denied");
+    expect(out.envdEnviron).not.toContain("readable");
+    // the VM was made secure: E2B handed out a token, which the provider requires (targetOf)
+    const info = await api.json<{ envdAccessToken?: string }>("GET", `/sandboxes/${h.id}`, {
+      signal: sig(),
+    });
+    expect(info.data?.envdAccessToken ?? "").not.toBe("");
+  });
+
   it("files: write / read / stat, /skills read-only for the sandbox user", async () => {
     await sbx.writeFile(h, "/workspace/d/a.txt", enc.encode("hi 中文"), sig());
     const r = await sbx.readFile(h, "/workspace/d/a.txt", { maxBytes: 100, signal: sig() });

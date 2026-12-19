@@ -118,6 +118,38 @@ or the device is recreated**; the timeout is pushed to at least "command timeout
   that is gone nevertheless surfaces as `FileSystemGoneError` from `create` (`gone` from `resume`), and the kernel shows the device's files as
   lost, never a silent empty workspace. Phase 1 has no export to object storage.
 
+## VM hardening (before any sandbox-user command)
+
+E2B's template build ends with a stage of its own, after the image's steps. It adds the account
+`user` with an empty password, puts it in `sudo` and adds `user ALL=(ALL:ALL) NOPASSWD: ALL`; root's
+empty password and PAM's `nullok` stay. Without more, the sandbox user could run `su user`, then
+`sudo`, and become root. So on every connect (create, resume, a running VM, a cold reboot) the
+provider first runs a script as root that:
+
+- locks every account with an empty password, root included;
+- locks `user`, gives it the shell `/usr/sbin/nologin` and empties the groups `sudo`, `admin` and `wheel`;
+- deletes every `NOPASSWD` and `!authenticate` line in `/etc/sudoers` and `/etc/sudoers.d`;
+- removes `nullok` from every PAM file.
+
+It then verifies all of that, and also checks:
+
+- no account other than root has uid 0;
+- the sandbox and service users are in no supplementary group and have their own primary groups;
+- sudoers includes only `/etc/sudoers.d`, has no passwordless rule continued over lines with a
+  backslash, and passes `visudo -c` when visudo exists;
+- the auth stacks of `su`, `su-l`, `sudo`, `sudo-i` and `common-auth` have no `pam_permit` as
+  sufficient, no `pam_wheel trust`, and no `pam_rootok` without the normal stack after it;
+- no setuid or setgid file exists outside a fixed allowlist (the image's plus E2B's `sudo`,
+  `fusermount3` and `mount.nfs`), and no file has a capability. Both checks cover every mount in
+  `/proc/self/mountinfo` that is neither `nosuid` nor a kernel pseudo file system;
+- on the first run of a boot, no process of a login account (uid 1000 or more) exists yet.
+
+A VM that fails the check is refused: nothing runs on it as the sandbox user. The template itself
+is never changed, only the VM's disk. The template must have no start command. The plugin builds
+its template from the image with no steps and no start command, and at boot only root and system
+accounts run. The live suite keeps the `su` → `sudo` chain and an envd-without-token probe as
+regression checks.
+
 ## exec and files
 
 - **exec**: envd's `process.Process/Start` (a server stream of the Connect protocol), run as the `sandbox` user:
@@ -396,6 +428,7 @@ The third parameter of `createE2BSandbox(config, { log }, testOptions)` can be p
 
 - `envdUrl`: the envd address is changed to this (routed by the `E2b-Sandbox-Id` request header), instead of being assembled from the sandbox id and domain.
 - `listPath`: the PATH `list` / `scan` run with (the fake E2B runs commands on the test machine).
+- `hardening`: the system root and trusted owner the VM hardening edits and checks instead of `/` and root (the fake E2B runs commands on the test machine).
 - `loseBackgroundAck(taskId)`: drops a background start's acknowledgement as if the transport lost
   it (the live lost-acknowledgement test).
 - `backgroundStartCommand(taskId, cmd)`: replaces the real `bg-start` command of a background start.

@@ -20,7 +20,7 @@ import { finishList, finishScan, LIST_PATH, OUTSIDE_WORKSPACE_REASON } from "../
 import { limits, newExecTag, type ShortProvider, shortShapes } from "./call-shapes.js";
 import { historyDatabase } from "./database.js";
 import { proxyOf } from "./fake-e2b-proxy.js";
-import { fakeSystemPath } from "./system-path.js";
+import { fakeHardening, fakeSystemPath } from "./system-path.js";
 
 /** The fence token every lifecycle call carries here (device update fencing). */
 const FENCE = { token: 1 };
@@ -127,7 +127,12 @@ describe("device-e2b list and scan (fake E2B)", { timeout: 20_000 }, () => {
       createE2BSandbox(
         cfg,
         { db, fetch, log: silent },
-        { envdUrl: fake.url, listPath: `${bin}:/usr/bin:/bin`, systemPath },
+        {
+          envdUrl: fake.url,
+          hardening: fakeHardening(),
+          listPath: `${bin}:/usr/bin:/bin`,
+          systemPath,
+        },
       ),
     );
     h = await provision();
@@ -264,7 +269,7 @@ describe("device-e2b list and scan (fake E2B)", { timeout: 20_000 }, () => {
       const plain = createE2BSandbox(
         cfg,
         { db, fetch, log: silent },
-        { envdUrl: fake.url, systemPath },
+        { envdUrl: fake.url, hardening: fakeHardening(), systemPath },
       );
       await plain.list?.(h, "/workspace", { limit: 1, signal: sig() }).catch(() => undefined); // this machine may keep python3 / timeout elsewhere
       const start = fake.calls.filter((c) => c.path === "/process.Process/Start").at(-1);
@@ -417,7 +422,7 @@ describe("device-e2b list and scan (fake E2B)", { timeout: 20_000 }, () => {
         const bare = createE2BSandbox(
           cfg,
           { db, fetch, log: silent },
-          { envdUrl: fake.url, listPath: empty, systemPath },
+          { envdUrl: fake.url, hardening: fakeHardening(), listPath: empty, systemPath },
         );
         const o = { signal: sig() };
         await expect(bare.list?.(h, "/workspace", { ...o, limit: 1 })).rejects.toThrow(

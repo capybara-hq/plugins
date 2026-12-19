@@ -3,14 +3,16 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import {
   CLOCK_SKEW_MS,
   deviceExecTag,
@@ -44,7 +46,7 @@ import {
 } from "./call-shapes.js";
 import { historyDatabase } from "./database.js";
 import { networkUpdateAt, networkUpdates, proxyOf } from "./fake-e2b-proxy.js";
-import { fakeSystemPath } from "./system-path.js";
+import { fakeHardening, fakeSystemPath, STOCK_PAM_SU, STOCK_PASSWD } from "./system-path.js";
 
 /** The fence token every lifecycle call carries here (device update fencing). */
 const FENCE = { token: 1 };
@@ -139,6 +141,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
     server: FakeE2BServer = fake,
     database: () => ReturnType<typeof db> = db,
     path = systemPath,
+    hardening = fakeHardening(),
   ) => {
     const log: Logger = {
       info: () => undefined,
@@ -152,7 +155,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       createE2BSandbox(
         { ...cfg, apiUrl: server === fake ? netProxy.url : server.url, ...over },
         { db: database, fetch, log },
-        { envdUrl: server.url, systemPath: path, backgroundDir },
+        { envdUrl: server.url, hardening, systemPath: path, backgroundDir },
       ),
     );
   };
@@ -180,12 +183,244 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
   });
   warns = [];
 
+  /** The processes running in a fake VM, without the hardening that precedes every command. */
+  const workOf = (id: string) =>
+    fake.running(id).filter((p) => !p.args.includes("capybara-harden"));
+
   const createdBody = (server: FakeE2BServer = fake) => {
     const c = server.calls.filter((x) => x.method === "POST" && x.path === "/v2/sandboxes").at(-1);
     return c?.body as Record<string, unknown>;
   };
   const pauseBodies = (id: string, server: FakeE2BServer = fake) =>
     server.calls.filter((x) => x.path === `/sandboxes/${id}/pause`).map((x) => x.body);
+
+  describe("VM hardening (E2B's sudo user)", () => {
+    const starts = (from: number, id: string) =>
+      fake.calls
+        .slice(from)
+        .filter((c) => c.path === "/process.Process/Start" && c.sandboxId === id);
+    const read = (root: string, path: string) => readFileSync(join(root, path), "utf8");
+
+    it("locks the accounts, sudoers and PAM as root before the first sandbox-user command", async () => {
+      const hard = fakeHardening();
+      const s = make({}, fake, db, systemPath, hard);
+      const name = sbxName();
+      const fileSystem = await s.createFileSystem({ name, limits: limits(), signal: sig() });
+      const from = fake.calls.length;
+      const h = await s.create({ fence: FENCE, name, limits: limits(), fileSystem, signal: sig() });
+      await s.exec(h, {
+        ...who(),
+        command: "true",
+        timeoutMs: 5000,
+        maxOutputBytes: 100,
+        signal: sig(),
+      });
+      const all = starts(from, h.id);
+      const first = all.findIndex((c) => c.user !== "root");
+      const harden = all.findIndex((c) => argsOf(c).includes("capybara-harden"));
+      expect(harden).toBeGreaterThanOrEqual(0);
+      expect(all[harden]?.user).toBe("root");
+      expect(first).toBeGreaterThan(harden);
+      expect(read(hard.root, "etc/shadow")).toMatch(/^root:!:/m);
+      expect(read(hard.root, "etc/shadow")).toMatch(/^user:!:/m);
+      expect(read(hard.root, "etc/passwd")).toMatch(
+        /^user:x:1101:1101::\/home\/user:\/usr\/sbin\/nologin$/m,
+      );
+      expect(read(hard.root, "etc/passwd")).toMatch(
+        /^sandbox:x:1000:1000::\/workspace:\/bin\/bash$/m,
+      );
+      expect(read(hard.root, "etc/group")).toMatch(/^sudo:x:27:$/m);
+      expect(read(hard.root, "etc/gshadow")).toMatch(/^sudo:\*::$/m);
+      expect(read(hard.root, "etc/sudoers")).not.toMatch(/NOPASSWD/);
+      expect(read(hard.root, "etc/sudoers")).toMatch(/^@includedir \/etc\/sudoers.d$/m);
+      expect(read(hard.root, "etc/pam.d/common-auth")).not.toMatch(/nullok/);
+      expect(read(hard.root, "etc/pam.d/common-auth")).toMatch(/pam_unix\.so/);
+    });
+
+    it("hardens again on every connect: a rule added back is removed before the next command", async () => {
+      const hard = fakeHardening();
+      const s = make({}, fake, db, systemPath, hard);
+      const h = await provision(s);
+      writeFileSync(join(hard.root, "etc/sudoers.d/e2b"), "user ALL=(ALL) NOPASSWD: ALL\n");
+      writeFileSync(
+        join(hard.root, "etc/shadow"),
+        read(hard.root, "etc/shadow").replace(/^root:!:/m, "root::"),
+      );
+      const r = await s.exec(h, {
+        ...who(),
+        command: "echo ok",
+        timeoutMs: 5000,
+        maxOutputBytes: 100,
+        signal: sig(),
+      });
+      expect(r.stdout).toBe("ok\n");
+      expect(read(hard.root, "etc/sudoers.d/e2b")).toBe("");
+      expect(read(hard.root, "etc/shadow")).toMatch(/^root:!:/m);
+    });
+
+    it("a login account's process after this boot's hardening is the sandbox's own work", async () => {
+      const hard = fakeHardening();
+      const s = make({}, fake, db, systemPath, hard);
+      const h = await provision(s);
+      mkdirSync(join(hard.root, "proc/4242"), { recursive: true });
+      writeFileSync(
+        join(hard.root, "proc/4242/status"),
+        "Name:\tsh\nUid:\t1000\t1000\t1000\t1000\n",
+      );
+      const exec = (command: string) =>
+        s.exec(h, { ...who(), command, timeoutMs: 5000, maxOutputBytes: 100, signal: sig() });
+      expect((await exec("echo ok")).stdout).toBe("ok\n");
+      // a new boot (another id) checks again
+      writeFileSync(
+        join(hard.root, "proc/sys/kernel/random/boot_id"),
+        "00000000-0000-4000-8000-000000000000\n",
+      );
+      const e = await exec("true").catch((x: unknown) => x);
+      expect(String((e as Error).message)).toMatch(
+        /a process of uid 1000 ran before the hardening/,
+      );
+    });
+
+    it.each([
+      [
+        "an unexpected setuid file",
+        (root: string) => {
+          writeFileSync(join(root, "usr/bin/evil"), "");
+          chmodSync(join(root, "usr/bin/evil"), 0o4755);
+        },
+        /unexpected setuid or setgid file \/usr\/bin\/evil/,
+      ],
+      [
+        "a second uid 0",
+        (root: string) => {
+          writeFileSync(join(root, "etc/passwd"), `${STOCK_PASSWD}toor:x:0:0::/root:/bin/sh\n`);
+        },
+        /other than root has uid 0/,
+      ],
+      [
+        "a sudoers include outside sudoers.d",
+        (root: string) => {
+          writeFileSync(join(root, "etc/sudoers"), "@include /tmp/rules\n");
+        },
+        /includes another file/,
+      ],
+      [
+        "a file with a capability",
+        (root: string) => {
+          writeFileSync(join(root, "usr/bin/capped"), "");
+          writeFileSync(join(root, "usr/bin/capped.cap"), "");
+        },
+        /a file has capabilities: .*\/usr\/bin\/capped cap_setuid=ep/,
+      ],
+      [
+        "no mountinfo",
+        (root: string) => {
+          rmSync(join(root, "proc/self/mountinfo"));
+        },
+        /no mountinfo/,
+      ],
+      [
+        "the sandbox user in group disk",
+        (root: string) => {
+          writeFileSync(join(root, "etc/group"), `${read(root, "etc/group")}disk:x:6:sandbox\n`);
+        },
+        /sandbox or service user is in a supplementary group/,
+      ],
+      [
+        "the service user in a group through gshadow",
+        (root: string) => {
+          writeFileSync(
+            join(root, "etc/gshadow"),
+            `${read(root, "etc/gshadow")}root2:*::capybara-svc\n`,
+          );
+        },
+        /sandbox or service user is in a supplementary group/,
+      ],
+      [
+        "a NOPASSWD rule continued over lines",
+        (root: string) => {
+          writeFileSync(join(root, "etc/sudoers.d/cont"), "user ALL=(ALL) \\\n  NOPASSWD: ALL\n");
+        },
+        /passwordless rule continued over lines/,
+      ],
+      [
+        "sudoers that visudo rejects",
+        (root: string) => {
+          writeFileSync(join(root, "etc/.visudo-fail"), "");
+        },
+        /visudo rejects/,
+      ],
+      [
+        "pam_permit sufficient for su",
+        (root: string) => {
+          writeFileSync(
+            join(root, "etc/pam.d/su"),
+            `auth sufficient pam_permit.so\n${STOCK_PAM_SU}`,
+          );
+        },
+        /pam.d\/su lets an account in without its password/,
+      ],
+      [
+        "pam_wheel trust for sudo",
+        (root: string) => {
+          writeFileSync(
+            join(root, "etc/pam.d/sudo"),
+            "auth\tsufficient\tpam_wheel.so trust\n@include common-auth\n",
+          );
+        },
+        /pam.d\/sudo lets an account in without its password/,
+      ],
+      [
+        "pam_rootok without the normal stack",
+        (root: string) => {
+          writeFileSync(
+            join(root, "etc/pam.d/su"),
+            "auth sufficient pam_rootok.so\nauth required pam_permit.so\n",
+          );
+        },
+        /pam.d\/su lets an account in without its password/,
+      ],
+      [
+        "a login account's process before the boot's first hardening",
+        (root: string) => {
+          mkdirSync(join(root, "proc/4242"), { recursive: true });
+          writeFileSync(
+            join(root, "proc/4242/status"),
+            "Name:\tsh\nUid:\t1000\t1000\t1000\t1000\n",
+          );
+        },
+        /a process of uid 1000 ran before the hardening/,
+      ],
+      [
+        "no account files",
+        (root: string) => {
+          rmSync(join(root, "etc/shadow"));
+        },
+        /missing .*etc\/shadow/,
+      ],
+    ])("refuses the VM with %s: no sandbox-user command runs", async (_, plant, why) => {
+      const hard = fakeHardening();
+      const s = make({}, fake, db, systemPath, hard);
+      const name = sbxName();
+      const fileSystem = await s.createFileSystem({ name, limits: limits(), signal: sig() });
+      plant(hard.root);
+      const from = fake.calls.length;
+      const e = await s
+        .create({ fence: FENCE, name, limits: limits(), fileSystem, signal: sig() })
+        .catch((x: unknown) => x);
+      expect(String((e as Error).message)).toMatch(/failed its security hardening/);
+      expect(String((e as Error).message)).toMatch(why);
+      expect(starts(from, fileSystem.id).every((c) => c.user === "root")).toBe(true);
+      const ex = await s
+        .exec(
+          { id: fileSystem.id },
+          { ...who(), command: "true", timeoutMs: 5000, maxOutputBytes: 100, signal: sig() },
+        )
+        .catch((x: unknown) => x);
+      expect(String((ex as Error).message)).toMatch(/failed its security hardening/);
+      expect(starts(from, fileSystem.id).every((c) => c.user === "root")).toBe(true);
+    });
+  });
 
   describe("file systems and instances", () => {
     beforeAll(() => {
@@ -313,8 +548,8 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
         maxOutputBytes: 100,
         signal: ac.signal,
       });
-      await waitFor(() => fake.running(h.id).length === 1);
-      const pid = fake.running(h.id)[0]?.pid as number;
+      await waitFor(() => workOf(h.id).length === 1);
+      const pid = workOf(h.id)[0]?.pid as number;
       await sbx.suspend(h, sig());
       expect(fake.sandboxes.get(h.id)).toMatchObject({ state: "paused", pausedWithMemory: false });
       await waitFor(() => !fake.alive(pid));
@@ -322,7 +557,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       await p.catch(() => undefined);
       await sbx.suspend(h, sig()); // already paused (409) also succeeds
       expect(await sbx.resume(h, sig())).toBe("resumed");
-      expect(fake.running(h.id)).toEqual([]);
+      expect(workOf(h.id)).toEqual([]);
       expect((await sbx.stat(h, "/workspace/f", sig()))?.size).toBe(1);
     });
 
@@ -1786,7 +2021,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
         const s = createE2BSandbox(
           { ...cfg, apiUrl: proxy.url, template: undefined },
           { db, fetch, log: console },
-          { envdUrl: p.url, systemPath },
+          { envdUrl: p.url, hardening: fakeHardening(), systemPath },
         );
         const e = await s
           .createFileSystem({ name: sbxName(), limits: limits(), signal: sig() })
@@ -1816,7 +2051,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
         const s = createE2BSandbox(
           { ...cfg, apiUrl: proxy.url, template: undefined },
           { db, fetch, log: console },
-          { envdUrl: p.url, systemPath },
+          { envdUrl: p.url, hardening: fakeHardening(), systemPath },
         );
         await expect(
           s.createFileSystem({ name: sbxName(), limits: limits(), signal: sig() }),
@@ -1850,7 +2085,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       const s = createE2BSandbox(
         { ...cfg, apiUrl: p.url, template: undefined },
         { db, fetch, log: console, signal: life.signal },
-        { envdUrl: p.url, systemPath },
+        { envdUrl: p.url, hardening: fakeHardening(), systemPath },
       );
       const started = s
         .createFileSystem({ name: sbxName(), limits: limits(), signal: sig() })
@@ -1949,7 +2184,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       expect(r.exitCode).toBeNull();
       expect(r.stdout).toContain("started");
       expect(Date.now() - started).toBeLessThan(5000);
-      await waitFor(() => fake.running(h.id).length === 0);
+      await waitFor(() => workOf(h.id).length === 0);
       expect(await make().backgroundStatus(h, { tag }, sig())).toEqual({
         state: "exited",
         exitCode: null,
@@ -1961,8 +2196,8 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       const ac = new AbortController();
       const tag = newExecTag();
       const p = run("echo begin; sleep 30", { signal: ac.signal, tag });
-      await waitFor(() => fake.running(h.id).length > 0);
-      const pids = fake.running(h.id).map((x) => x.pid);
+      await waitFor(() => workOf(h.id).length > 0);
+      const pids = workOf(h.id).map((x) => x.pid);
       await new Promise((r) => setTimeout(r, 200));
       ac.abort(new Error("cancelled"));
       const r = await p;
@@ -1989,7 +2224,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       expect(fake.reboots.get(h.id)).toBe(r0 + 1);
       expect(fake.sandboxes.get(h.id)?.state).toBe("running");
       expect(warns.join("\n")).toMatch(/rebooting/);
-      await waitFor(() => fake.running(h.id).length === 0);
+      await waitFor(() => workOf(h.id).length === 0);
       expect(await make().backgroundStatus(h, { tag }, sig())).toEqual({
         state: "exited",
         exitCode: null,
@@ -2033,7 +2268,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
           sandboxId: h.id,
           err: expect.stringMatching(/500/),
         });
-        await waitFor(() => fake.running(h.id).length === 0);
+        await waitFor(() => workOf(h.id).length === 0);
       }
     });
 
@@ -2177,12 +2412,9 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
     it("the command is killed inside the sandbox at its deadline even with nobody watching", async () => {
       const started = Date.now();
       await orphan("sleep 31 & sleep 32; echo never > /workspace/never", 1000);
-      await waitFor(() => fake.running(h.id).length === 1);
-      const pids = fake.running(h.id).map((p) => p.pid);
-      await waitFor(
-        () => fake.running(h.id).length === 0 && pids.every((p) => !fake.alive(p)),
-        15_000,
-      );
+      await waitFor(() => workOf(h.id).length === 1);
+      const pids = workOf(h.id).map((p) => p.pid);
+      await waitFor(() => workOf(h.id).length === 0 && pids.every((p) => !fake.alive(p)), 15_000);
       const elapsed = Date.now() - started;
       expect(elapsed).toBeGreaterThanOrEqual(1000);
       expect(elapsed).toBeLessThan((1 + IN_SANDBOX_GRACE_SECONDS + 5) * 1000);
@@ -2202,12 +2434,9 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
         await orphan("sleep 33 & sleep 34; echo never > /workspace/never", 1000, {
           PATH: `${planted}:${systemPath}`,
         });
-        await waitFor(() => fake.running(h.id).length === 1);
-        const pids = fake.running(h.id).map((p) => p.pid);
-        await waitFor(
-          () => fake.running(h.id).length === 0 && pids.every((p) => !fake.alive(p)),
-          15_000,
-        );
+        await waitFor(() => workOf(h.id).length === 1);
+        const pids = workOf(h.id).map((p) => p.pid);
+        await waitFor(() => workOf(h.id).length === 0 && pids.every((p) => !fake.alive(p)), 15_000);
         expect(Date.now() - started).toBeLessThan((1 + IN_SANDBOX_GRACE_SECONDS + 5) * 1000);
         expect(await sbx.stat(h, "/workspace/never", sig())).toBeNull();
         expect(await sbx.stat(h, "/workspace/planted.log", sig())).toBeNull();
@@ -2294,12 +2523,12 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       const bStop = new AbortController();
       const a = run("sleep 51 & sleep 52", { tag: ta });
       const b = run("sleep 53; echo never", { tag: tb, signal: bStop.signal });
-      await waitFor(() => fake.running(h.id).length === 2);
-      const before = fake.running(h.id).map((p) => p.pid);
+      await waitFor(() => workOf(h.id).length === 2);
+      const before = workOf(h.id).map((p) => p.pid);
       await sbx.kill(h, { tags: [ta] }, sig());
       const ra = await a;
       expect(ra.exitCode).not.toBe(0);
-      await waitFor(() => fake.running(h.id).length === 1);
+      await waitFor(() => workOf(h.id).length === 1);
       expect(before.filter((p) => fake.alive(p))).toHaveLength(1);
       const kill = fake.calls.filter((c) => c.path === "/process.Process/Start").at(-1);
       expect(kill?.user).toBe("sandbox");
@@ -2314,10 +2543,10 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       const sibling = tag.slice(0, -1) + (tag.endsWith("0") ? "1" : "0");
       const short = run("sleep 61", { tag });
       const long = run("sleep 62", { tag: sibling, signal: stop.signal });
-      await waitFor(() => fake.running(h.id).length === 2);
+      await waitFor(() => workOf(h.id).length === 2);
       await sbx.kill(h, { tags: [tag] }, sig());
       expect((await short).exitCode).not.toBe(0);
-      await waitFor(() => fake.running(h.id).length === 1);
+      await waitFor(() => workOf(h.id).length === 1);
       stop.abort();
       expect(await long).toMatchObject({ exitCode: null, timedOut: false });
     });
