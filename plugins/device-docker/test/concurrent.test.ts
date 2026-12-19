@@ -36,7 +36,7 @@ const sig = () => AbortSignal.timeout(120_000);
 describe.skipIf(!dockerAvailable)("device-docker concurrent exec", { timeout: 120_000 }, () => {
   let images: TestImages;
   let proxy: SocketProxy;
-  const netName = `capybara-sandbox-test-${RUN}`;
+  const netName = `cap-sandbox-test-${RUN}`;
   let sbx: ShortProvider;
 
   beforeAll(async () => {

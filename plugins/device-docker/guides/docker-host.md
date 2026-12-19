@@ -34,7 +34,7 @@ read-only. Compose also sets the runtime to `runc` (see "Runtime" below);
 
 Run the proxy as a container on a Docker network that the kernel's containers (every role: `api`,
 `worker` and `gateway`) join too, with no published port. Give that network a name that does not
-start with `cap` (the proxy lets the plugin attach containers to `cap…` networks), and never attach
+start with `cap-` (the proxy lets the plugin attach containers to `cap-…` networks), and never attach
 device containers to it.
 
 ```bash

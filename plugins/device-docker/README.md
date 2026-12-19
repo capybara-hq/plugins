@@ -33,7 +33,7 @@ A `too_old` result leaves the outcome unknown. Never rerun the command.
 |---|---|---|
 | `endpoint` | (required) | Address of the socket proxy (core's `docker/sandbox-proxy`), never the raw Docker socket: `tcp://host:2375` or `unix:///path`. Docker Compose deployments preconfigure `tcp://sandbox-proxy:2375`; other setups: [Run the Docker host](#run-the-docker-host) |
 | `runtime` | `runsc` | `runsc` (gVisor; it must be registered in the Docker daemon first, see [Isolation and limits](#isolation-and-limits)) or `runc`, an explicit opt-out under which every device shares the host kernel. On a daemon without runsc, `create` fails with an English error naming `extensionConfig."device-docker".runtime` and the runc opt-out |
-| `network` | `capybara-sandbox` | Name of the shared sandbox network every egress proxy joins for its outbound leg; it must start with `cap` (the socket proxy only allows such networks); if it does not exist the plugin creates it as a bridge with `enable_icc=false` (containers cannot reach each other) |
+| `network` | `cap-sandbox` | Name of the shared sandbox network every egress proxy joins for its outbound leg; it must start with `cap-` (the socket proxy only allows such networks); if it does not exist the plugin creates it as a bridge with `enable_icc=false` (containers cannot reach each other) |
 | `egressProxyImage` | `ghcr.io/capybara-hq/capybara-sandbox-egress:<plugin version>` | Egress proxy image (`egress-proxy/Dockerfile`); set it to use your own build (the offline route below) |
 | `volumeDriver` | (unset, uses local) | Driver for the workspace volume; when set, `DriverOpts.size=<diskMb>M` is passed (at `createFileSystem`) |
 | `deniedCidrs` | (unset) | The deployment's own public or corporate ranges (IPv4 / IPv6 CIDRs such as `203.0.113.0/24`, at most 256; a single address is `/32` or `/128`) that every egress proxy refuses whatever a call's private hosts list, on top of its built-in list; invalid entries fail the config. Passed to the proxy as `DENIED_CIDRS` and with every rules apply. See [Network and egress](#network-and-egress) |
@@ -99,19 +99,25 @@ plugin upgrade moves both images with it and the kernel never needs to know the 
 
 The proxy and its config live in capybara-hq/core: [`docker/sandbox-proxy/haproxy.cfg`](https://github.com/capybara-hq/core/tree/main/docker/sandbox-proxy/haproxy.cfg).
 
-HAProxy (the official image, pinned by digest); the proxy runs as root (to read the socket). Two checks:
+HAProxy (the official image, pinned by digest). Its one backend is the Unix socket of core's `device-engine-guard`
+(`/run/capybara-device-engine-guard/guard.sock`), the only holder of the Docker socket: the guard answers `GET /_capybara/challenge` and
+`GET /_capybara/attest` itself and forwards a business request only on a guard connection that attested. HAProxy deletes any client copy of
+`x-capybara-src` and sets it from the client address, never reuses a backend connection across clients (`http-reuse never`, no retries, at most 256 guard connections), waits
+at most 16 min for an answer (an image pull may take 15) and ends an exec tunnel after 120 s without data. The plugin sends every query
+value unencoded (image references, `cap-` names, numbers), because the guard refuses any `%` escape. Two checks:
 
-1. **Paths and names**: only the endpoints the plugin actually calls are allowed (container create / inspect / start / stop / kill / restart / unpause / remove,
+1. **Paths and names**: every Engine path carries exactly the `/v1.44/` prefix (any other version, or none, gets 403); methods are GET, POST
+   and DELETE only (no HEAD). Only the endpoints the plugin actually calls are allowed (container create / inspect / start / stop / kill / restart / pause / unpause / remove,
    exec create / start / inspect, volume create / inspect / remove, network create / inspect / remove, image inspect / pull,
-   `_ping` / `version`), everything else gets 403. The query string of an image pull (`POST /images/create`) may only be a single `fromImage`: `fromSrc`
-   (importing an arbitrary filesystem from a URL or the request body), `repo` / `tag` (renaming to overwrite an image), `message` and `changes` always get 403. Containers and volumes accept only names starting with `cap-` (creating a container requires `?name=cap-…`), and networks accept only names starting with `cap`;
+   `version`, and the guard's `/_capybara/challenge` and `/_capybara/attest`, exact and without a query); no listing; everything else gets 403. The query string of an image pull (`POST /images/create`) may only be a single `fromImage`: `fromSrc`
+   (importing an arbitrary filesystem from a URL or the request body), `repo` / `tag` (renaming to overwrite an image), `message` and `changes` always get 403. Containers and volumes accept only names starting with `cap-` (creating a container requires `?name=cap-…`), and networks accept only names starting with `cap-`;
    the plugin always accesses containers by name and never by id. Exec instances (`/exec/{id}/…`) cannot be filtered by name, but creating an exec already requires
    a `cap-` container.
 2. **Request body (defense in depth)**: an endpoint with a body must be JSON, carry Content-Length, be ≤ 32 KiB and be fully buffered (a body larger than the buffer
    is always rejected, so an oversized body cannot be used to bypass it). Rejected (case-insensitively): privileged, keys such as `Binds` / `CapAdd` / `Devices` /
    `VolumesFrom` / `CgroupParent` / `Sysctls` / `Annotations` / `MaskedPaths` / `PortBindings`, mount types other than `volume` /
    `tmpfs`, mounts whose `Source` does not start with `cap-` (the kernel's or another service's volumes cannot be mounted), host / container namespace modes, a `SecurityOpt` other than `no-new-privileges`, runtimes other than runc / runsc,
-   networks other than `none` / `cap…`, any `\u` escape and non-ASCII byte (Go's JSON decoding folds key names by Unicode,
+   networks other than `none` / `cap-…`, any `\u` escape and non-ASCII byte (Go's JSON decoding folds key names by Unicode,
    so `"Bindſ"` would be treated as `Binds`; an exec command may contain Chinese, and only `\u` and non-ASCII in key names are rejected), duplicate keys that would bypass a "must be a given value" check;
    a volume cannot carry the local driver's `device` / `o` / `type` (which could make it a bind), and a network can only be bridge. The create container / volume /
    network request bodies the plugin generates itself are all ASCII, and a non-ASCII value (image names, tags and allowlist host names must use punycode) is reported as an English error in the plugin itself.
@@ -148,7 +154,7 @@ Three ways to run it:
    core's `docker/compose.yaml` uses, `--user root`, the socket and `haproxy.cfg` mounted) on a Docker
    network that every kernel role (`api`, `worker`, `gateway`) joins, with no published port, and
    set `endpoint` to `tcp://<container name>:2375`. Name that network so it does not start with
-   `cap` (the proxy admits `cap…` networks for device containers) and never attach devices to it.
+   `cap-` (the proxy admits `cap-…` networks for device containers) and never attach devices to it.
 3. **On a separate Docker host**: run the proxy on that host (it must mount that host's socket) and
    publish 2375 only on the host's **private** address, for example `-p 10.0.0.5:2375:2375` on a
    private network, VPN or WireGuard interface; set `endpoint` to `tcp://10.0.0.5:2375`.
@@ -458,7 +464,11 @@ when the daemon has runsc registered. `test/permission-scopes.test.ts` runs `run
 `@capybara-hq/testing`) against the actual provider, image and socket proxy, with a private echo container on the Docker bridge as the
 private host, plus the provider's own cases: hardening, background commands (status, tail, kill, a repeated start), whole-tag kills,
 the records across a suspend, per-command private hosts, a narrowing applied to a running command, loopback, and gone instances.
-Through a real kernel: `test/sandbox-tools.smoke.test.ts` and `test/sandbox-artifacts.dual.test.ts`. The socket proxy starts from
+Through a real kernel: `test/sandbox-tools.smoke.test.ts` and `test/sandbox-artifacts.dual.test.ts`. `test/sandbox-proxy-acl.test.ts`
+runs the real HAProxy in front of a fake guard (a Node echo server on the guard socket): every allowed route reaches it, every refused one
+(another version, unversioned, HEAD, `cap` / `capx` networks, listings, the guard routes with a query) gets 403 from HAProxy, the source
+header is HAProxy's own, and two clients never share a backend connection. The other Docker tests mount the Docker socket at the guard
+socket path, so they reach the Engine through HAProxy alone. The socket proxy starts from
 `test/sandbox-proxy/haproxy.cfg`, an exact copy of capybara-hq/core's
 [`docker/sandbox-proxy/haproxy.cfg`](https://github.com/capybara-hq/core/tree/main/docker/sandbox-proxy/haproxy.cfg).
 

@@ -53,7 +53,7 @@ describe.skipIf(!dockerAvailable)(
   "sandbox tools on the Docker sandbox plugin",
   { timeout: 90_000 },
   () => {
-    const network = `capybara-sandbox-test-${randomUUID().slice(0, 8)}`;
+    const network = `cap-sandbox-test-${randomUUID().slice(0, 8)}`;
     let pgc: TestContainer;
     let rd: TestContainer;
     let images: TestImages;

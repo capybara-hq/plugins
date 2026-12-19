@@ -41,6 +41,29 @@ export function parseEndpoint(endpoint: string): Target {
   return { host: (m[1] as string).replace(/^\[|\]$/g, ""), port: Number(m[2]) };
 }
 
+/**
+ * What capybara-hq/core's device-engine guard admits in a query: plain `key=value` pairs, the
+ * value holding only letters, digits and `_ . : / @ -` (no `%` escape, `+`, `;` or separator).
+ * Image references, cap- names and numbers fit, so nothing is ever percent-encoded.
+ */
+const QUERY_KEY = /^[A-Za-z0-9_]+$/;
+const QUERY_VALUE = /^[A-Za-z0-9_.:/@-]*$/;
+
+/** The query as the guard admits it, unencoded; a key or value outside that class throws. */
+function queryString(query: RequestOpts["query"]): string {
+  const pairs: string[] = [];
+  for (const [key, v] of Object.entries(query ?? {})) {
+    if (v === undefined) continue;
+    const value = String(v);
+    if (!QUERY_KEY.test(key) || !QUERY_VALUE.test(value))
+      throw new Error(
+        `Docker API query ${key}=${JSON.stringify(value)} has characters the device Engine guard refuses (allowed: letters, digits and _ . : / @ -)`,
+      );
+    pairs.push(`${key}=${value}`);
+  }
+  return pairs.join("&");
+}
+
 export interface RequestOpts {
   query?: Record<string, string | number | boolean | undefined>;
   body?: unknown;
@@ -95,9 +118,7 @@ export interface DockerClient {
 export function createDockerClient(endpoint: string): DockerClient {
   const target = parseEndpoint(endpoint);
   const pathOf = (path: string, query?: RequestOpts["query"]) => {
-    const qs = new URLSearchParams();
-    for (const [k, v] of Object.entries(query ?? {})) if (v !== undefined) qs.set(k, String(v));
-    const s = qs.toString();
+    const s = queryString(query);
     return `/${DOCKER_API_VERSION}${path}${s === "" ? "" : `?${s}`}`;
   };
 

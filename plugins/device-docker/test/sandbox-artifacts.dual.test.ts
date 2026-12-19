@@ -84,7 +84,7 @@ const ofType = <T extends ConversationEvent["type"]>(evs: ConversationEvent[], t
   evs.filter((e): e is Extract<ConversationEvent, { type: T }> => e.type === type);
 
 describe.skipIf(!dockerAvailable)("M5 第二段双副本验收（沙箱 + 产物）", () => {
-  const network = `capybara-sandbox-seg2-${randomUUID().slice(0, 8)}`;
+  const network = `cap-sandbox-seg2-${randomUUID().slice(0, 8)}`;
   let pgc: TestContainer;
   let rdc: TestContainer;
   let s3: TestS3;
