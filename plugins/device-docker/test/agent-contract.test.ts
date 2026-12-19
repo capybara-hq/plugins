@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import {
@@ -73,12 +74,16 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
   /** A fresh kernel-profile container, settled and hardened. */
   const ready = async (img = image) => {
     const c = await startAgentContainer(img, RUN);
-    okValue(await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now() }));
+    okValue(
+      await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] }),
+    );
     okValue(await agent(c, "root", "harden", [], { agentDigest: digest }));
     return c;
   };
 
   const execFrame = (command: string, over: Record<string, unknown> = {}) => ({
+    agentDigest: digest,
+    runAs: "sandbox",
     command,
     cwd: "/workspace",
     env: {},
@@ -137,7 +142,11 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
 
     it("version answers the contract and the tree digest the kernel pins", async () => {
       const r = await agent(c, "root", "version", [], { agentDigest: digest });
-      expect(okValue(r)).toEqual({ contract: CONTRACT, treeSha256: digest });
+      const v = okValue<{ ptraceScope: unknown }>(r);
+      expect(v).toMatchObject({ contract: CONTRACT, treeSha256: digest });
+      expect(Object.keys(v).sort()).toEqual(["contract", "ptraceScope", "treeSha256"]);
+      // Docker: /proc/sys is read only, so the host value is only reported (null without Yama)
+      expect(v.ptraceScope === null || Number.isInteger(v.ptraceScope)).toBe(true);
       expect(r.exitCode).toBe(0);
     });
 
@@ -151,8 +160,8 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
         ["kill.all", [], ["sandbox", "capybara-svc"]],
         ["proc.verify", [tag], ["sandbox", "capybara-svc"]],
         ["file.commit", [randomUUID()], ["sandbox", "capybara-svc"]],
-        ["exec", [tag], ["root", "capybara-svc"]],
-        ["background.start", [tag], ["root", "capybara-svc"]],
+        ["exec", [tag], ["sandbox", "capybara-svc"]],
+        ["background.start", [tag], ["sandbox", "capybara-svc"]],
         ["status", [tag], ["root", "capybara-svc"]],
         ["tail", [tag], ["root", "capybara-svc"]],
         ["file.read", [], ["root", "capybara-svc"]],
@@ -227,6 +236,8 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
         ["harden", []],
         ["kill", ["NOT A TAG"]],
         ["kill.all", []],
+        ["exec", ["NOT A TAG"]],
+        ["background.start", ["NOT A TAG"]],
         ["proc.verify", ["NOT A TAG"]],
         ["file.commit", ["not-a-uuid/up/etc/passwd"]],
       ] as [string, string[]][]) {
@@ -245,11 +256,11 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
         (await shStatus(c, "root", "test -e /run/cap/incarnation")).code === 0;
       const tag = newTag();
       expect(codeOf(await agent(c, "sandbox", "status", [tag], {}))).toBe("no_incarnation");
-      expect(codeOf(await agent(c, "sandbox", "exec", [tag], execFrame("true")))).toBe(
+      expect(codeOf(await agent(c, "root", "exec", [tag], execFrame("true")))).toBe(
         "no_incarnation",
       );
       expect(
-        codeOf(await agent(c, "root", "settle", [], { agentDigest: BAD_DIGEST, now: 1 })),
+        codeOf(await agent(c, "root", "settle", [], { agentDigest: BAD_DIGEST, now: 1, live: [] })),
       ).toBe("agent_digest_mismatch");
       expect(await exists()).toBe(false);
       expect(codeOf(await agent(c, "root", "harden", [], { agentDigest: digest }))).toBe(
@@ -257,21 +268,25 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
       );
 
       const first = okValue<{ incarnation: string }>(
-        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now() }),
+        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] }),
       );
       expect(first.incarnation).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-/);
       expect((await sh(c, "root", "stat -c '%U %a' /run/cap /run/cap/incarnation")).trim()).toBe(
         "root 755\nroot 644",
       );
       const again = okValue<{ incarnation: string }>(
-        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now() }),
+        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] }),
       );
       expect(again.incarnation).toBe(first.incarnation);
 
       // settled but not hardened: every non-root run-as subcommand fails closed
+      for (const sub of ["exec", "background.start"]) {
+        expect([sub, codeOf(await agent(c, "root", sub, [tag], execFrame("true")))]).toEqual([
+          sub,
+          "not_hardened",
+        ]);
+      }
       for (const [sub, ids, frame] of [
-        ["exec", [tag], execFrame("true")],
-        ["background.start", [tag], execFrame("true")],
         ["status", [tag], {}],
         ["tail", [tag], { offset: 0, maxBytes: 100 }],
         ["file.read", [], { path: "/workspace/x", maxBytes: 10 }],
@@ -297,7 +312,9 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
       const files = "/etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/pam.d/common-auth";
       const before = await sh(c, "root", `sha256sum ${files}`);
       okValue(await agent(c, "root", "version", [], { agentDigest: digest }));
-      okValue(await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now() }));
+      okValue(
+        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] }),
+      );
       okValue(await agent(c, "root", "harden", [], { agentDigest: digest }));
       expect(await sh(c, "root", `sha256sum ${files}`)).toBe(before);
       okValue(await agent(c, "root", "version", [], { agentDigest: digest }));
@@ -331,7 +348,9 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
       expect(codeOf(await agent(c, "root", "version", [], { agentDigest: digest }))).toBe(
         "escalation_possible",
       );
-      okValue(await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now() }));
+      okValue(
+        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] }),
+      );
       const h1 = okValue(await agent(c, "root", "harden", [], { agentDigest: digest }));
       const state = await sh(
         c,
@@ -347,10 +366,12 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
           "sha256sum /etc/passwd /etc/shadow /etc/group /etc/sudoers.d/user /etc/pam.d/*",
         ),
       ).toBe(state);
-      expect(okValue(await agent(c, "root", "version", [], { agentDigest: digest }))).toEqual({
-        contract: CONTRACT,
-        treeSha256: digest,
-      });
+      expect(okValue(await agent(c, "root", "version", [], { agentDigest: digest }))).toMatchObject(
+        {
+          contract: CONTRACT,
+          treeSha256: digest,
+        },
+      );
 
       // the chain is closed: no way from the sandbox account to uid 0
       for (const attempt of [
@@ -375,7 +396,9 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
       expect(codeOf(await agent(c, "root", "version", [], { agentDigest: digest }))).toBe(
         "escalation_possible",
       );
-      okValue(await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now() }));
+      okValue(
+        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] }),
+      );
       okValue(await agent(c, "root", "harden", [], { agentDigest: digest }));
       okValue(await agent(c, "root", "version", [], { agentDigest: digest }));
       expect((await sh(c, "root", "id -nG sandbox")).trim()).toBe("sandbox");
@@ -410,6 +433,30 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
         "escalation_possible",
       ],
       ["wheel", "groupadd wheel && usermod -aG wheel capybara-svc", "escalation_possible"],
+      // L7: every uid-0 account is locked, not only root
+      [
+        "uid0-alias",
+        "useradd -o -u 0 -g 0 -M -s /bin/sh toor && usermod -p '$6$salt$4bF5jYGw0uH8bG9k7q1eF0zP3yS9b9Cq0qL3C9hU7mM5.' toor",
+        "escalation_possible",
+      ],
+      // L7: a pam_permit that grants su on its own
+      [
+        "su-permit",
+        "sed -i '1i auth sufficient pam_permit.so' /etc/pam.d/su",
+        "escalation_possible",
+      ],
+      // L7: a relative @include resolves against the including file
+      [
+        "sudoers-relative-include",
+        "mkdir -p /etc/sudoers.d /etc/sudo-extra && echo 'sandbox ALL=(ALL) ALL' > /etc/sudo-extra/b && echo '@include ../sudo-extra/b' > /etc/sudoers.d/a",
+        "escalation_possible",
+      ],
+      // L7: an include that does not resolve fails closed
+      [
+        "sudoers-missing-include",
+        "mkdir -p /etc/sudoers.d && echo '@include /etc/sudo-none' > /etc/sudoers.d/a",
+        "escalation_possible",
+      ],
     ];
     for (const [name, script, code] of cases) {
       it(name, async () => {
@@ -419,6 +466,274 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
         expect(codeOf(await agent(c, "root", "version", [], { agentDigest: digest }))).toBe(code);
       });
     }
+
+    it("hashes and checks the tree before it reads the frame (I8)", async () => {
+      const img = await buildDerivedImage(image, "group-write", "chmod g+w /opt/cap/init", RUN);
+      derived.push(img);
+      const c = await startAgentContainer(img, RUN);
+      const head = Buffer.alloc(4);
+      head.writeUInt32BE(FRAME_MAX + 1);
+      expect(codeOf(await agent(c, "root", "version", [], head))).toBe("agent_tree_invalid");
+      expect(codeOf(await agent(c, "root", "settle", [], Buffer.alloc(0)))).toBe(
+        "agent_tree_invalid",
+      );
+    });
+  });
+
+  describe("review fixes", () => {
+    const tagMarkers = async (c: string, m: string[]) => {
+      const ps = await processesOf(c, [SANDBOX_UID, SVC_UID]);
+      return m.filter((x) => ps.some((p) => p.endsWith(x)));
+    };
+    const verify = (c: string, tag: string, r: Record<string, unknown>) =>
+      agent(c, "root", "proc.verify", [tag], {
+        agentDigest: digest,
+        pid: r.pid,
+        startTime: r.startTime,
+        bootId: r.bootId,
+        incarnation: r.incarnation,
+      });
+
+    it("H1: a command cannot stop or kill its root supervisor, and kill finds every escape", async () => {
+      const c = await ready();
+      const tag = newTag();
+      const cmd =
+        "kill -STOP $PPID; echo stop=$?; kill -9 $PPID; echo k9=$?; setsid -f sleep 1011; ( setsid sleep 1012 & ); sleep 1013";
+      const r = okValue<Record<string, unknown>>(
+        await agent(c, "root", "background.start", [tag], execFrame(cmd)),
+      );
+      const m = ["sleep 1011", "sleep 1012", "sleep 1013"];
+      await waitFor(async () => (await tagMarkers(c, m)).length === 3);
+      const sup = (await sh(c, "root", `ps -o ruid=,stat= -p ${r.pid}`)).trim().split(/\s+/);
+      expect(sup[0]).toBe("0");
+      expect(sup[1]?.startsWith("T")).toBe(false);
+      const out = (await agent(c, "sandbox", "tail", [tag], { offset: 0, maxBytes: 4096 })).result;
+      const text = JSON.stringify(out);
+      expect(text).toContain("stop=1");
+      expect(text).toContain("k9=1");
+      expect(okValue(await verify(c, tag, r))).toEqual({ alive: true });
+      const k = okValue(
+        await agent(c, "root", "kill", [tag], { agentDigest: digest, tags: [tag] }),
+      );
+      expect(k).toEqual({ killed: [tag], stopped: [tag] });
+      expect(await tagMarkers(c, m)).toEqual([]);
+      expect(okValue(await verify(c, tag, r))).toMatchObject({ gone: true });
+    });
+
+    it("H1: proc.verify is never gone while an escaped process of the tag lives", async () => {
+      const c = await ready();
+      const tag = newTag();
+      const r = okValue<Record<string, unknown>>(
+        await agent(
+          c,
+          "root",
+          "background.start",
+          [tag],
+          execFrame("setsid -f sleep 1014; exit 0"),
+        ),
+      );
+      await waitFor(async () => (await tagMarkers(c, ["sleep 1014"])).length === 1);
+      // the command itself has exited; its setsid escape is still the supervisor's
+      expect(okValue(await verify(c, tag, r))).toEqual({ alive: true });
+      expect(await statusOf(c, tag)).toMatchObject({ state: "running" });
+    });
+
+    it("H1: a supervisor started by the sandbox user refuses the root verbs and gains nothing", async () => {
+      const c = await ready();
+      for (const sub of ["exec", "background.start", "kill", "settle"]) {
+        const r = await agent(
+          c,
+          "sandbox",
+          sub,
+          sub === "settle" ? [] : [newTag()],
+          execFrame("sleep 1015"),
+        );
+        expect([sub, codeOf(r)]).toEqual([sub, "wrong_user"]);
+      }
+      expect(await tagMarkers(c, ["sleep 1015"])).toEqual([]);
+    });
+
+    it("H1: settle keeps only the kernel's live tags; other trees and look-alikes die", async () => {
+      const c = await ready();
+      const keep = newTag();
+      const drop = newTag();
+      okValue(await agent(c, "root", "background.start", [keep], execFrame("sleep 1021")));
+      okValue(await agent(c, "root", "background.start", [drop], execFrame("sleep 1022")));
+      // a sandbox process dressed as a supervisor of a live tag
+      await docker(
+        "exec",
+        "-d",
+        "--user",
+        "sandbox",
+        c,
+        "perl",
+        "-e",
+        `$0 = "/usr/bin/python3 -I /opt/cap/supervisor background.start ${keep}"; sleep 1023`,
+      );
+      await waitFor(async () => (await tagMarkers(c, ["sleep 1021", "sleep 1022"])).length === 2);
+      await waitFor(async () =>
+        (await processesOf(c, [SANDBOX_UID])).some((p) => p.includes(keep)),
+      );
+      okValue(
+        await agent(c, "root", "settle", [], {
+          agentDigest: digest,
+          now: Date.now(),
+          live: [keep],
+        }),
+      );
+      expect(await tagMarkers(c, ["sleep 1021", "sleep 1022"])).toEqual(["sleep 1021"]);
+      expect(
+        (await processesOf(c, [SANDBOX_UID])).some(
+          (p) => p.includes("perl") || p.includes(`start ${keep}`),
+        ),
+      ).toBe(false);
+      expect(await statusOf(c, drop)).toMatchObject({ state: "exited", exitCode: null });
+    });
+
+    it("M2: forged far-future records move no watermark and wipe no tombstone", async () => {
+      const c = await ready();
+      const stoppedTags = [newTag(), newTag()];
+      okValue(
+        await agent(c, "root", "kill", stoppedTags, { agentDigest: digest, tags: stoppedTags }),
+      );
+      expect((await shStatus(c, "sandbox", "touch /var/lib/capybara/cmd/x")).code).not.toBe(0);
+      await sh(
+        c,
+        "sandbox",
+        `python3 -I -c '
+import os, uuid
+t = int(__import__("time").time() * 1000) + 10 * 365 * 86400000
+for d in ("/var/lib/capybara/bg", "/workspace/.forged"):
+    os.makedirs(d, exist_ok=True)
+    for i in range(4097):
+        h = "%012x" % (t + i)
+        u = uuid.uuid4().hex
+        tag = "%s-%s-7%s-8%s-%s" % (h[:8], h[8:], u[:3], u[3:6], u[6:18])
+        open(os.path.join(d, tag + ".exit"), "w").write("{\\"code\\":0,\\"retainUntilMs\\":0}")
+'`,
+      );
+      const tombs = await sh(c, "root", "ls /var/lib/capybara/stops");
+      okValue(
+        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] }),
+      );
+      expect(
+        (await shStatus(c, "root", "test -e /var/lib/capybara/stops/watermark")).code,
+      ).not.toBe(0);
+      expect(await sh(c, "root", "ls /var/lib/capybara/stops")).toBe(tombs);
+      for (const t of stoppedTags) expect(await statusOf(c, t)).toMatchObject({ state: "exited" });
+      const fresh = newTag();
+      expect(okValue(await agent(c, "root", "exec", [fresh], execFrame("true")))).toMatchObject({
+        accepted: true,
+      });
+    });
+
+    it("L4: a symlinked spool directory is refused and nothing is written through it", async () => {
+      const c = await ready();
+      await sh(
+        c,
+        "root",
+        "mkdir -p /workspace/spoolx && chown sandbox /workspace/spoolx && rm -rf /var/lib/capybara/cmd/spool && ln -s /workspace/spoolx /var/lib/capybara/cmd/spool",
+      );
+      const r = await agent(c, "root", "exec", [newTag()], execFrame("echo through"));
+      expect(codeOf(r)).toBe("invalid_state");
+      expect((await sh(c, "root", "ls -A /workspace/spoolx")).trim()).toBe("");
+    });
+
+    it("L5: harden writes no record while escalation is possible", async () => {
+      const img = await buildDerivedImage(
+        image,
+        "setuid",
+        "cp /bin/true /usr/local/bin/x && chmod u+s /usr/local/bin/x",
+        RUN,
+      );
+      derived.push(img);
+      const c = await startAgentContainer(img, RUN);
+      okValue(
+        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] }),
+      );
+      expect(codeOf(await agent(c, "root", "harden", [], { agentDigest: digest }))).toBe(
+        "escalation_possible",
+      );
+      expect(
+        (
+          await shStatus(
+            c,
+            "root",
+            "test -e /run/cap/hardened -o -e /var/lib/capybara/root/hardened",
+          )
+        ).code,
+      ).not.toBe(0);
+      expect(codeOf(await agent(c, "sandbox", "status", [newTag()], {}))).toBe("not_hardened");
+    });
+
+    it("L6: setuid files count on every mount that allows them", async () => {
+      const c = await ready();
+      const version = () => agent(c, "root", "version", [], { agentDigest: digest });
+      // a root setuid file on the workspace volume (not nosuid)
+      await sh(c, "root", "cp /bin/true /workspace/rootsuid && chmod u+s /workspace/rootsuid");
+      expect(codeOf(await version())).toBe("escalation_possible");
+      await sh(c, "root", "rm /workspace/rootsuid");
+      // the sandbox user's own setuid file grants nothing beyond the sandbox user
+      await sh(c, "sandbox", "cp /bin/true /workspace/mine && chmod u+s /workspace/mine");
+      // a nosuid tmpfs is not walked
+      await sh(c, "root", "cp /bin/true /tmp/rootsuid && chmod u+s /tmp/rootsuid");
+      okValue(await version());
+    });
+
+    it("L7: supplementary groups and pam_rootok fail version until harden removes them", async () => {
+      const img = await buildDerivedImage(
+        image,
+        "groups-rootok",
+        "usermod -aG disk sandbox && usermod -aG shadow capybara-svc && sed -i '1i auth sufficient pam_rootok.so' /etc/pam.d/su",
+        RUN,
+      );
+      derived.push(img);
+      const c = await startAgentContainer(img, RUN, { readOnly: false });
+      const v1 = await agent(c, "root", "version", [], { agentDigest: digest });
+      expect(codeOf(v1)).toBe("escalation_possible");
+      okValue(
+        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] }),
+      );
+      okValue(await agent(c, "root", "harden", [], { agentDigest: digest }));
+      okValue(await agent(c, "root", "version", [], { agentDigest: digest }));
+      expect((await sh(c, "root", "id -G sandbox; id -G capybara-svc")).trim()).toBe("1000\n1100");
+      expect(await sh(c, "root", "grep -v '^#' /etc/pam.d/su")).not.toContain("pam_rootok");
+    });
+
+    it("ptrace: a sandbox dispatcher is not dumpable by another sandbox process", async () => {
+      const c = await ready();
+      const p = spawn("docker", [
+        "exec",
+        "-i",
+        "--user",
+        "sandbox",
+        c,
+        "/opt/cap/supervisor",
+        "status",
+        newTag(),
+      ]);
+      try {
+        let pid = "";
+        await waitFor(async () => {
+          pid = (
+            await shStatus(c, "root", "pgrep -u sandbox -f 'supervisor status'")
+          ).stdout.trim();
+          return pid !== "";
+        });
+        // control: an ordinary sandbox process is readable by its own user
+        await docker("exec", "-d", "--user", "sandbox", c, "sleep", "1031");
+        let ctl = "";
+        await waitFor(async () => {
+          ctl = (await shStatus(c, "root", "pgrep -u sandbox -x sleep")).stdout.trim();
+          return ctl !== "";
+        });
+        expect((await shStatus(c, "sandbox", `cat /proc/${ctl}/environ`)).code).toBe(0);
+        expect((await shStatus(c, "sandbox", `cat /proc/${pid}/environ`)).code).not.toBe(0);
+      } finally {
+        p.stdin.end(frameOf(canonical({ v: 2 })));
+        await new Promise((r) => p.on("close", r));
+      }
+    });
   });
 
   describe("commands", () => {
@@ -432,7 +747,7 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
       const r = okValue<Record<string, unknown>>(
         await agent(
           c,
-          "sandbox",
+          "root",
           "exec",
           [tag],
           execFrame("echo out; echo err >&2; echo $FOO $CAPYBARA_EXEC; exit 3", {
@@ -451,7 +766,7 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
 
       // a repeated tag starts nothing
       const again = okValue<Record<string, unknown>>(
-        await agent(c, "sandbox", "exec", [tag], execFrame("echo twice")),
+        await agent(c, "root", "exec", [tag], execFrame("echo twice")),
       );
       expect(again).toMatchObject({ accepted: false, pid: r.pid, startTime: r.startTime });
       expect((await tailAll(c, tag)).stdout).not.toContain("twice");
@@ -471,7 +786,7 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
 
     it("the timeout ends the command and is reported", async () => {
       const tag = newTag();
-      okValue(await agent(c, "sandbox", "exec", [tag], execFrame("sleep 30", { timeoutMs: 300 })));
+      okValue(await agent(c, "root", "exec", [tag], execFrame("sleep 30", { timeoutMs: 300 })));
       expect(await waitExited(c, tag)).toEqual(
         expect.objectContaining({ state: "exited", exitCode: null, timedOut: true }),
       );
@@ -482,7 +797,7 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
       okValue(
         await agent(
           c,
-          "sandbox",
+          "root",
           "exec",
           [tag],
           execFrame("printf 'ab\\xe4\\xb8\\xadc'; head -c 5000 /dev/zero", { maxOutputBytes: 100 }),
@@ -509,23 +824,23 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
         },
       });
       const first = okValue<{ accepted: boolean; startedAt: string }>(
-        await agent(c, "sandbox", "background.start", [tag], frame),
+        await agent(c, "root", "background.start", [tag], frame),
       );
       expect(first.accepted).toBe(true);
       await waitExited(c, tag);
       expect(await sh(c, "sandbox", `cat /workspace/.out/${tag}.log`)).toBe("kept\n");
       const again = okValue<{ accepted: boolean; startedAt: string }>(
-        await agent(c, "sandbox", "background.start", [tag], frame),
+        await agent(c, "root", "background.start", [tag], frame),
       );
       expect(again).toMatchObject({ accepted: false, startedAt: first.startedAt });
     });
 
     it("refuses a future tag, a non-UUIDv7 tag and a tag at or under the watermark", async () => {
       const future = deviceExecTag(Date.now() + CLOCK_SKEW_MS + 60_000, randomUUID());
-      expect(codeOf(await agent(c, "sandbox", "exec", [future], execFrame("true")))).toBe(
+      expect(codeOf(await agent(c, "root", "exec", [future], execFrame("true")))).toBe(
         "future_tag",
       );
-      expect(codeOf(await agent(c, "sandbox", "exec", [randomUUID()], execFrame("true")))).toBe(
+      expect(codeOf(await agent(c, "root", "exec", [randomUUID()], execFrame("true")))).toBe(
         "invalid_argument",
       );
       const old = deviceExecTag(Date.now() - 3_600_000, randomUUID());
@@ -536,7 +851,7 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
         `printf '{"ms":${Date.now() - 60_000}}' > /var/lib/capybara/stops/watermark`,
       );
       expect(await statusOf(c2, old)).toEqual({ state: "too_old" });
-      expect(codeOf(await agent(c2, "sandbox", "exec", [old], execFrame("true")))).toBe("too_old");
+      expect(codeOf(await agent(c2, "root", "exec", [old], execFrame("true")))).toBe("too_old");
       expect(await statusOf(c2, newTag())).toEqual({ state: "unknown" });
     });
 
@@ -546,7 +861,7 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
         await agent(c, "root", "kill", [tag], { agentDigest: digest, tags: [tag] }),
       );
       expect(k).toEqual({ killed: [], stopped: [tag] });
-      expect(codeOf(await agent(c, "sandbox", "exec", [tag], execFrame("true")))).toBe("stopped");
+      expect(codeOf(await agent(c, "root", "exec", [tag], execFrame("true")))).toBe("stopped");
       expect(await statusOf(c, tag)).toMatchObject({ state: "exited", exitCode: null });
     });
   });
@@ -564,7 +879,7 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
       const c = await ready();
       const tag = newTag();
       const r = okValue<Record<string, unknown>>(
-        await agent(c, "sandbox", "background.start", [tag], execFrame(tree)),
+        await agent(c, "root", "background.start", [tag], execFrame(tree)),
       );
       await waitFor(async () => (await running(c, markers)).length === 3);
       const alive = okValue(
@@ -597,7 +912,7 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
 
     it("kill.all ends every sandbox and capybara-svc process and reports remaining 0", async () => {
       const c = await ready();
-      okValue(await agent(c, "sandbox", "background.start", [newTag()], execFrame(tree)));
+      okValue(await agent(c, "root", "background.start", [newTag()], execFrame(tree)));
       await docker("exec", "-d", "--user", "sandbox", c, "setsid", "sleep", "1004");
       await docker("exec", "-d", "--user", "capybara-svc", c, "sleep", "1005");
       const all = [...markers, "sleep 1004", "sleep 1005"];
@@ -620,14 +935,14 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
     it("settle keeps a live supervisor's tree and kills an orphan of the sandbox uid", async () => {
       const c = await ready();
       const tag = newTag();
-      okValue(await agent(c, "sandbox", "background.start", [tag], execFrame(tree)));
+      okValue(await agent(c, "root", "background.start", [tag], execFrame(tree)));
       await docker("exec", "-d", "--user", "sandbox", c, "setsid", "sleep", "1007");
       await waitFor(async () => (await running(c, [...markers, "sleep 1007"])).length === 4);
       const before = okValue<{ incarnation: string }>(
-        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now() }),
+        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [tag] }),
       );
       const s = okValue<{ incarnation: string; swept: number }>(
-        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now() }),
+        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [tag] }),
       );
       expect(s.incarnation).toBe(before.incarnation);
       expect(await running(c, [...markers, "sleep 1007"])).toEqual(markers);
