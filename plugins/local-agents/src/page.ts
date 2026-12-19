@@ -45,6 +45,7 @@ import {
   type UsageView,
 } from "./page-types.js";
 import { createRefresher } from "./refresh.js";
+import { SERVICE } from "./service.js";
 import type { AgentDefaults, Blocked, Owner, Store } from "./store.js";
 import { AGENT_TARGETS, isKind, labelOf } from "./target.js";
 
@@ -185,6 +186,23 @@ export const NOT_STARTED: Blocked = {
   message: "The local agents service did not start on the device.",
 };
 
+/**
+ * A start the owner denied in the machine's dialog: the kernel reports it in the device's
+ * `hostServiceStarts`. Only the person asks again (a new prompt on the machine).
+ */
+export const START_DENIED: Blocked = {
+  code: "start_denied",
+  message: "The owner denied the start of the local agents service on the device.",
+};
+
+/** Whether the kernel saw the owner deny this plugin's start on the device at or after `since`. */
+function deniedSince(device: PersonalDeviceView | undefined, since: Date | undefined): boolean {
+  if (device === undefined || since === undefined) return false;
+  return device.hostServiceStarts.some(
+    (s) => s.service === SERVICE && s.state === "denied" && Date.parse(s.at) >= since.getTime(),
+  );
+}
+
 /** How a start of the host service ended (see `startService`). */
 type StartOutcome = { ok: true } | { refused: Blocked } | { error: unknown };
 
@@ -195,6 +213,13 @@ export function stepOfBlocked(b: Blocked): Step {
         text: text(
           "未启动：请在这台电脑上批准后重试。",
           "Not started: approve on this computer and try again.",
+        ),
+      };
+    case START_DENIED.code:
+      return {
+        text: text(
+          "已在这台电脑上拒绝启动：请在这台电脑上允许后重试。",
+          "Denied on this computer: allow it there and try again.",
         ),
       };
     case "host_consent_missing":
@@ -221,7 +246,7 @@ export function stepOfBlocked(b: Blocked): Step {
 }
 
 /** A refusal that holds the agents back until the person acts (the add is kept as pending). */
-const isPending = (code: string) => code === "host_consent_missing";
+const isPending = (code: string) => code === "host_consent_missing" || code === START_DENIED.code;
 
 /** An action refused with the fix: the host shows the toast, and nothing is invalidated. */
 const refuse = (t: Text) => ({ toast: t, tone: "error" }) as const;
@@ -263,16 +288,30 @@ export function createPage(deps: PageDeps) {
   });
 
   /**
-   * A start still claimed (`starting`): the running service when it answers (asked with
-   * `ifRunning`, so nothing starts and the owner is not asked), else still waiting, or past
-   * {@link START_DIALOG_MS} (`expired`) not started.
+   * A start still claimed (`starting`, taken at `claimedAt`): denied when the kernel saw the
+   * owner deny it since, the running service when it answers (asked with `ifRunning`, so nothing
+   * starts and the owner is not asked), else still waiting, or past {@link START_DIALOG_MS}
+   * (`expired`) not started.
    */
   async function settleStart(
     a: UiOrgQueryArgs,
-    deviceId: string,
+    device: PersonalDeviceView,
+    claimedAt: Date | undefined,
     expired: boolean,
-  ): Promise<"running" | "not_started" | "waiting"> {
+  ): Promise<"running" | "denied" | "not_started" | "waiting"> {
     const owner = ownerOf(a);
+    const deviceId = device.deviceId;
+    if (deniedSince(device, claimedAt)) {
+      log.info("local-agents: a start was refused as denied on the device", {
+        orgId: a.orgId,
+        deviceId,
+        code: START_DENIED.code,
+        inferred: false,
+      });
+      await store.saveBlocked(owner, deviceId, START_DENIED);
+      await store.releaseClaim(owner, deviceId, STARTING_CLAIM);
+      return "denied";
+    }
     let reply: Awaited<ReturnType<typeof request>> | undefined;
     try {
       reply = await request(
@@ -313,12 +352,22 @@ export function createPage(deps: PageDeps) {
       store.usage(owner, ids),
     ]);
     const claimed = await store.claimedWithin(owner, ids, STARTING_CLAIM, STARTING_GUARD_MS);
-    const fresh = await store.claimedWithin(owner, claimed, STARTING_CLAIM, START_DIALOG_MS);
+    const [fresh, claimedAt] = await Promise.all([
+      store.claimedWithin(owner, claimed, STARTING_CLAIM, START_DIALOG_MS),
+      store.claimTimes(owner, claimed, STARTING_CLAIM),
+    ]);
     const starting: string[] = [];
     let settled = false;
     await Promise.all(
       claimed.map(async (deviceId) => {
-        const outcome = await settleStart(a, deviceId, !fresh.includes(deviceId));
+        const device = devices.find((d) => d.deviceId === deviceId);
+        if (device === undefined) return;
+        const outcome = await settleStart(
+          a,
+          device,
+          claimedAt.get(deviceId),
+          !fresh.includes(deviceId),
+        );
         if (outcome === "waiting") starting.push(deviceId);
         else settled = true;
       }),
@@ -490,9 +539,11 @@ export function createPage(deps: PageDeps) {
     // "starting" without a second ensure, which could ask the owner again
     if (!(await store.claimRefresh(owner, deviceId, STARTING_CLAIM, STARTING_GUARD_MS)))
       return undefined;
-    // a new start asked by the person: an earlier "not started" no longer applies
+    // a new start asked by the person: an earlier "not started" or "denied" no longer applies
     const [prior] = await store.deviceStates(owner, [deviceId]);
-    if (prior?.blocked?.code === NOT_STARTED.code) await store.saveBlocked(owner, deviceId, null);
+    const priorCode = prior?.blocked?.code;
+    if (priorCode === NOT_STARTED.code || priorCode === START_DENIED.code)
+      await store.saveBlocked(owner, deviceId, null);
     let detached = false;
     const record = (blocked: Blocked | null) =>
       store.saveBlocked(owner, deviceId, blocked).catch((e: unknown) =>
@@ -502,13 +553,38 @@ export function createPage(deps: PageDeps) {
           err: e instanceof Error ? e.message : String(e),
         }),
       );
+    // a consent refusal without a reason is a denial in the dialog when the kernel saw one since
+    // this start's claim (a disabled or unreadable machine setting comes with its reason)
+    const deniedNow = async (refused: Blocked) => {
+      if (refused.code !== "host_consent_missing" || refused.reason !== undefined) return false;
+      try {
+        const [device, since] = await Promise.all([
+          deviceOf(a, deviceId),
+          store.claimTimes(owner, [deviceId], STARTING_CLAIM),
+        ]);
+        return deniedSince(device, since.get(deviceId));
+      } catch {
+        return false;
+      }
+    };
     const running = (async (): Promise<StartOutcome> => {
       try {
         // the one use of the person handle: the kernel checks it at entry only
         await deviceAccess.ensureHostService(scope, spec);
       } catch (e) {
-        const refused = refusalOf(e);
-        if (refused === null) return { error: e };
+        const found = refusalOf(e);
+        if (found === null) return { error: e };
+        const inferred = await deniedNow(found);
+        // told apart from a denial the page read observed (settleStart): this one is inferred from
+        // a reasonless consent refusal plus the kernel's record
+        if (inferred)
+          log.info("local-agents: a start was refused as denied on the device", {
+            orgId: a.orgId,
+            deviceId,
+            code: START_DENIED.code,
+            inferred: true,
+          });
+        const refused = inferred ? START_DENIED : found;
         await record(refused);
         return { refused };
       }
