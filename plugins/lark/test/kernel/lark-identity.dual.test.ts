@@ -78,6 +78,12 @@ describe("Lark 登录与通讯录接内核（双副本）", () => {
   it("Lark 登录 → 通讯录同步加入同一账号 → 私聊机器人被识别为该账号", async () => {
     h = await createDualReplicaHarness({
       sourceFixtureGrant: loginAppGrant(LARK),
+      channelFixture: {
+        plugin: "lark",
+        version: loginAppGrant(LARK).version,
+        entry: LARK,
+        origin: lark.url,
+      },
       resolveFrom: PLUGIN_DIR,
       extensions: [MODEL_FAKE, LARK],
       pgUrl: pgc.url,

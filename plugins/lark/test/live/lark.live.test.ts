@@ -5,9 +5,9 @@ import type {
   InboundEvent,
 } from "@capybara-hq/plugin-sdk";
 import { afterAll, describe, expect, it } from "vitest";
-import { createLarkChannel } from "../../src/channel.js";
 import { createLarkDirectory } from "../../src/directory.js";
 import { createLarkIdentitySource } from "../../src/identity.js";
+import { createLarkChannel } from "../broker.js";
 
 /** The in-process source as these tests drive it: a synchronous URL and a plain identity. */
 type InProcessSource = Omit<IdentitySource, "authorizeUrl" | "callback"> & {

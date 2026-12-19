@@ -3,33 +3,19 @@ import {
   DIRECTORY_EXTENSION_POINT,
   defineExtension,
   IDENTITY_SOURCE_EXTENSION_POINT,
+  LARK_SOCKET_PROFILE,
 } from "@capybara-hq/plugin-sdk";
 import { createLarkChannel } from "./channel.js";
 import { apiBaseOf, LarkDeployment, LarkPlatform, loginAppOf } from "./config.js";
 import { createLarkDirectory } from "./directory.js";
-import { createLarkIdentitySource } from "./identity.js";
+import { createLarkIdentitySource, LARK_TENANT } from "./identity.js";
 
 export { createLarkChannel, LarkConnection, MIN_EDIT_INTERVAL_MS } from "./channel.js";
 export { LarkDeployment, LarkDirectory } from "./config.js";
 export { createLarkDirectory } from "./directory.js";
 export { createLarkIdentitySource } from "./identity.js";
 
-/**
- * Lark（飞书国际版）插件：三种能力共用一个身份键（`identities.source` = `lark:<tenant_key>`，`external_id` = 用户
- * `open_id`）。**`open_id` 按应用区分**，所以登录、机器人、通讯录必须用同一个 Lark 自建应用；插件在校验渠道连接与
- * 同步通讯录时，发现同一租户用了与部署级登录不同的应用就报错。
- * - `channel@1`（机器人）：经 Lark 长连接（官方 SDK 的 `WSClient`，无需公网回调地址）收消息事件与卡片回调，
- *   经 OpenAPI 发消息，所有消息与审批 / 提问 / 连接 / 绑定卡片都渲染为交互卡片（JSON 2.0）。凭据按渠道连接配置传入。
- *   Webhook inbound mode (event and card callback Request URLs, decrypted / verified with the
- *   connection's `encryptKey` or `verificationToken`) is the alternative to the long connection.
- * - `identity-source@1`（网页登录，OAuth 授权码 + PKCE）：部署级 `appId` / `appSecret`，enabled in the extension page's Sign-in section (or `login-sources.update`).
- * - `directory@1`（通讯录，按部门遍历）：the overridable `directory.appId` / `directory.appSecret`.
- * 凭据都由内核按配置传入，故不需要 `secrets` 权限。
- *
- * `permissions.network` 只展示：OpenAPI、取 token、OAuth 换 token、用户信息与长连接接入点都在 `open.larksuite.com`；
- * 网页授权页在 `accounts.larksuite.com`（浏览器跳转过去，服务端不请求它）。长连接的 WebSocket 地址由接入点在连接时
- * 下发（文档没有写明固定主机），清单不支持通配，故不列出。
- */
+/** Lark sign-in, directory and channel share app-scoped open IDs. */
 export default defineExtension({
   name: "lark",
   version: "0.1.0-rc.25",
@@ -134,12 +120,82 @@ export default defineExtension({
         en: "Shares the bot's Lark user ID across platform replicas to handle webhook messages and identify the bot's own messages.",
       },
     },
-    fullAccess: {
-      rawEgress: {
+    channelCredentials: [
+      ...(
+        [
+          "channel.verify",
+          "channel.connect",
+          "channel.webhook",
+          "channel.send",
+          "channel.update",
+          "channel.sendFile",
+        ] as const
+      ).map((operation) => ({
+        scheme: "lark-tenant" as const,
+        operation,
         purpose: {
-          zh: "打开 Lark 长连接所需的 WebSocket，持续接收聊天事件和卡片点击并向 Lark 确认处理结果。",
-          en: "Opens the WebSocket required by Lark long connections to receive chat events and card clicks and acknowledge their handling.",
+          en: "Use the bot app to verify its tenant, read members and deliver messages and files.",
+          zh: "使用机器人应用核对租户、读取成员并发送消息与文件。",
         },
+      })),
+      ...(["channel.verify", "channel.connect"] as const).map((operation) => ({
+        scheme: "lark-login-tenant" as const,
+        operation,
+        purpose: {
+          en: "Check whether the login app and bot belong to the same tenant.",
+          zh: "核对登录应用和机器人是否属于同一租户。",
+        },
+      })),
+      {
+        scheme: "lark-event",
+        operation: "channel.webhook",
+        purpose: {
+          en: "Authenticate and decrypt Lark events in the gateway.",
+          zh: "在网关验证并解密 Lark 事件。",
+        },
+      },
+      {
+        scheme: "lark-socket",
+        operation: "channel.connect",
+        profile: LARK_SOCKET_PROFILE,
+        purpose: {
+          en: "Let the gateway discover and maintain the reviewed Lark long connection and deliver sanitized events.",
+          zh: "由网关发现并维护经审核的 Lark 长连接，传递脱敏事件。",
+        },
+      },
+    ],
+    identityPolicy: {
+      label: { en: "Lark", zh: "Lark" },
+      tenant: LARK_TENANT,
+      authorizeUrl: "https://accounts.larksuite.com/open-apis/authen/v1/authorize",
+      tokenUrl: "https://open.larksuite.com/open-apis/authen/v2/oauth/token",
+      clientIdField: "appId",
+      clientSecretField: "appSecret",
+      body: "json",
+      pkce: true,
+      publicFields: [],
+      purpose: {
+        en: "Exchange the sign-in code and verify the Lark user profile.",
+        zh: "交换登录授权码并验证 Lark 用户资料。",
+      },
+      verification: {
+        kind: "lark-profile",
+        profileUrl: "https://open.larksuite.com/open-apis/authen/v1/user_info",
+        envelope: "data",
+        requiredClaims: ["open_id", "tenant_key"],
+        tenantTokenUrl: "https://open.larksuite.com/open-apis/auth/v3/tenant_access_token/internal",
+        tenantQueryUrl: "https://open.larksuite.com/open-apis/tenant/v2/tenant/query",
+        purpose: {
+          en: "Confirm the user belongs to the sign-in app's tenant.",
+          zh: "确认用户属于登录应用所在租户。",
+        },
+      },
+      mapping: {
+        subject: "open_id",
+        tenant: { kind: "claim", field: "tenant_key" },
+        email: "email",
+        displayName: "name",
+        avatarUrl: "avatar_url",
       },
     },
   },
@@ -160,10 +216,13 @@ export default defineExtension({
         get kv() {
           return ctx.kv;
         },
-        ...(loginApp && { loginApp }),
+        ...(dep.appId && { loginAppId: dep.appId }),
       }),
     );
-    ctx.provide(IDENTITY_SOURCE_EXTENSION_POINT, createLarkIdentitySource(ctx.net.fetch));
+    ctx.provide(
+      IDENTITY_SOURCE_EXTENSION_POINT,
+      createLarkIdentitySource(ctx.net.fetch, ctx.net.exchangeIdentity?.bind(ctx.net)),
+    );
     ctx.provide(
       DIRECTORY_EXTENSION_POINT,
       createLarkDirectory({
