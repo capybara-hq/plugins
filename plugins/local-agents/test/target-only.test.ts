@@ -81,6 +81,7 @@ it("registers a target that lists owned offline agents in canonical order", asyn
     online: false,
     hostServices: true,
     restartingHostServices: [],
+    hostServiceStarts: [],
   });
   const defaults = { model: "chosen", effort: "high" };
   store.added.push(

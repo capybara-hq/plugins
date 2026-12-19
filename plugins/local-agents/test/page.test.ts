@@ -628,6 +628,7 @@ describe("usage", () => {
       online: false,
       hostServices: null,
       restartingHostServices: [],
+      hostServiceStarts: [],
     });
     daemon([detection("codex")], { codex: report });
     await act("refreshUsage");
