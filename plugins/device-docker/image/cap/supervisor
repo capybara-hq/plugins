@@ -2422,18 +2422,19 @@ def supervise(req, ready):
                 timed_out = code == -signal.SIGKILL and not stopped()
         if code is None:
             code = proc.poll()
+        if code is None:
+            # stopped: end the command itself and take its status before drain() reaps the
+            # other children (drain's waitpid(-1) would reap it too, and proc.wait() would
+            # then read ECHILD as exit code 0)
+            proc.kill()
+            code = proc.wait()
         if sel.get_map():
             # Reap inherited writers before reading the remaining pipe buffers.
-            recovered, code = code, None
             drain()
             while sel.get_map():
                 if not pump(0):
                     dropped = True
                     break
-            code = recovered
-        if code is None:
-            proc.kill()
-            code = proc.wait()
     finally:
         if launched:
             drain()
