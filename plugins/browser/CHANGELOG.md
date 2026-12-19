@@ -1,5 +1,14 @@
 # @capybara-hq/plugin-browser
 
+## 0.1.0-rc.34
+
+### Patch Changes
+
+- c9d2677: The panel refreshes its loopback ports with the panel route's viewer scope rather than a
+  synthetic tool call, and the stream-ticket route waits for its single refresh within the route
+  budget. An isolated Browser's device access therefore ends with the route. Requires core
+  v0.1.0-rc.227 (plugin SDK rc.136).
+
 ## 0.1.0-rc.33
 
 ### Patch Changes

@@ -1,5 +1,26 @@
 # @capybara-hq/plugin-device-e2b
 
+## 0.1.0-rc.43
+
+### Patch Changes
+
+- 059310f: The deployment config checks `domain` with a refinement instead of a JSON Schema `pattern`, so the
+  schema stays inside the isolated tier's deployment config subset. Accepted values are unchanged.
+- bf2c631: Calls that need the same network change no longer fail when they run in parallel: a call that finds
+  another call's network update in flight waits for it to settle (at most 5 s) and then runs. Rules
+  superseded by a newer call still fail at once. A VM where a login account's process ran before the
+  boot's hardening is cold-restarted once and hardened again; if that does not clear it, the error
+  says to suspend and resume the device. Where Yama exists, the hardening raises `ptrace_scope` to at
+  least 1, and it refuses the VM when it cannot.
+- de1871c: Every VM is hardened as root before its first sandbox-user command, on create, resume and every
+  connect. E2B's template build adds `user` with an empty password and passwordless sudo, so the
+  sandbox user could become root through `su user` and `sudo`. The provider locks accounts with empty
+  passwords (root included), locks `user` and gives it no shell, empties the admin groups, deletes
+  `NOPASSWD` sudoers rules and PAM's `nullok`. It then verifies that state, plus supplementary
+  groups, sudoers (continued rules, `visudo -c`), the su and sudo PAM stacks, setuid files and file
+  capabilities on every mount that is not `nosuid`, and that no login account ran a process before
+  the boot's first hardening. A VM that fails the check is refused.
+
 ## 0.1.0-rc.42
 
 ### Minor Changes

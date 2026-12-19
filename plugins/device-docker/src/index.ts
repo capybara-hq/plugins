@@ -186,7 +186,7 @@ export function providerConfig(
  */
 const plugin = defineExtension({
   name: "device-docker",
-  version: "0.1.0-rc.42",
+  version: "0.1.0-rc.43",
   sdk: "^0.1.0-rc.130",
   provides: [
     {
