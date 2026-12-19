@@ -290,18 +290,23 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
 
     it("a login account's process before the boot's hardening: one cold restart, then the VM is used", async () => {
       const hard = fakeHardening();
-      const s = make({}, fake, db, systemPath, hard);
-      const name = sbxName();
-      const fileSystem = await s.createFileSystem({ name, limits: limits(), signal: sig() });
       const status = join(hard.root, "proc/4242/status");
-      mkdirSync(dirname(status), { recursive: true });
-      writeFileSync(status, "Name:\tsh\nUid:\t1000\t1000\t1000\t1000\n");
-      const from = fake.calls.length;
-      // the cold restart ends every process: the fixture's goes with the pause
-      const watch = setInterval(() => {
-        if (pausesSince(from, fileSystem.id) > 0) rmSync(status, { force: true });
-      }, 5);
+      let sandboxId = "";
+      // The cold restart ends every process: the fixture's goes when its pause reaches E2B, before
+      // the restarted VM is checked again (never on a timer racing that check).
+      const proxy = await proxyOf(fake, (method, path) => {
+        if (method === "POST" && sandboxId && path === `/sandboxes/${sandboxId}/pause`)
+          rmSync(status, { force: true });
+        return undefined;
+      });
+      const s = make({ apiUrl: proxy.url }, fake, db, systemPath, hard);
+      const name = sbxName();
       try {
+        const fileSystem = await s.createFileSystem({ name, limits: limits(), signal: sig() });
+        sandboxId = fileSystem.id;
+        mkdirSync(dirname(status), { recursive: true });
+        writeFileSync(status, "Name:\tsh\nUid:\t1000\t1000\t1000\t1000\n");
+        const from = fake.calls.length;
         const h = await s.create({
           fence: FENCE,
           name,
@@ -322,7 +327,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
           "device-e2b: a process ran before the VM hardening; cold-restarting",
         );
       } finally {
-        clearInterval(watch);
+        await proxy.close();
       }
     });
 
@@ -679,6 +684,31 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       expect(
         await sbx.real.exec(h, { ...req, tag: newExecTag(), command: "exit 137" }, sig()),
       ).toMatchObject({ exitCode: 137, timedOut: false });
+    });
+
+    it("keeps the shell's job report out of a command's output when only the command is killed", async () => {
+      const h = await provision(sbx);
+      const req = {
+        actor: ACTOR,
+        rules: instanceRules(),
+        tag: newExecTag(),
+        command: "printf err >&2; touch /tmp/job-ready; exec sleep 60",
+        timeoutMs: 61000,
+        maxOutputBytes: 200,
+      };
+      const running = sbx.real.exec(h, req, sig());
+      await waitFor(() => existsSync(fake.hostPath(h.id, "/tmp/job-ready")));
+      // The losing side of a kill race: the command's process group (led by `timeout`) dies while
+      // its wrapper lives. The fake rewrites /tmp in argv, so match the command's start.
+      const pids = spawnSync("ps", ["-eo", "pid,args"], { encoding: "utf8" })
+        .stdout.split("\n")
+        .filter(
+          (l) => /timeout -s KILL \d+ \/bin\/bash -c printf err/.test(l) && l.includes("job-ready"),
+        )
+        .map((l) => l.trim().split(/\s+/)[0]);
+      expect(pids).toHaveLength(1);
+      process.kill(-Number(pids[0]), "SIGKILL");
+      expect(await running).toMatchObject({ exitCode: 137, stderr: "err" });
     });
 
     it("a paused cancellation survives replica loss and drains before the next work call", async () => {
@@ -2149,9 +2179,91 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
         // not memoised: the next use provisions again (the alias lookup runs a second time)
         const lookups = () => p.calls.filter((c) => c.path === `/templates/aliases/${ALIAS}`);
         expect(lookups()).toHaveLength(1);
+        // a failure at another step than the image pull is never rebuilt with force
+        expect(triggers(p).map((c) => (c.body as { force?: unknown }).force)).toEqual([false]);
         await s.createFileSystem({ name: sbxName(), limits: limits(), signal: sig() });
         expect(lookups()).toHaveLength(2);
         expect(p.sandboxes.size).toBe(1);
+      } finally {
+        await proxy.close();
+      }
+    });
+
+    /** The build triggers (`POST /v2/templates/{id}/builds/{buildId}`) the fake received. */
+    const triggers = (server: FakeE2BServer) =>
+      server.calls.filter(
+        (c) => c.method === "POST" && /^\/v2\/templates\/[^/]+\/builds\//.test(c.path),
+      );
+    /** A provider whose build status answers a failed `[base]` pull `failures` times. */
+    const basePullFailing = async (failures: number) => {
+      p = await startFakeE2B({ apiKey: fake.apiKey });
+      let left = failures;
+      const proxy = await proxyOf(p, (method, path) => {
+        if (!(left > 0 && method === "GET" && path.endsWith("/status"))) return undefined;
+        left--;
+        return {
+          status: 200,
+          body: {
+            status: "error",
+            logEntries: [],
+            reason: {
+              message: "failed to pull image 'img': unable to retrieve image from registry",
+              step: "base",
+            },
+          },
+        };
+      });
+      const logged: { message: string; fields?: Record<string, unknown> | undefined }[] = [];
+      const s = createE2BSandbox(
+        { ...cfg, apiUrl: proxy.url, template: undefined },
+        {
+          db,
+          fetch,
+          log: {
+            info: () => undefined,
+            warn: (message, fields) => logged.push({ message, fields }),
+            error: () => undefined,
+          },
+        },
+        { envdUrl: p.url, hardening: fakeHardening(), systemPath },
+      );
+      return { s, proxy, logged };
+    };
+
+    it("a build failed at the image pull (E2B's cached [base] failure) is rebuilt once with force", async () => {
+      const { s, proxy, logged } = await basePullFailing(1);
+      try {
+        const fs = await s.createFileSystem({ name: sbxName(), limits: limits(), signal: sig() });
+        expect(p.sandboxes.get(fs.id)).toBeDefined();
+        expect(triggers(p).map((c) => (c.body as { force?: unknown }).force)).toEqual([
+          false,
+          true,
+        ]);
+        const warn = logged.find((l) => /rebuilding once without E2B's cache/.test(l.message));
+        expect(warn?.fields).toEqual({
+          alias: ALIAS,
+          image: IMAGE,
+          reason: "failed to pull image 'img': unable to retrieve image from registry",
+        });
+        expect(JSON.stringify(logged)).not.toContain(fake.apiKey);
+      } finally {
+        await proxy.close();
+      }
+    });
+
+    it("a forced rebuild that fails at the image pull again is the template-setting error, with no further build", async () => {
+      const { s, proxy } = await basePullFailing(2);
+      try {
+        const e = await s
+          .createFileSystem({ name: sbxName(), limits: limits(), signal: sig() })
+          .catch((x: unknown) => x);
+        expect(String((e as Error).message)).toMatch(/error: failed to pull image 'img'/);
+        expect(String((e as Error).message)).toMatch(/setting `template`/);
+        expect(triggers(p).map((c) => (c.body as { force?: unknown }).force)).toEqual([
+          false,
+          true,
+        ]);
+        expect(p.sandboxes.size).toBe(0);
       } finally {
         await proxy.close();
       }

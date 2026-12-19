@@ -529,7 +529,12 @@ const EXEC_WRAPPER =
   // `<tag>.ran` (in the records directory `$5`, on the VM's disk) stays after the command ends: the
   // record that this tag ran in this VM, which outlives a pause. The tag is the control path
   // without its directory and its trailing uuid.
-  'c=$1; u=$PATH; PATH=$4; echo $$ > "$c.pid" 2>/dev/null; ' +
+  // The command's stderr moves to fd 3 and the wrapper's own goes to /dev/null: when a kill
+  // reaches the command before the wrapper, the shell's job report ("Killed") must never land in
+  // the command's output. The command runs as `( exec ... 2>&3 )`: dash applies a simple command's
+  // redirections in the parent and reports the kill while they are still in effect, so the
+  // redirection must happen only in the child that becomes `timeout`.
+  'exec 3>&2 2>/dev/null; c=$1; u=$PATH; PATH=$4; echo $$ > "$c.pid"; ' +
   // biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansions, not templates
   "g=${c##*/.capybara-exec-}; g=${g%-????????-????-????-????-????????????}; " +
   // (a subshell: a failed redirection of `:` would end this shell, and the directory may be missing)
@@ -538,8 +543,8 @@ const EXEC_WRAPPER =
   't=$(command -v timeout) || { rm -f "$c.pid"; exit 127; }; ' +
   // For background commands the wrapper has a private result socket on fd 0.
   // The command gets /dev/null as before and never inherits that socket.
-  'PATH=$u; if [ -n "$7" ]; then "$t" -s KILL "$3" /bin/bash -c "$2" </dev/null; s=$?; ' +
-  'printf "%s" "$s" >&0; else "$t" -s KILL "$3" /bin/bash -c "$2"; s=$?; fi; PATH=$4; ' +
+  'PATH=$u; if [ -n "$7" ]; then ( exec "$t" -s KILL "$3" /bin/bash -c "$2" </dev/null 2>&3 3>&- ); s=$?; ' +
+  'printf "%s" "$s" >&0; else ( exec "$t" -s KILL "$3" /bin/bash -c "$2" 2>&3 3>&- ); s=$?; fi; PATH=$4; ' +
   "if [ $s -eq 124 ] || [ $s -eq 137 ]; then " +
   'for p in $(pgrep -s $$); do [ "$p" = $$ ] || kill -9 "$p" 2>/dev/null; done; ' +
   // a fresh shell without the marker: /proc/<pid>/environ of this shell and of its forks keeps
@@ -576,12 +581,14 @@ export function execArgs(
 }
 
 /**
- * 杀进程用的 shell 函数 `k <会话首进程>`：先按进程组杀它的直接子进程（`timeout` 自成一个进程组），再杀它自己的
- * 进程组与会话（没有 `pkill -s` 的系统上——只在测试机上——靠前两步）。
+ * The shell function `k <session leader>`: lists the leader's direct children first, kills the
+ * leader's own process group (the wrapper) so it can neither report the kill as an ordinary exit
+ * nor print a job report, then each child's process group (`timeout` is its own), then the
+ * session (without `pkill -s`, on test machines only, the first two steps do it).
  */
 const KILL_TREE =
-  'k() { for child in $(pgrep -P "$1"); do kill -9 -"$child" 2>/dev/null; done; ' +
-  'kill -9 -"$1" 2>/dev/null; pkill -9 -s "$1" 2>/dev/null; }; ';
+  'k() { cs=$(pgrep -P "$1"); kill -9 -"$1" 2>/dev/null; ' +
+  'for child in $cs; do kill -9 -"$child" 2>/dev/null; done; pkill -9 -s "$1" 2>/dev/null; }; ';
 
 /**
  * Kills the running commands of the tags that are the script's arguments (`kill`), matching their
@@ -1092,63 +1099,87 @@ export function createE2BSandbox(
         return checkTemplateId(found.templateID, "id");
       }
     }
-    deps.log.info("device-e2b: building the E2B template from the published image", {
-      alias,
-      image: cfg.defaultImage,
-    });
-    let req: { templateID?: unknown; buildID?: unknown; public?: unknown } | undefined;
-    try {
-      req = (
-        await api.json<{ templateID?: unknown; buildID?: unknown; public?: unknown }>(
-          "POST",
-          "/v3/templates",
-          {
-            body: { name: alias, cpuCount: TEMPLATE_CPU_COUNT, memoryMB: TEMPLATE_MEMORY_MB },
-            signal,
-          },
-        )
-      ).data;
-    } catch (e) {
-      if (isStatus(e, 403, 409)) throw foreignAlias(e);
-      throw e;
-    }
-    // templates are created private (the build request has no visibility field); refuse one that
-    // is not, rather than run sandboxes from it
-    if (req?.public !== false) throw foreignAlias();
-    const templateId = checkTemplateId(req.templateID, "id");
-    const buildId = checkTemplateId(req.buildID, "build id");
-    const build = `/templates/${enc(templateId)}/builds/${enc(buildId)}`;
     const failed = (detail: string, cause?: unknown) =>
       new Error(
         `E2B template build of ${cfg.defaultImage} (alias ${alias}) failed: ${detail}; ${ownTemplateHint}`,
         { cause },
       );
-    try {
-      await api.json("POST", `/v2${build}`, {
-        body: { fromImage: cfg.defaultImage, steps: [], force: false },
-        signal,
+    /**
+     * One build: request it, trigger it (`force` skips E2B's step cache), poll until ready.
+     * Resolves the template id, or `{ basePull }` when the build failed at its `[base]` step
+     * (pulling the image), which E2B may also answer from a cached earlier failure.
+     */
+    const buildOnce = async (force: boolean): Promise<string | { basePull: string }> => {
+      deps.log.info("device-e2b: building the E2B template from the published image", {
+        alias,
+        image: cfg.defaultImage,
+        force,
       });
-    } catch (e) {
-      if (signal.aborted) throw e;
-      throw failed(e instanceof Error ? e.message : String(e), e);
-    }
-    let logsOffset = 0;
-    for (;;) {
-      const r = await api.json<{
-        status?: string;
-        logEntries?: unknown[];
-        reason?: { message?: string };
-      }>("GET", `${build}/status`, { query: { logsOffset: String(logsOffset) }, signal });
-      logsOffset += Array.isArray(r.data?.logEntries) ? r.data.logEntries.length : 0;
-      const status = r.data?.status;
-      if (status === "ready") break;
-      if (status !== "waiting" && status !== "building") {
-        throw failed(
-          `${String(status)}: ${String(r.data?.reason?.message ?? "no reason given").slice(0, 300)}`,
-        );
+      let req: { templateID?: unknown; buildID?: unknown; public?: unknown } | undefined;
+      try {
+        req = (
+          await api.json<{ templateID?: unknown; buildID?: unknown; public?: unknown }>(
+            "POST",
+            "/v3/templates",
+            {
+              body: { name: alias, cpuCount: TEMPLATE_CPU_COUNT, memoryMB: TEMPLATE_MEMORY_MB },
+              signal,
+            },
+          )
+        ).data;
+      } catch (e) {
+        if (isStatus(e, 403, 409)) throw foreignAlias(e);
+        throw e;
       }
-      await sleep(TEMPLATE_POLL_MS, signal);
+      // templates are created private (the build request has no visibility field); refuse one
+      // that is not, rather than run sandboxes from it
+      if (req?.public !== false) throw foreignAlias();
+      const templateId = checkTemplateId(req.templateID, "id");
+      const buildId = checkTemplateId(req.buildID, "build id");
+      const build = `/templates/${enc(templateId)}/builds/${enc(buildId)}`;
+      try {
+        await api.json("POST", `/v2${build}`, {
+          body: { fromImage: cfg.defaultImage, steps: [], force },
+          signal,
+        });
+      } catch (e) {
+        if (signal.aborted) throw e;
+        throw failed(e instanceof Error ? e.message : String(e), e);
+      }
+      let logsOffset = 0;
+      for (;;) {
+        const r = await api.json<{
+          status?: string;
+          logEntries?: unknown[];
+          reason?: { message?: string; step?: string };
+        }>("GET", `${build}/status`, { query: { logsOffset: String(logsOffset) }, signal });
+        logsOffset += Array.isArray(r.data?.logEntries) ? r.data.logEntries.length : 0;
+        const status = r.data?.status;
+        if (status === "ready") return templateId;
+        if (status !== "waiting" && status !== "building") {
+          const reason = String(r.data?.reason?.message ?? "no reason given").slice(0, 300);
+          if (status === "error" && r.data?.reason?.step === "base") return { basePull: reason };
+          throw failed(`${String(status)}: ${reason}`);
+        }
+        await sleep(TEMPLATE_POLL_MS, signal);
+      }
+    };
+    let built = await buildOnce(false);
+    if (typeof built !== "string") {
+      // E2B caches a failed `[base]` pull under the step's hash and answers every unforced build
+      // of the same image with it (seen with 0.1.0-rc.42): rebuild once without the cache
+      deps.log.warn(
+        "device-e2b: the template build failed pulling its image; rebuilding once without E2B's cache",
+        {
+          alias,
+          image: cfg.defaultImage,
+          reason: built.basePull,
+        },
+      );
+      built = await buildOnce(true);
+      if (typeof built !== "string") throw failed(`error: ${built.basePull}`);
     }
+    const templateId = built;
     deps.log.info("device-e2b: E2B template ready", { alias, templateId });
     return templateId;
   };
