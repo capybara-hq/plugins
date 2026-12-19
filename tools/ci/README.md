@@ -34,7 +34,11 @@ need full access fails to start.
   example-counter (its migrations under its own login, its public routes under the
   `httpRoutesFixture` admission, its queued job and its `counter@1` report) and jina's web search
   (the platform key placed by the kernel on the reviewed search URL; `webFetchFixture` admits its
-  not yet isolatable `web-fetch@1`).
+  not yet isolatable `web-fetch@1`); slack and telegram (P4.2, under the `channelFixture`
+  admission, on two replicas: webhook inbound answered through the kernel's channel broker to the
+  fakes behind an HTTPS front for the vendors' hostnames, the ack held until the enqueue behind
+  `onEvent` resolves and withheld past the deadline, a block action or callback with no live card
+  token without effect; Telegram's long-poll lease taken over when its holder is killed).
 - **Triggers:**
   - PRs (not drafts) **by diff**, through the workflow's GitHub path filter: the covered plugins,
     `pnpm-lock.yaml` (the core packages, and with them the runtime image), root `package.json`,
