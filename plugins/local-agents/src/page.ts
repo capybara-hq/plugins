@@ -18,7 +18,14 @@ import type {
 } from "@capybara-hq/plugin-sdk";
 import { localAgentModePolicy } from "@capybara-hq/plugin-sdk";
 import type { AgentDetection, AgentKind, UsageReport } from "../daemon/protocol.js";
-import { daemonRequest, isRestarting, refusalOf, restarting, within } from "./device-link.js";
+import {
+  daemonRequest,
+  isRestarting,
+  REFUSAL_TEXT,
+  refusalOf,
+  restarting,
+  within,
+} from "./device-link.js";
 import { DETECT_FRESH_MS, parseDetections, parseUsageReport, usageHint } from "./mirror.js";
 import {
   ACTION_ADD,
@@ -180,8 +187,15 @@ export function stepOfBlocked(b: Blocked): Step {
         : STEP_DISABLED;
     case "capability_missing":
       return STEP_UPDATE_DEVICE;
-    default:
-      return { text: text(`设备拒绝了请求：${b.message}`, b.message) };
+    default: {
+      // the plugin's copy for the code; a code without one (none is stored) gets the generic text
+      const copy = REFUSAL_TEXT[b.code];
+      return {
+        text: copy
+          ? text(copy.zh, copy.en)
+          : text("设备拒绝了请求。", "The device refused the request."),
+      };
+    }
   }
 }
 
@@ -477,13 +491,8 @@ export function createPage(deps: PageDeps) {
         await store.addAgent(owner, deviceId, kind);
         return DONE;
       }
-      // refused with its own fix: an old or non-macOS capybara-device, or the refusal's message
-      const step = stepOfBlocked(refused);
-      return refuse(
-        refused.code === "capability_missing"
-          ? { zh: step.text.zh, en: `${step.text.en} (${refused.message})` }
-          : stepText(step),
-      );
+      // refused with its own fix: an old or non-macOS capybara-device, or the code's own copy
+      return refuse(stepText(stepOfBlocked(refused)));
     }
     if ("error" in started) {
       if (isRestarting(started.error)) return ROTATING;

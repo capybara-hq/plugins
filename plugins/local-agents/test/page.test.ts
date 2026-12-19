@@ -229,9 +229,14 @@ describe("devices", () => {
     const old = await stepFor("capability_missing", "update capybara-device");
     expect(old?.text.en).toContain("capybara-device with protocol 10 support on macOS");
     expect(old?.text.en).not.toContain("prompts list");
-    expect((await stepFor("no_device", "The device is gone."))?.text.en).toBe(
-      "The device is gone.",
+    // each code has the plugin's own copy, never the kernel's message (an isolated kernel sends
+    // one fixed text for every refusal)
+    const gone = await stepFor("no_device", "Device access was refused");
+    expect(gone?.text).toEqual({ zh: "找不到这台设备。", en: "The device was not found." });
+    expect((await stepFor("not_personal_device", "dev-1 (Laptop)"))?.text.en).toBe(
+      "This device is not one of your personal devices.",
     );
+    expect((await stepFor("host_not_declared", "x"))?.text.en).toContain("does not declare");
   });
 
   it("explains unreadable local settings without offering a remote approval", async () => {
@@ -323,7 +328,8 @@ describe("add", () => {
     );
     const t = toastText(await add("claude"));
     expect(t?.en).toContain("Update capybara-device");
-    expect(t?.en).toContain("does not support host services");
+    // the kernel's message is not shown: the step names the fix
+    expect(t?.en).not.toContain("does not support host services");
     expect(t?.en).not.toContain("not one of your personal devices");
     expect(await store.addedAgents(OWNER)).toEqual([]);
   });
