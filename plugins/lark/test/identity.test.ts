@@ -239,3 +239,54 @@ describe("Lark login: callback", () => {
     expect((err as Error).message).not.toContain("totally-wrong");
   });
 });
+
+it("uses the reviewed PKCE flow and returns only kernel evidence in isolation", async () => {
+  const config = { appId: "cli_1111111111111111" };
+  const redirectUri = "https://cap.example/login";
+  const evidence = "e".repeat(32) as import("@capybara-hq/plugin-sdk").IdentityEvidence;
+  const isolated = createLarkIdentitySource(
+    async () => {
+      throw new Error("unexpected direct request");
+    },
+    async (ref) => {
+      expect(ref).toBe("exchange");
+      return {
+        evidence,
+        identity: {
+          source: "lark:t1",
+          externalId: "ou_1",
+          tenantId: "t1",
+          emailVerified: false,
+          displayName: "Alice",
+        },
+      };
+    },
+  );
+  const url = new URL(
+    await isolated.authorizeUrl({
+      config,
+      redirectUri,
+      state: "state",
+      codeChallenge: "challenge",
+      codeChallengeMethod: "S256",
+    }),
+  );
+  expect(url.origin).toBe("https://accounts.larksuite.com");
+  expect(Object.fromEntries(url.searchParams)).toEqual({
+    response_type: "code",
+    client_id: config.appId,
+    redirect_uri: redirectUri,
+    state: "state",
+    code_challenge: "challenge",
+    code_challenge_method: "S256",
+  });
+  await expect(
+    isolated.callback({
+      config,
+      redirectUri,
+      query: {},
+      signal: new AbortController().signal,
+      exchange: "exchange" as import("@capybara-hq/plugin-sdk").IdentityExchangeReference,
+    }),
+  ).resolves.toEqual({ evidence });
+});

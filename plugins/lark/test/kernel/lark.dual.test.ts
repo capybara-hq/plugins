@@ -93,6 +93,12 @@ describe("Lark 插件接内核（双副本）", () => {
   it("binds, streams, refuses inline approval and updates the thread after web approval", async () => {
     h = await createDualReplicaHarness({
       sourceFixtureGrant: loginAppGrant(LARK),
+      channelFixture: {
+        plugin: "lark",
+        version: loginAppGrant(LARK).version,
+        entry: LARK,
+        origin: lark.url,
+      },
       resolveFrom: PLUGIN_DIR,
       extensions: [MODEL_FAKE, FAKE_IM, LARK],
       pgUrl: pgc.url,

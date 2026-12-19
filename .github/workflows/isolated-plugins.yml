@@ -35,6 +35,7 @@ on:
       - 'plugins/file-preview/**'
       - 'plugins/google/**'
       - 'plugins/jina/**'
+      - 'plugins/lark/**'
       - 'plugins/local-agents/**'
       - 'plugins/todo/**'
       - 'plugins/theme-cyberpunk/**'

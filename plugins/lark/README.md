@@ -2,7 +2,7 @@
 
 The official plugin for Lark (the international edition of Feishu, `open.larksuite.com`). It currently provides:
 
-- `channel@1` (bot): receives message events and card callbacks over the Lark **long connection** (`WSClient` from the official SDK `@larksuiteoapi/node-sdk`)
+- `channel@1` (bot): receives message events and card callbacks over the Lark **long connection** managed by the gateway
   (no public callback URL needed) and sends messages through the OpenAPI; all replies and approval / question / connection / binding cards are rendered as interactive cards (JSON 2.0).
 
 - `identity-source@1` (web login): Lark OAuth authorization code + PKCE, deployment-level config.
@@ -59,9 +59,9 @@ only one replica hold one long connection per channel connection at any moment; 
 
 ## Behavior
 
-- **Ack**: the long connection requires processing to finish within 3 seconds "without throwing, otherwise a timeout redelivery is triggered". The SDK sends the response frame automatically after the handler returns
-  (return → `code 200`, throw → `code 500`). The plugin's handler returns only after the kernel's `onEvent` resolves; when `onEvent` rejects it
-  rethrows, Lark receives a failure and redelivers later (the kernel dedupes by `message_id` / the callback's `event_id`). Ignored events are acked directly.
+- The gateway handles discovery, pbbp2 frames, decryption and heartbeats. The plugin receives
+  sanitized events through the same handler as webhook inbound. The gateway sends code 200 after
+  durable acceptance and code 500 on failure. Both paths deduplicate by message or callback ID.
   **To be confirmed in live testing**: the docs state "throw means redelivery" for events, but whether a card callback (`card.action.trigger`) is likewise redelivered after a 500
   is **not yet verified**; it will be confirmed in live Lark testing. If it is not redelivered, that click is lost and the user has to click again.
 - **Inbound**: DMs receive text (`text`) and rich text (`post`, handled as text: links are written as `[text](url)`, code blocks are kept); in groups, messages that @-mention
@@ -91,9 +91,8 @@ only one replica hold one long connection per channel connection at any moment; 
   ([rate limit policy](https://open.larksuite.com/document/ukTMukTMukTM/uUzN04SN3QjL1cDN)); one edit per 1.5 seconds stays within the limit even with about 25 conversations
   streaming at once; under more concurrency, rate limiting (`99991400` + `x-ogw-ratelimit-reset`) is the backstop.
 - **Idempotency**: `idempotencyKey` is used as Lark's `uuid` (within 1 hour at most one message is sent per uuid); when split into several messages, the i-th uses `<key>-<i>`.
-- **Reconnect**: managed by the plugin (SDK auto-reconnect is turned off: it silently retries at the long interval the server sends, and failures never return to the caller). Before establishing the long connection it first fetches the
-  tenant token and bot info, and a credential error is reported immediately; after a disconnect it reconnects immediately, connection failures or consecutive short-lived (under 10 seconds) connections back off exponentially (with jitter),
-  and after 5 in a row, or when the endpoint explicitly refuses (such as exceeding the connection limit), it reports an error; the kernel records `last_error` and backs off.
+- The gateway checks the current grant and discovers a new endpoint on each reconnect. If the
+  connection reports `socket_host_unrecognized`, check for an updated reviewed profile before retrying.
 - **Profile**: the display name / avatar come from [Get a single user's info](https://open.larksuite.com/document/uAjLw4CM/ukTMukTMukTM/reference/contact-v3/user/get)
   (cached per process for 10 minutes, at most 1000 people, 1 second timeout; if the lookup fails it is left out).
 - **Files** (`sendFile`): an image (up to 10 MB) is uploaded with `POST /im/v1/images` and sent as an `image` message; any other file (up to 30 MB) with `POST /im/v1/files` and sent as a `file` message (`file_type` from the extension: `pdf`, `doc`/`docx` → `doc`, `xls`/`xlsx` → `xls`, `ppt`/`pptx` → `ppt`, `mp4`, `opus`, else `stream`). It goes into the thread like text, and the idempotency key is the message `uuid`. A missing upload permission (`99991672`) is reported as `rejected`, not `auth`, so only that file falls back to a link; `234006` → `too_large`.

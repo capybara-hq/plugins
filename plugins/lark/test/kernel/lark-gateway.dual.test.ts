@@ -1,5 +1,6 @@
 import { once } from "node:events";
 import { createServer, type ServerResponse } from "node:http";
+import { connect } from "node:net";
 import { fileURLToPath } from "node:url";
 import {
   createDb,
@@ -49,8 +50,7 @@ const platform = createServer(async (req, res) => {
       return;
     }
 
-    // One REST API serves both apps. Route discovery separately so the two real
-    // WSClients get sockets on distinct fake servers, each with its own peak counter.
+    // Both discoveries return the pinned fixture origin. The proxy routes upgrades by path.
     const useSecond =
       req.url === "/callback/ws/endpoint" && JSON.parse(body).AppID === SECOND_APP_ID;
     const headers = new Headers();
@@ -64,10 +64,45 @@ const platform = createServer(async (req, res) => {
       ...(body !== "" && { body }),
     });
     res.writeHead(upstream.status, { "content-type": "application/json" });
-    res.end(await upstream.text());
+    if (req.url === "/callback/ws/endpoint") {
+      const result = await upstream.json();
+      if (result.data?.URL) {
+        const target = new URL(result.data.URL);
+        result.data.URL = `ws://${req.headers.host}/ws/${useSecond ? "second" : "first"}${target.search}`;
+      }
+      res.end(JSON.stringify(result));
+    } else res.end(await upstream.text());
   } catch {
     res.writeHead(502).end();
   }
+});
+
+const peers = new Map<FakeLarkServer, number>();
+platform.on("upgrade", (req, client, head) => {
+  const target = req.url?.startsWith("/ws/second") ? second : first;
+  const peer = req.socket.remotePort;
+  if (!peer || !req.url) return client.destroy();
+  peers.set(target, peer);
+  const path = req.url.replace(/^\/ws\/(?:first|second)/, "/ws/link");
+  const remote = connect(Number(new URL(target.url).port), "127.0.0.1", () => {
+    remote.write(
+      [
+        `GET ${path} HTTP/1.1`,
+        ...Object.entries(req.headers).map(([k, v]) => `${k}: ${v}`),
+        "",
+        "",
+      ].join("\r\n"),
+    );
+    remote.write(head);
+    remote.pipe(client).pipe(remote);
+  });
+  client.on("error", () => remote.destroy());
+  remote.on("error", () => client.destroy());
+  client.on("close", () => {
+    if (peers.get(target) === peer) peers.delete(target);
+    remote.destroy();
+  });
+  remote.on("close", () => client.destroy());
 });
 
 beforeAll(async () => {
@@ -85,6 +120,12 @@ beforeAll(async () => {
   if (!address || typeof address === "string") throw new Error("No fake platform port");
   harness = await createDualReplicaHarness({
     sourceFixtureGrant: loginAppGrant(LARK),
+    channelFixture: {
+      plugin: "lark",
+      version: loginAppGrant(LARK).version,
+      entry: LARK,
+      origin: `http://127.0.0.1:${address.port}`,
+    },
     resolveFrom: PLUGIN_DIR,
     extensions: [MODEL_FAKE, LARK],
     roles: [["api", "worker"], ["gateway"]],
@@ -112,8 +153,10 @@ it("shares Lark sockets between gateways and acks redelivery only after the surv
   const [apiWorker, gateway] = harness.replicas;
   const pids = [apiWorker.pid, gateway.pid, extra.pid];
   const holderOf = async (fake: FakeLarkServer) => {
-    const [port, ...others] = fake.socketPeerPorts();
-    return port === undefined || others.length > 0 ? undefined : pidOwningLocalPort(port, pids);
+    const port = peers.get(fake);
+    return port === undefined || fake.openSockets() !== 1
+      ? undefined
+      : pidOwningLocalPort(port, pids);
   };
 
   let cookie = "";
@@ -233,10 +276,6 @@ it("shares Lark sockets between gateways and acks redelivery only after the surv
       5_000,
       "redelivery callback on the surviving gateway",
     );
-    // A self-message is ignored and acked on the same socket while the redelivery
-    // callback remains pending. This observes socket progress without waiting a fixed time.
-    const ignored = first.pushEvent(dm("om_gateway_ignored", "ignored", first.botOpenId));
-    expect((await first.waitForAck(ignored)).code).toBe(200);
     expect(first.acked(redelivery)).toBe(false);
     blocked.response.writeHead(204).end();
     expect((await first.waitForAck(redelivery)).code).toBe(200);
@@ -251,6 +290,9 @@ it("shares Lark sockets between gateways and acks redelivery only after the surv
       10_000,
       "reply to the next message in the same chat",
     );
+    expect(
+      first.messages.filter((m) => first.cardText(first.finalCard(m)) === "before takeover"),
+    ).toHaveLength(1);
     const thread = await db
       .selectFrom("channel_threads")
       .select("conversation_id")
