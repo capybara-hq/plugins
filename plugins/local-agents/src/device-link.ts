@@ -104,29 +104,41 @@ const DEC = new TextDecoder();
 /**
  * Refusals of `ctx.deviceAccess` a retry cannot fix (by name and code, so a second SDK copy's
  * error matches): the person must act first. Anything else (the machine did not answer) is thrown
- * for the kernel to retry.
+ * for the kernel to retry. What each means for the person is this plugin's own copy, by code: the
+ * kernel's message is never shown (an isolated kernel sends one fixed text for every refusal, so
+ * only the code is a contract).
  */
-// capybara:allow-module-state read-only list of refusal codes, never written
-const REFUSALS: readonly string[] = [
-  "host_consent_missing",
-  "approval_denied",
-  "not_personal_device",
-  "capability_missing",
-  "no_device",
-  "host_not_declared",
-];
+// capybara:allow-module-state read-only copy of the refusal codes, never written
+export const REFUSAL_TEXT: Readonly<Record<string, { readonly zh: string; readonly en: string }>> =
+  Object.freeze({
+    host_consent_missing: {
+      zh: "这台电脑的主人还没有允许可信插件在上面运行程序。",
+      en: "The owner of this computer has not allowed trusted plugins to run programs on it.",
+    },
+    not_personal_device: {
+      zh: "这台设备不是你的个人设备。",
+      en: "This device is not one of your personal devices.",
+    },
+    capability_missing: {
+      zh: "这台设备或这个组织无法运行本地智能体服务。",
+      en: "This device or this organization cannot run the local agents service.",
+    },
+    no_device: {
+      zh: "找不到这台设备。",
+      en: "The device was not found.",
+    },
+    host_not_declared: {
+      zh: "这个插件的版本没有声明本地智能体服务。",
+      en: "This version of the plugin does not declare the local agents service.",
+    },
+  });
 
 export function refusalOf(e: unknown): Blocked | null {
   if (typeof e !== "object" || e === null) return null;
-  const { name, code, message, details } = e as {
-    name?: unknown;
-    code?: unknown;
-    message?: unknown;
-    details?: unknown;
-  };
-  if (name !== "DeviceAccessError" || typeof code !== "string" || !REFUSALS.includes(code))
-    return null;
-  const out: Blocked = { code, message: typeof message === "string" ? message : code };
+  const { name, code, details } = e as { name?: unknown; code?: unknown; details?: unknown };
+  const copy = typeof code === "string" ? REFUSAL_TEXT[code] : undefined;
+  if (name !== "DeviceAccessError" || typeof code !== "string" || !copy) return null;
+  const out: Blocked = { code, message: copy.en };
   if (typeof details === "object" && details !== null) {
     const { reason } = details as { reason?: unknown };
     if (typeof reason === "string") out.reason = reason;

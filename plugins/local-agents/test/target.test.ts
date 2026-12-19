@@ -271,10 +271,11 @@ describe("conversation calls", () => {
     expect(c.requests[0]?.body).toMatchObject({ op: "start", cwd: null, kind: "codex" });
   });
 
-  it("a consent refusal ends the turn failed with the kernel's message", async () => {
+  it("a consent refusal ends the turn failed with the plugin's copy for the code", async () => {
     add("claude");
     const msg = "The owner of this computer has not allowed trusted plugins to run programs on it.";
-    c.failEnsure(new DeviceAccessError("host_consent_missing", msg));
+    // an isolated kernel sends one fixed message for every refusal: only the code counts
+    c.failEnsure(new DeviceAccessError("host_consent_missing", "Device access was refused"));
     await target().start(startArgs());
     expect(c.requests).toEqual([]);
     expect(c.mirrored).toEqual([
@@ -608,7 +609,9 @@ describe("bounded calls, one writer of state, owed deletions", () => {
             payload: {
               activityId: "answer-req-1",
               title: ANSWER_NOT_DELIVERED_TITLE,
-              detail: "allow it",
+              // the plugin's copy for the code, not the kernel's message
+              detail:
+                "The owner of this computer has not allowed trusted plugins to run programs on it.",
               status: "failed",
             },
           },

@@ -39,6 +39,7 @@ import {
   CALL_BUDGET_MS,
   daemonRequest,
   isRestarting,
+  REFUSAL_TEXT,
   refusalOf,
   restarting,
   SHORT_TIMEOUT_MS,
@@ -161,7 +162,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
   ): Promise<{ why: string; offline: boolean } | undefined> => {
     const device = await deviceOf(a, deviceId, b);
     if (device === undefined)
-      return { why: "This device is not one of your personal devices.", offline: false };
+      return { why: REFUSAL_TEXT.not_personal_device?.en ?? "", offline: false };
     if (!device.online) return { why: OFFLINE_TEXT, offline: true };
     try {
       await bounded(
