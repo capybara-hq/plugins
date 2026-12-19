@@ -1,21 +1,11 @@
 import { DeviceAccessError, type RouteCaller } from "@capybara-hq/plugin-sdk";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { type RouteDeps, registerRoutes } from "../src/routes.js";
 
 type Handler = (req: Request, caller: RouteCaller) => Promise<Response>;
 
-/** The panel's refresh request body for conversation `conv`. */
-const refreshBody = (ports: number[]) => ({
-  op: "loopback_ports",
-  conversationId: "conv",
-  rootConversationId: "conv",
-  loopbackPorts: ports,
-});
-
-function setup(over: Partial<RouteDeps["deviceAccess"]> = {}, refreshWaitMs = 0) {
+function setup(over: Partial<RouteDeps["deviceAccess"]> = {}) {
   const calls: { fn: string; arg: unknown }[] = [];
-  /** The first argument of each `request`: the panel's viewer scope, never a call. */
-  const targets: unknown[] = [];
   const routes = new Map<string, Handler>();
   const deps: RouteDeps = {
     deviceAccess: {
@@ -44,12 +34,6 @@ function setup(over: Partial<RouteDeps["deviceAccess"]> = {}, refreshWaitMs = 0)
       async revokeLoopbackPort(arg) {
         calls.push({ fn: "revokeLoopbackPort", arg });
       },
-      async request(at, req) {
-        const body = JSON.parse(new TextDecoder().decode(req.body)) as Record<string, unknown>;
-        targets.push(at);
-        calls.push({ fn: "request", arg: { ...body, ifRunning: req.ifRunning === true } });
-        return new TextEncoder().encode(JSON.stringify({ ok: true, blockedHosts: [] }));
-      },
       async siteGrants() {
         return [];
       },
@@ -63,7 +47,6 @@ function setup(over: Partial<RouteDeps["deviceAccess"]> = {}, refreshWaitMs = 0)
       ...over,
     },
     panelScript: async () => "/* panel */",
-    loopbackRefreshWaitMs: refreshWaitMs,
   };
   registerRoutes(
     {
@@ -87,7 +70,7 @@ function setup(over: Partial<RouteDeps["deviceAccess"]> = {}, refreshWaitMs = 0)
       caller,
     );
   };
-  return { calls, targets, routes, hit };
+  return { calls, routes, hit };
 }
 
 const conv: RouteCaller = {
@@ -172,54 +155,7 @@ describe("browser routes", () => {
       expiresAt: "2026-11-24T00:01:00Z",
     });
     const scope = { orgId: "org", conversationId: "conv", accountId: "acc", service: "browser" };
-    // inside the route: a running daemon has the tree's live local ports before the ticket
-    // answers (never started: ifRunning)
-    expect(s.calls).toContainEqual({
-      fn: "request",
-      arg: { ...refreshBody([3999]), ifRunning: true },
-    });
-    expect(s.calls).toHaveLength(3);
-    // the viewer scope form: exactly the caller's org, account and conversation, no call fields
-    expect(s.targets).toEqual([{ orgId: "org", conversationId: "conv", accountId: "acc" }]);
-    expect(s.calls).toContainEqual({ fn: "loopbackPorts", arg: scope });
-    expect(s.calls).toContainEqual({ fn: "streamTicket", arg: scope });
-  });
-
-  it("stream-ticket answers only after its one refresh request settles, and still on a failed one", async () => {
-    let release: () => void = () => {};
-    const held = new Promise<void>((r) => {
-      release = r;
-    });
-    const s = setup({
-      async request() {
-        await held;
-        throw new DeviceAccessError("not_running", "The service is not running.");
-      },
-    });
-    let answered = false;
-    const res = s.hit("POST /ui/stream-ticket", {}, conv).then((r) => {
-      answered = true;
-      return r;
-    });
-    await vi.waitFor(() => expect(s.calls.map((c) => c.fn)).toContain("loopbackPorts"));
-    await Promise.resolve();
-    expect(answered).toBe(false);
-    release();
-    // a stopped daemon never fails the ticket: the panel shows its "not running" state
-    expect((await res).status).toBe(200);
-  });
-
-  it("never sends a refresh for a conversation whose ports cannot be read (no device yet)", async () => {
-    const s = setup({
-      async loopbackPorts() {
-        throw new DeviceAccessError("no_device", "The conversation has no device.");
-      },
-    });
-    expect((await s.hit("POST /ui/stream-ticket", {}, conv)).status).toBe(200);
-    await vi.waitFor(() => expect(s.calls.map((c) => c.fn)).toEqual(["streamTicket"]));
-    // the refresh stopped at its read: nothing reached the device
-    await Promise.resolve();
-    expect(s.calls.some((c) => c.fn === "request")).toBe(false);
+    expect(s.calls).toEqual([{ fn: "streamTicket", arg: scope }]);
   });
 
   it("routes refuse a platform-scope caller", async () => {
@@ -353,7 +289,6 @@ describe("browser routes", () => {
         expiresAt: "2026-11-29T00:00:00Z",
         database: false,
       },
-      applied: true,
     });
     expect(s.calls).toEqual([
       {
@@ -366,32 +301,7 @@ describe("browser routes", () => {
           port: 3999,
         },
       },
-      // then the tree's live set goes to the daemon, so the panel's reload finds the port open
-      {
-        fn: "loopbackPorts",
-        arg: { orgId: "org", conversationId: "conv", accountId: "acc", service: "browser" },
-      },
-      { fn: "request", arg: { ...refreshBody([3999]), ifRunning: true } },
     ]);
-  });
-
-  it("waits for a service the grant restarted, then pushes the set", async () => {
-    let tries = 0;
-    const s = setup(
-      {
-        async request(_call, req) {
-          tries++;
-          if (tries < 3) throw new DeviceAccessError("not_running", "The service is not running.");
-          const body = JSON.parse(new TextDecoder().decode(req.body)) as Record<string, unknown>;
-          s.calls.push({ fn: "request", arg: body });
-          return new TextEncoder().encode(JSON.stringify({ ok: true, blockedHosts: [] }));
-        },
-      },
-      10_000,
-    );
-    const res = await s.hit("POST /ui/loopback-ports", { port: 3999 }, conv);
-    expect(await res.json()).toMatchObject({ applied: true });
-    expect(tries).toBe(3);
   });
 
   it("refuses a non-integer or out-of-range port", async () => {
@@ -418,8 +328,6 @@ describe("browser routes", () => {
     expect(s.calls).toEqual([
       { fn: "loopbackPorts", arg: scope },
       { fn: "revokeLoopbackPort", arg: { ...scope, port: 3999 } },
-      { fn: "loopbackPorts", arg: scope },
-      { fn: "request", arg: { ...refreshBody([3999]), ifRunning: true } },
     ]);
   });
 

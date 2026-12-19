@@ -439,7 +439,7 @@ export interface RequestConversation {
   /**
    * The local ports the root's tree holds now (the kernel's live loopback port grants, sent by the
    * plugin server with every request): the whole set, which replaces the daemon's copy for the
-   * root; absent leaves it unchanged. A tab reaches `localhost`, `127.0.0.1` or `[::1]` on a port
+   * root; absent clears it. A tab reaches `localhost`, `127.0.0.1` or `[::1]` on a port
    * only while its owner's root holds it.
    */
   loopbackPorts?: number[];
@@ -570,14 +570,7 @@ export type ToolOp =
    */
   | { op: "watch_start"; watchId: string; condition: WaitCondition; remainingMs: number }
   | { op: "watch_poll"; watchId: string }
-  | { op: "watch_end"; watchId: string }
-  /**
-   * The plugin server's refresh of a conversation tree's loopback ports outside a tool call (after
-   * the person's grant or remove in the panel, and when a panel opens): only its `loopbackPorts`
-   * matter, applied to the root the daemon knows for `conversationId` (the conversation itself
-   * when it knows none). Never starts the browser, opens a tab or marks the conversation in use.
-   */
-  | { op: "loopback_ports" };
+  | { op: "watch_end"; watchId: string };
 
 /** Operations introduced by the browser developer tools. All require a dialog-free active tab. */
 // capybara:allow-module-state read-only operation list

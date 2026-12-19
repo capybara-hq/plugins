@@ -528,12 +528,12 @@ it("restricts loopback per tab, keeps popups private, cancels downloads and expi
     const local = { op: "navigate", url: "http://localhost:8808/" };
     await expect(request({ ...local, loopbackPorts: [] })).resolves.toMatchObject({ ok: false });
     await expect(request({ ...local, loopbackPorts: [8808] })).resolves.toMatchObject({ ok: true });
-    await expect(request({ op: "loopback_ports", loopbackPorts: [] })).resolves.toMatchObject({
+    await expect(request({ op: "snapshot", loopbackPorts: [] })).resolves.toMatchObject({
       ok: true,
     });
     await expect(request(local)).resolves.toMatchObject({ ok: false });
     await expect(
-      rawRequest(d.socketPath, { ...conv("a"), op: "loopback_ports", loopbackPorts: [8808] }),
+      rawRequest(d.socketPath, { ...conv("a"), op: "snapshot", loopbackPorts: [8808] }),
     ).resolves.toMatchObject({ ok: false });
     const open = await request({ op: "navigate", url: "http://public.test/" });
     if (!open.ok || !open.page) throw new Error("missing page");
@@ -574,13 +574,12 @@ it("restricts loopback per tab, keeps popups private, cancels downloads and expi
       a.scopeId,
     ])
       expect(visible.includes(secret)).toBe(false);
-    // A passive viewer and port refresh do not outlive the idle deadline,
+    // A passive viewer does not outlive the idle deadline,
     // even with a valid service lease and an open page.
     await exchange(
       d.socketPath,
       control(2, [{ ...a, proxy: priv.config, idleExpiresAt: clock.now() + 20000 }]),
     );
-    await request({ op: "loopback_ports", loopbackPorts: [] });
     clock.advance(21000);
     await viewer.closed;
     await expect(request({ op: "snapshot" })).resolves.toMatchObject({ ok: false });
