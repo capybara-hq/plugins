@@ -1,6 +1,14 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { startTestPostgres, type TestContainer } from "@capybara-hq/testing";
+import {
+  createDb,
+  prepareRlsTestDb,
+  registerTestExtensionNames,
+  startTestPostgres,
+  type TestContainer,
+  testExtensionDbUrl,
+  testKernelConfig,
+} from "@capybara-hq/testing";
 import { type Generated, type Kysely, sql } from "kysely";
 import { afterAll, describe, expect, it } from "vitest";
 import type { CollabDatabase } from "../src/store/types.js";
@@ -90,6 +98,31 @@ function cutoverSql(name: string) {
   return readFileSync(new URL(`../migrations/${name}`, import.meta.url), "utf8");
 }
 
+/**
+ * A database prepared like a deployment's: the collab extension's split login exists and owns
+ * an empty `plugin_collab`, so legacy migrations run as that login (the owner the kernel
+ * requires). Returns the admin pool, which bypasses RLS to seed and inspect, and the login pool.
+ */
+async function legacyDatabase(pgUrl: string) {
+  await registerTestExtensionNames(["collab"]);
+  const { db: config } = testKernelConfig(
+    { pg: pgUrl, redis: "redis://127.0.0.1:6379" },
+    { db: { url: pgUrl, rls: "enforce" }, extensions: [] },
+  );
+  await prepareRlsTestDb(config);
+  const admin = pluginDb(pgUrl);
+  const loginPool = createDb(await testExtensionDbUrl(pgUrl, "collab"), 1);
+  const owner = (loginPool as unknown as typeof admin.db).withSchema(SCHEMA);
+  return {
+    db: admin.db,
+    owner,
+    destroy: async () => {
+      await loginPool.destroy();
+      await admin.destroy();
+    },
+  };
+}
+
 async function runCutoverMigration(
   db: ReturnType<typeof pluginDb>["db"],
   name: string,
@@ -121,17 +154,16 @@ type LegacyOutbox = {
 it("rolls back the drain guard for pending and failed rows across organizations", async () => {
   const pgc = await startTestPostgres();
   containers.push(pgc);
-  const { db, destroy } = pluginDb(pgc.url);
+  const { db, owner, destroy } = await legacyDatabase(pgc.url);
   const old = db as unknown as Kysely<CollabDatabase & { event_outbox: LegacyOutbox }>;
   try {
-    await sql`CREATE SCHEMA plugin_collab`.execute(db);
     for (const name of [
       "0001_init.sql",
       "0002_item_watchers.sql",
       "0003_item_due_date.sql",
       "0004_org_scope.sql",
     ])
-      await runCutoverMigration(db, name);
+      await runCutoverMigration(owner, name);
     const row = (orgId: string) => ({
       org_id: orgId,
       type: "item.created",
@@ -166,7 +198,7 @@ it("rolls back the drain guard for pending and failed rows across organizations"
       .set({ emitted_at: deliveredAt })
       .execute();
     // Even a failed row with a delivery timestamp blocks activation.
-    await expect(runCutoverMigration(db, guard)).rejects.toThrow(/event_outbox_drained/);
+    await expect(runCutoverMigration(owner, guard)).rejects.toThrow(/event_outbox_drained/);
     expect((await constraint()).rows).toEqual([]);
 
     await old
@@ -227,12 +259,11 @@ it("rolls back the drain guard for pending and failed rows across organizations"
 it("contracts a journaled 0006 deployment with settled events and retains live decision state", async () => {
   const pgc = await startTestPostgres();
   containers.push(pgc);
-  const { db, destroy } = pluginDb(pgc.url);
+  const { db, owner, destroy } = await legacyDatabase(pgc.url);
   try {
-    await sql`CREATE SCHEMA plugin_collab`.execute(db);
     await sql`CREATE TABLE plugin_collab._migrations (
       name text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now()
-    )`.execute(db);
+    )`.execute(owner);
     for (const name of [
       "0001_init.sql",
       "0002_item_watchers.sql",
@@ -241,7 +272,7 @@ it("contracts a journaled 0006 deployment with settled events and retains live d
       guard,
       "0006_decision_inbox_posts.sql",
     ]) {
-      await runCutoverMigration(db, name, true);
+      await runCutoverMigration(owner, name, true);
     }
     await sql`INSERT INTO plugin_collab.event_outbox (org_id, type, subject, dedupe_key, actor, emitted_at)
       VALUES ('old-org', 'item.created', '{}'::jsonb, 'delivered', '{"accountId":"a"}'::jsonb, now())`.execute(

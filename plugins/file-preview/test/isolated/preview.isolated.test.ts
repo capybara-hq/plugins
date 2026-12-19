@@ -11,6 +11,8 @@ import {
   type KernelRequest,
   kernelDb,
   login,
+  startTestS3,
+  type TestS3,
 } from "@capybara-hq/testing";
 import {
   expectIsolated,
@@ -23,6 +25,7 @@ import {
 } from "@capybara-hq/testing/isolation";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildUi, type UiManifest } from "../../ui-src/build.js";
+import { startS3Gateway } from "./s3-gateway.js";
 
 /**
  * file-preview on the real isolated tier (@capybara-hq/testing/isolation, plan P3.2): the packed
@@ -32,8 +35,8 @@ import { buildUi, type UiManifest } from "../../ui-src/build.js";
  * through the kernel's `http.route` path under `httpRoutesFixture` (both until the catalog marks
  * embeds and HTTP isolatable). The child serves the shell `/ui/<id>` and every file of the built
  * app from `ui/` with `node:fs`, out of the read-only package mount, byte for byte. With the
- * harness's `storage` option (a real object store in the kernel process) a library file with real
- * bytes gets a real `file.preview` ticket, the way the web's Files page previews it. Needs the
+ * harness's `storage` option (the isolated object store fixture on SeaweedFS, reached over https
+ * through `net` via a local gateway) a library file with real bytes gets a real `file.preview` ticket, the way the web's Files page previews it. Needs the
  * dedicated Engine and guard state directory of .github/workflows/isolated-plugins.yml; elsewhere
  * it skips.
  */
@@ -63,6 +66,8 @@ describe.skipIf(!configured)("file-preview on the isolated tier", () => {
   let stack: IsolationStack;
   let work: string;
   let kernel: IsolatedTestKernel;
+  let s3: TestS3 | undefined;
+  let s3Gateway: Awaited<ReturnType<typeof startS3Gateway>> | undefined;
   let raw: ReturnType<typeof createDb>;
   let admin: KernelRequest;
   let orgId: string;
@@ -91,12 +96,15 @@ describe.skipIf(!configured)("file-preview on the isolated tier", () => {
     });
     work = await mkdtemp(join(tmpdir(), "file-preview-isolated-"));
     const archive = (await packPluginArchive(PLUGIN_DIR, work)).file;
+    s3 = await startTestS3();
+    s3Gateway = await startS3Gateway(s3);
     kernel = await startIsolatedTestKernel({
       stack,
       extensions: [archive],
       admission: { [PLUGIN]: { embedsFixture: true, httpRoutesFixture: true } },
-      // a real object store (SeaweedFS behind a trusted fake store) for library file bytes
-      storage: true,
+      // a real object store (the isolated store fixture on SeaweedFS) for library file bytes
+      storage: s3Gateway.storage,
+      net: s3Gateway.net,
       log: { level: "info", write: (line) => logLines.push(line) },
       config: { roles: ["api", "worker"] },
     });
@@ -110,6 +118,8 @@ describe.skipIf(!configured)("file-preview on the isolated tier", () => {
   afterAll(async () => {
     await raw?.destroy();
     await kernel?.close();
+    await s3Gateway?.close();
+    await s3?.stop();
     await stack?.stop();
     if (work) await rm(work, { recursive: true, force: true });
   });
