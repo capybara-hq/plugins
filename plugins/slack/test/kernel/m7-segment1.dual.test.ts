@@ -335,8 +335,38 @@ describe("M7 segment 1: gateway roles, fair share, webhook mode, failover (dual 
     expect(Date.now() - killedAt).toBeLessThanOrEqual(LEASE_TTL_MS + 2 * SCAN_MS + 2_500);
     expect(slack.maxConcurrentSockets(APP_B.appToken)).toBe(1);
 
-    // Every pushed envelope acked by the new holder: nothing is left for the fake to redeliver
-    for (const id of pushed) await slack.waitForAck(id, 30_000);
+    // Every pushed envelope acked by the new holder: nothing is left for the fake to redeliver.
+    // On a timeout, print what tells the cases apart (#546) before failing as before: the
+    // survivor holding B's socket without acking (its onEvent threw or hangs), or B handed over
+    for (const id of pushed) {
+      try {
+        await slack.waitForAck(id, 30_000);
+      } catch (e) {
+        const row = await db
+          .selectFrom("channel_connections")
+          .select(["status", "last_error"])
+          .where("id", "=", connB)
+          .executeTakeFirst();
+        console.error(
+          "m7 ack timeout (#546):",
+          JSON.stringify({
+            envelope: id,
+            sinceKillMs: Date.now() - killedAt,
+            pushed,
+            acked: slack.acks.map((a) => ({ id: a.envelopeId, sinceKillMs: a.at - killedAt })),
+            pendingB: slack.pendingEnvelopes(APP_B.appToken),
+            connectionsOpenedB: slack.connectionsOpened(APP_B.appToken),
+            openSocketsB: slack.openSockets(APP_B.appToken),
+            holderB: await holderOf(APP_B.appToken),
+            survivor: survivor.pid,
+            members: await redis.zrange(gatewayReplicasKey("slack"), "0", "-1", "WITHSCORES"),
+            connectionB: row,
+            callsB: slack.calls.filter((c) => c.token === APP_B.botToken).map((c) => c.method),
+          }),
+        );
+        throw e;
+      }
+    }
     await waitFor(
       async () => slack.pendingEnvelopes(APP_B.appToken) === 0 || undefined,
       10_000,
