@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-browser
 
+## 0.1.0-rc.35
+
+### Patch Changes
+
+- 0b02b7c: Require fresh loopback grants on each browser request. Restored tabs start without local port access, and the panel leaves device policy refreshes to the kernel.
+
 ## 0.1.0-rc.34
 
 ### Patch Changes

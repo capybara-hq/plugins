@@ -1089,7 +1089,7 @@
     },
     {
       "name": "browser",
-      "version": "0.1.0-rc.34",
+      "version": "0.1.0-rc.35",
       "summary": {
         "en": "Let agents use a real browser on the device, with live viewing and manual takeover.",
         "zh": "让智能体在设备中操作真实浏览器，支持实时查看与人工接管。"
@@ -1207,8 +1207,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-browser",
-          "version": "0.1.0-rc.34",
-          "integrity": "sha512-021uKSoFx+wn6+Rjkh8w0jF66x7nqULCYsVVLe2FCBB7W/S50cogzcq/SupC8jZ/zEKD9NtkzQ4S37zyYyzvYQ=="
+          "version": "0.1.0-rc.35",
+          "integrity": "sha512-RuJc33poxvj+CZagjffqPOmY+1CqGEAlORmutzm58EPrfcwSwVUtm7vTDHiYLD84pqEu/7ty0WCw3OYwg19yUQ=="
         }
       }
     },
