@@ -70,7 +70,7 @@ const FENCE = { token: 1 };
  * - [ ] 长流：几分钟无输出的命令靠 `Keepalive-Ping-Interval` 不被中间代理断开；
  * - [ ] `autoPause: true`：超时后暂停而不删除，/workspace 保留；
  * - [x] Firecracker MMDS remains reachable under every network policy (design §6.5).
- *   Only an unauthenticated 401 with zero response bytes is accepted.
+ *   Only an unauthenticated 401 with no body or Firecracker's fixed refusal text is accepted.
  * - [ ] open-public (`allow_internet_access: true` + `denyOut` of the private, loopback, CGNAT
  *   and link-local ranges, no `allowOut`) is accepted on create and by `PUT /network`; a public
  *   host is reachable and `--resolve` to 10.0.0.1 / 100.64.0.1 / 192.168.0.1 is refused;
@@ -270,6 +270,84 @@ print(json.dumps(out))
     expect(info.data?.envdAccessToken ?? "").not.toBe("");
   });
 
+  /**
+   * E2B's kernel has no Yama (`CONFIG_SECURITY_YAMA` unset in 6.1, live 2026-12-19), so a
+   * sandbox-uid process may trace any dumpable process of the same uid. The /opt/cap dispatcher
+   * relies on PR_SET_DUMPABLE 0 instead: this checks that it holds against a non-ancestor of the
+   * same uid (attach, process_vm_readv, /proc/<pid>/mem and environ), and records ptrace_scope.
+   */
+  it("ptrace: no Yama recorded; a non-dumpable sandbox process cannot be traced or read by another", async () => {
+    const probe = `
+import ctypes, errno, json, os, time
+libc = ctypes.CDLL(None, use_errno=True)
+class Iovec(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_void_p), ("len", ctypes.c_size_t)]
+def target(dumpable):
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.setsid()
+        libc.prctl(4, dumpable, 0, 0, 0)
+        os.write(w, b"x")
+        time.sleep(30)
+        os._exit(0)
+    os.read(r, 1)
+    return pid
+def name(e):
+    return errno.errorcode.get(e, str(e))
+def attempt(pid):
+    out = {}
+    res = libc.ptrace(16, pid, None, None)
+    out["attach"] = "ok" if res == 0 else name(ctypes.get_errno())
+    if res == 0:
+        libc.ptrace(17, pid, None, None)
+    buf = ctypes.create_string_buffer(8)
+    local = Iovec(ctypes.cast(buf, ctypes.c_void_p), 8)
+    remote = Iovec(ctypes.c_void_p(0x400000), 8)
+    n = libc.process_vm_readv(pid, ctypes.byref(local), 1, ctypes.byref(remote), 1, 0)
+    out["vm_readv"] = "ok" if n >= 0 else name(ctypes.get_errno())
+    for f in ("mem", "environ"):
+        try:
+            open("/proc/%d/%s" % (pid, f), "rb").read(1)
+            out[f] = "ok"
+        except OSError as e:
+            out[f] = name(e.errno)
+    return out
+def from_stranger(pid):
+    r, w = os.pipe()
+    a = os.fork()
+    if a == 0:
+        if os.fork() == 0:
+            os.write(w, json.dumps(attempt(pid)).encode())
+            os._exit(0)
+        os._exit(0)
+    os.waitpid(a, 0)
+    os.close(w)
+    return json.loads(os.read(r, 4096).decode())
+try:
+    scope = open("/proc/sys/kernel/yama/ptrace_scope").read().strip()
+except OSError:
+    scope = "absent"
+res = {"ptrace_scope": scope}
+for d in (1, 0):
+    pid = target(d)
+    res["dumpable" if d else "nondumpable"] = from_stranger(pid)
+    os.kill(pid, 9)
+print(json.dumps(res))
+`;
+    const r = await run(`python3 -c '${probe.replaceAll("'", "'\\\\''")}'`);
+    expect(r.exitCode).toBe(0);
+    console.info(`[e2b-live] ptrace: ${r.stdout.trim()}`);
+    const out = JSON.parse(r.stdout) as {
+      ptrace_scope: string;
+      nondumpable: Record<string, string>;
+    };
+    if (out.ptrace_scope !== "absent") expect(Number(out.ptrace_scope)).toBeGreaterThanOrEqual(1);
+    for (const k of ["attach", "vm_readv", "mem", "environ"]) {
+      expect(out.nondumpable[k], k).not.toBe("ok");
+    }
+  });
+
   it("files: write / read / stat, /skills read-only for the sandbox user", async () => {
     await sbx.writeFile(h, "/workspace/d/a.txt", enc.encode("hi 中文"), sig());
     const r = await sbx.readFile(h, "/workspace/d/a.txt", { maxBytes: 100, signal: sig() });
@@ -308,12 +386,21 @@ print(json.dumps(out))
     });
     return r.exitCode === 0;
   };
-  /** Only the status and byte count of the unauthenticated response leave the VM. */
+  /**
+   * The status of the unauthenticated MMDS response, and whether its body is empty or
+   * Firecracker's fixed refusal text ("No MMDS token provided. …", 113 bytes since late 2026) or
+   * anything else. Only that leaves the VM, never the body.
+   */
   const mmds = async (target: SandboxHandle) => {
     const r = await sbx.exec(target, {
       ...who(),
-      command:
-        "curl -q -sS -o /dev/null -w '%{http_code}:%{size_download}' --max-time 10 --noproxy '*' http://169.254.169.254/latest/meta-data/",
+      command: [
+        "b=$(mktemp)",
+        "c=$(curl -q -sS -o \"$b\" -w '%{http_code}' --max-time 10 --noproxy '*' http://169.254.169.254/latest/meta-data/)",
+        'if [ ! -s "$b" ] || grep -qx \'No MMDS token provided[.] .*\' "$b"; then k=refusal; else k=body; fi',
+        'rm -f "$b"',
+        'echo "$c:$k"',
+      ].join("; "),
       timeoutMs: 30_000,
       maxOutputBytes: 16 * 1024,
       signal: AbortSignal.timeout(120_000),
@@ -369,7 +456,7 @@ print(json.dumps(out))
         `[e2b-live] 0.1.2.3 under open-public: ${zero.stdout.trim().replaceAll("\n", " | ")}`,
       );
       expect(zero.stdout.trim()).toMatch(/failed$/);
-      expect(await mmds(oh)).toBe("401:0");
+      expect(await mmds(oh)).toBe("401:refusal");
     } finally {
       await sbx.destroyFileSystemByName(openName, sig());
     }
@@ -382,14 +469,14 @@ print(json.dumps(out))
     );
     expect(pub.stdout).toMatch(/^[23]\d\d$/);
     expect(await reaches(h, "10.0.0.1")).toBe(false);
-    expect(await mmds(h)).toBe("401:0");
+    expect(await mmds(h)).toBe("401:refusal");
     sbx.rules = pypiRules;
     const blocked = await run("curl -sS -o /dev/null --max-time 10 https://example.com/");
     expect(blocked.exitCode).not.toBe(0);
   });
 
-  it("E2B §6.5 residual: unauthenticated MMDS answers 401 with zero body bytes under an allowlist", async () => {
-    expect(await mmds(h)).toBe("401:0");
+  it("E2B §6.5 residual: unauthenticated MMDS answers 401 with no metadata under an allowlist", async () => {
+    expect(await mmds(h)).toBe("401:refusal");
   });
 
   it("output is capped at maxOutputBytes", async () => {

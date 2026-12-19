@@ -142,6 +142,8 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
     database: () => ReturnType<typeof db> = db,
     path = systemPath,
     hardening = fakeHardening(),
+    // the fence tests below expect an outstanding PUT to refuse at once
+    networkBusyWaitMs = 0,
   ) => {
     const log: Logger = {
       info: () => undefined,
@@ -155,7 +157,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
       createE2BSandbox(
         { ...cfg, apiUrl: server === fake ? netProxy.url : server.url, ...over },
         { db: database, fetch, log },
-        { envdUrl: server.url, hardening, systemPath: path, backgroundDir },
+        { envdUrl: server.url, hardening, systemPath: path, backgroundDir, networkBusyWaitMs },
       ),
     );
   };
@@ -195,6 +197,8 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
     server.calls.filter((x) => x.path === `/sandboxes/${id}/pause`).map((x) => x.body);
 
   describe("VM hardening (E2B's sudo user)", () => {
+    const pausesSince = (from: number, id: string) =>
+      fake.calls.slice(from).filter((c) => c.path === `/sandboxes/${id}/pause`).length;
     const starts = (from: number, id: string) =>
       fake.calls
         .slice(from)
@@ -275,10 +279,68 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
         join(hard.root, "proc/sys/kernel/random/boot_id"),
         "00000000-0000-4000-8000-000000000000\n",
       );
+      const from = fake.calls.length;
       const e = await exec("true").catch((x: unknown) => x);
       expect(String((e as Error).message)).toMatch(
-        /a process of uid 1000 ran before the hardening/,
+        /also after a cold restart: .*a process of uid 1000 ran before the hardening.*Suspend and resume the device/,
       );
+      // exactly one cold restart was tried
+      expect(pausesSince(from, h.id)).toBe(1);
+    });
+
+    it("a login account's process before the boot's hardening: one cold restart, then the VM is used", async () => {
+      const hard = fakeHardening();
+      const s = make({}, fake, db, systemPath, hard);
+      const name = sbxName();
+      const fileSystem = await s.createFileSystem({ name, limits: limits(), signal: sig() });
+      const status = join(hard.root, "proc/4242/status");
+      mkdirSync(dirname(status), { recursive: true });
+      writeFileSync(status, "Name:\tsh\nUid:\t1000\t1000\t1000\t1000\n");
+      const from = fake.calls.length;
+      // the cold restart ends every process: the fixture's goes with the pause
+      const watch = setInterval(() => {
+        if (pausesSince(from, fileSystem.id) > 0) rmSync(status, { force: true });
+      }, 5);
+      try {
+        const h = await s.create({
+          fence: FENCE,
+          name,
+          limits: limits(),
+          fileSystem,
+          signal: sig(),
+        });
+        const r = await s.exec(h, {
+          ...who(),
+          command: "echo ok",
+          timeoutMs: 5000,
+          maxOutputBytes: 100,
+          signal: sig(),
+        });
+        expect(r.stdout).toBe("ok\n");
+        expect(pausesSince(from, h.id)).toBe(1);
+        expect(warns).toContain(
+          "device-e2b: a process ran before the VM hardening; cold-restarting",
+        );
+      } finally {
+        clearInterval(watch);
+      }
+    });
+
+    it("Yama: a writable ptrace_scope of 0 is raised to 1; one that cannot be raised refuses the VM", async () => {
+      const hard = fakeHardening();
+      const scope = join(hard.root, "proc/sys/kernel/yama/ptrace_scope");
+      mkdirSync(dirname(scope), { recursive: true });
+      writeFileSync(scope, "0\n");
+      const s = make({}, fake, db, systemPath, hard);
+      const h = await provision(s);
+      expect(read(hard.root, "proc/sys/kernel/yama/ptrace_scope").trim()).toBe("1");
+
+      writeFileSync(scope, "0\n");
+      chmodSync(scope, 0o444);
+      const e = await s
+        .exec(h, { ...who(), command: "true", timeoutMs: 5000, maxOutputBytes: 100, signal: sig() })
+        .catch((x: unknown) => x);
+      expect(String((e as Error).message)).toMatch(/ptrace_scope is 0 and cannot be raised/);
     });
 
     it.each([
@@ -1456,6 +1518,61 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
           denyOut: ALLOW_DENY,
         },
       ]);
+    });
+
+    it("two calls that need the same network change: the second waits for the first's update, then runs", async () => {
+      let hold = false;
+      const reached = barrier();
+      const gate = barrier();
+      const proxy = await proxyOf(fake, async (method, path) => {
+        if (hold && method === "PUT" && path.endsWith("/network")) {
+          hold = false;
+          reached.resolve();
+          await gate.promise;
+        }
+        return undefined;
+      });
+      // every history access, to see the waiting call look again
+      let hits = 0;
+      try {
+        const a = make(
+          { apiUrl: proxy.url },
+          fake,
+          () => {
+            hits++;
+            return db();
+          },
+          systemPath,
+          fakeHardening(),
+          20_000,
+        );
+        const h = await provision(a);
+        a.rules = open;
+        const exec = () =>
+          a.exec(h, { command: "echo ok", timeoutMs: 5000, maxOutputBytes: 10, signal: sig() });
+        hold = true;
+        const first = exec();
+        await reached.promise;
+        const second = exec();
+        let settled = false;
+        void second.then(
+          () => {
+            settled = true;
+          },
+          () => {
+            settled = true;
+          },
+        );
+        const at = hits;
+        await expect.poll(() => settled || hits > at + 5, { timeout: 10_000 }).toBe(true);
+        gate.resolve();
+        expect((await first).stdout).toBe("ok\n");
+        expect((await second).stdout).toBe("ok\n");
+        expect(updates.get(h.id)).toHaveLength(1);
+      } finally {
+        gate.resolve();
+        await proxy.close();
+      }
     });
 
     it("open is internet access with the SDK's closed ranges (private, CGNAT, link-local, metadata) denied", async () => {

@@ -45,7 +45,12 @@ import {
   type StartRequest,
   updateNetwork,
 } from "./e2b-api.js";
-import { CLEANUP_TIMEOUT_MS, commandHistory, MissingBindingError } from "./history.js";
+import {
+  CLEANUP_TIMEOUT_MS,
+  commandHistory,
+  MissingBindingError,
+  NetworkBusyError,
+} from "./history.js";
 import {
   checkListPath,
   finishList,
@@ -131,6 +136,8 @@ export interface E2BSandboxTestOptions {
    * as the developer).
    */
   hardening?: { root: string; uid: number };
+  /** How long a call waits for another call's network update instead of {@link NETWORK_BUSY_WAIT_MS}. */
+  networkBusyWaitMs?: number;
   /**
    * The PATH `list` / `scan` run with instead of the system directories (the fake E2B runs
    * commands on the test machine, where python3 and timeout may live elsewhere).
@@ -258,7 +265,8 @@ const SETID_ALLOWLIST = [
  * passwords usable. The sandbox user could otherwise run `su user`, then `sudo`, and become root.
  *
  * On the first run of a boot (no marker with this boot's id in `/run`), any process of a login
- * account (uid 1000 or more) refuses the VM: something ran as a user before the hardening.
+ * account (uid 1000 or more) refuses the VM with exit 4: something ran as a user before the
+ * hardening. The caller then cold-restarts the VM once and hardens the new boot.
  *
  * The script locks every account with an empty password, root included. It locks `user` and
  * gives it no shell, and empties the groups `sudo`, `admin` and `wheel`. It deletes every
@@ -269,13 +277,15 @@ const SETID_ALLOWLIST = [
  * - sudoers including only `/etc/sudoers.d`, and `visudo -c` passing when visudo exists;
  * - no `pam_permit` as sufficient, no `pam_wheel trust` and no `pam_rootok` without the normal
  *   stack after it, in the auth stacks of su and sudo;
+ * - Yama's ptrace_scope at least 1 where Yama exists (raised when writable; E2B's kernel has
+ *   none, and a process that must not be traced sets PR_SET_DUMPABLE 0);
  * - no setuid or setgid file outside {@link SETID_ALLOWLIST}, and no file with a capability, on
  *   every mount that is neither `nosuid` nor a kernel pseudo file system (`/proc/self/mountinfo`).
  *
  * The scans skip directories that are not root's, or that anyone may write: only root can make a
  * root-owned setuid or capability file there. Files are rewritten in place, so they keep their
- * owner and mode, and only when they change. A lock serialises concurrent connects. Any failure
- * exits 3; the caller then refuses the VM.
+ * owner and mode, and only when they change. A lock serialises concurrent connects. Any other
+ * failure exits 3; the caller then refuses the VM.
  */
 export const HARDEN_SCRIPT = `set -eu
 R=$1 TRUST=$2
@@ -291,7 +301,10 @@ if [ "$(cat "$R/run/capybara-hardened" 2>/dev/null || true)" != "$boot" ]; then
   for s in "$R"/proc/[0-9]*/status; do
     [ -f "$s" ] || continue
     u=$(awk '$1 == "Uid:" { print $2 }' "$s" 2>/dev/null) || continue
-    if [ -n "$u" ] && [ "$u" -ge 1000 ]; then fail "a process of uid $u ran before the hardening"; fi
+    if [ -n "$u" ] && [ "$u" -ge 1000 ]; then
+      echo "device-e2b: VM hardening failed: a process of uid $u ran before the hardening" >&2
+      exit 4
+    fi
   done
 fi
 edit() {
@@ -353,6 +366,15 @@ for f in su su-l sudo sudo-i common-auth; do
     END { if (rootok && !stack) bad = 1; exit bad }' "$R/etc/pam.d/$f" ||
     fail "/etc/pam.d/$f lets an account in without its password"
 done
+Y=$R/proc/sys/kernel/yama/ptrace_scope
+if [ -e "$Y" ]; then
+  v=$(cat "$Y") || fail "cannot read ptrace_scope"
+  if [ "$v" -lt 1 ]; then
+    echo 1 2>/dev/null > "$Y" || true
+    v=$(cat "$Y") || fail "cannot read ptrace_scope"
+    [ "$v" -ge 1 ] || fail "ptrace_scope is $v and cannot be raised"
+  fi
+fi
 [ -f "$R/proc/self/mountinfo" ] || fail "no mountinfo"
 awk '{ for (i = 7; i < NF; i++) if ($i == "-") { print $5, $6, $(i + 1); break } }' "$R/proc/self/mountinfo" > "$mounts" ||
   fail "cannot read mountinfo"
@@ -394,6 +416,8 @@ if [ -s "$caps" ]; then fail "a file has capabilities: $(head -n 1 "$caps")"; fi
 echo "$boot" > "$R/run/capybara-hardened"
 echo hardened`;
 
+/** {@link HARDEN_SCRIPT}'s exit status when a login account's process ran before it. */
+const STALE_PROCESS_EXIT = 4;
 /** The manager answered a digest-only start with "send the files" (R27). */
 const FILES_NEEDED = "files-needed" as const;
 /** The service manager's time limit: writing the files, then up to 30 s until the service listens. */
@@ -415,6 +439,12 @@ const FILE_OP_TIMEOUT_MS = 120_000;
 /** Retries of a connect answered 409 (another caller's resume in flight) and the wait between. */
 const CONNECT_CONFLICT_RETRIES = 5;
 const CONNECT_CONFLICT_WAIT_MS = 500;
+/**
+ * How long a call waits for another call's network update on the same VM to settle, and how
+ * often it looks again. A lost PUT reply keeps the writer, so the wait is bounded.
+ */
+const NETWORK_BUSY_WAIT_MS = 5_000;
+const NETWORK_BUSY_POLL_MS = 100;
 /** 列出同名沙箱时每页条数。 */
 const LIST_LIMIT = 100;
 
@@ -1349,7 +1379,7 @@ export function createE2BSandbox(
     if (target.sandboxId !== id) throw new Error("E2B connected a different sandbox.");
     if (r.status !== 201 || (await inspectState(id, signal)) !== "running")
       throw new Error("E2B cold restart is unconfirmed.");
-    await harden(target, signal);
+    await harden(target, signal, false);
     if (!survivorSignal) await drainStops(target, signal);
     return target;
   };
@@ -1485,8 +1515,26 @@ export function createE2BSandbox(
    * private ranges are in `denyOut` in every policy.
    */
   const orderPolicy = (id: string, rules: OperationRules, signal: AbortSignal) =>
-    withBinding(id, signal, () => history.order(id, JSON.stringify(policyOf(rules))));
+    whenSettled(signal, () =>
+      withBinding(id, signal, () => history.order(id, JSON.stringify(policyOf(rules)))),
+    );
   type PolicyOrder = Awaited<ReturnType<typeof orderPolicy>>;
+  /**
+   * Runs `step` again while another call's network update on the VM is in flight (parallel calls
+   * that need the same change: the first writes it, the others wait and then find it applied).
+   * Rules superseded by a newer call still fail at once; the wait is bounded.
+   */
+  const whenSettled = async <T>(signal: AbortSignal, step: () => Promise<T>): Promise<T> => {
+    const until = Date.now() + (test.networkBusyWaitMs ?? NETWORK_BUSY_WAIT_MS);
+    for (;;) {
+      try {
+        return await step();
+      } catch (e) {
+        if (!(e instanceof NetworkBusyError) || Date.now() >= until) throw e;
+        await sleep(NETWORK_BUSY_POLL_MS, signal);
+      }
+    }
+  };
   const connectWithRules = async (
     id: string,
     rules: OperationRules,
@@ -1508,15 +1556,28 @@ export function createE2BSandbox(
     if (order.cleanup) await cleanupAfterUpdate(id, order.ticket, signal, true);
     const policy = policyOf(rules);
     const applied = appliedNetworkOf(await sandboxInfo(id, signal));
-    if (sameNetwork(applied, policy)) return history.checkOrder(id, order, false);
+    if (sameNetwork(applied, policy))
+      return whenSettled(signal, () => history.checkOrder(id, order, false));
     // A narrower network does not necessarily cut what is connected: E2B documents nothing about
     // established connections. So everything that runs in the VM beyond the call itself (every
     // command of every session, background and foreground, and the device service processes) is
     // killed BEFORE the update, while the network still lets the FINs of the killed connections
     // through, and again after it; only then does the call go on. The call's own command has not
     // started yet.
-    const cut = narrows(applied, policy);
-    await history.checkOrder(id, order, true);
+    let seen: AppliedNetwork | null = applied;
+    const before = await whenSettled(signal, async () => {
+      // another call may have put the same network in force while this one waited
+      const now = seen ?? appliedNetworkOf(await sandboxInfo(id, signal));
+      seen = null;
+      if (sameNetwork(now, policy)) {
+        await history.checkOrder(id, order, false);
+        return undefined;
+      }
+      await history.checkOrder(id, order, true);
+      return { now };
+    });
+    if (before === undefined) return;
+    const cut = narrows(before.now, policy);
     let submitted = false;
     try {
       if (cut) await killRunningWork(id, signal);
@@ -1827,8 +1888,10 @@ export function createE2BSandbox(
     const ctl = execControlPath(req.tag);
     const env = commandEnv(ctl, req.env);
     checkId(h.id);
-    const admitted = await withBinding(h.id, signal, () =>
-      history.admit(h.id, req, false, JSON.stringify(policyOf(req.rules))),
+    const admitted = await whenSettled(signal, () =>
+      withBinding(h.id, signal, () =>
+        history.admit(h.id, req, false, JSON.stringify(policyOf(req.rules))),
+      ),
     );
     const t = await connectWithRules(
       h.id,
@@ -1920,8 +1983,10 @@ export function createE2BSandbox(
     let admitted: Awaited<ReturnType<typeof history.admit>>;
     for (;;) {
       signal.throwIfAborted();
-      admitted = await withBinding(h.id, signal, () =>
-        history.admit(h.id, req, true, JSON.stringify(policyOf(req.rules))),
+      admitted = await whenSettled(signal, () =>
+        withBinding(h.id, signal, () =>
+          history.admit(h.id, req, true, JSON.stringify(policyOf(req.rules))),
+        ),
       );
       if (admitted.startedAt) return { startedAt: admitted.startedAt };
       if (admitted.owner) break;
@@ -2120,7 +2185,7 @@ for path in [d, os.path.dirname(d)]:
    * passes here. A VM that fails it is refused (fail closed): nothing runs on it as the sandbox
    * user.
    */
-  const harden = async (t: EnvdTarget, signal: AbortSignal) => {
+  const harden = async (t: EnvdTarget, signal: AbortSignal, restart = true): Promise<void> => {
     const r = await run(t, {
       user: ROOT_USER,
       cmd: "/bin/sh",
@@ -2137,6 +2202,20 @@ for path in [d, os.path.dirname(d)]:
       signal,
     });
     if (r.aborted) throw abortReason(signal);
+    if (r.exitCode === STALE_PROCESS_EXIT) {
+      // A login account's process ran before this boot's hardening. A cold restart ends every
+      // process, then the restart hardens the new boot; the caller's target is updated in place.
+      if (restart) {
+        deps.log.warn("device-e2b: a process ran before the VM hardening; cold-restarting", {
+          sandboxId: t.sandboxId,
+        });
+        Object.assign(t, await reboot(t.sandboxId));
+        return;
+      }
+      throw new Error(
+        `device-e2b: the VM failed its security hardening, also after a cold restart: ${stderrOf(r)}. Suspend and resume the device to start it fresh, or reset its files.`,
+      );
+    }
     if (r.exitCode !== 0 || r.stdout.toString("utf8").trim() !== "hardened") {
       throw new Error(`device-e2b: the VM failed its security hardening: ${stderrOf(r)}`);
     }
