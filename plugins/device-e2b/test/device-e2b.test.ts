@@ -290,18 +290,23 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
 
     it("a login account's process before the boot's hardening: one cold restart, then the VM is used", async () => {
       const hard = fakeHardening();
-      const s = make({}, fake, db, systemPath, hard);
-      const name = sbxName();
-      const fileSystem = await s.createFileSystem({ name, limits: limits(), signal: sig() });
       const status = join(hard.root, "proc/4242/status");
-      mkdirSync(dirname(status), { recursive: true });
-      writeFileSync(status, "Name:\tsh\nUid:\t1000\t1000\t1000\t1000\n");
-      const from = fake.calls.length;
-      // the cold restart ends every process: the fixture's goes with the pause
-      const watch = setInterval(() => {
-        if (pausesSince(from, fileSystem.id) > 0) rmSync(status, { force: true });
-      }, 5);
+      let sandboxId = "";
+      // The cold restart ends every process: the fixture's goes when its pause reaches E2B, before
+      // the restarted VM is checked again (never on a timer racing that check).
+      const proxy = await proxyOf(fake, (method, path) => {
+        if (method === "POST" && sandboxId && path === `/sandboxes/${sandboxId}/pause`)
+          rmSync(status, { force: true });
+        return undefined;
+      });
+      const s = make({ apiUrl: proxy.url }, fake, db, systemPath, hard);
+      const name = sbxName();
       try {
+        const fileSystem = await s.createFileSystem({ name, limits: limits(), signal: sig() });
+        sandboxId = fileSystem.id;
+        mkdirSync(dirname(status), { recursive: true });
+        writeFileSync(status, "Name:\tsh\nUid:\t1000\t1000\t1000\t1000\n");
+        const from = fake.calls.length;
         const h = await s.create({
           fence: FENCE,
           name,
@@ -322,7 +327,7 @@ describe("device-e2b (fake E2B)", { timeout: 20_000 }, () => {
           "device-e2b: a process ran before the VM hardening; cold-restarting",
         );
       } finally {
-        clearInterval(watch);
+        await proxy.close();
       }
     });
 

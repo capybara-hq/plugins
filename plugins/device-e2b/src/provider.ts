@@ -531,7 +531,9 @@ const EXEC_WRAPPER =
   // without its directory and its trailing uuid.
   // The command's stderr moves to fd 3 and the wrapper's own goes to /dev/null: when a kill
   // reaches the command before the wrapper, the shell's job report ("Killed") must never land in
-  // the command's output.
+  // the command's output. The command runs as `( exec ... 2>&3 )`: dash applies a simple command's
+  // redirections in the parent and reports the kill while they are still in effect, so the
+  // redirection must happen only in the child that becomes `timeout`.
   'exec 3>&2 2>/dev/null; c=$1; u=$PATH; PATH=$4; echo $$ > "$c.pid"; ' +
   // biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansions, not templates
   "g=${c##*/.capybara-exec-}; g=${g%-????????-????-????-????-????????????}; " +
@@ -541,8 +543,8 @@ const EXEC_WRAPPER =
   't=$(command -v timeout) || { rm -f "$c.pid"; exit 127; }; ' +
   // For background commands the wrapper has a private result socket on fd 0.
   // The command gets /dev/null as before and never inherits that socket.
-  'PATH=$u; if [ -n "$7" ]; then "$t" -s KILL "$3" /bin/bash -c "$2" </dev/null 2>&3 3>&-; s=$?; ' +
-  'printf "%s" "$s" >&0; else "$t" -s KILL "$3" /bin/bash -c "$2" 2>&3 3>&-; s=$?; fi; PATH=$4; ' +
+  'PATH=$u; if [ -n "$7" ]; then ( exec "$t" -s KILL "$3" /bin/bash -c "$2" </dev/null 2>&3 3>&- ); s=$?; ' +
+  'printf "%s" "$s" >&0; else ( exec "$t" -s KILL "$3" /bin/bash -c "$2" 2>&3 3>&- ); s=$?; fi; PATH=$4; ' +
   "if [ $s -eq 124 ] || [ $s -eq 137 ]; then " +
   'for p in $(pgrep -s $$); do [ "$p" = $$ ] || kill -9 "$p" 2>/dev/null; done; ' +
   // a fresh shell without the marker: /proc/<pid>/environ of this shell and of its forks keeps
