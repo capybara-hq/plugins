@@ -136,7 +136,7 @@ export function providerConfig(
  */
 const plugin = defineExtension({
   name: "device-e2b",
-  version: "0.1.0-rc.43",
+  version: "0.1.0-rc.44",
   sdk: "^0.1.0-rc.130",
   provides: [
     {

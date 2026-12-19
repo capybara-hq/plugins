@@ -957,7 +957,7 @@
     },
     {
       "name": "device-docker",
-      "version": "0.1.0-rc.43",
+      "version": "0.1.0-rc.44",
       "summary": {
         "en": "Give agents isolated workspaces running in Docker containers.",
         "zh": "在 Docker 容器里为智能体提供隔离的工作环境。"
@@ -985,14 +985,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-docker",
-          "version": "0.1.0-rc.43",
-          "integrity": "sha512-r22NymV3w3y6LpZp4PfDCvLB0OkWTQecFn8GZddxIT0S5FcVi2hohTVcndGP2z5mGYgDeemIkfiOShWKOYhqrg=="
+          "version": "0.1.0-rc.44",
+          "integrity": "sha512-pourgq//Jl64RUeGxyyfyX3fWXXPOc7KHDc/SwAqrj7dwGyJUd8LXOzmZ400bjlpfsun33RC0k2svQXoCqicGw=="
         }
       }
     },
     {
       "name": "device-e2b",
-      "version": "0.1.0-rc.43",
+      "version": "0.1.0-rc.44",
       "summary": {
         "en": "Give agents isolated workspaces in E2B cloud or self-hosted sandboxes.",
         "zh": "在 E2B 云端或自托管沙箱中为智能体提供隔离的工作环境。"
@@ -1026,8 +1026,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-e2b",
-          "version": "0.1.0-rc.43",
-          "integrity": "sha512-lctIECyABoE4q01Ck2Tbl0FS9x+BQgi8Fo7NKwjDoIZwL63EdyzBBGgbtE0asxvx25G3dZym3omBAHxzRxjuAA=="
+          "version": "0.1.0-rc.44",
+          "integrity": "sha512-ydQuw0aT/gn66oi3fcJOH68xyuZxg+57uECRJaXXluqWy7t0cYimNfPTeLguQlolUQqpSEgAHPL2084CmekPWA=="
         }
       }
     },
@@ -1342,7 +1342,7 @@
     },
     {
       "name": "local-agents",
-      "version": "0.1.0-rc.13",
+      "version": "0.1.0-rc.14",
       "summary": {
         "en": "Use Claude Code, Codex and Antigravity on your own computer as conversation targets.",
         "zh": "在自己的电脑上使用 Claude Code、Codex、Antigravity，作为会话的对话对象。"
@@ -1378,8 +1378,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-local-agents",
-          "version": "0.1.0-rc.13",
-          "integrity": "sha512-7urfYbzv6NE9H8yehRZIHe1w1L9YB+AnOZrJjHk0bj7tqexyrsQQsIh4Y/lhQeka23rW29FMsBmFOShgC4TQjQ=="
+          "version": "0.1.0-rc.14",
+          "integrity": "sha512-UFxxH/8velgMMdp8s0sJvYgnZIc1OOVOLfdgqAQVVAMWKAasaivPkqIDiS0RtQAlok4KprgP84hEQ35Up6wgzg=="
         }
       }
     }

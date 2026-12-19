@@ -1,5 +1,34 @@
 # @capybara-hq/plugin-device-e2b
 
+## 0.1.0-rc.44
+
+### Patch Changes
+
+- dc18bb5: The sandbox image ships the in-container agent of image contract v2 under `/opt/cap`
+  (`/opt/cap/supervisor` and `/opt/cap/init`, core#1519): one framed dispatcher for commands,
+  their status, tail and kill, file reads, writes and commits, list, scan, `settle`, `harden`
+  and `version`, with the integrity and no-escalation checks (/workspace walked for setid files once per incarnation by `settle` and `harden`). Commands run under a root per-tag
+  supervisor (a child subreaper) that drops only the command to `sandbox`, with every record that
+  decides a stop, settle or verification written by root under `/var/lib/capybara/cmd`
+  (output spools root:sandbox 0640). Every subcommand starts as root and makes itself non-dumpable;
+  sandbox work (status, tail, file reads and writes, list, scan) runs in a child dropped to
+  `sandbox`, so no sandbox process can trace a dispatcher, and `version` and `harden` probe that.
+  Agent commands themselves stay dumpable, as before (same user, same trust). Commands get a fixed
+  base environment, never the dispatcher's. No setuid or setgid file is allowed outside the
+  allowlist, including one owned by `sandbox` or `capybara-svc`. The image
+  also drops PAM's `nullok` and su's `pam_rootok`.
+  The provider keeps its current scripts until the transport moves to the contract. The device-e2b
+  README's own-template recipe now passes the image directory as the build context.
+- 9fa419e: A template auto-build that fails at its `[base]` step (pulling the image) is rebuilt once without
+  E2B's build cache. E2B caches a failed pull under the step's hash and answered every later build of
+  the same image with it (seen with 0.1.0-rc.42). A second failure is the usual error pointing at the
+  `template` setting; other build failures are never forced.
+- 9fa419e: A tagged kill of a foreground command no longer races its wrapper shell: the wrapper's process
+  group dies first, so the run is never reported as an ordinary exit 137. The command runs in a
+  subshell that redirects its stderr only in the child that becomes `timeout`, so the shell's
+  "Killed" job report (dash writes it while a command's redirections are still in effect) never
+  lands in the command's output.
+
 ## 0.1.0-rc.43
 
 ### Patch Changes

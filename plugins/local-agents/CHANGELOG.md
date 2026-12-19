@@ -1,5 +1,19 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.14
+
+### Patch Changes
+
+- 714780a: A start of the device's service that the owner denies in the machine's dialog shows "Denied on
+  this computer: allow it there and try again" as soon as the kernel records the denial (the
+  device's `hostServiceStarts`), instead of "not started" after 90 s, or the host services setting
+  step when the denial came within the action's wait. A later read asks the owner nothing; a new
+  start by the person clears it. Needs `@capybara-hq/plugin-sdk` 0.1.0-rc.137.
+- a9b19a7: A start of the device's service that outlives the page action (on the isolated tier the
+  person handle ends with the action) keeps the page waiting: it shows the service running as
+  soon as it answers, without a reload, and after the machine's 90 s dialog shows "Not started:
+  approve on this computer and try again" instead of nothing.
+
 ## 0.1.0-rc.13
 
 ### Patch Changes

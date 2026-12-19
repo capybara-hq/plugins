@@ -1,5 +1,41 @@
 # @capybara-hq/plugin-device-docker
 
+## 0.1.0-rc.44
+
+### Patch Changes
+
+- 908eba1: The socket proxy ACL for the Docker production transport (capybara-hq/core#2312, spec §2.5): every
+  Engine path carries exactly `/v1.44/` (`_ping` and unversioned paths get 403), methods are GET, POST
+  and DELETE (HEAD dropped), `GET /_capybara/challenge` and `/_capybara/attest` pass exactly and
+  without a query, network names need `cap-`, and `pause` is allowed. HAProxy's backend is the
+  device-engine guard's socket `/run/capybara-device-engine-guard/guard.sock`; it sets
+  `x-capybara-src` from the client address over any client copy, never reuses a backend connection
+  across clients (at most 256 guard connections), waits 16 min for an answer (was 8 h; an image pull
+  may take 15) and ends an idle tunnel after 120 s. Image names in `images/{name}/json` refuse empty,
+  `.` and `..` segments. The Docker client sends query values unencoded (`fromImage=ghcr.io/…:tag`),
+  as the guard refuses `%` escapes, and refuses a value outside `[A-Za-z0-9_.:/@-]` before sending. BREAKING: the default `network` is now
+  `cap-sandbox` (was `capybara-sandbox`) and the setting must start with `cap-`.
+- dc18bb5: The sandbox image ships the in-container agent of image contract v2 under `/opt/cap`
+  (`/opt/cap/supervisor` and `/opt/cap/init`, core#1519): one framed dispatcher for commands,
+  their status, tail and kill, file reads, writes and commits, list, scan, `settle`, `harden`
+  and `version`, with the integrity and no-escalation checks (/workspace walked for setid files once per incarnation by `settle` and `harden`). Commands run under a root per-tag
+  supervisor (a child subreaper) that drops only the command to `sandbox`, with every record that
+  decides a stop, settle or verification written by root under `/var/lib/capybara/cmd`
+  (output spools root:sandbox 0640). Every subcommand starts as root and makes itself non-dumpable;
+  sandbox work (status, tail, file reads and writes, list, scan) runs in a child dropped to
+  `sandbox`, so no sandbox process can trace a dispatcher, and `version` and `harden` probe that.
+  Agent commands themselves stay dumpable, as before (same user, same trust). Commands get a fixed
+  base environment, never the dispatcher's. No setuid or setgid file is allowed outside the
+  allowlist, including one owned by `sandbox` or `capybara-svc`. The image
+  also drops PAM's `nullok` and su's `pam_rootok`.
+  The provider keeps its current scripts until the transport moves to the contract. The device-e2b
+  README's own-template recipe now passes the image directory as the build context.
+- 2c6b400: Upgrade note (capybara-hq/core#2312): the `network` setting must now start with `cap-`, so an
+  explicitly saved `network: "capybara-sandbox"` (the old default) fails validation. Rename it to a
+  `cap-` name such as `cap-sandbox`; when that network does not exist, the plugin creates it as a
+  bridge with container-to-container traffic (ICC) off. A deployment on the default config needs
+  nothing: the default is now `cap-sandbox`.
+
 ## 0.1.0-rc.43
 
 No changes in this release.
