@@ -33,6 +33,6 @@ describe("setup guide docker-host", () => {
     expect(r.title).toBeTruthy();
     const text = JSON.stringify(r.blocks);
     expect(text).toContain("ghcr.io/capybara-hq/capybara-sandbox:0.1.0-rc.40");
-    expect(text).toContain("tcp://127.0.0.1:2375");
+    expect(text).toContain("sandbox.dockerEngine.url");
   });
 });

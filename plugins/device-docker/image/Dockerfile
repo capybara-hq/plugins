@@ -2,7 +2,7 @@
 #
 # Images are published by .github/workflows/images.yml as
 #   ghcr.io/capybara-hq/capybara-sandbox:<plugin version>
-# A local build is the offline route (then set the kernel's sandbox.image to the tag):
+# For offline builds, configure sandboxImage with the reviewed repository digest.
 #   docker build -t capybara-sandbox:latest plugins/device-docker/image
 # 多架构（amd64 + arm64）推到镜像仓库：
 #   docker buildx build --platform linux/amd64,linux/arm64 \
@@ -13,8 +13,7 @@
 #
 # 约定（插件依赖这些，改动时一并改插件）：
 # - 以非 root 用户 sandbox（uid / gid 1000）运行，HOME 与工作目录是 /workspace（插件挂持久卷）；
-# - /skills 归 root，插件只读挂载；/opt/capybara 归 root 且 0700：插件以 root 经 /opt/capybara/skills
-#   （同一个卷的可写挂载）写入技能，沙箱用户进不去；
+# - skills.sync uses a private writable alias of /skills under /opt/capybara (root 0700).
 # - 内核的工具要用 GNU find（-print0）、GNU grep（--null、-e … --）、coreutils、sh / bash；
 # - the kernel's Grep / Glob prefer ripgrep (`rg`, so .gitignore and other ignore files are honored)
 #   and fall back to GNU grep / find when it is missing; the image ships it (core#889);
@@ -30,13 +29,7 @@
 #   missing), /bin/bash and sleep. Changing any of this needs a new pin in core
 #   (`pnpm gen:device-image-pin <version>`); spec
 #   docs/superpowers/specs/2026-11-23-docker-device-without-host-python-design.md in core;
-# - device services (src/services.ts): the provider runs its service manager with /usr/bin/python3
-#   (standard library only, Linux /proc) and every service and the inline socket relay with
-#   /usr/local/bin/node, all as the user capybara-svc (uid / gid 1100, never the sandbox user agent
-#   commands run as: capybara-hq/plugins#210); state directories live under /var/lib/capybara/svc
-#   (owned by capybara-svc, 0700; device-docker mounts the device's `<name>-services` volume there,
-#   Docker copying the owner onto it), runtime files under /run/capybara-svc (capybara-svc, 0700;
-#   device-docker mounts a tmpfs with that owner there, device-e2b uses the directory);
+# - The service account and directories are reserved for device services.
 # - the browser plugin's Chromium (Playwright's full Chromium build, run in its new headless mode so
 #   the browser presents as an ordinary Chrome; PLAYWRIGHT_VERSION below,
 #   kept equal to the browser plugin's playwright-core by tools/checks/test/browser-pin.test.ts)
@@ -56,10 +49,6 @@
 #   node_modules), `npm install -g` to npm_config_prefix=/workspace/.cache/npm-global (its bin is on
 #   PATH), and the pnpm versions selected by a project's packageManager field to pnpm's home under
 #   HOME (/workspace/.local/share/pnpm). The corepack shims are symlinks made at build time.
-# - the background commands' records (spools, exit records, start markers; src/operations.ts) live in
-#   /var/lib/capybara/bg, owned by the sandbox user (0700): device-docker mounts the device's `<name>-bg`
-#   volume there, so a tag's record lives as long as the device. Only the TypeScript provider's
-#   embedded scripts still use it; the /opt/cap contract does not, and it goes with them in P2.
 # - /opt/cap is the in-container agent of image contract v2 (core spec 2026-12-19 docker production
 #   transport §2.4), shared by the Docker transport and the E2B template: `/opt/cap/supervisor
 #   <subcommand> [ids]` (Python 3 standard library, run with -I, fixed PATH) is the one entry
@@ -124,8 +113,7 @@ RUN groupadd --gid 1000 sandbox \
   && groupadd --gid 1100 capybara-svc \
   && useradd --uid 1100 --gid 1100 --home-dir /var/lib/capybara/svc --no-create-home \
     --shell /usr/sbin/nologin capybara-svc \
-  && mkdir -p /var/lib/capybara/svc /run/capybara-svc /var/lib/capybara/bg \
-  && chown 1000:1000 /var/lib/capybara/bg && chmod 0700 /var/lib/capybara/bg \
+  && mkdir -p /var/lib/capybara/svc /run/capybara-svc \
   && chown 1100:1100 /var/lib/capybara/svc /run/capybara-svc \
   && chmod 0700 /var/lib/capybara/svc /run/capybara-svc
 

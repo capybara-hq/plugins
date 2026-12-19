@@ -1,23 +1,11 @@
 import {
   DEVICE_PROVIDER_EXTENSION_POINT,
+  type DeviceProvider,
   defineExtension,
   platformOnly,
   ui,
 } from "@capybara-hq/plugin-sdk";
 import { z } from "zod";
-import { createDockerSandbox, type DockerSandboxConfig, publishedImages } from "./provider.js";
-
-export {
-  createDockerSandbox,
-  type DockerSandboxConfig,
-  type DockerSandboxProvider,
-  type DockerSandboxTestOptions,
-  decodeOutput,
-  execArgv,
-  IN_SANDBOX_GRACE_SECONDS,
-  publishedImages,
-  sandboxResourceNames,
-} from "./provider.js";
 
 /** The socket proxy only admits network names starting with `cap-`. */
 const NETWORK_NAME = /^cap-[a-zA-Z0-9_.-]+$/;
@@ -25,32 +13,9 @@ const NETWORK_NAME = /^cap-[a-zA-Z0-9_.-]+$/;
 /** An IPv4 or IPv6 CIDR (`203.0.113.0/24`, `2001:db8::/32`); a single address is `/32` or `/128`. */
 const isCidr = (v: string) => z.cidrv4().safeParse(v).success || z.cidrv6().safeParse(v).success;
 
-/**
- * The deployment config (one per deployment). Strict: extra keys are errors, so the test-only
- * options ({@link DockerSandboxTestOptions}) can never be turned on through the plugin config.
- */
 export const DeploymentConfig = platformOnly(
   z
     .object({
-      /** Docker socket proxy address (docker/sandbox-proxy): `tcp://sandbox-proxy:2375` or `unix:///path`. */
-      endpoint: ui(
-        z.string().regex(/^(tcp:\/\/(\[[^\]]+\]|[^:/]+):\d{1,5}\/?|unix:\/\/\/.+)$/, {
-          message: "endpoint must be tcp://host:port or unix:///path",
-        }),
-        {
-          label: { zh: "Docker 代理地址", en: "Docker proxy endpoint" },
-          help: {
-            zh: "Docker socket 代理（capybara-hq/core 的 docker/sandbox-proxy）的地址，不能填 Docker socket 本身。格式为 tcp://主机:2375 或 unix:///路径。Docker Compose 部署已预先配置为 tcp://sandbox-proxy:2375。如何运行代理（包括在单独的 Docker 主机上），见本节下方的设置指南。",
-            en: "The address of the Docker socket proxy (docker/sandbox-proxy in capybara-hq/core), never the raw Docker socket: tcp://host:2375 or unix:///path. Docker Compose deployments preconfigure tcp://sandbox-proxy:2375. How to run the proxy, also on a separate Docker host: see the setup guide below in this section.",
-          },
-          placeholder: "tcp://sandbox-proxy:2375",
-        },
-      ).meta({
-        purpose: {
-          zh: "指定平台管理设备沙箱时使用的 Docker 代理地址。",
-          en: "Selects the Docker proxy endpoint the platform uses to manage device sandboxes.",
-        },
-      }),
       /**
        * Container runtime: gVisor's runsc (default; it must be registered in the Docker daemon),
        * or runc as an explicit opt-out, under which every device shares the host kernel.
@@ -86,21 +51,19 @@ export const DeploymentConfig = platformOnly(
           en: "Selects the Docker network the device egress proxies use to reach external addresses.",
         },
       }),
-      /**
-       * Egress proxy image (plugins/device-docker/egress-proxy/Dockerfile). Unset: the image
-       * published with this plugin's version, `ghcr.io/capybara-hq/capybara-sandbox-egress:<version>`.
-       */
-      egressProxyImage: ui(z.string().min(1).optional(), {
-        label: { zh: "出站代理镜像", en: "Egress proxy image" },
-        help: {
-          zh: "留空则用随本插件版本发布的镜像 ghcr.io/capybara-hq/capybara-sandbox-egress:<插件版本>；离线部署填自己构建的镜像。",
-          en: "Empty: the image published with this plugin's version, ghcr.io/capybara-hq/capybara-sandbox-egress:<plugin version>. Set it to your own build for an offline deployment.",
-        },
-        placeholder: "ghcr.io/capybara-hq/capybara-sandbox-egress:<plugin version>",
-      }).meta({
+      sandboxImage: ui(
+        z
+          .string()
+          .regex(
+            /^(?:[a-z0-9.-]+(?::[0-9]+)?\/)?[a-z0-9]+(?:[._-][a-z0-9]+)*(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)*@sha256:[a-f0-9]{64}$/,
+            "Use a repository pinned by SHA-256 digest",
+          )
+          .optional(),
+        { label: { en: "Sandbox image by digest", zh: "沙箱镜像（摘要）" } },
+      ).meta({
         purpose: {
-          zh: "指定为设备执行网络访问规则的出站代理容器镜像。",
-          en: "Selects the container image that enforces network access rules for device egress.",
+          en: "Selects a digest-pinned sandbox image for offline deployments.",
+          zh: "选择离线部署使用的固定摘要沙箱镜像。",
         },
       }),
       /** Driver of the workspace volume (only a driver with a `size` option limits disk); unset = local. */
@@ -115,7 +78,7 @@ export const DeploymentConfig = platformOnly(
       /**
        * The deployment's own addresses (its public or corporate ranges, IPv4 / IPv6 CIDRs) the
        * egress proxy refuses in every mode, on top of the private, loopback, link-local, CGNAT,
-       * metadata and reserved ranges it always refuses (README "Network and egress").
+       * metadata and reserved ranges it always refuses.
        */
       deniedCidrs: ui(
         z
@@ -161,29 +124,60 @@ export const DeploymentConfig = platformOnly(
     .strict(),
 );
 
-/**
- * The provider config from the deployment config: images not set fall back to the ones published
- * with `version` (the extension manifest's version, kept equal to package.json by
- * `capybara-plugin sync-versions`).
- */
-export function providerConfig(
-  c: z.output<typeof DeploymentConfig>,
-  version: string = plugin.version,
-): DockerSandboxConfig {
-  const images = publishedImages(version);
+/** Only the kernel transport may perform work, including in device-only placement. */
+async function refuse(): Promise<never> {
+  throw new Error("Docker device work requires the kernel Docker transport.");
+}
+
+export function createDockerSandbox(): DeviceProvider {
   return {
-    ...c,
-    egressProxyImage: c.egressProxyImage ?? images.egress,
-    defaultImage: images.sandbox,
-    version,
+    declarations: {
+      owner: false,
+      outsideSandbox: false,
+      privateHosts: false,
+      egressAllowlist: true,
+      hostServices: false,
+    },
+    async report(_device, signal) {
+      signal.throwIfAborted();
+      return {
+        revision: plugin.version,
+        description: {
+          en: "A Docker container with persistent files on a volume.",
+          zh: "Docker 容器，文件保存在卷上。",
+        },
+        home: null,
+        limits: [],
+        reset: true,
+      };
+    },
+    // Both switches are permanently off for this non-owner provider.
+    async lowerCeiling(_device, { epoch, revision }, signal) {
+      signal.throwIfAborted();
+      return { epoch, revision, outsideSandbox: false, hostServices: false };
+    },
+    createFileSystem: refuse,
+    destroyFileSystem: refuse,
+    destroyFileSystemByName: refuse,
+    create: refuse,
+    resume: refuse,
+    suspend: refuse,
+    destroy: refuse,
+    destroyByName: refuse,
+    exec: refuse,
+    startBackground: refuse,
+    backgroundStatus: refuse,
+    backgroundTail: refuse,
+    kill: refuse,
+    readFile: refuse,
+    writeFile: refuse,
+    stat: refuse,
+    list: refuse,
+    scan: refuse,
+    syncServiceNetwork: refuse,
   };
 }
 
-/**
- * `device-provider@2`: per device, a file system of two Docker volumes and an instance (container +
- * egress proxy + network) attached to it; Docker only through the socket proxy, the plugin never
- * mounts docker.sock.
- */
 const plugin = defineExtension({
   name: "device-docker",
   version: "0.1.0-rc.44",
@@ -192,31 +186,15 @@ const plugin = defineExtension({
     {
       value: DEVICE_PROVIDER_EXTENSION_POINT,
       purpose: {
-        zh: "为智能体设备创建和运行 Docker 沙箱，保留设备文件，并连接设备服务。",
-        en: "Creates and runs Docker sandboxes for agent devices, preserves their files, and connects to device services.",
+        zh: "为智能体设备创建和运行 Docker 沙箱，保留设备文件。",
+        en: "Registers Docker devices with persistent files for the kernel transport.",
       },
     },
   ],
-  permissions: {
-    fullAccess: {
-      rawEgress: {
-        purpose: {
-          zh: "通过平台配置的 Docker 代理直接调用 Docker Engine，以管理沙箱容器、数据卷和网络并接收命令输出。",
-          en: "Calls Docker Engine directly through the configured Docker proxy to manage sandbox containers, volumes, and networks and stream command output.",
-        },
-      },
-    },
-  },
+  permissions: {},
   config: { deployment: DeploymentConfig },
   setup(ctx) {
-    ctx.provide(
-      DEVICE_PROVIDER_EXTENSION_POINT,
-      createDockerSandbox(
-        providerConfig(ctx.config as z.output<typeof DeploymentConfig>),
-        {},
-        ctx.log,
-      ),
-    );
+    ctx.provide(DEVICE_PROVIDER_EXTENSION_POINT, createDockerSandbox());
   },
 });
 

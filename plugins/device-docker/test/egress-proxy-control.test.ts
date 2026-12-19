@@ -34,7 +34,6 @@ import {
   parseAllowConfig,
   parsePrivateHost,
 } from "../egress-proxy/proxy.mjs";
-import { egressAllowDigest } from "../src/provider.js";
 
 /**
  * In-place list changes of the egress proxy (no Docker): the control request and its validation,
@@ -292,11 +291,10 @@ describe("control request validation", () => {
     expect(allowHostError("x.internal")).toMatch(/internal-only/);
   });
 
-  it("the provider computes the same digest as the proxy (order and duplicates do not count)", () => {
+  it("the proxy digest is stable (order and duplicates do not count)", () => {
     const one = cfgOf([B, A, A], ["203.0.113.0/24", "2001:db8::/32"]);
     const two = cfgOf([A, B], ["2001:db8::/32", "203.0.113.0/24"]);
     expect(allowDigest(one)).toBe(allowDigest(two));
-    expect(egressAllowDigest(one)).toBe(allowDigest(one));
     expect(allowDigest(cfgOf([A]))).not.toBe(allowDigest(cfgOf([A, B])));
     expect(allowDigest(cfgOf([A]))).not.toBe(allowDigest(cfgOf([A], ["203.0.113.0/24"])));
   });

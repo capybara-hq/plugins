@@ -78,8 +78,8 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
   const derived: string[] = [];
 
   /** A fresh kernel-profile container, settled and hardened. */
-  const ready = async (img = image) => {
-    const c = await startAgentContainer(img, RUN);
+  const ready = async (img = image, skills = false) => {
+    const c = await startAgentContainer(img, RUN, { skills });
     okValue(
       await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] }),
     );
@@ -134,6 +134,149 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
     }
   };
 
+  describe("P2", () => {
+    it("wipes its only decoded buffer on EOF and EPIPE", async () => {
+      const c = await ready();
+      await sh(
+        c,
+        "root",
+        `python3 -I - <<'PY'
+import base64, os, runpy, selectors
+ns = runpy.run_path("/opt/cap/supervisor")
+for length in [0, 1, 2, 3, 1024, 65537]:
+    for broken in (False, True):
+        data = os.urandom(length)
+        r, w = os.pipe()
+        if broken:
+            os.close(r)
+        with selectors.DefaultSelector() as sel:
+            pipe = os.fdopen(w, "wb")
+            writer = ns["CommandInput"](sel, pipe, base64.b64encode(data).decode())
+            buf = writer.buffer
+            assert buf == data and not os.get_blocking(w)
+            got = bytearray()
+            while not pipe.closed:
+                writer.pump()
+                if not broken:
+                    got.extend(os.read(r, 65536))
+            assert not any(buf) and not sel.get_map()
+            if not broken:
+                assert got == data and os.read(r, 1) == b""
+                os.close(r)
+PY`,
+      );
+    });
+
+    it.each(["exec", "background.start"])(
+      "%s rejects malformed stdin before launch",
+      async (sub) => {
+        const c = await ready();
+        for (const stdin of [null, 1, "YQ", "YQ===", "YQ==\n", "_w==", "YR==", "!!!!"]) {
+          const tag = newTag();
+          const reply = await sv(c, sub, [tag], execFrame("true", { stdin }));
+          expect(codeOf(reply)).toBe("invalid_frame");
+          expect(await sh(c, "root", `test ! -e /var/lib/capybara/cmd/${tag}.rec`)).toBe("");
+        }
+      },
+    );
+    it.each(["exec", "background.start"])(
+      "%s delivers binary stdin while pumping output and closes it",
+      async (sub) => {
+        const c = await ready();
+        const stdin = Buffer.alloc(524288, 255).toString("base64");
+        for (const [input, command] of [
+          [{}, "test -c /dev/stdin"],
+          [{ stdin: "" }, "test -p /dev/stdin && ! read -r line"],
+          [
+            { stdin },
+            "head -c 262144 /dev/zero; python3 -c 'import sys; assert sys.stdin.buffer.read()==bytes([255])*524288'",
+          ],
+          [{ stdin }, "exec 0<&-; sleep .1"],
+          [{ stdin }, "exit 0"],
+        ] as const) {
+          const tag = newTag();
+          okValue(
+            await sv(
+              c,
+              sub,
+              [tag],
+              execFrame(command, { ...input, timeoutMs: 5000, maxOutputBytes: 32 }),
+            ),
+          );
+          expect(await waitExited(c, tag)).toMatchObject({ exitCode: 0 });
+          expect(await tailAll(c, tag)).toMatchObject({
+            stderr: "",
+            stdout: command.startsWith("head") ? "\0".repeat(32) : "",
+          });
+        }
+      },
+    );
+    it("keeps background input out of process metadata, records and replies", async () => {
+      const c = await ready(),
+        tag = newTag(),
+        secret = randomUUID(),
+        stdin = Buffer.from(secret).toString("base64");
+      const start = await sv(
+        c,
+        "background.start",
+        [tag],
+        execFrame("test $(wc -c) = 36 && touch /workspace/read && sleep 30", { stdin }),
+      );
+      okValue(start);
+      await waitFor(
+        async () => (await sh(c, "root", "test ! -e /workspace/read || echo yes")).trim() === "yes",
+      );
+      const status = await sv(c, "status", [tag], {});
+      expect(okValue(status)).toMatchObject({ state: "running" });
+      const evidence = JSON.stringify([
+        start,
+        status,
+        await sv(c, "tail", [tag], { offset: 0, maxBytes: 4096 }),
+        await sh(
+          c,
+          "root",
+          "cat /proc/[0-9]*/cmdline /proc/[0-9]*/environ /var/lib/capybara/cmd/*.* /var/lib/capybara/cmd/spool/* 2>/dev/null || true",
+        ),
+      ]);
+      for (const value of [secret, stdin]) expect(evidence).not.toContain(value);
+    });
+    it("refuses a symlink at the textual write root", async () => {
+      const c = await ready();
+      await sh(c, "sandbox", "mkdir /workspace/outside; ln -s outside /workspace/allowed");
+      expect(
+        codeOf(await sv(c, "file.write", [], { path: "/workspace/allowed/x", bytes: "YQ==" })),
+      ).toBe("link_refused");
+      await sh(c, "sandbox", "test ! -e /workspace/outside/x");
+    });
+    it("rejects skills.sync when the two paths name different directories", async () => {
+      const c = await ready();
+      expect(codeOf(await sv(c, "skills.sync", [], { path: "/skills/demo", bytes: "" }))).toBe(
+        "invalid_state",
+      );
+    });
+    it("limits skills.sync to the skills volume and refuses links", async () => {
+      const c = await ready(image, true);
+      const sync = (path: string) => sv(c, "skills.sync", [], { path, bytes: "YQ==" });
+      expect(okValue(await sync("/skills/demo/SKILL.md"))).toEqual({ written: 1 });
+      expect(await sh(c, "sandbox", "cat /skills/demo/SKILL.md")).toBe("a");
+      expect(
+        codeOf(await sv(c, "skills.sync", [], { path: "/skills/demo/SKILL.md", bytes: "YR==" })),
+      ).toBe("invalid_frame");
+      for (const path of [
+        "/skills",
+        "/skills-other/x",
+        "/workspace/x",
+        "/skills/../x",
+        "/skills/%2e%2e/x",
+      ])
+        expect(codeOf(await sync(path))).toBe("invalid_argument");
+      await sh(c, "root", "cd /opt/capybara/skills; ln -s /tmp link; ln -s /tmp/x leaf");
+      for (const path of ["/skills/link/x", "/skills/leaf"])
+        expect(codeOf(await sync(path))).toBe("link_refused");
+      await sh(c, "root", "test ! -e /tmp/x");
+    });
+  });
+
   beforeAll(async () => {
     image = (await buildTestImages()).sandboxImage;
     digest = await agentTreeDigest();
@@ -180,6 +323,7 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
         ["status", [tag], ["sandbox", "capybara-svc"]],
         ["tail", [tag], ["sandbox", "capybara-svc"]],
         ["file.read", [], ["sandbox", "capybara-svc"]],
+        ["skills.sync", [], ["sandbox", "capybara-svc"]],
         ["file.write", [], ["sandbox", "capybara-svc"]],
         ["file.stat", [], ["sandbox", "capybara-svc"]],
         ["list", [], ["sandbox", "capybara-svc"]],
@@ -264,6 +408,7 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
         ["status", ["NOT A TAG"]],
         ["tail", ["NOT A TAG"]],
         ["file.read", []],
+        ["skills.sync", []],
         ["file.write", []],
         ["file.stat", []],
         ["list", []],
@@ -318,6 +463,7 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
         ["status", [tag], {}],
         ["tail", [tag], { offset: 0, maxBytes: 100 }],
         ["file.read", [], { path: "/workspace/x", maxBytes: 10 }],
+        ["skills.sync", [], { path: "/skills/x", bytes: "" }],
         ["file.write", [], { path: "/workspace/x", bytes: "" }],
         ["file.stat", [], { path: "/workspace" }],
         ["list", [], { path: "/workspace", limit: 10 }],
@@ -651,7 +797,7 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
         `python3 -I -c '
 import os, uuid
 t = int(__import__("time").time() * 1000) + 10 * 365 * 86400000
-for d in ("/var/lib/capybara/bg", "/workspace/.forged"):
+for d in ("/tmp/bg", "/workspace/.forged"):
     os.makedirs(d, exist_ok=True)
     for i in range(4097):
         h = "%012x" % (t + i)
