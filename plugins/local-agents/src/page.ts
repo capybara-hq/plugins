@@ -547,10 +547,13 @@ export function createPage(deps: PageDeps) {
       const mine = added.filter((x) => x.deviceId === d.deviceId);
       // an offline device shows one message; what was added there stays removable
       const kinds = d.online ? AGENT_TARGETS.map((t) => t.kind) : mine.map((x) => x.kind);
+      const start = d.hostServiceStarts.find((s) => s.service === SERVICE);
       const view: DeviceView = {
         deviceId: d.deviceId,
         name: d.name,
         online: d.online,
+        lastSeenAt: d.lastSeenAt ?? null,
+        serviceVersion: start?.version ?? null,
         agents: kinds.map((kind) =>
           agentView(
             kind,
@@ -561,7 +564,6 @@ export function createPage(deps: PageDeps) {
           ),
         ),
       };
-      const start = d.hostServiceStarts.find((s) => s.service === SERVICE);
       if (start) view.serviceState = start.state;
       if (rotating.has(d.deviceId)) {
         view.restarting = true;

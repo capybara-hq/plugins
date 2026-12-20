@@ -531,7 +531,9 @@ describe("add", () => {
     const kernelSaw = (state: "waiting" | "denied" | "running", atMs: number) => {
       const mac = c.devices[0];
       if (mac === undefined) throw new Error("no device");
-      mac.hostServiceStarts = [{ service: "agents", state, at: new Date(atMs).toISOString() }];
+      mac.hostServiceStarts = [
+        { service: "agents", version: null, state, at: new Date(atMs).toISOString() },
+      ];
     };
     const DENIED_EN = "Denied on this computer: allow it there and try again.";
 
@@ -791,6 +793,7 @@ describe("usage", () => {
       online: false,
       hostServices: null,
       restartingHostServices: [],
+      lastSeenAt: null,
       hostServiceStarts: [],
     });
     daemon([detection("codex")], { codex: report });
@@ -926,10 +929,23 @@ it.each(["legacy", "identity"] as const)(
   },
 );
 
+it("keeps unknown connection and daemon metadata null even when another service started", async () => {
+  const mac = c.devices[0] as PersonalDeviceView;
+  mac.hostServiceStarts = [
+    { service: "other", version: "2.0", state: "running", at: new Date(now).toISOString() },
+  ];
+  const device = (await devices()).devices[0];
+  expect(device).toMatchObject({ lastSeenAt: null, serviceVersion: null });
+  expect(device).not.toHaveProperty("serviceState");
+});
+
 it("projects bounded detection metadata and only this service's latest start state", async () => {
-  (c.devices[0] as PersonalDeviceView).hostServiceStarts = [
-    { service: "other", state: "waiting", at: new Date(now).toISOString() },
-    { service: "agents", state: "running", at: new Date(now).toISOString() },
+  const lastSeenAt = new Date(now - 3000).toISOString();
+  const mac = c.devices[0] as PersonalDeviceView;
+  mac.lastSeenAt = lastSeenAt;
+  mac.hostServiceStarts = [
+    { service: "other", version: "other", state: "waiting", at: new Date(now).toISOString() },
+    { service: "agents", version: "1.2.3", state: "running", at: new Date(now).toISOString() },
   ];
   const metadata = {
     checkedAt: new Date(now).toISOString(),
@@ -951,7 +967,7 @@ it("projects bounded detection metadata and only this service's latest start sta
     ]) ?? [],
   );
   const device = (await devices()).devices[0];
-  expect(device?.serviceState).toBe("running");
+  expect(device).toMatchObject({ lastSeenAt, serviceState: "running", serviceVersion: "1.2.3" });
   expect(device?.agents[0]).toMatchObject({
     ...metadata,
     minVersion: detection("claude").minVersion,
