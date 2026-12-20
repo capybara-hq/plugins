@@ -979,7 +979,7 @@
     },
     {
       "name": "device-docker",
-      "version": "0.1.0-rc.45",
+      "version": "0.1.0-rc.46",
       "summary": {
         "en": "Give agents isolated workspaces running in Docker containers.",
         "zh": "在 Docker 容器里为智能体提供隔离的工作环境。"
@@ -1005,14 +1005,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-docker",
-          "version": "0.1.0-rc.45",
-          "integrity": "sha512-LdDJu/DUgeQt/wfbCYRTnUfoh9G5aBN2cvRBU69za2bQljBFtoquS0M8teJtV4jpX52uYKPPpo4zlRgbiE+Zyg=="
+          "version": "0.1.0-rc.46",
+          "integrity": "sha512-/nSZxeI8ShfjTeRcFT2OW0z0ACl1+Yzu+UJtMkZv3HLbcBonfeb6/DjvGBBMJ7RklFJuzWfZ5f44EFR2Hx6Ajg=="
         }
       }
     },
     {
       "name": "device-e2b",
-      "version": "0.1.0-rc.45",
+      "version": "0.1.0-rc.46",
       "summary": {
         "en": "Give agents isolated workspaces in E2B cloud or self-hosted sandboxes.",
         "zh": "在 E2B 云端或自托管沙箱中为智能体提供隔离的工作环境。"
@@ -1046,8 +1046,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-e2b",
-          "version": "0.1.0-rc.45",
-          "integrity": "sha512-VbjFdv/Pq8g2kb0nmeQo+q5hzUBwbvduih42d1PAcDqJLoebrXsYzD7E/qt9PCagA8qKjYhq2V4oqgNIbalWQA=="
+          "version": "0.1.0-rc.46",
+          "integrity": "sha512-kU/UND3+RkK1nG9AP+lAWAmMz0F/FDs1kZhhBHP5WJ0Q9KjR2+zMYsWW5wv9F9xs61cGacexLIq8kGmjqkcrxA=="
         }
       }
     },
@@ -1362,7 +1362,8 @@
     },
     {
       "name": "local-agents",
-      "version": "0.1.0-rc.15",
+      "version": "0.1.0-rc.16",
+      "minKernel": "0.1.0-rc.205",
       "summary": {
         "en": "Use Claude Code, Codex and Antigravity on your own computer as conversation targets.",
         "zh": "在自己的电脑上使用 Claude Code、Codex、Antigravity，作为会话的对话对象。"
@@ -1398,8 +1399,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-local-agents",
-          "version": "0.1.0-rc.15",
-          "integrity": "sha512-DvQcIFf1JJQ6EPRvoyPTw85bWY7OC+Q4l3lJSMz6DZ8CV/KczCJtb3TrSx0eEpR4P5sb9KCZ/HExDvOi0VjKbg=="
+          "version": "0.1.0-rc.16",
+          "integrity": "sha512-otrkEv5PV2WqHjByXbeBR343qFvqwnmGg+kD2e/qdNKCV+A77QbWwGWG6PeKignENO5mQ+SyhAsLipibONGVzw=="
         }
       }
     }

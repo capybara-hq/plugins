@@ -1,5 +1,12 @@
 # @capybara-hq/plugin-device-docker
 
+## 0.1.0-rc.46
+
+### Patch Changes
+
+- ca31bf5: Advertise sandbox service and stream methods for kernels with Docker v2 service support.
+  The plugin continues to refuse direct execution.
+
 ## 0.1.0-rc.45
 
 ### Patch Changes
