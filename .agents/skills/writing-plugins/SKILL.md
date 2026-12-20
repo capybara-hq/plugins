@@ -136,6 +136,8 @@ The file is strict (unlike `plugin.json`, a `$schema` key is refused); `template
 - `source` is exactly one of `{ npm: { package, version, integrity } }` (exact version, sha512 SRI), `{ archive: { url, integrity } }` (https, sha512 or sha256 SRI), `{ path }` (read from a git marketplace's own repository) or `{ git: { url, ref?, commit?, path? } }` (read at the pinned `commit`, else the `ref`'s head at import).
 - `permissions` is display only; a deployment warns when it differs from the package.
 - `minKernel`: an entry needing a newer kernel is listed as incompatible.
+- To require a kernel version for marketplace installs, set `"capybara": { "minKernel": "0.1.0-rc.204" }` in the plugin's `package.json`. Use the first kernel release that supports the plugin. The optional value must be an exact semver version (up to 256 characters). Omit it when there is no minimum.
+- `capybara-plugin marketplace --write` copies the minimum when generating a new version's entry. A source edit leaves the listed version's minimum unchanged. `--check --base <rev>` checks new entries against their packages and protects published minima. Change a minimum through a new plugin version. This check applies to marketplace installs only.
 - Tests: `startFakeMarketplace({ manifest })` from `@capybara-hq/testing` serves `/marketplace.json`.
 
 ## What a deployment checks when it imports your plugin
