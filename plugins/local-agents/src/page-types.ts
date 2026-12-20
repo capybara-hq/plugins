@@ -87,6 +87,10 @@ export interface DeviceView {
   deviceId: string;
   name: string;
   online: boolean;
+  /** Last device connection in UTC (ISO 8601), when known. */
+  lastSeenAt: string | null;
+  /** Version recorded for the agents service at its latest start, when known. */
+  serviceVersion: string | null;
   /** Latest start outcome, independent of current connectivity. */
   serviceState?: "waiting" | "denied" | "running";
   /** A step that holds back every agent of the device (consent missing). */

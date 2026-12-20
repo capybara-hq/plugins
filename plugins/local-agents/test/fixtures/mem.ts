@@ -229,6 +229,7 @@ export function fakeCtx() {
       online: true,
       hostServices: true,
       restartingHostServices: [],
+      lastSeenAt: null,
       hostServiceStarts: [],
     },
   ];
