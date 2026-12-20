@@ -204,6 +204,31 @@ describe.skipIf(!dockerAvailable)("socket proxy ACL (real HAProxy, fake guard)",
       expect(echo.src[0]).not.toBe("replica-1");
     });
 
+    it("accepts the workspace device label and only the quota driver option", async () => {
+      const base = {
+        Name: "cap-device-1-ws",
+        Labels: { owner: "kernel", device: "cap-device-1", role: "workspace" },
+      };
+      const create = (options: object) =>
+        send("POST", "/v1.44/volumes/create", { body: { ...base, ...options } });
+      for (const DriverOpts of [
+        { device: "invalid" },
+        { o: "invalid" },
+        { type: "invalid" },
+        { size: "1M", other: "x" },
+        { size: "-1M" },
+      ]) {
+        expect.soft((await create({ DriverOpts })).status).toBe(403);
+      }
+      for (const options of [
+        { Driver: "local" },
+        { Driver: "local", DriverOpts: {} },
+        { Driver: "quota", DriverOpts: { size: "2048M" } },
+      ]) {
+        expect.soft((await create(options)).status).toBe(200);
+      }
+    });
+
     it("volume and exec creates", async () => {
       expect(
         (await send("POST", "/v1.44/volumes/create", { body: { Name: "cap-device-1-w" } })).status,
@@ -380,7 +405,36 @@ describe.skipIf(!dockerAvailable)("socket proxy ACL (real HAProxy, fake guard)",
     });
   });
 
-  describe("the pause and SecurityOpt rows refuse", () => {
+  describe("the delete-by-Id row (core#2312 C4b)", () => {
+    const ID = "0123456789abcdef".repeat(4);
+
+    it("DELETE of a full 64-hex Id reaches the guard", async () => {
+      // The kernel sends force=true&v=false; the query takes no part in path matching
+      const path = `/v1.44/containers/${ID}?force=true&v=false`;
+      const r = await send("DELETE", path);
+      expect(r.status).toBe(200);
+      expect(r.echo?.url).toBe(path);
+    });
+
+    it.each([
+      ["GET", `/v1.44/containers/${ID}`],
+      ["POST", `/v1.44/containers/${ID}`],
+      ["GET", `/v1.44/containers/${ID}/json`],
+      ["POST", `/v1.44/containers/${ID}/start`],
+      ["POST", `/v1.44/containers/${ID}/exec`],
+      ["DELETE", `/v1.44/containers/${ID.slice(0, 12)}`],
+      ["DELETE", `/v1.44/containers/${ID}0`],
+      ["DELETE", `/v1.44/containers/${ID.toUpperCase()}`],
+      ["DELETE", `/v1.45/containers/${ID}`],
+      ["DELETE", `/containers/${ID}`],
+    ])("%s %s is refused", async (method, path) => {
+      const r = await send(method, path);
+      expect(r.status).toBe(403);
+      expect(r.echo).toBeUndefined();
+    });
+  });
+
+  describe("the pause and SecurityOpt rows", () => {
     it.each([
       ["POST", "/v1.44/containers/kernel/pause"],
       ["POST", "/v1.44/containers/capx/pause"],
@@ -394,29 +448,75 @@ describe.skipIf(!dockerAvailable)("socket proxy ACL (real HAProxy, fake guard)",
       expect(r.echo).toBeUndefined();
     });
 
+    // An inline seccomp profile as the kernel sends it (core#2312 C4a): a JSON object in the string
+    const PROFILE = `seccomp=${JSON.stringify({
+      defaultAction: "SCMP_ACT_ERRNO",
+      syscalls: [{ names: ["read", "write"], action: "SCMP_ACT_ALLOW" }],
+    })}`;
+    const NNP = "no-new-privileges";
+
     it.each([
-      [["seccomp=unconfined"]],
-      [["apparmor=unconfined"]],
-      [["label=disable"]],
-      [["no-new-privileges:true", "seccomp=unconfined"]],
-      [["no-new-privileges:false"]],
-      [["seccomp=/tmp/profile.json"]],
-    ])("SecurityOpt %j", async (opts) => {
+      ["seccomp unconfined", ["seccomp=unconfined"]],
+      ["apparmor unconfined", ["apparmor=unconfined"]],
+      ["a label option", ["label=disable"]],
+      ["no-new-privileges with seccomp unconfined", [NNP, "seccomp=unconfined"]],
+      ["seccomp unconfined first", ["seccomp=unconfined", NNP]],
+      ["no-new-privileges:false", ["no-new-privileges:false"]],
+      ["a seccomp profile path", [NNP, "seccomp=/tmp/profile.json"]],
+      ["seccomp:unconfined with a colon", [NNP, "seccomp:unconfined"]],
+      ["the profile alone", [PROFILE]],
+      ["no-new-privileges alone", [NNP]],
+      ["no-new-privileges:true alone", ["no-new-privileges:true"]],
+      ["no-new-privileges:true with the profile", ["no-new-privileges:true", PROFILE]],
+      ["an extra apparmor entry", [NNP, PROFILE, "apparmor=unconfined"]],
+      ["an extra label entry", [NNP, PROFILE, "label=disable"]],
+      ["an extra systempaths entry", [NNP, PROFILE, "systempaths=unconfined"]],
+      ["a duplicate no-new-privileges", [NNP, NNP, PROFILE]],
+      ["a duplicate profile", [NNP, PROFILE, PROFILE]],
+      ["two profiles around no-new-privileges", [PROFILE, NNP, PROFILE]],
+      ["an empty list", []],
+    ])("SecurityOpt with %s", async (_label, opts) => {
       const r = await send("POST", "/v1.44/containers/create?name=cap-device-1-g1", {
         body: { Image: "x", HostConfig: { NetworkMode: "none", SecurityOpt: opts } },
       });
       expect(r.status).toBe(403);
+      expect(r.echo).toBeUndefined();
     });
 
-    it("SecurityOpt no-new-privileges alone passes", async () => {
-      const r = await send("POST", "/v1.44/containers/create?name=cap-device-1-g1", {
-        body: {
-          Image: "x",
-          HostConfig: { NetworkMode: "none", SecurityOpt: ["no-new-privileges:true"] },
-        },
-      });
-      expect(r.status).toBe(200);
+    it("requires the kernel profile when creating on a device network", async () => {
+      const create = (SecurityOpt: string[]) =>
+        send("POST", "/v1.44/containers/create?name=cap-device-1-g1", {
+          body: {
+            Image: "sandbox",
+            HostConfig: { NetworkMode: "cap-device-1-net", Runtime: "runsc", SecurityOpt },
+          },
+        });
+      // The retired provider sent only the first form. Its replacement must pass on
+      // the same network with the same runtime and the kernel's inline profile.
+      expect((await create(["no-new-privileges:true"])).status).toBe(403);
+      expect((await create([NNP, PROFILE])).status).toBe(200);
     });
+
+    it("a duplicate SecurityOpt key", async () => {
+      const opts = JSON.stringify([NNP, PROFILE]);
+      const r = await send("POST", "/v1.44/containers/create?name=cap-device-1-g1", {
+        body: `{"Image":"x","HostConfig":{"NetworkMode":"none","SecurityOpt":${opts},"SecurityOpt":["seccomp=unconfined"]}}`,
+      });
+      expect(r.status).toBe(403);
+    });
+
+    it.each([
+      ["no-new-privileges first", [NNP, PROFILE]],
+      ["the profile first", [PROFILE, NNP]],
+    ])(
+      "SecurityOpt exactly no-new-privileges and the inline profile, %s, passes",
+      async (_l, opts) => {
+        const r = await send("POST", "/v1.44/containers/create?name=cap-device-1-g1", {
+          body: { Image: "x", HostConfig: { NetworkMode: "none", SecurityOpt: opts } },
+        });
+        expect(r.status).toBe(200);
+      },
+    );
   });
 
   describe("the source header", () => {
