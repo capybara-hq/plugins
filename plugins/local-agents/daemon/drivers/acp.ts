@@ -675,6 +675,7 @@ export class AcpDriver extends BaseDriver {
     const call = obj(params.toolCall) ?? {};
     const seen = new Set<string>();
     const dropped: string[] = [];
+    let filteredModeChange = false;
     const rules = this.descriptor.options;
     const version = this.version;
     const offered = list(params.options);
@@ -689,6 +690,7 @@ export class AcpDriver extends BaseDriver {
       seen.add(raw);
       let decision: AnswerDecision | undefined;
       const modeChange = rules.modeChanging?.includes(raw) || rules.modeChangingPattern?.test(raw);
+      if (modeChange) filteredModeChange = true;
       const persistent = rules.dropped?.includes(raw) || rules.persistentPattern?.test(raw);
       if (!modeChange && !persistent) {
         if (questions && rules.question?.(call, o)) decision = "choice";
@@ -716,7 +718,13 @@ export class AcpDriver extends BaseDriver {
       const name = (str(o.name) || raw).slice(0, 200);
       shown.push({ id: ours, decision, label: { zh: name, en: name } });
     }
-    if (!shown.length && rules.silentWhenFiltered) {
+    if (!shown.length && rules.modeChangeNotice) {
+      if (filteredModeChange)
+        this.output?.push({
+          type: "notice",
+          noticeId: `n${this.nonce}-${++this.sequence}`,
+          code: "mode_change_required",
+        });
       cancel();
       return;
     }

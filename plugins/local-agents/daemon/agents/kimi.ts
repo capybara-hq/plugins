@@ -44,7 +44,7 @@ export const kimi: AcpDescriptor<"kimi"> = {
   login: null,
   loginSteps: "Run `kimi login` on this computer.",
   options: {
-    silentWhenFiltered: true,
+    modeChangeNotice: true,
     persistentPattern: /always|session|forever|permanent/i,
     modeChangingPattern: /^plan_/i,
     questionSet(call, options) {

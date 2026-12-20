@@ -26,7 +26,7 @@ const boot = async (registry: FakeRegistry) => {
 };
 
 describe("restart", () => {
-  it("closes the requests a restart left open as expired, and refuses a late answer", async () => {
+  it("closes the requests a restart left open as restarted, and refuses a late answer", async () => {
     let d = await boot(new FakeRegistry());
     await admittedRequest(d.socketPath, {
       op: "start",
@@ -47,7 +47,7 @@ describe("restart", () => {
       (b.events ?? []).some((e) => e.type === "external_request_closed"),
     );
     expect(closed.conversationId).toBe("r3");
-    expect(closed.events?.[0]?.payload).toEqual({ requestId, reason: "expired" });
+    expect(closed.events?.[0]?.payload).toEqual({ requestId, reason: "restarted" });
     await d.events.next(turnEnded("r3"));
     const states = d.events.bodies.filter((b) => b.state !== undefined).length;
     expect(

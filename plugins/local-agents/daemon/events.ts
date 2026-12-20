@@ -165,6 +165,10 @@ export function toExternalEvents(
   binding?: { treeId: string; turnId: string },
 ): ExternalEvent[] {
   switch (e.type) {
+    case "notice":
+      return [
+        { type: "external_notice", payload: { noticeId: safeId(e.noticeId, 128), code: e.code } },
+      ];
     case "message":
       return messageEvents(e.messageId, e.text);
     case "activity": {

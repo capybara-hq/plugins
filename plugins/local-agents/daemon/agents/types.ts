@@ -17,7 +17,8 @@ export interface UsageSource extends Command {
 }
 export interface OptionRules {
   session?: readonly { optionId: string; minVersion: string; maxVersion: string }[];
-  silentWhenFiltered?: boolean;
+  /** When filtering leaves no options, explain mode changes and silently cancel other cases. */
+  modeChangeNotice?: boolean;
   persistentPattern?: RegExp;
   dropped?: readonly string[];
   modeChangingPattern?: RegExp;
