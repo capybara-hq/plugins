@@ -458,6 +458,20 @@ describe.skipIf(!dockerAvailable)("socket proxy ACL (real HAProxy, fake guard)",
       expect(r.echo).toBeUndefined();
     });
 
+    it("requires the kernel profile when creating on a device network", async () => {
+      const create = (SecurityOpt: string[]) =>
+        send("POST", "/v1.44/containers/create?name=cap-device-1-g1", {
+          body: {
+            Image: "sandbox",
+            HostConfig: { NetworkMode: "cap-device-1-net", Runtime: "runsc", SecurityOpt },
+          },
+        });
+      // The retired provider sent only the first form. Its replacement must pass on
+      // the same network with the same runtime and the kernel's inline profile.
+      expect((await create(["no-new-privileges:true"])).status).toBe(403);
+      expect((await create([NNP, PROFILE])).status).toBe(200);
+    });
+
     it("a duplicate SecurityOpt key", async () => {
       const opts = JSON.stringify([NNP, PROFILE]);
       const r = await send("POST", "/v1.44/containers/create?name=cap-device-1-g1", {
