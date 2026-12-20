@@ -29,7 +29,7 @@ describe("detect", () => {
   it("reports each installed agent with its version, login, models, efforts and modes", async () => {
     machine = fakeMachine();
     const agents = await registryOn(machine).detect();
-    expect(agents.map((a) => a.kind)).toEqual(["claude", "codex", "agy"]);
+    expect(agents.map((a) => a.kind)).toEqual(["claude", "codex", "agy", "copilot"]);
     expect(byKind(agents, "claude")).toMatchObject({
       installed: true,
       version: "2.1.325",
@@ -101,7 +101,7 @@ describe("detect", () => {
   it("reports an agent that is not logged in, with the step to take", async () => {
     machine = fakeMachine(undefined, { FAKE_LOGGED_OUT: "1" });
     const agents = await registryOn(machine).detect();
-    expect(agents.map((a) => [a.kind, a.loggedIn, a.reason])).toEqual([
+    expect(agents.filter((a) => a.installed).map((a) => [a.kind, a.loggedIn, a.reason])).toEqual([
       ["claude", false, "Claude Code is not logged in. Run `claude` on this computer and sign in."],
       ["codex", false, "Codex is not logged in. Run `codex login` on this computer."],
       [
@@ -204,7 +204,11 @@ describe("daemon with the real drivers", () => {
         AgentReply,
         { agents: unknown }
       >;
-      expect(detect.agents.every((a) => a.installed && a.loggedIn)).toBe(true);
+      expect(detect.agents.filter((a) => a.installed && a.loggedIn).map((a) => a.kind)).toEqual([
+        "claude",
+        "codex",
+        "agy",
+      ]);
       expect(
         await admittedRequest(d.socketPath, {
           op: "start",

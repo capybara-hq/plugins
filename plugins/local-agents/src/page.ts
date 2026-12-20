@@ -102,6 +102,13 @@ const INSTALL: Record<AgentKind, Step> = {
     ),
     command: "npm install -g @openai/codex",
   },
+  copilot: {
+    text: text(
+      "这台电脑上没有找到 GitHub Copilot CLI。安装后再添加：",
+      "GitHub Copilot CLI was not found on this device. Install it, then add it again:",
+    ),
+    command: "npm install -g @github/copilot",
+  },
   agy: {
     text: text(
       "这台电脑上没有找到 Antigravity（agy）。请安装它，并确认 agy 在终端的 PATH 中，然后再添加。",
@@ -114,6 +121,7 @@ const LOGIN_COMMAND: Record<AgentKind, string> = {
   claude: "claude",
   codex: "codex login",
   agy: "agy",
+  copilot: "copilot login",
 };
 
 const UPGRADE_COMMAND: Partial<Record<AgentKind, string>> = {

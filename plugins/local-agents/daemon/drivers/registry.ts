@@ -1,5 +1,4 @@
-// The daemon's real agents: Claude Code, Codex and Antigravity as installed on the person's
-// machine, run in the login environment the device gave the daemon.
+// Run installed agents in the login environment the device gave the daemon.
 
 import { homedir } from "node:os";
 import { descriptors } from "../agents/index.js";
