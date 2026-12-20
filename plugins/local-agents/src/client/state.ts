@@ -1,7 +1,7 @@
 import type { AgentView, DeviceView, UsageView, UsageWindowView } from "../page-types.js";
 import { USAGE_REFRESH_MS } from "../page-types.js";
 export type Kind = AgentView["kind"];
-export type Device = DeviceView & { lastSeenAt?: string | null; serviceVersion?: string | null };
+export type Device = DeviceView;
 export type State =
   | "ready"
   | "signedOut"
