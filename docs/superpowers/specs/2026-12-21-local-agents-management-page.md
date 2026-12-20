@@ -115,7 +115,7 @@ A form page for one agent on one device.
 | Status | Status line (as on the card), version and its minimum and tested range, executable path, install source, sign-in state and how it was determined, last checked, **Check again** | Path and source come from detection (path: **new** field). |
 | Defaults | Default model: a select filled from the device's live list, with a free-text fallback; a saved value the device no longer lists stays as "<model> (not listed)"; empty means the tool's own default (HAPI). Default effort: the tool's efforts, or hidden if it has none. Default mode: a choice list where each mode shows its label, tier badge and one-line meaning ("asks before edits", "no prompts — full access"). Choosing a full-tier mode explains that the first send of each conversation asks for confirmation. | Saved per device × tool (as today). Agent-initiated work (plan 4) reads the same defaults and is capped by the coordinating conversation's tier. |
 | Quota | Every window as a meter with its percentage left, reset countdown and absolute time; the plan name; the account (shown only here); fetched-at time; **Refresh** | Hidden when unsupported, with the reason in one line. |
-| Behaviour | **Show in the new-conversation picker** (enable/disable, Orca). Turning it off hides the agent from the picker without removing it. | **New**: a stored flag. |
+| Behaviour | **Show in the new-conversation picker** (enable/disable, Orca). Turning it off hides the agent from the picker without removing it. Its card then says "Hidden", shows no start action, points to the detail page to restore it, and sorts last. | **New**: a stored flag. |
 | Maintenance | Update command, login and logout commands (copyable; they run on the computer, never from the page), **Remove from Capybara** (keeps local files and history) | Remove asks for confirmation. |
 
 ## Settings (the settings button)
@@ -125,10 +125,10 @@ Plugin-wide settings only:
 | Section | Items | Phase |
 |---|---|---|
 | Devices | The person's devices: name, online state, last seen, service version, each linking to Capybara's device page for rename and logout | 1 |
-| Detection | **Check all devices now**, the last check time, and an **automatic re-check on device connect** toggle (on by default) | 1 |
+| Detection | **Check all devices now** and the last check time. The daemon also detects on every start (device connect); there is no toggle. | 1 |
 | Sessions | **Stop idle sessions after** Never / 15 min / 30 min / 1 h / 4 h. The conversation is kept, and the next message resumes it. The default comes from plan 5. **Resume interrupted turns after a device restart**: Ask / Never. | 2: needs plan 5 lifecycle |
 | Coordination | "Let my agents coordinate local agents on this device", per device, off by default, with the plan-4 confirmation text | Plan 4: hidden until plan 4 ships |
-| Links | Capybara notification settings ("needs input", "finished"); Capybara token usage | 1 |
+| Links | Only pages the viewer can open: the person's notification settings if members have one. No usage link for members (usage is super-admin only). | 1 |
 
 Deliberately left out:
 - per-agent binary path, arguments and environment (security, see Principles);
