@@ -1,4 +1,12 @@
-import { existsSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -6,6 +14,7 @@ import type { AcpDescriptor } from "../../../daemon/agents/types.js";
 
 import {
   detectAcpAgent,
+  installSource,
   probeKey,
   probeLogin,
   recordAcpLogin,
@@ -93,6 +102,7 @@ describe("detect", () => {
     const agents = await registryOn(machine).detect();
     expect(byKind(agents, "claude")).toEqual({
       kind: "claude",
+      checkedAt: expect.any(String),
       installed: false,
       minVersion: "2.1",
       testedUpTo: "unverified",
@@ -430,4 +440,32 @@ it.each([true, false])("preserves an explicit Claude auth status of %s", async (
     FAKE_INIT: JSON.stringify(loggedIn ? { tokenSource: "none" } : { tokenSource: "configured" }),
   });
   expect(byKind(await registryOn(machine).detect(), "claude")?.loggedIn).toBe(loggedIn);
+});
+
+it.each([
+  ["/opt/homebrew/Cellar/codex/1/bin/codex", "homebrew"],
+  ["/usr/local/Caskroom/claude-code/1/claude", "homebrew"],
+  ["/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js", "npm"],
+  ["/Users/a/.asdf/shims/claude", "asdf"],
+  ["/Users/a/.local/share/claude/versions/2.1.1", "official"],
+  ["/Users/a/project/node_modules/.bin/claude", "unknown"],
+  ["/usr/local/bin/claude", "unknown"],
+])("infers the source of %s from the path alone", (path, source) =>
+  expect(installSource(path)).toBe(source),
+);
+it("reports the resolved binary and check time for dedicated and ACP probes", async () => {
+  machine = fakeMachine();
+  const start = Date.now();
+  const results = await registryOn(machine).detect();
+  for (const kind of ["claude", "codex", "agy"]) {
+    const row = byKind(results, kind);
+    expect(row).toMatchObject({
+      executablePath: realpathSync(join(machine.dir, kind)),
+      installSource: "unknown",
+      testedUpTo: "unverified",
+      versionStatus: "unverified",
+    });
+    expect(Date.parse(row?.checkedAt ?? "")).toBeGreaterThanOrEqual(start);
+  }
+  expect(byKind(results, "kimi")?.checkedAt).toBeDefined();
 });

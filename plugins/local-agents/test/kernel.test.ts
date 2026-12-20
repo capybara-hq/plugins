@@ -37,6 +37,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildUi } from "../build-ui.js";
 import { FakeRegistry } from "../daemon/fake-driver.js";
 import { serviceSpecLoader } from "../src/service.js";
+import { pgStore } from "../src/store.js";
 import { rawRequest, removeDir, startTestDaemon, type TestDaemon } from "./daemon/helpers.js";
 import { fakeDeviceHello } from "./fixtures/fake-dial-in/hello.js";
 
@@ -210,6 +211,20 @@ describe("local-agents in a kernel", () => {
         raw,
       );
     for (const kind of ["copilot", "qwen", "kimi"]) await write(kind);
+    const rows = await sql<{
+      show_in_picker: boolean;
+    }>`SELECT show_in_picker FROM plugin_local_agents.added_agents WHERE org_id=${id}`.execute(raw);
+    expect(rows.rows.map((r) => r.show_in_picker)).toEqual([true, true, true]);
+    const store = pgStore(() => raw.withSchema("plugin_local_agents"));
+    const person = { orgId: id, accountId: id };
+    expect(
+      await store.setShowInPicker({ ...person, accountId: randomUUID() }, id, "kimi", false),
+    ).toBe(false);
+    expect(await store.setShowInPicker(person, id, "kimi", false)).toBe(true);
+    expect(
+      (await store.addedAgents(person)).filter((a) => !a.showInPicker).map((a) => a.kind),
+    ).toEqual(["kimi"]);
+    expect((await store.addedAgent(person, id, "kimi"))?.showInPicker).toBe(false);
     await expect(write("unknown")).rejects.toMatchObject({
       code: "23514",
       constraint: "added_agents_kind_check",

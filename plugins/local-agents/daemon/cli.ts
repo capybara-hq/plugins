@@ -37,6 +37,7 @@ async function main(): Promise<void> {
     stateDir,
     eventSocketPath: process.env[DEVICE_SERVICE_EVENT_SOCKET_ENV],
   });
+  if (process.env[DEVICE_SERVICE_EVENT_SOCKET_ENV]) daemon.detectInBackground();
   process.stderr.write(`local-agents daemon: listening on ${socketPath}\n`);
 }
 

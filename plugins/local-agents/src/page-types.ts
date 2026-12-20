@@ -15,6 +15,7 @@ export const QUERY_USAGE = "usage";
 /** The actions of the page. */
 export const ACTION_ADD = "add";
 export const ACTION_REMOVE = "remove";
+export const ACTION_SET_SHOW_IN_PICKER = "setShowInPicker";
 export const ACTION_SET_DEFAULTS = "setDefaults";
 export const ACTION_REFRESH_USAGE = "refreshUsage";
 
@@ -53,6 +54,17 @@ export interface AgentView {
   version?: string;
   /** Whether detect found the agent on the device (not added agents show it), null: not known. */
   found: boolean | null;
+  showInPicker: boolean;
+  minVersion?: string;
+  outdated?: boolean;
+  /** The reported list excludes the saved model. A missing report is inconclusive. */
+  defaultModelUnavailable?: boolean;
+  testedUpTo?: string;
+  /** Probe time on the device, ISO 8601 UTC. */
+  checkedAt?: string;
+  executablePath?: string;
+  installSource?: AgentDetection["installSource"];
+  loggedIn?: boolean | null;
   versionStatus?: AgentDetection["versionStatus"];
   loginHint?: Text;
   step?: Step;
@@ -75,6 +87,8 @@ export interface DeviceView {
   deviceId: string;
   name: string;
   online: boolean;
+  /** Latest start outcome, independent of current connectivity. */
+  serviceState?: "waiting" | "denied" | "running";
   /** A step that holds back every agent of the device (consent missing). */
   step?: Step;
   /** A start of the device's service is waiting for the owner on the machine. */

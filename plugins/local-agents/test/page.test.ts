@@ -160,6 +160,7 @@ describe("devices", () => {
     expect(claude).toMatchObject({ status: "pending", step: { command: "claude" } });
     expect(claude?.step?.text.en).toContain("Run `claude` in a terminal to log in");
     expect(codex?.status).toBe("pending");
+    expect(codex?.outdated).toBe(true);
     expect(codex?.step?.text.en).toContain("0.171");
     expect(agy?.status).toBe("pending");
   });
@@ -283,7 +284,7 @@ describe("add", () => {
     expect(await add("claude")).toEqual({ invalidate: ["devices", "usage"] });
     expect(c.requests[0]?.body).toEqual({ op: "detect" });
     expect(await store.addedAgents(OWNER)).toEqual([
-      { deviceId: MAC, kind: "claude", defaults: {} },
+      { deviceId: MAC, kind: "claude", showInPicker: true, defaults: {} },
     ]);
     // the detect result is kept as the device's cache
     expect((await store.deviceStates(OWNER, [MAC]))[0]?.detect?.[0]?.kind).toBe("claude");
@@ -924,3 +925,99 @@ it.each(["legacy", "identity"] as const)(
     expect(agent?.step?.text.en).toContain(unavailable === "legacy" ? "legacy" : "identity");
   },
 );
+
+it("projects bounded detection metadata and only this service's latest start state", async () => {
+  (c.devices[0] as PersonalDeviceView).hostServiceStarts = [
+    { service: "other", state: "waiting", at: new Date(now).toISOString() },
+    { service: "agents", state: "running", at: new Date(now).toISOString() },
+  ];
+  const metadata = {
+    checkedAt: new Date(now).toISOString(),
+    executablePath: "/opt/homebrew/Cellar/claude/bin/claude",
+    installSource: "homebrew" as const,
+    testedUpTo: "unverified",
+    versionStatus: "unverified" as const,
+    loggedIn: null,
+  };
+  await saveDetect(
+    parseDetections([
+      { ...detection("claude"), ...metadata },
+      {
+        ...detection("codex"),
+        checkedAt: "invalid",
+        executablePath: "bad",
+        installSource: "shell",
+      },
+    ]) ?? [],
+  );
+  const device = (await devices()).devices[0];
+  expect(device?.serviceState).toBe("running");
+  expect(device?.agents[0]).toMatchObject({
+    ...metadata,
+    minVersion: detection("claude").minVersion,
+  });
+  for (const key of ["checkedAt", "executablePath", "installSource"])
+    expect(device?.agents[1]).not.toHaveProperty(key);
+});
+it("saves picker visibility independently from defaults and rejects invalid and unowned updates", async () => {
+  const row = { deviceId: MAC, kind: "claude" as const };
+  const set = (showInPicker: unknown) => act("setShowInPicker", { ...row, showInPicker });
+  await store.addAgent({ ...OWNER, accountId: OTHER }, MAC, "claude");
+  expect(toastText(await set(false))).toBeDefined();
+  await store.addAgent(OWNER, MAC, "claude");
+  await store.setDefaults(OWNER, MAC, "claude", { model: "claude-big" });
+  const view = async () => (await devices()).devices[0]?.agents[0];
+  expect((await view())?.showInPicker).toBe(true);
+  expect(toastText(await set("false"))).toBeDefined();
+  expect(await set(false)).toMatchObject({ invalidate: expect.arrayContaining(["devices"]) });
+  expect(await view()).toMatchObject({ showInPicker: false, defaults: { model: "claude-big" } });
+  expect((await store.addedAgents({ ...OWNER, accountId: OTHER }))[0]?.showInPicker).toBe(true);
+  await set(true);
+  expect((await view())?.showInPicker).toBe(true);
+});
+
+it("keeps an unlisted saved model while changing an offered setting, but never retains invalid effort or mode", async () => {
+  await store.addAgent(OWNER, MAC, "claude");
+  await store.setDefaults(OWNER, MAC, "claude", { model: "old", effort: "max", mode: "yolo" });
+  await saveDetect([detection("claude", { models: [] })]);
+  const payload = { deviceId: MAC, kind: "claude", model: "old" };
+  for (const bad of [{ effort: "max" }, { mode: "yolo" }])
+    expect(toastText(await act("setDefaults", { ...payload, ...bad }))).toBeDefined();
+  expect(await act("setDefaults", { ...payload, effort: "high" })).toHaveProperty("invalidate");
+  expect((await devices()).devices[0]?.agents[0]).toMatchObject({
+    defaultModelUnavailable: true,
+    defaults: { model: "old", effort: "high" },
+  });
+});
+it("rejects a different unlisted model and allows clearing the saved one", async () => {
+  await store.addAgent(OWNER, MAC, "claude");
+  await store.setDefaults(OWNER, MAC, "claude", { model: "old" });
+  await saveDetect([detection("claude")]);
+  const row = { deviceId: MAC, kind: "claude" };
+  expect(toastText(await act("setDefaults", { ...row, model: "new" }))).toBeDefined();
+  expect((await store.addedAgent(OWNER, MAC, "claude"))?.defaults.model).toBe("old");
+  expect(await act("setDefaults", { ...row, model: "" })).toHaveProperty("invalidate");
+  expect((await store.addedAgent(OWNER, MAC, "claude"))?.defaults).toEqual({});
+});
+
+it("accepts clearing a saved model even before a detection is available", async () => {
+  await store.addAgent(OWNER, MAC, "claude");
+  await store.setDefaults(OWNER, MAC, "claude", { model: "old" });
+  expect(await act("setDefaults", { deviceId: MAC, kind: "claude", model: "" })).toHaveProperty(
+    "invalidate",
+  );
+  expect((await store.addedAgent(OWNER, MAC, "claude"))?.defaults).toEqual({});
+});
+
+it("keeps the last check and model warning offline without claiming the tool is ready", async () => {
+  await store.addAgent(OWNER, MAC, "claude");
+  await store.setDefaults(OWNER, MAC, "claude", { model: "old" });
+  const checkedAt = new Date(now).toISOString();
+  await saveDetect([detection("claude", { models: [], checkedAt })]);
+  (c.devices[0] as PersonalDeviceView).online = false;
+  expect((await devices()).devices[0]?.agents[0]).toMatchObject({
+    checkedAt,
+    defaultModelUnavailable: true,
+    status: "unknown",
+  });
+});

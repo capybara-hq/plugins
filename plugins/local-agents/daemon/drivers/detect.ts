@@ -13,7 +13,13 @@ import { join } from "node:path";
 import { type LocalAgentKind, localAgentSpecs } from "@capybara-hq/plugin-sdk";
 import { descriptors } from "../agents/index.js";
 import type { AcpDescriptor } from "../agents/types.js";
-import type { AgentDetection, AgentKind, ChoiceOption, UsageReport } from "../protocol.js";
+import type {
+  AgentDetection,
+  AgentKind,
+  ChoiceOption,
+  InstallSource,
+  UsageReport,
+} from "../protocol.js";
 import { AGENT_BINARIES, AGENT_LABELS, errorText } from "./base.js";
 import {
   CLAUDE_MIN_VERSION,
@@ -108,6 +114,21 @@ async function probe(kind: Dedicated, file: string, o: AgentEnvOptions): Promise
   }
 }
 
+/** A display hint from the resolved path only. Never used to establish executable identity. */
+export function installSource(path: string): InstallSource {
+  if (/\/\.asdf\/(shims|installs)\//.test(path)) return "asdf";
+  if (path.includes("/lib/node_modules/")) return "npm";
+  if (/^\/(opt\/homebrew|usr\/local|home\/linuxbrew\/\.linuxbrew)\/(Cellar|Caskroom)\//.test(path))
+    return "homebrew";
+  if (path.includes("/.local/share/claude/versions/")) return "official";
+  return "unknown";
+}
+
+function installation(file: string) {
+  const executablePath = realpathSync(file);
+  return { executablePath, installSource: installSource(executablePath) };
+}
+
 /** One agent on this machine. */
 export async function detectAgent(kind: AgentKind, o: AgentEnvOptions): Promise<AgentDetection> {
   if (kind !== "claude" && kind !== "codex") return detectAcpAgent(descriptors[kind], o);
@@ -117,6 +138,7 @@ export async function detectAgent(kind: AgentKind, o: AgentEnvOptions): Promise<
   const base = {
     kind,
     minVersion,
+    checkedAt: new Date().toISOString(),
     modes: modeChoices(kind),
     testedUpTo: dedicatedTestedUpTo(kind),
   };
@@ -131,6 +153,13 @@ export async function detectAgent(kind: AgentKind, o: AgentEnvOptions): Promise<
       efforts: [],
       reason: `${label} is not installed on this computer: no \`${name}\` on the login PATH.`,
     };
+  let location: ReturnType<typeof installation>;
+  try {
+    location = installation(file);
+  } catch {
+    // The executable may have disappeared since PATH lookup.
+    return { ...base, installed: false, outdated: false, loggedIn: null, models: [], efforts: [] };
+  }
   const [version, p] = await Promise.all([
     probeVersion(dedicatedProbe(kind), file, o),
     probe(kind, file, o),
@@ -145,6 +174,7 @@ export async function detectAgent(kind: AgentKind, o: AgentEnvOptions): Promise<
         : (p.reason ?? versionWarning({ label, testedUpTo: base.testedUpTo }, version));
   return {
     ...base,
+    ...location,
     installed: true,
     ...(version !== undefined && { version }),
     outdated,
@@ -313,6 +343,7 @@ export async function detectAcpAgent<K extends LocalAgentKind>(
   const base: Detection<K> = {
     kind,
     minVersion,
+    checkedAt: new Date().toISOString(),
     testedUpTo,
     modes,
     installed: false,
@@ -329,11 +360,14 @@ export async function detectAcpAgent<K extends LocalAgentKind>(
   const file = findExecutable(d.binary, o.env);
   if (!file) return unavailable(`${label} is not installed.`);
   try {
-    const identity = d.preExecIdentity?.(realpathSync(file));
+    const location = installation(file);
+    Object.assign(base, location);
+    const identity = d.preExecIdentity?.(location.executablePath);
     if (identity === "unknown")
       return unavailable(`Could not verify the identity of ${label}.`, "identity");
     const version = identity === "legacy" ? "legacy" : await probeVersion(d, file, o);
     if (version === "legacy") return unavailable(`Found a legacy version of ${label}.`, "legacy");
+    base.versionStatus = versionStatus(testedUpTo, version);
     if (version !== undefined) {
       base.version = version;
       if (olderThan(version, minVersion))
@@ -362,7 +396,7 @@ export async function detectAcpAgent<K extends LocalAgentKind>(
     if (d.agentName && !d.agentName.test(acp.name ?? ""))
       return unavailable(`Unexpected ACP identity for ${label}.`, "identity");
     base.installed = true;
-    base.versionStatus = versionStatus(testedUpTo, version);
+
     base.models = await discoverModels(d, file, o);
     if (base.loggedIn === false) base.reason = `${label} is not logged in. ${d.loginSteps}`;
     else {

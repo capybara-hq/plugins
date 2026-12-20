@@ -39,14 +39,19 @@ export class MemStore implements Store {
   async addedAgents(o: Owner) {
     return this.added
       .filter((a) => a.orgId === o.orgId && a.accountId === o.accountId)
-      .map(({ deviceId, kind, defaults }) => ({ deviceId, kind, defaults }));
+      .map(({ deviceId, kind, showInPicker, defaults }) => ({
+        deviceId,
+        kind,
+        showInPicker,
+        defaults,
+      }));
   }
   async addedAgent(o: Owner, deviceId: string, kind: AgentKind) {
     return (await this.addedAgents(o)).find((a) => a.deviceId === deviceId && a.kind === kind);
   }
   async addAgent(o: Owner, deviceId: string, kind: AgentKind) {
     if (!(await this.addedAgent(o, deviceId, kind)))
-      this.added.push({ ...o, deviceId, kind, defaults: {} });
+      this.added.push({ ...o, deviceId, kind, showInPicker: true, defaults: {} });
   }
   async removeAgent(o: Owner, deviceId: string, kind: AgentKind) {
     this.added = this.added.filter(
@@ -58,6 +63,18 @@ export class MemStore implements Store {
           a.kind === kind
         ),
     );
+  }
+  async setShowInPicker(o: Owner, deviceId: string, kind: AgentKind, show: boolean) {
+    const a = this.added.find(
+      (x) =>
+        x.orgId === o.orgId &&
+        x.accountId === o.accountId &&
+        x.deviceId === deviceId &&
+        x.kind === kind,
+    );
+    if (a === undefined) return false;
+    a.showInPicker = show;
+    return true;
   }
   async setDefaults(o: Owner, deviceId: string, kind: AgentKind, defaults: AgentDefaults) {
     const a = this.added.find(
