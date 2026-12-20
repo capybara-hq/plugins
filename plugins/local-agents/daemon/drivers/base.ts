@@ -144,12 +144,12 @@ export abstract class BaseDriver implements Driver {
   async start(opts: DriverStartOptions): Promise<void> {
     this.opts = {
       ...(opts.launch && { launch: opts.launch }),
-      ...(opts.initiator && { initiator: opts.initiator }),
+      initiator: opts.initiator,
       conversationId: opts.conversationId,
       cwd: opts.cwd,
       ...(opts.model !== undefined && { model: opts.model }),
       ...(opts.effort !== undefined && { effort: opts.effort }),
-      mode: localAgentModePolicy(this.kind, opts.initiator ?? "person", opts.mode).mode,
+      mode: localAgentModePolicy(this.kind, opts.initiator, opts.mode).mode,
     };
     await this.runTurn(opts.text, {
       messageId: opts.messageId,
@@ -160,7 +160,7 @@ export abstract class BaseDriver implements Driver {
   async resume(sessionId: string, opts: DriverSessionOptions): Promise<boolean> {
     this.opts = {
       ...opts,
-      mode: localAgentModePolicy(this.kind, opts.initiator ?? "person", opts.mode).mode,
+      mode: localAgentModePolicy(this.kind, opts.initiator, opts.mode).mode,
     };
     this.sessionId = sessionId;
     try {

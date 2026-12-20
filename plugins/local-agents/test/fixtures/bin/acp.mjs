@@ -12,14 +12,14 @@ if (process.argv[2] === "--version") {
 if (process.argv[2] === "login") process.exit(cfg.login ?? 2);
 logStart("acp");
 if (process.env.RAISE) process.exit(8);
-let prompt;
-const sessionId = "abc";
+let prompt, deferredMode;
+const sessionId = cfg.sessionId ?? "abc";
 const emit = (m) => send({ jsonrpc: "2.0", ...m });
 const update = (data, sid = sessionId) =>
   emit({ method: "session/update", params: { sessionId: sid, update: data } });
-const ask = () =>
+const ask = (id = 42) =>
   emit({
-    id: 42,
+    id,
     method: "session/request_permission",
     params: {
       sessionId,
@@ -59,7 +59,7 @@ readJsonLines((msg) => {
     case "session/new":
     case "session/resume":
       if (method === "session/load") {
-        update(text);
+        update({ ...text, content: { type: "text", text: "HISTORY" } });
         ask();
       }
       return reply({
@@ -73,11 +73,58 @@ readJsonLines((msg) => {
         configOptions.find((o) => o.id === params.configId).currentValue = params.value;
       return reply({ configOptions: cfg.omitMode ? [] : configOptions });
     case "session/set_model":
+      if (cfg.duringModel)
+        update({ sessionUpdate: "current_mode_update", currentModeId: cfg.duringModel });
       return reply({});
     case "session/set_mode":
+      if (cfg.deferRestore && prompt) {
+        cfg.deferRestore = false;
+        deferredMode = () => {
+          update({ sessionUpdate: "current_mode_update", currentModeId: params.modeId });
+          reply({});
+        };
+        return;
+      }
+      if (cfg.change)
+        update({ sessionUpdate: "current_mode_update", currentModeId: params.modeId });
       if (cfg.stuck) update({ sessionUpdate: "current_mode_update", currentModeId: "auto" });
       return reply({});
     case "session/prompt":
+      if (cfg.secret) {
+        process.stderr.write(
+          Buffer.concat([
+            Buffer.from("diagnostic sk-fake_example ghp_sample Bearer sample "),
+            Buffer.from([0xe4, 0xb8]),
+          ]),
+        );
+        process.stdin.destroy();
+        return;
+      }
+      if (cfg.flood) {
+        const activity = (id, status) =>
+          update({
+            sessionUpdate: status ? "tool_call_update" : "tool_call",
+            toolCallId: String(id),
+            status,
+            title: "work",
+          });
+        if (cfg.flood === "text")
+          for (let i = 0; i < 500; i++)
+            update({ ...text, content: { type: "text", text: "字".repeat(200) } });
+        if (cfg.flood === "asks") for (let i = 0; i < 100; i++) ask(100 + i);
+        if (cfg.flood === "tools" || cfg.flood === "long") {
+          for (let i = 0; i < (cfg.flood === "long" ? 1000 : 2100); i++) {
+            activity(i);
+            for (let j = 0; j < 4; j++) activity(i, "in_progress");
+            activity(i, "completed");
+          }
+        }
+        if (cfg.flood === "same") {
+          for (let i = 0; i < 5000; i++) activity(1);
+          activity(1, "completed");
+        }
+        return reply({ stopReason: "end_turn" });
+      }
       if (cfg.stderr) {
         console.error("ignore me");
         console.error(`${"字".repeat(500)}END`);
@@ -93,6 +140,12 @@ readJsonLines((msg) => {
       update(text);
       return reply({ stopReason: cfg.stop ?? "end_turn" });
     case "session/cancel":
+      if (deferredMode) {
+        const done = deferredMode;
+        deferredMode = undefined;
+        done({});
+        return;
+      }
       if (!cfg.hang) emit({ id: prompt, result: { stopReason: "cancelled" } });
       return;
     default:

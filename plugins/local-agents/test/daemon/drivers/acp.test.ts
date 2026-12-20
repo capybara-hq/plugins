@@ -106,6 +106,7 @@ it.each([false, true])(
   async (load) => {
     const { d, rec, opts, wire, methods } = open({ load });
     expect(await d.resume("abc", opts)).toBe(true);
+    expect(rec.events).toEqual([]);
     await d.send("hi", false);
     await rec.turn(1);
     expect(methods().filter(Boolean)).toEqual([
@@ -121,7 +122,7 @@ it.each([false, true])(
 );
 it("never opens a new session after unknown resume", async () => {
   const { d, opts, methods } = open({ fail: "session/resume" });
-  expect(await d.resume("abc", opts)).toBe(false);
+  await expect(d.resume("abc", opts)).rejects.toThrow("missing");
   expect(methods()).toEqual(["initialize", "session/resume"]);
 });
 it("rejects changed stored cwd", async () => {
@@ -155,7 +156,8 @@ it.each([false, true])(
   "resets a stronger restored mode, fails if it sticks (%s)",
   async (stuck) => {
     const { d, opts, methods } = open({ config: true, current: "auto", stuck });
-    expect(await d.resume("abc", opts)).toBe(!stuck);
+    if (stuck) await expect(d.resume("abc", opts)).rejects.toThrow("permission mode");
+    else expect(await d.resume("abc", opts)).toBe(true);
     expect(methods()).toContain("session/set_config_option");
     expect(methods()).not.toContain("session/prompt");
   },
@@ -307,6 +309,7 @@ it.each(["1.2.5", "?"])("warns people but starts %s", async (version) => {
 it("rejects a missing initiator before spawn", async () => {
   const { d, opts, machine } = open();
   const { initiator, ...missing } = opts;
+  // @ts-expect-error Exercise malformed runtime input.
   await expect(d.start(missing)).rejects.toThrow("initiator");
   expect(machine.starts()).toEqual([]);
 });
@@ -457,4 +460,127 @@ it("rejects a mode config response that omits the effective mode", async () => {
   const { d, opts, methods } = open({ config: true, omitMode: true });
   await expect(d.start(opts)).rejects.toThrow("permission mode");
   expect(methods()).not.toContain("session/prompt");
+});
+it.each(["a/b", "bad\n", "a".repeat(257)])(
+  "refuses invalid session identifiers",
+  async (sessionId) => {
+    const { d, opts, launch, methods } = open({ sessionId });
+    await expect(d.start(opts)).rejects.toThrow(/session/i);
+    expect(launch.persist).not.toHaveBeenCalled();
+    expect(methods()).not.toContain("session/prompt");
+  },
+);
+it("drops incomplete stderr bytes and common tokens", async () => {
+  const { d, opts, rec } = open({ secret: true });
+  await d.start(opts);
+  const error = (await rec.turn(1)).error;
+  expect(error).toContain("diagnostic");
+  expect(error).not.toMatch(/�|sk-|ghp_|sample/);
+});
+it.each([{ current: "auto" }, { duringModel: "auto" }, { offered: ["auto"] }])(
+  "propagates legacy mode refusal on resume %j",
+  async (cfg) => {
+    const { d, opts, methods } = open(cfg);
+    await expect(d.resume("abc", { ...opts, model: "m" })).rejects.toThrow(
+      /permission mode|does not offer/,
+    );
+    expect(methods()).not.toContain("session/prompt");
+  },
+);
+it("refuses a flag-only launch contradicted during model selection", async () => {
+  const { d, opts, methods } = open({ duringModel: "auto" });
+  await expect(d.start({ ...opts, mode: "yolo", model: "m" })).rejects.toThrow("permission mode");
+  expect(methods()).not.toContain("session/prompt");
+});
+it("does not deliver a prompt superseded while restoring permission mode", async () => {
+  const { d, opts, wire, rec, methods } = open({
+    deferRestore: true,
+    change: { sessionUpdate: "current_mode_update", currentModeId: "plan" },
+  });
+  await d.start(opts);
+  await rec.turn(1);
+  const pending = d.send("superseded", false);
+  await until(() => methods().filter((m) => m === "session/set_mode").length === 2);
+  await Promise.all([pending, d.send("replacement", true)]);
+  await rec.turn(3);
+  expect(
+    wire()
+      .filter((m) => m.method === "session/prompt")
+      .map((m) => m.params.prompt[0].text),
+  ).toEqual(["hello", "replacement"]);
+});
+it("bounds retained text on a character boundary", async () => {
+  const { d, opts, rec } = open({ flood: "text" });
+  await d.start(opts);
+  await rec.turn(1);
+  expect(rec.messages()).toEqual(["字".repeat(Math.floor(65536 / 3))]);
+});
+it.each(["asks", "tools"])("stops a tree that overflows %s", async (flood) => {
+  const { d, opts, rec, launch } = open({ flood });
+  await d.start(opts);
+  expect((await rec.turn(1)).state).toBe("failed");
+  await until(() => launch.exited.mock.calls.length > 0);
+  expect(rec.types().filter((t) => t === "request").length).toBeLessThanOrEqual(50);
+  expect(rec.events.length).toBeLessThan(200);
+});
+it("coalesces repeated updates without losing the terminal state", async () => {
+  const { d, opts, rec } = open({ flood: "same" });
+  await d.start(opts);
+  await rec.turn(1);
+  expect(rec.events.length).toBeLessThan(20);
+  expect(rec.events.at(-2)).toMatchObject({ type: "activity", status: "done" });
+});
+it("paces a long turn with 1000 tool calls and five updates each", async () => {
+  const { d, opts, rec } = open({ flood: "long" });
+  await d.start(opts);
+  await until(() => rec.events.length >= 100);
+  expect(rec.events.length).toBeLessThan(200);
+  await rec.turn(1);
+  expect((await rec.turn(1)).state).toBe("ended");
+  expect(rec.events.filter((e) => e.type === "activity" && e.status === "done")).toHaveLength(1000);
+}, 80000);
+
+it("keeps the newest running status and delivers completion immediately", async () => {
+  const { AcpEvents } = await import("../../../daemon/drivers/acp-events.js");
+  vi.useFakeTimers();
+  const deliver = vi.fn();
+  const events = new AcpEvents(deliver, () => {
+    throw Error("overflow");
+  });
+  try {
+    const running = {
+      type: "activity",
+      activityId: "x",
+      title: "first",
+      status: "running",
+    } as const;
+    events.push(running);
+    events.push({ ...running, title: "second" });
+    events.push({ ...running, title: "third" });
+    vi.advanceTimersByTime(249);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1);
+    expect(deliver).toHaveBeenLastCalledWith({ ...running, title: "third" });
+    events.push({ ...running, status: "done" });
+    expect(deliver).toHaveBeenCalledTimes(3);
+  } finally {
+    events.close();
+    vi.useRealTimers();
+  }
+});
+it("bounds distinct call ids even when the queue drains continuously", async () => {
+  const { AcpEvents } = await import("../../../daemon/drivers/acp-events.js");
+  vi.useFakeTimers();
+  const overflow = vi.fn();
+  const events = new AcpEvents(() => {}, overflow);
+  try {
+    for (let i = 0; i < 2001; i++) {
+      events.push({ type: "activity", activityId: String(i), title: "work", status: "done" });
+      vi.advanceTimersByTime(100);
+    }
+    expect(overflow).toHaveBeenCalledTimes(1);
+  } finally {
+    events.close();
+    vi.useRealTimers();
+  }
 });

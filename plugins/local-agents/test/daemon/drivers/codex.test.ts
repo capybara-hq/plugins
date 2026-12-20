@@ -38,6 +38,7 @@ const open = (env: Record<string, string> = {}) => {
 
 const startOpts = (cwd: string, text: string, mode = "default") => ({
   launch: testLaunch,
+  initiator: "person" as const,
   conversationId: "c1",
   cwd,
   text,
@@ -53,6 +54,7 @@ describe("codex driver", () => {
     await expect(
       d.resume("known", {
         cwd: m.dir,
+        initiator: "person" as const,
         conversationId: "c1",
         launch: {
           ...testLaunch,
@@ -141,7 +143,12 @@ describe("codex driver", () => {
     const rec2 = new Recorder();
     driver = new CodexDriver({ env: m.env }, rec2.sink);
     expect(
-      await driver.resume(sessionId, { launch: testLaunch, conversationId: "c1", cwd: m.dir }),
+      await driver.resume(sessionId, {
+        launch: testLaunch,
+        initiator: "person" as const,
+        conversationId: "c1",
+        cwd: m.dir,
+      }),
     ).toBe(true);
     await driver.send("two", false);
     await rec2.turn(1);
@@ -150,7 +157,12 @@ describe("codex driver", () => {
     const rec3 = new Recorder();
     const other = new CodexDriver({ env: m.env }, rec3.sink);
     expect(
-      await other.resume("thr_unknown", { launch: testLaunch, conversationId: "c2", cwd: m.dir }),
+      await other.resume("thr_unknown", {
+        launch: testLaunch,
+        initiator: "person" as const,
+        conversationId: "c2",
+        cwd: m.dir,
+      }),
     ).toBe(false);
     expect(rec3.events).toEqual([]);
   });
@@ -239,6 +251,7 @@ describe("codex driver", () => {
     );
     await d.start({
       launch: testLaunch,
+      initiator: "person" as const,
       conversationId: "c1",
       cwd: m.dir,
       messageId: "m1",

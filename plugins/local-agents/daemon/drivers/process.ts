@@ -617,8 +617,11 @@ function acpStderr(stream: NodeJS.ReadableStream) {
   return () => {
     let i = 0;
     while (((bytes[i] ?? 0) & 0xc0) === 0x80) i++;
-    const line = lastLine(bytes.toString("utf8", i), 1024);
-    return line;
+    // Streaming decode leaves a truncated final code point in the decoder.
+    const text = new TextDecoder().decode(bytes.subarray(i), { stream: true });
+    return lastLine(text, 1024)
+      .replace(/Bearer\s+[^\s]+/gi, "[redacted]")
+      .replace(/(?:sk-|gh[pousr]_|github_pat_)[A-Za-z0-9_.-]+/gi, "[redacted]");
   };
 }
 
@@ -736,7 +739,12 @@ export class JsonRpcPeer {
     );
   }
 
-  request<T = Json>(method: string, params: unknown, timeoutMs: number): Promise<T> {
+  request<T = Json>(
+    method: string,
+    params: unknown,
+    timeoutMs: number,
+    onResult?: (result: unknown) => void,
+  ): Promise<T> {
     if (this.closedError !== undefined) return Promise.reject(this.closedError);
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
@@ -744,7 +752,19 @@ export class JsonRpcPeer {
         this.pending.delete(id);
         reject(new Error(`${method} got no answer within ${Math.round(timeoutMs / 1000)} s.`));
       }, timeoutMs);
-      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
+      // Establish protocol boundaries before dispatching the next line of the same chunk.
+      this.pending.set(id, {
+        resolve: (value) => {
+          try {
+            onResult?.(value);
+            resolve(value as T);
+          } catch (error) {
+            reject(error);
+          }
+        },
+        reject,
+        timer,
+      });
       this.write({ id, method, ...(params !== undefined && { params }) });
     });
   }

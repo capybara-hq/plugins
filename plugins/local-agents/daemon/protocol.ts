@@ -141,9 +141,11 @@ export type DriverEvent =
     }
   | { type: "turn"; state: "ended" | "failed"; cancelled?: boolean; error?: string };
 
+export const OPEN_REQUESTS_MAX = 50;
+
 /** What a driver needs to run a conversation's agent process. */
 export interface DriverSessionOptions {
-  initiator?: "agent" | "person";
+  initiator: "agent" | "person";
   storedCwd?: string;
   /** The daemon checks new messages on admission. Queued messages need a fresh check on dispatch. */
   launch?: {

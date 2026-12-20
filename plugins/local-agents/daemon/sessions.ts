@@ -31,7 +31,7 @@ import type {
   DriverEvent,
   DriverSessionOptions,
 } from "./protocol.js";
-import { isAgentKind } from "./protocol.js";
+import { isAgentKind, OPEN_REQUESTS_MAX } from "./protocol.js";
 import { ServiceRestarting, sameTree, TreeStore, targetOf } from "./trees.js";
 import { admittedDirectory } from "./workspace.js";
 
@@ -56,9 +56,6 @@ export interface OpenRequest {
   turnId: string;
   options: { id: string; decision: AnswerDecision }[];
 }
-
-/** Open requests a session keeps at most (a turn rarely has more than one). */
-const OPEN_REQUESTS_MAX = 50;
 
 /** The `external_request_closed` events of `ids`. */
 function closeEvents(ids: string[], reason: ExternalRequestCloseReason): ExternalEvent[] {

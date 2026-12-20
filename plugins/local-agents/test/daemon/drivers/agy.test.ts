@@ -31,6 +31,7 @@ const open = (env: Record<string, string> = {}) => {
 
 const startOpts = (cwd: string, text: string, mode = "accept-edits") => ({
   launch: testLaunch,
+  initiator: "person" as const,
   conversationId: "c1",
   cwd,
   text,
@@ -45,6 +46,7 @@ describe("agy driver", () => {
     writeFileSync(join(m.dir, "settings.json"), JSON.stringify({ mode: "yolo" }));
     await d.start({
       launch: testLaunch,
+      initiator: "person" as const,
       conversationId: "c1",
       cwd: m.dir,
       messageId: "m1",
@@ -121,7 +123,12 @@ describe("agy driver", () => {
     const rec2 = new Recorder();
     driver = new AgyDriver({ env: m.env }, rec2.sink);
     expect(
-      await driver.resume(sessionId, { launch: testLaunch, conversationId: "c1", cwd: m.dir }),
+      await driver.resume(sessionId, {
+        launch: testLaunch,
+        initiator: "person" as const,
+        conversationId: "c1",
+        cwd: m.dir,
+      }),
     ).toBe(true);
     await driver.send("two", false);
     await rec2.turn(1);
@@ -129,7 +136,12 @@ describe("agy driver", () => {
 
     const other = new AgyDriver({ env: m.env }, new Recorder().sink);
     expect(
-      await other.resume("agy_unknown", { launch: testLaunch, conversationId: "c2", cwd: m.dir }),
+      await other.resume("agy_unknown", {
+        launch: testLaunch,
+        initiator: "person" as const,
+        conversationId: "c2",
+        cwd: m.dir,
+      }),
     ).toBe(false);
   });
 
@@ -146,7 +158,12 @@ describe("agy driver", () => {
     const rec2 = new Recorder();
     driver = new AgyDriver({ env: m.env }, rec2.sink);
     expect(
-      await driver.resume(sessionId, { launch: testLaunch, conversationId: "c1", cwd: m.dir }),
+      await driver.resume(sessionId, {
+        launch: testLaunch,
+        initiator: "person" as const,
+        conversationId: "c1",
+        cwd: m.dir,
+      }),
     ).toBe(true);
     await driver.send("ask two", false);
     const second = await rec2.next(isRequest);
