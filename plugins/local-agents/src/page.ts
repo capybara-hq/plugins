@@ -88,6 +88,13 @@ const UNREACHABLE: Text = text(
 );
 
 const INSTALL: Record<AgentKind, Step> = {
+  qwen: {
+    text: text(
+      "这台电脑上没有找到 Qwen Code。安装后再添加：",
+      "Qwen Code was not found on this device. Install it, then add it again:",
+    ),
+    command: "npm install -g @qwen-code/qwen-code",
+  },
   claude: {
     text: text(
       "这台电脑上没有找到 Claude Code。安装后再添加：",
@@ -122,10 +129,12 @@ const LOGIN_COMMAND: Record<AgentKind, string> = {
   codex: "codex login",
   agy: "agy",
   copilot: "copilot login",
+  qwen: "qwen",
 };
 
 const UPGRADE_COMMAND: Partial<Record<AgentKind, string>> = {
   claude: "claude update",
+  qwen: "npm install -g @qwen-code/qwen-code@latest",
   codex: "npm install -g @openai/codex@latest",
 };
 
@@ -151,6 +160,15 @@ export function fixFor(kind: AgentKind, d: AgentDetection): Step | undefined {
   }
   if (d.loggedIn === false) {
     const command = LOGIN_COMMAND[kind];
+    if (kind === "qwen") {
+      return {
+        text: text(
+          "Qwen Code 还没有登录。在终端运行 `qwen`，输入 `/auth` 登录或配置兼容 OpenAI 的服务，然后重试。",
+          "Run `qwen` in a terminal and use `/auth` to sign in or configure an OpenAI-compatible provider, then try again.",
+        ),
+        command,
+      };
+    }
     return {
       text: text(
         `${label} 还没有登录。在终端运行 \`${command}\` 登录后再试。`,
