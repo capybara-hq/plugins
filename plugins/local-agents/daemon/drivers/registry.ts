@@ -1,7 +1,7 @@
-// The daemon's real agents: Claude Code, Codex and Antigravity as installed on the person's
-// machine, run in the login environment the device gave the daemon.
+// Run installed agents in the login environment the device gave the daemon.
 
 import { homedir } from "node:os";
+import { descriptors } from "../agents/index.js";
 import {
   AGENT_KINDS,
   type AgentDetection,
@@ -9,9 +9,10 @@ import {
   type AgentRegistry,
   type Driver,
   type DriverSink,
+  isAgentKind,
   type UsageReport,
 } from "../protocol.js";
-import { AgyDriver } from "./agy.js";
+import { AcpDriver } from "./acp.js";
 import { ClaudeDriver } from "./claude.js";
 import { CodexDriver } from "./codex.js";
 import { type AgentEnvOptions, agentUsage, detectAgent } from "./detect.js";
@@ -37,7 +38,9 @@ export class RealRegistry implements AgentRegistry {
   }
 
   create(kind: AgentKind, sink: DriverSink): Driver {
+    if (!isAgentKind(kind)) throw Error("Unsupported local agent.");
     const ctx = {
+      home: this.o.home,
       env: this.o.env,
       ...(this.o.timeoutScale !== undefined && { timeoutScale: this.o.timeoutScale }),
     };
@@ -46,8 +49,8 @@ export class RealRegistry implements AgentRegistry {
         return new ClaudeDriver(ctx, sink);
       case "codex":
         return new CodexDriver(ctx, sink);
-      case "agy":
-        return new AgyDriver(ctx, sink);
+      default:
+        return new AcpDriver(descriptors[kind], ctx, sink);
     }
   }
 

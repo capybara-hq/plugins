@@ -32,8 +32,13 @@ import type {
   TargetDeviceOptions,
   TargetOption,
 } from "@capybara-hq/plugin-sdk";
-import { localAgentModePolicy, parseConversationTargetResult } from "@capybara-hq/plugin-sdk";
+import {
+  localAgentModePolicy,
+  localAgentSpecs,
+  parseConversationTargetResult,
+} from "@capybara-hq/plugin-sdk";
 import type { AgentDetection, AgentKind, AgentReply, AgentRequest } from "../daemon/protocol.js";
+import { COPY, MODE_LABELS } from "./client/copy.js";
 import {
   bounded,
   CALL_BUDGET_MS,
@@ -66,7 +71,22 @@ export const AGENT_TARGETS: readonly { kind: AgentKind; label: LocalizedName }[]
   { kind: "claude", label: { zh: "Claude Code", en: "Claude Code" } },
   { kind: "codex", label: { zh: "Codex", en: "Codex" } },
   { kind: "agy", label: { zh: "Antigravity", en: "Antigravity" } },
+  { kind: "copilot", label: { zh: "GitHub Copilot CLI", en: "GitHub Copilot CLI" } },
+  { kind: "qwen", label: { zh: "Qwen Code", en: "Qwen Code" } },
+  { kind: "kimi", label: { zh: "Kimi Code CLI", en: "Kimi Code CLI" } },
 ];
+
+function capabilities(kind: AgentKind): LocalizedName {
+  const notes: LocalizedName[] = [COPY.confirmation];
+  if (
+    localAgentSpecs()
+      .find((s) => s.kind === kind)
+      ?.modes.some((m) => m.tier === "auto")
+  )
+    notes.push(COPY.risk);
+  if (kind === "copilot") notes.push(COPY.policy);
+  return { zh: notes.map((n) => n.zh).join(""), en: notes.map((n) => n.en).join(" ") };
+}
 
 export const labelOf = (kind: AgentKind): string =>
   AGENT_TARGETS.find((t) => t.kind === kind)?.label.en ?? kind;
@@ -336,7 +356,8 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       models: (d?.models ?? []).slice(0, 200).map(option),
       efforts: (d?.efforts ?? []).slice(0, 50),
       modes: modes.map((m) => ({
-        ...option(m),
+        id: m.id,
+        label: MODE_LABELS[added.kind][m.id] ?? option(m).label,
         launch: { agent: added.kind, mode: localAgentModePolicy(added.kind, "person", m.id).mode },
       })),
       defaults,
@@ -379,11 +400,17 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       );
       const out: ConversationTargetInfo[] = [];
       for (const t of AGENT_TARGETS) {
-        const on = listed.filter((x) => x.kind === t.kind);
+        const on = listed.filter(
+          (x) =>
+            x.kind === t.kind &&
+            states.find((s) => s.deviceId === x.deviceId)?.detect?.find((d) => d.kind === x.kind)
+              ?.installed !== false,
+        );
         if (on.length === 0) continue;
         out.push({
           key: t.kind,
           label: t.label,
+          description: capabilities(t.kind),
           devices: on.map((x) =>
             deviceOptions(
               x,

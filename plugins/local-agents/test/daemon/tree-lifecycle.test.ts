@@ -7,13 +7,20 @@ import {
   parseExternalEvents,
   type ServiceAdmission,
 } from "@capybara-hq/plugin-sdk";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { processRecordForTests, reapRecorded } from "../../daemon/drivers/process.js";
 import { RealRegistry } from "../../daemon/drivers/registry.js";
 import { SessionStore } from "../../daemon/sessions.js";
 import { TreeStore } from "../../daemon/trees.js";
 import { alive, type FakeMachine, fakeMachine, until } from "./drivers/helpers.js";
 import { rawRequest, reconnect, removeDir, startTestDaemon, type TestDaemon } from "./helpers.js";
+
+// These fixtures exercise delegated trees with fake binaries. Simulate only
+// version verification. Production eligibility is covered in modes.test.ts.
+vi.mock("../../daemon/drivers/version.js", async (original) => ({
+  ...(await original<typeof import("../../daemon/drivers/version.js")>()),
+  versionWarning: () => undefined,
+}));
 
 const work = { service: "local-agents.agents", placementId: "placement", treeId: "t" } as const;
 const stop = { kind: "stopTree", ...work };

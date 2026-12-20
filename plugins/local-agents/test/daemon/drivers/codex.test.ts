@@ -1,12 +1,16 @@
-import { mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  CodexDriver,
-  codexAsk,
-  codexPolicy,
-  codexUsageReport,
-} from "../../../daemon/drivers/codex.js";
+import { CodexDriver, codexAsk, codexUsageReport } from "../../../daemon/drivers/codex.js";
+import { detectAgent } from "../../../daemon/drivers/detect.js";
+import { driverMode } from "../../../daemon/drivers/modes.js";
 import { selectGroupHelper } from "../../../daemon/drivers/process.js";
 import { toExternalEvents } from "../../../daemon/events.js";
 import {
@@ -38,6 +42,7 @@ const open = (env: Record<string, string> = {}) => {
 
 const startOpts = (cwd: string, text: string, mode = "default") => ({
   launch: testLaunch,
+  initiator: "person" as const,
   conversationId: "c1",
   cwd,
   text,
@@ -53,6 +58,7 @@ describe("codex driver", () => {
     await expect(
       d.resume("known", {
         cwd: m.dir,
+        initiator: "person" as const,
         conversationId: "c1",
         launch: {
           ...testLaunch,
@@ -69,7 +75,7 @@ describe("codex driver", () => {
     const { rec, d, m } = open();
     await d.start(startOpts(m.dir, "hello"));
     expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
-    expect(rec.events[0]).toMatchObject({ type: "session" });
+    expect(rec.events.find((e) => e.type === "session")).toMatchObject({ type: "session" });
     expect(rec.events.filter((e) => e.type === "delta").at(-1)).toMatchObject({
       text: "echo: hello",
     });
@@ -97,7 +103,9 @@ describe("codex driver", () => {
     await d.answer(req.requestId, "accept-session");
     expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
     expect(rec.messages()).toEqual(["answered: acceptForSession"]);
-    expect(rec.events.filter((e) => e.type === "activity")).toMatchObject([
+    expect(
+      rec.events.filter((e) => e.type === "activity" && !e.title.includes("not been tested")),
+    ).toMatchObject([
       { status: "running", title: "Run: rm -rf build" },
       { status: "done", detail: "done" },
     ]);
@@ -135,13 +143,19 @@ describe("codex driver", () => {
     const { rec, d, m } = open();
     await d.start(startOpts(m.dir, "one"));
     await rec.turn(1);
-    const sessionId = (rec.events[0] as { sessionId: string }).sessionId;
+    const sessionId = (rec.events.find((e) => e.type === "session") as { sessionId: string })
+      .sessionId;
     await d.stop();
 
     const rec2 = new Recorder();
     driver = new CodexDriver({ env: m.env }, rec2.sink);
     expect(
-      await driver.resume(sessionId, { launch: testLaunch, conversationId: "c1", cwd: m.dir }),
+      await driver.resume(sessionId, {
+        launch: testLaunch,
+        initiator: "person" as const,
+        conversationId: "c1",
+        cwd: m.dir,
+      }),
     ).toBe(true);
     await driver.send("two", false);
     await rec2.turn(1);
@@ -150,13 +164,20 @@ describe("codex driver", () => {
     const rec3 = new Recorder();
     const other = new CodexDriver({ env: m.env }, rec3.sink);
     expect(
-      await other.resume("thr_unknown", { launch: testLaunch, conversationId: "c2", cwd: m.dir }),
+      await other.resume("thr_unknown", {
+        launch: testLaunch,
+        initiator: "person" as const,
+        conversationId: "c2",
+        cwd: m.dir,
+      }),
     ).toBe(false);
-    expect(rec3.events).toEqual([]);
+    expect(rec3.events).toMatchObject([
+      { type: "activity", title: expect.stringContaining("not been tested") },
+    ]);
   });
 
   it("not logged in: the turn fails with the CLI's message", async () => {
-    const { rec, d, m } = open({ FAKE_LOGGED_OUT: "1" });
+    const { rec, d, m } = open({ FAKE_LOGGED_OUT: "1", FAKE_ACCOUNT: "{}" });
     await d.start(startOpts(m.dir, "hello"));
     expect(await rec.turn(1)).toEqual({
       type: "turn",
@@ -239,6 +260,7 @@ describe("codex driver", () => {
     );
     await d.start({
       launch: testLaunch,
+      initiator: "person" as const,
       conversationId: "c1",
       cwd: m.dir,
       messageId: "m1",
@@ -263,14 +285,18 @@ describe("codex driver", () => {
     expect(m.starts()).toHaveLength(1);
   });
   it("maps modes to an approval policy and a sandbox", () => {
-    expect(codexPolicy(undefined)).toEqual({ approvalPolicy: "on-request", sandbox: "read-only" });
+    const codexPolicy = (id: string) => driverMode("codex", id).native.settings;
+    expect(codexPolicy("read-only")).toEqual({
+      approvalPolicy: "on-request",
+      sandbox: "read-only",
+    });
     for (const mode of ["constructor", "__proto__", "toString"])
       expect(() => codexPolicy(mode)).toThrow();
     expect(codexPolicy("full-access")).toEqual({
       approvalPolicy: "never",
       sandbox: "danger-full-access",
     });
-    expect(() => codexPolicy("bypassPermissions")).toThrow("no permission mode");
+    expect(() => codexPolicy("bypassPermissions")).toThrow("Unsupported mode");
   });
 
   it("normalizes the rate limits, scoped limits included", () => {
@@ -362,3 +388,29 @@ describe("Codex decisions", () => {
     expect(opts?.[3]?.label.zh).toContain("停止本轮");
   });
 });
+it.each([
+  [{ account: null, requiresOpenaiAuth: true }, false],
+  [{ account: null, requiresOpenaiAuth: false }, true],
+  [{ account: null }, null],
+  [{ requiresOpenaiAuth: true }, null],
+  [{ requiresOpenaiAuth: false }, null],
+  [{ account: { type: "chatgpt" } }, true],
+  [{}, null],
+] as const)(
+  "gates Codex's first prompt on explicit account evidence %j",
+  async (account, expected) => {
+    const { m, d, rec } = open({ FAKE_ACCOUNT: JSON.stringify(account) });
+    const marker = join(m.dir, "prompt");
+    m.env.FAKE_PROMPT = marker;
+    expect((await detectAgent("codex", { env: m.env, home: m.dir })).loggedIn).toBe(expected);
+    const start = d.start(startOpts(m.dir, "hello"));
+    if (expected === false) {
+      await expect(start).rejects.toThrow(/codex login/);
+      expect(existsSync(marker)).toBe(false);
+    } else {
+      await start;
+      expect((await rec.turn(1)).state).toBe("ended");
+      expect(existsSync(marker)).toBe(true);
+    }
+  },
+);

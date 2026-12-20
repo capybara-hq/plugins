@@ -6,7 +6,7 @@ import type { AnswerDecision, LocalizedName } from "@capybara-hq/plugin-sdk";
 
 /** The agents the daemon can drive. */
 // capybara:allow-module-state read-only list of supported CLI identifiers shared with the target
-export const AGENT_KINDS = ["claude", "codex", "agy"] as const;
+export const AGENT_KINDS = ["claude", "codex", "agy", "copilot", "qwen", "kimi"] as const;
 export type AgentKind = (typeof AGENT_KINDS)[number];
 
 export interface ChoiceOption {
@@ -16,6 +16,10 @@ export interface ChoiceOption {
 
 /** What `detect` reports of one agent on this machine. */
 export interface AgentDetection {
+  testedUpTo?: string;
+  versionStatus?: "unverified" | "unknown" | "newer" | "verified";
+  unavailable?: "legacy" | "identity" | "handshake";
+  acp?: { protocolVersion: number; name?: string; capabilities: Record<string, unknown> };
   kind: AgentKind;
   installed: boolean;
   version?: string;
@@ -29,7 +33,7 @@ export interface AgentDetection {
   reason?: string;
   models: ChoiceOption[];
   efforts: string[];
-  /** The agent's permission modes (the last one of each kind skips every prompt). */
+  /** Permission modes from the SDK in table order. */
   modes: ChoiceOption[];
 }
 
@@ -118,7 +122,7 @@ export type DeviceReportBody =
 
 /** What a driver reports, before the daemon turns it into external events. */
 export type DriverEvent =
-  | { type: "session"; sessionId: string }
+  | { type: "session"; sessionId: string; version?: string; cwd?: string }
   | { type: "message"; messageId: string; text: string }
   | { type: "delta"; messageId: string; text: string }
   | {
@@ -137,12 +141,18 @@ export type DriverEvent =
       cwd?: string;
       options: { id: string; label: LocalizedName; decision: AnswerDecision }[];
     }
-  | { type: "turn"; state: "ended" | "failed"; error?: string };
+  | { type: "turn"; state: "ended" | "failed"; cancelled?: boolean; error?: string };
+
+export const OPEN_REQUESTS_MAX = 50;
 
 /** What a driver needs to run a conversation's agent process. */
 export interface DriverSessionOptions {
+  initiator: "agent" | "person";
+  storedCwd?: string;
   /** The daemon checks new messages on admission. Queued messages need a fresh check on dispatch. */
   launch?: {
+    persist?(session: { sessionId: string; version?: string; cwd: string }): Promise<void>;
+    mapping(kind: AgentKind, id: string): import("@capybara-hq/plugin-sdk").LocalAgentModeSpec;
     claim(): void;
     record(child: import("node:child_process").ChildProcessWithoutNullStreams): void;
     exited(reason: "failed" | "interrupted" | "exited"): void;
@@ -174,6 +184,7 @@ export type DriverTurn = Pick<DriverStartOptions, "messageId" | "checkTurn"> & {
  * none. After `stop` no event comes.
  */
 export interface Driver {
+  readonly interruptReason?: "cancelled";
   /** Starts the first turn; returns once it runs (its events come through the sink). */
   start(opts: DriverStartOptions): Promise<void>;
   /** Steers or queues input, or cancels the active turn first for an interrupt. */

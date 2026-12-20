@@ -17,10 +17,11 @@ import type {
   TreeStop,
 } from "@capybara-hq/plugin-sdk";
 import {
-  localAgentModeDigest,
+  type LocalAgentModeSpec,
   localAgentModePolicy,
   SERVICE_DISPATCH_GENERATION_FILE,
 } from "@capybara-hq/plugin-sdk";
+import { driverMode, mappingDigest } from "./drivers/modes.js";
 import { recordProcess } from "./drivers/process.js";
 import { DeltaCoalescer, type EventEmitter, toExternalEvents } from "./events.js";
 import type {
@@ -31,7 +32,7 @@ import type {
   DriverEvent,
   DriverSessionOptions,
 } from "./protocol.js";
-import { isAgentKind } from "./protocol.js";
+import { isAgentKind, OPEN_REQUESTS_MAX } from "./protocol.js";
 import { ServiceRestarting, sameTree, TreeStore, targetOf } from "./trees.js";
 import { admittedDirectory } from "./workspace.js";
 
@@ -56,9 +57,6 @@ export interface OpenRequest {
   turnId: string;
   options: { id: string; decision: AnswerDecision }[];
 }
-
-/** Open requests a session keeps at most (a turn rarely has more than one). */
-const OPEN_REQUESTS_MAX = 50;
 
 /** The `external_request_closed` events of `ids`. */
 function closeEvents(ids: string[], reason: ExternalRequestCloseReason): ExternalEvent[] {
@@ -90,6 +88,8 @@ export interface SessionMeta {
   deviceId: string;
   /** The agent's own session id, set once the driver reports it. */
   driverSessionId?: string;
+  driverVersion?: string;
+  driverCwd?: string;
   /** A turn is running (written before the driver is called, cleared when the turn ends). */
   running: boolean;
   /** Every accepted, unfinished turn, independent of queue order and receipt eviction. */
@@ -402,14 +402,16 @@ export class SessionManager {
         if (!a || a.conversationId !== id) throw Error("Missing or mismatched admission.");
         if (!generation) throw Error("The device is not ready for dispatch.");
         this.requireDispatch(generation);
-        if (localAgentModeDigest(a.agent, a.mode) !== a.modeDigest)
+        if (!isAgentKind(a.agent)) throw Error("Unsupported local agent.");
+        const mapping = driverMode(a.agent, a.mode);
+        if (mappingDigest(a.agent, mapping) !== a.modeDigest)
           throw Error("The agent mode mapping has changed.");
         this.trees.validate(a);
         if (req.op === "answer") {
           await this.answer(req, a, generation);
           return;
         }
-        return this.dispatch(req, a, generation);
+        return this.dispatch(req, a, generation, mapping);
       })
       .finally(() => {
         if (this.calls.get(id) === run) this.calls.delete(id);
@@ -452,6 +454,7 @@ export class SessionManager {
     req: Extract<AgentRequest, { op: "start" | "send" }>,
     a: ServiceAdmission,
     generation: string,
+    mapping: LocalAgentModeSpec,
   ): Promise<DispatchResult> {
     if (!isAgentKind(a.agent)) throw Error("Unsupported local agent.");
     const { action } = a;
@@ -504,7 +507,8 @@ export class SessionManager {
         meta.running = true;
         meta.pendingTurns.push({ treeId: a.treeId, turnId: req.messageId });
         await this.store.write(meta);
-        if (req.interrupt) await this.closeRequests(current, "superseded");
+        if (req.interrupt)
+          await this.closeRequests(current, current.driver.interruptReason ?? "superseded");
         await this.emitState(id, "running");
         try {
           this.check(current, a, generation);
@@ -552,7 +556,9 @@ export class SessionManager {
     this.trees.claim(a);
     let cwd: string;
     try {
-      cwd = admittedDirectory(a, meta.cwd, this.home, true);
+      cwd = admittedDirectory(a, meta.cwd, this.home, !meta.driverCwd);
+      if (meta.driverCwd !== undefined && meta.driverCwd !== cwd)
+        throw Error("Stored session directory differs from admission.");
     } catch (e) {
       this.trees.fence(a, "failed");
       await this.trees.finish(a);
@@ -574,6 +580,8 @@ export class SessionManager {
     this.live.set(id, live);
     const checkTurn = this.guard(live, a, generation, req.messageId);
     const opts: DriverSessionOptions = {
+      initiator: a.initiator,
+      ...(meta.driverCwd !== undefined && { storedCwd: meta.driverCwd }),
       conversationId: id,
       cwd,
       mode: a.mode,
@@ -581,6 +589,19 @@ export class SessionManager {
       ...(meta.model !== undefined && { model: meta.model }),
       ...(meta.effort !== undefined && { effort: meta.effort }),
       launch: {
+        mapping: (kind, id) => {
+          if (kind !== a.agent || id !== mapping.id) throw Error("Wrong agent or mode.");
+          return mapping;
+        },
+        persist: async (session) => {
+          this.check(live, a, generation);
+          if (session.cwd !== cwd) throw Error("Session directory differs from admission.");
+          meta.driverSessionId = session.sessionId;
+          meta.driverCwd = cwd;
+          if (session.version !== undefined) meta.driverVersion = session.version;
+          await this.store.write(meta);
+          this.check(live, a, generation);
+        },
         claim: () => this.check(live, a, generation),
         record: (child) => {
           // The helper waits for durable registration before opening the launch gate.
@@ -805,7 +826,11 @@ export class SessionManager {
     if (index < 0) return;
     if (live.activeTurnId === turnId) delete live.activeTurnId;
     this.deltas.drop(live.meta.conversationId);
-    await this.closeRequests(live, "expired", this.takeOpen(live, turnId));
+    await this.closeRequests(
+      live,
+      e.cancelled ? "cancelled" : "expired",
+      this.takeOpen(live, turnId),
+    );
     await this.emitExternal(
       live.meta.conversationId,
       toExternalEvents(e, { treeId: live.binding.treeId, turnId }),

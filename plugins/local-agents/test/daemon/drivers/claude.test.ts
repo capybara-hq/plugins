@@ -1,7 +1,9 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { CLAUDE_MODES, ClaudeDriver, claudeArgs } from "../../../daemon/drivers/claude.js";
+import { ClaudeDriver, claudeArgs } from "../../../daemon/drivers/claude.js";
+import { detectAgent } from "../../../daemon/drivers/detect.js";
+import { driverMode, modeChoices } from "../../../daemon/drivers/modes.js";
 import {
   alive,
   type FakeMachine,
@@ -31,6 +33,7 @@ const open = (env: Record<string, string> = {}) => {
 
 const startOpts = (cwd: string, text: string) => ({
   launch: testLaunch,
+  initiator: "person" as const,
   conversationId: "c1",
   cwd,
   text,
@@ -46,6 +49,7 @@ describe("claude driver", () => {
     writeFileSync(join(m.dir, "settings.json"), JSON.stringify({ mode: "bypassPermissions" }));
     await d.start({
       launch: testLaunch,
+      initiator: "person" as const,
       conversationId: "c1",
       cwd: m.dir,
       messageId: "m1",
@@ -94,7 +98,9 @@ describe("claude driver", () => {
     expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
     expect(rec.messages()).toEqual(["answered: allow for the session"]);
     expect(
-      rec.events.filter((e) => e.type === "activity").map((e) => (e as { status: string }).status),
+      rec.events
+        .filter((e) => e.type === "activity" && !e.title.includes("not been tested"))
+        .map((e) => (e as { status: string }).status),
     ).toEqual(["running", "done"]);
     // a second answer to the same request changes nothing
     await d.answer(req.requestId, "deny");
@@ -122,7 +128,12 @@ describe("claude driver", () => {
     const rec2 = new Recorder();
     driver = new ClaudeDriver({ env: m.env }, rec2.sink);
     expect(
-      await driver.resume(sessionId, { launch: testLaunch, conversationId: "c1", cwd: m.dir }),
+      await driver.resume(sessionId, {
+        launch: testLaunch,
+        initiator: "person" as const,
+        conversationId: "c1",
+        cwd: m.dir,
+      }),
     ).toBe(true);
     await driver.send("two", false);
     expect(await rec2.turn(1)).toEqual({ type: "turn", state: "ended" });
@@ -135,6 +146,7 @@ describe("claude driver", () => {
     expect(
       await d.resume("0f7f1d1e-0000-4000-8000-000000000000", {
         launch: testLaunch,
+        initiator: "person" as const,
         conversationId: "c1",
         cwd: m.dir,
       }),
@@ -164,7 +176,12 @@ describe("claude driver", () => {
       "Claude Code is not installed on this computer: no `claude` on the login PATH.",
     );
     expect(
-      await driver.resume("x", { launch: testLaunch, conversationId: "c1", cwd: machine.dir }),
+      await driver.resume("x", {
+        launch: testLaunch,
+        initiator: "person" as const,
+        conversationId: "c1",
+        cwd: machine.dir,
+      }),
     ).toBe(false);
     expect(rec.events).toEqual([]);
   });
@@ -210,8 +227,8 @@ describe("claude driver", () => {
   it("every mode is a choice the installed CLI accepts, and the asking mode runs", async () => {
     // `claude --help` (2.1.325): --permission-mode choices
     const choices = ["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"];
-    for (const mode of CLAUDE_MODES.map((x) => x.id)) {
-      const args = claudeArgs({ mode }, "s", false);
+    for (const mode of modeChoices("claude").map((x) => x.id)) {
+      const args = claudeArgs({}, driverMode("claude", mode).native, "s", false);
       const i = args.indexOf("--permission-mode");
       if (mode === "bypassPermissions") expect(args).toContain("--dangerously-skip-permissions");
       else expect(choices).toContain(args[i + 1]);
@@ -223,12 +240,47 @@ describe("claude driver", () => {
   });
 
   it("refuses values that could pass as flags and unknown modes", () => {
-    expect(() => claudeArgs({ model: "--dangerously-skip-permissions" }, "s", false)).toThrow(
-      "is not valid",
-    );
-    expect(() => claudeArgs({ mode: "yolo" }, "s", false)).toThrow("no permission mode");
-    expect(claudeArgs({ mode: "bypassPermissions" }, "s", true)).toEqual(
+    expect(() =>
+      claudeArgs(
+        { model: "--dangerously-skip-permissions" },
+        driverMode("claude", "manual").native,
+        "s",
+        false,
+      ),
+    ).toThrow("is not valid");
+    expect(() => driverMode("claude", "yolo")).toThrow("Unsupported mode");
+    expect(claudeArgs({}, driverMode("claude", "bypassPermissions").native, "s", true)).toEqual(
       expect.arrayContaining(["--dangerously-skip-permissions", "--resume", "s"]),
     );
   });
 });
+it.each([
+  [{ account: { tokenSource: "none" } }, {}, false],
+  [{ tokenSource: "none", apiKeySource: "none" }, {}, false],
+  [{ tokenSource: "none" }, { ANTHROPIC_API_KEY: "fake" }, null],
+  [{ account: { tokenSource: "none", apiKeySource: "config" } }, {}, null],
+  [{ tokenSource: "none", apiKeyHelper: "configured" }, {}, null],
+  [{ account: { tokenSource: "unknown" } }, {}, null],
+  [{}, {}, null],
+] as const)(
+  "gates Claude's first prompt using explicit login evidence %j %j",
+  async (init, env, expected) => {
+    const { m, d, rec } = open({
+      FAKE_STATUS_UNKNOWN: "1",
+      FAKE_INIT: JSON.stringify(init),
+      ...env,
+    });
+    const marker = join(m.dir, "prompt");
+    m.env.FAKE_PROMPT = marker;
+    expect((await detectAgent("claude", { env: m.env, home: m.dir })).loggedIn).toBe(expected);
+    const start = d.start(startOpts(m.dir, "hello"));
+    if (expected === false) {
+      await expect(start).rejects.toThrow(/sign in/);
+      expect(existsSync(marker)).toBe(false);
+    } else {
+      await start;
+      expect((await rec.turn(1)).state).toBe("ended");
+      expect(existsSync(marker)).toBe(true);
+    }
+  },
+);

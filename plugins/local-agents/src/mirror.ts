@@ -1,3 +1,4 @@
+import { isAgentKind as isKind } from "../daemon/protocol.js";
 // The device events of the `agents` host service (`ctx.deviceAccess.onServiceEvent`): each body
 // the daemon wrote (daemon/events.ts) is routed here on whichever replica takes the delivery.
 //
@@ -17,21 +18,11 @@ import type {
   LocalizedName,
   Logger,
 } from "@capybara-hq/plugin-sdk";
-import type {
-  AgentDetection,
-  AgentKind,
-  ChoiceOption,
-  UsageReport,
-  UsageWindow,
-} from "../daemon/protocol.js";
+import type { AgentDetection, ChoiceOption, UsageReport, UsageWindow } from "../daemon/protocol.js";
 import type { Store } from "./store.js";
 
 /** How long a detect result stays fresh before `targets()` asks for a new one. */
 export const DETECT_FRESH_MS = 60_000;
-
-// capybara:allow-module-state read-only list of the agent kinds, never written
-const KINDS: readonly string[] = ["claude", "codex", "agy"];
-const isKind = (x: unknown): x is AgentKind => typeof x === "string" && KINDS.includes(x);
 
 // capybara:allow-module-state read-only list of the external conversation states, never written
 const STATES: readonly string[] = ["running", "waiting", "idle", "ended"];
@@ -80,10 +71,20 @@ export function parseDetections(x: unknown): AgentDetection[] | null {
   const out: AgentDetection[] = [];
   for (const a of x) {
     if (!record(a) || !isKind(a.kind) || out.some((o) => o.kind === a.kind)) continue;
+    const testedUpTo = text(a.testedUpTo, 64);
+    const { versionStatus, unavailable } = a;
     const version = text(a.version, 64);
     const reason = text(a.reason, 1000);
     out.push({
       kind: a.kind,
+      ...(testedUpTo && { testedUpTo }),
+      ...((versionStatus === "verified" ||
+        versionStatus === "unverified" ||
+        versionStatus === "newer" ||
+        versionStatus === "unknown") && { versionStatus }),
+      ...((unavailable === "legacy" ||
+        unavailable === "identity" ||
+        unavailable === "handshake") && { unavailable }),
       installed: a.installed === true,
       ...(version !== undefined && { version }),
       minVersion: text(a.minVersion, 64) ?? "",

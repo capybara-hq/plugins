@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { driverMode } from "../../../daemon/drivers/modes.js";
 import type { AgentKind, DriverEvent } from "../../../daemon/protocol.js";
 
 const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "fixtures", "bin");
@@ -122,4 +123,4 @@ export async function until(cond: () => boolean): Promise<void> {
 }
 
 /** Driver protocol tests supply one launch. Daemon tests exercise the real admission checks. */
-export const testLaunch = { claim() {}, record() {}, exited() {} };
+export const testLaunch = { mapping: driverMode, claim() {}, record() {}, exited() {} };

@@ -13,7 +13,7 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { safeId } from "../events.js";
 import type { ChoiceOption, DriverSink, UsageReport, UsageWindow } from "../protocol.js";
-import { BaseDriver, type DriverContext, errorText, newNonce } from "./base.js";
+import { BaseDriver, type DriverContext, errorText, LaunchError, newNonce } from "./base.js";
 import {
   isoTime,
   killTree,
@@ -28,16 +28,6 @@ import {
 
 export const CLAUDE_MIN_VERSION = "2.1";
 
-/** Claude Code's permission modes (`--permission-mode`); the last skips every prompt. */
-export const CLAUDE_MODES: ChoiceOption[] = [
-  // `manual` (not `default`): the asking mode among `--permission-mode`'s choices in 2.1.325
-  { id: "manual", label: "Ask before acting" },
-  { id: "acceptEdits", label: "Accept edits" },
-  { id: "auto", label: "Auto (a classifier approves most actions without asking)" },
-  { id: "plan", label: "Plan only" },
-  { id: "bypassPermissions", label: "Bypass permissions (yolo)" },
-];
-
 /** A value passed after a flag: never something the CLI could read as a flag of its own. */
 const SAFE_VALUE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,127}$/;
 
@@ -48,7 +38,8 @@ export function checkValue(what: string, value: string): string {
 
 /** The arguments of a conversation's Claude Code process. */
 export function claudeArgs(
-  o: { model?: string; effort?: string; mode?: string },
+  o: { model?: string; effort?: string },
+  native: import("@capybara-hq/plugin-sdk").LocalAgentModeSpec["native"],
   sessionId: string,
   resume: boolean,
 ): string[] {
@@ -65,12 +56,7 @@ export function claudeArgs(
   ];
   if (o.model !== undefined) args.push("--model", checkValue("model", o.model));
   if (o.effort !== undefined) args.push("--effort", checkValue("effort", o.effort));
-  if (o.mode !== undefined) {
-    if (!CLAUDE_MODES.some((m) => m.id === o.mode))
-      throw new Error(`Claude Code has no permission mode "${o.mode}".`);
-    if (o.mode === "bypassPermissions") args.push("--dangerously-skip-permissions");
-    else args.push("--permission-mode", o.mode);
-  }
+  args.push(...native.launchArgs);
   args.push(resume ? "--resume" : "--session-id", checkValue("session id", sessionId));
   return args;
 }
@@ -99,7 +85,20 @@ function toolResultText(content: unknown): string {
   return "";
 }
 
+/** Use only the CLI initialization and login environment, never credential files. */
+export function claudeLoggedOut(init: Json, env: Record<string, string | undefined>) {
+  const account = obj(init.account);
+  if ((account?.tokenSource ?? init.tokenSource) !== "none" || env.ANTHROPIC_API_KEY?.trim())
+    return false;
+  const configured = (value: unknown) =>
+    value === true || (typeof value === "string" && value.trim() !== "" && value !== "none");
+  return ![account?.apiKeySource, init.apiKeySource, account?.apiKeyHelper, init.apiKeyHelper].some(
+    configured,
+  );
+}
+
 export class ClaudeDriver extends BaseDriver {
+  private initialized: ((info: Json) => void) | undefined;
   private readonly requests = new Map<string, OpenRequest>();
   private readonly partial = new Map<string, string>();
   /** Content blocks seen per assistant message id (a block's index in the message). */
@@ -115,7 +114,7 @@ export class ClaudeDriver extends BaseDriver {
 
   protected async reattach(): Promise<boolean> {
     // Claude Code takes the session up when the next message starts it with --resume
-    this.binary();
+    await this.checkDedicatedVersion(this.binary());
     return true;
   }
 
@@ -139,6 +138,8 @@ export class ClaudeDriver extends BaseDriver {
   }
 
   protected onProcessGone(): void {
+    this.initialized?.({});
+    this.initialized = undefined;
     this.requests.clear();
     this.partial.clear();
     this.tools.clear();
@@ -190,10 +191,12 @@ export class ClaudeDriver extends BaseDriver {
     const opts = this.opts;
     if (opts === undefined) throw new Error("This conversation has not started.");
     const file = this.binary();
+    const { native } = this.admittedMode();
+    await this.checkDedicatedVersion(file);
     this.claimLaunch();
     const resume = this.sessionId !== undefined;
     const sessionId = this.sessionId ?? randomUUID();
-    const args = claudeArgs(opts, sessionId, resume);
+    const args = claudeArgs(opts, native, sessionId, resume);
     const proc = spawnAgent(file, args, { cwd: opts.cwd, env: this.ctx.env }, (child) =>
       this.recordLaunch(child),
     );
@@ -207,14 +210,37 @@ export class ClaudeDriver extends BaseDriver {
     }
     await this.keepIfCurrent(epoch, proc);
     this.proc = proc;
-    if (!resume) {
-      this.sessionId = sessionId;
-      this.emit({ type: "session", sessionId });
-    }
     readLines(proc.stdout, (line) => this.onLine(line, epoch));
     proc.once("close", (code, signal) => {
       this.processExited(epoch, stderr() || `it exited (${signal ?? `code ${code}`}).`);
     });
+    // Correlate the response on the admitted process before sending any user text.
+    const init = new Promise<Json>((resolve) => {
+      this.initialized = resolve;
+    });
+    this.write({
+      type: "control_request",
+      request_id: "login-init",
+      request: { subtype: "initialize" },
+    });
+    const info = await withTimeout(
+      init,
+      this.ms(10000),
+      "Claude Code did not report login status.",
+    ).catch(() => ({}));
+    this.initialized = undefined;
+    await this.keepIfCurrent(epoch, proc);
+    if (this.proc !== proc) throw new LaunchError("Claude Code exited during initialization.");
+    if (claudeLoggedOut(info, this.ctx.env)) {
+      await this.stop();
+      throw new LaunchError(
+        "Claude Code is not logged in. Run `claude` on this computer and sign in.",
+      );
+    }
+    if (!resume) {
+      this.sessionId = sessionId;
+      this.emit({ type: "session", sessionId });
+    }
     return proc;
   }
 
@@ -229,6 +255,12 @@ export class ClaudeDriver extends BaseDriver {
     }
     if (m === undefined) return;
     switch (m.type) {
+      case "control_response": {
+        const r = obj(m.response);
+        if (r?.request_id === "login-init")
+          this.initialized?.(r.subtype === "success" ? (obj(r.response) ?? {}) : {});
+        return;
+      }
       case "system": {
         const id = str(m.session_id);
         if (m.subtype === "init" && id !== undefined && id !== this.sessionId) {

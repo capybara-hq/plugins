@@ -191,6 +191,7 @@ readJsonLines((m) => {
     case "initialized":
       return;
     case "account/read":
+      if (process.env.FAKE_ACCOUNT) return reply(m.id, JSON.parse(process.env.FAKE_ACCOUNT));
       reply(
         m.id,
         loggedOut
@@ -261,6 +262,7 @@ readJsonLines((m) => {
       else reply(m.id, { thread: { id: p.threadId } });
       return;
     case "turn/start": {
+      if (process.env.FAKE_PROMPT) writeFileSync(process.env.FAKE_PROMPT, "prompt");
       const turnId = `turn_${++turnN}`;
       reply(m.id, { turn: { id: turnId, status: "inProgress", items: [] } });
       void runTurn(p.threadId, turnId, p.input.map((i) => i.text).join(""));
