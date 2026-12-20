@@ -2,7 +2,7 @@
 
 Model provider (`model-provider@2`) for Volcengine Ark chat, embedding and image generation models
 on the data plane (`https://ark.<region>.volces.com/api/v3`). Chat uses the official `openai` SDK (Chat Completions);
-the model list, endpoints, embeddings and images use plain `fetch`.
+model discovery, embeddings and images use the platform HTTP client. The kernel signs endpoint discovery requests.
 
 ## Config
 
@@ -27,12 +27,13 @@ with `auth` before any request.
 - Listing: `GET /api/v3/models` with the API key returns limits, effort levels, thinking support
   and modalities; models are not activation-aware, so a listed model the account has not activated
   fails with `invalid_request` when called.
-- With the optional management keys the control plane `ListEndpoints` call (signed V4 HMAC-SHA256)
+- With optional management keys, the kernel signs each `ListEndpoints` call. The plugin
   adds each running chat inference endpoint as a model with id `ep-...`; kind, limits and
-  parameters come from its foundation model. The keys need `ArkReadOnlyAccess`. Stopped, embedding
-  and custom-model endpoints are skipped.
+  parameters come from its foundation model. Use an IAM sub-user with read-only Ark access such as `ArkReadOnlyAccess`. The plugin never receives the key pair. Stopped, embedding
+  and custom-model endpoints are skipped. If discovery fails, Ark logs the broker’s fixed reason
+  and returns only the data-plane models. Cancellation stops the entire listing.
 - `ep-` endpoint ids skip the DeepSeek-only `reasoning_content` replay rule, since a call has no
-  endpoint-to-model mapping without a signed request per stream. Ark accepted the absence live;
+  endpoint-to-model mapping during streaming. Ark accepted the absence live;
   multi-turn tool use through a DeepSeek endpoint may still be refused with a 400.
 - Chat uses `max_completion_tokens`; encrypted reasoning content (`encrypted_content`) is replayed
   opaquely. Models with Ark's implicit context cache (the list's `features.cache`, else `deepseek-*`) declare

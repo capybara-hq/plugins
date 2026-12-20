@@ -3,7 +3,6 @@ import {
   defineExtension,
   type ExtensionContext,
   type ExtensionNet,
-  isModelError,
   type Logger,
   MODEL_PROVIDER_EXTENSION_POINT_V2,
   type ModelCallOptions,
@@ -15,7 +14,7 @@ import {
 import type OpenAI from "openai";
 import { z } from "zod";
 import { embedTexts } from "./embed.js";
-import { listEndpoints, type Management } from "./endpoints.js";
+import { type ArkEndpoint, checkEndpoints, listEndpoints } from "./endpoints.js";
 import { toModelError } from "./errors.js";
 import { generateImages } from "./image.js";
 import { listArkModels, withEndpoints } from "./list.js";
@@ -29,9 +28,6 @@ const DEFAULT_REGION: Region = "cn-beijing";
 
 /** Ark's data plane of a region. */
 const dataPlane = (region: Region) => `https://ark.${region}.volces.com/api/v3`;
-/** Ark's control plane (OpenAPI, AK/SK) of a region. */
-const controlPlane = (region: Region) => `https://ark.${region}.volcengineapi.com`;
-
 /**
  * Deployment config. Every field is overridable by an org (the default).
  * The key is required, so a deployment without one shows the provider as needing configuration
@@ -120,9 +116,10 @@ const DeploymentConfig = z.object({
   ),
 });
 
-/** A call's config: the key may be absent (left to the orgs), `auth` before any request. */
-const CallConfig = DeploymentConfig.partial({ apiKey: true });
-const PublicConfig = DeploymentConfig.omit({ apiKey: true });
+// The kernel alone reads the management pair. Omit it before parsing either tier's config.
+// The inference key may be absent when the platform leaves it to each organization.
+const CallConfig = DeploymentConfig.omit({ management: true }).partial({ apiKey: true });
+const PublicConfig = CallConfig.omit({ apiKey: true });
 
 export interface ArkDefaults {
   configReference?: ExtensionContext["secrets"]["configReference"];
@@ -131,22 +128,15 @@ export interface ArkDefaults {
   region?: Region | undefined;
   /** The platform region, read at call time for network scoping. */
   platformRegion?: (() => Region | undefined) | undefined;
-  management?: Management | undefined;
   /** The data plane base URL instead of the region's (tests: a fake server). Never from config. */
   baseUrl?: string | undefined;
-  /** The control plane URL instead of the region's (tests: a fake server). Never from config. */
-  controlPlaneUrl?: string | undefined;
-  /** Warnings (an endpoint skipped, ListEndpoints failed); `ctx.log` in the extension. */
+  /** Warnings for skipped endpoints and incomplete usage. */
   log?: Pick<Logger, "warn"> | undefined;
-  /** The signing clock (tests). */
-  now?: () => Date;
 }
 
 interface Resolved {
   apiKey: string | undefined;
   baseUrl: string;
-  region: Region;
-  management: Management | undefined;
 }
 
 /**
@@ -160,11 +150,9 @@ function resolve(defaults: ArkDefaults, opts: ModelCallOptions | undefined): Res
   const reference = defaults.configReference;
   let apiKey: string | undefined;
   let region: Region;
-  let management: Management | undefined;
   if (config === undefined) {
     apiKey = reference ? undefined : defaults.apiKey;
     region = defaults.region ?? DEFAULT_REGION;
-    management = defaults.management;
   } else {
     const parsed = (reference ? PublicConfig : CallConfig).safeParse(config);
     if (!parsed.success) {
@@ -173,7 +161,6 @@ function resolve(defaults: ArkDefaults, opts: ModelCallOptions | undefined): Res
     const cfg: z.infer<typeof CallConfig> = parsed.data;
     if (!reference) apiKey = cfg.apiKey;
     region = parsed.data.region;
-    management = parsed.data.management;
   }
   if (reference ? !opts?.credentialPresent?.apiKey : !apiKey) {
     throw new ModelError("auth", "Ark: no API key is configured");
@@ -181,8 +168,6 @@ function resolve(defaults: ArkDefaults, opts: ModelCallOptions | undefined): Res
   return {
     apiKey,
     baseUrl: (defaults.baseUrl ?? dataPlane(region)).replace(/\/+$/, ""),
-    region,
-    management,
   };
 }
 
@@ -209,41 +194,29 @@ export function createArkProvider(defaults: ArkDefaults): ModelProvider {
     async listModels(opts?: ModelCallOptions & { signal?: AbortSignal }) {
       const signal = opts?.signal;
       if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
-      const { apiKey, baseUrl, region, management } = resolve(defaults, opts);
+      const { apiKey, baseUrl } = resolve(defaults, opts);
       const http = configUrlFetch(net("catalog"), {
         url: baseUrl,
         platform: platformDataPlane(),
         orgId: opts?.orgId,
       });
       const catalog = await listArkModels(baseUrl, apiKey, http, signal);
-      if (management === undefined) return catalog.models;
+      if (!opts?.arkDiscovery?.present) return catalog.models;
       const warn = (msg: string, fields?: Record<string, unknown>) =>
         defaults.log?.warn(msg, { ...fields, ...(opts?.orgId ? { orgId: opts.orgId } : {}) });
+      let endpoints: ArkEndpoint[];
       try {
-        const url = defaults.controlPlaneUrl ?? controlPlane(region);
-        const controlHttp = configUrlFetch(defaults.net, {
-          url,
-          platform: defaults.controlPlaneUrl ?? controlPlane(platformRegion()),
-          orgId: opts?.orgId,
-        });
-        const endpoints = await listEndpoints(
-          url,
-          region,
-          management,
-          controlHttp,
-          defaults.now,
-          signal,
-        );
-        return withEndpoints(catalog, endpoints, warn);
-      } catch (e) {
+        endpoints = await listEndpoints(opts.arkDiscovery, signal);
+      } catch (error) {
         if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
-        // The models stay usable without the endpoints
+        if (!(error instanceof ModelError)) throw error;
         warn("ark: listing inference endpoints failed; listing the models only", {
-          kind: isModelError(e) ? e.kind : "server",
-          error: e instanceof Error ? e.message : String(e),
+          kind: error.kind,
+          reason: error.message,
         });
         return catalog.models;
       }
+      return withEndpoints(catalog, endpoints, warn);
     },
     async *stream(req, opts) {
       let client: OpenAI;
@@ -309,12 +282,22 @@ export default defineExtension({
     },
   ],
   permissions: {
+    arkDiscovery: {
+      profile: "ark-v1",
+      action: "ListEndpoints",
+      accessKeyId: "management.accessKeyId",
+      secretAccessKey: "management.secretAccessKey",
+      purpose: {
+        en: "Let the kernel sign read-only ListEndpoints requests to discover Ark inference endpoints in the selected region.",
+        zh: "由内核为只读的 ListEndpoints 请求签名，查询所选地域的方舟推理接入点。",
+      },
+    },
     setupChecks: [
       {
         value: "ark-endpoints",
         purpose: {
-          en: "Explain when Ark can discover inference endpoints with management keys.",
-          zh: "说明方舟在什么情况下可以使用管理密钥发现推理接入点。",
+          en: "Check access to the first page of Ark inference endpoints through the kernel.",
+          zh: "通过内核检查是否有权查询方舟推理接入点的第一页。",
         },
       },
     ],
@@ -373,13 +356,6 @@ export default defineExtension({
             en: "Reach the model API through the operator's llm-gateway alias when the platform points its base URL at a private gateway.",
           },
         },
-        {
-          alias: "llm-gateway-control",
-          purpose: {
-            zh: "在平台把管理接口地址配置为内网网关时，经运维方配置的 llm-gateway-control 端点别名访问火山方舟控制面以列出推理接入点。",
-            en: "Reach the Ark control plane through the operator's llm-gateway-control alias when the platform points its control plane URL at a private gateway to list inference endpoints.",
-          },
-        },
       ],
     },
     network: [
@@ -390,44 +366,13 @@ export default defineExtension({
           en: "Connect to the selected region’s Ark inference API to list models and send chat, embedding, and image requests.",
         },
       },
-      {
-        covers: ["ark.cn-beijing.volcengineapi.com", "ark.cn-shanghai.volcengineapi.com"],
-        purpose: {
-          zh: "连接所选地域的火山方舟管理接口，列出账号配置的推理接入点。",
-          en: "Connect to the selected region’s Ark management API to list the account’s configured inference endpoints.",
-        },
-      },
     ],
   },
   config: { deployment: DeploymentConfig },
   setup(ctx) {
     ctx.setup.check("ark-endpoints", {
       place: "extension-deployment",
-      async run({ config }) {
-        // Setup checks do not receive the execution tier. Describe the effect of each
-        // tier without probing the management API or reading any credential values.
-        if (
-          typeof config !== "object" ||
-          config === null ||
-          !("management" in config) ||
-          !config.management
-        ) {
-          return {
-            status: "ok",
-            reason: {
-              en: "Ark uses /models without optional management keys.",
-              zh: "未配置可选管理密钥，方舟使用 /models 列出模型。",
-            },
-          };
-        }
-        return {
-          status: "unknown",
-          reason: {
-            en: "In isolated mode, signed endpoint discovery (ListEndpoints) is unavailable. Ark falls back to /models. Data-plane models remain usable. Full access supports signed discovery.",
-            zh: "隔离模式下无法使用管理密钥发现推理接入点（ListEndpoints），方舟回退到 /models，数据面模型仍可使用。完整访问模式支持签名查询。",
-          },
-        };
-      },
+      run: checkEndpoints,
     });
     const configReference = ctx.secrets?.configReference;
     // Lenient: the platform's config may lack the (overridable) key
@@ -442,7 +387,6 @@ export default defineExtension({
         configReference,
         apiKey: configReference ? undefined : cfg?.apiKey,
         region: cfg?.region,
-        management: cfg?.management,
         platformRegion: () => platform()?.region,
         log: ctx.log,
         net: ctx.net,

@@ -1,8 +1,11 @@
 # Check Ark endpoint discovery
 
-Choose the region and enter the inference API key to list models through `/models`.
-Management keys are optional. With full access, Ark uses them to list inference
-endpoints through `ListEndpoints`. In isolated mode, signed discovery is unavailable
-and Ark uses only the data-plane catalog.
+Choose a region and enter the inference API key to list models through `/models`.
 
-::check ark-endpoints Check how management keys affect endpoint discovery
+To discover `ep-` inference endpoints, enter the access key ID and secret access key of an IAM
+sub-user with read-only Ark access, such as `ArkReadOnlyAccess`. The kernel signs the
+`ListEndpoints` request in both execution modes. The check requests only the first page.
+If it reports `management_access_denied`, check that the sub-user can list endpoints in the
+selected region.
+
+::check ark-endpoints Check access to ListEndpoints
