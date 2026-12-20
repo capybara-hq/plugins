@@ -18,7 +18,7 @@ need full access fails to start.
   and `CAPYBARA_TEST_ISOLATION_STATE_DIRECTORY` (the guard state directory) and skip without them,
   so `ci.yml` and a developer's `pnpm test` pass them by. The workflow sets
   `CAPYBARA_TEST_REQUIRE_ISOLATION=1`, which turns that skip into a failure.
-- **Covered:** device-docker (packed provider registration without raw access), todo (isolated start, its tables in its own schema, a revocation on one of two
+- **Covered:** device-e2b (brokered registration and retirement of legacy tables), device-docker (packed provider registration without raw access), todo (isolated start, its tables in its own schema, a revocation on one of two
   replicas stopping both, the sibling with its hints dropped), theme-cyberpunk (its server isolated
   with its in-page client granted the browser realm; refused without that grant), push-apns,
   push-fcm and push-jpush (a push made through the public API, delivered by the kernel's push broker
