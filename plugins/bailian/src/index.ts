@@ -273,18 +273,10 @@ export default defineExtension({
     },
     network: [
       {
-        covers: [
-          "dashscope.aliyuncs.com",
-          "dashscope-us.aliyuncs.com",
-          "cn-beijing.maas.aliyuncs.com",
-          "ap-southeast-1.maas.aliyuncs.com",
-          "cn-hongkong.maas.aliyuncs.com",
-          "ap-northeast-1.maas.aliyuncs.com",
-          "eu-central-1.maas.aliyuncs.com",
-        ],
+        covers: ["dashscope.aliyuncs.com", "dashscope-us.aliyuncs.com"],
         purpose: {
-          zh: "连接百炼的共享接口或指定业务空间的地域接口，查询模型并发送推理请求。",
-          en: "Connect to the shared Bailian API or the configured workspace’s regional API to list models and send inference requests.",
+          zh: "连接百炼的共享接口，查询模型并发送推理请求。",
+          en: "Connect to the shared Bailian API to list models and send inference requests.",
         },
       },
       {

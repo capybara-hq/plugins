@@ -238,7 +238,10 @@ describe("extension", () => {
   it("declares the overridable config fields with labels", () => {
     expect(plugin.name).toBe("bailian");
     expect(plugin.provides).toEqual(["model-provider@2"]);
-    expect(plugin.permissions?.network).toContain("dashscope.aliyuncs.com");
+    const hosts = plugin.permissions?.network ?? [];
+    expect(hosts).toContain("dashscope.aliyuncs.com");
+    expect(hosts).toContain("dashscope-us.aliyuncs.com");
+    expect(hosts.some((host) => host.endsWith(".maas.aliyuncs.com"))).toBe(false);
   });
 });
 
