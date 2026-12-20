@@ -61,7 +61,6 @@ describe.skipIf(!configured)("local-agents on the isolated tier", () => {
       extensions: [archive],
       admission: {
         [PLUGIN]: {
-          conversationTargetFixture: true,
           deviceAccessFixture: true,
           browserFullAccess: true,
         },

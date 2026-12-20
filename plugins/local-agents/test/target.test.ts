@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import {
   type ConversationTargetCall,
   DeviceAccessError,
@@ -72,6 +73,18 @@ const add = (kind: AgentKind, deviceId = MAC, defaults = {}) =>
   store.added.push({ orgId: ORG, accountId: ME, deviceId, kind, showInPicker: true, defaults });
 
 describe("targets", () => {
+  it("delivers the original Claude icon and a neutral device for the other tools", async () => {
+    for (const kind of ["claude", "codex", "agy", "copilot", "qwen", "kimi"] as const) add(kind);
+    const targets = await target().targets(call());
+    expect(targets).toHaveLength(6);
+    for (const item of targets) {
+      const asset = item.key === "claude" ? "ClaudeIcon-Rounded.svg" : "device.svg";
+      const bytes = readFileSync(new URL(`../assets/logos/${asset}`, import.meta.url));
+      expect(item.icon).toBe(`data:image/svg+xml;base64,${bytes.toString("base64")}`);
+      expect(item.icon?.length).toBeLessThanOrEqual(8192);
+    }
+  });
+
   it.each([
     ["claude", "bypassPermissions", "manual"],
     ["codex", "full-access", "read-only"],
@@ -122,6 +135,7 @@ describe("targets", () => {
     expect(list.map((t) => t.key)).toEqual(["claude", "agy"]);
     expect(list[0]).toEqual({
       key: "claude",
+      icon: expect.stringMatching(/^data:image\/svg\+xml;base64,/),
       description: expect.any(Object),
       label: { zh: "Claude Code", en: "Claude Code" },
       devices: [
