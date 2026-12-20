@@ -271,8 +271,16 @@ describe("the page's actions", () => {
               models: [{ id: "opus", label: "Opus" }],
               efforts: ["low", "high"],
               modes: [
-                { id: "manual", label: "Ask before acting", noPrompts: false },
-                { id: "bypassPermissions", label: "Bypass permissions (yolo)", noPrompts: true },
+                {
+                  id: "manual",
+                  label: { en: "Ask before acting", zh: "操作前询问" },
+                  noPrompts: false,
+                },
+                {
+                  id: "bypassPermissions",
+                  label: { en: "Bypass permissions (yolo)", zh: "跳过权限检查" },
+                  noPrompts: true,
+                },
               ],
             },
           ],

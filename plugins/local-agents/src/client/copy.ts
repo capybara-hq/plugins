@@ -3,7 +3,30 @@
  * agent, never 企业).
  */
 
+import type { AgentKind } from "../../daemon/protocol.js";
 import type { Text } from "../page-types.js";
+
+const plan = { zh: "计划模式", en: "Plan mode" };
+const auto = { zh: "自动审批", en: "Auto approval" };
+const edits = { zh: "自动接受编辑", en: "Accept edits" };
+const standard = { zh: "默认模式", en: "Default mode" };
+const full = { zh: "完全访问", en: "Full access" };
+export const MODE_LABELS: Partial<Record<AgentKind, Record<string, Text>>> = {
+  claude: {
+    manual: { zh: "手动审批", en: "Manual approval" },
+    plan,
+    acceptEdits: edits,
+    auto,
+    bypassPermissions: { zh: "跳过权限检查", en: "Bypass permissions" },
+  },
+  codex: {
+    "read-only": { zh: "只读", en: "Read only" },
+    untrusted: { zh: "仅信任安全命令", en: "Ask for untrusted commands" },
+    default: standard,
+    "full-access": full,
+  },
+  agy: { default: standard, plan, "accept-edits": edits, auto, yolo: full },
+};
 
 export const COPY = {
   title: { zh: "本地智能体", en: "Local agents" },

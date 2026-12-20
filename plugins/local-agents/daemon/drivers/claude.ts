@@ -101,8 +101,7 @@ export class ClaudeDriver extends BaseDriver {
 
   protected async reattach(): Promise<boolean> {
     // Claude Code takes the session up when the next message starts it with --resume
-    this.binary();
-    this.checkDedicatedVersion();
+    await this.checkDedicatedVersion(this.binary());
     return true;
   }
 
@@ -178,7 +177,7 @@ export class ClaudeDriver extends BaseDriver {
     if (opts === undefined) throw new Error("This conversation has not started.");
     const file = this.binary();
     const { native } = this.admittedMode();
-    this.checkDedicatedVersion();
+    await this.checkDedicatedVersion(file);
     this.claimLaunch();
     const resume = this.sessionId !== undefined;
     const sessionId = this.sessionId ?? randomUUID();

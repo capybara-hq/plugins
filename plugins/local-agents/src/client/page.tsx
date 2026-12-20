@@ -186,7 +186,7 @@ function DefaultsForm({
             own,
             ...agent.modes.map((m) => ({
               value: m.id,
-              label: m.noPrompts ? `${m.label} — ${t(COPY.noPrompts)}` : m.label,
+              label: m.noPrompts ? `${t(m.label)} — ${t(COPY.noPrompts)}` : t(m.label),
             })),
           ]}
         />

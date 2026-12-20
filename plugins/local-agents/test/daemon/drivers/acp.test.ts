@@ -52,7 +52,11 @@ function open(cfg: Record<string, unknown> = {}) {
       : [];
   const methods = () => wire().map((m) => m.method);
   const rec = new Recorder();
-  const d = new AcpDriver(descriptor, { env: machine.env, timeoutScale: 0.1 }, rec.sink);
+  const d = new AcpDriver(
+    descriptor,
+    { env: machine.env, ...(cfg.timeout || cfg.hang ? { timeoutScale: 0.1 } : {}) },
+    rec.sink,
+  );
   cleanup.push(async () => {
     await d.stop();
     machine.remove();

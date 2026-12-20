@@ -132,6 +132,7 @@ describe("devices", () => {
       version: "2.0.0",
       defaults: { model: "claude-big" },
     });
+    expect(claude?.modes[1]?.label).toEqual({ zh: "跳过权限检查", en: "Bypass permissions" });
     expect(claude?.modes.map((m) => [m.id, m.noPrompts])).toEqual([
       ["manual", false],
       ["bypassPermissions", true],

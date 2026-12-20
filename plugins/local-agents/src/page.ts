@@ -18,6 +18,7 @@ import type {
 } from "@capybara-hq/plugin-sdk";
 import { localAgentModePolicy } from "@capybara-hq/plugin-sdk";
 import type { AgentDetection, AgentKind, UsageReport } from "../daemon/protocol.js";
+import { MODE_LABELS } from "./client/copy.js";
 import {
   daemonRequest,
   isRestarting,
@@ -413,7 +414,7 @@ export function createPage(deps: PageDeps) {
   ): AgentView {
     const modes = (detect?.modes ?? []).map((m) => ({
       id: m.id,
-      label: m.label,
+      label: MODE_LABELS[kind]?.[m.id] ?? { zh: m.label, en: m.label },
       noPrompts: localAgentModePolicy(kind, "person", m.id).elevated,
     }));
     const view: AgentView = {

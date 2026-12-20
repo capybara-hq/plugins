@@ -1,4 +1,11 @@
 import { olderThan } from "./process.js";
+
+const TESTED_UP_TO = { claude: "unverified", codex: "unverified" } as const;
+
+export function dedicatedTestedUpTo(kind: "claude" | "codex"): string {
+  return TESTED_UP_TO[kind];
+}
+
 /** A warning for a person is a refusal for an agent-initiated launch. */
 export function versionWarning(
   d: { label: string; testedUpTo: string },
