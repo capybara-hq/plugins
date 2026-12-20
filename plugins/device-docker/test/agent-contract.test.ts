@@ -1889,22 +1889,42 @@ print(json.dumps(mod.ptrace_attempts(t["pid"], t["addr"], t["size"])))
 
     it("settle fails closed with processes_remain while supervisors keep appearing", async () => {
       const c = await ready();
-      const tag = newTag();
-      await docker(
-        "exec",
-        "-d",
-        "--user",
-        "root",
+      // Keep each real dispatcher blocked on its input pipe. Replace it synchronously
+      // after each kill so the next scan always sees a fresh PID, even on a busy runner.
+      const out = await withModule(
         c,
-        "sh",
-        "-c",
-        `echo $$ > /tmp/spawner.pid; while :; do /opt/cap/supervisor background.start ${tag} </dev/null >/dev/null 2>&1 & sleep 0.01; done`,
+        `
+import signal, subprocess
+def start():
+    return subprocess.Popen([mod.SUPERVISOR_PATH, "background.start", "${newTag()}"],
+                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+child = start()
+kill = mod.kill_any_supervisor
+rounds = 0
+def replace(pid, arg, snap):
+    global child, rounds
+    if pid != child.pid or not kill(pid, arg, snap) or child.wait() != -signal.SIGKILL:
+        raise RuntimeError("settle did not kill the current dispatcher")
+    rounds += 1
+    child = start()
+    return True
+mod.kill_any_supervisor = replace
+ctx = mod.Ctx()
+ctx.frame = {"now": ${Date.now()}, "live": []}
+try:
+    mod.sub_settle(ctx)
+except mod.Refusal as e:
+    assert rounds == 3, rounds
+    print(e.code)
+finally:
+    child.stdin.close()
+    child.wait()
+`,
       );
-      const settle = () =>
-        agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] });
-      await waitFor(async () => codeOf(await settle()) === "processes_remain");
-      await sh(c, "root", "kill $(cat /tmp/spawner.pid)");
-      await waitFor(async () => (await settle()).result.ok === true);
+      expect(out.trim()).toBe("processes_remain");
+      okValue(
+        await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] }),
+      );
     });
 
     it("setid files of sandbox or capybara-svc fail version too", async () => {
