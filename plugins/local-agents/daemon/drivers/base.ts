@@ -24,6 +24,7 @@ export const AGENT_LABELS: Record<AgentKind, string> = {
   codex: "Codex",
   agy: descriptors.agy.label,
   copilot: descriptors.copilot.label,
+  qwen: descriptors.qwen.label,
 };
 
 export const AGENT_BINARIES: Record<AgentKind, string> = {
@@ -31,6 +32,7 @@ export const AGENT_BINARIES: Record<AgentKind, string> = {
   codex: "codex",
   agy: descriptors.agy.binary,
   copilot: descriptors.copilot.binary,
+  qwen: descriptors.qwen.binary,
 };
 
 /** Check the actual path at launch, including after process loss. Never normalize away "..". */

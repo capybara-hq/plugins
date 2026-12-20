@@ -8,7 +8,7 @@ import { AGENT_KINDS } from "../../../daemon/protocol.js";
 import { fakeMachine, Recorder, testLaunch } from "./helpers.js";
 
 it("accounts for every SDK kind except the explicit pending descriptors", () => {
-  const pending = ["qwen", "kimi"];
+  const pending = ["kimi"];
   expect(
     localAgentSpecs()
       .map((s) => s.kind)
@@ -25,7 +25,7 @@ it("accounts for every SDK kind except the explicit pending descriptors", () => 
   // @ts-expect-error Malformed request at runtime.
   expect(() => registry.create("foreign", () => {})).toThrow();
 });
-it.each(["claude", "codex", "agy"] as const)(
+it.each(["claude", "codex", "agy", "qwen"] as const)(
   "blocks unverified agent launches and warns people for %s",
   async (kind) => {
     const m = fakeMachine([kind]);
