@@ -7,6 +7,10 @@ Lark 账号登录。登录只会创建或进入账号；组织成员身份仍来
 > 一个人变成两个账号；同一租户的机器人连接或通讯录同步如果用了别的应用，插件会拒绝。登录应用只能有一个，
 > 所以 Lark 登录只服务于该应用所属的租户。
 
+> **使用出站代理时配置机器人。** Lark 长连接暂不支持出站代理。如果渠道提示
+> `socket_address_unpinned`，请将「接收方式」改为 **Webhook**，并在 Lark 开发者后台
+> 为事件和卡片回调填写同一个 Webhook 地址。登录重定向地址无需更改。
+
 1. 在 [开发者后台](https://open.larksuite.com/app)（Developer Console）打开机器人使用的自建应用，或新建
    一个。在 **凭证与基础信息**（Credentials & Basic Info）找到 App ID（`cli_…`）和 App Secret。
 2. 在 **开发配置 → 安全设置 → 重定向 URL**（Development Config → Security Settings → Redirect URLs）原样

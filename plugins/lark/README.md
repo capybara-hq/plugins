@@ -21,6 +21,10 @@ The Lark docs cited here were consulted on 2026-10-20.
 
 ## Create the Lark app
 
+> Lark long connections are currently unavailable through an outbound proxy. If you see
+> `socket_address_unpinned`, [use Webhook inbound](#webhook-inbound-mode-optional) for both
+> events and card callbacks. Skip the long-connection settings in steps 4–6 below.
+
 The long connection **supports only enterprise self-built apps** (not store apps), see
 [Receive events over a long connection](https://open.larksuite.com/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-/use-websocket).
 

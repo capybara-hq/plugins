@@ -62,6 +62,9 @@ describe("setup guide lark-sign-in", () => {
         locale === "zh" ? "「在登录页显示」" : "**Show on the login page**",
         locale === "zh" ? "「自动注册新账号」" : "**Create a new account**",
         "20010",
+        "socket_address_unpinned",
+        locale === "zh" ? "出站代理" : "outbound proxy",
+        "Webhook",
       ])
         expect(text, s).toContain(s);
     },
