@@ -83,7 +83,10 @@ left. Its content, in priority order:
 
    A tooltip or popover gives the absolute reset time.
 5. **Primary action.** Start a conversation, which opens the new-conversation page with this agent
-   and device preselected. Show it only when the agent is Ready.
+   and device preselected. Show it whenever the person can start the agent: Ready, Sign-in unknown
+   and Untested version. For Not signed in, Update needed, Not found, Device offline and Checking,
+   show that status's step instead. Never invent an install, login or logout command the driver
+   does not provide; leave the item out.
 
 Ordering: Ready cards first, then cards needing attention, then the rest. Within each group, sort
 by the tightest quota first (Orca), then by name.
