@@ -52,6 +52,7 @@ export interface DaemonOptions {
 
 export interface Daemon {
   sessions: SessionManager;
+  detectInBackground(): void;
   close(): Promise<void>;
 }
 
@@ -187,16 +188,24 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     probes.set(key, p);
   };
 
+  // Startup and page requests share one probe, including a foreground add during startup.
+  let checking: ReturnType<AgentRegistry["detect"]> | undefined;
+  const detect = () =>
+    (checking ??= registry.detect().finally(() => {
+      checking = undefined;
+    }));
+  const detectInBackground = () => inBackground("detect", async () => ({ detect: await detect() }));
+
   async function handle(req: AgentRequest, envelope: ServiceRequestEnvelope): Promise<AgentReply> {
     if (envelope.admission && !["start", "send", "answer"].includes(req.op))
       throw Error("Unexpected admission.");
     switch (req.op) {
       case "detect":
         if (req.background === true) {
-          inBackground("detect", async () => ({ detect: await registry.detect() }));
+          detectInBackground();
           return { ok: true };
         }
-        return { ok: true, agents: await registry.detect() };
+        return { ok: true, agents: await detect() };
       case "usage":
         if (req.background === true) {
           const kind = req.kind;
@@ -315,6 +324,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   let closing = false;
   return {
     sessions,
+    detectInBackground,
     async close() {
       if (closing) return;
       closing = true;

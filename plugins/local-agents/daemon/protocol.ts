@@ -14,8 +14,13 @@ export interface ChoiceOption {
   label: string;
 }
 
+export type InstallSource = "homebrew" | "npm" | "asdf" | "official" | "unknown";
+
 /** What `detect` reports of one agent on this machine. */
 export interface AgentDetection {
+  checkedAt?: string;
+  executablePath?: string;
+  installSource?: InstallSource;
   testedUpTo?: string;
   versionStatus?: "unverified" | "unknown" | "newer" | "verified";
   unavailable?: "legacy" | "identity" | "handshake";

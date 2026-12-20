@@ -10,7 +10,7 @@ import {
   runCommand,
   spawnAgent,
 } from "../../../daemon/drivers/process.js";
-import { admittedRequest, reconnect, startTestDaemon } from "../helpers.js";
+import { admittedRequest, reconnect, startEventSink, startTestDaemon } from "../helpers.js";
 import { alive, type FakeMachine, fakeMachine, until } from "./helpers.js";
 
 let machine: FakeMachine | undefined;
@@ -194,4 +194,29 @@ describe("only processes proven to be an agent's descendants are signalled", () 
     expect(rec.recorded(a).has(stray)).toBe(false);
     await killTree(a, 100);
   });
+});
+
+it("reports one detection through the service event socket without a request", async () => {
+  outDir = mkdtempSync(join(tmpdir(), "cla-detect-"));
+  await buildDaemon(join(outDir, "service"));
+  machine = fakeMachine([]);
+  const sink = await startEventSink(outDir);
+  try {
+    daemon = spawn(process.execPath, [join(outDir, "service", "daemon.mjs")], {
+      detached: true,
+      stdio: "ignore",
+      env: {
+        ...machine.env,
+        CAPYBARA_SERVICE_PLACEMENT: "placement",
+        CAPYBARA_SERVICE_SOCKET: join(outDir, "sock"),
+        CAPYBARA_SERVICE_STATE: join(outDir, "state"),
+        CAPYBARA_SERVICE_EVENT_SOCKET: sink.socketPath,
+      },
+    });
+    await vi.waitFor(() => expect(sink.bodies.filter((b) => "detect" in b)).toHaveLength(1), {
+      timeout: 3000,
+    });
+  } finally {
+    await sink.close();
+  }
 });

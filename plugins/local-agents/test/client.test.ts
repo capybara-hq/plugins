@@ -67,6 +67,7 @@ const DEVICES: DevicesResult = {
           status: "ready",
           version: "2.1.3",
           found: true,
+          showInPicker: true,
           defaults: {},
           models: [],
           efforts: [],
@@ -82,6 +83,7 @@ const DEVICES: DevicesResult = {
             text: { zh: "在终端运行 `codex login` 登录后再试。", en: "Run `codex login`." },
             command: "codex login",
           },
+          showInPicker: true,
           defaults: {},
           models: [],
           efforts: [],
@@ -92,6 +94,7 @@ const DEVICES: DevicesResult = {
           label: "Antigravity",
           status: "not_added",
           found: false,
+          showInPicker: true,
           defaults: {},
           models: [],
           efforts: [],
@@ -267,6 +270,7 @@ describe("the page's actions", () => {
           agents: [
             {
               ...claude,
+              showInPicker: true,
               defaults: { model: "opus" },
               models: [{ id: "opus", label: "Opus" }],
               efforts: ["low", "high"],
@@ -370,6 +374,7 @@ it.each(["zh", "en"] as const)(
                 label: "Kimi Code CLI",
                 versionStatus: "newer",
                 loginHint: { zh: "登录状态未知", en: "Unknown login" },
+                showInPicker: true,
                 defaults: { mode: "yolo" },
                 modes: [
                   {

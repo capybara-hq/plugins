@@ -85,10 +85,10 @@ it("registers a target that lists owned offline agents in canonical order", asyn
   });
   const defaults = { model: "chosen", effort: "high" };
   store.added.push(
-    { ...owner, deviceId: MAC, kind: "codex", defaults: { ...defaults } },
-    { ...owner, deviceId: MAC, kind: "claude", defaults: { ...defaults } },
-    { ...owner, deviceId: BOX, kind: "agy", defaults: {} },
-    { ...owner, accountId: OTHER, deviceId: MAC, kind: "agy", defaults: {} },
+    { ...owner, deviceId: MAC, kind: "codex", showInPicker: true, defaults: { ...defaults } },
+    { ...owner, deviceId: MAC, kind: "claude", showInPicker: true, defaults: { ...defaults } },
+    { ...owner, deviceId: BOX, kind: "agy", showInPicker: true, defaults: {} },
+    { ...owner, accountId: OTHER, deviceId: MAC, kind: "agy", showInPicker: true, defaults: {} },
   );
   const added = vi.spyOn(store, "addedAgents");
   const devices = vi.spyOn(ctx.deviceAccess, "personalDevices");

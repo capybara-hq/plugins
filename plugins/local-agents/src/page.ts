@@ -33,6 +33,7 @@ import {
   ACTION_REFRESH_USAGE,
   ACTION_REMOVE,
   ACTION_SET_DEFAULTS,
+  ACTION_SET_SHOW_IN_PICKER,
   type AgentView,
   type DevicesResult,
   type DeviceView,
@@ -47,8 +48,8 @@ import {
 } from "./page-types.js";
 import { createRefresher } from "./refresh.js";
 import { SERVICE } from "./service.js";
-import type { AgentDefaults, Blocked, Owner, Store } from "./store.js";
-import { AGENT_TARGETS, isKind, labelOf } from "./target.js";
+import type { AddedAgent, AgentDefaults, Blocked, Owner, Store } from "./store.js";
+import { AGENT_TARGETS, defaultModelUnavailable, isKind, labelOf } from "./target.js";
 
 /** The daemon's answer to a probe the person waits for (agy's usage takes 4–8 s). */
 const PROBE_TIMEOUT_MS = 30_000;
@@ -471,7 +472,7 @@ export function createPage(deps: PageDeps) {
   function agentView(
     kind: AgentKind,
     device: PersonalDeviceView,
-    added: { defaults: AgentDefaults } | undefined,
+    added: AddedAgent | undefined,
     detect: AgentDetection | undefined,
     blocked: Blocked | null,
   ): AgentView {
@@ -496,14 +497,24 @@ export function createPage(deps: PageDeps) {
       status: "not_added",
       found: detect === undefined ? null : detect.installed,
       defaultMode: localAgentModePolicy(kind, "person").mode,
+      showInPicker: added?.showInPicker ?? true,
       defaults: added?.defaults ?? {},
       models: detect?.models ?? [],
       efforts: detect?.efforts ?? [],
       modes,
     };
-    if (detect?.version !== undefined) view.version = detect.version;
+    if (detect) {
+      view.minVersion = detect.minVersion;
+      view.outdated = detect.outdated;
+      if (added && defaultModelUnavailable(added, detect)) view.defaultModelUnavailable = true;
+      view.loggedIn = detect.loggedIn;
+      for (const key of ["version", "testedUpTo", "checkedAt", "executablePath"] as const)
+        if (detect[key] !== undefined) view[key] = detect[key];
+      if (detect.installSource) view.installSource = detect.installSource;
+      if (detect.versionStatus) view.versionStatus = detect.versionStatus;
+    }
+    if (!device.online) return { ...view, status: "unknown" };
     if (detect?.installed && !detect.outdated) {
-      view.versionStatus = detect.versionStatus;
       if (detect.loggedIn === null) {
         const command = kind === "qwen" ? "qwen → /auth" : LOGIN_COMMAND[kind];
         view.loginHint = text(
@@ -545,11 +556,13 @@ export function createPage(deps: PageDeps) {
             kind,
             d,
             mine.find((x) => x.kind === kind),
-            d.online ? state?.detect?.find((x) => x.kind === kind) : undefined,
+            state?.detect?.find((x) => x.kind === kind),
             d.online ? blocked : null,
           ),
         ),
       };
+      const start = d.hostServiceStarts.find((s) => s.service === SERVICE);
+      if (start) view.serviceState = start.state;
       if (rotating.has(d.deviceId)) {
         view.restarting = true;
         for (const agent of view.agents) {
@@ -772,27 +785,32 @@ export function createPage(deps: PageDeps) {
     p: Record<string, unknown>,
   ): Promise<UiActionResult> {
     const owner = ownerOf(a);
-    if ((await store.addedAgent(owner, deviceId, kind)) === undefined)
-      return refuse(text("先添加这个智能体。", "Add this agent first."));
+    const added = await store.addedAgent(owner, deviceId, kind);
+    if (added === undefined) return refuse(text("先添加这个智能体。", "Add this agent first."));
     const state = (await store.deviceStates(owner, [deviceId]))[0];
     const d = state?.detect?.find((x) => x.kind === kind);
-    if (d === undefined)
-      return refuse(
-        text(
-          "设备还没有上报这个智能体的选项，请稍后再试。",
-          "The device has not reported this agent's options yet. Try again in a moment.",
-        ),
-      );
-    const allowed = {
-      model: d.models.map((m) => m.id),
-      effort: d.efforts,
-      mode: d.modes.map((m) => m.id),
-    };
     const defaults: AgentDefaults = {};
     for (const key of ["model", "effort", "mode"] as const) {
       const v = p[key];
       if (v === undefined || v === null || v === "") continue;
-      if (typeof v !== "string" || !allowed[key].includes(v))
+      if (key === "model" && v === added.defaults.model) {
+        defaults.model = added.defaults.model;
+        continue;
+      }
+      if (d === undefined)
+        return refuse(
+          text(
+            "设备还没有上报这个智能体的选项，请稍后再试。",
+            "The device has not reported this agent's options yet. Try again in a moment.",
+          ),
+        );
+      const allowed =
+        key === "effort"
+          ? d.efforts
+          : key === "model"
+            ? d.models.map((m) => m.id)
+            : d.modes.map((m) => m.id);
+      if (typeof v !== "string" || !allowed.includes(v))
         return refuse(
           text(
             "这个选项不在设备报告的范围内，请刷新页面后重试。",
@@ -907,6 +925,11 @@ export function createPage(deps: PageDeps) {
           return add(a, deviceId, kind);
         case ACTION_REMOVE:
           await store.removeAgent(ownerOf(a), deviceId, kind);
+          return DONE;
+        case ACTION_SET_SHOW_IN_PICKER:
+          if (typeof p.showInPicker !== "boolean") return malformed;
+          if (!(await store.setShowInPicker(ownerOf(a), deviceId, kind, p.showInPicker)))
+            return refuse(text("先添加这个智能体。", "Add this agent first."));
           return DONE;
         case ACTION_SET_DEFAULTS:
           return setDefaults(a, deviceId, kind, p);
