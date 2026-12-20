@@ -32,32 +32,6 @@ import {
 
 export const CODEX_MIN_VERSION = "0.171";
 
-/** Codex's permission modes: an approval policy and a sandbox each; the last never asks. */
-export const CODEX_MODES: ChoiceOption[] = [
-  { id: "default", label: "Ask when needed (write in the project)" },
-  { id: "untrusted", label: "Ask before untrusted commands" },
-  { id: "read-only", label: "Read only" },
-  { id: "full-access", label: "Full access, never ask (yolo)" },
-];
-
-const MODE_POLICY: Record<string, { approvalPolicy: string; sandbox: string }> = {
-  default: { approvalPolicy: "on-request", sandbox: "workspace-write" },
-  untrusted: { approvalPolicy: "untrusted", sandbox: "workspace-write" },
-  "read-only": { approvalPolicy: "on-request", sandbox: "read-only" },
-  "full-access": { approvalPolicy: "never", sandbox: "danger-full-access" },
-};
-
-/** Pin both settings even when the caller omitted a mode. */
-export function codexPolicy(mode: string | undefined): {
-  approvalPolicy: string;
-  sandbox: string;
-} {
-  const id = mode ?? "read-only";
-  const p = Object.hasOwn(MODE_POLICY, id) ? MODE_POLICY[id] : undefined;
-  if (p === undefined) throw new Error(`Codex has no permission mode "${mode}".`);
-  return p;
-}
-
 const CLIENT_INFO = { name: "capybara-local-agents", title: "Capybara", version: "1" };
 
 const INIT_TIMEOUT_MS = 30_000;
@@ -534,8 +508,10 @@ export class CodexDriver extends BaseDriver {
   private async launch(): Promise<JsonRpcPeer> {
     const opts = this.opts;
     if (opts === undefined) throw new Error("This conversation has not started.");
-    const policy = codexPolicy(opts.mode);
     const file = this.binary();
+    const policy = this.admittedMode().native.settings;
+    if (!policy) throw Error("Missing Codex settings.");
+    this.checkDedicatedVersion();
     this.claimLaunch();
     const epoch = this.epoch;
     this.nonce = newNonce();

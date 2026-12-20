@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// A fake `agy` (Antigravity 1.5): `--version`, `models`, `-p /usage --output-format json`, and
+// A fake `agy` (Antigravity 1.5): `--version`, `models`, `usage --json`, and
 // `acp` (an ACP agent over JSON-RPC 2.0 lines). See common.mjs.
 
 import {
@@ -18,9 +18,11 @@ import {
 
 const argv = process.argv.slice(2);
 if (argv[0] === "--version") {
-  process.stdout.write("1.5.20\n");
+  console.log(process.env.FAKE_VERSION ?? "1.5.30");
   process.exit(0);
 }
+if (argv[0] === "login" && argv[1] === "--status")
+  process.exit(Number(process.env.FAKE_LOGIN ?? (loggedOut ? 1 : 0)));
 if (argv[0] === "models") {
   process.stdout.write("Fetching available models...\n");
   if (loggedOut) {
@@ -30,53 +32,8 @@ if (argv[0] === "models") {
   process.stdout.write("fake-model-high\tFake Model (High)\nfake-model-low\tFake Model (Low)\n");
   process.exit(0);
 }
-if (argv[0] === "-p" && argv[1] === "/usage") {
-  if (loggedOut) {
-    process.stderr.write("Error: authentication required. Please sign in.\n");
-    process.exit(1);
-  }
-  const bucket = (id, name, window, remaining, reset, extra = {}) => ({
-    id,
-    name,
-    window,
-    remaining_fraction: remaining,
-    ...(reset !== undefined && { reset_time: reset }),
-    ...extra,
-  });
-  process.stdout.write(
-    `${JSON.stringify({
-      status: "SUCCESS",
-      command: {
-        name: "usage",
-        data: {
-          groups: [
-            {
-              name: "Gemini Models",
-              buckets: [
-                bucket(
-                  "gemini-weekly",
-                  "Weekly Limit Remaining",
-                  "weekly",
-                  0.57,
-                  "2026-12-08T10:40:25Z",
-                ),
-                bucket("gemini-5h", "Five Hour Limit Remaining", "5h", 1, "2026-12-04T21:39:44Z"),
-              ],
-            },
-            {
-              name: "Claude and GPT models",
-              buckets: [
-                bucket("3p-weekly", "Weekly Limit Remaining", "weekly", 0, "2026-12-06T05:32:11Z"),
-                bucket("3p-5h", "Five Hour Limit Remaining", "5h", 1, undefined, {
-                  disabled: true,
-                }),
-              ],
-            },
-          ],
-        },
-      },
-    })}\n`,
-  );
+if (argv[0] === "usage" && argv[1] === "--json") {
+  console.log("{}");
   process.exit(0);
 }
 if (argv[0] !== "acp") {
@@ -192,6 +149,7 @@ readJsonLines((m) => {
       rememberSession(sessionId);
       reply(m.id, {
         sessionId,
+        models: { availableModels: [{ modelId: "fake-model-high" }] },
         modes: { currentModeId, availableModes: MODES.map((id) => ({ id, name: id })) },
       });
       return;
@@ -199,7 +157,7 @@ readJsonLines((m) => {
     case "session/resume":
       if (!knownSessions().includes(p.sessionId))
         fail(m.id, -32002, `Session not found: ${p.sessionId}`);
-      else reply(m.id, {});
+      else reply(m.id, { modes: { currentModeId, availableModes: MODES.map((id) => ({ id })) } });
       return;
     case "session/set_mode":
       if (!MODES.includes(p.modeId)) fail(m.id, -32602, `unknown mode ${p.modeId}`);

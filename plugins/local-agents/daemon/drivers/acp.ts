@@ -18,7 +18,7 @@ import type {
 import { OPEN_REQUESTS_MAX } from "../protocol.js";
 import { AcpEvents } from "./acp-events.js";
 import { BaseDriver, checkDirectory, type DriverContext, errorText, LaunchError } from "./base.js";
-import { acpEnv, probeLogin, probeVersion, recordAcpLogin, versionWarning } from "./detect.js";
+import { acpEnv, probeLogin, probeVersion, recordAcpLogin } from "./detect.js";
 import {
   findExecutable,
   JsonRpcPeer,
@@ -30,6 +30,7 @@ import {
   spawned,
   summarize,
 } from "./process.js";
+import { versionWarning } from "./version.js";
 
 const CLIENT_INFO = { name: "capybara-local-agents", title: "Capybara", version: "1" };
 const INIT_TIMEOUT_MS = 30_000;
@@ -184,8 +185,7 @@ export class AcpDriver extends BaseDriver {
   private async launch() {
     const opts = this.opts;
     if (!opts?.initiator) throw new LaunchError("Missing launch initiator.");
-    const mode = this.modes.find((m) => m.id === opts.mode);
-    if (!mode) throw new LaunchError("Unsupported mode for this agent.");
+    const mode = this.admittedMode();
     this.mode = mode;
     const d = this.descriptor;
     const epoch = this.epoch;

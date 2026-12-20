@@ -1,12 +1,8 @@
 import { mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  CodexDriver,
-  codexAsk,
-  codexPolicy,
-  codexUsageReport,
-} from "../../../daemon/drivers/codex.js";
+import { CodexDriver, codexAsk, codexUsageReport } from "../../../daemon/drivers/codex.js";
+import { driverMode } from "../../../daemon/drivers/modes.js";
 import { selectGroupHelper } from "../../../daemon/drivers/process.js";
 import { toExternalEvents } from "../../../daemon/events.js";
 import {
@@ -71,7 +67,7 @@ describe("codex driver", () => {
     const { rec, d, m } = open();
     await d.start(startOpts(m.dir, "hello"));
     expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
-    expect(rec.events[0]).toMatchObject({ type: "session" });
+    expect(rec.events.find((e) => e.type === "session")).toMatchObject({ type: "session" });
     expect(rec.events.filter((e) => e.type === "delta").at(-1)).toMatchObject({
       text: "echo: hello",
     });
@@ -99,7 +95,9 @@ describe("codex driver", () => {
     await d.answer(req.requestId, "accept-session");
     expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
     expect(rec.messages()).toEqual(["answered: acceptForSession"]);
-    expect(rec.events.filter((e) => e.type === "activity")).toMatchObject([
+    expect(
+      rec.events.filter((e) => e.type === "activity" && !e.title.includes("not been tested")),
+    ).toMatchObject([
       { status: "running", title: "Run: rm -rf build" },
       { status: "done", detail: "done" },
     ]);
@@ -137,7 +135,8 @@ describe("codex driver", () => {
     const { rec, d, m } = open();
     await d.start(startOpts(m.dir, "one"));
     await rec.turn(1);
-    const sessionId = (rec.events[0] as { sessionId: string }).sessionId;
+    const sessionId = (rec.events.find((e) => e.type === "session") as { sessionId: string })
+      .sessionId;
     await d.stop();
 
     const rec2 = new Recorder();
@@ -164,7 +163,9 @@ describe("codex driver", () => {
         cwd: m.dir,
       }),
     ).toBe(false);
-    expect(rec3.events).toEqual([]);
+    expect(rec3.events).toMatchObject([
+      { type: "activity", title: expect.stringContaining("not been tested") },
+    ]);
   });
 
   it("not logged in: the turn fails with the CLI's message", async () => {
@@ -276,14 +277,18 @@ describe("codex driver", () => {
     expect(m.starts()).toHaveLength(1);
   });
   it("maps modes to an approval policy and a sandbox", () => {
-    expect(codexPolicy(undefined)).toEqual({ approvalPolicy: "on-request", sandbox: "read-only" });
+    const codexPolicy = (id: string) => driverMode("codex", id).native.settings;
+    expect(codexPolicy("read-only")).toEqual({
+      approvalPolicy: "on-request",
+      sandbox: "read-only",
+    });
     for (const mode of ["constructor", "__proto__", "toString"])
       expect(() => codexPolicy(mode)).toThrow();
     expect(codexPolicy("full-access")).toEqual({
       approvalPolicy: "never",
       sandbox: "danger-full-access",
     });
-    expect(() => codexPolicy("bypassPermissions")).toThrow("no permission mode");
+    expect(() => codexPolicy("bypassPermissions")).toThrow("Unsupported mode");
   });
 
   it("normalizes the rate limits, scoped limits included", () => {

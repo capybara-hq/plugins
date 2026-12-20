@@ -1,7 +1,8 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { CLAUDE_MODES, ClaudeDriver, claudeArgs } from "../../../daemon/drivers/claude.js";
+import { ClaudeDriver, claudeArgs } from "../../../daemon/drivers/claude.js";
+import { driverMode, modeChoices } from "../../../daemon/drivers/modes.js";
 import {
   alive,
   type FakeMachine,
@@ -96,7 +97,9 @@ describe("claude driver", () => {
     expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
     expect(rec.messages()).toEqual(["answered: allow for the session"]);
     expect(
-      rec.events.filter((e) => e.type === "activity").map((e) => (e as { status: string }).status),
+      rec.events
+        .filter((e) => e.type === "activity" && !e.title.includes("not been tested"))
+        .map((e) => (e as { status: string }).status),
     ).toEqual(["running", "done"]);
     // a second answer to the same request changes nothing
     await d.answer(req.requestId, "deny");
@@ -223,8 +226,8 @@ describe("claude driver", () => {
   it("every mode is a choice the installed CLI accepts, and the asking mode runs", async () => {
     // `claude --help` (2.1.325): --permission-mode choices
     const choices = ["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"];
-    for (const mode of CLAUDE_MODES.map((x) => x.id)) {
-      const args = claudeArgs({ mode }, "s", false);
+    for (const mode of modeChoices("claude").map((x) => x.id)) {
+      const args = claudeArgs({}, driverMode("claude", mode).native, "s", false);
       const i = args.indexOf("--permission-mode");
       if (mode === "bypassPermissions") expect(args).toContain("--dangerously-skip-permissions");
       else expect(choices).toContain(args[i + 1]);
@@ -236,11 +239,16 @@ describe("claude driver", () => {
   });
 
   it("refuses values that could pass as flags and unknown modes", () => {
-    expect(() => claudeArgs({ model: "--dangerously-skip-permissions" }, "s", false)).toThrow(
-      "is not valid",
-    );
-    expect(() => claudeArgs({ mode: "yolo" }, "s", false)).toThrow("no permission mode");
-    expect(claudeArgs({ mode: "bypassPermissions" }, "s", true)).toEqual(
+    expect(() =>
+      claudeArgs(
+        { model: "--dangerously-skip-permissions" },
+        driverMode("claude", "manual").native,
+        "s",
+        false,
+      ),
+    ).toThrow("is not valid");
+    expect(() => driverMode("claude", "yolo")).toThrow("Unsupported mode");
+    expect(claudeArgs({}, driverMode("claude", "bypassPermissions").native, "s", true)).toEqual(
       expect.arrayContaining(["--dangerously-skip-permissions", "--resume", "s"]),
     );
   });

@@ -1,7 +1,8 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { AgyDriver } from "../../../daemon/drivers/agy.js";
+import { agy } from "../../../daemon/agents/agy.js";
+import { AcpDriver } from "../../../daemon/drivers/acp.js";
 import {
   alive,
   type FakeMachine,
@@ -13,7 +14,7 @@ import {
 } from "./helpers.js";
 
 let machine: FakeMachine | undefined;
-let driver: AgyDriver | undefined;
+let driver: AcpDriver | undefined;
 
 afterEach(async () => {
   await driver?.stop();
@@ -25,12 +26,12 @@ afterEach(async () => {
 const open = (env: Record<string, string> = {}) => {
   machine = fakeMachine(["agy"], env);
   const rec = new Recorder();
-  driver = new AgyDriver({ env: machine.env }, rec.sink);
+  driver = new AcpDriver(agy, { env: machine.env }, rec.sink);
   return { rec, d: driver, m: machine };
 };
 
 const startOpts = (cwd: string, text: string, mode = "accept-edits") => ({
-  launch: testLaunch,
+  launch: { ...testLaunch, async persist() {} },
   initiator: "person" as const,
   conversationId: "c1",
   cwd,
@@ -45,7 +46,7 @@ describe("agy driver", () => {
     const { d, m, rec } = open();
     writeFileSync(join(m.dir, "settings.json"), JSON.stringify({ mode: "yolo" }));
     await d.start({
-      launch: testLaunch,
+      launch: { ...testLaunch, async persist() {} },
       initiator: "person" as const,
       conversationId: "c1",
       cwd: m.dir,
@@ -60,7 +61,7 @@ describe("agy driver", () => {
     const { rec, d, m } = open();
     await d.start(startOpts(m.dir, "hello"));
     expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
-    expect(rec.events[0]).toMatchObject({ type: "session" });
+    expect(rec.events.find((e) => e.type === "session")).toMatchObject({ type: "session" });
     expect(rec.events.filter((e) => e.type === "delta").at(-1)).toMatchObject({
       text: "echo: hello",
     });
@@ -73,7 +74,7 @@ describe("agy driver", () => {
     await d.start(startOpts(m.dir, "hello", "yolo"));
     await rec.turn(1);
     expect(m.starts()[0]?.argv).toEqual(["acp", "--dangerously-skip-permissions"]);
-    const other = new AgyDriver({ env: m.env }, new Recorder().sink);
+    const other = new AcpDriver(agy, { env: m.env }, new Recorder().sink);
     await expect(other.start(startOpts(m.dir, "hello", "bypassPermissions"))).rejects.toThrow(
       "Unsupported mode for this agent",
     );
@@ -85,19 +86,16 @@ describe("agy driver", () => {
     const req = await rec.next(isRequest);
     expect(req.title).toBe("Run rm -rf build");
     expect(req.detail).toContain("rm -rf build");
-    expect(req.options).toEqual([
-      { decision: "allow", id: "proceed_once", label: { zh: "允许", en: "Allow" } },
-      {
-        decision: "allow-session",
-        id: "proceed_always",
-        label: { zh: "始终允许", en: "Always allow" },
-      },
-      { decision: "deny", id: "cancel", label: { zh: "拒绝", en: "Reject" } },
+    expect(req.options).toMatchObject([
+      { id: "o1", decision: "allow" },
+      { id: "o2", decision: "deny" },
     ]);
-    await d.answer(req.requestId, "proceed_always");
+    await d.answer(req.requestId, "o1");
     expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
-    expect(rec.messages()).toEqual(["answered: proceed_always"]);
-    expect(rec.events.filter((e) => e.type === "activity")).toMatchObject([
+    expect(rec.messages()).toEqual(["answered: proceed_once"]);
+    expect(
+      rec.events.filter((e) => e.type === "activity" && !e.title.includes("not been tested")),
+    ).toMatchObject([
       { status: "running", title: "rm -rf build" },
       { status: "done", detail: "removed" },
     ]);
@@ -117,58 +115,63 @@ describe("agy driver", () => {
     const { rec, d, m } = open();
     await d.start(startOpts(m.dir, "one"));
     await rec.turn(1);
-    const sessionId = (rec.events[0] as { sessionId: string }).sessionId;
+    const sessionId = (rec.events.find((e) => e.type === "session") as { sessionId: string })
+      .sessionId;
     await d.stop();
 
     const rec2 = new Recorder();
-    driver = new AgyDriver({ env: m.env }, rec2.sink);
+    driver = new AcpDriver(agy, { env: m.env }, rec2.sink);
     expect(
       await driver.resume(sessionId, {
-        launch: testLaunch,
+        launch: { ...testLaunch, async persist() {} },
         initiator: "person" as const,
         conversationId: "c1",
         cwd: m.dir,
+        storedCwd: m.dir,
       }),
     ).toBe(true);
     await driver.send("two", false);
     await rec2.turn(1);
     expect(rec2.messages()).toEqual(["echo: two"]);
 
-    const other = new AgyDriver({ env: m.env }, new Recorder().sink);
-    expect(
-      await other.resume("agy_unknown", {
-        launch: testLaunch,
+    const other = new AcpDriver(agy, { env: m.env }, new Recorder().sink);
+    await expect(
+      other.resume("agy_unknown", {
+        launch: { ...testLaunch, async persist() {} },
         initiator: "person" as const,
         conversationId: "c2",
         cwd: m.dir,
+        storedCwd: m.dir,
       }),
-    ).toBe(false);
+    ).rejects.toThrow("Session not found");
   });
 
   it("a new process uses new request and message ids", async () => {
     const { rec, d, m } = open();
     await d.start(startOpts(m.dir, "ask one"));
     const first = await rec.next(isRequest);
-    await d.answer(first.requestId, "proceed_once");
+    await d.answer(first.requestId, "o1");
     await rec.turn(1);
-    const sessionId = (rec.events[0] as { sessionId: string }).sessionId;
+    const sessionId = (rec.events.find((e) => e.type === "session") as { sessionId: string })
+      .sessionId;
     await d.stop();
 
     // a new driver (as after a daemon restart) resumes the session
     const rec2 = new Recorder();
-    driver = new AgyDriver({ env: m.env }, rec2.sink);
+    driver = new AcpDriver(agy, { env: m.env }, rec2.sink);
     expect(
       await driver.resume(sessionId, {
-        launch: testLaunch,
+        launch: { ...testLaunch, async persist() {} },
         initiator: "person" as const,
         conversationId: "c1",
         cwd: m.dir,
+        storedCwd: m.dir,
       }),
     ).toBe(true);
     await driver.send("ask two", false);
     const second = await rec2.next(isRequest);
     expect(second.requestId).not.toBe(first.requestId);
-    await driver.answer(second.requestId, "cancel");
+    await driver.answer(second.requestId, "o2");
     await rec2.turn(1);
     const ids = (r: Recorder) =>
       r.events.flatMap((e) =>
@@ -193,22 +196,17 @@ describe("agy driver", () => {
     expect(rec.messages()).toEqual(["echo: hello"]);
   });
 
-  it("not logged in: the turn fails with the CLI's message", async () => {
-    const { rec, d, m } = open({ FAKE_LOGGED_OUT: "1" });
-    await d.start(startOpts(m.dir, "hello"));
-    expect(await rec.turn(1)).toEqual({
-      type: "turn",
-      state: "failed",
-      error: "Authentication required",
-    });
+  it("refuses a logged-out launch before ACP", async () => {
+    const { d, m } = open({ FAKE_LOGGED_OUT: "1" });
+    await expect(d.start(startOpts(m.dir, "hello"))).rejects.toThrow("sign in");
+    expect(m.starts()).toEqual([]);
   });
-
   it("a missing binary refuses the start", async () => {
     machine = fakeMachine([]);
     const rec = new Recorder();
-    driver = new AgyDriver({ env: machine.env }, rec.sink);
+    driver = new AcpDriver(agy, { env: machine.env }, rec.sink);
     await expect(driver.start(startOpts(machine.dir, "hi"))).rejects.toThrow(
-      "Antigravity is not installed on this computer: no `agy` on the login PATH.",
+      "Antigravity is not installed on this computer.",
     );
     expect(rec.events).toEqual([]);
   });

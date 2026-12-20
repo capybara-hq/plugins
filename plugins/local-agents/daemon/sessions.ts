@@ -17,10 +17,11 @@ import type {
   TreeStop,
 } from "@capybara-hq/plugin-sdk";
 import {
-  localAgentModeDigest,
+  type LocalAgentModeSpec,
   localAgentModePolicy,
   SERVICE_DISPATCH_GENERATION_FILE,
 } from "@capybara-hq/plugin-sdk";
+import { driverMode, mappingDigest } from "./drivers/modes.js";
 import { recordProcess } from "./drivers/process.js";
 import { DeltaCoalescer, type EventEmitter, toExternalEvents } from "./events.js";
 import type {
@@ -401,14 +402,16 @@ export class SessionManager {
         if (!a || a.conversationId !== id) throw Error("Missing or mismatched admission.");
         if (!generation) throw Error("The device is not ready for dispatch.");
         this.requireDispatch(generation);
-        if (localAgentModeDigest(a.agent, a.mode) !== a.modeDigest)
+        if (!isAgentKind(a.agent)) throw Error("Unsupported local agent.");
+        const mapping = driverMode(a.agent, a.mode);
+        if (mappingDigest(a.agent, mapping) !== a.modeDigest)
           throw Error("The agent mode mapping has changed.");
         this.trees.validate(a);
         if (req.op === "answer") {
           await this.answer(req, a, generation);
           return;
         }
-        return this.dispatch(req, a, generation);
+        return this.dispatch(req, a, generation, mapping);
       })
       .finally(() => {
         if (this.calls.get(id) === run) this.calls.delete(id);
@@ -451,6 +454,7 @@ export class SessionManager {
     req: Extract<AgentRequest, { op: "start" | "send" }>,
     a: ServiceAdmission,
     generation: string,
+    mapping: LocalAgentModeSpec,
   ): Promise<DispatchResult> {
     if (!isAgentKind(a.agent)) throw Error("Unsupported local agent.");
     const { action } = a;
@@ -585,6 +589,10 @@ export class SessionManager {
       ...(meta.model !== undefined && { model: meta.model }),
       ...(meta.effort !== undefined && { effort: meta.effort }),
       launch: {
+        mapping: (kind, id) => {
+          if (kind !== a.agent || id !== mapping.id) throw Error("Wrong agent or mode.");
+          return mapping;
+        },
         persist: async (session) => {
           this.check(live, a, generation);
           if (session.cwd !== cwd) throw Error("Session directory differs from admission.");
