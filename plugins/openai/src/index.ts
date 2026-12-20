@@ -185,26 +185,30 @@ export function createOpenAIProvider(opts: OpenAIProviderOptions): ModelProvider
     }
     const baseURL = cfg.baseUrl ?? DEFAULT_BASE_URL;
     const platform = (opts.platformBaseUrl ?? (() => opts.baseUrl))();
+    const transport = configUrlFetch(
+      {
+        fetch:
+          reference && placement
+            ? async (url, init, options) =>
+                opts.netFetch(url, init, { ...options, secretRef: await reference(placement) })
+            : opts.netFetch,
+      },
+      {
+        url: cfg.baseUrl ?? DEFAULT_BASE_URL,
+        platform: platform === undefined ? DEFAULT_BASE_URL : [platform, DEFAULT_BASE_URL],
+        orgId: call?.orgId,
+      },
+    );
+    // Give the SDK a local Response constructor for its FormData probe so it never
+    // claims an image-edit credential for the SDK's synthetic data URL.
+    Object.assign(transport, { Response });
     // No OPENAI_* env var is read (isolatedOpenAI): an organization header only when configured
     const client = isolatedOpenAI({
       apiKey: apiKey ?? "unused",
       ...(reference && { defaultHeaders: { Authorization: null } }),
       baseURL,
       organization: cfg.organization ?? null,
-      fetch: configUrlFetch(
-        {
-          fetch:
-            reference && placement
-              ? async (url, init, options) =>
-                  opts.netFetch(url, init, { ...options, secretRef: await reference(placement) })
-              : opts.netFetch,
-        },
-        {
-          url: cfg.baseUrl ?? DEFAULT_BASE_URL,
-          platform: platform === undefined ? DEFAULT_BASE_URL : [platform, DEFAULT_BASE_URL],
-          orgId: call?.orgId,
-        },
-      ),
+      fetch: transport,
       // The kernel handles retries through the fallback ladder.
       maxRetries: 0,
     });

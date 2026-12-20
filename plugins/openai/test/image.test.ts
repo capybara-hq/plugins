@@ -355,9 +355,10 @@ it("claims separate brokered references for image generation and editing", async
   let p!: ModelProvider;
   const config = { baseUrl: `${server.url}/v1`, imageModels: ["gpt-image-2.6-flare"] };
   const sent: unknown[] = [];
+  const reference = vi.fn(async (id: string) => id);
   await plugin.setup({
     config,
-    secrets: { configReference: async (id: string) => id },
+    secrets: { configReference: reference },
     provide: (_: unknown, provider: ModelProvider) => {
       p = provider;
     },
@@ -365,7 +366,7 @@ it("claims separate brokered references for image generation and editing", async
       fetch(url: string, init: RequestInit, opts: { secretRef?: string }) {
         sent.push([
           new URL(url).pathname,
-          new Headers(init.headers).get("authorization"),
+          new Headers(init?.headers).get("authorization"),
           opts.secretRef,
         ]);
         return fetch(url, init);
@@ -383,6 +384,7 @@ it("claims separate brokered references for image generation and editing", async
     request({ referenceImages: [{ mediaType: "image/png", data: PNG_BASE64 }] }),
     call,
   );
+  expect(reference.mock.calls).toEqual([["generate"], ["edit"]]);
   expect(sent).toEqual([
     ["/v1/images/generations", null, "generate"],
     ["/v1/images/edits", null, "edit"],
