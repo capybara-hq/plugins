@@ -57,3 +57,16 @@ it("restricts both runtime and isolated deployment schemas to the reviewed Lark 
     tokenUrl: "https://open.larksuite.com/open-apis/authen/v2/oauth/token",
   });
 });
+
+it("publishes the channel credential fields for the kernel broker", () => {
+  const schema = extension.channelConnectionSchema;
+  expect(schema).toBeDefined();
+  expect(schema && configJsonSchema(schema)).toMatchObject({
+    properties: {
+      appId: { type: "string" },
+      appSecret: { type: "string", "x-secret": true },
+      encryptKey: { type: "string", "x-secret": true },
+      verificationToken: { type: "string", "x-secret": true },
+    },
+  });
+});

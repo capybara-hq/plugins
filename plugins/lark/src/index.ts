@@ -5,7 +5,7 @@ import {
   IDENTITY_SOURCE_EXTENSION_POINT,
   LARK_SOCKET_PROFILE,
 } from "@capybara-hq/plugin-sdk";
-import { createLarkChannel } from "./channel.js";
+import { createLarkChannel, LarkConnection } from "./channel.js";
 import { apiBaseOf, LarkDeployment, LarkPlatform, loginAppOf } from "./config.js";
 import { createLarkDirectory } from "./directory.js";
 import { createLarkIdentitySource, LARK_TENANT } from "./identity.js";
@@ -19,7 +19,7 @@ export { createLarkIdentitySource } from "./identity.js";
 export default defineExtension({
   name: "lark",
   version: "0.1.0-rc.25",
-  sdk: "^0.1.0-rc.130",
+  sdk: "^0.1.0-rc.138",
   provides: [
     {
       value: CHANNEL_EXTENSION_POINT,
@@ -199,6 +199,7 @@ export default defineExtension({
       },
     },
   },
+  channelConnectionSchema: LarkConnection,
   config: { deployment: LarkDeployment },
   setup(ctx) {
     // only the platform-only fields are read here; `directory` arrives per call as the org's effective config
