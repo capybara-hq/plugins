@@ -15,6 +15,7 @@ import {
   validateInputForm,
   validateToolSpec,
 } from "@capybara-hq/plugin-sdk";
+import { assertIsolatedToolSchema } from "@capybara-hq/testing";
 import { describe, expect, it } from "vitest";
 import {
   AUTH_SIGN_IN_TEXT,
@@ -973,6 +974,148 @@ describe("browser tools", () => {
       expect(spec.description.length, spec.name).toBeGreaterThanOrEqual(20);
     }
     expect(f.tools.get("browser_upload")?.spec.description).toMatch(/workspace/);
+  });
+
+  it("every browser tool inputSchema fits the isolated tool-schema subset", () => {
+    const f = fake();
+    expect([...f.tools.keys()].sort()).toEqual(Object.keys(POLICIES).sort());
+    const rejected: string[] = [];
+    for (const { spec } of f.tools.values()) {
+      try {
+        assertIsolatedToolSchema(spec.inputSchema);
+      } catch {
+        rejected.push(spec.name);
+      }
+    }
+    expect(rejected).toEqual([]);
+  });
+
+  it("browser_permissions refuses duplicate permission names without calling the device", async () => {
+    const f = fake();
+    await expect(
+      f.run("browser_permissions", {
+        action: "grant",
+        origin: "https://example.com",
+        permissions: ["camera", "camera"],
+      }),
+    ).rejects.toThrow(
+      new ToolError(
+        "browser_permissions does not accept duplicate permission names; pass each permission once and retry.",
+      ),
+    );
+    expect(f.requests).toEqual([]);
+  });
+
+  it("browser_permissions forwards unique permissions and nullable geolocation", async () => {
+    const f = fake();
+    await f.run("browser_permissions", {
+      action: "grant",
+      origin: "https://example.com",
+      permissions: ["camera", "microphone"],
+      geolocation: { latitude: 37.7749, longitude: -122.4194, accuracy: 10 },
+    });
+    await f.run("browser_permissions", {
+      action: "list",
+      geolocation: null,
+    });
+    expect(f.requests).toEqual([
+      {
+        op: "permissions",
+        action: "grant",
+        origin: "https://example.com",
+        permissions: ["camera", "microphone"],
+        geolocation: { latitude: 37.7749, longitude: -122.4194, accuracy: 10 },
+      },
+      {
+        op: "permissions",
+        action: "list",
+        geolocation: null,
+      },
+    ]);
+  });
+
+  it("browser_storage refuses duplicate storage kinds without calling the device", async () => {
+    const f = fake();
+    await expect(
+      f.run("browser_storage", {
+        action: "list",
+        kinds: ["cookies", "cookies"],
+      }),
+    ).rejects.toThrow(
+      new ToolError(
+        "browser_storage does not accept duplicate storage kinds; pass each kind once and retry.",
+      ),
+    );
+    expect(f.requests).toEqual([]);
+  });
+
+  it("browser_storage forwards unique storage kinds", async () => {
+    const f = fake();
+    await f.run("browser_storage", {
+      action: "clear",
+      origin: "http://localhost:4000",
+      kinds: ["cookies", "localStorage"],
+    });
+    expect(f.requests).toEqual([
+      {
+        op: "storage",
+        action: "clear",
+        origin: "http://localhost:4000",
+        kinds: ["cookies", "localStorage"],
+      },
+    ]);
+  });
+
+  it("browser_fill_form requires exactly one of text, checked, or values per field", async () => {
+    const f = fake();
+    const expected = (ref: string) =>
+      new ToolError(
+        `Field ${ref} in browser_fill_form requires exactly one of text, checked, or values; pass one of them and retry.`,
+      );
+    await expect(f.run("browser_fill_form", { fields: [{ ref: "e1" }] })).rejects.toThrow(
+      expected("e1"),
+    );
+    await expect(
+      f.run("browser_fill_form", {
+        fields: [{ ref: "e2", text: "Ada", checked: true }],
+      }),
+    ).rejects.toThrow(expected("e2"));
+    await expect(
+      f.run("browser_fill_form", {
+        fields: [{ ref: "e3", checked: false, values: ["a"] }],
+      }),
+    ).rejects.toThrow(expected("e3"));
+    await expect(
+      f.run("browser_fill_form", {
+        fields: [{ ref: "e4", text: "Ada", checked: true, values: ["a"] }],
+      }),
+    ).rejects.toThrow(expected("e4"));
+    expect(f.requests).toEqual([]);
+  });
+
+  it("browser_fill_form maps text, checked, and values to the daemon fill_form request", async () => {
+    const f = fake();
+    await f.run("browser_fill_form", {
+      fields: [
+        { ref: "e1", text: "Ada Lovelace" },
+        { ref: "e2", text: "" },
+        { ref: "e3", checked: true },
+        { ref: "e4", checked: false },
+        { ref: "e5", values: ["a", "b"] },
+      ],
+    });
+    expect(f.requests).toEqual([
+      {
+        op: "fill_form",
+        fields: [
+          { ref: "e1", value: "Ada Lovelace" },
+          { ref: "e2", value: "" },
+          { ref: "e3", value: true },
+          { ref: "e4", value: false },
+          { ref: "e5", value: ["a", "b"] },
+        ],
+      },
+    ]);
   });
 });
 

@@ -1,4 +1,9 @@
-import type { ExtensionContext, ToolHandler, ToolSpec } from "@capybara-hq/plugin-sdk";
+import {
+  type ExtensionContext,
+  ToolError,
+  type ToolHandler,
+  type ToolSpec,
+} from "@capybara-hq/plugin-sdk";
 import { BROWSER_PERMISSIONS, type ToolOp, VIEWPORT_MAX } from "../daemon/protocol.js";
 import { type BrowserDeps, runRequest, TOOL_TIMEOUT_MS, toResult } from "./browser.js";
 
@@ -165,7 +170,7 @@ const FILL_FORM: ToolSpec = {
   name: "browser_fill_form",
   title: "Fill form fields",
   description:
-    "Fill up to 50 fields on the active page in one call. Use refs from browser_snapshot. Call browser_click separately to submit the form.",
+    "Fill up to 50 fields on the active page in one call. Use refs from browser_snapshot, passing exactly one of text (for inputs), checked (for checkboxes and radios), or values (for multi-selects) per field. Call browser_click separately to submit the form.",
   inputSchema: {
     type: "object",
     properties: {
@@ -173,22 +178,29 @@ const FILL_FORM: ToolSpec = {
         type: "array",
         minItems: 1,
         maxItems: 50,
-        description: "The fields to fill in order, with their refs and values.",
+        description:
+          "The fields to fill in order. Pass each field's ref and exactly one of text, checked, or values.",
         items: {
           type: "object",
           properties: {
             ref: ELEMENT,
-            value: {
-              description:
-                "Text for input fields, true or false for switches, or option values for selects.",
-              anyOf: [
-                { type: "string", maxLength: 20_000 },
-                { type: "boolean" },
-                { type: "array", maxItems: 100, items: { type: "string", maxLength: 1_000 } },
-              ],
+            text: {
+              type: "string",
+              maxLength: 20_000,
+              description: "Text value for input fields.",
+            },
+            checked: {
+              type: "boolean",
+              description: "Checked state (true or false) for checkboxes and radios.",
+            },
+            values: {
+              type: "array",
+              maxItems: 100,
+              items: { type: "string", maxLength: 1_000 },
+              description: "Option values for multi-selects and select elements.",
             },
           },
-          required: ["ref", "value"],
+          required: ["ref"],
           additionalProperties: false,
         },
       },
@@ -256,7 +268,6 @@ const STORAGE: ToolSpec = {
         items: { type: "string", enum: ["cookies", "localStorage", "sessionStorage"] },
         minItems: 1,
         maxItems: 3,
-        uniqueItems: true,
         description: "Storage types to include. Defaults to all three.",
       },
       origin: ORIGIN,
@@ -337,39 +348,33 @@ const PERMISSIONS: ToolSpec = {
         items: { type: "string", enum: [...BROWSER_PERMISSIONS] },
         minItems: 1,
         maxItems: BROWSER_PERMISSIONS.length,
-        uniqueItems: true,
         description:
           "Permission names to grant or revoke. Camera and microphone use Chromium's fake devices.",
       },
       geolocation: {
+        type: ["object", "null"],
         description: "An emulated position for all the conversation's tabs, or null to clear it.",
-        anyOf: [
-          { type: "null" },
-          {
-            type: "object",
-            properties: {
-              latitude: {
-                type: "number",
-                minimum: -90,
-                maximum: 90,
-                description: "Latitude in degrees.",
-              },
-              longitude: {
-                type: "number",
-                minimum: -180,
-                maximum: 180,
-                description: "Longitude in degrees.",
-              },
-              accuracy: {
-                type: "number",
-                minimum: 0,
-                description: "Accuracy in meters, default 0.",
-              },
-            },
-            required: ["latitude", "longitude"],
-            additionalProperties: false,
+        properties: {
+          latitude: {
+            type: "number",
+            minimum: -90,
+            maximum: 90,
+            description: "Latitude in degrees.",
           },
-        ],
+          longitude: {
+            type: "number",
+            minimum: -180,
+            maximum: 180,
+            description: "Longitude in degrees.",
+          },
+          accuracy: {
+            type: "number",
+            minimum: 0,
+            description: "Accuracy in meters, default 0.",
+          },
+        },
+        required: ["latitude", "longitude"],
+        additionalProperties: false,
       },
     },
     required: ["action"],
@@ -394,18 +399,84 @@ function devtool(deps: BrowserDeps, spec: ToolSpec, op: ToolOp["op"]): ToolHandl
   };
 }
 
+function permissionsTool(deps: BrowserDeps): ToolHandler {
+  const base = devtool(deps, PERMISSIONS, "permissions");
+  return async (input, call) => {
+    const permissions =
+      typeof input === "object" && input !== null
+        ? (input as Record<string, unknown>).permissions
+        : undefined;
+    if (Array.isArray(permissions) && new Set(permissions).size !== permissions.length) {
+      throw new ToolError(
+        "browser_permissions does not accept duplicate permission names; pass each permission once and retry.",
+      );
+    }
+    return base(input, call);
+  };
+}
+
+function storageTool(deps: BrowserDeps): ToolHandler {
+  const base = devtool(deps, STORAGE, "storage");
+  return async (input, call) => {
+    const kinds =
+      typeof input === "object" && input !== null
+        ? (input as Record<string, unknown>).kinds
+        : undefined;
+    if (Array.isArray(kinds) && new Set(kinds).size !== kinds.length) {
+      throw new ToolError(
+        "browser_storage does not accept duplicate storage kinds; pass each kind once and retry.",
+      );
+    }
+    return base(input, call);
+  };
+}
+
+function fillFormTool(deps: BrowserDeps): ToolHandler {
+  return async (input, call) => {
+    const rawFields =
+      typeof input === "object" && input !== null
+        ? (input as Record<string, unknown>).fields
+        : undefined;
+    if (!Array.isArray(rawFields)) {
+      throw new ToolError(
+        "browser_fill_form requires a fields array; pass fields with ref and one of text, checked, or values and retry.",
+      );
+    }
+    const fields = rawFields.map((entry, index) => {
+      const field =
+        typeof entry === "object" && entry !== null ? (entry as Record<string, unknown>) : {};
+      const refLabel =
+        typeof field.ref === "string" && field.ref.length > 0 ? field.ref : `index ${index}`;
+      const provided = [field.text, field.checked, field.values].filter((v) => v !== undefined);
+      if (provided.length !== 1) {
+        throw new ToolError(
+          `Field ${refLabel} in browser_fill_form requires exactly one of text, checked, or values; pass one of them and retry.`,
+        );
+      }
+      const value =
+        field.text !== undefined
+          ? field.text
+          : field.checked !== undefined
+            ? field.checked
+            : field.values;
+      return { ref: field.ref, value };
+    });
+    return toResult(await runRequest(deps, call, { op: "fill_form", fields } as ToolOp));
+  };
+}
+
 export function registerDevTools(
   ctx: { tools: Pick<ExtensionContext["tools"], "register"> },
   deps: BrowserDeps,
 ): void {
   ctx.tools.register(VIEWPORT, devtool(deps, VIEWPORT, "viewport"));
-  ctx.tools.register(PERMISSIONS, devtool(deps, PERMISSIONS, "permissions"));
+  ctx.tools.register(PERMISSIONS, permissionsTool(deps));
   ctx.tools.register(CONSOLE, devtool(deps, CONSOLE, "console"));
   ctx.tools.register(NETWORK, devtool(deps, NETWORK, "network"));
   ctx.tools.register(EVALUATE, devtool(deps, EVALUATE, "evaluate"));
-  ctx.tools.register(STORAGE, devtool(deps, STORAGE, "storage"));
+  ctx.tools.register(STORAGE, storageTool(deps));
   ctx.tools.register(PDF, devtool(deps, PDF, "pdf"));
   ctx.tools.register(DRAG, devtool(deps, DRAG, "drag"));
   ctx.tools.register(DRAG_AT, devtool(deps, DRAG_AT, "drag_at"));
-  ctx.tools.register(FILL_FORM, devtool(deps, FILL_FORM, "fill_form"));
+  ctx.tools.register(FILL_FORM, fillFormTool(deps));
 }
