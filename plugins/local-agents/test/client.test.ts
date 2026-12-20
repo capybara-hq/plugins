@@ -297,6 +297,34 @@ describe("the local agents page", () => {
     expect(document.querySelectorAll("a")).toHaveLength(3);
     expect(text()).toContain("Untested");
   });
+  it.each(["zh", "en"] as const)(
+    "shows reported metadata on the right device in %s",
+    async (locale) => {
+      const devices = {
+        ...DEVICES,
+        devices: DEVICES.devices.map((d) => ({
+          ...d,
+          lastSeenAt: d.online ? null : "2026-12-19T08:30:00Z",
+          serviceVersion: d.online ? "0.1.0-rc.17" : null,
+        })),
+      };
+      const seen = locale === "zh" ? "上次在线" : "Last seen";
+      const version = locale === "zh" ? "服务版本" : "Service version";
+      mount({ devices, locale });
+      await flush();
+      expect(text()).toContain(seen);
+      expect(text()).not.toContain(version);
+      await click(button(locale === "zh" ? "系统设置" : "Settings"));
+      const rows = [...document.querySelectorAll('[data-fake-design="ItemListItem"]')];
+      const mac = rows.find((el) => el.textContent?.startsWith("Mac"))?.textContent;
+      const box = rows.find((el) => el.textContent?.startsWith("Box"))?.textContent;
+      expect(mac).toContain(`${version} 0.1.0-rc.17`);
+      expect(mac).not.toContain(seen);
+      expect(box).toContain(seen);
+      expect(box).not.toContain(version);
+      expect(text()).not.toMatch(/undefined|null|Invalid Date/);
+    },
+  );
   it("keeps settings limited to member links and detection", async () => {
     mount();
     await flush();
@@ -305,7 +333,7 @@ describe("the local agents page", () => {
     expect([...document.querySelectorAll("button")].some((b) => b.textContent === "Back")).toBe(
       false,
     );
-    expect(text()).not.toContain("Token usage");
+    expect(text()).not.toMatch(/Token usage|Last seen|Service version/);
     expect(document.querySelector('a[href="/account/notifications"]')).toBeTruthy();
     await click(button("Check all devices now"));
     expect(calls.at(-1)).toEqual({ id: "refreshUsage", payload: {} });
