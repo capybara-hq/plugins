@@ -1,6 +1,3 @@
-import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ModelRequest } from "@capybara-hq/plugin-sdk";
 import type { ModelCase, ModelObservation } from "@capybara-hq/testing";
@@ -13,22 +10,11 @@ const embedding = process.env.CAPYBARA_TEST_ARK_EMBED_MODEL || EMBED;
 const accessKeyId = "CAPYBARA_TEST_ARK_ACCESS_KEY_ID";
 const secretAccessKey = "CAPYBARA_TEST_ARK_SECRET_ACCESS_KEY";
 
-// rc.109 requires bearer placements even for the optional signed management fields (core#2405).
-function needsSigningFix() {
-  const entry = createRequire(import.meta.url).resolve("@capybara-hq/testing");
-  return (
-    JSON.parse(readFileSync(resolve(entry, "../../package.json"), "utf8")).version ===
-    "0.1.0-rc.109"
-  );
-}
-
 const skip = !process.env[key]
   ? `${key} unset`
   : process.platform !== "linux"
     ? "live comparison requires Linux isolation"
-    : needsSigningFix()
-      ? "testing rc.109 lacks core#2405"
-      : undefined;
+    : undefined;
 
 function chat(id: string, tool = false): ModelRequest {
   // model-provider@2 supports auto and none. Require the prompted call in the observation.
