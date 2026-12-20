@@ -634,3 +634,34 @@ it("redacts bearer credentials when clipping splits the scheme", async () => {
   await d.start(opts);
   expect((await rec.turn(1)).error).not.toContain("secret");
 });
+
+it("never retains titles from already completed calls in a long turn", async () => {
+  const { d, opts, rec } = open();
+  await d.start({ ...opts, text: "ask" });
+  await rec.next(isRequest);
+  // Keep the process alive while feeding a sustained stream below the bucket rate.
+  const clock = vi.spyOn(performance, "now");
+  const now = performance.now();
+  try {
+    for (let i = 0; i < 2100; i++) {
+      clock.mockReturnValue(now + (i + 1) * 60);
+      d["onNotification"](
+        "session/update",
+        {
+          sessionId: "abc",
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: String(i),
+            title: "finished",
+            status: "completed",
+          },
+        },
+        d["epoch"],
+      );
+      expect(d["titles"].size).toBe(0);
+    }
+    expect(rec.types().filter((t) => t === "activity")).toHaveLength(2100);
+  } finally {
+    clock.mockRestore();
+  }
+});

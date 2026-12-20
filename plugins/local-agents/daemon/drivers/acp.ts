@@ -602,14 +602,16 @@ export class AcpDriver extends BaseDriver {
         const id = this.toolId(u.toolCallId);
         if (id === undefined) return;
         const title = (str(u.title) ?? str(u.kind) ?? "Tool").slice(0, 200);
-        this.titles.set(id, title);
+        const status = activityStatus(u.status);
+        if (status === "running") this.titles.set(id, title);
+        else this.titles.delete(id);
         const detail = summarize(u.rawInput, 4000) || toolContentText(u.content).slice(0, 4000);
         this.output?.push({
           type: "activity",
           activityId: id,
           title,
           ...(detail !== "" && { detail }),
-          status: activityStatus(u.status),
+          status,
         });
         return;
       }
