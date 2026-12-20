@@ -202,6 +202,20 @@ describe("local-agents in a kernel", () => {
     owner = await login(k, "owner");
   });
 
+  it("allows all three new agent kinds but rejects unknown kinds in storage", async () => {
+    const id = await createOrg(owner, `Kinds-${randomUUID().slice(0, 8)}`);
+    await enable(owner, id, "local-agents");
+    const write = (kind: string) =>
+      sql`INSERT INTO plugin_local_agents.added_agents(org_id,account_id,device_id,kind) VALUES (${id},${id},${id},${kind})`.execute(
+        raw,
+      );
+    for (const kind of ["copilot", "qwen", "kimi"]) await write(kind);
+    await expect(write("unknown")).rejects.toMatchObject({
+      code: "23514",
+      constraint: "added_agents_kind_check",
+    });
+  });
+
   async function addClaude(defaults: { mode?: string } = {}) {
     const orgId = await createOrg(owner, `Manual-${randomUUID().slice(0, 8)}`);
     await enable(owner, orgId, "fake-dial-in");

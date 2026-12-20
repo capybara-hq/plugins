@@ -1,6 +1,8 @@
 import {
   DeviceAccessError,
   type JsonValue,
+  localAgentModePolicy,
+  localAgentSpecs,
   type PersonalDeviceView,
   type UiOrgActionArgs,
   type UiOrgQueryArgs,
@@ -8,6 +10,7 @@ import {
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentDetection, AgentKind, UsageReport } from "../daemon/protocol.js";
 import { CALL_BUDGET_MS, START_BUDGET_MS } from "../src/device-link.js";
+import { parseDetections } from "../src/mirror.js";
 import {
   createPage,
   NOT_STARTED,
@@ -886,5 +889,38 @@ it.each(["ensure", "request"])(
     });
     expect(c.ensured).toHaveLength(1);
     expect(c.requests).toHaveLength(phase === "ensure" ? 0 : 1);
+  },
+);
+it("projects device status and SDK policy for all six tools without translating IDs", async () => {
+  for (const s of localAgentSpecs()) await store.addAgent(OWNER, MAC, s.kind);
+  const rows = localAgentSpecs().map((s) =>
+    detection(s.kind, {
+      versionStatus: s.kind === "kimi" ? "newer" : "unverified",
+      testedUpTo: s.kind === "kimi" ? "1.9.0" : "unverified",
+      loggedIn: null,
+      modes: s.modes.map((m) => ({ id: m.id, label: "raw" })),
+    }),
+  );
+  await saveDetect(parseDetections(rows) ?? []);
+  const agents = (await devices()).devices[0]?.agents ?? [];
+  expect(agents).toHaveLength(6);
+  for (const a of agents) {
+    expect(a.status).toBe("ready");
+    expect(a.loginHint?.en).toContain("login");
+    expect(a.versionStatus).toBe(a.kind === "kimi" ? "newer" : "unverified");
+    for (const m of a.modes) {
+      const { tier, mayAsk, requiresOwnerReview } = localAgentModePolicy(a.kind, "person", m.id);
+      expect(m).toMatchObject({ tier, mayAsk, requiresOwnerReview });
+      expect(m.label.en).not.toBe("raw");
+    }
+  }
+});
+it.each(["legacy", "identity"] as const)(
+  "explains %s executables before offering installation",
+  async (unavailable) => {
+    await saveDetect([detection("kimi", { installed: false, unavailable })]);
+    const agent = (await devices()).devices[0]?.agents.find((a) => a.kind === "kimi");
+    expect(agent?.step?.command).toContain("@moonshot-ai/kimi-code");
+    expect(agent?.step?.text.en).toContain(unavailable === "legacy" ? "legacy" : "identity");
   },
 );

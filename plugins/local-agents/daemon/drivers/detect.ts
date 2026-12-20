@@ -28,7 +28,7 @@ import {
   spawnAgent,
   spawned,
 } from "./process.js";
-import { dedicatedTestedUpTo, versionWarning } from "./version.js";
+import { dedicatedTestedUpTo, versionStatus, versionWarning } from "./version.js";
 
 export interface AgentEnvOptions {
   /** The login environment (its PATH finds the binaries). */
@@ -138,6 +138,7 @@ export async function detectAgent(kind: AgentKind, o: AgentEnvOptions): Promise<
     installed: true,
     ...(version !== undefined && { version }),
     outdated,
+    versionStatus: versionStatus(base.testedUpTo, version),
     loggedIn: p.loggedIn,
     ...(reason !== undefined && reason !== "" && { reason }),
     models: p.models,
@@ -310,7 +311,8 @@ export async function detectAcpAgent<K extends LocalAgentKind>(
     models: [],
     efforts: [],
   };
-  const unavailable = (why: string) => ({
+  const unavailable = (why: string, unavailable?: AgentDetection["unavailable"]) => ({
+    ...(unavailable && { unavailable }),
     ...base,
     reason: `${why} ${d.installSteps ?? `Install ${label}.`}`,
   });
@@ -318,9 +320,10 @@ export async function detectAcpAgent<K extends LocalAgentKind>(
   if (!file) return unavailable(`${label} is not installed.`);
   try {
     const identity = d.preExecIdentity?.(realpathSync(file));
-    if (identity === "unknown") return unavailable(`Could not verify the identity of ${label}.`);
+    if (identity === "unknown")
+      return unavailable(`Could not verify the identity of ${label}.`, "identity");
     const version = identity === "legacy" ? "legacy" : await probeVersion(d, file, o);
-    if (version === "legacy") return unavailable(`Found a legacy version of ${label}.`);
+    if (version === "legacy") return unavailable(`Found a legacy version of ${label}.`, "legacy");
     if (version !== undefined) {
       base.version = version;
       if (olderThan(version, minVersion))
@@ -342,12 +345,14 @@ export async function detectAcpAgent<K extends LocalAgentKind>(
         acp?.protocolVersion === 1 && (!d.agentName || d.agentName.test(acp.name ?? "")),
       );
     }
-    if (!acp) return unavailable(`${label} did not answer ACP initialize.`);
+    if (!acp) return unavailable(`${label} did not answer ACP initialize.`, "handshake");
     base.acp = acp;
-    if (acp.protocolVersion !== 1) return unavailable(`${label} requires ACP protocol version 1.`);
+    if (acp.protocolVersion !== 1)
+      return unavailable(`${label} requires ACP protocol version 1.`, "handshake");
     if (d.agentName && !d.agentName.test(acp.name ?? ""))
-      return unavailable(`Unexpected ACP identity for ${label}.`);
+      return unavailable(`Unexpected ACP identity for ${label}.`, "identity");
     base.installed = true;
+    base.versionStatus = versionStatus(testedUpTo, version);
     base.models = await discoverModels(d, file, o);
     if (base.loggedIn === false) base.reason = `${label} is not logged in. ${d.loginSteps}`;
     else {
@@ -356,7 +361,7 @@ export async function detectAcpAgent<K extends LocalAgentKind>(
     }
     return base;
   } catch {
-    return unavailable(`Could not check ${label}.`);
+    return unavailable(`Could not check ${label}.`, "handshake");
   }
 }
 

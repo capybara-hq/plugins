@@ -256,7 +256,7 @@ describe("the page's actions", () => {
     expect(calls.at(-1)).toEqual({ id: "refreshUsage", payload: { deviceId: "dev-mac" } });
   });
 
-  it("opens the defaults form with the yolo mode labelled as asking no permissions", async () => {
+  it("keeps policy notes separate from the mode names in defaults", async () => {
     const claude = (DEVICES.devices[0]?.agents ?? [])[0];
     if (claude === undefined) throw new Error("fixture");
     const devices: DevicesResult = {
@@ -275,11 +275,17 @@ describe("the page's actions", () => {
                   id: "manual",
                   label: { en: "Ask before acting", zh: "操作前询问" },
                   noPrompts: false,
+                  tier: "ask",
+                  mayAsk: true,
+                  requiresOwnerReview: false,
                 },
                 {
                   id: "bypassPermissions",
                   label: { en: "Bypass permissions (yolo)", zh: "跳过权限检查" },
                   noPrompts: true,
+                  tier: "full",
+                  mayAsk: false,
+                  requiresOwnerReview: true,
                 },
               ],
             },
@@ -293,7 +299,8 @@ describe("the page's actions", () => {
     expect(text()).toContain(
       "Defaults apply only to new sessions. Switching modes in an existing session stops the local agent and restarts it in the new mode.",
     );
-    expect(text()).toContain("Bypass permissions (yolo) — asks no permissions");
+    expect(text()).toContain("Bypass permissions (yolo)");
+    expect(text()).not.toContain("asks no permissions");
     expect(text()).not.toContain("Ask before acting — asks no permissions");
     await click(button("Save"));
     expect(calls.at(-1)).toEqual({
@@ -343,3 +350,47 @@ it("keeps the normal first start prompt", async () => {
   expect(text()).toContain("Starting; confirm on this computer.");
   expect(text()).not.toContain("Restarting");
 });
+it.each(["zh", "en"] as const)(
+  "shows localized Kimi risk, version and login notices in %s",
+  async (locale) => {
+    const base = DEVICES.devices[0];
+    const row = base?.agents[0];
+    if (!row || !base) throw Error("Missing test fixture");
+    mount({
+      locale,
+      devices: {
+        refreshing: false,
+        devices: [
+          {
+            ...base,
+            agents: [
+              {
+                ...row,
+                kind: "kimi",
+                label: "Kimi Code CLI",
+                versionStatus: "newer",
+                loginHint: { zh: "登录状态未知", en: "Unknown login" },
+                defaults: { mode: "yolo" },
+                modes: [
+                  {
+                    id: "yolo",
+                    label: { zh: "自动", en: "Auto" },
+                    tier: "auto",
+                    mayAsk: true,
+                    requiresOwnerReview: false,
+                    noPrompts: false,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    await flush();
+    expect(text()).toContain(locale === "zh" ? "登录状态未知" : "Unknown login");
+    expect(text()).toContain(locale === "zh" ? "智能体无法启动" : "agents cannot start");
+    expect(text()).toContain(locale === "zh" ? "可能需要你确认" : "may need your confirmation");
+    expect(text()).toContain(locale === "zh" ? "工具没有更新" : "without a tool update");
+  },
+);

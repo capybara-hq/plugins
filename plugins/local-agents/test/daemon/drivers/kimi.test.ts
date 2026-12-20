@@ -74,6 +74,7 @@ require("node:fs").writeFileSync(require("node:path").join(process.env.FAKE_STAT
   expect(await detect()).toMatchObject({
     installed: false,
     reason: expect.stringMatching(/legacy/),
+    unavailable: "legacy",
   });
   expect(existsSync(marker)).toBe(false);
   expect(await reg.usage("kimi")).toMatchObject({ unsupported: true });
@@ -300,4 +301,10 @@ it("filters persistent kinds and IDs even on one-time options", async () => {
   });
   await d.start({ ...opts, text: "ask" });
   expect((await rec.next(isRequest)).options.map((o) => o.decision)).toEqual(["deny"]);
+});
+it("accepts ordinary comments containing secondary and non-interpreter substrings", () => {
+  const { m } = setup();
+  const file = join(m.dir, "entry");
+  writeFileSync(file, "#!/usr/bin/env node\n// secondary, notpython and happypypy\n");
+  expect(descriptors.kimi.preExecIdentity?.(file)).toBe("ok");
 });

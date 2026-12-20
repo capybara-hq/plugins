@@ -142,6 +142,17 @@ function UsageBlock({ usage, measuring }: { usage: UsageView | undefined; measur
   );
 }
 
+function ModeNotes({ agent, id }: { agent: AgentView; id: string | undefined }) {
+  const { t } = useLocale();
+  const mode = agent.modes.find((m) => m.id === (id || agent.defaultMode));
+  return (
+    <>
+      {mode?.mayAsk && <Text variant="small">{t(COPY.confirmation)}</Text>}
+      {mode?.tier === "auto" && <Text variant="small">{t(COPY.risk)}</Text>}
+    </>
+  );
+}
+
 function DefaultsForm({
   agent,
   busy,
@@ -186,11 +197,12 @@ function DefaultsForm({
             own,
             ...agent.modes.map((m) => ({
               value: m.id,
-              label: m.noPrompts ? `${t(m.label)} — ${t(COPY.noPrompts)}` : t(m.label),
+              label: t(m.label),
             })),
           ]}
         />
       </Field>
+      <ModeNotes agent={agent} id={mode} />
       <Stack direction="row" gap={8} wrap>
         <Button variant="primary" loading={busy} onClick={() => onSave({ model, effort, mode })}>
           {t(COPY.save)}
@@ -227,6 +239,8 @@ function AgentRow({ device, agent, usage, measuring, run }: RowProps) {
 
   const added = agent.status !== "not_added";
   const status = STATUS[agent.status];
+  const version = agent.versionStatus;
+
   const detail =
     agent.status === "not_added"
       ? agent.found === true
@@ -243,7 +257,7 @@ function AgentRow({ device, agent, usage, measuring, run }: RowProps) {
       marks={<Badge tone={status.tone}>{t(status.label)}</Badge>}
       {...(detail !== undefined && { meta: detail })}
       actions={
-        device.online && !device.restarting && !added ? (
+        device.online && !device.restarting && !added && !agent.step ? (
           <Button variant="default" loading={busy === ACTION_ADD} onClick={() => go(ACTION_ADD)}>
             {t(COPY.add)}
           </Button>
@@ -268,6 +282,18 @@ function AgentRow({ device, agent, usage, measuring, run }: RowProps) {
       <Stack gap={8}>
         {!device.restarting && agent.step !== undefined && device.step === undefined && (
           <StepBlock step={agent.step} />
+        )}
+        {device.online && !device.restarting && !device.step && !agent.step && (
+          <>
+            {agent.loginHint && <Text variant="small">{t(agent.loginHint)}</Text>}
+            {version && version !== "verified" && (
+              <Text variant="small">
+                {t(version === "unknown" ? COPY.unknownVersion : COPY[version])}
+              </Text>
+            )}
+            {agent.kind === "copilot" && <Text variant="small">{t(COPY.policy)}</Text>}
+            {!editing && <ModeNotes agent={agent} id={agent.defaults.mode} />}
+          </>
         )}
         {error !== null && (
           <Text variant="small" tone="fail">

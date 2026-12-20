@@ -40,6 +40,7 @@ describe("detect", () => {
     expect(byKind(agents, "claude")).toMatchObject({
       installed: true,
       version: "2.1.325",
+      versionStatus: "unverified",
       minVersion: "2.1",
       outdated: false,
       loggedIn: true,
@@ -75,6 +76,7 @@ describe("detect", () => {
     expect(byKind(agents, "agy")).toMatchObject({
       installed: true,
       version: "1.5.30",
+      versionStatus: "unverified",
       outdated: false,
       loggedIn: true,
       models: [
