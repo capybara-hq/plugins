@@ -8,7 +8,7 @@ import {
 } from "@capybara-hq/plugin-sdk";
 import { z } from "zod";
 
-/** 各区域的开放平台域名。`feishu`（飞书，国内）先在枚举里预留，M4 只支持 `lark`（国际版）。 */
+/** Keep the published region enum aligned with the reviewed login and API origins. */
 export const REGION_DOMAINS = { lark: "https://open.larksuite.com" } as const;
 /**
  * 各区域网页授权页的域名（https://open.larksuite.com/document/common-capabilities/sso/api/obtain-oauth-code ，
@@ -60,27 +60,19 @@ export type LarkDirectoryConfig = z.infer<typeof LarkDirectory>;
  * plugin fails if the same tenant uses an app other than the login app.
  *
  * The login and API-base fields are platform-only: `channel@1` and `identity-source@1` carry no org config
- * (login runs before an org is known), and the long connection cannot go through `ctx.net`. `directory` is
+ * (login runs before an org is known), and the kernel owns long-connection discovery. `directory` is
  * overridable: an org saves its own app, otherwise it follows the platform's.
  */
 export const LarkDeployment = z.object({
   region: platformOnly(
-    ui(
-      z
-        .enum(["lark", "feishu"])
-        .default("lark")
-        .refine((r) => r === "lark", {
-          message: "region feishu is reserved; only lark is supported",
-        }),
-      {
-        label: { zh: "区域", en: "Region" },
-        capability: [
-          CHANNEL_EXTENSION_POINT,
-          IDENTITY_SOURCE_EXTENSION_POINT,
-          DIRECTORY_EXTENSION_POINT,
-        ],
-      },
-    ),
+    ui(z.enum(["lark"]).default("lark"), {
+      label: { zh: "区域", en: "Region" },
+      capability: [
+        CHANNEL_EXTENSION_POINT,
+        IDENTITY_SOURCE_EXTENSION_POINT,
+        DIRECTORY_EXTENSION_POINT,
+      ],
+    }),
   ).meta({
     purpose: {
       zh: "选择平台调用开放接口和引导成员登录时使用的 Lark 区域。",

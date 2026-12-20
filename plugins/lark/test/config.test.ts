@@ -45,3 +45,15 @@ it("refuses a plaintext login secret in an isolated setup and accepts the projec
   );
   await expect(setup({ appId })).resolves.toBeUndefined();
 });
+
+it("restricts both runtime and isolated deployment schemas to the reviewed Lark sign-in region", () => {
+  expect(LarkDeployment.parse({ region: "lark" }).apiUrl).toBe("https://open.larksuite.com");
+  expect(LarkDeployment.safeParse({ region: "feishu" }).success).toBe(false);
+  expect(configJsonSchema(LarkDeployment)).toMatchObject({
+    properties: { region: { enum: ["lark"], default: "lark" } },
+  });
+  expect(extension.permissions?.identityPolicy).toMatchObject({
+    authorizeUrl: "https://accounts.larksuite.com/open-apis/authen/v1/authorize",
+    tokenUrl: "https://open.larksuite.com/open-apis/authen/v2/oauth/token",
+  });
+});
