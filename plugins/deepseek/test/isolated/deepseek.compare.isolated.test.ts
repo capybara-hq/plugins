@@ -61,15 +61,18 @@ function summary(name: string, tier: string, value: ModelObservation) {
 }
 
 function compare(name: string, a: ModelObservation, b: ModelObservation) {
-  for (const result of [a, b]) {
-    if ("errorKind" in result) expect(result.errorKind).not.toBe("redacted");
+  if (name === "invalid" || "errorKind" in a || "errorKind" in b) {
+    const inProcess = "errorKind" in a ? a.errorKind : "ok";
+    const isolated = "errorKind" in b ? b.errorKind : "ok";
+    if (
+      name === "invalid" &&
+      inProcess !== "ok" &&
+      inProcess !== "redacted" &&
+      inProcess === isolated
+    )
+      return;
+    throw new Error(`${name}: inProcess=${inProcess}, isolated=${isolated}`);
   }
-  if ("errorKind" in a || "errorKind" in b) {
-    if (!("errorKind" in a && "errorKind" in b)) throw new Error("Only one tier failed");
-    expect(a.errorKind).toBe(b.errorKind);
-    return;
-  }
-  expect(name).not.toBe("invalid");
 
   if (!("type" in a && "type" in b)) throw new Error("Expected two terminal chat events");
   for (const result of [a, b]) {
@@ -92,6 +95,14 @@ function compare(name: string, a: ModelObservation, b: ModelObservation) {
     }
   }
 }
+
+it("rejects matching auth errors for every required success", () => {
+  const auth = { errorKind: "auth" } as const;
+  for (const name of Object.keys(cases)) {
+    if (name === "invalid") continue;
+    expect(() => compare(name, auth, auth)).toThrow(`${name}: inProcess=auth, isolated=auth`);
+  }
+});
 
 describe.skipIf(!!skip)(skip ?? "deepseek live tier comparison", () => {
   const entries = Object.entries(cases);
