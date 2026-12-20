@@ -22,6 +22,7 @@ it("registers only the reviewed transport without accessing secrets, network or 
       { provide },
       {
         get(target, key) {
+          if (key === "config") return {};
           if (key !== "provide") throw Error("Unexpected capability");
           return target.provide;
         },

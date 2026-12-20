@@ -107,35 +107,42 @@ const plugin = defineExtension({
     },
   },
   // The package review includes tables created by historical migrations, even
-  // though the final migration drops them and setup never requests a database.
+  // though setup does not use them. Keep them until old revisions have drained.
   migrations: {
     path: "../migrations",
     tables: [
       {
         value: "commands",
         purpose: {
-          en: "Retires the in-process provider's command history.",
-          zh: "移除旧版进程内提供方的命令历史。",
+          en: "Preserves the in-process provider's command history.",
+          zh: "保留旧版进程内提供方的命令历史。",
         },
       },
       {
         value: "instances",
         purpose: {
-          en: "Retires the in-process provider's sandbox bindings.",
-          zh: "移除旧版进程内提供方的沙箱绑定。",
+          en: "Preserves the in-process provider's sandbox bindings.",
+          zh: "保留旧版进程内提供方的沙箱绑定。",
         },
       },
       {
         value: "stop_receipts",
         purpose: {
-          en: "Retires the in-process provider's stop receipts.",
-          zh: "移除旧版进程内提供方的停止回执。",
+          en: "Preserves the in-process provider's stop receipts.",
+          zh: "保留旧版进程内提供方的停止回执。",
         },
       },
     ],
   },
   config: { deployment: DeploymentConfig },
   setup(ctx) {
+    // Refuse registration without reading a credential, even if its value is undefined.
+    if (
+      typeof ctx.config !== "object" ||
+      ctx.config === null ||
+      Object.hasOwn(ctx.config, "apiKey")
+    )
+      throw new Error("E2B requires a brokered child config without apiKey");
     ctx.provide(DEVICE_PROVIDER_EXTENSION_POINT, {
       transport: "e2b",
       declarations: {

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { createOrg, enableOrgExtension, login } from "@capybara-hq/testing";
 import {
   expectIsolated,
   type IsolatedTestKernel,
@@ -11,7 +12,8 @@ import {
   startIsolatedTestKernel,
   startIsolationStack,
 } from "@capybara-hq/testing/isolation";
-import { afterAll, beforeAll, describe, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import plugin from "../../src/index.js";
 
 const PLUGIN = "device-e2b";
 const PLUGIN_DIR = fileURLToPath(new URL("../../", import.meta.url));
@@ -30,6 +32,16 @@ describe.runIf(process.env.CAPYBARA_TEST_REQUIRE_ISOLATION === "1" && !configure
     });
   },
 );
+
+// Exercise the exact setup gate even on hosts without the isolation Engine.
+// A key with no value is still a leak of the field into child config.
+it("rejects an apiKey field in child config before registering any transport", async () => {
+  const provide = vi.fn();
+  await expect(async () =>
+    plugin.setup({ config: { apiKey: undefined }, provide } as never),
+  ).rejects.toThrow(/child config/);
+  expect(provide).not.toHaveBeenCalled();
+});
 
 describe.skipIf(!configured)("device-e2b on the isolated tier", () => {
   let stack: IsolationStack;
@@ -74,7 +86,18 @@ describe.skipIf(!configured)("device-e2b on the isolated tier", () => {
     if (work) await rm(work, { recursive: true, force: true });
   });
 
-  it("boots as a config-declared archive and runs its server isolated", async () => {
+  it("admits the brokered {transport: e2b} provider with no apiKey in child config", async () => {
     await expectIsolated(kernel, PLUGIN);
+    // The packed setup checks the real child's config before calling provide.
+    // The host codec accepts device-e2b only with transport "e2b". Query the
+    // serving registry through the device list so a child that skips provide fails.
+    const admin = await login(kernel, "admin");
+    const org = await createOrg(admin, "E2B");
+    await enableOrgExtension(admin, org, PLUGIN);
+    const response = await admin({ method: "GET", url: `/api/v1/orgs/${org}/devices` });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().providers).toContainEqual(
+      expect.objectContaining({ plugin: PLUGIN, dialIn: false }),
+    );
   });
 });

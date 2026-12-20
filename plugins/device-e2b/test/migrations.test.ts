@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { createDb, startTestPostgres } from "@capybara-hq/testing";
 import { expect, it } from "vitest";
 
-it("retires the legacy tables after upgrade and on replay without touching public tables", async () => {
+it("preserves legacy tables and bindings during the expand release", async () => {
   const dir = new URL("../migrations/", import.meta.url);
   const files = readdirSync(dir)
     .filter((x) => x.endsWith(".sql"))
@@ -24,7 +24,18 @@ it("retires the legacy tables after upgrade and on replay without touching publi
   });
   try {
     const tables = await db.introspection.getTables();
-    expect(tables.filter((t) => t.schema === "plugin_device_e2b")).toEqual([]);
+    expect(
+      tables
+        .filter((t) => t.schema === "plugin_device_e2b")
+        .map((t) => t.name)
+        .sort(),
+    ).toEqual(["commands", "instances", "stop_receipts"]);
+    expect(
+      await db
+        .selectFrom("plugin_device_e2b.instances")
+        .select(["sandbox_id", "device_name"])
+        .execute(),
+    ).toEqual([{ sandbox_id: "id", device_name: "cap-device-x" }]);
     expect(tables.some((t) => t.schema === "public" && t.name === "instances")).toBe(true);
   } finally {
     await db.destroy();

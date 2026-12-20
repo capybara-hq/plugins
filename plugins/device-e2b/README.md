@@ -25,9 +25,12 @@ still applies.
 
 ## Upgrade
 
-Drain all in-process revisions before activating this version. The migration removes the old
-instance, command and stop tables. Save needed files and review the team-wide dry run of
-`capybara devices e2b cleanup-legacy` before confirming deletion. See the
+Save needed files and drain all in-process revisions before switching. This release keeps
+`instances`, `commands` and `stop_receipts` unused. A separate migration can drop them
+after one release with documented evidence that the old revisions have drained.
+
+Review the dry run of `capybara devices e2b cleanup-legacy`. Use `--confirm <digest>` with
+its printed digest to delete only attributed VMs. Unattributed VMs require manual review. See the
 [kernel upgrade guide](https://github.com/capybara-hq/core/blob/main/docs/deploy/upgrade.md).
 
 ## Icon
