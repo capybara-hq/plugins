@@ -12,7 +12,7 @@ function identify(file: string) {
       const size = readSync(fd, head, 0, head.length, 0);
       if (!size) return "unknown";
       const prefix = head.toString("utf8", 0, size);
-      if (/python|pypy|\buv\s+run\b|pipx|conda/i.test(prefix)) return "legacy";
+      if (/\bpython|\bpypy|\buv\s+run\b|\bpipx\b|\bconda\b/i.test(prefix)) return "legacy";
       const newline = head.subarray(0, size).indexOf(0x0a);
       if (newline < 0) return "unknown";
       const first = head.toString("utf8", 0, newline);

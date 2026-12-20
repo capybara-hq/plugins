@@ -17,6 +17,8 @@ export interface ChoiceOption {
 /** What `detect` reports of one agent on this machine. */
 export interface AgentDetection {
   testedUpTo?: string;
+  versionStatus?: "unverified" | "unknown" | "newer" | "verified";
+  unavailable?: "legacy" | "identity" | "handshake";
   acp?: { protocolVersion: number; name?: string; capabilities: Record<string, unknown> };
   kind: AgentKind;
   installed: boolean;

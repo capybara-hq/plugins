@@ -141,6 +141,8 @@ const LOGIN_COMMAND: Record<AgentKind, string> = {
 };
 
 const UPGRADE_COMMAND: Partial<Record<AgentKind, string>> = {
+  copilot: "npm install -g @github/copilot@latest",
+  kimi: "npm install -g @moonshot-ai/kimi-code@latest",
   claude: "claude update",
   qwen: "npm install -g @qwen-code/qwen-code@latest",
   codex: "npm install -g @openai/codex@latest",
@@ -149,7 +151,34 @@ const UPGRADE_COMMAND: Partial<Record<AgentKind, string>> = {
 /** What must be fixed on the device before the agent can run, from its detect result. */
 export function fixFor(kind: AgentKind, d: AgentDetection): Step | undefined {
   const label = labelOf(kind);
-  if (!d.installed) return INSTALL[kind];
+  if (!d.installed) {
+    const install = INSTALL[kind];
+    if (d.unavailable === "legacy")
+      return {
+        ...install,
+        text: text(
+          "检测到旧版 Kimi CLI。请安装新版 Kimi Code CLI，并确保终端优先使用新版。",
+          "A legacy Kimi CLI was found. Install Kimi Code CLI and put it first on the terminal PATH.",
+        ),
+      };
+    if (d.unavailable === "identity")
+      return {
+        ...install,
+        text: text(
+          `无法确认 ${label} 的程序身份。请安装受支持的版本。`,
+          `Could not verify the identity of ${label}. Install a supported version.`,
+        ),
+      };
+    if (d.unavailable === "handshake")
+      return {
+        ...install,
+        text: text(
+          `${label} 未能建立 ACP 连接。请检查安装和版本。`,
+          `${label} could not connect over ACP. Check its installation and version.`,
+        ),
+      };
+    return install;
+  }
   if (d.outdated) {
     const upgrade = UPGRADE_COMMAND[kind];
     return {
@@ -446,30 +475,57 @@ export function createPage(deps: PageDeps) {
     detect: AgentDetection | undefined,
     blocked: Blocked | null,
   ): AgentView {
-    const modes = (detect?.modes ?? []).map((m) => ({
-      id: m.id,
-      label: MODE_LABELS[kind]?.[m.id] ?? { zh: m.label, en: m.label },
-      noPrompts: localAgentModePolicy(kind, "person", m.id).elevated,
-    }));
+    const modes = (detect?.modes ?? []).map((m) => {
+      const { tier, mayAsk, requiresOwnerReview, elevated } = localAgentModePolicy(
+        kind,
+        "person",
+        m.id,
+      );
+      return {
+        id: m.id,
+        label: MODE_LABELS[kind][m.id] ?? { zh: m.label, en: m.label },
+        noPrompts: elevated,
+        tier,
+        mayAsk,
+        requiresOwnerReview,
+      };
+    });
     const view: AgentView = {
       kind,
       label: labelOf(kind),
       status: "not_added",
       found: detect === undefined ? null : detect.installed,
+      defaultMode: localAgentModePolicy(kind, "person").mode,
       defaults: added?.defaults ?? {},
       models: detect?.models ?? [],
       efforts: detect?.efforts ?? [],
       modes,
     };
     if (detect?.version !== undefined) view.version = detect.version;
-    if (added === undefined) return view;
+    if (detect?.installed && !detect.outdated) {
+      view.versionStatus = detect.versionStatus;
+      if (detect.loggedIn === null) {
+        const command = kind === "qwen" ? "qwen → /auth" : LOGIN_COMMAND[kind];
+        view.loginHint = text(
+          `无法确认登录状态。你可以先启动，如需登录，请在终端使用 ${command}。`,
+          `Could not verify login. You can start now. If needed, sign in from a terminal with ${command}.`,
+        );
+      }
+    }
+    if (added === undefined) {
+      if (detect && (!detect.installed || detect.outdated)) {
+        const step = fixFor(kind, detect);
+        if (step) view.step = step;
+      }
+      return view;
+    }
     if (blocked !== null) return { ...view, status: "pending", step: stepOfBlocked(blocked) };
     if (device.hostServices !== true) return { ...view, status: "pending", step: STEP_DISABLED };
     // nothing known yet (the consent, or what is installed): checking, with no step to take
     if (detect === undefined) return { ...view, status: "unknown" };
     const fix = fixFor(kind, detect);
     if (fix !== undefined) return { ...view, status: "pending", step: fix };
-    return { ...view, status: detect.loggedIn === true ? "ready" : "unknown" };
+    return { ...view, status: "ready" };
   }
 
   async function devicesQuery(a: UiOrgQueryArgs): Promise<DevicesResult> {
