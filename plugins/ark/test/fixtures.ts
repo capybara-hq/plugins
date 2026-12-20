@@ -477,12 +477,20 @@ function imageRoute(b: ImageBody): FakeResponse {
 }
 
 /** Routes for the conformance suite: `/api/v3/models`, chat, multimodal embeddings and images. */
-export function arkRoutes(): (req: FakeRequest) => FakeResponse {
+export function arkRoutes(mode: "unit" | "packed" = "unit"): (req: FakeRequest) => FakeResponse {
   const cachedPrefixes = new Set<string>();
   const issued = new Set<string>();
   let n = 0;
   return (req) => {
-    if (req.headers.authorization !== "Bearer ark-fixture") {
+    // Packed conformance supplies a random UUID through the reviewed bearer placement.
+    const auth = req.headers.authorization;
+    const valid =
+      mode === "packed"
+        ? /^Bearer [0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+            auth ?? "",
+          )
+        : auth === "Bearer ark-fixture";
+    if (!valid) {
       return errorJson(401, {
         code: "AuthenticationError",
         message: "The API key format is incorrect.",

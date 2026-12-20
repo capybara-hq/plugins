@@ -31,6 +31,18 @@ import {
 
 const PLUGIN = "ark";
 
+it("accepts a generated bearer only in the packed Ark fixture", () => {
+  const request = {
+    path: "/api/v3/models",
+    body: null,
+    headers: { authorization: `Bearer ${crypto.randomUUID()}` },
+  };
+  const packed = arkRoutes("packed");
+  expect(arkRoutes()(request)).toMatchObject({ status: 401 });
+  expect(packed({ ...request, headers: {} })).toMatchObject({ status: 401 });
+  expect(packed(request)).toMatchObject({ status: 200 });
+});
+
 describeModelProviderConformance("ark (fixtures, seed)", async () => {
   const server = await startFakeModelServer(arkRoutes());
   return {
