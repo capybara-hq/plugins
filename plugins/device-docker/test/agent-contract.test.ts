@@ -363,7 +363,7 @@ PY`,
               maxBytes: 512,
             }),
           ),
-        ).toBeDefined();
+        ).toBe("launch_failed");
       await sh(c, "capybara-svc-0", `chmod 0666 ${socket}`);
       await refuse();
       await sh(
@@ -484,6 +484,67 @@ import os,sys,time,signal,socket,struct,glob,runpy,json,subprocess
 ${script}
 PY`,
         );
+      it("rejects a foreign socket owner even with mode 0600", async () => {
+        const c = await ready();
+        await python(
+          c,
+          `
+s=socket.socket(socket.AF_UNIX)
+s.bind("/tmp/foreign")
+os.chmod("/tmp/foreign",0o600)
+`,
+        );
+        await python(
+          c,
+          `
+m=runpy.run_path("/opt/cap/supervisor")
+try:
+    m["checked_socket"]("/tmp/foreign")
+except m["Refusal"] as e:
+    assert e.code=="invalid_frame" and str(e)=="Invalid field: service socket"
+else:
+    raise AssertionError("foreign owner accepted")
+`,
+          "capybara-svc-0",
+        );
+      });
+      it("rejects an in-tree socket when the peer changes effective uid", async () => {
+        const c = await ready();
+        await python(
+          c,
+          `
+m=runpy.run_path("/opt/cap/supervisor")
+# Stand in for the launch supervisor. All credentials and ancestry come from the kernel.
+m["verify_peer"].__globals__["service_live"]=lambda rec,inc: True
+rec={"pid":os.getpid(),"runAs":"capybara-svc-0"}
+slot=m["uid_of"](rec["runAs"])
+root,worker=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+pid=os.fork()
+if pid==0:
+    root.close()
+    os.seteuid(slot)
+    conn,other=socket.socketpair()
+    os.seteuid(0)
+    assert m["peer"](conn)[:2]==(os.getpid(),slot) and os.geteuid()!=slot
+    socket.send_fds(worker,[b"peer"],[conn.fileno()])
+    if worker.recv(8):
+        worker.sendall(b"ready")
+        os._exit(1)
+    os._exit(0)
+worker.close()
+try:
+    root.settimeout(4)
+    m["verify_peer"](root,rec,"test")
+except m["Refusal"] as e:
+    assert e.code=="invalid_frame" and str(e)=="Invalid field: service peer"
+else:
+    raise AssertionError("changed peer accepted")
+finally:
+    root.close()
+    assert os.waitpid(pid,0)==(pid,0)
+`,
+        );
+      });
       it.each(["busy", "closing", "dead"])("kill.all survives a %s relay", async (mode) => {
         const c = await ready();
         await start(c);

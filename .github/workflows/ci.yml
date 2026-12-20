@@ -169,6 +169,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - env:
+          CAPYBARA_TEST_REQUIRE_DOCKER: "1"
           SHARD: ${{ matrix.shard }}
           TOTAL: ${{ needs.changes.outputs.test-shard-total }}
           DIRS: ${{ needs.changes.outputs.test-dirs }}

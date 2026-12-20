@@ -28,9 +28,13 @@ assurance that the transport can safely use a value.
 | `deniedCidrs` | Up to 64 strings | Validate each IPv4 or IPv6 CIDR before applying the extra denials in all modes. |
 | `refuseOpenNetwork` | Boolean, default false | Require allowlists when true. |
 
-The provider supports public host allowlists. Private hosts, service management and streams
-are unavailable in this revision. Files survive destroying an instance until its file system
-is deleted.
+The provider supports public host allowlists. Private hosts and host services remain disabled.
+Files survive destroying an instance until its file system is deleted.
+
+The descriptor advertises `serviceStatus`, `ensureService`, `stopService`, `serviceRequest`
+and `openStream` for sandbox services. The plugin refuses direct calls. The kernel filters
+these methods against its own transport capabilities, so older kernels that lack Docker
+service support continue to report them as unavailable.
 
 ## Image contract v2
 

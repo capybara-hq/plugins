@@ -21,6 +21,12 @@ export const dockerAvailable =
   process.env.CAPYBARA_TEST_NO_DOCKER !== "1" &&
   spawnSync("docker", ["info", "--format", "{{.ServerVersion}}"], { stdio: "ignore" }).status === 0;
 
+if (!dockerAvailable && process.env.CAPYBARA_TEST_REQUIRE_DOCKER === "1") {
+  throw new Error(
+    "Docker is required for device-docker tests. Enable Docker and check docker info.",
+  );
+}
+
 /** The socket proxy image (the same as core's docker/compose.yaml, pinned by digest). */
 export const SOCKET_PROXY_IMAGE =
   "haproxy:3.2-alpine@sha256:254e6370f01cd654e0744edf607c67f33777c1b6a9dc0d4b28bcba7171460122";
