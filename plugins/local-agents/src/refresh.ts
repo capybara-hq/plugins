@@ -1,3 +1,4 @@
+import { USAGE_REFRESH_MS } from "./page-types.js";
 // The background work on a device's daemon, shared by the conversation target and the plugin
 // page: a passive read asks for the detect or usage probes that are due (each claimed across
 // replicas), checks again whether a blocked device can be reached, and delivers the deletions the
@@ -23,8 +24,6 @@ import {
 } from "./device-link.js";
 import type { Blocked, DeviceState, Owner, Store, UsageRow } from "./store.js";
 
-/** A usage report older than this is refreshed in the background by a passive read. */
-export const USAGE_REFRESH_MS = 10 * 60_000;
 /** How long one asked-for detect may run before another replica or call asks again. */
 const DETECT_CLAIM_GUARD_MS = 30_000;
 /** How long one asked-for usage probe may run before it is asked again (agy takes 4–8 s). */

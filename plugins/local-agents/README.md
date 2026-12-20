@@ -45,6 +45,12 @@ overrides. New conversations resolve the SDK's safe person mode, and the tool se
 own model and effort. Settings open for the first selected tool. Saved overrides belong to
 the organization, account, device and tool. They do not change running conversations.
 
+Cards show the smallest fresh remaining quota window. Open a card for all windows,
+account details and reset times. A hidden tool keeps its settings and history and has
+no launch link. A saved model that the device no longer lists can be cleared, replaced
+or retained while changing another setting. It is ignored at launch. The model filter
+only selects IDs from the device report.
+
 Future `peer_start` support must explicitly read that same row and revalidate the selected
 model, effort and mode for the requested tool, version and initiator. Reject missing or
 incompatible choices that would widen access. Never fall back to a higher permission tier.

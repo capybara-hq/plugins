@@ -287,9 +287,9 @@ describe("add", () => {
     expect(await act("add", payload)).toHaveProperty("invalidate");
     expect(c.requests.map((r) => r.body)).toEqual([{ op: "detect" }]);
     expect(await store.addedAgents(OWNER)).toEqual([
-      { deviceId: MAC, kind: "claude", defaults: { model: "opus" } },
-      { deviceId: MAC, kind: "codex", defaults: {} },
-      { deviceId: MAC, kind: "agy", defaults: {} },
+      { deviceId: MAC, kind: "claude", showInPicker: true, defaults: { model: "opus" } },
+      { deviceId: MAC, kind: "codex", showInPicker: true, defaults: {} },
+      { deviceId: MAC, kind: "agy", showInPicker: true, defaults: {} },
     ]);
   });
 
