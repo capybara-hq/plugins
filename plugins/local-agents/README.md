@@ -37,6 +37,19 @@ the web or the mobile app, while it runs on their computer with their own login 
   times). Opening a page uses the cached usage and refreshes it in the background when it is older
   than 10 minutes. The refresh button always refreshes.
 
+### Registration and defaults
+
+Select installed tools on one device. The plugin validates them against one fresh detection
+and inserts the selection together, preserving any existing defaults. A new row has no
+overrides. New conversations resolve the SDK's safe person mode, and the tool selects its
+own model and effort. Settings open for the first selected tool. Saved overrides belong to
+the organization, account, device and tool. They do not change running conversations.
+
+Future `peer_start` support must explicitly read that same row and revalidate the selected
+model, effort and mode for the requested tool, version and initiator. Reject missing or
+incompatible choices that would widen access. Never fall back to a higher permission tier.
+The page does not start peers.
+
 ## Requirements
 
 - **A protocol 10 capybara-device on macOS or Linux** connected through `device-local`, with host

@@ -87,7 +87,7 @@ export interface Store {
   addedAgents(o: Owner): Promise<AddedAgent[]>;
   addedAgent(o: Owner, deviceId: string, kind: AgentKind): Promise<AddedAgent | undefined>;
   /** Adds the agent on the device (a no-op when it is there); the defaults of a new row are empty. */
-  addAgent(o: Owner, deviceId: string, kind: AgentKind): Promise<void>;
+  addAgent(o: Owner, deviceId: string, selection: AgentKind | AgentKind[]): Promise<void>;
   removeAgent(o: Owner, deviceId: string, kind: AgentKind): Promise<void>;
   /** Replaces the defaults of an added agent; false when it is not added. */
   setShowInPicker(o: Owner, deviceId: string, kind: AgentKind, show: boolean): Promise<boolean>;
@@ -214,10 +214,18 @@ export function pgStore(getDb: () => Kysely<any>): Store {
         : { deviceId, kind, showInPicker: r.show_in_picker, defaults: defaultsOf(r.defaults) };
     },
 
-    async addAgent(o, deviceId, kind) {
+    async addAgent(o, deviceId, selection) {
+      const kinds = Array.isArray(selection) ? selection : [selection];
       await getDb()
         .insertInto("added_agents")
-        .values({ org_id: o.orgId, account_id: o.accountId, device_id: deviceId, kind })
+        .values(
+          kinds.map((kind) => ({
+            org_id: o.orgId,
+            account_id: o.accountId,
+            device_id: deviceId,
+            kind,
+          })),
+        )
         .onConflict((oc) => oc.columns(["org_id", "account_id", "device_id", "kind"]).doNothing())
         .execute();
     },

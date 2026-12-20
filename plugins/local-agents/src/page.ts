@@ -504,6 +504,7 @@ export function createPage(deps: PageDeps) {
       modes,
     };
     if (detect) {
+      if (detect.unavailable) view.unavailable = detect.unavailable;
       view.minVersion = detect.minVersion;
       view.outdated = detect.outdated;
       if (added && defaultModelUnavailable(added, detect)) view.defaultModelUnavailable = true;
@@ -524,7 +525,7 @@ export function createPage(deps: PageDeps) {
       }
     }
     if (added === undefined) {
-      if (detect && (!detect.installed || detect.outdated)) {
+      if (detect) {
         const step = fixFor(kind, detect);
         if (step) view.step = step;
       }
@@ -721,30 +722,32 @@ export function createPage(deps: PageDeps) {
   async function add(
     a: UiOrgActionArgs,
     deviceId: string,
-    kind: AgentKind,
+    selection: AgentKind[],
   ): Promise<UiActionResult> {
     const owner = ownerOf(a);
     const device = await deviceOf(a, deviceId);
     if (device === undefined) return refuse(NOT_YOUR_DEVICE);
-    if ((await store.addedAgent(owner, deviceId, kind)) !== undefined) return DONE;
+    const existing = (await store.addedAgents(owner)).filter((row) => row.deviceId === deviceId);
+    const kinds = selection.filter((kind) => !existing.some((row) => row.kind === kind));
+    if (!kinds.length) return DONE;
     if (restarting(device)) return ROTATING;
     if (!device.online) return refuse(OFFLINE);
     // the owner refused host services: kept as pending until they enable them on the machine
     if (device.hostServices !== true) {
-      await store.addAgent(owner, deviceId, kind);
+      await store.addAgent(owner, deviceId, kinds);
       return DONE;
     }
     const started = await startService(a, deviceId);
     if (started === undefined) {
       // still waiting for the owner on the machine: added as pending, the page shows the rest
-      await store.addAgent(owner, deviceId, kind);
+      await store.addAgent(owner, deviceId, kinds);
       return { toast: STARTING, invalidate: [QUERY_DEVICES, QUERY_USAGE] };
     }
     if ("refused" in started) {
       const refused = started.refused;
       if (isPending(refused.code)) {
         // consent: added as pending with the step; ready once the owner allows it
-        await store.addAgent(owner, deviceId, kind);
+        await store.addAgent(owner, deviceId, kinds);
         return DONE;
       }
       // refused with its own fix: an old or non-macOS capybara-device, or the code's own copy
@@ -772,11 +775,13 @@ export function createPage(deps: PageDeps) {
       return refuse(UNREACHABLE);
     }
     if (typeof detected === "string") return refuse(text(`设备返回：${detected}`, detected));
-    const d = detected.find((x) => x.kind === kind);
-    if (d === undefined) return refuse(INSTALL[kind].text);
-    const fix = fixFor(kind, d);
-    if (fix !== undefined) return refuse(stepText(fix));
-    await store.addAgent(owner, deviceId, kind);
+    for (const kind of kinds) {
+      const d = detected.find((x) => x.kind === kind);
+      if (d === undefined) return refuse(INSTALL[kind].text);
+      const fix = fixFor(kind, d);
+      if (fix !== undefined) return refuse(stepText(fix));
+    }
+    await store.addAgent(owner, deviceId, kinds);
     return DONE;
   }
 
@@ -913,6 +918,20 @@ export function createPage(deps: PageDeps) {
         ),
       );
       if (a.actionId === ACTION_REFRESH_USAGE) return refreshUsage(a, p?.deviceId);
+      if (a.actionId === ACTION_ADD && p?.kinds !== undefined) {
+        const kinds = p.kinds;
+        if (
+          typeof p.deviceId !== "string" ||
+          !p.deviceId ||
+          !Array.isArray(kinds) ||
+          !kinds.length ||
+          kinds.length > AGENT_TARGETS.length ||
+          !kinds.every((k): k is AgentKind => typeof k === "string" && isKind(k)) ||
+          new Set(kinds).size !== kinds.length
+        )
+          return malformed;
+        return add(a, p.deviceId, kinds);
+      }
       if (
         p === undefined ||
         typeof p.deviceId !== "string" ||
@@ -924,7 +943,7 @@ export function createPage(deps: PageDeps) {
       const { deviceId, kind } = p as { deviceId: string; kind: AgentKind };
       switch (a.actionId) {
         case ACTION_ADD:
-          return add(a, deviceId, kind);
+          return add(a, deviceId, [kind]);
         case ACTION_REMOVE:
           await store.removeAgent(ownerOf(a), deviceId, kind);
           return DONE;

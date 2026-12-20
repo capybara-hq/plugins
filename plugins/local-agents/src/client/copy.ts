@@ -34,8 +34,34 @@ export const MODE_LABELS: Record<AgentKind, Record<string, Text>> = {
 export const COPY = {
   title: { zh: "本地智能体", en: "Local agents" },
   intro: {
-    zh: "把你电脑上的 Claude Code、Codex、Antigravity、GitHub Copilot CLI、Qwen Code 和 Kimi Code CLI 添加为会话的对话对象，并查看各自的用量。",
-    en: "Add Claude Code, Codex, Antigravity, GitHub Copilot CLI, Qwen Code and Kimi Code CLI on your own computers as conversation targets, and see their usage.",
+    zh: "连接电脑，检测已安装的智能体。添加后，在新会话中选择智能体和设备。",
+    en: "Connect your computer and detect installed tools. After adding them, choose an agent and device in a new conversation.",
+  },
+  more: { zh: "添加其他智能体", en: "Add more agents" },
+  scan: { zh: "检测智能体", en: "Detect agents" },
+  scanning: { zh: "正在检测已安装的智能体…", en: "Looking for installed agents…" },
+  none: {
+    zh: "还没有检测到智能体。请在这台电脑安装并登录工具，再重新检测。",
+    en: "No agents detected yet. Install and sign in to a tool on this computer, then detect again.",
+  },
+  selection: {
+    zh: "选择要添加的智能体。添加后将打开第一项设置，其他项使用默认权限。",
+    en: "Choose agents to add. Settings open for the first one. The others use their default permissions.",
+  },
+  review: { zh: "首次发送前需要你复核。", en: "Review before sending the first message." },
+  "read-only": { zh: "只读 · 查看和分析项目。", en: "Read only · Inspect the project." },
+  ask: { zh: "询问 · 操作前按需请求批准。", en: "Ask · Request approval when needed." },
+  edits: { zh: "可编辑 · 允许修改项目文件。", en: "Edit · Allow changes to project files." },
+  auto: { zh: "自动 · 由工具判断哪些操作需要批准。", en: "Auto · The tool decides when to ask." },
+  full: {
+    zh: "完全访问 · 工具可直接执行操作。",
+    en: "Full access · The tool can act without prompting.",
+  },
+  remaining: { zh: "剩余额度", en: "Remaining quota" },
+  check: { zh: "已确认，检查状态", en: "Check confirmation" },
+  timeout: {
+    zh: "还没收到设备的回复。请检查连接后重试。",
+    en: "No reply yet. Check the connection and try again.",
   },
   refreshAll: { zh: "刷新全部用量", en: "Refresh all usage" },
   refreshDevice: { zh: "刷新用量", en: "Refresh usage" },
@@ -59,24 +85,23 @@ export const COPY = {
   pending: { zh: "待就绪", en: "Pending" },
   notAdded: { zh: "未添加", en: "Not added" },
   unknown: { zh: "未确认", en: "Checking" },
-  notFound: { zh: "未找到", en: "Not found" },
-  add: { zh: "添加", en: "Add" },
+  add: { zh: "添加所选", en: "Add selected" },
   remove: { zh: "移除", en: "Remove" },
   defaults: { zh: "默认选项", en: "Defaults" },
   copy: { zh: "复制", en: "Copy" },
   copied: { zh: "已复制", en: "Copied" },
 
   model: { zh: "模型", en: "Model" },
-  effort: { zh: "强度", en: "Effort" },
+  effort: { zh: "思考程度", en: "Effort" },
   mode: { zh: "权限模式", en: "Permission mode" },
   agentDefault: { zh: "智能体自带的默认值", en: "The agent's own default" },
-  modeRestart: {
-    zh: "默认值只影响新会话。已有会话切换模式时，会停止本地智能体会话并以新模式重新启动。",
-    en: "Defaults apply only to new sessions. Switching modes in an existing session stops the local agent and restarts it in the new mode.",
+  scope: {
+    zh: "仅用于这台设备上新建的会话。已有会话不受影响。",
+    en: "Applies to new conversations on this device only. Existing conversations are unchanged.",
   },
   confirmation: {
-    zh: "未开启完全访问时，智能体可能需要你确认。",
-    en: "Outside full access, the agent may need your confirmation.",
+    zh: "智能体可能需要你确认。",
+    en: "The agent may need your confirmation.",
   },
   risk: {
     zh: "哪些操作有风险由工具提供方判定，即使工具没有更新，判定也可能改变。",
@@ -113,9 +138,5 @@ export const COPY = {
 
 export type Copy = Text;
 
-export const detected = (version: string): Text => ({
-  zh: `检测到 ${version}`,
-  en: `Detected ${version}`,
-});
 export const percentLeft = (n: number): Text => ({ zh: `剩余 ${n}%`, en: `${n}% left` });
 export const resets = (when: string): Text => ({ zh: `${when} 重置`, en: `Resets ${when}` });

@@ -65,6 +65,7 @@ export interface AgentView {
   executablePath?: string;
   installSource?: AgentDetection["installSource"];
   loggedIn?: boolean | null;
+  unavailable?: AgentDetection["unavailable"];
   versionStatus?: AgentDetection["versionStatus"];
   loginHint?: Text;
   step?: Step;

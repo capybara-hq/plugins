@@ -3,7 +3,7 @@
 import { type FakeHost, renderWithFakeHost } from "@capybara-hq/plugin-client/testing";
 import { act, createElement, type ReactNode } from "react";
 import { afterEach, describe, expect, it } from "vitest";
-import { AgentsPage, bar } from "../src/client/page.js";
+import { AgentsPage } from "../src/client/page.js";
 import extension from "../src/client.js";
 import type { DevicesResult, UsageResult } from "../src/page-types.js";
 
@@ -164,7 +164,7 @@ describe("the local agents page", () => {
     expect(Object.keys(extension.components ?? {})).toEqual(["agents"]);
   });
 
-  it("shows each device, its agents' status, and detect for the one not added", async () => {
+  it("shows each device, its agents' status, and hides undetected tools", async () => {
     mount();
     await flush();
     expect(text()).toContain("Local agents");
@@ -174,8 +174,8 @@ describe("the local agents page", () => {
     expect(text()).toContain("2.1.3");
     expect(text()).toContain("Ready");
     expect(text()).toContain("Pending");
-    expect(text()).toContain("Not added");
-    expect(text()).toContain("Not found");
+    expect(text()).not.toContain("Antigravity");
+    expect(text()).not.toContain("Not found");
   });
 
   it("shows the pending step with its command and a copy action", async () => {
@@ -196,7 +196,7 @@ describe("the local agents page", () => {
     expect(text()).toContain("Low");
     expect(text()).toContain("Resets");
     expect(text()).toContain("Max · me@example.com");
-    expect(text()).toContain("██████░░░░");
+    expect([...document.querySelectorAll("meter")].map((m) => m.value)).toEqual([60, 7]);
   });
 
   it("says usage is not available for an agent without a report", async () => {
@@ -217,13 +217,11 @@ describe("the local agents page", () => {
     await flush();
     expect(text()).toContain("本地智能体");
     expect(text()).toContain("剩余 60%");
-    expect(text()).toContain("未找到");
+    expect(text()).not.toContain("未找到");
     expect(text()).not.toMatch(/\bagents?\b/i);
     expect(text()).not.toContain("企业");
     await click(button("默认选项"));
-    expect(text()).toContain(
-      "默认值只影响新会话。已有会话切换模式时，会停止本地智能体会话并以新模式重新启动。",
-    );
+    expect(text()).toContain("仅用于这台设备上新建的会话。");
   });
 });
 
@@ -240,18 +238,70 @@ const click = async (el: Element) => {
 };
 
 describe("the page's actions", () => {
-  it("adds an agent on its device", async () => {
-    mount();
+  function candidates() {
+    const devices = structuredClone(DEVICES);
+    const mac = devices.devices[0];
+    if (!mac) throw Error("Missing fixture");
+    mac.agents = mac.agents
+      .slice(0, 2)
+      .map(({ step, ...row }) => ({ ...row, status: "not_added", found: true }));
+    return devices;
+  }
+  it("explains unsupported installations separately from missing tools", async () => {
+    const devices = candidates();
+    const row = devices.devices[0]?.agents[0];
+    if (!row) throw Error("Missing fixture");
+    row.found = false;
+    row.unavailable = "identity";
+    row.step = { text: { zh: "无法确认程序身份", en: "Check the executable" } };
+    mount({ devices });
     await flush();
-    await click(button("Add"));
-    expect(calls).toEqual([{ id: "add", payload: { deviceId: "dev-mac", kind: "agy" } }]);
+    expect(text()).toContain("Check the executable");
+    expect(document.querySelectorAll('input[type="checkbox"]')).toHaveLength(1);
   });
 
-  it("shows a refusal inline under the row, with the fix", async () => {
-    mount({ answer: () => ({ toast: "Run `claude` in a terminal to log in, then try again." }) });
+  it("keeps settings open after a refused save and hides unreported effort", async () => {
+    mount({ answer: () => ({ toast: "Please refresh" }) });
     await flush();
-    await click(button("Add"));
-    expect(text()).toContain("Run `claude` in a terminal to log in, then try again.");
+    await click(button("Defaults"));
+    expect(document.querySelector('[aria-label="Effort"]')).toBeNull();
+    await click(button("Save"));
+    expect(text()).toContain("Please refresh");
+    expect(button("Save")).toBeTruthy();
+  });
+
+  it("adds checked tools together and opens just the first settings on refresh", async () => {
+    const devices = candidates();
+    mount({
+      devices,
+      answer: () => {
+        for (const row of devices.devices[0]?.agents ?? []) row.status = "ready";
+        return { invalidate: ["devices", "usage"] };
+      },
+    });
+    await flush();
+    for (const box of document.querySelectorAll('input[type="checkbox"]')) await click(box);
+    await click(button("Add selected"));
+    expect(calls).toEqual([
+      { id: "add", payload: { deviceId: "dev-mac", kinds: ["claude", "codex"] } },
+    ]);
+    host?.rerender();
+    await flush();
+    expect(
+      [...document.querySelectorAll("button")].filter((b) => b.textContent === "Save"),
+    ).toHaveLength(1);
+    await click(button("Save"));
+    expect(calls.at(-1)?.payload).toMatchObject({ kind: "claude", deviceId: "dev-mac" });
+  });
+
+  it("shows a refusal inline and keeps the selection", async () => {
+    mount({ devices: candidates(), answer: () => ({ toast: "Run codex login." }) });
+    await flush();
+    const box = document.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    await click(box);
+    await click(button("Add selected"));
+    expect(text()).toContain("Run codex login.");
+    expect(box.checked).toBe(true);
   });
 
   it("removes an added agent", async () => {
@@ -309,25 +359,23 @@ describe("the page's actions", () => {
     mount({ devices });
     await flush();
     await click(button("Defaults"));
-    expect(text()).toContain(
-      "Defaults apply only to new sessions. Switching modes in an existing session stops the local agent and restarts it in the new mode.",
-    );
+    expect(text()).toContain("Applies to new conversations on this device only.");
     expect(text()).toContain("Bypass permissions (yolo)");
+    expect(text()).toContain("Review before sending");
+    await click(document.querySelector('input[value="bypassPermissions"]') as Element);
     expect(text()).not.toContain("asks no permissions");
     expect(text()).not.toContain("Ask before acting — asks no permissions");
     await click(button("Save"));
     expect(calls.at(-1)).toEqual({
       id: "setDefaults",
-      payload: { deviceId: "dev-mac", kind: "claude", model: "opus", effort: "", mode: "" },
+      payload: {
+        deviceId: "dev-mac",
+        kind: "claude",
+        model: "opus",
+        effort: "",
+        mode: "bypassPermissions",
+      },
     });
-  });
-});
-
-describe("bar", () => {
-  it("fills the cells in proportion to what is left", () => {
-    expect(bar(100)).toBe("██████████");
-    expect(bar(0)).toBe("░░░░░░░░░░");
-    expect(bar(7)).toBe("█░░░░░░░░░");
   });
 });
 
