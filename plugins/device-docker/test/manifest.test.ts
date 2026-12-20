@@ -79,9 +79,15 @@ it("matches the transport declarations and refuses every work method locally", a
     if (["report", "lowerCeiling", "declarations"].includes(key)) continue;
     await expect(fn()).rejects.toThrow("kernel");
   }
-  expect(p.ensureService).toBeUndefined();
-  expect(p.openStream).toBeUndefined();
+  expect(p).not.toHaveProperty("stopHostService");
 });
+
+it.each(["serviceStatus", "ensureService", "stopService", "serviceRequest", "openStream"] as const)(
+  "advertises %s only for kernel dispatch",
+  (method) => {
+    expect(createDockerSandbox()[method]).toBeTypeOf("function");
+  },
+);
 
 it("matches the kernel's 64 CIDR limit and treats local like the omitted driver in process", () => {
   const deniedCidrs = Array(64).fill("192.0.2.0/24");

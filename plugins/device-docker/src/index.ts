@@ -186,6 +186,11 @@ export function createDockerSandbox(): DeviceProvider {
     stat: refuse,
     list: refuse,
     scan: refuse,
+    serviceStatus: refuse,
+    ensureService: refuse,
+    stopService: refuse,
+    serviceRequest: refuse,
+    openStream: refuse,
     syncServiceNetwork: refuse,
   };
 }
