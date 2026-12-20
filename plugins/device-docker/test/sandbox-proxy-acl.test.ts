@@ -204,6 +204,31 @@ describe.skipIf(!dockerAvailable)("socket proxy ACL (real HAProxy, fake guard)",
       expect(echo.src[0]).not.toBe("replica-1");
     });
 
+    it("accepts the workspace device label and only the quota driver option", async () => {
+      const base = {
+        Name: "cap-device-1-ws",
+        Labels: { owner: "kernel", device: "cap-device-1", role: "workspace" },
+      };
+      const create = (options: object) =>
+        send("POST", "/v1.44/volumes/create", { body: { ...base, ...options } });
+      for (const DriverOpts of [
+        { device: "invalid" },
+        { o: "invalid" },
+        { type: "invalid" },
+        { size: "1M", other: "x" },
+        { size: "-1M" },
+      ]) {
+        expect.soft((await create({ DriverOpts })).status).toBe(403);
+      }
+      for (const options of [
+        { Driver: "local" },
+        { Driver: "local", DriverOpts: {} },
+        { Driver: "quota", DriverOpts: { size: "2048M" } },
+      ]) {
+        expect.soft((await create(options)).status).toBe(200);
+      }
+    });
+
     it("volume and exec creates", async () => {
       expect(
         (await send("POST", "/v1.44/volumes/create", { body: { Name: "cap-device-1-w" } })).status,
