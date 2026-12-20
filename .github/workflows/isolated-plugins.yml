@@ -39,6 +39,8 @@ on:
       - 'plugins/push-apns/**'
       - 'plugins/push-fcm/**'
       - 'plugins/push-jpush/**'
+      - 'plugins/slack/**'
+      - 'plugins/telegram/**'
   schedule:
     - cron: '40 19 * * *'
   workflow_dispatch:
