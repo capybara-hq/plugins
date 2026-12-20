@@ -120,7 +120,7 @@ export type DeviceReportBody =
 
 /** What a driver reports, before the daemon turns it into external events. */
 export type DriverEvent =
-  | { type: "session"; sessionId: string }
+  | { type: "session"; sessionId: string; version?: string; cwd?: string }
   | { type: "message"; messageId: string; text: string }
   | { type: "delta"; messageId: string; text: string }
   | {
@@ -139,12 +139,15 @@ export type DriverEvent =
       cwd?: string;
       options: { id: string; label: LocalizedName; decision: AnswerDecision }[];
     }
-  | { type: "turn"; state: "ended" | "failed"; error?: string };
+  | { type: "turn"; state: "ended" | "failed"; cancelled?: boolean; error?: string };
 
 /** What a driver needs to run a conversation's agent process. */
 export interface DriverSessionOptions {
+  initiator?: "agent" | "person";
+  storedCwd?: string;
   /** The daemon checks new messages on admission. Queued messages need a fresh check on dispatch. */
   launch?: {
+    persist?(session: { sessionId: string; version?: string; cwd: string }): Promise<void>;
     claim(): void;
     record(child: import("node:child_process").ChildProcessWithoutNullStreams): void;
     exited(reason: "failed" | "interrupted" | "exited"): void;
@@ -176,6 +179,7 @@ export type DriverTurn = Pick<DriverStartOptions, "messageId" | "checkTurn"> & {
  * none. After `stop` no event comes.
  */
 export interface Driver {
+  readonly interruptReason?: "cancelled";
   /** Starts the first turn; returns once it runs (its events come through the sink). */
   start(opts: DriverStartOptions): Promise<void>;
   /** Steers or queues input, or cancels the active turn first for an interrupt. */

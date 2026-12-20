@@ -1,0 +1,460 @@
+import { appendFileSync, copyFileSync, existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, expect, it, vi } from "vitest";
+import type { AcpDescriptor } from "../../../daemon/agents/types.js";
+import { AcpDriver } from "../../../daemon/drivers/acp.js";
+import { fakeMachine, isRequest, Recorder, until } from "./helpers.js";
+
+const descriptor: AcpDescriptor<"agy"> = {
+  kind: "agy",
+  label: "Fake",
+  binary: "fake",
+  minVersion: "1.0.0",
+  testedUpTo: "1.2.4",
+  version: (s) => s.match(/\d+\.\d+\.\d+/)?.[0],
+  agentName: /^Fake$/,
+  acpArgs: ["acp"],
+  stripEnv: ["RAISE"],
+  login: { args: ["login"], exit: { 0: true, 1: false } },
+  loginSteps: "Sign in here",
+  options: {
+    session: [{ optionId: "session", minVersion: "1.2.3", maxVersion: "1.2.3" }],
+    modeChanging: ["switch"],
+    question: (_, o) => o.optionId === "answer",
+  },
+  errors: { auth: /login needed/, network: /network/, quota: /quota/ },
+  quirks: [],
+};
+const cleanup: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  for (const fn of cleanup.splice(0)) await fn();
+});
+function open(cfg: Record<string, unknown> = {}) {
+  const machine = fakeMachine([], { RAISE: "1", FAKE_ACP: JSON.stringify(cfg) });
+  const cwd = machine.dir;
+  copyFileSync(
+    fileURLToPath(new URL("../../fixtures/bin/common.mjs", import.meta.url)),
+    join(cwd, "common.mjs"),
+  );
+  copyFileSync(
+    fileURLToPath(new URL("../../fixtures/bin/acp.mjs", import.meta.url)),
+    join(cwd, "fake"),
+  );
+  const path = join(cwd, "wire");
+  const wire = () =>
+    existsSync(path)
+      ? readFileSync(path, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line))
+      : [];
+  const methods = () => wire().map((m) => m.method);
+  const rec = new Recorder();
+  const d = new AcpDriver(descriptor, { env: machine.env, timeoutScale: 0.1 }, rec.sink);
+  cleanup.push(async () => {
+    await d.stop();
+    machine.remove();
+  });
+  const launch = {
+    claim: vi.fn(),
+    record: vi.fn(),
+    exited: vi.fn(),
+    persist: vi.fn(async () => {
+      expect(methods()).not.toContain("session/prompt");
+    }),
+  };
+  const opts = {
+    initiator: "person" as const,
+    storedCwd: cwd,
+    launch,
+    conversationId: "c",
+    cwd,
+    messageId: "m",
+    text: "hello",
+  };
+  return { machine, d, rec, opts, launch, wire, methods };
+}
+it("gates one launch, negotiates only ACP 1 and persists before prompting", async () => {
+  const { d, rec, opts, launch, wire, methods } = open();
+  await d.start(opts);
+  await rec.turn(1);
+  expect(launch.claim).toHaveBeenCalledTimes(1);
+  expect(launch.record).toHaveBeenCalledTimes(1);
+  expect(launch.persist).toHaveBeenCalledWith({
+    sessionId: "abc",
+    version: "1.2.3",
+    cwd: opts.cwd,
+  });
+  expect(wire()[0].params).toMatchObject({
+    protocolVersion: 1,
+    clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+  });
+  expect(wire()[0].params.clientCapabilities.elicitation).toBeUndefined();
+  expect(methods()).toEqual(["initialize", "session/new", "session/set_mode", "session/prompt"]);
+  expect(rec.messages()).toEqual(["hello"]);
+  await d.stop();
+  await expect(d.start(opts)).rejects.toThrow("A fresh tree admission");
+});
+it.each([{ protocol: 2 }, { name: "wrong" }])("refuses a mismatched handshake %j", async (cfg) => {
+  const { d, opts, methods } = open(cfg);
+  await expect(d.start(opts)).rejects.toThrow();
+  expect(methods()).toEqual(["initialize"]);
+});
+it.each([false, true])(
+  "restores explicit mode after resume or isolated load (%s)",
+  async (load) => {
+    const { d, rec, opts, wire, methods } = open({ load });
+    expect(await d.resume("abc", opts)).toBe(true);
+    await d.send("hi", false);
+    await rec.turn(1);
+    expect(methods().filter(Boolean)).toEqual([
+      "initialize",
+      load ? "session/load" : "session/resume",
+      "session/set_mode",
+      "session/prompt",
+    ]);
+    if (load) expect(wire().find((m) => m.id === 42).result.outcome.outcome).toBe("cancelled");
+    expect(rec.messages()).toEqual(["hello"]);
+    expect(rec.types()).not.toContain("request");
+  },
+);
+it("never opens a new session after unknown resume", async () => {
+  const { d, opts, methods } = open({ fail: "session/resume" });
+  expect(await d.resume("abc", opts)).toBe(false);
+  expect(methods()).toEqual(["initialize", "session/resume"]);
+});
+it("rejects changed stored cwd", async () => {
+  const { d, opts, methods } = open();
+  expect(await d.resume("abc", { ...opts, storedCwd: "/other" })).toBe(false);
+  expect(methods()).toEqual([]);
+});
+it.each([false, true])(
+  "applies settings by category before legacy methods (%s)",
+  async (config) => {
+    const { d, opts, wire, rec } = open({ config });
+    await d.start({ ...opts, model: "m", ...(config && { effort: "high" }) });
+    await rec.turn(1);
+    const settings = wire().slice(2, -1);
+    expect(settings.map((m) => m.params.configId ?? m.method)).toEqual(
+      config
+        ? ["id-model", "id-thought_level", "id-mode"]
+        : ["session/set_model", "session/set_mode"],
+    );
+  },
+);
+it.each([false, true])("rejects unlisted values (%s)", async (config) => {
+  const { d, opts } = open({ config });
+  await expect(d.start({ ...opts, model: "bad" })).rejects.toThrow(/offers m|offers default/);
+});
+it.each(["plan", undefined])("does not upgrade unavailable mode %s", async (mode) => {
+  const { d, opts } = open({ offered: ["auto"] });
+  await expect(d.start({ ...opts, ...(mode && { mode }) })).rejects.toThrow("offers auto");
+});
+it.each([false, true])(
+  "resets a stronger restored mode, fails if it sticks (%s)",
+  async (stuck) => {
+    const { d, opts, methods } = open({ config: true, current: "auto", stuck });
+    expect(await d.resume("abc", opts)).toBe(!stuck);
+    expect(methods()).toContain("session/set_config_option");
+    expect(methods()).not.toContain("session/prompt");
+  },
+);
+it.each([
+  { sessionUpdate: "current_mode_update", currentModeId: "auto" },
+  { sessionUpdate: "current_mode_update", currentModeId: "unknown" },
+  {
+    sessionUpdate: "config_option_update",
+    configOptions: [{ category: "mode", currentValue: "auto" }],
+  },
+])("stops on unrequested escalation %j", async (change) => {
+  const { d, opts, rec, launch } = open({ change });
+  await d.start(opts);
+  expect((await rec.turn(1)).error).toContain("changed its own permission mode");
+  await until(() => launch.exited.mock.calls.length > 0);
+  expect(launch.exited).toHaveBeenCalledWith("failed");
+});
+it("restores a lower mode before a subsequent prompt", async () => {
+  const { d, opts, rec, methods } = open({
+    change: { sessionUpdate: "current_mode_update", currentModeId: "plan" },
+  });
+  await d.start(opts);
+  await rec.turn(1);
+  await d.send("again", false);
+  await rec.turn(2);
+  expect(methods().slice(-3)).toEqual(["session/prompt", "session/set_mode", "session/prompt"]);
+});
+const option = (optionId: string, kind = "allow_once") => ({ optionId, kind });
+it.each(["1.2.3", "1.2.4"])("retains exact verified scope and raw ids for %s", async (version) => {
+  const { d, opts, rec, wire, machine } = open({
+    version,
+    options: [
+      option("raw id"),
+      option("switch"),
+      option("x", "unknown"),
+      option("other", "allow_always"),
+      option("session", "allow_always"),
+      option("deny", "reject_once"),
+    ],
+  });
+  await d.start({ ...opts, text: "ask", mode: "yolo" });
+  const req = await rec.next(isRequest);
+  expect(machine.starts()[0]?.argv).toEqual(["acp", "--dangerously-skip-permissions"]);
+  expect(req.options.map((o) => [o.id, o.decision])).toEqual(
+    version === "1.2.3"
+      ? [
+          ["o1", "allow"],
+          ["o2", "allow-session"],
+          ["o3", "deny"],
+        ]
+      : [
+          ["o1", "allow"],
+          ["o2", "deny"],
+        ],
+  );
+  expect(rec.events.some((e) => e.type === "activity" && e.title.includes("full access"))).toBe(
+    true,
+  );
+  expect(wire().some((m) => m.id === 42)).toBe(false);
+  await d.answer(req.requestId, "o1");
+  await rec.turn(1);
+  expect(wire().at(-1).result.outcome.optionId).toBe("raw id");
+});
+it("keeps question choices", async () => {
+  const { d, opts, rec } = open({ options: [option("answer")] });
+  await d.start({ ...opts, text: "ask" });
+  expect((await rec.next(isRequest)).options[0]?.decision).toBe("choice");
+});
+it("cancels an unusable permission with an activity", async () => {
+  const { d, opts, rec, wire } = open({ options: [option("forever", "allow_always")] });
+  await d.start({ ...opts, text: "ask" });
+  await rec.next((e) => e.type === "activity" && e.title.includes("forever"));
+  await until(() => wire().some((m) => m.result?.outcome.outcome === "cancelled"));
+  expect(rec.types()).not.toContain("request");
+});
+it.each([false, true])("interrupt closes requests and stops a hung tree (%s)", async (hang) => {
+  const { d, opts, rec, wire, methods, launch } = open({ hang });
+  await d.start({ ...opts, text: "ask" });
+  const req = await rec.next(isRequest);
+  if (hang) {
+    await expect(d.send("again", true)).rejects.toThrow("stopped");
+    expect(launch.exited).toHaveBeenCalledWith("interrupted");
+  } else {
+    await d.send("again", true);
+    await rec.turn(2);
+  }
+  expect(await d.answer(req.requestId, "o1")).toBe(false);
+  expect(wire().find((m) => m.id === 42).result.outcome.outcome).toBe("cancelled");
+  expect(methods()).toContain("session/cancel");
+});
+it.each(["end_turn", "refusal", "max_tokens", "max_turn_requests"])(
+  "maps %s and rejects unknown requests",
+  async (stop) => {
+    const { d, opts, rec, wire } = open({ stop, unknown: true });
+    await d.start(opts);
+    expect((await rec.turn(1)).state).toBe(stop === "refusal" ? "failed" : "ended");
+    await until(() => wire().some((m) => m.error?.code === -32601));
+  },
+);
+it.each(["initialize", "session/new", "session/resume", "session/load", "probe", "pattern"])(
+  "refuses explicit no-login at %s",
+  async (fail) => {
+    const { d, opts, methods } = open({
+      fail: fail === "pattern" ? "initialize" : fail,
+      login: fail === "probe" ? 1 : 2,
+      load: fail === "session/load",
+      error:
+        fail === "pattern"
+          ? { code: -5, message: "login needed" }
+          : { code: -32000, message: "auth_required" },
+    });
+    await expect(
+      fail === "session/resume" || fail === "session/load" ? d.resume("abc", opts) : d.start(opts),
+    ).rejects.toThrow("Sign in here");
+    expect(methods()).not.toContain("session/prompt");
+    expect(methods()).not.toContain("authenticate");
+  },
+);
+it.each([
+  ["network", "could not reach"],
+  ["quota", "usage limit"],
+  ["auth_required", "Sign in here"],
+])("classifies %s without retry", async (message, expected) => {
+  const { d, rec, opts, methods } = open({ fail: "session/prompt", error: { code: -1, message } });
+  await d.start(opts);
+  expect((await rec.turn(1)).error).toContain(expected);
+  expect(methods().filter((m) => m === "session/prompt")).toHaveLength(1);
+});
+it.each([{ version: "1.2.5" }, { version: "?" }, { versionExit: 1 }, { timeout: true }])(
+  "blocks unverified agent launch and resume %j",
+  async (cfg) => {
+    for (const resume of [false, true]) {
+      const { d, opts, machine } = open(cfg);
+      const agent = { ...opts, initiator: "agent" as const };
+      await expect(resume ? d.resume("abc", agent) : d.start(agent)).rejects.toThrow(
+        /newer than|version could not be checked/,
+      );
+      expect(machine.starts()).toEqual([]);
+    }
+  },
+);
+it.each(["1.2.5", "?"])("warns people but starts %s", async (version) => {
+  const { d, opts, rec } = open({ version });
+  await d.start(opts);
+  await rec.turn(1);
+  expect(rec.types()).toContain("activity");
+});
+it("rejects a missing initiator before spawn", async () => {
+  const { d, opts, machine } = open();
+  const { initiator, ...missing } = opts;
+  await expect(d.start(missing)).rejects.toThrow("initiator");
+  expect(machine.starts()).toEqual([]);
+});
+it("does not prompt after a failed session write", async () => {
+  const { d, opts, launch, methods } = open();
+  launch.persist.mockRejectedValueOnce(Error("storage failed"));
+  await expect(d.start(opts)).rejects.toThrow("storage failed");
+  expect(methods()).not.toContain("session/prompt");
+});
+it.each(["?", "1.2.5"])(
+  "rechecks a replaced binary before an agent relaunch (%s)",
+  async (version) => {
+    const { d, opts, rec, machine } = open();
+    const agent = { ...opts, initiator: "agent" as const };
+    await d.start(agent);
+    await rec.turn(1);
+    await d.stop();
+    appendFileSync(join(machine.dir, "fake"), "\n// replaced");
+    machine.env.FAKE_ACP = JSON.stringify({ version });
+    const replacement = new AcpDriver(descriptor, { env: machine.env }, rec.sink);
+    try {
+      await expect(replacement.resume("abc", agent)).rejects.toThrow(
+        /newer than|version could not be checked/,
+      );
+      expect(machine.starts()).toHaveLength(1);
+    } finally {
+      await replacement.stop();
+    }
+  },
+);
+it("blocks agent work until a version is verified", async () => {
+  const { opts, rec, machine } = open();
+  const unverified = new AcpDriver(
+    { ...descriptor, testedUpTo: "unverified" },
+    { env: machine.env },
+    rec.sink,
+  );
+  try {
+    await expect(unverified.start({ ...opts, initiator: "agent" })).rejects.toThrow();
+    expect(machine.starts()).toHaveLength(0);
+  } finally {
+    await unverified.stop();
+  }
+});
+it("uses only the last complete UTF-8 characters of stderr", async () => {
+  const { d, opts, rec } = open({ stderr: true });
+  await d.start(opts);
+  const error = (await rec.turn(1)).error ?? "";
+  expect(error).toMatch(/字+END$/);
+  expect(error).not.toContain("�");
+  expect(error).not.toContain("ignore me");
+  expect(Buffer.byteLength(error.split("stopped: ").at(-1) ?? "")).toBeLessThanOrEqual(1024);
+  expect(rec.messages()).toEqual([]);
+});
+it("refuses legacy sessions without their stored directory", async () => {
+  const { d, opts, machine } = open();
+  const { storedCwd, ...legacy } = opts;
+  await expect(d.resume("abc", legacy)).rejects.toThrow("older version");
+  expect(machine.starts()).toEqual([]);
+});
+it.each(["unknown", "legacy"] as const)(
+  "does not run an executable of %s identity",
+  async (identity) => {
+    const { opts, rec, machine } = open();
+    const guarded = new AcpDriver(
+      { ...descriptor, preExecIdentity: () => identity },
+      { env: machine.env },
+      rec.sink,
+    );
+    try {
+      await expect(guarded.start(opts)).rejects.toThrow(/identity|legacy/);
+      expect(machine.starts()).toEqual([]);
+    } finally {
+      await guarded.stop();
+    }
+  },
+);
+it("rejects another start on a live tree", async () => {
+  const { d, opts, rec, methods } = open();
+  await d.start(opts);
+  await rec.turn(1);
+  await expect(d.start(opts)).rejects.toThrow("A fresh tree admission");
+  expect(methods().filter((m) => m === "session/prompt")).toHaveLength(1);
+});
+it.each(["auth_required", "quota", "network"])(
+  "only auth errors affect detection (%s)",
+  async (message) => {
+    const { d, opts, rec, machine } = open({
+      fail: "session/prompt",
+      error: { code: -1, message },
+    });
+    await d.start(opts);
+    await rec.turn(1);
+    const { detectAcpAgent } = await import("../../../daemon/drivers/detect.js");
+    const detection = await detectAcpAgent(descriptor, { env: machine.env, home: machine.dir });
+    expect(detection.loggedIn).toBe(message === "auth_required" ? false : null);
+  },
+);
+it("journals the ACP identity and closes interrupted requests as cancelled", async () => {
+  const { admittedRequest, startTestDaemon, removeDir } = await import("../helpers.js");
+  const { machine } = open();
+  const daemon = await startTestDaemon({
+    registry: {
+      create: (_, sink) => new AcpDriver(descriptor, { env: machine.env }, sink),
+      detect: async () => [],
+      usage: async () => ({ unsupported: true, reason: "unused" }),
+    },
+  });
+  try {
+    const conversationId = "acp";
+    const started = await admittedRequest(daemon.socketPath, {
+      op: "start",
+      kind: "agy",
+      conversationId,
+      cwd: machine.dir,
+      text: "ask",
+      messageId: "first",
+    });
+    expect(started).toMatchObject({ ok: true });
+    const { SessionStore } = await import("../../../daemon/sessions.js");
+    expect(await new SessionStore(daemon.stateDir).read(conversationId)).toMatchObject({
+      driverCwd: machine.dir,
+      driverVersion: "1.2.3",
+      driverSessionId: "abc",
+    });
+    await daemon.events.next((b) => b.state === "waiting");
+    expect(
+      await admittedRequest(daemon.socketPath, {
+        op: "send",
+        conversationId,
+        text: "again",
+        messageId: "second",
+        interrupt: true,
+      }),
+    ).toMatchObject({ ok: true });
+    await daemon.events.next(
+      (b) =>
+        b.events?.some(
+          (e) => e.type === "external_request_closed" && e.payload.reason === "cancelled",
+        ) ?? false,
+    );
+  } finally {
+    await daemon.stop();
+    removeDir(daemon.stateDir);
+  }
+});
+it("rejects a mode config response that omits the effective mode", async () => {
+  const { d, opts, methods } = open({ config: true, omitMode: true });
+  await expect(d.start(opts)).rejects.toThrow("permission mode");
+  expect(methods()).not.toContain("session/prompt");
+});

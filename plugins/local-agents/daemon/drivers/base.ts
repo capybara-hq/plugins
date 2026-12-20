@@ -40,6 +40,7 @@ export function checkDirectory(cwd: string) {
 export const INTERRUPT_WAIT_MS = 10_000;
 
 export interface DriverContext {
+  home?: string;
   /** The login environment the agents run in (its PATH finds the binaries). */
   env: Env;
   /** Scales every wait (tests shorten them). */
@@ -50,6 +51,9 @@ export interface DriverContext {
 export const newNonce = (): string => randomBytes(4).toString("hex");
 
 export const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+/** Launch failures with actionable instructions must survive resume. */
+export class LaunchError extends Error {}
 
 export abstract class BaseDriver implements Driver {
   protected opts: DriverSessionOptions | undefined;
@@ -140,11 +144,12 @@ export abstract class BaseDriver implements Driver {
   async start(opts: DriverStartOptions): Promise<void> {
     this.opts = {
       ...(opts.launch && { launch: opts.launch }),
+      ...(opts.initiator && { initiator: opts.initiator }),
       conversationId: opts.conversationId,
       cwd: opts.cwd,
       ...(opts.model !== undefined && { model: opts.model }),
       ...(opts.effort !== undefined && { effort: opts.effort }),
-      mode: localAgentModePolicy(this.kind, "person", opts.mode).mode,
+      mode: localAgentModePolicy(this.kind, opts.initiator ?? "person", opts.mode).mode,
     };
     await this.runTurn(opts.text, {
       messageId: opts.messageId,
@@ -153,13 +158,16 @@ export abstract class BaseDriver implements Driver {
   }
 
   async resume(sessionId: string, opts: DriverSessionOptions): Promise<boolean> {
-    this.opts = { ...opts, mode: localAgentModePolicy(this.kind, "person", opts.mode).mode };
+    this.opts = {
+      ...opts,
+      mode: localAgentModePolicy(this.kind, opts.initiator ?? "person", opts.mode).mode,
+    };
     this.sessionId = sessionId;
     try {
       return await this.reattach();
     } catch (error) {
       await this.stop();
-      if (error instanceof MissingLaunchHelper) throw error;
+      if (error instanceof LaunchError || error instanceof MissingLaunchHelper) throw error;
       return false;
     }
   }

@@ -608,6 +608,20 @@ export function tail(stream: NodeJS.ReadableStream, max = 4096): () => string {
   return () => text.trim();
 }
 
+/** ACP failure detail: retain only the last KiB, never a partial code point. */
+function acpStderr(stream: NodeJS.ReadableStream) {
+  let bytes = Buffer.alloc(0);
+  stream.on("data", (chunk: Buffer) => {
+    bytes = Buffer.from(Buffer.concat([bytes, chunk]).subarray(-1024));
+  });
+  return () => {
+    let i = 0;
+    while (((bytes[i] ?? 0) & 0xc0) === 0x80) i++;
+    const line = lastLine(bytes.toString("utf8", i), 1024);
+    return line;
+  };
+}
+
 export interface RunResult {
   code: number | null;
   stdout: string;
@@ -695,12 +709,13 @@ export class JsonRpcPeer {
     private readonly child: ChildProcessWithoutNullStreams,
     private readonly handlers: {
       jsonrpc: boolean;
+      acpStderr?: boolean;
       onNotification: (method: string, params: Json) => void;
       onRequest: (id: number | string, method: string, params: Json, peer: JsonRpcPeer) => void;
       onClose: (reason: string) => void;
     },
   ) {
-    const stderr = tail(child.stderr);
+    const stderr = handlers.acpStderr ? acpStderr(child.stderr) : tail(child.stderr);
     readLines(child.stdout, (line) => this.onLine(line));
     child.once("close", (code, signal) => {
       const why = stderr() || `exited (${signal ?? `code ${code}`})`;
