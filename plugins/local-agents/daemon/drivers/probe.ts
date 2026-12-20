@@ -5,7 +5,10 @@ import type { AcpDescriptor } from "../agents/types.js";
 import type { AgentEnvOptions } from "./detect.js";
 import { agentEnv, type Env, parseVersion, runCommand } from "./process.js";
 
-type VersionProbe = Pick<AcpDescriptor, "kind" | "version" | "stripEnv" | "env" | "accountEnv">;
+type VersionProbe = Pick<
+  AcpDescriptor,
+  "kind" | "version" | "stripEnv" | "env" | "accountEnv" | "preExecIdentity"
+>;
 export function dedicatedProbe(kind: "claude" | "codex"): VersionProbe {
   return { kind, version: parseVersion, stripEnv: [] };
 }
@@ -60,6 +63,13 @@ export class ProbeCache<T> {
 }
 const versions = new ProbeCache<string | null>();
 export async function probeVersion(d: VersionProbe, file: string, o: AgentEnvOptions) {
+  if (d.preExecIdentity) {
+    file = realpathSync(file);
+    const identity = d.preExecIdentity(file);
+    if (identity === "legacy") return "legacy";
+    if (identity !== "ok")
+      throw Error("Could not verify the executable before probing its version.");
+  }
   const args = ["--version"];
   const key = probeKey(d, file, o, args);
   const cached = versions.get(o.env, key);

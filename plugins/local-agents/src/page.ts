@@ -116,6 +116,13 @@ const INSTALL: Record<AgentKind, Step> = {
     ),
     command: "npm install -g @github/copilot",
   },
+  kimi: {
+    text: text(
+      "请安装新版 Kimi Code CLI，然后再添加。",
+      "Install the current Kimi Code CLI, then add it again.",
+    ),
+    command: "npm install -g @moonshot-ai/kimi-code",
+  },
   agy: {
     text: text(
       "这台电脑上没有找到 Antigravity（agy）。请安装它，并确认 agy 在终端的 PATH 中，然后再添加。",
@@ -127,6 +134,7 @@ const INSTALL: Record<AgentKind, Step> = {
 const LOGIN_COMMAND: Record<AgentKind, string> = {
   claude: "claude",
   codex: "codex login",
+  kimi: "kimi login",
   agy: "agy",
   copilot: "copilot login",
   qwen: "qwen",

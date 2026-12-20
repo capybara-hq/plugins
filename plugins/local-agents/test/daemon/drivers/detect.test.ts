@@ -29,7 +29,14 @@ describe("detect", () => {
   it("reports each installed agent with its version, login, models, efforts and modes", async () => {
     machine = fakeMachine();
     const agents = await registryOn(machine).detect();
-    expect(agents.map((a) => a.kind)).toEqual(["claude", "codex", "agy", "copilot", "qwen"]);
+    expect(agents.map((a) => a.kind)).toEqual([
+      "claude",
+      "codex",
+      "agy",
+      "copilot",
+      "qwen",
+      "kimi",
+    ]);
     expect(byKind(agents, "claude")).toMatchObject({
       installed: true,
       version: "2.1.325",

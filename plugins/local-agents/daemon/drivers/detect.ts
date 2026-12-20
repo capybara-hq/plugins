@@ -235,6 +235,10 @@ async function initialize(
 ): Promise<Handshake | null> {
   const cwd = mkdtempSync(join(tmpdir(), "capybara-acp-"));
   try {
+    if (d.preExecIdentity) {
+      file = realpathSync(file);
+      if (d.preExecIdentity(file) !== "ok") return null;
+    }
     const child = spawnAgent(file, [...d.acpArgs], { cwd, env: acpEnv(d, o.env) });
     try {
       const peer = new JsonRpcPeer(child, {

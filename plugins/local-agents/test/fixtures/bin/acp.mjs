@@ -23,7 +23,7 @@ const ask = (id = 42) =>
     method: "session/request_permission",
     params: {
       sessionId,
-      toolCall: { title: "Act" },
+      toolCall: cfg.toolCall ?? { title: "Act" },
       options: cfg.options ?? [{ kind: "allow_once", optionId: "a" }],
     },
   });

@@ -17,12 +17,8 @@ export const qwen: AcpDescriptor<"qwen"> = {
   // These ids change approval policy beyond the current action. Even a tool
   // misclassifying one as allow_once must never offer it as a one-time choice.
   options: {
-    modeChanging: [
-      "proceed_always",
-      "proceed_always_project",
-      "proceed_always_user",
-      "proceed_once_and_switch_to_default",
-    ],
+    dropped: ["proceed_always", "proceed_always_project", "proceed_always_user"],
+    modeChanging: ["proceed_once_and_switch_to_default"],
   },
   errors: { auth: /authRequired|authentication required|not logged in/i },
   quirks: [
