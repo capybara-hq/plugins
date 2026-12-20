@@ -60,6 +60,8 @@ const DEVICES: DevicesResult = {
       deviceId: "dev-mac",
       name: "Mac",
       online: true,
+      lastSeenAt: null,
+      serviceVersion: null,
       agents: [
         {
           kind: "claude",
@@ -102,7 +104,14 @@ const DEVICES: DevicesResult = {
         },
       ],
     },
-    { deviceId: "dev-box", name: "Box", online: false, agents: [] },
+    {
+      deviceId: "dev-box",
+      name: "Box",
+      online: false,
+      lastSeenAt: null,
+      serviceVersion: null,
+      agents: [],
+    },
   ],
 };
 
