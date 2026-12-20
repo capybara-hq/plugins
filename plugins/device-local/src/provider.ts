@@ -186,7 +186,8 @@ export function createDeviceLocalProvider(
   store: DeviceLocalStore,
   opts: { now?: () => number } = {},
 ): DeviceLocalLifecycle {
-  const call = machineCall(ctx.dialIn);
+  // Isolated setup registers the provider without access to the kernel's dial-in channel.
+  const call = machineCall({ request: (...args) => ctx.dialIn.request(...args) });
   const now = opts.now ?? Date.now;
   const checkAdmission = async (h: SandboxHandle) => {
     const l = { ...requireLocal(h) };
