@@ -43,6 +43,14 @@ function richer() {
       p.actions as ReactNode,
       p.children as ReactNode,
     );
+  wrapped.KeyValue = (p) =>
+    createElement(
+      "dl",
+      null,
+      ...(p.rows as { k: string; v: string }[]).map((r) =>
+        createElement("dt", { key: r.k }, `${r.k} ${r.v}`),
+      ),
+    );
   wrapped.FormSection = (p) =>
     createElement(
       "section",
@@ -164,6 +172,7 @@ const USAGE: UsageResult = {
 type Call = { id: string; payload: unknown };
 const calls: Call[] = [];
 
+let params: Record<string, string> = {};
 function mount(
   over: {
     locale?: "zh" | "en";
@@ -173,8 +182,10 @@ function mount(
   } = {},
 ) {
   calls.length = 0;
+  params = {};
   host = renderWithFakeHost(createElement(AgentsPage), {
     slot: "org.page",
+    params,
     plugin: "local-agents",
     contribution: "agents",
     locale: over.locale ?? "en",
@@ -290,6 +301,10 @@ describe("the local agents page", () => {
     mount();
     await flush();
     await click(button("Settings"));
+    expect(host?.navigations.at(-1)).toEqual({ params: { view: "settings" } });
+    expect([...document.querySelectorAll("button")].some((b) => b.textContent === "Back")).toBe(
+      false,
+    );
     expect(text()).not.toContain("Token usage");
     expect(document.querySelector('a[href="/account/notifications"]')).toBeTruthy();
     await click(button("Check all devices now"));
@@ -313,6 +328,15 @@ const click = async (el: Element) => {
     (el as HTMLElement).click();
   });
   await flush();
+  const nav = host?.navigations.at(-1);
+  // The fake host records navigation. Mirror the URL params supplied by the web router.
+  if (nav && "params" in nav) {
+    for (const [k, v] of Object.entries(nav.params))
+      if (v === null) delete params[k];
+      else params[k] = v;
+    host?.rerender();
+    await flush();
+  }
 };
 
 describe("the page's actions", () => {
@@ -448,6 +472,7 @@ describe("the page's actions", () => {
 
     await click(document.querySelector('input[value="bypassPermissions"]') as Element);
     expect(text()).toContain("Review before sending");
+    expect(text()).not.toContain("may need your confirmation");
     expect(text()).not.toContain("Ask before acting — asks no permissions");
     await click(button("Save"));
     expect(calls.at(-1)).toEqual({
@@ -624,4 +649,22 @@ it("sends an unlisted model unchanged when only the effort changes", async () =>
   });
   await click(button("Save"));
   expect(calls[0]?.payload).toMatchObject({ model: "legacy", effort: "high" });
+});
+
+it.each([
+  ["homebrew", "Homebrew"],
+  ["npm", "npm"],
+  ["asdf", "asdf"],
+  ["official", "Official"],
+  ["unknown", ""],
+] as const)("renders the reported install source %s", async (installSource, label) => {
+  const devices = structuredClone(DEVICES),
+    row = devices.devices[0]?.agents[0];
+  if (!row) throw Error("fixture");
+  row.installSource = installSource;
+  mount({ devices });
+  await flush();
+  await openDetails();
+  if (label) expect(text()).toContain(`Install source ${label}`);
+  else expect(text()).not.toContain("Install source");
 });

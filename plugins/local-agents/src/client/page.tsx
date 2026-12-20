@@ -17,6 +17,8 @@ import {
   TextLink,
   useAction,
   useLocale,
+  useNavigate,
+  usePageParams,
   usePluginQuery,
 } from "@capybara-hq/plugin-client";
 import { useEffect, useState } from "react";
@@ -32,11 +34,11 @@ import { AgentCard, StepBlock } from "./cards.js";
 import { COPY, UI, words } from "./copy.js";
 import { Detail } from "./detail.js";
 import { Refresh } from "./refresh.js";
-import { busy, type Device, entries, type Kind, type Run, stamp } from "./state.js";
+import { busy, type Device, entries, type Run, stamp } from "./state.js";
 
 const POLL_MS = 5000,
   POLL_MAX = 24;
-type Page = "home" | "settings" | "add" | { deviceId: string; kind: Kind };
+
 function DeviceBadge({ d }: { d: Device }) {
   const { t, locale } = useLocale();
   const service = d.restarting
@@ -64,7 +66,7 @@ function DeviceBadge({ d }: { d: Device }) {
     </Badge>
   );
 }
-function System({ devices, run, back }: { devices: Device[]; run: Run; back: () => void }) {
+function System({ devices, run }: { devices: Device[]; run: Run }) {
   const { t, locale } = useLocale();
   const last = devices
     .flatMap((d) => d.agents.flatMap((a) => (a.checkedAt ? [a.checkedAt] : [])))
@@ -105,7 +107,6 @@ function System({ devices, run, back }: { devices: Device[]; run: Run; back: () 
       <FormSection id="links" title="Capybara">
         <TextLink href="/account/notifications">{t(UI.notifications)}</TextLink>
       </FormSection>
-      <Button onClick={back}>{t(UI.back)}</Button>
     </DetailPage>
   );
 }
@@ -148,15 +149,18 @@ export function AgentsPage() {
     }
   };
 
-  const [page, go] = useState<Page>("home"),
+  const page = usePageParams(),
+    navigate = useNavigate(),
     [choice, choose] = useState(""),
     [now, tick] = useState(Date.now);
   useEffect(() => {
     const id = setInterval(() => tick(Date.now()), 30000);
     return () => clearInterval(id);
   }, []);
-  const back = () => go("home");
-  const open: Open = (d, a) => go({ deviceId: d.deviceId, kind: a.kind });
+  const back = () =>
+    navigate({ params: { view: null, deviceId: null, kind: null }, replace: true });
+  const open: Open = (d, a) =>
+    navigate({ params: { view: "detail", deviceId: d.deviceId, kind: a.kind } });
   const header = { title: t(COPY.title) };
   if (devices.status === "error")
     return (
@@ -170,12 +174,12 @@ export function AgentsPage() {
     );
   if (!devices.data) return <DetailPage header={header} loading={{ blocks: 2 }} />;
   const all: Device[] = devices.data.devices;
-  if (page === "settings") return <System devices={all} run={run} back={back} />;
+  if (page.view === "settings") return <System devices={all} run={run} />;
   const cards = entries(all, usage.status === "error" ? [] : (usage.data?.usage ?? []), now);
-  if (typeof page === "object") {
+  if (page.view === "detail") {
     const entry = cards.find((c) => c.d.deviceId === page.deviceId && c.a.kind === page.kind);
     return entry ? (
-      <Detail entry={entry} back={back} run={run} />
+      <Detail key={`${entry.d.deviceId}:${entry.a.kind}`} entry={entry} back={back} run={run} />
     ) : (
       <DetailPage header={header}>
         <EmptyState
@@ -185,7 +189,7 @@ export function AgentsPage() {
       </DetailPage>
     );
   }
-  const adding = page === "add",
+  const adding = page.view === "add",
     selected =
       all.find((d) => d.deviceId === choice) ?? all.find((d) => candidates(d).length) ?? all[0];
   const visible = adding && selected ? [selected] : all;
@@ -214,14 +218,14 @@ export function AgentsPage() {
                   label: t(UI.settings),
                   variant: "default",
                   icon: "settings",
-                  onSelect: () => go("settings"),
+                  onSelect: () => navigate({ params: { view: "settings" } }),
                 },
                 {
                   label: t(UI.add),
                   variant: "primary",
                   icon: "plus",
                   disabled: !all.length,
-                  onSelect: () => go("add"),
+                  onSelect: () => navigate({ params: { view: "add" } }),
                 },
               ],
             }

@@ -80,7 +80,9 @@ export function Detail({ entry, back, run }: { entry: Entry; back: () => void; r
           ? undefined
           : a.installSource === "official"
             ? t(words("官方", "Official"))
-            : a.installSource,
+            : a.installSource === "homebrew"
+              ? "Homebrew"
+              : a.installSource,
     },
     { k: t(UI.checked), v: a.checkedAt && stamp(a.checkedAt, locale) },
   ].filter((row) => row.v);
@@ -183,17 +185,15 @@ export function Detail({ entry, back, run }: { entry: Entry; back: () => void; r
                       <Tier tier={m.tier} />
                     </>
                   ),
-                  description: t(COPY[m.tier]),
+                  description:
+                    m.mayAsk && m.id === mode
+                      ? [t(COPY[m.tier]), t(COPY.confirmation)].join(" ")
+                      : t(COPY[m.tier]),
                 }))}
               />
               {selected?.requiresOwnerReview && (
                 <Text tone="warn" variant="small">
                   {t(COPY.review)} {t(COPY.policy)}
-                </Text>
-              )}
-              {selected?.mayAsk && (
-                <Text variant="small" tone="muted">
-                  {t(COPY.confirmation)}
                 </Text>
               )}
               {selected?.tier === "auto" && (
