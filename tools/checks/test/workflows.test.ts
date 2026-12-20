@@ -276,3 +276,9 @@ describe("changesets pre mode", () => {
     expect(["pre", "exit"]).toContain(pre.mode);
   });
 });
+
+it("requires Docker in the CI test step that runs the agent contract", () => {
+  const wf = parse(read(".github/workflows/ci.yml")) as Workflow;
+  const tests = wf.jobs.test?.steps.find((s) => s.run?.includes("pnpm exec vitest run"));
+  expect(tests?.env?.CAPYBARA_TEST_REQUIRE_DOCKER).toBe("1");
+});
