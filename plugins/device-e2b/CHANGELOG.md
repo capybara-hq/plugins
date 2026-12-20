@@ -1,5 +1,13 @@
 # @capybara-hq/plugin-device-e2b
 
+## 0.1.0-rc.45
+
+### Patch Changes
+
+- e97f5b5: Move E2B device work to the kernel transport. Drain old revisions before switching.
+  This release preserves their unused tables. Configure the HTTPS origin, sandbox domain, reviewed template and other deployment
+  settings explicitly. Follow the matching kernel's upgrade guide for legacy sandbox cleanup.
+
 ## 0.1.0-rc.44
 
 ### Patch Changes

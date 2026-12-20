@@ -1,5 +1,29 @@
 # @capybara-hq/plugin-device-docker
 
+## 0.1.0-rc.45
+
+### Patch Changes
+
+- 7da0ae2: The socket proxy ACL takes core C4a's SecurityOpt rules (capybara-hq/core#2312): a container create
+  carries exactly `no-new-privileges` and one inline `seccomp={…}` profile, in either order; any
+  `seccomp`, `apparmor`, `label` or `systempaths` option that is not an inline profile, a lone entry,
+  an extra entry or a duplicate is refused.
+  
+  It also takes core C4b's delete by Id: `DELETE /v1.44/containers/<64-hex>` reaches the guard
+  (`p_container_id`), which admits it only for a device's egress proxy, so a stale holder never
+  removes a newer proxy under the same name. A short, uppercase or longer Id, another method and
+  another API version are refused.
+- 2a65171: Exercise the Docker agent with only CHOWN, KILL, SETGID and SETUID after dropping all
+  default capabilities. Mirror the socket proxy rule for that exact set and check that
+  sandbox commands run without privileges.
+- 95dd62c: Move Docker work to the kernel transport and remove the direct Engine permission. Upgrade
+  the kernel and guard together, remove endpoint and egressProxyImage from deployment config,
+  and use only a digest-pinned sandboxImage override. The v2 supervisor accepts binary command
+  input and confines skills preparation to the skills volume.
+- 870d2b9: Add sandbox service launches and leased Unix socket relays to the shared v2 supervisor.
+  Update the agent tree digest. Each transport still requires a compatible kernel and image
+  before it can enable service calls.
+
 ## 0.1.0-rc.44
 
 ### Patch Changes
