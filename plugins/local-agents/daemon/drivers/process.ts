@@ -608,6 +608,32 @@ export function tail(stream: NodeJS.ReadableStream, max = 4096): () => string {
   return () => text.trim();
 }
 
+/** ACP failure detail: retain only the last KiB, never a partial code point. */
+function acpStderr(stream: NodeJS.ReadableStream) {
+  let bytes = Buffer.alloc(0);
+  let clipped = false;
+  stream.on("data", (chunk: Buffer) => {
+    clipped ||= bytes.length + chunk.length > 1024;
+    bytes = Buffer.from(Buffer.concat([bytes, chunk]).subarray(-1024));
+  });
+  return () => {
+    let i = 0;
+    while (((bytes[i] ?? 0) & 0xc0) === 0x80) i++;
+    // Streaming decode leaves a truncated final code point in the decoder.
+    const text = new TextDecoder().decode(bytes.subarray(i), { stream: true });
+    // A clipped first word may be the tail of a credential whose marker fell
+    // outside the buffer. Discard it before matching the remaining full tokens.
+    const safe = clipped
+      ? text
+          .replace(/^(?:bearer|earer|arer|rer|er|r)?[ \t]+\S+/i, "[redacted]")
+          .replace(/^[a-zA-Z0-9_+.=/-]+/, "[redacted]")
+      : text;
+    return lastLine(safe, 1024)
+      .replace(/Bearer\s+[^\s]+/gi, "[redacted]")
+      .replace(/(?:sk-|gh[pousr]_|github_pat_)[A-Za-z0-9_.-]+/gi, "[redacted]");
+  };
+}
+
 export interface RunResult {
   code: number | null;
   stdout: string;
@@ -695,12 +721,13 @@ export class JsonRpcPeer {
     private readonly child: ChildProcessWithoutNullStreams,
     private readonly handlers: {
       jsonrpc: boolean;
+      acpStderr?: boolean;
       onNotification: (method: string, params: Json) => void;
       onRequest: (id: number | string, method: string, params: Json, peer: JsonRpcPeer) => void;
       onClose: (reason: string) => void;
     },
   ) {
-    const stderr = tail(child.stderr);
+    const stderr = handlers.acpStderr ? acpStderr(child.stderr) : tail(child.stderr);
     readLines(child.stdout, (line) => this.onLine(line));
     child.once("close", (code, signal) => {
       const why = stderr() || `exited (${signal ?? `code ${code}`})`;
@@ -721,7 +748,12 @@ export class JsonRpcPeer {
     );
   }
 
-  request<T = Json>(method: string, params: unknown, timeoutMs: number): Promise<T> {
+  request<T = Json>(
+    method: string,
+    params: unknown,
+    timeoutMs: number,
+    onResult?: (result: unknown) => void,
+  ): Promise<T> {
     if (this.closedError !== undefined) return Promise.reject(this.closedError);
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
@@ -729,7 +761,19 @@ export class JsonRpcPeer {
         this.pending.delete(id);
         reject(new Error(`${method} got no answer within ${Math.round(timeoutMs / 1000)} s.`));
       }, timeoutMs);
-      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
+      // Establish protocol boundaries before dispatching the next line of the same chunk.
+      this.pending.set(id, {
+        resolve: (value) => {
+          try {
+            onResult?.(value);
+            resolve(value as T);
+          } catch (error) {
+            reject(error);
+          }
+        },
+        reject,
+        timer,
+      });
       this.write({ id, method, ...(params !== undefined && { params }) });
     });
   }
@@ -795,11 +839,11 @@ export function parseVersion(output: string): string | undefined {
   return /\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?/.exec(output)?.[0];
 }
 
-/** True when `version`'s major.minor is below `min` (`"2.1"`). */
+/** True when `version`'s numeric release is below `min` (`"2.1"`). */
 export function olderThan(version: string, min: string): boolean {
-  const [a = 0, b = 0] = version.split(/[.-]/).map(Number);
-  const [x = 0, y = 0] = min.split(".").map(Number);
-  return a < x || (a === x && b < y);
+  const [a = 0, b = 0, c = 0] = version.split(/[.-]/).map(Number);
+  const [x = 0, y = 0, z = 0] = min.split(/[.-]/).map(Number);
+  return a < x || (a === x && (b < y || (b === y && c < z)));
 }
 
 /** An ISO time from seconds or milliseconds since the epoch, or an ISO-ish string. */

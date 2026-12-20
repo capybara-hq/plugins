@@ -5,6 +5,7 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { localAgentModePolicy } from "@capybara-hq/plugin-sdk";
+import { descriptors } from "../agents/index.js";
 import type {
   AgentKind,
   Driver,
@@ -14,18 +15,26 @@ import type {
   DriverStartOptions,
   DriverTurn,
 } from "../protocol.js";
+import { dedicatedProbe, probeVersion } from "./probe.js";
 import { type Env, findExecutable, killTree, lastLine, MissingLaunchHelper } from "./process.js";
+import { dedicatedTestedUpTo, versionWarning } from "./version.js";
 
 export const AGENT_LABELS: Record<AgentKind, string> = {
   claude: "Claude Code",
   codex: "Codex",
-  agy: "Antigravity",
+  agy: descriptors.agy.label,
+  copilot: descriptors.copilot.label,
+  qwen: descriptors.qwen.label,
+  kimi: descriptors.kimi.label,
 };
 
 export const AGENT_BINARIES: Record<AgentKind, string> = {
   claude: "claude",
   codex: "codex",
-  agy: "agy",
+  agy: descriptors.agy.binary,
+  copilot: descriptors.copilot.binary,
+  qwen: descriptors.qwen.binary,
+  kimi: descriptors.kimi.binary,
 };
 
 /** Check the actual path at launch, including after process loss. Never normalize away "..". */
@@ -40,6 +49,7 @@ export function checkDirectory(cwd: string) {
 export const INTERRUPT_WAIT_MS = 10_000;
 
 export interface DriverContext {
+  home?: string;
   /** The login environment the agents run in (its PATH finds the binaries). */
   env: Env;
   /** Scales every wait (tests shorten them). */
@@ -50,6 +60,9 @@ export interface DriverContext {
 export const newNonce = (): string => randomBytes(4).toString("hex");
 
 export const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+/** Launch failures with actionable instructions must survive resume. */
+export class LaunchError extends Error {}
 
 export abstract class BaseDriver implements Driver {
   protected opts: DriverSessionOptions | undefined;
@@ -140,11 +153,12 @@ export abstract class BaseDriver implements Driver {
   async start(opts: DriverStartOptions): Promise<void> {
     this.opts = {
       ...(opts.launch && { launch: opts.launch }),
+      initiator: opts.initiator,
       conversationId: opts.conversationId,
       cwd: opts.cwd,
       ...(opts.model !== undefined && { model: opts.model }),
       ...(opts.effort !== undefined && { effort: opts.effort }),
-      mode: localAgentModePolicy(this.kind, "person", opts.mode).mode,
+      mode: localAgentModePolicy(this.kind, opts.initiator, opts.mode).mode,
     };
     await this.runTurn(opts.text, {
       messageId: opts.messageId,
@@ -153,13 +167,16 @@ export abstract class BaseDriver implements Driver {
   }
 
   async resume(sessionId: string, opts: DriverSessionOptions): Promise<boolean> {
-    this.opts = { ...opts, mode: localAgentModePolicy(this.kind, "person", opts.mode).mode };
+    this.opts = {
+      ...opts,
+      mode: localAgentModePolicy(this.kind, opts.initiator, opts.mode).mode,
+    };
     this.sessionId = sessionId;
     try {
       return await this.reattach();
     } catch (error) {
       await this.stop();
-      if (error instanceof MissingLaunchHelper) throw error;
+      if (error instanceof LaunchError || error instanceof MissingLaunchHelper) throw error;
       return false;
     }
   }
@@ -223,6 +240,39 @@ export abstract class BaseDriver implements Driver {
 
   private currentTurn: DriverTurn | undefined;
   private launched = false;
+  protected admittedMode() {
+    const opts = this.opts;
+    if (!opts?.launch || !opts.mode) throw new LaunchError("Missing admitted mapping.");
+    return opts.launch.mapping(this.kind, opts.mode);
+  }
+  private warned = false;
+  protected async checkDedicatedVersion(file: string) {
+    const kind = this.kind;
+    if ((kind !== "claude" && kind !== "codex") || !this.opts)
+      throw new LaunchError("Invalid dedicated driver.");
+    const epoch = this.epoch;
+    const version = await probeVersion(dedicatedProbe(kind), file, {
+      ...this.ctx,
+      home: this.ctx.home ?? this.ctx.env.HOME ?? this.opts.cwd,
+    });
+    if (this.epoch !== epoch)
+      throw new LaunchError("The session stopped during the version check.");
+    const warning = versionWarning(
+      { label: AGENT_LABELS[kind], testedUpTo: dedicatedTestedUpTo(kind) },
+      version,
+    );
+    if (!warning) return;
+    if (this.opts?.initiator !== "person")
+      throw new LaunchError(`${warning} Agents cannot start it.`);
+    if (this.warned) return;
+    this.warned = true;
+    this.emit({
+      type: "activity",
+      activityId: `${this.nonce}-version`,
+      title: warning,
+      status: "done",
+    });
+  }
   protected claimLaunch() {
     if (this.launched || !this.opts?.launch) throw Error("A fresh tree admission is required.");
     this.opts.launch.claim();

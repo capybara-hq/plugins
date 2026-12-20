@@ -2,12 +2,13 @@ import {
   type ConversationTargetCall,
   DeviceAccessError,
   type ExternalEvent,
+  localAgentSpecs,
   type PersonalDeviceView,
 } from "@capybara-hq/plugin-sdk";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentKind, UsageReport } from "../daemon/protocol.js";
 import { CALL_BUDGET_MS } from "../src/device-link.js";
-import { createMirror, usageHint } from "../src/mirror.js";
+import { createMirror, parseDetections, usageHint } from "../src/mirror.js";
 import { ANSWER_NOT_DELIVERED_TITLE, createTarget, OFFLINE_TEXT } from "../src/target.js";
 import {
   BOX,
@@ -121,6 +122,7 @@ describe("targets", () => {
     expect(list.map((t) => t.key)).toEqual(["claude", "agy"]);
     expect(list[0]).toEqual({
       key: "claude",
+      description: expect.any(Object),
       label: { zh: "Claude Code", en: "Claude Code" },
       devices: [
         {
@@ -131,7 +133,7 @@ describe("targets", () => {
           modes: [
             {
               id: "manual",
-              label: { zh: "Default", en: "Default" },
+              label: { zh: "手动审批", en: "Manual approval" },
               launch: { agent: "claude", mode: "manual" },
             },
           ],
@@ -878,4 +880,44 @@ describe("usageHint", () => {
       }),
     ).toEqual({ zh: "Gemini Pro剩 70%", en: "70% left (Gemini Pro)" });
   });
+});
+it("offers six localized targets with SDK-backed launch options and capability descriptions", async () => {
+  const specs = localAgentSpecs();
+  for (const spec of specs) add(spec.kind);
+  const rows = specs.map((s) =>
+    detection(s.kind, { loggedIn: null, modes: s.modes.map((m) => ({ id: m.id, label: "raw" })) }),
+  );
+  await store.saveDetect({ orgId: ORG, accountId: ME }, MAC, parseDetections(rows) ?? [], 60000);
+  const list = await target().targets(call());
+  expect(list.map((a) => a.key)).toEqual(["claude", "codex", "agy", "copilot", "qwen", "kimi"]);
+  for (const a of list) {
+    const device = a.devices[0];
+    expect(device?.ready).toBeNull();
+    expect(a.description?.en).toContain("may need your confirmation");
+    expect(a.description?.zh).toContain("确认");
+    if (a.key === "copilot") expect(a.description?.en).toContain("organization");
+    if (a.key === "kimi") expect(a.description?.en).toContain("without a tool update");
+    for (const mode of device?.modes ?? []) {
+      expect(mode.launch).toEqual({ agent: a.key, mode: mode.id });
+      expect(mode.label.en).not.toBe("raw");
+      expect(mode.label.zh).not.toBe(mode.label.en);
+      expect(mode.label.en).not.toContain("confirmation");
+    }
+  }
+});
+it("does not offer a legacy or foreign executable and keeps outdated targets unavailable", async () => {
+  for (const k of ["kimi", "qwen", "copilot"] as const) add(k);
+  await store.saveDetect(
+    { orgId: ORG, accountId: ME },
+    MAC,
+    parseDetections([
+      detection("kimi", { installed: false, unavailable: "legacy" }),
+      detection("qwen", { installed: false, unavailable: "identity" }),
+      detection("copilot", { outdated: true }),
+    ]) ?? [],
+    60000,
+  );
+  expect((await target().targets(call())).map((t) => [t.key, t.devices[0]?.ready])).toEqual([
+    ["copilot", false],
+  ]);
 });

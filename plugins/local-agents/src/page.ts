@@ -18,6 +18,7 @@ import type {
 } from "@capybara-hq/plugin-sdk";
 import { localAgentModePolicy } from "@capybara-hq/plugin-sdk";
 import type { AgentDetection, AgentKind, UsageReport } from "../daemon/protocol.js";
+import { MODE_LABELS } from "./client/copy.js";
 import {
   daemonRequest,
   isRestarting,
@@ -87,6 +88,13 @@ const UNREACHABLE: Text = text(
 );
 
 const INSTALL: Record<AgentKind, Step> = {
+  qwen: {
+    text: text(
+      "这台电脑上没有找到 Qwen Code。安装后再添加：",
+      "Qwen Code was not found on this device. Install it, then add it again:",
+    ),
+    command: "npm install -g @qwen-code/qwen-code",
+  },
   claude: {
     text: text(
       "这台电脑上没有找到 Claude Code。安装后再添加：",
@@ -101,6 +109,20 @@ const INSTALL: Record<AgentKind, Step> = {
     ),
     command: "npm install -g @openai/codex",
   },
+  copilot: {
+    text: text(
+      "这台电脑上没有找到 GitHub Copilot CLI。安装后再添加：",
+      "GitHub Copilot CLI was not found on this device. Install it, then add it again:",
+    ),
+    command: "npm install -g @github/copilot",
+  },
+  kimi: {
+    text: text(
+      "请安装新版 Kimi Code CLI，然后再添加。",
+      "Install the current Kimi Code CLI, then add it again.",
+    ),
+    command: "npm install -g @moonshot-ai/kimi-code",
+  },
   agy: {
     text: text(
       "这台电脑上没有找到 Antigravity（agy）。请安装它，并确认 agy 在终端的 PATH 中，然后再添加。",
@@ -112,18 +134,51 @@ const INSTALL: Record<AgentKind, Step> = {
 const LOGIN_COMMAND: Record<AgentKind, string> = {
   claude: "claude",
   codex: "codex login",
+  kimi: "kimi login",
   agy: "agy",
+  copilot: "copilot login",
+  qwen: "qwen",
 };
 
 const UPGRADE_COMMAND: Partial<Record<AgentKind, string>> = {
+  copilot: "npm install -g @github/copilot@latest",
+  kimi: "npm install -g @moonshot-ai/kimi-code@latest",
   claude: "claude update",
+  qwen: "npm install -g @qwen-code/qwen-code@latest",
   codex: "npm install -g @openai/codex@latest",
 };
 
 /** What must be fixed on the device before the agent can run, from its detect result. */
 export function fixFor(kind: AgentKind, d: AgentDetection): Step | undefined {
   const label = labelOf(kind);
-  if (!d.installed) return INSTALL[kind];
+  if (!d.installed) {
+    const install = INSTALL[kind];
+    if (d.unavailable === "legacy")
+      return {
+        ...install,
+        text: text(
+          "检测到旧版 Kimi CLI。请安装新版 Kimi Code CLI，并确保终端优先使用新版。",
+          "A legacy Kimi CLI was found. Install Kimi Code CLI and put it first on the terminal PATH.",
+        ),
+      };
+    if (d.unavailable === "identity")
+      return {
+        ...install,
+        text: text(
+          `无法确认 ${label} 的程序身份。请安装受支持的版本。`,
+          `Could not verify the identity of ${label}. Install a supported version.`,
+        ),
+      };
+    if (d.unavailable === "handshake")
+      return {
+        ...install,
+        text: text(
+          `${label} 未能建立 ACP 连接。请检查安装和版本。`,
+          `${label} could not connect over ACP. Check its installation and version.`,
+        ),
+      };
+    return install;
+  }
   if (d.outdated) {
     const upgrade = UPGRADE_COMMAND[kind];
     return {
@@ -142,6 +197,15 @@ export function fixFor(kind: AgentKind, d: AgentDetection): Step | undefined {
   }
   if (d.loggedIn === false) {
     const command = LOGIN_COMMAND[kind];
+    if (kind === "qwen") {
+      return {
+        text: text(
+          "Qwen Code 还没有登录。在终端运行 `qwen`，输入 `/auth` 登录或配置兼容 OpenAI 的服务，然后重试。",
+          "Run `qwen` in a terminal and use `/auth` to sign in or configure an OpenAI-compatible provider, then try again.",
+        ),
+        command,
+      };
+    }
     return {
       text: text(
         `${label} 还没有登录。在终端运行 \`${command}\` 登录后再试。`,
@@ -411,30 +475,57 @@ export function createPage(deps: PageDeps) {
     detect: AgentDetection | undefined,
     blocked: Blocked | null,
   ): AgentView {
-    const modes = (detect?.modes ?? []).map((m) => ({
-      id: m.id,
-      label: m.label,
-      noPrompts: localAgentModePolicy(kind, "person", m.id).elevated,
-    }));
+    const modes = (detect?.modes ?? []).map((m) => {
+      const { tier, mayAsk, requiresOwnerReview, elevated } = localAgentModePolicy(
+        kind,
+        "person",
+        m.id,
+      );
+      return {
+        id: m.id,
+        label: MODE_LABELS[kind][m.id] ?? { zh: m.label, en: m.label },
+        noPrompts: elevated,
+        tier,
+        mayAsk,
+        requiresOwnerReview,
+      };
+    });
     const view: AgentView = {
       kind,
       label: labelOf(kind),
       status: "not_added",
       found: detect === undefined ? null : detect.installed,
+      defaultMode: localAgentModePolicy(kind, "person").mode,
       defaults: added?.defaults ?? {},
       models: detect?.models ?? [],
       efforts: detect?.efforts ?? [],
       modes,
     };
     if (detect?.version !== undefined) view.version = detect.version;
-    if (added === undefined) return view;
+    if (detect?.installed && !detect.outdated) {
+      view.versionStatus = detect.versionStatus;
+      if (detect.loggedIn === null) {
+        const command = kind === "qwen" ? "qwen → /auth" : LOGIN_COMMAND[kind];
+        view.loginHint = text(
+          `无法确认登录状态。你可以先启动，如需登录，请在终端使用 ${command}。`,
+          `Could not verify login. You can start now. If needed, sign in from a terminal with ${command}.`,
+        );
+      }
+    }
+    if (added === undefined) {
+      if (detect && (!detect.installed || detect.outdated)) {
+        const step = fixFor(kind, detect);
+        if (step) view.step = step;
+      }
+      return view;
+    }
     if (blocked !== null) return { ...view, status: "pending", step: stepOfBlocked(blocked) };
     if (device.hostServices !== true) return { ...view, status: "pending", step: STEP_DISABLED };
     // nothing known yet (the consent, or what is installed): checking, with no step to take
     if (detect === undefined) return { ...view, status: "unknown" };
     const fix = fixFor(kind, detect);
     if (fix !== undefined) return { ...view, status: "pending", step: fix };
-    return { ...view, status: detect.loggedIn === true ? "ready" : "unknown" };
+    return { ...view, status: "ready" };
   }
 
   async function devicesQuery(a: UiOrgQueryArgs): Promise<DevicesResult> {

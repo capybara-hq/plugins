@@ -59,7 +59,7 @@ export function safeId(id: string, max = 120): string {
 }
 
 /** Cuts `s` to at most `max` UTF-8 bytes at a character boundary. */
-function headBytes(s: string, max: number): string {
+export function headBytes(s: string, max: number): string {
   if (max <= 0) return "";
   if (bytes(s) <= max) return s;
   // the largest prefix within the limit (the byte count only grows with the prefix)

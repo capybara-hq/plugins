@@ -1,7 +1,16 @@
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { agyUsageReport } from "../../../daemon/drivers/agy.js";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AcpDescriptor } from "../../../daemon/agents/types.js";
+
+import {
+  detectAcpAgent,
+  probeKey,
+  probeLogin,
+  recordAcpLogin,
+} from "../../../daemon/drivers/detect.js";
+import { parseVersion } from "../../../daemon/drivers/process.js";
 import { RealRegistry } from "../../../daemon/drivers/registry.js";
 import type { AgentDetection, AgentReply } from "../../../daemon/protocol.js";
 import { admittedRequest, eventTypes, removeDir, startTestDaemon, turnEnded } from "../helpers.js";
@@ -20,10 +29,18 @@ describe("detect", () => {
   it("reports each installed agent with its version, login, models, efforts and modes", async () => {
     machine = fakeMachine();
     const agents = await registryOn(machine).detect();
-    expect(agents.map((a) => a.kind)).toEqual(["claude", "codex", "agy"]);
+    expect(agents.map((a) => a.kind)).toEqual([
+      "claude",
+      "codex",
+      "agy",
+      "copilot",
+      "qwen",
+      "kimi",
+    ]);
     expect(byKind(agents, "claude")).toMatchObject({
       installed: true,
       version: "2.1.325",
+      versionStatus: "unverified",
       minVersion: "2.1",
       outdated: false,
       loggedIn: true,
@@ -36,12 +53,12 @@ describe("detect", () => {
     });
     expect(byKind(agents, "claude")?.modes.map((m) => m.id)).toEqual([
       "manual",
+      "plan",
       "acceptEdits",
       "auto",
-      "plan",
       "bypassPermissions",
     ]);
-    expect(byKind(agents, "claude")?.reason).toBeUndefined();
+    expect(byKind(agents, "claude")?.reason).toContain("not been tested");
     expect(byKind(agents, "codex")).toMatchObject({
       installed: true,
       version: "0.171.0-alpha.13.2",
@@ -51,14 +68,15 @@ describe("detect", () => {
       efforts: ["low", "high"],
     });
     expect(byKind(agents, "codex")?.modes.map((m) => m.id)).toEqual([
-      "default",
-      "untrusted",
       "read-only",
+      "untrusted",
+      "default",
       "full-access",
     ]);
     expect(byKind(agents, "agy")).toMatchObject({
       installed: true,
-      version: "1.5.20",
+      version: "1.5.30",
+      versionStatus: "unverified",
       outdated: false,
       loggedIn: true,
       models: [
@@ -77,6 +95,7 @@ describe("detect", () => {
       kind: "claude",
       installed: false,
       minVersion: "2.1",
+      testedUpTo: "unverified",
       outdated: false,
       loggedIn: null,
       reason: "Claude Code is not installed on this computer: no `claude` on the login PATH.",
@@ -91,7 +110,7 @@ describe("detect", () => {
   it("reports an agent that is not logged in, with the step to take", async () => {
     machine = fakeMachine(undefined, { FAKE_LOGGED_OUT: "1" });
     const agents = await registryOn(machine).detect();
-    expect(agents.map((a) => [a.kind, a.loggedIn, a.reason])).toEqual([
+    expect(agents.filter((a) => a.installed).map((a) => [a.kind, a.loggedIn, a.reason])).toEqual([
       ["claude", false, "Claude Code is not logged in. Run `claude` on this computer and sign in."],
       ["codex", false, "Codex is not logged in. Run `codex login` on this computer."],
       [
@@ -143,28 +162,7 @@ describe("usage", () => {
       plan: "pro",
       account: "person@example.com",
     });
-    expect(await r.usage("agy")).toEqual({
-      windows: [
-        {
-          id: "gemini-weekly",
-          label: "Weekly limit · Gemini Models",
-          usedPercent: 43,
-          resetsAt: "2026-12-08T10:40:25.000Z",
-        },
-        {
-          id: "gemini-5h",
-          label: "5-hour limit · Gemini Models",
-          usedPercent: 0,
-          resetsAt: "2026-12-04T21:39:44.000Z",
-        },
-        {
-          id: "3p-weekly",
-          label: "Weekly limit · Claude and GPT models",
-          usedPercent: 100,
-          resetsAt: "2026-12-06T05:32:11.000Z",
-        },
-      ],
-    });
+    expect(await r.usage("agy")).toMatchObject({ unsupported: true });
   });
 
   it("says why there are no numbers instead of inventing them", async () => {
@@ -175,23 +173,24 @@ describe("usage", () => {
       unsupported: true,
       reason: "Codex is not logged in. Run `codex login` on this computer.",
     });
-    expect(await r.usage("agy")).toEqual({
-      unsupported: true,
-      reason: "Antigravity is not logged in. Run `agy` once and sign in.",
+    expect(await r.usage("agy")).toMatchObject({ unsupported: true });
+  });
+  it.each([
+    ["0", true],
+    ["1", false],
+    ["2", null],
+  ] as const)("maps agy login --status exit %s", async (FAKE_LOGIN, expected) => {
+    machine = fakeMachine(["agy"], { FAKE_LOGIN });
+    expect(byKind(await registryOn(machine).detect(), "agy")).toMatchObject({
+      loggedIn: expected,
+      minVersion: "1.5.30",
+      testedUpTo: "unverified",
     });
-    const none = fakeMachine([]);
-    try {
-      expect(await registryOn(none).usage("agy")).toEqual({
-        unsupported: true,
-        reason: "Antigravity is not installed on this computer: no `agy` on the login PATH.",
-      });
-    } finally {
-      none.remove();
-    }
-    expect(agyUsageReport("not json")).toEqual({
-      unsupported: true,
-      reason: "Antigravity did not report its usage.",
-    });
+  });
+  it("refuses agy below 1.5.30 before ACP", async () => {
+    machine = fakeMachine(["agy"], { FAKE_VERSION: "1.5.29" });
+    expect(byKind(await registryOn(machine).detect(), "agy")?.outdated).toBe(true);
+    expect(machine.starts()).toEqual([]);
   });
 });
 
@@ -214,7 +213,11 @@ describe("daemon with the real drivers", () => {
         AgentReply,
         { agents: unknown }
       >;
-      expect(detect.agents.every((a) => a.installed && a.loggedIn)).toBe(true);
+      expect(detect.agents.filter((a) => a.installed && a.loggedIn).map((a) => a.kind)).toEqual([
+        "claude",
+        "codex",
+        "agy",
+      ]);
       expect(
         await admittedRequest(d.socketPath, {
           op: "start",
@@ -226,7 +229,11 @@ describe("daemon with the real drivers", () => {
         }),
       ).toEqual({ ok: true });
       await d.events.next(turnEnded("real-1"));
-      expect(eventTypes(d.events, "real-1")).toEqual(["external_message", "external_turn"]);
+      expect(eventTypes(d.events, "real-1")).toEqual([
+        "external_activity",
+        "external_message",
+        "external_turn",
+      ]);
       expect(machine.starts().at(-1)).toMatchObject({
         name: "codex",
         cwd: join(machine.dir, ".capybara/workspace/device"),
@@ -253,4 +260,174 @@ describe("daemon with the real drivers", () => {
       removeDir(d.stateDir);
     }
   });
+});
+
+const sample: AcpDescriptor<"agy"> = {
+  kind: "agy",
+  label: "Sample",
+  binary: "sample",
+  installSteps: "Install Sample.",
+  minVersion: "1.2.2",
+  testedUpTo: "1.2.3",
+  version: (text) => (text.includes("retired") ? "legacy" : parseVersion(text)),
+  agentName: /^Sample$/,
+  acpArgs: ["acp"],
+  stripEnv: [],
+  accountEnv: ["ACCOUNT"],
+  login: {
+    args: ["status"],
+    exit: { 0: true, 1: false },
+    accept: (out) => out.trim() === "status",
+  },
+  loginSteps: "Sign in.",
+  models: { args: ["models"], parse: (out) => [{ id: out.trim(), label: "Model" }] },
+  options: {},
+  errors: {},
+  quirks: [],
+};
+function setup(extra: Record<string, string> = {}) {
+  const m = fakeMachine([], extra);
+  machine = m;
+  const file = join(m.dir, "sample");
+  symlinkSync(fileURLToPath(new URL("../../fixtures/bin/detection.mjs", import.meta.url)), file);
+  const o = { env: m.env, home: m.dir };
+  return { m, file, o, detect: (d = sample) => detectAcpAgent(d, o) };
+}
+describe("ACP detection", () => {
+  it("shows install steps and refuses legacy before execution", async () => {
+    const { m, detect } = setup();
+    expect(await detect({ ...sample, binary: "missing" })).toMatchObject({
+      installed: false,
+      reason: expect.stringContaining("Install Sample"),
+    });
+    expect(await detect({ ...sample, preExecIdentity: () => "legacy" })).toMatchObject({
+      installed: false,
+      reason: expect.stringMatching(/legacy/i),
+    });
+    expect(m.starts()).toEqual([]);
+  });
+  it.each(["retired", "1.2.1", "1.2.4", "unknown"])("checks version %s", async (VERSION) => {
+    const { detect, m } = setup({ VERSION });
+    const a = await detect();
+    expect(a.reason).toMatch(
+      VERSION === "retired"
+        ? /legacy/i
+        : VERSION === "1.2.1"
+          ? /older/
+          : VERSION === "unknown"
+            ? /did not report/
+            : /newer/,
+    );
+    expect(a.outdated).toBe(VERSION === "1.2.1");
+    if (a.outdated || VERSION === "retired") expect(m.starts()).toHaveLength(1);
+  });
+  it.each([
+    ["0", true],
+    ["1", false],
+    ["2", null],
+    ["signal", null],
+    ["hang", null],
+    ["bad", null],
+  ] as const)("maps login %s", async (LOGIN, expected) => {
+    const { o } = setup(LOGIN === "bad" ? { OUTPUT: "garbage" } : { LOGIN });
+    expect((await detectAcpAgent(sample, { ...o, timeoutScale: 0.05 })).loggedIn).toBe(expected);
+  });
+  it("initializes only, in an empty temporary cwd; caches parsed evidence per account", async () => {
+    const { m, file, o, detect } = setup({ ACCOUNT: "private-value" });
+    const d = { ...sample, login: null };
+    expect(await detect(d)).toMatchObject({
+      installed: true,
+      loggedIn: null,
+      models: [{ id: "model", label: "Model" }],
+      acp: { protocolVersion: 1, name: "Sample", capabilities: { loadSession: true } },
+    });
+    expect(JSON.parse(readFileSync(join(m.dir, "requests"), "utf8"))).toMatchObject({
+      method: "initialize",
+      files: [],
+    });
+    const cwd = m.starts().find((s) => s.name === "acp")?.cwd;
+    expect(cwd).toBeTruthy();
+    expect(existsSync(cwd ?? "")).toBe(false);
+    await detect(d);
+    expect(m.starts()).toHaveLength(3);
+    const key = probeKey(d, file, o, ["acp"]);
+    expect(key).not.toContain("private-value");
+    expect(probeKey(d, file, o, ["other"])).not.toBe(key);
+    expect(probeKey(d, file, { ...o, env: { ...o.env, HOME: "/other" } }, ["acp"])).not.toBe(key);
+    recordAcpLogin(d, file, o, false);
+    expect((await detect(d)).loggedIn).toBe(false);
+    recordAcpLogin(d, file, o, true);
+    expect((await detect(d)).loggedIn).toBeNull();
+    o.env.ACCOUNT = "changed";
+    expect((await detect(d)).loggedIn).toBeNull();
+    expect(m.starts()).toHaveLength(6);
+  });
+  it.each([{ NAME: "Foreign" }, { PROTOCOL: "2" }, { HANG: "1" }])(
+    "rejects invalid or hung ACP %j",
+    async (extra) => {
+      const { o, m } = setup(extra);
+      const a = await detectAcpAgent(sample, { ...o, timeoutScale: 0.05 });
+      expect(a.installed).toBe(false);
+      expect(alive(JSON.parse(readFileSync(join(m.dir, "requests"), "utf8")).pid)).toBe(false);
+    },
+  );
+});
+
+describe("ACP probe freshness", () => {
+  it("reports an unverified release even at the version floor", async () => {
+    const { detect } = setup({ VERSION: "1.2.2" });
+    expect((await detect({ ...sample, testedUpTo: "unverified" })).reason).toMatch(
+      /not been tested/,
+    );
+  });
+  it("shows turn auth errors only during detection, for at most a minute", async () => {
+    const { o, file, detect } = setup();
+    recordAcpLogin(sample, file, o, false);
+    expect(await probeLogin(sample, file, o)).toBe(true);
+    expect((await detect()).loggedIn).toBe(false);
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now + 60001);
+    try {
+      expect((await detect()).loggedIn).toBe(true);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+  it("rechecks failed initialization after a minute", async () => {
+    const { o, detect } = setup({ PROTOCOL: "2" });
+    expect((await detect()).installed).toBe(false);
+    o.env.PROTOCOL = "1";
+    expect((await detect()).installed).toBe(false);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60001);
+    try {
+      expect((await detect()).installed).toBe(true);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+  it("distinguishes paths, sizes and modification times", () => {
+    const { m, o } = setup();
+    const key = (path: string) => probeKey(sample, path, o, ["acp"]);
+    const a = join(m.dir, "a"),
+      b = join(m.dir, "b");
+    for (const path of [a, b]) {
+      writeFileSync(path, "1");
+      utimesSync(path, 1, 1);
+    }
+    const original = key(a);
+    expect(key(b)).not.toBe(original);
+    utimesSync(a, 2, 2);
+    expect(key(a)).not.toBe(original);
+    writeFileSync(a, "22");
+    utimesSync(a, 1, 1);
+    expect(key(a)).not.toBe(original);
+  });
+});
+
+it.each([true, false])("preserves an explicit Claude auth status of %s", async (loggedIn) => {
+  machine = fakeMachine(["claude"], {
+    ...(loggedIn ? {} : { FAKE_LOGGED_OUT: "1" }),
+    FAKE_INIT: JSON.stringify(loggedIn ? { tokenSource: "none" } : { tokenSource: "configured" }),
+  });
+  expect(byKind(await registryOn(machine).detect(), "claude")?.loggedIn).toBe(loggedIn);
 });

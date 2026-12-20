@@ -2,7 +2,8 @@
 // `ctx.ui.action`) and its client (client/). Types only: the client imports nothing else of the
 // server.
 
-import type { AgentKind } from "../daemon/protocol.js";
+import type { LocalAgentTier } from "@capybara-hq/plugin-sdk";
+import type { AgentDetection, AgentKind } from "../daemon/protocol.js";
 
 /** The `org.page` component id (manifest `ui` and `permissions.ui.components`). */
 export const PAGE = "agents";
@@ -52,12 +53,22 @@ export interface AgentView {
   version?: string;
   /** Whether detect found the agent on the device (not added agents show it), null: not known. */
   found: boolean | null;
+  versionStatus?: AgentDetection["versionStatus"];
+  loginHint?: Text;
   step?: Step;
+  defaultMode?: string;
   defaults: AgentDefaultsView;
   models: ChoiceView[];
   efforts: string[];
   /** The permission modes; `noPrompts` marks the one that asks no permissions. */
-  modes: (ChoiceView & { noPrompts: boolean })[];
+  modes: {
+    id: string;
+    label: Text;
+    noPrompts: boolean;
+    tier: LocalAgentTier;
+    mayAsk: boolean;
+    requiresOwnerReview: boolean;
+  }[];
 }
 
 export interface DeviceView {

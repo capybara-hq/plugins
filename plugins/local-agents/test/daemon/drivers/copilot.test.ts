@@ -1,0 +1,105 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, expect, it } from "vitest";
+import { RealRegistry } from "../../../daemon/drivers/registry.js";
+import { fakeMachine, isRequest, Recorder, testLaunch } from "./helpers.js";
+
+const cleanup: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  for (const stop of cleanup.splice(0)) await stop();
+});
+function open(cfg: Record<string, unknown> = {}) {
+  const m = fakeMachine(["copilot"], { COPILOT_ALLOW_ALL: "1", FAKE_ACP: JSON.stringify(cfg) });
+  const registry = new RealRegistry({ env: m.env, home: m.dir });
+  const rec = new Recorder();
+  const driver = registry.create("copilot", rec.sink);
+  cleanup.push(async () => {
+    await driver.stop();
+    m.remove();
+  });
+  const start = (mode: string, text = "hello") =>
+    driver.start({
+      mode,
+      initiator: "person",
+      cwd: m.dir,
+      conversationId: "c",
+      messageId: "m",
+      text,
+      launch: { ...testLaunch, async persist() {} },
+    });
+  return { m, registry, driver, rec, start };
+}
+
+it("detects GitHub Copilot CLI at its floor without inferring a login", async () => {
+  const { registry } = open();
+  const detected = (await registry.detect()).find((a) => a.kind === "copilot");
+  expect(detected).toMatchObject({
+    installed: true,
+    minVersion: "1.0.60",
+    version: "1.0.60",
+    testedUpTo: "unverified",
+    loggedIn: null,
+    models: [],
+    outdated: false,
+  });
+  expect(detected?.modes.map((m) => m.id)).toEqual(["default", "plan", "allow-all"]);
+  expect(await registry.usage("copilot")).toMatchObject({ unsupported: true });
+});
+
+it("rejects Copilot before 1.0.60 without launching ACP", async () => {
+  const { m, registry, start } = open({ version: "GitHub Copilot CLI 1.0.59" });
+  expect((await registry.detect()).find((a) => a.kind === "copilot")).toMatchObject({
+    outdated: true,
+  });
+  await expect(start("default")).rejects.toThrow(/1\.0\.60/);
+  expect(m.starts()).toEqual([]);
+});
+
+it.each([
+  ["default", "agent"],
+  ["plan", "plan"],
+  ["allow-all", "agent"],
+] as const)(
+  "removes COPILOT_ALLOW_ALL and applies only the admitted %s mode",
+  async (mode, wanted) => {
+    const { m, rec, start } = open();
+    await start(mode);
+    expect((await rec.turn(1)).state).toBe("ended");
+    expect(m.starts().map((s) => s.argv)).toEqual([
+      ["--acp", "--stdio", ...(mode === "allow-all" ? ["--allow-all"] : [])],
+    ]);
+    const calls = readFileSync(join(m.dir, "wire"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(
+      calls.filter((c) => c.method === "session/set_mode").map((c) => c.params.modeId),
+    ).toEqual([wanted]);
+    expect(calls.findIndex((c) => c.method === "session/set_mode")).toBeLessThan(
+      calls.findIndex((c) => c.method === "session/prompt"),
+    );
+  },
+);
+
+it("keeps full-access prompts for the owner and drops unverified persistent options", async () => {
+  const { rec, start, driver } = open({
+    options: ["allow_once", "allow_always", "reject_once"].map((kind) => ({
+      kind,
+      optionId: kind,
+    })),
+  });
+  await start("allow-all", "ask");
+  const req = await rec.next(isRequest);
+  expect(req.options.map((o) => o.decision)).toEqual(["allow", "deny"]);
+  await driver.answer(req.requestId, "o2");
+  expect((await rec.turn(1)).state).toBe("ended");
+});
+
+it("preserves the server refusal and never sends a prompt when a policy blocks launch", async () => {
+  const message = "Simulated policy refusal";
+  const { m, start } = open({ fail: "session/new", error: { code: -1, message } });
+  await expect(start("allow-all")).rejects.toThrow(message);
+  expect(readFileSync(join(m.dir, "wire"), "utf8")).not.toContain("session/prompt");
+});
+
+it.todo("classifies the Copilot enterprise policy refusal using the P8 hardware transcript");
