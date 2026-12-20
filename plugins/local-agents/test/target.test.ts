@@ -810,14 +810,18 @@ describe("the mirror of device events", () => {
       type: "external_turn",
       payload: {
         state: "failed",
-        error:
-          "The agent could not pick its session up again after a restart. Start a new conversation.",
+        code: "resume_failed",
       },
     };
     await m(event({ conversationId: "conv-1", epoch: "ep-new00000", id: 1, events: [failed] }));
     await m(event({ conversationId: "conv-1", epoch: "ep-new00000", id: 2, state: "idle" }));
     expect(c.mirrored.slice(1)).toEqual([
-      { kind: "append", orgId: ORG, conversationId: "conv-1", events: [failed] },
+      {
+        kind: "append",
+        orgId: ORG,
+        conversationId: "conv-1",
+        events: [{ type: "external_turn", payload: { state: "failed", code: "resume_failed" } }],
+      },
       { kind: "state", orgId: ORG, conversationId: "conv-1", state: "idle" },
     ]);
     const row = await store.conversation(ORG, "conv-1");
@@ -857,8 +861,10 @@ describe("the mirror of device events", () => {
       store,
       conversations: {
         ...c.conversations,
-        async appendExternal() {
-          throw Object.assign(new Error("not a live external conversation"), {
+        async appendExternal(args) {
+          if (!args.events.some((e) => e.type === "external_turn" && "error" in e.payload))
+            return c.conversations.appendExternal(args);
+          throw Object.assign(new Error("Legacy turn refused"), {
             name: "CtxReadError",
             code: "invalid_args",
           });
@@ -866,8 +872,16 @@ describe("the mirror of device events", () => {
       },
       log: c.log,
     });
-    await refusing(event({ conversationId: "conv-1", id: 1, events: [message("a", "x")] }));
+    // A pre-upgrade outbox can still replay an error-only turn in a mixed batch.
+    const legacy = { type: "external_turn", payload: { state: "failed", error: "legacy failure" } };
+    await refusing(event({ conversationId: "conv-1", id: 1, events: [message("a", "x"), legacy] }));
     expect((await store.conversation(ORG, "conv-1"))?.lastFrameId).toBe(1);
+    const next = message("b", "y");
+    await refusing(event({ conversationId: "conv-1", id: 2, events: [next] }));
+    expect(c.mirrored).toEqual([
+      { kind: "append", orgId: ORG, conversationId: "conv-1", events: [next] },
+    ]);
+    expect((await store.conversation(ORG, "conv-1"))?.lastFrameId).toBe(2);
     const failing = createMirror({
       store,
       conversations: {
@@ -879,9 +893,9 @@ describe("the mirror of device events", () => {
       log: c.log,
     });
     await expect(
-      failing(event({ conversationId: "conv-1", id: 2, events: [message("b", "y")] })),
+      failing(event({ conversationId: "conv-1", id: 3, events: [message("c", "z")] })),
     ).rejects.toThrow(/database/);
-    expect((await store.conversation(ORG, "conv-1"))?.lastFrameId).toBe(1);
+    expect((await store.conversation(ORG, "conv-1"))?.lastFrameId).toBe(2);
   });
 
   it("stores a background detect and usage report as the device's cache, with the usage hint", async () => {
