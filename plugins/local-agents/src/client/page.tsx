@@ -68,6 +68,24 @@ function DeviceBadge({ d }: { d: Device }) {
 }
 function System({ devices, run }: { devices: Device[]; run: Run }) {
   const { t, locale } = useLocale();
+  function deviceMeta(d: Device) {
+    const lastSeen = !d.online && d.lastSeenAt;
+    if (!lastSeen && !d.serviceVersion) return undefined;
+    return (
+      <>
+        {lastSeen && (
+          <Text variant="small" tone="muted">
+            {t(UI.seen)} {stamp(lastSeen, locale)}
+          </Text>
+        )}
+        {d.serviceVersion && (
+          <Text variant="small" tone="muted">
+            {t(UI.service)} {d.serviceVersion}
+          </Text>
+        )}
+      </>
+    );
+  }
   const last = devices
     .flatMap((d) => d.agents.flatMap((a) => (a.checkedAt ? [a.checkedAt] : [])))
     .sort()
@@ -82,22 +100,7 @@ function System({ devices, run }: { devices: Device[]; run: Run }) {
               title={d.name}
               href={`/devices/${encodeURIComponent(d.deviceId)}`}
               marks={<Badge>{t(d.online ? COPY.online : COPY.offline)}</Badge>}
-              meta={
-                d.lastSeenAt || d.serviceVersion ? (
-                  <>
-                    {d.lastSeenAt && (
-                      <Text variant="small" tone="muted">
-                        {t(UI.seen)} {stamp(d.lastSeenAt, locale)}
-                      </Text>
-                    )}
-                    {d.serviceVersion && (
-                      <Text variant="small" tone="muted">
-                        {t(UI.service)} {d.serviceVersion}
-                      </Text>
-                    )}
-                  </>
-                ) : undefined
-              }
+              meta={deviceMeta(d)}
             />
           ))}
         </ItemList>

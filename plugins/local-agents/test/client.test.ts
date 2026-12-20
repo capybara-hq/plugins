@@ -325,6 +325,19 @@ describe("the local agents page", () => {
       expect(text()).not.toMatch(/undefined|null|Invalid Date/);
     },
   );
+  it("hides last seen for online devices even when a timestamp is reported", async () => {
+    const devices = structuredClone(DEVICES);
+    const mac = devices.devices.find((d) => d.online);
+    if (!mac) throw Error("missing online device");
+    mac.lastSeenAt = "2026-12-19T08:30:00Z";
+    mac.serviceVersion = "1.2.3";
+    mount({ devices });
+    await flush();
+    expect(text()).not.toContain("Last seen");
+    await click(button("Settings"));
+    expect(text()).not.toContain("Last seen");
+    expect(text()).toContain("Service version 1.2.3");
+  });
   it("keeps settings limited to member links and detection", async () => {
     mount();
     await flush();
