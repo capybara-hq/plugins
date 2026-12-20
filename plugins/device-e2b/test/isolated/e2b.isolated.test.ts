@@ -3,7 +3,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { createOrg, enableOrgExtension, login } from "@capybara-hq/testing";
+import {
+  createDb,
+  createLocalAccount,
+  createOrg,
+  enableOrgExtension,
+  kernelDb,
+  login,
+} from "@capybara-hq/testing";
 import {
   expectIsolated,
   type IsolatedTestKernel,
@@ -91,6 +98,12 @@ describe.skipIf(!configured)("device-e2b on the isolated tier", () => {
     // The packed setup checks the real child's config before calling provide.
     // The host codec accepts device-e2b only with transport "e2b". Query the
     // serving registry through the device list so a child that skips provide fails.
+    const raw = createDb(kernel.db.adminUrl, 2);
+    try {
+      await createLocalAccount(kernelDb(raw), "admin", "Admin", { superAdmin: true });
+    } finally {
+      await raw.destroy();
+    }
     const admin = await login(kernel, "admin");
     const org = await createOrg(admin, "E2B");
     await enableOrgExtension(admin, org, PLUGIN);
