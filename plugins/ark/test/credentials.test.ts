@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import {
   type ModelProvider,
   type SetupCheckDefinition,
@@ -134,7 +135,10 @@ for (const tier of ["in-process", "isolated"] as const) {
   });
 }
 
-it("probes only page one and reports the fixed management denial in both languages", async () => {
+it.each([
+  ["management_credentials_invalid", /replace/i, /更换/],
+  ["management_access_denied", /grant.*ArkReadOnlyAccess/i, /授予.*ArkReadOnlyAccess/],
+] as const)("probes only page one and gives a bilingual fix for %s", async (reason, en, zh) => {
   let check!: SetupCheckDefinition;
   const config = { management };
   await plugin.setup({
@@ -148,7 +152,7 @@ it("probes only page one and reports the fixed management denial in both languag
   } as never);
   const listEndpoints = vi.fn(async () => ({
     ok: false as const,
-    reason: "management_access_denied" as const,
+    reason,
   }));
   const result = await check.run({
     orgId: null,
@@ -162,6 +166,28 @@ it("probes only page one and reports the fixed management denial in both languag
   expect(listEndpoints).toHaveBeenCalledExactlyOnceWith({ PageNumber: 1, PageSize: 1 });
   expect(validateSetupCheckResult(result)).not.toHaveProperty("problem");
   expect(result.status).toBe("failing");
-  expect(result.reason?.en).toContain("management_access_denied");
-  expect(result.reason?.zh).toContain("management_access_denied");
+  expect(result.reason?.en).toContain(reason);
+  expect(result.reason?.zh).toContain(reason);
+  expect(result.fix?.en).toMatch(en);
+  expect(result.fix?.zh).toMatch(zh);
 });
+
+it.each([
+  ["en", /replace/i, /grant/i],
+  ["zh", /更换/, /授予/],
+] as const)(
+  "distinguishes invalid keys from missing access in the %s guide",
+  (locale, replace, grant) => {
+    const guide = readFileSync(
+      new URL(`../guides/ark-endpoints${locale === "zh" ? ".zh" : ""}.md`, import.meta.url),
+      "utf8",
+    );
+    const invalid = guide
+      .split("management_credentials_invalid")[1]
+      ?.split("management_access_denied")[0];
+    const denied = guide.split("management_access_denied")[1];
+    expect(invalid).toMatch(replace);
+    expect(denied).toMatch(grant);
+    expect(denied).toContain("ArkReadOnlyAccess");
+  },
+);

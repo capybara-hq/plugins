@@ -12,6 +12,7 @@ type Failure = Extract<ArkDiscoveryResult, { ok: false }>["reason"];
 export type ArkEndpoint = Extract<ArkDiscoveryResult, { ok: true }>["Result"]["Items"][number];
 
 const kinds = {
+  management_credentials_invalid: "auth",
   management_access_denied: "auth",
   management_refused: "invalid_request",
   management_transport: "network",
@@ -70,6 +71,18 @@ export async function checkEndpoints({
       status: "ok",
       reason: { en: "Ark can list inference endpoints.", zh: "方舟可以列出推理接入点。" },
     };
+  if (response.reason === "management_credentials_invalid")
+    return {
+      status: "failing",
+      reason: {
+        en: "Ark rejected the management keys (management_credentials_invalid).",
+        zh: "方舟管理密钥无效（management_credentials_invalid）。",
+      },
+      fix: {
+        en: "Replace both the access key ID and secret access key with a matching, active pair for the IAM sub-user.",
+        zh: "请更换管理密钥，填写同一 IAM 子用户的一对有效 Access Key ID 和 Secret Access Key。",
+      },
+    };
   if (response.reason === "management_access_denied")
     return {
       status: "failing",
@@ -78,8 +91,8 @@ export async function checkEndpoints({
         zh: "方舟拒绝了 ListEndpoints 请求（management_access_denied）。",
       },
       fix: {
-        en: "Check the IAM sub-user's read-only Ark access in the selected region.",
-        zh: "请检查 IAM 子用户在所选地域的方舟只读权限。",
+        en: "Grant the IAM sub-user read-only Ark access in the selected region with a policy such as ArkReadOnlyAccess.",
+        zh: "请为 IAM 子用户授予所选地域的方舟只读权限，例如使用 ArkReadOnlyAccess 策略。",
       },
     };
   return {

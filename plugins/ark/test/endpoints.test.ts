@@ -16,6 +16,7 @@ const full = {
 };
 
 it.each([
+  ["management_credentials_invalid", "auth"],
   ["management_access_denied", "auth"],
   ["management_refused", "invalid_request"],
   ["management_transport", "network"],
@@ -49,34 +50,37 @@ it("paginates closed results without a total and stops on a short page", async (
   expect(endpoints.at(-1)?.Id).toBe("ep-last");
 });
 
-it("warns with a fixed reason and keeps the catalog if a later page fails", async () => {
-  const warn = vi.fn();
-  const provider = createArkProvider({
-    apiKey: "fixture",
-    net: { fetch: async () => Response.json(MODELS_BODY) },
-    log: { warn },
-  });
-  const denial = {
-    ok: false,
-    reason: "management_access_denied",
-    message: "vendor-fixture",
-  } as const;
-  const page = vi
-    .fn<ArkDiscovery["listEndpoints"]>()
-    .mockResolvedValueOnce(full)
-    .mockResolvedValueOnce(denial);
-  const models = await provider.listModels({
-    arkDiscovery: { present: true, listEndpoints: page },
-  });
-  expect(page).toHaveBeenCalledTimes(2);
-  expect(models.some((m) => m.id === SEED)).toBe(true);
-  expect(models.some((m) => m.id.startsWith("ep-"))).toBe(false);
-  expect(JSON.stringify(warn.mock.calls)).not.toContain("vendor-fixture");
-  expect(warn).toHaveBeenCalledExactlyOnceWith(expect.any(String), {
-    kind: "auth",
-    reason: "management_access_denied",
-  });
-});
+it.each(["management_credentials_invalid", "management_access_denied"] as const)(
+  "warns with %s and keeps the catalog if a later page fails",
+  async (reason) => {
+    const warn = vi.fn();
+    const provider = createArkProvider({
+      apiKey: "fixture",
+      net: { fetch: async () => Response.json(MODELS_BODY) },
+      log: { warn },
+    });
+    const denial = {
+      ok: false,
+      reason,
+      message: "vendor-fixture",
+    } as const;
+    const page = vi
+      .fn<ArkDiscovery["listEndpoints"]>()
+      .mockResolvedValueOnce(full)
+      .mockResolvedValueOnce(denial);
+    const models = await provider.listModels({
+      arkDiscovery: { present: true, listEndpoints: page },
+    });
+    expect(page).toHaveBeenCalledTimes(2);
+    expect(models.some((m) => m.id === SEED)).toBe(true);
+    expect(models.some((m) => m.id.startsWith("ep-"))).toBe(false);
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("vendor-fixture");
+    expect(warn).toHaveBeenCalledExactlyOnceWith(expect.any(String), {
+      kind: "auth",
+      reason,
+    });
+  },
+);
 
 it("discards unexpected broker exception text without warning with it", async () => {
   const warn = vi.fn();
