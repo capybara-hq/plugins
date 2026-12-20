@@ -83,12 +83,20 @@ function System({ devices, run }: { devices: Device[]; run: Run }) {
               href={`/devices/${encodeURIComponent(d.deviceId)}`}
               marks={<Badge>{t(d.online ? COPY.online : COPY.offline)}</Badge>}
               meta={
-                [
-                  d.lastSeenAt && `${t(UI.seen)} ${stamp(d.lastSeenAt, locale)}`,
-                  d.serviceVersion && `${t(UI.service)} ${d.serviceVersion}`,
-                ]
-                  .filter(Boolean)
-                  .join(" · ") || undefined
+                d.lastSeenAt || d.serviceVersion ? (
+                  <>
+                    {d.lastSeenAt && (
+                      <Text variant="small" tone="muted">
+                        {t(UI.seen)} {stamp(d.lastSeenAt, locale)}
+                      </Text>
+                    )}
+                    {d.serviceVersion && (
+                      <Text variant="small" tone="muted">
+                        {t(UI.service)} {d.serviceVersion}
+                      </Text>
+                    )}
+                  </>
+                ) : undefined
               }
             />
           ))}
