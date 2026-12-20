@@ -146,7 +146,11 @@ it("recognizes authRequired, with actionable login and installation steps", asyn
     fail: "session/new",
     error: { code: -1, message: "authRequired" },
   });
-  await expect(driver.start(opts)).rejects.toThrow("/auth");
+  await expect(driver.start(opts)).rejects.toMatchObject({
+    failureCode: "not_logged_in",
+    message: expect.stringContaining("/auth"),
+    diagnostic: "authRequired",
+  });
   const d = await detect();
   expect(d.loggedIn).toBe(false);
   expect(fixFor("qwen", d)?.text.en).toContain("/auth");
@@ -179,9 +183,5 @@ it("reports why it cancelled the only mode-changing option", async () => {
   await driver.start({ ...opts, text: "ask" });
   await until(() => wire().some((x) => x.result?.outcome?.outcome === "cancelled"));
   expect(rec.events.filter(isRequest)).toEqual([]);
-  expect(
-    rec.events.some(
-      (e) => e.type === "activity" && e.title.includes("No usable permission options"),
-    ),
-  ).toBe(true);
+  expect(rec.events.some((e) => e.type === "notice" && e.code === "no_usable_options")).toBe(true);
 });

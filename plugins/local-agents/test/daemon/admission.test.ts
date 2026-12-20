@@ -478,7 +478,7 @@ it("binds a refused driver start to the admitted message and tree", async () => 
   expect(await call(start, a)).toMatchObject({ ok: false, reported: true });
   await d.events.next(turnEnded("c"));
   expect(terminalTurns()).toEqual([
-    { treeId: a.treeId, turnId: "m", state: "failed", error: "The fake agent could not start." },
+    { treeId: a.treeId, turnId: "m", state: "failed", code: "start_failed" },
   ]);
 });
 
@@ -488,13 +488,13 @@ it("keeps a still-running turn open when a later turn fails first", async () => 
   expect(await call({ ...send, text: "fail now" }, { ...a, action: turn })).toEqual({ ok: true });
   await d.events.next((b) => !!b.events?.some((e) => e.type === "external_turn"));
   expect(terminalTurns()).toEqual([
-    { treeId: a.treeId, turnId: "n", state: "failed", error: "The fake agent failed." },
+    { treeId: a.treeId, turnId: "n", state: "failed", code: "other" },
   ]);
   expect(d.events.bodies.some((b) => b.state === "idle")).toBe(false);
   registry.release();
   await d.events.next(turnEnded("c"));
   expect(terminalTurns()).toEqual([
-    { treeId: a.treeId, turnId: "n", state: "failed", error: "The fake agent failed." },
+    { treeId: a.treeId, turnId: "n", state: "failed", code: "other" },
     { treeId: a.treeId, turnId: "m", state: "ended" },
   ]);
 });
@@ -508,7 +508,9 @@ it("uses the request's exact admission identity for a cancelled turn", async () 
   expect(waiting.events?.[0]?.payload).toMatchObject({ treeId: a.treeId, turnId: "m" });
   expect(await call({ op: "stop", conversationId: "c" })).toEqual({ ok: true });
   await d.events.next(turnEnded("c"));
-  expect(terminalTurns()).toEqual([{ treeId: a.treeId, turnId: "m", state: "ended" }]);
+  expect(terminalTurns()).toEqual([
+    { treeId: a.treeId, turnId: "m", state: "failed", code: "stopped" },
+  ]);
 });
 
 it("keeps a send failure distinct from the active turn", async () => {
@@ -520,7 +522,7 @@ it("keeps a send failure distinct from the active turn", async () => {
   expect(await call(send, { ...a, action: turn })).toMatchObject({ ok: false, reported: true });
   await d.events.next((b) => !!b.events?.some((e) => e.type === "external_turn"));
   expect(terminalTurns()).toEqual([
-    { treeId: a.treeId, turnId: "n", state: "failed", error: "dispatch failed" },
+    { treeId: a.treeId, turnId: "n", state: "failed", code: "other" },
   ]);
   registry.release();
   await d.events.next(turnEnded("c"));

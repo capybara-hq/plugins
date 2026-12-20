@@ -179,6 +179,10 @@ readJsonLines((m) => {
   const p = m.params ?? {};
   if (m.method.startsWith("turn/") && process.env.FAKE_TURNS)
     appendFileSync(process.env.FAKE_TURNS, JSON.stringify(m) + "\n");
+  if (m.method === process.env.FAKE_REFUSE_RPC) {
+    fail(m.id, "rate limit exceeded");
+    return;
+  }
   switch (m.method) {
     case "initialize":
       reply(m.id, {

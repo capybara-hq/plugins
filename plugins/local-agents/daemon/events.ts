@@ -17,12 +17,13 @@ import {
   encodeServiceEventFrame,
   parseExternalEvents,
 } from "@capybara-hq/plugin-sdk";
+import { vendorDiagnostic } from "./failure.js";
 import type { DeviceReportBody, DriverEvent } from "./protocol.js";
 
 const ENC = new TextEncoder();
 const bytes = (s: string): number => ENC.encode(s).length;
 
-/** Activity details and turn errors are trimmed to this (well inside the SDK limit). */
+/** Activity details are trimmed to this (well inside the SDK limit). */
 export const DETAIL_MAX_BYTES = 16 * 1024;
 
 /** Bytes of one frame body kept free for the envelope around the events. */
@@ -211,13 +212,20 @@ export function toExternalEvents(
     }
     case "turn": {
       if (!binding) throw Error("Missing turn binding.");
-      const error = e.error === undefined ? undefined : trimText(e.error);
-      return [
+      const diagnostic =
+        e.state === "failed" && e.diagnostic ? vendorDiagnostic(e.diagnostic) : undefined;
+      // Apply the SDK credential masks before either the journal or the outbox sees the event.
+      return parseExternalEvents([
         {
           type: "external_turn",
-          payload: { ...binding, state: e.state, ...(error !== undefined && { error }) },
+          payload: {
+            ...binding,
+            state: e.state,
+            ...(e.state === "failed" && { code: e.code ?? "other" }),
+            ...(diagnostic && { diagnostic }),
+          },
         },
-      ];
+      ]);
     }
     default:
       return [];

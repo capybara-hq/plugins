@@ -26,6 +26,7 @@ import type {
   ConversationTargetResult,
   DeviceAccessCtx,
   DeviceServiceSpec,
+  ExternalTurnFailureCode,
   LocalizedName,
   Logger,
   PersonalDeviceView,
@@ -33,6 +34,7 @@ import type {
   TargetOption,
 } from "@capybara-hq/plugin-sdk";
 import {
+  EXTERNAL_TURN_FAILURE_CODES,
   localAgentModePolicy,
   localAgentSpecs,
   parseConversationTargetResult,
@@ -184,19 +186,17 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
   };
 
   /**
-   * Starts the service on the conversation's device, or finds it running. Returns the reason the
-   * person must act on (offline, consent) with whether it is the device being offline,
-   * or undefined once it runs; anything else throws (the kernel retries the call).
+   * Starts the service on the conversation's device, or finds it running. Returns a refusal code
+   * or undefined once it runs. Transient errors throw so the kernel retries the call.
    */
   const reach = async (
     a: ConversationTargetCall,
     deviceId: string,
     b: Budget,
-  ): Promise<{ why: string; offline: boolean } | undefined> => {
+  ): Promise<string | undefined> => {
     const device = await deviceOf(a, deviceId, b);
-    if (device === undefined)
-      return { why: REFUSAL_TEXT.not_personal_device?.en ?? "", offline: false };
-    if (!device.online) return { why: OFFLINE_TEXT, offline: true };
+    if (device === undefined) return "not_personal_device";
+    if (!device.online) return "offline";
     try {
       await bounded(
         (async () =>
@@ -210,16 +210,19 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       if (isRestarting(e)) throw e;
       const refused = refusalOf(e);
       if (refused === null) throw e;
-      return { why: refused.message, offline: false };
+      return refused.code;
     }
   };
 
-  /** Ends the turn as failed with `error`, which the person sees in the conversation. */
-  const failTurn = async (a: { orgId: string; conversationId: string }, error: string) => {
+  /** Ends the turn as failed with a viewer-localized code. */
+  const failTurn = async (
+    a: { orgId: string; conversationId: string },
+    code: ExternalTurnFailureCode,
+  ) => {
     await conversations.appendExternal({
       orgId: a.orgId,
       conversationId: a.conversationId,
-      events: [{ type: "external_turn", payload: { state: "failed", error } }],
+      events: [{ type: "external_turn", payload: { state: "failed", code } }],
     });
     // the turn event already carries the outcome: a lost state write must not make the kernel
     // retry the call (and append the failed turn again)
@@ -265,13 +268,21 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     reply: AgentReply,
   ): Promise<boolean> => {
     if (reply.ok) return true;
+    const code =
+      "failureCode" in reply &&
+      reply.failureCode &&
+      EXTERNAL_TURN_FAILURE_CODES.includes(reply.failureCode)
+        ? reply.failureCode
+        : op === "start"
+          ? "start_failed"
+          : "other";
     log.warn("local-agents: the device refused a call", {
       orgId: a.orgId,
       conversationId: a.conversationId,
       op,
-      error: reply.error,
+      code,
     });
-    if (reply.reported !== true) await failTurn(a, reply.error);
+    if (reply.reported !== true) await failTurn(a, code);
     return false;
   };
 
@@ -283,7 +294,8 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     b: Budget,
   ) => {
     const blocked = await reach(a, row.deviceId, b);
-    if (blocked !== undefined) return failTurn(a, blocked.why);
+    if (blocked !== undefined)
+      return failTurn(a, blocked === "host_consent_missing" ? "policy" : "target_unavailable");
     // a start the daemon already took (its reply was lost) is taken as this message: the daemon
     // answers ok either way, and the row is marked started
     const reply = await ask(
@@ -441,15 +453,11 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
 
     async start(a) {
       const b = budgetOf(a, START_BUDGET_MS);
-      if (!isKind(a.targetKey)) return failTurn(a, `There is no local agent ${a.targetKey}.`);
-      if (a.deviceId === null) return failTurn(a, "The conversation has no device.");
+      if (!isKind(a.targetKey)) return failTurn(a, "target_unavailable");
+      if (a.deviceId === null) return failTurn(a, "target_unavailable");
       const owner = { orgId: a.orgId, accountId: a.accountId };
       const added = await store.addedAgent(owner, a.deviceId, a.targetKey);
-      if (added === undefined)
-        return failTurn(
-          a,
-          `${labelOf(a.targetKey)} is not added on this device. Add it on the Local agents page.`,
-        );
+      if (added === undefined) return failTurn(a, "target_unavailable");
       let model = a.model ?? added.defaults.model;
       if (a.model == null && model !== undefined) {
         const [state] = await store.deviceStates(owner, [a.deviceId]);
@@ -489,13 +497,13 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     async send(a): Promise<ConversationTargetResult> {
       const b = budgetOf(a, START_BUDGET_MS);
       const row = await ownRow(a);
-      if (row === undefined)
-        return failTurn(a, "This conversation is not known to the local agents plugin.");
+      if (row === undefined) return failTurn(a, "resume_failed");
       // Retry an unconfirmed start. The daemon deduplicates by message ID and refuses
       // to replace a live tree with another launch.
       if (!row.started) return deliverStart(a, row, a.text, a.messageId, b);
       const blocked = await reach(a, row.deviceId, b);
-      if (blocked !== undefined) return failTurn(a, blocked.why);
+      if (blocked !== undefined)
+        return failTurn(a, blocked === "host_consent_missing" ? "policy" : "target_unavailable");
       const reply = await ask(
         a,
         row.deviceId,
@@ -526,14 +534,14 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       const row = await ownRow(a);
       if (row === undefined) return;
       const blocked = await reach(a, row.deviceId, b);
-      if (blocked?.offline === true) throw new Error(OFFLINE_TEXT);
+      if (blocked === "offline") throw new Error(OFFLINE_TEXT);
       if (blocked !== undefined) {
         log.warn("local-agents: an answer could not reach the device", {
           orgId: a.orgId,
           conversationId: a.conversationId,
-          error: blocked.why,
+          code: blocked,
         });
-        return answerNotDelivered(a, blocked.why);
+        return answerNotDelivered(a, REFUSAL_TEXT[blocked]?.en ?? "");
       }
       const reply = await ask(
         a,
@@ -626,13 +634,13 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       if (!device.online)
         throw new Error(`${OFFLINE_TEXT} The conversation's session is removed once it is back.`);
       const blocked = await reach(a, owed.deviceId, b);
-      if (blocked?.offline === true) throw new Error(blocked.why);
+      if (blocked === "offline") throw new Error(OFFLINE_TEXT);
       if (blocked !== undefined) {
         // a refusal only the person can lift: kept owed for the next contact
         log.warn("local-agents: a deletion stays owed until the device can be reached", {
           orgId: a.orgId,
           conversationId: a.conversationId,
-          error: blocked.why,
+          code: blocked,
         });
         return;
       }

@@ -12,6 +12,7 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { safeId } from "../events.js";
+import { vendorFailure } from "../failure.js";
 import type { ChoiceOption, DriverSink, UsageReport, UsageWindow } from "../protocol.js";
 import { BaseDriver, type DriverContext, errorText, LaunchError, newNonce } from "./base.js";
 import {
@@ -26,13 +27,12 @@ import {
   withTimeout,
 } from "./process.js";
 
-export const CLAUDE_MIN_VERSION = "2.1";
-
 /** A value passed after a flag: never something the CLI could read as a flag of its own. */
 const SAFE_VALUE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,127}$/;
 
 export function checkValue(what: string, value: string): string {
-  if (!SAFE_VALUE.test(value)) throw new Error(`The ${what} "${value.slice(0, 40)}" is not valid.`);
+  if (!SAFE_VALUE.test(value))
+    throw new LaunchError(`The ${what} "${value.slice(0, 40)}" is not valid.`, "invalid_config");
   return value;
 }
 
@@ -192,12 +192,12 @@ export class ClaudeDriver extends BaseDriver {
     if (opts === undefined) throw new Error("This conversation has not started.");
     const file = this.binary();
     const { native } = this.admittedMode();
-    await this.checkDedicatedVersion(file);
-    this.claimLaunch();
+    const original = await this.checkDedicatedVersion(file);
+    this.claimLaunch(original);
     const resume = this.sessionId !== undefined;
     const sessionId = this.sessionId ?? randomUUID();
     const args = claudeArgs(opts, native, sessionId, resume);
-    const proc = spawnAgent(file, args, { cwd: opts.cwd, env: this.ctx.env }, (child) =>
+    const proc = spawnAgent(original.file, args, { cwd: opts.cwd, env: this.ctx.env }, (child) =>
       this.recordLaunch(child),
     );
     const epoch = this.epoch;
@@ -206,7 +206,10 @@ export class ClaudeDriver extends BaseDriver {
     try {
       await spawned(proc);
     } catch (e) {
-      throw new Error(`Claude Code could not start: ${errorText(e)}`);
+      throw new LaunchError(
+        `Claude Code could not start: ${errorText(e)}`,
+        (e as NodeJS.ErrnoException).code === "ENOENT" ? "not_installed" : "start_failed",
+      );
     }
     await this.keepIfCurrent(epoch, proc);
     this.proc = proc;
@@ -230,11 +233,13 @@ export class ClaudeDriver extends BaseDriver {
     ).catch(() => ({}));
     this.initialized = undefined;
     await this.keepIfCurrent(epoch, proc);
-    if (this.proc !== proc) throw new LaunchError("Claude Code exited during initialization.");
+    if (this.proc !== proc)
+      throw new LaunchError("Claude Code exited during initialization.", "process_exited");
     if (claudeLoggedOut(info, this.ctx.env)) {
       await this.stop();
       throw new LaunchError(
         "Claude Code is not logged in. Run `claude` on this computer and sign in.",
+        "not_logged_in",
       );
     }
     if (!resume) {
@@ -371,7 +376,7 @@ export class ClaudeDriver extends BaseDriver {
       const errors = Array.isArray(m.errors) ? m.errors.filter((x) => typeof x === "string") : [];
       const why =
         str(m.result) || errors.join("\n") || `Claude Code ended the turn (${String(m.subtype)}).`;
-      this.endTurn("failed", why);
+      this.endTurn("failed", vendorFailure(why));
       return;
     }
     this.endTurn("ended");

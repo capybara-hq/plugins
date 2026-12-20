@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { parseExternalEvents } from "@capybara-hq/plugin-sdk";
 import { afterEach, describe, expect, it } from "vitest";
 import { FakeRegistry } from "../../daemon/fake-driver.js";
-import { RESTART_INTERRUPTED_MESSAGE, RESUME_FAILED_MESSAGE } from "../../daemon/sessions.js";
+import { RESUME_FAILED_MESSAGE } from "../../daemon/sessions.js";
 import {
   admittedRequest,
   removeDir,
@@ -124,7 +124,7 @@ describe("restart", () => {
       treeId: "resume",
       turnId: "r1-m3",
       state: "failed",
-      error: RESUME_FAILED_MESSAGE,
+      code: "resume_failed",
     });
   });
 
@@ -171,7 +171,7 @@ describe("restart", () => {
         treeId: "interrupted",
         turnId,
         state: "failed",
-        error: RESTART_INTERRUPTED_MESSAGE,
+        code: "process_exited",
       })),
     );
     expect(await admittedRequest(d.socketPath, '{"capybara":"roll-check"}')).toEqual({

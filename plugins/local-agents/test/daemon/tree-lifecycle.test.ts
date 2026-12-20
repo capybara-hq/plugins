@@ -126,12 +126,31 @@ it("keeps the same PID, drops queued work on revoke and echoes only after descen
     ["second", "failed"],
     ["third", "failed"],
   ]);
+  expect(
+    d.events.bodies
+      .flatMap((b) => b.events ?? [])
+      .filter((e) => e.type === "external_turn")
+      .map((e) => e.payload.code),
+  ).toEqual(["stopped", "stopped", "stopped"]);
   expect(record().stopped).toBe(true);
   expect(alive(child)).toBe(false);
   expect(alive(leader)).toBe(false);
   expect(await rawRequest(d.socketPath, queue, turn)).toMatchObject({ ok: false });
   expect(await rawRequest(d.socketPath, '{"capybara":"roll-check"}')).toEqual({ busy: false });
   expect(m.starts()).toHaveLength(1);
+});
+
+it("reports a deliberate stop for both an active and a queued message", async () => {
+  const { d } = await launch();
+  expect(await rawRequest(d.socketPath, { op: "stop", conversationId: "c" })).toEqual({ ok: true });
+  await d.events.next((b) => !!b.events?.some((e) => e.type === "tree_ended"));
+  const turns = d.events.bodies
+    .flatMap((b) => b.events ?? [])
+    .filter((e) => e.type === "external_turn");
+  expect(turns.map((e) => [e.payload.turnId, e.payload.code])).toEqual([
+    ["first", "stopped"],
+    ["second", "stopped"],
+  ]);
 });
 
 it("does not lazily start a queued turn when the process exits", async () => {
@@ -144,6 +163,10 @@ it("does not lazily start a queued turn when the process exits", async () => {
   expectTurns(d, [
     ["first", "failed"],
     ["second", "failed"],
+  ]);
+  expect(events.filter((e) => e.type === "external_turn").map((e) => e.payload.code)).toEqual([
+    "process_exited",
+    "process_exited",
   ]);
   expect(events.filter((e) => e.type === "tree_ended")).toEqual([
     { type: "tree_ended", payload: { ...work, reason: "failed" } },
@@ -204,10 +227,15 @@ it("rejects the interrupt on timeout and fails every outstanding turn once", asy
   expect(alive(leader) || alive(child)).toBe(false);
   const events = d.events.bodies.flatMap((b) => b.events ?? []);
   expectTurns(d, [
-    ["first", "failed"],
+    ["first", "ended"],
     ["second", "failed"],
     ["interrupt", "failed"],
   ]);
+  expect(
+    events
+      .filter((e) => e.type === "external_turn" && e.payload.state === "failed")
+      .map((e) => e.payload.code),
+  ).toEqual(["process_exited", "process_exited"]);
   expect(events.filter((e) => e.type === "tree_ended")).toEqual([
     { type: "tree_ended", payload: { ...work, reason: "interrupted" } },
   ]);
@@ -290,7 +318,7 @@ it.each([
       ["first", "ended"],
       ["second", "failed", "new"],
     ]);
-    if (agent === "claude") expect(turns[1]?.payload.error).toContain("No conversation found");
+    if (agent === "claude") expect(turns[1]?.payload.diagnostic).toContain("No conversation found");
   },
 );
 
