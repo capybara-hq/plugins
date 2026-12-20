@@ -34,7 +34,11 @@ it("brokers the selected Ark region without reading or inheriting a key", async 
   await expect(
     provider.listModels({ config: { region: "cn-beijing" }, credentialPresent: { apiKey: false } }),
   ).rejects.toMatchObject({ kind: "auth" });
-  expect(sent).toEqual([["https://ark.cn-shanghai.volces.com/api/v3/models", null, "catalog"]]);
+  await provider.listModels({ config: { region: null }, credentialPresent: { apiKey: true } });
+  expect(sent).toEqual([
+    ["https://ark.cn-shanghai.volces.com/api/v3/models", null, "catalog"],
+    ["https://ark.cn-beijing.volces.com/api/v3/models", null, "catalog"],
+  ]);
 });
 
 const management = {

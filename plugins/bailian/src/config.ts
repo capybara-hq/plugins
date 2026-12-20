@@ -50,8 +50,8 @@ export const DeploymentConfig = z.object({
     z
       .string()
       .refine(
-        (id) => /^[a-z0-9][a-z0-9-]{0,62}$/.test(id) && !id.startsWith("xn--"),
-        "The workspace ID must be lowercase. Use 1–63 letters, digits or hyphens, starting with a letter or digit. The xn-- prefix is reserved.",
+        (id) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(id) && !/^..--/.test(id),
+        "The workspace ID must be lowercase. Use 1–63 letters, digits or hyphens, starting and ending with a letter or digit. Positions 3 and 4 cannot both be hyphens.",
       )
       .optional()
       .meta({

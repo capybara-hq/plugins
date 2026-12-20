@@ -189,7 +189,7 @@ const DeploymentConfig = z.object({
   models: ui(
     z
       .array(z.string().min(1))
-      .default(defaultModels)
+      .optional()
       .meta({
         purpose: {
           zh: "指定平台向智能体提供的 Claude 模型。",
@@ -246,7 +246,7 @@ function blockedEnvHeaders(): Record<string, null> {
 interface Resolved {
   client: Anthropic;
   baseUrl: string;
-  models: string[];
+  models: string[] | undefined;
 }
 
 /**
@@ -262,11 +262,11 @@ function resolve(
   const reference = defaults.configReference;
   let apiKey: string | undefined;
   let baseUrl: string;
-  let models: string[];
+  let models: string[] | undefined;
   if (opts?.config === undefined) {
     apiKey = reference ? undefined : defaults.apiKey;
     baseUrl = defaults.baseUrl ?? ANTHROPIC_DEFAULT_BASE_URL;
-    models = defaults.models ?? defaultModels();
+    models = defaults.models;
   } else {
     const parsed = (reference ? PublicConfig : CallConfig).safeParse(opts.config);
     if (!parsed.success) {
@@ -338,15 +338,37 @@ export function createAnthropicProvider(opts: AnthropicProviderOptions): ModelPr
     return info;
   }
 
-  /**
-   * 部署配置里的模型逐个取。仅跳过「不可重试」的模型错误（例如 id 写错、账号无权访问）并记 warn；
-   * 只要有可重试的失败（网络、5xx、429、过载），或一个 id 都没取到，就抛出，避免内核把残缺结果缓存下来。
-   */
+  // Without configured IDs the kernel permits only the collection route. Keep the curated
+  // order and prime the same per-model cache used by stream, without following cursor URLs.
+  async function listDefaults(r: Resolved, signal?: AbortSignal): Promise<ModelInfo[]> {
+    if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
+    let data: Anthropic.ModelInfo[];
+    try {
+      ({ data } = await r.client.models.list({}, signal ? { signal } : {}));
+    } catch (e) {
+      throw toModelError(e, signal);
+    }
+    if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
+    const models: ModelInfo[] = [];
+    for (const id of defaultModels()) {
+      const model = data.find((item) => item.id === id);
+      if (!model) continue;
+      const info = mapModelInfo(model);
+      await opts.kv.set(modelCacheKey(r.baseUrl, id), JSON.stringify(info), {
+        ttlSeconds: MODEL_CACHE_TTL_SECONDS,
+      });
+      models.push(info);
+    }
+    return models;
+  }
+
+  // For configured IDs, skip permanent failures but never cache a partial catalog on a retryable error.
   async function listModels(
     call?: ModelCallOptions & { signal?: AbortSignal },
   ): Promise<ModelInfo[]> {
     const resolved = resolve(opts, call, "catalog");
     const ids = resolved.models;
+    if (ids === undefined) return listDefaults(resolved, call?.signal);
     const settled = await Promise.allSettled(ids.map((id) => getModel(resolved, id, call?.signal)));
     if (call?.signal?.aborted) throw new ModelError("aborted", "Request aborted");
     const out: ModelInfo[] = [];

@@ -9,7 +9,7 @@ API (plain `fetch`, no vendor SDK).
 |---|---|
 | `apiKey` | secret; required; org-overridable |
 | `region` | default `cn-beijing`; org-overridable |
-| `workspaceId` | Org-overridable. Use 1–63 lowercase letters, digits or hyphens. Start with a letter or digit and avoid the reserved `xn--` prefix. Required except in `us-east-1` and `cn-beijing`. Beijing defaults to `dashscope.aliyuncs.com`. |
+| `workspaceId` | Org-overridable. Use 1–63 lowercase letters, digits or hyphens. Start and end with a letter or digit. Positions 3 and 4 cannot both be hyphens. Required except in `us-east-1` and `cn-beijing`. Beijing defaults to `dashscope.aliyuncs.com`. |
 
 The key is required, so a deployment without one shows the provider as needing configuration
 rather than as failing to list its models. The platform may leave it empty for the organizations

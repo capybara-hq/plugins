@@ -56,16 +56,22 @@ it("warns with a fixed reason and keeps the catalog if a later page fails", asyn
     net: { fetch: async () => Response.json(MODELS_BODY) },
     log: { warn },
   });
+  const denial = {
+    ok: false,
+    reason: "management_access_denied",
+    message: "vendor-fixture",
+  } as const;
   const page = vi
     .fn<ArkDiscovery["listEndpoints"]>()
     .mockResolvedValueOnce(full)
-    .mockResolvedValueOnce({ ok: false, reason: "management_access_denied" });
+    .mockResolvedValueOnce(denial);
   const models = await provider.listModels({
     arkDiscovery: { present: true, listEndpoints: page },
   });
   expect(page).toHaveBeenCalledTimes(2);
   expect(models.some((m) => m.id === SEED)).toBe(true);
   expect(models.some((m) => m.id.startsWith("ep-"))).toBe(false);
+  expect(JSON.stringify(warn.mock.calls)).not.toContain("vendor-fixture");
   expect(warn).toHaveBeenCalledExactlyOnceWith(expect.any(String), {
     kind: "auth",
     reason: "management_access_denied",

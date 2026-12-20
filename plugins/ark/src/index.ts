@@ -118,7 +118,13 @@ const DeploymentConfig = z.object({
 
 // The kernel alone reads the management pair. Omit it before parsing either tier's config.
 // The inference key may be absent when the platform leaves it to each organization.
-const CallConfig = DeploymentConfig.omit({ management: true }).partial({ apiKey: true });
+const CallConfig = DeploymentConfig.omit({ management: true })
+  .partial({ apiKey: true })
+  .extend({
+    region: DeploymentConfig.shape.region
+      .nullable()
+      .transform((region) => region ?? DEFAULT_REGION),
+  });
 const PublicConfig = CallConfig.omit({ apiKey: true });
 
 export interface ArkDefaults {

@@ -312,3 +312,11 @@ it("rejects uppercase workspace IDs at configuration time", () => {
     }),
   );
 });
+
+it.each(["ws-", "ab--ws"])("rejects reserved workspace label %s", (workspaceId) => {
+  expect(DeploymentConfig.safeParse({ apiKey: "fixture", workspaceId }).success).toBe(false);
+});
+
+it("refuses a null Bailian region", () => {
+  expect(DeploymentConfig.safeParse({ apiKey: "fixture", region: null }).success).toBe(false);
+});

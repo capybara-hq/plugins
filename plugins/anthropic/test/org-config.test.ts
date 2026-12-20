@@ -140,11 +140,9 @@ describe("anthropic org-overridable config", () => {
   it("routes platform and organization endpoints through ctx.net with the call scope", async () => {
     const net = recordingNet();
     const p = setupWith({ config: { apiKey: "sk-platform", baseUrl: server.url }, net });
-    await p.listModels();
-    expect(net.calls).toContainEqual({
-      url: `${server.url}/v1/models/claude-haiku-5-5`,
-      orgId: undefined,
-    });
+    const models = await p.listModels();
+    expect(net.calls).toEqual([{ url: `${server.url}/v1/models`, orgId: undefined }]);
+    expect(models.map((m) => m.id)).toEqual(["claude-opus-5-5", "claude-haiku-5-5"]);
     // Use a different model so the organization call also reaches the broker.
     net.calls.length = 0;
     await p.listModels({
@@ -295,11 +293,15 @@ it("uses brokered references without reading the API key or sending SDK credenti
     },
   } as never);
   const call = { config, credentialPresent: { apiKey: true } };
+  await provider.listModels({ ...call, config: { baseUrl: server.url } });
   await provider.listModels(call);
   await drain(provider, req("claude-haiku-5-5"), call);
+  await drain(provider, req("claude-new"), call);
   expect(sent).toEqual([
+    ["/v1/models", null, null, "catalog"],
     ["/v1/models/claude-sonnet-5", null, null, "catalog"],
-    ["/v1/models/claude-haiku-5-5", null, null, "stream-model"],
+    ["/v1/messages", null, null, "messages"],
+    ["/v1/models/claude-new", null, null, "stream-model"],
     ["/v1/messages", null, null, "messages"],
   ]);
 });
