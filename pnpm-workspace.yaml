@@ -17,6 +17,6 @@ overrides:
   "@capybara-hq/plugin-tools": 0.1.0-rc.48
   "@capybara-hq/testing": 0.1.0-rc.112
   # the scripted model built against the same SDK (an older one imports SDK exports since removed)
-  "@capybara-hq/plugin-model-fake": 0.1.0-rc.140
+  "@capybara-hq/plugin-model-fake": 0.1.0-rc.143
 patchedDependencies:
   playwright-core@1.65.1: patches/playwright-core@1.65.1.patch
