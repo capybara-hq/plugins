@@ -278,7 +278,7 @@ PY`,
           "original",
         ]);
         if (sub === "file.commit") await sh(c, "root", `test ! -e ${staging}`);
-        await sh(c, "root", `rm ${root}/proj/x`);
+        await sh(c, skills ? "root" : "sandbox", `rm ${root}/proj/x`);
         expect(
           okValue(
             await sv(c, skills ? "skills.sync" : "file.write", [], {
@@ -341,6 +341,26 @@ PY`,
     let c: string;
     beforeAll(async () => {
       c = await ready();
+    });
+
+    it("runs sandbox commands without privileges under the four-capability agent profile", async () => {
+      const tag = newTag();
+      okValue(await sv(c, "exec", [tag], execFrame("cat /proc/self/status")));
+      expect(await waitExited(c, tag)).toMatchObject({ exitCode: 0 });
+      const { stdout } = await tailAll(c, tag);
+      for (const field of ["CapEff", "CapPrm", "CapInh", "CapAmb"]) {
+        expect(stdout).toMatch(new RegExp(`^${field}:\\s+0+$`, "m"));
+      }
+      expect(stdout).toMatch(/^NoNewPrivs:\s+1$/m);
+      expect(stdout).toMatch(/^CapBnd:\s+0*e1$/m);
+      const host = JSON.parse(await docker("inspect", "--format", "{{json .HostConfig}}", c));
+      expect(host.CapDrop).toEqual(["ALL"]);
+      expect(host.CapAdd.map((cap: string) => cap.replace(/^CAP_/, ""))).toEqual([
+        "CHOWN",
+        "KILL",
+        "SETGID",
+        "SETUID",
+      ]);
     });
 
     it("version answers the contract and the tree digest the kernel pins", async () => {
@@ -873,10 +893,11 @@ for d in ("/tmp/bg", "/workspace/.forged"):
 
     it("L4: a symlinked spool directory is refused and nothing is written through it", async () => {
       const c = await ready();
+      await sh(c, "sandbox", "mkdir -p /workspace/spoolx");
       await sh(
         c,
         "root",
-        "mkdir -p /workspace/spoolx && chown sandbox /workspace/spoolx && rm -rf /var/lib/capybara/cmd/spool && ln -s /workspace/spoolx /var/lib/capybara/cmd/spool",
+        "rm -rf /var/lib/capybara/cmd/spool && ln -s /workspace/spoolx /var/lib/capybara/cmd/spool",
       );
       const r = await agent(c, "root", "exec", [newTag()], execFrame("echo through"));
       expect(codeOf(r)).toBe("invalid_state");
@@ -919,7 +940,8 @@ for d in ("/tmp/bg", "/workspace/.forged"):
       okValue(await settleOn(c));
       okValue(await agent(c, "root", "harden", [], { agentDigest: digest }));
       // a root setuid file on the workspace volume: settle's walk owns it, version skips it
-      await sh(c, "root", "cp /bin/true /workspace/rootsuid && chmod u+s /workspace/rootsuid");
+      await sh(c, "sandbox", "cp /bin/true /workspace/rootsuid");
+      await sh(c, "root", "chown root /workspace/rootsuid && chmod u+s /workspace/rootsuid");
       expect(okValue(await versionOf(c))).toMatchObject({ workspaceChecked: true });
       // a nosuid tmpfs is not walked
       await sh(c, "root", "cp /bin/true /tmp/rootsuid && chmod u+s /tmp/rootsuid");
@@ -931,17 +953,14 @@ for d in ("/tmp/bg", "/workspace/.forged"):
 
     it("L6: settle refuses a root-owned setuid file in /workspace", async () => {
       const c = await startAgentContainer(image, RUN);
-      await sh(
-        c,
-        "root",
-        "mkdir -p /workspace/d && cp /bin/true /workspace/d/s && chmod u+s /workspace/d/s",
-      );
+      await sh(c, "sandbox", "mkdir -p /workspace/d && cp /bin/true /workspace/d/s");
+      await sh(c, "root", "chown root /workspace/d/s && chmod u+s /workspace/d/s");
       expect(codeOf(await settleOn(c))).toBe("escalation_possible");
       expect(codeOf(await agent(c, "root", "harden", [], { agentDigest: digest }))).toBe(
         "escalation_possible",
       );
       expect(okValue(await versionOf(c))).toMatchObject({ workspaceChecked: false });
-      await sh(c, "root", "rm /workspace/d/s");
+      await sh(c, "sandbox", "rm /workspace/d/s");
       okValue(await settleOn(c));
       okValue(await agent(c, "root", "harden", [], { agentDigest: digest }));
       expect(okValue(await versionOf(c))).toMatchObject({ workspaceChecked: true });
@@ -949,7 +968,8 @@ for d in ("/tmp/bg", "/workspace/.forged"):
 
     it("L6: the workspace walk runs once per incarnation, not on every settle", async () => {
       const c = await ready();
-      await sh(c, "root", "cp /bin/true /workspace/later && chmod u+s /workspace/later");
+      await sh(c, "sandbox", "cp /bin/true /workspace/later");
+      await sh(c, "root", "chown root /workspace/later && chmod u+s /workspace/later");
       // the same incarnation was walked already
       okValue(await settleOn(c));
       expect(okValue(await versionOf(c))).toMatchObject({ workspaceChecked: true });
@@ -1160,19 +1180,12 @@ print(json.dumps(mod.ptrace_attempts(t["pid"], t["addr"], t["size"])))
     it("setid files of sandbox or capybara-svc fail version too", async () => {
       const c = await startAgentContainer(image, RUN, { readOnly: false });
       okValue(await versionOf(c));
-      await sh(
-        c,
-        "root",
-        "cp /bin/true /var/tmp/s && chown sandbox /var/tmp/s && chmod u+s /var/tmp/s",
-      );
+      await sh(c, "sandbox", "cp /bin/true /var/tmp/s && chmod u+s /var/tmp/s");
       expect(codeOf(await versionOf(c))).toBe("escalation_possible");
-      await sh(
-        c,
-        "root",
-        "rm /var/tmp/s && cp /bin/true /var/tmp/g && chown capybara-svc:capybara-svc /var/tmp/g && chmod g+s /var/tmp/g",
-      );
+      await sh(c, "sandbox", "rm /var/tmp/s");
+      await sh(c, "capybara-svc", "cp /bin/true /var/tmp/g && chmod g+s /var/tmp/g");
       expect(codeOf(await versionOf(c))).toBe("escalation_possible");
-      await sh(c, "root", "rm /var/tmp/g");
+      await sh(c, "capybara-svc", "rm /var/tmp/g");
       okValue(await versionOf(c));
     });
 
