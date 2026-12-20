@@ -18,7 +18,7 @@ export { createLarkIdentitySource } from "./identity.js";
 /** Lark sign-in, directory and channel share app-scoped open IDs. */
 export default defineExtension({
   name: "lark",
-  version: "0.1.0-rc.25",
+  version: "0.1.0-rc.26",
   sdk: "^0.1.0-rc.138",
   provides: [
     {

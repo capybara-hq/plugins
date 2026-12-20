@@ -97,7 +97,7 @@
     },
     {
       "name": "lark",
-      "version": "0.1.0-rc.25",
+      "version": "0.1.0-rc.26",
       "summary": {
         "en": "Connect Lark bots, web sign-in, and directory sync.",
         "zh": "接入飞书机器人、网页登录与组织通讯录同步。"
@@ -117,10 +117,21 @@
           "config.deployment:appId",
           "config.deployment:directory.appId",
           "config.deployment:region",
-          "permissions.fullaccess.rawegress",
           "permissions.kv",
           "permissions.net.credential-exchange:body-field:directory:directory:bearer:0a28b3f0fe9ed159a32545c8266c709608d8477c0ec3d6e57b915fe0d1a5cc90",
           "permissions.net.credential-exchange:body-field:directory:login-app:bearer:b5946870db9600a9db384bcb8032ed5db82435c665e7d09d92b9363bad10a1cf",
+          "permissions.net.credential-exchange:body-field:identity-source:https://open.larksuite.com/open-apis/authen/v2/oauth/token:b866b429448b2ecaa98813982bf1b988dbdcd65a73a0bcf46a06ac084e8c6754",
+          "permissions.net.credential-exchange:channel-v1:lark-event:channel.webhook",
+          "permissions.net.credential-exchange:channel-v1:lark-login-tenant:channel.connect",
+          "permissions.net.credential-exchange:channel-v1:lark-login-tenant:channel.verify",
+          "permissions.net.credential-exchange:channel-v1:lark-socket:channel.connect:a718c56279bd236ccd2aa9e25946db2c4201579512525b2576d6c9798417a567",
+          "permissions.net.credential-exchange:channel-v1:lark-tenant:channel.connect",
+          "permissions.net.credential-exchange:channel-v1:lark-tenant:channel.send",
+          "permissions.net.credential-exchange:channel-v1:lark-tenant:channel.sendFile",
+          "permissions.net.credential-exchange:channel-v1:lark-tenant:channel.update",
+          "permissions.net.credential-exchange:channel-v1:lark-tenant:channel.verify",
+          "permissions.net.credential-exchange:channel-v1:lark-tenant:channel.webhook",
+          "permissions.net.credential-exchange:identity-tenant:lark-v1:25e4b9b04f2f30f45a63ee14bf20856b3cca38016476c01679e3da481f3e1da4",
           "permissions.network:accounts.larksuite.com",
           "permissions.network:open.larksuite.com",
           "provides:channel@1",
@@ -130,9 +141,20 @@
         "sensitive": [
           "config.deployment.secret:appSecret",
           "config.deployment.secret:directory.appSecret",
-          "permissions.fullaccess.rawegress",
           "permissions.net.credential-exchange:body-field:directory:directory:bearer:0a28b3f0fe9ed159a32545c8266c709608d8477c0ec3d6e57b915fe0d1a5cc90",
           "permissions.net.credential-exchange:body-field:directory:login-app:bearer:b5946870db9600a9db384bcb8032ed5db82435c665e7d09d92b9363bad10a1cf",
+          "permissions.net.credential-exchange:body-field:identity-source:https://open.larksuite.com/open-apis/authen/v2/oauth/token:b866b429448b2ecaa98813982bf1b988dbdcd65a73a0bcf46a06ac084e8c6754",
+          "permissions.net.credential-exchange:channel-v1:lark-event:channel.webhook",
+          "permissions.net.credential-exchange:channel-v1:lark-login-tenant:channel.connect",
+          "permissions.net.credential-exchange:channel-v1:lark-login-tenant:channel.verify",
+          "permissions.net.credential-exchange:channel-v1:lark-socket:channel.connect:a718c56279bd236ccd2aa9e25946db2c4201579512525b2576d6c9798417a567",
+          "permissions.net.credential-exchange:channel-v1:lark-tenant:channel.connect",
+          "permissions.net.credential-exchange:channel-v1:lark-tenant:channel.send",
+          "permissions.net.credential-exchange:channel-v1:lark-tenant:channel.sendFile",
+          "permissions.net.credential-exchange:channel-v1:lark-tenant:channel.update",
+          "permissions.net.credential-exchange:channel-v1:lark-tenant:channel.verify",
+          "permissions.net.credential-exchange:channel-v1:lark-tenant:channel.webhook",
+          "permissions.net.credential-exchange:identity-tenant:lark-v1:25e4b9b04f2f30f45a63ee14bf20856b3cca38016476c01679e3da481f3e1da4",
           "provides:channel@1",
           "provides:directory@1",
           "provides:identity-source@1"
@@ -141,8 +163,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-lark",
-          "version": "0.1.0-rc.25",
-          "integrity": "sha512-0u6RQ113ywT4mbFCvOF8ETfPIw8sdBNNceze//HFEXwuWwxgFogT2/N49PCGMTm9cq11U+sTY4HVC/VTNWYvkg=="
+          "version": "0.1.0-rc.26",
+          "integrity": "sha512-piiLEvmlKNWAqQ22VGrFU+kCw5PihNESIfZdIOFr2tFA88ycPWq5dbh0mJpqGmPQO9i1TUq5N1I9LdTiq456/g=="
         }
       }
     },
@@ -957,7 +979,7 @@
     },
     {
       "name": "device-docker",
-      "version": "0.1.0-rc.44",
+      "version": "0.1.0-rc.45",
       "summary": {
         "en": "Give agents isolated workspaces running in Docker containers.",
         "zh": "在 Docker 容器里为智能体提供隔离的工作环境。"
@@ -971,28 +993,26 @@
       "permissions": {
         "keys": [
           "config.deployment:deniedCidrs",
-          "config.deployment:egressProxyImage",
-          "config.deployment:endpoint",
           "config.deployment:network",
           "config.deployment:refuseOpenNetwork",
           "config.deployment:runtime",
+          "config.deployment:sandboxImage",
           "config.deployment:volumeDriver",
-          "permissions.fullaccess.rawegress",
           "provides:device-provider@2"
         ],
-        "sensitive": ["permissions.fullaccess.rawegress", "provides:device-provider@2"]
+        "sensitive": ["provides:device-provider@2"]
       },
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-docker",
-          "version": "0.1.0-rc.44",
-          "integrity": "sha512-pourgq//Jl64RUeGxyyfyX3fWXXPOc7KHDc/SwAqrj7dwGyJUd8LXOzmZ400bjlpfsun33RC0k2svQXoCqicGw=="
+          "version": "0.1.0-rc.45",
+          "integrity": "sha512-LdDJu/DUgeQt/wfbCYRTnUfoh9G5aBN2cvRBU69za2bQljBFtoquS0M8teJtV4jpX52uYKPPpo4zlRgbiE+Zyg=="
         }
       }
     },
     {
       "name": "device-e2b",
-      "version": "0.1.0-rc.44",
+      "version": "0.1.0-rc.45",
       "summary": {
         "en": "Give agents isolated workspaces in E2B cloud or self-hosted sandboxes.",
         "zh": "在 E2B 云端或自托管沙箱中为智能体提供隔离的工作环境。"
@@ -1026,14 +1046,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-e2b",
-          "version": "0.1.0-rc.44",
-          "integrity": "sha512-ydQuw0aT/gn66oi3fcJOH68xyuZxg+57uECRJaXXluqWy7t0cYimNfPTeLguQlolUQqpSEgAHPL2084CmekPWA=="
+          "version": "0.1.0-rc.45",
+          "integrity": "sha512-VbjFdv/Pq8g2kb0nmeQo+q5hzUBwbvduih42d1PAcDqJLoebrXsYzD7E/qt9PCagA8qKjYhq2V4oqgNIbalWQA=="
         }
       }
     },
     {
       "name": "device-local",
-      "version": "0.1.0-rc.32",
+      "version": "0.1.0-rc.33",
       "summary": {
         "en": "Let members connect their own computers as devices for agents.",
         "zh": "让成员将自己的电脑接入平台，作为智能体的工作设备。"
@@ -1057,8 +1077,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-local",
-          "version": "0.1.0-rc.32",
-          "integrity": "sha512-4bRS5cqrgXKiJy9XDRbrprVko/SN/or99oBZs0Vkf9jE3azVGACcghFpZzQVB0+LV1XcazO6t/vwhQfFlvNr1Q=="
+          "version": "0.1.0-rc.33",
+          "integrity": "sha512-y/a0sl4IMPkMszk66mYaQsTX/BNWpU8O9Jltao336HKK7r2I301U/v511HF3EPVL/LBaHgECuuUyuAizirZKuA=="
         }
       }
     },
@@ -1089,7 +1109,7 @@
     },
     {
       "name": "browser",
-      "version": "0.1.0-rc.34",
+      "version": "0.1.0-rc.35",
       "summary": {
         "en": "Let agents use a real browser on the device, with live viewing and manual takeover.",
         "zh": "让智能体在设备中操作真实浏览器，支持实时查看与人工接管。"
@@ -1207,8 +1227,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-browser",
-          "version": "0.1.0-rc.34",
-          "integrity": "sha512-021uKSoFx+wn6+Rjkh8w0jF66x7nqULCYsVVLe2FCBB7W/S50cogzcq/SupC8jZ/zEKD9NtkzQ4S37zyYyzvYQ=="
+          "version": "0.1.0-rc.35",
+          "integrity": "sha512-+4xvEtygFez3K+lPkKn/OoZQU0EEROJWzbm5UTSStctp7PXe9Ehhh8E1Eq8yx2igb92VEfl1r55zFpf+0NOMig=="
         }
       }
     },
@@ -1342,7 +1362,7 @@
     },
     {
       "name": "local-agents",
-      "version": "0.1.0-rc.14",
+      "version": "0.1.0-rc.15",
       "summary": {
         "en": "Use Claude Code, Codex and Antigravity on your own computer as conversation targets.",
         "zh": "在自己的电脑上使用 Claude Code、Codex、Antigravity，作为会话的对话对象。"
@@ -1378,8 +1398,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-local-agents",
-          "version": "0.1.0-rc.14",
-          "integrity": "sha512-UFxxH/8velgMMdp8s0sJvYgnZIc1OOVOLfdgqAQVVAMWKAasaivPkqIDiS0RtQAlok4KprgP84hEQ35Up6wgzg=="
+          "version": "0.1.0-rc.15",
+          "integrity": "sha512-DvQcIFf1JJQ6EPRvoyPTw85bWY7OC+Q4l3lJSMz6DZ8CV/KczCJtb3TrSx0eEpR4P5sb9KCZ/HExDvOi0VjKbg=="
         }
       }
     }

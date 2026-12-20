@@ -1,5 +1,12 @@
 # @capybara-hq/plugin-device-local
 
+## 0.1.0-rc.33
+
+### Patch Changes
+
+- b40a02b: Register the device provider during isolated setup without reading `ctx.dialIn` or
+  `ctx.devices`. In-process operations access these capabilities when they run.
+
 ## 0.1.0-rc.32
 
 ### Minor Changes

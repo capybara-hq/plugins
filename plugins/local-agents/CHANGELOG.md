@@ -1,5 +1,20 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.15
+
+### Patch Changes
+
+- ce89793: Add bounded ACP discovery and account-aware probe caching to the daemon. Each device owner must consent again after the update.
+- 853f6a7: Use the admitted SDK mapping for Claude Code, Codex and Antigravity. Antigravity now needs 1.5.30 or later and a new session for conversations created before absolute working directories were stored. Device owners must consent again after updating.
+- 2fb8722: Add the ACP v1 session driver with explicit permission modes and scoped owner choices. The updated daemon requires fresh owner consent on each device.
+- e2324cf: Localize permission mode names and share cached CLI version checks across detection and launch.
+- 02ea528: Support Kimi Code CLI over ACP with legacy executable checks and conservative permission handling.
+- afeec72: Check Claude Code and Codex login evidence before sending the first prompt. Keep custom providers and unknown login states usable.
+- d34848a: Report local tool installation details at service startup and let people hide individual tools from the new conversation picker.
+- e3d07dd: Offer six local agents with localized mode names, account and version guidance, and support for storing the new agent kinds.
+- 9688334: Add GitHub Copilot CLI detection and ACP sessions with explicit permission modes.
+- 90871d5: Add Qwen Code 0.6.1 or later to the local agent daemon. Each launch sets the admitted approval mode explicitly and excludes persistent approvals. The updated daemon requires fresh owner consent on each device.
+
 ## 0.1.0-rc.14
 
 ### Patch Changes

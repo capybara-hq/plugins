@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-lark
 
+## 0.1.0-rc.26
+
+### Minor Changes
+
+- a05cbb3: Use the gateway's Lark event transport, channel credentials and reviewed sign-in exchange.
+
 ## 0.1.0-rc.25
 
 ### Patch Changes
