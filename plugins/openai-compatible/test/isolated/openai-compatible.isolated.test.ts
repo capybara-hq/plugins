@@ -7,6 +7,7 @@ const model = "qwen3.8-flash";
 describeModelProviderConformance("openai-compatible", {
   plugin: "openai-compatible",
   dir: fileURLToPath(new URL("../../", import.meta.url)),
+  trustedOrigins: ["https://compatible.example.com"],
   config: {
     endpoints: [
       {
