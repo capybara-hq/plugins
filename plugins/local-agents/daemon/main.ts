@@ -16,6 +16,7 @@ import {
 } from "@capybara-hq/plugin-sdk";
 import { RealRegistry } from "./drivers/registry.js";
 import { EventEmitter } from "./events.js";
+import { LaunchError } from "./failure.js";
 import {
   type AgentRegistry,
   type AgentReply,
@@ -64,7 +65,13 @@ const fail = (e: unknown): AgentReply =>
     ? { ok: false, code: "service_restarting", reason: e.reason, error: e.message }
     : {
         ok: false,
-        error: e instanceof Error ? e.message : String(e),
+        error:
+          e instanceof LaunchError && e.diagnostic
+            ? e.failureCode
+            : e instanceof Error
+              ? e.message
+              : String(e),
+        ...(e instanceof LaunchError && !isReported(e) && { failureCode: e.failureCode }),
         ...(e instanceof TreeGone && { code: "tree_gone" as const }),
         ...(isReported(e) && { reported: true as const }),
         ...(isRequestClosed(e) && { code: "request_closed" as const }),

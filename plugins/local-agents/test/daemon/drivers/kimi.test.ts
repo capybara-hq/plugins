@@ -111,8 +111,13 @@ it.each(["kimi, version 1.52.0", "2.8.9"])("rejects %s before ACP", async (versi
   expect(await detect()).toMatchObject(
     version.startsWith("kimi") ? { installed: false } : { outdated: true },
   );
-  await expect(d.start(opts)).rejects.toThrow();
-  expect(log("calls")).toEqual([[["--version"], "1"]]);
+  await expect(d.start(opts)).rejects.toMatchObject({
+    failureCode: version.startsWith("kimi") ? "identity_mismatch" : "outdated",
+  });
+  expect(log("calls")).toEqual([
+    [["--version"], "1"],
+    [["--version"], "1"],
+  ]);
 });
 it("checks the agent identity on detection and launch", async () => {
   const { detect, d, opts, log } = setup({ name: "Unexpected" });
@@ -135,6 +140,7 @@ it.each(["default", "plan", "yolo", "auto"])(
     expect(log("calls")).toEqual([
       [["--version"], "1"],
       [["acp"], "1"],
+      [["--version"], "1"],
       [["acp"], "1"],
     ]);
     expect(log("wire").find((x) => x.method === "session/set_mode")?.params.modeId).toBe(mode);
@@ -176,7 +182,7 @@ it.each([
   expect(rec.events.filter(isRequest)).toEqual([]);
   const notices = rec.events
     .flatMap((e) => toExternalEvents(e))
-    .filter((e) => e.type === "external_notice");
+    .filter((e) => e.type === "external_notice" && e.payload.code !== "version_unverified");
   expect(notices).toEqual(
     ids[0]?.startsWith("plan_")
       ? [
@@ -188,9 +194,7 @@ it.each([
       : [],
   );
   expect(parseExternalEvents(notices)).toEqual(notices);
-  expect(rec.events.filter((e) => e.type === "activity").map((e) => e.title)).toEqual([
-    expect.stringMatching(/not been tested/),
-  ]);
+  expect(rec.events.filter((e) => e.type === "activity").map((e) => e.title)).toEqual([]);
 });
 it("records authentication failure without issuing a prompt", async () => {
   const { d, opts, detect, log } = setup({

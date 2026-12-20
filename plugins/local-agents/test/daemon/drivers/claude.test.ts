@@ -164,25 +164,35 @@ describe("claude driver", () => {
     expect(t).toEqual({
       type: "turn",
       state: "failed",
+      code: "not_logged_in",
+      diagnostic: expect.stringContaining("Not logged in"),
       error: "Not logged in · Please run /login",
     });
   });
 
-  it("a missing binary refuses the start, and a resume says no", async () => {
+  it("rejects an outdated CLI before starting a session", async () => {
+    const { d, m } = open({ FAKE_VERSION: "1.0.0" });
+    await expect(d.start(startOpts(m.dir, "hi"))).rejects.toMatchObject({
+      failureCode: "outdated",
+    });
+    expect(m.starts()).toEqual([]);
+  });
+
+  it("a missing binary refuses the start and resume with the same code", async () => {
     machine = fakeMachine([]);
     const rec = new Recorder();
     driver = new ClaudeDriver({ env: machine.env }, rec.sink);
     await expect(driver.start(startOpts(machine.dir, "hi"))).rejects.toThrow(
       "Claude Code is not installed on this computer: no `claude` on the login PATH.",
     );
-    expect(
-      await driver.resume("x", {
+    await expect(
+      driver.resume("x", {
         launch: testLaunch,
         initiator: "person" as const,
         conversationId: "c1",
         cwd: machine.dir,
       }),
-    ).toBe(false);
+    ).rejects.toMatchObject({ failureCode: "not_installed" });
     expect(rec.events).toEqual([]);
   });
 

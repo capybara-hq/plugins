@@ -21,14 +21,8 @@ import type {
   UsageReport,
 } from "../protocol.js";
 import { AGENT_BINARIES, AGENT_LABELS, errorText } from "./base.js";
-import {
-  CLAUDE_MIN_VERSION,
-  claudeControl,
-  claudeLoggedOut,
-  claudeModels,
-  claudeUsageReport,
-} from "./claude.js";
-import { CODEX_MIN_VERSION, codexProbe, codexUsage } from "./codex.js";
+import { claudeControl, claudeLoggedOut, claudeModels, claudeUsageReport } from "./claude.js";
+import { codexProbe, codexUsage } from "./codex.js";
 import { modeChoices } from "./modes.js";
 import {
   type Env,
@@ -40,7 +34,7 @@ import {
   spawnAgent,
   spawned,
 } from "./process.js";
-import { dedicatedTestedUpTo, versionStatus, versionWarning } from "./version.js";
+import { dedicatedTestedUpTo, MIN_VERSIONS, versionStatus, versionWarning } from "./version.js";
 
 export interface AgentEnvOptions {
   /** The login environment (its PATH finds the binaries). */
@@ -52,7 +46,6 @@ export interface AgentEnvOptions {
 }
 
 type Dedicated = "claude" | "codex";
-const MIN_VERSIONS = { claude: CLAUDE_MIN_VERSION, codex: CODEX_MIN_VERSION };
 
 const LOGIN_STEPS: Record<Dedicated, string> = {
   claude: "Run `claude` on this computer and sign in.",

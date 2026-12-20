@@ -98,7 +98,11 @@ it("keeps full-access prompts for the owner and drops unverified persistent opti
 it("preserves the server refusal and never sends a prompt when a policy blocks launch", async () => {
   const message = "Simulated policy refusal";
   const { m, start } = open({ fail: "session/new", error: { code: -1, message } });
-  await expect(start("allow-all")).rejects.toThrow(message);
+  await expect(start("allow-all")).rejects.toMatchObject({
+    failureCode: "policy",
+    diagnostic: message,
+    message,
+  });
   expect(readFileSync(join(m.dir, "wire"), "utf8")).not.toContain("session/prompt");
 });
 

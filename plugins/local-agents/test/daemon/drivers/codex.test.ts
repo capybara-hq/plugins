@@ -171,17 +171,27 @@ describe("codex driver", () => {
         cwd: m.dir,
       }),
     ).toBe(false);
-    expect(rec3.events).toMatchObject([
-      { type: "activity", title: expect.stringContaining("not been tested") },
-    ]);
+    expect(rec3.events).toMatchObject([{ type: "notice", code: "version_unverified" }]);
   });
 
+  it.each(["initialize", "thread/start", "turn/start"])(
+    "classifies vendor refusals during %s",
+    async (method) => {
+      const { d, m } = open({ FAKE_REFUSE_RPC: method });
+      await expect(d.start(startOpts(m.dir, "hello"))).rejects.toMatchObject({
+        failureCode: "rate_limit",
+        diagnostic: "rate limit exceeded",
+      });
+    },
+  );
   it("not logged in: the turn fails with the CLI's message", async () => {
     const { rec, d, m } = open({ FAKE_LOGGED_OUT: "1", FAKE_ACCOUNT: "{}" });
     await d.start(startOpts(m.dir, "hello"));
     expect(await rec.turn(1)).toEqual({
       type: "turn",
       state: "failed",
+      code: "not_logged_in",
+      diagnostic: expect.stringContaining("Not logged in"),
       error: "Not logged in. Run `codex login`.",
     });
   });

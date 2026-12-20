@@ -2,7 +2,12 @@
 // request connection, one JSON reply. The kernel's own bodies (roll check, conversation-deleted
 // notice) are handled before any of these.
 
-import type { AnswerDecision, ExternalNoticeCode, LocalizedName } from "@capybara-hq/plugin-sdk";
+import type {
+  AnswerDecision,
+  ExternalNoticeCode,
+  ExternalTurnFailureCode,
+  LocalizedName,
+} from "@capybara-hq/plugin-sdk";
 
 /** The agents the daemon can drive. */
 // capybara:allow-module-state read-only list of supported CLI identifiers shared with the target
@@ -117,6 +122,7 @@ export type AgentReply =
       ok: false;
       error: string;
       reported?: true;
+      failureCode?: ExternalTurnFailureCode;
       code?: "request_closed" | "tree_gone";
     };
 
@@ -147,7 +153,14 @@ export type DriverEvent =
       cwd?: string;
       options: { id: string; label: LocalizedName; decision: AnswerDecision }[];
     }
-  | { type: "turn"; state: "ended" | "failed"; cancelled?: boolean; error?: string };
+  | {
+      type: "turn";
+      state: "ended" | "failed";
+      cancelled?: boolean;
+      error?: string;
+      code?: ExternalTurnFailureCode;
+      diagnostic?: string;
+    };
 
 export const OPEN_REQUESTS_MAX = 50;
 

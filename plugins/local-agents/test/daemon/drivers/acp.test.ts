@@ -151,8 +151,14 @@ it.each([false, true])(
   },
 );
 it.each([false, true])("rejects unlisted values (%s)", async (config) => {
-  const { d, opts } = open({ config });
-  await expect(d.start({ ...opts, model: "bad" })).rejects.toThrow(/offers m|offers default/);
+  const { d, opts, rec } = open({ config });
+  await expect(d.start({ ...opts, model: "bad" })).rejects.toMatchObject({
+    failureCode: "invalid_config",
+    message: expect.stringMatching(/offers m|offers default/),
+  });
+  expect(rec.events).toContainEqual(
+    expect.objectContaining({ type: "notice", code: "settings_not_applied" }),
+  );
 });
 it.each(["plan", undefined])("does not upgrade unavailable mode %s", async (mode) => {
   const { d, opts } = open({ offered: ["auto"] });
@@ -178,7 +184,10 @@ it.each([
 ])("stops on unrequested escalation %j", async (change) => {
   const { d, opts, rec, launch } = open({ change });
   await d.start(opts);
-  expect((await rec.turn(1)).error).toContain("changed its own permission mode");
+  expect(await rec.turn(1)).toMatchObject({ code: "mode_rejected" });
+  expect(rec.events).toContainEqual(
+    expect.objectContaining({ type: "notice", code: "mode_changed" }),
+  );
   await until(() => launch.exited.mock.calls.length > 0);
   expect(launch.exited).toHaveBeenCalledWith("failed");
 });
@@ -220,7 +229,7 @@ it.each(["1.2.3", "1.2.4"])("retains exact verified scope and raw ids for %s", a
           ["o2", "deny"],
         ],
   );
-  expect(rec.events.some((e) => e.type === "activity" && e.title.includes("full access"))).toBe(
+  expect(rec.events.some((e) => e.type === "notice" && e.code === "approval_in_full_access")).toBe(
     true,
   );
   expect(wire().some((m) => m.id === 42)).toBe(false);
@@ -233,10 +242,10 @@ it("keeps question choices", async () => {
   await d.start({ ...opts, text: "ask" });
   expect((await rec.next(isRequest)).options[0]?.decision).toBe("choice");
 });
-it("cancels an unusable permission with an activity", async () => {
+it("cancels an unusable permission with a notice", async () => {
   const { d, opts, rec, wire } = open({ options: [option("forever", "allow_always")] });
   await d.start({ ...opts, text: "ask" });
-  await rec.next((e) => e.type === "activity" && e.title.includes("forever"));
+  await rec.next((e) => e.type === "notice" && e.code === "no_usable_options");
   await until(() => wire().some((m) => m.result?.outcome.outcome === "cancelled"));
   expect(rec.types()).not.toContain("request");
 });
@@ -290,7 +299,11 @@ it.each([
 ])("classifies %s without retry", async (message, expected) => {
   const { d, rec, opts, methods } = open({ fail: "session/prompt", error: { code: -1, message } });
   await d.start(opts);
-  expect((await rec.turn(1)).error).toContain(expected);
+  expect(await rec.turn(1)).toMatchObject({
+    code: message === "auth_required" ? "not_logged_in" : message,
+    diagnostic: message,
+    error: expect.stringContaining(expected),
+  });
   expect(methods().filter((m) => m === "session/prompt")).toHaveLength(1);
 });
 it.each([{ version: "1.2.5" }, { version: "?" }, { versionExit: 1 }, { timeout: true }])(
@@ -310,7 +323,12 @@ it.each(["1.2.5", "?"])("warns people but starts %s", async (version) => {
   const { d, opts, rec } = open({ version });
   await d.start(opts);
   await rec.turn(1);
-  expect(rec.types()).toContain("activity");
+  expect(rec.events).toContainEqual(
+    expect.objectContaining({
+      type: "notice",
+      code: version === "?" ? "version_unknown" : "version_newer",
+    }),
+  );
 });
 it("rejects a missing initiator before spawn", async () => {
   const { d, opts, machine } = open();
@@ -528,12 +546,18 @@ it("bounds retained text on a character boundary", async () => {
   await d.start(opts);
   await rec.turn(1);
   expect(rec.messages()).toEqual(["字".repeat(Math.floor(65536 / 3))]);
+  expect(rec.events.filter((e) => e.type === "notice" && e.code === "output_limit")).toHaveLength(
+    1,
+  );
 });
 it.each(["asks", "tools"])("stops a tree that overflows %s", async (flood) => {
   const { d, opts, rec, launch } = open({ flood });
   await d.start(opts);
   expect((await rec.turn(1)).state).toBe("failed");
   await until(() => launch.exited.mock.calls.length > 0);
+  expect(rec.events).toContainEqual(
+    expect.objectContaining({ type: "notice", code: "output_limit" }),
+  );
   expect(rec.types().filter((t) => t === "request").length).toBeLessThanOrEqual(50);
   expect(rec.events.length).toBeLessThan(200);
 });
@@ -690,4 +714,14 @@ it("paces distinct notice IDs and flushes queued notices on abnormal exit", asyn
     events.close();
     vi.useRealTimers();
   }
+});
+
+it("masks credentials before the RPC detail length limit", async () => {
+  const message =
+    "x".repeat(991) + " https://account:private" + "z".repeat(50) + "@example.invalid";
+  const { d, rec, opts } = open({ fail: "session/prompt", error: { code: -1, message } });
+  await d.start(opts);
+  const turn = await rec.turn(1);
+  expect(turn.diagnostic).toContain("[REDACTED]");
+  expect(turn.diagnostic).not.toContain("private");
 });

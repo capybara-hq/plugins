@@ -307,9 +307,8 @@ describe("conversation calls", () => {
     expect(c.requests[0]?.body).toMatchObject({ op: "start", cwd: null, kind: "codex" });
   });
 
-  it("a consent refusal ends the turn failed with the plugin's copy for the code", async () => {
+  it("a consent refusal reports policy without device text", async () => {
     add("claude");
-    const msg = "The owner of this computer has not allowed trusted plugins to run programs on it.";
     // an isolated kernel sends one fixed message for every refusal: only the code counts
     c.failEnsure(new DeviceAccessError("host_consent_missing", "Device access was refused"));
     await target().start(startArgs());
@@ -319,7 +318,7 @@ describe("conversation calls", () => {
         kind: "append",
         orgId: ORG,
         conversationId: "conv-1",
-        events: [{ type: "external_turn", payload: { state: "failed", error: msg } }],
+        events: [{ type: "external_turn", payload: { state: "failed", code: "policy" } }],
       },
       { kind: "state", orgId: ORG, conversationId: "conv-1", state: "idle" },
     ]);
@@ -334,7 +333,7 @@ describe("conversation calls", () => {
       kind: "append",
       orgId: ORG,
       conversationId: "conv-1",
-      events: [{ type: "external_turn", payload: { state: "failed", error: OFFLINE_TEXT } }],
+      events: [{ type: "external_turn", payload: { state: "failed", code: "target_unavailable" } }],
     });
     (c.devices[0] as PersonalDeviceView).online = true;
     await target().send({
@@ -362,7 +361,11 @@ describe("conversation calls", () => {
     expect(c.mirrored).toEqual([]);
     await target().start(startArgs({ conversationId: "conv-2" }));
     expect(c.mirrored).toEqual([]);
-    c.answer(() => ({ ok: false, error: "This conversation has no session on this device." }));
+    c.answer(() => ({
+      ok: false,
+      failureCode: "resume_failed",
+      error: "This conversation has no session on this device.",
+    }));
     await store.markStarted(ORG, "conv-2");
     await target().send({
       ...call(),
@@ -384,7 +387,7 @@ describe("conversation calls", () => {
       events: [
         {
           type: "external_turn",
-          payload: { state: "failed", error: "This conversation has no session on this device." },
+          payload: { state: "failed", code: "resume_failed" },
         },
       ],
     });
@@ -528,7 +531,7 @@ describe("bounded calls, one writer of state, owed deletions", () => {
     await target().send(sendArgs());
     expect(c.requests).toHaveLength(1);
     expect(c.mirrored[0]).toMatchObject({
-      events: [{ type: "external_turn", payload: { state: "failed" } }],
+      events: [{ type: "external_turn", payload: { state: "failed", code: "other" } }],
     });
   });
   it("forwards only the typed tree_gone result for send and answer", async () => {

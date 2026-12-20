@@ -692,6 +692,9 @@ export async function runCommand(
   }
 }
 
+/** An RPC rejected because the process closed without answering. */
+export class ProcessExited extends Error {}
+
 /** A JSON-RPC error a peer answered with. */
 export class RpcError extends Error {
   constructor(
@@ -731,7 +734,7 @@ export class JsonRpcPeer {
     readLines(child.stdout, (line) => this.onLine(line));
     child.once("close", (code, signal) => {
       const why = stderr() || `exited (${signal ?? `code ${code}`})`;
-      this.closedError = new Error(why);
+      this.closedError = new ProcessExited(why);
       for (const p of this.pending.values()) {
         clearTimeout(p.timer);
         p.reject(this.closedError);

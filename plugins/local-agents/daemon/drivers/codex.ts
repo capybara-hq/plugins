@@ -8,6 +8,7 @@
 
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { safeId } from "../events.js";
+import { vendorFailure } from "../failure.js";
 import type {
   ChoiceOption,
   DriverEvent,
@@ -23,14 +24,13 @@ import {
   isoTime,
   JsonRpcPeer,
   killTree,
+  ProcessExited,
   percent,
   RpcError,
   spawnAgent,
   spawned,
   summarize,
 } from "./process.js";
-
-export const CODEX_MIN_VERSION = "0.171";
 
 const CLIENT_INFO = { name: "capybara-local-agents", title: "Capybara", version: "1" };
 
@@ -314,13 +314,21 @@ async function openAppServer(
   try {
     await spawned(proc);
   } catch (e) {
-    throw new Error(`Codex could not start: ${errorText(e)}`);
+    throw new LaunchError(
+      `Codex could not start: ${errorText(e)}`,
+      (e as NodeJS.ErrnoException).code === "ENOENT" ? "not_installed" : "start_failed",
+    );
   }
   const peer = new JsonRpcPeer(proc, { jsonrpc: false, ...handlers });
   try {
     await peer.request("initialize", { clientInfo: CLIENT_INFO, capabilities: null }, timeoutMs);
   } catch (e) {
     await killTree(proc, 1000);
+    if (e instanceof RpcError || e instanceof ProcessExited)
+      throw vendorFailure(
+        e.message,
+        e instanceof ProcessExited ? "process_exited" : "start_failed",
+      );
     throw new Error(`Codex did not start its app server: ${errorText(e)}`);
   }
   peer.notify("initialized");
@@ -432,6 +440,7 @@ export class CodexDriver extends BaseDriver {
 
     const epoch = this.epoch;
     turn.checkSteer();
+    this.checkRunningBinary();
     let result: unknown;
     try {
       result = await peer.request(
@@ -511,8 +520,8 @@ export class CodexDriver extends BaseDriver {
     const file = this.binary();
     const policy = this.admittedMode().native.settings;
     if (!policy) throw Error("Missing Codex settings.");
-    await this.checkDedicatedVersion(file);
-    this.claimLaunch();
+    const original = await this.checkDedicatedVersion(file);
+    this.claimLaunch(original);
     const epoch = this.epoch;
     this.nonce = newNonce();
     // a process that dies while it is opened fails the open, not the turn
@@ -543,7 +552,10 @@ export class CodexDriver extends BaseDriver {
         .catch(() => undefined);
       await this.keepIfCurrent(epoch, proc);
       if (codexLogin(account) === false)
-        throw new LaunchError("Codex is not logged in. Run `codex login` on this computer.");
+        throw new LaunchError(
+          "Codex is not logged in. Run `codex login` on this computer.",
+          "not_logged_in",
+        );
       if (this.sessionId !== undefined) {
         await peer.request(
           "thread/resume",
@@ -560,6 +572,11 @@ export class CodexDriver extends BaseDriver {
     } catch (e) {
       await killTree(proc, 1000);
       if (e instanceof LaunchError) throw e;
+      if (e instanceof ProcessExited) throw vendorFailure(e.message, "process_exited");
+      if (e instanceof RpcError) {
+        const failure = vendorFailure(e.message, this.sessionId ? "resume_failed" : "start_failed");
+        if (failure.failureCode !== "resume_failed") throw failure;
+      }
       throw new Error(`Codex could not open the conversation: ${errorText(e)}`);
     }
     await this.keepIfCurrent(epoch, proc);
@@ -632,7 +649,7 @@ export class CodexDriver extends BaseDriver {
         const status = str(turn?.status);
         if (status === "failed") {
           const why = str(obj(turn?.error)?.message) ?? this.lastError ?? "Codex failed the turn.";
-          this.endTurn("failed", why, epoch);
+          this.endTurn("failed", vendorFailure(why), epoch);
         } else this.endTurn("ended", undefined, epoch);
         return;
       }

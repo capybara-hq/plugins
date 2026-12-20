@@ -240,7 +240,7 @@ describe("daemon with the real drivers", () => {
       ).toEqual({ ok: true });
       await d.events.next(turnEnded("real-1"));
       expect(eventTypes(d.events, "real-1")).toEqual([
-        "external_activity",
+        "external_notice",
         "external_message",
         "external_turn",
       ]);

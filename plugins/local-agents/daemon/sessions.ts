@@ -12,6 +12,7 @@ import type {
   ExternalConversationState,
   ExternalEvent,
   ExternalRequestCloseReason,
+  ExternalTurnFailureCode,
   ServiceAdmission,
   ServiceControlEnvelope,
   TreeStop,
@@ -24,6 +25,7 @@ import {
 import { driverMode, mappingDigest } from "./drivers/modes.js";
 import { recordProcess } from "./drivers/process.js";
 import { DeltaCoalescer, type EventEmitter, toExternalEvents } from "./events.js";
+import { failureFields, LaunchError } from "./failure.js";
 import type {
   AgentKind,
   AgentRegistry,
@@ -66,8 +68,6 @@ function closeEvents(ids: string[], reason: ExternalRequestCloseReason): Externa
   }));
 }
 
-export const RESTART_INTERRUPTED_MESSAGE =
-  "The local agent service restarted while this turn was running, so the turn was interrupted.";
 export const NOT_FOUND_MESSAGE =
   "This conversation has no session on this device (it was deleted or never started).";
 export const RESUME_FAILED_MESSAGE =
@@ -318,7 +318,7 @@ export class SessionManager {
             {
               type: "external_turn",
               // A legacy journal has no trustworthy binding. Its failure is display only.
-              payload: { ...pending?.[i], state: "failed", error: RESTART_INTERRUPTED_MESSAGE },
+              payload: { ...pending?.[i], state: "failed", code: "process_exited" },
             },
           ]);
       }
@@ -446,7 +446,11 @@ export class SessionManager {
   private check(live: Live, a: ServiceAdmission, generation: string) {
     this.identity(live, a);
     this.assertLive(live);
-    admittedDirectory(a, live.meta.cwd, this.home);
+    try {
+      admittedDirectory(a, live.meta.cwd, this.home);
+    } catch {
+      throw new LaunchError("The project directory is unavailable.", "invalid_cwd");
+    }
     this.requireDispatch(generation);
   }
 
@@ -535,7 +539,7 @@ export class SessionManager {
         throw new ServiceRestarting("reconciliation_pending");
       }
     }
-    if (!existing && req.op !== "start") throw Error(NOT_FOUND_MESSAGE);
+    if (!existing && req.op !== "start") throw new LaunchError(NOT_FOUND_MESSAGE, "resume_failed");
     if (existing && existing.mode !== a.mode && a.initiator !== "person")
       throw Error("Only the owner can change modes.");
     const meta: SessionMeta = existing ?? {
@@ -559,10 +563,10 @@ export class SessionManager {
       cwd = admittedDirectory(a, meta.cwd, this.home, !meta.driverCwd);
       if (meta.driverCwd !== undefined && meta.driverCwd !== cwd)
         throw Error("Stored session directory differs from admission.");
-    } catch (e) {
+    } catch {
       this.trees.fence(a, "failed");
       await this.trees.finish(a);
-      throw e;
+      throw new LaunchError("The project directory is unavailable.", "invalid_cwd");
     }
     meta.mode = a.mode;
     meta.running = true;
@@ -630,7 +634,7 @@ export class SessionManager {
         this.check(live, a, generation);
         if (existing) {
           if (!meta.driverSessionId || !(await live.driver.resume(meta.driverSessionId, opts)))
-            throw Error(RESUME_FAILED_MESSAGE);
+            throw new LaunchError(RESUME_FAILED_MESSAGE, "resume_failed");
           this.check(live, a, generation);
           await live.driver.send(req.text, false, { messageId: req.messageId, checkTurn });
         } else await live.driver.start({ ...opts, text: req.text, messageId: req.messageId });
@@ -638,7 +642,9 @@ export class SessionManager {
     } catch (e) {
       if (!live.revoked) {
         try {
-          await this.exclusive(live, () => this.failTurn(live, req.messageId, e));
+          await this.exclusive(live, () =>
+            this.failTurn(live, req.messageId, e, existing ? "resume_failed" : "start_failed"),
+          );
         } finally {
           live.endReason ??= "failed";
           await this.terminate(live, "interrupted");
@@ -732,13 +738,15 @@ export class SessionManager {
       await this.exclusive(live, async () => {
         if (this.closed) return;
         await this.closeRequests(live, reason === "cancelled" ? "cancelled" : "stopped");
-        if (reason === "cancelled" && live.activeTurnId)
-          await this.endTurn(live, { type: "turn", state: "ended" }, live.activeTurnId);
         for (const { turnId } of [...live.meta.pendingTurns])
-          await this.failTurn(
+          await this.endTurn(
             live,
+            {
+              type: "turn",
+              state: "failed",
+              code: live.endReason === "interrupted" ? "stopped" : "process_exited",
+            },
             turnId,
-            "The agent process stopped. Please resend the message.",
           );
         await this.trees.finish(live.binding);
       });
@@ -773,7 +781,11 @@ export class SessionManager {
     if (e.type === "message") this.deltas.drop(live.meta.conversationId, e.messageId);
     if (e.type === "turn" && live.activeTurnId === turnId) delete live.activeTurnId;
     void this.exclusive(live, async () => {
-      if (this.closed || (live.revoked && e.type !== "turn" && e.type !== "session")) return;
+      if (
+        this.closed ||
+        (live.revoked && e.type !== "turn" && e.type !== "session" && e.type !== "notice")
+      )
+        return;
       switch (e.type) {
         case "session":
           live.meta.driverSessionId = e.sessionId;
@@ -841,13 +853,18 @@ export class SessionManager {
     if (!live.meta.running) await this.emitState(live.meta.conversationId, "idle");
   }
 
-  private async failTurn(live: Live, turnId: string, cause: unknown): Promise<void> {
+  private async failTurn(
+    live: Live,
+    turnId: string,
+    cause: unknown,
+    fallback: ExternalTurnFailureCode = "other",
+  ): Promise<void> {
     await this.endTurn(
       live,
       {
         type: "turn",
         state: "failed",
-        error: cause instanceof Error ? cause.message : String(cause),
+        ...failureFields(cause, fallback),
       },
       turnId,
     );

@@ -3,9 +3,10 @@
 
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { realpathSync } from "node:fs";
-import { localAgentModePolicy } from "@capybara-hq/plugin-sdk";
+import { realpathSync, statSync } from "node:fs";
+import { type ExternalNoticeCode, localAgentModePolicy } from "@capybara-hq/plugin-sdk";
 import { descriptors } from "../agents/index.js";
+import { failureFields, LaunchError, maskUrlCredentials, vendorFailure } from "../failure.js";
 import type {
   AgentKind,
   Driver,
@@ -16,8 +17,17 @@ import type {
   DriverTurn,
 } from "../protocol.js";
 import { dedicatedProbe, probeVersion } from "./probe.js";
-import { type Env, findExecutable, killTree, lastLine, MissingLaunchHelper } from "./process.js";
-import { dedicatedTestedUpTo, versionWarning } from "./version.js";
+import {
+  type Env,
+  findExecutable,
+  killTree,
+  lastLine,
+  MissingLaunchHelper,
+  olderThan,
+  ProcessExited,
+  RpcError,
+} from "./process.js";
+import { dedicatedTestedUpTo, MIN_VERSIONS, versionNotice, versionWarning } from "./version.js";
 
 export const AGENT_LABELS: Record<AgentKind, string> = {
   claude: "Claude Code",
@@ -39,10 +49,15 @@ export const AGENT_BINARIES: Record<AgentKind, string> = {
 
 /** Check the actual path at launch, including after process loss. Never normalize away "..". */
 export function checkDirectory(cwd: string) {
-  if (cwd.split("/").includes("..") || realpathSync.native(cwd) !== cwd)
-    throw new Error(
-      "The working directory must be an absolute path without links or parent segments.",
-    );
+  try {
+    if (!cwd.split("/").includes("..") && realpathSync.native(cwd) === cwd) return;
+  } catch {
+    /* Do not include the absolute path in a diagnostic. */
+  }
+  throw new LaunchError(
+    "The working directory must be an absolute path without links or parent segments.",
+    "invalid_cwd",
+  );
 }
 
 /** How long an interrupted turn may take to end before its process is killed. */
@@ -61,10 +76,40 @@ export const newNonce = (): string => randomBytes(4).toString("hex");
 
 export const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
-/** Launch failures with actionable instructions must survive resume. */
-export class LaunchError extends Error {}
+export { LaunchError } from "../failure.js";
+
+/** Snapshot the resolved file as well as its PATH entry. A symlink can switch during a probe. */
+function executable(path: string) {
+  const file = realpathSync.native(path);
+  const s = statSync(file);
+  return { path, file, identity: [s.dev, s.ino, s.mtimeMs, s.size].join("/") };
+}
+type Executable = ReturnType<typeof executable>;
+function unchanged(original: Executable) {
+  try {
+    const current = executable(original.path);
+    return current.file === original.file && current.identity === original.identity;
+  } catch {
+    return false;
+  }
+}
 
 export abstract class BaseDriver implements Driver {
+  private runningBinary?: Executable;
+  protected snapshot(path: string) {
+    try {
+      return executable(path);
+    } catch {
+      throw new LaunchError("The executable is no longer available.", "not_installed");
+    }
+  }
+
+  protected checkRunningBinary() {
+    if (this.runningBinary && !unchanged(this.runningBinary)) {
+      delete this.runningBinary;
+      this.notice("binary_changed");
+    }
+  }
   protected opts: DriverSessionOptions | undefined;
   protected sessionId: string | undefined;
   protected proc: ChildProcessWithoutNullStreams | undefined;
@@ -101,8 +146,9 @@ export abstract class BaseDriver implements Driver {
     const name = AGENT_BINARIES[this.kind];
     const file = findExecutable(name, this.ctx.env);
     if (file === undefined)
-      throw new Error(
+      throw new LaunchError(
         `${AGENT_LABELS[this.kind]} is not installed on this computer: no \`${name}\` on the login PATH.`,
+        "not_installed",
       );
     return file;
   }
@@ -110,6 +156,10 @@ export abstract class BaseDriver implements Driver {
   /** Reports an event of the process started in `epoch` (dropped once the driver moved on). */
   protected emit(e: DriverEvent, epoch = this.epoch): void {
     if (epoch === this.epoch) this.sink(e, this.currentTurn?.messageId);
+  }
+
+  protected notice(code: ExternalNoticeCode) {
+    this.emit({ type: "notice", noticeId: `${this.nonce}-${code}`, code });
   }
 
   protected reportTurn(
@@ -120,11 +170,20 @@ export abstract class BaseDriver implements Driver {
   }
 
   /** Ends the running turn and starts the next queued one. */
-  protected endTurn(state: "ended" | "failed", error?: string, epoch = this.epoch): void {
+  protected endTurn(
+    state: "ended" | "failed",
+    error?: string | LaunchError,
+    epoch = this.epoch,
+  ): void {
     if (epoch !== this.epoch || !this.busy) return;
     this.busy = false;
     this.endedSeq = this.turnSeq;
-    this.reportTurn({ type: "turn", state, ...(error !== undefined && { error }) });
+    this.reportTurn({
+      type: "turn",
+      state,
+      ...(error !== undefined && { error: errorText(error) }),
+      ...(state === "failed" && failureFields(error, "other")),
+    });
     this.onTurnEnded();
     this.currentTurn = undefined;
     for (const w of this.idleWaiters.splice(0)) w();
@@ -135,18 +194,30 @@ export abstract class BaseDriver implements Driver {
     void this.runTurn(next.text, next.turn).catch((e: unknown) => {
       if (this.epoch !== dispatchEpoch) return;
       this.busy = true;
-      this.endTurn("failed", errorText(e));
+      this.endTurn("failed", e instanceof LaunchError ? e : errorText(e));
     });
   }
 
   /** The agent process ended (crash, kill, or its own exit). */
-  protected processExited(epoch: number, why: string): void {
+  protected processExited(epoch: number, why: string | LaunchError): void {
     if (epoch !== this.epoch) return;
     this.proc = undefined;
     const failed = this.busy;
     this.onProcessGone();
     this.queue.length = 0;
-    this.endTurn("failed", `${AGENT_LABELS[this.kind]} stopped: ${lastLine(why)}`, epoch);
+    const failure =
+      why instanceof LaunchError
+        ? why
+        : vendorFailure(lastLine(maskUrlCredentials(why), 1024), "process_exited");
+    this.endTurn(
+      "failed",
+      new LaunchError(
+        `${AGENT_LABELS[this.kind]} stopped: ${lastLine(failure.message)}`,
+        failure.failureCode,
+        failure.diagnostic,
+      ),
+      epoch,
+    );
     this.opts?.launch?.exited(failed ? "failed" : "exited");
   }
 
@@ -206,7 +277,10 @@ export abstract class BaseDriver implements Driver {
     try {
       if (proc !== undefined) await killTree(proc);
     } finally {
-      this.endTurn("failed", "The local agent did not respond to interruption.");
+      this.endTurn(
+        "failed",
+        new LaunchError("The local agent did not respond to interruption.", "stopped"),
+      );
       this.opts?.launch?.exited("interrupted");
     }
     throw Error("The agent process stopped. Please resend the message.");
@@ -251,31 +325,40 @@ export abstract class BaseDriver implements Driver {
     if ((kind !== "claude" && kind !== "codex") || !this.opts)
       throw new LaunchError("Invalid dedicated driver.");
     const epoch = this.epoch;
-    const version = await probeVersion(dedicatedProbe(kind), file, {
-      ...this.ctx,
-      home: this.ctx.home ?? this.ctx.env.HOME ?? this.opts.cwd,
-    });
+    const original = this.snapshot(file);
+    const version = await probeVersion(
+      dedicatedProbe(kind),
+      original.file,
+      {
+        ...this.ctx,
+        home: this.ctx.home ?? this.ctx.env.HOME ?? this.opts.cwd,
+      },
+      "launch",
+    );
     if (this.epoch !== epoch)
       throw new LaunchError("The session stopped during the version check.");
-    const warning = versionWarning(
-      { label: AGENT_LABELS[kind], testedUpTo: dedicatedTestedUpTo(kind) },
-      version,
-    );
-    if (!warning) return;
+    if (version && olderThan(version, MIN_VERSIONS[kind]))
+      throw new LaunchError(
+        `${AGENT_LABELS[kind]} requires version ${MIN_VERSIONS[kind]} or later.`,
+        "outdated",
+      );
+    const testedUpTo = dedicatedTestedUpTo(kind);
+    const warning = versionWarning({ label: AGENT_LABELS[kind], testedUpTo }, version);
+    if (!warning) return original;
     if (this.opts?.initiator !== "person")
       throw new LaunchError(`${warning} Agents cannot start it.`);
-    if (this.warned) return;
+    if (this.warned) return original;
     this.warned = true;
-    this.emit({
-      type: "activity",
-      activityId: `${this.nonce}-version`,
-      title: warning,
-      status: "done",
-    });
+    const code = versionNotice(testedUpTo, version);
+    if (code) this.notice(code);
+    return original;
   }
-  protected claimLaunch() {
+  protected claimLaunch(original: Executable) {
     if (this.launched || !this.opts?.launch) throw Error("A fresh tree admission is required.");
     this.opts.launch.claim();
+    if (!unchanged(original))
+      throw new LaunchError("The binary changed before launch.", "identity_mismatch");
+    this.runningBinary = original;
     this.launched = true;
   }
   protected recordLaunch(proc: ChildProcessWithoutNullStreams) {
@@ -289,18 +372,21 @@ export abstract class BaseDriver implements Driver {
   }
   protected checkDelivery() {
     this.currentTurn?.checkTurn?.();
+    this.checkRunningBinary();
   }
   private async runTurn(text: string, turn: DriverTurn | undefined): Promise<void> {
     const seq = ++this.turnSeq;
     this.busy = true;
     try {
       this.currentTurn = turn;
-      this.checkDelivery();
+      turn?.checkTurn?.();
       await this.beginTurn(text);
     } catch (e) {
       // the turn already reported its end (its process died meanwhile): one event is enough
       if (this.endedSeq >= seq) return;
       this.busy = false;
+      if (e instanceof RpcError || e instanceof ProcessExited)
+        throw vendorFailure(e.message, e instanceof ProcessExited ? "process_exited" : "other");
       throw e;
     }
   }

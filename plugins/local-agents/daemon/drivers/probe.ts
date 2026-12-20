@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { hostname, userInfo } from "node:os";
 import type { AcpDescriptor } from "../agents/types.js";
+import { LaunchError } from "../failure.js";
 import type { AgentEnvOptions } from "./detect.js";
 import { agentEnv, type Env, parseVersion, runCommand } from "./process.js";
 
@@ -62,17 +63,26 @@ export class ProbeCache<T> {
   }
 }
 const versions = new ProbeCache<string | null>();
-export async function probeVersion(d: VersionProbe, file: string, o: AgentEnvOptions) {
+/** Detection may reuse a result. A fresh launch always probes and refreshes the cache. */
+export async function probeVersion(
+  d: VersionProbe,
+  file: string,
+  o: AgentEnvOptions,
+  purpose: "detect" | "launch" = "detect",
+) {
   if (d.preExecIdentity) {
     file = realpathSync(file);
     const identity = d.preExecIdentity(file);
     if (identity === "legacy") return "legacy";
     if (identity !== "ok")
-      throw Error("Could not verify the executable before probing its version.");
+      throw new LaunchError(
+        "Could not verify the executable before probing its version.",
+        "identity_mismatch",
+      );
   }
   const args = ["--version"];
   const key = probeKey(d, file, o, args);
-  const cached = versions.get(o.env, key);
+  const cached = purpose === "detect" ? versions.get(o.env, key) : undefined;
   if (cached !== undefined) return cached ?? undefined;
   const r = await runCommand(file, args, {
     cwd: o.home,

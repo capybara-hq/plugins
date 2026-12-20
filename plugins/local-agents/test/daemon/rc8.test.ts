@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { parseExternalEvents } from "@capybara-hq/plugin-sdk";
 import { afterEach, expect, it, vi } from "vitest";
 import { FakeRegistry } from "../../daemon/fake-driver.js";
-import { RESTART_INTERRUPTED_MESSAGE } from "../../daemon/sessions.js";
 import {
   admittedRequest,
   rawRequest,
@@ -80,7 +79,7 @@ it("retires a protocol 8 turn once without reopening its signed session or pendi
       type: "external_request_closed",
       payload: { requestId, reason: "restarted" },
     })),
-    { type: "external_turn", payload: { state: "failed", error: RESTART_INTERRUPTED_MESSAGE } },
+    { type: "external_turn", payload: { state: "failed", code: "process_exited" } },
   ]);
   for (const body of bodies)
     if (body.events) expect(parseExternalEvents(body.events)).toEqual(body.events);

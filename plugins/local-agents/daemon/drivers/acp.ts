@@ -1,5 +1,5 @@
 // ACP v1, one stdio peer per admitted tree. Only the SDK mode mapping supplies authority.
-import { realpathSync, statSync } from "node:fs";
+
 import {
   type AnswerDecision,
   EXTERNAL_EVENT_LIMITS,
@@ -8,6 +8,7 @@ import {
 } from "@capybara-hq/plugin-sdk";
 import type { AcpDescriptor } from "../agents/types.js";
 import { headBytes, safeId } from "../events.js";
+import { maskUrlCredentials, vendorFailure } from "../failure.js";
 import type {
   AgentKind,
   DriverEvent,
@@ -25,12 +26,13 @@ import {
   killTree,
   lastLine,
   olderThan,
+  ProcessExited,
   RpcError,
   spawnAgent,
   spawned,
   summarize,
 } from "./process.js";
-import { versionWarning } from "./version.js";
+import { versionNotice, versionWarning } from "./version.js";
 
 const CLIENT_INFO = { name: "capybara-local-agents", title: "Capybara", version: "1" };
 const INIT_TIMEOUT_MS = 30_000;
@@ -78,16 +80,17 @@ function config(session: Json, category: string) {
 function current(session: Json) {
   return str(config(session, "mode")?.currentValue) ?? str(obj(session.modes)?.currentModeId);
 }
-function fileIdentity(file: string) {
-  const s = statSync(file);
-  return [s.dev, s.ino, s.mtimeMs, s.size].join("/");
-}
-
 export class AcpDriver extends BaseDriver {
   private peer: JsonRpcPeer | undefined;
   private readonly requests = new Map<string, OpenRequest>();
   private readonly titles = new Map<string, string>();
   private output: AcpEvents | undefined;
+  private outputLimited = false;
+  private reportLimit() {
+    if (this.outputLimited) return;
+    this.outputLimited = true;
+    this.notice("output_limit");
+  }
   private opened = false;
   private message: { id: string; text: string; bytes: number } | undefined;
   private messageSeq = 0;
@@ -133,10 +136,14 @@ export class AcpDriver extends BaseDriver {
     if (!this.opts?.storedCwd)
       throw new LaunchError(
         "This session was created with an older version and cannot be resumed. Start a new session.",
+        "resume_failed",
       );
     if (this.opts?.storedCwd !== this.opts?.cwd) return false;
     await this.launch();
     return true;
+  }
+  private permissionNotice(code: "no_usable_options" | "approval_in_full_access") {
+    this.output?.push({ type: "notice", noticeId: `n${this.nonce}-${++this.sequence}`, code });
   }
   private note(title: string) {
     const activity: DriverEvent = {
@@ -149,8 +156,9 @@ export class AcpDriver extends BaseDriver {
     else this.emit(activity);
   }
   private failure(e: unknown, method: string) {
+    if (e instanceof LaunchError) return e;
     const { label, errors, loginSteps } = this.descriptor;
-    const msg = lastLine(errorText(e));
+    const msg = lastLine(maskUrlCredentials(errorText(e)), 1024);
     const rpc = e instanceof RpcError ? e : undefined;
     if (
       rpc?.code === -32000 ||
@@ -159,15 +167,27 @@ export class AcpDriver extends BaseDriver {
       errors.auth?.test(msg)
     ) {
       this.loginEvidence(false);
-      return new LaunchError(loginSteps);
+      return new LaunchError(loginSteps, "not_logged_in", msg);
     }
-    if (errors.network?.test(msg)) return new LaunchError(`${label} could not reach its service.`);
+    if (errors.network?.test(msg))
+      return new LaunchError(`${label} could not reach its service.`, "network", msg);
     if (errors.quota?.test(msg))
-      return new LaunchError(`${label} reports its usage limit is reached.`);
-    if (errors.policy?.test(msg) || errors.rateLimit?.test(msg)) return new LaunchError(msg);
+      return new LaunchError(`${label} reports its usage limit is reached.`, "quota", msg);
+    if (errors.policy?.test(msg)) return new LaunchError(msg, "policy", msg);
+    if (errors.rateLimit?.test(msg)) return new LaunchError(msg, "rate_limit", msg);
     if (rpc?.code === -32601)
-      return new LaunchError(`${label} ${this.version ?? ""} does not support ${method}.`);
-    return new LaunchError(msg);
+      return new LaunchError(
+        `${label} ${this.version ?? ""} does not support ${method}.`,
+        "invalid_config",
+        msg,
+      );
+    if (method === "process" || e instanceof ProcessExited)
+      return vendorFailure(msg, "process_exited");
+    if (method === "session/set_mode") return vendorFailure(msg, "mode_rejected");
+    if (method.startsWith("session/set_")) return vendorFailure(msg, "invalid_config");
+    if (method === "session/load" || method === "session/resume")
+      return vendorFailure(msg, "resume_failed");
+    return vendorFailure(msg, method === "session/prompt" ? "other" : "start_failed");
   }
   private async call(
     peer: JsonRpcPeer,
@@ -179,7 +199,14 @@ export class AcpDriver extends BaseDriver {
     try {
       return obj(await peer.request(method, params, this.ms(timeout), onResult)) ?? {};
     } catch (e) {
-      throw this.failure(e, method);
+      const failure = this.failure(e, method);
+      if (
+        method === "session/set_config_option" &&
+        params.configId === config(this.session, "mode")?.id &&
+        failure.failureCode === "invalid_config"
+      )
+        throw new LaunchError(failure.message, "mode_rejected", failure.diagnostic);
+      throw failure;
     }
   }
   private async launch() {
@@ -190,20 +217,26 @@ export class AcpDriver extends BaseDriver {
     const d = this.descriptor;
     const epoch = this.epoch;
     const path = findExecutable(d.binary, this.ctx.env);
-    if (!path) throw new LaunchError(`${d.label} is not installed on this computer.`);
-    const file = realpathSync.native(path);
-    const identity = fileIdentity(file);
+    if (!path)
+      throw new LaunchError(`${d.label} is not installed on this computer.`, "not_installed");
+    const original = this.snapshot(path);
+    const { file, identity } = original;
     const identified = d.preExecIdentity?.(file);
     if (identified === "unknown")
       throw new LaunchError(
         `Could not verify the identity of ${d.label}. ${d.installSteps ?? ""}`.trim(),
+        "identity_mismatch",
       );
-    if (identified === "legacy") throw new LaunchError(`Unsupported legacy ${d.label}.`);
+    if (identified === "legacy")
+      throw new LaunchError(`Unsupported legacy ${d.label}.`, "identity_mismatch");
     const o = { ...this.ctx, home: this.ctx.home ?? this.ctx.env.HOME ?? opts.cwd };
-    this.version = await probeVersion(d, file, o);
+    this.version = await probeVersion(d, file, o, "launch");
     const v = this.version;
     if (v === "legacy" || (v && olderThan(v, d.minVersion)))
-      throw new LaunchError(`${d.label} requires version ${d.minVersion} or later.`);
+      throw new LaunchError(
+        `${d.label} requires version ${d.minVersion} or later.`,
+        v === "legacy" ? "identity_mismatch" : "outdated",
+      );
     const warning = versionWarning(d, v);
     if (warning) {
       if (opts.initiator !== "person")
@@ -212,27 +245,25 @@ export class AcpDriver extends BaseDriver {
             ? `${warning.replace(/\.$/, "")}; agents cannot start it until it is tested, or start it yourself`
             : `${d.label}'s version could not be checked; agents cannot start it`,
         );
-      this.note(warning);
+      const code = versionNotice(d.testedUpTo, v);
+      if (code) this.notice(code);
     }
     this.loginEvidence = (value) => {
       try {
-        if (fileIdentity(file) === identity) recordAcpLogin(d, file, o, value);
+        if (this.snapshot(path).identity === identity) recordAcpLogin(d, file, o, value);
       } catch {
         // An uninstalled binary cannot contribute evidence to future detection.
       }
     };
-    if ((await probeLogin(d, file, o)) === false) throw new LaunchError(d.loginSteps);
-    if (
-      epoch !== this.epoch ||
-      identity !== fileIdentity(file) ||
-      realpathSync.native(path) !== file
-    )
-      throw new LaunchError("The launch was stopped or the binary changed.");
+    if ((await probeLogin(d, file, o)) === false)
+      throw new LaunchError(d.loginSteps, "not_logged_in");
+    if (epoch !== this.epoch) throw new LaunchError("The launch was stopped.", "stopped");
     checkDirectory(opts.cwd);
-    this.claimLaunch();
+    this.claimLaunch(original);
     if (d.preExecIdentity && d.preExecIdentity(file) !== "ok")
       throw new LaunchError(
         `Could not verify the identity of ${d.label}. ${d.installSteps ?? ""}`.trim(),
+        "identity_mismatch",
       );
     const proc = spawnAgent(
       file,
@@ -251,7 +282,7 @@ export class AcpDriver extends BaseDriver {
         onClose: (why) => {
           closed = why;
           if (this.peer === peer)
-            this.processExited(epoch, this.failure(new Error(why), "process").message);
+            this.processExited(epoch, this.failure(new Error(why), "process"));
         },
       });
       const init = await this.call(
@@ -272,9 +303,10 @@ export class AcpDriver extends BaseDriver {
           "This version speaks ACP protocol " +
             String(init.protocolVersion) +
             "; Capybara supports 1.",
+          "invalid_config",
         );
       if (d.agentName && !d.agentName.test(str(obj(init.agentInfo)?.name) ?? ""))
-        throw new LaunchError(`Unexpected ACP agent identity for ${d.label}.`);
+        throw new LaunchError(`Unexpected ACP agent identity for ${d.label}.`, "identity_mismatch");
       const caps = obj(init.agentCapabilities);
       const args = { cwd: opts.cwd, mcpServers: [] };
       const opened = (result: unknown) => {
@@ -295,7 +327,8 @@ export class AcpDriver extends BaseDriver {
           : caps?.loadSession === true
             ? "session/load"
             : undefined;
-        if (!method) throw new LaunchError("This version cannot pick a session up.");
+        if (!method)
+          throw new LaunchError("This version cannot pick a session up.", "resume_failed");
         await this.call(
           peer,
           method,
@@ -313,8 +346,14 @@ export class AcpDriver extends BaseDriver {
         await opts.launch.persist(session);
         this.emit({ type: "session", ...session }, epoch);
       }
-      if (opts.model) await this.setting(peer, "model", opts.model);
-      if (opts.effort) await this.setting(peer, "thought_level", opts.effort);
+      try {
+        if (opts.model) await this.setting(peer, "model", opts.model);
+        if (opts.effort) await this.setting(peer, "thought_level", opts.effort);
+      } catch (e) {
+        if (e instanceof LaunchError && e.failureCode === "invalid_config")
+          this.notice("settings_not_applied");
+        throw e;
+      }
       await this.setMode(peer);
       await this.keepIfCurrent(epoch, proc);
       if (closed !== undefined) throw this.failure(new Error(closed), "process");
@@ -352,6 +391,7 @@ export class AcpDriver extends BaseDriver {
           '" (it offers ' +
           offered.join(", ") +
           ").",
+        category === "mode" ? "mode_rejected" : "invalid_config",
       );
     const args = { sessionId: this.sessionId };
     // Process replies in wire order with notifications, even in a single stdout chunk.
@@ -360,7 +400,7 @@ export class AcpDriver extends BaseDriver {
       if (mode !== undefined) this.observed = mode;
     };
     if (option) {
-      if (!str(option.id)) throw new LaunchError("Missing config option id.");
+      if (!str(option.id)) throw new LaunchError("Missing config option id.", "invalid_config");
       const result = await this.call(
         peer,
         "session/set_config_option",
@@ -375,7 +415,10 @@ export class AcpDriver extends BaseDriver {
       // ACP config writes return the resulting option set. A missing mode cannot
       // confirm the launch. The legacy set_mode RPC instead acknowledges with {}.
       if (category === "mode" && current(result) !== value)
-        throw new LaunchError("The agent did not apply the admitted permission mode.");
+        throw new LaunchError(
+          "The agent did not apply the admitted permission mode.",
+          "mode_rejected",
+        );
       if (Array.isArray(result.configOptions)) this.session.configOptions = result.configOptions;
       return current(result);
     }
@@ -406,7 +449,10 @@ export class AcpDriver extends BaseDriver {
         (flagsOnly && actual && actual !== this.mode.id) ||
         (this.observed && this.observed !== actual && this.observed !== this.mode.id)
       )
-        throw new LaunchError("The agent did not apply the admitted permission mode.");
+        throw new LaunchError(
+          "The agent did not apply the admitted permission mode.",
+          "mode_rejected",
+        );
       return;
     }
     this.applying = true;
@@ -414,16 +460,27 @@ export class AcpDriver extends BaseDriver {
     try {
       await this.setting(peer, "mode", wanted);
       if (this.observed !== undefined && this.observed !== wanted)
-        throw new LaunchError("The agent did not apply the admitted permission mode.");
+        throw new LaunchError(
+          "The agent did not apply the admitted permission mode.",
+          "mode_rejected",
+        );
       this.restore = false;
     } finally {
       this.applying = false;
     }
   }
-  private refuseChange(error = "The agent changed its own permission mode.") {
+  private stopForViolation(reason: "mode_changed" | "output_limit", error?: string) {
     const launch = this.opts?.launch;
-    if (this.busy) this.reportTurn({ type: "turn", state: "failed", error });
-    else this.note(error);
+    const overflow = reason === "output_limit";
+    if (overflow) this.reportLimit();
+    else this.notice("mode_changed");
+    if (this.busy)
+      this.reportTurn({
+        type: "turn",
+        state: "failed",
+        code: overflow ? "other" : "mode_rejected",
+        error: error ?? "The agent changed its own permission mode.",
+      });
     // SessionManager reconciles the recorded group even if the first kill attempt fails.
     const retire = () => launch?.exited("failed");
     void this.stop().then(retire, retire);
@@ -442,14 +499,15 @@ export class AcpDriver extends BaseDriver {
       tiers.indexOf(known.tier) >= tiers.indexOf(this.mode.tier) ||
       !this.mode.native.sessionMode
     )
-      this.refuseChange();
+      this.stopForViolation("mode_changed");
     else this.restore = true;
   }
 
   protected async beginTurn(text: string) {
+    this.outputLimited = false;
     this.output = new AcpEvents(
       (e) => this.emit(e),
-      () => this.refuseChange("Too many pending ACP events or tool calls."),
+      () => this.stopForViolation("output_limit", "Too many pending ACP events or tool calls."),
     );
     const peer = this.peer ?? (await this.launch());
     if (this.cancelling) return this.endTurn("ended");
@@ -458,12 +516,12 @@ export class AcpDriver extends BaseDriver {
         await this.setMode(peer);
       } catch (e) {
         if (this.cancelling) return this.endTurn("ended");
-        this.refuseChange();
+        this.stopForViolation("mode_changed");
         throw e;
       }
     }
     if (this.cancelling) return this.endTurn("ended");
-    if (peer !== this.peer) throw new LaunchError("The agent stopped.");
+    if (peer !== this.peer) throw new LaunchError("The agent stopped.", "process_exited");
     this.checkDelivery();
     const epoch = this.epoch;
     this.prompting = true;
@@ -478,13 +536,15 @@ export class AcpDriver extends BaseDriver {
         this.flushMessage();
         this.prompting = false;
         const reason = result.stopReason;
-        if (reason === "max_tokens" || reason === "max_turn_requests")
-          this.note(`The agent stopped at its ${reason} limit.`);
+        if (reason === "max_tokens" || reason === "max_turn_requests") this.reportLimit();
         if (this.cancelling) return this.endTurn("ended");
         this.output?.drain(() => {
           if (epoch !== this.epoch) return;
           if (reason === "refusal")
-            this.endTurn("failed", `${this.descriptor.label} refused this request.`);
+            this.endTurn(
+              "failed",
+              new LaunchError(`${this.descriptor.label} refused this request.`, "policy"),
+            );
           else if (
             reason === "end_turn" ||
             reason === "max_tokens" ||
@@ -499,7 +559,7 @@ export class AcpDriver extends BaseDriver {
       (e) => {
         if (epoch !== this.epoch) return;
         this.flushMessage();
-        this.endTurn("failed", errorText(e));
+        this.endTurn("failed", e instanceof LaunchError ? e : errorText(e));
       },
     );
   }
@@ -517,7 +577,11 @@ export class AcpDriver extends BaseDriver {
       r.peer.respond(r.rpcId, { outcome: { outcome: "cancelled" } });
     this.requests.clear();
   }
-  protected override endTurn(state: "ended" | "failed", error?: string, epoch = this.epoch) {
+  protected override endTurn(
+    state: "ended" | "failed",
+    error?: string | LaunchError,
+    epoch = this.epoch,
+  ) {
     if (epoch === this.epoch && this.busy) this.output?.flushOutput();
     super.endTurn(state, error, epoch);
   }
@@ -589,10 +653,14 @@ export class AcpDriver extends BaseDriver {
           this.message = { id: `${this.nonce}-m${this.messageSeq}`, text: "", bytes: 0 };
         }
         const remaining = EXTERNAL_EVENT_LIMITS.textBytes - this.message.bytes;
-        if (remaining <= 0) return;
         const chunk = str(content.text) ?? "";
         if (!chunk) return;
+        if (remaining <= 0) {
+          this.reportLimit();
+          return;
+        }
         const prefix = headBytes(chunk, remaining);
+        if (prefix.length !== chunk.length) this.reportLimit();
         this.message.text += prefix;
         this.message.bytes =
           prefix.length === chunk.length
@@ -667,14 +735,14 @@ export class AcpDriver extends BaseDriver {
     if (epoch !== this.epoch) return;
     if (this.requests.size >= OPEN_REQUESTS_MAX) {
       cancel();
-      this.refuseChange("Too many open permission requests.");
+      this.stopForViolation("output_limit", "Too many open permission requests.");
       return;
     }
     const options = new Map<string, string>();
     const shown: Extract<DriverEvent, { type: "request" }>["options"] = [];
     const call = obj(params.toolCall) ?? {};
     const seen = new Set<string>();
-    const dropped: string[] = [];
+
     let filteredModeChange = false;
     const rules = this.descriptor.options;
     const version = this.version;
@@ -683,7 +751,7 @@ export class AcpDriver extends BaseDriver {
     for (const o of offered) {
       const raw = str(o.optionId);
       if (!raw || raw.length > 256 || seen.has(raw)) {
-        this.note("Invalid or ambiguous permission options.");
+        this.permissionNotice("no_usable_options");
         cancel();
         return;
       }
@@ -710,7 +778,6 @@ export class AcpDriver extends BaseDriver {
         }
       }
       if (!decision) {
-        dropped.push(raw);
         continue;
       }
       const ours = `o${options.size + 1}`;
@@ -729,15 +796,12 @@ export class AcpDriver extends BaseDriver {
       return;
     }
     if (!shown.length || shown.length > EXTERNAL_EVENT_LIMITS.options) {
-      this.note(`No usable permission options: ${dropped.join(", ").slice(0, 500)}`);
+      this.permissionNotice("no_usable_options");
       cancel();
       return;
     }
     if (this.mode.tier === "full" && shown.some((o) => o.decision !== "choice"))
-      this.note(
-        this.descriptor.label +
-          " asked although it runs in full access; its own policy may limit it.",
-      );
+      this.permissionNotice("approval_in_full_access");
     const requestId = `p${this.nonce}-${++this.sequence}`;
     this.requests.set(requestId, { rpcId: id, peer, options });
     const command = str(obj(call.rawInput)?.command)?.slice(0, 4000);

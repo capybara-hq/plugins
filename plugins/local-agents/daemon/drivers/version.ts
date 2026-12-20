@@ -1,5 +1,6 @@
 import { olderThan } from "./process.js";
 
+export const MIN_VERSIONS = { claude: "2.1", codex: "0.171" } as const;
 const TESTED_UP_TO = { claude: "unverified", codex: "unverified" } as const;
 
 export function dedicatedTestedUpTo(kind: "claude" | "codex"): string {
@@ -7,9 +8,14 @@ export function dedicatedTestedUpTo(kind: "claude" | "codex"): string {
 }
 
 export function versionStatus(testedUpTo: string, version: string | undefined) {
-  if (testedUpTo === "unverified") return "unverified";
   if (!version) return "unknown";
+  if (testedUpTo === "unverified") return "unverified";
   return olderThan(testedUpTo, version) ? "newer" : "verified";
+}
+
+export function versionNotice(testedUpTo: string, version: string | undefined) {
+  const status = versionStatus(testedUpTo, version);
+  return status === "verified" ? undefined : (`version_${status}` as const);
 }
 
 /** A warning for a person is a refusal for an agent-initiated launch. */
