@@ -51,3 +51,32 @@ it("does not leak URL credentials when truncation would hide the delimiter", () 
   expect(JSON.stringify(events)).not.toContain("sensitive");
   expect(events[0]?.payload).toMatchObject({ state: "failed", code: "network" });
 });
+
+it("keeps only a single masked, byte-bounded vendor line before constructing a failure", () => {
+  const tokens = [
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.signature",
+    "AKIA1234567890ABCDEF",
+    "ya29.a0Token-test",
+    "ghp_test",
+    "sk-test",
+    "https://user:pass@example.org",
+  ];
+  const raw = "configuration dump\ncrash: " + tokens.join(" ") + " " + "界".repeat(500);
+  const failure = vendorFailure(raw, "process_exited");
+  expect(failure.diagnostic).toMatch(/^crash: /);
+  expect(failure.diagnostic).not.toMatch(/dump|\n|user:pass|�/);
+  for (const token of tokens) expect(failure.diagnostic).not.toContain(token);
+  expect(Buffer.byteLength(failure.diagnostic ?? "")).toBeLessThanOrEqual(1024);
+});
+
+it("masks expanding credentials before the byte cap and retains the detail", () => {
+  const diagnostic = "token=x " + "a".repeat(1016);
+  const events = toExternalEvents(
+    { type: "turn", state: "failed", code: "network", diagnostic },
+    binding,
+  );
+  expect(events[0]?.payload).toMatchObject({
+    diagnostic: expect.stringMatching(/^token=\[REDACTED\] a+$/),
+  });
+  expect(parseExternalEvents(events)).toEqual(events);
+});

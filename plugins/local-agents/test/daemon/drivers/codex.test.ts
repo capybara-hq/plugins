@@ -424,3 +424,25 @@ it.each([
     }
   },
 );
+
+it("keeps a single masked diagnostic from a multiline app-server startup crash", async () => {
+  const { d, m } = open();
+  const file = join(m.dir, "codex");
+  renameSync(file, join(m.dir, "original"));
+  writeFileSync(
+    file,
+    `#!/usr/bin/env node
+if (process.argv[2] === "--version") console.log("codex-cli 0.171.0");
+else {
+  console.error("configuration dump");
+  console.error("panic: ya29.fake-token");
+  process.exitCode = 1;
+}
+`,
+    { mode: 0o755 },
+  );
+  await expect(d.start(startOpts(m.dir, "hello"))).rejects.toMatchObject({
+    failureCode: "process_exited",
+    diagnostic: "panic: [REDACTED]",
+  });
+});

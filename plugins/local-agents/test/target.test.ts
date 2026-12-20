@@ -307,6 +307,20 @@ describe("conversation calls", () => {
     expect(c.requests[0]?.body).toMatchObject({ op: "start", cwd: null, kind: "codex" });
   });
 
+  it.each(["not_personal_device", "no_device"] as const)(
+    "reports %s as unavailable",
+    async (code) => {
+      add("claude");
+      c.failEnsure(new DeviceAccessError(code, "Device access was refused"));
+      await target().start(startArgs());
+      expect(c.mirrored[0]).toMatchObject({
+        events: [
+          { type: "external_turn", payload: { state: "failed", code: "target_unavailable" } },
+        ],
+      });
+    },
+  );
+
   it("a consent refusal reports policy without device text", async () => {
     add("claude");
     // an isolated kernel sends one fixed message for every refusal: only the code counts

@@ -546,9 +546,13 @@ it("bounds retained text on a character boundary", async () => {
   await d.start(opts);
   await rec.turn(1);
   expect(rec.messages()).toEqual(["字".repeat(Math.floor(65536 / 3))]);
-  expect(rec.events.filter((e) => e.type === "notice" && e.code === "output_limit")).toHaveLength(
-    1,
+  await d.send("again", false);
+  await rec.turn(2);
+  const ids = rec.events.flatMap((e) =>
+    e.type === "notice" && e.code === "output_limit" ? [e.noticeId] : [],
   );
+  expect(ids).toHaveLength(2);
+  expect(new Set(ids).size).toBe(2);
 });
 it.each(["asks", "tools"])("stops a tree that overflows %s", async (flood) => {
   const { d, opts, rec, launch } = open({ flood });

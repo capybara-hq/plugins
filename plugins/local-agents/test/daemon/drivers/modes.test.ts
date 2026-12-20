@@ -1,4 +1,4 @@
-import { symlinkSync, unlinkSync } from "node:fs";
+import { realpathSync, symlinkSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { localAgentSpecs } from "@capybara-hq/plugin-sdk";
 import { expect, it, vi } from "vitest";
@@ -216,6 +216,40 @@ it.each(AGENT_KINDS)(
         }),
       ).rejects.toMatchObject({ failureCode: "identity_mismatch" });
     } finally {
+      await driver.stop();
+      m.remove();
+    }
+  },
+);
+
+it.each(["claude", "codex"] as const)(
+  "spawns the checked %s realpath even if the PATH link moves after the final check",
+  async (kind) => {
+    const m = fakeMachine([kind]);
+    const rec = new Recorder();
+    const driver = new RealRegistry({ env: m.env, home: m.dir }).create(kind, rec.sink);
+    const spawn = processes.spawnAgent;
+    const link = join(m.dir, kind);
+    const checked = realpathSync(link);
+    const spy = vi.spyOn(processes, "spawnAgent").mockImplementation((file, ...args) => {
+      unlinkSync(link);
+      symlinkSync(join(m.dir, "missing"), link);
+      expect(file).toBe(checked);
+      return spawn(file, ...args);
+    });
+    try {
+      await driver.start({
+        initiator: "person",
+        cwd: m.dir,
+        conversationId: "c",
+        messageId: "m",
+        text: "hello",
+        launch: testLaunch,
+      });
+      expect((await rec.turn(1)).state).toBe("ended");
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
       await driver.stop();
       m.remove();
     }

@@ -8,7 +8,7 @@ import {
 } from "@capybara-hq/plugin-sdk";
 import type { AcpDescriptor } from "../agents/types.js";
 import { headBytes, safeId } from "../events.js";
-import { maskUrlCredentials, vendorFailure } from "../failure.js";
+import { vendorDiagnostic, vendorFailure } from "../failure.js";
 import type {
   AgentKind,
   DriverEvent,
@@ -24,7 +24,6 @@ import {
   findExecutable,
   JsonRpcPeer,
   killTree,
-  lastLine,
   olderThan,
   ProcessExited,
   RpcError,
@@ -158,7 +157,7 @@ export class AcpDriver extends BaseDriver {
   private failure(e: unknown, method: string) {
     if (e instanceof LaunchError) return e;
     const { label, errors, loginSteps } = this.descriptor;
-    const msg = lastLine(maskUrlCredentials(errorText(e)), 1024);
+    const msg = vendorDiagnostic(errorText(e));
     const rpc = e instanceof RpcError ? e : undefined;
     if (
       rpc?.code === -32000 ||

@@ -17,7 +17,7 @@ import {
   encodeServiceEventFrame,
   parseExternalEvents,
 } from "@capybara-hq/plugin-sdk";
-import { maskUrlCredentials } from "./failure.js";
+import { vendorDiagnostic } from "./failure.js";
 import type { DeviceReportBody, DriverEvent } from "./protocol.js";
 
 const ENC = new TextEncoder();
@@ -213,9 +213,7 @@ export function toExternalEvents(
     case "turn": {
       if (!binding) throw Error("Missing turn binding.");
       const diagnostic =
-        e.state === "failed" && e.diagnostic
-          ? headBytes(maskUrlCredentials(e.diagnostic), EXTERNAL_EVENT_LIMITS.diagnosticBytes)
-          : undefined;
+        e.state === "failed" && e.diagnostic ? vendorDiagnostic(e.diagnostic) : undefined;
       // Apply the SDK credential masks before either the journal or the outbox sees the event.
       return parseExternalEvents([
         {

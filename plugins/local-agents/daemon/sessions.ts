@@ -212,6 +212,7 @@ interface Live {
   revoked?: boolean;
   stopping?: Promise<void>;
   endReason?: EndReason;
+  processExited?: boolean;
   retryMs?: number;
   timer?: NodeJS.Timeout;
   activeTurnId?: string;
@@ -624,7 +625,10 @@ export class SessionManager {
           });
           this.check(live, a, generation);
         },
-        exited: (reason) => this.retire(live, reason),
+        exited: (reason) => {
+          live.processExited = true;
+          this.retire(live, reason);
+        },
       },
     };
     try {
@@ -744,7 +748,10 @@ export class SessionManager {
             {
               type: "turn",
               state: "failed",
-              code: live.endReason === "interrupted" ? "stopped" : "process_exited",
+              code:
+                !live.processExited && live.endReason === "interrupted"
+                  ? "stopped"
+                  : "process_exited",
             },
             turnId,
           );

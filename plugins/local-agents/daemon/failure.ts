@@ -1,4 +1,5 @@
-import type { ExternalTurnFailureCode } from "@capybara-hq/plugin-sdk";
+import { EXTERNAL_EVENT_LIMITS, type ExternalTurnFailureCode } from "@capybara-hq/plugin-sdk";
+import { lastLine } from "./drivers/process.js";
 
 /** Keep internal exception messages separate from optional vendor detail. */
 export class LaunchError extends Error {
@@ -16,6 +17,7 @@ export function vendorFailure(
   message: string,
   fallback: ExternalTurnFailureCode = "other",
 ): LaunchError {
+  message = vendorDiagnostic(message);
   let code = fallback;
   if (
     /not logged in|auth_required|authentication required|please (sign|log) ?in|login required/i.test(
@@ -41,8 +43,23 @@ export function failureFields(cause: unknown, fallback: ExternalTurnFailureCode)
   return { code: fallback };
 }
 
-// The SDK recognizes URL credentials by the trailing @. Mask the authority before
-// clipping so the cut cannot hide that delimiter from the SDK.
-export function maskUrlCredentials(text: string) {
-  return text.replace(/(https?:\/\/)[^\s/]+@/gi, "$1[REDACTED]@");
+// The SDK masks inside parseExternalEvents, after enforcing its byte limit.
+// Mask full values first so clipping never hides a delimiter or expands the result.
+export function vendorDiagnostic(text: string): string {
+  const line = lastLine(text.replace(/[\r\u2028\u2029]/g, "\n"), text.length);
+  const clean = line
+    .replace(/(\b(?:authorization|cookie)\s*:\s*).*/gi, "$1[REDACTED]")
+    .replace(/[\p{Cc}\p{Cf}\p{Cs}]+/gu, " ")
+    .replace(/(https?:\/\/)[^\s/]+@/gi, "$1[REDACTED]@")
+    .replace(/\b(Bearer|Basic)\s+[^\s,;"']+/gi, "$1 [REDACTED]")
+    .replace(
+      /((?:api[-_]?key|(?:access[-_]?|refresh[-_]?|id[-_]?)?token|password|passwd|secret|authorization|cookie)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^&\s,;]+)/gi,
+      "$1[REDACTED]",
+    )
+    .replace(/\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|ya29\.|eyJ)[\w.-]+/gi, "[REDACTED]")
+    .replace(/\b(?:AKIA|ASIA)[A-Z0-9]{16}/g, "[REDACTED]")
+    .trim();
+  const bytes = new Uint8Array(EXTERNAL_EVENT_LIMITS.diagnosticBytes);
+  const { written } = new TextEncoder().encodeInto(clean, bytes);
+  return new TextDecoder().decode(bytes.subarray(0, written));
 }

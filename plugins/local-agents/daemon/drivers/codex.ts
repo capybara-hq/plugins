@@ -527,7 +527,7 @@ export class CodexDriver extends BaseDriver {
     // a process that dies while it is opened fails the open, not the turn
     let opened = false;
     const { proc, peer } = await openAppServer(
-      file,
+      original.file,
       { cwd: opts.cwd, env: this.ctx.env },
       {
         onNotification: (method, params) => this.onNotification(method, params, epoch),

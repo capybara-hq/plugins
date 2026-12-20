@@ -227,10 +227,15 @@ it("rejects the interrupt on timeout and fails every outstanding turn once", asy
   expect(alive(leader) || alive(child)).toBe(false);
   const events = d.events.bodies.flatMap((b) => b.events ?? []);
   expectTurns(d, [
-    ["first", "failed"],
+    ["first", "ended"],
     ["second", "failed"],
     ["interrupt", "failed"],
   ]);
+  expect(
+    events
+      .filter((e) => e.type === "external_turn" && e.payload.state === "failed")
+      .map((e) => e.payload.code),
+  ).toEqual(["process_exited", "process_exited"]);
   expect(events.filter((e) => e.type === "tree_ended")).toEqual([
     { type: "tree_ended", payload: { ...work, reason: "interrupted" } },
   ]);

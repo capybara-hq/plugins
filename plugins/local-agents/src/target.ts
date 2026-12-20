@@ -186,19 +186,17 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
   };
 
   /**
-   * Starts the service on the conversation's device, or finds it running. Returns the reason the
-   * person must act on (offline, consent) with whether it is the device being offline,
-   * or undefined once it runs; anything else throws (the kernel retries the call).
+   * Starts the service on the conversation's device, or finds it running. Returns a refusal code
+   * or undefined once it runs. Transient errors throw so the kernel retries the call.
    */
   const reach = async (
     a: ConversationTargetCall,
     deviceId: string,
     b: Budget,
-  ): Promise<{ why: string; offline: boolean } | undefined> => {
+  ): Promise<string | undefined> => {
     const device = await deviceOf(a, deviceId, b);
-    if (device === undefined)
-      return { why: REFUSAL_TEXT.not_personal_device?.en ?? "", offline: false };
-    if (!device.online) return { why: OFFLINE_TEXT, offline: true };
+    if (device === undefined) return "not_personal_device";
+    if (!device.online) return "offline";
     try {
       await bounded(
         (async () =>
@@ -212,7 +210,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       if (isRestarting(e)) throw e;
       const refused = refusalOf(e);
       if (refused === null) throw e;
-      return { why: refused.message, offline: false };
+      return refused.code;
     }
   };
 
@@ -297,7 +295,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
   ) => {
     const blocked = await reach(a, row.deviceId, b);
     if (blocked !== undefined)
-      return failTurn(a, blocked.offline ? "target_unavailable" : "policy");
+      return failTurn(a, blocked === "host_consent_missing" ? "policy" : "target_unavailable");
     // a start the daemon already took (its reply was lost) is taken as this message: the daemon
     // answers ok either way, and the row is marked started
     const reply = await ask(
@@ -505,7 +503,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       if (!row.started) return deliverStart(a, row, a.text, a.messageId, b);
       const blocked = await reach(a, row.deviceId, b);
       if (blocked !== undefined)
-        return failTurn(a, blocked.offline ? "target_unavailable" : "policy");
+        return failTurn(a, blocked === "host_consent_missing" ? "policy" : "target_unavailable");
       const reply = await ask(
         a,
         row.deviceId,
@@ -536,14 +534,14 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       const row = await ownRow(a);
       if (row === undefined) return;
       const blocked = await reach(a, row.deviceId, b);
-      if (blocked?.offline === true) throw new Error(OFFLINE_TEXT);
+      if (blocked === "offline") throw new Error(OFFLINE_TEXT);
       if (blocked !== undefined) {
         log.warn("local-agents: an answer could not reach the device", {
           orgId: a.orgId,
           conversationId: a.conversationId,
-          error: blocked.why,
+          code: blocked,
         });
-        return answerNotDelivered(a, blocked.why);
+        return answerNotDelivered(a, REFUSAL_TEXT[blocked]?.en ?? "");
       }
       const reply = await ask(
         a,
@@ -636,13 +634,13 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       if (!device.online)
         throw new Error(`${OFFLINE_TEXT} The conversation's session is removed once it is back.`);
       const blocked = await reach(a, owed.deviceId, b);
-      if (blocked?.offline === true) throw new Error(blocked.why);
+      if (blocked === "offline") throw new Error(OFFLINE_TEXT);
       if (blocked !== undefined) {
         // a refusal only the person can lift: kept owed for the next contact
         log.warn("local-agents: a deletion stays owed until the device can be reached", {
           orgId: a.orgId,
           conversationId: a.conversationId,
-          error: blocked.why,
+          code: blocked,
         });
         return;
       }

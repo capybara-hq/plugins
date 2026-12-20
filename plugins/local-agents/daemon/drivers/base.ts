@@ -6,7 +6,7 @@ import { randomBytes } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { type ExternalNoticeCode, localAgentModePolicy } from "@capybara-hq/plugin-sdk";
 import { descriptors } from "../agents/index.js";
-import { failureFields, LaunchError, maskUrlCredentials, vendorFailure } from "../failure.js";
+import { failureFields, LaunchError, vendorFailure } from "../failure.js";
 import type {
   AgentKind,
   Driver,
@@ -158,8 +158,9 @@ export abstract class BaseDriver implements Driver {
     if (epoch === this.epoch) this.sink(e, this.currentTurn?.messageId);
   }
 
+  private noticeSeq = 0;
   protected notice(code: ExternalNoticeCode) {
-    this.emit({ type: "notice", noticeId: `${this.nonce}-${code}`, code });
+    this.emit({ type: "notice", noticeId: `${this.nonce}-${++this.noticeSeq}-${code}`, code });
   }
 
   protected reportTurn(
@@ -205,10 +206,7 @@ export abstract class BaseDriver implements Driver {
     const failed = this.busy;
     this.onProcessGone();
     this.queue.length = 0;
-    const failure =
-      why instanceof LaunchError
-        ? why
-        : vendorFailure(lastLine(maskUrlCredentials(why), 1024), "process_exited");
+    const failure = why instanceof LaunchError ? why : vendorFailure(why, "process_exited");
     this.endTurn(
       "failed",
       new LaunchError(
@@ -277,10 +275,8 @@ export abstract class BaseDriver implements Driver {
     try {
       if (proc !== undefined) await killTree(proc);
     } finally {
-      this.endTurn(
-        "failed",
-        new LaunchError("The local agent did not respond to interruption.", "stopped"),
-      );
+      // The person superseded the active turn. Queued messages lost their process.
+      this.endTurn("ended");
       this.opts?.launch?.exited("interrupted");
     }
     throw Error("The agent process stopped. Please resend the message.");
