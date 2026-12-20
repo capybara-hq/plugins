@@ -23,12 +23,14 @@ export const AGENT_LABELS: Record<AgentKind, string> = {
   claude: "Claude Code",
   codex: "Codex",
   agy: descriptors.agy.label,
+  copilot: descriptors.copilot.label,
 };
 
 export const AGENT_BINARIES: Record<AgentKind, string> = {
   claude: "claude",
   codex: "codex",
   agy: descriptors.agy.binary,
+  copilot: descriptors.copilot.binary,
 };
 
 /** Check the actual path at launch, including after process loss. Never normalize away "..". */

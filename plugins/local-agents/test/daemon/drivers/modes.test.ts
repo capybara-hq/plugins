@@ -8,7 +8,7 @@ import { AGENT_KINDS } from "../../../daemon/protocol.js";
 import { fakeMachine, Recorder, testLaunch } from "./helpers.js";
 
 it("accounts for every SDK kind except the explicit pending descriptors", () => {
-  const pending = ["copilot", "qwen", "kimi"];
+  const pending = ["qwen", "kimi"];
   expect(
     localAgentSpecs()
       .map((s) => s.kind)
