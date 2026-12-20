@@ -243,7 +243,10 @@ export async function startAgentContainer(
   ];
   if (o.skills) args.push("-v", `${skills}:/skills:ro`, "-v", `${skills}:/opt/capybara/skills`);
   if (o.readOnly !== false) args.push("--read-only");
-  if (o.noNewPrivileges !== false) args.push("--security-opt", "no-new-privileges");
+  if (o.noNewPrivileges !== false) {
+    args.push("--security-opt", "no-new-privileges", "--cap-drop=ALL");
+    for (const cap of ["CHOWN", "KILL", "SETGID", "SETUID"]) args.push(`--cap-add=${cap}`);
+  }
   args.push(image);
   return (await run("docker", args)).stdout.trim();
 }

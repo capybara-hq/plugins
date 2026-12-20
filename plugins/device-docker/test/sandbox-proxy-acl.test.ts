@@ -453,6 +453,39 @@ describe.skipIf(!dockerAvailable)("socket proxy ACL (real HAProxy, fake guard)",
       defaultAction: "SCMP_ACT_ERRNO",
       syscalls: [{ names: ["read", "write"], action: "SCMP_ACT_ALLOW" }],
     })}`;
+    const caps = ["CHOWN", "KILL", "SETGID", "SETUID"];
+    const createCaps = async (fields: string) =>
+      (
+        await send("POST", "/v1.44/containers/create?name=cap-device-1-g1", {
+          body: `{"Image":"x","HostConfig":{"NetworkMode":"none",${fields}}}`,
+        })
+      ).status;
+    it.each([
+      ["exact", caps, 200],
+      ["reordered", [...caps].reverse(), 200],
+      ["empty", [], 403],
+      ["missing", caps.slice(1), 403],
+      ["duplicate", ["KILL", ...caps.slice(1)], 403],
+      ["extra", [...caps, "FOWNER"], 403],
+      ["extra duplicate", [...caps, "KILL"], 403],
+      ["other", ["SETPCAP", ...caps.slice(1)], 403],
+      ["wrong case", ["chown", ...caps.slice(1)], 403],
+    ] as const)("CapAdd %s", async (_, list, status) => {
+      expect(await createCaps(`"CapDrop":["ALL"],"CapAdd":${JSON.stringify(list)}`)).toBe(status);
+    });
+    it("rejects duplicate capability keys and requires drop ALL with additions", async () => {
+      const add = `"CapAdd":${JSON.stringify(caps)}`;
+      const drop = '"CapDrop":["ALL"]';
+      for (const fields of [
+        add,
+        `${drop},${add},"capadd":[]`,
+        `${drop},${add},"CapDrop":[]`,
+        `"CapDrop":["KILL"],${add}`,
+      ]) {
+        expect(await createCaps(fields)).toBe(403);
+      }
+    });
+
     const NNP = "no-new-privileges";
 
     it.each([
