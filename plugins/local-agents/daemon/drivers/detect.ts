@@ -15,7 +15,13 @@ import { descriptors } from "../agents/index.js";
 import type { AcpDescriptor } from "../agents/types.js";
 import type { AgentDetection, AgentKind, ChoiceOption, UsageReport } from "../protocol.js";
 import { AGENT_BINARIES, AGENT_LABELS, errorText } from "./base.js";
-import { CLAUDE_MIN_VERSION, claudeControl, claudeModels, claudeUsageReport } from "./claude.js";
+import {
+  CLAUDE_MIN_VERSION,
+  claudeControl,
+  claudeLoggedOut,
+  claudeModels,
+  claudeUsageReport,
+} from "./claude.js";
 import { CODEX_MIN_VERSION, codexProbe, codexUsage } from "./codex.js";
 import { modeChoices } from "./modes.js";
 import {
@@ -81,7 +87,11 @@ async function probeClaude(file: string, o: AgentEnvOptions): Promise<Probe> {
       efforts: [],
       reason: `Claude Code did not list its models: ${errorText(init)}`,
     };
-  return { loggedIn, ...claudeModels(init[0] ?? {}) };
+  const info = init[0] ?? {};
+  return {
+    loggedIn: loggedIn ?? (claudeLoggedOut(info, o.env) ? false : null),
+    ...claudeModels(info),
+  };
 }
 
 async function probe(kind: Dedicated, file: string, o: AgentEnvOptions): Promise<Probe> {

@@ -13,7 +13,7 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { safeId } from "../events.js";
 import type { ChoiceOption, DriverSink, UsageReport, UsageWindow } from "../protocol.js";
-import { BaseDriver, type DriverContext, errorText, newNonce } from "./base.js";
+import { BaseDriver, type DriverContext, errorText, LaunchError, newNonce } from "./base.js";
 import {
   isoTime,
   killTree,
@@ -85,7 +85,20 @@ function toolResultText(content: unknown): string {
   return "";
 }
 
+/** Use only the CLI initialization and login environment, never credential files. */
+export function claudeLoggedOut(init: Json, env: Record<string, string | undefined>) {
+  const account = obj(init.account);
+  if ((account?.tokenSource ?? init.tokenSource) !== "none" || env.ANTHROPIC_API_KEY?.trim())
+    return false;
+  const configured = (value: unknown) =>
+    value === true || (typeof value === "string" && value.trim() !== "" && value !== "none");
+  return ![account?.apiKeySource, init.apiKeySource, account?.apiKeyHelper, init.apiKeyHelper].some(
+    configured,
+  );
+}
+
 export class ClaudeDriver extends BaseDriver {
+  private initialized: ((info: Json) => void) | undefined;
   private readonly requests = new Map<string, OpenRequest>();
   private readonly partial = new Map<string, string>();
   /** Content blocks seen per assistant message id (a block's index in the message). */
@@ -125,6 +138,8 @@ export class ClaudeDriver extends BaseDriver {
   }
 
   protected onProcessGone(): void {
+    this.initialized?.({});
+    this.initialized = undefined;
     this.requests.clear();
     this.partial.clear();
     this.tools.clear();
@@ -195,14 +210,37 @@ export class ClaudeDriver extends BaseDriver {
     }
     await this.keepIfCurrent(epoch, proc);
     this.proc = proc;
-    if (!resume) {
-      this.sessionId = sessionId;
-      this.emit({ type: "session", sessionId });
-    }
     readLines(proc.stdout, (line) => this.onLine(line, epoch));
     proc.once("close", (code, signal) => {
       this.processExited(epoch, stderr() || `it exited (${signal ?? `code ${code}`}).`);
     });
+    // Correlate the response on the admitted process before sending any user text.
+    const init = new Promise<Json>((resolve) => {
+      this.initialized = resolve;
+    });
+    this.write({
+      type: "control_request",
+      request_id: "login-init",
+      request: { subtype: "initialize" },
+    });
+    const info = await withTimeout(
+      init,
+      this.ms(10000),
+      "Claude Code did not report login status.",
+    ).catch(() => ({}));
+    this.initialized = undefined;
+    await this.keepIfCurrent(epoch, proc);
+    if (this.proc !== proc) throw new LaunchError("Claude Code exited during initialization.");
+    if (claudeLoggedOut(info, this.ctx.env)) {
+      await this.stop();
+      throw new LaunchError(
+        "Claude Code is not logged in. Run `claude` on this computer and sign in.",
+      );
+    }
+    if (!resume) {
+      this.sessionId = sessionId;
+      this.emit({ type: "session", sessionId });
+    }
     return proc;
   }
 
@@ -217,6 +255,12 @@ export class ClaudeDriver extends BaseDriver {
     }
     if (m === undefined) return;
     switch (m.type) {
+      case "control_response": {
+        const r = obj(m.response);
+        if (r?.request_id === "login-init")
+          this.initialized?.(r.subtype === "success" ? (obj(r.response) ?? {}) : {});
+        return;
+      }
       case "system": {
         const id = str(m.session_id);
         if (m.subtype === "init" && id !== undefined && id !== this.sessionId) {

@@ -1,7 +1,15 @@
-import { mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CodexDriver, codexAsk, codexUsageReport } from "../../../daemon/drivers/codex.js";
+import { detectAgent } from "../../../daemon/drivers/detect.js";
 import { driverMode } from "../../../daemon/drivers/modes.js";
 import { selectGroupHelper } from "../../../daemon/drivers/process.js";
 import { toExternalEvents } from "../../../daemon/events.js";
@@ -169,7 +177,7 @@ describe("codex driver", () => {
   });
 
   it("not logged in: the turn fails with the CLI's message", async () => {
-    const { rec, d, m } = open({ FAKE_LOGGED_OUT: "1" });
+    const { rec, d, m } = open({ FAKE_LOGGED_OUT: "1", FAKE_ACCOUNT: "{}" });
     await d.start(startOpts(m.dir, "hello"));
     expect(await rec.turn(1)).toEqual({
       type: "turn",
@@ -380,3 +388,29 @@ describe("Codex decisions", () => {
     expect(opts?.[3]?.label.zh).toContain("停止本轮");
   });
 });
+it.each([
+  [{ account: null, requiresOpenaiAuth: true }, false],
+  [{ account: null, requiresOpenaiAuth: false }, true],
+  [{ account: null }, null],
+  [{ requiresOpenaiAuth: true }, null],
+  [{ requiresOpenaiAuth: false }, null],
+  [{ account: { type: "chatgpt" } }, true],
+  [{}, null],
+] as const)(
+  "gates Codex's first prompt on explicit account evidence %j",
+  async (account, expected) => {
+    const { m, d, rec } = open({ FAKE_ACCOUNT: JSON.stringify(account) });
+    const marker = join(m.dir, "prompt");
+    m.env.FAKE_PROMPT = marker;
+    expect((await detectAgent("codex", { env: m.env, home: m.dir })).loggedIn).toBe(expected);
+    const start = d.start(startOpts(m.dir, "hello"));
+    if (expected === false) {
+      await expect(start).rejects.toThrow(/codex login/);
+      expect(existsSync(marker)).toBe(false);
+    } else {
+      await start;
+      expect((await rec.turn(1)).state).toBe("ended");
+      expect(existsSync(marker)).toBe(true);
+    }
+  },
+);

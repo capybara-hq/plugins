@@ -421,3 +421,11 @@ describe("ACP probe freshness", () => {
     expect(key(a)).not.toBe(original);
   });
 });
+
+it.each([true, false])("preserves an explicit Claude auth status of %s", async (loggedIn) => {
+  machine = fakeMachine(["claude"], {
+    ...(loggedIn ? {} : { FAKE_LOGGED_OUT: "1" }),
+    FAKE_INIT: JSON.stringify(loggedIn ? { tokenSource: "none" } : { tokenSource: "configured" }),
+  });
+  expect(byKind(await registryOn(machine).detect(), "claude")?.loggedIn).toBe(loggedIn);
+});
