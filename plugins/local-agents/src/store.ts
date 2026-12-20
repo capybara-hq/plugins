@@ -19,6 +19,7 @@ export interface AddedAgent {
   deviceId: string;
   kind: AgentKind;
   defaults: AgentDefaults;
+  showInPicker: boolean;
 }
 
 /** Why the device's service could not be reached: the `DeviceAccessError` code and message. */
@@ -89,6 +90,7 @@ export interface Store {
   addAgent(o: Owner, deviceId: string, kind: AgentKind): Promise<void>;
   removeAgent(o: Owner, deviceId: string, kind: AgentKind): Promise<void>;
   /** Replaces the defaults of an added agent; false when it is not added. */
+  setShowInPicker(o: Owner, deviceId: string, kind: AgentKind, show: boolean): Promise<boolean>;
   setDefaults(
     o: Owner,
     deviceId: string,
@@ -185,7 +187,7 @@ export function pgStore(getDb: () => Kysely<any>): Store {
     async addedAgents(o) {
       const rows = await getDb()
         .selectFrom("added_agents")
-        .select(["device_id", "kind", "defaults"])
+        .select(["device_id", "kind", "defaults", "show_in_picker"])
         .where("org_id", "=", o.orgId)
         .where("account_id", "=", o.accountId)
         .orderBy("created_at")
@@ -193,6 +195,7 @@ export function pgStore(getDb: () => Kysely<any>): Store {
       return rows.map((r) => ({
         deviceId: String(r.device_id),
         kind: r.kind as AgentKind,
+        showInPicker: r.show_in_picker,
         defaults: defaultsOf(r.defaults),
       }));
     },
@@ -200,13 +203,15 @@ export function pgStore(getDb: () => Kysely<any>): Store {
     async addedAgent(o, deviceId, kind) {
       const r = await getDb()
         .selectFrom("added_agents")
-        .select(["device_id", "kind", "defaults"])
+        .select(["device_id", "kind", "defaults", "show_in_picker"])
         .where("org_id", "=", o.orgId)
         .where("account_id", "=", o.accountId)
         .where("device_id", "=", deviceId)
         .where("kind", "=", kind)
         .executeTakeFirst();
-      return r === undefined ? undefined : { deviceId, kind, defaults: defaultsOf(r.defaults) };
+      return r === undefined
+        ? undefined
+        : { deviceId, kind, showInPicker: r.show_in_picker, defaults: defaultsOf(r.defaults) };
     },
 
     async addAgent(o, deviceId, kind) {
@@ -225,6 +230,19 @@ export function pgStore(getDb: () => Kysely<any>): Store {
         .where("device_id", "=", deviceId)
         .where("kind", "=", kind)
         .execute();
+    },
+
+    async setShowInPicker(o, deviceId, kind, show) {
+      const r = await getDb()
+        .updateTable("added_agents")
+        .set({ show_in_picker: show })
+        .where("org_id", "=", o.orgId)
+        .where("account_id", "=", o.accountId)
+        .where("device_id", "=", deviceId)
+        .where("kind", "=", kind)
+        .returning("kind")
+        .execute();
+      return r.length > 0;
     },
 
     async setDefaults(o, deviceId, kind, defaults) {

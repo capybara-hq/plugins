@@ -69,7 +69,7 @@ const event = (
 });
 
 const add = (kind: AgentKind, deviceId = MAC, defaults = {}) =>
-  store.added.push({ orgId: ORG, accountId: ME, deviceId, kind, defaults });
+  store.added.push({ orgId: ORG, accountId: ME, deviceId, kind, showInPicker: true, defaults });
 
 describe("targets", () => {
   it.each([
@@ -267,6 +267,26 @@ describe("conversation calls", () => {
     expect(c.mirrored).toEqual([]);
   });
 
+  it.each([{ models: [] }, { models: [{ id: "current", label: "Current" }] }])(
+    "omits a missing saved model in both picker and start, keeping explicit choices (%j)",
+    async ({ models }) => {
+      add("claude", MAC, { model: "old" });
+      await store.saveDetect(
+        { orgId: ORG, accountId: ME },
+        MAC,
+        [detection("claude", { models })],
+        60000,
+      );
+      const list = await target().targets(call());
+      expect(list[0]?.devices[0]?.defaults).not.toHaveProperty("model");
+      await target().start(startArgs());
+      expect(c.requests.find((r) => r.body.op === "start")?.body).not.toHaveProperty("model");
+      await target().start({ ...startArgs(), conversationId: "conv-2", model: "current" });
+      expect(c.requests.find((r) => r.body.conversationId === "conv-2")?.body.model).toBe(
+        "current",
+      );
+    },
+  );
   it("free mode starts the daemon with cwd null", async () => {
     add("codex");
     await target().start(startArgs({ targetKey: "codex", project: null }));
@@ -920,4 +940,15 @@ it("does not offer a legacy or foreign executable and keeps outdated targets una
   expect((await target().targets(call())).map((t) => [t.key, t.devices[0]?.ready])).toEqual([
     ["copilot", false],
   ]);
+});
+
+it("hides just the selected device and tool without removing it", async () => {
+  const owner = { orgId: ORG, accountId: ME };
+  add("claude");
+  add("codex");
+  await store.setShowInPicker(owner, MAC, "claude", false);
+  expect((await target().targets(call())).map((t) => t.key)).toEqual(["codex"]);
+  expect(await store.addedAgent(owner, MAC, "claude")).toBeDefined();
+  await store.setShowInPicker(owner, MAC, "claude", true);
+  expect((await target().targets(call())).map((t) => t.key)).toEqual(["claude", "codex"]);
 });

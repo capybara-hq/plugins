@@ -72,12 +72,25 @@ export function parseDetections(x: unknown): AgentDetection[] | null {
   for (const a of x) {
     if (!record(a) || !isKind(a.kind) || out.some((o) => o.kind === a.kind)) continue;
     const testedUpTo = text(a.testedUpTo, 64);
-    const { versionStatus, unavailable } = a;
+    const { versionStatus, unavailable, checkedAt, executablePath, installSource } = a;
     const version = text(a.version, 64);
     const reason = text(a.reason, 1000);
     out.push({
       kind: a.kind,
       ...(testedUpTo && { testedUpTo }),
+      ...(typeof checkedAt === "string" &&
+        checkedAt.length === 24 &&
+        Number.isFinite(Date.parse(checkedAt)) &&
+        new Date(checkedAt).toISOString() === checkedAt && { checkedAt }),
+      ...(typeof executablePath === "string" &&
+        executablePath.length <= 4096 &&
+        executablePath.startsWith("/") &&
+        !executablePath.includes("\0") && { executablePath }),
+      ...((installSource === "homebrew" ||
+        installSource === "npm" ||
+        installSource === "asdf" ||
+        installSource === "official" ||
+        installSource === "unknown") && { installSource }),
       ...((versionStatus === "verified" ||
         versionStatus === "unverified" ||
         versionStatus === "newer" ||

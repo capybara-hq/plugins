@@ -127,6 +127,18 @@ const option = (o: { id: string; label: string }): TargetOption => ({
   label: { zh: o.label, en: o.label },
 });
 
+/** An absent report leaves the saved choice intact. An empty reported list rules it out. */
+export function defaultModelUnavailable(
+  added: AddedAgent,
+  detect: AgentDetection | undefined,
+): boolean {
+  return (
+    added.defaults.model !== undefined &&
+    detect !== undefined &&
+    !detect.models.some((m) => m.id === added.defaults.model)
+  );
+}
+
 /** Whether the agent is ready on an online, reachable device, from its detect result. */
 export function readiness(d: AgentDetection | undefined): boolean | null {
   if (d === undefined) return null;
@@ -333,6 +345,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
   ): TargetDeviceOptions => {
     const d = state?.detect?.find((x) => x.kind === added.kind);
     const defaults = { ...added.defaults };
+    if (defaultModelUnavailable(added, d)) delete defaults.model;
     const modes = (d?.modes ?? []).slice(0, 50);
     if (!defaults.mode) {
       const { mode } = localAgentModePolicy(added.kind, "person");
@@ -373,7 +386,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
         (await deviceAccess.personalDevices(owner)).map((d) => [d.deviceId, d] as const),
       );
       // an agent added on a device that is no longer the person's is not listed
-      const listed = added.filter((x) => devices.has(x.deviceId));
+      const listed = added.filter((x) => x.showInPicker && devices.has(x.deviceId));
       const deviceIds = [...new Set(listed.map((x) => x.deviceId))];
       const [states, usage] = await Promise.all([
         store.deviceStates(owner, deviceIds),
@@ -435,11 +448,20 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
           a,
           `${labelOf(a.targetKey)} is not added on this device. Add it on the Local agents page.`,
         );
+      let model = a.model ?? added.defaults.model;
+      if (a.model == null && model !== undefined) {
+        const [state] = await store.deviceStates(owner, [a.deviceId]);
+        if (
+          defaultModelUnavailable(
+            added,
+            state?.detect?.find((d) => d.kind === added.kind),
+          )
+        )
+          model = undefined;
+      }
       const options: ConversationOptions = {
         cwd: a.project?.path ?? null,
-        ...((a.model ?? added.defaults.model) !== undefined && {
-          model: a.model ?? added.defaults.model,
-        }),
+        ...(model !== undefined && { model }),
         ...((a.effort ?? added.defaults.effort) !== undefined && {
           effort: a.effort ?? added.defaults.effort,
         }),
