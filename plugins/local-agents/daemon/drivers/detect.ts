@@ -3,9 +3,12 @@
 // own login check, its own model list and usage report), never from its files. Every command is
 // bounded; one that does not answer leaves its field unknown.
 
-import { createHash } from "node:crypto";
-import { mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
-import { hostname, tmpdir, userInfo } from "node:os";
+import { acpEnv, dedicatedProbe, ProbeCache, probeKey, probeVersion } from "./probe.js";
+
+export { acpEnv, probeKey, probeVersion } from "./probe.js";
+
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type LocalAgentKind, localAgentSpecs } from "@capybara-hq/plugin-sdk";
 import { descriptors } from "../agents/index.js";
@@ -16,18 +19,16 @@ import { CLAUDE_MIN_VERSION, claudeControl, claudeModels, claudeUsageReport } fr
 import { CODEX_MIN_VERSION, codexProbe, codexUsage } from "./codex.js";
 import { modeChoices } from "./modes.js";
 import {
-  agentEnv,
   type Env,
   findExecutable,
   JsonRpcPeer,
   killTree,
   olderThan,
-  parseVersion,
   runCommand,
   spawnAgent,
   spawned,
 } from "./process.js";
-import { versionWarning } from "./version.js";
+import { dedicatedTestedUpTo, versionWarning } from "./version.js";
 
 export interface AgentEnvOptions {
   /** The login environment (its PATH finds the binaries). */
@@ -46,7 +47,6 @@ const LOGIN_STEPS: Record<Dedicated, string> = {
   codex: "Run `codex login` on this computer.",
 };
 
-const VERSION_TIMEOUT_MS = 10_000;
 const PROBE_TIMEOUT_MS = 20_000;
 /** Antigravity's usage report takes 4–8 s; Codex's app server needs a few seconds to start. */
 const USAGE_TIMEOUT_MS = 30_000;
@@ -104,7 +104,12 @@ export async function detectAgent(kind: AgentKind, o: AgentEnvOptions): Promise<
   const label = AGENT_LABELS[kind];
   const name = AGENT_BINARIES[kind];
   const minVersion = MIN_VERSIONS[kind];
-  const base = { kind, minVersion, modes: modeChoices(kind), testedUpTo: "unverified" };
+  const base = {
+    kind,
+    minVersion,
+    modes: modeChoices(kind),
+    testedUpTo: dedicatedTestedUpTo(kind),
+  };
   const file = findExecutable(name, o.env);
   if (file === undefined)
     return {
@@ -116,15 +121,10 @@ export async function detectAgent(kind: AgentKind, o: AgentEnvOptions): Promise<
       efforts: [],
       reason: `${label} is not installed on this computer: no \`${name}\` on the login PATH.`,
     };
-  const [v, p] = await Promise.all([
-    runCommand(file, ["--version"], {
-      env: o.env,
-      cwd: o.home,
-      timeoutMs: scaled(o, VERSION_TIMEOUT_MS),
-    }),
+  const [version, p] = await Promise.all([
+    probeVersion(dedicatedProbe(kind), file, o),
     probe(kind, file, o),
   ]);
-  const version = parseVersion(`${v.stdout}\n${v.stderr}`);
   const outdated = version !== undefined && olderThan(version, minVersion);
   const reason = outdated
     ? `${label} ${version} is older than ${minVersion}; update it.`
@@ -177,57 +177,8 @@ export async function agentUsage(kind: AgentKind, o: AgentEnvOptions): Promise<U
   }
 }
 
-export function acpEnv(d: AcpDescriptor, env: Env): Env {
-  const result = agentEnv(env);
-  for (const name of d.stripEnv) delete result[name];
-  return { ...result, ...d.env };
-}
-
-export function probeKey(
-  d: AcpDescriptor,
-  file: string,
-  o: AgentEnvOptions,
-  args: readonly string[],
-) {
-  const path = realpathSync(file);
-  const { size, mtimeMs } = statSync(path);
-  const env = acpEnv(d, o.env);
-  const account = createHash("sha256")
-    .update(JSON.stringify((d.accountEnv ?? []).map((name) => [name, env[name]])))
-    .digest("hex");
-  return JSON.stringify([
-    d.kind,
-    path,
-    size,
-    mtimeMs,
-    args,
-    hostname(),
-    userInfo().username,
-    o.home,
-    env.HOME,
-    account,
-  ]);
-}
-
-// Each daemon registry owns its environment. Keep only parsed results, never command output.
-class ProbeCache<T> {
-  private readonly entries = new WeakMap<Env, Map<string, { value: T; until: number }>>();
-  delete(env: Env, key: string) {
-    this.entries.get(env)?.delete(key);
-  }
-  get(env: Env, key: string) {
-    const entry = this.entries.get(env)?.get(key);
-    return entry && entry.until > Date.now() ? entry.value : undefined;
-  }
-  set(env: Env, key: string, value: T, success: boolean) {
-    const map = this.entries.get(env) ?? new Map();
-    this.entries.set(env, map);
-    if (map.size >= 128) map.clear();
-    map.set(key, { value, until: success ? Infinity : Date.now() + 60000 });
-  }
-}
 type Handshake = NonNullable<AgentDetection["acp"]>;
-const versions = new ProbeCache<string | null>();
+
 const logins = new ProbeCache<boolean | null>();
 const observed = new ProbeCache<boolean>();
 const handshakes = new ProbeCache<Handshake | null>();
@@ -245,18 +196,6 @@ function command(
     env: acpEnv(d, o.env),
     timeoutMs: scaled(o, ms),
   });
-}
-
-export async function probeVersion(d: AcpDescriptor, file: string, o: AgentEnvOptions) {
-  const args = ["--version"];
-  const key = probeKey(d, file, o, args);
-  const cached = versions.get(o.env, key);
-  if (cached !== undefined) return cached ?? undefined;
-  const r = await command(d, file, o, args, VERSION_TIMEOUT_MS);
-  const parsed = d.version(`${r.stdout}\n${r.stderr}`);
-  const value = parsed === "legacy" || (!r.timedOut && r.code === 0) ? parsed : undefined;
-  versions.set(o.env, key, value ?? null, value !== undefined && value !== "legacy");
-  return value;
 }
 
 export function recordAcpLogin(

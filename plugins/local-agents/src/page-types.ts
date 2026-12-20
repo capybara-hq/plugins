@@ -57,7 +57,7 @@ export interface AgentView {
   models: ChoiceView[];
   efforts: string[];
   /** The permission modes; `noPrompts` marks the one that asks no permissions. */
-  modes: (ChoiceView & { noPrompts: boolean })[];
+  modes: { id: string; label: Text; noPrompts: boolean }[];
 }
 
 export interface DeviceView {

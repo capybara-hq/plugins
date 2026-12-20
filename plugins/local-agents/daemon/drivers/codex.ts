@@ -511,7 +511,7 @@ export class CodexDriver extends BaseDriver {
     const file = this.binary();
     const policy = this.admittedMode().native.settings;
     if (!policy) throw Error("Missing Codex settings.");
-    this.checkDedicatedVersion();
+    await this.checkDedicatedVersion(file);
     this.claimLaunch();
     const epoch = this.epoch;
     this.nonce = newNonce();

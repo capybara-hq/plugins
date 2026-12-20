@@ -17,7 +17,10 @@ import { rawRequest, reconnect, removeDir, startTestDaemon, type TestDaemon } fr
 
 // These fixtures exercise delegated trees with fake binaries. Simulate only
 // version verification. Production eligibility is covered in modes.test.ts.
-vi.mock("../../daemon/drivers/version.js", () => ({ versionWarning: () => undefined }));
+vi.mock("../../daemon/drivers/version.js", async (original) => ({
+  ...(await original<typeof import("../../daemon/drivers/version.js")>()),
+  versionWarning: () => undefined,
+}));
 
 const work = { service: "local-agents.agents", placementId: "placement", treeId: "t" } as const;
 const stop = { kind: "stopTree", ...work };

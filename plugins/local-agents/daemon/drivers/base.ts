@@ -15,8 +15,9 @@ import type {
   DriverStartOptions,
   DriverTurn,
 } from "../protocol.js";
+import { dedicatedProbe, probeVersion } from "./probe.js";
 import { type Env, findExecutable, killTree, lastLine, MissingLaunchHelper } from "./process.js";
-import { versionWarning } from "./version.js";
+import { dedicatedTestedUpTo, versionWarning } from "./version.js";
 
 export const AGENT_LABELS: Record<AgentKind, string> = {
   claude: "Claude Code",
@@ -239,10 +240,20 @@ export abstract class BaseDriver implements Driver {
     return opts.launch.mapping(this.kind, opts.mode);
   }
   private warned = false;
-  protected checkDedicatedVersion() {
+  protected async checkDedicatedVersion(file: string) {
+    const kind = this.kind;
+    if ((kind !== "claude" && kind !== "codex") || !this.opts)
+      throw new LaunchError("Invalid dedicated driver.");
+    const epoch = this.epoch;
+    const version = await probeVersion(dedicatedProbe(kind), file, {
+      ...this.ctx,
+      home: this.ctx.home ?? this.ctx.env.HOME ?? this.opts.cwd,
+    });
+    if (this.epoch !== epoch)
+      throw new LaunchError("The session stopped during the version check.");
     const warning = versionWarning(
-      { label: AGENT_LABELS[this.kind], testedUpTo: "unverified" },
-      undefined,
+      { label: AGENT_LABELS[kind], testedUpTo: dedicatedTestedUpTo(kind) },
+      version,
     );
     if (!warning) return;
     if (this.opts?.initiator !== "person")
