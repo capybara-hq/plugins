@@ -1,5 +1,18 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.16
+
+### Minor Changes
+
+- 395f3a9: Select detected tools together, manage defaults per device and tool, and see remaining quota in accessible meters.
+
+### Patch Changes
+
+- 3db53ed: Explain why outstanding requests closed and notify the viewer when a Kimi confirmation requires a mode change.
+- 982a105: Expose the last device connection time and the agents service version on the management page.
+- c64776f: Report typed failures and notices in the viewer's language. Mask and limit diagnostic details before storage. Warn when an executable changes during a session and recheck it on the next launch.
+- 5c1bede: Identify local conversation targets with the original Claude icon or a neutral device symbol.
+
 ## 0.1.0-rc.15
 
 ### Patch Changes
