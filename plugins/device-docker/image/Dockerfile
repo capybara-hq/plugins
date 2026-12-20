@@ -150,6 +150,16 @@ RUN printf '%s\n' \
 # 0644 / 0755 files, no links; its state directories; and no empty-password login through PAM
 # (Debian's common-auth ships `nullok`, which `version` refuses) or root's su without a password
 # (`pam_rootok`, likewise refused).
+# Persistent service state is private to a fixed account, including while stopped.
+RUN set -eu; \
+  install -d -o root -g root -m 0555 /opt/cap-empty; \
+  for slot in $(seq 0 15); do \
+    id=$((1110 + slot)); name="capybara-svc-$slot"; \
+    groupadd --gid "$id" "$name"; \
+    useradd --uid "$id" --gid "$id" --home-dir /opt/cap-empty --no-create-home \
+      --shell /usr/sbin/nologin "$name"; \
+  done
+
 COPY cap/ /opt/cap/
 RUN chown -R 0:0 /opt/cap \
   && find /opt/cap -type d -exec chmod 0755 {} + \

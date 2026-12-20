@@ -13,7 +13,7 @@ if not sys.flags.isolated:
     sys.stderr.write("/opt/cap/init must run with python3 -I\n")
     sys.exit(2)
 
-for name in ("sandbox", "capybara-svc"):
+for name in ("sandbox", "capybara-svc", *("capybara-svc-%d" % i for i in range(16))):
     try:
         if pwd.getpwnam(name).pw_uid in os.getresuid():
             sys.stderr.write("/opt/cap/init must not run as " + name + "\n")
