@@ -214,7 +214,40 @@ describe("Lark 插件接内核（双副本）", () => {
       });
 
     // ================= 2. 未绑定 → 绑定卡片（链接按钮）→ 网页确认 =================
+    const channelId = (ch.json.channel as { id: string }).id;
+    const status = async () =>
+      (await call(ownerJar, "GET", `${base}/channels/${channelId}`)).json.channel;
+    const poisoned = push(
+      lark.pushEvent(dm("do not store this body " + lark.appSecret, "om_poison")),
+    );
+    expect((await lark.waitForAck(poisoned)).code).toBe(200);
+    expect(await status()).toMatchObject({
+      hasError: true,
+      consumedEvents: {
+        count: 1,
+        lastSeen: expect.any(String),
+        reason: "event_refused_secret_echo",
+        degraded: true,
+      },
+    });
+    const stored = await db
+      .selectFrom("channel_connections")
+      .select("consumed_events")
+      .where("id", "=", channelId)
+      .executeTakeFirstOrThrow();
+    expect(stored.consumed_events).toMatchObject({
+      history: [
+        { messageId: poisoned, reason: "event_refused_secret_echo", time: expect.any(String) },
+      ],
+    });
+    expect(JSON.stringify(stored)).not.toMatch(/do not store this body/);
+    expect(JSON.stringify(stored)).not.toContain(lark.appSecret);
+    expect(lark.connectionsOpened()).toBe(1);
     await lark.waitForAck(push(lark.pushEvent(dm("hello", "om_dm_1"))));
+    expect(await status()).toMatchObject({
+      hasError: false,
+      consumedEvents: { count: 1, degraded: false },
+    });
     const bindMsg = await waitFor(async () => postedTo("oc_dm_alice")[0], 15_000, "bind card");
     expect(finalText(bindMsg)).toContain(
       "Please link your Capybara account before chatting with me.",

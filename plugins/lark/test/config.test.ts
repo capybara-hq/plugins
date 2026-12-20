@@ -30,3 +30,18 @@ describe("deployment config capabilities", () => {
     ).toEqual([]);
   });
 });
+
+it("refuses a plaintext login secret in an isolated setup and accepts the projected app ID", async () => {
+  const setup = async (config: unknown) =>
+    extension.setup({
+      config,
+      secrets: { configReference: async () => "" },
+      net: { fetch },
+      provide() {},
+    } as never);
+  const appId = "cli_0000000000000001";
+  await expect(setup({ appId, appSecret: "login-secret" })).rejects.toThrow(
+    /^Unexpected isolated login secret$/,
+  );
+  await expect(setup({ appId })).resolves.toBeUndefined();
+});

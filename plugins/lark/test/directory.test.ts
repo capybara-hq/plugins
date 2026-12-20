@@ -455,7 +455,7 @@ describe("Lark directory@1 with brokered app credentials (isolated)", () => {
   });
 });
 
-it("limits platform credentials to the login tenant check without changing the channel transport", () => {
+it("limits the directory login check and channel sign-in checks to their reviewed operations", () => {
   const permissions = larkPlugin.permissions;
   expect(permissions?.credentialPlacements?.filter((p) => p.platformCredential)).toEqual([
     expect.objectContaining({
@@ -469,5 +469,14 @@ it("limits platform credentials to the login tenant check without changing the c
       }),
     }),
   ]);
-  expect(permissions?.channelCredentials).toBeUndefined();
+  expect(
+    permissions?.channelCredentials
+      ?.filter((p) => p.scheme === "lark-login-tenant")
+      .map((p) => p.operation),
+  ).toEqual(["channel.verify", "channel.connect"]);
+  expect(
+    permissions?.channelCredentials?.some(
+      (p) => p.scheme === "lark-socket" && p.operation === "channel.connect",
+    ),
+  ).toBe(true);
 });

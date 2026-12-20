@@ -204,9 +204,14 @@ export default defineExtension({
     // only the platform-only fields are read here; `directory` arrives per call as the org's effective config
     const dep = LarkPlatform.parse(ctx.config ?? {});
     const apiUrl = apiBaseOf(dep);
-    const loginApp = loginAppOf(dep);
+
     // Test contexts may omit `secrets`; an in-process kernel has no config references to claim.
     const configReference = ctx.secrets?.configReference;
+    // Isolated setup receives public fields only. Fail closed even if the
+    // projection regresses, before constructing a plaintext directory client.
+    if (configReference && dep.appSecret !== undefined)
+      throw new Error("Unexpected isolated login secret");
+    const loginApp = configReference ? undefined : loginAppOf(dep);
     ctx.provide(
       CHANNEL_EXTENSION_POINT,
       createLarkChannel({
