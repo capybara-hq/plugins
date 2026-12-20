@@ -8,11 +8,8 @@ import { promisify } from "node:util";
 import { GenericContainer, type StartedTestContainer, Wait } from "testcontainers";
 
 /**
- * The environment shared by the tests that need Docker: detects Docker / runsc, builds the test
- * images (tagged by content, built once and shared by the files and later runs), starts the socket
- * proxy (the plugin reaches Docker only through it; its config is test/sandbox-proxy/haproxy.cfg, a
- * copy of capybara-hq/core's docker/sandbox-proxy/haproxy.cfg) and removes what the tests left behind, by label. The plugin's
- * kernel-level smoke tests (sandbox-tools.smoke.test.ts, sandbox-artifacts.dual.test.ts) use it too.
+ * Build the contract images and exercise the socket ACL against a fake guard.
+ * Cleanup selects only resources labelled for this test run.
  */
 
 const run = promisify(execFile);
@@ -23,13 +20,6 @@ const pluginRoot = fileURLToPath(new URL("../", import.meta.url));
 export const dockerAvailable =
   process.env.CAPYBARA_TEST_NO_DOCKER !== "1" &&
   spawnSync("docker", ["info", "--format", "{{.ServerVersion}}"], { stdio: "ignore" }).status === 0;
-
-/** The Docker daemon has the gVisor runtime runsc registered. */
-export const runscAvailable =
-  dockerAvailable &&
-  spawnSync("docker", ["info", "--format", "{{json .Runtimes}}"], {
-    encoding: "utf8",
-  }).stdout.includes('"runsc"');
 
 /** The socket proxy image (the same as core's docker/compose.yaml, pinned by digest). */
 export const SOCKET_PROXY_IMAGE =
@@ -133,13 +123,8 @@ export interface SocketProxy {
 }
 
 export interface SocketProxyOptions {
-  /**
-   * A Docker volume that holds the backend's socket at `guard.sock` (a fake guard, see
-   * `startFakeGuard`), mounted at `GUARD_SOCKET_DIR`. Without it the Docker socket itself is
-   * mounted at `GUARD_SOCKET`: the guard is core's, so the plugin's tests talk to the Engine
-   * through HAProxy alone.
-   */
-  backendVolume?: string;
+  /** The fake guard's socket volume. */
+  backendVolume: string;
 }
 
 /**
@@ -149,14 +134,10 @@ export interface SocketProxyOptions {
  * repository keeps the copy identical; core's `check:bootstrap --network` (rule
  * `bootstrap-haproxy`) will compare it with core's file.
  */
-export async function startSocketProxy(options: SocketProxyOptions = {}): Promise<SocketProxy> {
+export async function startSocketProxy(options: SocketProxyOptions): Promise<SocketProxy> {
   const c = await new GenericContainer(SOCKET_PROXY_IMAGE)
     .withUser("root")
-    .withBindMounts([
-      options.backendVolume === undefined
-        ? { source: "/var/run/docker.sock", target: GUARD_SOCKET, mode: "rw" }
-        : { source: options.backendVolume, target: GUARD_SOCKET_DIR, mode: "rw" },
-    ])
+    .withBindMounts([{ source: options.backendVolume, target: GUARD_SOCKET_DIR, mode: "rw" }])
     .withCopyFilesToContainer([
       {
         source: `${pluginRoot}test/sandbox-proxy/haproxy.cfg`,

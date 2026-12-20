@@ -28,6 +28,7 @@ on:
       - 'vitest.setup.ts'
       - 'plugins/connector-mcp/**'
       - 'plugins/connector-openapi/**'
+      - 'plugins/device-docker/**'
       - 'plugins/example-board/**'
       - 'plugins/example-counter/**'
       - 'plugins/file-preview/**'
