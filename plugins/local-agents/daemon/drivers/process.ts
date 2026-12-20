@@ -795,11 +795,11 @@ export function parseVersion(output: string): string | undefined {
   return /\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?/.exec(output)?.[0];
 }
 
-/** True when `version`'s major.minor is below `min` (`"2.1"`). */
+/** True when `version`'s numeric release is below `min` (`"2.1"`). */
 export function olderThan(version: string, min: string): boolean {
-  const [a = 0, b = 0] = version.split(/[.-]/).map(Number);
-  const [x = 0, y = 0] = min.split(".").map(Number);
-  return a < x || (a === x && b < y);
+  const [a = 0, b = 0, c = 0] = version.split(/[.-]/).map(Number);
+  const [x = 0, y = 0, z = 0] = min.split(/[.-]/).map(Number);
+  return a < x || (a === x && (b < y || (b === y && c < z)));
 }
 
 /** An ISO time from seconds or milliseconds since the epoch, or an ISO-ish string. */

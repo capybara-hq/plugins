@@ -16,6 +16,8 @@ export interface ChoiceOption {
 
 /** What `detect` reports of one agent on this machine. */
 export interface AgentDetection {
+  testedUpTo?: string;
+  acp?: { protocolVersion: number; name?: string; capabilities: Record<string, unknown> };
   kind: AgentKind;
   installed: boolean;
   version?: string;
