@@ -262,13 +262,13 @@ describe("anthropic org-overridable config", () => {
   });
 });
 
-it("uses brokered references without reading the API key or sending SDK credentials", async () => {
+it("brokers queryless model reads and both exact Messages URLs without child credentials", async () => {
   const config = {
     get apiKey(): never {
       throw new Error("read apiKey");
     },
     baseUrl: server.url,
-    models: ["claude-sonnet-5"],
+    models: ["claude-sonnet-5", "claude-opus-5-5"],
   };
   let provider!: ModelProvider;
   const sent: unknown[] = [];
@@ -282,8 +282,11 @@ it("uses brokered references without reading the API key or sending SDK credenti
     net: {
       fetch(url: string, init: RequestInit, opts: { secretRef?: string }) {
         const headers = new Headers(init.headers);
+        const { pathname, search } = new URL(url);
         sent.push([
-          new URL(url).pathname,
+          init.method,
+          pathname + search,
+          headers.get("cookie"),
           headers.get("authorization"),
           headers.get("x-api-key"),
           opts.secretRef,
@@ -297,11 +300,13 @@ it("uses brokered references without reading the API key or sending SDK credenti
   await provider.listModels(call);
   await drain(provider, req("claude-haiku-5-5"), call);
   await drain(provider, req("claude-new"), call);
+  await drain(provider, req("claude-opus-5-5"), call);
   expect(sent).toEqual([
-    ["/v1/models", null, null, "catalog"],
-    ["/v1/models/claude-sonnet-5", null, null, "catalog"],
-    ["/v1/messages", null, null, "messages"],
-    ["/v1/models/claude-new", null, null, "stream-model"],
-    ["/v1/messages", null, null, "messages"],
+    ["GET", "/v1/models", null, null, null, "catalog"],
+    ["GET", "/v1/models/claude-sonnet-5", null, null, null, "catalog"],
+    ["POST", "/v1/messages", null, null, null, "messages"],
+    ["GET", "/v1/models/claude-new", null, null, null, "stream-model"],
+    ["POST", "/v1/messages", null, null, null, "messages"],
+    ["POST", "/v1/messages?beta=true", null, null, null, "messages"],
   ]);
 });
