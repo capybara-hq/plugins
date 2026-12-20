@@ -1,7 +1,16 @@
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AcpDescriptor } from "../../../daemon/agents/types.js";
 import { agyUsageReport } from "../../../daemon/drivers/agy.js";
+import {
+  detectAcpAgent,
+  probeKey,
+  probeLogin,
+  recordAcpLogin,
+} from "../../../daemon/drivers/detect.js";
+import { parseVersion } from "../../../daemon/drivers/process.js";
 import { RealRegistry } from "../../../daemon/drivers/registry.js";
 import type { AgentDetection, AgentReply } from "../../../daemon/protocol.js";
 import { admittedRequest, eventTypes, removeDir, startTestDaemon, turnEnded } from "../helpers.js";
@@ -252,5 +261,167 @@ describe("daemon with the real drivers", () => {
       await d.stop();
       removeDir(d.stateDir);
     }
+  });
+});
+
+const sample: AcpDescriptor<"agy"> = {
+  kind: "agy",
+  label: "Sample",
+  binary: "sample",
+  installSteps: "Install Sample.",
+  minVersion: "1.2.2",
+  testedUpTo: "1.2.3",
+  version: (text) => (text.includes("retired") ? "legacy" : parseVersion(text)),
+  agentName: /^Sample$/,
+  acpArgs: ["acp"],
+  stripEnv: [],
+  accountEnv: ["ACCOUNT"],
+  login: {
+    args: ["status"],
+    exit: { 0: true, 1: false },
+    accept: (out) => out.trim() === "status",
+  },
+  loginSteps: "Sign in.",
+  models: { args: ["models"], parse: (out) => [{ id: out.trim(), label: "Model" }] },
+  options: {},
+  errors: {},
+  quirks: [],
+};
+function setup(extra: Record<string, string> = {}) {
+  const m = fakeMachine([], extra);
+  machine = m;
+  const file = join(m.dir, "sample");
+  symlinkSync(fileURLToPath(new URL("../../fixtures/bin/detection.mjs", import.meta.url)), file);
+  const o = { env: m.env, home: m.dir };
+  return { m, file, o, detect: (d = sample) => detectAcpAgent(d, o) };
+}
+describe("ACP detection", () => {
+  it("shows install steps and refuses legacy before execution", async () => {
+    const { m, detect } = setup();
+    expect(await detect({ ...sample, binary: "missing" })).toMatchObject({
+      installed: false,
+      reason: expect.stringContaining("Install Sample"),
+    });
+    expect(await detect({ ...sample, preExecIdentity: () => "legacy" })).toMatchObject({
+      installed: false,
+      reason: expect.stringMatching(/legacy/i),
+    });
+    expect(m.starts()).toEqual([]);
+  });
+  it.each(["retired", "1.2.1", "1.2.4", "unknown"])("checks version %s", async (VERSION) => {
+    const { detect, m } = setup({ VERSION });
+    const a = await detect();
+    expect(a.reason).toMatch(
+      VERSION === "retired"
+        ? /legacy/i
+        : VERSION === "1.2.1"
+          ? /older/
+          : VERSION === "unknown"
+            ? /did not report/
+            : /newer/,
+    );
+    expect(a.outdated).toBe(VERSION === "1.2.1");
+    if (a.outdated || VERSION === "retired") expect(m.starts()).toHaveLength(1);
+  });
+  it.each([
+    ["0", true],
+    ["1", false],
+    ["2", null],
+    ["signal", null],
+    ["hang", null],
+    ["bad", null],
+  ] as const)("maps login %s", async (LOGIN, expected) => {
+    const { o } = setup(LOGIN === "bad" ? { OUTPUT: "garbage" } : { LOGIN });
+    expect((await detectAcpAgent(sample, { ...o, timeoutScale: 0.05 })).loggedIn).toBe(expected);
+  });
+  it("initializes only, in an empty temporary cwd; caches parsed evidence per account", async () => {
+    const { m, file, o, detect } = setup({ ACCOUNT: "private-value" });
+    const d = { ...sample, login: null };
+    expect(await detect(d)).toMatchObject({
+      installed: true,
+      loggedIn: null,
+      models: [{ id: "model", label: "Model" }],
+      acp: { protocolVersion: 1, name: "Sample", capabilities: { loadSession: true } },
+    });
+    expect(JSON.parse(readFileSync(join(m.dir, "requests"), "utf8"))).toMatchObject({
+      method: "initialize",
+      files: [],
+    });
+    const cwd = m.starts().find((s) => s.name === "acp")?.cwd;
+    expect(cwd).toBeTruthy();
+    expect(existsSync(cwd ?? "")).toBe(false);
+    await detect(d);
+    expect(m.starts()).toHaveLength(3);
+    const key = probeKey(d, file, o, ["acp"]);
+    expect(key).not.toContain("private-value");
+    expect(probeKey(d, file, o, ["other"])).not.toBe(key);
+    expect(probeKey(d, file, { ...o, env: { ...o.env, HOME: "/other" } }, ["acp"])).not.toBe(key);
+    recordAcpLogin(d, file, o, false);
+    expect((await detect(d)).loggedIn).toBe(false);
+    recordAcpLogin(d, file, o, true);
+    expect((await detect(d)).loggedIn).toBeNull();
+    o.env.ACCOUNT = "changed";
+    expect((await detect(d)).loggedIn).toBeNull();
+    expect(m.starts()).toHaveLength(6);
+  });
+  it.each([{ NAME: "Foreign" }, { PROTOCOL: "2" }, { HANG: "1" }])(
+    "rejects invalid or hung ACP %j",
+    async (extra) => {
+      const { o, m } = setup(extra);
+      const a = await detectAcpAgent(sample, { ...o, timeoutScale: 0.05 });
+      expect(a.installed).toBe(false);
+      expect(alive(JSON.parse(readFileSync(join(m.dir, "requests"), "utf8")).pid)).toBe(false);
+    },
+  );
+});
+
+describe("ACP probe freshness", () => {
+  it("reports an unverified release even at the version floor", async () => {
+    const { detect } = setup({ VERSION: "1.2.2" });
+    expect((await detect({ ...sample, testedUpTo: "unverified" })).reason).toMatch(
+      /not been tested/,
+    );
+  });
+  it("shows turn auth errors only during detection, for at most a minute", async () => {
+    const { o, file, detect } = setup();
+    recordAcpLogin(sample, file, o, false);
+    expect(await probeLogin(sample, file, o)).toBe(true);
+    expect((await detect()).loggedIn).toBe(false);
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now + 60001);
+    try {
+      expect((await detect()).loggedIn).toBe(true);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+  it("rechecks failed initialization after a minute", async () => {
+    const { o, detect } = setup({ PROTOCOL: "2" });
+    expect((await detect()).installed).toBe(false);
+    o.env.PROTOCOL = "1";
+    expect((await detect()).installed).toBe(false);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60001);
+    try {
+      expect((await detect()).installed).toBe(true);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+  it("distinguishes paths, sizes and modification times", () => {
+    const { m, o } = setup();
+    const key = (path: string) => probeKey(sample, path, o, ["acp"]);
+    const a = join(m.dir, "a"),
+      b = join(m.dir, "b");
+    for (const path of [a, b]) {
+      writeFileSync(path, "1");
+      utimesSync(path, 1, 1);
+    }
+    const original = key(a);
+    expect(key(b)).not.toBe(original);
+    utimesSync(a, 2, 2);
+    expect(key(a)).not.toBe(original);
+    writeFileSync(a, "22");
+    utimesSync(a, 1, 1);
+    expect(key(a)).not.toBe(original);
   });
 });
