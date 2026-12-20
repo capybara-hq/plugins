@@ -24,7 +24,7 @@ const descriptor: AcpDescriptor<"agy"> = {
     question: (_, o) => o.optionId === "answer",
   },
   errors: { auth: /login needed/, network: /network/, quota: /quota/ },
-  quirks: [],
+  quirks: ["Legacy set_mode may return no acknowledgement of effective mode. Verify on hardware."],
 };
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -477,7 +477,15 @@ it("drops incomplete stderr bytes and common tokens", async () => {
   expect(error).toContain("diagnostic");
   expect(error).not.toMatch(/�|sk-|ghp_|sample/);
 });
-it.each([{ current: "auto" }, { duringModel: "auto" }, { offered: ["auto"] }])(
+// A legacy set_mode acknowledgement may be empty. Only reports since the write confirm or contradict it.
+it.each([{ current: "auto" }, { duringModel: "auto" }])(
+  "accepts stale pre-write evidence on legacy resume %j",
+  async (cfg) => {
+    const { d, opts } = open(cfg);
+    expect(await d.resume("abc", { ...opts, mode: "plan", model: "m" })).toBe(true);
+  },
+);
+it.each([{ stuck: true }, { offered: ["auto"] }])(
   "propagates legacy mode refusal on resume %j",
   async (cfg) => {
     const { d, opts, methods } = open(cfg);
@@ -530,14 +538,14 @@ it("coalesces repeated updates without losing the terminal state", async () => {
   expect(rec.events.length).toBeLessThan(20);
   expect(rec.events.at(-2)).toMatchObject({ type: "activity", status: "done" });
 });
-it("paces a long turn with 1000 tool calls and five updates each", async () => {
+it("paces a long turn with 1200 tool calls and five updates each", async () => {
   const { d, opts, rec } = open({ flood: "long" });
   await d.start(opts);
   await until(() => rec.events.length >= 100);
   expect(rec.events.length).toBeLessThan(200);
   await rec.turn(1);
   expect((await rec.turn(1)).state).toBe("ended");
-  expect(rec.events.filter((e) => e.type === "activity" && e.status === "done")).toHaveLength(1000);
+  expect(rec.events.filter((e) => e.type === "activity" && e.status === "done")).toHaveLength(1200);
 }, 80000);
 
 it("keeps the newest running status and delivers completion immediately", async () => {
@@ -568,14 +576,14 @@ it("keeps the newest running status and delivers completion immediately", async 
     vi.useRealTimers();
   }
 });
-it("bounds distinct call ids even when the queue drains continuously", async () => {
+it("bounds unfinished calls even when the queue drains continuously", async () => {
   const { AcpEvents } = await import("../../../daemon/drivers/acp-events.js");
   vi.useFakeTimers();
   const overflow = vi.fn();
   const events = new AcpEvents(() => {}, overflow);
   try {
     for (let i = 0; i < 2001; i++) {
-      events.push({ type: "activity", activityId: String(i), title: "work", status: "done" });
+      events.push({ type: "activity", activityId: String(i), title: "work", status: "running" });
       vi.advanceTimersByTime(100);
     }
     expect(overflow).toHaveBeenCalledTimes(1);
@@ -583,4 +591,46 @@ it("bounds distinct call ids even when the queue drains continuously", async () 
     events.close();
     vi.useRealTimers();
   }
+});
+it("redacts stderr when the token prefix lies outside the retained bytes", async () => {
+  const { d, opts, rec } = open({ cut: true });
+  await d.start(opts);
+  expect((await rec.turn(1)).error).not.toContain("secret");
+});
+it.each(["exit", "error", "cancel"])("delivers queued final output on %s", async (flood) => {
+  const { d, opts, rec } = open({ flood });
+  await d.start(opts);
+  if (flood === "cancel") {
+    await until(() => rec.events.length >= 100);
+    await d.send("next", true);
+  }
+  await rec.turn(1);
+  const before = rec.events.slice(0, rec.types().indexOf("turn"));
+  expect(before.filter((e) => e.type === "activity")).toHaveLength(110);
+  expect(before.at(-1)).toMatchObject({ type: "message", text: "hello" });
+});
+it("completes a long turn of 3000 sequential calls without retaining terminal ids", async () => {
+  const { AcpEvents } = await import("../../../daemon/drivers/acp-events.js");
+  vi.useFakeTimers();
+  const overflow = vi.fn();
+  const deliver = vi.fn();
+  const events = new AcpEvents(deliver, overflow);
+  try {
+    for (let i = 0; i < 3000; i++) {
+      const activity = { type: "activity", activityId: String(i), title: "work" } as const;
+      events.push({ ...activity, status: "running" });
+      events.push({ ...activity, status: "done" });
+      vi.advanceTimersByTime(150);
+    }
+    expect(overflow).not.toHaveBeenCalled();
+    expect(deliver).toHaveBeenCalledTimes(6000);
+  } finally {
+    events.close();
+    vi.useRealTimers();
+  }
+});
+it("redacts bearer credentials when clipping splits the scheme", async () => {
+  const { d, opts, rec } = open({ cut: "bearer" });
+  await d.start(opts);
+  expect((await rec.turn(1)).error).not.toContain("secret");
 });

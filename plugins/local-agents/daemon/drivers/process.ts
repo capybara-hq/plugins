@@ -611,7 +611,9 @@ export function tail(stream: NodeJS.ReadableStream, max = 4096): () => string {
 /** ACP failure detail: retain only the last KiB, never a partial code point. */
 function acpStderr(stream: NodeJS.ReadableStream) {
   let bytes = Buffer.alloc(0);
+  let clipped = false;
   stream.on("data", (chunk: Buffer) => {
+    clipped ||= bytes.length + chunk.length > 1024;
     bytes = Buffer.from(Buffer.concat([bytes, chunk]).subarray(-1024));
   });
   return () => {
@@ -619,7 +621,14 @@ function acpStderr(stream: NodeJS.ReadableStream) {
     while (((bytes[i] ?? 0) & 0xc0) === 0x80) i++;
     // Streaming decode leaves a truncated final code point in the decoder.
     const text = new TextDecoder().decode(bytes.subarray(i), { stream: true });
-    return lastLine(text, 1024)
+    // A clipped first word may be the tail of a credential whose marker fell
+    // outside the buffer. Discard it before matching the remaining full tokens.
+    const safe = clipped
+      ? text
+          .replace(/^(?:bearer|earer|arer|rer|er|r)?[ \t]+\S+/i, "[redacted]")
+          .replace(/^[a-zA-Z0-9_+.=/-]+/, "[redacted]")
+      : text;
+    return lastLine(safe, 1024)
       .replace(/Bearer\s+[^\s]+/gi, "[redacted]")
       .replace(/(?:sk-|gh[pousr]_|github_pat_)[A-Za-z0-9_.-]+/gi, "[redacted]");
   };

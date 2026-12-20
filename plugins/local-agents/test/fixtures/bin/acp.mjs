@@ -90,6 +90,16 @@ readJsonLines((msg) => {
       if (cfg.stuck) update({ sessionUpdate: "current_mode_update", currentModeId: "auto" });
       return reply({});
     case "session/prompt":
+      if (cfg.cut) {
+        if (cfg.cut === "bearer") {
+          console.error(`Bearer secret ${".".repeat(1010)}`);
+          process.stdin.destroy();
+          return;
+        }
+        console.error(`sk-${"secret".repeat(200)} end`);
+        process.stdin.destroy();
+        return;
+      }
       if (cfg.secret) {
         process.stderr.write(
           Buffer.concat([
@@ -108,12 +118,25 @@ readJsonLines((msg) => {
             status,
             title: "work",
           });
+        if (cfg.flood === "exit" || cfg.flood === "error" || cfg.flood === "cancel") {
+          for (let i = 0; i < 110; i++) activity(i, "completed");
+          update(text);
+          if (cfg.flood === "exit") {
+            process.stdin.destroy();
+            return;
+          }
+          if (cfg.flood === "cancel") {
+            prompt = id;
+            return;
+          }
+          return emit({ id, error: { code: -1, message: "broken" } });
+        }
         if (cfg.flood === "text")
           for (let i = 0; i < 500; i++)
             update({ ...text, content: { type: "text", text: "字".repeat(200) } });
         if (cfg.flood === "asks") for (let i = 0; i < 100; i++) ask(100 + i);
         if (cfg.flood === "tools" || cfg.flood === "long") {
-          for (let i = 0; i < (cfg.flood === "long" ? 1000 : 2100); i++) {
+          for (let i = 0; i < (cfg.flood === "long" ? 1200 : 2100); i++) {
             activity(i);
             for (let j = 0; j < 4; j++) activity(i, "in_progress");
             activity(i, "completed");

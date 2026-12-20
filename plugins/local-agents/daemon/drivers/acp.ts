@@ -373,6 +373,9 @@ export class AcpDriver extends BaseDriver {
       if (Array.isArray(result.configOptions)) this.session.configOptions = result.configOptions;
       return current(result);
     }
+    // Legacy set_mode can acknowledge with {}. Only mode evidence from this
+    // write onward describes its effect. Flag-only modes never clear evidence.
+    if (category === "mode") this.observed = undefined;
     const result = await this.call(
       peer,
       `session/set_${category}`,
@@ -508,7 +511,15 @@ export class AcpDriver extends BaseDriver {
       r.peer.respond(r.rpcId, { outcome: { outcome: "cancelled" } });
     this.requests.clear();
   }
+  protected override endTurn(state: "ended" | "failed", error?: string, epoch = this.epoch) {
+    if (epoch === this.epoch && this.busy) this.output?.flushOutput();
+    super.endTurn(state, error, epoch);
+  }
   protected onProcessGone() {
+    if (this.busy) {
+      this.flushMessage();
+      this.output?.flushOutput();
+    }
     this.opened = false;
     this.peer = undefined;
     this.onTurnEnded();

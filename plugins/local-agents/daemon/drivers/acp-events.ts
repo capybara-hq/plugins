@@ -3,7 +3,8 @@ import type { DriverEvent } from "../protocol.js";
 type Output = Extract<DriverEvent, { type: "activity" | "request" | "message" | "delta" }>;
 const BURST = 100;
 const PER_SECOND = 20;
-const MAX_PENDING = 1000;
+// At most 75 seconds of backlog at the sustained rate, independent of turn length.
+const MAX_PENDING = PER_SECOND * 75;
 const MAX_CALLS = 2000;
 const UPDATE_MS = 250;
 
@@ -62,7 +63,10 @@ export class AcpEvents {
       }
       this.tokens--;
       this.pending.delete(key);
-      if (event.type === "activity") this.sent.set(key, now);
+      if (event.type === "activity") {
+        if (event.status === "running") this.sent.set(key, now);
+        else this.sent.delete(key);
+      }
       this.deliver(event);
     }
     if (!this.pending.size) {
@@ -84,6 +88,17 @@ export class AcpEvents {
     if (this.closed) return;
     this.finish = done;
     this.pump();
+  }
+  /** A dead peer cannot wait for the pacing timer. Only the bounded, coalesced
+   * output survives. Never publish a question the process can no longer answer. */
+  flushOutput() {
+    if (this.closed) return;
+    clearTimeout(this.timer);
+    this.finish = undefined;
+    for (const { event } of this.pending.values()) {
+      if (event.type === "activity" || event.type === "message") this.deliver(event);
+    }
+    this.pending.clear();
   }
   close() {
     this.closed = true;
