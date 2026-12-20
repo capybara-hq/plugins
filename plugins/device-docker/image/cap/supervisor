@@ -76,7 +76,8 @@ YAMA = "/proc/sys/kernel/yama/ptrace_scope"
 SANDBOX = "sandbox"
 SVC = "capybara-svc"
 ROOT = "root"
-CAPYBARA_ACCOUNTS = (SANDBOX, SVC)
+SLOTS = tuple("capybara-svc-%d" % i for i in range(16))
+CAPYBARA_ACCOUNTS = (SANDBOX, SVC, *SLOTS)
 RUN_AS = (SANDBOX,)
 
 # Copies of the SDK's constants (@capybara-hq/plugin-sdk); test/agent-contract.test.ts checks them.
@@ -1200,7 +1201,7 @@ def attributable(snap, tag, uids):
 
 
 def capybara_uids():
-    return {uid_of(SANDBOX), uid_of(SVC)}
+    return {uid_of(n) for n in CAPYBARA_ACCOUNTS}
 
 
 def command_running(tag, rec, inc):
@@ -1451,7 +1452,6 @@ def sub_settle(ctx):
     need(isinstance(f["live"], list) and len(f["live"]) <= MAX_LIVE_TAGS, "live")
     for t in f["live"]:
         check_tag(t)
-    retire_relays()
     live = set(f["live"])
     inc = ensure_incarnation()
     boot = boot_id()
@@ -1495,6 +1495,7 @@ def sub_settle(ctx):
             raise Refusal("processes_remain", "%d processes remain after settle (%d not killed "
                           "by it)." % (len(rest), len(fresh)))
         time.sleep(0.01)
+    retire_relays(recycle=True)
     swept = len(killed)
     evict_records(f["now"])
     walk_workspace(inc)
@@ -1642,7 +1643,6 @@ def sub_kill(ctx):
     for t in tags:
         check_tag(t)
     tags = list(dict.fromkeys(tags))
-    retire_relays(tags)
     mark = watermark()
     for t in tags:
         # a tag at or below the watermark without a record is refused as too_old already: a
@@ -1690,13 +1690,13 @@ def sub_kill(ctx):
     sups = live_sups(snap)
     stopped = [t for t in tags if t not in sups and not attributable(snap, t, uids)
                and not (t in sups and descendants(snap, sups[t]))]
+    retire_relays(tags)
     killed = [t for t in stopped if t in seen_live]
     return {"killed": killed, "stopped": stopped}
 
 
 def sub_kill_all(ctx):
     fields(ctx.frame, [])
-    retire_relays()
     uids = capybara_uids()
     try:
         inc = current_incarnation()
@@ -1715,6 +1715,7 @@ def sub_kill_all(ctx):
         snap = scan_processes()
         remaining = len(of_uids(snap, uids)) + len(supervisor_procs(snap))
         if remaining == 0:
+            retire_relays()
             return {"matched": matched, "remaining": 0}
         if time.monotonic() - start > KILL_DEADLINE_S:
             raise Refusal("processes_remain", "%d processes of the sandbox users remain." % remaining)
@@ -2681,30 +2682,47 @@ def sub_tail(ctx):
 
 # ---------- sandbox services (shared image v2) ----------
 
-SERVICES = STATE + "/services"
+SERVICE_HOME = "/opt/cap-empty"
 SERVICE_ID = re.compile(r"[a-z][a-z0-9-]{1,40}\.[a-z][a-z0-9-]{0,31}")
 SERVICE_BYTES = 8 * 1024 * 1024
 CHUNK = 65536
 LEASE = 10
 PACKET = 96 * 1024
 FORBIDDEN_ENV = re.compile(
-    r"(?:NODE_.*|PATH|SSL_CERT_FILE|SSL_CERT_DIR|OPENSSL_CONF|OPENSSL_ENGINES|LD_.*|"
+    r"(?:NODE_.*|HOME|OPENSSL_MODULES|GCONV_PATH|LOCPATH|PATH|SSL_CERT_FILE|SSL_CERT_DIR|OPENSSL_CONF|OPENSSL_ENGINES|LD_.*|"
     r"DYLD_.*|CAPYBARA_.*|(?:HTTPS?|NO|ALL|FTP)_PROXY)", re.I)
 
 
 def service_groups():
-    uid, gid = drop_ids(SVC)
-    other, primary, names, groups = account_groups(SANDBOX)
-    # Check before harden removes supplementary memberships. Include duplicate
-    # gid entries in /etc/group, not just the first name returned for this gid.
+    # Include duplicate gid entries in /etc/group. Reject before harden
+    # strips supplementary memberships so the image defect stays visible.
+    users = {name: drop_ids(name) for name in CAPYBARA_ACCOUNTS}
+    groups = {gid for _, gid in users.values()}
+    uids = {uid for uid, _ in users.values()}
+    if (0 in groups | uids or len(groups) != len(users) or len(uids) != len(users)
+            or any(users[name] != (1110+i, 1110+i) for i, name in enumerate(SLOTS))
+            or any(grp.getgrnam(name).gr_gid != users[name][1] for name in (SVC, *SLOTS))):
+        raise Refusal("service_group", "Service accounts require distinct private identities.")
     with open("/etc/group", encoding="utf-8") as f:
         for line in f:
             parts = line.rstrip("\n").split(":")
-            if len(parts) == 4 and SANDBOX in parts[3].split(","):
-                groups.add(int(parts[2]))
-    if (not uid or not gid or uid == other or SVC in names or gid in groups | {primary}
-            or grp.getgrnam(SVC).gr_gid != gid):
-        raise Refusal("service_group", "The sandbox and service accounts must be separate.")
+            if (len(parts) == 4 and int(parts[2]) in groups
+                    and set(parts[3].split(",")).intersection(users)):
+                raise Refusal("service_group", "A private group has supplementary members.")
+    check_owned_dir(SERVICE_HOME, 0o555)
+    need(not os.listdir(SERVICE_HOME), "empty service home")
+
+
+def assign_slot(name):
+    # The state directory outlives any launch. Never lend its uid to another
+    # name, even while stopped or across a cold restart.
+    for slot in SLOTS:
+        key = "slot-" + slot
+        binding = {"name": name}
+        if (read_json_nofollow(ROOT_STATE + "/" + key) == binding
+                or write_in(ROOT_STATE, key, canonical(binding), 0o600, exclusive=True)):
+            return slot
+    raise Refusal("service_slots_full", "All 16 service slots hold state. Use another device.")
 
 
 def service_name(name):
@@ -2713,7 +2731,7 @@ def service_name(name):
 
 
 def service_paths(name):
-    base = SERVICES + "/" + service_name(name)
+    base = STATE + "/service-" + service_name(name)
     return base, base + "/code", base + "/state", base + "/socket"
 
 
@@ -2725,8 +2743,8 @@ def service_socket(name, tag):
     return service_paths(name)[3] + "/" + tag.replace("-", "")
 
 
-def svc_dir(path, private=False):
-    uid, gid = drop_ids(SVC)
+def svc_dir(path, slot, private=False):
+    uid, gid = drop_ids(slot)
     mode = 0o700 if private else 0o710
     try:
         os.mkdir(path, mode)
@@ -2765,26 +2783,25 @@ def checked_spec(frame):
     return s
 
 
-def stage_service(spec):
+def stage_service(spec, slot):
     # Only root can rename anything in base. Build a fresh tree before
     # interrupting a running launch. Never traverse the service's writable state.
     base, code, state, sockets = service_paths(spec["name"])
     check_owned_dir(STATE, 0o755)
-    for d in (SERVICES, base):
-        svc_dir(d)
+    svc_dir(base, slot)
     for d in (state, sockets):
-        svc_dir(d, private=True)
+        svc_dir(d, slot, private=True)
     stage = base + "/.new-" + uuid.uuid4().hex
-    svc_dir(stage)
+    svc_dir(stage, slot)
     try:
         for path, encoded in spec["files"].items():
             parts = path.split("/")
             directory = stage
             for part in parts[:-1]:
                 directory += "/" + part
-                svc_dir(directory)
+                svc_dir(directory, slot)
             need(write_in(directory, parts[-1], base64.b64decode(encoded), 0o440,
-                          exclusive=True, gid=drop_ids(SVC)[1]), "service file")
+                          exclusive=True, gid=drop_ids(slot)[1]), "service file")
         return stage
     except BaseException:
         shutil.rmtree(stage)
@@ -2792,7 +2809,7 @@ def stage_service(spec):
 
 
 def service_live(rec, inc):
-    return (rec is not None and identity_live(rec, inc=inc)
+    return (rec is not None and rec.get("runAs") in SLOTS and identity_live(rec, inc=inc)
             and is_supervisor(rec["pid"], rec["tag"]) and not tombstoned(rec["tag"]))
 
 
@@ -2810,9 +2827,25 @@ def service_status(name, inc):
     return value
 
 
+def parent_guard(owner):
+    # A uid change clears PDEATHSIG. Re-arm after the drop and close the race.
+    prctl(1, signal.SIGKILL)
+    if os.getppid() != owner:
+        os._exit(1)
+
+
+def silence_rpc():
+    null = os.open(os.devnull, os.O_RDWR)
+    try:
+        for n in (0, 1, 2):
+            os.dup2(null, n)
+    finally:
+        os.close(null)
+
+
 def detach(lock, handler):
-    # Only the caller holds the lifecycle lock. No detached worker inherits
-    # the RPC pipes or keeps the lock alive.
+    # Retain a direct child until readiness. On any failed handshake its
+    # pid is still ours to reap before the lifecycle lock can be released.
     rd, wr = os.pipe()
     pid = os.fork()
     if pid == 0:
@@ -2820,19 +2853,17 @@ def detach(lock, handler):
             os.close(lock)
             os.close(rd)
             os.setsid()
-            null = os.open(os.devnull, os.O_RDWR)
-            for n in (0, 1, 2):
-                os.dup2(null, n)
-            os.close(null)
-            if not os.fork():
-                handler(wr)
+            silence_rpc()
+            handler(wr)
         finally:
             os._exit(0)
     os.close(wr)
-    os.waitpid(pid, 0)
     try:
         if read_to_eof(rd, time.monotonic() + 8) != b"1":
             raise Refusal("launch_failed", "The service or relay did not start.")
+    except BaseException:
+        reap(pid)
+        raise
     finally:
         os.close(rd)
 
@@ -2845,20 +2876,24 @@ def launch_service(ctx, ready):
     pid = os.getpid()
     rec = {"pid": pid, "tag": tag, "startTime": proc_stat(pid)[4], "bootId": boot_id(),
            "incarnation": ctx.incarnation, "startedAt": iso(), "issuedMs": tag_time(tag),
-           "runAs": SVC}
+           "runAs": ctx.slot}
     if not write_in(CMD, tag + ".rec", canonical(rec), exclusive=True):
         return
     try:
         if tombstoned(tag) or tag_time(tag) <= watermark():
             return
-        uid, gid = drop_ids(SVC)
-        env = {"PATH": "/usr/local/bin:" + SYSTEM_PATH, "HOME": state, "LANG": "C.UTF-8",
+        uid, gid = drop_ids(ctx.slot)
+        env = {"PATH": "/usr/local/bin:" + SYSTEM_PATH, "HOME": SERVICE_HOME, "LANG": "C.UTF-8",
                **spec.get("env", {}), "CAPYBARA_SERVICE_STATE": state,
                "CAPYBARA_SERVICE_SOCKET": service_socket(name, tag)}
+        def service_child():
+            command_child(uid, gid, ctx.slot, state)()
+            parent_guard(pid)
+
         os.umask(0o077)
-        proc = subprocess.Popen(["/usr/local/bin/node", code + "/" + spec["entry"], *spec["args"]],
+        proc = subprocess.Popen(["/usr/local/bin/node", "--no-global-search-paths", code + "/" + spec["entry"], *spec["args"]],
                                 env=env, start_new_session=True,
-                                preexec_fn=command_child(uid, gid, SVC, state))
+                                preexec_fn=service_child)
         os.umask(0o022)
         write_in(CMD, tag + ".cmd", canonical({"pid": proc.pid,
                  "startTime": proc_stat(proc.pid)[4]}), exclusive=True)
@@ -2906,7 +2941,8 @@ def sub_service(ctx):
         return status
     need(watermark() < tag_time(tag) <= now_ms() + CLOCK_SKEW_MS
          and record(tag) is None and not tombstoned(tag), "launch tag")
-    stage = stage_service(spec)
+    ctx.slot = assign_slot(name)
+    stage = stage_service(spec, ctx.slot)
     code = status["codeDir"]
     try:
         stop_service(name)
@@ -2920,7 +2956,7 @@ def sub_service(ctx):
         detach(ctx.lock, lambda ready: launch_service(ctx, ready))
         rec = service_record(name)
         need(rec and rec["tag"] == tag, "launch")
-        wait_socket(name, rec, ctx.incarnation)
+        wait_socket(name, rec, ctx)
         return service_status(name, ctx.incarnation)
     except BaseException:
         stop_service(name)
@@ -2941,15 +2977,20 @@ def checked_socket(path):
         raise
 
 
-def wait_socket(name, rec, inc):
+def wait_socket(name, rec, ctx):
+    owner = os.getpid()
     path = service_socket(name, rec["tag"])
     rd, wr = os.pipe()
     pid = os.fork()
     if pid == 0:
         try:
             os.close(rd)
-            drop_to(SVC)
-            while True:
+            os.close(ctx.lock)
+            silence_rpc()
+            drop_to(rec["runAs"])
+            parent_guard(owner)
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
                 try:
                     os.close(checked_socket(path))
                     os.write(wr, b"1")
@@ -2960,7 +3001,7 @@ def wait_socket(name, rec, inc):
             os._exit(0)
     os.close(wr)
     try:
-        if read_to_eof(rd, time.monotonic() + 6) != b"1" or not service_live(rec, inc):
+        if read_to_eof(rd, time.monotonic() + 6) != b"1" or not service_live(rec, ctx.incarnation):
             raise Refusal("service_not_ready", "Service socket unavailable.")
     finally:
         os.close(rd)
@@ -2977,7 +3018,7 @@ RELAY_PREFIX = "relay-"
 def packet(sock):
     data = sock.recv(PACKET + 1)
     need(0 < len(data) <= PACKET, "relay packet")
-    return json.loads(data)
+    return json.loads(data, object_pairs_hook=no_duplicates, parse_constant=bad_constant)
 
 
 def peer(sock):
@@ -2989,45 +3030,82 @@ def service_message(sock, payload):
 
 
 class ServiceMessages:
-    """One in-progress SDK message per direction. Never deliver partial EOF."""
+    """One bounded SDK message per direction. Pump both even while idle."""
 
     def __init__(self, sock, request):
         self.sock = sock
+        self.sock.setblocking(False)
         self.request = request
-        self.sent = self.answered = False
-        self.outgoing = bytearray()
+        self.sent = self.answered = self.eof = False
+        self.outgoing = bytearray(4)
+        self.written = None
         self.incoming = bytearray()
         self.size = None
         self.offset = 0
 
+    def readable(self):
+        return not self.eof and (self.size is None or len(self.incoming) < self.size)
+
+    def pump(self, timeout, control=None):
+        readers = [control] if control else []
+        if self.readable():
+            readers.append(self.sock)
+        writers = [self.sock] if self.written is not None else []
+        ready, writable, _ = select.select(readers, writers, [], timeout)
+        if writable:
+            try:
+                n = self.sock.send(memoryview(self.outgoing)[self.written:self.written + CHUNK])
+            except BlockingIOError:
+                n = 0
+            self.written += n
+            if self.written == len(self.outgoing):
+                self.written = None
+                self.outgoing = bytearray(4)
+        if self.sock in ready:
+            target = 4 if self.size is None else self.size
+            try:
+                block = self.sock.recv(min(CHUNK, target - len(self.incoming)))
+            except BlockingIOError:
+                return control in ready
+            if not block:
+                need(not self.incoming and self.size is None, "truncated message")
+                self.eof = True
+            else:
+                self.incoming.extend(block)
+                if self.size is None and len(self.incoming) == 4:
+                    self.size = struct.unpack(">I", self.incoming)[0]
+                    need(self.size <= SERVICE_BYTES, "service message length")
+                    self.incoming.clear()
+        return control in ready
+
     def send(self, data, end):
-        need(not (self.request and self.sent) and
-             len(self.outgoing) + len(data) <= SERVICE_BYTES, "service message")
+        # A second message cannot displace a still-buffered first one.
+        deadline = time.monotonic() + 1
+        while self.written is not None:
+            left = deadline - time.monotonic()
+            need(left > 0, "service backpressure")
+            self.pump(left)
+        need(not self.eof and not (self.request and self.sent) and
+             len(self.outgoing) - 4 + len(data) <= SERVICE_BYTES, "service message")
         self.outgoing.extend(data)
         if end:
-            service_message(self.sock, self.outgoing)
-            self.outgoing.clear()
+            struct.pack_into(">I", self.outgoing, 0, len(self.outgoing) - 4)
+            self.written = 0
             self.sent = True
+            self.pump(0)
 
     def poll(self, wait):
         if not wait:
             return None
         need(not self.request or (self.sent and not self.answered), "service request")
         deadline = time.monotonic() + wait / 1000
-        while self.size is None or len(self.incoming) < self.size:
+        while self.readable():
             left = deadline - time.monotonic()
-            if left <= 0 or not select.select([self.sock], [], [], left)[0]:
+            if left <= 0:
                 return None
-            target = 4 if self.size is None else self.size
-            block = self.sock.recv(min(CHUNK, target - len(self.incoming)))
-            if not block:
-                need(not self.incoming and self.size is None, "truncated message")
-                return {"closed": True}
-            self.incoming.extend(block)
-            if self.size is None and len(self.incoming) == 4:
-                self.size = struct.unpack(">I", self.incoming)[0]
-                need(self.size <= SERVICE_BYTES, "service message length")
-                self.incoming.clear()
+            self.pump(left)
+        if self.eof:
+            return {"closed": True}
         data = self.incoming[self.offset:self.offset + CHUNK]
         self.offset += len(data)
         end = self.offset == self.size
@@ -3039,12 +3117,10 @@ class ServiceMessages:
         return {"bytes": base64.b64encode(data).decode("ascii"), "end": end}
 
 
-def connector(control, path, kind, parent):
-    drop_to(SVC)
+def connector(control, path, kind, parent, slot):
+    drop_to(slot)
     # PR_SET_PDEATHSIG after setresuid (the drop clears it).
-    prctl(1, signal.SIGKILL)
-    if os.getppid() != parent:
-        return
+    parent_guard(parent)
     fd = checked_socket(path)
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     # Pin exactly the inode checked above, even if the launch swaps paths.
@@ -3057,6 +3133,8 @@ def connector(control, path, kind, parent):
     control.sendall(b"ready")
     io = ServiceMessages(sock, kind == "request")
     while True:
+        if not io.pump(None, control):
+            continue
         command = packet(control)
         if "bytes" in command:
             io.send(base64.b64decode(command["bytes"], validate=True), command["end"])
@@ -3071,11 +3149,32 @@ def verify_peer(control, rec, inc):
     with socket.socket(fileno=descriptors[0]) as conn:
         pid, uid, _ = peer(conn)
         snap = scan_processes()
-        need(uid == uid_of(SVC) and service_live(rec, inc)
+        need(uid == uid_of(rec["runAs"]) and service_live(rec, inc)
              and pid in descendants(snap, rec["pid"]) and snap[pid]["euid"] == uid
              and snap[pid]["state"] != "Z", "service peer")
     control.sendall(b"verified")
     need(control.recv(8) == b"ready", "service handshake")
+
+
+def connector_reply(action, reply):
+    # The dropped connector never supplies identity, accounting or sequence.
+    need(type(reply) is dict, "connector reply")
+    if action == "send":
+        need(not reply, "send receipt")
+        return {}
+    need(action == "poll" and set(reply) == {"chunk"}, "poll receipt")
+    chunk = reply["chunk"]
+    if chunk is None:
+        return {"chunk": None}
+    need(type(chunk) is dict, "poll chunk")
+    if set(chunk) == {"closed"}:
+        need(chunk["closed"] is True, "closed")
+        return {"chunk": {"closed": True}}
+    need(set(chunk) == {"bytes", "end"} and type(chunk["end"]) is bool
+         and canonical_base64(chunk["bytes"]), "poll data")
+    n = len(base64.b64decode(chunk["bytes"], validate=True))
+    need(n <= CHUNK and (n or chunk["end"]), "poll data size")
+    return {"chunk": {"bytes": chunk["bytes"], "end": chunk["end"]}}
 
 
 def relay_loop(listener, control, rec, ctx, ready, deadline):
@@ -3083,6 +3182,7 @@ def relay_loop(listener, control, rec, ctx, ready, deadline):
     remaining = ctx.frame["maxBytes"]
     seq = {"send": 0, "poll": 0}
     lease = min(deadline, time.monotonic() + LEASE)
+    need(time.monotonic() < lease, "expired relay")
     os.write(ready, b"1")
     os.close(ready)
     while service_live(rec, ctx.incarnation):
@@ -3097,8 +3197,6 @@ def relay_loop(listener, control, rec, ctx, ready, deadline):
             conn.settimeout(max(0.001, lease - time.monotonic()))
             need(peer(conn)[1] == 0, "relay caller")
             op = packet(conn)
-            if op.get("retire"):
-                return
             if op["generation"] != generation or op["incarnation"] != ctx.incarnation:
                 conn.sendall(b'{"stale":true}')
                 continue
@@ -3112,10 +3210,11 @@ def relay_loop(listener, control, rec, ctx, ready, deadline):
                 remaining -= len(data)
             control.settimeout(max(0.001, lease - time.monotonic()))
             control.sendall(canonical(op))
-            reply = packet(control)
+            reply = connector_reply(action, packet(control))
             if action == "poll":
                 chunk = reply["chunk"]
                 if chunk is not None and "bytes" in chunk:
+                    need(op["waitMs"] > 0, "idle receipt")
                     n = len(base64.b64decode(chunk["bytes"], validate=True))
                     need(n <= remaining, "relay byte cap")
                     remaining -= n
@@ -3133,13 +3232,15 @@ def relay_loop(listener, control, rec, ctx, ready, deadline):
 def run_relay(ctx, rec, path, ready, deadline):
     parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     owner = os.getpid()
+    worker = "worker-" + os.path.basename(path)
+    write_in(RELAY_DIR, worker, canonical({"pid": owner, "start": proc_stat(owner)[4]}), 0o600)
     pid = os.fork()
     if pid == 0:
         try:
             os.close(ready)
             parent.close()
             connector(child, service_socket(ctx.frame["name"], rec["tag"]),
-                      ctx.frame["kind"], owner)
+                      ctx.frame["kind"], owner, rec["runAs"])
         finally:
             os._exit(0)
     child.close()
@@ -3155,6 +3256,7 @@ def run_relay(ctx, rec, path, ready, deadline):
         reap(pid)
         # Disappearance is the close receipt, only after the worker is dead.
         unlink_in(RELAY_DIR, os.path.basename(path))
+        unlink_in(RELAY_DIR, worker)
 
 
 # Keep control sockets and used ids on the incarnation tmpfs. A cold boot
@@ -3172,7 +3274,7 @@ def relay_paths():
 
 
 def reserve_relay(relay):
-    # Under the lifecycle lock. Burn even a failed open so a delayed send
+    # Under the lifecycle lock until settle. Burn even a failed open so a delayed send
     # cannot land on another launch. Bound storage to 256 x 64 KiB.
     check_owned_dir(RUN_CAP, 0o755)
     os.makedirs(RELAY_DIR, mode=0o700, exist_ok=True)
@@ -3203,7 +3305,7 @@ def relay_command(path, command, closing=False):
         raw = conn.recv(PACKET + 1)
         if not closing:
             need(0 < len(raw) <= PACKET, "relay reply")
-            reply = json.loads(raw)
+            reply = json.loads(raw, object_pairs_hook=no_duplicates, parse_constant=bad_constant)
             need("stale" not in reply, "generation")
             return reply
         need(not raw, "relay close")
@@ -3215,11 +3317,42 @@ def relay_command(path, command, closing=False):
     return {}
 
 
-def retire_relays(tags=None):
+def retire_worker(entry):
+    # Do not depend on a socket handshake. A stopped worker may have lost
+    # its listener, and a dead one may have left its socket behind.
+    def matches(pid):
+        argv = proc_cmdline(pid)
+        return (proc_uids(pid) == (0, 0) and argv is not None
+                and argv[2:5] == [SUPERVISOR_PATH, b"service.open", entry[-36:].encode()])
+
+    worker = "worker-" + entry
+    record = read_json_nofollow(RELAY_DIR + "/" + worker)
+    if record:
+        signal_process(record["pid"], record, matches, signal.SIGKILL)
+    unlink_in(RELAY_DIR, entry)
+    unlink_in(RELAY_DIR, worker)
+
+
+def retire_relays(tags=None, recycle=False):
+    # Only after the freeze/kill pass. Lifecycle callers hold the lock, so
+    # no new open can race this snapshot. A stale relay cannot veto a stop.
+    try:
+        if not os.path.lexists(RELAY_DIR):
+            return
+        check_owned_dir(RELAY_DIR, 0o700)
+        entries = os.listdir(RELAY_DIR)
+    except (OSError, Refusal):
+        return
     selected = set(tags) if tags is not None else None
-    for entry, path in relay_paths():
-        if selected is None or entry[6:42] in selected:
-            relay_command(path, {"retire": True}, closing=True)
+    for name in entries:
+        entry = name.removeprefix("worker-")
+        try:
+            if entry.startswith(RELAY_PREFIX) and (selected is None or entry[6:42] in selected):
+                retire_worker(entry)
+            elif recycle and name.startswith("used-"):
+                unlink_in(RELAY_DIR, name)
+        except (OSError, Refusal, ValueError, TypeError, KeyError):
+            continue
 
 
 def sub_relay(ctx):
@@ -3240,9 +3373,15 @@ def sub_relay(ctx):
         deadline = time.monotonic() + f["lifetimeMs"] / 1000
         rec = service_record(f["name"])
         need(service_live(rec, ctx.incarnation), "service launch")
+        if sum(1 for _ in relay_paths()) >= 16:
+            raise Refusal("relay_capacity", "Close a relay before opening another (limit 16).")
         reserve_relay(relay)
         path = RELAY_DIR + "/" + RELAY_PREFIX + rec["tag"] + "-" + relay
-        detach(ctx.lock, lambda ready: run_relay(ctx, rec, path, ready, deadline))
+        try:
+            detach(ctx.lock, lambda ready: run_relay(ctx, rec, path, ready, deadline))
+        except BaseException:
+            retire_worker(os.path.basename(path))
+            raise
         return {**reply, "ready": True}
     if verb == "close" and not paths:
         return {**reply, "closed": True}
@@ -3260,7 +3399,7 @@ def sub_relay(ctx):
         need(is_int(f["waitMs"]) and 0 <= f["waitMs"] <= 1000, "waitMs")
     command.update({k: f[k] for k in required[verb]})
     result = relay_command(paths[0], command)
-    return {**reply, "seq": f["seq"], **result}
+    return {**connector_reply(verb, result), **reply, "seq": f["seq"]}
 
 
 # ---------- dispatch ----------

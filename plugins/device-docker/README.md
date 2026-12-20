@@ -51,21 +51,29 @@ requires a matching kernel and image pin. These verbs grant no host service capa
 
 | Subcommand | Behavior |
 | --- | --- |
-| `service.ensure <tag>` | Verify the reviewed Node spec and file digest, then run as `capybara-svc`. Replace a different launch only after staging the new code and stopping the old launch and its relays. |
+| `service.ensure <tag>` | Verify the reviewed Node spec and file digest, then run as the assigned service user. Replace a different launch only after staging the new code and stopping the old launch and its relays. |
 | `service.status`, `service.stop` | Inspect by service name or confirm that its launch has stopped. |
 | `service.open <id>` | Bind a fresh UUIDv4 to one launch, allocation generation and incarnation. Connect to its private Unix socket. |
 | `service.send <id>`, `service.poll <id>` | Transfer a sequenced chunk of up to 64 KiB. Poll waits at most one second. A zero wait renews the lease without consuming data. |
 | `service.close <id>` | Reap the connector and confirm closure. |
 
 Every service frame carries the incarnation from `settle`, including close. Root checks
-group separation at harden and owns the 0710 parents and read-only code. State and socket
-directories are private to `capybara-svc` (0700). The dropped connector verifies the 0600
-socket inode. Root checks the peer uid and launch ancestry before the handshake.
+group separation at harden and owns each 0710 parent and its read-only code. The image
+provides 16 private service accounts, `capybara-svc-0` through `capybara-svc-15`. A service
+keeps its slot while its state persists, even after stop and across reboot. If all slots
+are assigned, use another device. State and socket directories are private to the slot
+(0700). HOME is empty and root-owned. Node global module lookup is disabled.
+
+The dropped connector verifies the 0600 socket inode. Root checks the slot uid and launch
+ancestry before the handshake. Nonblocking reads and writes buffer one message in each
+direction. Root validates connector receipts and supplies the relay identity.
 
 A relay expires after ten seconds without renewal or at the caller's deadline, whichever
 comes first. The supervisor limits messages to 8 MiB and enforces the combined byte budget.
-Used ids stay on the incarnation tmpfs in 256 shards of up to 4096 ids each. A full shard
-refuses new ids until a fresh incarnation. A sweep retires relays even on retained launches.
+Up to 16 relays may run at once. Used ids stay on the incarnation tmpfs in 256 shards of
+up to 4096 ids each. Settle retires relays even on retained launches, then recycles the
+shards. The host always mints a fresh id. Process cleanup runs before relay teardown,
+so a stale socket cannot block a stop.
 
 Both input fields (`stdin` and skill `bytes`) use canonical standard base64 with required
 padding. The encoded request must fit within 8 MiB + 64 KiB. Absent stdin selects

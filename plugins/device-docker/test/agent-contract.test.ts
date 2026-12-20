@@ -227,12 +227,10 @@ server.listen(path,()=>fs.chmodSync(path,0o600));
         "SETGID",
         "SETUID",
       ]);
-      expect((await sh(c, "root", "id -G sandbox")).trim().split(" ")).not.toContain(
-        String(SVC_UID),
-      );
+      expect((await sh(c, "root", "id -G sandbox")).trim().split(" ")).not.toContain("1110");
       const { stateDir, codeDir } = await start(c);
       const parent = codeDir.slice(0, codeDir.lastIndexOf("/"));
-      const socket = await sh(c, "capybara-svc", `cat ${stateDir}/socket`);
+      const socket = await sh(c, "capybara-svc-0", `cat ${stateDir}/socket`);
       expect(
         (
           await sh(
@@ -243,11 +241,11 @@ server.listen(path,()=>fs.chmodSync(path,0o600));
         )
           .trim()
           .split("\n"),
-      ).toEqual(["0:1100:710", "1100:1100:700", "1100:1100:700"]);
-      expect(JSON.parse(await sh(c, "capybara-svc", `cat ${stateDir}/identity`))).toEqual([
-        1100,
-        1100,
-        [1100],
+      ).toEqual(["0:1110:710", "1110:1110:700", "1110:1110:700"]);
+      expect(JSON.parse(await sh(c, "capybara-svc-0", `cat ${stateDir}/identity`))).toEqual([
+        1110,
+        1110,
+        [1110],
       ]);
       const denied = `python3 -I - <<'PY'
 import os,socket
@@ -274,7 +272,7 @@ PY`;
       );
       await sh(
         c,
-        "capybara-svc",
+        "capybara-svc-0",
         `python3 -I - <<'PY'
 import ctypes, errno, os
 # RENAME_EXCHANGE works on non-empty siblings, so ENOTEMPTY cannot mask a permission failure.
@@ -296,7 +294,7 @@ PY`,
       const img = await buildDerivedImage(
         image,
         "service-member",
-        "usermod -aG capybara-svc sandbox",
+        "usermod -aG capybara-svc-0 sandbox",
         RUN,
       );
       derived.push(img);
@@ -353,7 +351,7 @@ PY`,
     it("rejects replaced socket modes, links and a peer outside the launch before sending bytes", async () => {
       const c = await ready();
       const { stateDir } = await start(c);
-      const socket = await sh(c, "capybara-svc", `cat ${stateDir}/socket`);
+      const socket = await sh(c, "capybara-svc-0", `cat ${stateDir}/socket`);
       const refuse = async () =>
         expect(
           codeOf(
@@ -366,11 +364,11 @@ PY`,
             }),
           ),
         ).toBeDefined();
-      await sh(c, "capybara-svc", `chmod 0666 ${socket}`);
+      await sh(c, "capybara-svc-0", `chmod 0666 ${socket}`);
       await refuse();
       await sh(
         c,
-        "capybara-svc",
+        "capybara-svc-0",
         `chmod 0600 ${socket}; mv ${socket} ${socket}.ok; ln -s ${socket}.ok ${socket}`,
       );
       await refuse();
@@ -379,7 +377,7 @@ PY`,
         "exec",
         "-d",
         "--user",
-        "capybara-svc",
+        "capybara-svc-0",
         c,
         "python3",
         "-I",
@@ -398,13 +396,14 @@ open("${stateDir}/result","w").write("empty" if not client.recv(1) else "data")
 `,
       );
       await waitFor(
-        async () => (await shStatus(c, "capybara-svc", `test -e ${stateDir}/listening`)).code === 0,
+        async () =>
+          (await shStatus(c, "capybara-svc-0", `test -e ${stateDir}/listening`)).code === 0,
       );
       await refuse();
       await waitFor(
-        async () => (await shStatus(c, "capybara-svc", `test -s ${stateDir}/result`)).code === 0,
+        async () => (await shStatus(c, "capybara-svc-0", `test -s ${stateDir}/result`)).code === 0,
       );
-      expect(await sh(c, "capybara-svc", `cat ${stateDir}/result`)).toBe("empty");
+      expect(await sh(c, "capybara-svc-0", `cat ${stateDir}/result`)).toBe("empty");
     });
     it("rejects malformed replacement specs before stopping the reviewed launch", async () => {
       const c = await ready(),
@@ -471,6 +470,335 @@ open("${stateDir}/result","w").write("empty" if not client.recv(1) else "data")
         ),
       ).toBeDefined();
     });
+    describe("review guards", () => {
+      const named = async (c: string, n: string, code = source) => {
+        const req = launch(code);
+        return sv(c, "service.ensure", [newTag()], { ...req, spec: { ...req.spec, name: n } });
+      };
+      const python = (c: string, script: string, user = "root") =>
+        sh(
+          c,
+          user,
+          `python3 -I - <<'PY'
+import os,sys,time,signal,socket,struct,glob,runpy,json,subprocess
+${script}
+PY`,
+        );
+      it.each(["busy", "closing", "dead"])("kill.all survives a %s relay", async (mode) => {
+        const c = await ready();
+        await start(c);
+        const id = await open(c);
+        await python(
+          c,
+          `
+path,=glob.glob("/run/cap/relays/relay-*${id}")
+client=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+client.connect(path)
+pid,uid,_=struct.unpack("3i",client.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+assert pid>1 and uid==0
+os.kill(pid,signal.SIGKILL if "${mode}"=="dead" else signal.SIGSTOP)
+if "${mode}"=="closing": os.unlink(path)
+`,
+        );
+        expect(okValue(await sv(c, "kill.all", [], {}))).toMatchObject({ remaining: 0 });
+        expect(codeOf(await poll(c, id, 0))).toBeDefined();
+        expect(okValue(await sv(c, "service.status", [], { name }))).toMatchObject({
+          state: "stopped",
+        });
+        expect(await sh(c, "root", "find /run/cap/relays -type s")).toBe("");
+        await python(
+          c,
+          `
+for f in glob.glob("/proc/[0-9]*/cmdline"):
+ try: args=open(f,"rb").read().split(b"\\0")
+ except FileNotFoundError: continue
+ assert b"${id}" not in args
+`,
+        );
+      });
+      it("releases the lifecycle lock and RPC pipes on dispatcher loss during socket wait", async () => {
+        const c = await ready(),
+          tag = newTag();
+        const frame = frameOf(
+          canonical({
+            v: 2,
+            agentDigest: digest,
+            incarnation: incarnations.get(c),
+            ...launch('require("fs").writeFileSync("/tmp/pending","yes");setInterval(()=>{},1000)'),
+          }),
+        );
+        await python(
+          c,
+          `
+import base64,fcntl,select
+p=subprocess.Popen(["/opt/cap/supervisor","service.ensure","${tag}"],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+p.stdin.write(base64.b64decode("${frame.toString("base64")}"))
+p.stdin.close()
+end=time.monotonic()+4
+while time.monotonic()<end:
+ children=open(f"/proc/{p.pid}/task/{p.pid}/children").read().split()
+ if children and os.path.exists("/tmp/pending"): break
+ time.sleep(.01)
+else: raise Exception("waiter not reached")
+p.kill();p.wait()
+assert select.select([p.stdout],[],[],1)[0] and p.stdout.read()==b""
+with open("/var/lib/capybara/root/service.lock","rb") as lock:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+`,
+        );
+        okValue(await sv(c, "kill.all", [], {}));
+        await start(c);
+      });
+      it("pumps full duplex when a service writes before consuming the body", async () => {
+        const c = await ready();
+        await start(
+          c,
+          source.replace(
+            "kind=JSON.parse(msg.subarray(4)).kind;continue;",
+            `kind=JSON.parse(msg.subarray(4)).kind;s.pause();const out=Buffer.alloc(524292,17);out.writeUInt32BE(524288);s.write(out,()=>s.resume());continue;`,
+          ),
+        );
+        const id = randomUUID();
+        okValue(
+          await sv(c, "service.open", [id], {
+            generation,
+            name,
+            kind: "stream",
+            lifetimeMs: 60000,
+            maxBytes: 3000000,
+          }),
+        );
+        for (let i = 0; i < 8; i++) okValue(await send(c, id, i, Buffer.alloc(65536, 43), i === 7));
+        for (let i = 0; i < 16; i++) {
+          const reply = okValue<{ chunk: { bytes: string; end: boolean } }>(await poll(c, id, i));
+          expect(reply.chunk.bytes).toEqual(
+            Buffer.alloc(65536, i < 8 ? 17 : 43).toString("base64"),
+          );
+          expect(reply.chunk.end).toBe(i % 8 === 7);
+        }
+      });
+      it("separates services by uid, filesystem, peer identity and process environment", async () => {
+        const c = await ready();
+        const first = await start(c);
+        const second = okValue<{ stateDir: string }>(
+          await named(c, "demo.other", source + '\nfs.writeFileSync("pid",String(process.pid))'),
+        );
+        const uid = async (dir: string) => (await sh(c, "root", `stat -c %u ${dir}`)).trim();
+        const a = await uid(first.stateDir),
+          b = await uid(second.stateDir);
+        expect.soft(a).not.toEqual(b);
+        const path = await sh(c, b, `cat ${second.stateDir}/socket`);
+        const pid = await sh(c, b, `cat ${second.stateDir}/pid`);
+        await python(
+          c,
+          `
+for op in [lambda:os.chdir(os.path.dirname("${second.stateDir}")),lambda:os.unlink("${path}"),lambda:socket.socket(socket.AF_UNIX).bind("${path}"),lambda:open("/proc/${pid}/environ","rb")]:
+ try: op()
+ except PermissionError: continue
+ raise Exception("cross-service access")
+`,
+          a,
+        );
+        const id = randomUUID();
+        okValue(
+          await sv(c, "service.open", [id], {
+            generation,
+            name: "demo.other",
+            kind: "request",
+            lifetimeMs: 30000,
+            maxBytes: 64,
+          }),
+        );
+        await echo(c, id);
+      });
+      it("reserves slots for persistent state and refuses exhaustion", async () => {
+        const c = await ready();
+        for (let i = 0; i < 16; i++) {
+          const n = "demo.test" + i;
+          okValue(await named(c, n));
+          okValue(await sv(c, "service.stop", [], { name: n }));
+        }
+        expect(codeOf(await named(c, "demo.extra"))).toBe("service_slots_full");
+        okValue(await named(c, "demo.test0"));
+      });
+      it("ignores a planted HOME module and forbids runtime path overrides", async () => {
+        const c = await ready();
+        const { stateDir } = await start(
+          c,
+          source +
+            '\nfs.mkdirSync(".node_modules");fs.writeFileSync(".node_modules/planted.js","module.exports=1");',
+        );
+        await start(
+          c,
+          source +
+            `\nfs.writeFileSync("loaded",String((()=>{try{return require("planted")}catch{return 0}})()));fs.writeFileSync("home",process.env.HOME);`,
+        );
+        const user = (await sh(c, "root", `stat -c %u ${stateDir}`)).trim();
+        expect.soft(await sh(c, user, `cat ${stateDir}/loaded`)).toBe("0");
+        expect
+          .soft((await sh(c, user, `stat -c '%u:%a' "$(cat ${stateDir}/home)"`)).trim())
+          .toBe("0:555");
+        for (const key of ["HOME", "NODE_PATH", "OPENSSL_MODULES", "GCONV_PATH", "LOCPATH"]) {
+          const r = launch();
+          expect
+            .soft(
+              codeOf(
+                await sv(c, "service.ensure", [newTag()], {
+                  ...r,
+                  spec: { ...r.spec, env: { [key]: "/tmp" } },
+                }),
+              ),
+              key,
+            )
+            .toBeDefined();
+        }
+      });
+      it("rejects sandbox membership via a duplicate gid", async () => {
+        const img = await buildDerivedImage(
+          image,
+          "duplicate-slot",
+          "echo 'other:x:1111:sandbox' >>/etc/group",
+          RUN,
+        );
+        derived.push(img);
+        const c = await startAgentContainer(img, RUN);
+        okValue(await sv(c, "settle", [], { now: Date.now(), live: [] }));
+        expect(codeOf(await sv(c, "harden", [], {}))).toBe("service_group");
+      });
+      it("bounds relay count and recycles used id shards only on settle", async () => {
+        const c = await ready(),
+          tag = newTag();
+        await start(c, source, tag);
+        for (let i = 0; i < 16; i++) await open(c);
+        expect(
+          codeOf(
+            await sv(c, "service.open", [randomUUID()], {
+              name,
+              generation,
+              kind: "stream",
+              lifetimeMs: 60000,
+              maxBytes: 128,
+            }),
+          ),
+        ).toBe("relay_capacity");
+        okValue(await sv(c, "settle", [], { now: Date.now(), live: [tag] }));
+        expect(await sh(c, "root", "find /run/cap/relays -name 'used-*'")).toBe("");
+        await echo(c, await open(c));
+      });
+      it("keeps a renewed lease past ten seconds but never past lifetimeMs", async () => {
+        const c = await ready();
+        await start(c);
+        const short = randomUUID();
+        okValue(
+          await sv(c, "service.open", [short], {
+            name,
+            generation,
+            kind: "stream",
+            lifetimeMs: 1500,
+            maxBytes: 256,
+          }),
+        );
+        await waitFor(
+          async () =>
+            (
+              await shStatus(
+                c,
+                "root",
+                `test -z "$(find /run/cap/relays -type s -name '*${short}')"`,
+              )
+            ).code === 0,
+          5000,
+        );
+        expect(codeOf(await poll(c, short, 0))).toBeDefined();
+        const id = await open(c),
+          writer = await open(c),
+          t = performance.now();
+        let seq = 0;
+        while (performance.now() - t < 11000) {
+          okValue(await poll(c, id, 0));
+          okValue(await send(c, writer, seq++, Buffer.of(17), false));
+        }
+        okValue(await send(c, writer, seq, Buffer.of(17)));
+        expect(okValue(await poll(c, writer, 0))).toMatchObject({
+          chunk: { bytes: Buffer.alloc(seq + 1, 17).toString("base64"), end: true },
+        });
+        await echo(c, id);
+      });
+      it("refuses relay steps when the launch exits on its own", async () => {
+        const c = await ready();
+        await start(c, source.replace("s.write(msg)", "process.exit(0)"));
+        const id = await open(c);
+        okValue(await send(c, id, 0, Buffer.of(1)));
+        await waitFor(
+          async () =>
+            okValue<{ state: string }>(await sv(c, "service.status", [], { name })).state ===
+            "stopped",
+        );
+        expect(codeOf(await poll(c, id, 0))).toBeDefined();
+      });
+      it("rejects untrusted connector receipts and noncanonical or oversized chunks", async () => {
+        const c = await ready();
+        await python(
+          c,
+          `
+m=runpy.run_path("/opt/cap/supervisor")
+check=m["connector_reply"]
+for action,reply in [("send",{"generation":"x"}),("poll",{"chunk":None,"id":"x"}),("poll",{"chunk":{"bytes":"AB==","end":True}}),("poll",{"chunk":{"bytes":"AAAA"*21846,"end":True}}),("poll",{"chunk":{"closed":1}}),("poll",{"chunk":{"bytes":"","end":False}})]:
+ try: check(action,reply)
+ except m["Refusal"]: continue
+ raise Exception("invalid receipt")
+`,
+        );
+      });
+      it("refuses duplicated connector receipt keys", async () => {
+        const c = await ready();
+        await python(
+          c,
+          `
+m=runpy.run_path("/opt/cap/supervisor")
+a,b=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+a.send(b'{"chunk":null,"chunk":null}')
+try: m["packet"](b)
+except m["Refusal"]: pass
+else: raise Exception("duplicate key accepted")
+`,
+        );
+      });
+      it("never acknowledges an already expired open", async () => {
+        const c = await ready();
+        await python(
+          c,
+          `
+m=runpy.run_path("/opt/cap/supervisor")
+ctx=m["Ctx"]()
+ctx.frame={"generation":"g","maxBytes":8}
+ctx.incarnation="one"
+rd,wr=os.pipe()
+try: m["relay_loop"](None,None,None,ctx,wr,time.monotonic()-1)
+except m["Refusal"]: os.close(wr)
+assert not os.read(rd,1)
+`,
+        );
+      });
+      it("reaps a failed detached starter before returning failure", async () => {
+        const c = await ready();
+        await python(
+          c,
+          `
+m=runpy.run_path("/opt/cap/supervisor")
+def fail(fd):
+ open("/tmp/starter","w").write(str(os.getpid()))
+ os.close(fd)
+ signal.pause()
+with open("/tmp/lock","w") as f:
+ try: m["detach"](f.fileno(),fail)
+ except m["Refusal"]: pass
+ else: raise Exception("unexpected success")
+ pid=int(open("/tmp/starter").read())
+ assert not os.path.exists(f"/proc/{pid}") or open(f"/proc/{pid}/stat").read().split()[2]=="Z"
+`,
+        );
+      });
+    });
     it("does not retire an open relay on invalid sweep frames", async () => {
       const c = await ready();
       await start(c);
@@ -506,7 +834,7 @@ open("${stateDir}/result","w").write("empty" if not client.recv(1) else "data")
       const id = await open(c);
       const t = performance.now();
       await waitFor(
-        async () => (await shStatus(c, "capybara-svc", `test -s ${stateDir}/ended`)).code === 0,
+        async () => (await shStatus(c, "capybara-svc-0", `test -s ${stateDir}/ended`)).code === 0,
       );
       expect(performance.now() - t).toBeGreaterThan(9000);
       expect(codeOf(await poll(c, id, 0))).toBeDefined();
