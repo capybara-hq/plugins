@@ -6,7 +6,7 @@ import type { AnswerDecision, LocalizedName } from "@capybara-hq/plugin-sdk";
 
 /** The agents the daemon can drive. */
 // capybara:allow-module-state read-only list of supported CLI identifiers shared with the target
-export const AGENT_KINDS = ["claude", "codex", "agy", "copilot", "qwen"] as const;
+export const AGENT_KINDS = ["claude", "codex", "agy", "copilot", "qwen", "kimi"] as const;
 export type AgentKind = (typeof AGENT_KINDS)[number];
 
 export interface ChoiceOption {

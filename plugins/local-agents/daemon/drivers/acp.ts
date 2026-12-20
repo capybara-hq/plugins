@@ -671,7 +671,10 @@ export class AcpDriver extends BaseDriver {
     const dropped: string[] = [];
     const rules = this.descriptor.options;
     const version = this.version;
-    for (const o of list(params.options)) {
+    const offered = list(params.options);
+    const questions = rules.questionSet?.(call, offered) ?? true;
+    let modeChange = false;
+    for (const o of offered) {
       const raw = str(o.optionId);
       if (!raw || raw.length > 256 || seen.has(raw)) {
         this.note("Invalid or ambiguous permission options.");
@@ -680,8 +683,10 @@ export class AcpDriver extends BaseDriver {
       }
       seen.add(raw);
       let decision: AnswerDecision | undefined;
-      if (!rules.modeChanging?.includes(raw)) {
-        if (rules.question?.(call, o)) decision = "choice";
+      if (rules.modeChanging?.includes(raw) || rules.modeChangingPattern?.test(raw)) {
+        modeChange = true;
+      } else if (!rules.dropped?.includes(raw)) {
+        if (questions && rules.question?.(call, o)) decision = "choice";
         else if (o.kind === "allow_once") decision = "allow";
         else if (o.kind === "reject_once") decision = "deny";
         else if (
@@ -705,6 +710,10 @@ export class AcpDriver extends BaseDriver {
       options.set(ours, raw);
       const name = (str(o.name) || raw).slice(0, 200);
       shown.push({ id: ours, decision, label: { zh: name, en: name } });
+    }
+    if (!shown.length && (modeChange || rules.silentWhenFiltered)) {
+      cancel();
+      return;
     }
     if (!shown.length || shown.length > EXTERNAL_EVENT_LIMITS.options) {
       this.note(`No usable permission options: ${dropped.join(", ").slice(0, 500)}`);

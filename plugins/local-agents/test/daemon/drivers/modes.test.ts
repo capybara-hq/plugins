@@ -8,7 +8,8 @@ import { AGENT_KINDS } from "../../../daemon/protocol.js";
 import { fakeMachine, Recorder, testLaunch } from "./helpers.js";
 
 it("accounts for every SDK kind except the explicit pending descriptors", () => {
-  const pending = ["kimi"];
+  const pending: string[] = [];
+  expect(pending).toEqual([]);
   expect(
     localAgentSpecs()
       .map((s) => s.kind)
@@ -25,59 +26,56 @@ it("accounts for every SDK kind except the explicit pending descriptors", () => 
   // @ts-expect-error Malformed request at runtime.
   expect(() => registry.create("foreign", () => {})).toThrow();
 });
-it.each(["claude", "codex", "agy", "qwen"] as const)(
-  "blocks unverified agent launches and warns people for %s",
-  async (kind) => {
-    const m = fakeMachine([kind]);
-    const registry = new RealRegistry({ env: m.env, home: m.dir });
-    try {
-      for (const initiator of ["agent", "person"] as const) {
-        const rec = new Recorder();
-        const driver = registry.create(kind, rec.sink);
-        try {
-          if (initiator === "agent") {
-            const resumed = registry.create(kind, rec.sink);
-            try {
-              await expect(
-                resumed.resume("known", {
-                  initiator,
-                  cwd: m.dir,
-                  storedCwd: m.dir,
-                  conversationId: "c",
-                  launch: testLaunch,
-                }),
-              ).rejects.toThrow(/not been tested/);
-            } finally {
-              await resumed.stop();
-            }
+it.each(AGENT_KINDS)("blocks unverified agent launches and warns people for %s", async (kind) => {
+  const m = fakeMachine([kind]);
+  const registry = new RealRegistry({ env: m.env, home: m.dir });
+  try {
+    for (const initiator of ["agent", "person"] as const) {
+      const rec = new Recorder();
+      const driver = registry.create(kind, rec.sink);
+      try {
+        if (initiator === "agent") {
+          const resumed = registry.create(kind, rec.sink);
+          try {
+            await expect(
+              resumed.resume("known", {
+                initiator,
+                cwd: m.dir,
+                storedCwd: m.dir,
+                conversationId: "c",
+                launch: testLaunch,
+              }),
+            ).rejects.toThrow(/not been tested/);
+          } finally {
+            await resumed.stop();
           }
-          const start = driver.start({
-            initiator,
-            cwd: m.dir,
-            conversationId: "c",
-            messageId: "m",
-            text: "hello",
-            launch: { ...testLaunch, async persist() {} },
-          });
-          if (initiator === "agent") {
-            await expect(start).rejects.toThrow(/not been tested/);
-            expect(m.starts()).toEqual([]);
-          } else {
-            await start;
-            expect((await rec.turn(1)).state).toBe("ended");
-            expect(
-              rec.events.some((e) => e.type === "activity" && e.title.includes("not been tested")),
-            ).toBe(true);
-          }
-        } finally {
-          await driver.stop();
         }
+        const start = driver.start({
+          initiator,
+          cwd: m.dir,
+          conversationId: "c",
+          messageId: "m",
+          text: "hello",
+          launch: { ...testLaunch, async persist() {} },
+        });
+        if (initiator === "agent") {
+          await expect(start).rejects.toThrow(/not been tested/);
+          expect(m.starts()).toEqual([]);
+        } else {
+          await start;
+          expect((await rec.turn(1)).state).toBe("ended");
+          expect(
+            rec.events.some((e) => e.type === "activity" && e.title.includes("not been tested")),
+          ).toBe(true);
+        }
+      } finally {
+        await driver.stop();
       }
-    } finally {
-      m.remove();
     }
-  },
-);
+  } finally {
+    m.remove();
+  }
+});
 
 it.each([
   ["claude", "2.1.325", "2.1.324"],
