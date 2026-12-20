@@ -16,7 +16,7 @@ import type {
   UsageReport,
   UsageWindow,
 } from "../protocol.js";
-import { BaseDriver, type DriverContext, errorText, newNonce } from "./base.js";
+import { BaseDriver, type DriverContext, errorText, LaunchError, newNonce } from "./base.js";
 import { checkValue } from "./claude.js";
 import {
   type Env,
@@ -538,6 +538,12 @@ export class CodexDriver extends BaseDriver {
       ...policy,
     };
     try {
+      const account = await peer
+        .request<Json>("account/read", {}, this.ms(INIT_TIMEOUT_MS))
+        .catch(() => undefined);
+      await this.keepIfCurrent(epoch, proc);
+      if (codexLogin(account) === false)
+        throw new LaunchError("Codex is not logged in. Run `codex login` on this computer.");
       if (this.sessionId !== undefined) {
         await peer.request(
           "thread/resume",
@@ -553,6 +559,7 @@ export class CodexDriver extends BaseDriver {
       }
     } catch (e) {
       await killTree(proc, 1000);
+      if (e instanceof LaunchError) throw e;
       throw new Error(`Codex could not open the conversation: ${errorText(e)}`);
     }
     await this.keepIfCurrent(epoch, proc);
@@ -700,6 +707,13 @@ async function withAppServer<T>(
   }
 }
 
+/** A missing field is inconclusive. Custom providers need no OpenAI account. */
+function codexLogin(account: Json | undefined): boolean | null {
+  if (obj(account?.account)) return true;
+  if (account?.account !== null || typeof account.requiresOpenaiAuth !== "boolean") return null;
+  return !account.requiresOpenaiAuth;
+}
+
 /** Codex's login, models and effort levels. */
 export async function codexProbe(
   file: string,
@@ -710,10 +724,7 @@ export async function codexProbe(
       peer.request<Json>("account/read", {}, opts.timeoutMs).catch(() => undefined),
       peer.request<Json>("model/list", { limit: 100 }, opts.timeoutMs).catch(() => undefined),
     ]);
-    const loggedIn =
-      account === undefined
-        ? null
-        : obj(account.account) !== undefined || account.requiresOpenaiAuth === false;
+    const loggedIn = codexLogin(account);
     const models: ChoiceOption[] = [];
     const efforts = new Set<string>();
     for (const raw of Array.isArray(list?.data) ? list.data : []) {
@@ -788,7 +799,7 @@ export async function codexUsage(
 ): Promise<UsageReport> {
   return withAppServer(file, opts, async (peer) => {
     const account = await peer.request<Json>("account/read", {}, opts.timeoutMs);
-    if (obj(account.account) === undefined && account.requiresOpenaiAuth === true)
+    if (codexLogin(account) === false)
       return {
         unsupported: true,
         reason: "Codex is not logged in. Run `codex login` on this computer.",

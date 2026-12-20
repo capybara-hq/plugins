@@ -1,7 +1,8 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ClaudeDriver, claudeArgs } from "../../../daemon/drivers/claude.js";
+import { detectAgent } from "../../../daemon/drivers/detect.js";
 import { driverMode, modeChoices } from "../../../daemon/drivers/modes.js";
 import {
   alive,
@@ -253,3 +254,33 @@ describe("claude driver", () => {
     );
   });
 });
+it.each([
+  [{ account: { tokenSource: "none" } }, {}, false],
+  [{ tokenSource: "none", apiKeySource: "none" }, {}, false],
+  [{ tokenSource: "none" }, { ANTHROPIC_API_KEY: "fake" }, null],
+  [{ account: { tokenSource: "none", apiKeySource: "config" } }, {}, null],
+  [{ tokenSource: "none", apiKeyHelper: "configured" }, {}, null],
+  [{ account: { tokenSource: "unknown" } }, {}, null],
+  [{}, {}, null],
+] as const)(
+  "gates Claude's first prompt using explicit login evidence %j %j",
+  async (init, env, expected) => {
+    const { m, d, rec } = open({
+      FAKE_STATUS_UNKNOWN: "1",
+      FAKE_INIT: JSON.stringify(init),
+      ...env,
+    });
+    const marker = join(m.dir, "prompt");
+    m.env.FAKE_PROMPT = marker;
+    expect((await detectAgent("claude", { env: m.env, home: m.dir })).loggedIn).toBe(expected);
+    const start = d.start(startOpts(m.dir, "hello"));
+    if (expected === false) {
+      await expect(start).rejects.toThrow(/sign in/);
+      expect(existsSync(marker)).toBe(false);
+    } else {
+      await start;
+      expect((await rec.turn(1)).state).toBe("ended");
+      expect(existsSync(marker)).toBe(true);
+    }
+  },
+);

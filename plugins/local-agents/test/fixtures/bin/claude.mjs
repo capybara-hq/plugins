@@ -2,6 +2,7 @@
 // A fake `claude` (Claude Code 2.1.x): `--version`, `auth status --json`, and the stream-json mode
 // with control requests (initialize, get_usage, interrupt, can_use_tool). See common.mjs.
 
+import { writeFileSync } from "node:fs";
 import {
   configuredMode,
   deferred,
@@ -27,6 +28,10 @@ if (argv[0] === "--version") {
   process.exit(0);
 }
 if (argv[0] === "auth" && argv[1] === "status") {
+  if (process.env.FAKE_STATUS_UNKNOWN) {
+    console.log("{}");
+    process.exit(0);
+  }
   process.stdout.write(`${JSON.stringify({ loggedIn: !loggedOut, authMethod: "claude.ai" })}\n`);
   process.exit(0);
 }
@@ -180,6 +185,7 @@ async function runTurn(text) {
 readJsonLines(
   (m) => {
     if (m.type === "user") {
+      if (process.env.FAKE_PROMPT) writeFileSync(process.env.FAKE_PROMPT, "prompt");
       const text = m.message.content.map((c) => c.text).join("");
       if (running) queue.push(text);
       else void runTurn(text);
@@ -199,6 +205,7 @@ readJsonLines(
       });
     switch (m.request.subtype) {
       case "initialize":
+        if (process.env.FAKE_INIT) return ok(JSON.parse(process.env.FAKE_INIT));
         ok({
           models: [
             {
