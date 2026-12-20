@@ -24,8 +24,8 @@ assurance that the transport can safely use a value.
 | `runtime` | `runsc` (default) or `runc` | Require `runsc` under isolation. Only device-only placement may opt into `runc`, which shares the host kernel. |
 | `network` | Strings of 5–67 characters, including `capybara`. Default `cap-sandbox`. | Require a device egress bridge name with the `cap-` prefix and a valid lowercase suffix. |
 | `sandboxImage` | Optional string of at least 73 characters. Long tag-only references can pass. | Validate the repository and SHA-256 digest and enforce the reviewed image pin. |
-| `volumeDriver` | Optional nonempty string | Use the configured driver. Disk quotas require support for the size option. |
-| `deniedCidrs` | Up to 256 arbitrary strings | Validate each IPv4 or IPv6 CIDR before applying the extra denials in all modes. |
+| `volumeDriver` | Optional string of 1–128 characters | Omit it or set `local` to use the default local driver without a quota. Other drivers must support the size option. |
+| `deniedCidrs` | Up to 64 strings | Validate each IPv4 or IPv6 CIDR before applying the extra denials in all modes. |
 | `refuseOpenNetwork` | Boolean, default false | Require allowlists when true. |
 
 The provider supports public host allowlists. Private hosts, service management and streams

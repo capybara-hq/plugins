@@ -5,7 +5,7 @@ import {
   parseDeviceReport,
 } from "@capybara-hq/plugin-sdk";
 import { expect, it } from "vitest";
-import plugin, { createDockerSandbox } from "../src/index.js";
+import plugin, { createDockerSandbox, DeploymentConfig } from "../src/index.js";
 import { agentTreeDigest, CONTRACT } from "./agent-contract.js";
 
 it("ships the digest of the exact supervisor tree in the revision", async () => {
@@ -47,7 +47,12 @@ it("exports only declarative bounds to isolated admission, leaving transport che
   });
   expect(sandboxImage).toMatchObject({ type: "string", minLength: 73 });
   expect(sandboxImage).not.toHaveProperty("maxLength");
-  expect(deniedCidrs).toMatchObject({ type: "array", items: { type: "string" }, maxItems: 256 });
+  expect(deniedCidrs).toMatchObject({ type: "array", items: { type: "string" }, maxItems: 64 });
+  expect(schema.properties.volumeDriver).toMatchObject({
+    type: "string",
+    minLength: 1,
+    maxLength: 128,
+  });
   expect(deniedCidrs?.items).toEqual({ type: "string" });
   expect(refuseOpenNetwork).toMatchObject({ type: "boolean", default: false });
 });
@@ -76,4 +81,18 @@ it("matches the transport declarations and refuses every work method locally", a
   }
   expect(p.ensureService).toBeUndefined();
   expect(p.openStream).toBeUndefined();
+});
+
+it("matches the kernel's 64 CIDR limit and treats local like the omitted driver in process", () => {
+  const deniedCidrs = Array(64).fill("192.0.2.0/24");
+  expect(
+    DeploymentConfig.parse({ volumeDriver: "local", deniedCidrs }).volumeDriver,
+  ).toBeUndefined();
+  expect(DeploymentConfig.parse({ deniedCidrs }).volumeDriver).toBeUndefined();
+  expect(DeploymentConfig.safeParse({ deniedCidrs: [...deniedCidrs, "::1/128"] }).success).toBe(
+    false,
+  );
+  expect(DeploymentConfig.parse({ volumeDriver: "quota-driver" }).volumeDriver).toBe(
+    "quota-driver",
+  );
 });

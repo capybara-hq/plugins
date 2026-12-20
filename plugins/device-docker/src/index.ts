@@ -70,9 +70,18 @@ export const DeploymentConfig = platformOnly(
         },
       }),
       /** Driver of the workspace volume (only a driver with a `size` option limits disk); unset = local. */
-      volumeDriver: ui(z.string().min(1).optional(), {
-        label: { zh: "卷驱动", en: "Volume driver" },
-      }).meta({
+      volumeDriver: ui(
+        z
+          .string()
+          .min(1)
+          .max(128)
+          .refine((driver) => /^[A-Za-z0-9][A-Za-z0-9_.:/-]*$/.test(driver))
+          .optional()
+          .overwrite((driver) => (driver === "local" ? undefined : driver)),
+        {
+          label: { zh: "卷驱动", en: "Volume driver" },
+        },
+      ).meta({
         purpose: {
           zh: "选择用于保存工作区文件并应用存储配额的 Docker 卷驱动。",
           en: "Selects the Docker volume driver that stores workspace files and applies the disk quota.",
@@ -91,7 +100,7 @@ export const DeploymentConfig = platformOnly(
                 "deniedCidrs entries must be IPv4 or IPv6 CIDRs such as 203.0.113.0/24 or 2001:db8::/32",
             }),
           )
-          .max(256)
+          .max(64)
           .optional(),
         {
           label: { zh: "额外拒绝的地址段", en: "Extra denied address ranges" },
