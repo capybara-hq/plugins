@@ -31,6 +31,7 @@ const open = (env: Record<string, string> = {}) => {
 
 const startOpts = (cwd: string, text: string) => ({
   launch: testLaunch,
+  initiator: "person" as const,
   conversationId: "c1",
   cwd,
   text,
@@ -46,6 +47,7 @@ describe("claude driver", () => {
     writeFileSync(join(m.dir, "settings.json"), JSON.stringify({ mode: "bypassPermissions" }));
     await d.start({
       launch: testLaunch,
+      initiator: "person" as const,
       conversationId: "c1",
       cwd: m.dir,
       messageId: "m1",
@@ -122,7 +124,12 @@ describe("claude driver", () => {
     const rec2 = new Recorder();
     driver = new ClaudeDriver({ env: m.env }, rec2.sink);
     expect(
-      await driver.resume(sessionId, { launch: testLaunch, conversationId: "c1", cwd: m.dir }),
+      await driver.resume(sessionId, {
+        launch: testLaunch,
+        initiator: "person" as const,
+        conversationId: "c1",
+        cwd: m.dir,
+      }),
     ).toBe(true);
     await driver.send("two", false);
     expect(await rec2.turn(1)).toEqual({ type: "turn", state: "ended" });
@@ -135,6 +142,7 @@ describe("claude driver", () => {
     expect(
       await d.resume("0f7f1d1e-0000-4000-8000-000000000000", {
         launch: testLaunch,
+        initiator: "person" as const,
         conversationId: "c1",
         cwd: m.dir,
       }),
@@ -164,7 +172,12 @@ describe("claude driver", () => {
       "Claude Code is not installed on this computer: no `claude` on the login PATH.",
     );
     expect(
-      await driver.resume("x", { launch: testLaunch, conversationId: "c1", cwd: machine.dir }),
+      await driver.resume("x", {
+        launch: testLaunch,
+        initiator: "person" as const,
+        conversationId: "c1",
+        cwd: machine.dir,
+      }),
     ).toBe(false);
     expect(rec.events).toEqual([]);
   });
