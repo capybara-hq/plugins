@@ -31,7 +31,7 @@ export interface AgentDetection {
   reason?: string;
   models: ChoiceOption[];
   efforts: string[];
-  /** The agent's permission modes (the last one of each kind skips every prompt). */
+  /** Permission modes from the SDK in table order. */
   modes: ChoiceOption[];
 }
 
@@ -150,6 +150,7 @@ export interface DriverSessionOptions {
   /** The daemon checks new messages on admission. Queued messages need a fresh check on dispatch. */
   launch?: {
     persist?(session: { sessionId: string; version?: string; cwd: string }): Promise<void>;
+    mapping(kind: AgentKind, id: string): import("@capybara-hq/plugin-sdk").LocalAgentModeSpec;
     claim(): void;
     record(child: import("node:child_process").ChildProcessWithoutNullStreams): void;
     exited(reason: "failed" | "interrupted" | "exited"): void;

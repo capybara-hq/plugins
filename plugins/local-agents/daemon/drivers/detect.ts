@@ -8,18 +8,13 @@ import { mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
 import { hostname, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { type LocalAgentKind, localAgentSpecs } from "@capybara-hq/plugin-sdk";
+import { descriptors } from "../agents/index.js";
 import type { AcpDescriptor } from "../agents/types.js";
 import type { AgentDetection, AgentKind, ChoiceOption, UsageReport } from "../protocol.js";
-import { AGY_MIN_VERSION, AGY_MODES, agyProbe, agyUsage } from "./agy.js";
 import { AGENT_BINARIES, AGENT_LABELS, errorText } from "./base.js";
-import {
-  CLAUDE_MIN_VERSION,
-  CLAUDE_MODES,
-  claudeControl,
-  claudeModels,
-  claudeUsageReport,
-} from "./claude.js";
-import { CODEX_MIN_VERSION, CODEX_MODES, codexProbe, codexUsage } from "./codex.js";
+import { CLAUDE_MIN_VERSION, claudeControl, claudeModels, claudeUsageReport } from "./claude.js";
+import { CODEX_MIN_VERSION, codexProbe, codexUsage } from "./codex.js";
+import { modeChoices } from "./modes.js";
 import {
   agentEnv,
   type Env,
@@ -32,6 +27,7 @@ import {
   spawnAgent,
   spawned,
 } from "./process.js";
+import { versionWarning } from "./version.js";
 
 export interface AgentEnvOptions {
   /** The login environment (its PATH finds the binaries). */
@@ -42,22 +38,12 @@ export interface AgentEnvOptions {
   timeoutScale?: number;
 }
 
-const MIN_VERSIONS: Record<AgentKind, string> = {
-  claude: CLAUDE_MIN_VERSION,
-  codex: CODEX_MIN_VERSION,
-  agy: AGY_MIN_VERSION,
-};
+type Dedicated = "claude" | "codex";
+const MIN_VERSIONS = { claude: CLAUDE_MIN_VERSION, codex: CODEX_MIN_VERSION };
 
-const MODES: Record<AgentKind, ChoiceOption[]> = {
-  claude: CLAUDE_MODES,
-  codex: CODEX_MODES,
-  agy: AGY_MODES,
-};
-
-const LOGIN_STEPS: Record<AgentKind, string> = {
+const LOGIN_STEPS: Record<Dedicated, string> = {
   claude: "Run `claude` on this computer and sign in.",
   codex: "Run `codex login` on this computer.",
-  agy: "Run `agy` on this computer and sign in with Google.",
 };
 
 const VERSION_TIMEOUT_MS = 10_000;
@@ -98,7 +84,7 @@ async function probeClaude(file: string, o: AgentEnvOptions): Promise<Probe> {
   return { loggedIn, ...claudeModels(init[0] ?? {}) };
 }
 
-async function probe(kind: AgentKind, file: string, o: AgentEnvOptions): Promise<Probe> {
+async function probe(kind: Dedicated, file: string, o: AgentEnvOptions): Promise<Probe> {
   const run = { env: o.env, cwd: o.home, timeoutMs: scaled(o, PROBE_TIMEOUT_MS) };
   try {
     switch (kind) {
@@ -106,16 +92,6 @@ async function probe(kind: AgentKind, file: string, o: AgentEnvOptions): Promise
         return await probeClaude(file, o);
       case "codex":
         return await codexProbe(file, run);
-      case "agy": {
-        const r = await agyProbe(file, run);
-        return {
-          loggedIn: r.loggedIn,
-          models: r.models,
-          // the thinking level is part of each model id
-          efforts: [],
-          ...(r.reason !== undefined && r.reason !== "" && { reason: r.reason }),
-        };
-      }
     }
   } catch (e) {
     return { loggedIn: null, models: [], efforts: [], reason: errorText(e) };
@@ -124,10 +100,11 @@ async function probe(kind: AgentKind, file: string, o: AgentEnvOptions): Promise
 
 /** One agent on this machine. */
 export async function detectAgent(kind: AgentKind, o: AgentEnvOptions): Promise<AgentDetection> {
+  if (kind !== "claude" && kind !== "codex") return detectAcpAgent(descriptors[kind], o);
   const label = AGENT_LABELS[kind];
   const name = AGENT_BINARIES[kind];
   const minVersion = MIN_VERSIONS[kind];
-  const base = { kind, minVersion, modes: MODES[kind] };
+  const base = { kind, minVersion, modes: modeChoices(kind), testedUpTo: "unverified" };
   const file = findExecutable(name, o.env);
   if (file === undefined)
     return {
@@ -155,7 +132,7 @@ export async function detectAgent(kind: AgentKind, o: AgentEnvOptions): Promise<
       ? `${label} is not logged in. ${LOGIN_STEPS[kind]}`
       : version === undefined
         ? `${label} did not report its version.`
-        : p.reason;
+        : (p.reason ?? versionWarning({ label, testedUpTo: base.testedUpTo }, version));
   return {
     ...base,
     installed: true,
@@ -170,6 +147,7 @@ export async function detectAgent(kind: AgentKind, o: AgentEnvOptions): Promise<
 
 /** The agent's own usage limits, or why there are none to show. */
 export async function agentUsage(kind: AgentKind, o: AgentEnvOptions): Promise<UsageReport> {
+  if (kind !== "claude" && kind !== "codex") return acpUsage(descriptors[kind], o);
   const name = AGENT_BINARIES[kind];
   const file = findExecutable(name, o.env);
   if (file === undefined)
@@ -190,8 +168,6 @@ export async function agentUsage(kind: AgentKind, o: AgentEnvOptions): Promise<U
       }
       case "codex":
         return await codexUsage(file, run);
-      case "agy":
-        return await agyUsage(file, run);
     }
   } catch (e) {
     return {
@@ -371,15 +347,6 @@ async function discoverModels(d: AcpDescriptor, file: string, o: AgentEnvOptions
 }
 
 type Detection<K extends LocalAgentKind> = Omit<AgentDetection, "kind"> & { kind: K };
-/** A warning for a person is a refusal for an agent-initiated launch. */
-export function versionWarning(d: AcpDescriptor, version: string | undefined): string | undefined {
-  if (!version) return `${d.label} did not report its version.`;
-  if (d.testedUpTo === "unverified") return `${d.label} has not been tested with Capybara.`;
-  if (olderThan(d.testedUpTo, version))
-    return `${d.label} ${version} is newer than the version Capybara was tested with.`;
-  return undefined;
-}
-
 export async function detectAcpAgent<K extends LocalAgentKind>(
   d: AcpDescriptor<K>,
   o: AgentEnvOptions,

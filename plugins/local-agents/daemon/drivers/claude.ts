@@ -28,16 +28,6 @@ import {
 
 export const CLAUDE_MIN_VERSION = "2.1";
 
-/** Claude Code's permission modes (`--permission-mode`); the last skips every prompt. */
-export const CLAUDE_MODES: ChoiceOption[] = [
-  // `manual` (not `default`): the asking mode among `--permission-mode`'s choices in 2.1.325
-  { id: "manual", label: "Ask before acting" },
-  { id: "acceptEdits", label: "Accept edits" },
-  { id: "auto", label: "Auto (a classifier approves most actions without asking)" },
-  { id: "plan", label: "Plan only" },
-  { id: "bypassPermissions", label: "Bypass permissions (yolo)" },
-];
-
 /** A value passed after a flag: never something the CLI could read as a flag of its own. */
 const SAFE_VALUE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,127}$/;
 
@@ -48,7 +38,8 @@ export function checkValue(what: string, value: string): string {
 
 /** The arguments of a conversation's Claude Code process. */
 export function claudeArgs(
-  o: { model?: string; effort?: string; mode?: string },
+  o: { model?: string; effort?: string },
+  native: import("@capybara-hq/plugin-sdk").LocalAgentModeSpec["native"],
   sessionId: string,
   resume: boolean,
 ): string[] {
@@ -65,12 +56,7 @@ export function claudeArgs(
   ];
   if (o.model !== undefined) args.push("--model", checkValue("model", o.model));
   if (o.effort !== undefined) args.push("--effort", checkValue("effort", o.effort));
-  if (o.mode !== undefined) {
-    if (!CLAUDE_MODES.some((m) => m.id === o.mode))
-      throw new Error(`Claude Code has no permission mode "${o.mode}".`);
-    if (o.mode === "bypassPermissions") args.push("--dangerously-skip-permissions");
-    else args.push("--permission-mode", o.mode);
-  }
+  args.push(...native.launchArgs);
   args.push(resume ? "--resume" : "--session-id", checkValue("session id", sessionId));
   return args;
 }
@@ -116,6 +102,7 @@ export class ClaudeDriver extends BaseDriver {
   protected async reattach(): Promise<boolean> {
     // Claude Code takes the session up when the next message starts it with --resume
     this.binary();
+    this.checkDedicatedVersion();
     return true;
   }
 
@@ -190,10 +177,12 @@ export class ClaudeDriver extends BaseDriver {
     const opts = this.opts;
     if (opts === undefined) throw new Error("This conversation has not started.");
     const file = this.binary();
+    const { native } = this.admittedMode();
+    this.checkDedicatedVersion();
     this.claimLaunch();
     const resume = this.sessionId !== undefined;
     const sessionId = this.sessionId ?? randomUUID();
-    const args = claudeArgs(opts, sessionId, resume);
+    const args = claudeArgs(opts, native, sessionId, resume);
     const proc = spawnAgent(file, args, { cwd: opts.cwd, env: this.ctx.env }, (child) =>
       this.recordLaunch(child),
     );

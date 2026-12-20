@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, expect, it, vi } from "vitest";
 import type { AcpDescriptor } from "../../../daemon/agents/types.js";
 import { AcpDriver } from "../../../daemon/drivers/acp.js";
+import { driverMode } from "../../../daemon/drivers/modes.js";
 import { fakeMachine, isRequest, Recorder, until } from "./helpers.js";
 
 const descriptor: AcpDescriptor<"agy"> = {
@@ -57,6 +58,7 @@ function open(cfg: Record<string, unknown> = {}) {
     machine.remove();
   });
   const launch = {
+    mapping: driverMode,
     claim: vi.fn(),
     record: vi.fn(),
     exited: vi.fn(),

@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AcpDescriptor } from "../../../daemon/agents/types.js";
-import { agyUsageReport } from "../../../daemon/drivers/agy.js";
+
 import {
   detectAcpAgent,
   probeKey,
@@ -45,12 +45,12 @@ describe("detect", () => {
     });
     expect(byKind(agents, "claude")?.modes.map((m) => m.id)).toEqual([
       "manual",
+      "plan",
       "acceptEdits",
       "auto",
-      "plan",
       "bypassPermissions",
     ]);
-    expect(byKind(agents, "claude")?.reason).toBeUndefined();
+    expect(byKind(agents, "claude")?.reason).toContain("not been tested");
     expect(byKind(agents, "codex")).toMatchObject({
       installed: true,
       version: "0.171.0-alpha.13.2",
@@ -60,14 +60,14 @@ describe("detect", () => {
       efforts: ["low", "high"],
     });
     expect(byKind(agents, "codex")?.modes.map((m) => m.id)).toEqual([
-      "default",
-      "untrusted",
       "read-only",
+      "untrusted",
+      "default",
       "full-access",
     ]);
     expect(byKind(agents, "agy")).toMatchObject({
       installed: true,
-      version: "1.5.20",
+      version: "1.5.30",
       outdated: false,
       loggedIn: true,
       models: [
@@ -86,6 +86,7 @@ describe("detect", () => {
       kind: "claude",
       installed: false,
       minVersion: "2.1",
+      testedUpTo: "unverified",
       outdated: false,
       loggedIn: null,
       reason: "Claude Code is not installed on this computer: no `claude` on the login PATH.",
@@ -152,28 +153,7 @@ describe("usage", () => {
       plan: "pro",
       account: "person@example.com",
     });
-    expect(await r.usage("agy")).toEqual({
-      windows: [
-        {
-          id: "gemini-weekly",
-          label: "Weekly limit · Gemini Models",
-          usedPercent: 43,
-          resetsAt: "2026-12-08T10:40:25.000Z",
-        },
-        {
-          id: "gemini-5h",
-          label: "5-hour limit · Gemini Models",
-          usedPercent: 0,
-          resetsAt: "2026-12-04T21:39:44.000Z",
-        },
-        {
-          id: "3p-weekly",
-          label: "Weekly limit · Claude and GPT models",
-          usedPercent: 100,
-          resetsAt: "2026-12-06T05:32:11.000Z",
-        },
-      ],
-    });
+    expect(await r.usage("agy")).toMatchObject({ unsupported: true });
   });
 
   it("says why there are no numbers instead of inventing them", async () => {
@@ -184,23 +164,24 @@ describe("usage", () => {
       unsupported: true,
       reason: "Codex is not logged in. Run `codex login` on this computer.",
     });
-    expect(await r.usage("agy")).toEqual({
-      unsupported: true,
-      reason: "Antigravity is not logged in. Run `agy` once and sign in.",
+    expect(await r.usage("agy")).toMatchObject({ unsupported: true });
+  });
+  it.each([
+    ["0", true],
+    ["1", false],
+    ["2", null],
+  ] as const)("maps agy login --status exit %s", async (FAKE_LOGIN, expected) => {
+    machine = fakeMachine(["agy"], { FAKE_LOGIN });
+    expect(byKind(await registryOn(machine).detect(), "agy")).toMatchObject({
+      loggedIn: expected,
+      minVersion: "1.5.30",
+      testedUpTo: "unverified",
     });
-    const none = fakeMachine([]);
-    try {
-      expect(await registryOn(none).usage("agy")).toEqual({
-        unsupported: true,
-        reason: "Antigravity is not installed on this computer: no `agy` on the login PATH.",
-      });
-    } finally {
-      none.remove();
-    }
-    expect(agyUsageReport("not json")).toEqual({
-      unsupported: true,
-      reason: "Antigravity did not report its usage.",
-    });
+  });
+  it("refuses agy below 1.5.30 before ACP", async () => {
+    machine = fakeMachine(["agy"], { FAKE_VERSION: "1.5.29" });
+    expect(byKind(await registryOn(machine).detect(), "agy")?.outdated).toBe(true);
+    expect(machine.starts()).toEqual([]);
   });
 });
 
@@ -235,7 +216,11 @@ describe("daemon with the real drivers", () => {
         }),
       ).toEqual({ ok: true });
       await d.events.next(turnEnded("real-1"));
-      expect(eventTypes(d.events, "real-1")).toEqual(["external_message", "external_turn"]);
+      expect(eventTypes(d.events, "real-1")).toEqual([
+        "external_activity",
+        "external_message",
+        "external_turn",
+      ]);
       expect(machine.starts().at(-1)).toMatchObject({
         name: "codex",
         cwd: join(machine.dir, ".capybara/workspace/device"),

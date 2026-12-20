@@ -5,6 +5,7 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { localAgentModePolicy } from "@capybara-hq/plugin-sdk";
+import { descriptors } from "../agents/index.js";
 import type {
   AgentKind,
   Driver,
@@ -15,17 +16,18 @@ import type {
   DriverTurn,
 } from "../protocol.js";
 import { type Env, findExecutable, killTree, lastLine, MissingLaunchHelper } from "./process.js";
+import { versionWarning } from "./version.js";
 
 export const AGENT_LABELS: Record<AgentKind, string> = {
   claude: "Claude Code",
   codex: "Codex",
-  agy: "Antigravity",
+  agy: descriptors.agy.label,
 };
 
 export const AGENT_BINARIES: Record<AgentKind, string> = {
   claude: "claude",
   codex: "codex",
-  agy: "agy",
+  agy: descriptors.agy.binary,
 };
 
 /** Check the actual path at launch, including after process loss. Never normalize away "..". */
@@ -231,6 +233,29 @@ export abstract class BaseDriver implements Driver {
 
   private currentTurn: DriverTurn | undefined;
   private launched = false;
+  protected admittedMode() {
+    const opts = this.opts;
+    if (!opts?.launch || !opts.mode) throw new LaunchError("Missing admitted mapping.");
+    return opts.launch.mapping(this.kind, opts.mode);
+  }
+  private warned = false;
+  protected checkDedicatedVersion() {
+    const warning = versionWarning(
+      { label: AGENT_LABELS[this.kind], testedUpTo: "unverified" },
+      undefined,
+    );
+    if (!warning) return;
+    if (this.opts?.initiator !== "person")
+      throw new LaunchError(`${warning} Agents cannot start it.`);
+    if (this.warned) return;
+    this.warned = true;
+    this.emit({
+      type: "activity",
+      activityId: `${this.nonce}-version`,
+      title: warning,
+      status: "done",
+    });
+  }
   protected claimLaunch() {
     if (this.launched || !this.opts?.launch) throw Error("A fresh tree admission is required.");
     this.opts.launch.claim();
