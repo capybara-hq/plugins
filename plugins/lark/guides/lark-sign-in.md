@@ -9,6 +9,11 @@ opens an account; org membership still comes from invitations or directory sync.
 > refuses a bot connection or directory sync of the same tenant that uses another app. There is one
 > login app, so Lark login serves only the tenant that app belongs to.
 
+> **Bot setup behind an outbound proxy.** Lark long connections are currently unavailable
+> through an outbound proxy. If the channel reports `socket_address_unpinned`, switch its
+> **Inbound mode** to **Webhook**. Register the webhook URL for both events and card callbacks
+> in Lark. Keep the sign-in redirect URL unchanged.
+
 1. In the [Developer Console](https://open.larksuite.com/app) (开发者后台), open the enterprise
    self-built app the bot uses, or create one. Under **Credentials & Basic Info** (凭证与基础信息)
    find the App ID (`cli_…`) and App Secret.

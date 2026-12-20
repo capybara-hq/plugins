@@ -8,7 +8,7 @@ import {
 } from "@capybara-hq/plugin-sdk";
 import { z } from "zod";
 
-/** 各区域的开放平台域名。`feishu`（飞书，国内）先在枚举里预留，M4 只支持 `lark`（国际版）。 */
+/** Keep the published region enum aligned with the reviewed login and API origins. */
 export const REGION_DOMAINS = { lark: "https://open.larksuite.com" } as const;
 /**
  * 各区域网页授权页的域名（https://open.larksuite.com/document/common-capabilities/sso/api/obtain-oauth-code ，
@@ -16,13 +16,13 @@ export const REGION_DOMAINS = { lark: "https://open.larksuite.com" } as const;
  */
 export const REGION_ACCOUNTS = { lark: "https://accounts.larksuite.com" } as const;
 
-/**
- * 自建应用的 App ID（开发者后台「凭证与基础信息」）。格式按 SDK `WSClient.start()` 的校验（`cli_` + 16 位十六进制；
- * 不符时它只打日志、什么也不做）。
- */
+/** Lark app IDs have a cli_ prefix and sixteen hexadecimal digits. */
 export const LarkAppId = z
   .string()
-  .regex(/^cli_[0-9a-fA-F]{16}$/, "must be a Lark App ID such as cli_a1b2c3d4e5f60718");
+  .refine(
+    (value) => /^cli_[0-9a-fA-F]{16}$/.test(value),
+    "must be a Lark App ID such as cli_a1b2c3d4e5f60718",
+  );
 
 /**
  * Directory (`directory@1`) credentials: a Lark custom app (the same app as the org's bot connection and
@@ -60,27 +60,19 @@ export type LarkDirectoryConfig = z.infer<typeof LarkDirectory>;
  * plugin fails if the same tenant uses an app other than the login app.
  *
  * The login and API-base fields are platform-only: `channel@1` and `identity-source@1` carry no org config
- * (login runs before an org is known), and the long connection cannot go through `ctx.net`. `directory` is
+ * (login runs before an org is known), and the kernel owns long-connection discovery. `directory` is
  * overridable: an org saves its own app, otherwise it follows the platform's.
  */
 export const LarkDeployment = z.object({
   region: platformOnly(
-    ui(
-      z
-        .enum(["lark", "feishu"])
-        .default("lark")
-        .refine((r) => r === "lark", {
-          message: "region feishu is reserved; only lark is supported",
-        }),
-      {
-        label: { zh: "区域", en: "Region" },
-        capability: [
-          CHANNEL_EXTENSION_POINT,
-          IDENTITY_SOURCE_EXTENSION_POINT,
-          DIRECTORY_EXTENSION_POINT,
-        ],
-      },
-    ),
+    ui(z.enum(["lark"]).default("lark"), {
+      label: { zh: "区域", en: "Region" },
+      capability: [
+        CHANNEL_EXTENSION_POINT,
+        IDENTITY_SOURCE_EXTENSION_POINT,
+        DIRECTORY_EXTENSION_POINT,
+      ],
+    }),
   ).meta({
     purpose: {
       zh: "选择平台调用开放接口和引导成员登录时使用的 Lark 区域。",

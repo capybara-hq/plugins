@@ -115,6 +115,12 @@ describe("M4 第二段验收：Lark（双副本）", () => {
   it("covers Lark binding, streaming, web approval, failover, sign-in and directory sync", async () => {
     h = await createDualReplicaHarness({
       sourceFixtureGrant: loginAppGrant(LARK),
+      channelFixture: {
+        plugin: "lark",
+        version: loginAppGrant(LARK).version,
+        entry: LARK,
+        origin: lark.url,
+      },
       resolveFrom: PLUGIN_DIR,
       extensions: [MODEL_FAKE, FAKE_IM, LARK],
       pgUrl: pgc.url,
@@ -693,6 +699,8 @@ describe("M4 第二段验收：Lark（双副本）", () => {
       expect(lark.acks.find((a) => a.id === id)?.code, id).toBe(200);
     }
     expect(lark.maxConcurrentSockets()).toBe(1);
+    const auditRows = await db.selectFrom("audit_events").selectAll().execute();
+    expect(JSON.stringify(auditRows)).not.toMatch(/CANARY-|device_id=dev_1/);
     const sends = lark.calls.filter((c) => c.api === "create" || c.api === "reply");
     expect(sends.length).toBe(lark.messages.length);
     const uuids = sends.map((c) => c.body.uuid).filter((u) => u !== undefined);

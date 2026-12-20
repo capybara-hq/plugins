@@ -1,6 +1,4 @@
 import {
-  CHANNEL_EXTENSION_POINT,
-  type Channel,
   configJsonSchema,
   type InboundEvent,
   isPlatformOnly,
@@ -16,8 +14,9 @@ import {
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { z } from "zod";
 import { decodeActionValue, VALUE_KEY } from "../src/actions.js";
-import { createLarkChannel, MIN_EDIT_INTERVAL_MS } from "../src/channel.js";
+import { MIN_EDIT_INTERVAL_MS, createLarkChannel as rawChannel } from "../src/channel.js";
 import plugin from "../src/index.js";
+import { createLarkChannel } from "./broker.js";
 
 let lark: FakeLarkServer;
 const LOGIN_APP = { appId: "cli_0000000000000001", appSecret: "login-app-secret-3c4d" };
@@ -45,13 +44,11 @@ afterAll(async () => {
   await lark?.stop();
 });
 
-const channel = (o: { reconnectBaseMs?: number } = {}) =>
+const channel = () =>
   createLarkChannel({
     fetch,
     apiUrl: lark.url,
     log,
-    reconnectBaseMs: o.reconnectBaseMs ?? 20,
-    statusPollMs: 50,
   });
 const config = () => ({ appId: lark.appId, appSecret: lark.appSecret });
 const signal = () => new AbortController().signal;
@@ -100,7 +97,7 @@ describe("plugin manifest", () => {
     expect(plugin.provides).toEqual(["channel@1", "identity-source@1", "directory@1"]);
     expect(plugin.permissions).toMatchObject({
       kv: true,
-      fullAccess: { rawEgress: { purpose: { zh: expect.any(String), en: expect.any(String) } } },
+
       network: ["open.larksuite.com", "accounts.larksuite.com"],
     });
     const dep = plugin.config?.deployment;
@@ -381,7 +378,7 @@ describe("send / update", () => {
     expect(lark.cardText(final)).toContain("已批准");
   });
 
-  it("concurrent calls on a cold cache share one tenant token fetch", async () => {
+  it("concurrent sends use independently brokered tenant tokens", async () => {
     const ch = channel();
     const before = lark.tokensIssued();
     await Promise.all(
@@ -395,7 +392,7 @@ describe("send / update", () => {
         }),
       ),
     );
-    expect(lark.tokensIssued()).toBe(before + 1);
+    expect(lark.tokensIssued()).toBe(before + 5);
   });
 
   it("a group target with a malformed threadId is rejected, not sent to the chat top level", async () => {
@@ -517,39 +514,29 @@ describe("sendFile", () => {
 });
 
 describe("connect (long connection)", () => {
-  it("keeps the marked login app on the original channel socket without a broker", async () => {
-    expect(
-      plugin.permissions?.credentialPlacements?.find((p) => p.id === "login-app")
-        ?.platformCredential,
-    ).toBe(true);
-    expect(plugin.permissions?.channelCredentials).toBeUndefined();
-    expect(plugin.permissions?.fullAccess?.rawEgress).toBeDefined();
-    let registered: Channel | undefined;
-    const ctx = {
-      config: { apiUrl: lark.url },
-      log,
-      net: { fetch },
-      provide(point: unknown, implementation: unknown) {
-        if (point === CHANNEL_EXTENSION_POINT) registered = implementation as Channel;
-      },
-    };
-    await plugin.setup(ctx as unknown as Parameters<typeof plugin.setup>[0]);
-    if (!registered) throw new Error("Lark channel was not registered");
-    const { events } = await connect(undefined, registered);
-    const id = lark.pushEvent(
-      larkMessageEvent({
-        openId: "ou_alice",
-        chatId: "oc_direct",
-        chatType: "p2p",
-        text: "direct socket",
-      }),
-    );
-    expect((await lark.waitForAck(id, 5000)).code).toBe(200);
-    expect(events).toMatchObject([{ text: "direct socket" }]);
-  });
-
   it("the profile lookup's token refresh stays within the 1 s budget (event acked promptly)", async () => {
-    const { events } = await connect();
+    const kv = new Map<string, string>();
+    const provider = createLarkChannel({
+      fetch,
+      apiUrl: lark.url,
+      log,
+      kv: {
+        get: async (k) => kv.get(k) ?? null,
+        set: async (k, v) => {
+          kv.set(k, v);
+        },
+        del: async (k) => {
+          kv.delete(k);
+        },
+        incr: async () => 1,
+      },
+    });
+    const { events } = await connect(undefined, provider);
+    await lark.waitForAck(
+      lark.pushEvent(
+        larkMessageEvent({ openId: "ou_alice", chatId: "oc_dm3", chatType: "p2p", text: "warm" }),
+      ),
+    );
     lark.revokeTokens();
     lark.delay("token", 3000);
     try {
@@ -767,16 +754,16 @@ describe("connect (long connection)", () => {
     expect(lark.maxConcurrentSockets()).toBeGreaterThanOrEqual(1);
   });
 
-  it("keeps failing to stay connected → throws after 5 short-lived connections", async () => {
-    lark.dropNextConnections(5);
+  it("keeps failing to stay connected → throws after the bounded retry budget", async () => {
+    lark.dropNextConnections(6);
     const before = lark.connectionsOpened();
     const started = Date.now();
     const err = await channel()
       .connect({ connectionId: "c", config: config(), signal: signal(), onEvent: async () => {} })
       .catch((e: Error) => e);
     expect(err).toBeInstanceOf(Error);
-    expect((err as Error).message).toMatch(/keeps closing/);
-    expect(lark.connectionsOpened() - before).toBe(5);
+    expect((err as Error).message).toMatch(/socket_closed|socket_frame_invalid/);
+    expect(lark.connectionsOpened() - before).toBe(6);
     expect(Date.now() - started).toBeGreaterThanOrEqual(150);
   });
 
@@ -785,7 +772,7 @@ describe("connect (long connection)", () => {
     const err = await channel()
       .connect({ connectionId: "c", config: config(), signal: signal(), onEvent: async () => {} })
       .catch((e: Error) => e);
-    expect((err as Error).message).toMatch(/1000040350/);
+    expect((err as Error).message).toMatch(/socket_vendor_error/);
   });
 
   it("bad credentials → throws before opening the long connection, without the secret", async () => {
@@ -843,3 +830,16 @@ describe("connect (long connection)", () => {
 function never(): never {
   throw new Error("missing");
 }
+
+it("requires the channel broker even when raw credentials are supplied", async () => {
+  await expect(
+    rawChannel({ fetch, apiUrl: lark.url, log }).verify({ config: config(), signal: signal() }),
+  ).rejects.toThrow("broker");
+});
+it("declares reviewed Lark channel and identity exchanges without raw egress", () => {
+  expect(plugin.permissions?.fullAccess).toBeUndefined();
+  expect(plugin.permissions?.identityPolicy?.verification.kind).toBe("lark-profile");
+  expect(plugin.permissions?.channelCredentials?.map((item) => item.scheme)).toContain(
+    "lark-socket",
+  );
+});
