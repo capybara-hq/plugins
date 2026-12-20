@@ -249,7 +249,7 @@ it("brokers the selected workspace and restricts the list and stream queries", a
     let provider!: ModelProvider;
     const config = {
       region: "eu-central-1",
-      workspaceId: "WS-1",
+      workspaceId: "ws-1",
       get apiKey(): never {
         throw new Error("read apiKey");
       },
@@ -282,10 +282,12 @@ it("brokers the selected workspace and restricts the list and stream queries", a
       }),
     ).rejects.toMatchObject({ kind: "auth" });
     const base = "https://ws-1.eu-central-1.maas.aliyuncs.com/api/v1";
-    const list = `${base}/models?page_no=1&page_size=200&supports=inference&language=zh-CN`;
+    const list = (page: number) =>
+      `${base}/models?page_no=${page}&page_size=200&supports=inference&language=zh-CN`;
     expect(sent).toEqual([
-      [list, null, "catalog"],
-      [`${list}&model=qwen-flash`, null, "stream-model"],
+      [list(1), null, "catalog"],
+      [list(2), null, "catalog"],
+      [`${list(1)}&model=qwen-flash`, null, "stream-model"],
       [`${base}/services/aigc/text-generation/generation`, null, "text"],
     ]);
   } finally {
@@ -294,8 +296,19 @@ it("brokers the selected workspace and restricts the list and stream queries", a
 });
 
 it("excludes punycode workspace labels and emits no pattern", () => {
-  expect(DeploymentConfig.safeParse({ apiKey: "fixture", workspaceId: "XN--ws" }).success).toBe(
+  expect(DeploymentConfig.safeParse({ apiKey: "fixture", workspaceId: "xn--ws" }).success).toBe(
     false,
   );
   expect(JSON.stringify(configJsonSchema(DeploymentConfig))).not.toContain('"pattern"');
+});
+
+it("rejects uppercase workspace IDs at configuration time", () => {
+  const result = DeploymentConfig.safeParse({ apiKey: "fixture", workspaceId: "WS-1" });
+  expect(result.success).toBe(false);
+  expect(result.error?.issues).toContainEqual(
+    expect.objectContaining({
+      path: ["workspaceId"],
+      message: expect.stringContaining("lowercase"),
+    }),
+  );
 });

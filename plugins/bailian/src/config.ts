@@ -49,10 +49,9 @@ export const DeploymentConfig = z.object({
     // Becomes part of the host name: letters, digits and dashes only
     z
       .string()
-      .toLowerCase()
       .refine(
         (id) => /^[a-z0-9][a-z0-9-]{0,62}$/.test(id) && !id.startsWith("xn--"),
-        "invalid workspace ID",
+        "The workspace ID must be lowercase. Use 1–63 letters, digits or hyphens, starting with a letter or digit. The xn-- prefix is reserved.",
       )
       .optional()
       .meta({
@@ -64,8 +63,8 @@ export const DeploymentConfig = z.object({
     {
       label: { zh: "业务空间 ID", en: "Workspace ID" },
       help: {
-        zh: "除美国（弗吉尼亚）外的地域必填；北京地域不填时使用 dashscope.aliyuncs.com",
-        en: "Required outside US (Virginia); without it Beijing uses dashscope.aliyuncs.com",
+        zh: "业务空间 ID 必须使用小写字母。美国（弗吉尼亚）无需填写，北京地域不填时使用 dashscope.aliyuncs.com，其他地域必填。",
+        en: "The workspace ID must be lowercase. It is optional in US (Virginia) and Beijing. Beijing defaults to dashscope.aliyuncs.com.",
       },
     },
   ),
