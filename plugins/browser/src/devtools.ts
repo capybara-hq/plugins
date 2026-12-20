@@ -399,32 +399,23 @@ function devtool(deps: BrowserDeps, spec: ToolSpec, op: ToolOp["op"]): ToolHandl
   };
 }
 
-function permissionsTool(deps: BrowserDeps): ToolHandler {
-  const base = devtool(deps, PERMISSIONS, "permissions");
+function uniqueArrayDevtool(
+  deps: BrowserDeps,
+  spec: ToolSpec,
+  op: ToolOp["op"],
+  field: string,
+  plural: string,
+  singular: string,
+): ToolHandler {
+  const base = devtool(deps, spec, op);
   return async (input, call) => {
-    const permissions =
+    const items =
       typeof input === "object" && input !== null
-        ? (input as Record<string, unknown>).permissions
+        ? (input as Record<string, unknown>)[field]
         : undefined;
-    if (Array.isArray(permissions) && new Set(permissions).size !== permissions.length) {
+    if (Array.isArray(items) && new Set(items).size !== items.length) {
       throw new ToolError(
-        "browser_permissions does not accept duplicate permission names; pass each permission once and retry.",
-      );
-    }
-    return base(input, call);
-  };
-}
-
-function storageTool(deps: BrowserDeps): ToolHandler {
-  const base = devtool(deps, STORAGE, "storage");
-  return async (input, call) => {
-    const kinds =
-      typeof input === "object" && input !== null
-        ? (input as Record<string, unknown>).kinds
-        : undefined;
-    if (Array.isArray(kinds) && new Set(kinds).size !== kinds.length) {
-      throw new ToolError(
-        "browser_storage does not accept duplicate storage kinds; pass each kind once and retry.",
+        `${spec.name} does not accept duplicate ${plural}; pass each ${singular} once and retry.`,
       );
     }
     return base(input, call);
@@ -470,11 +461,24 @@ export function registerDevTools(
   deps: BrowserDeps,
 ): void {
   ctx.tools.register(VIEWPORT, devtool(deps, VIEWPORT, "viewport"));
-  ctx.tools.register(PERMISSIONS, permissionsTool(deps));
+  ctx.tools.register(
+    PERMISSIONS,
+    uniqueArrayDevtool(
+      deps,
+      PERMISSIONS,
+      "permissions",
+      "permissions",
+      "permission names",
+      "permission",
+    ),
+  );
   ctx.tools.register(CONSOLE, devtool(deps, CONSOLE, "console"));
   ctx.tools.register(NETWORK, devtool(deps, NETWORK, "network"));
   ctx.tools.register(EVALUATE, devtool(deps, EVALUATE, "evaluate"));
-  ctx.tools.register(STORAGE, storageTool(deps));
+  ctx.tools.register(
+    STORAGE,
+    uniqueArrayDevtool(deps, STORAGE, "storage", "kinds", "storage kinds", "kind"),
+  );
   ctx.tools.register(PDF, devtool(deps, PDF, "pdf"));
   ctx.tools.register(DRAG, devtool(deps, DRAG, "drag"));
   ctx.tools.register(DRAG_AT, devtool(deps, DRAG_AT, "drag_at"));

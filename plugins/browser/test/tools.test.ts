@@ -987,7 +987,7 @@ describe("browser tools", () => {
         rejected.push(spec.name);
       }
     }
-    expect(rejected).toEqual([]);
+    expect(rejected.sort()).toEqual([]);
   });
 
   it("browser_permissions refuses duplicate permission names without calling the device", async () => {
