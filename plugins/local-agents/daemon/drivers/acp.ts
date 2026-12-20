@@ -195,7 +195,9 @@ export class AcpDriver extends BaseDriver {
     const identity = fileIdentity(file);
     const identified = d.preExecIdentity?.(file);
     if (identified === "unknown")
-      throw new LaunchError(`Could not verify the identity of ${d.label}.`);
+      throw new LaunchError(
+        `Could not verify the identity of ${d.label}. ${d.installSteps ?? ""}`.trim(),
+      );
     if (identified === "legacy") throw new LaunchError(`Unsupported legacy ${d.label}.`);
     const o = { ...this.ctx, home: this.ctx.home ?? this.ctx.env.HOME ?? opts.cwd };
     this.version = await probeVersion(d, file, o);
@@ -228,6 +230,10 @@ export class AcpDriver extends BaseDriver {
       throw new LaunchError("The launch was stopped or the binary changed.");
     checkDirectory(opts.cwd);
     this.claimLaunch();
+    if (d.preExecIdentity && d.preExecIdentity(file) !== "ok")
+      throw new LaunchError(
+        `Could not verify the identity of ${d.label}. ${d.installSteps ?? ""}`.trim(),
+      );
     const proc = spawnAgent(
       file,
       [...d.acpArgs, ...mode.native.launchArgs],
@@ -673,7 +679,6 @@ export class AcpDriver extends BaseDriver {
     const version = this.version;
     const offered = list(params.options);
     const questions = rules.questionSet?.(call, offered) ?? true;
-    let modeChange = false;
     for (const o of offered) {
       const raw = str(o.optionId);
       if (!raw || raw.length > 256 || seen.has(raw)) {
@@ -683,9 +688,9 @@ export class AcpDriver extends BaseDriver {
       }
       seen.add(raw);
       let decision: AnswerDecision | undefined;
-      if (rules.modeChanging?.includes(raw) || rules.modeChangingPattern?.test(raw)) {
-        modeChange = true;
-      } else if (!rules.dropped?.includes(raw)) {
+      const modeChange = rules.modeChanging?.includes(raw) || rules.modeChangingPattern?.test(raw);
+      const persistent = rules.dropped?.includes(raw) || rules.persistentPattern?.test(raw);
+      if (!modeChange && !persistent) {
         if (questions && rules.question?.(call, o)) decision = "choice";
         else if (o.kind === "allow_once") decision = "allow";
         else if (o.kind === "reject_once") decision = "deny";
@@ -711,7 +716,7 @@ export class AcpDriver extends BaseDriver {
       const name = (str(o.name) || raw).slice(0, 200);
       shown.push({ id: ours, decision, label: { zh: name, en: name } });
     }
-    if (!shown.length && (modeChange || rules.silentWhenFiltered)) {
+    if (!shown.length && rules.silentWhenFiltered) {
       cancel();
       return;
     }

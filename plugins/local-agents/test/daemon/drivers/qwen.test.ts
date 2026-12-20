@@ -172,3 +172,16 @@ it("rejects versions below 0.6.1 before ACP", async () => {
   await expect(driver.start(opts)).rejects.toThrow("0.6.1");
   expect(m.starts()).toEqual([]);
 });
+it("reports why it cancelled the only mode-changing option", async () => {
+  const { driver, opts, rec, wire } = open({
+    options: [{ optionId: "proceed_once_and_switch_to_default", kind: "allow_once" }],
+  });
+  await driver.start({ ...opts, text: "ask" });
+  await until(() => wire().some((x) => x.result?.outcome?.outcome === "cancelled"));
+  expect(rec.events.filter(isRequest)).toEqual([]);
+  expect(
+    rec.events.some(
+      (e) => e.type === "activity" && e.title.includes("No usable permission options"),
+    ),
+  ).toBe(true);
+});

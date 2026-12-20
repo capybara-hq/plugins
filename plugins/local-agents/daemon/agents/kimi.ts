@@ -11,10 +11,12 @@ function identify(file: string) {
       const head = Buffer.alloc(256);
       const size = readSync(fd, head, 0, head.length, 0);
       if (!size) return "unknown";
-      const first = head.toString("utf8", 0, size).split("\n", 1)[0] ?? "";
-      if (/^#!.*(?:python|pypy)/i.test(first)) return "legacy";
-      if (first.startsWith("#!") && first.length === head.length) return "unknown";
-      return "ok";
+      const prefix = head.toString("utf8", 0, size);
+      if (/python|pypy|\buv\s+run\b|pipx|conda/i.test(prefix)) return "legacy";
+      const newline = head.subarray(0, size).indexOf(0x0a);
+      if (newline < 0) return "unknown";
+      const first = head.toString("utf8", 0, newline);
+      return /^#![ \t]*\/(?:[^\s/\0]+\/)*(?:env[ \t]+)?node\r?$/.test(first) ? "ok" : "unknown";
     } finally {
       closeSync(fd);
     }
@@ -43,7 +45,7 @@ export const kimi: AcpDescriptor<"kimi"> = {
   loginSteps: "Run `kimi login` on this computer.",
   options: {
     silentWhenFiltered: true,
-    dropped: ["approve_always", "allow_always", "reject_always"],
+    persistentPattern: /always|session|forever|permanent/i,
     modeChangingPattern: /^plan_/i,
     questionSet(call, options) {
       const raw = call.rawInput;
@@ -53,14 +55,19 @@ export const kimi: AcpDescriptor<"kimi"> = {
         "type" in raw &&
         raw.type === "question" &&
         options.every(
-          (o) => typeof o.optionId === "string" && !/allow|approv|^plan_/i.test(o.optionId),
+          // A question marker cannot downgrade even one permission in the set.
+          (o) =>
+            o.kind === "reject_once" &&
+            typeof o.optionId === "string" &&
+            !/allow|approv|accept|proceed|^yes$|^plan_/i.test(o.optionId),
         )
       );
     },
-    question: (_, o) => o.kind === "allow_once" || o.kind === "reject_once",
+    question: (_, o) => o.kind === "reject_once",
   },
   errors: {},
   quirks: [
+    "Only Node entry points from the npm distribution are supported. Verify the official installer format on hardware before adding native binaries.",
     "Legacy set_mode can return without reporting the effective mode.",
     "Plan exits, revisions and numbered plan choices remain unavailable pending verification.",
     "Verify the ordinary question marker and session scope on hardware.",

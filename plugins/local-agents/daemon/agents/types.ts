@@ -18,6 +18,7 @@ export interface UsageSource extends Command {
 export interface OptionRules {
   session?: readonly { optionId: string; minVersion: string; maxVersion: string }[];
   silentWhenFiltered?: boolean;
+  persistentPattern?: RegExp;
   dropped?: readonly string[];
   modeChangingPattern?: RegExp;
   questionSet?: (

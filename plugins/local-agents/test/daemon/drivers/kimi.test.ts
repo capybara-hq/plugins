@@ -102,7 +102,7 @@ require("node:fs").writeFileSync(require("node:path").join(process.env.FAKE_STAT
   writeFileSync(file, "#!/usr/bin/python3.12\n");
   expect(identify?.(file)).toBe("legacy");
   writeFileSync(file, "#!/bin/sh\n" + " ".repeat(256) + "python");
-  expect(identify?.(file)).toBe("ok");
+  expect(identify?.(file)).toBe("unknown");
 });
 it.each(["kimi, version 1.52.0", "2.8.9"])("rejects %s before ACP", async (version) => {
   const { detect, d, opts, log } = setup({ version });
@@ -146,7 +146,10 @@ const question = { rawInput: { type: "question" } };
 const options = (...ids: string[]) =>
   ids.map((optionId) => ({ optionId, kind: optionId === "reject" ? "reject_once" : "allow_once" }));
 it.each([
-  { ids: ["one", "two"], expected: ["choice", "choice"] },
+  ...["one", "yes", "proceed_once", "accept"].map((id) => ({
+    ids: [id, "reject"],
+    expected: ["allow", "deny"],
+  })),
   { ids: ["one", "approve_once", "reject"], expected: ["allow", "allow", "deny"] },
   { ids: ["one", "allow_always", "approve_always"], expected: ["allow"] },
   { ids: ["one", "plan_revise"], expected: ["allow"] },
@@ -225,4 +228,76 @@ it("checks the resolved executable again between detection probes", async () => 
     spy.mockRestore();
     guard.mockRestore();
   }
+});
+it.each(["python3", "pypy", "uv run", "pipx", "conda"])(
+  "rejects a shell trampoline containing %s",
+  (program) => {
+    const { m } = setup();
+    const file = join(m.dir, "shim");
+    writeFileSync(
+      file,
+      `#!/bin/sh\n'''exec' "/Library/Application Support/bin/${program}" "$0" "$@"`,
+    );
+    expect(descriptors.kimi.preExecIdentity?.(file)).toBe("legacy");
+  },
+);
+it("only accepts a complete Node shebang and inspects all 256 bytes", () => {
+  const { m } = setup();
+  const file = join(m.dir, "entry");
+  function identify(data: string | Buffer) {
+    writeFileSync(file, data);
+    return descriptors.kimi.preExecIdentity?.(file);
+  }
+  expect(identify(Buffer.from([0xcf, 0xfa, 0xed, 0xfe]))).toBe("unknown");
+  expect(identify("#!/usr/bin/env node\n")).toBe("ok");
+  expect(identify("#!/opt/homebrew/bin/node\n")).toBe("ok");
+  expect(identify("#!/usr/bin/env notnode\n")).toBe("unknown");
+  expect(identify("#!/usr/bin/env node\n// python")).toBe("legacy");
+  expect(identify("#!/" + "界".repeat(82) + "aa/node\n")).toBe("unknown");
+});
+it("offers installation steps for unknown binaries and checks identity immediately before spawn", async () => {
+  const { d, opts, log } = setup();
+  const guard = vi.spyOn(descriptors.kimi, "preExecIdentity");
+  try {
+    await expect(
+      d.start({
+        ...opts,
+        launch: {
+          ...opts.launch,
+          claim() {
+            guard.mockReturnValue("unknown");
+          },
+        },
+      }),
+    ).rejects.toThrow(/npm install/);
+    expect(log("calls")).toEqual([[["--version"], "1"]]);
+  } finally {
+    guard.mockRestore();
+  }
+});
+it.each(["approve_once", "allow_once", "yes", "proceed_once", "accept", "plan_approve", "neutral"])(
+  "requires question markers and no approval id or kind across the request (%s)",
+  async (optionId) => {
+    const { d, opts, rec } = setup({
+      toolCall: question,
+      options: [
+        { optionId, kind: "reject_once" },
+        { optionId: "two", kind: "reject_once" },
+      ],
+    });
+    await d.start({ ...opts, text: "ask" });
+    const req = await rec.next(isRequest);
+    expect(req.options.at(-1)?.decision).toBe(optionId === "neutral" ? "choice" : "deny");
+  },
+);
+it("filters persistent kinds and IDs even on one-time options", async () => {
+  const { d, opts, rec } = setup({
+    toolCall: question,
+    options: [
+      ...options("always_continue", "thisSession", "forever_ok", "grant_permanently", "reject"),
+      { optionId: "other", kind: "allow_always" },
+    ],
+  });
+  await d.start({ ...opts, text: "ask" });
+  expect((await rec.next(isRequest)).options.map((o) => o.decision)).toEqual(["deny"]);
 });
