@@ -279,6 +279,27 @@ describe("devices", () => {
 describe("add", () => {
   const add = (kind: AgentKind, deviceId = MAC) => act("add", { deviceId, kind });
 
+  it("validates the whole selection in one probe and preserves existing defaults", async () => {
+    await store.addAgent(OWNER, MAC, "claude");
+    await store.setDefaults(OWNER, MAC, "claude", { model: "opus" });
+    daemon([detection("codex"), detection("agy", { loggedIn: null })]);
+    const payload = { deviceId: MAC, kinds: ["claude", "codex", "agy"] };
+    expect(await act("add", payload)).toHaveProperty("invalidate");
+    expect(c.requests.map((r) => r.body)).toEqual([{ op: "detect" }]);
+    expect(await store.addedAgents(OWNER)).toEqual([
+      { deviceId: MAC, kind: "claude", showInPicker: true, defaults: { model: "opus" } },
+      { deviceId: MAC, kind: "codex", showInPicker: true, defaults: {} },
+      { deviceId: MAC, kind: "agy", showInPicker: true, defaults: {} },
+    ]);
+  });
+
+  it("does not partially add a stale or malformed selection", async () => {
+    daemon([detection("codex"), detection("agy", { loggedIn: false })]);
+    for (const kinds of [[], ["codex", "bogus"], ["codex", "codex"], ["codex", "agy"]])
+      expect(await act("add", { deviceId: MAC, kinds })).not.toHaveProperty("invalidate");
+    expect(await store.addedAgents(OWNER)).toEqual([]);
+  });
+
   it("detects first and adds an agent that can run", async () => {
     daemon([detection("claude")]);
     expect(await add("claude")).toEqual({ invalidate: ["devices", "usage"] });

@@ -3,7 +3,7 @@
 import { type FakeHost, renderWithFakeHost } from "@capybara-hq/plugin-client/testing";
 import { act, createElement, type ReactNode } from "react";
 import { afterEach, describe, expect, it } from "vitest";
-import { AgentsPage, bar } from "../src/client/page.js";
+import { AgentsPage } from "../src/client/page.js";
 import extension from "../src/client.js";
 import type { DevicesResult, UsageResult } from "../src/page-types.js";
 
@@ -43,13 +43,44 @@ function richer() {
       p.actions as ReactNode,
       p.children as ReactNode,
     );
-  wrapped.DetailPage = (p) =>
+  wrapped.KeyValue = (p) =>
     createElement(
-      "div",
-      { "data-fake-design": "DetailPage" },
-      String((p.header as { title: string }).title),
+      "dl",
+      null,
+      ...(p.rows as { k: string; v: string }[]).map((r) =>
+        createElement("dt", { key: r.k }, `${r.k} ${r.v}`),
+      ),
+    );
+  wrapped.FormSection = (p) =>
+    createElement(
+      "section",
+      null,
+      p.title as ReactNode,
+      p.description as ReactNode,
       p.children as ReactNode,
     );
+  const template: Design[string] = (p) => {
+    const h = p.header as { title: string; actions?: { label: string; onSelect(): void }[] };
+    const row = p.actionRow as
+      | { primary: { label: string; disabled: boolean; onSelect(): void } }
+      | undefined;
+    return createElement(
+      "div",
+      null,
+      h.title,
+      h.actions?.map((a) =>
+        createElement("button", { type: "button", key: a.label, onClick: a.onSelect }, a.label),
+      ),
+      p.children as ReactNode,
+      row &&
+        createElement(
+          "button",
+          { type: "button", disabled: row.primary.disabled, onClick: row.primary.onSelect },
+          row.primary.label,
+        ),
+    );
+  };
+  wrapped.FormPage = wrapped.DetailPage = wrapped.ListPage = template;
   g.design = wrapped;
 }
 
@@ -79,6 +110,7 @@ const DEVICES: DevicesResult = {
           kind: "codex",
           label: "Codex",
           status: "pending",
+          loggedIn: false,
           found: true,
           version: "0.180.0",
           step: {
@@ -121,11 +153,16 @@ const USAGE: UsageResult = {
     {
       deviceId: "dev-mac",
       kind: "claude",
-      fetchedAt: "2026-12-04T10:00:00.000Z",
+      fetchedAt: new Date().toISOString(),
       plan: "Max",
       account: "me@example.com",
       windows: [
-        { id: "5h", label: "5 hours", leftPercent: 60, resetsAt: "2026-12-04T15:00:00.000Z" },
+        {
+          id: "5h",
+          label: "5 hours",
+          leftPercent: 60,
+          resetsAt: new Date(Date.now() + 3600000).toISOString(),
+        },
         { id: "weekly", label: "Week", leftPercent: 7, resetsAt: null },
       ],
     },
@@ -135,6 +172,7 @@ const USAGE: UsageResult = {
 type Call = { id: string; payload: unknown };
 const calls: Call[] = [];
 
+let params: Record<string, string> = {};
 function mount(
   over: {
     locale?: "zh" | "en";
@@ -144,8 +182,10 @@ function mount(
   } = {},
 ) {
   calls.length = 0;
+  params = {};
   host = renderWithFakeHost(createElement(AgentsPage), {
     slot: "org.page",
+    params,
     plugin: "local-agents",
     contribution: "agents",
     locale: over.locale ?? "en",
@@ -164,7 +204,7 @@ describe("the local agents page", () => {
     expect(Object.keys(extension.components ?? {})).toEqual(["agents"]);
   });
 
-  it("shows each device, its agents' status, and detect for the one not added", async () => {
+  it("shows each device, its agents' status, and hides undetected tools", async () => {
     mount();
     await flush();
     expect(text()).toContain("Local agents");
@@ -173,9 +213,9 @@ describe("the local agents page", () => {
     expect(text()).toContain("Claude Code");
     expect(text()).toContain("2.1.3");
     expect(text()).toContain("Ready");
-    expect(text()).toContain("Pending");
-    expect(text()).toContain("Not added");
-    expect(text()).toContain("Not found");
+    expect(text()).toContain("Signed out");
+    expect(text()).not.toContain("Antigravity");
+    expect(text()).not.toContain("Not found");
   });
 
   it("shows the pending step with its command and a copy action", async () => {
@@ -183,50 +223,142 @@ describe("the local agents page", () => {
     await flush();
     expect(text()).toContain("Run `codex login`.");
     expect(text()).toContain("codex login");
-    expect([...document.querySelectorAll("button")].some((b) => b.textContent === "Copy")).toBe(
-      true,
+    expect(document.querySelector("code")?.textContent).toBe("codex login");
+  });
+  it("keeps account data in details and displays the tightest window first", async () => {
+    mount();
+    await flush();
+    expect(text()).not.toContain("me@example.com");
+    expect(document.querySelectorAll("meter")).toHaveLength(1);
+    expect(document.querySelector("meter")?.value).toBe(7);
+    expect(document.querySelector("a")?.getAttribute("href")).toBe(
+      "/?agent=target%3Alocal-agents%3Aclaude&deviceId=dev-mac",
     );
+    await openDetails();
+    expect(text()).toContain("me@example.com");
+    expect(document.querySelectorAll("meter")).toHaveLength(2);
   });
-
-  it("shows usage expanded with percent left, resets, a warning under 10% and the account", async () => {
+  it("hides expired and stale readings without dropping measured zero", async () => {
+    const usage = structuredClone(USAGE);
+    const windows = usage.usage[0]?.windows;
+    if (!windows?.[0] || !windows[1]) throw Error("fixture");
+    windows[0].resetsAt = new Date(0).toISOString();
+    windows[1].leftPercent = 0;
+    mount({ usage });
+    await flush();
+    expect(document.querySelector("meter")?.value).toBe(0);
+  });
+  it("does not display old quota reports", async () => {
+    mount({
+      usage: {
+        refreshing: false,
+        usage: USAGE.usage.map((u) => ({ ...u, fetchedAt: new Date(0).toISOString() })),
+      },
+    });
+    await flush();
+    expect(document.querySelector("meter")).toBeNull();
+  });
+  it("keeps hidden cards last and never links them", async () => {
+    const devices = structuredClone(DEVICES);
+    const row = devices.devices[0]?.agents[0];
+    if (!row) throw Error("fixture");
+    row.showInPicker = false;
+    mount({ devices });
+    await flush();
+    expect(text()).toContain("Hidden");
+    expect(text().indexOf("Claude Code")).toBeGreaterThan(text().indexOf("Codex"));
+    expect(document.querySelector("a")).toBeNull();
+  });
+  it("keeps unlisted defaults visible only with a confirmed detection", async () => {
+    const devices = structuredClone(DEVICES);
+    const row = devices.devices[0]?.agents[0];
+    if (!row) throw Error("fixture");
+    row.defaultModelUnavailable = true;
+    row.defaults.model = "old";
+    mount({ devices });
+    await flush();
+    expect(text()).toContain("Default model unavailable");
+    await openDetails();
+    expect(text()).toContain("old (not listed)");
+  });
+  it("permits owner launches for unknown sign-in and untested versions", async () => {
+    const devices = structuredClone(DEVICES);
+    for (const a of devices.devices[0]?.agents ?? []) {
+      a.status = "ready";
+      a.loggedIn = null;
+      delete a.step;
+      if (a.kind === "agy") {
+        a.found = true;
+        a.versionStatus = "unverified";
+      }
+    }
+    mount({ devices });
+    await flush();
+    expect(document.querySelectorAll("a")).toHaveLength(3);
+    expect(text()).toContain("Untested");
+  });
+  it.each(["zh", "en"] as const)(
+    "shows reported metadata on the right device in %s",
+    async (locale) => {
+      const devices = {
+        ...DEVICES,
+        devices: DEVICES.devices.map((d) => ({
+          ...d,
+          lastSeenAt: d.online ? null : "2026-12-19T08:30:00Z",
+          serviceVersion: d.online ? "0.1.0-rc.17" : null,
+        })),
+      };
+      const seen = locale === "zh" ? "上次在线" : "Last seen";
+      const version = locale === "zh" ? "服务版本" : "Service version";
+      mount({ devices, locale });
+      await flush();
+      expect(text()).toContain(seen);
+      expect(text()).not.toContain(version);
+      await click(button(locale === "zh" ? "系统设置" : "Settings"));
+      const rows = [...document.querySelectorAll('[data-fake-design="ItemListItem"]')];
+      const mac = rows.find((el) => el.textContent?.startsWith("Mac"))?.textContent;
+      const box = rows.find((el) => el.textContent?.startsWith("Box"))?.textContent;
+      expect(mac).toContain(`${version} 0.1.0-rc.17`);
+      expect(mac).not.toContain(seen);
+      expect(box).toContain(seen);
+      expect(box).not.toContain(version);
+      expect(text()).not.toMatch(/undefined|null|Invalid Date/);
+    },
+  );
+  it("hides last seen for online devices even when a timestamp is reported", async () => {
+    const devices = structuredClone(DEVICES);
+    const mac = devices.devices.find((d) => d.online);
+    if (!mac) throw Error("missing online device");
+    mac.lastSeenAt = "2026-12-19T08:30:00Z";
+    mac.serviceVersion = "1.2.3";
+    mount({ devices });
+    await flush();
+    expect(text()).not.toContain("Last seen");
+    await click(button("Settings"));
+    expect(text()).not.toContain("Last seen");
+    expect(text()).toContain("Service version 1.2.3");
+  });
+  it("keeps settings limited to member links and detection", async () => {
     mount();
     await flush();
-    expect(text()).toContain("60% left");
-    expect(text()).toContain("7% left");
-    expect(text()).toContain("Low");
-    expect(text()).toContain("Resets");
-    expect(text()).toContain("Max · me@example.com");
-    expect(text()).toContain("██████░░░░");
+    await click(button("Settings"));
+    expect(host?.navigations.at(-1)).toEqual({ params: { view: "settings" } });
+    expect([...document.querySelectorAll("button")].some((b) => b.textContent === "Back")).toBe(
+      false,
+    );
+    expect(text()).not.toMatch(/Token usage|Last seen|Service version/);
+    expect(document.querySelector('a[href="/account/notifications"]')).toBeTruthy();
+    await click(button("Check all devices now"));
+    expect(calls.at(-1)).toEqual({ id: "refreshUsage", payload: {} });
   });
-
-  it("says usage is not available for an agent without a report", async () => {
-    mount({ usage: { refreshing: false, usage: [] } });
-    await flush();
-    expect(text()).toContain("Usage not available");
-  });
-
-  it("shows an offline device with the one message", async () => {
-    mount();
-    await flush();
-    expect(text()).toContain("Box");
-    expect(text()).toContain("The device is offline; connect it to add agents or see usage.");
-  });
-
-  it("says it in zh without the Latin word for agent", async () => {
+  it("uses localized copy and leaves unavailable service details out", async () => {
     mount({ locale: "zh" });
     await flush();
-    expect(text()).toContain("本地智能体");
-    expect(text()).toContain("剩余 60%");
-    expect(text()).toContain("未找到");
-    expect(text()).not.toMatch(/\bagents?\b/i);
-    expect(text()).not.toContain("企业");
-    await click(button("默认选项"));
-    expect(text()).toContain(
-      "默认值只影响新会话。已有会话切换模式时，会停止本地智能体会话并以新模式重新启动。",
-    );
+    expect(text()).toContain("剩余");
+    expect(text()).not.toMatch(/\bagents?\b|企业|undefined|null/i);
   });
 });
-
+const openDetails = () => click(button("Details · Claude Code · Mac"));
 const button = (label: string) => {
   const b = [...document.querySelectorAll("button")].find((x) => x.textContent === label);
   if (b === undefined) throw new Error(`no button "${label}"`);
@@ -237,26 +369,92 @@ const click = async (el: Element) => {
     (el as HTMLElement).click();
   });
   await flush();
+  const nav = host?.navigations.at(-1);
+  // The fake host records navigation. Mirror the URL params supplied by the web router.
+  if (nav && "params" in nav) {
+    for (const [k, v] of Object.entries(nav.params))
+      if (v === null) delete params[k];
+      else params[k] = v;
+    host?.rerender();
+    await flush();
+  }
 };
 
 describe("the page's actions", () => {
-  it("adds an agent on its device", async () => {
-    mount();
+  function candidates() {
+    const devices = structuredClone(DEVICES);
+    const mac = devices.devices[0];
+    if (!mac) throw Error("Missing fixture");
+    mac.agents = mac.agents
+      .slice(0, 2)
+      .map(({ step, ...row }) => ({ ...row, status: "not_added", found: true }));
+    return devices;
+  }
+  it("explains unsupported installations separately from missing tools", async () => {
+    const devices = candidates();
+    const row = devices.devices[0]?.agents[0];
+    if (!row) throw Error("Missing fixture");
+    row.found = false;
+    row.unavailable = "identity";
+    row.step = { text: { zh: "无法确认程序身份", en: "Check the executable" } };
+    mount({ devices });
     await flush();
-    await click(button("Add"));
-    expect(calls).toEqual([{ id: "add", payload: { deviceId: "dev-mac", kind: "agy" } }]);
+    expect(text()).toContain("Check the executable");
+    expect(document.querySelectorAll('input[type="checkbox"]')).toHaveLength(1);
   });
 
-  it("shows a refusal inline under the row, with the fix", async () => {
-    mount({ answer: () => ({ toast: "Run `claude` in a terminal to log in, then try again." }) });
+  it("keeps settings open after a refused save and hides unreported effort", async () => {
+    mount({ answer: () => ({ toast: "Please refresh" }) });
     await flush();
-    await click(button("Add"));
-    expect(text()).toContain("Run `claude` in a terminal to log in, then try again.");
+    await openDetails();
+    expect(document.querySelector('[aria-label="Effort"]')).toBeNull();
+    await click(document.querySelector('[role="switch"]') as Element);
+    await click(button("Save"));
+    expect(text()).toContain("Please refresh");
+    expect(button("Save")).toBeTruthy();
+  });
+
+  it("adds checked tools together and opens just the first settings on refresh", async () => {
+    const devices = candidates();
+    mount({
+      devices,
+      answer: () => {
+        for (const row of devices.devices[0]?.agents ?? []) row.status = "ready";
+        return { invalidate: ["devices", "usage"] };
+      },
+    });
+    await flush();
+    for (const box of document.querySelectorAll('input[type="checkbox"]')) await click(box);
+    await click(button("Add selected"));
+    expect(calls).toEqual([
+      { id: "add", payload: { deviceId: "dev-mac", kinds: ["claude", "codex"] } },
+    ]);
+    host?.rerender();
+    await flush();
+    expect(
+      [...document.querySelectorAll("button")].filter((b) => b.textContent === "Save"),
+    ).toHaveLength(1);
+    await click(document.querySelector('[role="switch"]') as Element);
+    await click(button("Save"));
+    expect(calls.at(-1)?.payload).toMatchObject({ kind: "claude", deviceId: "dev-mac" });
+  });
+
+  it("shows a refusal inline and keeps the selection", async () => {
+    mount({ devices: candidates(), answer: () => ({ toast: "Run codex login." }) });
+    await flush();
+    const box = document.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    await click(box);
+    await click(button("Add selected"));
+    expect(text()).toContain("Run codex login.");
+    expect(box.checked).toBe(true);
   });
 
   it("removes an added agent", async () => {
     mount();
     await flush();
+    await openDetails();
+    await click(button("Remove from Capybara"));
+    expect(calls).toHaveLength(0);
     await click(button("Remove"));
     expect(calls[0]).toEqual({ id: "remove", payload: { deviceId: "dev-mac", kind: "claude" } });
   });
@@ -264,6 +462,7 @@ describe("the page's actions", () => {
   it("refreshes one device's usage and all of it", async () => {
     mount();
     await flush();
+    await openDetails();
     await click(button("Refresh usage"));
     expect(calls.at(-1)).toEqual({ id: "refreshUsage", payload: { deviceId: "dev-mac" } });
   });
@@ -308,26 +507,25 @@ describe("the page's actions", () => {
     };
     mount({ devices });
     await flush();
-    await click(button("Defaults"));
-    expect(text()).toContain(
-      "Defaults apply only to new sessions. Switching modes in an existing session stops the local agent and restarts it in the new mode.",
-    );
+    await openDetails();
+    expect(text()).toContain("Applies to new conversations on this device only.");
     expect(text()).toContain("Bypass permissions (yolo)");
-    expect(text()).not.toContain("asks no permissions");
+
+    await click(document.querySelector('input[value="bypassPermissions"]') as Element);
+    expect(text()).toContain("Review before sending");
+    expect(text()).not.toContain("may need your confirmation");
     expect(text()).not.toContain("Ask before acting — asks no permissions");
     await click(button("Save"));
     expect(calls.at(-1)).toEqual({
       id: "setDefaults",
-      payload: { deviceId: "dev-mac", kind: "claude", model: "opus", effort: "", mode: "" },
+      payload: {
+        deviceId: "dev-mac",
+        kind: "claude",
+        model: "opus",
+        effort: "",
+        mode: "bypassPermissions",
+      },
     });
-  });
-});
-
-describe("bar", () => {
-  it("fills the cells in proportion to what is left", () => {
-    expect(bar(100)).toBe("██████████");
-    expect(bar(0)).toBe("░░░░░░░░░░");
-    expect(bar(7)).toBe("█░░░░░░░░░");
   });
 });
 
@@ -402,9 +600,112 @@ it.each(["zh", "en"] as const)(
       },
     });
     await flush();
+    await click(
+      button(locale === "zh" ? "查看详情 · Kimi Code CLI · Mac" : "Details · Kimi Code CLI · Mac"),
+    );
     expect(text()).toContain(locale === "zh" ? "登录状态未知" : "Unknown login");
     expect(text()).toContain(locale === "zh" ? "智能体无法启动" : "agents cannot start");
     expect(text()).toContain(locale === "zh" ? "可能需要你确认" : "may need your confirmation");
     expect(text()).toContain(locale === "zh" ? "工具没有更新" : "without a tool update");
   },
 );
+
+it.each([
+  ["update", { outdated: true }, "Update needed"],
+  ["missing", { found: false }, "Not found"],
+  ["checking", { status: "unknown" as const }, "Checking"],
+  ["offline", {}, "Offline"],
+] as const)("does not offer a launch for a %s tool", async (reason, fields, label) => {
+  const d = DEVICES.devices[0],
+    a = d?.agents[0];
+  if (!d || !a) throw Error("fixture");
+  mount({
+    devices: {
+      refreshing: false,
+      devices: [{ ...d, online: reason !== "offline", agents: [{ ...a, ...fields }] }],
+    },
+  });
+  await flush();
+  expect(text()).toContain(label);
+  expect(document.querySelector("a")).toBeNull();
+});
+it("does not infer an invalid model from the absence of cached detection", async () => {
+  const d = DEVICES.devices[0],
+    a = d?.agents[0];
+  if (!d || !a) throw Error("fixture");
+  mount({
+    devices: {
+      refreshing: false,
+      devices: [
+        { ...d, agents: [{ ...a, found: null, status: "unknown", defaults: { model: "saved" } }] },
+      ],
+    },
+  });
+  await flush();
+  await openDetails();
+  expect(text()).toContain("saved");
+  expect(text()).not.toMatch(/not listed|Default model unavailable/);
+});
+it("saves visibility alone without clearing any defaults", async () => {
+  mount();
+  await flush();
+  await openDetails();
+  await click(document.querySelector('[role="switch"]') as Element);
+  await click(button("Save"));
+  expect(calls).toEqual([
+    {
+      id: "setShowInPicker",
+      payload: { deviceId: "dev-mac", kind: "claude", showInPicker: false },
+    },
+  ]);
+});
+it("sends an unlisted model unchanged when only the effort changes", async () => {
+  const d = DEVICES.devices[0],
+    a = d?.agents[0];
+  if (!d || !a) throw Error("fixture");
+  mount({
+    devices: {
+      refreshing: false,
+      devices: [
+        {
+          ...d,
+          agents: [
+            {
+              ...a,
+              efforts: ["high"],
+              defaultModelUnavailable: true,
+              defaults: { model: "legacy" },
+            },
+          ],
+        },
+      ],
+    },
+  });
+  await flush();
+  await openDetails();
+  const field = document.querySelector('select[aria-label="Effort"]') as HTMLSelectElement;
+  await act(async () => {
+    field.value = "high";
+    field.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await click(button("Save"));
+  expect(calls[0]?.payload).toMatchObject({ model: "legacy", effort: "high" });
+});
+
+it.each([
+  ["homebrew", "Homebrew"],
+  ["npm", "npm"],
+  ["asdf", "asdf"],
+  ["official", "Official"],
+  ["unknown", ""],
+] as const)("renders the reported install source %s", async (installSource, label) => {
+  const devices = structuredClone(DEVICES),
+    row = devices.devices[0]?.agents[0];
+  if (!row) throw Error("fixture");
+  row.installSource = installSource;
+  mount({ devices });
+  await flush();
+  await openDetails();
+  if (label) expect(text()).toContain(`Install source ${label}`);
+  else expect(text()).not.toContain("Install source");
+});

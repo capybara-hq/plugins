@@ -49,9 +49,10 @@ export class MemStore implements Store {
   async addedAgent(o: Owner, deviceId: string, kind: AgentKind) {
     return (await this.addedAgents(o)).find((a) => a.deviceId === deviceId && a.kind === kind);
   }
-  async addAgent(o: Owner, deviceId: string, kind: AgentKind) {
-    if (!(await this.addedAgent(o, deviceId, kind)))
-      this.added.push({ ...o, deviceId, kind, showInPicker: true, defaults: {} });
+  async addAgent(o: Owner, deviceId: string, selection: AgentKind | AgentKind[]) {
+    for (const kind of Array.isArray(selection) ? selection : [selection])
+      if (!(await this.addedAgent(o, deviceId, kind)))
+        this.added.push({ ...o, deviceId, kind, showInPicker: true, defaults: {} });
   }
   async removeAgent(o: Owner, deviceId: string, kind: AgentKind) {
     this.added = this.added.filter(

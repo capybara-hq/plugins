@@ -65,6 +65,7 @@ export interface AgentView {
   executablePath?: string;
   installSource?: AgentDetection["installSource"];
   loggedIn?: boolean | null;
+  unavailable?: AgentDetection["unavailable"];
   versionStatus?: AgentDetection["versionStatus"];
   loginHint?: Text;
   step?: Step;
@@ -135,3 +136,6 @@ export const RESTARTING = {
   zh: "正在重启本地智能体服务…",
   en: "Restarting the local agent service…",
 };
+
+/** A usage report older than this is refreshed in the background by a passive read. */
+export const USAGE_REFRESH_MS = 10 * 60_000;

@@ -1,3 +1,4 @@
+import { INSTALL, LOGIN_COMMAND, UPGRADE_COMMAND } from "./guidance.js";
 // The local agents page (`org.page` component "agents"): the server half. Queries read the
 // caches the daemon's device events fill (store, mirror.ts) and ask for background refreshes;
 // actions add, remove and configure the person's agents per personal device. Everything is
@@ -87,67 +88,6 @@ const UNREACHABLE: Text = text(
   "暂时连不上这台设备，请稍后再试。",
   "The device could not be reached. Try again in a moment.",
 );
-
-const INSTALL: Record<AgentKind, Step> = {
-  qwen: {
-    text: text(
-      "这台电脑上没有找到 Qwen Code。安装后再添加：",
-      "Qwen Code was not found on this device. Install it, then add it again:",
-    ),
-    command: "npm install -g @qwen-code/qwen-code",
-  },
-  claude: {
-    text: text(
-      "这台电脑上没有找到 Claude Code。安装后再添加：",
-      "Claude Code was not found on this device. Install it, then add it again:",
-    ),
-    command: "npm install -g @anthropic-ai/claude-code",
-  },
-  codex: {
-    text: text(
-      "这台电脑上没有找到 Codex。安装后再添加：",
-      "Codex was not found on this device. Install it, then add it again:",
-    ),
-    command: "npm install -g @openai/codex",
-  },
-  copilot: {
-    text: text(
-      "这台电脑上没有找到 GitHub Copilot CLI。安装后再添加：",
-      "GitHub Copilot CLI was not found on this device. Install it, then add it again:",
-    ),
-    command: "npm install -g @github/copilot",
-  },
-  kimi: {
-    text: text(
-      "请安装新版 Kimi Code CLI，然后再添加。",
-      "Install the current Kimi Code CLI, then add it again.",
-    ),
-    command: "npm install -g @moonshot-ai/kimi-code",
-  },
-  agy: {
-    text: text(
-      "这台电脑上没有找到 Antigravity（agy）。请安装它，并确认 agy 在终端的 PATH 中，然后再添加。",
-      "Antigravity (agy) was not found on this device. Install it and make sure agy is on the terminal's PATH, then add it again.",
-    ),
-  },
-};
-
-const LOGIN_COMMAND: Record<AgentKind, string> = {
-  claude: "claude",
-  codex: "codex login",
-  kimi: "kimi login",
-  agy: "agy",
-  copilot: "copilot login",
-  qwen: "qwen",
-};
-
-const UPGRADE_COMMAND: Partial<Record<AgentKind, string>> = {
-  copilot: "npm install -g @github/copilot@latest",
-  kimi: "npm install -g @moonshot-ai/kimi-code@latest",
-  claude: "claude update",
-  qwen: "npm install -g @qwen-code/qwen-code@latest",
-  codex: "npm install -g @openai/codex@latest",
-};
 
 /** What must be fixed on the device before the agent can run, from its detect result. */
 export function fixFor(kind: AgentKind, d: AgentDetection): Step | undefined {
@@ -504,6 +444,7 @@ export function createPage(deps: PageDeps) {
       modes,
     };
     if (detect) {
+      if (detect.unavailable) view.unavailable = detect.unavailable;
       view.minVersion = detect.minVersion;
       view.outdated = detect.outdated;
       if (added && defaultModelUnavailable(added, detect)) view.defaultModelUnavailable = true;
@@ -524,7 +465,7 @@ export function createPage(deps: PageDeps) {
       }
     }
     if (added === undefined) {
-      if (detect && (!detect.installed || detect.outdated)) {
+      if (detect) {
         const step = fixFor(kind, detect);
         if (step) view.step = step;
       }
@@ -721,30 +662,32 @@ export function createPage(deps: PageDeps) {
   async function add(
     a: UiOrgActionArgs,
     deviceId: string,
-    kind: AgentKind,
+    selection: AgentKind[],
   ): Promise<UiActionResult> {
     const owner = ownerOf(a);
     const device = await deviceOf(a, deviceId);
     if (device === undefined) return refuse(NOT_YOUR_DEVICE);
-    if ((await store.addedAgent(owner, deviceId, kind)) !== undefined) return DONE;
+    const existing = (await store.addedAgents(owner)).filter((row) => row.deviceId === deviceId);
+    const kinds = selection.filter((kind) => !existing.some((row) => row.kind === kind));
+    if (!kinds.length) return DONE;
     if (restarting(device)) return ROTATING;
     if (!device.online) return refuse(OFFLINE);
     // the owner refused host services: kept as pending until they enable them on the machine
     if (device.hostServices !== true) {
-      await store.addAgent(owner, deviceId, kind);
+      await store.addAgent(owner, deviceId, kinds);
       return DONE;
     }
     const started = await startService(a, deviceId);
     if (started === undefined) {
       // still waiting for the owner on the machine: added as pending, the page shows the rest
-      await store.addAgent(owner, deviceId, kind);
+      await store.addAgent(owner, deviceId, kinds);
       return { toast: STARTING, invalidate: [QUERY_DEVICES, QUERY_USAGE] };
     }
     if ("refused" in started) {
       const refused = started.refused;
       if (isPending(refused.code)) {
         // consent: added as pending with the step; ready once the owner allows it
-        await store.addAgent(owner, deviceId, kind);
+        await store.addAgent(owner, deviceId, kinds);
         return DONE;
       }
       // refused with its own fix: an old or non-macOS capybara-device, or the code's own copy
@@ -772,11 +715,13 @@ export function createPage(deps: PageDeps) {
       return refuse(UNREACHABLE);
     }
     if (typeof detected === "string") return refuse(text(`设备返回：${detected}`, detected));
-    const d = detected.find((x) => x.kind === kind);
-    if (d === undefined) return refuse(INSTALL[kind].text);
-    const fix = fixFor(kind, d);
-    if (fix !== undefined) return refuse(stepText(fix));
-    await store.addAgent(owner, deviceId, kind);
+    for (const kind of kinds) {
+      const d = detected.find((x) => x.kind === kind);
+      if (d === undefined) return refuse(INSTALL[kind].text);
+      const fix = fixFor(kind, d);
+      if (fix !== undefined) return refuse(stepText(fix));
+    }
+    await store.addAgent(owner, deviceId, kinds);
     return DONE;
   }
 
@@ -913,6 +858,20 @@ export function createPage(deps: PageDeps) {
         ),
       );
       if (a.actionId === ACTION_REFRESH_USAGE) return refreshUsage(a, p?.deviceId);
+      if (a.actionId === ACTION_ADD && p?.kinds !== undefined) {
+        const kinds = p.kinds;
+        if (
+          typeof p.deviceId !== "string" ||
+          !p.deviceId ||
+          !Array.isArray(kinds) ||
+          !kinds.length ||
+          kinds.length > AGENT_TARGETS.length ||
+          !kinds.every((k): k is AgentKind => typeof k === "string" && isKind(k)) ||
+          new Set(kinds).size !== kinds.length
+        )
+          return malformed;
+        return add(a, p.deviceId, kinds);
+      }
       if (
         p === undefined ||
         typeof p.deviceId !== "string" ||
@@ -924,7 +883,7 @@ export function createPage(deps: PageDeps) {
       const { deviceId, kind } = p as { deviceId: string; kind: AgentKind };
       switch (a.actionId) {
         case ACTION_ADD:
-          return add(a, deviceId, kind);
+          return add(a, deviceId, [kind]);
         case ACTION_REMOVE:
           await store.removeAgent(ownerOf(a), deviceId, kind);
           return DONE;

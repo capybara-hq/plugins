@@ -33,11 +33,26 @@ export const MODE_LABELS: Record<AgentKind, Record<string, Text>> = {
 
 export const COPY = {
   title: { zh: "本地智能体", en: "Local agents" },
-  intro: {
-    zh: "把你电脑上的 Claude Code、Codex、Antigravity、GitHub Copilot CLI、Qwen Code 和 Kimi Code CLI 添加为会话的对话对象，并查看各自的用量。",
-    en: "Add Claude Code, Codex, Antigravity, GitHub Copilot CLI, Qwen Code and Kimi Code CLI on your own computers as conversation targets, and see their usage.",
+  scanning: { zh: "正在检测已安装的智能体…", en: "Looking for installed agents…" },
+  selection: {
+    zh: "选择要添加的智能体。添加后将打开第一项设置，其他项使用默认权限。",
+    en: "Choose agents to add. Settings open for the first one. The others use their default permissions.",
   },
-  refreshAll: { zh: "刷新全部用量", en: "Refresh all usage" },
+  review: { zh: "首次发送前需要你复核。", en: "Review before sending the first message." },
+  "read-only": { zh: "查看和分析项目。", en: "Inspect the project." },
+  ask: { zh: "操作前按需请求批准。", en: "Request approval when needed." },
+  edits: { zh: "允许修改项目文件。", en: "Allow changes to project files." },
+  auto: { zh: "由工具判断哪些操作需要批准。", en: "The tool decides when to ask." },
+  full: {
+    zh: "工具可直接执行操作。",
+    en: "The tool can act without prompting.",
+  },
+  remaining: { zh: "剩余额度", en: "Remaining quota" },
+  check: { zh: "已确认，检查状态", en: "Check confirmation" },
+  timeout: {
+    zh: "还没收到设备的回复。请检查连接后重试。",
+    en: "No reply yet. Check the connection and try again.",
+  },
   refreshDevice: { zh: "刷新用量", en: "Refresh usage" },
   online: { zh: "在线", en: "Online" },
   offline: { zh: "离线", en: "Offline" },
@@ -46,7 +61,6 @@ export const COPY = {
     en: "The device is offline; connect it to add agents or see usage.",
   },
   starting: { zh: "正在启动，请在这台电脑上确认。", en: "Starting; confirm on this computer." },
-  agentsLabel: { zh: "本地智能体", en: "Local agents" },
   noDevices: { zh: "还没有个人设备", en: "No personal devices yet" },
   noDevicesHint: {
     zh: "先把你的电脑连接到平台，再回来添加本地智能体。",
@@ -56,27 +70,21 @@ export const COPY = {
   retry: { zh: "重试", en: "Retry" },
 
   ready: { zh: "就绪", en: "Ready" },
-  pending: { zh: "待就绪", en: "Pending" },
-  notAdded: { zh: "未添加", en: "Not added" },
   unknown: { zh: "未确认", en: "Checking" },
-  notFound: { zh: "未找到", en: "Not found" },
-  add: { zh: "添加", en: "Add" },
+  add: { zh: "添加所选", en: "Add selected" },
   remove: { zh: "移除", en: "Remove" },
   defaults: { zh: "默认选项", en: "Defaults" },
   copy: { zh: "复制", en: "Copy" },
-  copied: { zh: "已复制", en: "Copied" },
-
   model: { zh: "模型", en: "Model" },
-  effort: { zh: "强度", en: "Effort" },
+  effort: { zh: "思考程度", en: "Effort" },
   mode: { zh: "权限模式", en: "Permission mode" },
-  agentDefault: { zh: "智能体自带的默认值", en: "The agent's own default" },
-  modeRestart: {
-    zh: "默认值只影响新会话。已有会话切换模式时，会停止本地智能体会话并以新模式重新启动。",
-    en: "Defaults apply only to new sessions. Switching modes in an existing session stops the local agent and restarts it in the new mode.",
+  scope: {
+    zh: "仅用于这台设备上新建的会话。已有会话不受影响。",
+    en: "Applies to new conversations on this device only. Existing conversations are unchanged.",
   },
   confirmation: {
-    zh: "未开启完全访问时，智能体可能需要你确认。",
-    en: "Outside full access, the agent may need your confirmation.",
+    zh: "智能体可能需要你确认。",
+    en: "The agent may need your confirmation.",
   },
   risk: {
     zh: "哪些操作有风险由工具提供方判定，即使工具没有更新，判定也可能改变。",
@@ -101,21 +109,95 @@ export const COPY = {
   save: { zh: "保存", en: "Save" },
   cancel: { zh: "取消", en: "Cancel" },
 
-  usage: { zh: "用量", en: "Usage" },
   usageNotAvailable: { zh: "暂无用量信息", en: "Usage not available" },
-  usageMeasuring: { zh: "正在获取用量…", en: "Measuring usage…" },
-  low: { zh: "余量不足", en: "Low" },
   actionFailed: {
     zh: "无法完成这个操作，请稍后重试。",
     en: "This could not be done. Try again in a moment.",
   },
 } satisfies Record<string, Text>;
 
-export type Copy = Text;
-
-export const detected = (version: string): Text => ({
-  zh: `检测到 ${version}`,
-  en: `Detected ${version}`,
-});
-export const percentLeft = (n: number): Text => ({ zh: `剩余 ${n}%`, en: `${n}% left` });
-export const resets = (when: string): Text => ({ zh: `${when} 重置`, en: `Resets ${when}` });
+export const words = (zh: string, en: string): Text => ({ zh, en });
+export const UI = {
+  ready: words("可用", "Ready"),
+  signedOut: words("未登录", "Signed out"),
+  unknown: words("登录待确认", "Login unknown"),
+  update: words("需要更新", "Update needed"),
+  untested: words("版本未验证", "Untested"),
+  missing: words("未找到", "Not found"),
+  checking: words("检测中", "Checking"),
+  hidden: words("已隐藏", "Hidden"),
+  restore: words("在详情中恢复", "Restore in details"),
+  details: words("查看详情", "Details"),
+  start: words("开始对话", "Start chat"),
+  settings: words("系统设置", "Settings"),
+  add: words("添加", "Add"),
+  supported: words("支持的工具", "Supported tools"),
+  found: words("在此设备上发现", "Found on this device"),
+  device: words("设备", "Devices"),
+  back: words("返回", "Back"),
+  running: words("运行中", "Running"),
+  waiting: words("等待确认", "Needs consent"),
+  restart: words("重启中", "Restarting"),
+  seen: words("上次在线", "Last seen"),
+  service: words("服务版本", "Service version"),
+  check: words("重新检测", "Check again"),
+  detection: words("检测", "Detection"),
+  checked: words("上次检测", "Last check"),
+  all: words("立即检查全部设备", "Check all devices now"),
+  notifications: words("通知设置", "Notifications"),
+  unknownHint: words("首次使用时检查登录状态。", "Sign-in will be checked at first use."),
+  unlisted: words("未列出", "not listed"),
+  invalid: words(
+    "默认模型已不可用，请重新选择。",
+    "Default model unavailable. Choose another model.",
+  ),
+  other: words("工具默认值", "Tool default"),
+  visibility: words("会话入口", "Visibility"),
+  show: words("在新会话选择器中显示", "Show in the new conversation picker"),
+  visibilityHint: words(
+    "隐藏后仍保留本机登记和历史会话。",
+    "Hiding the tool keeps its registration and history.",
+  ),
+  status: words("设备状态", "Device status"),
+  version: words("版本", "Version"),
+  minimum: words("最低版本", "Minimum"),
+  tested: words("已验证至", "Tested up to"),
+  path: words("路径", "Path"),
+  source: words("安装来源", "Install source"),
+  login: words("登录", "Sign in"),
+  signedIn: words("已登录", "Signed in"),
+  logout: words("退出登录", "Sign out"),
+  probe: words("设备检测", "Device check"),
+  maintenance: words("维护", "Maintenance"),
+  upgrade: words("更新", "Update"),
+  drop: words("从 Capybara 移除", "Remove from Capybara"),
+  confirm: words("移除登记？", "Remove registration?"),
+  keep: words(
+    "仅移除这台设备上的登记，保留本地文件和历史会话。",
+    "Only this registration will be removed. Local files and conversation history are kept.",
+  ),
+  reset: words("重置时间", "Resets at"),
+  fetched: words("获取于", "Fetched"),
+  install: words(
+    "请在目标设备的终端安装工具。",
+    "Install tools in a terminal on the target device.",
+  ),
+  allAdded: words("检测到的工具都已添加。", "All detected tools have been added."),
+};
+export const TIERS = {
+  "read-only": words("只读", "Read only"),
+  ask: words("询问", "Ask"),
+  edits: words("可编辑", "Edits"),
+  auto: words("自动", "Auto"),
+  full: words("完全访问", "Full access"),
+};
+export const effortLabel = (id: string) =>
+  (
+    ({
+      low: words("低", "Low"),
+      medium: words("中", "Medium"),
+      high: words("高", "High"),
+      xhigh: words("极高", "Extra high"),
+      max: words("最高", "Max"),
+    }) as Record<string, Text>
+  )[id] ?? words(id, id);
