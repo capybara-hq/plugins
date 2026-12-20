@@ -526,3 +526,21 @@ it("keeps a send failure distinct from the active turn", async () => {
   await d.events.next(turnEnded("c"));
   expect(terminalTurns()[1]).toEqual({ state: "ended", treeId: a.treeId, turnId: "m" });
 });
+
+it.each(["stopped", "turn_ended"] as const)("closes unanswered requests as %s", async (reason) => {
+  const create = vi.spyOn(registry, "create");
+  const a = frame();
+  expect(await call({ ...start, text: "ask" }, a)).toEqual({ ok: true });
+  const waiting = await d.events.next(
+    (b) => !!b.events?.some((e) => e.type === "external_request"),
+  );
+  const requestId = waiting.events?.find((e) => e.type === "external_request")?.payload.requestId;
+  if (reason === "stopped")
+    expect(await control({ kind: "stopTree", ...work(a) })).toEqual(work(a));
+  else create.mock.calls[0]?.[1]({ type: "turn", state: "ended" }, "m");
+  const closed = await d.events.next(
+    (b) => !!b.events?.some((e) => e.type === "external_request_closed"),
+  );
+  expect(closed.events?.[0]?.payload).toEqual({ requestId, reason });
+  expect(parseExternalEvents(closed.events)).toEqual(closed.events);
+});

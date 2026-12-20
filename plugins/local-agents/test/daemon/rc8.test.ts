@@ -78,7 +78,7 @@ it("retires a protocol 8 turn once without reopening its signed session or pendi
     },
     ...["delivered", "pending"].map((requestId) => ({
       type: "external_request_closed",
-      payload: { requestId, reason: "expired" },
+      payload: { requestId, reason: "restarted" },
     })),
     { type: "external_turn", payload: { state: "failed", error: RESTART_INTERRUPTED_MESSAGE } },
   ]);

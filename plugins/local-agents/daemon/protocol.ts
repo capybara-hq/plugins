@@ -2,7 +2,7 @@
 // request connection, one JSON reply. The kernel's own bodies (roll check, conversation-deleted
 // notice) are handled before any of these.
 
-import type { AnswerDecision, LocalizedName } from "@capybara-hq/plugin-sdk";
+import type { AnswerDecision, ExternalNoticeCode, LocalizedName } from "@capybara-hq/plugin-sdk";
 
 /** The agents the daemon can drive. */
 // capybara:allow-module-state read-only list of supported CLI identifiers shared with the target
@@ -128,6 +128,7 @@ export type DeviceReportBody =
 /** What a driver reports, before the daemon turns it into external events. */
 export type DriverEvent =
   | { type: "session"; sessionId: string; version?: string; cwd?: string }
+  | { type: "notice"; noticeId: string; code: ExternalNoticeCode }
   | { type: "message"; messageId: string; text: string }
   | { type: "delta"; messageId: string; text: string }
   | {

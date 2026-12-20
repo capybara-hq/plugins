@@ -1,6 +1,9 @@
 import type { DriverEvent } from "../protocol.js";
 
-type Output = Extract<DriverEvent, { type: "activity" | "request" | "message" | "delta" }>;
+type Output = Extract<
+  DriverEvent,
+  { type: "notice" | "activity" | "request" | "message" | "delta" }
+>;
 const BURST = 100;
 const PER_SECOND = 20;
 // At most 75 seconds of backlog at the sustained rate, independent of turn length.
@@ -36,6 +39,9 @@ export class AcpEvents {
         } else if (event.status === "running") due = Math.max(now, last + UPDATE_MS);
         break;
       }
+      case "notice":
+        key = `n:${event.noticeId}`;
+        break;
       case "request":
         key = `r:${event.requestId}`;
         break;
@@ -96,7 +102,8 @@ export class AcpEvents {
     clearTimeout(this.timer);
     this.finish = undefined;
     for (const { event } of this.pending.values()) {
-      if (event.type === "activity" || event.type === "message") this.deliver(event);
+      if (event.type === "activity" || event.type === "message" || event.type === "notice")
+        this.deliver(event);
     }
     this.pending.clear();
   }

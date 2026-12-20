@@ -26,9 +26,11 @@ the web or the mobile app, while it runs on their computer with their own login 
 - **Permission requests go to the person.** A request the agent raises becomes a card in the
   conversation and an inbox item. The person's answer goes back to the agent. The plugin never
   decides one itself. A request nobody can answer any more is closed
-  (`external_request_closed`): `cancelled` when the turn is stopped, `superseded` when a new
-  message interrupts it, and `expired` when the turn ended without the answer or the service
-  restarted. The kernel then resolves the inbox item and refuses later answers.
+  with an `external_request_closed` event. Its reason records cancellation (`cancelled`),
+  interruption by a new message (`superseded`), service restart (`restarted`), session stop
+  (`stopped`) or a turn ending without an answer (`turn_ended`). The kernel resolves the inbox
+  item and refuses later answers. When filtering a Kimi mode change leaves no usable options,
+  the daemon cancels the request and sends a `mode_change_required` notice for the viewer.
 - **The Local agents page** (本地智能体). For each personal device, the person sees what is
   installed, adds agents (the add is checked against what the device reports), sets their default
   model, effort and mode, and sees each agent's usage windows (weekly and 5-hour, with reset

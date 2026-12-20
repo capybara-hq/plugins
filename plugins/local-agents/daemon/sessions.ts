@@ -309,7 +309,7 @@ export class SessionManager {
       await this.emitExternal(meta.conversationId, [
         ...closeEvents(
           open.map((r) => r.requestId),
-          "expired",
+          "restarted",
         ),
       ]);
       if (wasRunning) {
@@ -731,7 +731,7 @@ export class SessionManager {
       await this.trees.confirm(live.binding);
       await this.exclusive(live, async () => {
         if (this.closed) return;
-        await this.closeRequests(live, reason === "cancelled" ? "cancelled" : "expired");
+        await this.closeRequests(live, reason === "cancelled" ? "cancelled" : "stopped");
         if (reason === "cancelled" && live.activeTurnId)
           await this.endTurn(live, { type: "turn", state: "ended" }, live.activeTurnId);
         for (const { turnId } of [...live.meta.pendingTurns])
@@ -828,7 +828,7 @@ export class SessionManager {
     this.deltas.drop(live.meta.conversationId);
     await this.closeRequests(
       live,
-      e.cancelled ? "cancelled" : "expired",
+      e.cancelled ? "cancelled" : "turn_ended",
       this.takeOpen(live, turnId),
     );
     await this.emitExternal(

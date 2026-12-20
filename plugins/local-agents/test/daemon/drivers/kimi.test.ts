@@ -1,12 +1,13 @@
 import { existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { localAgentModePolicy } from "@capybara-hq/plugin-sdk";
+import { localAgentModePolicy, parseExternalEvents } from "@capybara-hq/plugin-sdk";
 import { afterEach, expect, it, vi } from "vitest";
 import { descriptors } from "../../../daemon/agents/index.js";
 import { probeVersion } from "../../../daemon/drivers/probe.js";
 import * as processDriver from "../../../daemon/drivers/process.js";
 import { RealRegistry } from "../../../daemon/drivers/registry.js";
+import { toExternalEvents } from "../../../daemon/events.js";
 import { admittedRequest, removeDir, startTestDaemon } from "../helpers.js";
 import { fakeMachine, isRequest, Recorder, testLaunch, until } from "./helpers.js";
 
@@ -165,7 +166,7 @@ it.each([
 it.each([
   ["plan_revise", "plan_approve", "plan_reject_and_exit", "plan_opt_42"],
   ["approve_always", "allow_always"],
-])("cancels filtered %s options without sending a request or notice", async (...ids) => {
+])("cancels filtered %s options with a notice only for mode changes", async (...ids) => {
   const { d, opts, rec, log } = setup({
     toolCall: question,
     options: options(...ids),
@@ -173,6 +174,20 @@ it.each([
   await d.start({ ...opts, text: "ask" });
   await until(() => log("wire").some((x) => x.result?.outcome?.outcome === "cancelled"));
   expect(rec.events.filter(isRequest)).toEqual([]);
+  const notices = rec.events
+    .flatMap((e) => toExternalEvents(e))
+    .filter((e) => e.type === "external_notice");
+  expect(notices).toEqual(
+    ids[0]?.startsWith("plan_")
+      ? [
+          {
+            type: "external_notice",
+            payload: { noticeId: expect.any(String), code: "mode_change_required" },
+          },
+        ]
+      : [],
+  );
+  expect(parseExternalEvents(notices)).toEqual(notices);
   expect(rec.events.filter((e) => e.type === "activity").map((e) => e.title)).toEqual([
     expect.stringMatching(/not been tested/),
   ]);

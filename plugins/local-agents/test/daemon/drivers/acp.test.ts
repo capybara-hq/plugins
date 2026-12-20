@@ -671,3 +671,23 @@ it("never retains titles from already completed calls in a long turn", async () 
     clock.mockRestore();
   }
 });
+
+it("paces distinct notice IDs and flushes queued notices on abnormal exit", async () => {
+  const { AcpEvents } = await import("../../../daemon/drivers/acp-events.js");
+  vi.useFakeTimers();
+  const deliver = vi.fn();
+  const events = new AcpEvents(deliver, () => {
+    throw Error("unexpected overflow");
+  });
+  try {
+    const notice = (i: number) =>
+      ({ type: "notice", noticeId: "n" + i, code: "mode_change_required" }) as const;
+    for (let i = 0; i < 102; i++) events.push(notice(i));
+    expect(deliver).toHaveBeenCalledTimes(100);
+    events.flushOutput();
+    expect(deliver.mock.calls.slice(-2)).toEqual([[notice(100)], [notice(101)]]);
+  } finally {
+    events.close();
+    vi.useRealTimers();
+  }
+});
