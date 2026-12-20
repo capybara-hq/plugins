@@ -46,6 +46,27 @@ of the [transport design](https://github.com/capybara-hq/core/blob/main/docs/sup
 | `background.start <tag>` | same | as exec plus optional `background` retention | as exec |
 | `skills.sync` | root after hardening | `path, bytes` for one file strictly below `/skills/` | `written` byte count |
 
+The shared image implements the sandbox service verbs below. Transport activation still
+requires a matching kernel and image pin. These verbs grant no host service capability.
+
+| Subcommand | Behavior |
+| --- | --- |
+| `service.ensure <tag>` | Verify the reviewed Node spec and file digest, then run as `capybara-svc`. Replace a different launch only after staging the new code and stopping the old launch and its relays. |
+| `service.status`, `service.stop` | Inspect by service name or confirm that its launch has stopped. |
+| `service.open <id>` | Bind a fresh UUIDv4 to one launch, allocation generation and incarnation. Connect to its private Unix socket. |
+| `service.send <id>`, `service.poll <id>` | Transfer a sequenced chunk of up to 64 KiB. Poll waits at most one second. A zero wait renews the lease without consuming data. |
+| `service.close <id>` | Reap the connector and confirm closure. |
+
+Every service frame carries the incarnation from `settle`, including close. Root checks
+group separation at harden and owns the 0710 parents and read-only code. State and socket
+directories are private to `capybara-svc` (0700). The dropped connector verifies the 0600
+socket inode. Root checks the peer uid and launch ancestry before the handshake.
+
+A relay expires after ten seconds without renewal or at the caller's deadline, whichever
+comes first. The supervisor limits messages to 8 MiB and enforces the combined byte budget.
+Used ids stay on the incarnation tmpfs in 256 shards of up to 4096 ids each. A full shard
+refuses new ids until a fresh incarnation. A sweep retires relays even on retained launches.
+
 Both input fields (`stdin` and skill `bytes`) use canonical standard base64 with required
 padding. The encoded request must fit within 8 MiB + 64 KiB. Absent stdin selects
 `/dev/null`. A present string, including the empty string, selects a pipe. After the verified

@@ -7,6 +7,7 @@ import {
   DEVICE_SCAN_SKIPPED_BASE_DIRS,
   DEVICE_SCAN_SKIPPED_DIRS,
   deviceExecTag,
+  deviceServiceFilesDigest,
   MAX_DEVICE_LIST_ENTRIES,
   MAX_DEVICE_SCAN_DEPTH,
   MAX_DEVICE_SCAN_DIRS,
@@ -78,11 +79,13 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
   const derived: string[] = [];
 
   /** A fresh kernel-profile container, settled and hardened. */
+  const incarnations = new Map<string, string>();
   const ready = async (img = image, skills = false) => {
     const c = await startAgentContainer(img, RUN, { skills });
-    okValue(
+    const settled = okValue<{ incarnation: string }>(
       await agent(c, "root", "settle", [], { agentDigest: digest, now: Date.now(), live: [] }),
     );
+    incarnations.set(c, settled.incarnation);
     okValue(await agent(c, "root", "harden", [], { agentDigest: digest }));
     return c;
   };
@@ -100,7 +103,11 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
 
   /** A sandbox-work subcommand: started as root, digest-pinned like every other. */
   const sv = (c: string, sub: string, ids: string[], frame: Record<string, unknown>) =>
-    agent(c, "root", sub, ids, { agentDigest: digest, ...frame });
+    agent(c, "root", sub, ids, {
+      agentDigest: digest,
+      ...(sub.startsWith("service.") && { incarnation: incarnations.get(c) }),
+      ...frame,
+    });
 
   const statusOf = async (c: string, tag: string) =>
     okValue<{ state: string; exitCode?: number | null; timedOut?: boolean }>(
@@ -133,6 +140,401 @@ describe.skipIf(!dockerAvailable)("agent contract v2", { timeout: 180_000 }, () 
       offset = v.next;
     }
   };
+
+  describe("shared service verbs", () => {
+    const name = "demo.echo";
+    const generation = randomUUID();
+    const source = `
+const net=require("node:net"), fs=require("node:fs");
+const path=process.env.CAPYBARA_SERVICE_SOCKET;
+fs.writeFileSync("socket",path);
+fs.writeFileSync("identity",JSON.stringify([process.getuid(),process.getgid(),process.getgroups()]));
+const server=net.createServer(s=>{
+ fs.appendFileSync("connections","X");
+ s.on("error",()=>{});s.on("close",()=>fs.appendFileSync("ended","X"));
+ let buf=Buffer.alloc(0), kind;
+ s.on("data",d=>{
+  buf=Buffer.concat([buf,d]);
+  while(buf.length>=4 && buf.length>=buf.readUInt32BE()+4){
+   const n=buf.readUInt32BE()+4, msg=buf.subarray(0,n);buf=buf.subarray(n);
+   if(!kind){kind=JSON.parse(msg.subarray(4)).kind;continue;}
+   if(kind==="request")s.end(msg);else if(kind==="stream")s.write(msg);else s.destroy();
+  }
+ });
+});
+server.listen(path,()=>fs.chmodSync(path,0o600));
+`;
+    function launch(code = source) {
+      const files = { "main.js": Buffer.from(code) };
+      return {
+        spec: {
+          name,
+          runtime: "node",
+          args: [],
+          entry: "main.js",
+          files: { "main.js": files["main.js"].toString("base64") },
+        },
+        filesDigest: deviceServiceFilesDigest(files),
+      };
+    }
+    const start = async (c: string, code = source, tag = newTag()) =>
+      okValue<{ stateDir: string; codeDir: string; filesDigest: string; startedAt: string }>(
+        await sv(c, "service.ensure", [tag], launch(code)),
+      );
+    const open = async (c: string, kind = "stream", id = randomUUID()) => {
+      expect(
+        okValue(
+          await sv(c, "service.open", [id], {
+            name,
+            generation,
+            kind,
+            lifetimeMs: 60000,
+            maxBytes: 1000000,
+          }),
+        ),
+      ).toEqual({ id, generation, incarnation: incarnations.get(c), ready: true });
+      return id;
+    };
+    const send = (c: string, id: string, seq: number, data: Buffer, end = true) =>
+      sv(c, "service.send", [id], { generation, seq, bytes: data.toString("base64"), end });
+    const poll = (c: string, id: string, seq: number, waitMs = 1000) =>
+      sv(c, "service.poll", [id], { generation, seq, waitMs });
+    const close = (c: string, id: string, g = generation) =>
+      sv(c, "service.close", [id], { generation: g });
+    const echo = async (c: string, id: string) => {
+      const bytes = Buffer.from([0, 1, 2, 255]);
+      expect(okValue(await send(c, id, 0, bytes))).toEqual({
+        id,
+        generation,
+        incarnation: incarnations.get(c),
+        seq: 0,
+      });
+      expect(okValue(await poll(c, id, 0))).toEqual({
+        id,
+        generation,
+        incarnation: incarnations.get(c),
+        seq: 0,
+        chunk: { bytes: bytes.toString("base64"), end: true },
+      });
+    };
+    it("keeps sandbox out of service paths and denies code replacement by either uid", async () => {
+      const c = await ready();
+      const host = JSON.parse(await docker("inspect", "--format", "{{json .HostConfig}}", c));
+      expect(host.CapDrop).toEqual(["ALL"]);
+      expect(host.CapAdd.map((cap: string) => cap.replace(/^CAP_/, ""))).toEqual([
+        "CHOWN",
+        "KILL",
+        "SETGID",
+        "SETUID",
+      ]);
+      expect((await sh(c, "root", "id -G sandbox")).trim().split(" ")).not.toContain(
+        String(SVC_UID),
+      );
+      const { stateDir, codeDir } = await start(c);
+      const parent = codeDir.slice(0, codeDir.lastIndexOf("/"));
+      const socket = await sh(c, "capybara-svc", `cat ${stateDir}/socket`);
+      expect(
+        (
+          await sh(
+            c,
+            "root",
+            `stat -c '%u:%g:%a' ${parent} ${stateDir} ${socket.slice(0, socket.lastIndexOf("/"))}`,
+          )
+        )
+          .trim()
+          .split("\n"),
+      ).toEqual(["0:1100:710", "1100:1100:700", "1100:1100:700"]);
+      expect(JSON.parse(await sh(c, "capybara-svc", `cat ${stateDir}/identity`))).toEqual([
+        1100,
+        1100,
+        [1100],
+      ]);
+      const denied = `python3 -I - <<'PY'
+import os,socket
+def denied(fn):
+    try: fn()
+    except PermissionError: return
+    raise Exception("unexpected access")
+denied(lambda:os.chdir("${parent}"))
+denied(lambda:socket.socket(socket.AF_UNIX).connect("${socket}"))
+denied(lambda:open("${socket}","rb"))
+denied(lambda:os.unlink("${socket}"))
+denied(lambda:open("${stateDir}/bad","wb"))
+denied(lambda:open("${codeDir}/main.js","wb"))
+PY`;
+      const tag = newTag();
+      okValue(await sv(c, "exec", [tag], execFrame(denied)));
+      expect(await waitExited(c, tag)).toMatchObject({ exitCode: 0 });
+      const other = launch();
+      const sibling = okValue<{ codeDir: string }>(
+        await sv(c, "service.ensure", [newTag()], {
+          ...other,
+          spec: { ...other.spec, name: "demo.other" },
+        }),
+      );
+      await sh(
+        c,
+        "capybara-svc",
+        `python3 -I - <<'PY'
+import ctypes, errno, os
+# RENAME_EXCHANGE works on non-empty siblings, so ENOTEMPTY cannot mask a permission failure.
+exchange=ctypes.CDLL(None, use_errno=True).renameat2
+for d,src in [("${codeDir}", "${stateDir}"), ("${parent}", os.path.dirname("${sibling.codeDir}"))]:
+    assert exchange(-100,src.encode(),-100,d.encode(),2)==-1
+    assert ctypes.get_errno() in (errno.EACCES, errno.EPERM)
+    for op in [lambda:os.rename(d,d+".bad"),lambda:os.symlink("/tmp",d+".bad"),lambda:open(d+"/bad","w")]:
+        try: op()
+        except PermissionError: continue
+        raise Exception("unexpected mutation")
+assert not os.path.exists("${stateDir}/bad")
+assert not os.path.exists("${stateDir}/connections")
+PY`,
+      );
+      await echo(c, await open(c, "request"));
+    });
+    it("refuses sandbox membership in the service group at harden", async () => {
+      const img = await buildDerivedImage(
+        image,
+        "service-member",
+        "usermod -aG capybara-svc sandbox",
+        RUN,
+      );
+      derived.push(img);
+      const c = await startAgentContainer(img, RUN);
+      okValue(await sv(c, "settle", [], { now: Date.now(), live: [] }));
+      expect(codeOf(await sv(c, "harden", [], {}))).toBe("service_group");
+    });
+    it("reaps relays on replacement and never lets stale frames touch a successor", async () => {
+      const c = await ready();
+      const first = await start(c);
+      expect(await start(c)).toEqual(first);
+      const old = await open(c);
+      await echo(c, old);
+      const next = await start(c, source + "\n// second launch");
+      expect(next.filesDigest).not.toEqual(first.filesDigest);
+      const active = await open(c);
+      expect(codeOf(await send(c, old, 1, Buffer.from("old")))).toBeDefined();
+      okValue(await close(c, old));
+      expect(codeOf(await close(c, active, randomUUID()))).toBeDefined();
+      await echo(c, active);
+      expect(okValue(await sv(c, "service.stop", [], { name }))).toEqual({ name, stopped: true });
+      expect(codeOf(await poll(c, active, 1))).toBeDefined();
+      expect(okValue(await sv(c, "service.status", [], { name }))).toMatchObject({
+        name,
+        state: "stopped",
+        startedAt: null,
+      });
+      okValue(await sv(c, "service.stop", [], { name }));
+    });
+    it("bounds chunks, errors, sequences and long polls and carries a split message", async () => {
+      const c = await ready();
+      await start(c);
+      const id = await open(c);
+      const first = Buffer.alloc(65536, 42);
+      okValue(await send(c, id, 0, first, false));
+      okValue(await send(c, id, 1, Buffer.of(1)));
+      expect(okValue(await poll(c, id, 0))).toMatchObject({
+        chunk: { bytes: first.toString("base64"), end: false },
+      });
+      expect(okValue(await poll(c, id, 1))).toMatchObject({ chunk: { bytes: "AQ==", end: true } });
+      expect(okValue(await poll(c, id, 2, 0))).toMatchObject({ chunk: null });
+      expect(codeOf(await poll(c, id, 2, 1001))).toBeDefined();
+      expect(codeOf(await send(c, await open(c), 0, Buffer.alloc(65537)))).toBeDefined();
+      expect(codeOf(await send(c, await open(c), 1, Buffer.of(1)))).toBeDefined();
+      const bad = await open(c);
+      expect(
+        codeOf(
+          await sv(c, "service.send", [bad], { generation, seq: 0, bytes: "AB==", end: true }),
+        ),
+      ).toBeDefined();
+      okValue(await close(c, id));
+      okValue(await close(c, id));
+    });
+    it("rejects replaced socket modes, links and a peer outside the launch before sending bytes", async () => {
+      const c = await ready();
+      const { stateDir } = await start(c);
+      const socket = await sh(c, "capybara-svc", `cat ${stateDir}/socket`);
+      const refuse = async () =>
+        expect(
+          codeOf(
+            await sv(c, "service.open", [randomUUID()], {
+              name,
+              generation,
+              kind: "request",
+              lifetimeMs: 30000,
+              maxBytes: 512,
+            }),
+          ),
+        ).toBeDefined();
+      await sh(c, "capybara-svc", `chmod 0666 ${socket}`);
+      await refuse();
+      await sh(
+        c,
+        "capybara-svc",
+        `chmod 0600 ${socket}; mv ${socket} ${socket}.ok; ln -s ${socket}.ok ${socket}`,
+      );
+      await refuse();
+      // A different process of the same uid listening at the right path is not the launch.
+      await docker(
+        "exec",
+        "-d",
+        "--user",
+        "capybara-svc",
+        c,
+        "python3",
+        "-I",
+        "-c",
+        `
+import os,socket
+p="${socket}"
+os.unlink(p)
+s=socket.socket(socket.AF_UNIX)
+s.bind(p)
+os.chmod(p,0o600)
+s.listen(1)
+open("${stateDir}/listening","w").close()
+client,_=s.accept()
+open("${stateDir}/result","w").write("empty" if not client.recv(1) else "data")
+`,
+      );
+      await waitFor(
+        async () => (await shStatus(c, "capybara-svc", `test -e ${stateDir}/listening`)).code === 0,
+      );
+      await refuse();
+      await waitFor(
+        async () => (await shStatus(c, "capybara-svc", `test -s ${stateDir}/result`)).code === 0,
+      );
+      expect(await sh(c, "capybara-svc", `cat ${stateDir}/result`)).toBe("empty");
+    });
+    it("rejects malformed replacement specs before stopping the reviewed launch", async () => {
+      const c = await ready(),
+        first = await start(c);
+      const valid = launch(source + "\n// invalid replacement");
+      for (const spec of [
+        { ...valid.spec, host: true },
+        { ...valid.spec, entry: "../outside" },
+        { ...valid.spec, env: { NODE_OPTIONS: "--inspect" } },
+        { ...valid.spec, files: { "main.js": "AQ==" } },
+      ]) {
+        expect(codeOf(await sv(c, "service.ensure", [newTag()], { ...valid, spec }))).toBeDefined();
+      }
+      expect(okValue(await sv(c, "service.status", [], { name }))).toEqual(first);
+      await echo(c, await open(c));
+    });
+    it("refuses stale incarnations even on close without touching the live relay", async () => {
+      const c = await ready();
+      await start(c);
+      const id = await open(c);
+      for (const [verb, ids, frame] of [
+        ["service.close", [id], { generation }],
+        ["service.stop", [], { name }],
+      ] as const)
+        expect(
+          codeOf(await sv(c, verb, [...ids], { ...frame, incarnation: randomUUID() })),
+        ).toBeDefined();
+      await echo(c, id);
+      expect(okValue(await close(c, id))).toEqual({
+        id,
+        generation,
+        incarnation: incarnations.get(c),
+        closed: true,
+      });
+    });
+    it("replaces a launch when reviewed arguments change with identical files", async () => {
+      const c = await ready();
+      await start(c);
+      const id = await open(c);
+      const next = launch();
+      okValue(
+        await sv(c, "service.ensure", [newTag()], {
+          ...next,
+          spec: { ...next.spec, args: ["changed"] },
+        }),
+      );
+      expect(codeOf(await poll(c, id, 0, 0))).toBeDefined();
+      await echo(c, await open(c));
+    });
+    it("never reopens a used relay id on a replacement", async () => {
+      const c = await ready();
+      await start(c);
+      const old = await open(c);
+      await start(c, source + "\n// replacement");
+      expect(
+        codeOf(
+          await sv(c, "service.open", [old], {
+            name,
+            generation,
+            kind: "stream",
+            maxBytes: 100,
+            lifetimeMs: 30000,
+          }),
+        ),
+      ).toBeDefined();
+    });
+    it("does not retire an open relay on invalid sweep frames", async () => {
+      const c = await ready();
+      await start(c);
+      const id = await open(c);
+      for (const verb of ["settle", "kill.all"])
+        expect(codeOf(await sv(c, verb, [], { bad: true }))).toBeDefined();
+      await echo(c, id);
+    });
+    it("counts both directions against the same byte cap", async () => {
+      const c = await ready();
+      await start(c);
+      const id = randomUUID();
+      okValue(
+        await sv(c, "service.open", [id], {
+          name,
+          generation,
+          kind: "stream",
+          lifetimeMs: 60000,
+          maxBytes: 7,
+        }),
+      );
+      okValue(await send(c, id, 0, Buffer.alloc(4)));
+      expect(codeOf(await poll(c, id, 0))).toBeDefined();
+      await waitFor(
+        async () =>
+          (await shStatus(c, "root", `test -z "$(find /run/cap/relays -type s -name '*${id}')"`))
+            .code === 0,
+      );
+    });
+    it("reaps after a lost host stops renewing the ten-second lease", async () => {
+      const c = await ready();
+      const { stateDir } = await start(c);
+      const id = await open(c);
+      const t = performance.now();
+      await waitFor(
+        async () => (await shStatus(c, "capybara-svc", `test -s ${stateDir}/ended`)).code === 0,
+      );
+      expect(performance.now() - t).toBeGreaterThan(9000);
+      expect(codeOf(await poll(c, id, 0))).toBeDefined();
+    });
+    it.each(["settle", "kill.all", "kill"])("retires relay processes on %s", async (verb) => {
+      const c = await ready(),
+        tag = newTag();
+      await start(c, source, tag);
+      const id = await open(c);
+      await echo(c, id);
+      okValue(
+        await sv(
+          c,
+          verb,
+          verb === "kill" ? [tag] : [],
+          verb === "kill"
+            ? { tags: [tag] }
+            : verb === "settle"
+              ? { now: Date.now(), live: [tag] }
+              : {},
+        ),
+      );
+      expect(codeOf(await poll(c, id, 1))).toBeDefined();
+      expect(okValue(await sv(c, "service.status", [], { name }))).toMatchObject({
+        state: verb === "settle" ? "running" : "stopped",
+      });
+    });
+  });
 
   describe("P2", () => {
     it("decodes bounded chunks only on writable events and wipes them on EOF and EPIPE", async () => {
