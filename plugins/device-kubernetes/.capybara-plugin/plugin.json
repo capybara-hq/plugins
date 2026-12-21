@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "name": "device-kubernetes",
+  "displayName": {
+    "en": "Kubernetes devices",
+    "zh": "Kubernetes 设备"
+  },
+  "version": "0.1.0-rc.0",
+  "publisher": "Capybara",
+  "icon": "./icon.svg",
+  "description": {
+    "en": "Give agents isolated Kubernetes workspaces with persistent files.",
+    "zh": "在 Kubernetes 中为智能体提供隔离的工作区并保留文件。"
+  },
+  "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/device-kubernetes#readme",
+  "setupGuides": [
+    {
+      "id": "connect",
+      "place": "device-connection"
+    }
+  ]
+}

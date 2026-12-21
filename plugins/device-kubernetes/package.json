@@ -1,0 +1,35 @@
+{
+  "name": "@capybara-hq/plugin-device-kubernetes",
+  "version": "0.1.0-rc.0",
+  "description": "Isolated Kubernetes devices with persistent workspaces and kernel-managed network policies.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/capybara-hq/plugins.git",
+    "directory": "plugins/device-kubernetes"
+  },
+  "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/device-kubernetes#readme",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "@capybara-hq/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -b"
+  },
+  "dependencies": {
+    "@capybara-hq/plugin-sdk": "^0.1.0-rc.130",
+    "zod": "^4.6.7"
+  },
+  "private": true
+}

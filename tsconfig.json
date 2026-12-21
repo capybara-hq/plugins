@@ -101,6 +101,9 @@
       "path": "plugins/device-e2b"
     },
     {
+      "path": "plugins/device-kubernetes"
+    },
+    {
       "path": "plugins/slack"
     },
     {
