@@ -1169,6 +1169,16 @@ PY`,
       expect(r.exitCode).toBe(0);
     });
 
+    it("reports the running kernel identity only for an explicit version probe", async () => {
+      const probe = (kernelIdentity: unknown) =>
+        agent(c, "root", "version", [], { agentDigest: digest, kernelIdentity });
+      expect(okValue(await probe(true))).toMatchObject({
+        kernelRelease: (await sh(c, "root", "uname -r")).trim(),
+        kernelVersion: (await sh(c, "root", "uname -v")).trim(),
+      });
+      expect(codeOf(await probe("true"))).toBe("invalid_frame");
+    });
+
     it("every subcommand refuses any user but root (sandbox work drops inside)", async () => {
       const tag = newTag();
       const table: [string, string[], string[]][] = [
