@@ -204,6 +204,13 @@ describe("the local agents page", () => {
     expect(Object.keys(extension.components ?? {})).toEqual(["agents"]);
   });
 
+  it("asks the host for the registered tools' plugin icons", async () => {
+    mount();
+    await flush();
+    expect(document.querySelector('[data-plugin-icon="claude"]')).toBeTruthy();
+    expect(document.querySelector('[data-plugin-icon="codex"]')).toBeTruthy();
+  });
+
   it("shows each device, its agents' status, and hides undetected tools", async () => {
     mount();
     await flush();
