@@ -265,7 +265,12 @@ it("brokers the selected workspace and restricts the list and stream queries", a
       },
       net: {
         fetch(url: string, init: RequestInit, opts: { secretRef?: string }) {
-          sent.push([url, new Headers(init.headers).get("authorization"), opts.secretRef]);
+          sent.push([
+            url,
+            new Headers(init.headers).get("authorization"),
+            opts.secretRef,
+            init.redirect,
+          ]);
           const u = new URL(url);
           return fetch(server.url + u.pathname + u.search, init);
         },
@@ -278,6 +283,7 @@ it("brokers the selected workspace and restricts the list and stream queries", a
     };
     await provider.listModels(call);
     expect(await drain(provider.stream(req, call))).toBeUndefined();
+    await provider.embed?.({ model: "text-embedding-v4", input: ["hello"], dimensions: 512 }, call);
     await expect(
       provider.listModels({
         config: { region: "cn-beijing" },
@@ -288,10 +294,11 @@ it("brokers the selected workspace and restricts the list and stream queries", a
     const list = (page: number) =>
       `${base}/models?page_no=${page}&page_size=200&supports=inference&language=zh-CN`;
     expect(sent).toEqual([
-      [list(1), null, "catalog"],
-      [list(2), null, "catalog"],
-      [`${list(1)}&model=qwen-flash`, null, "stream-model"],
-      [`${base}/services/aigc/text-generation/generation`, null, "text"],
+      [list(1), null, "catalog", "error"],
+      [list(2), null, "catalog", "error"],
+      [`${list(1)}&model=qwen-flash`, null, "stream-model", "error"],
+      [`${base}/services/aigc/text-generation/generation`, null, "text", "error"],
+      [`${base}/services/embeddings/text-embedding/text-embedding`, null, "embed", "error"],
     ]);
   } finally {
     await server.stop();

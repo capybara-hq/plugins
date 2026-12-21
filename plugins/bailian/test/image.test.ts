@@ -540,7 +540,12 @@ it("brokers submission and each poll but never a signed image download", async (
     net: {
       fetch(url: string, init: RequestInit, opts: { secretRef?: string }) {
         const path = new URL(url).pathname;
-        sent.push([path, new Headers(init.headers).get("authorization"), opts.secretRef]);
+        sent.push([
+          path,
+          new Headers(init.headers).get("authorization"),
+          opts.secretRef,
+          init.redirect,
+        ]);
         return fetch((url === result ? images.url : api) + path, init);
       },
     },
@@ -551,9 +556,9 @@ it("brokers submission and each poll but never a signed image download", async (
     signal: new AbortController().signal,
   });
   expect(sent).toEqual([
-    [TEXT2IMAGE_PATH, null, "submit0"],
-    ["/api/v1/tasks/t-1", null, "poll1"],
-    ["/api/v1/tasks/t-1", null, "poll2"],
-    ["/img/t.png", null, undefined],
+    [TEXT2IMAGE_PATH, null, "submit0", "error"],
+    ["/api/v1/tasks/t-1", null, "poll1", "error"],
+    ["/api/v1/tasks/t-1", null, "poll2", "error"],
+    ["/img/t.png", null, undefined, "manual"],
   ]);
 });

@@ -25,6 +25,7 @@ export async function requestJson<T>(
 ): Promise<T> {
   const res = await t.request(init.placement)(`${t.baseUrl}${path}`, {
     method: init.method,
+    redirect: "error",
     headers: headers(t, {
       ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
       ...init.headers,

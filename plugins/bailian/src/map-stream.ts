@@ -198,6 +198,7 @@ export async function* streamGeneration(
   try {
     const res = await t.request(endpoint)(`${t.baseUrl}${GENERATION_PATH[endpoint]}`, {
       method: "POST",
+      redirect: "error",
       headers: headers(t, {
         "Content-Type": "application/json",
         Accept: "text/event-stream",
