@@ -421,7 +421,7 @@ export function createAnthropicProvider(opts: AnthropicProviderOptions): ModelPr
 /** Anthropic 供应商插件：官方 SDK + 原生 Messages API（不经 OpenAI 兼容层）。 */
 export default defineExtension({
   name: "anthropic",
-  version: "0.1.0-rc.19",
+  version: "0.1.0-rc.20",
   sdk: "^0.1.0-rc.130",
   provides: [
     {

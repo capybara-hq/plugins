@@ -10,7 +10,7 @@
   "plugins": [
     {
       "name": "anthropic",
-      "version": "0.1.0-rc.19",
+      "version": "0.1.0-rc.20",
       "summary": {
         "en": "Use Anthropic's Claude models.",
         "zh": "接入 Anthropic 的 Claude 模型。"
@@ -28,20 +28,26 @@
           "config.deployment:models",
           "config.deployment:serverFallbacks",
           "permissions.kv",
+          "permissions.net.bearer:named-header:catalog:ce5dd1dd0ff3a5de1bc0c69fdc5a01441b23f3015b7e963c977513ce58e8f0b9",
+          "permissions.net.bearer:named-header:messages:c5eb18af43a35c39bd61e22c734dc33f9798e73e7aee762c7022b19c57b88be1",
+          "permissions.net.bearer:named-header:stream-model:772bb746e1efdfd603507181ad17f16fd4d35722ec3fec92cd39589a358594db",
           "permissions.net.privateendpoints:llm-gateway",
           "permissions.network:api.anthropic.com",
           "provides:model-provider@2"
         ],
         "sensitive": [
           "config.deployment.secret:apiKey",
+          "permissions.net.bearer:named-header:catalog:ce5dd1dd0ff3a5de1bc0c69fdc5a01441b23f3015b7e963c977513ce58e8f0b9",
+          "permissions.net.bearer:named-header:messages:c5eb18af43a35c39bd61e22c734dc33f9798e73e7aee762c7022b19c57b88be1",
+          "permissions.net.bearer:named-header:stream-model:772bb746e1efdfd603507181ad17f16fd4d35722ec3fec92cd39589a358594db",
           "permissions.net.privateendpoints:llm-gateway"
         ]
       },
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-anthropic",
-          "version": "0.1.0-rc.19",
-          "integrity": "sha512-xV/0Sy/0FCZjz1Z3Pn/Ni4aGEOpb2vi7XAU781XMl2JWteSyK2dTdNB0iDXAEqM3yUyweciYxFahfH8Fshx11g=="
+          "version": "0.1.0-rc.20",
+          "integrity": "sha512-75/IU0fJBAjjAVfyTBrsdaSFQywhhg5/7cPi/PdiG4yN0HJYGJ3A8TG1qsEYTUckKuXaeZPHxsYdwRj0SKKpEA=="
         }
       }
     },
@@ -210,7 +216,7 @@
     },
     {
       "name": "openai",
-      "version": "0.1.0-rc.20",
+      "version": "0.1.0-rc.21",
       "summary": {
         "en": "Use OpenAI models.",
         "zh": "接入 OpenAI 模型。"
@@ -229,26 +235,32 @@
           "config.deployment:models",
           "config.deployment:organization",
           "config.deployment:reasoningSummary",
+          "permissions.net.bearer:bearer:edit:c947884945aafe5ea7728b0bc1a01049c1097076cc8784dbc449a0183506e5a6",
+          "permissions.net.bearer:bearer:generate:166dea20555feb7854bba378788ebc96834216aa8a856270de87c70aaafe4abf",
+          "permissions.net.bearer:bearer:responses:27b01f1ce0aa5fb2907ae0f81e13e506664eddb2d9f46593b2e7bb804f79014c",
           "permissions.net.privateendpoints:llm-gateway",
           "permissions.network:api.openai.com",
           "provides:model-provider@2"
         ],
         "sensitive": [
           "config.deployment.secret:apiKey",
+          "permissions.net.bearer:bearer:edit:c947884945aafe5ea7728b0bc1a01049c1097076cc8784dbc449a0183506e5a6",
+          "permissions.net.bearer:bearer:generate:166dea20555feb7854bba378788ebc96834216aa8a856270de87c70aaafe4abf",
+          "permissions.net.bearer:bearer:responses:27b01f1ce0aa5fb2907ae0f81e13e506664eddb2d9f46593b2e7bb804f79014c",
           "permissions.net.privateendpoints:llm-gateway"
         ]
       },
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-openai",
-          "version": "0.1.0-rc.20",
-          "integrity": "sha512-5mCTJD/5NJn0e+RITkFEH+810Q18QuMhZ0LNYDHa2YdATspPDE93KxAYW9Ftil0erlE8M4Jkd9hd5MI9RPjnSQ=="
+          "version": "0.1.0-rc.21",
+          "integrity": "sha512-klU70CLhhVbduCvt/pSvf2UscNdgm5SpJCtnC3XY4GSK0RKYmXxX6gg0kh9uYpAlKp2cq9h+K4zOWGCxw88rJg=="
         }
       }
     },
     {
       "name": "openai-compatible",
-      "version": "0.1.0-rc.21",
+      "version": "0.1.0-rc.22",
       "summary": {
         "en": "Use OpenAI-compatible model services such as vLLM and Qwen.",
         "zh": "接入兼容 OpenAI 接口的模型服务（如 vLLM、千问等）。"
@@ -263,19 +275,21 @@
         "keys": [
           "config.deployment.secret:apiKeys",
           "config.deployment:endpoints",
+          "permissions.net.bearer:bearer:chat:ef8d569d2864a36b8f2d88232f2e951c359ef1a17a4cdbd5eb785cf48fb1838a",
           "permissions.net.privateendpoints:llm-gateway",
           "provides:model-provider@2"
         ],
         "sensitive": [
           "config.deployment.secret:apiKeys",
+          "permissions.net.bearer:bearer:chat:ef8d569d2864a36b8f2d88232f2e951c359ef1a17a4cdbd5eb785cf48fb1838a",
           "permissions.net.privateendpoints:llm-gateway"
         ]
       },
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-openai-compatible",
-          "version": "0.1.0-rc.21",
-          "integrity": "sha512-HnR4/+iWcAVwUlkTBcI3cV1N/cPXa3Bfj6f9n4sfAzFattrcRGILHzXCM7hHPgs1pcZQrmDHpQrLom8FrvjYEQ=="
+          "version": "0.1.0-rc.22",
+          "integrity": "sha512-ii7pDA1ersCphpwIDLtjgFfKM/jwxjRxuQNDZ4ZI8wzbUceG+MPZi1dAFz7E0++XVzMS7gyvK99F5dZmVsJ2jg=="
         }
       }
     },
@@ -429,7 +443,7 @@
     },
     {
       "name": "ark",
-      "version": "0.1.0-rc.21",
+      "version": "0.1.0-rc.22",
       "summary": {
         "en": "Use Volcengine Ark chat, embedding, and image generation models.",
         "zh": "接入火山方舟的对话、嵌入与图片生成模型。"
@@ -446,11 +460,13 @@
           "config.deployment.secret:management.accessKeyId",
           "config.deployment.secret:management.secretAccessKey",
           "config.deployment:region",
+          "permissions.net.bearer:bearer:catalog:ce0634fac51705aa234ad408fe1157c0c6baa5a8dcceef075f7338c75343be55",
+          "permissions.net.bearer:bearer:chat:67c4f2d03b94d07aa28aeb6121925856021e9e527a2bc3443da59e4141a3fdd6",
+          "permissions.net.bearer:bearer:embed:9880d91aee3b9522a9be278b2434bbb9b927980a80d0f19e766dd1b0e04f126c",
+          "permissions.net.bearer:bearer:image:879e674e328e47eed5918145acc7eee9b5cfd152f9022e8311d923fb343a3223",
+          "permissions.net.credential-exchange:ark-v1:ListEndpoints",
           "permissions.net.privateendpoints:llm-gateway",
-          "permissions.net.privateendpoints:llm-gateway-control",
-          "permissions.network:ark.cn-beijing.volcengineapi.com",
           "permissions.network:ark.cn-beijing.volces.com",
-          "permissions.network:ark.cn-shanghai.volcengineapi.com",
           "permissions.network:ark.cn-shanghai.volces.com",
           "provides:model-provider@2",
           "setup.check:ark-endpoints"
@@ -459,21 +475,25 @@
           "config.deployment.secret:apiKey",
           "config.deployment.secret:management.accessKeyId",
           "config.deployment.secret:management.secretAccessKey",
-          "permissions.net.privateendpoints:llm-gateway",
-          "permissions.net.privateendpoints:llm-gateway-control"
+          "permissions.net.bearer:bearer:catalog:ce0634fac51705aa234ad408fe1157c0c6baa5a8dcceef075f7338c75343be55",
+          "permissions.net.bearer:bearer:chat:67c4f2d03b94d07aa28aeb6121925856021e9e527a2bc3443da59e4141a3fdd6",
+          "permissions.net.bearer:bearer:embed:9880d91aee3b9522a9be278b2434bbb9b927980a80d0f19e766dd1b0e04f126c",
+          "permissions.net.bearer:bearer:image:879e674e328e47eed5918145acc7eee9b5cfd152f9022e8311d923fb343a3223",
+          "permissions.net.credential-exchange:ark-v1:ListEndpoints",
+          "permissions.net.privateendpoints:llm-gateway"
         ]
       },
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-ark",
-          "version": "0.1.0-rc.21",
-          "integrity": "sha512-zbi1S5sPso+8XtRgPw6mbyS14zDsvqJtwa7FFvMCx/npQkbB4zqqQMA3nJojrB1xbujR9qoK2KBls0ZWXpNb7A=="
+          "version": "0.1.0-rc.22",
+          "integrity": "sha512-uO9WQ8hexAI0Gbg4+t1n4gPxGZ0Kr/rapCitPXM3Igz/cYxpb4qLEMiloi9nYcym8RCsqf6zz/h/KC+9jRy81A=="
         }
       }
     },
     {
       "name": "bailian",
-      "version": "0.1.0-rc.22",
+      "version": "0.1.0-rc.23",
       "summary": {
         "en": "Use Alibaba Cloud Model Studio (Bailian) chat, embedding, and image generation models.",
         "zh": "接入阿里云百炼的对话、嵌入与图片生成模型。"
@@ -490,14 +510,17 @@
           "config.deployment:region",
           "config.deployment:workspaceId",
           "permissions.kv",
+          "permissions.net.bearer:bearer:catalog:304e8116d8dd096197016039e13e71865e36847454c3a57018aa4dcf0878e13e",
+          "permissions.net.bearer:bearer:embed:efb8b9be0dcf40cbc4c38564605892fae6ac45c27fa76e5cb81cc4a64e886c07",
+          "permissions.net.bearer:bearer:image:dd8ab8e878965e21868456ca22cc1861ef2dd0b1de3fd31e981b8f8d1bc7feff",
+          "permissions.net.bearer:bearer:multimodal:82d045ce4d035d5ef6e8040fd4964dc9d7254a28ef128a1fe7cb05f27ed0aa31",
+          "permissions.net.bearer:bearer:poll:333472c19af196f23437a63c2d96e4df3150e05f90e636119749669a5c888e99",
+          "permissions.net.bearer:bearer:stream-model:1d00a9b4a934c13c9488ed47e572ae993bcfab54eba87bba2134b9e27db41ed2",
+          "permissions.net.bearer:bearer:submit:1f67b4150112c919b5d525b26280fd24eafb11ea1cd7d4c7460e758b97a77655",
+          "permissions.net.bearer:bearer:text:f4982095e6cfef6c91cd1f8ef84d2b61f58b6dd9be3aaa6629f37797af0c855c",
           "permissions.net.privateendpoints:llm-gateway",
-          "permissions.network:ap-northeast-1.maas.aliyuncs.com",
-          "permissions.network:ap-southeast-1.maas.aliyuncs.com",
-          "permissions.network:cn-beijing.maas.aliyuncs.com",
-          "permissions.network:cn-hongkong.maas.aliyuncs.com",
           "permissions.network:dashscope-us.aliyuncs.com",
           "permissions.network:dashscope.aliyuncs.com",
-          "permissions.network:eu-central-1.maas.aliyuncs.com",
           "permissions.network:oss-accelerate.aliyuncs.com",
           "permissions.network:oss-ap-northeast-1.aliyuncs.com",
           "permissions.network:oss-ap-southeast-1.aliyuncs.com",
@@ -509,20 +532,28 @@
         ],
         "sensitive": [
           "config.deployment.secret:apiKey",
+          "permissions.net.bearer:bearer:catalog:304e8116d8dd096197016039e13e71865e36847454c3a57018aa4dcf0878e13e",
+          "permissions.net.bearer:bearer:embed:efb8b9be0dcf40cbc4c38564605892fae6ac45c27fa76e5cb81cc4a64e886c07",
+          "permissions.net.bearer:bearer:image:dd8ab8e878965e21868456ca22cc1861ef2dd0b1de3fd31e981b8f8d1bc7feff",
+          "permissions.net.bearer:bearer:multimodal:82d045ce4d035d5ef6e8040fd4964dc9d7254a28ef128a1fe7cb05f27ed0aa31",
+          "permissions.net.bearer:bearer:poll:333472c19af196f23437a63c2d96e4df3150e05f90e636119749669a5c888e99",
+          "permissions.net.bearer:bearer:stream-model:1d00a9b4a934c13c9488ed47e572ae993bcfab54eba87bba2134b9e27db41ed2",
+          "permissions.net.bearer:bearer:submit:1f67b4150112c919b5d525b26280fd24eafb11ea1cd7d4c7460e758b97a77655",
+          "permissions.net.bearer:bearer:text:f4982095e6cfef6c91cd1f8ef84d2b61f58b6dd9be3aaa6629f37797af0c855c",
           "permissions.net.privateendpoints:llm-gateway"
         ]
       },
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-bailian",
-          "version": "0.1.0-rc.22",
-          "integrity": "sha512-xwf0qgfM4ujj11Aeuoa38U14h4GezrQ9HAOPHJRoYmWz34pqRKgqIPI5ymIxEBGObtX4mWfJNBHMfoM1LPCfUQ=="
+          "version": "0.1.0-rc.23",
+          "integrity": "sha512-jtcOLaDsV7AD+MTOF+OkNSpMps6EGJCPgqw3PLgJJeVjSPNWHlu9cf6DNp6V1RW0FURdFWR52pv19/ksN7yQaQ=="
         }
       }
     },
     {
       "name": "deepseek",
-      "version": "0.1.0-rc.19",
+      "version": "0.1.0-rc.20",
       "summary": {
         "en": "Use DeepSeek chat models.",
         "zh": "接入 DeepSeek 对话模型。"
@@ -537,20 +568,24 @@
         "keys": [
           "config.deployment.secret:apiKey",
           "config.deployment:baseUrl",
+          "permissions.net.bearer:bearer:catalog:6b5de8ea35ea7557848291dd0448b51fa28478bad6ce72b524f095a5db8216b8",
+          "permissions.net.bearer:bearer:chat:57bd81ce3bf0ccb0d3bec936ce8cd41585942a0334030efc6f88a67f4ec2e9f2",
           "permissions.net.privateendpoints:llm-gateway",
           "permissions.network:api.deepseek.com",
           "provides:model-provider@2"
         ],
         "sensitive": [
           "config.deployment.secret:apiKey",
+          "permissions.net.bearer:bearer:catalog:6b5de8ea35ea7557848291dd0448b51fa28478bad6ce72b524f095a5db8216b8",
+          "permissions.net.bearer:bearer:chat:57bd81ce3bf0ccb0d3bec936ce8cd41585942a0334030efc6f88a67f4ec2e9f2",
           "permissions.net.privateendpoints:llm-gateway"
         ]
       },
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-deepseek",
-          "version": "0.1.0-rc.19",
-          "integrity": "sha512-9LfbtKwyBhGzePmivEHkKa44rrYjmlObU6MMvj1zVyF6X39NCIzIqYeL8/m1jTwRPze70gZe20fJdCEzNf+1OA=="
+          "version": "0.1.0-rc.20",
+          "integrity": "sha512-7f1glP5DZkjTV5h+yHtdyo33o8kLF8oUII5F6O1QU177rbqYNeKKFlUwIedmXDxujGtNeXqDvq/Ho/+EX2e9mA=="
         }
       }
     },
@@ -979,7 +1014,7 @@
     },
     {
       "name": "device-docker",
-      "version": "0.1.0-rc.46",
+      "version": "0.1.0-rc.47",
       "summary": {
         "en": "Give agents isolated workspaces running in Docker containers.",
         "zh": "在 Docker 容器里为智能体提供隔离的工作环境。"
@@ -1005,14 +1040,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-docker",
-          "version": "0.1.0-rc.46",
-          "integrity": "sha512-/nSZxeI8ShfjTeRcFT2OW0z0ACl1+Yzu+UJtMkZv3HLbcBonfeb6/DjvGBBMJ7RklFJuzWfZ5f44EFR2Hx6Ajg=="
+          "version": "0.1.0-rc.47",
+          "integrity": "sha512-NY5aiPAPeAFK6xl9Uccxm4qpv3LSBz5aCgbVm8UxtD65+s9Ii10mcsUnggRFOflMqTbDSY2j0rqRUQh7eyJOBg=="
         }
       }
     },
     {
       "name": "device-e2b",
-      "version": "0.1.0-rc.46",
+      "version": "0.1.0-rc.47",
       "summary": {
         "en": "Give agents isolated workspaces in E2B cloud or self-hosted sandboxes.",
         "zh": "在 E2B 云端或自托管沙箱中为智能体提供隔离的工作环境。"
@@ -1046,8 +1081,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-e2b",
-          "version": "0.1.0-rc.46",
-          "integrity": "sha512-kU/UND3+RkK1nG9AP+lAWAmMz0F/FDs1kZhhBHP5WJ0Q9KjR2+zMYsWW5wv9F9xs61cGacexLIq8kGmjqkcrxA=="
+          "version": "0.1.0-rc.47",
+          "integrity": "sha512-uYzj4C/J2bzvr61EAhnqnuQECPs33wMp2hvvA6yGu2AiVW28UAIXeYMMMbo6PNzaCVMpoMdgM8alN3mxZm/QOg=="
         }
       }
     },
@@ -1109,7 +1144,7 @@
     },
     {
       "name": "browser",
-      "version": "0.1.0-rc.35",
+      "version": "0.1.0-rc.36",
       "summary": {
         "en": "Let agents use a real browser on the device, with live viewing and manual takeover.",
         "zh": "让智能体在设备中操作真实浏览器，支持实时查看与人工接管。"
@@ -1227,8 +1262,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-browser",
-          "version": "0.1.0-rc.35",
-          "integrity": "sha512-+4xvEtygFez3K+lPkKn/OoZQU0EEROJWzbm5UTSStctp7PXe9Ehhh8E1Eq8yx2igb92VEfl1r55zFpf+0NOMig=="
+          "version": "0.1.0-rc.36",
+          "integrity": "sha512-UNa20YsYTtFk5Fgq/P84E/DsQ6YfaewIvGzU3IGnBpg07gHkIvcX6KhMIzh012T6g7knGlsDKu0hutvVfNDe/g=="
         }
       }
     },

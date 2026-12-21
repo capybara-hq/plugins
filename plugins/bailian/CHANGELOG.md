@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-bailian
 
+## 0.1.0-rc.23
+
+### Patch Changes
+
+- b15fda6: Use regional credential placements for Ark and Bailian. Ark endpoint discovery now uses kernel signing in both execution modes. The Ark setup check distinguishes invalid management keys from missing read-only access. Keep generated image downloads unauthenticated and require lowercase Bailian workspace IDs with no trailing hyphen or double hyphen in positions 3 and 4.
+
 ## 0.1.0-rc.22
 
 ### Patch Changes

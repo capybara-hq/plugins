@@ -347,7 +347,7 @@ function platformOf(config: unknown, brokered: boolean): PlatformDefaults {
 /** OpenAI-compatible (Chat Completions) provider plugin: vLLM, DeepSeek, Qwen, ...; dialects stay in this plugin. */
 export default defineExtension({
   name: PROVIDER,
-  version: "0.1.0-rc.21",
+  version: "0.1.0-rc.22",
   sdk: "^0.1.0-rc.130",
   provides: [
     {

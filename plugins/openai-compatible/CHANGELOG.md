@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-openai-compatible
 
+## 0.1.0-rc.22
+
+### Patch Changes
+
+- b15fda6: Use kernel-managed API keys for isolated Anthropic, DeepSeek, OpenAI and OpenAI-compatible requests. Keep keyless endpoints unauthenticated. When no Anthropic model IDs are configured, look up the defaults in the model list.
+
 ## 0.1.0-rc.21
 
 ### Patch Changes
