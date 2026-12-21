@@ -111,6 +111,7 @@ unchanged except for removing editor metadata and setting a square viewBox.
 ## Proxy host rules
 
 Run `pnpm proxy:generate` from the repository root after an SDK upgrade. The proxy
-image ships the SDK's standalone host rules verbatim. The Docker plugin tests check
-the copy and exercise the SDK vectors through the proxy. Whole public suffix
-wildcards are refused, including shared hosting suffixes such as `*.github.io`.
+image includes the SDK host rules without the test vectors. The Docker plugin tests
+check the generated copy and exercise those vectors through the proxy. Multi-label
+public suffix wildcards such as `*.github.io` remain in the policy digest but match
+nothing. Other entries and revocations still take effect.

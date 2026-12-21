@@ -584,7 +584,7 @@ export function allowHostError(h) {
   if (typeof h !== "string" || h.length === 0) return "host must be a non-empty string";
   if (h.length > 253) return "host must be at most 253 characters";
   const name = h.startsWith("*.") ? h.slice(2) : h;
-  return publicNameError(name) ?? publicSuffixWildcard(h);
+  return publicNameError(name);
 }
 
 const sortedUnique = (list) => [...new Set(list)].sort();
