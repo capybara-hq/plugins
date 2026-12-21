@@ -25,6 +25,7 @@
     "check:synced-skills": "tsx tools/checks/src/cli/synced-skills.ts",
     "check:skills-frontmatter": "tsx tools/checks/src/cli/skills-frontmatter.ts",
     "icons:generate": "tsx tools/icons/src/cli.ts",
+    "proxy:generate": "node plugins/device-docker/generate-host-rules.mjs",
     "check:marketplace": "pnpm build:ui && capybara-plugin marketplace --check",
     "changeset": "changeset",
     "version-packages": "pnpm build:ui && changeset version && capybara-plugin sync-versions && biome format --write . && capybara-plugin marketplace --write",
@@ -37,7 +38,7 @@
   "devDependencies": {
     "@biomejs/biome": "^2.5.15",
     "@capybara-hq/plugin-model-fake": "0.1.0-rc.145",
-    "@capybara-hq/plugin-sdk": "0.1.0-rc.143",
+    "@capybara-hq/plugin-sdk": "0.1.0-rc.144",
     "@capybara-hq/plugin-tools": "0.1.0-rc.48",
     "@capybara-hq/testing": "0.1.0-rc.115",
     "@changesets/cli": "^3.0.3",
