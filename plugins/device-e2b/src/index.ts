@@ -107,29 +107,29 @@ const plugin = defineExtension({
     },
   },
   // The package review includes tables created by historical migrations, even
-  // though setup does not use them. Keep them until old revisions have drained.
+  // though 0004 drops them after the in-process revisions have drained.
   migrations: {
     path: "../migrations",
     tables: [
       {
         value: "commands",
         purpose: {
-          en: "Preserves the in-process provider's command history.",
-          zh: "保留旧版进程内提供方的命令历史。",
+          en: "Removes the in-process provider's command history.",
+          zh: "删除旧版进程内提供方的命令历史。",
         },
       },
       {
         value: "instances",
         purpose: {
-          en: "Preserves the in-process provider's sandbox bindings.",
-          zh: "保留旧版进程内提供方的沙箱绑定。",
+          en: "Removes the in-process provider's sandbox bindings.",
+          zh: "删除旧版进程内提供方的沙箱绑定。",
         },
       },
       {
         value: "stop_receipts",
         purpose: {
-          en: "Preserves the in-process provider's stop receipts.",
-          zh: "保留旧版进程内提供方的停止回执。",
+          en: "Removes the in-process provider's stop receipts.",
+          zh: "删除旧版进程内提供方的停止回执。",
         },
       },
     ],

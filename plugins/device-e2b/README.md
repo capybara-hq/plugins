@@ -25,9 +25,13 @@ still applies.
 
 ## Upgrade
 
-Save needed files and drain all in-process revisions before switching. This release keeps
-`instances`, `commands` and `stop_receipts` unused. A separate migration can drop them
-after one release with documented evidence that the old revisions have drained.
+Save needed files, fence all in-process revisions and drain their workers before
+upgrading. Record that no old replica can restart. Since rc.46 only the kernel
+manages E2B state. Migration 0004 permanently drops the plugin's `instances`,
+`commands` and `stop_receipts` tables. Use a non-staged migration after the drain.
+If the guard finds unfinished commands, pending stops, policy writes, cleanup or
+retirements, reconcile that work against the legacy VMs before proceeding.
+Downgrading cannot restore this history.
 
 Review the dry run of `capybara devices e2b cleanup-legacy`. Use `--confirm <digest>` with
 its printed digest to delete only attributed VMs. Unattributed VMs require manual review. See the
