@@ -107,3 +107,11 @@ https://www.docker.com/company/newsroom/media-resources/ (Docker-Logos-1.zip,
 docker-mark-ocean-blue.svg). It is a trademark of its owner, used only to identify the service this
 plugin connects to; the plugin is not affiliated with or endorsed by the owner. The artwork is
 unchanged except for removing editor metadata and setting a square viewBox.
+
+## Proxy host rules
+
+Run `pnpm proxy:generate` from the repository root after an SDK upgrade. The proxy
+image includes the SDK host rules without the test vectors. The Docker plugin tests
+check the generated copy and exercise those vectors through the proxy. Multi-label
+public suffix wildcards such as `*.github.io` remain in the policy digest but match
+nothing. Other entries and revocations still take effect.
