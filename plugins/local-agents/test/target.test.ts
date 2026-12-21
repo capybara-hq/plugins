@@ -131,7 +131,7 @@ describe("targets", () => {
     expect(list.map((t) => t.key)).toEqual(["claude", "agy"]);
     expect(list[0]).toEqual({
       key: "claude",
-      icon: expect.stringMatching(/^data:image\/svg\+xml;base64,/),
+      icon: "claude",
       description: expect.any(Object),
       label: { zh: "Claude Code", en: "Claude Code" },
       devices: [

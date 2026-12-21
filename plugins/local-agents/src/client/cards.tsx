@@ -14,14 +14,11 @@ import {
   useLocale,
 } from "@capybara-hq/plugin-client";
 import type { AgentView, Step, UsageWindowView } from "../page-types.js";
-import { toolIcon } from "../tool-icons.js";
 import { COPY, effortLabel, TIERS, UI, words } from "./copy.js";
 import { canStart, type Entry, type Kind, stamp, startPath, title } from "./state.js";
 
 export function Mark({ kind, name, small = false }: { kind: Kind; name: string; small?: boolean }) {
-  return (
-    <Avatar name={name} value={{ kind: "image", src: toolIcon(kind) }} size={small ? 24 : 40} />
-  );
+  return <Avatar name={name} value={{ pluginIcon: kind }} size={small ? 24 : 40} />;
 }
 export function Tier({ tier }: { tier: AgentView["modes"][number]["tier"] }) {
   const { t } = useLocale();

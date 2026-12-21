@@ -61,7 +61,6 @@ import type {
   DeviceState,
   Store,
 } from "./store.js";
-import { toolIcon } from "./tool-icons.js";
 
 export const OFFLINE_TEXT = "The device is offline.";
 
@@ -436,7 +435,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
         out.push({
           key: t.kind,
           label: t.label,
-          icon: toolIcon(t.kind),
+          icon: t.kind,
           description: capabilities(t.kind),
           devices: on.map((x) =>
             deviceOptions(
