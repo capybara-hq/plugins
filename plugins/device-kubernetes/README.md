@@ -26,8 +26,7 @@ processes inherit a soft and hard process limit of 1024.
 Run from this plugin directory with the pinned rc.47 agent sources available for the offline test.
 
 ```sh
-python3 -I test/agent.py ../device-docker/image/cap
-python3 -I test/pins.py
+pnpm test:offline
 ```
 
 On a dedicated native Docker runner, `python3 -I test/native.py "$CONFIG_ID"` checks the
@@ -65,3 +64,31 @@ Use the matching core plugin toolchain to check and pack
 `$OUT/$ARCH/plugins/device-kubernetes`. The staging script refuses to replace an existing
 directory and assigns a distinct acceptance version derived from architecture and content.
 The registry workflow, distribution of platform versions and public release are pending.
+
+## Archive acceptance
+
+The offline command generates two temporary OCI fixture sets, simulates only host
+architecture and Docker measurement, and packs both targets with the installed CLI.
+The fixture records deliberately list platforms in different orders. The archives are
+discarded after validation and must never be installed. Their digests identify test
+outputs only.
+
+For the integration run set `DK2_PACK` to the absolute path of the matching CLI executable
+and `DK2_BROKER` to a trusted external ESM adapter before running `pnpm test:offline`.
+The adapter re-exports the integration build's `reviewedPackageFiles`,
+`extractExtensionPackage` and `reviewedKubernetesImages`. No kernel dependency ships with
+the plugin. The verifier compares the actual archive SHA-256 with the packer's result,
+derives the file hash map from those bytes, extracts the archive and checks all three
+pins through DK1. It also tests altered archive bytes, missing review evidence and
+a modified file in the unpacked cache.
+
+For a native acceptance run, use the stage generated from measured image evidence
+above, with SDK and Zod available to the packer. Both arguments are mandatory here.
+
+```sh
+python3 -I image/acceptance.py "$OUT/$ARCH/plugins/device-kubernetes" "$OUT/$ARCH/archives" \
+  --pack "$DK2_PACK" --broker "$DK2_BROKER"
+```
+
+Record the source revision, native architecture, OCI index, config ID, measured
+agent digest, staged pins, archive SHA-256 and verifier output together.

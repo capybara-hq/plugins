@@ -25,7 +25,8 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc -b"
+    "build": "tsc -b",
+    "test:offline": "python3 -I test/agent.py ../device-docker/image/cap && python3 -I test/pins.py && python3 -I test/acceptance.py"
   },
   "dependencies": {
     "@capybara-hq/plugin-sdk": "^0.1.0-rc.130",
