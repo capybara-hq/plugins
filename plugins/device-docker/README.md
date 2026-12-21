@@ -46,6 +46,7 @@ of the [transport design](https://github.com/capybara-hq/core/blob/main/docs/sup
 
 | Subcommand | User | Additional frame fields | Result |
 | --- | --- | --- | --- |
+| `version` | root | Optional `kernelIdentity: true` | Adds `kernelRelease` and `kernelVersion` from `uname(2)` only when requested. |
 | `exec <tag>` | root, command dropped to runAs | `runAs, command, cwd, env, timeoutMs, maxOutputBytes, network?, stdin?` | `accepted, pid, startTime, startedAt, bootId, incarnation` |
 | `background.start <tag>` | same | as exec plus optional `background` retention | as exec |
 | `skills.sync` | root after hardening | `path, bytes` for one file strictly below `/skills/` | `written` byte count |

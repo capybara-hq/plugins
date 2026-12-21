@@ -1176,7 +1176,8 @@ PY`,
         kernelRelease: (await sh(c, "root", "uname -r")).trim(),
         kernelVersion: (await sh(c, "root", "uname -v")).trim(),
       });
-      expect(codeOf(await probe("true"))).toBe("invalid_frame");
+      for (const invalid of ["true", false, 1, null])
+        expect(codeOf(await probe(invalid))).toBe("invalid_frame");
     });
 
     it("every subcommand refuses any user but root (sandbox work drops inside)", async () => {
