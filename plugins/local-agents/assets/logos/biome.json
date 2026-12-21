@@ -3,7 +3,7 @@
   "extends": "//",
   "overrides": [
     {
-      "includes": ["ClaudeIcon-Rounded.svg"],
+      "includes": ["*.svg"],
       "linter": { "rules": { "a11y": { "noSvgWithoutTitle": "off" } } }
     }
   ]
