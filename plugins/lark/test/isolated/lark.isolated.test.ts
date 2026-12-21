@@ -92,7 +92,6 @@ describe.skipIf(!configured)("lark on the isolated tier (two replicas, webhook a
     harness = await startIsolatedDualReplica({
       stack,
       extensions: [archive],
-      admission: { [PLUGIN]: { channelFixture: true } },
       net: { hosts: front.seamHosts(), ca: front.cert },
       roles: [ALL_ROLES, ALL_ROLES],
       config: {

@@ -37,11 +37,10 @@ import {
 } from "./isolated-channel.js";
 
 /**
- * Slack's channel on the real isolated tier (@capybara-hq/testing/isolation; plan P4.2, the
- * evidence 4.4b marks `channel@1` isolatable on, core#1519), webhook inbound (Events API Request
- * URL; Socket Mode is not part of this evidence): the packed plugin runs isolated on two replicas
- * under the seam's `channelFixture` admission (`channel@1` is not marked in the catalog yet), with
- * no full-access realm. The child has no network: the kernel's channel broker verifies Slack's
+ * Slack webhook inbound on the real isolated tier (P4.2, core#1519). Catalog 20 admits
+ * `channel@1` directly. The packed plugin runs on two replicas with no full-access realm.
+ * This suite uses the Events API Request URL and excludes Socket Mode.
+ * The child has no network. The kernel's channel broker verifies Slack's
  * request signature before dispatch and places the bot token on `https://slack.com/api/…`, which
  * the net seam maps to an HTTPS front for the testing package's fake Slack. Covered: a signed
  * `event_callback` answered through the broker, the ack (HTTP 200) held until the kernel's enqueue
@@ -154,7 +153,6 @@ describe.skipIf(!configured)("slack on the isolated tier (two replicas, webhook 
     harness = await startIsolatedDualReplica({
       stack,
       extensions: [archive],
-      admission: { [PLUGIN]: { channelFixture: true } },
       net: { hosts: front.seamHosts(), ca: front.cert },
       roles: [ALL_ROLES, ALL_ROLES],
       config: {
