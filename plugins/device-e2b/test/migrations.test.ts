@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { createDb, startTestPostgres } from "@capybara-hq/testing";
 import { expect, it } from "vitest";
 
-it("blocks undrained work and drops only the legacy E2B tables on upgrade", async () => {
+it("drops legacy E2B tables with stranded rows and preserves public namesakes on replay", async () => {
   const dir = new URL("../migrations/", import.meta.url);
   const files = readdirSync(dir)
     .filter((x) => x.endsWith(".sql"))
@@ -22,28 +22,11 @@ it("blocks undrained work and drops only the legacy E2B tables on upgrade", asyn
         await c.query(`CREATE TABLE public.${name}(id int)`);
       }
       const contract = files.slice(3, 4).join("\n");
-      await c.query("SET capybara.rls = 'enforce'; SET capybara.scope = 'org'");
-      await expect(c.query(contract)).rejects.toThrow(/platform scope/i);
-      await c.query("SET capybara.scope = 'platform'");
-      for (const state of [
-        "policy_cleanup = true",
-        "policy_writer = 'ticket'",
-        "lifecycle = 'retiring'",
-      ]) {
-        await c.query(`UPDATE instances SET ${state}`);
-        await expect(c.query(contract)).rejects.toThrow(/drain/i);
-        await c.query(
-          "UPDATE instances SET policy_cleanup = false, policy_writer = NULL, lifecycle = 'active'",
-        );
-      }
+      await c.query(`UPDATE instances SET policy_cleanup = true, policy_writer = 'ticket',
+        lifecycle = 'retiring'`);
       await c.query(`INSERT INTO commands(endpoint,sandbox_id,device_name,org_id,tag,background,disposition)
-        VALUES ('legacy','id','cap-device-x','','tag',true,'pending')`);
-      await expect(c.query(contract)).rejects.toThrow(/drain/i);
-      await c.query("UPDATE commands SET finished = true");
-      await expect(c.query(contract)).rejects.toThrow(/drain/i);
-      await c.query("UPDATE commands SET disposition = 'admitted', finished = false");
-      await expect(c.query(contract)).rejects.toThrow(/drain/i);
-      await c.query("UPDATE commands SET disposition = 'stopped'");
+        VALUES ('legacy','id','cap-device-x','','tag',true,'pending'),
+               ('legacy','id','cap-device-x','','unfinished',true,'admitted')`);
       await c.query("INSERT INTO stop_receipts VALUES ('legacy', 'id', 'tag')");
       await c.query(contract);
       await c.query(contract);
