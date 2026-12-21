@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-device-docker
 
+## 0.1.0-rc.47
+
+### Patch Changes
+
+- 68a1517: Use SDK host matching in the egress proxy and ignore whole public suffix wildcards when matching without blocking policy updates.
+
 ## 0.1.0-rc.46
 
 ### Patch Changes
