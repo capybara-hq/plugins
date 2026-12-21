@@ -27,9 +27,10 @@ describe("deployment config", () => {
 });
 
 describe("private endpoint aliases", () => {
-  it("declares separate data-plane and control-plane aliases with bilingual purposes", () => {
+  it("declares only data-plane egress with a bilingual purpose", () => {
     const endpoints = plugin.permissions?.net?.privateEndpoints ?? [];
-    expect(endpoints.map((e) => e.alias)).toEqual(["llm-gateway", "llm-gateway-control"]);
+    expect(endpoints.map((e) => e.alias)).toEqual(["llm-gateway"]);
+    expect(JSON.stringify(plugin.permissions?.network)).not.toContain("volcengineapi.com");
     for (const entry of endpoints) {
       expect(entry.alias).toMatch(PRIVATE_ENDPOINT_ALIAS_RE);
       expect(entry.purpose?.zh?.trim().length).toBeGreaterThan(0);

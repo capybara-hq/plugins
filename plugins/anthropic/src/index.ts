@@ -5,6 +5,7 @@ import {
   defineExtension,
   EFFORT_VALUES,
   type Effort,
+  type ExtensionContext,
   type ExtensionNet,
   type Logger,
   MODEL_PROVIDER_EXTENSION_POINT_V2,
@@ -41,6 +42,7 @@ const defaultModels = () => ["claude-opus-5-5", "claude-sonnet-5-5", "claude-hai
  * a whole; these defaults serve only calls without one.
  */
 export interface AnthropicProviderOptions {
+  configReference?: ExtensionContext["secrets"]["configReference"];
   kv: Kv;
   apiKey?: string | undefined;
   baseUrl?: string | undefined;
@@ -187,7 +189,7 @@ const DeploymentConfig = z.object({
   models: ui(
     z
       .array(z.string().min(1))
-      .default(defaultModels)
+      .optional()
       .meta({
         purpose: {
           zh: "指定平台向智能体提供的 Claude 模型。",
@@ -221,6 +223,8 @@ const DeploymentConfig = z.object({
  * A call's config: the key may be absent (the platform may leave it to the orgs); no key is `auth`
  * before any request.
  */
+// The isolated client receives only public config. Never parse a credential field there.
+const PublicConfig = DeploymentConfig.omit({ apiKey: true });
 const CallConfig = DeploymentConfig.partial({ apiKey: true });
 
 /**
@@ -242,7 +246,7 @@ function blockedEnvHeaders(): Record<string, null> {
 interface Resolved {
   client: Anthropic;
   baseUrl: string;
-  models: string[];
+  models: string[] | undefined;
 }
 
 /**
@@ -250,34 +254,59 @@ interface Resolved {
  * the defaults. Never mixes a platform key into an org config (an org copy comes without the
  * platform's secrets; mixing would send the platform key to the org's endpoint).
  */
-function resolve(defaults: AnthropicProviderOptions, opts: ModelCallOptions | undefined): Resolved {
+function resolve(
+  defaults: AnthropicProviderOptions,
+  opts: ModelCallOptions | undefined,
+  operation: "catalog" | "stream",
+): Resolved {
+  const reference = defaults.configReference;
   let apiKey: string | undefined;
   let baseUrl: string;
-  let models: string[];
+  let models: string[] | undefined;
   if (opts?.config === undefined) {
-    apiKey = defaults.apiKey;
+    apiKey = reference ? undefined : defaults.apiKey;
     baseUrl = defaults.baseUrl ?? ANTHROPIC_DEFAULT_BASE_URL;
-    models = defaults.models ?? defaultModels();
+    models = defaults.models;
   } else {
-    const parsed = CallConfig.safeParse(opts.config);
+    const parsed = (reference ? PublicConfig : CallConfig).safeParse(opts.config);
     if (!parsed.success) {
       throw new ModelError("invalid_request", "Anthropic: the extension config is invalid");
     }
-    ({ apiKey, baseUrl, models } = parsed.data);
+    ({ baseUrl, models } = parsed.data);
+    const config: z.infer<typeof CallConfig> = parsed.data;
+    if (!reference) apiKey = config.apiKey;
   }
-  if (apiKey === undefined || apiKey === "") {
+  if (reference ? !opts?.credentialPresent?.apiKey : !apiKey) {
     throw new ModelError("auth", "Anthropic: no API key is configured");
   }
   const platform =
     (defaults.platformBaseUrl ?? (() => defaults.baseUrl))() ?? ANTHROPIC_DEFAULT_BASE_URL;
   const client = new Anthropic({
-    apiKey,
+    apiKey: apiKey ?? "unused",
     // Never read ANTHROPIC_AUTH_TOKEN: no bearer token of the host goes to another endpoint
     authToken: null,
     // Never send host-configured custom headers to any endpoint
-    defaultHeaders: blockedEnvHeaders(),
+    defaultHeaders: { ...blockedEnvHeaders(), ...(reference && { "x-api-key": null }) },
     baseURL: baseUrl,
-    fetch: configUrlFetch(defaults.net, { url: baseUrl, platform, orgId: opts?.orgId }),
+    fetch: configUrlFetch(
+      reference
+        ? {
+            async fetch(url, init, options) {
+              const placement =
+                operation === "catalog"
+                  ? "catalog"
+                  : init?.method === "POST"
+                    ? "messages"
+                    : "stream-model";
+              return defaults.net.fetch(url, init, {
+                ...options,
+                secretRef: await reference(placement),
+              });
+            },
+          }
+        : defaults.net,
+      { url: baseUrl, platform, orgId: opts?.orgId },
+    ),
     // The kernel handles retries through the fallback ladder.
     maxRetries: 0,
   });
@@ -309,15 +338,37 @@ export function createAnthropicProvider(opts: AnthropicProviderOptions): ModelPr
     return info;
   }
 
-  /**
-   * 部署配置里的模型逐个取。仅跳过「不可重试」的模型错误（例如 id 写错、账号无权访问）并记 warn；
-   * 只要有可重试的失败（网络、5xx、429、过载），或一个 id 都没取到，就抛出，避免内核把残缺结果缓存下来。
-   */
+  // Without configured IDs the kernel permits only the collection route. Keep the curated
+  // order and prime the same per-model cache used by stream, without following cursor URLs.
+  async function listDefaults(r: Resolved, signal?: AbortSignal): Promise<ModelInfo[]> {
+    if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
+    let data: Anthropic.ModelInfo[];
+    try {
+      ({ data } = await r.client.models.list({}, signal ? { signal } : {}));
+    } catch (e) {
+      throw toModelError(e, signal);
+    }
+    if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
+    const models: ModelInfo[] = [];
+    for (const id of defaultModels()) {
+      const model = data.find((item) => item.id === id);
+      if (!model) continue;
+      const info = mapModelInfo(model);
+      await opts.kv.set(modelCacheKey(r.baseUrl, id), JSON.stringify(info), {
+        ttlSeconds: MODEL_CACHE_TTL_SECONDS,
+      });
+      models.push(info);
+    }
+    return models;
+  }
+
+  // For configured IDs, skip permanent failures but never cache a partial catalog on a retryable error.
   async function listModels(
     call?: ModelCallOptions & { signal?: AbortSignal },
   ): Promise<ModelInfo[]> {
-    const resolved = resolve(opts, call);
+    const resolved = resolve(opts, call, "catalog");
     const ids = resolved.models;
+    if (ids === undefined) return listDefaults(resolved, call?.signal);
     const settled = await Promise.allSettled(ids.map((id) => getModel(resolved, id, call?.signal)));
     if (call?.signal?.aborted) throw new ModelError("aborted", "Request aborted");
     const out: ModelInfo[] = [];
@@ -350,7 +401,7 @@ export function createAnthropicProvider(opts: AnthropicProviderOptions): ModelPr
     signal: AbortSignal,
     call: ModelCallOptions,
   ): AsyncGenerator<ModelStreamEvent> {
-    const r = resolve(opts, call);
+    const r = resolve(opts, call, "stream");
     const info = await getModel(r, req.model, signal);
     const declared = new Set(info.parameters.map((d) => d.key));
     const params = Object.fromEntries(Object.entries(req.params).filter(([k]) => declared.has(k)));
@@ -372,7 +423,6 @@ export default defineExtension({
   name: "anthropic",
   version: "0.1.0-rc.19",
   sdk: "^0.1.0-rc.130",
-  // The model provider contract currently requires server full access.
   provides: [
     {
       value: MODEL_PROVIDER_EXTENSION_POINT_V2,
@@ -383,6 +433,41 @@ export default defineExtension({
     },
   ],
   permissions: {
+    credentialPlacements: [
+      {
+        id: "catalog",
+        scheme: "bearer",
+        field: "apiKey",
+        operation: "model-provider.listModels",
+        destination: { kind: "config-url", field: "baseUrl" },
+        method: "GET",
+        pathPrefix: "/v1/models",
+        placement: { kind: "named-header", name: "x-api-key" },
+        purpose: { en: "List model capabilities", zh: "列出模型能力" },
+      },
+      {
+        id: "stream-model",
+        scheme: "bearer",
+        field: "apiKey",
+        operation: "model-provider.stream",
+        destination: { kind: "config-url", field: "baseUrl" },
+        method: "GET",
+        pathPrefix: "/v1/models",
+        placement: { kind: "named-header", name: "x-api-key" },
+        purpose: { en: "Check model capabilities before streaming", zh: "流式回复前查询模型能力" },
+      },
+      {
+        id: "messages",
+        scheme: "bearer",
+        field: "apiKey",
+        operation: "model-provider.stream",
+        destination: { kind: "config-url", field: "baseUrl" },
+        method: "POST",
+        pathPrefix: "/v1/messages",
+        placement: { kind: "named-header", name: "x-api-key" },
+        purpose: { en: "Stream messages", zh: "流式接收消息" },
+      },
+    ],
     kv: {
       purpose: {
         en: "Cache Anthropic model metadata by API endpoint and model ID for one hour to reduce repeated model lookups.",
@@ -412,20 +497,22 @@ export default defineExtension({
   },
   config: { deployment: DeploymentConfig },
   setup(ctx) {
+    const configReference = ctx.secrets?.configReference;
     // Lenient: the platform's config may lack the (overridable) key. ctx.config is read when used,
     // so a hot platform change applies at once.
-    const platform = () => {
-      const now = CallConfig.safeParse(ctx.config ?? {});
+    const platform = (): z.infer<typeof CallConfig> | undefined => {
+      const now = (configReference ? PublicConfig : CallConfig).safeParse(ctx.config ?? {});
       return now.success ? now.data : undefined;
     };
     const cfg = platform();
     ctx.provide(
       MODEL_PROVIDER_EXTENSION_POINT_V2,
       createAnthropicProvider({
+        configReference,
         get kv() {
           return ctx.kv;
         },
-        apiKey: cfg?.apiKey,
+        apiKey: configReference ? undefined : cfg?.apiKey,
         baseUrl: cfg?.baseUrl,
         models: cfg?.models,
         serverFallbacks: () => platform()?.serverFallbacks ?? "default",

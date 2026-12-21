@@ -41,6 +41,10 @@ need full access fails to start.
   fakes behind an HTTPS front for the vendors' hostnames, the ack held until the enqueue behind
   `onEvent` resolves and withheld past the deadline, a block action or callback with no live card
   token without effect; Telegram's long-poll lease taken over when its holder is killed).
+  The packed model-provider suites (P4.4a) exercise Anthropic, Ark, Bailian, DeepSeek, OpenAI
+  and OpenAI-compatible through `describeModelProviderConformance`. The test kit uses
+  `modelProviderFixture` admission, generates credentials and routes reviewed HTTPS hosts to
+  each provider's fake upstream.
 - **Triggers:**
   - PRs (not drafts) **by diff**, through the workflow's GitHub path filter: the covered plugins,
     `pnpm-lock.yaml` (the core packages, and with them the runtime image), root `package.json`,

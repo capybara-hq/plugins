@@ -1,7 +1,12 @@
-import { isModelError, type ModelRequest } from "@capybara-hq/plugin-sdk";
+import {
+  configJsonSchema,
+  isModelError,
+  type ModelProvider,
+  type ModelRequest,
+} from "@capybara-hq/plugin-sdk";
 import { startFakeModelServer } from "@capybara-hq/testing";
 import { describe, expect, it } from "vitest";
-import { resolveTarget } from "../src/config.js";
+import { DeploymentConfig, resolveTarget } from "../src/config.js";
 import { errorFromResponse } from "../src/errors.js";
 import plugin, { baseUrlFor, createBailianProvider } from "../src/index.js";
 import { bailianRoutes } from "./fixtures.js";
@@ -233,6 +238,95 @@ describe("extension", () => {
   it("declares the overridable config fields with labels", () => {
     expect(plugin.name).toBe("bailian");
     expect(plugin.provides).toEqual(["model-provider@2"]);
-    expect(plugin.permissions?.network).toContain("dashscope.aliyuncs.com");
+    const hosts = plugin.permissions?.network ?? [];
+    expect(hosts).toContain("dashscope.aliyuncs.com");
+    expect(hosts).toContain("dashscope-us.aliyuncs.com");
+    expect(hosts.some((host) => host.endsWith(".maas.aliyuncs.com"))).toBe(false);
   });
+});
+
+it("brokers the selected workspace and restricts the list and stream queries", async () => {
+  const server = await startFakeModelServer(bailianRoutes());
+  try {
+    const sent: unknown[] = [];
+    let provider!: ModelProvider;
+    const config = {
+      region: "eu-central-1",
+      workspaceId: "ws-1",
+      get apiKey(): never {
+        throw new Error("read apiKey");
+      },
+    };
+    await plugin.setup({
+      config,
+      secrets: { configReference: async (id: string) => id },
+      provide: (_: unknown, p: ModelProvider) => {
+        provider = p;
+      },
+      net: {
+        fetch(url: string, init: RequestInit, opts: { secretRef?: string }) {
+          sent.push([
+            url,
+            new Headers(init.headers).get("authorization"),
+            opts.secretRef,
+            init.redirect,
+          ]);
+          const u = new URL(url);
+          return fetch(server.url + u.pathname + u.search, init);
+        },
+      },
+    } as never);
+    const call = {
+      config,
+      credentialPresent: { apiKey: true },
+      signal: new AbortController().signal,
+    };
+    await provider.listModels(call);
+    expect(await drain(provider.stream(req, call))).toBeUndefined();
+    await provider.embed?.({ model: "text-embedding-v4", input: ["hello"], dimensions: 512 }, call);
+    await expect(
+      provider.listModels({
+        config: { region: "cn-beijing" },
+        credentialPresent: { apiKey: false },
+      }),
+    ).rejects.toMatchObject({ kind: "auth" });
+    const base = "https://ws-1.eu-central-1.maas.aliyuncs.com/api/v1";
+    const list = (page: number) =>
+      `${base}/models?page_no=${page}&page_size=200&supports=inference&language=zh-CN`;
+    expect(sent).toEqual([
+      [list(1), null, "catalog", "error"],
+      [list(2), null, "catalog", "error"],
+      [`${list(1)}&model=qwen-flash`, null, "stream-model", "error"],
+      [`${base}/services/aigc/text-generation/generation`, null, "text", "error"],
+      [`${base}/services/embeddings/text-embedding/text-embedding`, null, "embed", "error"],
+    ]);
+  } finally {
+    await server.stop();
+  }
+});
+
+it("excludes punycode workspace labels and emits no pattern", () => {
+  expect(DeploymentConfig.safeParse({ apiKey: "fixture", workspaceId: "xn--ws" }).success).toBe(
+    false,
+  );
+  expect(JSON.stringify(configJsonSchema(DeploymentConfig))).not.toContain('"pattern"');
+});
+
+it("rejects uppercase workspace IDs at configuration time", () => {
+  const result = DeploymentConfig.safeParse({ apiKey: "fixture", workspaceId: "WS-1" });
+  expect(result.success).toBe(false);
+  expect(result.error?.issues).toContainEqual(
+    expect.objectContaining({
+      path: ["workspaceId"],
+      message: expect.stringContaining("lowercase"),
+    }),
+  );
+});
+
+it.each(["ws-", "ab--ws"])("rejects reserved workspace label %s", (workspaceId) => {
+  expect(DeploymentConfig.safeParse({ apiKey: "fixture", workspaceId }).success).toBe(false);
+});
+
+it("refuses a null Bailian region", () => {
+  expect(DeploymentConfig.safeParse({ apiKey: "fixture", region: null }).success).toBe(false);
 });

@@ -1,4 +1,11 @@
-import { configUrlFetch, type ExtensionNet, ModelError, secret, ui } from "@capybara-hq/plugin-sdk";
+import {
+  configUrlFetch,
+  type ExtensionContext,
+  type ExtensionNet,
+  ModelError,
+  secret,
+  ui,
+} from "@capybara-hq/plugin-sdk";
 import { z } from "zod";
 import { REGIONS, type Region } from "./tables.js";
 
@@ -42,7 +49,10 @@ export const DeploymentConfig = z.object({
     // Becomes part of the host name: letters, digits and dashes only
     z
       .string()
-      .regex(/^[A-Za-z0-9][A-Za-z0-9-]{0,62}$/)
+      .refine(
+        (id) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(id) && !/^..--/.test(id),
+        "The workspace ID must be lowercase. Use 1–63 letters, digits or hyphens, starting and ending with a letter or digit. Positions 3 and 4 cannot both be hyphens.",
+      )
       .optional()
       .meta({
         purpose: {
@@ -53,8 +63,8 @@ export const DeploymentConfig = z.object({
     {
       label: { zh: "业务空间 ID", en: "Workspace ID" },
       help: {
-        zh: "除美国（弗吉尼亚）外的地域必填；北京地域不填时使用 dashscope.aliyuncs.com",
-        en: "Required outside US (Virginia); without it Beijing uses dashscope.aliyuncs.com",
+        zh: "业务空间 ID 必须使用小写字母。美国（弗吉尼亚）无需填写，北京地域不填时使用 dashscope.aliyuncs.com，其他地域必填。",
+        en: "The workspace ID must be lowercase. It is optional in US (Virginia) and Beijing. Beijing defaults to dashscope.aliyuncs.com.",
       },
     },
   ),
@@ -65,12 +75,14 @@ export const DeploymentConfig = z.object({
  * to the orgs), which is `auth` before any request rather than an invalid config.
  */
 export const CallConfig = DeploymentConfig.partial({ apiKey: true });
+export const PublicConfig = DeploymentConfig.omit({ apiKey: true });
 
 /**
  * Defaults the provider is built with (from `ctx.config` at setup), used only without
  * `opts.config`.
  */
 export interface BailianDefaults {
+  configReference?: ExtensionContext["secrets"]["configReference"];
   /** The platform region and workspace, read at call time for network scoping. */
   platform?: (() => Pick<BailianDefaults, "region" | "workspaceId">) | undefined;
   apiKey?: string | undefined;
@@ -90,7 +102,10 @@ export interface BailianDefaults {
 
 /** Where and with which key one call goes. */
 export interface Target {
-  apiKey: string;
+  apiKey: string | undefined;
+  request(
+    id: "catalog" | "stream-model" | "text" | "multimodal" | "embed" | "image" | "submit" | "poll",
+  ): typeof fetch;
   baseUrl: string;
   http: typeof fetch;
 }
@@ -134,21 +149,29 @@ export function resolveTarget(
   config: unknown,
   net: Pick<ExtensionNet, "fetch">,
   orgId?: string,
+  credentialPresent?: Readonly<Record<string, boolean>>,
 ): Target {
+  const reference = defaults.configReference;
   let apiKey: string | undefined;
   let region: Region;
   let workspaceId: string | undefined;
   if (config === undefined) {
-    ({ apiKey, workspaceId } = defaults);
+    if (!reference) apiKey = defaults.apiKey;
+    workspaceId = defaults.workspaceId;
     region = defaults.region ?? "cn-beijing";
   } else {
-    const parsed = CallConfig.safeParse(withoutEmptyFields(config));
+    // Parse public fields before enumerating values, so the isolated path never evaluates a secret getter.
+    const parsed = reference
+      ? PublicConfig.safeParse(config)
+      : CallConfig.safeParse(withoutEmptyFields(config));
     if (!parsed.success) {
       throw new ModelError("invalid_request", "Bailian: the extension config is invalid");
     }
-    ({ apiKey, region, workspaceId } = parsed.data);
+    const cfg: z.infer<typeof CallConfig> = parsed.data;
+    ({ region, workspaceId } = cfg);
+    if (!reference) apiKey = cfg.apiKey;
   }
-  if (apiKey === undefined || apiKey === "") {
+  if (reference ? !credentialPresent?.apiKey : !apiKey) {
     throw new ModelError("auth", "Bailian: no API key is configured");
   }
   const baseUrl = defaults.baseUrl ?? baseUrlFor(region, workspaceId);
@@ -160,9 +183,23 @@ export function resolveTarget(
     (platformRegion === "cn-beijing" || platformRegion === "us-east-1" || platformWorkspace
       ? baseUrlFor(platformRegion, platformWorkspace)
       : undefined);
+  const scope = { url: baseUrl, platform, orgId };
+  const http = configUrlFetch(net, scope);
   return {
     apiKey,
     baseUrl: baseUrl.replace(/\/+$/, ""),
-    http: configUrlFetch(net, { url: baseUrl, platform, orgId }),
+    // Result downloads always use the unauthenticated transport.
+    http,
+    request(id) {
+      if (!reference) return http;
+      return configUrlFetch(
+        {
+          async fetch(url, init, options) {
+            return net.fetch(url, init, { ...options, secretRef: await reference(id) });
+          },
+        },
+        scope,
+      );
+    },
   };
 }

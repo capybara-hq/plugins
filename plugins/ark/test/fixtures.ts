@@ -477,12 +477,20 @@ function imageRoute(b: ImageBody): FakeResponse {
 }
 
 /** Routes for the conformance suite: `/api/v3/models`, chat, multimodal embeddings and images. */
-export function arkRoutes(): (req: FakeRequest) => FakeResponse {
+export function arkRoutes(mode: "unit" | "packed" = "unit"): (req: FakeRequest) => FakeResponse {
   const cachedPrefixes = new Set<string>();
   const issued = new Set<string>();
   let n = 0;
   return (req) => {
-    if (req.headers.authorization !== "Bearer ark-fixture") {
+    // Packed conformance supplies a random UUID through the reviewed bearer placement.
+    const auth = req.headers.authorization;
+    const valid =
+      mode === "packed"
+        ? /^Bearer [0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+            auth ?? "",
+          )
+        : auth === "Bearer ark-fixture";
+    if (!valid) {
       return errorJson(401, {
         code: "AuthenticationError",
         message: "The API key format is incorrect.",
@@ -608,32 +616,3 @@ export function arkRoutes(): (req: FakeRequest) => FakeResponse {
     });
   };
 }
-
-/** One `ListEndpoints` item in the live shape (trimmed). */
-export const endpointItem = (
-  id: string,
-  name: string,
-  model: { name: string; version: string } | null,
-  status = "Running",
-) => ({
-  Id: id,
-  Name: name,
-  Description: "",
-  ProjectName: "default",
-  ModelReference: {
-    FoundationModel: model !== null ? { Name: model.name, ModelVersion: model.version } : null,
-    CustomModelId: model === null ? "cm-123" : "",
-  },
-  EndpointModelType: model !== null ? "FoundationModel" : "CustomModel",
-  Status: status,
-  InferenceDefaultParam: { ThinkingConfig: { Value: "disabled", IsSupported: true } },
-});
-
-/** A `ListEndpoints` response page. */
-export const endpointsPage = (items: unknown[], total: number, page = 1): FakeResponse => ({
-  status: 200,
-  json: {
-    ResponseMetadata: { RequestId: "fixture", Action: "ListEndpoints", Version: "2024-01-01" },
-    Result: { TotalCount: total, PageNumber: page, PageSize: 100, Items: items },
-  },
-});

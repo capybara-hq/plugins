@@ -140,11 +140,9 @@ describe("anthropic org-overridable config", () => {
   it("routes platform and organization endpoints through ctx.net with the call scope", async () => {
     const net = recordingNet();
     const p = setupWith({ config: { apiKey: "sk-platform", baseUrl: server.url }, net });
-    await p.listModels();
-    expect(net.calls).toContainEqual({
-      url: `${server.url}/v1/models/claude-haiku-5-5`,
-      orgId: undefined,
-    });
+    const models = await p.listModels();
+    expect(net.calls).toEqual([{ url: `${server.url}/v1/models`, orgId: undefined }]);
+    expect(models.map((m) => m.id)).toEqual(["claude-opus-5-5", "claude-haiku-5-5"]);
     // Use a different model so the organization call also reaches the broker.
     net.calls.length = 0;
     await p.listModels({
@@ -262,4 +260,53 @@ describe("anthropic org-overridable config", () => {
     expect(isModelError(e) && e.kind).toBe("auth");
     expect(server.requests.length).toBe(before);
   });
+});
+
+it("brokers queryless model reads and both exact Messages URLs without child credentials", async () => {
+  const config = {
+    get apiKey(): never {
+      throw new Error("read apiKey");
+    },
+    baseUrl: server.url,
+    models: ["claude-sonnet-5", "claude-opus-5-5"],
+  };
+  let provider!: ModelProvider;
+  const sent: unknown[] = [];
+  await plugin.setup({
+    config,
+    kv: memoryKv(),
+    secrets: { configReference: async (id: string) => id },
+    provide: (_: unknown, p: ModelProvider) => {
+      provider = p;
+    },
+    net: {
+      fetch(url: string, init: RequestInit, opts: { secretRef?: string }) {
+        const headers = new Headers(init.headers);
+        const { pathname, search } = new URL(url);
+        sent.push([
+          init.method,
+          pathname + search,
+          headers.get("cookie"),
+          headers.get("authorization"),
+          headers.get("x-api-key"),
+          opts.secretRef,
+        ]);
+        return fetch(url, init);
+      },
+    },
+  } as never);
+  const call = { config, credentialPresent: { apiKey: true } };
+  await provider.listModels({ ...call, config: { baseUrl: server.url } });
+  await provider.listModels(call);
+  await drain(provider, req("claude-haiku-5-5"), call);
+  await drain(provider, req("claude-new"), call);
+  await drain(provider, req("claude-opus-5-5"), call);
+  expect(sent).toEqual([
+    ["GET", "/v1/models", null, null, null, "catalog"],
+    ["GET", "/v1/models/claude-sonnet-5", null, null, null, "catalog"],
+    ["POST", "/v1/messages", null, null, null, "messages"],
+    ["GET", "/v1/models/claude-new", null, null, null, "stream-model"],
+    ["POST", "/v1/messages", null, null, null, "messages"],
+    ["POST", "/v1/messages?beta=true", null, null, null, "messages"],
+  ]);
 });

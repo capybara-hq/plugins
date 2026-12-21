@@ -11,6 +11,7 @@ import {
   type BailianDefaults,
   CallConfig,
   DeploymentConfig,
+  PublicConfig,
   resolveTarget,
   type Target,
 } from "./config.js";
@@ -92,7 +93,13 @@ export function createBailianProvider(
     async listModels(opts?: ModelCallOptions & { signal?: AbortSignal }) {
       const signal = opts?.signal;
       if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
-      const t = resolveTarget(defaults, opts?.config, defaults.net, opts?.orgId);
+      const t = resolveTarget(
+        defaults,
+        opts?.config,
+        defaults.net,
+        opts?.orgId,
+        opts?.credentialPresent,
+      );
       try {
         return await listBailianModels(t, deps.log, signal);
       } catch (e) {
@@ -104,7 +111,7 @@ export function createBailianProvider(
       let endpoint: Endpoint;
       try {
         if (opts.signal.aborted) throw new ModelError("aborted", "Request aborted");
-        t = resolveTarget(defaults, opts.config, defaults.net, opts.orgId);
+        t = resolveTarget(defaults, opts.config, defaults.net, opts.orgId, opts.credentialPresent);
         endpoint = await endpointFor(t, req.model, deps, opts.signal);
       } catch (e) {
         throw toModelError(e, opts.signal);
@@ -115,7 +122,7 @@ export function createBailianProvider(
       try {
         if (opts.signal.aborted) throw new ModelError("aborted", "Request aborted");
         return await embedTexts(
-          resolveTarget(defaults, opts.config, defaults.net, opts.orgId),
+          resolveTarget(defaults, opts.config, defaults.net, opts.orgId, opts.credentialPresent),
           req,
           opts.signal,
         );
@@ -127,7 +134,7 @@ export function createBailianProvider(
       try {
         if (opts.signal.aborted) throw new ModelError("aborted", "Request aborted");
         return await generateBailianImage(
-          resolveTarget(defaults, opts.config, defaults.net, opts.orgId),
+          resolveTarget(defaults, opts.config, defaults.net, opts.orgId, opts.credentialPresent),
           req,
           {
             signal: opts.signal,
@@ -147,7 +154,6 @@ export default defineExtension({
   name: "bailian",
   version: "0.1.0-rc.22",
   sdk: "^0.1.0-rc.130",
-  // The model provider contract currently requires server full access.
   provides: [
     {
       value: MODEL_PROVIDER_EXTENSION_POINT_V2,
@@ -158,6 +164,96 @@ export default defineExtension({
     },
   ],
   permissions: {
+    credentialPlacements: [
+      {
+        id: "catalog",
+        scheme: "bearer",
+        field: "apiKey",
+        operation: "model-provider.listModels",
+        destination: { kind: "vendor-region", profile: "bailian-v1" },
+        method: "GET",
+        pathPrefix: "/models",
+        placement: { kind: "bearer" },
+        purpose: { en: "List available models", zh: "列出可用模型" },
+      },
+      {
+        id: "stream-model",
+        scheme: "bearer",
+        field: "apiKey",
+        operation: "model-provider.stream",
+        destination: { kind: "vendor-region", profile: "bailian-v1" },
+        method: "GET",
+        pathPrefix: "/models",
+        placement: { kind: "bearer" },
+        purpose: { en: "Check the selected model before streaming", zh: "流式回复前查询所选模型" },
+      },
+      {
+        id: "text",
+        scheme: "bearer",
+        field: "apiKey",
+        operation: "model-provider.stream",
+        destination: { kind: "vendor-region", profile: "bailian-v1" },
+        method: "POST",
+        pathPrefix: "/services/aigc/text-generation/generation",
+        placement: { kind: "bearer" },
+        purpose: { en: "Stream text replies", zh: "流式接收文本回复" },
+      },
+      {
+        id: "multimodal",
+        scheme: "bearer",
+        field: "apiKey",
+        operation: "model-provider.stream",
+        destination: { kind: "vendor-region", profile: "bailian-v1" },
+        method: "POST",
+        pathPrefix: "/services/aigc/multimodal-generation/generation",
+        placement: { kind: "bearer" },
+        purpose: { en: "Stream multimodal replies", zh: "流式接收多模态回复" },
+      },
+      {
+        id: "embed",
+        scheme: "bearer",
+        field: "apiKey",
+        operation: "model-provider.embed",
+        destination: { kind: "vendor-region", profile: "bailian-v1" },
+        method: "POST",
+        pathPrefix: "/services/embeddings/text-embedding/text-embedding",
+        placement: { kind: "bearer" },
+        purpose: { en: "Embed text", zh: "生成文本向量" },
+      },
+      {
+        id: "image",
+        scheme: "bearer",
+        field: "apiKey",
+        operation: "model-provider.generateImage",
+        destination: { kind: "vendor-region", profile: "bailian-v1" },
+        method: "POST",
+        pathPrefix: "/services/aigc/multimodal-generation/generation",
+        placement: { kind: "bearer" },
+        purpose: { en: "Generate images", zh: "生成图片" },
+      },
+      {
+        id: "submit",
+        scheme: "bearer",
+        field: "apiKey",
+        operation: "model-provider.generateImage",
+        destination: { kind: "vendor-region", profile: "bailian-v1" },
+        method: "POST",
+        pathPrefix: "/services/aigc/text2image/image-synthesis",
+        placement: { kind: "bearer" },
+        purpose: { en: "Submit image generation tasks", zh: "提交图片生成任务" },
+      },
+      {
+        id: "poll",
+        scheme: "bearer",
+        field: "apiKey",
+        operation: "model-provider.generateImage",
+        destination: { kind: "vendor-region", profile: "bailian-v1" },
+        method: "GET",
+        pathPrefix: "/tasks",
+        placement: { kind: "bearer" },
+        purpose: { en: "Read image task results", zh: "查询图片任务结果" },
+      },
+    ],
     kv: {
       purpose: {
         en: "Cache whether a Bailian model uses the text or multimodal generation endpoint for 24 hours to avoid repeated model-list requests.",
@@ -177,18 +273,10 @@ export default defineExtension({
     },
     network: [
       {
-        covers: [
-          "dashscope.aliyuncs.com",
-          "dashscope-us.aliyuncs.com",
-          "cn-beijing.maas.aliyuncs.com",
-          "ap-southeast-1.maas.aliyuncs.com",
-          "cn-hongkong.maas.aliyuncs.com",
-          "ap-northeast-1.maas.aliyuncs.com",
-          "eu-central-1.maas.aliyuncs.com",
-        ],
+        covers: ["dashscope.aliyuncs.com", "dashscope-us.aliyuncs.com"],
         purpose: {
-          zh: "连接百炼的共享接口或指定业务空间的地域接口，查询模型并发送推理请求。",
-          en: "Connect to the shared Bailian API or the configured workspace’s regional API to list models and send inference requests.",
+          zh: "连接百炼的共享接口，查询模型并发送推理请求。",
+          en: "Connect to the shared Bailian API to list models and send inference requests.",
         },
       },
       {
@@ -210,9 +298,10 @@ export default defineExtension({
   },
   config: { deployment: DeploymentConfig },
   setup(ctx) {
+    const configReference = ctx.secrets?.configReference;
     // Lenient: the platform's config may lack the (overridable) key
     const platform = (): Pick<BailianDefaults, "apiKey" | "region" | "workspaceId"> => {
-      const cfg = CallConfig.safeParse(ctx.config ?? {});
+      const cfg = (configReference ? PublicConfig : CallConfig).safeParse(ctx.config ?? {});
       return cfg.success ? cfg.data : {};
     };
     const cfg = platform();
@@ -221,7 +310,8 @@ export default defineExtension({
       createBailianProvider(
         {
           net: ctx.net,
-          apiKey: cfg.apiKey,
+          configReference,
+          apiKey: configReference ? undefined : cfg.apiKey,
           region: cfg.region,
           workspaceId: cfg.workspaceId,
           platform,

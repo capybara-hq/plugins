@@ -1,7 +1,7 @@
-import type { ModelRequest } from "@capybara-hq/plugin-sdk";
+import type { ModelProvider, ModelRequest } from "@capybara-hq/plugin-sdk";
 import { type FakeModelServer, startFakeModelServer } from "@capybara-hq/testing";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { createDeepSeekProvider } from "../src/index.js";
+import plugin, { createDeepSeekProvider } from "../src/index.js";
 import { deepseekRoutes, recordingNet } from "./fixtures.js";
 
 /**
@@ -62,4 +62,45 @@ describe("deepseek: host environment", () => {
       expect(JSON.stringify(r.headers)).not.toContain("host-env");
     }
   });
+});
+
+it("uses separate brokered references for discovery and chat without reading the key", async () => {
+  const config = {
+    baseUrl: server.url,
+    get apiKey(): never {
+      throw new Error("read apiKey");
+    },
+  };
+  const sent: unknown[] = [];
+  let provider!: ModelProvider;
+  await plugin.setup({
+    config,
+    secrets: { configReference: async (id: string) => id },
+    provide: (_: unknown, p: ModelProvider) => {
+      provider = p;
+    },
+    net: {
+      fetch(url: string, init: RequestInit, opts: { secretRef?: string }) {
+        sent.push([
+          new URL(url).pathname,
+          new Headers(init.headers).get("authorization"),
+          opts.secretRef,
+        ]);
+        return fetch(url, init);
+      },
+    },
+  } as never);
+  const call = {
+    config,
+    credentialPresent: { apiKey: true },
+    signal: new AbortController().signal,
+  };
+  await provider.listModels(call);
+  for await (const _ of provider.stream(req, call)) {
+    // Drain the stream.
+  }
+  expect(sent).toEqual([
+    ["/models", null, "catalog"],
+    ["/chat/completions", null, "chat"],
+  ]);
 });

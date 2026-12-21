@@ -1,6 +1,7 @@
 import {
   configUrlFetch,
   defineExtension,
+  type ExtensionContext,
   type ExtensionNet,
   type Logger,
   MODEL_PROVIDER_EXTENSION_POINT_V2,
@@ -60,11 +61,13 @@ const DeploymentConfig = z.object({
 
 /** A call's config: the key may be absent (left to the orgs), `auth` before any request. */
 const CallConfig = DeploymentConfig.partial({ apiKey: true });
+const PublicConfig = DeploymentConfig.omit({ apiKey: true });
 
 /** `ctx.net.fetch`: the kernel's guarded client. */
 export type NetFetch = ExtensionNet["fetch"];
 
 export interface DeepSeekDefaults {
+  configReference?: ExtensionContext["secrets"]["configReference"];
   apiKey?: string | undefined;
   baseUrl?: string | undefined;
   /** Warnings (a malformed list entry skipped); `ctx.log` in the extension. */
@@ -76,7 +79,7 @@ export interface DeepSeekDefaults {
 }
 
 interface Resolved {
-  apiKey: string;
+  apiKey: string | undefined;
   baseUrl: string;
   platform: string;
 }
@@ -85,21 +88,21 @@ interface Resolved {
  * The key and endpoint of this call: the org's effective config (`opts.config`) when given,
  * else the defaults the provider was built with. No key anywhere is `auth`, before any request.
  */
-function resolve(
-  defaults: DeepSeekDefaults,
-  opts: { config?: unknown; orgId?: string } | undefined,
-): Resolved {
-  let apiKey = defaults.apiKey;
+function resolve(defaults: DeepSeekDefaults, opts: ModelCallOptions | undefined): Resolved {
+  const reference = defaults.configReference;
+  let apiKey = reference ? undefined : defaults.apiKey;
   let baseUrl = defaults.baseUrl ?? DEFAULT_BASE_URL;
   // Resolve an organization's configuration as a whole so a platform key stays on its endpoint.
   if (opts?.config !== undefined) {
-    const parsed = CallConfig.safeParse(opts.config);
+    const parsed = (reference ? PublicConfig : CallConfig).safeParse(opts.config);
     if (!parsed.success) {
       throw new ModelError("invalid_request", "DeepSeek: the extension config is invalid");
     }
-    ({ apiKey, baseUrl } = parsed.data);
+    const cfg: z.infer<typeof CallConfig> = parsed.data;
+    baseUrl = cfg.baseUrl;
+    if (!reference) apiKey = cfg.apiKey;
   }
-  if (apiKey === undefined || apiKey === "") {
+  if (reference ? !opts?.credentialPresent?.apiKey : !apiKey) {
     throw new ModelError("auth", "DeepSeek: no API key is configured");
   }
   const platform = (defaults.platformBaseUrl ?? (() => defaults.baseUrl))() ?? DEFAULT_BASE_URL;
@@ -115,15 +118,19 @@ function resolve(
  * the client is built per call because the key and endpoint can differ per organization.
  */
 export function createDeepSeekProvider(defaults: DeepSeekDefaults): ModelProvider {
+  const reference = defaults.configReference;
+  const net = (id: "catalog" | "chat"): Pick<ExtensionNet, "fetch"> => ({
+    fetch: reference
+      ? async (url, init, options) =>
+          defaults.netFetch(url, init, { ...options, secretRef: await reference(id) })
+      : defaults.netFetch,
+  });
   return {
     async listModels(opts?: ModelCallOptions & { signal?: AbortSignal }) {
       const signal = opts?.signal;
       if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
       const { apiKey, baseUrl, platform } = resolve(defaults, opts);
-      const http = configUrlFetch(
-        { fetch: defaults.netFetch },
-        { url: baseUrl, platform, orgId: opts?.orgId },
-      );
+      const http = configUrlFetch(net("catalog"), { url: baseUrl, platform, orgId: opts?.orgId });
       return listDeepSeekModels(baseUrl, apiKey, http, defaults.log, signal);
     },
     async *stream(req, opts) {
@@ -133,11 +140,9 @@ export function createDeepSeekProvider(defaults: DeepSeekDefaults): ModelProvide
         // No OPENAI_* env var is read (isolatedOpenAI): never send a host value to another service
         client = isolatedOpenAI({
           baseURL: baseUrl,
-          apiKey,
-          fetch: configUrlFetch(
-            { fetch: defaults.netFetch },
-            { url: baseUrl, platform, orgId: opts.orgId },
-          ),
+          apiKey: apiKey ?? "unused",
+          ...(apiKey === undefined && { defaultHeaders: { Authorization: null } }),
+          fetch: configUrlFetch(net("chat"), { url: baseUrl, platform, orgId: opts.orgId }),
           // Retries belong to the kernel's degradation ladder
           maxRetries: 0,
         });
@@ -154,7 +159,6 @@ export default defineExtension({
   name: "deepseek",
   version: "0.1.0-rc.19",
   sdk: "^0.1.0-rc.130",
-  // The model provider contract currently requires server full access.
   provides: [
     {
       value: MODEL_PROVIDER_EXTENSION_POINT_V2,
@@ -165,6 +169,30 @@ export default defineExtension({
     },
   ],
   permissions: {
+    credentialPlacements: [
+      {
+        id: "catalog",
+        scheme: "bearer",
+        field: "apiKey",
+        operation: "model-provider.listModels",
+        destination: { kind: "config-url", field: "baseUrl" },
+        method: "GET",
+        pathPrefix: "/models",
+        placement: { kind: "bearer" },
+        purpose: { en: "List available models", zh: "列出可用模型" },
+      },
+      {
+        id: "chat",
+        scheme: "bearer",
+        field: "apiKey",
+        operation: "model-provider.stream",
+        destination: { kind: "config-url", field: "baseUrl" },
+        method: "POST",
+        pathPrefix: "/chat/completions",
+        placement: { kind: "bearer" },
+        purpose: { en: "Stream chat replies", zh: "流式接收对话回复" },
+      },
+    ],
     net: {
       privateEndpoints: [
         {
@@ -188,16 +216,18 @@ export default defineExtension({
   },
   config: { deployment: DeploymentConfig },
   setup(ctx) {
+    const configReference = ctx.secrets?.configReference;
     // Lenient: the platform's config may lack the (overridable) key
-    const platform = () => {
-      const cfg = CallConfig.safeParse(ctx.config ?? {});
+    const platform = (): z.infer<typeof CallConfig> | undefined => {
+      const cfg = (configReference ? PublicConfig : CallConfig).safeParse(ctx.config ?? {});
       return cfg.success ? cfg.data : undefined;
     };
     const cfg = platform();
     ctx.provide(
       MODEL_PROVIDER_EXTENSION_POINT_V2,
       createDeepSeekProvider({
-        apiKey: cfg?.apiKey,
+        configReference,
+        apiKey: configReference ? undefined : cfg?.apiKey,
         baseUrl: cfg?.baseUrl,
         log: ctx.log,
         netFetch: (url, init, opts) => ctx.net.fetch(url, init, opts),

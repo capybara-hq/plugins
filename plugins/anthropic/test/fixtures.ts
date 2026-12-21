@@ -306,6 +306,13 @@ function mediaAnswer(blocks: { type: string; [k: string]: unknown }[]): string |
 export function anthropicRoutes(): (req: FakeRequest) => FakeResponse {
   const cachedPrefixes = new Set<string>();
   return (req) => {
+    if (req.path === "/v1/models") {
+      const ids = ["claude-haiku-5-5", "unrelated", "claude-opus-5-5"];
+      return {
+        status: 200,
+        json: { data: ids.map(modelObject), has_more: true, last_id: ids.at(-1) },
+      };
+    }
     const modelPath = /^\/v1\/models\/([^/?]+)/.exec(req.path);
     if (modelPath?.[1] !== undefined)
       return { status: 200, json: modelObject(decodeURIComponent(modelPath[1])) };

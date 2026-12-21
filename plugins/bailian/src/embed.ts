@@ -45,6 +45,7 @@ export async function embedTexts(
   if (info.dimensions.length > 1) parameters.dimension = req.dimensions ?? info.defaultDimensions;
   parameters.text_type = req.inputType ?? "document";
   const res = await requestJson<EmbedResponse>(t, PATH, {
+    placement: "embed",
     method: "POST",
     body: { model: req.model, input: { texts: req.input }, parameters },
     signal,

@@ -226,7 +226,7 @@ export const nameVersionKey = (name: string, version: string) => `${name}\u0000$
  */
 export async function listArkModels(
   baseUrl: string,
-  apiKey: string,
+  apiKey: string | undefined,
   http: typeof fetch,
   signal?: AbortSignal,
 ): Promise<ArkCatalog> {
@@ -234,7 +234,10 @@ export async function listArkModels(
   let res: Response;
   try {
     res = await http(`${baseUrl}/models`, {
-      headers: { authorization: `Bearer ${apiKey}`, accept: "application/json" },
+      headers: {
+        ...(apiKey !== undefined && { authorization: `Bearer ${apiKey}` }),
+        accept: "application/json",
+      },
       signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
     });
   } catch (cause) {
@@ -299,24 +302,25 @@ export function withEndpoints(
   const out = [...catalog.models];
   const ids = new Set(out.map((m) => m.id));
   for (const ep of endpoints) {
-    if (ids.has(ep.id) || ep.status !== "Running") continue;
+    if (ids.has(ep.Id) || ep.Status !== "Running") continue;
+    const model = ep.ModelReference?.FoundationModel;
     const fm =
-      ep.model !== null
-        ? catalog.byNameVersion.get(nameVersionKey(ep.model.name, ep.model.version))
+      model !== undefined
+        ? catalog.byNameVersion.get(nameVersionKey(model.Name, model.ModelVersion))
         : undefined;
     if (fm === undefined) {
       warn("ark: endpoint skipped, its foundation model is not in the model list", {
-        endpoint: ep.id,
-        model: ep.model,
+        endpoint: ep.Id,
+        model,
       });
       continue;
     }
     if ((fm.kind ?? "chat") !== "chat") continue;
-    ids.add(ep.id);
+    ids.add(ep.Id);
     out.push({
       ...fm,
-      id: ep.id,
-      displayName: `${ep.name} (${fm.displayName})`,
+      id: ep.Id,
+      displayName: `${ep.Name || ep.Id} (${fm.displayName})`,
       parameters: fm.parameters.map(({ default: _d, ...p }) => p),
     });
   }

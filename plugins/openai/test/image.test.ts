@@ -350,3 +350,43 @@ describe.skipIf(!LIVE_KEY || !LIVE_IMAGE_MODEL)(
     });
   },
 );
+
+it("claims separate brokered references for image generation and editing", async () => {
+  let p!: ModelProvider;
+  const config = { baseUrl: `${server.url}/v1`, imageModels: ["gpt-image-2.6-flare"] };
+  const sent: unknown[] = [];
+  const reference = vi.fn(async (id: string) => id);
+  await plugin.setup({
+    config,
+    secrets: { configReference: reference },
+    provide: (_: unknown, provider: ModelProvider) => {
+      p = provider;
+    },
+    net: {
+      fetch(url: string, init: RequestInit, opts: { secretRef?: string }) {
+        sent.push([
+          new URL(url).pathname,
+          new Headers(init?.headers).get("authorization"),
+          opts.secretRef,
+        ]);
+        return fetch(url, init);
+      },
+    },
+  } as never);
+  next = () => imageResponse(1);
+  const call = {
+    config,
+    credentialPresent: { apiKey: true },
+    signal: new AbortController().signal,
+  };
+  await p.generateImage?.(request(), call);
+  await p.generateImage?.(
+    request({ referenceImages: [{ mediaType: "image/png", data: PNG_BASE64 }] }),
+    call,
+  );
+  expect(reference.mock.calls).toEqual([["generate"], ["edit"]]);
+  expect(sent).toEqual([
+    ["/v1/images/generations", null, "generate"],
+    ["/v1/images/edits", null, "edit"],
+  ]);
+});

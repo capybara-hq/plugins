@@ -3,6 +3,7 @@ import { type ErrorBody, type ErrorOptions, errorFromBody, errorFromResponse } f
 
 /** Headers of every request. No retries anywhere: retrying is the kernel's. */
 export function headers(t: Target, extra: Record<string, string> = {}): Record<string, string> {
+  if (t.apiKey === undefined) return extra;
   return { Authorization: `Bearer ${t.apiKey}`, ...extra };
 }
 
@@ -14,6 +15,7 @@ export async function requestJson<T>(
   t: Target,
   path: string,
   init: {
+    placement: Parameters<Target["request"]>[0];
     method: "GET" | "POST";
     body?: unknown;
     signal?: AbortSignal | undefined;
@@ -21,8 +23,9 @@ export async function requestJson<T>(
     errors?: ErrorOptions;
   },
 ): Promise<T> {
-  const res = await t.http(`${t.baseUrl}${path}`, {
+  const res = await t.request(init.placement)(`${t.baseUrl}${path}`, {
     method: init.method,
+    redirect: "error",
     headers: headers(t, {
       ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
       ...init.headers,
