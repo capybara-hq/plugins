@@ -9,6 +9,7 @@
       "!**/coverage",
       "!.superpowers",
       "!pnpm-lock.yaml",
+      "!plugins/device-docker/egress-proxy/host-rules.mjs",
       "!docs",
       "!plugins/file-preview/test/fixtures/hostile"
     ]

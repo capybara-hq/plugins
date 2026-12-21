@@ -65,6 +65,7 @@ import { createServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { BlockList, connect, createServer as createNetServer, isIP } from "node:net";
 import { join } from "node:path";
+import { coversHost, publicSuffixWildcard } from "./host-rules.mjs";
 
 // This file runs in the egress proxy container (not in the kernel process); the module-level
 // objects below are constant tables, read-only after start.
@@ -516,7 +517,7 @@ export function normalizeHost(host) {
 export function hostAllowed(host, allowHosts) {
   const h = normalizeHost(host);
   if (h === "" || isIP(h) !== 0) return false;
-  return allowHosts.some((p) => (p.startsWith("*.") ? h.endsWith(p.slice(1)) : h === p));
+  return allowHosts.some((p) => publicSuffixWildcard(p) === null && coversHost(p, h));
 }
 
 const LABEL = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -583,7 +584,7 @@ export function allowHostError(h) {
   if (typeof h !== "string" || h.length === 0) return "host must be a non-empty string";
   if (h.length > 253) return "host must be at most 253 characters";
   const name = h.startsWith("*.") ? h.slice(2) : h;
-  return publicNameError(name);
+  return publicNameError(name) ?? publicSuffixWildcard(h);
 }
 
 const sortedUnique = (list) => [...new Set(list)].sort();

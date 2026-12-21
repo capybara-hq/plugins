@@ -9,7 +9,7 @@
 #   --push plugins/device-docker/egress-proxy
 FROM node:24-alpine@sha256:44fce696f38ba8c987c4db89954051000bbd05ffd8d8659ba15ed4a8602e937f
 
-COPY proxy.mjs /app/proxy.mjs
+COPY proxy.mjs host-rules.mjs /app/
 # /config: the mount point of the instance's config volume, owned by node so a new named volume
 # inherits it; /run/egress: the mount point of the control socket's tmpfs.
 # /bg: the mount point of the device's background records volume (read only here). The proxy is
