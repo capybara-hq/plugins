@@ -36,11 +36,13 @@ need full access fails to start.
   example-counter (its migrations under its own login, its public routes under the
   `httpRoutesFixture` admission, its queued job and its `counter@1` report) and jina's web search
   (the platform key placed by the kernel on the reviewed search URL; `webFetchFixture` admits its
-  not yet isolatable `web-fetch@1`); slack and telegram (P4.2, under the `channelFixture`
-  admission, on two replicas: webhook inbound answered through the kernel's channel broker to the
-  fakes behind an HTTPS front for the vendors' hostnames, the ack held until the enqueue behind
-  `onEvent` resolves and withheld past the deadline, a block action or callback with no live card
-  token without effect; Telegram's long-poll lease taken over when its holder is killed).
+  not yet isolatable `web-fetch@1`).
+  Catalog 20 admits `channel@1` directly for Slack, Telegram and Lark on two replicas (P4.2).
+  Lark checks event deduplication across webhook and long-connection delivery during gateway
+  takeover. Slack and Telegram send webhook replies through the kernel's channel broker to
+  fake vendor APIs over HTTPS. They check that acknowledgments wait for the `onEvent` enqueue
+  and are withheld past the deadline. Block actions and callbacks have no effect without a live
+  card token. Telegram also checks long-poll lease takeover when the holder is killed.
   The packed model-provider suites (P4.4a) exercise Anthropic, Ark, Bailian, DeepSeek, OpenAI
   and OpenAI-compatible through `describeModelProviderConformance`. Catalog 18 admits
   `model-provider@2` directly. The test kit generates credentials and routes reviewed HTTPS

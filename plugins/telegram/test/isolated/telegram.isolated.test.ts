@@ -39,13 +39,12 @@ import {
 } from "./isolated-channel.js";
 
 /**
- * Telegram on the real isolated tier (@capybara-hq/testing/isolation; plan P4.2, the evidence
- * 4.4b marks `channel@1` isolatable on, core#1519): the packed plugin runs isolated on two
- * replicas under the seam's `channelFixture` admission (`channel@1` is not marked in the catalog
- * yet), with no full-access realm. The child has no network: every Bot API call (verify, getMe,
- * sendMessage, answerCallbackQuery, getUpdates) is the kernel's channel broker placing the bot
- * token on `https://api.telegram.org`, which the net seam maps to an HTTPS front for the testing
- * package's fake Bot API. Covered: webhook inbound answered through the broker, the ack (HTTP 200)
+ * Telegram on the real isolated tier (P4.2, core#1519). Catalog 20 admits `channel@1` directly.
+ * The packed plugin runs on two replicas with no full-access realm. The child has no network.
+ * For every Bot API call (verify, getMe, sendMessage, answerCallbackQuery, getUpdates),
+ * the kernel's channel broker places the bot token on requests to `https://api.telegram.org`.
+ * The test routes that host to the fake Bot API over HTTPS.
+ * Covered: webhook inbound answered through the broker, the ack (HTTP 200)
  * held until the kernel's enqueue behind `onEvent` resolves and withheld (503) when it does not,
  * a callback with no live card token acknowledged without effect, and long polling held by one
  * gateway lease across both replicas and taken over when its holder is killed. The scripted model
@@ -160,7 +159,6 @@ describe.skipIf(!configured)("telegram on the isolated tier (two replicas)", () 
     harness = await startIsolatedDualReplica({
       stack,
       extensions: [archive],
-      admission: { [PLUGIN]: { channelFixture: true } },
       net: { hosts: front.seamHosts(), ca: front.cert },
       roles: [ALL_ROLES, ALL_ROLES],
       config: {
