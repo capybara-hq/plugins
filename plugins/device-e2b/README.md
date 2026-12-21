@@ -25,13 +25,21 @@ still applies.
 
 ## Upgrade
 
-Save needed files and drain all in-process revisions before switching. This release keeps
-`instances`, `commands` and `stop_receipts` unused. A separate migration can drop them
-after one release with documented evidence that the old revisions have drained.
+Plan E2B downtime for migration 0004. It permanently drops the plugin's
+`instances`, `commands` and `stop_receipts` tables, including stranded work that
+the kernel cannot resume. Downgrading cannot restore this history.
 
-Review the dry run of `capybara devices e2b cleanup-legacy`. Use `--confirm <digest>` with
-its printed digest to delete only attributed VMs. Unattributed VMs require manual review. See the
-[kernel upgrade guide](https://github.com/capybara-hq/core/blob/main/docs/deploy/upgrade.md).
+1. Before upgrading, save needed files, fence all in-process revisions and drain
+   their workers. Keep legacy VM creation stopped.
+2. Run `capybara devices e2b cleanup-legacy` with the original team's credentials.
+   Keep the install enabled with its approved grant for private endpoints. Review
+   the dry run, then run `capybara devices e2b cleanup-legacy --confirm <digest>`
+   with the printed digest to delete the reviewed VMs. Inspect all `unattributed`
+   VMs in the E2B dashboard. The CLI leaves those untouched. See the
+   [kernel upgrade guide](https://github.com/capybara-hq/core/blob/main/docs/deploy/upgrade.md).
+3. Disable `device-e2b`, upgrade it while disabled, then enable it again. E2B
+   devices are unavailable during this interval. An enabled staged upgrade fails
+   with `Staged migration plugin_device_e2b/0004_drop_legacy_tables.sql must be expand-only`.
 
 ## Icon
 
