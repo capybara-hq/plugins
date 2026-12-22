@@ -7,15 +7,28 @@ ledger, stops and erasure. Pausing preserves files. Deleting the sandbox destroy
 
 ## Deployment
 
-Use the matching kernel and a prebuilt E2B template containing its pinned supervisor.
-The super admin supplies all six platform settings.
+Use the matching kernel. As a super admin, enable the plugin and approve its permissions.
+On the platform tab, save the E2B team key, API origin, domain, timeout and domain allowlist
+setting. Leave the template blank for the first build.
+
+Under **Sandbox template**, choose **Build template**. Saving settings alone never starts a
+build. Building uses the deployment's E2B account and may incur charges. The kernel builds
+a private template from its pinned image and fills the alias after verification. If the
+requester loses super admin access, another super admin can select **Use this template**.
+
+When the recipe changes, choose **Rebuild template**. New devices use the new template.
+Existing devices keep their original template. Keep old aliases intact.
+
+If startup configuration supplies `apiKey`, `apiUrl`, `domain` or `template`, follow the
+[manual build and verification guide](https://github.com/capybara-hq/core/blob/main/docs/deploy/README.md#e2b-template)
+and enter the verified private alias yourself.
 
 | Setting | Value |
 | --- | --- |
 | `apiKey` | Secret API key for the intended team |
 | `apiUrl` | HTTPS control-plane origin, for example `https://api.e2b.app` |
 | `domain` | Lowercase sandbox domain, for example `e2b.app` |
-| `template` | Reviewed template alias, 1–128 lowercase letters, digits, underscores or hyphens, beginning with a letter or digit |
+| `template` | Automatically filled or manually verified private alias, 1–128 lowercase letters, digits, underscores or hyphens, beginning with a letter or digit |
 | `timeoutSeconds` | Integer from 60 to 86400. Allow room for the kernel to suspend idle devices first. |
 | `domainAllowlist` | Whether the E2B deployment supports domain allowlists |
 

@@ -57,8 +57,8 @@ export const DeploymentConfig = platformOnly(
       { label: { zh: "模板", en: "Template" } },
     ).meta({
       purpose: {
-        zh: "指定创建智能体设备时使用的 E2B 虚拟机模板。",
-        en: "Selects the E2B virtual machine template for new agent devices.",
+        zh: "在“沙箱模板”中构建后自动填入别名，供新设备使用。使用启动配置时，请手动填写已验证的私有模板别名。",
+        en: "Building under Sandbox template fills this alias for new devices. For startup configuration, enter the verified private template alias manually.",
       },
     }),
     timeoutSeconds: ui(z.number().int().min(60).max(86400), {
