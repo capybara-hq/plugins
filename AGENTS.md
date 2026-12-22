@@ -176,7 +176,7 @@ workers and other tests' child processes run plain Node. This is temporary, unti
   | `check:plugin-icons`, `check:plugin-descriptions`, `check:synced-skills`, `check:skills-frontmatter` | full | reads every plugin's icon reference, manifest description and a few small files |
   | `capybara-plugin marketplace --check`; on PRs with `--base "$(git rev-parse HEAD^1)"`: a plugin's version may only increase, a same version keeps its integrity, and changed entries match their packs | full | packs every public plugin, seconds; the release gate depends on it |
   | `pnpm pack-plugins` (artifact `plugin-packages`), commitlint (PRs) | full | cheap |
-  | `test` (vitest; Docker on the runner; live tests skip without their env vars) | by diff | the changed plugins plus every plugin that depends on them (by `plugin.json` dependencies or package.json dependencies, transitively); `.claude/hooks/**` and `.claude/settings.json` run `tools/worktree`, `.agents/**` runs `tools/checks`; 2 shards on a full run, else 1 |
+  | `test` (vitest; Docker on the runner; live tests skip without their env vars) | by diff | the changed plugins plus every plugin that depends on them (by `plugin.json` dependencies or package.json dependencies, transitively); `.claude/hooks/**` and `.claude/settings.json` run `tools/worktree`, `.agents/**` runs `tools/checks`; 2 duration-balanced shards on a full run, else 1 |
 
   - **Run everything** when the diff touches root `package.json`, `pnpm-lock.yaml` (core package
     upgrades), `pnpm-workspace.yaml`, `vitest.config.*`, `tsconfig*.json`, `biome.json`,

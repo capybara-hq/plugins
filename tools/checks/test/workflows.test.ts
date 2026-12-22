@@ -243,6 +243,15 @@ describe("images.yml", () => {
 describe("ci.yml", () => {
   const wf = parse(read(".github/workflows/ci.yml")) as Workflow;
 
+  it("only enables duration balancing for full CI runs", () => {
+    const step = wf.jobs.test?.steps.find((s) => s.run?.includes("pnpm exec vitest run"));
+    expect(step?.run).toContain(
+      'if [ "$TOTAL" -gt 1 ] && [ -z "$DIRS" ]; then export CAPYBARA_CI_BALANCE=1; fi',
+    );
+    expect(step?.run).toContain('--shard="$SHARD/$TOTAL" $DIRS');
+    expect(read(".github/workflows/isolated-plugins.yml")).not.toContain("CAPYBARA_CI_BALANCE");
+  });
+
   it("ci-ok aggregates every other job", () => {
     const others = Object.keys(wf.jobs)
       .filter((j) => j !== "ci-ok")

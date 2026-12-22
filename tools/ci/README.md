@@ -1,7 +1,28 @@
 # CI
 
 `.github/workflows/ci.yml` is the merge gate (`ci-ok`); `tools/ci/src/affected.ts` computes what a PR
-runs (AGENTS.md, "CI and checks", lists the rules). This file covers the workflows outside that plan.
+runs (AGENTS.md, "CI and checks", lists the rules). This file covers full-suite balancing and the advisory workflow.
+
+## Full-suite test shards
+
+Only a full two-shard run of `ci.yml` sets `CAPYBARA_CI_BALANCE=1`. Vitest passes its discovered
+specifications to the sequencer in `vitest.config.ts`. It assigns the longest estimated file to
+the least loaded shard, breaking ties by project, repository-relative path and shard index.
+The timing table supplies weights only. Files absent from the table still run. Vitest retains
+its normal sorting, project group order and serial isolated tests. Diff runs keep their directory
+filters and one shard. The advisory workflow does not set the flag.
+
+To refresh `tools/ci/src/shards.ts`, collect both test jobs from three successful full runs on
+main. Strip ANSI escapes and take the median reported Vitest file duration in milliseconds per
+relative path, retaining medians of at least 2,000 ms. Drop removed paths. Smaller, skipped and
+new files get a 500 ms estimate. The initial sample used runs
+[50974485856](https://github.com/capybara-hq/plugins/actions/runs/50974485856),
+[50780036525](https://github.com/capybara-hq/plugins/actions/runs/50780036525) and
+[50777345968](https://github.com/capybara-hq/plugins/actions/runs/50777345968).
+Across those jobs the Node project took roughly half its summed file time in wall time.
+The Docker project's single long agent contract ran for about 333 s on its own, so the allocator
+charges its full cost and puts more Node work on the other shard. Recheck these ratios if the
+runner size or Docker suite changes. Compare Vitest Duration across both jobs after refreshing.
 
 ## Isolated plugins (advisory)
 
