@@ -120,13 +120,17 @@ const BINDING = {
 const rules = { ...RULES, privateHosts: [] };
 const placement = { placementId: "placement", generation: 3 };
 
-function setup(opts: { codeDir?: unknown; bound?: boolean } = {}) {
+function setup(opts: { codeDir?: unknown; bound?: boolean; now?: () => number } = {}) {
   const m = serviceMachine(opts);
   const dial = fakeDialIn((req) => m.answer(req.body as Body));
   const { store, connections, rows } = memoryStore();
   helloWith(connections, ["projects"]);
   if (opts.bound !== false) rows.set(DEVICE, structuredClone(BINDING));
-  const provider = createDeviceLocalProvider({ dialIn: dial.channel, log: fakeLog().log }, store);
+  const provider = createDeviceLocalProvider(
+    { dialIn: dial.channel, log: fakeLog().log },
+    store,
+    opts,
+  );
   return { m, dial, provider, store, connections };
 }
 
@@ -294,18 +298,136 @@ describe("device-local services", () => {
     }
   });
 
-  it("refuses service files larger than the connection's frame capacity before sending", async () => {
-    const { m, dial, provider } = setup();
-    dial.state.capacity = 128 * 1024;
-    const big = { ...SPEC, files: { "echo.mjs": new Uint8Array(200 * 1024) } };
-    const e = await rejection(
-      provider.ensureService?.(HANDLE, big, { rules }, signal()) as Promise<unknown>,
-    );
-    expect((e as Error).message).toMatch(/frame/i);
+  it.each([
+    { host: false, size: 64 * 1024 * 1024, capacity: 16 * 1024 * 1024 },
+    { host: true, size: 200 * 1024, capacity: 128 * 1024 },
+  ])(
+    "stages $size bytes within $capacity-byte frames after a digest miss",
+    async ({ host, size, capacity }) => {
+      let time = 0;
+      const { m, dial, provider, connections } = setup({ now: () => time });
+      if (host) {
+        helloWith(connections, ["networkReport", "projects", "hostServices"]);
+        dial.state.capacity = capacity;
+      }
+      const bytes = new Uint8Array(size).fill(7);
+      bytes[size - 1] = 42;
+      const files = { "echo.mjs": bytes };
+      const digest = deviceServiceFilesDigest(files);
+      const abort = signal();
+      let offset = 0;
+      let id: unknown;
+      dial.state.answer = (req) => {
+        const body = req.body as Body;
+        expect(req.expectedConnectionId).toBe("connection-1");
+        expect(req.signal).toBe(abort);
+        expect(req.timeoutMs).toBe(60_000 - time);
+        time += 10;
+        const frame = { type: "req", id: "0".repeat(36), deadlineMs: req.timeoutMs, body };
+        expect(Buffer.byteLength(JSON.stringify(frame))).toBeLessThanOrEqual(capacity);
+        expect(body.filesDigest).toBe(digest);
+        if (body.op === "service.upload") {
+          expect(m.requests).toHaveLength(1);
+          id ??= body.id;
+          expect(typeof id).toBe("string");
+          expect(body).toMatchObject({ id, name: SPEC.name, offset, total: size });
+          const part = Buffer.from(body.data as string, "base64");
+          expect(part.length).toBeGreaterThan(0);
+          expect(part.equals(bytes.subarray(offset, offset + part.length))).toBe(true);
+          offset += part.length;
+          return { ok: true, result: { id, next: offset } };
+        }
+        expect(body.op).toBe("service.ensure");
+        expect(body).not.toHaveProperty("spec.files");
+        if (host) {
+          expect(body).toMatchObject({ host: true, placement });
+          expect(body).not.toHaveProperty("spec.env");
+        }
+        if (body.upload) {
+          expect(offset).toBe(size);
+          expect(body.upload).toEqual({ id, files: [["echo.mjs", size]] });
+          m.digests.add(digest);
+        }
+        return m.answer(body);
+      };
+      const spec = { ...SPEC, files, ...(host && { host: true as const }) };
+      const result = await provider.ensureService?.(
+        HANDLE,
+        spec,
+        host ? { rules, placement } : { rules },
+        abort,
+      );
+      expect(result).toMatchObject({ state: "running", filesDigest: digest });
+      expect(m.requests).toHaveLength(2);
+      expect(m.requests[0]).not.toHaveProperty("upload");
+      expect(m.requests[1]).toEqual({
+        ...m.requests[0],
+        upload: { id, files: [["echo.mjs", size]] },
+      });
+      expect(dial.sent.length).toBeGreaterThan(3);
+    },
+  );
 
-    // Only the digest-first ensure went out; the files never did.
-    expect(m.requests).toHaveLength(1);
-    expect(m.requests[0]).not.toHaveProperty("spec.files");
+  it("preflights UTF-8 probe and manifest metadata before sending their bytes", async () => {
+    const { dial, provider } = setup();
+    dial.state.capacity = 65536;
+    const start = (spec: typeof SPEC) =>
+      provider.ensureService?.(HANDLE, spec, { rules }, signal());
+    await expect(start({ ...SPEC, args: ["例".repeat(24000)] })).rejects.toThrow(/frame.*reduce/i);
+    expect(dial.sent).toHaveLength(0);
+    const files = {
+      ...SPEC.files,
+      ...Object.fromEntries(
+        Array.from({ length: 400 }, (_, i) => [i + "a".repeat(180), new Uint8Array(1)]),
+      ),
+    };
+    await expect(start({ ...SPEC, files })).rejects.toThrow(/frame.*reduce/i);
+    expect(dial.ops()).toEqual(["service.ensure"]);
+  });
+
+  it.each([
+    ["disconnect", /offline|not connected/i],
+    ["replacement", /offline|not connected|changed/i],
+    ["wrong id", /invalid answer/i],
+    ["wrong offset", /invalid answer/i],
+    ["refused", /needs the service files/i],
+    ["abort", /cancelled/i],
+    ["deadline", /deadline|timed out/i],
+  ] as const)("stops staging before launch on %s", async (failure, message) => {
+    let time = 0;
+    const { m, dial, provider, connections } = setup({ now: () => time });
+    const controller = new AbortController();
+    dial.state.capacity = 128 * 1024;
+    const size = 200 * 1024;
+    const files = { "echo.mjs": new Uint8Array(size) };
+    dial.state.answer = ({ body: raw }) => {
+      const body = raw as Body;
+      if (body.op !== "service.upload") return m.answer(body);
+      const next = Number(body.offset) + Buffer.byteLength(body.data as string, "base64");
+      if (failure === "disconnect") connections.delete(DEVICE);
+      if (failure === "replacement") {
+        const connection = connections.get(DEVICE);
+        if (connection) connections.set(DEVICE, { ...connection, connectionId: "other" });
+      }
+      if (failure === "refused")
+        return { ok: false, error: { kind: "files_needed", message: "retry" } };
+      if (next === size) {
+        if (failure === "abort") controller.abort(new Error("cancelled"));
+        if (failure === "deadline") time = 60_000;
+      }
+      return {
+        ok: true,
+        result: {
+          id: failure === "wrong id" ? "other" : body.id,
+          next: failure === "wrong offset" ? next - 1 : next,
+        },
+      };
+    };
+    await expect(
+      provider.ensureService?.(HANDLE, { ...SPEC, files }, { rules }, controller.signal),
+    ).rejects.toThrow(message);
+    const chunks = failure === "abort" || failure === "deadline" ? 3 : 1;
+    expect(dial.ops()).toEqual(["service.ensure", ...Array(chunks).fill("service.upload")]);
   });
 
   it("only settles a stop on an explicit null result without an error", async () => {
