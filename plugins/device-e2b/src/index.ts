@@ -82,7 +82,7 @@ export const DeploymentConfig = platformOnly(
 
 const plugin = defineExtension({
   name: "device-e2b",
-  version: "0.1.0-rc.47",
+  version: "0.1.0-rc.48",
   sdk: "^0.1.0-rc.130",
   provides: [
     {
