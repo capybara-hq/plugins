@@ -1,37 +1,22 @@
-# Local tool icons
+# Original tool marks
 
-Only conversation target identification uses these images. The host draws one square
-image alongside the tool name. Keep the full canvas, built-in padding, aspect ratio,
-shape and colors. Never combine a vendor icon with Capybara branding. Recheck size
-and clearance requirements before adding another use or changing avatar sizes.
+See [TRADEMARKS.md](../../TRADEMARKS.md) for owners, download links, archive paths and terms.
+Keep each source file intact, including the canvas and padding. Do not combine these marks
+with the plugin icon. The SVG lint override is local to this directory because adding titles
+would change the original artwork. The host supplies the accessible name.
 
-## Claude Code
+SHA-256 of the files collected on 2026-12-21:
 
-Downloaded 2026-12-21 (Asia/Shanghai) from the [Anthropic newsroom](https://www.anthropic.com/news)
-[official media kit](https://www.anthropic.com/press-kit), under
-`Anthropic media resources/Anthropic logos/Claude logos/4 Claude icon/SVG/ClaudeIcon-Rounded.svg`.
-The supplied square app icon includes the inset around the mark. The kit did not
-specify a separate minimum size or link to additional icon spacing rules.
-See [Anthropic's legal center](https://www.anthropic.com/legal). The original
-artwork belongs to Anthropic. No endorsement is implied.
-
-SHA-256 `059e22f525d67c6258c4f64514f0b0e717c914df8a706936d0299d5e6b8082d9`.
-The target embeds the original file bytes as base64. The test reads the source SVG
-and checks byte equality. No runtime request goes to a vendor.
-
-## Neutral fallback
-
-The plugin's own device.svg is a generic computer symbol. Reviewed 2026-12-20
-(Asia/Shanghai). No vendor artwork for the following tools is distributed.
-
-| Tool | Reason to keep the device symbol |
-| --- | --- |
-| Codex | [OpenAI brand guidelines](https://openai.com/brand/) require permission for logo use outside the stated terms. No applicable permission was established. |
-| Antigravity | The [press assets](https://antigravity.google/press/) include SVG files. [Google product icon guidance](https://about.google/brand-resource-center/brand-elements/) calls for approval. |
-| GitHub Copilot CLI | [Copilot identity](https://brand.github.com/brand-identity/copilot) retires the standalone logo. See also [GitHub logo guidance](https://brand.github.com/foundations/logo). |
-| Qwen Code | No official SVG kit and applicable usage rules were verified through [Qwen](https://qwen.ai/) or its [terms](https://qwen.ai/termsservice). |
-| Kimi Code CLI | The [Kimi brand book](https://www.kimi.com/en/resources/kimi-brand) links to [terms](https://www.kimi.com/zh-cn/policies/logo-usage-terms) limited to media coverage, publicity and noncommercial displays. |
-
-The supplied SVG contains no title. The local Biome override exempts that single
-file from noSvgWithoutTitle to preserve the vendor's bytes. The host supplies
-the accessible name through the target label beside the image.
+```
+75c1e9fffa5e8c437bec1d67197a73992bca45d166c6ff23215185dea8fae92a  OAI_OpenAI-Blossom_Black.svg
+01d158767c4eec0e47bd617e67759c33da0accd1438be1a8d29dfdb99ce87285  OAI_OpenAI-Blossom_White.svg
+d775965ea1f8060538c15f758a3e22487317211fcb6051333b5e023f35aa726f  antigravity-icon__full-color.svg
+5b8121138dcb017642ccf15d9f5cda738e61d8d70a12277c9cf5aeec3e575e81  antigravity-icon__white.svg
+b5e2f4b3f953f075de7016faa952d6ce3ec7492aa7b32408505ec25857962d89  GitHub_Invertocat_Black_Clearspace.svg
+ed102562e49ca3ea6e7d79ea10d54360dbecc5beb33de6a60fa578b6c0fac803  GitHub_Invertocat_White_Clearspace.svg
+059e22f525d67c6258c4f64514f0b0e717c914df8a706936d0299d5e6b8082d9  ClaudeIcon-Rounded.svg
+a5182eb825a8d6ba7cbcb1c1fd1be5c2064c1e6e2e507ed34bedbab91ceb4fee  QwenLM.png
+a543446e0c6827bae262ec45e6bbc67cc0c9e9f446ebc86be916c082459aed25  Logomark_Light.svg
+e47dc8cfa928317cba1ce1605545d5b92f349a465b031f956a56f2788ed17c6a  Logomark_Dark.svg
+e51e06079e62216c018ca7feb48bc1ff49c8359e86b88692609c6c694d3c13fc  DeepSeek.png
+```

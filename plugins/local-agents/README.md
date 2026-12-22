@@ -174,3 +174,23 @@ is retried, and it is delivered on the next contact with that device.
   the repository's `pnpm build:ui` runs before pack. Tests: `pnpm exec vitest run
   plugins/local-agents` from the repository root. The kernel test needs Docker. The driver tests
   use fake CLIs (`test/fixtures/bin`), never the real ones.
+
+## Logos
+
+These trademarks and their artwork belong to their respective owners. We use the marks only
+to identify tools. No affiliation, sponsorship or endorsement is implied. We will withdraw a
+mark on objection from its owner. The plugin's Apache-2.0 license does not grant trademark
+rights.
+
+See [TRADEMARKS.md](./TRADEMARKS.md) for the individual files and usage terms.
+The DeepSeek icon is reserved for a future driver. Its presence does not enable a target.
+
+| Tool | Mark and source | Owner |
+| --- | --- | --- |
+| Codex | [OpenAI Blossom](https://openai.com/brand/) | OpenAI |
+| Antigravity | [Antigravity icon](https://antigravity.google/press) | Google LLC |
+| GitHub Copilot | [Invertocat](https://brand.github.com/GitHub_Logos.zip) | GitHub, Inc. |
+| Claude Code | [Claude icon](https://www.anthropic.com/press-kit) | Anthropic, PBC |
+| Qwen Code | [QwenLM avatar](https://avatars.githubusercontent.com/u/141221163?v=4) | Alibaba Cloud |
+| Kimi Code | [Kimi logomark](https://www.kimi.com/en/resources/kimi-brand) | Moonshot AI |
+| DeepSeek Harness | [DeepSeek whale](https://avatars.githubusercontent.com/u/148330874?v=4) | DeepSeek |

@@ -1,5 +1,12 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.17
+
+### Patch Changes
+
+- 6a77f44: Use bundled, theme-aware tool icons for local conversation targets and the management page.
+  Requires kernel 0.1.0-rc.214 or later.
+
 ## 0.1.0-rc.16
 
 ### Minor Changes

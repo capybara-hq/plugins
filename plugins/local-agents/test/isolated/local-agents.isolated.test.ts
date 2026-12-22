@@ -14,13 +14,8 @@ import {
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 /**
- * Local Agents on the real isolated tier (5.1e PR 5, core#1519): the packed plugin is a
- * config-declared archive, so the kernel's boot check runs before any grant is read. Under the
- * seam's `deviceAccessFixture` that check leaves the device realm of its host service to
- * activation (`bootAdmission`), which reads the live grant: the kernel starts, the server runs
- * isolated, and the grant carries the device realm (the host service) and the browser realm (the
- * page's client code), never the server. Needs the dedicated Engine and guard state directory of
- * .github/workflows/isolated-plugins.yml; elsewhere it skips.
+ * Review only the agents host service and the browser client. The server must stay isolated.
+ * Requires the dedicated Engine and guard state directory from isolated-plugins.yml.
  */
 
 const PLUGIN = "local-agents";
@@ -59,12 +54,8 @@ describe.skipIf(!configured)("local-agents on the isolated tier", () => {
     kernel = await startIsolatedTestKernel({
       stack,
       extensions: [archive],
-      admission: {
-        [PLUGIN]: {
-          deviceAccessFixture: true,
-          browserFullAccess: true,
-        },
-      },
+      admission: { [PLUGIN]: { browserFullAccess: true } },
+      deviceHostServices: { [PLUGIN]: ["agents"] },
       log: { level: "info", write: (line) => logLines.push(line) },
       config: { roles: ["api", "worker"] },
     });
@@ -91,6 +82,6 @@ describe.skipIf(!configured)("local-agents on the isolated tier", () => {
       .executeTakeFirstOrThrow();
     const realms = grant.realms as Record<string, string[]>;
     expect(Object.keys(realms).sort()).toEqual(["browser", "device"]);
-    expect(realms.device).toContain("permissions.deviceaccess.host:agents");
+    expect(realms.device).toEqual(["permissions.deviceaccess.host:agents"]);
   });
 });
