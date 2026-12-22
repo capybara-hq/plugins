@@ -1,4 +1,22 @@
+import { relative, sep } from "node:path";
 import { defineConfig } from "vitest/config";
+import { BaseSequencer, type TestSpecification } from "vitest/node";
+import { balance } from "./tools/ci/src/shards.ts";
+
+class DurationSequencer extends BaseSequencer {
+  override async shard(files: TestSpecification[]) {
+    const { root, shard } = this.ctx.config;
+    if (!shard || shard.count === 1) return files;
+    const specs = files.map((spec) => ({
+      spec,
+      project: spec.project.name,
+      path: relative(root, spec.moduleId).split(sep).join("/"),
+    }));
+    const selected = balance(specs, shard.count)[shard.index - 1];
+    if (!selected) throw new Error(`Invalid test shard ${shard.index}/${shard.count}`);
+    return selected.map(({ spec }) => spec);
+  }
+}
 
 // The "@capybara-hq/source" condition points a plugin's own exports at src, so tests run the
 // source, not a possibly stale dist. The rest are Vite's default server conditions (setting
@@ -39,6 +57,9 @@ export default defineConfig({
   // to "module" esm builds with extensionless imports (@aws-sdk/*, @opentelemetry/api) and fail.
   ssr: { resolve: { conditions: conditions.filter((c) => c !== "module") } },
   test: {
+    ...(process.env.CAPYBARA_CI_BALANCE === "1"
+      ? { sequence: { sequencer: DurationSequencer } }
+      : {}),
     hookTimeout: 120_000,
     // One budget for CI and a developer's machine. A test that starts child processes or Chromium
     // (the browser daemon's restart cases launch it two or three times, the full build on macOS

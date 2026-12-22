@@ -146,7 +146,7 @@ jobs:
           --from ${{ github.event.pull_request.base.sha }}
           --to ${{ github.event.pull_request.head.sha }}
 
-  # vitest by file, sharded on a full run; each shard starts its own Testcontainers. On PRs only the
+  # vitest by file, balanced by duration on a full run; each shard starts its own Testcontainers. On PRs only the
   # affected plugin directories run (test-dirs, empty = everything).
   test:
     name: test (${{ matrix.shard }}/${{ needs.changes.outputs.test-shard-total }})
@@ -175,6 +175,7 @@ jobs:
           DIRS: ${{ needs.changes.outputs.test-dirs }}
         run: |
           echo "test dirs: ${DIRS:-<all>}"
+          if [ "$TOTAL" -gt 1 ] && [ -z "$DIRS" ]; then export CAPYBARA_CI_BALANCE=1; fi
           # Word splitting of DIRS is intended: space-separated directories, none of them with spaces.
           # shellcheck disable=SC2086
           pnpm exec vitest run --passWithNoTests --shard="$SHARD/$TOTAL" $DIRS
