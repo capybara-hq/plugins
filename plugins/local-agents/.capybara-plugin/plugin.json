@@ -8,6 +8,27 @@
   "version": "0.1.0-rc.16",
   "publisher": "Capybara",
   "icon": "./icon.svg",
+  "icons": {
+    "codex": {
+      "light": "./assets/logos/OAI_OpenAI-Blossom_Black.svg",
+      "dark": "./assets/logos/OAI_OpenAI-Blossom_White.svg"
+    },
+    "agy": {
+      "light": "./assets/logos/antigravity-icon__full-color.svg",
+      "dark": "./assets/logos/antigravity-icon__white.svg"
+    },
+    "copilot": {
+      "light": "./assets/logos/GitHub_Invertocat_Black_Clearspace.svg",
+      "dark": "./assets/logos/GitHub_Invertocat_White_Clearspace.svg"
+    },
+    "claude": "./assets/logos/ClaudeIcon-Rounded.svg",
+    "qwen": "./assets/logos/QwenLM.png",
+    "kimi": {
+      "light": "./assets/logos/Logomark_Light.svg",
+      "dark": "./assets/logos/Logomark_Dark.svg"
+    },
+    "dsh": "./assets/logos/DeepSeek.png"
+  },
   "description": {
     "zh": "在自己的电脑上使用 Claude Code、Codex、Antigravity，作为会话的对话对象。",
     "en": "Use Claude Code, Codex and Antigravity on your own computer as conversation targets."

@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import {
   type ConversationTargetCall,
   DeviceAccessError,
@@ -7,7 +6,7 @@ import {
   type PersonalDeviceView,
 } from "@capybara-hq/plugin-sdk";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { AgentKind, UsageReport } from "../daemon/protocol.js";
+import { AGENT_KINDS, type AgentKind, type UsageReport } from "../daemon/protocol.js";
 import { CALL_BUDGET_MS } from "../src/device-link.js";
 import { createMirror, parseDetections, usageHint } from "../src/mirror.js";
 import { ANSWER_NOT_DELIVERED_TITLE, createTarget, OFFLINE_TEXT } from "../src/target.js";
@@ -73,15 +72,12 @@ const add = (kind: AgentKind, deviceId = MAC, defaults = {}) =>
   store.added.push({ orgId: ORG, accountId: ME, deviceId, kind, showInPicker: true, defaults });
 
 describe("targets", () => {
-  it("delivers the original Claude icon and a neutral device for the other tools", async () => {
-    for (const kind of ["claude", "codex", "agy", "copilot", "qwen", "kimi"] as const) add(kind);
+  it("uses the tool kind as the named icon key for each registered target", async () => {
+    for (const kind of AGENT_KINDS) add(kind);
     const targets = await target().targets(call());
-    expect(targets).toHaveLength(6);
-    for (const item of targets) {
-      const asset = item.key === "claude" ? "ClaudeIcon-Rounded.svg" : "device.svg";
-      const bytes = readFileSync(new URL(`../assets/logos/${asset}`, import.meta.url));
-      expect(item.icon).toBe(`data:image/svg+xml;base64,${bytes.toString("base64")}`);
-      expect(item.icon?.length).toBeLessThanOrEqual(8192);
+    expect(targets).toHaveLength(AGENT_KINDS.length);
+    for (const kind of AGENT_KINDS) {
+      expect(targets).toContainEqual(expect.objectContaining({ key: kind, icon: kind }));
     }
   });
 
@@ -135,7 +131,7 @@ describe("targets", () => {
     expect(list.map((t) => t.key)).toEqual(["claude", "agy"]);
     expect(list[0]).toEqual({
       key: "claude",
-      icon: expect.stringMatching(/^data:image\/svg\+xml;base64,/),
+      icon: "claude",
       description: expect.any(Object),
       label: { zh: "Claude Code", en: "Claude Code" },
       devices: [
