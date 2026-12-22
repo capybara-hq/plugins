@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-device-e2b
 
+## 0.1.0-rc.48
+
+### Patch Changes
+
+- 37217e7: Explain how to build a private E2B template from platform settings and when to enter a verified alias manually.
+
 ## 0.1.0-rc.47
 
 ### Patch Changes
