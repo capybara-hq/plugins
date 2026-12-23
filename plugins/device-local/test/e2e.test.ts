@@ -7,12 +7,18 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ExtensionContext } from "@capybara-hq/plugin-sdk";
+import {
+  deviceServiceFilesDigest,
+  type ExtensionContext,
+  extensionDefinitionOf,
+  type OperationRules,
+} from "@capybara-hq/plugin-sdk";
 import {
   type ConversationEvent,
   createDb,
   createLocalAccount,
   createOrg,
+  DEVICE_SERVICE_ECHO_SCRIPT,
   enableModelProviders,
   eventsOf,
   type KernelRequest,
@@ -272,8 +278,10 @@ describe.skipIf(!process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E)(
         );
       // Capture only the real provider's transport. The suite recreates its provider
       // on each case and restart and reads the same persisted PG rows as the kernel.
-      const setup = plugin.setup;
-      vi.spyOn(plugin, "setup").mockImplementation((ctx) => {
+      // The kernel normalizes the authored definition again before calling setup.
+      const definition = extensionDefinitionOf(plugin);
+      const setup = definition.setup;
+      vi.spyOn(definition, "setup").mockImplementation((ctx) => {
         relay = { dialIn: ctx.dialIn, log: ctx.log };
         return setup(ctx);
       });
@@ -318,6 +326,7 @@ describe.skipIf(!process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E)(
         ),
         { resolveFrom: PLUGIN_DIR },
       );
+      expect(relay !== undefined).toBe(true);
       await createLocalAccount(db, "owner");
       owner = await login(k, "owner");
       session = await sessionCookie("owner");
@@ -463,6 +472,78 @@ describe.skipIf(!process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E)(
         },
         [],
       );
+    });
+
+    it("starts a cold 64 MiB service on the published device and reuses its verified digest", async () => {
+      const machine = await Machine.create();
+      const id = await machine.login(session, orgId, { name: `service-${randomUUID()}` });
+      try {
+        await machine.start(orgId, id, owner);
+        const store = storeOver(pgRows(() => raw.withSchema("plugin_device_local"), orgId));
+        const provider = createDeviceLocalProvider(relay, store);
+        if (!provider.ensureService || !provider.stopService || !provider.serviceRequest)
+          throw new Error("Missing device service operations");
+        const signal = AbortSignal.timeout(90_000);
+        const name = `cap-device-${id}`;
+        const rules: OperationRules = {
+          writeRoots: [],
+          privateHosts: [],
+          publicNetwork: "open",
+        };
+        const fileSystem = await provider.createFileSystem({ name, limits: LIMITS, signal });
+        const handle = await provider.create({
+          name,
+          fileSystem,
+          limits: LIMITS,
+          rules,
+          fence: { token: 1 },
+          signal,
+        });
+        const script = new TextEncoder().encode(DEVICE_SERVICE_ECHO_SCRIPT);
+        const spec = {
+          name: "conformance.echo",
+          runtime: "node" as const,
+          entry: "echo.mjs",
+          args: [],
+          files: {
+            "echo.mjs": script,
+            "data.bin": new Uint8Array(64 * 1024 * 1024 - script.length).fill(37),
+          },
+        };
+        const digest = deviceServiceFilesDigest(spec.files);
+        const cold = await provider.ensureService(handle, spec, { rules }, signal);
+        try {
+          expect(cold).toMatchObject({ state: "running", filesDigest: digest });
+          const warm = await provider.ensureService(handle, spec, { rules }, signal);
+          expect(warm).toMatchObject({
+            state: "running",
+            filesDigest: digest,
+            startedAt: cold.startedAt,
+          });
+          const response = await provider.serviceRequest(
+            handle,
+            spec.name,
+            new TextEncoder().encode("ready"),
+            {
+              timeoutMs: 5_000,
+              signal,
+            },
+          );
+          expect(new TextDecoder().decode(response)).toBe("ready");
+        } finally {
+          await provider.stopService(handle, spec.name, AbortSignal.timeout(10_000));
+        }
+      } finally {
+        try {
+          const deleted = await owner({
+            method: "DELETE",
+            url: `/api/v1/orgs/${orgId}/devices/${id}`,
+          });
+          expect(deleted.statusCode, deleted.body).toBeLessThan(300);
+        } finally {
+          await machine.dispose();
+        }
+      }
     });
 
     let first: Machine;

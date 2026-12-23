@@ -1,6 +1,8 @@
 import {
   DeviceAccessError,
   DeviceRequestNotSentError,
+  type DeviceServiceUploadChunk,
+  type DeviceServiceUploadRef,
   type DialInChannel,
   FileSystemGoneError,
   type HostServiceStop,
@@ -171,6 +173,7 @@ export const SERVICE_OP_DEADLINE_MS = 60_000;
  * file and request bodies travel as standard base64.
  */
 export type ServiceBody =
+  | DeviceServiceUploadChunk
   | {
       /** `ifRunning`: the name only; the machine starts nothing and needs no files. */
       op: "service.ensure";
@@ -189,6 +192,7 @@ export type ServiceBody =
       };
       /** `sha256:` + hex over the files ({@link deviceServiceFilesDigest}); sent with or without `files`. */
       filesDigest?: string;
+      upload?: DeviceServiceUploadRef;
       rules: OperationRules;
       /**
        * A host service (outside the device sandbox, as the machine's user): started only on files
