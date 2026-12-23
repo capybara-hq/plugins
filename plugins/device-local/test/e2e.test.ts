@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import {
   deviceServiceFilesDigest,
   type ExtensionContext,
+  extensionDefinitionOf,
   type OperationRules,
 } from "@capybara-hq/plugin-sdk";
 import {
@@ -277,8 +278,10 @@ describe.skipIf(!process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E)(
         );
       // Capture only the real provider's transport. The suite recreates its provider
       // on each case and restart and reads the same persisted PG rows as the kernel.
-      const setup = plugin.setup;
-      vi.spyOn(plugin, "setup").mockImplementation((ctx) => {
+      // The kernel normalizes the authored definition again before calling setup.
+      const definition = extensionDefinitionOf(plugin);
+      const setup = definition.setup;
+      vi.spyOn(definition, "setup").mockImplementation((ctx) => {
         relay = { dialIn: ctx.dialIn, log: ctx.log };
         return setup(ctx);
       });
@@ -323,6 +326,7 @@ describe.skipIf(!process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E)(
         ),
         { resolveFrom: PLUGIN_DIR },
       );
+      expect(relay !== undefined).toBe(true);
       await createLocalAccount(db, "owner");
       owner = await login(k, "owner");
       session = await sessionCookie("owner");
