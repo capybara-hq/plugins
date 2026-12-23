@@ -566,7 +566,8 @@ export function createDeviceLocalProvider(
             "The machine connection changed during service staging",
           );
         const deadlineMs = Math.min(SERVICE_OP_DEADLINE_MS, Math.ceil(deadline - now()));
-        if (deadlineMs <= 0) throw new ToolError("The service start deadline expired.");
+        if (deadlineMs <= 0)
+          throw new ToolError("The service start deadline expired. Check the device connection.");
         assertDeviceServiceFrame(body, capacity, deadlineMs);
         return await serviceCall(
           ctx.dialIn,
@@ -594,7 +595,7 @@ export function createDeviceLocalProvider(
       const total = Object.values(spec.files).reduce((sum, file) => sum + file.byteLength, 0);
       if (total > DEVICE_SERVICE_FILES_MAX_BYTES)
         throw new ToolError(
-          `Service files total ${total} bytes. Reduce the combined file size to ${DEVICE_SERVICE_FILES_MAX_BYTES} bytes or less.`,
+          `Service files total ${total} bytes. Use smaller files to reduce the combined size to ${DEVICE_SERVICE_FILES_MAX_BYTES} bytes or less.`,
         );
       const probe = {
         op: "service.ensure" as const,
