@@ -482,7 +482,7 @@ describe.skipIf(!process.env.CAPYBARA_TEST_DEVICE_LOCAL_E2E)(
         const signal = AbortSignal.timeout(90_000);
         const name = `cap-device-${id}`;
         const rules: OperationRules = {
-          writeRoots: "instance",
+          writeRoots: [],
           privateHosts: [],
           publicNetwork: "open",
         };
