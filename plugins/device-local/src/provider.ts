@@ -1,5 +1,9 @@
+import { randomUUID } from "node:crypto";
 import {
+  assertDeviceServiceFrame,
+  assertDeviceServiceUploadAck,
   CLOCK_SKEW_MS,
+  DEVICE_SERVICE_FILES_MAX_BYTES,
   DEVICE_SERVICE_MAX_MESSAGE,
   DeviceAccessError,
   type DeviceFence,
@@ -21,6 +25,7 @@ import {
   parseServiceNetworkSnapshot,
   parseServicePlacement,
   parseTreeStop,
+  planDeviceServiceUpload,
   SandboxGoneError,
   type SandboxHandle,
   SandboxOperationOutcomeUnknownError,
@@ -542,66 +547,87 @@ export function createDeviceLocalProvider(
           "capability_missing",
           "This machine's capybara-device does not offer host services (they need macOS or Linux); update capybara-device on that machine, then retry",
         );
-      const ensure = async (
-        body: Extract<Parameters<typeof serviceCall>[2], { op: "service.ensure" }>,
+      // A cache miss, every chunk and the final launch share one deadline and enrollment.
+      const deadline = now() + SERVICE_OP_DEADLINE_MS;
+      const capacity = await frameCapacity(ctx.dialIn, l.id);
+      const dispatch = async <T>(
+        body: Parameters<typeof serviceCall>[2],
+        parse: (result: unknown) => T,
       ) => {
-        await checkAdmission(l);
+        signal.throwIfAborted();
+        const { connection } = await checkAdmission(l);
+        if (
+          connection.orgId !== l.connection.orgId ||
+          connection.machineId !== l.connection.machineId ||
+          connection.connectionId !== l.connection.connectionId ||
+          connection.consent.epoch !== l.connection.consent.epoch
+        )
+          throw new DeviceRequestNotSentError(
+            "The machine connection changed during service staging",
+          );
+        const deadlineMs = Math.min(SERVICE_OP_DEADLINE_MS, Math.ceil(deadline - now()));
+        if (deadlineMs <= 0) throw new ToolError("The service start deadline expired.");
+        assertDeviceServiceFrame(body, capacity, deadlineMs);
         return await serviceCall(
           ctx.dialIn,
           l.id,
           body,
           {
             expectedConnectionId: l.connection.connectionId,
-            deadlineMs: SERVICE_OP_DEADLINE_MS,
+            deadlineMs,
             signal,
           },
-          (result) => statusOf(result, spec.name),
+          parse,
         );
       };
-      // ifRunning finds a running service by its name: nothing to start, so no files and no retry.
+      const status = (result: unknown) => statusOf(result, spec.name);
       if (o?.ifRunning)
-        return await ensure({
-          op: "service.ensure",
-          spec: { name: spec.name },
-          rules,
-          ifRunning: true,
-        });
-      const filesDigest = deviceServiceFilesDigest(spec.files);
-      const send = (files?: Record<string, string>) =>
-        ensure({
-          op: "service.ensure",
-          rules,
-          spec: {
-            name: spec.name,
-            entry: spec.entry,
-            args: spec.args,
-            ...(files && { files }),
-            // a host service runs with the machine user's login environment
-            ...(spec.env && !host && { env: spec.env }),
+        return await dispatch(
+          {
+            op: "service.ensure",
+            spec: { name: spec.name },
+            rules,
+            ifRunning: true,
           },
-          filesDigest,
-          ...(host && { host: true as const }),
-          ...(placement && { placement }),
-        });
+          status,
+        );
+      const total = Object.values(spec.files).reduce((sum, file) => sum + file.byteLength, 0);
+      if (total > DEVICE_SERVICE_FILES_MAX_BYTES)
+        throw new ToolError(
+          `Service files total ${total} bytes. Reduce the combined file size to ${DEVICE_SERVICE_FILES_MAX_BYTES} bytes or less.`,
+        );
+      const probe = {
+        op: "service.ensure" as const,
+        rules,
+        spec: {
+          name: spec.name,
+          entry: spec.entry,
+          args: spec.args,
+          ...(spec.env && !host && { env: spec.env }),
+        },
+        filesDigest: deviceServiceFilesDigest(spec.files),
+        ...(host && { host: true as const }),
+        ...(placement && { placement }),
+      };
       try {
-        return await send();
+        return await dispatch(probe, status);
       } catch (e) {
         if (!(e instanceof ServiceOpRefusedError) || e.refusal !== "files_needed") throw e;
       }
-      // Encoded only now that the machine asked for them, and checked against the frame capacity
-      // of the machine's connection, which would otherwise drop the oversized frame.
-      const files: Record<string, string> = {};
-      let size = 0;
-      for (const [path, data] of Object.entries(spec.files)) {
-        files[path] = b64Of(data);
-        size += files[path].length + path.length;
+      signal.throwIfAborted();
+      const plan = planDeviceServiceUpload(
+        probe,
+        spec.files,
+        randomUUID(),
+        capacity,
+        SERVICE_OP_DEADLINE_MS,
+      );
+      if (plan.inline)
+        return await dispatch({ ...probe, spec: { ...probe.spec, files: plan.inline } }, status);
+      for (const chunk of plan.chunks) {
+        await dispatch(chunk, (result) => assertDeviceServiceUploadAck(chunk, result));
       }
-      const cap = await frameCapacity(ctx.dialIn, l.id);
-      if (size + FRAME_ENVELOPE_BYTES > cap)
-        throw new ToolError(
-          `The service files for ${spec.name} do not fit in one frame of the connected machine. Use a smaller service.`,
-        );
-      return await send(files);
+      return await dispatch({ ...probe, upload: plan.upload }, status);
     },
 
     async stopHostService(h, input, signal) {

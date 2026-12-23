@@ -39,7 +39,9 @@ Settings include `keepAwake`. Disabling the provider closes the connection with 
   generation as gone. `destroy` retires the instance. File system deletion forgets the binding
   and leaves the owner's files on the computer.
 - Forward the kernel's rules on work calls. File reads and writes respect the negotiated frame
-  size. Service traffic uses flat `service.*` operations.
+  size. Service traffic uses flat `service.*` operations. A cold start can transfer up to
+  64 MiB across acknowledged frames on the original connection. A lost acknowledgement
+  stops the upload before launch. A cache hit avoids transferring the files.
 - Use a fresh UUIDv7 tag per command. Send exact tags in `kill({ tags })`, at most 1000 per batch
   and within the negotiated frame size. `killed` lists live commands actually stopped.
   `stopped` confirms durable cancellation, including unseen tags blocked from starting later.
@@ -78,9 +80,9 @@ choosing this provider.
 ## Tests
 
 `test/e2e.test.ts` runs the published `capybara-device` (installed from npm into a temporary
-directory: `CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION`, or the test's default) against a kernel
+directory using `CAPYBARA_TEST_DEVICE_LOCAL_E2E_VERSION`) against a kernel
 with this plugin, only with `CAPYBARA_TEST_DEVICE_LOCAL_E2E=1` (Docker for the test containers):
 sign-in through the code flow, a `Bash` call, a restart that keeps the binding and one under a
 changed runtime that is rebound, another machine replacing the first, and device deletion. Each
 program runs under a temporary `HOME` (its state in `~/.capybara/device` there). It needs a published `capybara-device`
-that speaks protocol 10.
+that speaks protocol 10 and supports service uploads (0.1.0-rc.79 or later).

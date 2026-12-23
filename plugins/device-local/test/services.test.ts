@@ -368,6 +368,15 @@ describe("device-local services", () => {
     },
   );
 
+  it("refuses a combined total one byte above 64 MiB before the cache probe", async () => {
+    const { dial, provider } = setup();
+    const files = { "echo.mjs": new Uint8Array(1), "data.bin": new Uint8Array(64 * 1024 * 1024) };
+    await expect(
+      provider.ensureService?.(HANDLE, { ...SPEC, files }, { rules }, signal()),
+    ).rejects.toThrow(/67108865.*reduce.*67108864/i);
+    expect(dial.ops()).toEqual([]);
+  });
+
   it("preflights UTF-8 probe and manifest metadata before sending their bytes", async () => {
     const { dial, provider } = setup();
     dial.state.capacity = 65536;
