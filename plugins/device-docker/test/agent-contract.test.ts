@@ -2505,6 +2505,103 @@ print(json.dumps(out))
       expect(gone).toMatchObject({ gone: true });
     });
 
+    it.each(["snapshot-first", "exit-first"] as const)(
+      "counts a live tag once across the stop marker (%s)",
+      async (order) => {
+        const c = await ready();
+        const tag = newTag();
+        const done = newTag();
+        const unseen = newTag();
+        const tags = [tag, done, unseen];
+        okValue(await agent(c, "root", "exec", [done], execFrame("true")));
+        expect(await waitExited(c, done)).toMatchObject({ exitCode: 0 });
+        const { pid, startTime, bootId, incarnation } = okValue(
+          await agent(c, "root", "background.start", [tag], execFrame(tree)),
+        );
+        const identity = { pid, startTime, bootId, incarnation };
+        await waitFor(async () => (await running(c, markers)).length === 3);
+        expect(okValue(await sv(c, "proc.verify", [tag], identity))).toEqual({ alive: true });
+
+        // Keep the ordinary dispatcher, request validation and lifecycle lock. Only this
+        // test caller waits at the real marker write or holds the fixture until the scan.
+        const input = frameOf(canonical({ v: 2, agentDigest: digest, tags })).toString("hex");
+        const observed = JSON.parse(
+          await sh(
+            c,
+            "root",
+            `python3 -I - <<'PY'
+import json, os, runpy, select, signal
+path = "/opt/cap/supervisor"
+main = runpy.run_path(path)["main"]
+ns = main.__globals__
+tag, *other = ${JSON.stringify(tags)}
+early = "${order}" == "exit-first"
+rec = ns["record"](tag)
+pid = rec["pid"]
+fd = os.pidfd_open(pid)
+assert ns["identity_live"](rec, inc=ns["current_incarnation"]()) and ns["is_supervisor"](pid, tag)
+events = []
+poll = select.poll()
+poll.register(fd, select.POLLIN)
+write, scan, clean = ns["write_in"], ns["scan_processes"], ns["freeze_and_kill"]
+
+def publish(directory, name, *args, **kwargs):
+    result = write(directory, name, *args, **kwargs)
+    if directory == ns["STOPS"] and name == tag + ".stopped":
+        assert result and ns["tombstoned"](tag)
+        events.append("marker")
+        if early:
+            assert poll.poll(10000), "fixture supervisor did not exit"
+            events.append("exit")
+    return result
+
+def snapshot():
+    result = scan()
+    if "marker" in events and "snapshot" not in events:
+        assert ns["identity_live"](rec, inc=rec["incarnation"], snap=result) == (not early)
+        events.append("snapshot")
+    return result
+
+def cleanup(*args):
+    if not early and len(events) == 2:
+        signal.pidfd_send_signal(fd, signal.SIGCONT)
+        events.append("resumed")
+    return clean(*args)
+
+ns.update(write_in=publish, scan_processes=snapshot, freeze_and_kill=cleanup)
+r, w = os.pipe()
+os.write(w, bytes.fromhex("${input}"))
+os.close(w)
+os.dup2(r, 0)
+try:
+    if not early:
+        signal.pidfd_send_signal(fd, signal.SIGSTOP)
+    reply = main([path, "kill", tag, *other])
+    assert poll.poll(10000)
+    if not early:
+        events.append("exit")
+    print(json.dumps([events, reply]))
+finally:
+    if not early and "resumed" not in events and not poll.poll(0):
+        signal.pidfd_send_signal(fd, signal.SIGCONT)
+PY`,
+          ),
+        );
+        const [events, reply] = observed;
+        expect(events).toEqual(
+          order === "exit-first"
+            ? ["marker", "exit", "snapshot"]
+            : ["marker", "snapshot", "resumed", "exit"],
+        );
+        expect(await running(c, markers)).toEqual([]);
+        expect(await statusOf(c, tag)).toMatchObject({ state: "exited", exitCode: null });
+        expect(okValue(await sv(c, "proc.verify", [tag], identity))).toMatchObject({ gone: true });
+        expect(okValue(await sv(c, "kill", tags, { tags }))).toEqual({ killed: [], stopped: tags });
+        expect(codeOf(await sv(c, "exec", [unseen], execFrame("true")))).toBe("stopped");
+        expect(reply).toEqual({ killed: [tag], stopped: tags });
+      },
+    );
+
     it("a command ended by a stop is recorded without an exit code, even through drain", async () => {
       const c = await ready();
       const tag = newTag();
