@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-openai-compatible
 
+## 0.1.0-rc.23
+
+### Patch Changes
+
+- 4280465: Explicitly refuse redirects on chat requests so isolated private endpoints can pass the host's redirect check without following a redirect.
+
 ## 0.1.0-rc.22
 
 ### Patch Changes

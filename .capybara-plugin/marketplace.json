@@ -260,7 +260,7 @@
     },
     {
       "name": "openai-compatible",
-      "version": "0.1.0-rc.22",
+      "version": "0.1.0-rc.23",
       "summary": {
         "en": "Use OpenAI-compatible model services such as vLLM and Qwen.",
         "zh": "接入兼容 OpenAI 接口的模型服务（如 vLLM、千问等）。"
@@ -288,8 +288,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-openai-compatible",
-          "version": "0.1.0-rc.22",
-          "integrity": "sha512-ii7pDA1ersCphpwIDLtjgFfKM/jwxjRxuQNDZ4ZI8wzbUceG+MPZi1dAFz7E0++XVzMS7gyvK99F5dZmVsJ2jg=="
+          "version": "0.1.0-rc.23",
+          "integrity": "sha512-U/VoPWcmUcTXRcvLIZ607g0nXZXgqSZSQAGS+f3MRT3fQBsjom19/6WvrH6kEnpnovDq/chHwn8lPiVSQltOqQ=="
         }
       }
     },
