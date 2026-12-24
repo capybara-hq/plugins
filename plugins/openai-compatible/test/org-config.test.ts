@@ -27,7 +27,12 @@ const model = { id: "m", contextWindow: 128_000, maxOutputTokens: 8192 };
 
 let server: FakeModelServer;
 beforeAll(async () => {
-  server = await startFakeModelServer(chatRoutes("generic"));
+  const chat = chatRoutes("generic");
+  server = await startFakeModelServer((request) =>
+    request.path === "/redirect/chat/completions"
+      ? { status: 307, headers: { location: "/v1/chat/completions" }, json: {} }
+      : chat(request),
+  );
 });
 afterAll(async () => {
   await server?.stop();
@@ -129,6 +134,16 @@ describe("org-overridable endpoints and apiKeys", () => {
     expect(sent?.headers.authorization).toBeUndefined();
   });
 
+  it("refuses a redirect without sending the chat request to the second path", async () => {
+    const endpoint = { ...platformEndpoint(), baseUrl: `${server.url}/redirect` };
+    const net = vi.fn<NetFetch>(fetch);
+    const p = setup({ endpoints: [endpoint] }, net);
+    const before = server.requests.length;
+    await expect(drain(p, req("plat/m"), { orgId: ORG })).rejects.toThrow();
+    expect(net.mock.calls[0]?.[1]?.redirect).toBe("error");
+    expect(server.requests.slice(before).map((r) => r.path)).toEqual(["/redirect/chat/completions"]);
+  });
+
   it("an org's own endpoint at a private address is refused through the net fetch", async () => {
     const net = vi.fn<NetFetch>(async () => {
       throw new NetDeniedError(
@@ -149,7 +164,8 @@ describe("org-overridable endpoints and apiKeys", () => {
       config: { endpoints: [platformEndpoint(), mine], apiKeys: { mine: "sk-org" } },
     }).catch((e: unknown) => e);
     expect(net).toHaveBeenCalled();
-    const [url, , opts] = net.mock.calls[0] ?? [];
+    const [url, init, opts] = net.mock.calls[0] ?? [];
+    expect(init?.redirect).toBe("error");
     expect(String(url)).toMatch(/^http:\/\/10\.0\.0\.2\/v1\//);
     expect(opts).toEqual({ orgId: ORG });
     expect(isModelError(err)).toBe(true);
@@ -238,6 +254,7 @@ it("binds brokered chat to the selected endpoint and leaves keyless calls unauth
     },
   };
   const sent: unknown[] = [];
+  const redirects: unknown[] = [];
   let provider!: ModelProvider;
   const reference = vi.fn(async (id: string) => id);
   await plugin.setup({
@@ -248,6 +265,7 @@ it("binds brokered chat to the selected endpoint and leaves keyless calls unauth
     },
     net: {
       fetch(url: string, init: RequestInit, opts: { secretRef?: string }) {
+        redirects.push(init.redirect);
         sent.push([url, new Headers(init.headers).get("authorization"), opts.secretRef]);
         return fetch(`${server.url}/v1/chat/completions`, init);
       },
@@ -259,6 +277,7 @@ it("binds brokered chat to the selected endpoint and leaves keyless calls unauth
     await drain(provider, req(`${name}/m`), call);
   }
   expect(reference).toHaveBeenCalledTimes(1);
+  expect(redirects).toEqual(["error", "error"]);
   expect(sent).toEqual([
     ["https://a.example/v1/chat/completions", null, "chat"],
     ["https://b.example/v1/chat/completions", null, undefined],
