@@ -1644,11 +1644,26 @@ def sub_kill(ctx):
         check_tag(t)
     tags = list(dict.fromkeys(tags))
     mark = watermark()
+    seen_live = set()
     for t in tags:
-        # a tag at or below the watermark without a record is refused as too_old already: a
-        # tombstone for it would only pile up
-        if tag_time(t) > mark or exists(cmd_path(t, ".rec")):
-            write_in(STOPS, t + ".stopped", b"", 0o644, exclusive=True)
+        # A tag below the watermark without a record is already refused as too_old.
+        if tag_time(t) <= mark and not exists(cmd_path(t, ".rec")):
+            continue
+        # Publishing the marker can make the supervisor drain and exit before our
+        # first scan. Remember only a verified running command for this reply.
+        # Never use this observation to select victims or acknowledge a stop.
+        live = False
+        try:
+            r = record(t)
+            if r and exists(cmd_path(t, ".ran")) and not exists(cmd_path(t, ".exit")):
+                live = (identity_live(r, inc=current_incarnation())
+                        and is_supervisor(r["pid"], t))
+        except (OSError, Refusal, ValueError):
+            # Failure to collect optional evidence must not prevent cancellation.
+            pass
+        published = write_in(STOPS, t + ".stopped", b"", 0o644, exclusive=True)
+        if published and live:
+            seen_live.add(t)
     try:
         inc = current_incarnation()
     except Refusal:
@@ -1671,7 +1686,8 @@ def sub_kill(ctx):
         return out & of_uids(snap, uids)
 
     snap = scan_processes()
-    seen_live = {t for t in tags if t in live_sups(snap) or attributable(snap, t, uids)}
+    sups = live_sups(snap)
+    seen_live.update(t for t in tags if t in sups or attributable(snap, t, uids))
     start = time.monotonic()
     while True:
         freeze_and_kill(victims, uids)
