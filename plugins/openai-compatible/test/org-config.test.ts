@@ -141,7 +141,9 @@ describe("org-overridable endpoints and apiKeys", () => {
     const before = server.requests.length;
     await expect(drain(p, req("plat/m"), { orgId: ORG })).rejects.toThrow();
     expect(net.mock.calls[0]?.[1]?.redirect).toBe("error");
-    expect(server.requests.slice(before).map((r) => r.path)).toEqual(["/redirect/chat/completions"]);
+    expect(server.requests.slice(before).map((r) => r.path)).toEqual([
+      "/redirect/chat/completions",
+    ]);
   });
 
   it("an org's own endpoint at a private address is refused through the net fetch", async () => {
