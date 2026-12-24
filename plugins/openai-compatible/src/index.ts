@@ -259,6 +259,7 @@ function makeClient(
     // The SDK requires a credential: a keyless endpoint (an internal vLLM) gets a placeholder and
     // the Authorization header is removed below
     apiKey: apiKey ?? "unused",
+    fetchOptions: { redirect: "error" },
     fetch: configUrlFetch({ fetch }, { url: cfg.baseUrl, platform, orgId }),
     ...(apiKey === undefined ? { defaultHeaders: { Authorization: null } } : {}),
     // Retries belong to the kernel's degradation ladder
