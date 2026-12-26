@@ -30,6 +30,7 @@ export interface OptionRules {
   question?: (toolCall: Record<string, unknown>, option: Record<string, unknown>) => boolean;
 }
 export interface ErrorRules {
+  subscription?: RegExp;
   auth?: RegExp;
   network?: RegExp;
   quota?: RegExp;
