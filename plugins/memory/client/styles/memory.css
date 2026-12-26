@@ -362,6 +362,37 @@
   box-shadow: var(--cb-shadow-float);
 }
 
+/* Keep the host disclosure caret and its label together even at shrink-to-fit width. */
+.cx-memory-controls-summary {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  padding-right: var(--cb-space-2);
+  white-space: nowrap;
+}
+
+.cx-memory-controls-icon {
+  display: none;
+}
+
+.cx-memory-stage[data-compact="true"] .cx-memory-controls-icon {
+  display: inline-flex;
+}
+
+.cx-memory-stage[data-compact="true"] .cx-memory-controls-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+@media (max-width: 599px), (any-pointer: coarse) {
+  .cx-memory-controls-summary {
+    min-height: 44px;
+  }
+}
+
 .cx-memory-stage[data-controls="top"] .cx-memory-controls,
 .cx-memory-stage[data-controls="bottom"] .cx-memory-controls {
   max-height: calc(var(--cx-memory-space) - 2 * var(--cb-space-2));

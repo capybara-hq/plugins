@@ -394,7 +394,8 @@ export function controlStrip(
   const horizontal = Math.floor(
     Math.min(width, Math.max(selected.x, width - selected.x) - clearance),
   );
-  if (vertical >= 128 || (vertical >= 68 && horizontal < 156)) {
+  // Leave room for the 44 px touch target, padding, borders and both stage insets.
+  if (vertical >= 128 || (vertical >= 72 && horizontal < 156)) {
     return { edge: selected.y < height / 2 ? "bottom" : "top", space: vertical };
   }
   if (horizontal >= 104)

@@ -157,7 +157,7 @@ describe("graph control placement", () => {
           const clearance = (18 + 3.5 + 1.4) * k + 1;
           if (edge === "hidden") {
             expect(Math.max(x, 340 - x) - clearance).toBeLessThan(104);
-            expect(Math.max(y, 216 - y) - clearance).toBeLessThan(68);
+            expect(Math.max(y, 216 - y) - clearance).toBeLessThan(72);
           } else {
             expect(space + clearance).toBeLessThanOrEqual(limits[edge] ?? 0);
           }

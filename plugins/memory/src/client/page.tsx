@@ -693,7 +693,18 @@ function GraphControls({ onZoom, onFit }: { onZoom(factor: number): void; onFit(
 
   return (
     <div className="cx-memory-controls" ref={ref}>
-      <Disclosure summary={t(COPY.controls)} open={open} onOpenChange={setOpen}>
+      <Disclosure
+        summary={
+          <span className="cx-memory-controls-summary" title={t(COPY.controls)}>
+            <span className="cx-memory-controls-label">{t(COPY.controls)}</span>
+            <span className="cx-memory-controls-icon" aria-hidden="true">
+              <Icon name="sliders" size={16} />
+            </span>
+          </span>
+        }
+        open={open}
+        onOpenChange={setOpen}
+      >
         <Stack gap={8}>
           <Stack direction="row" gap={4} wrap>
             <Button
@@ -792,6 +803,9 @@ function GraphView(props: GraphViewProps) {
         }
         stage.dataset.controls = edge;
       }
+      const availableWidth = edge === "left" || edge === "right" ? space : w;
+      const compact = availableWidth < 212 ? "true" : "false";
+      if (stage.dataset.compact !== compact) stage.dataset.compact = compact;
       const limit = `${space}px`;
       if (stage.style.getPropertyValue("--cx-memory-space") !== limit) {
         stage.style.setProperty("--cx-memory-space", limit);

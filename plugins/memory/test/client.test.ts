@@ -606,6 +606,22 @@ describe("memory page", () => {
     expect(calls).toHaveLength(1);
   });
 
+  it.each([
+    ["zh", "图例与缩放", "适配视图"],
+    ["en", "Legend and zoom", "Fit to view"],
+  ] as const)("keeps the %s disclosure name on a narrow graph", async (locale, label, fit) => {
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(144);
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(216);
+    render({ locale });
+    const stage = document.querySelector<HTMLElement>(".cx-memory-stage");
+    expect(stage?.dataset.compact).toBe("true");
+    expect(stage?.querySelector(".cx-memory-controls-icon")?.getAttribute("aria-hidden")).toBe(
+      "true",
+    );
+    await click(buttons(label)[0]);
+    expect(buttons(fit)).toHaveLength(1);
+  });
+
   it("restores controls with keyboard fit after a selection fills the stage", async () => {
     vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(340);
     vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(216);
