@@ -197,7 +197,7 @@ export function createDockerSandbox(): DeviceProvider {
 
 const plugin = defineExtension({
   name: "device-docker",
-  version: "0.1.0-rc.48",
+  version: "0.1.0-rc.49",
   sdk: "^0.1.0-rc.130",
   provides: [
     {

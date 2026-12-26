@@ -1014,7 +1014,7 @@
     },
     {
       "name": "device-docker",
-      "version": "0.1.0-rc.48",
+      "version": "0.1.0-rc.49",
       "summary": {
         "en": "Give agents isolated workspaces running in Docker containers.",
         "zh": "在 Docker 容器里为智能体提供隔离的工作环境。"
@@ -1040,14 +1040,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-docker",
-          "version": "0.1.0-rc.48",
-          "integrity": "sha512-+JB2GONk+LAwzJvuI6xYRpI97j8Qe3WxiLOK+L2SL3+U33hPd0+LP42LZeWL3+uJP3pc54ylX2/yWD24iI1dbg=="
+          "version": "0.1.0-rc.49",
+          "integrity": "sha512-XIWlwlY4JjFBTant7e8qnKV3OLDHANi0yhUum2DPJmZeglOQP8bWZFuK/fqWxm8zyyjASNvz/LUgccnbTMLe4g=="
         }
       }
     },
     {
       "name": "device-e2b",
-      "version": "0.1.0-rc.48",
+      "version": "0.1.0-rc.49",
       "summary": {
         "en": "Give agents isolated workspaces in E2B cloud or self-hosted sandboxes.",
         "zh": "在 E2B 云端或自托管沙箱中为智能体提供隔离的工作环境。"
@@ -1081,8 +1081,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-e2b",
-          "version": "0.1.0-rc.48",
-          "integrity": "sha512-2aAGD4SxJno9AcfrRlS0oNcWf3L94JhltRZVFI2pw+Hn4u+1LACR9O4hHTBqrTS6KbQnfqB68DXvYQ7unVJ51Q=="
+          "version": "0.1.0-rc.49",
+          "integrity": "sha512-knRJeLkLB0iKsW6AyXVcsUTCrz/1spzCgwiMYzj3OhmA28ZNZ58xMVFQO5J3WqRYkRLfP4gABcIaRvdGt4n4Iw=="
         }
       }
     },
@@ -1397,7 +1397,7 @@
     },
     {
       "name": "local-agents",
-      "version": "0.1.0-rc.17",
+      "version": "0.1.0-rc.18",
       "minKernel": "0.1.0-rc.214",
       "summary": {
         "en": "Use Claude Code, Codex and Antigravity on your own computer as conversation targets.",
@@ -1434,8 +1434,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-local-agents",
-          "version": "0.1.0-rc.17",
-          "integrity": "sha512-1Qri9eQ6wj2W5kp2IKcaXwbKVcsDHc3AoGuxmMfRbNogqADTNiBzitLjRd0HdUDHx7D9LRQvQVd0o8oD8FnZSQ=="
+          "version": "0.1.0-rc.18",
+          "integrity": "sha512-2QRDainV47zGC3NVbh6a3o3paevxWnt/TcxXlbs+/cTjOsemAOXiMzYElKZtegve/j5cdkCl9UFvEkqN6FuEBA=="
         }
       }
     }

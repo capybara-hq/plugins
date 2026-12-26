@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-device-docker
 
+## 0.1.0-rc.49
+
+### Patch Changes
+
+- a12f3fc: Report a live command in killed even when its supervisor finishes cleanup before the first process scan. Keep the final stop acknowledgement and repeated requests unchanged.
+
 ## 0.1.0-rc.48
 
 No changes in this release.
