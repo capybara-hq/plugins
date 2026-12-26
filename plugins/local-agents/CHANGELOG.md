@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.18
+
+### Patch Changes
+
+- 7f92091: Reuse fresh device scans when adding local agents. Limit the wait for a new scan and show recovery instructions if the device is slow.
+
 ## 0.1.0-rc.17
 
 ### Patch Changes
