@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Universal Git pre-push hook (enforced for all AI agents, IDEs, and CLI sessions).
+# Blocks direct pushes to `main`; changes reach `main` only through pull requests.
+set -euo pipefail
+
+while read -r local_ref local_oid remote_ref remote_oid; do
+  if [[ "$remote_ref" == "refs/heads/main" ]]; then
+    cat >&2 <<'EOF'
+[branch-safety] Direct pushes to 'main' are blocked.
+Push your task branch with 'git push -u origin <branch>' and merge via pull request.
+EOF
+    exit 1
+  fi
+done
+
+exit 0

@@ -1,80 +1,93 @@
-import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
 import { findUpstream, readRemotes } from "@capybara-hq/dev/remotes";
 
 /**
- * 开工用的 git worktree 小工具（`pnpm wt:new | wt:rm | wt:ls`）。
+ * Git worktree helper (`pnpm wt:new | wt:rm | wt:ls | wt:prune`).
  *
- * 约定（见 AGENTS.md「分支与 worktree」）：Claude 会话留在主 checkout，主 checkout 的 HEAD 只停
- * `main`；任务分支一律建到 `.claude/worktrees/<目录>` 里，合并后 `pnpm wt:rm` 清理。
- * 在主 checkout 里切任务分支会被 `.claude/hooks/branch-safety.sh` 拦下。
+ * Convention (see AGENTS.md, "Branches and worktrees"): the main checkout stays on `main`, and
+ * every task works in an isolated worktree under `.worktrees/<dir>` (gitignored). Legacy worktrees
+ * under `.claude/worktrees/<dir>` remain supported by `wt:rm` and `wt:prune`.
  *
- * 为什么不直接 `git worktree add`：pnpm 按目录装依赖，新 worktree 是空的，要在里面独立
- * `pnpm install`（走全局 store，不重新下载）。node_modules 不软链：Next / Vite 按真实路径解析，
- * 软链过去会把项目根认到主 checkout。本脚本把建 worktree 与装依赖一起做掉，
- * 并只在 `.claude/worktrees/`（已 gitignore）下建目录。
- *
- * 用法：
- *   pnpm wt:new <branch> [--from origin/main] [--no-install]  # 远端已有该分支则 checkout，否则从 --from 切
- *   pnpm wt:rm  <branch|目录名> [--force]                       # 删 worktree（分支不删）
- *   pnpm wt:ls
- *
- * **`wt:new` 的分支名必须是第一个参数**，选项写在它后面，原因见 `parseNewArgs`。
+ * Branch safety is enforced for all agents and terminals by `.githooks/` (`core.hooksPath`,
+ * installed automatically by `prepare` / `node .githooks/install.mjs`) and pre-checked before
+ * command execution by `.claude/hooks/branch-safety.sh` where supported.
  */
 
-export const WORKTREE_DIR = ".claude/worktrees";
+export const WORKTREE_DIR = ".worktrees";
+export const LEGACY_WORKTREE_DIRS = [".claude/worktrees"] as const;
 
 /** This repository's name under github.com/capybara-hq, used to find the upstream remote. */
 const REPO = "plugins";
 
 export interface RunOptions {
-  /** 在哪个目录下执行（主 checkout 或任一 worktree 都行），默认 process.cwd() */
+  /** Working directory (main checkout or any worktree); defaults to `process.cwd()`. */
   cwd?: string;
-  /** 输出（测试里收集），默认 console.log */
+  /** Output sink (collected in tests); defaults to `console.log`. */
   log?: (line: string) => void;
+  /** Detach `rm -rf` in the background for `node_modules`-bearing worktrees; default `true`. */
+  backgroundRm?: boolean;
 }
 
-function git(args: string[], cwd: string): string {
+export interface PrunedItem {
+  path: string;
+  branch: string;
+  head: string;
+}
+
+export interface SkippedItem {
+  path: string;
+  branch: string;
+  reason: "locked" | "dirty" | "unmerged" | "current";
+}
+
+export interface PruneResult {
+  base: string;
+  dryRun: boolean;
+  pruned: PrunedItem[];
+  skipped: SkippedItem[];
+}
+
+function git(args: string[], cwd: string, maxBuffer = 16 * 1024 * 1024): string {
   return execFileSync("git", args, {
     cwd,
     encoding: "utf8",
+    maxBuffer,
     stdio: ["ignore", "pipe", "pipe"],
   }).trim();
 }
 
-/** 主 checkout 的根目录（`git worktree list` 第一条永远是主 worktree），在任一 worktree 里调用结果相同 */
+/** Root directory of the main checkout (always the first entry of `git worktree list`). */
 export function mainRoot(cwd: string): string {
   const first = git(["worktree", "list", "--porcelain"], cwd).split("\n")[0] ?? "";
   const root = first.replace(/^worktree /, "");
-  if (!root) throw new Error("无法定位主 worktree（git worktree list 为空）");
+  if (!root) throw new Error("Could not locate main worktree (`git worktree list` returned empty)");
   return root;
 }
 
-/** 分支名 -> 目录名：`/` 等非常规字符换 `-`（`feat/m7-release` -> `feat-m7-release`） */
+/** Branch name -> directory name (`feat/m7-release` -> `feat-m7-release`). */
 export function dirNameForBranch(branch: string): string {
   return branch.replace(/[^A-Za-z0-9._-]/g, "-");
 }
 
 function ensureIgnored(root: string): void {
-  // 模式是 `.claude/worktrees/`（带尾斜杠 = 只匹配目录）：目录尚不存在时 git 判不出它是目录，
-  // 直接查目录名会误报「未忽略」，所以拿它下面的一个虚构子路径去问。
+  // Probe a child path because trailing-slash rules (`.worktrees/`) match directories only once created.
   const r = spawnSync("git", ["check-ignore", "-q", `${WORKTREE_DIR}/probe`], { cwd: root });
   if (r.status !== 0) {
     throw new Error(
-      `${WORKTREE_DIR}/ 没有被 .gitignore 忽略——先加进去再建，否则整个 checkout 会被当成未跟踪文件`,
+      `${WORKTREE_DIR}/ is not ignored by .gitignore; add it before creating worktrees inside the checkout`,
     );
   }
 }
 
 const NEW_USAGE = [
-  "用法：pnpm wt:new <branch> [--from <起点>] [--no-install]",
-  "      ↑ 分支名必须是第一个参数，选项一律写在它后面。",
-  "  例：pnpm wt:new feat/m7-release",
-  "      pnpm wt:new fix/foo --from origin/feat/m7-release",
+  "Usage: pnpm wt:new <branch> [--from <ref>] [--no-install]",
+  "       The branch name must be the first argument; options come after it.",
+  "  Examples: pnpm wt:new feat/m7-release",
+  "            pnpm wt:new fix/foo --from origin/feat/m7-release",
 ].join("\n");
 
-/** `git remote` 的名字（挡「把起点写到分支位上」）；取不到就按只有 origin 处理 */
 function remoteNames(root: string): string[] {
   try {
     const out = git(["remote"], root)
@@ -88,21 +101,10 @@ function remoteNames(root: string): string[] {
 }
 
 /**
- * `wt:new` 的参数解析——快速失败，绝不猜。
+ * Strict argument parser for `wt:new`.
  *
- * 顺序写反（`--from origin/main feat/x`）时，「取第一个非选项参数当分支名」的写法会把
- * `origin/main` 当成分支名，在本地建出一条字面名叫 `origin/main` 的分支，此后全仓库的
- * `origin/main` 都成了歧义引用（`refname 'origin/main' is ambiguous`），清理要
- * `git update-ref -d refs/heads/origin/main`。后果与手滑完全不成比例，所以堵在脚本里：
- *
- * 1. 第一个参数不是分支名（顺序写反、或压根没给）；
- * 2. 分支名以某个 remote 名开头（`origin/…`）——几乎必然是把起点写到了分支位上；
- * 3. 位置参数多于一个——静默忽略多余的正好会掩盖顺序写反；
- * 4. `--from` 缺取值、或取值看起来是个选项；
- * 5. 不认识的选项——`--form origin/feat/x` 这种拼错会让 `--from` 静默退回 origin/main。
- *
- * 不校验 `--from` 必须是远端引用：本地分支（另一个 worktree 里的 feat 分支）是合法起点，
- * 写错的引用会由 `git worktree add` 自己报错。
+ * Rejects reversed arguments (`--from origin/main feat/x`) up front so `origin/main` is never
+ * mistaken for a local branch name (which would create an ambiguous `refs/heads/origin/main` ref).
  */
 export function parseNewArgs(
   argv: string[],
@@ -110,12 +112,11 @@ export function parseNewArgs(
   defaultFrom: string,
 ): { branch: string; from: string; install: boolean } {
   const first = argv[0];
-  if (first === undefined) throw new Error(`没给分支名。\n${NEW_USAGE}`);
+  if (first === undefined) throw new Error(`Missing branch name.\n${NEW_USAGE}`);
   if (first.startsWith("-")) {
     throw new Error(
-      `第一个参数必须是分支名，读到的却是选项 \`${first}\`。\n` +
-        "顺序写反时分支名会取到起点（会建出一条字面名叫 `origin/main` 的分支，" +
-        "让全仓库的 origin/main 变成歧义引用），所以这里直接拒绝。\n" +
+      `The first argument must be the branch name, got option \`${first}\`.\n` +
+        "Putting `--from <ref>` before the branch risks creating a literal local branch named `origin/main`.\n" +
         NEW_USAGE,
     );
   }
@@ -129,7 +130,7 @@ export function parseNewArgs(
       const v = argv[i + 1];
       if (v === undefined || v.startsWith("-")) {
         throw new Error(
-          `--from 后面缺少取值（读到${v === undefined ? "参数结尾" : ` \`${v}\`，那是个选项`}）。\n${NEW_USAGE}`,
+          `Missing value after --from (got ${v === undefined ? "end of arguments" : `option \`${v}\``}).\n${NEW_USAGE}`,
         );
       }
       from = v;
@@ -138,7 +139,7 @@ export function parseNewArgs(
     }
     if (a.startsWith("--from=")) {
       const v = a.slice("--from=".length);
-      if (!v) throw new Error(`--from= 后面缺少取值。\n${NEW_USAGE}`);
+      if (!v) throw new Error(`Missing value after --from=.\n${NEW_USAGE}`);
       from = v;
       continue;
     }
@@ -147,18 +148,14 @@ export function parseNewArgs(
       continue;
     }
     if (a.startsWith("-")) {
-      throw new Error(
-        `不认识的选项 \`${a}\`。\n` +
-          "（拼错的选项不会被忽略：`--form origin/feat/x` 会让 --from 静默退回 origin/main。）\n" +
-          NEW_USAGE,
-      );
+      throw new Error(`Unknown option \`${a}\`.\n${NEW_USAGE}`);
     }
     positionals.push(a);
   }
 
   if (positionals.length > 1) {
     throw new Error(
-      `只接受一个分支名，但读到 ${positionals.length} 个：${positionals.map((x) => `\`${x}\``).join(" ")}。\n${NEW_USAGE}`,
+      `Expected one branch name, got ${positionals.length}: ${positionals.map((x) => `\`${x}\``).join(" ")}.\n${NEW_USAGE}`,
     );
   }
 
@@ -166,26 +163,74 @@ export function parseNewArgs(
   const hitRemote = remotes.find((r) => branch === r || branch.startsWith(`${r}/`));
   if (hitRemote) {
     throw new Error(
-      `分支名 \`${branch}\` 以 remote 名 \`${hitRemote}\` 开头——这几乎一定是把起点写到了分支位上。\n` +
-        `真按这个名字建下去，本地会多出一条字面名叫 \`${branch}\` 的分支，此后引用它都会变成歧义引用。\n` +
-        NEW_USAGE,
+      `Branch name \`${branch}\` starts with remote name \`${hitRemote}\` (likely a start ref placed in the branch position).\n${NEW_USAGE}`,
     );
   }
   return { branch, from, install };
 }
 
-/** `wt:rm` 的参数：一个 worktree（分支名或目录名）+ 可选 `--force`；不认识的选项直接拒绝 */
+/** Argument parser for `wt:rm`: one worktree (branch or directory name) plus optional `--force`. */
 export function parseRmArgs(argv: string[]): { name: string; force: boolean } {
-  const usage = "用法：pnpm wt:rm <branch|目录名> [--force]";
+  const usage = "Usage: pnpm wt:rm <branch|dir> [--force]";
   const positionals: string[] = [];
   let force = false;
   for (const a of argv) {
     if (a === "--force") force = true;
-    else if (a.startsWith("-")) throw new Error(`不认识的选项 \`${a}\`。\n${usage}`);
+    else if (a.startsWith("-")) throw new Error(`Unknown option \`${a}\`.\n${usage}`);
     else positionals.push(a);
   }
   if (positionals.length !== 1) throw new Error(usage);
   return { name: positionals[0] as string, force };
+}
+
+/** Argument parser for `wt:prune`: optional `--dry-run` and `--no-fetch`. */
+export function parsePruneArgs(argv: string[]): { dryRun: boolean; fetch: boolean } {
+  const usage = "Usage: pnpm wt:prune [--dry-run] [--no-fetch]";
+  let dryRun = false;
+  let fetch = true;
+  for (const a of argv) {
+    if (a === "--dry-run") dryRun = true;
+    else if (a === "--no-fetch") fetch = false;
+    else if (a.startsWith("-")) throw new Error(`Unknown option \`${a}\`.\n${usage}`);
+    else throw new Error(`Unexpected argument \`${a}\`.\n${usage}`);
+  }
+  return { dryRun, fetch };
+}
+
+interface WorktreeEntry {
+  path: string;
+  head: string;
+  branch: string | null;
+  locked: boolean;
+}
+
+function listWorktrees(root: string): WorktreeEntry[] {
+  const raw = git(["worktree", "list", "--porcelain"], root);
+  if (!raw) return [];
+  return raw
+    .split("\n\n")
+    .filter(Boolean)
+    .map((block) => {
+      let path = "";
+      let head = "";
+      let branch: string | null = null;
+      let locked = false;
+      for (const line of block.split("\n")) {
+        if (line.startsWith("worktree ")) path = line.slice("worktree ".length);
+        else if (line.startsWith("HEAD ")) head = line.slice("HEAD ".length);
+        else if (line.startsWith("branch ")) branch = line.slice("branch ".length);
+        else if (line === "locked" || line.startsWith("locked ")) locked = true;
+      }
+      return { path, head, branch, locked };
+    });
+}
+
+function managedDirs(root: string): string[] {
+  return [WORKTREE_DIR, ...LEGACY_WORKTREE_DIRS].map((d) => resolve(root, d));
+}
+
+function isManagedPath(wtPath: string, dirs: string[]): boolean {
+  return dirs.some((dir) => wtPath.startsWith(`${dir}/`));
 }
 
 function refExists(root: string, ref: string): boolean {
@@ -199,35 +244,41 @@ export function cmdNew(argv: string[], opts: RunOptions = {}): string {
   const upstreamRemote = upstream?.remote ?? "origin";
   const { branch, from, install } = parseNewArgs(argv, remoteNames(root), `${upstreamRemote}/main`);
   if (spawnSync("git", ["check-ref-format", "--branch", branch], { cwd: root }).status !== 0) {
-    throw new Error(`\`${branch}\` 不是合法的分支名`);
+    throw new Error(`\`${branch}\` is not a valid git branch name`);
   }
   ensureIgnored(root);
-  const target = resolve(root, WORKTREE_DIR, dirNameForBranch(branch));
-  if (existsSync(target)) throw new Error(`目录已存在：${target}（要重建先 pnpm wt:rm）`);
+  const dirName = dirNameForBranch(branch);
+  for (const baseDir of managedDirs(root)) {
+    const existing = resolve(baseDir, dirName);
+    if (existsSync(existing)) {
+      throw new Error(`Worktree directory already exists: ${existing} (run pnpm wt:rm first)`);
+    }
+  }
+  const target = resolve(root, WORKTREE_DIR, dirName);
 
-  // Fetch the upstream (the default start point) and, in a fork clone, origin too (existing branches).
+  // Fetch upstream (default start point) and, in a fork clone, origin too (existing branches).
   for (const remote of new Set([upstreamRemote, "origin"])) {
     execFileSync("git", ["fetch", remote], { cwd: root, stdio: "inherit" });
   }
   let mode: string;
   if (refExists(root, `refs/heads/${branch}`)) {
     execFileSync("git", ["worktree", "add", target, branch], { cwd: root, stdio: "inherit" });
-    mode = "checkout 本地已有分支";
+    mode = "checked out existing local branch";
   } else if (refExists(root, `refs/remotes/origin/${branch}`)) {
     execFileSync("git", ["worktree", "add", "--track", "-b", branch, target, `origin/${branch}`], {
       cwd: root,
       stdio: "inherit",
     });
-    mode = "checkout 远端分支";
+    mode = "checked out remote branch";
   } else {
-    // --no-track：新分支不跟踪 origin/main，否则裸 `git push` 有推到 main 的风险
+    // --no-track prevents a bare `git push` from targeting upstream/origin main.
     execFileSync("git", ["worktree", "add", "--no-track", "-b", branch, target, from], {
       cwd: root,
       stdio: "inherit",
     });
     mode = upstream?.fork
       ? `Created from ${from}, not pushed yet; origin is your fork, push with git push -u origin ${branch}`
-      : `从 ${from} 新建分支（尚未 push；首次推送用 git push -u origin ${branch}）`;
+      : `Created from ${from}, not pushed yet; first push: git push -u origin ${branch}`;
   }
 
   if (install) {
@@ -243,19 +294,152 @@ export function cmdNew(argv: string[], opts: RunOptions = {}): string {
   return target;
 }
 
+function resolveManagedWorktree(root: string, name: string): string | null {
+  const dirs = managedDirs(root);
+  const slug = dirNameForBranch(name);
+  for (const dir of dirs) {
+    const byExact = resolve(dir, name);
+    if (isManagedPath(byExact, dirs) && existsSync(byExact)) return byExact;
+    const bySlug = resolve(dir, slug);
+    if (isManagedPath(bySlug, dirs) && existsSync(bySlug)) return bySlug;
+  }
+  for (const entry of listWorktrees(root).slice(1)) {
+    if (!isManagedPath(entry.path, dirs)) continue;
+    if (entry.branch === `refs/heads/${name}` && existsSync(entry.path)) return entry.path;
+  }
+  return null;
+}
+
 export function cmdRm(argv: string[], opts: RunOptions = {}): string {
   const log = opts.log ?? console.log;
   const { name, force } = parseRmArgs(argv);
   const root = mainRoot(opts.cwd ?? process.cwd());
-  const byDir = resolve(root, WORKTREE_DIR, name);
-  const candidate = existsSync(byDir) ? byDir : resolve(root, WORKTREE_DIR, dirNameForBranch(name));
-  if (!existsSync(candidate)) throw new Error(`找不到 worktree：${candidate}`);
+  const candidate = resolveManagedWorktree(root, name);
+  if (!candidate) {
+    throw new Error(`Worktree not found under ${WORKTREE_DIR}/: ${name}`);
+  }
   const args = ["worktree", "remove", candidate];
   if (force) args.push("--force");
   execFileSync("git", args, { cwd: root, stdio: "inherit" });
   execFileSync("git", ["worktree", "prune"], { cwd: root, stdio: "inherit" });
-  log(`已删除 ${candidate}（分支未删；不再需要时 git branch -d <branch>）`);
+  log(`Removed ${candidate} (local branch ref kept; delete with git branch -d <branch> if unused)`);
   return candidate;
+}
+
+export function cmdPrune(argv: string[], opts: RunOptions = {}): PruneResult {
+  const log = opts.log ?? console.log;
+  const { dryRun, fetch } = parsePruneArgs(argv);
+  const root = mainRoot(opts.cwd ?? process.cwd());
+  const upstream = findUpstream(readRemotes(root), REPO);
+  const upstreamRemote = upstream?.remote ?? "origin";
+  const baseRef = `${upstreamRemote}/main`;
+
+  if (fetch) {
+    execFileSync("git", ["fetch", upstreamRemote, "main"], { cwd: root, stdio: "inherit" });
+  }
+
+  const mainTree = git(["rev-parse", `${baseRef}^{tree}`], root);
+  const mainCommits = new Set(
+    git(["rev-list", baseRef], root, 64 * 1024 * 1024)
+      .split("\n")
+      .filter(Boolean),
+  );
+
+  const dirs = managedDirs(root);
+  const rawCwd = resolve(opts.cwd ?? process.cwd());
+  let callerCwd = rawCwd;
+  try {
+    callerCwd = realpathSync(rawCwd);
+  } catch {
+    // Keep resolved path when realpath is unavailable.
+  }
+  const pruned: PrunedItem[] = [];
+  const skipped: SkippedItem[] = [];
+
+  for (const entry of listWorktrees(root).slice(1)) {
+    if (!isManagedPath(entry.path, dirs)) continue;
+    const branch = entry.branch ? entry.branch.replace(/^refs\/heads\//, "") : "(detached)";
+    if (!existsSync(entry.path)) continue;
+    let entryReal = entry.path;
+    try {
+      entryReal = realpathSync(entry.path);
+    } catch {
+      // Keep entry.path fallback.
+    }
+    if (
+      callerCwd === entry.path ||
+      callerCwd.startsWith(`${entry.path}/`) ||
+      callerCwd === entryReal ||
+      callerCwd.startsWith(`${entryReal}/`)
+    ) {
+      skipped.push({ path: entry.path, branch, reason: "current" });
+      continue;
+    }
+    if (entry.locked) {
+      skipped.push({ path: entry.path, branch, reason: "locked" });
+      continue;
+    }
+    const status = spawnSync("git", ["--no-optional-locks", "status", "--porcelain"], {
+      cwd: entry.path,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    if (status.status !== 0 || (status.stdout ?? "").trim() !== "") {
+      skipped.push({ path: entry.path, branch, reason: "dirty" });
+      continue;
+    }
+    let merged = mainCommits.has(entry.head);
+    if (!merged) {
+      const mt = spawnSync("git", ["merge-tree", "--write-tree", baseRef, entry.head], {
+        cwd: root,
+        encoding: "utf8",
+      });
+      if (mt.status === 0 && (mt.stdout ?? "").trim() === mainTree) {
+        merged = true;
+      }
+    }
+    if (!merged) {
+      skipped.push({ path: entry.path, branch, reason: "unmerged" });
+      continue;
+    }
+    pruned.push({ path: entry.path, branch, head: entry.head.slice(0, 9) });
+  }
+
+  if (!dryRun) {
+    const backgroundRm = opts.backgroundRm !== false;
+    let trashDir: string | null = null;
+    pruned.forEach((item, idx) => {
+      if (backgroundRm && existsSync(join(item.path, "node_modules"))) {
+        if (!trashDir) {
+          trashDir = resolve(root, WORKTREE_DIR, `.trash-${process.pid}-${Date.now()}`);
+          mkdirSync(trashDir, { recursive: true });
+        }
+        renameSync(item.path, join(trashDir, `${idx}-${basename(item.path)}`));
+      } else {
+        rmSync(item.path, { recursive: true, force: true });
+      }
+    });
+    execFileSync("git", ["worktree", "prune"], { cwd: root, stdio: "inherit" });
+    if (trashDir) {
+      const rmBin = existsSync("/bin/rm") ? "/bin/rm" : null;
+      const child = rmBin
+        ? spawn(rmBin, ["-rf", trashDir], { detached: true, stdio: "ignore" })
+        : spawn(
+            process.execPath,
+            [
+              "-e",
+              "require('node:fs').rmSync(process.argv[1],{recursive:true,force:true})",
+              trashDir,
+            ],
+            { detached: true, stdio: "ignore" },
+          );
+      child.unref();
+    }
+  }
+
+  const result: PruneResult = { base: baseRef, dryRun, pruned, skipped };
+  log(JSON.stringify(result, null, 2));
+  return result;
 }
 
 export function cmdLs(opts: RunOptions = {}): void {
@@ -265,14 +449,15 @@ export function cmdLs(opts: RunOptions = {}): void {
   });
 }
 
-/** CLI 入口：返回进程退出码 */
+/** CLI entry point; returns the exit status code. */
 export function main(argv: string[]): number {
   const [sub, ...rest] = argv;
   try {
     if (sub === "new") cmdNew(rest);
     else if (sub === "rm") cmdRm(rest);
+    else if (sub === "prune") cmdPrune(rest);
     else if (sub === "ls" || sub === undefined) cmdLs();
-    else throw new Error(`未知子命令 ${sub}；可用：new / rm / ls`);
+    else throw new Error(`Unknown subcommand \`${sub}\`; expected: new / rm / prune / ls`);
     return 0;
   } catch (err) {
     console.error(`[worktree] ${(err as Error).message}`);

@@ -133,6 +133,7 @@ describe("planFromFiles: by diff", () => {
   });
 
   it("extra inputs outside packages map to the tests that read them", () => {
+    expect(plan(".githooks/pre-push").testDirs).toEqual(["tools/worktree"]);
     expect(plan(".claude/hooks/branch-safety.sh").testDirs).toEqual(["tools/worktree"]);
     expect(plan(".claude/settings.json").testDirs).toEqual(["tools/worktree"]);
     expect(plan(".agents/skills/writing-plugins/SKILL.md").testDirs).toEqual(["tools/checks"]);

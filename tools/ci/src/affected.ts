@@ -71,7 +71,8 @@ const RUN_ALL_DIRS = [".github/", "tools/"];
 const EXTRA_INPUTS: { match: (f: string) => boolean; dirs: string[] }[] = [
   // tools/worktree's tests execute the hooks directly.
   {
-    match: (f) => f.startsWith(".claude/hooks/") || f === ".claude/settings.json",
+    match: (f) =>
+      f.startsWith(".githooks/") || f.startsWith(".claude/hooks/") || f === ".claude/settings.json",
     dirs: ["tools/worktree"],
   },
   // tools/checks' tests run the skill checks on this repository's skills.
