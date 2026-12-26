@@ -126,3 +126,43 @@ it("preserves the server refusal and never sends a prompt when a policy blocks l
 });
 
 it.todo("classifies the Copilot enterprise policy refusal using the P8 hardware transcript");
+
+const uri = "https://agentclientprotocol.com/protocol/session-modes#";
+const modeOptions = [`${uri}agent`, `${uri}plan`, `${uri}autopilot`];
+it.each([
+  ["default", "agent"],
+  ["plan", "plan"],
+])("selects the exact Copilot ACP URI for %s", async (mode, name) => {
+  const wanted = uri + name;
+  const { m, rec, start } = open({
+    config: true,
+    modeOptions,
+    current: `${uri}agent`,
+    promptMode: wanted,
+  });
+  await start(mode);
+  expect((await rec.turn(1)).state).toBe("ended");
+  const wire = readFileSync(join(m.dir, "wire"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  expect(
+    wire.filter((r) => r.method === "session/set_config_option").map((r) => r.params.value),
+  ).toEqual([wanted]);
+  expect(m.starts()[0]?.argv).toEqual(["--acp", "--stdio"]);
+});
+
+it.each([
+  { modeOptions: ["https://example.org/#agent", `${uri}autopilot`] },
+  { modeOptions, current: `${uri}autopilot`, stuck: true },
+])("refuses a lookalike mode or mismatched Copilot acknowledgement", async (cfg) => {
+  const { m, start } = open({ config: true, ...cfg });
+  await expect(start("default")).rejects.toMatchObject({ failureCode: "mode_rejected" });
+  expect(readFileSync(join(m.dir, "wire"), "utf8")).not.toContain("session/prompt");
+});
+
+it("stops on an unsolicited switch to Copilot autopilot", async () => {
+  const { rec, start } = open({ config: true, modeOptions, promptMode: `${uri}autopilot` });
+  await start("default");
+  expect(await rec.turn(1)).toMatchObject({ state: "failed", code: "mode_rejected" });
+});

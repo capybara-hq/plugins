@@ -103,7 +103,18 @@ function config(session: Json, category: string) {
 function current(session: Json) {
   return str(config(session, "mode")?.currentValue) ?? str(obj(session.modes)?.currentModeId);
 }
+const COPILOT_MODE_PREFIX = "https://agentclientprotocol.com/protocol/session-modes#";
+
 export class AcpDriver extends BaseDriver {
+  // Only these two exact Copilot identifiers have SDK equivalents. Never match arbitrary fragments.
+  private modeId(id: string | undefined) {
+    if (this.kind === "copilot") {
+      if (id === `${COPILOT_MODE_PREFIX}agent`) return "agent";
+      if (id === `${COPILOT_MODE_PREFIX}plan`) return "plan";
+    }
+    return id;
+  }
+
   private peer: JsonRpcPeer | undefined;
   private readonly requests = new Map<string, OpenRequest>();
   private readonly titles = new Map<string, string>();
@@ -387,7 +398,7 @@ export class AcpDriver extends BaseDriver {
     }
   }
 
-  private async setting(peer: JsonRpcPeer, category: string, value: string) {
+  private async setting(peer: JsonRpcPeer, category: string, requested: string) {
     const option = config(this.session, category);
     const legacy =
       category === "mode"
@@ -404,6 +415,10 @@ export class AcpDriver extends BaseDriver {
           ? list(legacy?.availableModes).map((m) => str(m.id))
           : list(legacy?.availableModels).map((m) => str(m.modelId))
     ).filter(Boolean);
+    const value =
+      category === "mode" && !offered.includes(requested)
+        ? (offered.find((id) => this.modeId(id) === requested) ?? requested)
+        : requested;
     if (!offered.includes(value))
       throw new LaunchError(
         "this session does not offer the " +
@@ -481,7 +496,7 @@ export class AcpDriver extends BaseDriver {
 
     try {
       await this.setting(peer, "mode", wanted);
-      if (this.observed !== undefined && this.observed !== wanted)
+      if (this.observed !== undefined && this.modeId(this.observed) !== wanted)
         throw new LaunchError(
           "The agent did not apply the admitted permission mode.",
           "mode_rejected",
@@ -507,7 +522,8 @@ export class AcpDriver extends BaseDriver {
     const retire = () => launch?.exited("failed");
     void this.stop().then(retire, retire);
   }
-  private changed(mode: string | undefined) {
+  private changed(wireMode: string | undefined) {
+    const mode = this.modeId(wireMode);
     this.observed = mode;
     if (!this.peer || this.applying) {
       return;

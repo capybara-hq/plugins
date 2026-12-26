@@ -36,7 +36,10 @@ const configOptions = ["mode", "model", "thought_level"].map((category) => ({
   category,
   id: `id-${category}`,
   currentValue: category === "mode" ? modes.currentModeId : "x",
-  options: ["default", "auto", "plan", "m", "high"].map((value) => ({ value })),
+  options: (category === "mode" && cfg.modeOptions
+    ? cfg.modeOptions
+    : ["default", "auto", "plan", "m", "high"]
+  ).map((value) => ({ value })),
 }));
 readJsonLines((msg) => {
   appendFileSync(join(process.env.FAKE_STATE_DIR, "wire"), `${JSON.stringify(msg)}\n`);
@@ -90,6 +93,8 @@ readJsonLines((msg) => {
       if (cfg.stuck) update({ sessionUpdate: "current_mode_update", currentModeId: "auto" });
       return reply({});
     case "session/prompt":
+      if (cfg.promptMode)
+        update({ sessionUpdate: "current_mode_update", currentModeId: cfg.promptMode });
       if (cfg.cut) {
         if (cfg.cut === "bearer") {
           console.error(`Bearer secret ${".".repeat(1010)}`);
