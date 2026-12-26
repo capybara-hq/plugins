@@ -3,7 +3,14 @@
 // own login check, its own model list and usage report), never from its files. Every command is
 // bounded; one that does not answer leaves its field unknown.
 
-import { acpEnv, dedicatedProbe, ProbeCache, probeKey, probeVersion } from "./probe.js";
+import {
+  acpEnv,
+  acpExecutable,
+  dedicatedProbe,
+  ProbeCache,
+  probeKey,
+  probeVersion,
+} from "./probe.js";
 
 export { acpEnv, probeKey, probeVersion } from "./probe.js";
 
@@ -350,7 +357,7 @@ export async function detectAcpAgent<K extends LocalAgentKind>(
     ...base,
     reason: `${why} ${d.installSteps ?? `Install ${label}.`}`,
   });
-  const file = findExecutable(d.binary, o.env);
+  const file = acpExecutable(d, o.env);
   if (!file) return unavailable(`${label} is not installed.`);
   try {
     const location = installation(file);
@@ -405,7 +412,7 @@ export async function detectAcpAgent<K extends LocalAgentKind>(
 export async function acpUsage(d: AcpDescriptor, o: AgentEnvOptions): Promise<UsageReport> {
   const unsupported = { unsupported: true as const, reason: `${d.label} did not report usage.` };
   if (!d.usage) return unsupported;
-  const file = findExecutable(d.binary, o.env);
+  const file = acpExecutable(d, o.env);
   if (!file) return unsupported;
   try {
     if (d.preExecIdentity && d.preExecIdentity(realpathSync(file)) !== "ok") return unsupported;

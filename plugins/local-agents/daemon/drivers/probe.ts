@@ -1,10 +1,53 @@
 import { createHash } from "node:crypto";
-import { realpathSync, statSync } from "node:fs";
+import {
+  accessSync,
+  closeSync,
+  constants,
+  openSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { hostname, userInfo } from "node:os";
+import { isAbsolute, join } from "node:path";
 import type { AcpDescriptor } from "../agents/types.js";
 import { LaunchError } from "../failure.js";
 import type { AgentEnvOptions } from "./detect.js";
-import { agentEnv, type Env, parseVersion, runCommand } from "./process.js";
+import { agentEnv, type Env, findExecutable, parseVersion, runCommand } from "./process.js";
+
+// Never run an asdf shim to identify Kimi. Only map the exact single-version
+// Node shim to its npm entry when the daemon already runs that Node installation.
+// All callers still apply the normal Kimi identity checks to the resolved file.
+export function acpExecutable(d: AcpDescriptor, env: Env) {
+  const file = findExecutable(d.binary, env);
+  if (!file || d.kind !== "kimi" || !env.HOME || !isAbsolute(env.HOME)) return file;
+  const root = join(env.HOME, ".asdf");
+  if (file !== join(root, "shims/kimi")) return file;
+  try {
+    if (realpathSync(file) !== file) return file;
+    const fd = openSync(file, "r");
+    try {
+      const buf = Buffer.alloc(256);
+      const text = buf.toString("utf8", 0, readSync(fd, buf, 0, buf.length, 0));
+      const shim = `#!/usr/bin/env bash\n# asdf-plugin: nodejs ${process.versions.node}\nexec asdf exec "kimi" "$@"`;
+      if (text !== shim && text !== `${shim}\n`) return file;
+    } finally {
+      closeSync(fd);
+    }
+    const prefix = join(root, "installs/nodejs", process.versions.node);
+    if (realpathSync(join(prefix, "bin/node")) !== realpathSync(process.execPath)) return file;
+    const entry = realpathSync(join(prefix, "bin/kimi"));
+    if (
+      entry !== join(prefix, "lib/node_modules/@moonshot-ai/kimi-code/dist/main.mjs") ||
+      !statSync(entry).isFile()
+    )
+      return file;
+    accessSync(entry, constants.X_OK);
+    return entry;
+  } catch {
+    return file;
+  }
+}
 
 type VersionProbe = Pick<
   AcpDescriptor,
