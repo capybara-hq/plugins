@@ -179,10 +179,11 @@ describe("devices", () => {
     now += 2 * 60_000;
     c.failEnsure(new DeviceAccessError("host_consent_missing", "allow it"));
     const blocked = (await devices()).devices[0];
-    expect(blocked?.step?.text.zh).toContain("开启主机服务");
+    expect(blocked?.step?.text.zh).toContain("审核");
+    expect(blocked?.step?.reviewDevice).toBe(true);
     expect(blocked?.step?.command).toBeUndefined();
     expect(blocked?.agents[0]).toMatchObject({ status: "pending" });
-    expect(blocked?.agents[0]?.step?.text.en).toContain("enable host services");
+    expect(blocked?.agents[0]?.step?.text.en).toContain("review");
     c.failEnsure(undefined);
     now += 31_000;
     const ok = (await devices()).devices[0];
@@ -250,8 +251,8 @@ describe("devices", () => {
       c.failEnsure(new DeviceAccessError(code as never, message));
       return (await devices()).devices[0]?.step;
     };
-    expect((await stepFor("host_consent_missing", "disabled"))?.text.en).toContain(
-      "enable host services",
+    expect((await stepFor("host_consent_missing", "untrusted message"))?.text.en).toContain(
+      "review",
     );
     const old = await stepFor("capability_missing", "update capybara-device");
     expect(old?.text.en).toContain("capybara-device with protocol 10 support on macOS");
@@ -264,6 +265,15 @@ describe("devices", () => {
       "This device is not one of your personal devices.",
     );
     expect((await stepFor("host_not_declared", "x"))?.text.en).toContain("does not declare");
+  });
+
+  it("respects a disabled refusal even if the device listing still says enabled", async () => {
+    c.failEnsure(
+      new DeviceAccessError("host_consent_missing", "off", { details: { reason: "disabled" } }),
+    );
+    const step = (await devices()).devices[0]?.step;
+    expect(step?.text.en).toContain("enable host services");
+    expect(step?.reviewDevice).toBeUndefined();
   });
 
   it("explains unreadable local settings without offering a remote approval", async () => {
@@ -436,7 +446,7 @@ describe("add", () => {
     expect(await add("claude")).toEqual({ invalidate: ["devices", "usage"] });
     expect((await store.addedAgents(OWNER)).map((a) => a.kind)).toEqual(["claude"]);
     const d = (await devices()).devices[0];
-    expect(d?.step?.text.en).toContain("enable host services");
+    expect(d?.step?.reviewDevice).toBe(true);
     expect(d?.agents[0]?.status).toBe("pending");
   });
 

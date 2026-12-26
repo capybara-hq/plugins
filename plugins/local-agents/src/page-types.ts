@@ -26,6 +26,7 @@ export interface Text {
 
 /** What the person must do next, as a sentence and (when there is one) the command to run. */
 export interface Step {
+  reviewDevice?: boolean;
   text: Text;
   command?: string;
 }

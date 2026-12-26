@@ -214,7 +214,7 @@ function deniedSince(device: PersonalDeviceView | undefined, since: Date | undef
 /** How a start of the host service ended (see `startService`). */
 type StartOutcome = { ok: true } | { refused: Blocked } | { error: unknown };
 
-export function stepOfBlocked(b: Blocked): Step {
+export function stepOfBlocked(b: Blocked, hostServices?: boolean | null): Step {
   switch (b.code) {
     case NOT_STARTED.code:
       return {
@@ -231,6 +231,14 @@ export function stepOfBlocked(b: Blocked): Step {
         ),
       };
     case "host_consent_missing":
+      if (hostServices === true && b.reason === undefined)
+        return {
+          reviewDevice: true,
+          text: text(
+            "请打开设备详情，审核本地智能体的主机服务文件。若没有待审核请求，请返回此页重新检测。",
+            "Open device details to review the local agent service files. If no request is pending, return here and check again.",
+          ),
+        };
       return b.reason === "unreadable"
         ? {
             text: text(
@@ -474,7 +482,8 @@ export function createPage(deps: PageDeps) {
       }
       return view;
     }
-    if (blocked !== null) return { ...view, status: "pending", step: stepOfBlocked(blocked) };
+    if (blocked !== null)
+      return { ...view, status: "pending", step: stepOfBlocked(blocked, device.hostServices) };
     if (device.hostServices !== true) return { ...view, status: "pending", step: STEP_DISABLED };
     // nothing known yet (the consent, or what is installed): checking, with no step to take
     if (detect === undefined) return { ...view, status: "unknown" };
@@ -518,7 +527,7 @@ export function createPage(deps: PageDeps) {
         return view;
       }
       if (starting.includes(d.deviceId)) view.starting = true;
-      if (d.online && blocked !== null) view.step = stepOfBlocked(blocked);
+      if (d.online && blocked !== null) view.step = stepOfBlocked(blocked, d.hostServices);
       else if (d.online && d.hostServices !== true) view.step = STEP_DISABLED;
       return view;
     });
@@ -709,7 +718,7 @@ export function createPage(deps: PageDeps) {
         return DONE;
       }
       // refused with its own fix: an old or non-macOS capybara-device, or the code's own copy
-      return refuse(stepText(stepOfBlocked(refused)));
+      return refuse(stepText(stepOfBlocked(refused, device.hostServices)));
     }
     if ("error" in started) {
       if (isRestarting(started.error)) return ROTATING;

@@ -287,6 +287,11 @@ export function AgentsPage() {
                 ) : (
                   <Text>{t(d.starting ? COPY.starting : COPY.checkingService)}</Text>
                 )}
+                {d.step?.reviewDevice && !d.restarting && (
+                  <TextLink href={`/devices/${encodeURIComponent(d.deviceId)}`}>
+                    {t(words("打开设备详情", "Open device details"))}
+                  </TextLink>
+                )}
                 {d.serviceState === "denied" ? (
                   <Refresh d={d} run={run} check />
                 ) : (

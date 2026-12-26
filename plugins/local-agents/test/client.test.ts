@@ -746,3 +746,21 @@ it.each(["zh", "en"] as const)(
     }
   },
 );
+
+it("links to the affected device for file review without submitting a decision", async () => {
+  mount({
+    devices: {
+      refreshing: false,
+      devices: DEVICES.devices.slice(0, 1).map((d) => ({
+        ...d,
+        deviceId: "a/b",
+        step: { text: { zh: "审核", en: "Review" }, reviewDevice: true },
+      })),
+    },
+  });
+  await flush();
+  expect(document.querySelector('a[href="/devices/a%2Fb"]')?.textContent).toContain(
+    "Open device details",
+  );
+  expect(calls).toEqual([]);
+});
