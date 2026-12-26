@@ -163,6 +163,7 @@ export function MemoryPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [detail, setDetail] = useState<MemoryDetail | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<MemorySearchHit[] | null>(null);
   const [mode, setMode] = useState<"graph" | "list" | null>(() => {
@@ -309,10 +310,18 @@ export function MemoryPage() {
     [action, adopt, closePanel, fail],
   );
 
+  const clearSearch = useCallback(() => {
+    searchSeq.current += 1;
+    setQuery("");
+    setHits(null);
+  }, []);
+
   const open = useCallback(
     async (memoryId: string) => {
       const cur = loadedRef.current;
       if (cur === null) return;
+      // A late search must not cover a memory opened from a hit or a detail link.
+      clearSearch();
       openRef.current = memoryId;
       setOpenId(memoryId);
       setNotice(null);
@@ -331,7 +340,7 @@ export function MemoryPage() {
         fail(e);
       }
     },
-    [action, fail],
+    [action, clearSearch, fail],
   );
 
   const save = useCallback(
@@ -497,6 +506,7 @@ export function MemoryPage() {
             <input
               className="cx-memory-input"
               type="search"
+              ref={searchInput}
               value={query}
               placeholder={t(COPY.search)}
               aria-label={t(COPY.search)}
@@ -504,7 +514,7 @@ export function MemoryPage() {
               disabled={data.selection.agentId === null}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Escape") setQuery("");
+                if (e.key === "Escape") clearSearch();
               }}
             />
           </div>
@@ -564,7 +574,17 @@ export function MemoryPage() {
       <div className="cx-memory-body">
         <div className="cx-memory-main">
           {hits !== null ? (
-            <SearchResults hits={hits} onOpen={open} onClear={() => setQuery("")} />
+            <SearchResults
+              hits={hits}
+              onOpen={(id) => {
+                setFitSignal((n) => n + 1);
+                void open(id);
+              }}
+              onClear={() => {
+                clearSearch();
+                searchInput.current?.focus();
+              }}
+            />
           ) : null}
           {empty ? (
             <State
@@ -1096,7 +1116,7 @@ function GraphView(props: GraphViewProps) {
   };
 
   return (
-    <div className="cx-memory-stage" ref={wrapRef}>
+    <div className="cx-memory-stage" ref={wrapRef} inert={highlight !== null}>
       <canvas
         ref={canvasRef}
         className="cx-memory-canvas"
@@ -1134,21 +1154,23 @@ function GraphView(props: GraphViewProps) {
           </span>
         </div>
       ) : null}
-      <GraphControls
-        onFit={resetCamera}
-        onZoom={(factor) => {
-          const sim = simRef.current;
-          if (!sim) return;
-          const { w, h } = sizeRef.current;
-          const c = camRef.current;
-          const p = selectionPoint(sim, selectedId, c);
-          const anchor =
-            p && p.x >= 0 && p.x <= w && p.y >= 0 && p.y <= h ? p : { x: w / 2, y: h / 2 };
-          movedRef.current = true;
-          camRef.current = zoomAt(c, anchor.x, anchor.y, factor);
-          paint();
-        }}
-      />
+      {highlight === null ? (
+        <GraphControls
+          onFit={resetCamera}
+          onZoom={(factor) => {
+            const sim = simRef.current;
+            if (!sim) return;
+            const { w, h } = sizeRef.current;
+            const c = camRef.current;
+            const p = selectionPoint(sim, selectedId, c);
+            const anchor =
+              p && p.x >= 0 && p.x <= w && p.y >= 0 && p.y <= h ? p : { x: w / 2, y: h / 2 };
+            movedRef.current = true;
+            camRef.current = zoomAt(c, anchor.x, anchor.y, factor);
+            paint();
+          }}
+        />
+      ) : null}
     </div>
   );
 }
@@ -1167,7 +1189,7 @@ function ListView(props: {
   );
   const rows = props.highlight === null ? sorted : sorted.filter((n) => props.highlight?.has(n.id));
   return (
-    <div className="cx-memory-list">
+    <div className="cx-memory-list" inert={props.highlight !== null}>
       <div className="cx-memory-list-head" aria-hidden="true">
         <span>{t(COPY.path)}</span>
         <span>{t(COPY.description)}</span>
@@ -1206,7 +1228,15 @@ function SearchResults(props: {
 }) {
   const { t } = useLocale();
   return (
-    <section className="cx-memory-hits" aria-label={t(COPY.search)}>
+    <section
+      className="cx-memory-hits"
+      aria-label={t(COPY.search)}
+      onKeyDown={(e) => {
+        if (e.key !== "Escape") return;
+        e.preventDefault();
+        props.onClear();
+      }}
+    >
       <div className="cx-memory-hits-head">
         <Text variant="small" tone="muted">
           {props.hits.length === 0 ? t(COPY.noHits) : t(count(props.hits.length))}

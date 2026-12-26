@@ -448,7 +448,66 @@ describe("memory page", () => {
     expect(text()).toContain("espresso");
     await toList();
     expect(rows().map((r) => r.dataset.memoryId)).toEqual(["m1"]);
+    expect(document.querySelector(".cx-memory-list")?.hasAttribute("inert")).toBe(true);
+    await click(buttons("Clear search")[0]);
+    expect(document.querySelector(".cx-memory-list")?.hasAttribute("inert")).toBe(false);
     expect(text()).toContain("3 memories");
+  });
+
+  it("keeps search results above an inert graph and reveals the selected hit", async () => {
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(356);
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(216);
+    const draws = vi.spyOn(graph, "draw");
+    render({
+      answer: (c) =>
+        c.actionId === "search"
+          ? { view: { blocks: [], data: { hits: [{ ...NODES[0], snippet: "espresso" }] } } }
+          : openAnswer(c),
+    });
+    const canvas = document.querySelector("canvas") as HTMLCanvasElement;
+    const input = document.querySelector('input[type="search"]') as HTMLInputElement;
+    const search = async () => {
+      await act(async () => {
+        input.focus();
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(
+          input,
+          "coffee",
+        );
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => input.form?.requestSubmit());
+      await flush();
+      expect(canvas.parentElement?.hasAttribute("inert")).toBe(true);
+      expect(buttons("Legend and zoom")).toHaveLength(0);
+      expect(document.querySelector(".cx-memory-hit")).not.toBeNull();
+    };
+    await click(buttons("Legend and zoom")[0]);
+    await search();
+    await act(async () => {
+      const hit = document.querySelector<HTMLButtonElement>(".cx-memory-hit");
+      hit?.focus();
+      hit?.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.activeElement).toBe(input);
+    expect(canvas.parentElement?.hasAttribute("inert")).toBe(false);
+    expect(buttons("Legend and zoom")[0]?.getAttribute("aria-expanded")).toBe("false");
+    const initial = draws.mock.calls.at(-1)?.[2];
+    await act(async () => {
+      canvas.dispatchEvent(new WheelEvent("wheel", { deltaY: -4000, clientX: 0, clientY: 0 }));
+    });
+    expect(draws.mock.calls.at(-1)?.[2]).not.toEqual(initial);
+    await search();
+    await click(document.querySelector(".cx-memory-hit") ?? undefined);
+    expect(document.querySelector(".cx-memory-hits")).toBeNull();
+    expect(input.value).toBe("");
+    expect(document.querySelector("canvas")).toBe(canvas);
+    expect(canvas.parentElement?.hasAttribute("inert")).toBe(false);
+    expect(buttons("Legend and zoom")).toHaveLength(1);
+    expect(draws.mock.calls.at(-1)?.[2]).toEqual(initial);
+    expect(draws.mock.calls.at(-1)?.[4].selectedId).toBe("m1");
+    expect(text()).toContain("Body of user/coffee.md");
   });
 
   it("only the latest search, for the current selection, sets the results", async () => {
