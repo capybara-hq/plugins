@@ -1,3 +1,4 @@
+import { effortsFor } from "./efforts.js";
 // The `conversation-target@1` provider (local agents spec, calls 6, 7, 11, 12): the agents a
 // person added on their personal devices as targets of the new conversation page, and the calls
 // the kernel owes an external conversation, each relayed to the device's `agents` host service
@@ -358,6 +359,8 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     const d = state?.detect?.find((x) => x.kind === added.kind);
     const defaults = { ...added.defaults };
     if (defaultModelUnavailable(added, d)) delete defaults.model;
+    if (d && defaults.effort && !effortsFor(d, defaults.model).includes(defaults.effort))
+      delete defaults.effort;
     const modes = (d?.modes ?? []).slice(0, 50);
     if (!defaults.mode) {
       const { mode } = localAgentModePolicy(added.kind, "person");
@@ -378,7 +381,10 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     return {
       deviceId: device.deviceId,
       ready,
-      models: (d?.models ?? []).slice(0, 200).map(option),
+      models: (d?.models ?? []).slice(0, 200).map((m) => ({
+        ...option(m),
+        ...(m.efforts !== undefined && { efforts: m.efforts }),
+      })),
       efforts: (d?.efforts ?? []).slice(0, 50),
       modes: modes.map((m) => ({
         id: m.id,
@@ -458,22 +464,20 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       const added = await store.addedAgent(owner, a.deviceId, a.targetKey);
       if (added === undefined) return failTurn(a, "target_unavailable");
       let model = a.model ?? added.defaults.model;
-      if (a.model == null && model !== undefined) {
+      let effort = a.effort ?? added.defaults.effort;
+      if ((a.model == null && model !== undefined) || effort !== undefined) {
         const [state] = await store.deviceStates(owner, [a.deviceId]);
-        if (
-          defaultModelUnavailable(
-            added,
-            state?.detect?.find((d) => d.kind === added.kind),
-          )
-        )
-          model = undefined;
+        const detected = state?.detect?.find((d) => d.kind === added.kind);
+        if (a.model == null && defaultModelUnavailable(added, detected)) model = undefined;
+        if (detected && effort !== undefined && !effortsFor(detected, model).includes(effort)) {
+          if (a.effort != null) return failTurn(a, "target_unavailable");
+          effort = undefined;
+        }
       }
       const options: ConversationOptions = {
         cwd: a.project?.path ?? null,
         ...(model !== undefined && { model }),
-        ...((a.effort ?? added.defaults.effort) !== undefined && {
-          effort: a.effort ?? added.defaults.effort,
-        }),
+        ...(effort !== undefined && { effort }),
         ...((a.mode ?? added.defaults.mode) !== undefined && {
           mode: a.mode ?? added.defaults.mode,
         }),

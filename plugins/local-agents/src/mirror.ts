@@ -53,14 +53,21 @@ const record = (x: unknown): x is Record<string, unknown> =>
 const text = (x: unknown, max: number): string | undefined =>
   typeof x === "string" ? [...x].slice(0, max).join("") : undefined;
 
-function choices(x: unknown, max: number): ChoiceOption[] {
+function choices(x: unknown, max: number, models = false): ChoiceOption[] {
   if (!Array.isArray(x)) return [];
   const out: ChoiceOption[] = [];
   for (const o of x.slice(0, max)) {
     if (!record(o)) continue;
     const id = text(o.id, 200);
     if (id === undefined || id === "") continue;
-    out.push({ id, label: text(o.label, 200) || id });
+    const choice: ChoiceOption = { id, label: text(o.label, 200) || id };
+    if (models && o.efforts !== undefined)
+      choice.efforts = Array.isArray(o.efforts)
+        ? o.efforts
+            .slice(0, 50)
+            .filter((e): e is string => typeof e === "string" && e.length > 0 && e.length <= 200)
+        : [];
+    out.push(choice);
   }
   return out;
 }
@@ -104,7 +111,7 @@ export function parseDetections(x: unknown): AgentDetection[] | null {
       outdated: a.outdated === true,
       loggedIn: typeof a.loggedIn === "boolean" ? a.loggedIn : null,
       ...(reason !== undefined && reason !== "" && { reason }),
-      models: choices(a.models, 200),
+      models: choices(a.models, 200, true),
       efforts: Array.isArray(a.efforts)
         ? a.efforts
             .filter((e): e is string => typeof e === "string" && e !== "")

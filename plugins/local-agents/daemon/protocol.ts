@@ -15,6 +15,7 @@ export const AGENT_KINDS = ["claude", "codex", "agy", "copilot", "qwen", "kimi"]
 export type AgentKind = (typeof AGENT_KINDS)[number];
 
 export interface ChoiceOption {
+  efforts?: string[];
   id: string;
   label: string;
 }
