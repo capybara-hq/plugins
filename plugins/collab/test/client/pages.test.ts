@@ -612,6 +612,61 @@ describe("board", () => {
     expect(h.queryCalls("project.board")).toBe(0);
   });
 
+  it("pushes the next page and opens an item without replacing the filtered list", async () => {
+    const params = {
+      project: "APP",
+      view: "list",
+      type: "task",
+      mine: "1",
+      q: "login",
+      sort: "key",
+      dir: "asc",
+    };
+    const { host: first } = renderPage(params, {
+      queries: { ...QUERIES, "project.items": () => ({ ...ITEMS, total: 60 }) },
+    });
+    await flush();
+    const pagination = lastProps.DataTable?.pagination as { onPage(page: number): void };
+    await act(async () => pagination.onPage(2));
+    expect(first.navigations).toEqual([{ params: { page: "2" } }]);
+    first.unmount();
+
+    // The fake host records navigation. Remount with the URL a Back traversal or reload supplies.
+    const requests: unknown[] = [];
+    const { host: second } = renderPage(
+      { ...params, page: "2" },
+      {
+        queries: {
+          ...QUERIES,
+          "project.items": (p?: unknown) => {
+            requests.push(p);
+            return {
+              ...ITEMS,
+              page: 2,
+              total: 60,
+              rows: [{ ...card(), createdAt: card().updatedAt }],
+            };
+          },
+        },
+      },
+    );
+    await flush();
+    expect(requests).toEqual([
+      {
+        project: "APP",
+        page: 2,
+        pageSize: 50,
+        sort: { field: "key", dir: "asc" },
+        filter: { type: "task", responsible: "me", q: "login" },
+      },
+    ]);
+    expect(lastProps.DataTable?.pagination).toMatchObject({ page: 2 });
+    expect(lastProps.DataTable?.sort).toMatchObject({ key: "key", dir: "asc" });
+    const open = lastProps.DataTable?.onOpen as (row: unknown) => void;
+    await act(async () => open(card()));
+    expect(second.navigations).toEqual([{ page: { id: "projects", params: { item: "APP-1" } } }]);
+  });
+
   it("the list's agent column draws a preset avatar as the preset", async () => {
     const items: ProjectItemsResult = {
       ...ITEMS,
