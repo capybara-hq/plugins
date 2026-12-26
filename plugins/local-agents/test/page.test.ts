@@ -764,6 +764,27 @@ describe("remove and defaults", () => {
     expect((await store.addedAgents(OWNER))[0]?.defaults).toEqual({ model: "claude-big" });
   });
 
+  it("checks saved effort against the submitted model including explicit opt-out", async () => {
+    await store.addAgent(OWNER, MAC, "codex");
+    const models = [
+      { id: "limited", label: "Limited", efforts: ["raw-id"] },
+      { id: "off", label: "Off", efforts: [] },
+    ];
+    await saveDetect(parseDetections([detection("codex", { models })]) ?? []);
+    const save = (model: string, effort: string) =>
+      act("setDefaults", { deviceId: MAC, kind: "codex", model, effort });
+    for (const id of ["limited", "off"])
+      expect(await save(id, "high")).not.toHaveProperty("invalidate");
+    expect(await save("limited", "raw-id")).toHaveProperty("invalidate");
+    const view = async () => (await devices()).devices[0]?.agents.find((a) => a.kind === "codex");
+    expect((await view())?.defaults.effort).toBe("raw-id");
+    await saveDetect([
+      detection("codex", { models: [{ id: "limited", label: "Limited", efforts: [] }] }),
+    ]);
+    expect((await view())?.defaults).not.toHaveProperty("effort");
+    expect((await store.addedAgent(OWNER, MAC, "codex"))?.defaults.effort).toBe("raw-id");
+  });
+
   it("refuses a default detect does not offer, and keeps the old ones", async () => {
     await store.addAgent(OWNER, MAC, "claude");
     await store.setDefaults(OWNER, MAC, "claude", { model: "claude-big" });

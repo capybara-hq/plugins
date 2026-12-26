@@ -1,3 +1,4 @@
+import { effortsFor } from "./efforts.js";
 import { INSTALL, LOGIN_COMMAND, UPGRADE_COMMAND } from "./guidance.js";
 // The local agents page (`org.page` component "agents"): the server half. Queries read the
 // caches the daemon's device events fill (store, mirror.ts) and ask for background refreshes;
@@ -449,12 +450,17 @@ export function createPage(deps: PageDeps) {
       found: detect === undefined ? null : detect.installed,
       defaultMode: localAgentModePolicy(kind, "person").mode,
       showInPicker: added?.showInPicker ?? true,
-      defaults: added?.defaults ?? {},
+      defaults: { ...added?.defaults },
       models: detect?.models ?? [],
       efforts: detect?.efforts ?? [],
       modes,
     };
     if (detect) {
+      if (
+        view.defaults.effort &&
+        !effortsFor(detect, view.defaults.model).includes(view.defaults.effort)
+      )
+        delete view.defaults.effort;
       if (detect.unavailable) view.unavailable = detect.unavailable;
       view.minVersion = detect.minVersion;
       view.outdated = detect.outdated;
@@ -791,7 +797,7 @@ export function createPage(deps: PageDeps) {
         );
       const allowed =
         key === "effort"
-          ? d.efforts
+          ? effortsFor(d, defaults.model)
           : key === "model"
             ? d.models.map((m) => m.id)
             : d.modes.map((m) => m.id);

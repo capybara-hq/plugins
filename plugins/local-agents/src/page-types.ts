@@ -32,6 +32,7 @@ export interface Step {
 }
 
 export interface ChoiceView {
+  efforts?: string[];
   id: string;
   label: string;
 }

@@ -764,3 +764,49 @@ it("links to the affected device for file review without submitting a decision",
   );
   expect(calls).toEqual([]);
 });
+
+it("clears an incompatible effort when changing models and hides an empty list", async () => {
+  const d = DEVICES.devices[0],
+    a = d?.agents[0];
+  if (!d || !a) throw Error("fixture");
+  const models = [
+    { id: "first", label: "First", efforts: ["high"] },
+    { id: "second", label: "Second", efforts: ["low"] },
+    { id: "off", label: "Off", efforts: [] },
+  ];
+  mount({
+    devices: {
+      refreshing: false,
+      devices: [
+        {
+          ...d,
+          agents: [
+            {
+              ...a,
+              models,
+              efforts: ["low", "high"],
+              defaults: { model: "first", effort: "high" },
+            },
+          ],
+        },
+      ],
+    },
+  });
+  await flush();
+  await openDetails();
+  const effort = () => document.querySelector<HTMLSelectElement>('select[aria-label="Effort"]');
+  const change = async (value: string) =>
+    act(async () => {
+      const field = document.querySelector('select[aria-label="Model"]') as HTMLSelectElement;
+      field.value = value;
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  expect(effort()?.value).toBe("high");
+  await change("second");
+  expect(effort()?.value).toBe("");
+  expect(effort()?.querySelector('option[value="high"]')).toBeNull();
+  await change("off");
+  expect(effort()).toBeNull();
+  await click(button("Save"));
+  expect(calls[0]?.payload).toMatchObject({ model: "off", effort: "" });
+});
