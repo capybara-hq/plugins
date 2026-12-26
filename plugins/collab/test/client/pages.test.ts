@@ -810,6 +810,13 @@ describe("item page", () => {
 });
 
 describe("settings", () => {
+  it("workflow rows own their inset inside the flush settings card", async () => {
+    renderPage({ project: "APP", settings: "1", section: "types" });
+    await flush();
+    expect(lastProps.FormSection?.flush).toBe(true);
+    expect(lastProps.ItemList?.inset).toBe("flush");
+  });
+
   it("project with settings=1 renders the settings page with its sections (General for owners)", async () => {
     renderPage({ project: "APP", settings: "1" });
     await flush();

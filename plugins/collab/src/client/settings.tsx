@@ -522,7 +522,7 @@ function TypesSection({ data }: { data: ProjectSettingsResult }) {
     <>
       {data.types.map((ty) => (
         <FormSection key={ty.key} id={`type-${ty.key}`} title={t(ty.name)} flush>
-          <ItemList label={`${t(COPY.workflow)} ${t(ty.name)}`}>
+          <ItemList inset="flush" label={`${t(COPY.workflow)} ${t(ty.name)}`}>
             {ty.statuses.map((s) => (
               <ItemListItem
                 key={s.key}
