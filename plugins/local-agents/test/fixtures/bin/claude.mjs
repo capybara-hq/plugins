@@ -214,7 +214,11 @@ readJsonLines(
               supportedEffortLevels: ["low", "medium", "high"],
             },
             { value: "sonnet", displayName: "Sonnet", supportedEffortLevels: ["low", "max"] },
-            { value: "claude-haiku-old", displayName: "Haiku (no effort)" },
+            {
+              value: "claude-haiku-old",
+              displayName: "Haiku (no effort)",
+              supportedEffortLevels: [],
+            },
           ],
           account: { email: "person@example.com", subscriptionType: "max" },
         });

@@ -748,13 +748,17 @@ export async function codexProbe(
       const m = obj(raw);
       const id = str(m?.model) ?? str(m?.id);
       if (m === undefined || id === undefined || m.hidden === true) continue;
-      models.push({ id, label: str(m.displayName) ?? id });
-      for (const e of Array.isArray(m.supportedReasoningEfforts)
-        ? m.supportedReasoningEfforts
-        : []) {
-        const effort = str(obj(e)?.reasoningEffort);
-        if (effort !== undefined) efforts.add(effort);
+      const model: ChoiceOption = { id, label: str(m.displayName) ?? id };
+      if (Array.isArray(m.supportedReasoningEfforts)) {
+        const levels = new Set<string>();
+        for (const e of m.supportedReasoningEfforts) {
+          const effort = str(obj(e)?.reasoningEffort);
+          if (effort) levels.add(effort);
+        }
+        model.efforts = [...levels];
+        for (const effort of levels) efforts.add(effort);
       }
+      models.push(model);
     }
     return { loggedIn, models, efforts: [...efforts] };
   });
