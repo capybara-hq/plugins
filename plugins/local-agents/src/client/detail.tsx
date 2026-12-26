@@ -15,6 +15,7 @@ import {
   useLocale,
 } from "@capybara-hq/plugin-client";
 import { useState } from "react";
+import { effortsFor } from "../efforts.js";
 import { LOGIN_COMMAND, LOGOUT_COMMAND, UPGRADE_COMMAND } from "../guidance.js";
 import { ACTION_REMOVE, ACTION_SET_DEFAULTS, ACTION_SET_SHOW_IN_PICKER } from "../page-types.js";
 import { Hint, Status, Tier, WindowMeter } from "./cards.js";
@@ -28,12 +29,14 @@ export function Detail({ entry, back, run }: { entry: Entry; back: () => void; r
   const saved = a.defaults,
     initial = saved.mode || a.defaultMode || "";
   const [model, setModel] = useState(saved.model ?? ""),
-    [effort, setEffort] = useState(saved.effort ?? ""),
+    [pickedEffort, setEffort] = useState(saved.effort ?? ""),
     [mode, setMode] = useState(initial),
     [shown, setShown] = useState(a.showInPicker);
   const [dialog, setDialog] = useState(false),
     [busy, setBusy] = useState(false),
     [error, setError] = useState<string | null>(null);
+  const efforts = effortsFor(a, model);
+  const effort = efforts.includes(pickedEffort) ? pickedEffort : "";
   const changed =
     model !== (saved.model ?? "") || effort !== (saved.effort ?? "") || mode !== initial;
   const dirty = Number(changed) + Number(shown !== a.showInPicker);
@@ -137,7 +140,11 @@ export function Detail({ entry, back, run }: { entry: Entry; back: () => void; r
               searchable
               aria-label={t(COPY.model)}
               value={model}
-              onChange={(e) => setModel(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setModel(next);
+                if (!effortsFor(a, next).includes(pickedEffort)) setEffort("");
+              }}
               disabled={busy}
               options={[
                 own,
@@ -154,17 +161,14 @@ export function Detail({ entry, back, run }: { entry: Entry; back: () => void; r
               {t(UI.invalid)}
             </Text>
           )}
-          {a.efforts.length > 0 && (
+          {efforts.length > 0 && (
             <Field label={t(COPY.effort)}>
               <Select
                 aria-label={t(COPY.effort)}
                 value={effort}
                 onChange={(e) => setEffort(e.target.value)}
                 disabled={busy}
-                options={[
-                  own,
-                  ...a.efforts.map((id) => ({ value: id, label: t(effortLabel(id)) })),
-                ]}
+                options={[own, ...efforts.map((id) => ({ value: id, label: t(effortLabel(id)) }))]}
               />
             </Field>
           )}

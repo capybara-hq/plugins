@@ -55,8 +55,8 @@ describe("detect", () => {
       loggedIn: true,
       models: [
         { id: "default", label: "Default (recommended)" },
-        { id: "sonnet", label: "Sonnet" },
-        { id: "claude-haiku-old", label: "Haiku (no effort)" },
+        { id: "sonnet", label: "Sonnet", efforts: ["low", "max"] },
+        { id: "claude-haiku-old", label: "Haiku (no effort)", efforts: [] },
       ],
       efforts: ["low", "medium", "high", "max"],
     });
@@ -73,7 +73,7 @@ describe("detect", () => {
       version: "0.171.0-alpha.13.2",
       outdated: false,
       loggedIn: true,
-      models: [{ id: "gpt-fake", label: "GPT Fake" }],
+      models: [{ id: "gpt-fake", label: "GPT Fake", efforts: ["low", "high"] }],
       efforts: ["low", "high"],
     });
     expect(byKind(agents, "codex")?.modes.map((m) => m.id)).toEqual([
