@@ -1,6 +1,7 @@
 import {
   Badge,
   Button,
+  Disclosure,
   Icon,
   KeyValue,
   Select,
@@ -534,16 +535,6 @@ export function MemoryPage() {
               </button>
             </fieldset>
           )}
-          {shown === "graph" && !empty ? (
-            <Button
-              variant="ghost"
-              title={t(COPY.fit)}
-              aria-label={t(COPY.fit)}
-              onClick={() => setFitSignal((n) => n + 1)}
-            >
-              <Icon name="zoom-in" size={14} />
-            </Button>
-          ) : null}
           <Button
             variant="ghost"
             title={fullscreen ? t(COPY.exitFullscreen) : t(COPY.fullscreen)}
@@ -646,7 +637,7 @@ function TypeDot({ type }: { type: GraphNode["type"] }) {
 function Legend() {
   const { t } = useLocale();
   return (
-    <div className="cx-memory-legend" aria-hidden="true">
+    <div className="cx-memory-legend">
       <div className="cx-memory-legend-row">
         {TYPES.map((type) => (
           <span key={type} className="cx-memory-legend-item">
@@ -671,6 +662,64 @@ function Legend() {
       </div>
     </div>
   );
+}
+
+/** Keep the controls inside the stage, including when the legend needs to scroll. */
+function GraphControls({ onZoom, onFit }: { onZoom(factor: number): void; onFit(): void }) {
+  const { t } = useLocale();
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const outside = (event: Event) => {
+      if (event.target instanceof Node && !ref.current?.contains(event.target)) setOpen(false);
+    };
+    const dismiss = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.preventDefault();
+      ref.current?.querySelector<HTMLElement>("[aria-expanded]")?.focus();
+      setOpen(false);
+    };
+    document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("focusin", outside);
+    document.addEventListener("keydown", dismiss, true);
+    return () => {
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("focusin", outside);
+      document.removeEventListener("keydown", dismiss, true);
+    };
+  }, [open]);
+
+  return (
+    <div className="cx-memory-controls" ref={ref}>
+      <Disclosure summary={t(COPY.controls)} open={open} onOpenChange={setOpen}>
+        <Stack gap={8}>
+          <Stack direction="row" gap={4} wrap>
+            <Button
+              title={t(COPY.zoomOut)}
+              aria-label={t(COPY.zoomOut)}
+              onClick={() => onZoom(0.8)}
+            >
+              <Icon name="zoom-out" size={16} />
+            </Button>
+            <Button title={t(COPY.zoomIn)} aria-label={t(COPY.zoomIn)} onClick={() => onZoom(1.25)}>
+              <Icon name="zoom-in" size={16} />
+            </Button>
+            <Button onClick={onFit}>{t(COPY.fit)}</Button>
+          </Stack>
+          <Legend />
+          <Text variant="small" tone="muted">
+            {t(COPY.hint)}
+          </Text>
+        </Stack>
+      </Disclosure>
+    </div>
+  );
+}
+
+function selectionPoint(sim: Sim, id: string | null, camera: Camera) {
+  const node = id === null ? undefined : sim.nodes[sim.index.get(id) ?? -1];
+  return node && { x: node.x * camera.k + camera.x, y: node.y * camera.k + camera.y };
 }
 
 interface GraphViewProps {
@@ -704,6 +753,7 @@ function GraphView(props: GraphViewProps) {
   const focusRef = useRef(-1);
   /** The camera was moved by hand: stop fitting it automatically. */
   const movedRef = useRef(false);
+  const touches = useRef(new Map<number, { sx: number; sy: number }>());
   const dragRef = useRef<{
     node: number;
     sx: number;
@@ -725,6 +775,18 @@ function GraphView(props: GraphViewProps) {
     if (ctx === null) return;
     const { w, h, dpr } = sizeRef.current;
     const p = propsRef.current;
+    // Follow the selected node during pan, zoom and simulation without changing the camera.
+    const stage = wrapRef.current;
+    const selected = selectionPoint(sim, p.selectedId, camRef.current);
+    const edge = selected && selected.y < h / 2 ? "bottom" : "top";
+    if (stage) {
+      if (stage.dataset.controls !== edge) stage.dataset.controls = edge;
+      const space = selected ? Math.max(selected.y, h - selected.y) : h;
+      const limit = Math.floor(Math.min(space, h)).toString();
+      if (stage.style.getPropertyValue("--cx-memory-space") !== `${limit}px`) {
+        stage.style.setProperty("--cx-memory-space", `${limit}px`);
+      }
+    }
     draw(ctx, sim, camRef.current, readPalette(canvas), {
       width: w,
       height: h,
@@ -758,7 +820,7 @@ function GraphView(props: GraphViewProps) {
     if (!motion) paint();
   }, [nodes, edges, agentLabel, motion, fit, paint]);
 
-  // the fit button, and a new selection
+  // Reset manual pan and zoom for a new selection.
   const { fitSignal } = props;
   useEffect(() => {
     if (fitSignal === 0) return;
@@ -848,14 +910,34 @@ function GraphView(props: GraphViewProps) {
     return { sx: e.clientX - rect.left, sy: e.clientY - rect.top };
   };
 
+  const endDrag = (activate: boolean) => {
+    const drag = dragRef.current;
+    dragRef.current = null;
+    if (!drag) return;
+    const node = simRef.current?.nodes[drag.node];
+    if (drag.moved) {
+      if (node && node.kind !== "agent" && propsRef.current.motion) node.pinned = false;
+    } else if (activate && node?.memory) {
+      propsRef.current.onOpen(node.memory.id);
+    }
+  };
+
   const onPointerDown = (e: PointerEvent<HTMLCanvasElement>) => {
     const sim = simRef.current;
     if (sim === null) return;
     const { sx, sy } = local(e);
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    if (e.pointerType === "touch") {
+      touches.current.set(e.pointerId, { sx, sy });
+      if (touches.current.size > 1) {
+        endDrag(false);
+        setTip(null);
+        return;
+      }
+    }
     const w = toWorld(camRef.current, sx, sy);
     const node = hitTest(sim, w.x, w.y, 4 / camRef.current.k);
     dragRef.current = { node, sx, sy, lastX: sx, lastY: sy, moved: false };
-    e.currentTarget.setPointerCapture?.(e.pointerId);
   };
 
   const onPointerMove = (e: PointerEvent<HTMLCanvasElement>) => {
@@ -864,6 +946,33 @@ function GraphView(props: GraphViewProps) {
     const { sx, sy } = local(e);
     const drag = dragRef.current;
     const motionOn = propsRef.current.motion;
+    if (e.pointerType === "touch") {
+      const points = touches.current;
+      const prev = points.get(e.pointerId);
+      if (!prev) return;
+      points.set(e.pointerId, { sx, sy });
+      if (points.size === 2) {
+        const other = [...points.values()].find((point) => point !== points.get(e.pointerId));
+        if (!other) return;
+        const oldDistance = Math.hypot(prev.sx - other.sx, prev.sy - other.sy);
+        const distance = Math.hypot(sx - other.sx, sy - other.sy);
+        if (oldDistance && distance) {
+          movedRef.current = true;
+          // Zoom around the previous midpoint, then follow its translation.
+          const cam = zoomAt(
+            camRef.current,
+            (prev.sx + other.sx) / 2,
+            (prev.sy + other.sy) / 2,
+            distance / oldDistance,
+          );
+          camRef.current = { ...cam, x: cam.x + (sx - prev.sx) / 2, y: cam.y + (sy - prev.sy) / 2 };
+          if (!motionOn) paint();
+        }
+        return;
+      }
+      // A pinch consumes both touches until release, even if one finger lifts early.
+      if (!drag) return;
+    }
     if (drag !== null) {
       if (!drag.moved && Math.hypot(sx - drag.sx, sy - drag.sy) < 4) return;
       drag.moved = true;
@@ -895,19 +1004,9 @@ function GraphView(props: GraphViewProps) {
     }
   };
 
-  const onPointerUp = (e: PointerEvent<HTMLCanvasElement>) => {
-    const drag = dragRef.current;
-    dragRef.current = null;
-    const sim = simRef.current;
-    if (drag === null || sim === null) return;
-    const n = drag.node >= 0 ? sim.nodes[drag.node] : undefined;
-    if (drag.moved) {
-      // a dragged node stays where it was dropped only under reduced motion; otherwise it drifts back in
-      if (n !== undefined && n.kind !== "agent" && propsRef.current.motion) n.pinned = false;
-      return;
-    }
-    void e;
-    if (n?.memory) propsRef.current.onOpen(n.memory.id);
+  const onPointerEnd = (e: PointerEvent<HTMLCanvasElement>) => {
+    touches.current.delete(e.pointerId);
+    endDrag(e.type === "pointerup");
   };
 
   const onPointerLeave = () => {
@@ -919,6 +1018,7 @@ function GraphView(props: GraphViewProps) {
 
   // keyboard: step through the memories in path order, Enter opens, Escape closes the panel
   const onKeyDown = (e: KeyboardEvent<HTMLCanvasElement>) => {
+    if (e.defaultPrevented) return;
     const sim = simRef.current;
     if (sim === null) return;
     const order = sim.nodes.flatMap((n, i) => (n.kind === "memory" ? [i] : []));
@@ -972,10 +1072,8 @@ function GraphView(props: GraphViewProps) {
         aria-label={props.label}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
-        onPointerUp={onPointerUp}
-        onPointerCancel={() => {
-          dragRef.current = null;
-        }}
+        onPointerUp={onPointerEnd}
+        onPointerCancel={onPointerEnd}
         onPointerLeave={onPointerLeave}
         onKeyDown={onKeyDown}
         onBlur={() => {
@@ -1004,10 +1102,25 @@ function GraphView(props: GraphViewProps) {
           </span>
         </div>
       ) : null}
-      <Legend />
-      <div className="cx-memory-hint" aria-hidden="true">
-        {t(COPY.hint)}
-      </div>
+      <GraphControls
+        onFit={() => {
+          movedRef.current = false;
+          fit();
+          paint();
+        }}
+        onZoom={(factor) => {
+          const sim = simRef.current;
+          if (!sim) return;
+          const { w, h } = sizeRef.current;
+          const c = camRef.current;
+          const p = selectionPoint(sim, selectedId, c);
+          const anchor =
+            p && p.x >= 0 && p.x <= w && p.y >= 0 && p.y <= h ? p : { x: w / 2, y: h / 2 };
+          movedRef.current = true;
+          camRef.current = zoomAt(c, anchor.x, anchor.y, factor);
+          paint();
+        }}
+      />
     </div>
   );
 }

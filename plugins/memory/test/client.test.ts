@@ -3,6 +3,7 @@
 import { type FakeHost, renderWithFakeHost } from "@capybara-hq/plugin-client/testing";
 import { act, createElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as graph from "../src/client/graph.js";
 import { DELETE_CONFIRM } from "../src/client/i18n.js";
 import { MemoryPage } from "../src/client/page.js";
 import extension from "../src/client.js";
@@ -550,10 +551,128 @@ describe("memory page", () => {
     expect(document.querySelector(".cx-memory-page")?.getAttribute("data-empty")).toBe("true");
   });
 
-  it("offers full screen, and fit only while a graph is drawn", () => {
+  it("keeps the graph and selection stable when opening controls and zooming on touch", async () => {
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(340);
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(216);
+    const draws = vi.spyOn(graph, "draw");
+    render({ answer: openAnswer });
+    const canvas = document.querySelector("canvas") as HTMLCanvasElement;
+    await act(async () => {
+      canvas.focus();
+      for (const key of ["Home", "Enter"]) {
+        canvas.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      }
+    });
+    await flush();
+    const position = () => {
+      const last = draws.mock.calls.at(-1);
+      if (!last) throw new Error("No graph");
+      const [, sim, camera, , state] = last;
+      expect(state.selectedId).toBe("m2");
+      const selected = sim.nodes.find((n) => n.id === state.selectedId);
+      if (!selected) throw new Error("No selection");
+      return {
+        x: selected.x * camera.k + camera.x,
+        y: selected.y * camera.k + camera.y,
+        k: camera.k,
+      };
+    };
+    const before = position();
+    const toggle = buttons("Legend and zoom")[0];
+    expect(canvas.parentElement?.dataset.controls).toBe(before.y < 108 ? "bottom" : "top");
+    await click(toggle);
+    expect(text()).toContain("Brightness: last recalled");
+    expect(position()).toEqual(before);
+    expect(document.querySelector("canvas")).toBe(canvas);
+    expect(canvas.height).toBe(216);
+    await click(buttons("Zoom in")[0]);
+    expect(position().k).toBeGreaterThan(before.k);
+    expect(position().x).toBeCloseTo(before.x);
+    expect(position().y).toBeCloseTo(before.y);
+    await click(buttons("Zoom out")[0]);
+    expect(position().k).toBeCloseTo(before.k);
+    await click(buttons("Fit to view")[0]);
+    expect(position()).toEqual(before);
+    await act(async () => {
+      canvas.dispatchEvent(
+        new PointerEvent("pointerdown", { pointerType: "touch", bubbles: true }),
+      );
+      canvas.dispatchEvent(
+        new PointerEvent("pointercancel", { pointerType: "touch", bubbles: true }),
+      );
+    });
+    expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(position()).toEqual(before);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("pinches around the moving midpoint without interpreting either release as a tap", async () => {
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(340);
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(216);
+    const draws = vi.spyOn(graph, "draw");
+    render({});
+    const canvas = document.querySelector("canvas") as HTMLCanvasElement;
+    const touch = (type: string, pointerId: number, clientX: number) =>
+      canvas.dispatchEvent(
+        new PointerEvent(type, {
+          pointerType: "touch",
+          pointerId,
+          clientX,
+          clientY: 100,
+          bubbles: true,
+        }),
+      );
+    const camera = () => draws.mock.calls.at(-1)?.[2] as graph.Camera;
+    const before = camera();
+    await act(async () => {
+      touch("pointerdown", 1, 100);
+      touch("pointerdown", 2, 200);
+      touch("pointermove", 2, 250);
+      touch("pointerup", 2, 250);
+      touch("pointermove", 1, 10);
+      touch("pointercancel", 1, 10);
+    });
+    expect(camera().k).toBeCloseTo(before.k * 1.5);
+    expect(graph.toWorld(camera(), 175, 100).x).toBeCloseTo(graph.toWorld(before, 150, 100).x);
+    expect(calls).toEqual([]);
+  });
+
+  it("returns focus to the disclosure on Escape without leaving fullscreen or closing the memory", async () => {
+    render({ answer: openAnswer, locale: "zh" });
+    await click(buttons("全屏")[0]);
+    const canvas = document.querySelector("canvas") as HTMLCanvasElement;
+    await act(async () => {
+      for (const key of ["Home", "Enter"]) {
+        canvas.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      }
+    });
+    const toggle = buttons("图例与缩放")[0];
+    await click(toggle);
+    await act(async () => {
+      const zoom = buttons("放大")[0];
+      zoom?.focus();
+      zoom?.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.activeElement).toBe(toggle);
+    expect(buttons("放大")).toHaveLength(0);
+    expect(buttons("退出全屏")).toHaveLength(1);
+    expect(document.querySelector(".cx-memory-panel")).not.toBeNull();
+    await click(toggle);
+    await act(async () => canvas.focus());
+    expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(canvas);
+  });
+
+  it("offers full screen, and fit only while a graph is drawn", async () => {
     render({});
     expect(buttons("Full screen")).toHaveLength(1);
+    expect(buttons("Fit to view")).toHaveLength(0);
+    await click(buttons("Legend and zoom")[0]);
     expect(buttons("Fit to view")).toHaveLength(1);
+    await toList();
+    expect(buttons("Legend and zoom")).toHaveLength(0);
     host?.unmount();
     render({ data: pageData({ nodes: [], edges: [], total: 0 }) });
     expect(buttons("Full screen")).toHaveLength(1);
