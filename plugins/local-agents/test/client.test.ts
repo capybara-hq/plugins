@@ -2,7 +2,7 @@
 
 import { type FakeHost, renderWithFakeHost } from "@capybara-hq/plugin-client/testing";
 import { act, createElement, type ReactNode } from "react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentsPage } from "../src/client/page.js";
 import extension from "../src/client.js";
 import type { DevicesResult, UsageResult } from "../src/page-types.js";
@@ -716,3 +716,33 @@ it.each([
   if (label) expect(text()).toContain(`Install source ${label}`);
   else expect(text()).not.toContain("Install source");
 });
+
+it.each(["zh", "en"] as const)(
+  "rechecks a pending service without claiming consent is due in %s",
+  async (locale) => {
+    const devices: DevicesResult = {
+      refreshing: false,
+      devices: DEVICES.devices.slice(0, 1).map((d) => ({ ...d, serviceState: "waiting" })),
+    };
+    vi.useFakeTimers();
+    try {
+      mount({ devices, locale });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(text()).not.toContain(locale === "zh" ? "等待确认" : "Needs consent");
+      expect(text()).not.toContain(locale === "zh" ? "已确认" : "Check confirmation");
+      expect(text()).toContain(locale === "zh" ? "正在检查服务状态" : "Checking service status");
+      expect(document.querySelector("a")).toBeNull();
+      devices.devices = devices.devices.map((d) => ({ ...d, serviceState: "running" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+      });
+      expect(text()).toContain(locale === "zh" ? "运行中" : "Running");
+      expect(document.querySelector("a")).toBeTruthy();
+      expect(calls).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
