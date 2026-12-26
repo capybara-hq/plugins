@@ -21,6 +21,7 @@ import { localAgentModePolicy } from "@capybara-hq/plugin-sdk";
 import type { AgentDetection, AgentKind, UsageReport } from "../daemon/protocol.js";
 import { MODE_LABELS } from "./client/copy.js";
 import {
+  bounded,
   daemonRequest,
   isRestarting,
   REFUSAL_TEXT,
@@ -168,6 +169,8 @@ export interface PageDeps {
   backgroundWaitMs?: number;
   /** How long an action waits for a host service to start ({@link START_WAIT_MS}), shorter in tests. */
   startWaitMs?: number;
+  /** Total wait for Add before reserving time for the write and response. */
+  addWaitMs?: number;
 }
 
 /** How long an action waits for the host service to start before it answers "starting". */
@@ -558,8 +561,15 @@ export function createPage(deps: PageDeps) {
   async function detectNow(
     a: UiOrgActionArgs,
     deviceId: string,
+    budgetMs?: number,
   ): Promise<AgentDetection[] | string> {
-    const reply = await request({ person: a.person, deviceId }, { op: "detect" }, PROBE_TIMEOUT_MS);
+    if (budgetMs !== undefined && budgetMs <= 0) throw new Error("Add scan budget exhausted.");
+    const probe = request({ person: a.person, deviceId }, { op: "detect" }, PROBE_TIMEOUT_MS);
+    // Bound only the read. A late reply must never overwrite a newer device report.
+    const reply =
+      budgetMs === undefined
+        ? await probe
+        : await bounded(probe, budgetMs, a.signal, "Device scan");
     if (!reply.ok) return reply.error;
     const agents = "agents" in reply ? parseDetections(reply.agents) : null;
     if (agents === null) return "The device sent no detect result.";
@@ -578,6 +588,7 @@ export function createPage(deps: PageDeps) {
   async function startService(
     a: UiOrgActionArgs,
     deviceId: string,
+    deadline?: number,
   ): Promise<StartOutcome | undefined> {
     const owner = ownerOf(a);
     const scope = { person: a.person, deviceId };
@@ -654,7 +665,12 @@ export function createPage(deps: PageDeps) {
         await store.releaseClaim(owner, deviceId, STARTING_CLAIM).catch(() => undefined);
         return out;
       });
-    const out = await within(running, deps.startWaitMs ?? START_WAIT_MS, a.signal);
+    const wait = deps.startWaitMs ?? START_WAIT_MS;
+    const out = await within(
+      running,
+      deadline === undefined ? wait : Math.min(wait, deadline - now().getTime()),
+      a.signal,
+    );
     if (out === undefined) detached = true;
     return out;
   }
@@ -664,6 +680,8 @@ export function createPage(deps: PageDeps) {
     deviceId: string,
     selection: AgentKind[],
   ): Promise<UiActionResult> {
+    // The kernel allows five seconds for the entire action, including service startup.
+    const deadline = now().getTime() + (deps.addWaitMs ?? 4_000);
     const owner = ownerOf(a);
     const device = await deviceOf(a, deviceId);
     if (device === undefined) return refuse(NOT_YOUR_DEVICE);
@@ -677,7 +695,7 @@ export function createPage(deps: PageDeps) {
       await store.addAgent(owner, deviceId, kinds);
       return DONE;
     }
-    const started = await startService(a, deviceId);
+    const started = await startService(a, deviceId, deadline);
     if (started === undefined) {
       // still waiting for the owner on the machine: added as pending, the page shows the rest
       await store.addAgent(owner, deviceId, kinds);
@@ -704,7 +722,13 @@ export function createPage(deps: PageDeps) {
     }
     let detected: AgentDetection[] | string;
     try {
-      detected = await detectNow(a, deviceId);
+      const [state] = await store.deviceStates(owner, [deviceId]);
+      const at = now().getTime();
+      if (state?.detect && state.detectExpiresAt && state.detectExpiresAt.getTime() > at) {
+        detected = state.detect;
+      } else {
+        detected = await detectNow(a, deviceId, deadline - at);
+      }
     } catch (e) {
       if (isRestarting(e)) return ROTATING;
       log.warn("local-agents: detect failed for an add", {
@@ -712,7 +736,12 @@ export function createPage(deps: PageDeps) {
         deviceId,
         err: e instanceof Error ? e.message : String(e),
       });
-      return refuse(UNREACHABLE);
+      return refuse(
+        text(
+          "未能完成设备检测。请重新加载页面，等检测完成后再添加。",
+          "The device scan did not finish. Reload the page and wait for detection before adding again.",
+        ),
+      );
     }
     if (typeof detected === "string") return refuse(text(`设备返回：${detected}`, detected));
     for (const kind of kinds) {

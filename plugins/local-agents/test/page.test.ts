@@ -44,10 +44,12 @@ beforeEach(() => {
   now = Date.parse("2026-12-04T10:00:00Z");
   store.clock = () => now;
   c = fakeCtx();
+  addWaitMs = undefined;
   waitMs = undefined;
   startWaitMs = undefined;
 });
 
+let addWaitMs: number | undefined;
 let waitMs: number | undefined;
 let startWaitMs: number | undefined;
 const page = () =>
@@ -55,6 +57,7 @@ const page = () =>
     store,
     deviceAccess: c.deviceAccess,
     spec: async () => SPEC,
+    ...(addWaitMs !== undefined && { addWaitMs }),
     log: c.log,
     now: () => new Date(now),
     ...(waitMs !== undefined && { backgroundWaitMs: waitMs }),
@@ -78,7 +81,12 @@ const query = (name: string, accountId = ME) =>
   } as UiOrgQueryArgs);
 
 const act = (actionId: string, payload?: unknown) =>
-  page().action({ ...base(), actionId, payload } as unknown as UiOrgActionArgs);
+  page().action({
+    ...base(),
+    signal: new AbortController().signal,
+    actionId,
+    payload,
+  } as unknown as UiOrgActionArgs);
 
 const devices = async () => (await query("devices")) as unknown as DevicesResult;
 const usage = async () => (await query("usage")) as unknown as UsageResult;
@@ -278,6 +286,50 @@ describe("devices", () => {
 
 describe("add", () => {
   const add = (kind: AgentKind, deviceId = MAC) => act("add", { deviceId, kind });
+
+  it("checks service access but reuses a fresh device scan for add", async () => {
+    await saveDetect([detection("codex")]);
+    expect(await add("codex")).toHaveProperty("invalidate");
+    expect(c.ensured).toHaveLength(1);
+    expect(c.requests).toEqual([]);
+    expect(await store.addedAgents(OWNER)).toHaveLength(1);
+  });
+
+  it("checks the entire cached selection before adding anything", async () => {
+    await saveDetect([detection("codex"), detection("claude", { loggedIn: false })]);
+    const result = await act("add", { deviceId: MAC, kinds: ["codex", "claude"] });
+    expect(toastText(result)?.en).toContain("not logged in");
+    expect(await store.addedAgents(OWNER)).toEqual([]);
+  });
+
+  it("keeps an expired scan out of add and bounds a stalled device probe", async () => {
+    await saveDetect([detection("codex")]);
+    now += 60_000;
+    addWaitMs = 50;
+    c.answer(() => new Promise<never>(() => {}));
+    const result = await add("codex");
+    expect(toastText(result)?.en).toContain("Reload");
+    expect(c.requests[0]?.body).toEqual({ op: "detect" });
+    expect(await store.addedAgents(OWNER)).toEqual([]);
+  });
+
+  it("does not start a scan when service startup used the entire add budget", async () => {
+    const ensure = c.deviceAccess.ensureHostService;
+    c.deviceAccess.ensureHostService = async (...args) => {
+      now += 4_000;
+      return ensure(...args);
+    };
+    expect(toastText(await add("codex"))?.en).toContain("Reload");
+    expect(c.requests).toEqual([]);
+    expect(await store.addedAgents(OWNER)).toEqual([]);
+  });
+
+  it("does not use a fresh scan to bypass a device refusal", async () => {
+    await saveDetect([detection("codex")]);
+    c.failEnsure(new DeviceAccessError("capability_missing", "unsupported"));
+    expect(await add("codex")).toHaveProperty("tone", "error");
+    expect(await store.addedAgents(OWNER)).toEqual([]);
+  });
 
   it("validates the whole selection in one probe and preserves existing defaults", async () => {
     await store.addAgent(OWNER, MAC, "claude");
