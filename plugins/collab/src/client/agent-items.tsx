@@ -12,6 +12,7 @@ export function AgentItems() {
     <>
       <TruncatedNote truncated={q.data?.truncated} />
       <ItemList
+        inset="flush"
         label={t(COPY.agentItems)}
         empty={t(COPY.noAgentItems)}
         rows={items.map((i) => ({

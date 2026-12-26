@@ -330,6 +330,7 @@ describe("agent items", () => {
     await flush();
     expect(host.queryCalls("agent.items")).toBe(1);
     const { lastProps } = await import("./fixtures.js");
+    expect(lastProps.ItemList?.inset).toBe("flush");
     const rows = lastProps.ItemList?.rows as { title: string; href: string }[];
     expect(rows).toEqual([
       expect.objectContaining({
