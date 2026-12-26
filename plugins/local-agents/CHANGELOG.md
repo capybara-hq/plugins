@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.21
+
+### Patch Changes
+
+- 9b8d4b4: Recognize GitHub Copilot CLI's full ACP agent and plan mode identifiers when starting a conversation. Continue to reject unrecognized modes and unexpected switches to autopilot.
+
 ## 0.1.0-rc.20
 
 ### Patch Changes
