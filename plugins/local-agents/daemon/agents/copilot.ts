@@ -6,7 +6,7 @@ export const copilot: AcpDescriptor<"copilot"> = {
   binary: "copilot",
   minVersion: "1.0.60",
   testedUpTo: "unverified",
-  version: (out) => /^GitHub Copilot CLI (\d+\.\d+\.\d+)$/m.exec(out.trim())?.[1],
+  version: (out) => /^GitHub Copilot CLI (\d+\.\d+\.\d+)\.?$/m.exec(out.trim())?.[1],
   acpArgs: ["--acp", "--stdio"],
   stripEnv: ["COPILOT_ALLOW_ALL"],
   accountEnv: ["GH_TOKEN", "GITHUB_TOKEN", "COPILOT_PROVIDER_BASE_URL", "COPILOT_PROVIDER_API_KEY"],

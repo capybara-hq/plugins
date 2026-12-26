@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
+import { copilot } from "../../../daemon/agents/copilot.js";
 import { RealRegistry } from "../../../daemon/drivers/registry.js";
 import { fakeMachine, isRequest, Recorder, testLaunch } from "./helpers.js";
 
@@ -46,8 +47,26 @@ it("detects GitHub Copilot CLI at its floor without inferring a login", async ()
   expect(await registry.usage("copilot")).toMatchObject({ unsupported: true });
 });
 
-it("rejects Copilot before 1.0.60 without launching ACP", async () => {
-  const { m, registry, start } = open({ version: "GitHub Copilot CLI 1.0.59" });
+it("recognizes the punctuated Copilot version before an update notice", async () => {
+  const { registry } = open({
+    version: "GitHub Copilot CLI 1.0.129.\nRun 'copilot update' to check for updates.",
+  });
+  expect((await registry.detect()).find((a) => a.kind === "copilot")).toMatchObject({
+    version: "1.0.129",
+    loggedIn: null,
+    outdated: false,
+  });
+});
+
+it.each(["1.0.129..", "1.0.129.1", "1.0.129-beta", "1.0.129 extra"])(
+  "does not truncate an unexpected Copilot version %s",
+  (version) => {
+    expect(copilot.version(`GitHub Copilot CLI ${version}`)).toBeUndefined();
+  },
+);
+
+it.each(["1.0.59", "1.0.59."])("rejects Copilot %s without launching ACP", async (version) => {
+  const { m, registry, start } = open({ version: `GitHub Copilot CLI ${version}` });
   expect((await registry.detect()).find((a) => a.kind === "copilot")).toMatchObject({
     outdated: true,
   });
