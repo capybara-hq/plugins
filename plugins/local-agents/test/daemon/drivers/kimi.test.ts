@@ -347,6 +347,7 @@ function asdfMachine() {
   const shim = join(shims, "kimi");
   const contents = `#!/usr/bin/env bash\n# asdf-plugin: nodejs ${process.versions.node}\nexec asdf exec "kimi" "$@"`;
   writeFileSync(shim, contents, { mode: 0o755 });
+  writeFileSync(join(shims, "node"), "#!/bin/sh\nexit 73\n", { mode: 0o755 });
   symlinkSync(process.execPath, join(bin, "node"));
   const entry = join(dist, "main.mjs");
   const fixtures = fileURLToPath(new URL("../../fixtures/bin/", import.meta.url));

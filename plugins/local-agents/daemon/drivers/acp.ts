@@ -20,7 +20,7 @@ import { OPEN_REQUESTS_MAX } from "../protocol.js";
 import { AcpEvents } from "./acp-events.js";
 import { BaseDriver, checkDirectory, type DriverContext, errorText, LaunchError } from "./base.js";
 import { acpEnv, probeLogin, probeVersion, recordAcpLogin } from "./detect.js";
-import { acpExecutable } from "./probe.js";
+import { acpCommand, acpExecutable } from "./probe.js";
 import {
   JsonRpcPeer,
   killTree,
@@ -265,8 +265,7 @@ export class AcpDriver extends BaseDriver {
         "identity_mismatch",
       );
     const proc = spawnAgent(
-      file,
-      [...d.acpArgs, ...mode.native.launchArgs],
+      ...acpCommand(d, file, this.ctx.env, [...d.acpArgs, ...mode.native.launchArgs]),
       { cwd: opts.cwd, env: acpEnv(d, this.ctx.env) },
       (child) => this.recordLaunch(child),
     );

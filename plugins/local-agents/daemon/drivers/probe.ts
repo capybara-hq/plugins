@@ -15,6 +15,15 @@ import { LaunchError } from "../failure.js";
 import type { AgentEnvOptions } from "./detect.js";
 import { agentEnv, type Env, findExecutable, parseVersion, runCommand } from "./process.js";
 
+function asdfKimiEntry(home: string) {
+  return join(
+    home,
+    ".asdf/installs/nodejs",
+    process.versions.node,
+    "lib/node_modules/@moonshot-ai/kimi-code/dist/main.mjs",
+  );
+}
+
 // Never run an asdf shim to identify Kimi. Only map the exact single-version
 // Node shim to its npm entry when the daemon already runs that Node installation.
 // All callers still apply the normal Kimi identity checks to the resolved file.
@@ -37,16 +46,26 @@ export function acpExecutable(d: AcpDescriptor, env: Env) {
     const prefix = join(root, "installs/nodejs", process.versions.node);
     if (realpathSync(join(prefix, "bin/node")) !== realpathSync(process.execPath)) return file;
     const entry = realpathSync(join(prefix, "bin/kimi"));
-    if (
-      entry !== join(prefix, "lib/node_modules/@moonshot-ai/kimi-code/dist/main.mjs") ||
-      !statSync(entry).isFile()
-    )
-      return file;
+    if (entry !== asdfKimiEntry(env.HOME) || !statSync(entry).isFile()) return file;
     accessSync(entry, constants.X_OK);
     return entry;
   } catch {
     return file;
   }
+}
+
+// The npm entry uses env node. Do not let a project-local asdf selection
+// replace the verified runtime between version, handshake and launch.
+export function acpCommand(
+  d: VersionProbe,
+  file: string,
+  env: Env,
+  args: readonly string[],
+): [string, string[]] {
+  if (d.kind === "kimi" && env.HOME && file === asdfKimiEntry(env.HOME)) {
+    return [process.execPath, [file, ...args]];
+  }
+  return [file, [...args]];
 }
 
 type VersionProbe = Pick<
@@ -127,7 +146,7 @@ export async function probeVersion(
   const key = probeKey(d, file, o, args);
   const cached = purpose === "detect" ? versions.get(o.env, key) : undefined;
   if (cached !== undefined) return cached ?? undefined;
-  const r = await runCommand(file, args, {
+  const r = await runCommand(...acpCommand(d, file, o.env, args), {
     cwd: o.home,
     env: acpEnv(d, o.env),
     timeoutMs: Math.max(1, Math.round(10000 * (o.timeoutScale ?? 1))),

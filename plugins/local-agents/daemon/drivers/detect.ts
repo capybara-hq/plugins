@@ -4,6 +4,7 @@
 // bounded; one that does not answer leaves its field unknown.
 
 import {
+  acpCommand,
   acpEnv,
   acpExecutable,
   dedicatedProbe,
@@ -232,7 +233,7 @@ function command(
   args: readonly string[],
   ms = PROBE_TIMEOUT_MS,
 ) {
-  return runCommand(file, [...args], {
+  return runCommand(...acpCommand(d, file, o.env, args), {
     cwd: o.home,
     env: acpEnv(d, o.env),
     timeoutMs: scaled(o, ms),
@@ -280,7 +281,10 @@ async function initialize(
       file = realpathSync(file);
       if (d.preExecIdentity(file) !== "ok") return null;
     }
-    const child = spawnAgent(file, [...d.acpArgs], { cwd, env: acpEnv(d, o.env) });
+    const child = spawnAgent(...acpCommand(d, file, o.env, d.acpArgs), {
+      cwd,
+      env: acpEnv(d, o.env),
+    });
     try {
       const peer = new JsonRpcPeer(child, {
         jsonrpc: true,
