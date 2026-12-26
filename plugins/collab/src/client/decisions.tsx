@@ -118,15 +118,17 @@ export function DecisionItem({ decision }: { decision: DecisionRow }) {
           tone: decision.state === "open" ? ("accent" as const) : ("default" as const),
         },
       })}
-      meta={meta}
-      marks={
-        <Stack direction="row" gap={4}>
+      meta={
+        <Stack direction="row" gap={8} wrap>
           <Badge tone={decision.state === "open" ? "accent" : "default"}>
             {t(STATE_LABEL[decision.state])}
           </Badge>
           {decision.blocking && decision.state === "open" && (
             <Badge tone="warn">{t(COPY.blocking)}</Badge>
           )}
+          <Text variant="small" tone="muted" pre>
+            {meta}
+          </Text>
         </Stack>
       }
     >
