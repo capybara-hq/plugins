@@ -1,6 +1,6 @@
 {
   "name": "@capybara-hq/plugin-local-agents",
-  "version": "0.1.0-rc.18",
+  "version": "0.1.0-rc.19",
   "capybara": {
     "minKernel": "0.1.0-rc.214"
   },

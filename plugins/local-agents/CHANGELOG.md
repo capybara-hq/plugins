@@ -1,5 +1,13 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.19
+
+### Patch Changes
+
+- f08441d: Recheck pending service status automatically without telling people that a device confirmation is required during routine refreshes.
+- 98cb2d2: Recognize GitHub Copilot CLI versions printed with a trailing period and apply the existing minimum version check to them.
+- 7a34172: Detect and launch Kimi Code through its npm entry when a single-version asdf shim matches the running Node installation. Keep rejecting unrecognized wrappers and legacy Python versions.
+
 ## 0.1.0-rc.18
 
 ### Patch Changes
