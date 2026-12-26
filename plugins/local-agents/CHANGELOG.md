@@ -1,5 +1,12 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.22
+
+### Patch Changes
+
+- faa3ada: Report Kimi Code subscription restrictions without marking the device signed out or blocking new conversations after a provider switch.
+- 24dbbd5: Use each Codex or Claude Code model's reported effort choices in settings and when starting conversations. Clear incompatible choices on model changes and omit stale saved effort values without rewriting preferences.
+
 ## 0.1.0-rc.21
 
 ### Patch Changes
