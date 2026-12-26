@@ -37,6 +37,7 @@ import type {
 import {
   ALPHA_MIN,
   type Camera,
+  controlStrip,
   draw,
   fitCamera,
   hitTest,
@@ -719,7 +720,7 @@ function GraphControls({ onZoom, onFit }: { onZoom(factor: number): void; onFit(
 
 function selectionPoint(sim: Sim, id: string | null, camera: Camera) {
   const node = id === null ? undefined : sim.nodes[sim.index.get(id) ?? -1];
-  return node && { x: node.x * camera.k + camera.x, y: node.y * camera.k + camera.y };
+  return node && { x: node.x * camera.k + camera.x, y: node.y * camera.k + camera.y, r: node.r };
 }
 
 interface GraphViewProps {
@@ -778,13 +779,22 @@ function GraphView(props: GraphViewProps) {
     // Follow the selected node during pan, zoom and simulation without changing the camera.
     const stage = wrapRef.current;
     const selected = selectionPoint(sim, p.selectedId, camRef.current);
-    const edge = selected && selected.y < h / 2 ? "bottom" : "top";
     if (stage) {
-      if (stage.dataset.controls !== edge) stage.dataset.controls = edge;
-      const space = selected ? Math.max(selected.y, h - selected.y) : h;
-      const limit = Math.floor(Math.min(space, h)).toString();
-      if (stage.style.getPropertyValue("--cx-memory-space") !== `${limit}px`) {
-        stage.style.setProperty("--cx-memory-space", `${limit}px`);
+      const { edge, space } = controlStrip(w, h, selected, camRef.current.k, p.motion);
+      if (stage.dataset.controls !== edge) {
+        // At extreme zoom a selection can fill the stage. Keep keyboard fit reachable.
+        if (
+          edge === "hidden" &&
+          stage.contains(document.activeElement) &&
+          document.activeElement !== canvas
+        ) {
+          canvas.focus({ preventScroll: true });
+        }
+        stage.dataset.controls = edge;
+      }
+      const limit = `${space}px`;
+      if (stage.style.getPropertyValue("--cx-memory-space") !== limit) {
+        stage.style.setProperty("--cx-memory-space", limit);
       }
     }
     draw(ctx, sim, camRef.current, readPalette(canvas), {
@@ -820,14 +830,17 @@ function GraphView(props: GraphViewProps) {
     if (!motion) paint();
   }, [nodes, edges, agentLabel, motion, fit, paint]);
 
-  // Reset manual pan and zoom for a new selection.
-  const { fitSignal } = props;
-  useEffect(() => {
-    if (fitSignal === 0) return;
+  const resetCamera = useCallback(() => {
     movedRef.current = false;
     fit();
     paint();
-  }, [fitSignal, fit, paint]);
+  }, [fit, paint]);
+
+  // Reset manual pan and zoom for a new selection.
+  const { fitSignal } = props;
+  useEffect(() => {
+    if (fitSignal !== 0) resetCamera();
+  }, [fitSignal, resetCamera]);
 
   // redraw when what is highlighted changes (reduced motion has no loop to pick it up)
   const { selectedId, highlight } = props;
@@ -1019,6 +1032,11 @@ function GraphView(props: GraphViewProps) {
   // keyboard: step through the memories in path order, Enter opens, Escape closes the panel
   const onKeyDown = (e: KeyboardEvent<HTMLCanvasElement>) => {
     if (e.defaultPrevented) return;
+    if (e.key === "0" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      resetCamera();
+      return;
+    }
     const sim = simRef.current;
     if (sim === null) return;
     const order = sim.nodes.flatMap((n, i) => (n.kind === "memory" ? [i] : []));
@@ -1103,11 +1121,7 @@ function GraphView(props: GraphViewProps) {
         </div>
       ) : null}
       <GraphControls
-        onFit={() => {
-          movedRef.current = false;
-          fit();
-          paint();
-        }}
+        onFit={resetCamera}
         onZoom={(factor) => {
           const sim = simRef.current;
           if (!sim) return;

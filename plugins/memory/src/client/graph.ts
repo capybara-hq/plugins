@@ -371,6 +371,37 @@ export interface Camera {
 export const MIN_ZOOM = 0.15;
 export const MAX_ZOOM = 4;
 
+const MEMORY_DRIFT = 1.4;
+const SELECTION_RING = 3.5;
+const SELECTION_STROKE = 2;
+
+/** Largest unobstructed strip along an edge, measured in CSS pixels before the control inset.
+ * Prefer a full-width row; a column keeps the actions reachable when the row is too short. */
+export function controlStrip(
+  width: number,
+  height: number,
+  selected: { x: number; y: number; r: number } | undefined,
+  zoom: number,
+  motion: boolean,
+) {
+  if (!selected) return { edge: "top", space: height };
+  // The outline scales with the camera, but its stroke stays two CSS pixels wide.
+  const clearance =
+    (selected.r + SELECTION_RING + (motion ? MEMORY_DRIFT : 0)) * zoom + SELECTION_STROKE / 2;
+  const vertical = Math.floor(
+    Math.min(height, Math.max(selected.y, height - selected.y) - clearance),
+  );
+  const horizontal = Math.floor(
+    Math.min(width, Math.max(selected.x, width - selected.x) - clearance),
+  );
+  if (vertical >= 128 || (vertical >= 68 && horizontal < 156)) {
+    return { edge: selected.y < height / 2 ? "bottom" : "top", space: vertical };
+  }
+  if (horizontal >= 104)
+    return { edge: selected.x < width / 2 ? "right" : "left", space: horizontal };
+  return { edge: "hidden", space: 0 };
+}
+
 export const toWorld = (cam: Camera, sx: number, sy: number): { x: number; y: number } => ({
   x: (sx - cam.x) / cam.k,
   y: (sy - cam.y) / cam.k,
@@ -512,8 +543,8 @@ export function draw(
     if (!st.motion || n.kind !== "memory") return { x: n.x, y: n.y };
     const p = n.phase * Math.PI * 2;
     return {
-      x: n.x + Math.sin(st.time / 1700 + p) * 1.4,
-      y: n.y + Math.cos(st.time / 2100 + p) * 1.4,
+      x: n.x + Math.sin(st.time / 1700 + p) * MEMORY_DRIFT,
+      y: n.y + Math.cos(st.time / 2100 + p) * MEMORY_DRIFT,
     };
   };
   const pos = nodes.map(drift);
@@ -655,9 +686,9 @@ export function draw(
     if (n.id === st.selectedId) {
       ctx.globalAlpha = 1;
       ctx.strokeStyle = pal.ink;
-      ctx.lineWidth = 2 * px;
+      ctx.lineWidth = SELECTION_STROKE * px;
       ctx.beginPath();
-      ctx.arc(p.x, p.y, n.r + 3.5, 0, Math.PI * 2);
+      ctx.arc(p.x, p.y, n.r + SELECTION_RING, 0, Math.PI * 2);
       ctx.stroke();
     }
   });

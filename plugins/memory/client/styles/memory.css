@@ -362,8 +362,24 @@
   box-shadow: var(--cb-shadow-float);
 }
 
-.cx-memory-page[data-panel="open"] .cx-memory-controls {
-  max-height: max(52px, calc(var(--cx-memory-space, 50%) - var(--cb-space-6)));
+.cx-memory-stage[data-controls="top"] .cx-memory-controls,
+.cx-memory-stage[data-controls="bottom"] .cx-memory-controls {
+  max-height: calc(var(--cx-memory-space) - 2 * var(--cb-space-2));
+}
+
+.cx-memory-stage[data-controls="left"] .cx-memory-controls,
+.cx-memory-stage[data-controls="right"] .cx-memory-controls {
+  max-width: min(320px, calc(var(--cx-memory-space) - 2 * var(--cb-space-2)));
+  overflow-wrap: anywhere;
+}
+
+.cx-memory-stage[data-controls="right"] .cx-memory-controls {
+  left: auto;
+  right: var(--cb-space-2);
+}
+
+.cx-memory-stage[data-controls="hidden"] .cx-memory-controls {
+  display: none;
 }
 
 .cx-memory-stage[data-controls="bottom"] .cx-memory-controls {

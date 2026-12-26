@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   AGENT_ID,
   brightnessOf,
+  controlStrip,
   dirId,
   draw,
   fitCamera,
@@ -125,6 +126,45 @@ describe("layout", () => {
     expect(at(sim, "m-reply")?.recent).toBe(true);
     expect(at(sim, "m-plan")?.recent).toBe(false);
     expect(at(sim, "m-probe")?.brightness).toBe(0.25);
+  });
+});
+
+describe("graph control placement", () => {
+  it("uses a side column when the top row would cover a zoomed selection", () => {
+    const node = { x: 100, y: 108, r: radiusOf(10_000) };
+    // The 2x selection outline reaches x=144, leaving 196 px on the right.
+    expect(controlStrip(340, 216, node, 2, false)).toEqual({ edge: "right", space: 196 });
+    expect(controlStrip(340, 216, { ...node, x: 240 }, 2, false)).toEqual({
+      edge: "left",
+      space: 196,
+    });
+    expect(controlStrip(340, 216, node, 2, true)).toEqual({ edge: "right", space: 193 });
+    expect(controlStrip(340, 216, node, 4, true)).toEqual({ edge: "right", space: 147 });
+  });
+
+  it("clears the entire moving ring at each zoom and collapses only if no edge fits", () => {
+    for (const k of [0.15, 1, 2, 4]) {
+      for (const x of [10, 100, 170, 240, 330]) {
+        for (const y of [10, 60, 108, 156, 206]) {
+          const node = { x, y, r: 18 };
+          const { edge, space } = controlStrip(340, 216, node, k, true);
+          const limits: Record<string, number> = {
+            left: x,
+            right: 340 - x,
+            top: y,
+            bottom: 216 - y,
+          };
+          const clearance = (18 + 3.5 + 1.4) * k + 1;
+          if (edge === "hidden") {
+            expect(Math.max(x, 340 - x) - clearance).toBeLessThan(104);
+            expect(Math.max(y, 216 - y) - clearance).toBeLessThan(68);
+          } else {
+            expect(space + clearance).toBeLessThanOrEqual(limits[edge] ?? 0);
+          }
+        }
+      }
+    }
+    expect(controlStrip(340, 216, { x: 170, y: 108, r: 18 }, 4, true).edge).toBe("hidden");
   });
 });
 

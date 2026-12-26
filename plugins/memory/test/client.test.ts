@@ -606,6 +606,42 @@ describe("memory page", () => {
     expect(calls).toHaveLength(1);
   });
 
+  it("restores controls with keyboard fit after a selection fills the stage", async () => {
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(340);
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(216);
+    const draws = vi.spyOn(graph, "draw");
+    const memory = node("m2", "feedback/reply-in-chinese.md", 1000);
+    render({ answer: openAnswer, data: pageData({ nodes: [memory], edges: [], total: 1 }) });
+    const canvas = document.querySelector("canvas") as HTMLCanvasElement;
+    await act(async () => {
+      canvas.focus();
+      for (const key of ["Home", "Enter"]) {
+        canvas.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      }
+    });
+    const last = draws.mock.calls.at(-1);
+    if (!last) throw new Error("Missing canvas");
+    const [, sim, cam] = last;
+    const selected = sim.nodes.find((n) => n.id === "m2");
+    if (!selected) throw new Error("Missing memory");
+    // Pin zoom to the center of the stage with the selected memory under it.
+    selected.x = (170 - cam.x) / cam.k;
+    selected.y = (108 - cam.y) / cam.k;
+    await click(buttons("Legend and zoom")[0]);
+    await act(async () => {
+      buttons("Zoom in")[0]?.focus();
+      canvas.dispatchEvent(new WheelEvent("wheel", { deltaY: -4000, clientX: 170, clientY: 108 }));
+    });
+    expect(canvas.parentElement?.dataset.controls).toBe("hidden");
+    expect(document.activeElement).toBe(canvas);
+    await act(async () => {
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "0", bubbles: true }));
+    });
+    expect(canvas.parentElement?.dataset.controls).not.toBe("hidden");
+    expect(draws.mock.calls.at(-1)?.[4].selectedId).toBe("m2");
+    expect(buttons("Legend and zoom")[0]?.getAttribute("aria-expanded")).toBe("false");
+  });
+
   it("pinches around the moving midpoint without interpreting either release as a tap", async () => {
     vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(340);
     vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(216);

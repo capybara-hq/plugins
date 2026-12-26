@@ -60,8 +60,8 @@ export const COPY = {
   linkLegend: { zh: "实线：记忆里写下的链接", en: "Solid: links written in memories" },
   semanticLegend: { zh: "虚线：语义相近", en: "Dashed: semantically close" },
   hint: {
-    zh: "拖动节点 · 拖动空白处平移 · 滚轮缩放 · 方向键逐条浏览",
-    en: "Drag nodes · drag the background to pan · scroll to zoom · arrow keys to step through",
+    zh: "拖动节点 · 拖动空白处平移 · 滚轮缩放 · 方向键逐条浏览 · 按 0 适配视图",
+    en: "Drag nodes · drag the background to pan · scroll to zoom · arrow keys to step through · 0 to fit",
   },
   path: { zh: "路径", en: "Path" },
   description: { zh: "描述", en: "Description" },
@@ -106,8 +106,8 @@ export const adminViewing = (name: string): Copy => ({
 });
 
 export const canvasLabel = (n: number): Copy => ({
-  zh: `记忆图谱，共 ${n} 条记忆。用方向键逐条浏览，回车打开，Esc 关闭。`,
-  en: `Memory graph with ${n} memories. Use the arrow keys to step through them, Enter to open one and Escape to close it.`,
+  zh: `记忆图谱，共 ${n} 条记忆。用方向键逐条浏览，回车打开，Esc 关闭，按 0 适配视图。`,
+  en: `Memory graph with ${n} memories. Use the arrow keys to step through them, Enter to open one, Escape to close it and 0 to fit the graph.`,
 });
 
 export const bytesOf = (n: number, max: number): Copy => ({
