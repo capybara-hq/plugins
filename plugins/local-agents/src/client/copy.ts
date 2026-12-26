@@ -60,6 +60,10 @@ export const COPY = {
     zh: "设备已离线：连接上线后才能添加智能体或查看用量。",
     en: "The device is offline; connect it to add agents or see usage.",
   },
+  checkingService: {
+    zh: "正在检查服务状态。如有确认请求，请在设备上查看。",
+    en: "Checking service status. If a prompt appears, review it on the device.",
+  },
   starting: { zh: "正在启动，请在这台电脑上确认。", en: "Starting; confirm on this computer." },
   noDevices: { zh: "还没有个人设备", en: "No personal devices yet" },
   noDevicesHint: {
@@ -136,6 +140,7 @@ export const UI = {
   device: words("设备", "Devices"),
   back: words("返回", "Back"),
   running: words("运行中", "Running"),
+  checkingService: words("检查中", "Checking"),
   waiting: words("等待确认", "Needs consent"),
   restart: words("重启中", "Restarting"),
   seen: words("上次在线", "Last seen"),

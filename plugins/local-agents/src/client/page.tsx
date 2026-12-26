@@ -47,11 +47,13 @@ function DeviceBadge({ d }: { d: Device }) {
       ? words("已拒绝", "Denied")
       : d.starting
         ? words("启动中", "Starting")
-        : busy(d)
-          ? UI.waiting
-          : d.serviceState === "running"
-            ? UI.running
-            : null;
+        : d.serviceState === "waiting" && !d.step
+          ? UI.checkingService
+          : busy(d)
+            ? UI.waiting
+            : d.serviceState === "running"
+              ? UI.running
+              : null;
   return (
     <Badge wrap>
       <Text variant="small" icon="cpu">
@@ -129,8 +131,11 @@ export function AgentsPage() {
   const usage = usePluginQuery<UsageResult>(QUERY_USAGE, {});
   const [polls, setPolls] = useState(0);
 
-  const awaitingConsent = devices.data?.devices.some((d) => d.starting);
-  const measuring = devices.data?.refreshing === true || usage.data?.refreshing === true;
+  const pendingStart = devices.data?.devices.some(
+    (d) => d.online && (d.starting || (d.serviceState === "waiting" && !d.step && !d.restarting)),
+  );
+  const measuring =
+    pendingStart || devices.data?.refreshing === true || usage.data?.refreshing === true;
   // a passive load asked the devices for fresh probes: read their answers once they are in
   useEffect(() => {
     if (!measuring) {
@@ -144,10 +149,10 @@ export function AgentsPage() {
         devices.refetch();
         usage.refetch();
       },
-      awaitingConsent && polls < 3 ? 1500 : POLL_MS,
+      pendingStart && polls < 3 ? 1500 : POLL_MS,
     );
     return () => clearTimeout(timer);
-  }, [measuring, awaitingConsent, polls, devices.refetch, usage.refetch]);
+  }, [measuring, pendingStart, polls, devices.refetch, usage.refetch]);
 
   /** Runs an action; a result without `invalidate` is a refusal whose toast is the fix. */
   const run: Run = async (id, payload) => {
@@ -280,7 +285,7 @@ export function AgentsPage() {
                 ) : d.step ? (
                   <StepBlock step={d.step} />
                 ) : (
-                  <Text>{t(COPY.starting)}</Text>
+                  <Text>{t(d.starting ? COPY.starting : COPY.checkingService)}</Text>
                 )}
                 {d.serviceState === "denied" ? (
                   <Refresh d={d} run={run} check />
@@ -293,7 +298,7 @@ export function AgentsPage() {
                         usage.refetch();
                       }}
                     >
-                      {t(COPY.check)}
+                      {t(d.starting ? COPY.check : UI.check)}
                     </Button>
                   )
                 )}
