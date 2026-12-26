@@ -18,6 +18,7 @@ function makeEnv(over: Partial<DoctorEnv> & { missing?: string[] } = {}): Doctor
         };
       }
       if (cmd === "git" && args[0] === "config") {
+        if (args.includes("core.hooksPath")) return { status: 0, stdout: ".githooks\n" };
         return { status: 0, stdout: args[1] === "user.name" ? "Grant\n" : "g@example.com\n" };
       }
       return { status: 0, stdout: "" };
@@ -46,6 +47,7 @@ describe("runDoctor", () => {
       "deps",
       "docker",
       "skills-link",
+      "git-hooks",
       "remotes",
       "git-identity",
       "gh",
@@ -92,6 +94,21 @@ describe("runDoctor", () => {
     const c = byId(checks, "skills-link");
     expect(c.status).toBe("fail");
     expect(c.fix).toContain("git config core.symlinks true");
+  });
+
+  it("missing core.hooksPath fails git-hooks with fix", async () => {
+    const base = makeEnv();
+    const checks = await runDoctor({
+      ...base,
+      exec(cmd, args) {
+        if (cmd === "git" && args.includes("core.hooksPath")) return { status: 1, stdout: "" };
+        return base.exec(cmd, args);
+      },
+    });
+    expect(byId(checks, "git-hooks")).toMatchObject({
+      status: "fail",
+      fix: "node .githooks/install.mjs --force",
+    });
   });
 
   it("gh missing warns, ok stays true", async () => {

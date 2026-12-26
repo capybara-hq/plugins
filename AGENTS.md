@@ -23,7 +23,7 @@ plugins. Data locations keep their old names (`plugin_<name>` schemas, `/plugin-
 | `.capybara-plugin/marketplace.json` | The official marketplace (`capybara-official`): one npm entry per plugin at its current version with the sha512 of its reproducible pack; written only by `capybara-plugin marketplace --write` in the Version Packages PR, which replaces a plugin's entry when its version moves (older versions stay installable by direct npm import) |
 | `tools/ci` | The CI plan for a diff (`tools/ci/src/affected.ts`, run by the `changes` job); `tools/ci/README.md` covers the advisory isolated plugins workflow |
 | `tools/dev` | `pnpm doctor:env` and `pnpm verify` (same JSON contract as core's) |
-| `tools/worktree` | `pnpm wt:new` / `wt:rm` / `wt:ls`, paired with `.claude/hooks/branch-safety.sh` |
+| `tools/worktree` | `pnpm wt:new` / `wt:rm` / `wt:ls` / `wt:prune`, paired with `.githooks/` and `.claude/hooks/branch-safety.sh` |
 | `tools/checks` | `check:plugin-icons`, `check:plugin-descriptions`, `check:synced-skills`, `check:skills-frontmatter`, and the workflow layout tests |
 | `tools/icons` | `pnpm icons:generate`: writes a functional plugin's composed `icon.svg` from the pixel capybara bitmap and one of the seven function glyphs |
 | `.agents/skills/` | Agent-facing skills (`.claude/skills` symlinks here): the author half of core's writing skills, plus `onboarding`, `contributing`, `reviewing-prs`, synced from `capybara-hq/.github` (edit them there and run the sync; `check:synced-skills` rejects in-place edits) |
@@ -113,7 +113,7 @@ pnpm check:marketplace   # capybara-plugin marketplace --check
 pnpm test        # vitest run (needs Docker: Testcontainers PostgreSQL / Valkey, device-docker)
 pnpm exec vitest run plugins/<name>   # one plugin's tests, from the repo root
 pnpm pack-plugins        # every plugin into artifacts/plugins
-pnpm wt:new <branch>     # start a task worktree
+pnpm wt:new <branch>     # start a task worktree (`pnpm wt:prune` cleans merged ones)
 pnpm doctor:env          # check your environment (--json; use pnpm -s for clean JSON)
 pnpm verify --fast       # the local check before pushing: lint, typecheck, custom checks, ~12 s, no
                          # upstream remote; then the tests of the files you changed (pnpm exec vitest
@@ -145,11 +145,11 @@ workers and other tests' child processes run plain Node. This is temporary, unti
 ## Branches and worktrees
 
 - The main checkout's HEAD stays on `main`. All task work happens in a worktree:
-  `pnpm wt:new <branch> [--from origin/main] [--no-install]` creates `.claude/worktrees/<dir>`
-  (gitignored) from the upstream `main`; after merge, `pnpm wt:rm <branch>`.
-- `.claude/hooks/branch-safety.sh` (PreToolUse, wired in `.claude/settings.json`) enforces this: no
-  pushes to `main`; no switching the main checkout to `feat/` `fix/` `docs/` `chore/` `test/`
-  `refactor/` branches.
+  `pnpm wt:new <branch> [--from origin/main] [--no-install]` creates `.worktrees/<dir>`
+  (gitignored) from the upstream `main`; after merge, `pnpm wt:rm <branch>` or `pnpm wt:prune`.
+- `.githooks/` (`core.hooksPath`, plus `.claude/hooks/branch-safety.sh` in `.claude/settings.json`)
+  enforces this: no commits or pushes on `main`; no switching the main checkout to `feat/` `fix/`
+  `docs/` `chore/` `test/` `refactor/` branches.
 
 ## CI and checks
 
@@ -176,7 +176,7 @@ workers and other tests' child processes run plain Node. This is temporary, unti
   | `check:plugin-icons`, `check:plugin-descriptions`, `check:synced-skills`, `check:skills-frontmatter` | full | reads every plugin's icon reference, manifest description and a few small files |
   | `capybara-plugin marketplace --check`; on PRs with `--base "$(git rev-parse HEAD^1)"`: a plugin's version may only increase, a same version keeps its integrity, and changed entries match their packs | full | packs every public plugin, seconds; the release gate depends on it |
   | `pnpm pack-plugins` (artifact `plugin-packages`), commitlint (PRs) | full | cheap |
-  | `test` (vitest; Docker on the runner; live tests skip without their env vars) | by diff | the changed plugins plus every plugin that depends on them (by `plugin.json` dependencies or package.json dependencies, transitively); `.claude/hooks/**` and `.claude/settings.json` run `tools/worktree`, `.agents/**` runs `tools/checks`; 2 duration-balanced shards on a full run, else 1 |
+  | `test` (vitest; Docker on the runner; live tests skip without their env vars) | by diff | the changed plugins plus every plugin that depends on them (by `plugin.json` dependencies or package.json dependencies, transitively); `.githooks/**`, `.claude/hooks/**` and `.claude/settings.json` run `tools/worktree`, `.agents/**` runs `tools/checks`; 2 duration-balanced shards on a full run, else 1 |
 
   - **Run everything** when the diff touches root `package.json`, `pnpm-lock.yaml` (core package
     upgrades), `pnpm-workspace.yaml`, `vitest.config.*`, `tsconfig*.json`, `biome.json`,

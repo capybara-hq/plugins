@@ -13,15 +13,15 @@ export function git(cwd: string, ...args: string[]): string {
 
 export interface Sandbox {
   base: string;
-  /** 主 checkout（HEAD 在 main） */
+  /** Main checkout (HEAD on `main`). */
   main: string;
   origin: string;
   cleanup: () => void;
 }
 
 /**
- * 临时仓库：裸仓库 origin（main + 远端分支 feat/remote）与它的 clone（主 checkout）。
- * `ignoreWorktrees` 为 false 时 .gitignore 不含 .claude/worktrees/。
+ * Temporary repository: bare `origin` (`main` + remote branch `feat/remote`) and its clone (`main`).
+ * When `ignoreWorktrees` is false, `.gitignore` omits `.worktrees/`.
  */
 export function makeRepo(opts: { ignoreWorktrees?: boolean } = {}): Sandbox {
   const base = realpathSync(mkdtempSync(join(tmpdir(), "cap-wt-")));
@@ -33,7 +33,9 @@ export function makeRepo(opts: { ignoreWorktrees?: boolean } = {}): Sandbox {
   git(seed, "init", "-q", "-b", "main");
   writeFileSync(
     join(seed, ".gitignore"),
-    opts.ignoreWorktrees === false ? "node_modules\n" : "node_modules\n.claude/worktrees/\n",
+    opts.ignoreWorktrees === false
+      ? "node_modules\n"
+      : "node_modules\n.worktrees/\n.claude/worktrees/\n",
   );
   git(seed, "add", ".");
   git(seed, "commit", "-q", "-m", "init");

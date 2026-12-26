@@ -81,6 +81,21 @@ export async function runDoctor(env: DoctorEnv): Promise<Check[]> {
         }),
   });
 
+  const hooksPath = env.exec("git", ["config", "--get", "core.hooksPath"]);
+  const hooksVal = hooksPath.stdout.trim();
+  const hooksOk = hooksPath.status === 0 && hooksVal === ".githooks";
+  checks.push({
+    id: "git-hooks",
+    title: "Git branch-safety hooks",
+    status: hooksOk ? "pass" : "fail",
+    detail: hooksOk
+      ? "core.hooksPath is .githooks"
+      : hooksPath.status === 0 && hooksVal !== ""
+        ? `core.hooksPath is "${hooksVal}", expected ".githooks"`
+        : "core.hooksPath is not set (.githooks are inactive)",
+    ...(hooksOk ? {} : { fix: "node .githooks/install.mjs --force" }),
+  });
+
   const remotes = parseRemoteConfig(env.exec("git", REMOTE_URL_CONFIG_ARGS).stdout);
   const upstream = findUpstream(remotes, "plugins");
   checks.push({

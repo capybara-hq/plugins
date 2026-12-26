@@ -4,7 +4,7 @@
  *   node tools/dev/src/doctor-cli.ts [--json] [--fix]
  *
  * Runs before `pnpm install`, so it imports only Node built-ins and relative files.
- * `--fix` only runs `pnpm install` when the `deps` check fails.
+ * `--fix` runs `pnpm install` when `deps` fails and installs `.githooks` when `git-hooks` fails.
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, readlinkSync } from "node:fs";
@@ -47,9 +47,21 @@ const env: DoctorEnv = {
 const args = process.argv.slice(2);
 const json = args.includes("--json");
 let checks = await runDoctor(env);
-if (args.includes("--fix") && checks.some((c) => c.id === "deps" && c.status === "fail")) {
-  console.error("Running pnpm install ...");
-  spawnSync("pnpm", ["install"], { cwd: root, stdio: ["ignore", json ? 2 : 1, 2] });
-  checks = await runDoctor(env);
+if (args.includes("--fix")) {
+  let fixed = false;
+  if (checks.some((c) => c.id === "deps" && c.status === "fail")) {
+    console.error("Running pnpm install ...");
+    spawnSync("pnpm", ["install"], { cwd: root, stdio: ["ignore", json ? 2 : 1, 2] });
+    fixed = true;
+  }
+  if (checks.some((c) => c.id === "git-hooks" && c.status === "fail")) {
+    console.error("Installing Git hooks (.githooks) ...");
+    spawnSync(process.execPath, [".githooks/install.mjs", "--force"], {
+      cwd: root,
+      stdio: ["ignore", json ? 2 : 1, 2],
+    });
+    fixed = true;
+  }
+  if (fixed) checks = await runDoctor(env);
 }
 process.exitCode = printReport(checks, json);
