@@ -12,6 +12,7 @@
     "node": ">=24"
   },
   "scripts": {
+    "prepare": "node .githooks/install.mjs",
     "doctor:env": "node tools/dev/src/doctor-cli.ts",
     "verify": "tsx tools/dev/src/verify-cli.ts",
     "lint": "biome check .",
@@ -33,7 +34,8 @@
     "release": "pnpm build:ui && capybara-plugin release",
     "wt:new": "tsx tools/worktree/src/cli.ts new",
     "wt:rm": "tsx tools/worktree/src/cli.ts rm",
-    "wt:ls": "tsx tools/worktree/src/cli.ts ls"
+    "wt:ls": "tsx tools/worktree/src/cli.ts ls",
+    "wt:prune": "tsx tools/worktree/src/cli.ts prune"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.5.15",

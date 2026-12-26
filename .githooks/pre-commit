@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Universal Git pre-commit hook (enforced for all AI agents, IDEs, and CLI sessions).
+# 1. Blocks direct commits on `main` (override locally with `git config capybara.allowMainCommit true`).
+# 2. Blocks commits on task branches (`feat/*`, `fix/*`, `docs/*`, `chore/*`, `test/*`, `refactor/*`)
+#    inside the main checkout so the main checkout stays clean on `main` (override locally with
+#    `git config capybara.allowMainCheckoutTaskBranch true`).
+set -euo pipefail
+
+branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+[[ -z "$branch" ]] && exit 0
+
+if [[ "$branch" == "main" ]]; then
+  allow_main="$(git config --get --bool capybara.allowMainCommit 2>/dev/null || true)"
+  if [[ "$allow_main" != "true" ]]; then
+    cat >&2 <<'EOF'
+[branch-safety] Direct commits on 'main' are blocked.
+Start a task worktree instead: pnpm wt:new <branch>
+(Local override: git config capybara.allowMainCommit true)
+EOF
+    exit 1
+  fi
+fi
+
+case "$branch" in
+  feat/* | fix/* | docs/* | chore/* | test/* | refactor/*)
+    allow_task="$(git config --get --bool capybara.allowMainCheckoutTaskBranch 2>/dev/null || true)"
+    if [[ "$allow_task" != "true" ]]; then
+      paths="$(git rev-parse --path-format=absolute --git-dir --git-common-dir 2>/dev/null || true)"
+      git_dir="$(printf '%s\n' "$paths" | sed -n 1p)"
+      common_dir="$(printf '%s\n' "$paths" | sed -n 2p)"
+      if [[ -n "$git_dir" && "$git_dir" == "$common_dir" ]]; then
+        cat >&2 <<EOF
+[branch-safety] Committing on task branch '${branch}' in the main checkout is blocked.
+Keep the main checkout on 'main' and work in a worktree: pnpm wt:new ${branch}
+(Local override: git config capybara.allowMainCheckoutTaskBranch true)
+EOF
+        exit 1
+      fi
+    fi
+    ;;
+esac
+
+exit 0

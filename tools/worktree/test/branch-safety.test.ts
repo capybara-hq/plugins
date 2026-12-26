@@ -1,25 +1,29 @@
 import { spawnSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { git, makeRepo, type Sandbox } from "./helpers.js";
 
-/** 仓库里提交的 hook 本体（.claude/settings.json 接的就是它） */
-const HOOK = fileURLToPath(new URL("../../../.claude/hooks/branch-safety.sh", import.meta.url));
+/** PreToolUse hook for agents supporting JSON command hooks (e.g. Claude Code). */
+const PRE_TOOL_HOOK = fileURLToPath(
+  new URL("../../../.claude/hooks/branch-safety.sh", import.meta.url),
+);
+/** Universal Git hooks directory enforced for every agent, IDE, and terminal. */
+const GITHOOKS_DIR = fileURLToPath(new URL("../../../.githooks", import.meta.url));
 
 let repo: Sandbox;
-/** 主 checkout 里的一个 worktree，HEAD 在 feat/wt */
 let wt: string;
 
 beforeAll(() => {
   repo = makeRepo();
-  wt = join(repo.main, ".claude/worktrees/feat-wt");
+  wt = join(repo.main, ".worktrees/feat-wt");
   git(repo.main, "worktree", "add", "-q", "--no-track", "-b", "feat/wt", wt, "origin/main");
 });
 afterAll(() => repo.cleanup());
 
 function decide(command: string, cwd: string): "deny" | "allow" {
-  const r = spawnSync("bash", [HOOK], {
+  const r = spawnSync("bash", [PRE_TOOL_HOOK], {
     input: JSON.stringify({ tool_name: "Bash", tool_input: { command }, cwd }),
     encoding: "utf8",
   });
@@ -32,7 +36,7 @@ function decide(command: string, cwd: string): "deny" | "allow" {
   return out.hookSpecificOutput.permissionDecision === "deny" ? "deny" : "allow";
 }
 
-describe("branch-safety hook：推送 main", () => {
+describe("PreToolUse branch-safety hook: pushing main", () => {
   it.each([
     "git push origin main",
     'git push origin "main"',
@@ -45,13 +49,13 @@ describe("branch-safety hook：推送 main", () => {
     "git push --force-with-lease origin main",
     "pnpm lint && git push origin main",
     "git status; git push origin main",
-  ])("拒绝（在 worktree 里也拒绝）：%s", (command) => {
+  ])("denies pushing to main even from a worktree: %s", (command) => {
     expect(decide(command, wt)).toBe("deny");
     expect(decide(command, repo.main)).toBe("deny");
   });
 
   it.each(["git push", "git push origin", "git push origin HEAD", "git push -u origin HEAD"])(
-    "当前分支是 main 时拒绝、在任务分支上放行：%s",
+    "denies on main and allows on a task branch: %s",
     (command) => {
       expect(decide(command, repo.main)).toBe("deny");
       expect(decide(command, wt)).toBe("allow");
@@ -68,12 +72,12 @@ describe("branch-safety hook：推送 main", () => {
     'git commit -m "do not git push origin main"',
     "git log origin/main..HEAD",
     "git fetch origin main",
-  ])("放行：%s", (command) => {
+  ])("allows safe command: %s", (command) => {
     expect(decide(command, wt)).toBe("allow");
   });
 });
 
-describe("branch-safety hook：主 checkout 切任务分支", () => {
+describe("PreToolUse branch-safety hook: switching main checkout to task branches", () => {
   it.each([
     "git checkout feat/x",
     "git switch fix/y",
@@ -84,14 +88,14 @@ describe("branch-safety hook：主 checkout 切任务分支", () => {
     "git switch -C feat/x origin/main",
     'git checkout "feat/x"',
     "git fetch && git checkout feat/x",
-  ])("在主 checkout 里拒绝、在 worktree 里放行：%s", (command) => {
+  ])("denies in main checkout and allows in worktree: %s", (command) => {
     expect(decide(command, repo.main)).toBe("deny");
     expect(decide(command, wt)).toBe("allow");
   });
 
-  it("按 cd 与 git -C 判断目标仓库", () => {
+  it("tracks target directory across cd and git -C", () => {
     expect(decide(`cd ${wt} && git switch -c feat/y`, repo.main)).toBe("allow");
-    expect(decide("cd .claude/worktrees/feat-wt && git switch feat/y", repo.main)).toBe("allow");
+    expect(decide("cd .worktrees/feat-wt && git switch feat/y", repo.main)).toBe("allow");
     expect(decide(`git -C ${wt} checkout fix/y`, repo.main)).toBe("allow");
     expect(decide(`git -C ${repo.main} switch feat/y`, wt)).toBe("deny");
     expect(decide(`cd ${repo.main} && git checkout feat/y`, wt)).toBe("deny");
@@ -106,13 +110,13 @@ describe("branch-safety hook：主 checkout 切任务分支", () => {
     "git checkout -- feat/file.ts",
     "git switch -c spike/foo",
     "git branch feat/x",
-    "git worktree add .claude/worktrees/feat-x -b feat/x",
+    "git worktree add .worktrees/feat-x -b feat/x",
     "git restore feat/file.ts",
-  ])("在主 checkout 里放行：%s", (command) => {
+  ])("allows in main checkout: %s", (command) => {
     expect(decide(command, repo.main)).toBe("allow");
   });
 
-  it("本机开关 capybara.allowMainCheckoutTaskBranch 只放行切分支、不放行推 main", () => {
+  it("capybara.allowMainCheckoutTaskBranch allows branch switch only, never pushing main", () => {
     git(repo.main, "config", "capybara.allowMainCheckoutTaskBranch", "true");
     try {
       expect(decide("git checkout feat/x", repo.main)).toBe("allow");
@@ -120,5 +124,95 @@ describe("branch-safety hook：主 checkout 切任务分支", () => {
     } finally {
       git(repo.main, "config", "--unset", "capybara.allowMainCheckoutTaskBranch");
     }
+  });
+});
+
+describe("Universal .githooks (all agents and terminals)", () => {
+  let sb: Sandbox;
+  let taskWt: string;
+
+  function runGit(cwd: string, ...args: string[]) {
+    return spawnSync(
+      "git",
+      [
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        ...args,
+      ],
+      { cwd, encoding: "utf8" },
+    );
+  }
+
+  beforeAll(() => {
+    sb = makeRepo();
+    cpSync(GITHOOKS_DIR, join(sb.main, ".githooks"), { recursive: true });
+    const ciInstall = spawnSync(process.execPath, [join(sb.main, ".githooks/install.mjs")], {
+      cwd: sb.main,
+      encoding: "utf8",
+      env: { ...process.env, CI: "true" },
+    });
+    expect(ciInstall.status, ciInstall.stderr).toBe(0);
+    expect(() => git(sb.main, "config", "--local", "--get", "core.hooksPath")).toThrow();
+
+    const install = spawnSync(process.execPath, [join(sb.main, ".githooks/install.mjs")], {
+      cwd: sb.main,
+      encoding: "utf8",
+      env: { ...process.env, CI: "" },
+    });
+    expect(install.status, install.stderr).toBe(0);
+    taskWt = join(sb.main, ".worktrees/feat-ok");
+    git(sb.main, "worktree", "add", "-q", "--no-track", "-b", "feat/ok", taskWt, "origin/main");
+    cpSync(GITHOOKS_DIR, join(taskWt, ".githooks"), { recursive: true });
+  });
+
+  afterAll(() => sb.cleanup());
+
+  it("installs core.hooksPath and blocks direct commits on main", () => {
+    expect(git(sb.main, "config", "--local", "--get", "core.hooksPath")).toBe(".githooks");
+    writeFileSync(join(sb.main, "direct.txt"), "nope\n");
+    git(sb.main, "add", "direct.txt");
+    const commitMain = runGit(sb.main, "commit", "-m", "chore: direct main commit");
+    expect(commitMain.status).not.toBe(0);
+    expect(commitMain.stderr).toContain("Direct commits on 'main' are blocked");
+    git(sb.main, "reset", "--hard", "-q");
+  });
+
+  it("blocks switching the main checkout to a task branch and restores HEAD to main", () => {
+    const switchMain = runGit(sb.main, "switch", "-c", "feat/blocked-in-main");
+    expect(switchMain.status).not.toBe(0);
+    expect(switchMain.stderr).toContain("HEAD restored to 'main'");
+    expect(git(sb.main, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main");
+
+    expect(runGit(sb.main, "switch", "-c", "spike/tmp").status).toBe(0);
+    writeFileSync(join(sb.main, "spike.txt"), "spike\n");
+    git(sb.main, "add", "spike.txt");
+    expect(runGit(sb.main, "commit", "-m", "chore: spike").status).toBe(0);
+    const fromSpike = runGit(sb.main, "switch", "-c", "feat/from-spike");
+    expect(fromSpike.status).not.toBe(0);
+    expect(git(sb.main, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main");
+    expect(git(sb.main, "status", "--porcelain", "-uno")).toBe("");
+    expect(existsSync(join(sb.main, "spike.txt"))).toBe(false);
+
+    mkdirSync(join(sb.main, "feat"), { recursive: true });
+    expect(runGit(sb.main, "checkout", "--", ".gitignore").status).toBe(0);
+  });
+
+  it("allows worktree switches, commits, and task pushes while blocking pushes to main", () => {
+    expect(runGit(taskWt, "switch", "-c", "fix/ok-2").status).toBe(0);
+    writeFileSync(join(taskWt, "feature.txt"), "ok\n");
+    git(taskWt, "add", "feature.txt");
+    const commitWt = runGit(taskWt, "commit", "-m", "fix: worktree commit");
+    expect(commitWt.status, commitWt.stderr).toBe(0);
+
+    const pushTask = runGit(taskWt, "push", "-u", "origin", "fix/ok-2");
+    expect(pushTask.status, pushTask.stderr).toBe(0);
+
+    const pushMainFromWt = runGit(taskWt, "push", "origin", "HEAD:main");
+    expect(pushMainFromWt.status).not.toBe(0);
+    expect(pushMainFromWt.stderr).toContain("Direct pushes to 'main' are blocked");
   });
 });

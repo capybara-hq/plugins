@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Universal Git post-checkout hook (enforced for all AI agents, IDEs, and CLI sessions).
+# Keeps the main checkout pinned on `main` by refusing branch switches (`$3 == 1`) in the main
+# checkout to task branches (`feat/*`, `fix/*`, `docs/*`, `chore/*`, `test/*`, `refactor/*`),
+# restoring HEAD to `main` when safe. Worktrees may switch branches freely.
+# Local override: `git config capybara.allowMainCheckoutTaskBranch true`.
+set -euo pipefail
+
+new_head="${2:-}"
+branch_flag="${3:-0}"
+
+[[ "$branch_flag" == "1" ]] || exit 0
+[[ "${CAPYBARA_HOOK_RESTORING:-}" == "1" ]] && exit 0
+
+allow_task="$(git config --get --bool capybara.allowMainCheckoutTaskBranch 2>/dev/null || true)"
+[[ "$allow_task" == "true" ]] && exit 0
+
+paths="$(git rev-parse --path-format=absolute --git-dir --git-common-dir 2>/dev/null || true)"
+git_dir="$(printf '%s\n' "$paths" | sed -n 1p)"
+common_dir="$(printf '%s\n' "$paths" | sed -n 2p)"
+[[ -n "$git_dir" && "$git_dir" == "$common_dir" ]] || exit 0
+
+target="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+case "$target" in
+  feat/* | fix/* | docs/* | chore/* | test/* | refactor/*)
+    restored=""
+    if git show-ref --verify --quiet refs/heads/main; then
+      main_oid="$(git rev-parse refs/heads/main)"
+      if [[ "$main_oid" == "$new_head" ]]; then
+        git symbolic-ref HEAD refs/heads/main
+        restored=" (HEAD restored to 'main')"
+      elif CAPYBARA_HOOK_RESTORING=1 git checkout -q main 2>/dev/null; then
+        restored=" (HEAD restored to 'main')"
+      fi
+    fi
+    cat >&2 <<EOF
+[branch-safety] Switching the main checkout to task branch '${target}' is blocked${restored}.
+Create a worktree instead: pnpm wt:new ${target}
+(Local override: git config capybara.allowMainCheckoutTaskBranch true)
+EOF
+    exit 1
+    ;;
+esac
+
+exit 0
