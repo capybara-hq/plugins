@@ -1,4 +1,12 @@
-import { existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { localAgentModePolicy, parseExternalEvents } from "@capybara-hq/plugin-sdk";
@@ -103,7 +111,7 @@ require("node:fs").writeFileSync(require("node:path").join(process.env.FAKE_STAT
   const file = join(m.dir, "script");
   writeFileSync(file, "#!/usr/bin/python3.12\n");
   expect(identify?.(file)).toBe("legacy");
-  writeFileSync(file, "#!/bin/sh\n" + " ".repeat(256) + "python");
+  writeFileSync(file, `#!/bin/sh\n${" ".repeat(256)}python`);
   expect(identify?.(file)).toBe("unknown");
 });
 it.each(["kimi, version 1.52.0", "2.8.9"])("rejects %s before ACP", async (version) => {
@@ -273,7 +281,7 @@ it("only accepts a complete Node shebang and inspects all 256 bytes", () => {
   expect(identify("#!/opt/homebrew/bin/node\n")).toBe("ok");
   expect(identify("#!/usr/bin/env notnode\n")).toBe("unknown");
   expect(identify("#!/usr/bin/env node\n// python")).toBe("legacy");
-  expect(identify("#!/" + "界".repeat(82) + "aa/node\n")).toBe("unknown");
+  expect(identify(`#!/${"界".repeat(82)}aa/node\n`)).toBe("unknown");
 });
 it("offers installation steps for unknown binaries and checks identity immediately before spawn", async () => {
   const { d, opts, log } = setup();
@@ -326,4 +334,63 @@ it("accepts ordinary comments containing secondary and non-interpreter substring
   const file = join(m.dir, "entry");
   writeFileSync(file, "#!/usr/bin/env node\n// secondary, notpython and happypypy\n");
   expect(descriptors.kimi.preExecIdentity?.(file)).toBe("ok");
+});
+
+function asdfMachine() {
+  const { m, opts, rec } = setup();
+  const root = join(m.dir, ".asdf");
+  const shims = join(root, "shims");
+  const prefix = join(root, "installs/nodejs", process.versions.node);
+  const bin = join(prefix, "bin");
+  const dist = join(prefix, "lib/node_modules/@moonshot-ai/kimi-code/dist");
+  for (const dir of [shims, bin, dist]) mkdirSync(dir, { recursive: true });
+  const shim = join(shims, "kimi");
+  const contents = `#!/usr/bin/env bash\n# asdf-plugin: nodejs ${process.versions.node}\nexec asdf exec "kimi" "$@"`;
+  writeFileSync(shim, contents, { mode: 0o755 });
+  writeFileSync(join(shims, "node"), "#!/bin/sh\nexit 73\n", { mode: 0o755 });
+  symlinkSync(process.execPath, join(bin, "node"));
+  const entry = join(dist, "main.mjs");
+  const fixtures = fileURLToPath(new URL("../../fixtures/bin/", import.meta.url));
+  copyFileSync(join(fixtures, "kimi.mjs"), entry);
+  symlinkSync(join(fixtures, "acp.mjs"), join(dist, "acp.mjs"));
+  symlinkSync(entry, join(bin, "kimi"));
+  const registry = new RealRegistry({ env: { ...m.env, PATH: `${shims}:${m.dir}` }, home: m.dir });
+  const driver = registry.create("kimi", rec.sink);
+  clean.unshift(() => driver.stop());
+  const detect = async () => (await registry.detect()).find((a) => a.kind === "kimi");
+  return { bin, shim, contents, entry, detect, driver, opts };
+}
+
+it("detects and launches the active asdf npm Kimi entry without executing the shim", async () => {
+  const { entry, detect, driver, opts } = asdfMachine();
+  expect(await detect()).toMatchObject({
+    installed: true,
+    executablePath: entry,
+    version: "2.9.0",
+  });
+  await driver.start({ ...opts, mode: "default" });
+});
+
+it("keeps a modified asdf shim unavailable even with a valid npm installation", async () => {
+  const { shim, contents, detect, driver, opts } = asdfMachine();
+  writeFileSync(shim, `${contents}\nexit 1`);
+  expect(await detect()).toMatchObject({ installed: false, unavailable: "identity" });
+  await expect(driver.start(opts)).rejects.toThrow(/identity/);
+});
+
+it("checks the asdf npm target again at launch", async () => {
+  const { entry, detect, driver, opts } = asdfMachine();
+  expect(await detect()).toMatchObject({ installed: true });
+  writeFileSync(entry, "#!/usr/bin/env python3\n");
+  await expect(driver.start(opts)).rejects.toThrow(/legacy/);
+  expect(await detect()).toMatchObject({ installed: false, unavailable: "legacy" });
+});
+
+it.each(["node", "kimi"])("rejects a mismatched asdf %s target", async (binary) => {
+  const { bin, detect, driver, opts } = asdfMachine();
+  const path = join(bin, binary);
+  unlinkSync(path);
+  symlinkSync(fileURLToPath(new URL("../../fixtures/bin/kimi.mjs", import.meta.url)), path);
+  expect(await detect()).toMatchObject({ installed: false, unavailable: "identity" });
+  await expect(driver.start(opts)).rejects.toThrow(/identity/);
 });

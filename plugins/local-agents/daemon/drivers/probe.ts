@@ -1,10 +1,72 @@
 import { createHash } from "node:crypto";
-import { realpathSync, statSync } from "node:fs";
+import {
+  accessSync,
+  closeSync,
+  constants,
+  openSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { hostname, userInfo } from "node:os";
+import { isAbsolute, join } from "node:path";
 import type { AcpDescriptor } from "../agents/types.js";
 import { LaunchError } from "../failure.js";
 import type { AgentEnvOptions } from "./detect.js";
-import { agentEnv, type Env, parseVersion, runCommand } from "./process.js";
+import { agentEnv, type Env, findExecutable, parseVersion, runCommand } from "./process.js";
+
+function asdfKimiEntry(home: string) {
+  return join(
+    home,
+    ".asdf/installs/nodejs",
+    process.versions.node,
+    "lib/node_modules/@moonshot-ai/kimi-code/dist/main.mjs",
+  );
+}
+
+// Never run an asdf shim to identify Kimi. Only map the exact single-version
+// Node shim to its npm entry when the daemon already runs that Node installation.
+// All callers still apply the normal Kimi identity checks to the resolved file.
+export function acpExecutable(d: AcpDescriptor, env: Env) {
+  const file = findExecutable(d.binary, env);
+  if (!file || d.kind !== "kimi" || !env.HOME || !isAbsolute(env.HOME)) return file;
+  const root = join(env.HOME, ".asdf");
+  if (file !== join(root, "shims/kimi")) return file;
+  try {
+    if (realpathSync(file) !== file) return file;
+    const fd = openSync(file, "r");
+    try {
+      const buf = Buffer.alloc(256);
+      const text = buf.toString("utf8", 0, readSync(fd, buf, 0, buf.length, 0));
+      const shim = `#!/usr/bin/env bash\n# asdf-plugin: nodejs ${process.versions.node}\nexec asdf exec "kimi" "$@"`;
+      if (text !== shim && text !== `${shim}\n`) return file;
+    } finally {
+      closeSync(fd);
+    }
+    const prefix = join(root, "installs/nodejs", process.versions.node);
+    if (realpathSync(join(prefix, "bin/node")) !== realpathSync(process.execPath)) return file;
+    const entry = realpathSync(join(prefix, "bin/kimi"));
+    if (entry !== asdfKimiEntry(env.HOME) || !statSync(entry).isFile()) return file;
+    accessSync(entry, constants.X_OK);
+    return entry;
+  } catch {
+    return file;
+  }
+}
+
+// The npm entry uses env node. Do not let a project-local asdf selection
+// replace the verified runtime between version, handshake and launch.
+export function acpCommand(
+  d: VersionProbe,
+  file: string,
+  env: Env,
+  args: readonly string[],
+): [string, string[]] {
+  if (d.kind === "kimi" && env.HOME && file === asdfKimiEntry(env.HOME)) {
+    return [process.execPath, [file, ...args]];
+  }
+  return [file, [...args]];
+}
 
 type VersionProbe = Pick<
   AcpDescriptor,
@@ -84,7 +146,7 @@ export async function probeVersion(
   const key = probeKey(d, file, o, args);
   const cached = purpose === "detect" ? versions.get(o.env, key) : undefined;
   if (cached !== undefined) return cached ?? undefined;
-  const r = await runCommand(file, args, {
+  const r = await runCommand(...acpCommand(d, file, o.env, args), {
     cwd: o.home,
     env: acpEnv(d, o.env),
     timeoutMs: Math.max(1, Math.round(10000 * (o.timeoutScale ?? 1))),

@@ -20,8 +20,8 @@ import { OPEN_REQUESTS_MAX } from "../protocol.js";
 import { AcpEvents } from "./acp-events.js";
 import { BaseDriver, checkDirectory, type DriverContext, errorText, LaunchError } from "./base.js";
 import { acpEnv, probeLogin, probeVersion, recordAcpLogin } from "./detect.js";
+import { acpCommand, acpExecutable } from "./probe.js";
 import {
-  findExecutable,
   JsonRpcPeer,
   killTree,
   olderThan,
@@ -215,7 +215,7 @@ export class AcpDriver extends BaseDriver {
     this.mode = mode;
     const d = this.descriptor;
     const epoch = this.epoch;
-    const path = findExecutable(d.binary, this.ctx.env);
+    const path = acpExecutable(d, this.ctx.env);
     if (!path)
       throw new LaunchError(`${d.label} is not installed on this computer.`, "not_installed");
     const original = this.snapshot(path);
@@ -265,8 +265,7 @@ export class AcpDriver extends BaseDriver {
         "identity_mismatch",
       );
     const proc = spawnAgent(
-      file,
-      [...d.acpArgs, ...mode.native.launchArgs],
+      ...acpCommand(d, file, this.ctx.env, [...d.acpArgs, ...mode.native.launchArgs]),
       { cwd: opts.cwd, env: acpEnv(d, this.ctx.env) },
       (child) => this.recordLaunch(child),
     );
