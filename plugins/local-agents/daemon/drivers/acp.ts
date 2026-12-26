@@ -33,6 +33,30 @@ import {
 } from "./process.js";
 import { versionNotice, versionWarning } from "./version.js";
 
+// Only expand generic one-shot labels. Keep named choices and scopes as supplied.
+function permissionLabel(
+  kind: unknown,
+  decision: AnswerDecision,
+  optionKind: unknown,
+  name: string,
+) {
+  if (kind === "read" || kind === "edit") {
+    if (decision === "allow" && optionKind === "allow_once" && name === "Allow")
+      return kind === "read"
+        ? { zh: "允许本次读取", en: "Allow read once" }
+        : { zh: "允许本次编辑", en: "Allow edit once" };
+    if (
+      decision === "deny" &&
+      optionKind === "reject_once" &&
+      (name === "Reject" || name === "Deny")
+    )
+      return kind === "read"
+        ? { zh: "拒绝读取", en: `${name} read` }
+        : { zh: "拒绝编辑", en: `${name} edit` };
+  }
+  return { zh: name, en: name };
+}
+
 const CLIENT_INFO = { name: "capybara-local-agents", title: "Capybara", version: "1" };
 const INIT_TIMEOUT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 60_000;
@@ -781,7 +805,7 @@ export class AcpDriver extends BaseDriver {
       const ours = `o${options.size + 1}`;
       options.set(ours, raw);
       const name = (str(o.name) || raw).slice(0, 200);
-      shown.push({ id: ours, decision, label: { zh: name, en: name } });
+      shown.push({ id: ours, decision, label: permissionLabel(call.kind, decision, o.kind, name) });
     }
     if (!shown.length && rules.modeChangeNotice) {
       if (filteredModeChange)
