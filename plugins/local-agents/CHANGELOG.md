@@ -1,5 +1,12 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.20
+
+### Patch Changes
+
+- 46d42d1: Distinguish one-time file reads from edits on permission buttons when the local tool supplies the operation but labels its options only Allow, Reject or Deny.
+- ce5427e: Link directly to device details to review changed service files when host services are already enabled. Keep separate guidance for disabled or unreadable settings.
+
 ## 0.1.0-rc.19
 
 ### Patch Changes
