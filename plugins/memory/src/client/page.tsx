@@ -20,8 +20,10 @@ import {
   type KeyboardEvent,
   type PointerEvent,
   type ReactNode,
+  type RefObject,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -276,7 +278,21 @@ export function MemoryPage() {
   const editable = data?.editable ?? false;
 
   const openRef = useRef<string | null>(null);
+  const panelRef = useRef<HTMLElement>(null);
+  const hitFocus = useRef<"panel" | "search" | null>(null);
+  useLayoutEffect(() => {
+    // The hit unmounts. Focus the same aside across the loading and loaded states.
+    if (hits === null && openId !== null && hitFocus.current === "panel") {
+      panelRef.current?.focus();
+      hitFocus.current = "search";
+    }
+  }, [hits, openId]);
+
   const closePanel = useCallback(() => {
+    if (hitFocus.current === "search" && panelRef.current?.contains(document.activeElement)) {
+      searchInput.current?.focus();
+    }
+    hitFocus.current = null;
     openRef.current = null;
     setOpenId(null);
     setDetail(null);
@@ -317,9 +333,10 @@ export function MemoryPage() {
   }, []);
 
   const open = useCallback(
-    async (memoryId: string) => {
+    async (memoryId: string, fromHit = false) => {
       const cur = loadedRef.current;
       if (cur === null) return;
+      hitFocus.current = fromHit ? "panel" : null;
       // A late search must not cover a memory opened from a hit or a detail link.
       clearSearch();
       openRef.current = memoryId;
@@ -331,8 +348,7 @@ export function MemoryPage() {
         const d = asDetail(r.view?.data);
         if (d === null) {
           // refused (the host shows the toast): nothing to show
-          openRef.current = null;
-          setOpenId(null);
+          closePanel();
           return;
         }
         setDetail(d);
@@ -340,7 +356,7 @@ export function MemoryPage() {
         fail(e);
       }
     },
-    [action, clearSearch, fail],
+    [action, clearSearch, closePanel, fail],
   );
 
   const save = useCallback(
@@ -578,7 +594,7 @@ export function MemoryPage() {
               hits={hits}
               onOpen={(id) => {
                 setFitSignal((n) => n + 1);
-                void open(id);
+                void open(id, true);
               }}
               onClear={() => {
                 clearSearch();
@@ -623,6 +639,7 @@ export function MemoryPage() {
         {openId !== null ? (
           <DetailPanel
             key={openId}
+            panelRef={panelRef}
             detail={detail?.id === openId ? detail : null}
             editable={editable}
             canDelete={editable || data.canAdmin}
@@ -1265,6 +1282,7 @@ const utf8Bytes = (s: string): number => new TextEncoder().encode(s).length;
 
 /** The open memory: its fields, links, edit (own memories) and delete with the confirmation. */
 function DetailPanel(props: {
+  panelRef: RefObject<HTMLElement | null>;
   detail: MemoryDetail | null;
   editable: boolean;
   canDelete: boolean;
@@ -1283,7 +1301,13 @@ function DetailPanel(props: {
 
   if (detail === null) {
     return (
-      <aside className="cx-memory-panel" aria-busy="true">
+      <aside
+        ref={props.panelRef}
+        tabIndex={-1}
+        className="cx-memory-panel"
+        aria-label={t(COPY.loading)}
+        aria-busy="true"
+      >
         <div className="cx-memory-panel-head">
           <Spinner size={12} />
           <span className="cx-memory-grow" />
@@ -1303,7 +1327,7 @@ function DetailPanel(props: {
     bodyBytes > BODY_MAX;
 
   return (
-    <aside className="cx-memory-panel" aria-label={detail.path}>
+    <aside ref={props.panelRef} tabIndex={-1} className="cx-memory-panel" aria-label={detail.path}>
       <div className="cx-memory-panel-head">
         <TypeDot type={detail.type} />
         <span className="cx-memory-panel-path">{detail.path}</span>

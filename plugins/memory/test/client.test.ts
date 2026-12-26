@@ -458,11 +458,16 @@ describe("memory page", () => {
     vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(356);
     vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(216);
     const draws = vi.spyOn(graph, "draw");
+    let finishOpen: () => void = () => {
+      throw new Error("No pending open");
+    };
     render({
       answer: (c) =>
         c.actionId === "search"
           ? { view: { blocks: [], data: { hits: [{ ...NODES[0], snippet: "espresso" }] } } }
-          : openAnswer(c),
+          : (new Promise((resolve) => {
+              finishOpen = () => resolve(openAnswer(c));
+            }) as never),
     });
     const canvas = document.querySelector("canvas") as HTMLCanvasElement;
     const input = document.querySelector('input[type="search"]') as HTMLInputElement;
@@ -499,7 +504,17 @@ describe("memory page", () => {
     });
     expect(draws.mock.calls.at(-1)?.[2]).not.toEqual(initial);
     await search();
-    await click(document.querySelector(".cx-memory-hit") ?? undefined);
+    const hit = document.querySelector<HTMLButtonElement>(".cx-memory-hit");
+    hit?.focus();
+    expect(document.activeElement).toBe(hit);
+    // jsdom needs the click that a keyboard-activated native button dispatches.
+    await click(hit ?? undefined);
+    const panel = document.querySelector(".cx-memory-panel");
+    expect(panel?.getAttribute("aria-busy")).toBe("true");
+    expect(document.activeElement).toBe(panel);
+    await act(async () => finishOpen());
+    await flush();
+    expect(document.activeElement).toBe(panel);
     expect(document.querySelector(".cx-memory-hits")).toBeNull();
     expect(input.value).toBe("");
     expect(document.querySelector("canvas")).toBe(canvas);
@@ -508,6 +523,8 @@ describe("memory page", () => {
     expect(draws.mock.calls.at(-1)?.[2]).toEqual(initial);
     expect(draws.mock.calls.at(-1)?.[4].selectedId).toBe("m1");
     expect(text()).toContain("Body of user/coffee.md");
+    await click(buttons("Close")[0]);
+    expect(document.activeElement).toBe(input);
   });
 
   it("only the latest search, for the current selection, sets the results", async () => {
