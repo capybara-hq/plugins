@@ -185,3 +185,47 @@ it("reports why it cancelled the only mode-changing option", async () => {
   expect(rec.events.filter(isRequest)).toEqual([]);
   expect(rec.events.some((e) => e.type === "notice" && e.code === "no_usable_options")).toBe(true);
 });
+
+it.each([
+  ["read", "允许本次读取", "Allow read once", "拒绝读取", "Reject read"],
+  ["edit", "允许本次编辑", "Allow edit once", "拒绝编辑", "Reject edit"],
+] as const)(
+  "identifies the %s operation even when the title and detail are just a path",
+  async (kind, zh, en, denyZh, denyEn) => {
+    const path = "/tmp/total.mjs";
+    const { driver, opts, rec, wire } = open({
+      toolCall: { title: path, kind, rawInput: { file_path: path } },
+      options: [
+        { optionId: "proceed_once", kind: "allow_once", name: "Allow" },
+        { optionId: "proceed_always", kind: "allow_always", name: "Allow" },
+        { optionId: "cancel", kind: "reject_once", name: "Reject" },
+      ],
+    });
+    await driver.start({ ...opts, text: "ask" });
+    const req = await rec.next(isRequest);
+    expect(req.title).toBe(path);
+    expect(req.detail).toBe(path);
+    expect(req.options).toEqual([
+      { id: "o1", decision: "allow", label: { zh, en } },
+      { id: "o2", decision: "deny", label: { zh: denyZh, en: denyEn } },
+    ]);
+    await driver.answer(req.requestId, kind === "read" ? "o1" : "o2");
+    await rec.turn(1);
+    expect(wire().at(-1).result.outcome.optionId).toBe(kind === "read" ? "proceed_once" : "cancel");
+  },
+);
+
+it("keeps specific option wording and does not guess an operation from the path", async () => {
+  const { driver, opts, rec } = open({
+    toolCall: { title: "edit /tmp/total.mjs", rawInput: { file_path: "/tmp/total.mjs" } },
+    options: [
+      { optionId: "proceed_once", kind: "allow_once", name: "Allow" },
+      { optionId: "cancel", kind: "reject_once", name: "Reject and explain" },
+    ],
+  });
+  await driver.start({ ...opts, text: "ask" });
+  expect((await rec.next(isRequest)).options.map((o) => o.label.en)).toEqual([
+    "Allow",
+    "Reject and explain",
+  ]);
+});
