@@ -56,7 +56,7 @@ describe("detect", () => {
       models: [
         { id: "default", label: "Default (recommended)" },
         { id: "sonnet", label: "Sonnet", efforts: ["low", "max"] },
-        { id: "claude-haiku-old", label: "Haiku (no effort)" },
+        { id: "claude-haiku-old", label: "Haiku (no effort)", efforts: [] },
       ],
       efforts: ["low", "medium", "high", "max"],
     });
