@@ -122,10 +122,6 @@
   "plugins/collab/src/tools/decisions.ts": {
     "complexFunctions": 1
   },
-  "plugins/collab/src/tools/items.ts": {
-    "lines": 1181,
-    "complexFunctions": 3
-  },
   "plugins/collab/src/tools/projects.ts": {
     "complexFunctions": 1
   },
