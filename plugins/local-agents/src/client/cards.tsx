@@ -134,7 +134,7 @@ export function Clock({
     </Popover>
   );
 }
-export function WindowMeter({
+function WindowMeter({
   row,
   now,
   detail = false,
@@ -162,13 +162,67 @@ export function WindowMeter({
     </Stack>
   );
 }
+export function QuotaDisplay({
+  entry: { quota, now },
+  detail = false,
+}: {
+  entry: Entry;
+  detail?: boolean;
+}) {
+  const { t, locale } = useLocale();
+  if (!("rows" in quota)) {
+    const message = quota.status === "unavailable" ? COPY.usageNotAvailable : COPY[quota.status];
+    return (
+      <Text variant="small" tone="muted">
+        {t(message)}
+      </Text>
+    );
+  }
+  const { usage, rows } = quota;
+  const visible = detail ? rows : rows.slice(0, 1);
+  if (quota.status === "historical") {
+    return (
+      <Stack gap={4}>
+        <Text variant="small" tone="muted">
+          {t(COPY.historical)} · {stamp(usage.fetchedAt, locale)}
+        </Text>
+        {visible.map((row) => (
+          <Text key={row.id} variant="small" tone="muted">
+            {row.label} · {t(COPY.remaining)} {row.leftPercent}%
+          </Text>
+        ))}
+      </Stack>
+    );
+  }
+  return (
+    <>
+      {detail && (usage.account || usage.plan) && (
+        <Stack direction="row" align="center" wrap>
+          {usage.plan && <Badge>{usage.plan}</Badge>}
+          <Text variant="small" tone="muted">
+            {usage.account}
+          </Text>
+        </Stack>
+      )}
+      {visible.map((row) => (
+        <WindowMeter key={row.id} row={row} now={now} detail={detail} />
+      ))}
+      {detail && (
+        <Text variant="small" tone="muted">
+          {t(UI.fetched)} · {stamp(usage.fetchedAt, locale)}
+        </Text>
+      )}
+    </>
+  );
+}
+
 export function AgentCard({ entry, open }: { entry: Entry; open: () => void }) {
   const { t } = useLocale(),
-    { a, d, s, rows, now } = entry,
+    { a, d, s, quota, now } = entry,
     name = title(d, a);
   const mode = a.modes.find((m) => m.id === (a.defaults.mode || a.defaultMode)),
     model = a.models.find((m) => m.id === a.defaults.model)?.label || a.defaults.model;
-  const first = rows[0],
+  const first = quota.status === "current" ? quota.rows[0] : undefined,
     start = a.showInPicker && canStart(s);
   return (
     <Card action={{ label: `${t(UI.details)} · ${name}`, onSelect: open }}>
@@ -216,13 +270,7 @@ export function AgentCard({ entry, open }: { entry: Entry; open: () => void }) {
           </Text>
         )}
         <Hint entry={entry} />
-        {first ? (
-          <WindowMeter row={first} now={now} />
-        ) : (
-          <Text variant="small" tone="faint">
-            {t(COPY.remaining)}　—
-          </Text>
-        )}
+        <QuotaDisplay entry={entry} />
         <Stack direction="row" align="center" gap={4} justify="between" wrap>
           {first && <Clock row={first} now={now} />}
           {start && (

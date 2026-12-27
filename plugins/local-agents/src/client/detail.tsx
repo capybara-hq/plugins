@@ -1,5 +1,4 @@
 import {
-  Badge,
   Button,
   CopyField,
   Dialog,
@@ -18,13 +17,13 @@ import { useState } from "react";
 import { effortsFor } from "../efforts.js";
 import { LOGIN_COMMAND, LOGOUT_COMMAND, UPGRADE_COMMAND } from "../guidance.js";
 import { ACTION_REMOVE, ACTION_SET_DEFAULTS, ACTION_SET_SHOW_IN_PICKER } from "../page-types.js";
-import { Hint, Status, Tier, WindowMeter } from "./cards.js";
+import { Hint, QuotaDisplay, Status, Tier } from "./cards.js";
 import { COPY, effortLabel, TIERS, UI, words } from "./copy.js";
 import { Refresh } from "./refresh.js";
 import { type Entry, key, type Run, stamp, title } from "./state.js";
 
 export function Detail({ entry, back, run }: { entry: Entry; back: () => void; run: Run }) {
-  const { a, d, s, usage, rows, now } = entry,
+  const { a, d, s } = entry,
     { t, locale } = useLocale();
   const saved = a.defaults,
     initial = saved.mode || a.defaultMode || "";
@@ -211,31 +210,8 @@ export function Detail({ entry, back, run }: { entry: Entry; back: () => void; r
       </FormSection>
       <FormSection id="quota" title={t(COPY.remaining)}>
         <Stack gap={16}>
-          {rows.length ? (
-            <>
-              {(usage?.account || usage?.plan) && (
-                <Stack direction="row" align="center" wrap>
-                  {usage.plan && <Badge>{usage.plan}</Badge>}
-                  <Text variant="small" tone="muted">
-                    {usage.account}
-                  </Text>
-                </Stack>
-              )}
-              {rows.map((w) => (
-                <WindowMeter key={w.id} row={w} now={now} detail />
-              ))}
-              {usage && (
-                <Text variant="small" tone="muted">
-                  {t(UI.fetched)} · {stamp(usage.fetchedAt, locale)}
-                </Text>
-              )}
-            </>
-          ) : (
-            <Text variant="small" tone="muted">
-              {usage?.unsupported || t(COPY.usageNotAvailable)}
-            </Text>
-          )}
-          {!usage?.unsupported && <Refresh d={d} run={run} />}
+          <QuotaDisplay entry={entry} detail />
+          <Refresh d={d} run={run} />
         </Stack>
       </FormSection>
       <FormSection id="visibility" title={t(UI.visibility)} description={t(UI.visibilityHint)}>

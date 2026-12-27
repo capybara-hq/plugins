@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 
+import * as client from "@capybara-hq/plugin-client";
 import { type FakeHost, renderWithFakeHost } from "@capybara-hq/plugin-client/testing";
 import { act, createElement, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentsPage } from "../src/client/page.js";
+import { entries, stamp } from "../src/client/state.js";
 import extension from "../src/client.js";
 import type { DevicesResult, UsageResult } from "../src/page-types.js";
 
@@ -809,4 +811,185 @@ it("clears an incompatible effort when changing models and hides an empty list",
   expect(effort()).toBeNull();
   await click(button("Save"));
   expect(calls[0]?.payload).toMatchObject({ model: "off", effort: "" });
+});
+
+describe("quota freshness", () => {
+  const start = Date.parse("2026-12-26T01:03:00.000Z");
+  const iso = (ms: number) => new Date(start + ms).toISOString();
+  const minutes = (n: number) => n * 60_000;
+  function reading() {
+    const usage = structuredClone(USAGE);
+    const report = usage.usage[0];
+    if (!report?.windows?.[0] || !report.windows[1]) throw Error("fixture");
+    report.fetchedAt = iso(0);
+    report.windows[0].resetsAt = iso(minutes(15));
+    report.windows[1].leftPercent = 0;
+    return { usage, report, windows: report.windows };
+  }
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+  const advance = (ms: number) =>
+    act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  it.each(["zh", "en"] as const)(
+    "ages in place and recovers in list and detail (%s)",
+    async (locale) => {
+      vi.useFakeTimers({ now: start });
+      const { usage, report } = reading();
+      mount({ usage, locale });
+      await advance(0);
+      function detail(on: boolean) {
+        if (on) Object.assign(params, { view: "detail", deviceId: "dev-mac", kind: "claude" });
+        else delete params.view;
+        host?.rerender();
+      }
+      const history = `${locale === "zh" ? "上次记录" : "Last reading"} · ${stamp(iso(0), locale)}`;
+      const pending = locale === "zh" ? "额度待刷新" : "Quota refresh pending";
+      await advance(minutes(10));
+      expect(document.querySelector("meter")?.value).toBe(0);
+      await advance(1);
+      expect(text()).toContain(history);
+      expect(text()).toContain("0%");
+      expect(document.querySelector("meter")).toBeNull();
+      detail(true);
+      expect(text()).toContain(history);
+      expect(text()).toContain("60%");
+      expect(document.querySelector("meter")).toBeNull();
+      await advance(minutes(5) - 1);
+      expect(text()).not.toContain("60%");
+      expect(text()).toContain("0%");
+      await advance(minutes(15));
+      expect(text()).toContain(history);
+      expect(text()).toContain("0%");
+      await advance(1);
+      expect(text()).toContain(pending);
+      expect(text()).not.toMatch(/%|me@example/);
+      detail(false);
+      expect(text()).toContain(pending);
+      expect(text()).not.toContain("%");
+      expect(host?.queryCalls("usage")).toBe(1);
+      expect(host?.queryCalls("devices")).toBe(1);
+      report.fetchedAt = new Date().toISOString();
+      host?.invalidate(["usage"]);
+      await advance(0);
+      expect(document.querySelector("meter")?.value).toBe(0);
+      expect(text()).not.toContain(pending);
+    },
+  );
+  it("rejects malformed, future, expired and out-of-range readings", () => {
+    const { report, windows } = reading();
+    const select = () => entries(DEVICES.devices, [report], start)[0]?.quota;
+    for (const fetchedAt of ["bad", "0", "2026-02-30T00:00:00.000Z", iso(1)]) {
+      report.fetchedAt = fetchedAt;
+      expect(select()).toMatchObject({ status: "unavailable" });
+    }
+    report.fetchedAt = iso(0);
+    const row = windows[0];
+    if (!row) throw Error("fixture");
+    report.windows = [
+      ...[-1, 101, NaN, Infinity].map((leftPercent) => ({ ...row, leftPercent })),
+      ...["bad", "2099", iso(0)].map((resetsAt) => ({ ...row, resetsAt })),
+    ];
+    expect(select()).toMatchObject({ status: "unavailable" });
+    report.windows.push({ ...row, leftPercent: 100 });
+    expect(select()).toMatchObject({ status: "current", rows: [{ leftPercent: 100 }] });
+  });
+  it("accepts whole-second UTC resets and rejects impossible calendar days", () => {
+    const { report, windows } = reading();
+    const row = windows[0];
+    if (!row) throw Error("fixture");
+    report.windows = [
+      { ...row, resetsAt: "2026-12-27T15:00:00Z" },
+      { ...row, id: "invalid", resetsAt: "2027-02-30T15:00:00Z" },
+    ];
+    expect(entries(DEVICES.devices, [report], start)[0]?.quota).toMatchObject({
+      status: "current",
+      rows: [{ id: row.id }],
+    });
+  });
+  it("keeps only the pending message for a stale report even after the last reset", () => {
+    const { report, windows } = reading();
+    report.windows = windows.slice(0, 1);
+    expect(entries(DEVICES.devices, [report], start + minutes(30) + 1)[0]?.quota).toEqual({
+      status: "pending",
+    });
+  });
+  it("withdraws readings for offline, changed or removed devices and unsupported tools", async () => {
+    vi.useFakeTimers({ now: start });
+    const { usage, report } = reading();
+    const devices = structuredClone(DEVICES);
+    const d = devices.devices[0];
+    if (!d?.agents[0]) throw Error("fixture");
+    mount({ devices, usage });
+    await advance(0);
+    expect(text()).toContain("0%");
+    const refresh = async () => {
+      host?.invalidate(["devices", "usage"]);
+      await advance(0);
+      expect(text()).not.toMatch(/%|raw provider error/);
+      expect(document.querySelector("meter")).toBeNull();
+    };
+    d.online = false;
+    await refresh();
+    d.online = true;
+    d.deviceId = "other";
+    await refresh();
+    d.deviceId = report.deviceId;
+    report.unsupported = "raw provider error";
+    await refresh();
+    Object.assign(params, { view: "detail", deviceId: d.deviceId, kind: report.kind });
+    host?.rerender();
+    expect(text()).toContain("No quota reported");
+    expect(text()).not.toMatch(/%|raw provider error/);
+    await act(async () => {
+      button("Refresh usage").click();
+    });
+    expect(calls.at(-1)).toEqual({ id: "refreshUsage", payload: { deviceId: d.deviceId } });
+    delete report.unsupported;
+    d.agents[0].status = "not_added";
+    delete params.view;
+    await refresh();
+    expect(text()).not.toContain("Details · Claude Code · Mac");
+  });
+  it("keeps a failed probe neutral and retryable in Chinese", async () => {
+    const { usage, report } = reading();
+    report.unsupported = "raw provider error";
+    mount({ usage, locale: "zh" });
+    await flush();
+    expect(text()).toContain("未报告额度");
+    Object.assign(params, { view: "detail", deviceId: report.deviceId, kind: report.kind });
+    host?.rerender();
+    expect(text()).toContain("未报告额度");
+    expect(text()).toContain("刷新用量");
+    expect(text()).not.toMatch(/%|raw provider error/);
+  });
+  it.each(["usage", "devices"])("hides retained data when %s fails", async (query) => {
+    const original = client.usePluginQuery;
+    let override: "error" | "loading" | undefined;
+    vi.spyOn(client, "usePluginQuery").mockImplementation(
+      <T>(...args: Parameters<typeof original>) => {
+        const result = original<T>(...args);
+        if (override && args[0] === query)
+          return { ...result, status: override, error: "raw provider error" };
+        return result;
+      },
+    );
+    mount();
+    await flush();
+    await openDetails();
+    expect(text()).toContain("7%");
+    override = "loading";
+    host?.rerender();
+    expect(text()).not.toMatch(/%|me@example|raw provider error/);
+    override = "error";
+    host?.rerender();
+    expect(text()).not.toMatch(/%|me@example|raw provider error/);
+    if (query === "usage") expect(text()).toContain("Refresh usage");
+    override = undefined;
+    host?.rerender();
+    expect(text()).toContain("7%");
+  });
 });
