@@ -24,6 +24,7 @@ import {
   validateDispatchRequest,
 } from "./guards.js";
 import { retireLive, terminateLive } from "./lifecycle.js";
+import { persistDriverIdentity } from "./store.js";
 import {
   type DispatchResult,
   exclusive,
@@ -95,10 +96,11 @@ function buildLaunchOptions(
       persist: async (session) => {
         checkLiveAdmission(ctx, live, a, generation);
         if (session.cwd !== cwd) throw Error("Session directory differs from admission.");
-        meta.driverSessionId = session.sessionId;
-        meta.driverCwd = cwd;
-        if (session.version !== undefined) meta.driverVersion = session.version;
-        await ctx.store.write(meta);
+        await persistDriverIdentity(ctx.store, meta, {
+          driverSessionId: session.sessionId,
+          driverCwd: cwd,
+          ...(session.version !== undefined && { driverVersion: session.version }),
+        });
         checkLiveAdmission(ctx, live, a, generation);
       },
       claim: () => checkLiveAdmission(ctx, live, a, generation),

@@ -1,9 +1,29 @@
 // On-disk session journal store: `<state>/sessions/<conversation>/{meta.json,events.jsonl}`.
 
-import { appendFile, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { appendFile, lstat, mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { ExternalEvent } from "@capybara-hq/plugin-sdk";
 import { MAX_CONVERSATION_ID, type SessionMeta, type SessionStoreHandle } from "./types.js";
+
+async function syncDirectory(path: string) {
+  const dir = await open(path, "r");
+  try {
+    await dir.sync();
+  } finally {
+    await dir.close();
+  }
+}
+
+/** Called inside the live session's exclusive chain. Later turn writes reuse the same meta. */
+export async function persistDriverIdentity(
+  store: SessionStoreHandle,
+  meta: SessionMeta,
+  identity: Pick<SessionMeta, "driverSessionId" | "driverCwd" | "driverVersion">,
+): Promise<void> {
+  await store.write({ ...meta, ...identity });
+  Object.assign(meta, identity);
+}
 
 /** The sessions on disk: `<state>/sessions/<conversation>/{meta.json,events.jsonl}`. */
 export class SessionStore implements SessionStoreHandle {
@@ -22,10 +42,29 @@ export class SessionStore implements SessionStoreHandle {
 
   async write(meta: SessionMeta): Promise<void> {
     const dir = this.dir(meta.conversationId);
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    const tmp = join(dir, "meta.json.tmp");
-    await writeFile(tmp, JSON.stringify(meta), { mode: 0o600 });
-    await rename(tmp, join(dir, "meta.json"));
+    for (const path of [this.root, dir]) {
+      await mkdir(path, { recursive: true, mode: 0o700 });
+      if (!(await lstat(path)).isDirectory()) throw Error("Unsafe session directory.");
+    }
+    // Retry both directory links even if a previous write created them but failed to sync.
+    await syncDirectory(this.stateDir);
+    await syncDirectory(this.root);
+    const tmp = join(dir, `meta.${randomUUID()}.tmp`);
+    const file = await open(tmp, "wx", 0o600);
+    try {
+      try {
+        await file.writeFile(JSON.stringify(meta));
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+      await rename(tmp, join(dir, "meta.json"));
+    } catch (error) {
+      await rm(tmp, { force: true });
+      throw error;
+    }
+    // A failure here leaves the replacement visible, but we must not acknowledge it.
+    await syncDirectory(dir);
   }
 
   async read(conversationId: string): Promise<SessionMeta | undefined> {
