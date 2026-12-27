@@ -168,11 +168,20 @@ export function AgentsPage() {
   const page = usePageParams(),
     navigate = useNavigate(),
     [choice, choose] = useState(""),
-    [now, tick] = useState(Date.now);
+    [, tick] = useState(0);
+  const now = Date.now();
+  const all = devices.status === "ready" ? devices.data?.devices : undefined;
+  const reports = usage.status === "ready" ? usage.data?.usage : undefined;
+  const cards = entries(all ?? [], reports ?? [], now);
+  // Keep countdowns moving and wake at exact quota boundaries without polling the device.
+  const wakeAt = cards.reduce(
+    (next, { quota }) => ("expiresAt" in quota ? Math.min(next, quota.expiresAt) : next),
+    now + 30_000,
+  );
   useEffect(() => {
-    const id = setInterval(() => tick(Date.now()), 30000);
-    return () => clearInterval(id);
-  }, []);
+    const id = setTimeout(() => tick((n) => n + 1), Math.max(0, wakeAt - Date.now()));
+    return () => clearTimeout(id);
+  });
   const back = () =>
     navigate({ params: { view: null, deviceId: null, kind: null }, replace: true });
   const open: Open = (d, a) =>
@@ -188,10 +197,8 @@ export function AgentsPage() {
         />
       </DetailPage>
     );
-  if (!devices.data) return <DetailPage header={header} loading={{ blocks: 2 }} />;
-  const all: Device[] = devices.data.devices;
+  if (!all) return <DetailPage header={header} loading={{ blocks: 2 }} />;
   if (page.view === "settings") return <System devices={all} run={run} />;
-  const cards = entries(all, usage.status === "error" ? [] : (usage.data?.usage ?? []), now);
   if (page.view === "detail") {
     const entry = cards.find((c) => c.d.deviceId === page.deviceId && c.a.kind === page.kind);
     return entry ? (
