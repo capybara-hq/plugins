@@ -1,6 +1,6 @@
 ---
 name: writing-tools
-description: 'Use when adding or changing an extension tool in this repository (ctx.tools.register, reference plugins/todo), or the tool rules shared by connector tools: tool naming and keys, English descriptions and actionable error text (the tool-description and tool-error-actionable checks), annotations and defaultPolicy, ToolError and kind (circuit breaker), timeouts and call.signal, the error when an extension is disabled mid-call, result unknown after a crash, output size and spilling, InputRequired and resume, writing descriptions for ToolSearch, display-only title / keyArgs / display summary / inline cards, and extension hooks in a tool call (tool.preExecute, tool.postExecute). For connectors see writing-connectors.'
+description: 'Use when adding or changing an extension tool (ctx.tools.register, reference plugins/todo) or shared connector tool rules: tool keys, English descriptions and actionable errors, annotations and defaultPolicy, ToolError kinds, timeouts and abort, output spilling, InputRequired resume, ToolSearch, display metadata and cards, and tool hooks.'
 ---
 
 # Writing tools
