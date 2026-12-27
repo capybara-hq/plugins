@@ -252,10 +252,7 @@ export class ClaudeDriver extends BaseDriver {
     if (!resume) {
       try {
         const offered = claudeModels(info);
-        const useDefault =
-          opts.model === undefined &&
-          opts.effort !== undefined &&
-          offered.models.some((m) => m.id === "default");
+        const useDefault = opts.model === undefined && opts.effort !== undefined;
         checkChoices(useDefault ? { ...opts, model: "default" } : opts, offered);
       } catch (error) {
         await this.stop();

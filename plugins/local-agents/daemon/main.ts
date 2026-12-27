@@ -318,6 +318,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       // The device lifeline guard signals SIGTERM on EOF. Fence buffered calls
       // synchronously, even if the crashed device left its marker behind.
       sessions.invalidateDispatch();
+      probes.close();
       await new Promise<void>((r) => {
         server.close(() => r());
         for (const s of sockets) s.destroy();
@@ -337,6 +338,14 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   };
 }
 
+function inventoryTimestamp(value: string | undefined): value is string {
+  return (
+    value?.length === 24 &&
+    Number.isFinite(Date.parse(value)) &&
+    new Date(value).toISOString() === value
+  );
+}
+
 // At most one startup scan and one on-demand scan. Waiting behind startup
 // would spend the manual request's deadline on observations it cannot use.
 function inventoryProbes(
@@ -348,29 +357,65 @@ function inventoryProbes(
   let inventory: AgentDetection[] | undefined;
   let manual: ReturnType<AgentRegistry["detect"]> | undefined;
   let publishManual = false;
+  let startupReportDue = false;
   const usage = new Map<AgentKind, number>();
-  async function scan(startup: boolean) {
+  const queued = new Map<AgentKind, string>();
+  async function scan() {
     const id = ++generation;
     inventory = undefined;
+    queued.clear();
     const agents = await registry.detect();
-    if (id === generation) {
-      inventory = agents;
-      if (startup || publishManual) await emitter.emit({ detect: agents });
+    if (id !== generation) return agents;
+    inventory = agents;
+    // A foreground scan superseding startup inherits its inventory report.
+    if (startupReportDue || publishManual) {
+      await emitter.emit({ detect: agents });
+      if (id === generation) startupReportDue = false;
     }
     return agents;
   }
   function detect(background = false) {
     if (background) publishManual = true;
-    manual ??= scan(false).finally(() => {
+    manual ??= scan().finally(() => {
       manual = undefined;
       publishManual = false;
     });
     return manual;
   }
+  // Keep one probe per tool. A new scan clears any queued request from
+  // the preceding inventory before it can launch.
+  function runUsage(kind: AgentKind, inventoryAt: string) {
+    const id = generation;
+    usage.set(kind, id);
+    const startedAt = new Date().toISOString();
+    void registry
+      .usage(kind)
+      .catch(() => ({ unsupported: true as const, reason: "The agent did not report usage." }))
+      .then((report) => {
+        if (id === generation)
+          return emitter.emit({ usage: { kind, inventoryAt, startedAt, report } });
+      })
+      .catch((e: unknown) => log(`background usage-${kind}: ${String(e)}`))
+      .finally(() => {
+        usage.delete(kind);
+        const next = queued.get(kind);
+        if (next !== undefined) {
+          queued.delete(kind);
+          runUsage(kind, next);
+        }
+      });
+  }
   const failed = (e: unknown) => log(`background detect: ${String(e)}`);
   return {
     startup() {
-      if (!generation) void scan(true).catch(failed);
+      if (generation) return;
+      startupReportDue = true;
+      void scan().catch(failed);
+    },
+    close() {
+      generation++;
+      inventory = undefined;
+      queued.clear();
     },
     detect,
     detectInBackground() {
@@ -379,29 +424,13 @@ function inventoryProbes(
     usage(kind: AgentKind): AgentReply {
       const inventoryAt = inventory?.find((a) => a.kind === kind)?.checkedAt;
       const active = usage.get(kind);
-      if (
-        inventoryAt?.length !== 24 ||
-        !Number.isFinite(Date.parse(inventoryAt)) ||
-        new Date(inventoryAt).toISOString() !== inventoryAt ||
-        (active !== undefined && active !== generation)
-      )
+      if (!inventoryTimestamp(inventoryAt))
         return {
           ok: false,
           error: "Device inventory is unavailable. Retry after the scan completes.",
         };
-      if (active !== undefined) return { ok: true };
-      const id = generation;
-      usage.set(kind, id);
-      const startedAt = new Date().toISOString();
-      void registry
-        .usage(kind)
-        .catch(() => ({ unsupported: true as const, reason: "The agent did not report usage." }))
-        .then((report) => {
-          if (id === generation)
-            return emitter.emit({ usage: { kind, inventoryAt, startedAt, report } });
-        })
-        .catch((e: unknown) => log(`background usage-${kind}: ${String(e)}`))
-        .finally(() => usage.delete(kind));
+      if (active === undefined) runUsage(kind, inventoryAt);
+      else if (active !== generation) queued.set(kind, inventoryAt);
       return { ok: true };
     },
   };

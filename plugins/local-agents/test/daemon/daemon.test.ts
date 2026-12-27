@@ -504,103 +504,123 @@ describe("daemon: live text, stale answers and lost replies", () => {
   });
 });
 
-it("coalesces manual scans separately from older startup inventory", async () => {
-  const local = new FakeRegistry();
-  const service = await startTestDaemon({ registry: local });
-  const stale = [{ ...fakeDetection("codex"), loggedIn: false, models: [] }];
-  const fresh = [fakeDetection("codex")];
-  let finishStartup!: () => void;
-  let finishScan!: () => void;
-  const startup = new Promise<void>((resolve) => {
-    finishStartup = resolve;
-  });
-  const scan = new Promise<void>((resolve) => {
-    finishScan = resolve;
-  });
-  const detect = vi
-    .spyOn(local, "detect")
-    .mockImplementationOnce(async () => {
-      await startup;
-      return stale;
-    })
-    .mockImplementation(async () => {
-      await scan;
-      return fresh;
+it.each([true, false])(
+  "coalesces manual scans separately from older startup inventory (background %s)",
+  async (background) => {
+    const local = new FakeRegistry();
+    const service = await startTestDaemon({ registry: local });
+    const stale = [{ ...fakeDetection("codex"), loggedIn: false, models: [] }];
+    const fresh = [fakeDetection("codex")];
+    let finishStartup!: () => void;
+    let finishScan!: () => void;
+    const startup = new Promise<void>((resolve) => {
+      finishStartup = resolve;
     });
-  try {
-    service.daemon.detectInBackground();
-    service.daemon.detectInBackground();
-    const manual = { op: "detect", background: true };
-    expect(await admittedRequest(service.socketPath, manual)).toEqual({ ok: true });
-    expect(await admittedRequest(service.socketPath, manual)).toEqual({ ok: true });
-    expect(detect).toHaveBeenCalledTimes(2);
-    const scans = Promise.all(
-      [1, 2].map(() => admittedRequest(service.socketPath, { op: "detect" })),
-    );
-    await admittedRequest(service.socketPath, { op: "usage", kind: "codex" });
-    finishScan();
-    expect(await scans).toEqual([1, 2].map(() => ({ ok: true, agents: fresh })));
-    finishStartup();
-    expect(await service.events.next((b) => "detect" in b)).toMatchObject({ detect: fresh });
-    expect(detect).toHaveBeenCalledTimes(2);
-  } finally {
-    finishScan();
-    finishStartup();
-    await service.stop();
-    removeDir(service.stateDir);
-  }
-});
+    const scan = new Promise<void>((resolve) => {
+      finishScan = resolve;
+    });
+    const detect = vi
+      .spyOn(local, "detect")
+      .mockImplementationOnce(async () => {
+        await startup;
+        return stale;
+      })
+      .mockImplementation(async () => {
+        await scan;
+        return fresh;
+      });
+    try {
+      service.daemon.detectInBackground();
+      service.daemon.detectInBackground();
+      if (background) {
+        const manual = { op: "detect", background: true };
+        expect(await admittedRequest(service.socketPath, manual)).toEqual({ ok: true });
+        expect(await admittedRequest(service.socketPath, manual)).toEqual({ ok: true });
+        expect(detect).toHaveBeenCalledTimes(2);
+      }
+      const scans = Promise.all(
+        [1, 2].map(() => admittedRequest(service.socketPath, { op: "detect" })),
+      );
+      await admittedRequest(service.socketPath, { op: "usage", kind: "codex" });
+      finishScan();
+      expect(await scans).toEqual([1, 2].map(() => ({ ok: true, agents: fresh })));
+      finishStartup();
+      await vi.waitFor(() =>
+        expect(service.events.bodies.filter((b) => "detect" in b)).toMatchObject([
+          { detect: fresh },
+        ]),
+      );
+      expect(detect).toHaveBeenCalledTimes(2);
+    } finally {
+      finishScan();
+      finishStartup();
+      await service.stop();
+      removeDir(service.stateDir);
+    }
+  },
+);
 
-it("binds quota to the scan at dispatch and refuses stale or absent inventory", async () => {
-  const local = new FakeRegistry();
-  const service = await startTestDaemon({ registry: local });
-  const quota = () =>
-    admittedRequest(service.socketPath, { op: "usage", kind: "codex", background: true });
-  const scan = () => admittedRequest(service.socketPath, { op: "detect" });
-  const first = "2026-01-01T00:00:00.000Z";
-  const second = "2026-01-02T00:00:00.000Z";
-  vi.spyOn(local, "detect")
-    .mockResolvedValueOnce([{ ...fakeDetection("codex"), checkedAt: first }])
-    .mockResolvedValue([{ ...fakeDetection("codex"), checkedAt: second }]);
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const usage = vi
-    .spyOn(local, "usage")
-    .mockImplementationOnce(async () => {
-      await gate;
-      return { unsupported: true, reason: "old" };
-    })
-    .mockRejectedValueOnce(Error("private"));
-  try {
-    expect(await quota()).toMatchObject({ ok: false });
-    expect(usage).not.toHaveBeenCalled();
-    await scan();
-    expect(await quota()).toEqual({ ok: true });
-    expect(await quota()).toEqual({ ok: true });
-    expect(usage).toHaveBeenCalledTimes(1);
-    await scan();
-    expect(await quota()).toMatchObject({ ok: false });
-    release();
-    const started = Date.now();
-    await vi.waitFor(async () => expect(await quota()).toEqual({ ok: true }));
-    const event = await service.events.next((b) => "usage" in b);
-    expect(event).toMatchObject({
-      usage: {
-        kind: "codex",
-        inventoryAt: second,
-        startedAt: expect.any(String),
-        report: { unsupported: true },
-      },
+it.each([false, true])(
+  "queues quota for the latest requested inventory only (third scan %s)",
+  async (third) => {
+    const local = new FakeRegistry();
+    const service = await startTestDaemon({ registry: local });
+    const quota = () =>
+      admittedRequest(service.socketPath, { op: "usage", kind: "codex", background: true });
+    const scan = () => admittedRequest(service.socketPath, { op: "detect" });
+    const first = "2026-01-01T00:00:00.000Z";
+    const second = "2026-01-02T00:00:00.000Z";
+    const latest = third ? "2026-01-03T00:00:00.000Z" : second;
+    vi.spyOn(local, "detect")
+      .mockResolvedValueOnce([{ ...fakeDetection("codex"), checkedAt: first }])
+      .mockResolvedValueOnce([{ ...fakeDetection("codex"), checkedAt: second }])
+      .mockResolvedValue([{ ...fakeDetection("codex"), checkedAt: latest }]);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
     });
-    const { startedAt } = (event as unknown as { usage: { startedAt: string } }).usage;
-    expect(new Date(startedAt).toISOString()).toBe(startedAt);
-    expect(Date.parse(startedAt)).toBeGreaterThanOrEqual(started);
-    expect(JSON.stringify(event)).not.toContain("private");
-  } finally {
-    release();
-    await service.stop();
-    removeDir(service.stateDir);
-  }
-});
+    const usage = vi
+      .spyOn(local, "usage")
+      .mockImplementationOnce(async () => {
+        await gate;
+        return { unsupported: true, reason: "old" };
+      })
+      .mockRejectedValueOnce(Error("private"));
+    try {
+      expect(await quota()).toMatchObject({ ok: false });
+      expect(usage).not.toHaveBeenCalled();
+      await scan();
+      expect(await quota()).toEqual({ ok: true });
+      expect(await quota()).toEqual({ ok: true });
+      expect(usage).toHaveBeenCalledTimes(1);
+      await scan();
+      expect(await quota()).toEqual({ ok: true });
+      if (third) {
+        expect(await quota()).toEqual({ ok: true });
+        await scan();
+        expect(await quota()).toEqual({ ok: true });
+      }
+      expect(usage).toHaveBeenCalledTimes(1);
+      const started = Date.now();
+      release();
+      const event = await service.events.next((b) => "usage" in b);
+      expect(event).toMatchObject({
+        usage: {
+          kind: "codex",
+          inventoryAt: latest,
+          startedAt: expect.any(String),
+          report: { unsupported: true },
+        },
+      });
+      const { startedAt } = (event as unknown as { usage: { startedAt: string } }).usage;
+      expect(new Date(startedAt).toISOString()).toBe(startedAt);
+      expect(Date.parse(startedAt)).toBeGreaterThanOrEqual(started);
+      expect(JSON.stringify(event)).not.toContain("private");
+      expect(usage).toHaveBeenCalledTimes(2);
+    } finally {
+      release();
+      await service.stop();
+      removeDir(service.stateDir);
+    }
+  },
+);

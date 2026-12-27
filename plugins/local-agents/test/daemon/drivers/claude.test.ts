@@ -332,3 +332,16 @@ it("refuses effort-only Claude choice unavailable on the default model", async (
   const { model, ...opts } = startOpts(m.dir, "hello");
   await expect(d.start(opts)).rejects.toMatchObject({ failureCode: "invalid_config" });
 });
+
+it("refuses effort-only Claude choice when no default descriptor is known", async () => {
+  const { d, m } = open({
+    FAKE_INIT: JSON.stringify({
+      models: [
+        { value: "basic", supportedEffortLevels: [] },
+        { value: "advanced", supportedEffortLevels: ["max"] },
+      ],
+    }),
+  });
+  const { model, ...opts } = startOpts(m.dir, "hello");
+  await expect(d.start(opts)).rejects.toMatchObject({ failureCode: "invalid_config" });
+});
