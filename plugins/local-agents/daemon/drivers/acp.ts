@@ -9,14 +9,14 @@ import {
 import type { AcpDescriptor } from "../agents/types.js";
 import { headBytes, safeId } from "../events.js";
 import { vendorDiagnostic, vendorFailure } from "../failure.js";
-import type {
-  AgentKind,
-  DriverEvent,
-  DriverSessionOptions,
-  DriverSink,
-  DriverStartOptions,
+import {
+  type AgentKind,
+  type DriverEvent,
+  type DriverSessionOptions,
+  type DriverSink,
+  type DriverStartOptions,
+  OPEN_REQUESTS_MAX,
 } from "../protocol.js";
-import { OPEN_REQUESTS_MAX } from "../protocol.js";
 import { AcpEvents } from "./acp-events.js";
 import { acpPurpose, permissionLabel } from "./acp-requests.js";
 import { BaseDriver, checkDirectory, type DriverContext, errorText, LaunchError } from "./base.js";
@@ -37,7 +37,6 @@ import { versionNotice, versionWarning } from "./version.js";
 const CLIENT_INFO = { name: "capybara-local-agents", title: "Capybara", version: "1" };
 const INIT_TIMEOUT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 60_000;
-/** A turn that runs longer than this is given up. */
 const TURN_TIMEOUT_MS = 12 * 60 * 60 * 1000;
 const DELTA_MAX_CHARS = 16 * 1024;
 
@@ -93,7 +92,7 @@ export class AcpDriver extends BaseDriver {
   }
 
   private peer: JsonRpcPeer | undefined;
-  private readonly requests = new Map<string, OpenRequest>();
+  protected readonly requests = new Map<string, OpenRequest>();
   private readonly titles = new Map<string, string>();
   private output: AcpEvents | undefined;
   private outputLimited = false;
@@ -560,6 +559,7 @@ export class AcpDriver extends BaseDriver {
             reason === "max_turn_requests" ||
             reason === "cancelled"
           ) {
+            this.confirmed("idle");
             this.endTurn("ended");
           } else this.endTurn("failed", "Unexpected ACP stop reason.");
         });

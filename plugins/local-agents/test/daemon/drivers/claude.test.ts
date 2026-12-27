@@ -346,3 +346,41 @@ it("refuses effort-only Claude choice when no default descriptor is known", asyn
   const { model, ...opts } = startOpts(m.dir, "hello");
   await expect(d.start(opts)).rejects.toMatchObject({ failureCode: "invalid_config" });
 });
+
+it("waits for the session result and never guesses acceptance from stream messages", async () => {
+  const { d, m, rec } = open();
+  let delayedMessage: () => void = () => {
+    throw Error("Missing child");
+  };
+  await d.start({
+    ...startOpts(m.dir, "hello"),
+    launch: {
+      ...testLaunch,
+      record(child) {
+        delayedMessage = () => {
+          const session = rec.events.find((e) => e.type === "session");
+          const message = {
+            type: "assistant",
+            parent_tool_use_id: null,
+            session_id: session?.sessionId,
+            message: { id: "late", content: [{ type: "text", text: "old" }] },
+          };
+          child.stdout.emit("data", `${JSON.stringify(message)}\n`);
+        };
+      },
+    },
+  });
+  await rec.turn(1);
+  expect(d.observe()).toBe("idle");
+  await d.send("ask", false);
+  const req = await rec.next(isRequest);
+  expect(d.observe()).toBeUndefined();
+  await d.answer(req.requestId, "deny");
+  await rec.turn(2);
+  expect(d.observe()).toBe("idle");
+  await d.send("hold", false);
+  delayedMessage();
+  expect(d.observe()).toBeUndefined();
+  await d.stop();
+  expect(d.observe()).toBeUndefined();
+});

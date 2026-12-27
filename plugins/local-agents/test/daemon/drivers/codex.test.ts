@@ -539,3 +539,65 @@ it("refuses an explicit Codex model when thread start omits its model", async ()
     failureCode: "invalid_config",
   });
 });
+
+it("observes only a correlated start and forgets the child synchronously on stop", async () => {
+  const { d, m } = open();
+  expect(d.observe()).toBeUndefined();
+  let completed: (id: string) => void = () => {
+    throw Error("Missing child");
+  };
+  const start = d.start({
+    ...startOpts(m.dir, "hold"),
+    launch: {
+      ...testLaunch,
+      record(child) {
+        expect(d.observe()).toBeUndefined();
+        completed = (id) => {
+          const params = { threadId: `thr_${child.pid}_1`, turn: { id, status: "completed" } };
+          child.stdout.emit("data", `${JSON.stringify({ method: "turn/completed", params })}\n`);
+        };
+      },
+    },
+  });
+  expect(d.observe()).toBeUndefined();
+  await start;
+  expect(d.observe()).toBe("running");
+  completed("earlier");
+  expect(d.observe()).toBe("running");
+  await d.send("queued", false);
+  expect(d.observe()).toBe("running");
+  const stop = d.stop();
+  completed("turn_1");
+  expect(d.observe()).toBeUndefined();
+  await stop;
+  expect(d.observe()).toBeUndefined();
+});
+
+it("withdraws on a blocked request, queued delivery and child loss", async () => {
+  const { d, m, rec } = open();
+  let crash: () => void = () => {
+    throw Error("No child");
+  };
+  await d.start({
+    ...startOpts(m.dir, "ask"),
+    launch: {
+      ...testLaunch,
+      record(child) {
+        crash = () => {
+          child.kill("SIGKILL");
+        };
+      },
+    },
+  });
+  const req = await rec.next(isRequest);
+  await d.send("queued", false, {
+    messageId: "next",
+    checkTurn: () => expect(d.observe()).toBeUndefined(),
+  });
+  expect(d.observe()).toBeUndefined();
+  await d.answer(req.requestId, "decline");
+  await rec.turn(2);
+  expect(d.observe()).toBe("idle");
+  crash();
+  await until(() => d.observe() === undefined);
+});

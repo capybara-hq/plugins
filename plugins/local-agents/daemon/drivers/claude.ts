@@ -106,13 +106,14 @@ export function claudeLoggedOut(init: Json, env: Record<string, string | undefin
 
 export class ClaudeDriver extends BaseDriver {
   private initialized: ((info: Json) => void) | undefined;
-  private readonly requests = new Map<string, OpenRequest>();
+  protected readonly requests = new Map<string, OpenRequest>();
   private readonly partial = new Map<string, string>();
   /** Content blocks seen per assistant message id (a block's index in the message). */
   private readonly blocks = new Map<string, number>();
   private readonly tools = new Map<string, string>();
   private currentMessage: string | undefined;
   private interrupting = false;
+  private submittedSession: string | undefined;
   private controlSeq = 0;
 
   constructor(ctx: DriverContext, sink: DriverSink) {
@@ -137,6 +138,7 @@ export class ClaudeDriver extends BaseDriver {
         session_id: this.sessionId,
       })}\n`,
     );
+    this.submittedSession = this.sessionId;
   }
 
   protected async cancelTurn(): Promise<void> {
@@ -153,6 +155,7 @@ export class ClaudeDriver extends BaseDriver {
   }
 
   protected onTurnEnded(): void {
+    this.submittedSession = undefined;
     this.requests.clear();
     this.partial.clear();
     this.blocks.clear();
@@ -394,6 +397,16 @@ export class ClaudeDriver extends BaseDriver {
       this.endTurn("failed", vendorFailure(why));
       return;
     }
+    // Stream messages can identify a session and parent but cannot acknowledge this input.
+    // Only the successful terminal record of the serial stream confirms a return to idle.
+    if (
+      m.subtype === "success" &&
+      m.is_error === false &&
+      this.submittedSession &&
+      m.session_id === this.submittedSession &&
+      m.session_id === this.sessionId
+    )
+      this.confirmed("idle");
     this.endTurn("ended");
   }
 

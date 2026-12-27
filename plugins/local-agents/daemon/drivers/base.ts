@@ -12,6 +12,7 @@ import type {
   AgentKind,
   Driver,
   DriverEvent,
+  DriverObservation,
   DriverSessionOptions,
   DriverSink,
   DriverStartOptions,
@@ -136,6 +137,41 @@ export abstract class BaseDriver implements Driver {
     protected readonly ctx: DriverContext,
     private readonly sink: DriverSink,
   ) {}
+
+  protected abstract readonly requests: ReadonlyMap<string, unknown>;
+  private evidence:
+    | { epoch: number; child: ChildProcessWithoutNullStreams; state: DriverObservation }
+    | undefined;
+
+  /** Called only on protocol acknowledgement. A queued or written message is insufficient. */
+  protected confirmed(state: DriverObservation): void {
+    if (this.busy && this.proc) this.evidence = { epoch: this.epoch, child: this.proc, state };
+  }
+
+  observe(): DriverObservation | undefined {
+    const e = this.evidence;
+    if (
+      !e ||
+      e.epoch !== this.epoch ||
+      e.child !== this.proc ||
+      !this.launched ||
+      this.requests.size ||
+      (e.state === "idle" && this.queue.length > 0) ||
+      this.busy !== (e.state === "running")
+    )
+      return undefined;
+    const child = e.child;
+    if (
+      !child.pid ||
+      child.killed ||
+      child.exitCode !== null ||
+      child.signalCode !== null ||
+      !child.stdin.writable ||
+      !child.stdout.readable
+    )
+      return undefined;
+    return e.state;
+  }
 
   protected ms(n: number): number {
     return Math.max(1, Math.round(n * (this.ctx.timeoutScale ?? 1)));
@@ -372,6 +408,7 @@ export abstract class BaseDriver implements Driver {
     this.checkRunningBinary();
   }
   private async runTurn(text: string, turn: DriverTurn | undefined): Promise<void> {
+    this.evidence = undefined;
     const seq = ++this.turnSeq;
     this.busy = true;
     try {

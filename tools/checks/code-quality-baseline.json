@@ -204,7 +204,6 @@
     "nestedTernaries": 4
   },
   "plugins/local-agents/daemon/drivers/codex.ts": {
-    "lines": 802,
     "complexFunctions": 2,
     "nestedTernaries": 2
   },

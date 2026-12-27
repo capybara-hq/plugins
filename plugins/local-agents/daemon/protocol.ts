@@ -206,12 +206,17 @@ export type DriverTurn = Pick<DriverStartOptions, "messageId" | "checkTurn"> & {
   checkSteer?: () => void;
 };
 
+/** Positive in-memory evidence only. Missing observations are unknown. */
+export type DriverObservation = "idle" | "running";
+
 /**
  * One agent process of one conversation. Every `start` and every `send` that resolves ends in
  * exactly one `turn` event (a send queued behind a running turn too); a call that throws reports
  * none. After `stop` no event comes.
  */
 export interface Driver {
+  /** Passive snapshot. Must never probe, launch, dispatch or refresh the driver. */
+  observe?(): DriverObservation | undefined;
   readonly interruptReason?: "cancelled";
   /** Starts the first turn; returns once it runs (its events come through the sink). */
   start(opts: DriverStartOptions): Promise<void>;

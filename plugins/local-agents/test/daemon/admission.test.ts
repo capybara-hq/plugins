@@ -546,3 +546,24 @@ it.each(["stopped", "turn_ended"] as const)("closes unanswered requests as %s", 
   expect(closed.events?.[0]?.payload).toEqual({ requestId, reason });
   expect(parseExternalEvents(closed.events)).toEqual(closed.events);
 });
+
+it("samples only live trees in the selected placement, without dispatch or recovery", async () => {
+  const a = frame();
+  const sessions = d.daemon.sessions;
+  const ids = new Set([a.treeId]);
+  expect(sessions.observe(a.placementId, ids).size).toBe(0);
+  expect(await call({ ...start, text: "hold" }, a)).toEqual({ ok: true });
+  const driver = registry.drivers[0];
+  if (!driver) throw Error("Missing driver");
+  expect(sessions.observe(a.placementId, ids).size).toBe(0);
+  const observe = vi.fn(() => "running" as const);
+  Object.assign(driver, { observe });
+  expect(sessions.observe("other", ids).size).toBe(0);
+  expect(sessions.observe(a.placementId, new Set(["other"])).size).toBe(0);
+  expect(observe).not.toHaveBeenCalled();
+  expect(sessions.observe(a.placementId, ids)).toEqual(new Map([[a.treeId, "running"]]));
+  const stop = sessions.control({ kind: "stopTree", ...work(a) });
+  expect(sessions.observe(a.placementId, ids).size).toBe(0);
+  await stop;
+  expect(observe).toHaveBeenCalledOnce();
+});

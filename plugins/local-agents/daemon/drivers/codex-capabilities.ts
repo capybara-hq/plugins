@@ -1,6 +1,6 @@
-import type { ChoiceOption } from "../protocol.js";
+import type { ChoiceOption, UsageReport, UsageWindow } from "../protocol.js";
 import { checkChoices, LaunchError } from "./base.js";
-import type { JsonRpcPeer } from "./process.js";
+import { isoTime, type JsonRpcPeer, percent } from "./process.js";
 
 type Json = Record<string, unknown>;
 const obj = (x: unknown): Json | undefined =>
@@ -54,4 +54,53 @@ export function checkThreadModel(
       "invalid_config",
     );
   checkChoices({ ...opts, model }, offered);
+}
+
+function windowName(mins: number | null): { id: string; label: string } {
+  if (mins === 300) return { id: "5h", label: "5-hour limit" };
+  if (mins === 10080) return { id: "weekly", label: "Weekly limit" };
+  if (mins === null || mins <= 0) return { id: "limit", label: "Limit" };
+  if (mins % 1440 === 0) return { id: `${mins / 1440}d`, label: `${mins / 1440}-day limit` };
+  if (mins % 60 === 0) return { id: `${mins / 60}h`, label: `${mins / 60}-hour limit` };
+  return { id: `${mins}m`, label: `${mins}-minute limit` };
+}
+
+/** Codex's rate limits as its app server reports them (`account/rateLimits/read`). */
+export function codexUsageReport(account: Json | undefined, limits: Json): UsageReport {
+  const byId = obj(limits.rateLimitsByLimitId);
+  const snapshots = (
+    byId !== undefined && Object.keys(byId).length > 0 ? Object.values(byId) : [limits.rateLimits]
+  )
+    .map(obj)
+    .filter((s): s is Json => s !== undefined);
+  const windows: UsageWindow[] = [];
+  let plan: string | undefined;
+  for (const s of snapshots) {
+    plan ??= str(s.planType);
+    const limitId = str(s.limitId);
+    const scoped = limitId !== undefined && limitId !== "codex";
+    for (const key of ["primary", "secondary"]) {
+      const w = obj(s[key]);
+      if (w === undefined || typeof w.usedPercent !== "number") continue;
+      const name = windowName(
+        typeof w.windowDurationMins === "number" ? w.windowDurationMins : null,
+      );
+      windows.push({
+        id: scoped ? `${limitId}-${name.id}` : name.id,
+        label: scoped ? `${name.label} (${str(s.limitName) ?? limitId})` : name.label,
+        usedPercent: percent(w.usedPercent),
+        resetsAt: isoTime(w.resetsAt),
+      });
+    }
+  }
+  if (windows.length === 0)
+    return { unsupported: true, reason: "Codex reported no usage limits for this login." };
+  const acc = obj(account?.account);
+  plan ??= str(acc?.planType);
+  const email = str(acc?.email);
+  return {
+    windows,
+    ...(plan !== undefined && { plan }),
+    ...(email !== undefined && { account: email }),
+  };
 }

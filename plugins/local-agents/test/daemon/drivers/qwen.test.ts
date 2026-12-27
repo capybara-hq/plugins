@@ -52,6 +52,7 @@ it.each(["default", "auto", "plan", "yolo", "auto-edit"])(
     const { driver, m, opts, wire, rec, registry } = open();
     await driver.start({ ...opts, mode });
     expect((await rec.turn(1)).state).toBe("ended");
+    expect(driver.observe?.()).toBe("idle");
     await driver.stop();
     const resumed = registry.create("qwen", rec.sink);
     try {
