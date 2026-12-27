@@ -723,3 +723,31 @@ it.each(["legacy", "error", "interrupt"])(
     expect(d.observe()).toBeUndefined();
   },
 );
+
+it.each(["before", "after"])(
+  "protects a decision when session init changes %s the current input acknowledgement",
+  async (order) => {
+    const { d, rec, emit, stream, result, inputs } = await heldClaude();
+    const changed = { type: "system", subtype: "init", session_id: "new" };
+    if (order === "before") emit(changed);
+    emit({ ...stream(0), session_id: order === "before" ? "new" : stream(0).session_id });
+    if (order === "after") emit(changed);
+    expect(d.observe()).toBeUndefined();
+    emit({
+      type: "control_request",
+      request_id: "ask",
+      request: { subtype: "can_use_tool", tool_name: "Read", input: {} },
+    });
+    const req = await rec.next(isRequest);
+    await d.send("hold", false);
+    emit({ ...result(0), session_id: "new", user_message_uuid: undefined });
+    expect(rec.turns()).toHaveLength(0);
+    expect(inputs()).toHaveLength(1);
+    expect(await d.answer(req.requestId, "deny")).toBe(true);
+    expect(d.observe()).toBeUndefined();
+    emit({ ...result(0), session_id: "new" });
+    expect(rec.turns()).toHaveLength(1);
+    expect(inputs()).toHaveLength(2);
+    expect(d.observe()).toBeUndefined();
+  },
+);

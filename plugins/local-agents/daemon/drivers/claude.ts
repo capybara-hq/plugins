@@ -446,18 +446,15 @@ export class ClaudeDriver extends BaseDriver {
     if (typeof m.session_id === "string" && m.session_id !== this.sessionId) return false;
     if (this.input.changed && m.session_id !== this.sessionId) return false;
     if (echo === "unknown") return this.acceptUncorrelated(m);
-    if (
-      this.input.changed ||
-      !this.input.session ||
-      m.session_id !== this.input.session ||
-      this.interrupting
-    )
-      return true;
+    if (!this.sessionId || m.session_id !== this.sessionId || this.interrupting) return true;
+    // An echo can protect the pending decision across a session change. Activity
+    // evidence additionally requires the original session to have stayed bound.
+    const stableSession = !this.input.changed && this.input.session === this.sessionId;
     if (m.type === "result") {
-      if (m.subtype === "success" && m.is_error === false) this.confirmed("idle");
+      if (stableSession && m.subtype === "success" && m.is_error === false) this.confirmed("idle");
     } else if (mainReply(m)) {
       this.input.acknowledged = true;
-      this.confirmed("running");
+      if (stableSession) this.confirmed("running");
     }
     return true;
   }
