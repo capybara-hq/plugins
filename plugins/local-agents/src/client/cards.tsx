@@ -208,7 +208,7 @@ function Summary({ entry }: { entry: Entry }) {
   if (!row) return null;
   const history = quota.status === "historical";
   return (
-    <Stack gap={0}>
+    <Stack gap={4}>
       {history && (
         <Text variant="small" tone="muted">
           {t(COPY.historical)} · {stamp(quota.usage.fetchedAt, locale)}
@@ -218,6 +218,13 @@ function Summary({ entry }: { entry: Entry }) {
         {windowLabel(row, locale)}
         {t(words("剩余", " left"))} {row.leftPercent}%
       </Text>
+      {!history && (
+        <UsageMeter
+          label={`${t(COPY.remaining)} · ${windowLabel(row, locale)}`}
+          pct={row.leftPercent}
+          remaining
+        />
+      )}
     </Stack>
   );
 }

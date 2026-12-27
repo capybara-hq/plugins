@@ -856,6 +856,7 @@ describe("quota freshness", () => {
       const pending = locale === "zh" ? "额度待刷新" : "Quota refresh pending";
       await advance(minutes(10));
       expect(text()).toContain("0%");
+      expect(document.querySelector("meter")?.getAttribute("aria-valuenow")).toBe("0");
       await advance(1);
       expect(text()).toContain(history);
       expect(text()).toContain("0%");
@@ -870,6 +871,7 @@ describe("quota freshness", () => {
       await advance(minutes(15));
       expect(text()).toContain(history);
       expect(text()).toContain("0%");
+      expect(document.querySelector("meter")).toBeNull();
       await advance(1);
       expect(text()).toContain(pending);
       expect(text()).not.toMatch(/%|me@example/);
@@ -1131,6 +1133,8 @@ describe("stable detection results", () => {
       await flush();
       expect(links()).toEqual(before);
       expect(text()).toContain("本周剩余 7%");
+      expect(document.querySelectorAll("meter")).toHaveLength(1);
+      expect(document.querySelector("meter")?.getAttribute("aria-valuenow")).toBe("7");
       expect(text()).not.toContain("Week");
       expect(calls).toEqual([]);
     },
