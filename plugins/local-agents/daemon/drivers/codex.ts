@@ -16,7 +16,6 @@ import type {
   DriverTurn,
   RequestPurpose,
   UsageReport,
-  UsageWindow,
 } from "../protocol.js";
 import {
   BaseDriver,
@@ -27,14 +26,17 @@ import {
   newNonce,
 } from "./base.js";
 import { checkValue } from "./claude.js";
-import { checkThreadModel, codexCapabilities, codexLogin } from "./codex-capabilities.js";
+import {
+  checkThreadModel,
+  codexCapabilities,
+  codexLogin,
+  codexUsageReport,
+} from "./codex-capabilities.js";
 import {
   type Env,
-  isoTime,
   JsonRpcPeer,
   killTree,
   ProcessExited,
-  percent,
   RpcError,
   spawnAgent,
   spawned,
@@ -378,6 +380,8 @@ function completedDetail(item: Json): string | undefined {
 
 type Terminal = Extract<DriverEvent, { type: "turn" }>;
 interface CodexTurn {
+  acknowledgedId?: string;
+  confirmedStart?: boolean;
   id?: string;
   steered: string[];
   terminal?: Terminal;
@@ -386,7 +390,7 @@ interface CodexTurn {
 export class CodexDriver extends BaseDriver {
   private peer: JsonRpcPeer | undefined;
   private active: CodexTurn | undefined;
-  private readonly requests = new Map<
+  protected readonly requests = new Map<
     string,
     { rpcId: number | string; peer: JsonRpcPeer; results: Map<string, unknown> }
   >();
@@ -411,7 +415,7 @@ export class CodexDriver extends BaseDriver {
     const model = this.opts?.model;
     const active: CodexTurn = { steered: [] };
     this.active = active;
-    const r = await peer.request<Json>(
+    await peer.request<Json>(
       "turn/start",
       {
         threadId: this.sessionId,
@@ -420,10 +424,19 @@ export class CodexDriver extends BaseDriver {
         ...(model !== undefined && { model: checkValue("model", model) }),
       },
       this.ms(REQUEST_TIMEOUT_MS),
+      (response) => {
+        // Capture before another line in this chunk. Keep steering's async timing unchanged.
+        const turn = obj(obj(response)?.turn);
+        const id = str(turn?.id);
+        if (!id || this.active !== active || this.peer !== peer) return;
+        active.acknowledgedId = id;
+        if (turn?.status === "inProgress") {
+          active.confirmedStart = true;
+          this.confirmed("running");
+        }
+      },
     );
-    // A completion can arrive in the same stdout chunk as the start response.
-    const id = str(obj(obj(r)?.turn)?.id);
-    if (id) active.id = id;
+    if (active.acknowledgedId) active.id = active.acknowledgedId;
   }
 
   override async send(text: string, interrupt: boolean, turn?: DriverTurn): Promise<void> {
@@ -641,8 +654,15 @@ export class CodexDriver extends BaseDriver {
       }
       case "turn/completed": {
         const turn = obj(params.turn);
-        if (this.active?.id && turn?.id !== this.active.id) return;
+        if (params.threadId !== undefined && params.threadId !== this.sessionId) return;
+        if (this.active?.acknowledgedId && turn?.id !== this.active.acknowledgedId) return;
         const status = str(turn?.status);
+        if (
+          status === "completed" &&
+          params.threadId === this.sessionId &&
+          this.active?.confirmedStart
+        )
+          this.confirmed("idle");
         if (status === "failed") {
           const why = str(obj(turn?.error)?.message) ?? this.lastError ?? "Codex failed the turn.";
           this.endTurn("failed", vendorFailure(why), epoch);
@@ -729,54 +749,7 @@ export async function codexProbe(
   return withAppServer(file, opts, (peer) => codexCapabilities(peer, opts.timeoutMs, true));
 }
 
-function windowName(mins: number | null): { id: string; label: string } {
-  if (mins === 300) return { id: "5h", label: "5-hour limit" };
-  if (mins === 10080) return { id: "weekly", label: "Weekly limit" };
-  if (mins === null || mins <= 0) return { id: "limit", label: "Limit" };
-  if (mins % 1440 === 0) return { id: `${mins / 1440}d`, label: `${mins / 1440}-day limit` };
-  if (mins % 60 === 0) return { id: `${mins / 60}h`, label: `${mins / 60}-hour limit` };
-  return { id: `${mins}m`, label: `${mins}-minute limit` };
-}
-
-/** Codex's rate limits as its app server reports them (`account/rateLimits/read`). */
-export function codexUsageReport(account: Json | undefined, limits: Json): UsageReport {
-  const byId = obj(limits.rateLimitsByLimitId);
-  const snapshots = (
-    byId !== undefined && Object.keys(byId).length > 0 ? Object.values(byId) : [limits.rateLimits]
-  )
-    .map(obj)
-    .filter((s): s is Json => s !== undefined);
-  const windows: UsageWindow[] = [];
-  let plan: string | undefined;
-  for (const s of snapshots) {
-    plan ??= str(s.planType);
-    const limitId = str(s.limitId);
-    const scoped = limitId !== undefined && limitId !== "codex";
-    for (const key of ["primary", "secondary"]) {
-      const w = obj(s[key]);
-      if (w === undefined || typeof w.usedPercent !== "number") continue;
-      const name = windowName(
-        typeof w.windowDurationMins === "number" ? w.windowDurationMins : null,
-      );
-      windows.push({
-        id: scoped ? `${limitId}-${name.id}` : name.id,
-        label: scoped ? `${name.label} (${str(s.limitName) ?? limitId})` : name.label,
-        usedPercent: percent(w.usedPercent),
-        resetsAt: isoTime(w.resetsAt),
-      });
-    }
-  }
-  if (windows.length === 0)
-    return { unsupported: true, reason: "Codex reported no usage limits for this login." };
-  const acc = obj(account?.account);
-  plan ??= str(acc?.planType);
-  const email = str(acc?.email);
-  return {
-    windows,
-    ...(plan !== undefined && { plan }),
-    ...(email !== undefined && { account: email }),
-  };
-}
+export { codexUsageReport };
 
 /** Codex's usage limits, read from a short-lived app server. */
 export async function codexUsage(

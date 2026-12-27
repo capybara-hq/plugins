@@ -6,7 +6,7 @@
 import { homedir } from "node:os";
 import type { ServiceAdmission, ServiceControlEnvelope, TreeStop } from "@capybara-hq/plugin-sdk";
 import { DeltaCoalescer, type EventEmitter } from "./events.js";
-import type { AgentRegistry, AgentRequest } from "./protocol.js";
+import type { AgentRegistry, AgentRequest, DriverObservation } from "./protocol.js";
 import { executeRequest } from "./sessions/dispatch.js";
 import { readDispatchGeneration } from "./sessions/guards.js";
 import { closeAllSessions, controlTree, recoverSessions } from "./sessions/lifecycle.js";
@@ -108,6 +108,38 @@ export class SessionManager {
   async close(): Promise<void> {
     this.closed = true;
     await closeAllSessions(this.ctx);
+  }
+
+  /** Sample the challenged subset in one pass without opening the store or checking the filesystem. */
+  observe(placementId: string, treeIds: ReadonlySet<string>): Map<string, DriverObservation> {
+    const result = new Map<string, DriverObservation>();
+    if (this.closed || this.dispatchClosed || !placementId || !treeIds.size) return result;
+    const seen = new Set<string>();
+    for (const live of this.live.values()) {
+      const binding = live.binding;
+      if (
+        binding.placementId !== placementId ||
+        binding.service !== "local-agents.agents" ||
+        !treeIds.has(binding.treeId)
+      )
+        continue;
+      if (seen.has(binding.treeId)) {
+        result.delete(binding.treeId);
+        continue;
+      }
+      seen.add(binding.treeId);
+      if (
+        live.revoked ||
+        live.stopping ||
+        live.endReason ||
+        live.processExited ||
+        live.requests.size
+      )
+        continue;
+      const state = live.driver.observe?.();
+      if (state) result.set(binding.treeId, state);
+    }
+    return result;
   }
 
   /** The reason a restart now would lose a running turn, or undefined. */

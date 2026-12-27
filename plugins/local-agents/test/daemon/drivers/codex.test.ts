@@ -539,3 +539,105 @@ it("refuses an explicit Codex model when thread start omits its model", async ()
     failureCode: "invalid_config",
   });
 });
+
+it("observes only a correlated start and forgets the child synchronously on stop", async () => {
+  const { d, m } = open();
+  expect(d.observe()).toBeUndefined();
+  let completed: (id: string) => void = () => {
+    throw Error("Missing child");
+  };
+  const start = d.start({
+    ...startOpts(m.dir, "hold"),
+    launch: {
+      ...testLaunch,
+      record(child) {
+        expect(d.observe()).toBeUndefined();
+        completed = (id) => {
+          const params = { threadId: `thr_${child.pid}_1`, turn: { id, status: "completed" } };
+          child.stdout.emit("data", `${JSON.stringify({ method: "turn/completed", params })}\n`);
+        };
+      },
+    },
+  });
+  expect(d.observe()).toBeUndefined();
+  await start;
+  expect(d.observe()).toBe("running");
+  completed("earlier");
+  expect(d.observe()).toBe("running");
+  await d.send("queued", false);
+  expect(d.observe()).toBe("running");
+  const stop = d.stop();
+  completed("turn_1");
+  expect(d.observe()).toBeUndefined();
+  await stop;
+  expect(d.observe()).toBeUndefined();
+});
+
+it("withdraws on a blocked request, queued delivery and child loss", async () => {
+  const { d, m, rec } = open();
+  let crash: () => void = () => {
+    throw Error("No child");
+  };
+  await d.start({
+    ...startOpts(m.dir, "ask"),
+    launch: {
+      ...testLaunch,
+      record(child) {
+        crash = () => {
+          child.kill("SIGKILL");
+        };
+      },
+    },
+  });
+  const req = await rec.next(isRequest);
+  await d.send("queued", false, {
+    messageId: "next",
+    checkTurn: () => expect(d.observe()).toBeUndefined(),
+  });
+  expect(d.observe()).toBeUndefined();
+  await d.answer(req.requestId, "decline");
+  await rec.turn(2);
+  expect(d.observe()).toBe("idle");
+  crash();
+  await until(() => d.observe() === undefined);
+});
+
+it.each(["current", "legacy"])(
+  "ignores a previous completion in the chunk acknowledging the next turn (%s)",
+  async (version) => {
+    const { d, m, rec } = open({ FAKE_REPLAY_COMPLETION: version });
+    await d.start(startOpts(m.dir, "hello"));
+    await rec.turn(1);
+    await d.send("ask", false);
+    const request = await rec.next(isRequest);
+    expect(rec.turns()).toHaveLength(1);
+    expect(await d.answer(request.requestId, "decline")).toBe(true);
+    expect(await rec.turn(2)).toMatchObject({ state: "ended" });
+    expect(d.observe()).toBe(version === "current" ? "idle" : undefined);
+  },
+);
+
+it("ignores another thread's completion but accepts a legacy completion without a thread", async () => {
+  const { d, m, rec } = open();
+  let complete: (threadId?: string) => void = () => {
+    throw Error("Missing child");
+  };
+  await d.start({
+    ...startOpts(m.dir, "hold"),
+    launch: {
+      ...testLaunch,
+      record(child) {
+        complete = (threadId) => {
+          const params = { threadId, turn: { id: "turn_1", status: "completed" } };
+          child.stdout.emit("data", `${JSON.stringify({ method: "turn/completed", params })}\n`);
+        };
+      },
+    },
+  });
+  complete("another-thread");
+  expect(rec.turns()).toHaveLength(0);
+  expect(d.observe()).toBe("running");
+  complete();
+  expect(rec.turns()).toHaveLength(1);
+  expect(d.observe()).toBeUndefined();
+});

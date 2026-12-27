@@ -767,3 +767,43 @@ it.each([
     expect(methods()).not.toContain("session/prompt");
   },
 );
+
+it("only the prompt response confirms idle, session notifications have no prompt id", async () => {
+  const { d, opts, rec, wire } = open();
+  let delayedUpdate: () => void = () => {
+    throw Error("Missing child");
+  };
+  await d.start({
+    ...opts,
+    launch: {
+      ...opts.launch,
+      record(child) {
+        delayedUpdate = () => {
+          const params = {
+            sessionId: "abc",
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "late" },
+            },
+          };
+          child.stdout.emit(
+            "data",
+            `${JSON.stringify({ jsonrpc: "2.0", method: "session/update", params })}\n`,
+          );
+        };
+      },
+    },
+  });
+  await rec.turn(1);
+  const before = wire();
+  expect(d.observe()).toBe("idle");
+  expect(d.observe()).toBe("idle");
+  expect(wire()).toEqual(before);
+  await d.send("ask", false);
+  delayedUpdate();
+  expect(d.observe()).toBeUndefined();
+  await rec.next(isRequest);
+  expect(d.observe()).toBeUndefined();
+  await d.stop();
+  expect(d.observe()).toBeUndefined();
+});
