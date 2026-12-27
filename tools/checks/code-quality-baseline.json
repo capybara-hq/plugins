@@ -156,11 +156,6 @@
   "plugins/deepseek/src/map-stream.ts": {
     "complexFunctions": 1
   },
-  "plugins/device-docker/egress-proxy/proxy.mjs": {
-    "lines": 2446,
-    "complexFunctions": 14,
-    "nestedTernaries": 3
-  },
   "plugins/device-local/src/hello.ts": {
     "complexFunctions": 1,
     "nestedTernaries": 1
