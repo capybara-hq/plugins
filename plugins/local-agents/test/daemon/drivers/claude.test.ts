@@ -557,8 +557,18 @@ it("keeps uncorrelated, merged and malformed results unknown", async () => {
   expect(rec.turns()).toHaveLength(2);
   expect(d.observe()).toBeUndefined();
   await d.send("hold", false);
+  emit(stream(2));
+  emit(result(0));
+  emit({ ...result(2), session_id: "other", user_message_uuids: null });
+  expect(d.observe()).toBe("running");
   emit({ ...result(2), user_message_uuids: null });
   expect(d.observe()).toBeUndefined();
+  expect(rec.turns()).toHaveLength(2);
+  emit(stream(2));
+  expect(d.observe()).toBeUndefined();
+  emit(result(2));
+  expect(rec.turns()).toHaveLength(3);
+  expect(d.observe()).toBe("idle");
 });
 
 it("rejects a stale result while waiting for permission or an interrupt", async () => {
@@ -675,6 +685,20 @@ async function awaitingDecision(acknowledged = true) {
   const untagged = { ...held.result(0), user_message_uuid: undefined };
   return { ...held, requestId, untagged };
 }
+
+it("withdraws activity on a conflicting terminal without releasing the decision or queue", async () => {
+  const { d, rec, emit, inputs, result, input, requestId } = await awaitingDecision();
+  await d.send("hold", false);
+  emit({ ...result(0), user_message_uuids: [input(1).uuid] });
+  expect(rec.turns()).toHaveLength(1);
+  expect(inputs()).toHaveLength(2);
+  expect(await d.answer(requestId, "deny")).toBe(true);
+  expect(d.observe()).toBeUndefined();
+  emit(result(1));
+  expect(inputs()).toHaveLength(3);
+  emit(result(2));
+  expect(d.observe()).toBe("idle");
+});
 
 it("keeps an acknowledged turn and its queued successor waiting through an untagged success", async () => {
   const { d, rec, emit, inputs, result, requestId, untagged } = await awaitingDecision();

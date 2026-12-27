@@ -109,13 +109,14 @@ type ClaudeInput = {
   session: string | undefined;
   changed: boolean;
   acknowledged: boolean;
+  uncertainEnd?: boolean;
 };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 // Only one prompt is ever submitted at a time. A merged reply may finish the prompt
 // but cannot establish which input is being processed. Older builds omit both fields.
-function inputEcho(m: Json, input: ClaudeInput): "current" | "other" | "unknown" {
+function inputEcho(m: Json, input: ClaudeInput): "current" | "other" | "unknown" | "ambiguous" {
   const id = m.user_message_uuid;
   const ids = m.user_message_uuids;
   if (ids !== undefined) {
@@ -125,13 +126,15 @@ function inputEcho(m: Json, input: ClaudeInput): "current" | "other" | "unknown"
       ids.length > 64 ||
       !ids.every((item) => typeof item === "string" && UUID.test(item))
     )
-      return "other";
+      return "ambiguous";
     const unique = new Set(ids);
-    if (unique.size !== ids.length || !unique.has(id) || !unique.has(input.uuid)) return "other";
+    if (!unique.has(input.uuid) && id !== input.uuid) return "other";
+    if (unique.size !== ids.length || !unique.has(id) || !unique.has(input.uuid))
+      return "ambiguous";
     if (ids.length !== 1) return "unknown";
   }
   if (id === undefined) return "unknown";
-  if (id !== input.uuid) return "other";
+  if (id !== input.uuid) return typeof id === "string" && UUID.test(id) ? "other" : "ambiguous";
   return m.resume_reason === undefined ? "current" : "unknown";
 }
 
@@ -158,7 +161,8 @@ export class ClaudeDriver extends BaseDriver {
   private controlSeq = 0;
 
   override observe() {
-    if (this.input?.changed || this.interrupting) return undefined;
+    if (this.input?.changed || this.interrupting || (this.busy && this.input?.uncertainEnd))
+      return undefined;
     return super.observe();
   }
 
@@ -445,6 +449,12 @@ export class ClaudeDriver extends BaseDriver {
     if (echo === "other") return false;
     if (typeof m.session_id === "string" && m.session_id !== this.sessionId) return false;
     if (this.input.changed && m.session_id !== this.sessionId) return false;
+    if (echo === "ambiguous") {
+      // A conflicting terminal can invalidate activity but cannot settle a decision or
+      // advance the queue. Late stream frames must not renew the old running signal.
+      if (m.type === "result") this.input.uncertainEnd = true;
+      return false;
+    }
     if (echo === "unknown") return this.acceptUncorrelated(m);
     if (!this.sessionId || m.session_id !== this.sessionId || this.interrupting) return true;
     // An echo can protect the pending decision across a session change. Activity
