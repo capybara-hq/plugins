@@ -1158,3 +1158,98 @@ describe("stable detection results", () => {
     }
   });
 });
+
+describe("preferences across inventory changes", () => {
+  it("hides with missing inventory without rewriting a saved effort", async () => {
+    const devices = structuredClone(DEVICES);
+    const a = devices.devices[0]?.agents[0];
+    if (!a) throw Error("fixture");
+    a.found = null;
+    a.status = "unknown";
+    a.defaults = { model: "saved", effort: "high" };
+    mount({ devices });
+    await flush();
+    await openDetails();
+    expect(button("Save").disabled).toBe(true);
+    await click(document.querySelector('[role="switch"]') as Element);
+    await click(button("Save"));
+    expect(calls).toEqual([
+      {
+        id: "setShowInPicker",
+        payload: { deviceId: "dev-mac", kind: "claude", showInPicker: false },
+      },
+    ]);
+  });
+  it.each(["visibility", "mode"])(
+    "reconciles choices removed during a rescan before saving %s",
+    async (edit) => {
+      const devices = structuredClone(DEVICES);
+      const a = devices.devices[0]?.agents[0];
+      if (!a) throw Error("fixture");
+      a.models = [{ id: "old", label: "Old", efforts: ["high"] }];
+      a.defaultMode = "manual";
+      a.modes = ["manual", "plan", "auto"].map((id) => ({
+        id,
+        tier: "ask",
+        label: { en: id, zh: id },
+        requiresOwnerReview: false,
+        mayAsk: true,
+        noPrompts: false,
+      }));
+      mount({ devices });
+      await flush();
+      await openDetails();
+      for (const [label, value] of [
+        ["Model", "old"],
+        ["Effort", "high"],
+      ]) {
+        await act(async () => {
+          const field = document.querySelector(
+            `select[aria-label="${label}"]`,
+          ) as HTMLSelectElement;
+          field.value = String(value);
+          field.dispatchEvent(new Event("change", { bubbles: true }));
+        });
+      }
+      await click(document.querySelector('input[value="auto"]') as Element);
+      if (edit === "visibility") await click(document.querySelector('[role="switch"]') as Element);
+      a.models = [];
+      a.modes = a.modes.slice(0, 2);
+      host?.invalidate(["devices"]);
+      await flush();
+      expect(document.querySelector<HTMLInputElement>('input[value="manual"]')?.checked).toBe(true);
+      expect(document.querySelector('select[aria-label="Effort"]')).toBeNull();
+      if (edit === "mode") await click(document.querySelector('input[value="plan"]') as Element);
+      await click(button("Save"));
+      const key = { deviceId: "dev-mac", kind: "claude" };
+      expect(calls).toEqual(
+        edit === "mode"
+          ? [{ id: "setDefaults", payload: { ...key, model: "", mode: "plan", effort: "" } }]
+          : [{ id: "setShowInPicker", payload: { ...key, showInPicker: false } }],
+      );
+    },
+  );
+});
+it.each(["zh", "en"] as const)(
+  "groups version and login caveats before chat in %s",
+  async (locale) => {
+    const devices = structuredClone(DEVICES);
+    const d = devices.devices[0];
+    const ready = d?.agents[0];
+    if (!ready || !d) throw Error("fixture");
+    d.agents = (["claude", "codex", "agy"] as const).map((kind) => ({
+      ...ready,
+      kind,
+      label: kind,
+      loggedIn: null,
+      versionStatus: "newer",
+      showInPicker: kind !== "agy",
+    }));
+    mount({ locale, devices });
+    await flush();
+    expect(text().split(locale === "zh" ? "版本未验证" : "Unverified versions")).toHaveLength(2);
+    expect(text().split(locale === "zh" ? "登录待确认" : "Sign-in unknown")).toHaveLength(2);
+    expect(text().split(locale === "zh" ? "codex、claude" : "codex, claude")).toHaveLength(3);
+    expect(document.querySelectorAll("a")).toHaveLength(2);
+  },
+);

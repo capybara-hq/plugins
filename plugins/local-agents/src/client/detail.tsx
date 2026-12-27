@@ -11,7 +11,7 @@ import {
   Text,
   useLocale,
 } from "@capybara-hq/plugin-client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { effortsFor } from "../efforts.js";
 import { LOGIN_COMMAND, LOGOUT_COMMAND, UPGRADE_COMMAND } from "../guidance.js";
 import { ACTION_SET_DEFAULTS, ACTION_SET_SHOW_IN_PICKER } from "../page-types.js";
@@ -139,21 +139,44 @@ function modelOptions(a: Entry["a"]) {
   return [{ value: saved, label: saved, disabled: true }, ...reported];
 }
 
+/** Only user edits override a new report. A disappearing model also invalidates
+ * its effort, even when that effort happens to exist on the fallback model. */
+function useDefaults(a: Entry["a"]) {
+  const [modelEdit, setModel] = useState<string>();
+  const [modeEdit, setMode] = useState<string>();
+  const [effortEdit, setEffort] = useState<string>();
+  const saved = a.defaults;
+  const initialMode = saved.mode || a.defaultMode || "";
+  const initialModel = a.defaultModelUnavailable ? "" : (saved.model ?? "");
+  const initialEffort = effortsFor(a, initialModel).includes(saved.effort ?? "")
+    ? (saved.effort ?? "")
+    : "";
+  const lostModel = !!modelEdit && !a.models.some((m) => m.id === modelEdit);
+  const lostMode = !!modeEdit && !a.modes.some((m) => m.id === modeEdit);
+  const mode = lostMode ? initialMode : (modeEdit ?? initialMode);
+  const model = lostModel ? initialModel : (modelEdit ?? initialModel);
+  const efforts = effortsFor(a, model);
+  const lostEffort = !!effortEdit && !efforts.includes(effortEdit);
+  const picked = lostModel || lostEffort ? initialEffort : (effortEdit ?? initialEffort);
+  const effort = efforts.includes(picked) ? picked : "";
+  // Drop invalid overrides permanently so a later scan cannot restore them.
+  useEffect(() => {
+    if (lostModel) setModel(undefined);
+    if (lostMode) setMode(undefined);
+    if (lostModel || lostEffort) setEffort(undefined);
+  }, [lostModel, lostMode, lostEffort]);
+  const changed = model !== initialModel || effort !== initialEffort || mode !== initialMode;
+  return { model, effort, mode, efforts, changed, setModel, setEffort, setMode };
+}
+
 export function Detail({ entry, back, run }: { entry: Entry; back: () => void; run: Run }) {
   const { a, d } = entry,
     { t } = useLocale();
-  const saved = a.defaults,
-    initial = saved.mode || a.defaultMode || "";
-  const initialModel = a.defaultModelUnavailable ? "" : (saved.model ?? "");
-  const [model, setModel] = useState(initialModel),
-    [pickedEffort, setEffort] = useState(saved.effort ?? ""),
-    [mode, setMode] = useState(initial),
-    [shown, setShown] = useState(a.showInPicker);
+  const { model, effort, mode, efforts, changed, setModel, setEffort, setMode } = useDefaults(a);
+  const [visibility, setShown] = useState<boolean>();
+  const shown = visibility ?? a.showInPicker;
   const [busy, setBusy] = useState(false),
     [error, setError] = useState<string | null>(null);
-  const efforts = effortsFor(a, model);
-  const effort = efforts.includes(pickedEffort) ? pickedEffort : "";
-  const changed = model !== initialModel || effort !== (saved.effort ?? "") || mode !== initial;
   const dirty = Number(changed) + Number(shown !== a.showInPicker);
 
   const save = async () => {
@@ -194,7 +217,7 @@ export function Detail({ entry, back, run }: { entry: Entry; back: () => void; r
               onChange={(e) => {
                 const next = e.target.value;
                 setModel(next);
-                if (!effortsFor(a, next).includes(pickedEffort)) setEffort("");
+                if (!effortsFor(a, next).includes(effort)) setEffort("");
               }}
               disabled={busy}
               options={[own, ...modelOptions(a)]}

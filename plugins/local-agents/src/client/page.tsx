@@ -26,7 +26,7 @@ import {
   RESTARTING,
   type UsageResult,
 } from "../page-types.js";
-import { AgentRow, StepBlock } from "./cards.js";
+import { AgentRow, LaunchNotes, StepBlock } from "./cards.js";
 import { COPY, UI, words } from "./copy.js";
 import { Detail } from "./detail.js";
 import { Refresh, usePolling } from "./refresh.js";
@@ -267,6 +267,7 @@ function DeviceGroup({
         <Refresh run={run} d={d} check />
       </Stack>
       <Guidance d={d} exhausted={exhausted} />
+      <LaunchNotes rows={rows} />
       {rows.length > 0 && (
         <Card>
           <ItemList label={d.name}>

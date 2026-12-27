@@ -173,6 +173,25 @@ export function QuotaDisplay({ entry: { quota, now } }: { entry: Entry }) {
   );
 }
 
+export function LaunchNotes({ rows }: { rows: Entry[] }) {
+  const { t, locale } = useLocale();
+  const ready = rows.filter(({ a, s }) => a.showInPicker && canStart(s));
+  const labels = (entries: Entry[]) =>
+    entries.map(({ a }) => a.label.replace(/ CLI$/, "")).join(locale === "zh" ? "、" : ", ");
+  const versions = labels(ready.filter(({ s }) => s === "untested"));
+  const login = labels(ready.filter(({ a }) => a.loggedIn === null || a.loginHint));
+  if (!versions && !login) return null;
+  const notes = [
+    versions && t(words(`${versions} 版本未验证`, `Unverified versions (${versions})`)),
+    login && t(words(`${login} 登录待确认`, `Sign-in unknown (${login})`)),
+  ];
+  return (
+    <Text tone="muted" variant="small">
+      {notes.filter(Boolean).join(" · ")}
+    </Text>
+  );
+}
+
 function caption({ a, s }: Entry) {
   if (!a.showInPicker) return UI.hidden;
   if (s === "signedOut" || s === "update" || s === "missing") return UI[s];
