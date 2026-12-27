@@ -1,4 +1,3 @@
-import { USAGE_REFRESH_MS } from "./page-types.js";
 // Discovery and management share the device cache, refresh claims and event mirror.
 // Only the management path can ensure a service or request quota. Discovery sends
 // requests with ifRunning and never falls back to starting a stopped service.
@@ -16,13 +15,14 @@ import {
   daemonRequest,
   isRestarting,
   isScopeRefusal,
-  refusalOf,
   restarting,
   SHORT_TIMEOUT_MS,
   within,
 } from "./device-link.js";
+import { type SetupState, USAGE_REFRESH_MS } from "./page-types.js";
 import { canDetect, type DiscoveryDevice, freshDetection } from "./selection.js";
-import type { Blocked, DeviceState, Owner, Store, UsageRow } from "./store.js";
+import { SERVICE } from "./service.js";
+import type { Owner, Store, UsageRow } from "./store.js";
 
 /** How long one asked-for detect may run before another replica or call asks again. */
 const DETECT_CLAIM_GUARD_MS = 30_000;
@@ -30,12 +30,7 @@ export const STARTING_CLAIM = "starting";
 export const STARTING_GUARD_MS = 120_000;
 /** How long one asked-for usage probe may run before it is asked again (agy takes 4–8 s). */
 const USAGE_CLAIM_GUARD_MS = 60_000;
-/** How often a blocked device (consent) is checked again by passive reads. */
-const UNBLOCK_CLAIM_GUARD_MS = 5_000;
-/**
- * The longest a passive read waits for the background work it started (the service's start may
- * take far longer on a device that never ran it): it answers from the cache after that.
- */
+/** A management read can return from cache while the daemon finishes a background probe. */
 export const BACKGROUND_WAIT_MS = 2_000;
 
 export interface RefreshDeps {
@@ -48,27 +43,35 @@ export interface RefreshDeps {
   waitMs?: number;
 }
 
-export interface RefreshResult {
-  /** Why the service cannot be reached, as now known (null while it can be). */
-  blocked: Blocked | null;
-  /** Fresh results are on their way (a probe is asked or still running): read again soon. */
-  asked: boolean;
-  restarting?: boolean;
+/** A terminal kernel outcome after this claim settles even a detached action.
+ * An older running record can belong to the service being replaced. */
+export function startPending(device: PersonalDeviceView, claimedAt: Date | undefined) {
+  if (!claimedAt) return false;
+  const outcome = device.hostServiceStarts.find((s) => s.service === SERVICE);
+  return (
+    !outcome || outcome.state === "waiting" || !(Date.parse(outcome.at) >= claimedAt.getTime())
+  );
 }
 
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+export function setupState({ device, state, starting }: DiscoveryDevice): SetupState {
+  if (!device.online || device.hostServices !== true) return "unknown";
+  if (restarting(device)) return "restarting";
+  const starts = device.hostServiceStarts.filter((s) => s.service === SERVICE);
+  if (starts.length > 1) return "unknown";
+  const latest = starts[0];
+  if (starting) return "waiting";
+  if (state?.blocked || latest?.state === "denied") return "blocked";
+  if (!latest) return "setup";
+  if (latest.state === "running" || latest.state === "waiting") return latest.state;
+  return "unknown";
+}
 
 export function createRefresher(deps: RefreshDeps) {
   const { store, deviceAccess, log, now } = deps;
   const request = daemonRequest(deviceAccess);
   const waitMs = deps.waitMs ?? BACKGROUND_WAIT_MS;
 
-  /**
-   * Starts the background work due on the device and waits for it at most {@link waitMs}.
-   * `kinds` are the agents whose usage is kept up to date. The person handle lives only during
-   * the caller's call: work still running after the wait asks the daemon nothing more (its
-   * claims are given up, so the next read asks again).
-   */
+  /** Only management reads ask for quota. All passive calls require a running service. */
   async function refreshIfDue(
     a: {
       orgId: string;
@@ -76,124 +79,55 @@ export function createRefresher(deps: RefreshDeps) {
       person: DevicePersonHandle;
       signal?: AbortSignal | undefined;
     },
-    device: PersonalDeviceView,
-    state: DeviceState | undefined,
+    source: DiscoveryDevice,
     kinds: AgentKind[],
     usage: UsageRow[],
-  ): Promise<RefreshResult> {
-    const owner: Owner = { orgId: a.orgId, accountId: a.accountId };
-    const deviceId = device.deviceId;
-    const blocked = state?.blocked ?? null;
-    if (restarting(device)) return { blocked: null, asked: true, restarting: true };
-    if (!device.online) return { blocked, asked: false };
-    // a start that did not happen is asked again only by the person (a new prompt on the machine)
-    if (blocked?.code === "not_started" || blocked?.code === "start_denied")
-      return { blocked, asked: false };
+  ) {
+    if (!canDetect(source)) return { asked: false, restarting: false };
+    const owner = { orgId: a.orgId, accountId: a.accountId };
+    const deviceId = source.device.deviceId;
     const at = now().getTime();
-    const detectDue = state?.detectExpiresAt == null || state.detectExpiresAt.getTime() <= at;
-    const usageDue = kinds.filter((k) => {
-      const u = usage.find((r) => r.deviceId === deviceId && r.kind === k);
-      return u === undefined || at - u.fetchedAt.getTime() > USAGE_REFRESH_MS;
-    });
-    const due = detectDue || usageDue.length > 0;
-
-    const claimed: string[] = [];
-    const claim = async (what: string, guardMs: number) => {
-      const ok = await store.claimRefresh(owner, deviceId, what, guardMs);
-      if (ok) claimed.push(what);
-      return ok;
-    };
-    const asks: AgentRequest[] = [];
-    if (detectDue && (await claim("detect", DETECT_CLAIM_GUARD_MS)))
-      asks.push({ op: "detect", background: true });
-    for (const kind of usageDue)
-      if (await claim(`usage-${kind}`, USAGE_CLAIM_GUARD_MS))
-        asks.push({ op: "usage", kind, background: true });
-    // a blocked device is checked again soon, so a resolved block clears without waiting for a
-    // probe's claim to pass
-    const recheck =
-      blocked !== null && asks.length === 0 && (await claim("unblock", UNBLOCK_CLAIM_GUARD_MS));
-    // a probe claimed by another call or replica is still running: fresh results are coming
-    if (asks.length === 0 && !recheck) return { blocked, asked: due && blocked === null };
-
-    const scope = { person: a.person, deviceId };
+    const probes: AgentRequest[] = [];
+    if (!freshDetection(source.state, at)) probes.push({ op: "detect", background: true });
+    for (const kind of kinds) {
+      const row = usage.find((r) => r.deviceId === deviceId && r.kind === kind);
+      if (!row || at - row.fetchedAt.getTime() > USAGE_REFRESH_MS)
+        probes.push({ op: "usage", kind, background: true });
+    }
+    if (!probes.length) return { asked: false, restarting: false };
     let detached = false;
-    const release = (whats: string[]) =>
-      Promise.all(whats.map((w) => store.releaseClaim(owner, deviceId, w))).catch((e: unknown) =>
-        log.warn("local-agents: a refresh claim was not given up", { deviceId, err: errText(e) }),
-      );
-
-    const work = async (): Promise<RefreshResult> => {
-      try {
-        await deviceAccess.ensureHostService(scope, await deps.spec());
-      } catch (e) {
-        // nothing was asked: the next read may try again at once
-        await release(claimed);
-        if (isRestarting(e)) return { blocked: null, asked: true, restarting: true };
-        const refused = refusalOf(e);
-        if (refused === null) {
-          // a handle bound to another device (the first message's call) or already revoked
-          if (isScopeRefusal(e))
-            log.info("local-agents: this call cannot reach the device", { deviceId });
-          else
-            log.warn("local-agents: the device's service did not start", {
-              orgId: a.orgId,
-              deviceId,
-              err: errText(e),
-            });
-          return { blocked, asked: false };
+    let rotating = false;
+    const work = Promise.all(
+      probes.map(async (ask) => {
+        const quota = ask.op === "usage";
+        const key = quota ? `usage-${ask.kind}` : "detect";
+        if (
+          !(await store.claimRefresh(
+            owner,
+            deviceId,
+            key,
+            quota ? USAGE_CLAIM_GUARD_MS : DETECT_CLAIM_GUARD_MS,
+          ))
+        )
+          return true;
+        if (detached || a.signal?.aborted) {
+          await store.releaseClaim(owner, deviceId, key);
+          return false;
         }
-        if (JSON.stringify(blocked) !== JSON.stringify(refused))
-          await store.saveBlocked(owner, deviceId, refused);
-        return { blocked: refused, asked: false };
-      }
-      if (blocked !== null) await store.saveBlocked(owner, deviceId, null);
-      if (detached) {
-        // the caller answered already and its person handle is gone: the next read asks
-        await release(claimed);
-        return { blocked: null, asked: false };
-      }
-      let rotating = false;
-      await Promise.all(
-        asks.map((ask) =>
-          request(scope, ask, SHORT_TIMEOUT_MS).then(
-            (r) => {
-              if (!r.ok)
-                log.warn("local-agents: a background probe was refused", {
-                  orgId: a.orgId,
-                  deviceId,
-                  error: r.error,
-                });
-            },
-            async (e: unknown) => {
-              await release([ask.op === "usage" ? `usage-${ask.kind}` : ask.op]);
-              if (isRestarting(e)) {
-                rotating = true;
-                return;
-              }
-              log.warn("local-agents: a background probe was not asked", {
-                orgId: a.orgId,
-                deviceId,
-                err: errText(e),
-              });
-            },
-          ),
-        ),
-      );
-      return rotating
-        ? { blocked: null, asked: true, restarting: true }
-        : { blocked: null, asked: due };
-    };
-
-    const running = work().catch((e: unknown): RefreshResult => {
-      log.warn("local-agents: a background refresh failed", { deviceId, err: errText(e) });
-      return { blocked, asked: false };
-    });
-    const r = await within(running, waitMs, a.signal);
-    if (r !== undefined) return r;
+        try {
+          const reply = await request({ person: a.person, deviceId }, ask, SHORT_TIMEOUT_MS, true);
+          return reply.ok;
+        } catch (e) {
+          await store.releaseClaim(owner, deviceId, key);
+          if (isRestarting(e)) rotating = true;
+          else log.info("local-agents: background probe unavailable", { deviceId, key });
+          return rotating;
+        }
+      }),
+    );
+    const results = await within(work, waitMs, a.signal);
     detached = true;
-    // still starting the service: what the cache holds now, and more is coming
-    return { blocked, asked: true };
+    return { asked: results === undefined || results.some(Boolean), restarting: rotating };
   }
 
   // "starting" is owned by the management action. While it is live even a previous
@@ -204,10 +138,11 @@ export function createRefresher(deps: RefreshDeps) {
       store.deviceStates(owner, ids),
       store.claimedWithin(owner, ids, STARTING_CLAIM, STARTING_GUARD_MS),
     ]);
+    const times = await store.claimTimes(owner, starting, STARTING_CLAIM);
     return devices.map((device) => ({
       device,
       state: states.find((s) => s.deviceId === device.deviceId),
-      starting: starting.includes(device.deviceId),
+      starting: startPending(device, times.get(device.deviceId)),
     }));
   }
 

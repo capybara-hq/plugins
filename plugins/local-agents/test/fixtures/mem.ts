@@ -50,45 +50,24 @@ export class MemStore implements Store {
   async addedAgent(o: Owner, deviceId: string, kind: AgentKind) {
     return (await this.addedAgents(o)).find((a) => a.deviceId === deviceId && a.kind === kind);
   }
-  async addAgent(o: Owner, deviceId: string, selection: AgentKind | AgentKind[]) {
-    for (const kind of Array.isArray(selection) ? selection : [selection])
-      if (!(await this.addedAgent(o, deviceId, kind)))
-        this.added.push({ ...o, deviceId, kind, showInPicker: true, defaults: {} });
-  }
-  async removeAgent(o: Owner, deviceId: string, kind: AgentKind) {
-    this.added = this.added.filter(
-      (a) =>
-        !(
-          a.orgId === o.orgId &&
-          a.accountId === o.accountId &&
-          a.deviceId === deviceId &&
-          a.kind === kind
-        ),
+  private preference(o: Owner, deviceId: string, kind: AgentKind) {
+    const row = this.added.find(
+      (x) =>
+        x.orgId === o.orgId &&
+        x.accountId === o.accountId &&
+        x.deviceId === deviceId &&
+        x.kind === kind,
     );
+    if (row) return row;
+    const created = { ...o, deviceId, kind, showInPicker: true, defaults: {} };
+    this.added.push(created);
+    return created;
   }
   async setShowInPicker(o: Owner, deviceId: string, kind: AgentKind, show: boolean) {
-    const a = this.added.find(
-      (x) =>
-        x.orgId === o.orgId &&
-        x.accountId === o.accountId &&
-        x.deviceId === deviceId &&
-        x.kind === kind,
-    );
-    if (a === undefined) return false;
-    a.showInPicker = show;
-    return true;
+    this.preference(o, deviceId, kind).showInPicker = show;
   }
   async setDefaults(o: Owner, deviceId: string, kind: AgentKind, defaults: AgentDefaults) {
-    const a = this.added.find(
-      (x) =>
-        x.orgId === o.orgId &&
-        x.accountId === o.accountId &&
-        x.deviceId === deviceId &&
-        x.kind === kind,
-    );
-    if (a === undefined) return false;
-    a.defaults = defaults;
-    return true;
+    this.preference(o, deviceId, kind).defaults = defaults;
   }
   private key(o: Owner, deviceId: string) {
     return `${o.orgId}/${o.accountId}/${deviceId}`;
@@ -124,6 +103,18 @@ export class MemStore implements Store {
       if (at !== undefined) out.set(id, new Date(at));
     }
     return out;
+  }
+  async finishClaim(
+    o: Owner,
+    deviceId: string,
+    what: string,
+    claimedAt: Date,
+    block: Blocked | null,
+  ) {
+    const key = `${this.key(o, deviceId)}/${what}`;
+    if (this.claims.get(key) !== claimedAt.getTime()) return;
+    this.claims.delete(key);
+    await this.saveBlocked(o, deviceId, block);
   }
   async releaseClaim(o: Owner, deviceId: string, what: string) {
     this.claims.delete(`${this.key(o, deviceId)}/${what}`);

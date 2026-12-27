@@ -275,12 +275,10 @@
     "complexFunctions": 2
   },
   "plugins/local-agents/src/page.ts": {
-    "lines": 963,
-    "complexFunctions": 5,
-    "nestedTernaries": 1
+    "complexFunctions": 3
   },
   "plugins/local-agents/src/refresh.ts": {
-    "complexFunctions": 2
+    "complexFunctions": 1
   },
   "plugins/local-agents/src/store.ts": {
     "complexFunctions": 1,
