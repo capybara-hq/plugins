@@ -1269,7 +1269,7 @@
     },
     {
       "name": "collab",
-      "version": "0.1.0-rc.20",
+      "version": "0.1.0-rc.21",
       "summary": {
         "en": "Manage projects, requirements, tasks, bugs, and decisions with people and agents together.",
         "zh": "让人与智能体共同管理项目、需求、任务、缺陷与决策产物。"
@@ -1390,8 +1390,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-collab",
-          "version": "0.1.0-rc.20",
-          "integrity": "sha512-wzs4T36FS1ul779Lq9PmFE/bQD5JyGpYBR1TvuaXLhm9PHEpPiZQ0KAWGIHDLhkEABRWTqSAkx5dLytSASFFUA=="
+          "version": "0.1.0-rc.21",
+          "integrity": "sha512-ZulL/LFFeZNLUs5+FAE5aZjO8lANbWTeGZmpGVJJVdEFZFimdUaA1ynpoEuyq6TFHi6nOf1UGikIyJHr1CzdkQ=="
         }
       }
     },

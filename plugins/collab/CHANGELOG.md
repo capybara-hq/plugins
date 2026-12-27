@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-collab
 
+## 0.1.0-rc.21
+
+### Patch Changes
+
+- edbea44: Keep typing and clearing the project item search responsive while the URL updates.
+
 ## 0.1.0-rc.20
 
 ### Patch Changes
