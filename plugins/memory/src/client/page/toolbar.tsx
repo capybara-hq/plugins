@@ -1,5 +1,5 @@
-import { Button, Icon, Select, Text, useLocale } from "@capybara-hq/plugin-client";
-import type { FormEvent } from "react";
+import { Button, Icon, Segmented, Select, Text, useLocale } from "@capybara-hq/plugin-client";
+import type { FormEvent, RefObject } from "react";
 import type { MemoryPageData } from "../../page.js";
 import { COPY, count, loadingMore } from "../i18n.js";
 
@@ -16,33 +16,9 @@ export interface MemoryToolbarProps {
   onQueryChange(query: string): void;
   onSubmitSearch(): void;
   onViewChange(mode: "graph" | "list"): void;
-  onFit(): void;
+  searchInput: RefObject<HTMLInputElement | null>;
+  onClear(): void;
   onToggleFullscreen(): void;
-}
-
-function ViewToggle(props: { shown: "graph" | "list"; onChange(mode: "graph" | "list"): void }) {
-  const { t } = useLocale();
-  return (
-    <fieldset className="cx-memory-toggle">
-      <legend className="cx-memory-sr">{t(COPY.view)}</legend>
-      <button
-        type="button"
-        className="cx-memory-toggle-item"
-        aria-pressed={props.shown === "graph"}
-        onClick={() => props.onChange("graph")}
-      >
-        {t(COPY.graph)}
-      </button>
-      <button
-        type="button"
-        className="cx-memory-toggle-item"
-        aria-pressed={props.shown === "list"}
-        onClick={() => props.onChange("list")}
-      >
-        {t(COPY.list)}
-      </button>
-    </fieldset>
-  );
 }
 
 export function MemoryToolbar(props: MemoryToolbarProps) {
@@ -92,14 +68,15 @@ export function MemoryToolbar(props: MemoryToolbarProps) {
           <input
             className="cx-memory-input"
             type="search"
+            ref={props.searchInput}
             value={props.query}
-            placeholder={t(COPY.search)}
+            placeholder={t(COPY.searchPlaceholder)}
             aria-label={t(COPY.search)}
             maxLength={500}
             disabled={data.selection.agentId === null}
             onChange={(e) => props.onQueryChange(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Escape") props.onQueryChange("");
+              if (e.key === "Escape") props.onClear();
             }}
           />
         </div>
@@ -108,24 +85,26 @@ export function MemoryToolbar(props: MemoryToolbarProps) {
         <Text variant="small" tone="muted">
           {countLabel}
         </Text>
-        {empty ? null : <ViewToggle shown={shown} onChange={props.onViewChange} />}
-        {shown === "graph" && !empty ? (
-          <Button
-            variant="ghost"
-            title={t(COPY.fit)}
-            aria-label={t(COPY.fit)}
-            onClick={props.onFit}
-          >
-            <Icon name="zoom-in" size={14} />
-          </Button>
-        ) : null}
+        {empty ? null : (
+          <Segmented
+            label={t(COPY.view)}
+            options={[
+              { value: "graph", label: t(COPY.graph) },
+              { value: "list", label: t(COPY.list) },
+            ]}
+            value={shown}
+            onChange={(value) => {
+              if (value === "graph" || value === "list") props.onViewChange(value);
+            }}
+          />
+        )}
         <Button
           variant="ghost"
           title={fullscreenLabel}
           aria-label={fullscreenLabel}
           onClick={props.onToggleFullscreen}
         >
-          <Icon name={fullscreen ? "minimize-2" : "maximize-2"} size={14} />
+          <Icon name={fullscreen ? "minimize-2" : "maximize-2"} size={16} />
         </Button>
       </div>
     </form>

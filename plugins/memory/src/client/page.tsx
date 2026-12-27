@@ -1,4 +1,4 @@
-import { Button, Icon, Spinner, Text } from "@capybara-hq/plugin-client";
+import { Button, EmptyState, Icon, Spinner, Text } from "@capybara-hq/plugin-client";
 import type { MemoryPageData } from "../page.js";
 import { adminViewing, COPY, type Copy, canvasLabel } from "./i18n.js";
 import { asPageData, LIST_DEFAULT_ABOVE, type Loaded } from "./page/data.js";
@@ -45,10 +45,10 @@ function MemoryMainContent(props: {
   const { nodes, edges } = props.loaded;
   if (nodes.length === 0) {
     return (
-      <State
-        icon="empty"
-        title={props.t(COPY.emptyTitle)}
-        body={props.t(emptyBodyCopy(props.data, props.editable))}
+      <EmptyState
+        size="panel"
+        text={props.t(COPY.emptyTitle)}
+        hint={props.t(emptyBodyCopy(props.data, props.editable))}
       />
     );
   }
@@ -80,7 +80,7 @@ function MemoryMainContent(props: {
 
 export function MemoryPage() {
   const state = useMemoryPage();
-  const { access, status, retry, locale, t, loaded } = state;
+  const { access, status, retry, t, loaded } = state;
 
   if (!access.atLeast("member")) {
     return <State icon="lock" title={t(COPY.noAccess)} />;
@@ -102,9 +102,21 @@ export function MemoryPage() {
     );
   }
   if (data.selection.agentId === null && data.agents.length === 0 && !data.canAdmin) {
-    return <State icon="empty" title={t(COPY.emptyTitle)} body={t(COPY.emptyBody)} />;
+    return <EmptyState text={t(COPY.emptyTitle)} hint={t(COPY.emptyBody)} />;
   }
 
+  return <LoadedMemory state={state} loaded={loaded} data={data} />;
+}
+function LoadedMemory({
+  state,
+  loaded,
+  data,
+}: {
+  state: ReturnType<typeof useMemoryPage>;
+  loaded: Loaded;
+  data: MemoryPageData;
+}) {
+  const { t, locale } = state;
   const editable = data.editable;
   const nodes = loaded.nodes;
   const shown: "graph" | "list" =
@@ -120,6 +132,7 @@ export function MemoryPage() {
       className="cx-memory-page"
       data-panel={state.openId !== null ? "open" : "closed"}
       data-empty={empty && state.hits === null ? "true" : "false"}
+      data-cb-fill-body={(!empty || state.hits !== null) && !state.fullscreen ? "true" : undefined}
       data-fullscreen={state.fullscreen ? "true" : "false"}
     >
       <MemoryToolbar
@@ -135,7 +148,8 @@ export function MemoryPage() {
         onQueryChange={state.setQuery}
         onSubmitSearch={() => void state.runSearch(state.query)}
         onViewChange={state.setViewMode}
-        onFit={state.requestFit}
+        searchInput={state.searchInput}
+        onClear={state.clearSearch}
         onToggleFullscreen={state.toggleFullscreen}
       />
 
@@ -158,8 +172,14 @@ export function MemoryPage() {
           {state.hits !== null ? (
             <SearchResults
               hits={state.hits}
-              onOpen={(id) => void state.open(id)}
-              onClear={() => state.setQuery("")}
+              onOpen={(id) => {
+                state.requestFit();
+                void state.open(id, true);
+              }}
+              onClear={() => {
+                state.clearSearch();
+                state.searchInput.current?.focus();
+              }}
             />
           ) : null}
           <MemoryMainContent
@@ -180,6 +200,7 @@ export function MemoryPage() {
         {state.openId !== null ? (
           <DetailPanel
             key={state.openId}
+            panelRef={state.panelRef}
             detail={state.detail?.id === state.openId ? state.detail : null}
             editable={editable}
             canDelete={editable || data.canAdmin}

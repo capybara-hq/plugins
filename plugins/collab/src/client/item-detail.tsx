@@ -143,7 +143,7 @@ function LoadedDetail(props: { data: ItemDetailResult; tab: TabId; onTab(id: Tab
   const statusName = status === undefined ? item.statusKey : t(status.name);
   const agentLine =
     item.agent === null ? (
-      <Text tone="faint">{t(COPY.none)}</Text>
+      <Text tone="muted">{t(COPY.none)}</Text>
     ) : (
       <Stack direction="row" gap={8} align="center">
         <Avatar value={item.agent.avatar} name={item.agent.name} size={16} />
@@ -213,7 +213,7 @@ function LoadedDetail(props: { data: ItemDetailResult; tab: TabId; onTab(id: Tab
               k: t(COPY.responsible),
               v:
                 item.responsible === null ? (
-                  <Text tone="faint">{t(COPY.none)}</Text>
+                  <Text tone="muted">{t(COPY.none)}</Text>
                 ) : (
                   <PersonName
                     name={item.responsible.name}
@@ -229,7 +229,7 @@ function LoadedDetail(props: { data: ItemDetailResult; tab: TabId; onTab(id: Tab
               k: t(COPY.dueDate),
               v:
                 item.dueDate === null ? (
-                  <Text tone="faint">{t(COPY.none)}</Text>
+                  <Text tone="muted">{t(COPY.none)}</Text>
                 ) : isOverdue(item.dueDate, item.closedAt !== null) ? (
                   <Stack direction="row" gap={4} align="center">
                     <Text tone="fail">{item.dueDate}</Text>
@@ -243,7 +243,7 @@ function LoadedDetail(props: { data: ItemDetailResult; tab: TabId; onTab(id: Tab
               k: t(COPY.parent),
               v:
                 data.parent === null ? (
-                  <Text tone="faint">{t(COPY.none)}</Text>
+                  <Text tone="muted">{t(COPY.none)}</Text>
                 ) : (
                   <TextLink href={pageHref({ item: data.parent.key })}>
                     {`${data.parent.key} ${data.parent.title}`}

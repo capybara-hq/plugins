@@ -8,7 +8,7 @@ import {
   Text,
   useLocale,
 } from "@capybara-hq/plugin-client";
-import { type FormEvent, type ReactNode, useState } from "react";
+import { type FormEvent, type ReactNode, type RefObject, useState } from "react";
 import type { MemoryDetail } from "../../page.js";
 import {
   bytesOf,
@@ -25,6 +25,7 @@ import { BODY_MAX, DESC_MAX, utf8Bytes } from "./data.js";
 import { TypeDot } from "./primitives.js";
 
 export interface DetailPanelProps {
+  panelRef: RefObject<HTMLElement | null>;
   detail: MemoryDetail | null;
   editable: boolean;
   canDelete: boolean;
@@ -196,7 +197,13 @@ export function DetailPanel(props: DetailPanelProps) {
 
   if (detail === null) {
     return (
-      <aside className="cx-memory-panel" aria-busy="true">
+      <aside
+        ref={props.panelRef}
+        tabIndex={-1}
+        className="cx-memory-panel"
+        aria-label={t(COPY.loading)}
+        aria-busy="true"
+      >
         <div className="cx-memory-panel-head">
           <Spinner size={12} />
           <span className="cx-memory-grow" />
@@ -212,7 +219,7 @@ export function DetailPanel(props: DetailPanelProps) {
   const rows = buildDetailRows(detail, props.editable, locale, t);
 
   return (
-    <aside className="cx-memory-panel" aria-label={detail.path}>
+    <aside ref={props.panelRef} tabIndex={-1} className="cx-memory-panel" aria-label={detail.path}>
       <div className="cx-memory-panel-head">
         <TypeDot type={detail.type} />
         <span className="cx-memory-panel-path">{detail.path}</span>

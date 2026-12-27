@@ -31,14 +31,22 @@ import {
 /** The value of the type scope that shows every type (board and list). */
 const ALL_TYPES = "";
 
+// Match the query's filter length limit and keep NUL out of text parameters.
+function filterText(value: string | undefined) {
+  const text = value?.replaceAll("\0", "").slice(0, 200);
+  // A supplementary character may straddle the server's 200 UTF-16 unit limit.
+  return text?.replace(/[\uD800-\uDBFF]$/u, "") || undefined;
+}
+
 /** The filters a project page reads from its params (`type`, `mine=1`, `q`). */
 export function useProjectFilter(): { type: string | undefined; filter: ItemFilter } {
   const params = usePageParams();
+  const q = filterText(params.q);
   return {
-    type: params.type,
+    type: filterText(params.type),
     filter: {
       ...(params.mine === "1" && { responsible: "me" }),
-      ...(params.q !== undefined && params.q !== "" && { q: params.q }),
+      ...(q !== undefined && { q }),
     },
   };
 }
@@ -68,9 +76,14 @@ export function ProjectFrame(props: {
   const params = usePageParams();
   const [creating, setCreating] = useState(false);
   const view = params.view === "list" ? "list" : "board";
+  const changeFilter = (filter: Record<string, string | null>) =>
+    navigate({
+      params: { ...filter, ...((view === "list" || params.page !== undefined) && { page: null }) },
+      replace: true,
+    });
   const mine = params.mine === "1";
   const types = props.types ?? [];
-  const activeType = props.activeType !== undefined ? props.activeType : params.type;
+  const activeType = props.activeType !== undefined ? props.activeType : filterText(params.type);
 
   if (props.notFound) {
     return (
@@ -134,8 +147,8 @@ export function ProjectFrame(props: {
         activeTab: view,
         search: {
           label: t(COPY.searchItems),
-          value: params.q ?? "",
-          onChange: (v) => navigate({ params: { q: v === "" ? null : v }, replace: true }),
+          value: filterText(params.q) ?? "",
+          onChange: (v) => changeFilter({ q: filterText(v) ?? null }),
         },
       }}
       loading={props.loading}
@@ -144,8 +157,7 @@ export function ProjectFrame(props: {
           label: t(COPY.itemType),
           value: activeType ?? ALL_TYPES,
           options: typeOptions,
-          onChange: (v: string) =>
-            navigate({ params: { type: v === ALL_TYPES ? null : v }, replace: true }),
+          onChange: (v: string) => changeFilter({ type: v === ALL_TYPES ? null : v }),
         },
       })}
       filterCount={mine ? 1 : 0}
@@ -153,7 +165,7 @@ export function ProjectFrame(props: {
         <FilterChip
           label={t(COPY.mine)}
           selected={mine}
-          onSelect={() => navigate({ params: { mine: mine ? null : "1" }, replace: true })}
+          onSelect={() => changeFilter({ mine: mine ? null : "1" })}
         />
       }
     >

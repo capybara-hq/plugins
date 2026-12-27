@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
 
+import type { EmptyStateProps, SegmentedProps } from "@capybara-hq/plugin-client";
 import { type FakeHost, renderWithFakeHost } from "@capybara-hq/plugin-client/testing";
 import { act, createElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as graph from "../src/client/graph.js";
 import { DELETE_CONFIRM } from "../src/client/i18n.js";
+import { navigationTarget } from "../src/client/memory-controls.js";
 import { MemoryPage } from "../src/client/page.js";
 import extension from "../src/client.js";
 import type { GraphNode, MemoryDetail, MemoryPageData } from "../src/page.js";
@@ -81,6 +84,25 @@ function installDesign(): void {
           "data-fake-design": "Button",
         },
         p.children,
+      ),
+    EmptyState: ({ text, hint }: EmptyStateProps) =>
+      createElement("div", { "data-fake-design": "EmptyState" }, text, hint),
+    Segmented: ({ options, value, onChange, label }: SegmentedProps) =>
+      createElement(
+        "div",
+        { "aria-label": label, "data-fake-design": "Segmented" },
+        options.map((option) =>
+          createElement(
+            "button",
+            {
+              type: "button",
+              key: option.value,
+              "aria-pressed": value === option.value,
+              onClick: () => onChange(option.value),
+            },
+            option.label,
+          ),
+        ),
       ),
     KeyValue: ({ rows }: { rows: { k: ReactNode; v: ReactNode }[] }) =>
       createElement(
@@ -177,7 +199,11 @@ beforeEach(() => {
     () =>
       new Proxy(
         {},
-        { get: () => () => {}, set: () => true },
+        {
+          get: (_, key) =>
+            key === "measureText" ? (value: string) => ({ width: value.length * 8 }) : () => {},
+          set: () => true,
+        },
       ) as unknown as CanvasRenderingContext2D,
   );
   vi.stubGlobal("requestAnimationFrame", () => {
@@ -194,6 +220,16 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("enters the graph at the last memory when navigating backwards", () => {
+  const order = [2, 5, 8];
+  for (const key of ["ArrowLeft", "ArrowUp"]) {
+    expect(navigationTarget(key, order, -1)).toBe(8);
+    expect(navigationTarget(key, order, 2)).toBe(8);
+    expect(navigationTarget(key, order, 8)).toBe(5);
+  }
+  expect(navigationTarget("ArrowRight", order, -1)).toBe(2);
+});
+
 describe("memory page", () => {
   it("is the org.page component of the client entry", () => {
     expect(extension.name).toBe("memory");
@@ -206,23 +242,30 @@ describe("memory page", () => {
     expect(document.querySelector("canvas.cx-memory-canvas")?.getAttribute("aria-label")).toContain(
       "3 memories",
     );
+    expect(
+      document.querySelector('[data-fake-design="Segmented"]')?.getAttribute("aria-label"),
+    ).toBe("View");
     await toList();
+    expect(buttons("List")[0]?.getAttribute("aria-pressed")).toBe("true");
     expect(rows().map((r) => r.dataset.memoryId)).toEqual(["m2", "m3", "m1"]);
   });
 
-  it("fills the page with the 全屏 button (no Fullscreen API) and leaves it with Escape", async () => {
+  it("requests leftover space only while the populated view is inside the host frame", async () => {
     render({});
     await flush();
     const page = () => document.querySelector<HTMLElement>(".cx-memory-page");
     expect(page()?.dataset.fullscreen).toBe("false");
+    expect(page()?.dataset.cbFillBody).toBe("true");
     await click(buttons("Full screen")[0]);
     expect(page()?.dataset.fullscreen).toBe("true");
+    expect(page()?.dataset.cbFillBody).toBeUndefined();
     expect(buttons("Exit full screen")).toHaveLength(1);
     await act(async () => {
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     });
     await flush();
     expect(page()?.dataset.fullscreen).toBe("false");
+    expect(page()?.dataset.cbFillBody).toBe("true");
     expect(buttons("Full screen")).toHaveLength(1);
   });
 
@@ -447,7 +490,83 @@ describe("memory page", () => {
     expect(text()).toContain("espresso");
     await toList();
     expect(rows().map((r) => r.dataset.memoryId)).toEqual(["m1"]);
+    expect(document.querySelector(".cx-memory-list")?.hasAttribute("inert")).toBe(true);
+    await click(buttons("Clear search")[0]);
+    expect(document.querySelector(".cx-memory-list")?.hasAttribute("inert")).toBe(false);
     expect(text()).toContain("3 memories");
+  });
+
+  it("keeps search results above an inert graph and reveals the selected hit", async () => {
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(356);
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(216);
+    const draws = vi.spyOn(graph, "draw");
+    let finishOpen: () => void = () => {
+      throw new Error("No pending open");
+    };
+    render({
+      answer: (c) =>
+        c.actionId === "search"
+          ? { view: { blocks: [], data: { hits: [{ ...NODES[0], snippet: "espresso" }] } } }
+          : (new Promise((resolve) => {
+              finishOpen = () => resolve(openAnswer(c));
+            }) as never),
+    });
+    const canvas = document.querySelector("canvas") as HTMLCanvasElement;
+    const input = document.querySelector('input[type="search"]') as HTMLInputElement;
+    const search = async () => {
+      await act(async () => {
+        input.focus();
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(
+          input,
+          "coffee",
+        );
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => input.form?.requestSubmit());
+      await flush();
+      expect(canvas.parentElement?.hasAttribute("inert")).toBe(true);
+      expect(buttons("Legend")).toHaveLength(0);
+      expect(document.querySelector(".cx-memory-hit")).not.toBeNull();
+    };
+    await click(buttons("Legend")[0]);
+    await search();
+    await act(async () => {
+      const hit = document.querySelector<HTMLButtonElement>(".cx-memory-hit");
+      hit?.focus();
+      hit?.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.activeElement).toBe(input);
+    expect(canvas.parentElement?.hasAttribute("inert")).toBe(false);
+    expect(buttons("Legend")[0]?.getAttribute("aria-expanded")).toBe("false");
+    const initial = draws.mock.calls.at(-1)?.[2];
+    await act(async () => {
+      canvas.dispatchEvent(new WheelEvent("wheel", { deltaY: -4000, clientX: 0, clientY: 0 }));
+    });
+    expect(draws.mock.calls.at(-1)?.[2]).not.toEqual(initial);
+    await search();
+    const hit = document.querySelector<HTMLButtonElement>(".cx-memory-hit");
+    hit?.focus();
+    expect(document.activeElement).toBe(hit);
+    // jsdom needs the click that a keyboard-activated native button dispatches.
+    await click(hit ?? undefined);
+    const panel = document.querySelector(".cx-memory-panel");
+    expect(panel?.getAttribute("aria-busy")).toBe("true");
+    expect(document.activeElement).toBe(panel);
+    await act(async () => finishOpen());
+    await flush();
+    expect(document.activeElement).toBe(panel);
+    expect(document.querySelector(".cx-memory-hits")).toBeNull();
+    expect(input.value).toBe("");
+    expect(document.querySelector("canvas")).toBe(canvas);
+    expect(canvas.parentElement?.hasAttribute("inert")).toBe(false);
+    expect(buttons("Legend")).toHaveLength(1);
+    expect(draws.mock.calls.at(-1)?.[2]).toEqual(initial);
+    expect(draws.mock.calls.at(-1)?.[4].selectedId).toBe("m1");
+    expect(text()).toContain("Body of user/coffee.md");
+    await click(buttons("Close")[0]);
+    expect(document.activeElement).toBe(input);
   });
 
   it("only the latest search, for the current selection, sets the results", async () => {
@@ -538,22 +657,221 @@ describe("memory page", () => {
         total: 0,
       }),
     });
-    expect(text()).toContain("No memories yet");
+    expect(document.querySelector('[data-fake-design="EmptyState"]')?.textContent).toContain(
+      "No memories yet",
+    );
     expect(document.querySelector("canvas")).toBeNull();
   });
 
   it("a selection with no memories keeps the toolbar thin: no search, no view toggle, a compact page", () => {
     render({ data: pageData({ nodes: [], edges: [], total: 0 }) });
-    expect(text()).toContain("No memories yet");
+    expect(document.querySelector('[data-fake-design="EmptyState"]')?.textContent).toContain(
+      "No memories yet",
+    );
     expect(document.querySelector(".cx-memory-search")).toBeNull();
-    expect(document.querySelector(".cx-memory-toggle")).toBeNull();
+    expect(buttons("Full screen")).toHaveLength(1);
+    expect(document.querySelector('[data-fake-design="Segmented"]')).toBeNull();
     expect(document.querySelector(".cx-memory-page")?.getAttribute("data-empty")).toBe("true");
+    expect(document.querySelector(".cx-memory-page")?.hasAttribute("data-cb-fill-body")).toBe(
+      false,
+    );
   });
 
-  it("offers full screen, and fit only while a graph is drawn", () => {
+  it("keeps the graph and selection stable when opening controls and zooming on touch", async () => {
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(340);
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(216);
+    const draws = vi.spyOn(graph, "draw");
+    render({ answer: openAnswer });
+    const canvas = document.querySelector("canvas") as HTMLCanvasElement;
+    await act(async () => {
+      canvas.focus();
+      for (const key of ["Home", "Enter"]) {
+        canvas.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      }
+    });
+    await flush();
+    const position = () => {
+      const last = draws.mock.calls.at(-1);
+      if (!last) throw new Error("No graph");
+      const [, sim, camera, , state] = last;
+      expect(state.selectedId).toBe("m2");
+      const selected = sim.nodes.find((n) => n.id === state.selectedId);
+      if (!selected) throw new Error("No selection");
+      return {
+        x: selected.x * camera.k + camera.x,
+        y: selected.y * camera.k + camera.y,
+        k: camera.k,
+      };
+    };
+    const before = position();
+    const toggle = buttons("Legend")[0];
+    expect(canvas.parentElement?.dataset.controls).toBe(before.y < 108 ? "bottom" : "top");
+    await click(toggle);
+    expect(text()).toContain("Last recalled");
+    expect(position()).toEqual(before);
+    expect(document.querySelector("canvas")).toBe(canvas);
+    expect(canvas.height).toBe(216);
+    await click(buttons("Zoom in")[0]);
+    expect(position().k).toBeGreaterThan(before.k);
+    expect(position().x).toBeCloseTo(before.x);
+    expect(position().y).toBeCloseTo(before.y);
+    await click(buttons("Zoom out")[0]);
+    expect(position().k).toBeCloseTo(before.k);
+    await click(buttons("Fit to view")[0]);
+    expect(position()).toEqual(before);
+    await act(async () => {
+      canvas.dispatchEvent(
+        new PointerEvent("pointerdown", { pointerType: "touch", bubbles: true }),
+      );
+      canvas.dispatchEvent(
+        new PointerEvent("pointercancel", { pointerType: "touch", bubbles: true }),
+      );
+    });
+    expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(position()).toEqual(before);
+    expect(calls).toHaveLength(1);
+  });
+
+  it.each([
+    ["zh", "图例与缩放", "适配视图"],
+    ["en", "Legend and zoom", "Fit to view"],
+  ] as const)("keeps the %s disclosure name on a narrow graph", async (locale, label, fit) => {
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(144);
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(216);
+    render({ locale });
+    const stage = document.querySelector<HTMLElement>(".cx-memory-stage");
+    expect(stage?.dataset.compact).toBe("true");
+    expect(stage?.querySelector(".cx-memory-controls-icon")?.getAttribute("aria-hidden")).toBe(
+      "true",
+    );
+    await click(buttons(label)[0]);
+    expect(buttons(fit)).toHaveLength(1);
+  });
+
+  it("keeps keyboard focus when zoom leaves only the closed legend visible", async () => {
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(340);
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(216);
+    const strip = vi.spyOn(graph, "controlStrip").mockReturnValue({ edge: "left", space: 280 });
+    render({});
+    const zoom = buttons("Zoom in")[0];
+    zoom?.focus();
+    expect(document.activeElement).toBe(zoom);
+    strip.mockReturnValue({ edge: "left", space: 279 });
+    await click(zoom);
+    expect(document.activeElement).toBe(buttons("Legend and zoom")[0]);
+  });
+
+  it("restores controls with keyboard fit after a selection fills the stage", async () => {
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(340);
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(216);
+    const draws = vi.spyOn(graph, "draw");
+    const memory = node("m2", "feedback/reply-in-chinese.md", 1000);
+    render({ answer: openAnswer, data: pageData({ nodes: [memory], edges: [], total: 1 }) });
+    const canvas = document.querySelector("canvas") as HTMLCanvasElement;
+    await act(async () => {
+      canvas.focus();
+      for (const key of ["Home", "Enter"]) {
+        canvas.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      }
+    });
+    const last = draws.mock.calls.at(-1);
+    if (!last) throw new Error("Missing canvas");
+    const [, sim, cam] = last;
+    const selected = sim.nodes.find((n) => n.id === "m2");
+    if (!selected) throw new Error("Missing memory");
+    // Pin zoom to the center of the stage with the selected memory under it.
+    selected.x = (170 - cam.x) / cam.k;
+    selected.y = (108 - cam.y) / cam.k;
+    await click(buttons("Legend")[0]);
+    await act(async () => {
+      buttons("Zoom in")[0]?.focus();
+      canvas.dispatchEvent(new WheelEvent("wheel", { deltaY: -4000, clientX: 170, clientY: 108 }));
+    });
+    expect(canvas.parentElement?.dataset.controls).toBe("hidden");
+    expect(document.activeElement).toBe(canvas);
+    await act(async () => {
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "0", bubbles: true }));
+    });
+    expect(canvas.parentElement?.dataset.controls).not.toBe("hidden");
+    expect(draws.mock.calls.at(-1)?.[4].selectedId).toBe("m2");
+    expect(buttons("Legend")[0]?.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("pinches around the moving midpoint without interpreting either release as a tap", async () => {
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(340);
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(216);
+    const draws = vi.spyOn(graph, "draw");
+    render({});
+    const canvas = document.querySelector("canvas") as HTMLCanvasElement;
+    const touch = (type: string, pointerId: number, clientX: number) =>
+      canvas.dispatchEvent(
+        new PointerEvent(type, {
+          pointerType: "touch",
+          pointerId,
+          clientX,
+          clientY: 100,
+          bubbles: true,
+        }),
+      );
+    const camera = () => draws.mock.calls.at(-1)?.[2] as graph.Camera;
+    const before = camera();
+    await act(async () => {
+      touch("pointerdown", 1, 100);
+      touch("pointerdown", 2, 200);
+      touch("pointermove", 2, 250);
+      touch("pointerup", 2, 250);
+      touch("pointermove", 1, 10);
+      touch("pointercancel", 1, 10);
+    });
+    expect(camera().k).toBeCloseTo(before.k * 1.5);
+    expect(graph.toWorld(camera(), 175, 100).x).toBeCloseTo(graph.toWorld(before, 150, 100).x);
+    expect(calls).toEqual([]);
+  });
+
+  it("returns focus to the disclosure on Escape without leaving fullscreen or closing the memory", async () => {
+    render({ answer: openAnswer, locale: "zh" });
+    await click(buttons("全屏")[0]);
+    const canvas = document.querySelector("canvas") as HTMLCanvasElement;
+    await act(async () => {
+      for (const key of ["Home", "Enter"]) {
+        canvas.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      }
+    });
+    const toggle = buttons("图例")[0];
+    await click(toggle);
+    await act(async () => {
+      const zoom = buttons("放大")[0];
+      zoom?.focus();
+      zoom?.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.activeElement).toBe(toggle);
+    expect(buttons("放大")).toHaveLength(1);
+    expect(document.querySelector(".cx-memory-legend")).toBeNull();
+    expect(buttons("退出全屏")).toHaveLength(1);
+    expect(document.querySelector(".cx-memory-panel")).not.toBeNull();
+    await click(toggle);
+    await act(async () => canvas.focus());
+    expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(canvas);
+  });
+
+  it("offers full screen, and fit only while a graph is drawn", async () => {
     render({});
     expect(buttons("Full screen")).toHaveLength(1);
     expect(buttons("Fit to view")).toHaveLength(1);
+    const zoom = buttons("Zoom in")[0];
+    await click(zoom);
+    expect(document.querySelector(".cx-memory-legend")).toBeNull();
+    await click(buttons("Legend")[0]);
+    expect(buttons("Zoom in")[0]).toBe(zoom);
+    expect(document.querySelector(".cx-memory-legend")?.id).toBe(
+      buttons("Legend")[0]?.getAttribute("aria-controls"),
+    );
+    expect(buttons("Fit to view")).toHaveLength(1);
+    await toList();
+    expect(buttons("Legend")).toHaveLength(0);
     host?.unmount();
     render({ data: pageData({ nodes: [], edges: [], total: 0 }) });
     expect(buttons("Full screen")).toHaveLength(1);

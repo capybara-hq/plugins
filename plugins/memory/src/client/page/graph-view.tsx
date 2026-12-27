@@ -12,6 +12,7 @@ import {
   zoomAt,
 } from "../graph.js";
 import { COPY, relative, times } from "../i18n.js";
+import { GraphControls, selectionPoint } from "../memory-controls.js";
 import {
   type CanvasSize,
   type DragState,
@@ -22,12 +23,12 @@ import {
   handleCanvasBlur,
   handleCanvasKeyDown,
   handleCanvasPointerDown,
+  handleCanvasPointerEnd,
   handleCanvasPointerLeave,
   handleCanvasPointerMove,
-  handleCanvasPointerUp,
   paintGraphCanvas,
 } from "./graph-interactions.js";
-import { Legend, TypeDot } from "./primitives.js";
+import { TypeDot } from "./primitives.js";
 
 export interface GraphViewProps {
   nodes: GraphNode[];
@@ -175,7 +176,7 @@ function useGraphLayout(
 
 /** The canvas: layout, simulation, drawing, pointer and keyboard. */
 export function GraphView(props: GraphViewProps) {
-  const { t } = useLocale();
+  const touches = useRef(new Map<number, { sx: number; sy: number }>());
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const simRef = useRef<Sim | null>(null);
@@ -197,6 +198,7 @@ export function GraphView(props: GraphViewProps) {
       focus: focusRef,
       moved: movedRef,
       drag: dragRef,
+      touches,
       props: propsRef,
     }),
     [],
@@ -208,23 +210,27 @@ export function GraphView(props: GraphViewProps) {
   const paint = useCallback((time = 0) => paintGraphCanvas(canvasRef.current, refs, time), [refs]);
   const fit = useCallback(() => fitGraphCamera(refs), [refs]);
 
+  const resetCamera = useCallback(() => {
+    movedRef.current = false;
+    fit();
+    paint();
+  }, [fit, paint]);
+
   useGraphLayout(props, refs, fit, paint);
   useCanvasViewport(wrapRef, canvasRef, refs, fit, paint);
   useMotionLoop(props.motion, refs, paint);
 
   return (
-    <div className="cx-memory-stage" ref={wrapRef}>
+    <div className="cx-memory-stage" ref={wrapRef} inert={props.highlight !== null}>
       <canvas
         ref={canvasRef}
         className="cx-memory-canvas"
         tabIndex={0}
         aria-label={props.label}
-        onPointerDown={(e) => handleCanvasPointerDown(refs, e)}
+        onPointerDown={(e) => handleCanvasPointerDown(refs, e, setTip)}
         onPointerMove={(e) => handleCanvasPointerMove(refs, e, setTip, paint)}
-        onPointerUp={() => handleCanvasPointerUp(refs)}
-        onPointerCancel={() => {
-          refs.drag.current = null;
-        }}
+        onPointerUp={(e) => handleCanvasPointerEnd(refs, e)}
+        onPointerCancel={(e) => handleCanvasPointerEnd(refs, e)}
         onPointerLeave={() => handleCanvasPointerLeave(refs, setTip, paint)}
         onKeyDown={(e) => handleCanvasKeyDown(refs, e, setFocused, paint)}
         onBlur={() => handleCanvasBlur(refs, setFocused, paint)}
@@ -233,10 +239,23 @@ export function GraphView(props: GraphViewProps) {
         {focused !== null ? `${focused.path} — ${focused.description}` : ""}
       </div>
       {tip !== null ? <GraphTooltip tip={tip} /> : null}
-      <Legend />
-      <div className="cx-memory-hint" aria-hidden="true">
-        {t(COPY.hint)}
-      </div>
+      {props.highlight === null ? (
+        <GraphControls
+          onFit={resetCamera}
+          onZoom={(factor) => {
+            const sim = simRef.current;
+            if (!sim) return;
+            const { w, h } = sizeRef.current;
+            const c = camRef.current;
+            const p = selectionPoint(sim, props.selectedId, c);
+            const anchor =
+              p && p.x >= 0 && p.x <= w && p.y >= 0 && p.y <= h ? p : { x: w / 2, y: h / 2 };
+            movedRef.current = true;
+            camRef.current = zoomAt(c, anchor.x, anchor.y, factor);
+            paint();
+          }}
+        />
+      ) : null}
     </div>
   );
 }

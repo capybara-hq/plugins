@@ -268,13 +268,13 @@ function MembersSection({ data }: { data: ProjectSettingsResult }) {
             key: "function",
             header: t(COPY.functionLabel),
             compact: "meta",
-            cell: (m) => m.functionLabel ?? <Text tone="faint">{t(COPY.none)}</Text>,
+            cell: (m) => m.functionLabel ?? <Text tone="muted">{t(COPY.none)}</Text>,
           },
           {
             key: "agent",
             header: t(COPY.defaultAgent),
             compact: "hidden",
-            cell: (m) => m.defaultAgent?.name ?? <Text tone="faint">{t(COPY.none)}</Text>,
+            cell: (m) => m.defaultAgent?.name ?? <Text tone="muted">{t(COPY.none)}</Text>,
           },
         ]}
       />
@@ -522,7 +522,7 @@ function TypesSection({ data }: { data: ProjectSettingsResult }) {
     <>
       {data.types.map((ty) => (
         <FormSection key={ty.key} id={`type-${ty.key}`} title={t(ty.name)} flush>
-          <ItemList label={`${t(COPY.workflow)} ${t(ty.name)}`}>
+          <ItemList inset="flush" label={`${t(COPY.workflow)} ${t(ty.name)}`}>
             {ty.statuses.map((s) => (
               <ItemListItem
                 key={s.key}

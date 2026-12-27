@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   AGENT_ID,
   brightnessOf,
+  controlStrip,
   dirId,
   draw,
   fitCamera,
@@ -128,6 +129,45 @@ describe("layout", () => {
   });
 });
 
+describe("graph control placement", () => {
+  it("uses a side column when the top row would cover a zoomed selection", () => {
+    const node = { x: 100, y: 108, r: radiusOf(10_000) };
+    // The 2x selection outline reaches x=144, leaving 196 px on the right.
+    expect(controlStrip(340, 216, node, 2, false)).toEqual({ edge: "right", space: 196 });
+    expect(controlStrip(340, 216, { ...node, x: 240 }, 2, false)).toEqual({
+      edge: "left",
+      space: 196,
+    });
+    expect(controlStrip(340, 216, node, 2, true)).toEqual({ edge: "right", space: 193 });
+    expect(controlStrip(340, 216, node, 4, true)).toEqual({ edge: "right", space: 147 });
+  });
+
+  it("clears the entire moving ring at each zoom and collapses only if no edge fits", () => {
+    for (const k of [0.15, 1, 2, 4]) {
+      for (const x of [10, 100, 170, 240, 330]) {
+        for (const y of [10, 60, 108, 156, 206]) {
+          const node = { x, y, r: 18 };
+          const { edge, space } = controlStrip(340, 216, node, k, true);
+          const limits: Record<string, number> = {
+            left: x,
+            right: 340 - x,
+            top: y,
+            bottom: 216 - y,
+          };
+          const clearance = (18 + 3.5 + 1.4) * k + 1;
+          if (edge === "hidden") {
+            expect(Math.max(x, 340 - x) - clearance).toBeLessThan(104);
+            expect(Math.max(y, 216 - y) - clearance).toBeLessThan(72);
+          } else {
+            expect(space + clearance).toBeLessThanOrEqual(limits[edge] ?? 0);
+          }
+        }
+      }
+    }
+    expect(controlStrip(340, 216, { x: 170, y: 108, r: 18 }, 4, true).edge).toBe("hidden");
+  });
+});
+
 describe("simulation", () => {
   it("cools down and settles; the agent stays at the centre", () => {
     const sim = build();
@@ -204,6 +244,7 @@ describe("drawing", () => {
 
   /** A 2D context that records the fill styles of the arcs it fills, and the dashes it strokes. */
   function recorder() {
+    const labels: string[] = [];
     const fills: string[] = [];
     const dashes: number[][] = [];
     let fillStyle = "";
@@ -212,6 +253,9 @@ describe("drawing", () => {
       {},
       {
         get(_t, key) {
+          if (key === "measureText")
+            return (text: string) => ({ width: Array.from(text).length * 8 });
+          if (key === "fillText") return (text: string) => labels.push(text);
           if (key === "fill") return () => fills.push(fillStyle);
           if (key === "setLineDash")
             return (d: number[]) => {
@@ -227,7 +271,7 @@ describe("drawing", () => {
         },
       },
     ) as unknown as CanvasRenderingContext2D;
-    return { ctx, fills, dashes };
+    return { ctx, fills, dashes, labels };
   }
 
   const state = (motion: boolean) => ({
@@ -240,6 +284,18 @@ describe("drawing", () => {
     focus: -1,
     selectedId: null,
     highlight: null,
+  });
+
+  it("fits the agent name beside the graph edge without splitting a grapheme or changing the original", () => {
+    const name = `Dev👩‍💻${"团队".repeat(30)}`;
+    const sim = layout({ nodes: NODES, edges: EDGES, agentLabel: name }, { now: NOW });
+    const r = recorder();
+    draw(r.ctx, sim, { k: 1, x: 32, y: 100 }, palette, { ...state(false), width: 286 });
+    expect(r.labels[0]).toBe("Dev…");
+    expect(sim.nodes[0]?.label).toBe(name);
+    const short = recorder();
+    draw(short.ctx, build(), { k: 1, x: 143, y: 100 }, palette, { ...state(false), width: 286 });
+    expect(short.labels[0]).toBe("Helper");
   });
 
   it("colours memories by type from the palette and dashes only semantic edges", () => {

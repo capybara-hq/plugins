@@ -11,6 +11,7 @@ import {
   type SetStateAction,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -235,10 +236,16 @@ function useMemorySearch(
     return () => clearTimeout(id);
   }, [query, searchSeq, runSearch]);
 
-  return { query, setQuery, hits, setHits, runSearch };
+  const clearSearch = useCallback(() => {
+    searchSeq.current += 1;
+    setQuery("");
+    setHits(null);
+  }, [searchSeq]);
+  return { query, setQuery, hits, setHits, runSearch, clearSearch };
 }
 
 async function openMemoryAction(
+  closePanel: () => void,
   memoryId: string,
   loadedRef: { current: Loaded | null },
   openRef: { current: string | null },
@@ -259,8 +266,7 @@ async function openMemoryAction(
     const d = asDetail(r.view?.data);
     if (d === null) {
       // refused (the host shows the toast): nothing to show
-      openRef.current = null;
-      setOpenId(null);
+      closePanel();
       return;
     }
     setDetail(d);
@@ -321,6 +327,8 @@ async function deleteMemoryAction(
 
 /** Manages the open memory panel and its open / save / delete actions. */
 function useMemoryDetailActions(
+  clearSearch: () => void,
+  hits: MemorySearchHit[] | null,
   loadedRef: { current: Loaded | null },
   setLoaded: SetLoaded,
   adopt: (d: MemoryPageData, force: boolean) => void,
@@ -333,18 +341,45 @@ function useMemoryDetailActions(
   const [openId, setOpenId] = useState<string | null>(null);
   const openRef = useRef<string | null>(null);
 
+  const searchInput = useRef<HTMLInputElement>(null);
+  const panelRef = useRef<HTMLElement>(null);
+  const hitFocus = useRef<"panel" | "search" | null>(null);
+  useLayoutEffect(() => {
+    // The hit unmounts. Focus the same aside across the loading and loaded states.
+    if (hits === null && openId !== null && hitFocus.current === "panel") {
+      panelRef.current?.focus();
+      hitFocus.current = "search";
+    }
+  }, [hits, openId]);
+
   const closePanel = useCallback(() => {
+    if (hitFocus.current === "search" && panelRef.current?.contains(document.activeElement)) {
+      searchInput.current?.focus();
+    }
+    hitFocus.current = null;
     openRef.current = null;
     setOpenId(null);
     setDetail(null);
   }, []);
 
   const open = useCallback(
-    (memoryId: string) =>
-      openMemoryAction(memoryId, loadedRef, openRef, setOpenId, setDetail, setNotice, action, fail),
-    [loadedRef, setNotice, action, fail],
+    (memoryId: string, fromHit = false) => {
+      hitFocus.current = fromHit ? "panel" : null;
+      clearSearch();
+      return openMemoryAction(
+        closePanel,
+        memoryId,
+        loadedRef,
+        openRef,
+        setOpenId,
+        setDetail,
+        setNotice,
+        action,
+        fail,
+      );
+    },
+    [loadedRef, setNotice, action, fail, closePanel, clearSearch],
   );
-
   const save = useCallback(
     (memoryId: string, description: string, body: string) =>
       saveMemoryAction(memoryId, description, body, loadedRef, setDetail, setLoaded, action, fail),
@@ -357,7 +392,7 @@ function useMemoryDetailActions(
     [loadedRef, adopt, closePanel, setHits, action, fail],
   );
 
-  return { detail, openId, closePanel, open, save, remove };
+  return { detail, openId, closePanel, open, save, remove, searchInput, panelRef };
 }
 
 export function useMemoryPage() {
@@ -401,21 +436,24 @@ export function useMemoryPage() {
   // every search, and every change of selection, takes the next number: only the answer to the
   // latest search, made for the selection still shown, may set the results
   const searchSeq = useRef(0);
-  const { query, setQuery, hits, setHits, runSearch } = useMemorySearch(
+  const { query, setQuery, hits, setHits, runSearch, clearSearch } = useMemorySearch(
     loadedRef,
     searchSeq,
     action,
     fail,
   );
-  const { detail, openId, closePanel, open, save, remove } = useMemoryDetailActions(
-    loadedRef,
-    setLoaded,
-    adopt,
-    setNotice,
-    setHits,
-    action,
-    fail,
-  );
+  const { detail, openId, closePanel, open, save, remove, searchInput, panelRef } =
+    useMemoryDetailActions(
+      clearSearch,
+      hits,
+      loadedRef,
+      setLoaded,
+      adopt,
+      setNotice,
+      setHits,
+      action,
+      fail,
+    );
 
   const select = useCallback(
     async (payload: Record<string, string>) => {
@@ -453,6 +491,9 @@ export function useMemoryPage() {
 
   return {
     access,
+    searchInput,
+    panelRef,
+    clearSearch,
     status,
     retry,
     locale,

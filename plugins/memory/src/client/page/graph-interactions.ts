@@ -1,7 +1,18 @@
 import type { KeyboardEvent, PointerEvent } from "react";
 import type { GraphNode } from "../../page.js";
-import { type Camera, draw, fitCamera, hitTest, readPalette, type Sim, toWorld } from "../graph.js";
+import {
+  type Camera,
+  controlStrip,
+  draw,
+  fitCamera,
+  hitTest,
+  readPalette,
+  type Sim,
+  toWorld,
+  zoomAt,
+} from "../graph.js";
 
+import { navigationTarget, selectionPoint, setCompactControls } from "../memory-controls.js";
 export interface DragState {
   node: number;
   sx: number;
@@ -39,6 +50,7 @@ export interface GraphStateRefs {
   focus: { current: number };
   /** The camera was moved by hand: stop fitting it automatically. */
   moved: { current: boolean };
+  touches: { current: Map<number, { sx: number; sy: number }> };
   drag: { current: DragState | null };
   props: { current: GraphInteractionProps };
 }
@@ -54,6 +66,29 @@ export function paintGraphCanvas(
   if (ctx === null) return;
   const { w, h, dpr } = refs.size.current;
   const p = refs.props.current;
+  // Follow the selected node during pan, zoom and simulation without changing the camera.
+  const stage = canvas.parentElement;
+  const selected = selectionPoint(sim, p.selectedId, refs.cam.current);
+  if (stage) {
+    const { edge, space } = controlStrip(w, h, selected, refs.cam.current.k, p.motion);
+    if (stage.dataset.controls !== edge) {
+      // At extreme zoom a selection can fill the stage. Keep keyboard fit reachable.
+      if (
+        edge === "hidden" &&
+        stage.contains(document.activeElement) &&
+        document.activeElement !== canvas
+      ) {
+        canvas.focus({ preventScroll: true });
+      }
+      stage.dataset.controls = edge;
+    }
+    const availableWidth = edge === "left" || edge === "right" ? space : w;
+    setCompactControls(stage, availableWidth);
+    const limit = `${space}px`;
+    if (stage.style.getPropertyValue("--cx-memory-space") !== limit) {
+      stage.style.setProperty("--cx-memory-space", limit);
+    }
+  }
   draw(ctx, sim, refs.cam.current, readPalette(canvas), {
     width: w,
     height: h,
@@ -113,14 +148,57 @@ function applyDragMove(
 export function handleCanvasPointerDown(
   refs: GraphStateRefs,
   e: PointerEvent<HTMLCanvasElement>,
+  setTip: (tip: GraphTip | null) => void,
 ): void {
   const sim = refs.sim.current;
   if (sim === null) return;
   const { sx, sy } = pointerLocal(e);
+  e.currentTarget.setPointerCapture?.(e.pointerId);
+  if (e.pointerType === "touch") {
+    refs.touches.current.set(e.pointerId, { sx, sy });
+    if (refs.touches.current.size > 1) {
+      endDrag(refs, false);
+      setTip(null);
+      return;
+    }
+  }
   const w = toWorld(refs.cam.current, sx, sy);
   const node = hitTest(sim, w.x, w.y, 4 / refs.cam.current.k);
   refs.drag.current = { node, sx, sy, lastX: sx, lastY: sy, moved: false };
-  e.currentTarget.setPointerCapture?.(e.pointerId);
+}
+
+function moveTouch(
+  refs: GraphStateRefs,
+  id: number,
+  sx: number,
+  sy: number,
+  paint: () => void,
+): boolean {
+  const points = refs.touches.current;
+  const prev = points.get(id);
+  if (!prev) return true;
+  points.set(id, { sx, sy });
+  if (points.size === 2) {
+    const other = [...points.values()].find((point) => point !== points.get(id));
+    if (!other) return true;
+    const oldDistance = Math.hypot(prev.sx - other.sx, prev.sy - other.sy);
+    const distance = Math.hypot(sx - other.sx, sy - other.sy);
+    if (oldDistance && distance) {
+      refs.moved.current = true;
+      // Zoom around the previous midpoint, then follow its translation.
+      const cam = zoomAt(
+        refs.cam.current,
+        (prev.sx + other.sx) / 2,
+        (prev.sy + other.sy) / 2,
+        distance / oldDistance,
+      );
+      refs.cam.current = { ...cam, x: cam.x + (sx - prev.sx) / 2, y: cam.y + (sy - prev.sy) / 2 };
+      if (!refs.props.current.motion) paint();
+    }
+    return true;
+  }
+  // A pinch consumes both touches until release, even if one finger lifts early.
+  return !refs.drag.current;
 }
 
 export function handleCanvasPointerMove(
@@ -134,6 +212,7 @@ export function handleCanvasPointerMove(
   const { sx, sy } = pointerLocal(e);
   const drag = refs.drag.current;
   const motionOn = refs.props.current.motion;
+  if (e.pointerType === "touch" && moveTouch(refs, e.pointerId, sx, sy, paint)) return;
   if (drag !== null) {
     if (applyDragMove(sim, refs, drag, sx, sy, motionOn)) {
       setTip(null);
@@ -151,7 +230,11 @@ export function handleCanvasPointerMove(
   }
 }
 
-export function handleCanvasPointerUp(refs: GraphStateRefs): void {
+export function handleCanvasPointerEnd(refs: GraphStateRefs, e: PointerEvent<HTMLCanvasElement>) {
+  refs.touches.current.delete(e.pointerId);
+  endDrag(refs, e.type === "pointerup");
+}
+function endDrag(refs: GraphStateRefs, activate: boolean): void {
   const drag = refs.drag.current;
   refs.drag.current = null;
   const sim = refs.sim.current;
@@ -162,7 +245,7 @@ export function handleCanvasPointerUp(refs: GraphStateRefs): void {
     if (n !== undefined && n.kind !== "agent" && refs.props.current.motion) n.pinned = false;
     return;
   }
-  if (n?.memory) refs.props.current.onOpen(n.memory.id);
+  if (activate && n?.memory) refs.props.current.onOpen(n.memory.id);
 }
 
 export function handleCanvasPointerLeave(
@@ -174,20 +257,6 @@ export function handleCanvasPointerLeave(
   refs.hover.current = -1;
   setTip(null);
   if (!refs.props.current.motion) paint();
-}
-
-/** Resolves the next focused memory node index for arrow/home/end navigation keys. */
-function nextFocusIndex(key: string, order: number[], current: number): number | null {
-  const at = order.indexOf(current);
-  if (key === "ArrowRight" || key === "ArrowDown") {
-    return order[(at + 1) % order.length] ?? -1;
-  }
-  if (key === "ArrowLeft" || key === "ArrowUp") {
-    return order[(at - 1 + order.length) % order.length] ?? -1;
-  }
-  if (key === "Home") return order[0] ?? -1;
-  if (key === "End") return order[order.length - 1] ?? -1;
-  return null;
 }
 
 /** Pans the camera if the newly focused node sits outside the visible viewport margin. */
@@ -212,6 +281,14 @@ export function handleCanvasKeyDown(
 ): void {
   const sim = refs.sim.current;
   if (sim === null) return;
+  if (e.defaultPrevented) return;
+  if (e.key === "0" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    refs.moved.current = false;
+    fitGraphCamera(refs);
+    paint();
+    return;
+  }
   const order = sim.nodes.flatMap((n, i) => (n.kind === "memory" ? [i] : []));
   if (order.length === 0) return;
 
@@ -230,8 +307,8 @@ export function handleCanvasKeyDown(
     refs.props.current.onEscape();
     return;
   }
-  const next = nextFocusIndex(e.key, order, refs.focus.current);
-  if (next === null) return;
+  const next = navigationTarget(e.key, order, refs.focus.current);
+  if (next === undefined) return;
   e.preventDefault();
   refs.focus.current = next;
   const n = sim.nodes[next];

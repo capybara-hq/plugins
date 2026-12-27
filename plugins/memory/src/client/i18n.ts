@@ -27,11 +27,17 @@ export const COPY = {
   agent: { zh: "智能体", en: "Agent" },
   member: { zh: "成员", en: "Member" },
   search: { zh: "搜索记忆", en: "Search memories" },
+  searchPlaceholder: { zh: "搜索记忆", en: "Search" },
   clearSearch: { zh: "清除搜索", en: "Clear search" },
   noHits: { zh: "没有找到相关的记忆。", en: "No matching memories." },
   graph: { zh: "图谱", en: "Graph" },
   list: { zh: "列表", en: "List" },
   view: { zh: "显示方式", en: "View" },
+  controls: { zh: "图例与缩放", en: "Legend and zoom" },
+  legend: { zh: "图例", en: "Legend" },
+  fitShort: { zh: "适配视图", en: "Fit" },
+  zoomIn: { zh: "放大", en: "Zoom in" },
+  zoomOut: { zh: "缩小", en: "Zoom out" },
   fit: { zh: "适配视图", en: "Fit to view" },
   fullscreen: { zh: "全屏", en: "Full screen" },
   exitFullscreen: { zh: "退出全屏", en: "Exit full screen" },
@@ -52,14 +58,15 @@ export const COPY = {
     zh: "这位成员和这个智能体之间还没有记忆。",
     en: "This member has no memories with this agent yet.",
   },
-  sizeLegend: { zh: "大小：被想起的次数", en: "Size: times recalled" },
-  glowLegend: { zh: "亮度：最近一次被想起", en: "Brightness: last recalled" },
-  linkLegend: { zh: "实线：记忆里写下的链接", en: "Solid: links written in memories" },
-  semanticLegend: { zh: "虚线：语义相近", en: "Dashed: semantically close" },
-  hint: {
-    zh: "拖动节点 · 拖动空白处平移 · 滚轮缩放 · 方向键逐条浏览",
-    en: "Drag nodes · drag the background to pan · scroll to zoom · arrow keys to step through",
+  sizeLegend: { zh: "回忆次数", en: "Recall count" },
+  glowLegend: { zh: "最近回忆时间", en: "Last recalled" },
+  linkLegend: { zh: "直接链接", en: "Direct link" },
+  semanticLegend: { zh: "语义相近", en: "Similarity" },
+  dragHint: {
+    zh: "拖动空白处平移，滚轮缩放",
+    en: "Drag to pan, scroll to zoom",
   },
+  keyHint: { zh: "方向键浏览 · 0 适配视图", en: "Arrows to browse · 0 to fit" },
   path: { zh: "路径", en: "Path" },
   description: { zh: "描述", en: "Description" },
   body: { zh: "正文", en: "Body" },
@@ -103,8 +110,8 @@ export const adminViewing = (name: string): Copy => ({
 });
 
 export const canvasLabel = (n: number): Copy => ({
-  zh: `记忆图谱，共 ${n} 条记忆。用方向键逐条浏览，回车打开，Esc 关闭。`,
-  en: `Memory graph with ${n} memories. Use the arrow keys to step through them, Enter to open one and Escape to close it.`,
+  zh: `记忆图谱，共 ${n} 条记忆。用方向键逐条浏览，回车打开，Esc 关闭，按 0 适配视图。`,
+  en: `Memory graph with ${n} memories. Use the arrow keys to step through them, Enter to open one, Escape to close it and 0 to fit the graph.`,
 });
 
 export const bytesOf = (n: number, max: number): Copy => ({

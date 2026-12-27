@@ -16,7 +16,7 @@ export function ListView(props: {
   const sorted = useMemo(() => [...props.nodes].sort(compareNodePaths), [props.nodes]);
   const rows = props.highlight === null ? sorted : sorted.filter((n) => props.highlight?.has(n.id));
   return (
-    <div className="cx-memory-list">
+    <div className="cx-memory-list" inert={props.highlight !== null}>
       <div className="cx-memory-list-head" aria-hidden="true">
         <span>{t(COPY.path)}</span>
         <span>{t(COPY.description)}</span>
@@ -55,7 +55,15 @@ export function SearchResults(props: {
 }) {
   const { t } = useLocale();
   return (
-    <section className="cx-memory-hits" aria-label={t(COPY.search)}>
+    <section
+      className="cx-memory-hits"
+      aria-label={t(COPY.search)}
+      onKeyDown={(e) => {
+        if (e.key !== "Escape") return;
+        e.preventDefault();
+        props.onClear();
+      }}
+    >
       <div className="cx-memory-hits-head">
         <Text variant="small" tone="muted">
           {props.hits.length === 0 ? t(COPY.noHits) : t(count(props.hits.length))}

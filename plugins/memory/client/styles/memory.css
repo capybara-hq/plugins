@@ -16,15 +16,15 @@
   display: flex;
   flex-direction: column;
   gap: var(--cb-space-3);
+  /* Intrinsic height for hosts without the detail frame fill contract. */
   height: clamp(520px, calc(100dvh - 180px), 1400px);
   min-height: 0;
   font-family: var(--cb-font-prose);
   color: var(--cb-ink);
 }
 
-/* No memories: the page is as tall as what it shows, not a viewport-high empty box. */
-.cx-memory-page[data-empty="true"] {
-  height: auto;
+.cx-memory-page[data-cb-fill-body="true"] {
+  min-height: 520px;
 }
 
 /*
@@ -74,7 +74,7 @@
   align-self: end;
   font-family: var(--cb-font);
   font-size: var(--cb-type-micro-size);
-  color: var(--cb-faint);
+  color: var(--cb-muted);
 }
 
 .cx-memory-field-note[data-over="true"] {
@@ -123,8 +123,7 @@
 .cx-memory-canvas:focus-visible,
 .cx-memory-row:focus-visible,
 .cx-memory-hit:focus-visible,
-.cx-memory-link:focus-visible,
-.cx-memory-toggle-item:focus-visible {
+.cx-memory-link:focus-visible {
   outline: none;
   border-color: var(--cb-accent);
   box-shadow: 0 0 0 3px var(--cb-focus-ring);
@@ -183,28 +182,33 @@
   margin-left: auto;
 }
 
-.cx-memory-toggle {
-  display: inline-flex;
-  padding: 2px;
-  border: 1px solid var(--cb-line);
-  border-radius: var(--cb-radius-sm);
-  background: var(--cb-panel-2);
+/* Put a short agent name and search on one line when they fit. A member
+   picker or a long name can still give search its own line. */
+@media (max-width: 599px) {
+  .cx-memory-toolbar {
+    gap: var(--cb-space-2);
+  }
+  .cx-memory-toolbar:has(.cx-memory-field + .cx-memory-field) .cx-memory-field-label {
+    flex: 0 0 4em;
+  }
+  .cx-memory-search {
+    flex-basis: 128px;
+    min-width: 0;
+    max-width: none;
+  }
+  .cx-memory-page[data-empty="false"] .cx-memory-toolbar-end {
+    width: 100%;
+    gap: var(--cb-space-2);
+  }
+  .cx-memory-toolbar-end > :first-child {
+    margin-inline-end: auto;
+  }
 }
 
-.cx-memory-toggle-item {
-  padding: 2px var(--cb-space-2);
-  border: 1px solid transparent;
-  border-radius: calc(var(--cb-radius-sm) - 1px);
-  background: none;
-  color: var(--cb-muted);
-  font: inherit;
-  font-size: var(--cb-type-small-size);
-  cursor: pointer;
-}
-
-.cx-memory-toggle-item[aria-pressed="true"] {
-  background: var(--cb-selected);
-  color: var(--cb-ink);
+@media (max-width: 599px), (any-pointer: coarse) {
+  .cx-memory-search {
+    height: var(--cb-touch-hit, 44px);
+  }
 }
 
 /* ---------- Banners and states ---------- */
@@ -235,11 +239,6 @@
   min-height: 320px;
   padding: var(--cb-space-6);
   text-align: center;
-}
-
-/* No memories: a compact empty state, not a viewport-high blank panel. */
-.cx-memory-page[data-empty="true"] .cx-memory-state {
-  min-height: 220px;
 }
 
 .cx-memory-state-icon {
@@ -280,6 +279,17 @@
       transparent 60%
     ),
     var(--cb-panel-2);
+}
+
+/* No memories: the page is as tall as what it shows, not a viewport-high empty box. */
+.cx-memory-page[data-empty="true"] {
+  height: auto;
+}
+
+/* No memories: a compact empty state, not a viewport-high blank panel. */
+.cx-memory-page[data-empty="true"] .cx-memory-main {
+  justify-content: center;
+  min-height: 220px;
 }
 
 .cx-memory-stage {
@@ -346,33 +356,192 @@
   color: var(--cb-muted);
 }
 
-.cx-memory-legend {
+.cx-memory-controls {
   position: absolute;
-  left: var(--cb-space-3);
-  bottom: var(--cb-space-3);
+  top: var(--cb-space-2);
+  left: var(--cb-space-2);
+  box-sizing: border-box;
+  max-width: min(320px, calc(100% - 2 * var(--cb-space-2)));
+  max-height: calc(100% - 2 * var(--cb-space-2));
+  overflow: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: var(--cb-space-2) var(--cb-space-3);
+  align-items: flex-start;
   border: 1px solid var(--cb-line-soft);
+  border-radius: var(--cb-radius-md);
+  background: var(--cb-raised);
+  box-shadow: var(--cb-shadow-1);
+}
+
+.cx-memory-tools {
+  width: 254px;
+  box-sizing: border-box;
+  max-width: 100%;
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  padding: 2px;
+}
+
+.cx-memory-tool {
+  flex: 1 0 auto;
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+  min-width: 30px;
+  min-height: 28px;
+  padding: 0 7px;
+  border: 0;
   border-radius: var(--cb-radius-sm);
-  background: color-mix(in srgb, var(--cb-panel) 82%, transparent);
-  backdrop-filter: blur(6px);
-  pointer-events: none;
+  background: transparent;
+  font: inherit;
+  font-size: var(--cb-type-small-size);
+  color: var(--cb-ink);
+  cursor: pointer;
+}
+
+.cx-memory-tool[aria-expanded="true"] {
+  background: var(--cb-hover);
+}
+
+.cx-memory-tool:focus-visible {
+  outline: 2px solid var(--cb-accent);
+  outline-offset: -2px;
+}
+
+@media (hover: hover) {
+  .cx-memory-tool:hover {
+    background: var(--cb-hover);
+  }
+}
+
+.cx-memory-controls-icon {
+  display: grid;
+  grid-template-columns: repeat(2, 5px);
+  gap: 2px;
+}
+
+.cx-memory-divider {
+  height: 14px;
+  width: 1px;
+  background: var(--cb-line);
+  margin: 0 4px;
+}
+
+.cx-memory-stage[data-compact="true"] .cx-memory-tools {
+  width: auto;
+}
+
+.cx-memory-stage[data-compact="true"] .cx-memory-tool[aria-expanded="false"] ~ .cx-memory-tool,
+.cx-memory-stage[data-compact="true"] .cx-memory-controls-label,
+.cx-memory-stage[data-compact="true"] .cx-memory-divider {
+  display: none;
+}
+
+@media (max-width: 599px), (any-pointer: coarse) {
+  .cx-memory-tool {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
+.cx-memory-stage[data-controls="top"] .cx-memory-controls,
+.cx-memory-stage[data-controls="bottom"] .cx-memory-controls {
+  max-height: calc(var(--cx-memory-space) - 2 * var(--cb-space-2));
+}
+
+.cx-memory-stage[data-controls="left"] .cx-memory-controls,
+.cx-memory-stage[data-controls="right"] .cx-memory-controls {
+  max-width: min(320px, calc(var(--cx-memory-space) - 2 * var(--cb-space-2)));
+  overflow-wrap: anywhere;
+}
+
+.cx-memory-stage[data-controls="right"] .cx-memory-controls {
+  left: auto;
+  right: var(--cb-space-2);
+}
+
+.cx-memory-stage[data-controls="hidden"] .cx-memory-controls {
+  display: none;
+}
+
+.cx-memory-stage[data-controls="bottom"] .cx-memory-controls {
+  top: auto;
+  bottom: var(--cb-space-2);
+  flex-direction: column-reverse;
+}
+
+.cx-memory-legend {
+  padding: 10px;
+  min-height: 68px;
+  width: 254px;
+  box-sizing: border-box;
+  max-width: 100%;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-top: 1px solid var(--cb-line-soft);
+  display: flex;
+  flex-direction: column;
+  gap: var(--cb-space-2);
 }
 
 .cx-memory-legend-row {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--cb-space-3);
+  gap: 4px 10px;
+  justify-content: space-between;
+}
+
+.cx-memory-hints {
+  display: grid;
+  gap: 2px;
+  border-top: 1px solid var(--cb-line-soft);
+  padding-top: 8px;
+  font-size: var(--cb-type-small-size);
+  color: var(--cb-muted);
+}
+
+.cx-memory-key {
+  display: inline-flex;
+  align-items: center;
+  width: 18px;
+  gap: 3px;
+}
+
+.cx-memory-key::before,
+.cx-memory-key::after {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.cx-memory-key::before {
+  width: 5px;
+  height: 5px;
+}
+
+.cx-memory-key[data-kind="brightness"]::before {
+  width: 8px;
+  height: 8px;
+  opacity: 0.4;
 }
 
 .cx-memory-legend-item {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: var(--cb-type-micro-size);
-  color: var(--cb-muted);
+  font-size: var(--cb-type-small-size);
+  color: var(--cb-ink);
+}
+
+.cx-memory-legend[lang="en"] .cx-memory-legend-item,
+.cx-memory-legend-row:not(:first-child) .cx-memory-legend-item {
+  flex: 1 1 108px;
 }
 
 .cx-memory-legend-line {
@@ -383,15 +552,6 @@
 
 .cx-memory-legend-line[data-kind="semantic"] {
   border-top: 1px dashed var(--cb-muted);
-}
-
-.cx-memory-hint {
-  position: absolute;
-  right: var(--cb-space-3);
-  bottom: var(--cb-space-3);
-  font-size: var(--cb-type-micro-size);
-  color: var(--cb-faint);
-  pointer-events: none;
 }
 
 .cx-memory-dot {
@@ -421,6 +581,31 @@
 .cx-memory-dot[data-type="reference"] {
   background: var(--cx-memory-type-reference);
   box-shadow: 0 0 6px var(--cx-memory-type-reference);
+}
+
+.cx-memory-stage[data-controls="bottom"] .cx-memory-legend {
+  border-top: 0;
+  border-bottom: 1px solid var(--cb-line-soft);
+}
+
+.cx-memory-controls .cx-memory-dot {
+  box-shadow: none;
+}
+
+@media (hover: none) {
+  .cx-memory-legend {
+    padding: 7px 10px;
+    gap: 4px;
+  }
+
+  .cx-memory-hints {
+    display: none;
+  }
+}
+
+.cx-memory-controls-icon .cx-memory-dot {
+  width: 5px;
+  height: 5px;
 }
 
 /* ---------- Search results (over the stage) ---------- */
@@ -479,7 +664,7 @@
 
 .cx-memory-hit-snippet {
   font-size: var(--cb-type-micro-size);
-  color: var(--cb-faint);
+  color: var(--cb-muted);
 }
 
 /* ---------- List view ---------- */
@@ -634,7 +819,7 @@
 }
 
 .cx-memory-link[data-dangling="true"] {
-  color: var(--cb-faint);
+  color: var(--cb-muted);
   cursor: default;
 }
 
@@ -679,9 +864,6 @@
     max-width: none;
     max-height: 50%;
   }
-  .cx-memory-hint {
-    display: none;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -692,11 +874,6 @@
 
 [data-cap-state~="motion=reduced"] .cx-memory-panel {
   animation: none;
-}
-
-.cx-memory-toggle {
-  margin: 0;
-  min-width: 0;
 }
 
 .cx-memory-rows {

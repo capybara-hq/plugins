@@ -6,8 +6,9 @@ import {
   Stack,
   Text,
   useNavigate,
+  usePageParams,
 } from "@capybara-hq/plugin-client";
-import { useState } from "react";
+import { useEffect } from "react";
 import type { ItemFilter, ItemRow, ItemSortField } from "../page/contract.js";
 import { ProjectFrame } from "./board.js";
 import { COPY, PRIORITY_LABEL } from "./i18n.js";
@@ -17,20 +18,19 @@ import {
   avatarUrl,
   isNotFound,
   isOverdue,
+  PAGE_ID,
   TruncatedNote,
   useCollabQuery,
   useT,
 } from "./shared.js";
 
 const PAGE_SIZE = 50;
-const SORTABLE: Record<string, ItemSortField> = {
-  key: "key",
-  title: "title",
-  status: "status",
-  priority: "priority",
-  due: "due",
-  updated: "updated",
-};
+const SORTABLE: ItemSortField[] = ["key", "title", "status", "priority", "due", "updated"];
+
+function pageNumber(raw: string | undefined) {
+  const page = Number(raw);
+  return raw && /^[1-9]\d*$/.test(raw) && Number.isSafeInteger((page - 1) * PAGE_SIZE) ? page : 1;
+}
 
 /**
  * The list view of a project: every item (all types unless one is chosen), paged and sortable,
@@ -43,23 +43,31 @@ export function ItemsTable(props: {
 }) {
   const t = useT();
   const navigate = useNavigate();
-  // the page belongs to one filter: a new filter starts on page 1
-  const filterKey = JSON.stringify([props.type ?? null, props.filter]);
-  const [paging, setPaging] = useState({ filterKey, page: 1 });
-  const page = paging.filterKey === filterKey ? paging.page : 1;
-  const setPage = (p: number) => setPaging({ filterKey, page: p });
-  const [sort, setSort] = useState<{ key: string; dir: "asc" | "desc" }>({
-    key: "updated",
-    dir: "desc",
-  });
+  const params = usePageParams();
+  const page = pageNumber(params.page);
+  const key = SORTABLE.find((field) => field === params.sort);
+  const sort =
+    key !== undefined && (params.dir === "asc" || params.dir === "desc")
+      ? ({ field: key, dir: params.dir } as const)
+      : ({ field: "updated", dir: "desc" } as const);
   const q = useCollabQuery("project.items", {
     project: props.project,
     page,
     pageSize: PAGE_SIZE,
-    sort: { field: SORTABLE[sort.key] ?? "updated", dir: sort.dir },
+    sort,
     filter: { ...props.filter, ...(props.type !== undefined && { type: props.type }) },
   });
   const data = q.data !== undefined && !isNotFound(q.data) ? q.data : undefined;
+
+  // A bookmarked type can disappear, and a previously valid page can empty after a write.
+  // Correct that entry in place so Back never loops through the stale URL.
+  useEffect(() => {
+    if (q.status !== "ready" || !data) return;
+    const unknownType = props.type !== undefined && !data.types.some((t) => t.key === props.type);
+    if (unknownType || (page > 1 && (page - 1) * PAGE_SIZE >= data.total)) {
+      navigate({ params: { page: null, ...(unknownType && { type: null }) }, replace: true });
+    }
+  }, [data, q.status, props.type, page, navigate]);
 
   return (
     <ProjectFrame
@@ -77,15 +85,20 @@ export function ItemsTable(props: {
         error={{ code: q.error ?? "ui.query_failed", onRetry: q.refetch }}
         rows={data?.rows ?? []}
         rowKey={(r) => r.id}
-        onOpen={(r) => navigate({ params: { item: r.key, project: null, view: null } })}
+        onOpen={(r) => navigate({ page: { id: PAGE_ID, params: { item: r.key } } })}
         empty={{ title: t(COPY.emptyBoard) }}
-        sort={{ key: sort.key, dir: sort.dir, onChange: (key, dir) => setSort({ key, dir }) }}
+        sort={{
+          key: sort.field,
+          dir: sort.dir,
+          onChange: (key, dir) =>
+            navigate({ params: { sort: key, dir, page: null }, replace: true }),
+        }}
         {...(data !== undefined && {
           pagination: {
             page: data.page,
             pageSize: data.pageSize,
             total: data.total,
-            onPage: setPage,
+            onPage: (p) => navigate({ params: { page: p === 1 ? null : String(p) } }),
           },
         })}
         columns={[
@@ -132,7 +145,7 @@ export function ItemsTable(props: {
             compact: "hidden",
             cell: (r) =>
               r.responsible === null ? (
-                <Text tone="faint">{t(COPY.none)}</Text>
+                <Text tone="muted">{t(COPY.none)}</Text>
               ) : (
                 <PersonName
                   name={r.responsible.name}
@@ -147,7 +160,7 @@ export function ItemsTable(props: {
             compact: "hidden",
             cell: (r) =>
               r.agent === null ? (
-                <Text tone="faint">{t(COPY.none)}</Text>
+                <Text tone="muted">{t(COPY.none)}</Text>
               ) : (
                 <AgentName
                   agent={r.agent}
@@ -168,7 +181,7 @@ export function ItemsTable(props: {
             sortable: true,
             compact: "hidden",
             cell: (r) => {
-              if (r.dueDate === null) return <Text tone="faint">{t(COPY.none)}</Text>;
+              if (r.dueDate === null) return <Text tone="muted">{t(COPY.none)}</Text>;
               const closed = r.statusCategory === "done" || r.statusCategory === "canceled";
               return isOverdue(r.dueDate, closed) ? (
                 <Stack direction="row" gap={4} align="center">

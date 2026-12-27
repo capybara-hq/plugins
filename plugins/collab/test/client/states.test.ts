@@ -2,10 +2,9 @@
 
 import type { JsonValue } from "@capybara-hq/plugin-client";
 import type { FakeHost } from "@capybara-hq/plugin-client/testing";
-import { act, createElement, useState } from "react";
+import { act, createElement } from "react";
 import { afterEach, describe, expect, it } from "vitest";
 import { ItemForm } from "../../src/client/item-form.js";
-import { ItemsTable } from "../../src/client/items-table.js";
 import { ItemPanel, ItemProperties } from "../../src/client/panel.js";
 import { ProjectsPage } from "../../src/client/router.js";
 import type {
@@ -143,43 +142,99 @@ describe("board states", () => {
     expect(body?.textContent).toContain("Awaiting you");
     expect(body?.querySelector('[data-fake-design="StatusMark"]')).toBeNull();
   });
+});
 
-  it("the table goes back to page 1 when the filter changes", async () => {
-    const pages: (number | undefined)[] = [];
-    let setMine: (v: boolean) => void = () => {};
-    function Harness() {
-      const [mine, set] = useState(false);
-      setMine = set;
-      return createElement(ItemsTable, {
-        project: "APP",
-        type: undefined,
-        filter: mine ? { responsible: "me" } : {},
-      });
-    }
-    host = render(createElement(Harness), {
-      slot: "org.page",
-      queries: {
+describe("project list URL state", () => {
+  const list = { project: "APP", view: "list" };
+  const items = (p: JsonValue) => ({
+    project: PROJECT,
+    types: TYPES,
+    rows: [],
+    total: 120,
+    page: (p as unknown as ProjectItemsParams).page,
+    pageSize: 50,
+    canEdit: true,
+  });
+
+  it("resets the page in the same navigation as each filter or sort change", async () => {
+    const { host: h } = renderPage({ ...list, page: "2" }, { "project.items": items });
+    await flush();
+    const frame = lastProps.ListPage as {
+      scope: { onChange(value: string): void };
+      header: { search: { onChange(value: string): void } };
+      filters: { props: { onSelect(): void } };
+    };
+    const sort = lastProps.DataTable?.sort as { onChange(key: string, dir: string): void };
+    await act(async () => {
+      frame.scope.onChange("bug");
+      frame.header.search.onChange("bug & fix");
+      frame.filters.props.onSelect();
+      sort.onChange("key", "asc");
+    });
+    expect(h.navigations).toEqual([
+      { params: { type: "bug", page: null }, replace: true },
+      { params: { q: "bug & fix", page: null }, replace: true },
+      { params: { mine: "1", page: null }, replace: true },
+      { params: { sort: "key", dir: "asc", page: null }, replace: true },
+    ]);
+  });
+
+  it.each(["-1", "0", "1.5", "1e2", "9999999999999999"])(
+    "ignores malformed page %s and unknown sort keys",
+    async (page) => {
+      const requests: JsonValue[] = [];
+      renderPage(
+        { ...list, page, mine: "false", sort: "constructor", dir: "asc" },
+        {
+          "project.items": (p) => {
+            requests.push(p);
+            return items(p);
+          },
+        },
+      );
+      await flush();
+      expect(requests).toEqual([
+        {
+          project: "APP",
+          page: 1,
+          pageSize: 50,
+          filter: {},
+          sort: { field: "updated", dir: "desc" },
+        },
+      ]);
+    },
+  );
+
+  it("keeps the search box and query aligned at the text limit", async () => {
+    const prefix = "a".repeat(199);
+    const requests: JsonValue[] = [];
+    renderPage(
+      { ...list, q: `\0${prefix}🐾`, type: "" },
+      {
         "project.items": (p) => {
-          pages.push((p as unknown as ProjectItemsParams).page);
-          return {
-            project: PROJECT,
-            types: TYPES,
-            rows: [],
-            total: 120,
-            page: 1,
-            pageSize: 50,
-            canEdit: true,
-          };
+          requests.push(p);
+          return items(p);
         },
       },
-    });
+    );
     await flush();
-    const pagination = lastProps.DataTable?.pagination as { onPage(p: number): void };
-    await act(async () => pagination.onPage(2));
+    expect(requests).toMatchObject([{ filter: { q: prefix } }]);
+    expect(lastProps.ListPage?.header).toMatchObject({ search: { value: prefix } });
+  });
+
+  it("replaces a stale page when the matching set shrinks", async () => {
+    const { host: h } = renderPage({ ...list, page: "4", mine: "1" }, { "project.items": items });
     await flush();
-    await act(async () => setMine(true));
+    expect(h.navigations).toEqual([{ params: { page: null }, replace: true }]);
+  });
+
+  it("clears a deleted type together with its page", async () => {
+    const { host: h } = renderPage(
+      { ...list, page: "2", type: "gone" },
+      { "project.items": items },
+    );
     await flush();
-    expect(pages).toEqual([1, 2, 1]);
+    expect(h.navigations).toEqual([{ params: { type: null, page: null }, replace: true }]);
   });
 });
 

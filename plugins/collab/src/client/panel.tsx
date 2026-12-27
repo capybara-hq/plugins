@@ -42,6 +42,7 @@ function ItemFacts({ item }: { item: PanelItem }) {
   const closed = item.statusCategory === "done" || item.statusCategory === "canceled";
   return (
     <KeyValue
+      keyWidth="12ch"
       rows={[
         { k: t(COPY.status), v: t(item.statusName) },
         { k: t(COPY.responsible), v: item.responsible?.name ?? t(COPY.none) },

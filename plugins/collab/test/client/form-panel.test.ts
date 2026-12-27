@@ -246,6 +246,10 @@ describe("conversation panel", () => {
     expect(text()).toContain("Write the login page");
     expect(text()).toContain("APP-1");
     expect(text()).toContain("Use OAuth or passwords?");
+    const { lastProps } = await import("./fixtures.js");
+    expect(lastProps.KeyValue?.keyWidth).toBe("12ch");
+    expect(lastProps.ItemListItem?.marks).toBeUndefined();
+    expect(lastProps.ItemListItem?.meta).toMatchObject({ props: { wrap: true } });
     expect(templateCount()).toBe(0);
     host.unmount();
 
@@ -330,6 +334,7 @@ describe("agent items", () => {
     await flush();
     expect(host.queryCalls("agent.items")).toBe(1);
     const { lastProps } = await import("./fixtures.js");
+    expect(lastProps.ItemList?.inset).toBe("flush");
     const rows = lastProps.ItemList?.rows as { title: string; href: string }[];
     expect(rows).toEqual([
       expect.objectContaining({
