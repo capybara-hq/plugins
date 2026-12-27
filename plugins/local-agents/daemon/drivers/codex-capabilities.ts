@@ -49,8 +49,16 @@ export function threadStorage(result: unknown, id: string, cwd: string) {
   const thread = obj(response?.thread);
   if (!thread || thread.id !== id || response?.cwd !== cwd || thread.cwd !== cwd) return undefined;
   if (thread.ephemeral === true && thread.path == null) return "new_conversation";
-  if (thread.ephemeral === false && str(thread.path)?.startsWith("/")) return "attempt";
-  return undefined;
+  const path = str(thread.path);
+  if (thread.ephemeral !== false || !path?.startsWith("/") || path.includes("\0")) return undefined;
+  if (
+    path
+      .slice(1)
+      .split("/")
+      .some((part) => !part || part === "." || part === "..")
+  )
+    return undefined;
+  return "attempt";
 }
 
 export function checkThreadModel(

@@ -371,11 +371,13 @@ export class ClaudeDriver extends BaseDriver {
 
   private onSystem(m: Json): void {
     const id = str(m.session_id);
-    if (m.subtype !== "init" || !id || id === this.sessionId) return;
-    if (id !== this.launchSession) {
+    if (m.subtype !== "init") return;
+    const cwdChanged = m.cwd !== undefined && m.cwd !== this.opts?.cwd;
+    if (cwdChanged || (id && id !== this.launchSession)) {
       this.launchSession = undefined;
       this.resumeProof = undefined;
     }
+    if (!id || id === this.sessionId) return;
     if (this.input) this.input.changed = true;
     this.sessionId = id;
     this.emit({ type: "session", sessionId: id });

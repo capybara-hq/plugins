@@ -799,3 +799,21 @@ it("never infers Claude recoverability from a failure or an untagged result", as
   emit({ ...result(1), user_message_uuid: undefined });
   expect(d.resumeEvidence()).toBeUndefined();
 });
+
+it.each(["before", "after"])(
+  "withdraws recovery on a same-session cwd conflict %s Claude success",
+  async (timing) => {
+    const { d, emit, input, result, m, rec } = await heldClaude();
+    const init = { type: "system", subtype: "init", session_id: input(0).session_id };
+    emit({ ...init, cwd: m.dir });
+    if (timing === "before") emit({ ...init, cwd: "/different" });
+    emit(result(0));
+    if (timing === "after") {
+      expect(d.resumeEvidence()?.disposition).toBe("attempt");
+      emit({ ...init, cwd: "/different" });
+    }
+    emit({ ...init, cwd: m.dir });
+    expect(rec.turns()).toHaveLength(1);
+    expect(d.resumeEvidence()).toBeUndefined();
+  },
+);

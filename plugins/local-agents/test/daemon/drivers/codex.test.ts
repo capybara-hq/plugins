@@ -651,6 +651,10 @@ it.each([
   [{}, "attempt"],
   [{ ephemeral: true, path: null }, "new_conversation"],
   [{ path: null }, undefined],
+  [{ path: "/" }, undefined],
+  [{ path: "/x\0y" }, undefined],
+  [{ path: "/x/../y" }, undefined],
+  [{ path: "/x/" }, undefined],
   [{ cwd: "/different" }, undefined],
   [{ ephemeral: null }, undefined],
 ] as const)(

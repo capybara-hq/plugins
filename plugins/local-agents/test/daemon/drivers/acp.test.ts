@@ -813,6 +813,8 @@ it.each([
   [{ caps: { sessionCapabilities: { resume: {} } } }, "attempt"],
   [{ caps: {} }, undefined],
   [{ caps: { sessionCapabilities: { resume: true }, loadSession: "true" } }, undefined],
+  [{ sessionCwd: "/different" }, undefined],
+  [{ promptCwd: "/different" }, undefined],
   [{ promptSession: "different" }, undefined],
   [{ stop: "cancelled" }, undefined],
   [{ stop: "max_tokens" }, undefined],
