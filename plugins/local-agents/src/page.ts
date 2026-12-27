@@ -17,7 +17,7 @@ import type {
   UiOrgQueryArgs,
 } from "@capybara-hq/plugin-sdk";
 import { localAgentModePolicy } from "@capybara-hq/plugin-sdk";
-import type { AgentDetection, AgentKind, UsageReport } from "../daemon/protocol.js";
+import type { AgentDetection, AgentKind } from "../daemon/protocol.js";
 import { MODE_LABELS } from "./client/copy.js";
 import {
   daemonRequest,
@@ -68,9 +68,6 @@ import { AGENT_TARGETS, defaultModelUnavailable, isKind, labelOf } from "./targe
 
 /** The daemon's answer to a probe the person waits for (agy's usage takes 4–8 s). */
 const PROBE_TIMEOUT_MS = 30_000;
-/** A query's look at whether a waiting start is running now: short, a query answers quickly. */
-const START_PROBE_TIMEOUT_MS = 2_000;
-
 const text = (zh: string, en: string): Text => ({ zh, en });
 
 /** The device program is too old for host services, or the machine is not a Mac. */
@@ -188,9 +185,8 @@ export interface PageDeps {
 export const START_WAIT_MS = 3_000;
 /**
  * The longest the machine shows the owner's dialog. A start the action's end cut (an isolated
- * revision's person handle ends with its invocation) keeps its claim; the page's reads then look
- * for the running service without asking anything, and past this a start not running is shown
- * as not started.
+ * revision's person handle ends with its invocation) keeps its claim. Management reads
+ * use the recorded outcome or report an expired attempt.
  */
 export const START_DIALOG_MS = 90_000;
 /** A cut start that was not running within {@link START_DIALOG_MS}. */
@@ -224,8 +220,8 @@ export function stepOfBlocked(b: Blocked, hostServices?: boolean | null): Step {
     case NOT_STARTED.code:
       return {
         text: text(
-          "未启动：请在这台电脑上批准后重试。",
-          "Not started: approve on this computer and try again.",
+          "服务未启动，请检查设备状态后重试。",
+          "The service did not start. Check the device status and try again.",
         ),
       };
     case START_DENIED.code:
@@ -240,8 +236,8 @@ export function stepOfBlocked(b: Blocked, hostServices?: boolean | null): Step {
         return {
           reviewDevice: true,
           text: text(
-            "请打开设备详情，审核本地智能体的主机服务文件。若没有待审核请求，请返回此页重新检测。",
-            "Open device details to review the local agent service files. If no request is pending, return here and check again.",
+            "请打开设备详情查看主机服务状态。如有待审核请求，请审核后重试。",
+            "Open device details to review host service status. Check any pending requests, then try again.",
           ),
         };
       return b.reason === "unreadable"
@@ -268,10 +264,7 @@ export function stepOfBlocked(b: Blocked, hostServices?: boolean | null): Step {
 
 /** The host shows the reason in a toast. */
 const refuse = (t: Text) => ({ toast: t, tone: "error" }) as const;
-const STARTING: Text = text(
-  "正在启动，请在这台电脑上确认。",
-  "Starting; confirm on this computer.",
-);
+const STARTING: Text = text("正在启动本地智能体服务。", "Starting the local agents service.");
 const ROTATING: UiActionResult = { toast: RESTARTING, invalidate: [QUERY_DEVICES, QUERY_USAGE] };
 const DONE: UiActionResult = { invalidate: [QUERY_DEVICES, QUERY_USAGE] };
 
@@ -285,6 +278,18 @@ function singleId(input: unknown) {
     input.deviceId.trim() !== ""
     ? input.deviceId
     : undefined;
+}
+
+function displayedKinds({ device: d, state }: DiscoveryDevice, preferences: AddedAgent[]) {
+  return AGENT_TARGETS.map((t) => t.kind).filter(
+    (kind) =>
+      d.online ||
+      preferences.some((p) => p.deviceId === d.deviceId && p.kind === kind) ||
+      state?.detect?.some((x) => x.kind === kind && x.installed),
+  );
+}
+function refusal(state: DiscoveryDevice["state"]) {
+  return state?.blocked?.code === "not_running" ? null : (state?.blocked ?? null);
 }
 
 export function createPage(deps: PageDeps) {
@@ -311,10 +316,10 @@ export function createPage(deps: PageDeps) {
     device: PersonalDeviceView,
     claimedAt: Date | undefined,
     expired: boolean,
-  ): Promise<"running" | "denied" | "not_started" | "waiting"> {
+  ) {
     const owner = ownerOf(a);
     const deviceId = device.deviceId;
-    if (!claimedAt) return "waiting";
+    if (!claimedAt) return;
     if (deniedSince(device, claimedAt)) {
       log.info("local-agents: a start was refused as denied on the device", {
         orgId: a.orgId,
@@ -323,33 +328,14 @@ export function createPage(deps: PageDeps) {
         inferred: false,
       });
       await store.finishClaim(owner, deviceId, STARTING_CLAIM, claimedAt, START_DENIED);
-      return "denied";
+      return;
     }
-    let reply: Awaited<ReturnType<typeof request>> | undefined;
-    try {
-      reply = await request(
-        { person: a.person, deviceId },
-        { op: "detect" },
-        START_PROBE_TIMEOUT_MS,
-        true,
-      );
-    } catch {
-      // not running (or not reachable now): no answer yet
-    }
-    const agents = reply?.ok && "agents" in reply ? parseDetections(reply.agents) : null;
-    if (agents !== null) {
-      await store.saveDetect(owner, deviceId, agents, DETECT_FRESH_MS);
-      await store.finishClaim(owner, deviceId, STARTING_CLAIM, claimedAt, null);
-      return "running";
-    }
-    if (!expired) return "waiting";
-    // An expired claim must not overwrite a confirmed start on a slow device.
     if (!startPending(device, claimedAt)) {
       await store.finishClaim(owner, deviceId, STARTING_CLAIM, claimedAt, null);
-      return "running";
+      return;
     }
+    if (!expired) return;
     await store.finishClaim(owner, deviceId, STARTING_CLAIM, claimedAt, NOT_STARTED);
-    return "not_started";
   }
 
   function quotaKinds(source: DiscoveryDevice, preferences: AddedAgent[]) {
@@ -386,7 +372,9 @@ export function createPage(deps: PageDeps) {
         const kinds = a.query === QUERY_USAGE ? quotaKinds(source, preferences) : [];
         const result = await refresher.refreshIfDue(a, source, kinds, usage);
         return {
-          source,
+          source: result.stopped
+            ? ((await refresher.snapshot(owner, [source.device]))[0] ?? source)
+            : source,
           rotating: restarting(source.device) || result.restarting,
           asked: result.asked,
         };
@@ -400,12 +388,13 @@ export function createPage(deps: PageDeps) {
     kind: AgentKind,
     source: DiscoveryDevice,
     preferences: AddedAgent[],
+    checking: boolean,
   ): AgentView {
     const { device, state } = source;
     const added = preferences.find((x) => x.deviceId === device.deviceId && x.kind === kind);
     const selected = selectAgent(source, kind, preferences, now().getTime());
     const detect = selected.detected;
-    const blocked = state?.blocked ?? null;
+    const blocked = refusal(state);
     const modes = selected.modes.map((m) => {
       const { tier, mayAsk, requiresOwnerReview, elevated } = localAgentModePolicy(
         kind,
@@ -445,7 +434,9 @@ export function createPage(deps: PageDeps) {
       if (detect.versionStatus) view.versionStatus = detect.versionStatus;
     }
     if (!device.online) return view;
-    if (selected.launchable && detect?.loggedIn === null) {
+    if (checking && selected.awaitingDetection && selected.visible && readiness(detect) !== false)
+      view.rechecking = true;
+    if ((selected.launchable || view.rechecking) && detect?.loggedIn === null) {
       const command = kind === "qwen" ? "qwen → /auth" : LOGIN_COMMAND[kind];
       view.loginHint = text(
         `无法确认登录状态。你可以先启动，如需登录，请在终端使用 ${command}。`,
@@ -463,15 +454,10 @@ export function createPage(deps: PageDeps) {
 
   async function devicesQuery(a: UiOrgQueryArgs): Promise<DevicesResult> {
     const { rows, preferences, asked } = await load(a);
-    const out: DeviceView[] = rows.map(({ source, rotating }) => {
+    const out: DeviceView[] = rows.map(({ source, rotating, asked: checking }) => {
       const { device: d, state } = source;
-      const blocked = state?.blocked ?? null;
-      const kinds = AGENT_TARGETS.map((t) => t.kind).filter(
-        (kind) =>
-          d.online ||
-          preferences.some((p) => p.deviceId === d.deviceId && p.kind === kind) ||
-          state?.detect?.some((x) => x.kind === kind && x.installed),
-      );
+      const blocked = refusal(state);
+      const kinds = displayedKinds(source, preferences);
       const start = d.hostServiceStarts.find((s) => s.service === SERVICE);
       const view: DeviceView = {
         deviceId: d.deviceId,
@@ -480,7 +466,7 @@ export function createPage(deps: PageDeps) {
         lastSeenAt: d.lastSeenAt ?? null,
         serviceVersion: start?.version ?? null,
         setupState: rotating ? "restarting" : setupState(source),
-        agents: kinds.map((kind) => agentView(kind, source, preferences)),
+        agents: kinds.map((kind) => agentView(kind, source, preferences, checking && !rotating)),
       };
       if (start) view.serviceState = start.state;
       if (rotating) {
@@ -504,8 +490,9 @@ export function createPage(deps: PageDeps) {
     const { rows, usage, asked, preferences } = await load(a);
     const out: UsageView[] = [];
     for (const row of usage) {
-      const source = rows.find((r) => r.source.device.deviceId === row.deviceId)?.source;
-      if (!source?.device.online) continue;
+      const matched = rows.find((r) => r.source.device.deviceId === row.deviceId);
+      if (!matched || matched.rotating || !canDetect(matched.source)) continue;
+      const { source } = matched;
       // Keep the previous report and its age during a recheck. Only fresh,
       // launchable tools trigger a new quota probe.
       const selected = selectAgent(source, row.kind, preferences, now().getTime());
@@ -560,8 +547,7 @@ export function createPage(deps: PageDeps) {
     const owner = ownerOf(a);
     const scope = { person: a.person, deviceId };
     const spec = await deps.spec();
-    // another start of this device is in flight (its holder records the outcome): answer
-    // "starting" without a second ensure, which could ask the owner again
+    // Only the claim holder asks the device to start.
     if (!(await store.claimRefresh(owner, deviceId, STARTING_CLAIM, STARTING_GUARD_MS)))
       return undefined;
     // Explicit retry supersedes a cached refusal. The claim gates passive reads.
@@ -604,9 +590,7 @@ export function createPage(deps: PageDeps) {
     })()
       .catch((error: unknown): StartOutcome => ({ error }))
       .then(async (out) => {
-        // only the holder releases. A start cut after the action answered (an isolated person
-        // handle ends with its invocation; the kernel's start goes on) keeps the claim: the
-        // page's reads settle it (settleStart), so a late allow shows as running
+        // A detached action may end before the kernel receives the final outcome.
         if ("error" in out && detached) {
           log.info("local-agents: a start outlived the action; the page waits for its outcome", {
             orgId: a.orgId,
@@ -700,24 +684,40 @@ export function createPage(deps: PageDeps) {
     const owner = ownerOf(a);
     const { device } = source;
     const scope = { person: a.person, deviceId: device.deviceId };
-    const reply = await request(scope, { op: "detect" }, PROBE_TIMEOUT_MS, true);
+    const probe = async (current: DiscoveryDevice, kind?: AgentKind) => {
+      try {
+        return await request(
+          scope,
+          kind ? { op: "usage", kind } : { op: "detect" },
+          PROBE_TIMEOUT_MS,
+          true,
+        );
+      } catch (error) {
+        await refresher.noteStopped(owner, current, error);
+        throw error;
+      }
+    };
+    const reply = await probe(source);
     const agents = reply.ok && "agents" in reply ? parseDetections(reply.agents) : null;
-    if (!agents) return;
+    if (!agents) throw new Error("Detection failed.");
     await store.saveDetect(owner, device.deviceId, agents, DETECT_FRESH_MS);
     const [updated] = await refresher.snapshot(owner, [device]);
     if (!updated) return;
     const kinds = quotaKinds(updated, await store.addedAgents(owner));
-    await Promise.all(
+    const reports = await store.usage(owner, [device.deviceId]);
+    const results = await Promise.allSettled(
       kinds.map(async (kind) => {
-        const reply = await request(scope, { op: "usage", kind }, PROBE_TIMEOUT_MS, true);
-        if (!reply.ok) return;
-        const report: UsageReport = ("usage" in reply ? parseUsageReport(reply.usage) : null) ?? {
-          unsupported: true,
-          reason: "The device sent no usage report.",
-        };
+        const reply = await probe(updated, kind);
+        const report = reply.ok && "usage" in reply ? parseUsageReport(reply.usage) : null;
+        if (!report) {
+          const prior = reports.find((r) => r.kind === kind);
+          if (prior) await store.invalidateUsage(owner, prior);
+          throw new Error("Quota refresh failed.");
+        }
         await store.saveUsage(owner, device.deviceId, kind, report, usageHint(report));
       }),
     );
+    for (const result of results) if (result.status === "rejected") throw result.reason;
   }
 
   async function refreshUsage(a: UiOrgActionArgs, deviceId?: string) {
@@ -734,7 +734,7 @@ export function createPage(deps: PageDeps) {
       results.some((r) => r.status === "rejected" && isRestarting(r.reason))
     )
       return ROTATING;
-    if (results.some((r) => r.status === "rejected")) return refuse(UNREACHABLE);
+    if (results.some((r) => r.status === "rejected")) return { ...DONE, ...refuse(UNREACHABLE) };
     return DONE;
   }
 

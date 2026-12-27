@@ -247,6 +247,61 @@ describe("devices", () => {
     expect(c.requests[0]?.deviceId).toBe(MAC);
   });
 
+  it.each([true, null])(
+    "preserves the chat affordance during a delayed recheck with login %s",
+    async (loggedIn) => {
+      const checkedAt = new Date(now).toISOString();
+      await saveDetect([detection("claude", { loggedIn })]);
+      now += 60001;
+      const pending = await devices();
+      const agent = pending.devices[0]?.agents[0];
+      expect(agent).toMatchObject({ checkedAt, rechecking: true, status: "unknown" });
+      if (loggedIn === null) expect(agent?.loginHint?.en).toContain("login");
+      expect(
+        await act("setDefaults", { deviceId: MAC, kind: "claude", mode: "manual" }),
+      ).toHaveProperty("tone", "error");
+      expect(c.requests.map((r) => r.body)).toEqual([{ op: "detect", background: true }]);
+      await saveDetect([detection("claude", { loggedIn: false })]);
+      const result = (await devices()).devices[0]?.agents[0];
+      expect(result).not.toHaveProperty("rechecking");
+      expect(result).toMatchObject({ loggedIn: false, status: "pending" });
+    },
+  );
+  it.each(["passive", "manual"])(
+    "permits explicit recovery after %s observation of a stopped service",
+    async (mode) => {
+      c.setRunning(false);
+      if (mode === "passive") expect((await devices()).devices[0]?.setupState).toBe("setup");
+      else expect(await act("refreshUsage", { deviceId: MAC })).toHaveProperty("tone", "error");
+      expect(await status()).toEqual({ name: "Mac", state: "setup" });
+      expect(c.ensured).toEqual([]);
+      await setup();
+      expect(c.ensured).toHaveLength(1);
+      expect(await status()).toEqual({ name: "Mac", state: "running" });
+    },
+  );
+  it("ignores late not_running after successful setup even with an unchanged kernel timestamp", async () => {
+    await saveDetect([detection("claude")]);
+    now += 60001;
+    c.answer(async () => {
+      await store.saveBlocked(OWNER, MAC, NOT_STARTED);
+      await setup();
+      throw new DeviceAccessError("not_running", "stopped");
+    });
+    await devices();
+    expect(c.ensured).toHaveLength(1);
+    expect(await status()).toEqual({ name: "Mac", state: "running" });
+  });
+  it("does not infer a stopped service from a transport error", async () => {
+    c.answer(() => {
+      throw new Error("not_running");
+    });
+    await devices();
+    await setup();
+    expect(await status()).toEqual({ name: "Mac", state: "running" });
+    expect(c.ensured).toEqual([]);
+  });
+
   it("does no work on cold devices until explicit setup, even for a fleet refresh", async () => {
     (c.devices[0] as PersonalDeviceView).hostServiceStarts = [];
     expect((await devices()).devices[0]).toMatchObject({ setupState: "setup" });
@@ -331,7 +386,9 @@ describe("scoped setup", () => {
     await store.claimRefresh(OWNER, MAC, "starting", 120000);
     now += START_DIALOG_MS + 1;
     mac.hostServiceStarts = [outcome("running")];
-    c.setRunning(false);
+    c.answer(() => {
+      throw Error("timeout");
+    });
     expect((await devices()).devices[0]?.setupState).toBe("running");
     expect(c.ensured).toEqual([]);
     expect(store.claims.size).toBe(0);
@@ -416,7 +473,7 @@ describe("scoped setup", () => {
 
     it("answers within the short wait while the ensure is still pending", async () => {
       const r = await setup();
-      expect(toastText(r)?.en).toBe("Starting; confirm on this computer.");
+      expect(toastText(r)?.en).toBe("Starting the local agents service.");
       expect(toastText(r)?.zh).not.toContain("agent");
       expect(r.invalidate).toEqual(["setupStatus"]);
       expect(store.added).toEqual([]);
@@ -472,16 +529,23 @@ describe("scoped setup", () => {
       expect(r.refreshing).toBe(true);
       expect(r.devices[0]?.starting).toBe(true);
       expect(c.ensured.length).toBe(ensured);
-      // only a look at whether it runs yet, which starts nothing
-      expect(c.requestOpts.map((o) => [o.op, o.ifRunning])).toEqual([["detect", true]]);
+      c.setRunning(true);
+      daemon([detection("claude")]);
+      kernelSaw("waiting", now);
+      await usage();
+      await devices();
+      await setup();
+      expect(c.ensured).toHaveLength(1);
+      expect(c.requests).toEqual([]);
+      kernelSaw("running", now + 1);
       release();
       await vi.waitFor(async () => expect((await devices()).devices[0]?.starting).toBeUndefined());
     });
 
     it("two concurrent starts make exactly one ensure, and only the holder releases", async () => {
       const [x, y] = await Promise.all([setup(), setup()]);
-      expect(toastText(x)?.en).toBe("Starting; confirm on this computer.");
-      expect(toastText(y)?.en).toBe("Starting; confirm on this computer.");
+      expect(toastText(x)?.en).toBe("Starting the local agents service.");
+      expect(toastText(y)?.en).toBe("Starting the local agents service.");
       expect(c.ensured.length).toBe(1);
       // the claim is still held by the first start
       expect(await store.claimedWithin(OWNER, [MAC], "starting", 120_000)).toEqual([MAC]);
@@ -540,7 +604,11 @@ describe("scoped setup", () => {
       kernelSaw("running", now + 1);
       const r = await devices();
       expect(r.devices[0]?.starting).toBeUndefined();
-      expect(r.devices[0]?.agents.find((x) => x.kind === "claude")?.status).toBe("ready");
+      expect(c.requests.map((r) => r.body)).toEqual([{ op: "detect", background: true }]);
+      await saveDetect([detection("claude")]);
+      expect((await devices()).devices[0]?.agents.find((x) => x.kind === "claude")?.status).toBe(
+        "ready",
+      );
       expect(await store.claimedWithin(OWNER, [MAC], "starting", 120_000)).toEqual([]);
     });
 
@@ -557,8 +625,10 @@ describe("scoped setup", () => {
       expect(r.devices[0]?.starting).toBeUndefined();
       const claude = r.devices[0]?.agents.find((x) => x.kind === "claude");
       expect(claude?.status).toBe("pending");
-      expect(claude?.step?.text.en).toBe("Not started: approve on this computer and try again.");
-      expect(claude?.step?.text.zh).toBe("未启动：请在这台电脑上批准后重试。");
+      expect(claude?.step?.text.en).toBe(
+        "The service did not start. Check the device status and try again.",
+      );
+      expect(claude?.step?.text.zh).toBe("服务未启动，请检查设备状态后重试。");
       // a later read asks nothing of the owner: only the person asks again
       await devices();
       expect(c.ensured.length).toBe(ensured);
@@ -667,7 +737,7 @@ describe("scoped setup", () => {
     it("answers a second setup attempt the same way", async () => {
       await setup();
       const r = await setup();
-      expect(toastText(r)?.en).toBe("Starting; confirm on this computer.");
+      expect(toastText(r)?.en).toBe("Starting the local agents service.");
       release();
     });
   });
@@ -797,6 +867,57 @@ describe("usage", () => {
     account: "me@example.com",
   };
 
+  it.each([
+    "offline",
+    "disabled",
+    "unknown",
+    "denied",
+    "waiting",
+    "blocked",
+    "stopped",
+    "rotation",
+    "rotation race",
+  ])("withholds cached reports and chat hints during %s", async (state) => {
+    const mac = c.devices[0] as PersonalDeviceView;
+    await saveDetect([detection("codex")]);
+    await store.saveUsage(OWNER, MAC, "codex", report, null);
+    now += 60001;
+    if (state === "offline") mac.online = false;
+    if (state === "disabled") mac.hostServices = false;
+    if (state === "unknown") mac.hostServices = null;
+    if (state === "waiting" || state === "denied") mac.hostServiceStarts = [outcome(state)];
+    if (state === "blocked") await store.saveBlocked(OWNER, MAC, NOT_STARTED);
+    if (state === "stopped") c.setRunning(false);
+    if (state === "rotation") mac.restartingHostServices = ["agents"];
+    if (state === "rotation race")
+      c.answer(() => {
+        throw new DeviceAccessError("host_service_restarting", "busy");
+      });
+    expect((await usage()).usage).toEqual([]);
+    const agent = (await devices()).devices[0]?.agents.find((a) => a.kind === "codex");
+    expect(agent).not.toHaveProperty("rechecking");
+    expect(c.ensured).toEqual([]);
+  });
+  it.each([false, true])(
+    "reports a refused quota refresh and invalidates only the previous reading (newer %s)",
+    async (newer) => {
+      await saveDetect([detection("codex")]);
+      await store.saveUsage(OWNER, MAC, "codex", report, null);
+      c.answer(async (body) => {
+        if (body.op === "detect") return { ok: true, agents: [detection("codex")] };
+        if (newer) await store.saveUsage(OWNER, MAC, "codex", { windows: [], plan: "new" }, null);
+        return { ok: false, error: "unavailable" };
+      });
+      const result = await act("refreshUsage", { deviceId: MAC });
+      expect(result).toMatchObject({
+        tone: "error",
+        invalidate: expect.arrayContaining(["usage"]),
+      });
+      const rows = await store.usage(OWNER, [MAC]);
+      if (newer) expect(rows[0]?.report).toMatchObject({ plan: "new" });
+      else expect(rows).toEqual([]);
+    },
+  );
   it("refreshes quota only for detected, visible, eligible tools without creating preferences", async () => {
     await saveDetect([
       detection("claude"),

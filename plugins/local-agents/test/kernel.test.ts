@@ -243,6 +243,32 @@ describe("local-agents in a kernel", () => {
     });
   });
 
+  it("fences stale stop and quota errors with the observed cache revision", async () => {
+    const orgId = await createOrg(owner, `Refresh-${randomUUID().slice(0, 8)}`);
+    await enable(owner, orgId, "local-agents");
+    const person = { orgId, accountId: ownerId };
+    const store = pgStore(() => raw.withSchema("plugin_local_agents"));
+    const id = randomUUID();
+    expect(await store.markStopped(person, id, undefined)).toBe(true);
+    const [stopped] = await store.deviceStates(person, [id]);
+    expect(stopped?.blocked?.code).toBe("not_running");
+    await store.saveBlocked(person, id, null);
+    expect(await store.markStopped(person, id, stopped?.revision)).toBe(false);
+    const [running] = await store.deviceStates(person, [id]);
+    expect(running?.blocked).toBeNull();
+    expect(await store.markStopped(person, id, running?.revision)).toBe(true);
+    await store.saveUsage(person, id, "codex", { windows: [] }, null);
+    const [prior] = await store.usage(person, [id]);
+    if (!prior) throw Error("No prior quota");
+    await store.saveUsage(person, id, "codex", { windows: [], plan: "new" }, null);
+    await store.invalidateUsage(person, prior);
+    const [current] = await store.usage(person, [id]);
+    if (!current) throw Error("Missing newer quota");
+    expect(current.report).toMatchObject({ plan: "new" });
+    await store.invalidateUsage(person, current);
+    expect(await store.usage(person, [id])).toEqual([]);
+  });
+
   async function discoverClaude() {
     const orgId = await createOrg(owner, `Discovery-${randomUUID().slice(0, 8)}`);
     await enable(owner, orgId, "fake-dial-in");

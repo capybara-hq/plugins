@@ -52,6 +52,8 @@ export interface AgentView {
   kind: AgentKind;
   label: string;
   status: "ready" | "pending" | "unknown";
+  /** Keep the chat link during a recheck. This never authorizes launch. */
+  rechecking?: true;
   /** The version the device reported, when the agent is installed. */
   version?: string;
   /** Whether detect found the agent on the device, null: not known. */

@@ -32,6 +32,7 @@ export interface Blocked {
 }
 
 export interface DeviceState {
+  revision: string;
   deviceId: string;
   /** The agents the daemon last detected, null before any report. */
   detect: AgentDetection[] | null;
@@ -41,6 +42,7 @@ export interface DeviceState {
 }
 
 export interface UsageRow {
+  revision: string;
   deviceId: string;
   kind: AgentKind;
   report: UsageReport;
@@ -112,6 +114,9 @@ export interface Store {
   /** Gives a claim up (the refresh it guarded did not happen), so the next read may ask again. */
   releaseClaim(o: Owner, deviceId: string, what: string): Promise<void>;
   saveDetect(o: Owner, deviceId: string, detect: AgentDetection[], freshMs: number): Promise<void>;
+  /** Ignore errors for an observation another replica already replaced. */
+  markStopped(o: Owner, deviceId: string, revision: string | undefined): Promise<boolean>;
+  invalidateUsage(o: Owner, previous: UsageRow): Promise<void>;
   saveBlocked(o: Owner, deviceId: string, blocked: Blocked | null): Promise<void>;
   saveUsage(
     o: Owner,
@@ -255,12 +260,14 @@ export function pgStore(getDb: () => Kysely<any>): Store {
       const rows = await getDb()
         .selectFrom("device_state")
         .select(["device_id", "detect", "detect_expires_at", "blocked"])
+        .select(sql<string>`updated_at::text`.as("revision"))
         .where("org_id", "=", o.orgId)
         .where("account_id", "=", o.accountId)
         .where("device_id", "in", deviceIds)
         .execute();
       return rows.map((r) => ({
         deviceId: String(r.device_id),
+        revision: r.revision,
         detect: Array.isArray(r.detect) ? (r.detect as AgentDetection[]) : null,
         detectExpiresAt: asDate(r.detect_expires_at),
         blocked: (r.blocked as Blocked | null) ?? null,
@@ -272,6 +279,7 @@ export function pgStore(getDb: () => Kysely<any>): Store {
       const rows = await getDb()
         .selectFrom("agent_usage")
         .select(["device_id", "kind", "report", "hint", "fetched_at"])
+        .select(sql<string>`fetched_at::text`.as("revision"))
         .where("org_id", "=", o.orgId)
         .where("account_id", "=", o.accountId)
         .where("device_id", "in", deviceIds)
@@ -279,6 +287,7 @@ export function pgStore(getDb: () => Kysely<any>): Store {
       return rows.map((r) => ({
         deviceId: String(r.device_id),
         kind: r.kind as AgentKind,
+        revision: r.revision,
         report: r.report as UsageReport,
         hint: (r.hint as LocalizedName | null) ?? null,
         fetchedAt: asDate(r.fetched_at) ?? new Date(0),
@@ -411,6 +420,38 @@ export function pgStore(getDb: () => Kysely<any>): Store {
         .execute();
     },
 
+    async markStopped(o, deviceId, revision) {
+      const blocked = json({
+        code: "not_running",
+        message: "The local agents service is stopped.",
+      });
+      const saved = await getDb()
+        .insertInto("device_state")
+        .values({ org_id: o.orgId, account_id: o.accountId, device_id: deviceId, blocked })
+        .onConflict((oc) =>
+          oc
+            .columns(["org_id", "account_id", "device_id"])
+            .doUpdateSet({
+              blocked,
+              updated_at: sql`now()`,
+              detect_expires_at: null,
+            })
+            .where(sql<boolean>`device_state.updated_at::text=${revision ?? null}`),
+        )
+        .returning("device_id")
+        .executeTakeFirst();
+      return saved !== undefined;
+    },
+    async invalidateUsage(o, row) {
+      await getDb()
+        .deleteFrom("agent_usage")
+        .where("org_id", "=", o.orgId)
+        .where("account_id", "=", o.accountId)
+        .where("device_id", "=", row.deviceId)
+        .where("kind", "=", row.kind)
+        .where(sql<boolean>`fetched_at::text=${row.revision}`)
+        .execute();
+    },
     async saveBlocked(o, deviceId, blocked) {
       const value = blocked === null ? null : json(blocked);
       await getDb()

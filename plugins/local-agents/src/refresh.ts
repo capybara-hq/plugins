@@ -60,7 +60,10 @@ export function setupState({ device, state, starting }: DiscoveryDevice): SetupS
   if (starts.length > 1) return "unknown";
   const latest = starts[0];
   if (starting) return "waiting";
-  if (state?.blocked || latest?.state === "denied") return "blocked";
+  if (latest?.state === "denied") return "blocked";
+  if (state?.blocked?.code === "not_running")
+    return latest?.state === "waiting" ? "waiting" : "setup";
+  if (state?.blocked) return "blocked";
   if (!latest) return "setup";
   if (latest.state === "running" || latest.state === "waiting") return latest.state;
   return "unknown";
@@ -70,6 +73,27 @@ export function createRefresher(deps: RefreshDeps) {
   const { store, deviceAccess, log, now } = deps;
   const request = daemonRequest(deviceAccess);
   const waitMs = deps.waitMs ?? BACKGROUND_WAIT_MS;
+
+  /** A confirmed stop supersedes a recorded running outcome only for this
+   * observation. A newer start or a newer cache write wins over a late error. */
+  async function noteStopped(owner: Owner, source: DiscoveryDevice, error: unknown) {
+    if (
+      typeof error !== "object" ||
+      !error ||
+      !("name" in error) ||
+      error.name !== "DeviceAccessError" ||
+      !("code" in error) ||
+      error.code !== "not_running"
+    )
+      return false;
+    const { deviceId } = source.device;
+    const latest = (await deviceAccess.personalDevices(owner)).find((d) => d.deviceId === deviceId);
+    if (!latest || !canDetect({ ...source, device: latest })) return false;
+    const recordedAt = (d: PersonalDeviceView) =>
+      d.hostServiceStarts.find((s) => s.service === SERVICE)?.at;
+    if (recordedAt(latest) !== recordedAt(source.device)) return false;
+    return store.markStopped(owner, deviceId, source.state?.revision);
+  }
 
   /** Only management reads ask for quota. All passive calls require a running service. */
   async function refreshIfDue(
@@ -97,6 +121,7 @@ export function createRefresher(deps: RefreshDeps) {
     if (!probes.length) return { asked: false, restarting: false };
     let detached = false;
     let rotating = false;
+    let stopped = false;
     const work = Promise.all(
       probes.map(async (ask) => {
         const quota = ask.op === "usage";
@@ -120,6 +145,7 @@ export function createRefresher(deps: RefreshDeps) {
         } catch (e) {
           await store.releaseClaim(owner, deviceId, key);
           if (isRestarting(e)) rotating = true;
+          else if (await noteStopped(owner, source, e)) stopped = true;
           else log.info("local-agents: background probe unavailable", { deviceId, key });
           return rotating;
         }
@@ -127,7 +153,7 @@ export function createRefresher(deps: RefreshDeps) {
     );
     const results = await within(work, waitMs, a.signal);
     detached = true;
-    return { asked: results === undefined || results.some(Boolean), restarting: rotating };
+    return { asked: results === undefined || results.some(Boolean), restarting: rotating, stopped };
   }
 
   // "starting" is owned by the management action. While it is live even a previous
@@ -149,9 +175,10 @@ export function createRefresher(deps: RefreshDeps) {
   async function probe(
     a: ConversationTargetCall,
     owner: Owner,
-    deviceId: string,
+    source: DiscoveryDevice,
     expired: () => boolean,
   ) {
+    const deviceId = source.device.deviceId;
     if (!(await store.claimRefresh(owner, deviceId, "detect", DETECT_CLAIM_GUARD_MS))) return true;
     if (expired()) {
       await store.releaseClaim(owner, deviceId, "detect");
@@ -168,7 +195,8 @@ export function createRefresher(deps: RefreshDeps) {
     } catch (e) {
       // During creation the handle may allow only the chosen device. A scope
       // refusal says nothing about this other device or its service.
-      if (isScopeRefusal(e)) await store.releaseClaim(owner, deviceId, "detect");
+      if (isScopeRefusal(e) || (await noteStopped(owner, source, e)))
+        await store.releaseClaim(owner, deviceId, "detect");
       else log.info("local-agents: passive detection unavailable", { deviceId });
       return false;
     }
@@ -181,8 +209,8 @@ export function createRefresher(deps: RefreshDeps) {
     expired: () => boolean,
   ) {
     const waiting = await Promise.all(
-      due.map(async ({ device: { deviceId } }) =>
-        (await probe(a, owner, deviceId, expired)) ? deviceId : undefined,
+      due.map(async (source) =>
+        (await probe(a, owner, source, expired)) ? source.device.deviceId : undefined,
       ),
     );
     const ids = waiting.filter((id): id is string => id !== undefined);
@@ -222,5 +250,5 @@ export function createRefresher(deps: RefreshDeps) {
     return snapshot(owner, current);
   }
 
-  return { refreshIfDue, discover, snapshot };
+  return { refreshIfDue, discover, snapshot, noteStopped };
 }

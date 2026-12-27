@@ -36,6 +36,7 @@ export class MemStore implements Store {
   rows = new Map<string, ConversationRow>();
   deletes = new Map<string, PendingDelete & { orgId: string; conversationId: string }>();
   clock = () => Date.now();
+  private revision = 0;
 
   async addedAgents(o: Owner) {
     return this.added
@@ -121,12 +122,14 @@ export class MemStore implements Store {
   }
   private state(o: Owner, deviceId: string): DeviceState & Owner {
     const k = this.key(o, deviceId);
-    const s = this.states.get(k) ?? {
+    const s: DeviceState & Owner = {
       ...o,
       deviceId,
+      revision: "",
       detect: null,
       detectExpiresAt: null,
       blocked: null,
+      ...this.states.get(k),
     };
     this.states.set(k, s);
     return s;
@@ -136,6 +139,7 @@ export class MemStore implements Store {
     const receivedAt = this.clock();
     const measured = detectionTime(detect, receivedAt);
     if (!detect.length) {
+      s.revision = String(++this.revision);
       s.detect = [];
       s.detectExpiresAt = new Date(receivedAt);
       return;
@@ -151,11 +155,31 @@ export class MemStore implements Store {
       )
         return;
     }
+    s.revision = String(++this.revision);
     s.detect = detect;
     s.detectExpiresAt =
       measured === undefined ? null : new Date(Math.min(measured, receivedAt) + freshMs);
   }
+  async markStopped(o: Owner, deviceId: string, revision: string | undefined) {
+    if (this.states.get(this.key(o, deviceId))?.revision !== revision) return false;
+    this.state(o, deviceId).detectExpiresAt = null;
+    await this.saveBlocked(o, deviceId, { code: "not_running", message: "Stopped" });
+    return true;
+  }
+  async invalidateUsage(o: Owner, row: UsageRow) {
+    this.usageRows = this.usageRows.filter(
+      (r) =>
+        !(
+          r.orgId === o.orgId &&
+          r.accountId === o.accountId &&
+          r.deviceId === row.deviceId &&
+          r.kind === row.kind &&
+          r.revision === row.revision
+        ),
+    );
+  }
   async saveBlocked(o: Owner, deviceId: string, blocked: Blocked | null) {
+    this.state(o, deviceId).revision = String(++this.revision);
     this.state(o, deviceId).blocked = blocked;
   }
   async saveUsage(
@@ -166,9 +190,23 @@ export class MemStore implements Store {
     hint: LocalizedName | null,
   ) {
     this.usageRows = this.usageRows.filter(
-      (u) => !(u.orgId === o.orgId && u.deviceId === deviceId && u.kind === kind),
+      (u) =>
+        !(
+          u.orgId === o.orgId &&
+          u.accountId === o.accountId &&
+          u.deviceId === deviceId &&
+          u.kind === kind
+        ),
     );
-    this.usageRows.push({ ...o, deviceId, kind, report, hint, fetchedAt: new Date(this.clock()) });
+    this.usageRows.push({
+      ...o,
+      deviceId,
+      kind,
+      report,
+      hint,
+      revision: String(++this.revision),
+      fetchedAt: new Date(this.clock()),
+    });
   }
   async conversation(orgId: string, id: string) {
     const r = this.rows.get(`${orgId}/${id}`);
