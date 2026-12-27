@@ -9,16 +9,10 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import type { AcpDescriptor } from "../../../daemon/agents/types.js";
 
-import {
-  detectAcpAgent,
-  installSource,
-  probeKey,
-  probeLogin,
-  recordAcpLogin,
-} from "../../../daemon/drivers/detect.js";
+import { detectAcpAgent, installSource, probeKey } from "../../../daemon/drivers/detect.js";
 import { parseVersion } from "../../../daemon/drivers/process.js";
 import { RealRegistry } from "../../../daemon/drivers/registry.js";
 import type { AgentDetection, AgentReply } from "../../../daemon/protocol.js";
@@ -342,7 +336,7 @@ describe("ACP detection", () => {
     const { o } = setup(LOGIN === "bad" ? { OUTPUT: "garbage" } : { LOGIN });
     expect((await detectAcpAgent(sample, { ...o, timeoutScale: 0.05 })).loggedIn).toBe(expected);
   });
-  it("initializes only, in an empty temporary cwd; caches parsed evidence per account", async () => {
+  it("initializes only, in an empty temporary cwd and scopes version evidence by account", async () => {
     const { m, file, o, detect } = setup({ ACCOUNT: "private-value" });
     const d = { ...sample, login: null };
     expect(await detect(d)).toMatchObject({
@@ -359,18 +353,13 @@ describe("ACP detection", () => {
     expect(cwd).toBeTruthy();
     expect(existsSync(cwd ?? "")).toBe(false);
     await detect(d);
-    expect(m.starts()).toHaveLength(3);
+    expect(m.starts()).toHaveLength(6);
     const key = probeKey(d, file, o, ["acp"]);
     expect(key).not.toContain("private-value");
     expect(probeKey(d, file, o, ["other"])).not.toBe(key);
     expect(probeKey(d, file, { ...o, env: { ...o.env, HOME: "/other" } }, ["acp"])).not.toBe(key);
-    recordAcpLogin(d, file, o, false);
-    expect((await detect(d)).loggedIn).toBe(false);
-    recordAcpLogin(d, file, o, true);
-    expect((await detect(d)).loggedIn).toBeNull();
     o.env.ACCOUNT = "changed";
-    expect((await detect(d)).loggedIn).toBeNull();
-    expect(m.starts()).toHaveLength(6);
+    expect(probeKey(d, file, o, ["acp"])).not.toBe(key);
   });
   it.each([{ NAME: "Foreign" }, { PROTOCOL: "2" }, { HANG: "1" }])(
     "rejects invalid or hung ACP %j",
@@ -390,30 +379,11 @@ describe("ACP probe freshness", () => {
       /not been tested/,
     );
   });
-  it("shows turn auth errors only during detection, for at most a minute", async () => {
-    const { o, file, detect } = setup();
-    recordAcpLogin(sample, file, o, false);
-    expect(await probeLogin(sample, file, o)).toBe(true);
-    expect((await detect()).loggedIn).toBe(false);
-    const now = Date.now();
-    const clock = vi.spyOn(Date, "now").mockReturnValue(now + 60001);
-    try {
-      expect((await detect()).loggedIn).toBe(true);
-    } finally {
-      clock.mockRestore();
-    }
-  });
-  it("rechecks failed initialization after a minute", async () => {
+  it("rechecks failed initialization on the next scan", async () => {
     const { o, detect } = setup({ PROTOCOL: "2" });
     expect((await detect()).installed).toBe(false);
     o.env.PROTOCOL = "1";
-    expect((await detect()).installed).toBe(false);
-    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60001);
-    try {
-      expect((await detect()).installed).toBe(true);
-    } finally {
-      clock.mockRestore();
-    }
+    expect((await detect()).installed).toBe(true);
   });
   it("distinguishes paths, sizes and modification times", () => {
     const { m, o } = setup();
@@ -468,4 +438,24 @@ it("reports the resolved binary and check time for dedicated and ACP probes", as
     expect(Date.parse(row?.checkedAt ?? "")).toBeGreaterThanOrEqual(start);
   }
   expect(byKind(results, "kimi")?.checkedAt).toBeDefined();
+});
+
+it("rechecks login, models, handshake and version on every inventory scan", async () => {
+  const { m, o, detect } = setup({ LOGIN: "1" });
+  expect((await detect()).loggedIn).toBe(false);
+  o.env.LOGIN = "0";
+  o.env.VERSION = "1.2.4";
+  expect(await detect()).toMatchObject({ loggedIn: true, version: "1.2.4" });
+  expect(m.starts().map((s) => s.name)).toEqual([
+    "--version",
+    "status",
+    "acp",
+    "models",
+    "--version",
+    "status",
+    "acp",
+    "models",
+  ]);
+  o.env.LOGIN = "1";
+  expect((await detect()).loggedIn).toBe(false);
 });

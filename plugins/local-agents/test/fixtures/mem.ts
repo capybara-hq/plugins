@@ -7,6 +7,7 @@ import type {
 } from "@capybara-hq/plugin-sdk";
 import { DeviceAccessError } from "@capybara-hq/plugin-sdk";
 import type { AgentDetection, AgentKind, AgentReply, UsageReport } from "../../daemon/protocol.js";
+import { DETECT_CLOCK_LEAD_MS, detectionTime } from "../../src/mirror.js";
 import type {
   AddedAgent,
   AgentDefaults,
@@ -18,6 +19,7 @@ import type {
   Store,
   UsageRow,
 } from "../../src/store.js";
+import { type UsageStamp, validStamp } from "../../src/store.js";
 
 export const ORG = "org-1";
 export const ME = "acc-me";
@@ -35,6 +37,7 @@ export class MemStore implements Store {
   rows = new Map<string, ConversationRow>();
   deletes = new Map<string, PendingDelete & { orgId: string; conversationId: string }>();
   clock = () => Date.now();
+  private revision = 0;
 
   async addedAgents(o: Owner) {
     return this.added
@@ -49,45 +52,24 @@ export class MemStore implements Store {
   async addedAgent(o: Owner, deviceId: string, kind: AgentKind) {
     return (await this.addedAgents(o)).find((a) => a.deviceId === deviceId && a.kind === kind);
   }
-  async addAgent(o: Owner, deviceId: string, selection: AgentKind | AgentKind[]) {
-    for (const kind of Array.isArray(selection) ? selection : [selection])
-      if (!(await this.addedAgent(o, deviceId, kind)))
-        this.added.push({ ...o, deviceId, kind, showInPicker: true, defaults: {} });
-  }
-  async removeAgent(o: Owner, deviceId: string, kind: AgentKind) {
-    this.added = this.added.filter(
-      (a) =>
-        !(
-          a.orgId === o.orgId &&
-          a.accountId === o.accountId &&
-          a.deviceId === deviceId &&
-          a.kind === kind
-        ),
+  private preference(o: Owner, deviceId: string, kind: AgentKind) {
+    const row = this.added.find(
+      (x) =>
+        x.orgId === o.orgId &&
+        x.accountId === o.accountId &&
+        x.deviceId === deviceId &&
+        x.kind === kind,
     );
+    if (row) return row;
+    const created = { ...o, deviceId, kind, showInPicker: true, defaults: {} };
+    this.added.push(created);
+    return created;
   }
   async setShowInPicker(o: Owner, deviceId: string, kind: AgentKind, show: boolean) {
-    const a = this.added.find(
-      (x) =>
-        x.orgId === o.orgId &&
-        x.accountId === o.accountId &&
-        x.deviceId === deviceId &&
-        x.kind === kind,
-    );
-    if (a === undefined) return false;
-    a.showInPicker = show;
-    return true;
+    this.preference(o, deviceId, kind).showInPicker = show;
   }
   async setDefaults(o: Owner, deviceId: string, kind: AgentKind, defaults: AgentDefaults) {
-    const a = this.added.find(
-      (x) =>
-        x.orgId === o.orgId &&
-        x.accountId === o.accountId &&
-        x.deviceId === deviceId &&
-        x.kind === kind,
-    );
-    if (a === undefined) return false;
-    a.defaults = defaults;
-    return true;
+    this.preference(o, deviceId, kind).defaults = defaults;
   }
   private key(o: Owner, deviceId: string) {
     return `${o.orgId}/${o.accountId}/${deviceId}`;
@@ -110,6 +92,13 @@ export class MemStore implements Store {
     this.claims.set(k, this.clock());
     return true;
   }
+  async pendingRefresh(o: Owner, ids: string[], usage: boolean, withinMs: number) {
+    return [...this.claims].some(
+      ([key, t]) =>
+        t > this.clock() - withinMs &&
+        ids.some((id) => key.startsWith(this.key(o, id) + (usage ? "/usage-" : "/detect"))),
+    );
+  }
   async claimedWithin(o: Owner, deviceIds: string[], what: string, withinMs: number) {
     return deviceIds.filter((id) => {
       const at = this.claims.get(`${this.key(o, id)}/${what}`);
@@ -124,27 +113,104 @@ export class MemStore implements Store {
     }
     return out;
   }
+  async finishClaim(
+    o: Owner,
+    deviceId: string,
+    what: string,
+    claimedAt: Date,
+    block: Blocked | null,
+  ) {
+    const key = `${this.key(o, deviceId)}/${what}`;
+    if (this.claims.get(key) !== claimedAt.getTime()) return;
+    this.claims.delete(key);
+    await this.saveBlocked(o, deviceId, block);
+  }
   async releaseClaim(o: Owner, deviceId: string, what: string) {
     this.claims.delete(`${this.key(o, deviceId)}/${what}`);
   }
   private state(o: Owner, deviceId: string): DeviceState & Owner {
     const k = this.key(o, deviceId);
-    const s = this.states.get(k) ?? {
+    const s: DeviceState & Owner = {
       ...o,
       deviceId,
+      revision: "",
       detect: null,
       detectExpiresAt: null,
       blocked: null,
+      ...this.states.get(k),
     };
     this.states.set(k, s);
     return s;
   }
+  private usageStarts = new Map<string, string>();
+  private clearReadings(o: Owner, deviceId: string) {
+    this.usageRows = this.usageRows.filter(
+      (r) => r.orgId !== o.orgId || r.accountId !== o.accountId || r.deviceId !== deviceId,
+    );
+    const prefix = `${this.key(o, deviceId)}/`;
+    for (const key of this.usageStarts.keys())
+      if (key.startsWith(prefix)) this.usageStarts.delete(key);
+    for (const key of this.claims.keys())
+      if (key === `${prefix}detect` || key.startsWith(`${prefix}usage-`)) this.claims.delete(key);
+  }
   async saveDetect(o: Owner, deviceId: string, detect: AgentDetection[], freshMs: number) {
     const s = this.state(o, deviceId);
+    const receivedAt = this.clock();
+    const measured = detectionTime(detect, receivedAt);
+    if (detect.length && (measured === undefined || receivedAt - measured >= freshMs)) return false;
+    if (!detect.length) {
+      s.revision = String(++this.revision);
+      this.clearReadings(o, deviceId);
+      s.detect = [];
+      s.detectExpiresAt = new Date(receivedAt);
+      return true;
+    }
+    if (s.detectExpiresAt) {
+      if (measured === undefined) return false;
+      if (s.detect?.length === 0 && s.detectExpiresAt.getTime() >= measured) return false;
+      if (
+        s.detect?.some((d) => {
+          const t = Date.parse(d.checkedAt ?? "");
+          return t >= measured && t <= receivedAt + DETECT_CLOCK_LEAD_MS;
+        })
+      )
+        return false;
+    }
+    s.revision = String(++this.revision);
+    this.clearReadings(o, deviceId);
     s.detect = detect;
-    s.detectExpiresAt = new Date(this.clock() + freshMs);
+    s.detectExpiresAt =
+      measured === undefined ? null : new Date(Math.min(measured, receivedAt) + freshMs);
+    return true;
+  }
+  async markStopped(
+    o: Owner,
+    deviceId: string,
+    revision: string | undefined,
+    stoppedStartAt: string,
+  ) {
+    if (this.states.get(this.key(o, deviceId))?.revision !== revision) return false;
+    await this.saveBlocked(o, deviceId, {
+      code: "not_running",
+      stoppedStartAt,
+      message: "Stopped",
+    });
+    return true;
+  }
+  async invalidateUsage(o: Owner, row: UsageRow) {
+    this.usageRows = this.usageRows.filter(
+      (r) =>
+        !(
+          r.orgId === o.orgId &&
+          r.accountId === o.accountId &&
+          r.deviceId === row.deviceId &&
+          r.kind === row.kind &&
+          r.revision === row.revision
+        ),
+    );
   }
   async saveBlocked(o: Owner, deviceId: string, blocked: Blocked | null) {
+    this.state(o, deviceId).revision = String(++this.revision);
     this.state(o, deviceId).blocked = blocked;
   }
   async saveUsage(
@@ -153,11 +219,39 @@ export class MemStore implements Store {
     kind: AgentKind,
     report: UsageReport,
     hint: LocalizedName | null,
+    stamp?: UsageStamp,
   ) {
+    const key = `${this.key(o, deviceId)}/${kind}`;
+    const inventoryAt =
+      this.states.get(this.key(o, deviceId))?.detect?.find((d) => d.kind === kind)?.checkedAt ?? "";
+    if (
+      stamp &&
+      (!validStamp(stamp, this.clock()) ||
+        inventoryAt !== stamp.inventoryAt ||
+        stamp.startedAt <= (this.usageStarts.get(key) ?? ""))
+    )
+      return;
+    this.usageStarts.set(key, stamp?.startedAt ?? new Date(this.clock()).toISOString());
+    await this.releaseClaim(o, deviceId, `usage-${kind}`);
     this.usageRows = this.usageRows.filter(
-      (u) => !(u.orgId === o.orgId && u.deviceId === deviceId && u.kind === kind),
+      (u) =>
+        !(
+          u.orgId === o.orgId &&
+          u.accountId === o.accountId &&
+          u.deviceId === deviceId &&
+          u.kind === kind
+        ),
     );
-    this.usageRows.push({ ...o, deviceId, kind, report, hint, fetchedAt: new Date(this.clock()) });
+    this.usageRows.push({
+      inventoryAt,
+      ...o,
+      deviceId,
+      kind,
+      report,
+      hint,
+      revision: String(++this.revision),
+      fetchedAt: new Date(this.clock()),
+    });
   }
   async conversation(orgId: string, id: string) {
     const r = this.rows.get(`${orgId}/${id}`);

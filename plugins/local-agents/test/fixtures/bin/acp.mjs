@@ -74,6 +74,26 @@ readJsonLines((msg) => {
     case "session/set_config_option":
       if (!cfg.stuck)
         configOptions.find((o) => o.id === params.configId).currentValue = params.value;
+      if (params.configId === "id-mode" && cfg.reset) {
+        const changed = configOptions.map((o) =>
+          o.category === cfg.reset ? { ...o, currentValue: "x" } : o,
+        );
+        if (!cfg.sameChunk) return reply({ configOptions: changed });
+        const lines = [
+          { id, result: { configOptions } },
+          {
+            method: "session/update",
+            params: {
+              sessionId,
+              update: { sessionUpdate: "config_option_update", configOptions: changed },
+            },
+          },
+        ];
+        process.stdout.write(
+          lines.map((line) => `${JSON.stringify({ jsonrpc: "2.0", ...line })}\n`).join(""),
+        );
+        return;
+      }
       return reply({ configOptions: cfg.omitMode ? [] : configOptions });
     case "session/set_model":
       if (cfg.duringModel)

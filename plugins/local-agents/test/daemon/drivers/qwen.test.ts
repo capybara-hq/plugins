@@ -152,8 +152,8 @@ it("recognizes authRequired, with actionable login and installation steps", asyn
     diagnostic: "authRequired",
   });
   const d = await detect();
-  expect(d.loggedIn).toBe(false);
-  expect(fixFor("qwen", d)?.text.en).toContain("/auth");
+  expect(d.loggedIn).toBeNull();
+  expect(fixFor("qwen", { ...d, loggedIn: false })?.text.en).toContain("/auth");
   expect(fixFor("qwen", { ...d, installed: false })?.command).toBe(
     "npm install -g @qwen-code/qwen-code",
   );

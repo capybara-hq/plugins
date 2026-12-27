@@ -220,12 +220,12 @@
     "complexFunctions": 2
   },
   "plugins/local-agents/daemon/drivers/acp.ts": {
-    "lines": 858,
-    "complexFunctions": 5,
+    "lines": 849,
+    "complexFunctions": 4,
     "nestedTernaries": 4
   },
   "plugins/local-agents/daemon/drivers/codex.ts": {
-    "lines": 837,
+    "lines": 815,
     "complexFunctions": 2,
     "nestedTernaries": 2
   },
@@ -253,38 +253,22 @@
   "plugins/local-agents/daemon/workspace.ts": {
     "nestedTernaries": 1
   },
-  "plugins/local-agents/src/client/cards.tsx": {
-    "nestedTernaries": 5
-  },
-  "plugins/local-agents/src/client/detail.tsx": {
-    "complexFunctions": 1,
-    "nestedTernaries": 3
-  },
-  "plugins/local-agents/src/client/page.tsx": {
-    "complexFunctions": 2,
-    "nestedTernaries": 7
-  },
-  "plugins/local-agents/src/client/refresh.tsx": {
-    "nestedTernaries": 1
-  },
   "plugins/local-agents/src/mirror.ts": {
     "complexFunctions": 2
   },
   "plugins/local-agents/src/page.ts": {
-    "lines": 963,
-    "complexFunctions": 5,
-    "nestedTernaries": 1
+    "complexFunctions": 3
   },
   "plugins/local-agents/src/refresh.ts": {
-    "complexFunctions": 2
+    "complexFunctions": 1
   },
   "plugins/local-agents/src/store.ts": {
     "complexFunctions": 1,
     "nestedTernaries": 1
   },
   "plugins/local-agents/src/target.ts": {
-    "complexFunctions": 2,
-    "nestedTernaries": 2
+    "complexFunctions": 1,
+    "nestedTernaries": 1
   },
   "plugins/memory/src/client/graph.ts": {
     "complexFunctions": 3,

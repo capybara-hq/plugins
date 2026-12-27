@@ -2,54 +2,35 @@ import {
   Avatar,
   Badge,
   Button,
-  Card,
   CopyCode,
   Icon,
+  ItemListItem,
   LinkButton,
-  Popover,
-  Spinner,
   Stack,
   Text,
   UsageMeter,
   useLocale,
+  useSizeClass,
 } from "@capybara-hq/plugin-client";
-import type { AgentView, Step, UsageWindowView } from "../page-types.js";
-import { COPY, effortLabel, TIERS, UI, words } from "./copy.js";
-import { canStart, type Entry, type Kind, stamp, startPath, title } from "./state.js";
+import { useState } from "react";
+import {
+  ACTION_SET_SHOW_IN_PICKER,
+  type AgentView,
+  type Step,
+  type UsageWindowView,
+} from "../page-types.js";
+import { COPY, TIERS, UI, words } from "./copy.js";
+import { canStart, type Entry, key, type Run, stamp, startPath, title } from "./state.js";
 
-export function Mark({ kind, name, small = false }: { kind: Kind; name: string; small?: boolean }) {
-  return <Avatar name={name} value={{ pluginIcon: kind }} size={small ? 24 : 40} />;
-}
 export function Tier({ tier }: { tier: AgentView["modes"][number]["tier"] }) {
   const { t } = useLocale();
-  return (
-    <Badge tone={tier === "full" ? "fail" : tier === "auto" ? "warn" : "default"}>
-      {t(TIERS[tier])}
-    </Badge>
-  );
+  const tone = tier === "full" ? "fail" : "default";
+  if (tier === "auto") return <Badge tone="warn">{t(TIERS[tier])}</Badge>;
+  return <Badge tone={tone}>{t(TIERS[tier])}</Badge>;
 }
 export function Status({ s }: { s: Entry["s"] }) {
   const { t } = useLocale();
-  const tone =
-    s === "ready"
-      ? "ok"
-      : s === "signedOut" || s === "missing"
-        ? "fail"
-        : s === "update" || s === "untested"
-          ? "warn"
-          : "muted";
-  return (
-    <Badge wrap>
-      <Text variant="small" tone={tone}>
-        {s === "checking" ? (
-          <Spinner size={12} />
-        ) : (
-          <Icon name={s === "ready" ? "circle-check" : "circle"} size={12} />
-        )}{" "}
-        {t(s === "offline" ? COPY.offline : UI[s])}
-      </Text>
-    </Badge>
-  );
+  return <Badge wrap>{t(s === "offline" ? COPY.offline : UI[s])}</Badge>;
 }
 export function StepBlock({ step }: { step: Step }) {
   const { t } = useLocale();
@@ -78,18 +59,14 @@ export function Hint({ entry: { d, a, s } }: { entry: Entry }) {
         {t(UI.unknownHint)}
       </Text>
     );
-  if (s === "untested")
+  if (s === "untested") {
+    const other = a.versionStatus === "unknown" ? COPY.unknownVersion : COPY.unverified;
     return (
       <Text variant="small" tone="warn">
-        {t(
-          a.versionStatus === "newer"
-            ? COPY.newer
-            : a.versionStatus === "unknown"
-              ? COPY.unknownVersion
-              : COPY.unverified,
-        )}
+        {t(a.versionStatus === "newer" ? COPY.newer : other)}
       </Text>
     );
+  }
   return null;
 }
 function countdown(ms: number, zh: boolean) {
@@ -102,76 +79,58 @@ function countdown(ms: number, zh: boolean) {
     : part(hours, zh ? "小时" : "h") + part(minutes % 60, zh ? "分钟" : "m");
   return zh ? `${value}后重置` : `Resets in ${value}`;
 }
-export function Clock({
-  row,
-  now,
-  detail = false,
-}: {
-  row: UsageWindowView;
-  now: number;
-  detail?: boolean;
-}) {
-  const { t, locale } = useLocale();
-  if (!row.resetsAt) return null;
-  const label = countdown(Date.parse(row.resetsAt) - now, locale === "zh"),
-    time = stamp(row.resetsAt, locale);
-  return detail ? (
-    <Text variant="small" tone="muted">
-      {label} · {time}
-    </Text>
-  ) : (
-    <Popover
-      trigger={
-        <Button variant="ghost" density="dense">
-          <Icon name="clock" size={14} />
-          {label}
-        </Button>
-      }
-    >
-      <Text variant="small">
-        {t(UI.reset)} · {time}
-      </Text>
-    </Popover>
-  );
+function windowLabel(row: UsageWindowView, locale: string) {
+  if (locale !== "zh") return row.label;
+  switch (row.id) {
+    case "weekly":
+      return "本周";
+    case "weekly-opus":
+      return "本周 (Opus)";
+    case "weekly-sonnet":
+      return "本周 (Sonnet)";
+    case "5h":
+      return "5 小时";
+    default:
+      return row.label;
+  }
 }
-function WindowMeter({
-  row,
-  now,
-  detail = false,
-}: {
-  row: UsageWindowView;
-  now: number;
-  detail?: boolean;
-}) {
-  const { t } = useLocale(),
-    p = row.leftPercent;
+
+function WindowMeter({ row, now }: { row: UsageWindowView; now: number }) {
+  const { t, locale } = useLocale(),
+    p = row.leftPercent,
+    tone = p <= 20 ? "warn" : "ok";
   return (
     <Stack gap={4}>
       <Stack direction="row" justify="between" align="center" wrap>
         <Stack direction="row" align="baseline" gap={8} wrap>
-          <Text variant="h1" as="span" tone={p <= 5 ? "fail" : p <= 20 ? "warn" : "ok"}>
+          <Text variant="h1" as="span" tone={p <= 5 ? "fail" : tone}>
             {p}%
           </Text>
           <Text variant="small" tone="muted">
-            {t(words("剩余", "left"))} · {row.label}
+            {t(words("剩余", "left"))} · {windowLabel(row, locale)}
           </Text>
         </Stack>
-        {detail && <Clock row={row} now={now} detail />}
+        {row.resetsAt && (
+          <Text variant="small" tone="muted">
+            {countdown(Date.parse(row.resetsAt) - now, locale === "zh")} ·{" "}
+            {stamp(row.resetsAt, locale)}
+          </Text>
+        )}
       </Stack>
-      <UsageMeter label={`${t(COPY.remaining)} · ${row.label}`} pct={p} remaining />
+      <UsageMeter label={`${t(COPY.remaining)} · ${windowLabel(row, locale)}`} pct={p} remaining />
     </Stack>
   );
 }
-export function QuotaDisplay({
-  entry: { quota, now },
-  detail = false,
-}: {
-  entry: Entry;
-  detail?: boolean;
-}) {
+export function QuotaDisplay({ entry: { quota, now } }: { entry: Entry }) {
   const { t, locale } = useLocale();
   if (!("rows" in quota)) {
-    const message = quota.status === "unavailable" ? COPY.usageNotAvailable : COPY[quota.status];
+    const why = {
+      format: words("尚未验证此工具的额度格式。", "The tool’s quota format has not been verified."),
+      login: words("此账号未报告额度。", "No quota reported for this account."),
+      other: COPY.unsupported,
+    };
+    const fallback = quota.status === "pending" ? COPY.pending : COPY.usageNotAvailable;
+    const message = quota.status === "unsupported" ? why[quota.reason] : fallback;
     return (
       <Text variant="small" tone="muted">
         {t(message)}
@@ -179,16 +138,16 @@ export function QuotaDisplay({
     );
   }
   const { usage, rows } = quota;
-  const visible = detail ? rows : rows.slice(0, 1);
+
   if (quota.status === "historical") {
     return (
       <Stack gap={4}>
         <Text variant="small" tone="muted">
           {t(COPY.historical)} · {stamp(usage.fetchedAt, locale)}
         </Text>
-        {visible.map((row) => (
+        {rows.map((row) => (
           <Text key={row.id} variant="small" tone="muted">
-            {row.label} · {t(COPY.remaining)} {row.leftPercent}%
+            {windowLabel(row, locale)} · {t(COPY.remaining)} {row.leftPercent}%
           </Text>
         ))}
       </Stack>
@@ -196,7 +155,7 @@ export function QuotaDisplay({
   }
   return (
     <>
-      {detail && (usage.account || usage.plan) && (
+      {(usage.account || usage.plan) && (
         <Stack direction="row" align="center" wrap>
           {usage.plan && <Badge>{usage.plan}</Badge>}
           <Text variant="small" tone="muted">
@@ -204,88 +163,129 @@ export function QuotaDisplay({
           </Text>
         </Stack>
       )}
-      {visible.map((row) => (
-        <WindowMeter key={row.id} row={row} now={now} detail={detail} />
+      {rows.map((row) => (
+        <WindowMeter key={row.id} row={row} now={now} />
       ))}
-      {detail && (
-        <Text variant="small" tone="muted">
-          {t(UI.fetched)} · {stamp(usage.fetchedAt, locale)}
-        </Text>
-      )}
+      <Text variant="small" tone="muted">
+        {t(UI.fetched)} · {stamp(usage.fetchedAt, locale)}
+      </Text>
     </>
   );
 }
 
-export function AgentCard({ entry, open }: { entry: Entry; open: () => void }) {
-  const { t } = useLocale(),
-    { a, d, s, quota, now } = entry,
-    name = title(d, a);
-  const mode = a.modes.find((m) => m.id === (a.defaults.mode || a.defaultMode)),
-    model = a.models.find((m) => m.id === a.defaults.model)?.label || a.defaults.model;
-  const first = quota.status === "current" ? quota.rows[0] : undefined,
-    start = a.showInPicker && canStart(s);
+export function LaunchNotes({ rows }: { rows: Entry[] }) {
+  const { t, locale } = useLocale();
+  const ready = rows.filter(({ a, s }) => a.showInPicker && canStart(s));
+  const labels = (entries: Entry[]) =>
+    entries.map(({ a }) => a.label.replace(/ CLI$/, "")).join(locale === "zh" ? "、" : ", ");
+  const versions = labels(ready.filter(({ s }) => s === "untested"));
+  const login = labels(ready.filter(({ a }) => a.loggedIn === null || a.loginHint));
+  if (!versions && !login) return null;
+  const notes = [
+    versions && t(words(`${versions} 版本未验证`, `Unverified versions (${versions})`)),
+    login && t(words(`${login} 登录待确认`, `Sign-in unknown (${login})`)),
+  ];
   return (
-    <Card action={{ label: `${t(UI.details)} · ${name}`, onSelect: open }}>
-      <Stack gap={12}>
-        <Stack direction="row" gap={4} justify="between" align="center">
-          <Stack direction="row" gap={12} align="center">
-            <Mark kind={a.kind} name={name} />
-            <Stack gap={4}>
-              <Text variant="h2" as="h3">
-                {a.label}
-                <Text tone="muted"> · {d.name}</Text>
-              </Text>
-              <Stack direction="row" gap={8} align="center" wrap>
-                {a.version && (
-                  <Text variant="small" tone="muted">
-                    v{a.version}
-                  </Text>
-                )}
-                <Status s={s} />
-              </Stack>
-            </Stack>
-          </Stack>
-          <Icon name="chevron-right" />
-        </Stack>
-        <Stack direction="row" align="center" gap={8} wrap>
-          <Text>
-            {[model || t(UI.other), a.defaults.effort && t(effortLabel(a.defaults.effort))]
-              .filter(Boolean)
-              .join(" · ")}
-          </Text>
-          {mode && (
-            <>
-              {t(mode.label).toLowerCase() !== t(TIERS[mode.tier]).toLowerCase() && (
-                <Text tone="muted" variant="small">
-                  {t(mode.label)}
-                </Text>
-              )}
-              <Tier tier={mode.tier} />
-            </>
-          )}
-        </Stack>
-        {a.defaultModelUnavailable && (
-          <Text tone="warn" variant="small">
-            {t(UI.invalid)}
+    <Text tone="muted" variant="small">
+      {notes.filter(Boolean).join(" · ")}
+    </Text>
+  );
+}
+
+function caption({ a, s }: Entry) {
+  if (!a.showInPicker) return UI.hidden;
+  if (s === "signedOut" || s === "update" || s === "missing") return UI[s];
+  const mode = a.modes.find((m) => m.id === (a.defaults.mode || a.defaultMode));
+  if (mode?.requiresOwnerReview) return TIERS[mode.tier];
+  return mode?.label ?? words("默认模式", "Default mode");
+}
+
+function Summary({ entry }: { entry: Entry }) {
+  const { quota } = entry;
+  const { locale, t } = useLocale();
+  if (!("rows" in quota)) return null;
+  const row = quota.rows[0];
+  if (!row) return null;
+  const history = quota.status === "historical";
+  return (
+    <Stack gap={0}>
+      {history && (
+        <Text variant="small" tone="muted">
+          {t(COPY.historical)} · {stamp(quota.usage.fetchedAt, locale)}
+        </Text>
+      )}
+      <Text variant="small" tone="muted" title={stamp(quota.usage.fetchedAt, locale)}>
+        {windowLabel(row, locale)}
+        {t(words("剩余", " left"))} {row.leftPercent}%
+      </Text>
+    </Stack>
+  );
+}
+
+type RowProps = { entry: Entry; open: () => void; run: Run };
+function QuickAction({ entry: { a, d, s }, open, run }: RowProps) {
+  const { t } = useLocale();
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (!a.showInPicker)
+    return (
+      <Stack gap={4}>
+        <Button
+          loading={saving}
+          onClick={async () => {
+            setSaving(true);
+            setError(await run(ACTION_SET_SHOW_IN_PICKER, { ...key(d, a), showInPicker: true }));
+            setSaving(false);
+          }}
+        >
+          {t(UI.restore)}
+        </Button>
+        {error && (
+          <Text tone="fail" variant="small">
+            {error}
           </Text>
         )}
-        <Hint entry={entry} />
-        <QuotaDisplay entry={entry} />
-        <Stack direction="row" align="center" gap={4} justify="between" wrap>
-          {first && <Clock row={first} now={now} />}
-          {start && (
-            <LinkButton href={startPath(d, a)}>
-              <Icon name="square-pen" size={14} />
-              {t(UI.start)}
-            </LinkButton>
-          )}
-          {!a.showInPicker && (
-            <Text variant="small" tone="muted">
-              {t(UI.hidden)} · {t(UI.restore)}
-            </Text>
-          )}
-        </Stack>
       </Stack>
-    </Card>
+    );
+  if (canStart(s)) return <LinkButton href={startPath(d, a)}>{t(UI.start)}</LinkButton>;
+  if (a.step && d.setupState === "running")
+    return <Button onClick={open}>{t(words("查看步骤", "View steps"))}</Button>;
+  return null;
+}
+
+export function AgentRow(props: RowProps) {
+  const { entry, open } = props;
+  const { a, d, s } = entry;
+  const { t } = useLocale();
+  const compact = useSizeClass() === "compact";
+  const warn = a.showInPicker && (s === "signedOut" || s === "update" || s === "missing");
+  const details = `${t(UI.details)} · ${title(d, a)}`;
+  // ItemListItem's title only accepts a string. Keep the icon and both lines
+  // together in its marks slot so actions stay centred beside them.
+  return (
+    <ItemListItem
+      title=""
+      marks={
+        <Stack direction="row" gap={12} align="center">
+          <Avatar name={a.label} value={{ pluginIcon: a.kind }} shape="square" size={28} />
+          <Stack gap={0}>
+            <Text variant="h3">{a.label.replace(/ CLI$/, "")}</Text>
+            <Text tone={warn ? "warn" : "muted"} variant="small">
+              {t(caption(entry))}
+            </Text>
+            {compact && <Summary entry={entry} />}
+          </Stack>
+        </Stack>
+      }
+      actions={
+        <Stack direction="row" align="center" gap={8}>
+          {!compact && <Summary entry={entry} />}
+          <QuickAction {...props} />
+          <Button variant="ghost" aria-label={details} title={details} onClick={open}>
+            <Icon name="chevron-right" size={16} />
+          </Button>
+        </Stack>
+      }
+    />
   );
 }

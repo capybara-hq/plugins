@@ -229,17 +229,17 @@ it.each(["session/new", "session/prompt"])(
     expect(await detect()).toMatchObject({ loggedIn: null });
   },
 );
-it("records authentication failure without issuing a prompt", async () => {
+it("reports authentication failure without issuing a prompt or poisoning a rescan", async () => {
   const { d, opts, detect, log } = setup({
     fail: "session/new",
     error: { code: -32000, message: "auth" },
   });
   await expect(d.start(opts)).rejects.toThrow(/kimi login/);
   expect(log("wire").some((x) => x.method === "session/prompt")).toBe(false);
-  expect(await detect()).toMatchObject({ loggedIn: false });
+  expect(await detect()).toMatchObject({ loggedIn: null });
 });
 
-it("verifies identity again after a successful cached probe", async () => {
+it("verifies identity again after a successful probe", async () => {
   const { m, detect, d, opts, log } = setup();
   expect(await detect()).toMatchObject({ installed: true });
   writeFileSync(join(m.dir, "identity"), "Other");

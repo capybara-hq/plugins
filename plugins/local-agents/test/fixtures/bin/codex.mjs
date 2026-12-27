@@ -224,23 +224,29 @@ readJsonLines((m) => {
       return;
     }
     case "model/list":
+      if (process.env.FAKE_LISTS) appendFileSync(process.env.FAKE_LISTS, "list");
       reply(m.id, {
-        data: [
-          {
-            id: "gpt-fake",
-            model: "gpt-fake",
-            displayName: "GPT Fake",
-            hidden: false,
-            supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }],
-          },
-          {
-            id: "gpt-hidden",
-            model: "gpt-hidden",
-            displayName: "Hidden",
-            hidden: true,
-            supportedReasoningEfforts: [],
-          },
-        ],
+        data: process.env.FAKE_MODELS
+          ? JSON.parse(process.env.FAKE_MODELS)
+          : [
+              {
+                id: "gpt-fake",
+                model: "gpt-fake",
+                displayName: "GPT Fake",
+                hidden: false,
+                supportedReasoningEfforts: [
+                  { reasoningEffort: "low" },
+                  { reasoningEffort: "high" },
+                ],
+              },
+              {
+                id: "gpt-hidden",
+                model: "gpt-hidden",
+                displayName: "Hidden",
+                hidden: true,
+                supportedReasoningEfforts: [],
+              },
+            ],
         nextCursor: null,
       });
       return;
@@ -258,7 +264,14 @@ readJsonLines((m) => {
       }
       const id = `thr_${process.pid}_${++threadN}`;
       rememberSession(id);
-      reply(m.id, { thread: { id }, model: p.model ?? "gpt-fake", cwd: p.cwd });
+      reply(m.id, {
+        thread: { id },
+        model:
+          process.env.FAKE_THREAD_MODEL === ""
+            ? undefined
+            : (process.env.FAKE_THREAD_MODEL ?? p.model ?? "gpt-fake"),
+        cwd: p.cwd,
+      });
       return;
     }
     case "thread/resume":

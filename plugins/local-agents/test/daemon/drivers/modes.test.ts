@@ -84,7 +84,7 @@ it.each([
   ["claude", "2.1.325", "2.1.324"],
   ["codex", "0.171.0-alpha.13.2", "0.170.0"],
 ] as const)(
-  "rechecks the %s version at each launch using the detected limit",
+  "rechecks the %s version at each scan and launch using the detected limit",
   async (kind, installed, older) => {
     const m = fakeMachine([kind]);
     const registry = new RealRegistry({ env: m.env, home: m.dir });
@@ -114,7 +114,7 @@ it.each([
           await driver.stop();
         }
       }
-      expect(calls.mock.calls.filter(([, args]) => args[0] === "--version")).toHaveLength(3);
+      expect(calls.mock.calls.filter(([, args]) => args[0] === "--version")).toHaveLength(4);
     } finally {
       vi.restoreAllMocks();
       m.remove();

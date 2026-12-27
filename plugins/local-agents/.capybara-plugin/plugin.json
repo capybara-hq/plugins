@@ -5,7 +5,7 @@
     "zh": "本地智能体",
     "en": "Local agents"
   },
-  "version": "0.1.0-rc.23",
+  "version": "0.1.0-rc.24",
   "publisher": "Capybara",
   "icon": "./icon.svg",
   "icons": {
