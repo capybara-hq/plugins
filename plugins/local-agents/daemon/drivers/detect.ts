@@ -3,15 +3,7 @@
 // own login check, its own model list and usage report), never from its files. Every command is
 // bounded; one that does not answer leaves its field unknown.
 
-import {
-  acpCommand,
-  acpEnv,
-  acpExecutable,
-  dedicatedProbe,
-  ProbeCache,
-  probeKey,
-  probeVersion,
-} from "./probe.js";
+import { acpCommand, acpEnv, acpExecutable, dedicatedProbe, probeVersion } from "./probe.js";
 
 export { acpEnv, probeKey, probeVersion } from "./probe.js";
 
@@ -221,11 +213,6 @@ export async function agentUsage(kind: AgentKind, o: AgentEnvOptions): Promise<U
 
 type Handshake = NonNullable<AgentDetection["acp"]>;
 
-const logins = new ProbeCache<boolean | null>();
-const observed = new ProbeCache<boolean>();
-const handshakes = new ProbeCache<Handshake | null>();
-const listings = new ProbeCache<ChoiceOption[]>();
-
 function command(
   d: AcpDescriptor,
   file: string,
@@ -240,17 +227,6 @@ function command(
   });
 }
 
-export function recordAcpLogin(
-  d: AcpDescriptor,
-  file: string,
-  o: AgentEnvOptions,
-  loggedIn: boolean,
-) {
-  const key = probeKey(d, file, o, d.acpArgs);
-  if (loggedIn) observed.delete(o.env, key);
-  else observed.set(o.env, key, false, false);
-  if (d.login) logins.delete(o.env, probeKey(d, file, o, d.login.args));
-}
 export async function probeLogin(
   d: AcpDescriptor,
   file: string,
@@ -258,16 +234,9 @@ export async function probeLogin(
 ): Promise<boolean | null> {
   if (!d.login) return null;
   const { args, exit, accept } = d.login;
-  const key = probeKey(d, file, o, args);
-  const cached = logins.get(o.env, key);
-  if (cached !== undefined) return cached;
   const r = await command(d, file, o, args);
-  const value =
-    r.code === null || r.timedOut || accept?.(r.stdout, r.stderr) === false
-      ? null
-      : (exit[r.code] ?? null);
-  logins.set(o.env, key, value, value === true);
-  return value;
+  if (r.code === null || r.timedOut || accept?.(r.stdout, r.stderr) === false) return null;
+  return exit[r.code] ?? null;
 }
 
 async function initialize(
@@ -318,9 +287,6 @@ async function initialize(
 async function discoverModels(d: AcpDescriptor, file: string, o: AgentEnvOptions) {
   if (!d.models) return [];
   const { args, parse } = d.models;
-  const key = probeKey(d, file, o, args);
-  const cached = listings.get(o.env, key);
-  if (cached) return cached;
   const r = await command(d, file, o, args);
   let models: ChoiceOption[] = [];
   if (!r.timedOut && r.code === 0) {
@@ -330,7 +296,6 @@ async function discoverModels(d: AcpDescriptor, file: string, o: AgentEnvOptions
       /* An unfamiliar format leaves the default model available. */
     }
   }
-  listings.set(o.env, key, models, models.length > 0);
   return models;
 }
 
@@ -381,18 +346,8 @@ export async function detectAcpAgent<K extends LocalAgentKind>(
           outdated: true,
         };
     }
-    const key = probeKey(d, file, o, d.acpArgs);
-    base.loggedIn = observed.get(o.env, key) ?? (await probeLogin(d, file, o));
-    let acp = handshakes.get(o.env, key);
-    if (acp === undefined) {
-      acp = await initialize(d, file, o);
-      handshakes.set(
-        o.env,
-        key,
-        acp,
-        acp?.protocolVersion === 1 && (!d.agentName || d.agentName.test(acp.name ?? "")),
-      );
-    }
+    base.loggedIn = await probeLogin(d, file, o);
+    const acp = await initialize(d, file, o);
     if (!acp) return unavailable(`${label} did not answer ACP initialize.`, "handshake");
     base.acp = acp;
     if (acp.protocolVersion !== 1)
@@ -420,7 +375,7 @@ export async function acpUsage(d: AcpDescriptor, o: AgentEnvOptions): Promise<Us
   if (!file) return unsupported;
   try {
     if (d.preExecIdentity && d.preExecIdentity(realpathSync(file)) !== "ok") return unsupported;
-    const version = await probeVersion(d, file, o);
+    const version = await probeVersion(d, file, o, "usage");
     if (version === "legacy" || (version && olderThan(version, d.minVersion))) return unsupported;
     const r = await command(d, file, o, d.usage.args, USAGE_TIMEOUT_MS);
     if (!r.timedOut && r.code === 0) return d.usage.parse(r.stdout, r.stderr);

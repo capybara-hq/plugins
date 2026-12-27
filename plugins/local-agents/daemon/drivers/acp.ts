@@ -19,7 +19,7 @@ import type {
 import { OPEN_REQUESTS_MAX } from "../protocol.js";
 import { AcpEvents } from "./acp-events.js";
 import { BaseDriver, checkDirectory, type DriverContext, errorText, LaunchError } from "./base.js";
-import { acpEnv, probeLogin, probeVersion, recordAcpLogin } from "./detect.js";
+import { acpEnv, probeLogin, probeVersion } from "./detect.js";
 import { acpCommand, acpExecutable } from "./probe.js";
 import {
   JsonRpcPeer,
@@ -130,9 +130,9 @@ export class AcpDriver extends BaseDriver {
   private messageSeq = 0;
   private sequence = 0;
   private version: string | undefined;
-  private loginEvidence: (loggedIn: boolean) => void = () => {};
   private mode!: LocalAgentModeSpec;
   private session: Json = {};
+  private readonly configured = new Map<string, string>();
   private restore = false;
   private applying = false;
   private observed: string | undefined;
@@ -202,7 +202,6 @@ export class AcpDriver extends BaseDriver {
       obj(rpc?.data)?.code === "auth_required" ||
       errors.auth?.test(msg)
     ) {
-      this.loginEvidence(false);
       return new LaunchError(loginSteps, "not_logged_in", msg);
     }
     if (errors.network?.test(msg))
@@ -256,7 +255,7 @@ export class AcpDriver extends BaseDriver {
     if (!path)
       throw new LaunchError(`${d.label} is not installed on this computer.`, "not_installed");
     const original = this.snapshot(path);
-    const { file, identity } = original;
+    const { file } = original;
     const identified = d.preExecIdentity?.(file);
     if (identified === "unknown")
       throw new LaunchError(
@@ -284,13 +283,6 @@ export class AcpDriver extends BaseDriver {
       const code = versionNotice(d.testedUpTo, v);
       if (code) this.notice(code);
     }
-    this.loginEvidence = (value) => {
-      try {
-        if (this.snapshot(path).identity === identity) recordAcpLogin(d, file, o, value);
-      } catch {
-        // An uninstalled binary cannot contribute evidence to future detection.
-      }
-    };
     if ((await probeLogin(d, file, o)) === false)
       throw new LaunchError(d.loginSteps, "not_logged_in");
     if (epoch !== this.epoch) throw new LaunchError("The launch was stopped.", "stopped");
@@ -391,6 +383,8 @@ export class AcpDriver extends BaseDriver {
       }
       await this.setMode(peer);
       await this.keepIfCurrent(epoch, proc);
+      this.verifyConfig(this.session);
+      this.configured.clear();
       if (closed !== undefined) throw this.failure(new Error(closed), "process");
       this.peer = peer;
       return peer;
@@ -423,19 +417,16 @@ export class AcpDriver extends BaseDriver {
         : requested;
     if (!offered.includes(value))
       throw new LaunchError(
-        "this session does not offer the " +
-          category +
-          ' "' +
-          value +
-          '" (it offers ' +
-          offered.join(", ") +
-          ").",
+        `this session does not offer the ${category} "${value}" (it offers ${offered.join(", ")}).`,
         category === "mode" ? "mode_rejected" : "invalid_config",
       );
     const args = { sessionId: this.sessionId };
     // Process replies in wire order with notifications, even in a single stdout chunk.
     const observe = (reply: unknown) => {
-      const mode = current(obj(reply) ?? {});
+      const snapshot = obj(reply) ?? {};
+      if (Array.isArray(snapshot.configOptions))
+        this.session.configOptions = snapshot.configOptions;
+      const mode = current(snapshot);
       if (mode !== undefined) this.observed = mode;
     };
     if (option) {
@@ -443,38 +434,39 @@ export class AcpDriver extends BaseDriver {
       const result = await this.call(
         peer,
         "session/set_config_option",
-        {
-          ...args,
-          configId: option.id,
-          value,
-        },
+        { ...args, configId: option.id, value },
         REQUEST_TIMEOUT_MS,
         observe,
       );
-      // ACP config writes return the resulting option set. A missing mode cannot
-      // confirm the launch. The legacy set_mode RPC instead acknowledges with {}.
-      if (category === "mode" && current(result) !== value)
-        throw new LaunchError(
-          "The agent did not apply the admitted permission mode.",
-          "mode_rejected",
-        );
-      if (Array.isArray(result.configOptions)) this.session.configOptions = result.configOptions;
-      return current(result);
+      this.configured.set(category, value);
+      this.verifyConfig(result);
+      return;
     }
     // Legacy set_mode can acknowledge with {}. Only mode evidence from this
     // write onward describes its effect. Flag-only modes never clear evidence.
     if (category === "mode") this.observed = undefined;
-    const result = await this.call(
+    await this.call(
       peer,
       `session/set_${category}`,
-      {
-        ...args,
-        [`${category}Id`]: value,
-      },
+      { ...args, [`${category}Id`]: value },
       REQUEST_TIMEOUT_MS,
       observe,
     );
-    return current(result);
+  }
+
+  private verifyConfig(snapshot: Json) {
+    for (const [category, value] of this.configured) {
+      if (config(snapshot, category)?.currentValue === value) continue;
+      if (category === "mode")
+        throw new LaunchError(
+          "The agent did not apply the admitted permission mode.",
+          "mode_rejected",
+        );
+      throw new LaunchError(
+        "The agent did not apply the selected setting. Rescan the device and choose again.",
+        "invalid_config",
+      );
+    }
   }
 
   private async setMode(peer: JsonRpcPeer) {
@@ -591,7 +583,6 @@ export class AcpDriver extends BaseDriver {
             reason === "max_turn_requests" ||
             reason === "cancelled"
           ) {
-            if (reason !== "cancelled") this.loginEvidence(true);
             this.endTurn("ended");
           } else this.endTurn("failed", "Unexpected ACP stop reason.");
         });

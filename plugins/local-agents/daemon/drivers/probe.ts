@@ -108,11 +108,8 @@ export function probeKey(
 }
 
 // Each daemon registry owns its environment. Keep only parsed results, never command output.
-export class ProbeCache<T> {
+class ProbeCache<T> {
   private readonly entries = new WeakMap<Env, Map<string, { value: T; until: number }>>();
-  delete(env: Env, key: string) {
-    this.entries.get(env)?.delete(key);
-  }
   get(env: Env, key: string) {
     const entry = this.entries.get(env)?.get(key);
     return entry && entry.until > Date.now() ? entry.value : undefined;
@@ -125,12 +122,12 @@ export class ProbeCache<T> {
   }
 }
 const versions = new ProbeCache<string | null>();
-/** Detection may reuse a result. A fresh launch always probes and refreshes the cache. */
+/** Only a quota read may reuse the version. Scans and launches always recheck it. */
 export async function probeVersion(
   d: VersionProbe,
   file: string,
   o: AgentEnvOptions,
-  purpose: "detect" | "launch" = "detect",
+  purpose: "detect" | "launch" | "usage" = "detect",
 ) {
   if (d.preExecIdentity) {
     file = realpathSync(file);
@@ -144,7 +141,7 @@ export async function probeVersion(
   }
   const args = ["--version"];
   const key = probeKey(d, file, o, args);
-  const cached = purpose === "detect" ? versions.get(o.env, key) : undefined;
+  const cached = purpose === "usage" ? versions.get(o.env, key) : undefined;
   if (cached !== undefined) return cached ?? undefined;
   const r = await runCommand(...acpCommand(d, file, o.env, args), {
     cwd: o.home,

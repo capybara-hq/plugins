@@ -419,7 +419,7 @@ it("rejects another start on a live tree", async () => {
   expect(methods().filter((m) => m === "session/prompt")).toHaveLength(1);
 });
 it.each(["auth_required", "quota", "network"])(
-  "only auth errors affect detection (%s)",
+  "a rescan uses fresh login evidence after a turn error (%s)",
   async (message) => {
     const { d, opts, rec, machine } = open({
       fail: "session/prompt",
@@ -429,7 +429,7 @@ it.each(["auth_required", "quota", "network"])(
     await rec.turn(1);
     const { detectAcpAgent } = await import("../../../daemon/drivers/detect.js");
     const detection = await detectAcpAgent(descriptor, { env: machine.env, home: machine.dir });
-    expect(detection.loggedIn).toBe(message === "auth_required" ? false : null);
+    expect(detection.loggedIn).toBeNull();
   },
 );
 it("journals the ACP identity and closes interrupted requests as cancelled", async () => {
@@ -733,3 +733,35 @@ it("masks credentials before the RPC detail length limit", async () => {
   expect(turn.diagnostic).toContain("[REDACTED]");
   expect(turn.diagnostic).not.toContain("private");
 });
+
+it("checks ACP login again on launch after successful detection", async () => {
+  const { machine, d, opts, launch } = open({ login: 0 });
+  const { detectAcpAgent } = await import("../../../daemon/drivers/detect.js");
+  expect((await detectAcpAgent(descriptor, { env: machine.env, home: machine.dir })).loggedIn).toBe(
+    true,
+  );
+  machine.env.FAKE_ACP = JSON.stringify({ login: 1 });
+  await expect(d.start(opts)).rejects.toMatchObject({ failureCode: "not_logged_in" });
+  expect(launch.claim).not.toHaveBeenCalled();
+});
+it("rejects a model left unchanged by an ACP config write", async () => {
+  const { d, opts, methods } = open({ config: true, stuck: true });
+  await expect(d.start({ ...opts, model: "m" })).rejects.toMatchObject({
+    failureCode: "invalid_config",
+  });
+  expect(methods()).not.toContain("session/prompt");
+});
+it.each([
+  ["model", false],
+  ["thought_level", true],
+  ["mode", true],
+] as const)(
+  "rejects ACP reset of %s during mode selection (same chunk %s)",
+  async (reset, sameChunk) => {
+    const { d, opts, methods } = open({ config: true, reset, sameChunk });
+    await expect(d.start({ ...opts, model: "m", effort: "high" })).rejects.toMatchObject({
+      failureCode: reset === "mode" ? "mode_rejected" : "invalid_config",
+    });
+    expect(methods()).not.toContain("session/prompt");
+  },
+);

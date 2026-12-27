@@ -446,3 +446,77 @@ else {
     diagnostic: "panic: [REDACTED]",
   });
 });
+
+it.each([{ model: "gpt-hidden" }, { model: "gone" }, { effort: "max" }, {}])(
+  "refuses unconfirmed Codex choices %j before opening a thread",
+  async (selection) => {
+    const { m, d } = open(Object.keys(selection).length ? {} : { FAKE_REFUSE_RPC: "model/list" });
+    m.env.FAKE_PROMPT = join(m.dir, "prompt");
+    await expect(d.start({ ...startOpts(m.dir, "hello"), ...selection })).rejects.toMatchObject({
+      failureCode: "invalid_config",
+    });
+    expect(existsSync(join(m.dir, "sessions.json"))).toBe(false);
+    expect(existsSync(m.env.FAKE_PROMPT)).toBe(false);
+    expect(m.starts()).toHaveLength(1);
+  },
+);
+
+it("lists Codex models once on first start, never on send or resume", async () => {
+  const { m, d, rec } = open();
+  m.env.FAKE_LISTS = join(m.dir, "lists");
+  const opts = startOpts(m.dir, "hello");
+  await d.start(opts);
+  await rec.turn(1);
+  await d.send("again", false);
+  await rec.turn(2);
+  await d.stop();
+  const resumed = new CodexDriver({ env: m.env }, rec.sink);
+  try {
+    const session = rec.events.find((e) => e.type === "session");
+    expect(await resumed.resume(session?.sessionId ?? "", opts)).toBe(true);
+    expect(readFileSync(m.env.FAKE_LISTS, "utf8")).toBe("list");
+  } finally {
+    await resumed.stop();
+  }
+});
+
+it("rejects a Codex thread that substituted another model", async () => {
+  const { m, d, rec } = open({ FAKE_THREAD_MODEL: "other" });
+  m.env.FAKE_PROMPT = join(m.dir, "prompt");
+  await expect(d.start(startOpts(m.dir, "hello"))).rejects.toMatchObject({
+    failureCode: "invalid_config",
+  });
+  expect(existsSync(m.env.FAKE_PROMPT)).toBe(false);
+  expect(rec.types()).not.toContain("session");
+});
+it("keeps Codex defaults without a model list", async () => {
+  const { m, d, rec } = open();
+  m.env.FAKE_LISTS = join(m.dir, "lists");
+  const { model, effort, ...defaults } = startOpts(m.dir, "hello");
+  await d.start(defaults);
+  await rec.turn(1);
+  expect(existsSync(m.env.FAKE_LISTS)).toBe(false);
+});
+it.each(["basic", "", "unlisted"])(
+  "refuses effort-only Codex choice when thread model %j cannot confirm it",
+  async (model) => {
+    const { d, m, rec } = open({
+      FAKE_THREAD_MODEL: model,
+      FAKE_MODELS: JSON.stringify([
+        { model: "basic", supportedReasoningEfforts: [] },
+        { model: "advanced", supportedReasoningEfforts: [{ reasoningEffort: "high" }] },
+      ]),
+    });
+    m.env.FAKE_PROMPT = join(m.dir, "prompt");
+    const { model: unused, ...opts } = startOpts(m.dir, "hello");
+    await expect(d.start(opts)).rejects.toMatchObject({ failureCode: "invalid_config" });
+    expect(rec.types()).not.toContain("session");
+    expect(existsSync(m.env.FAKE_PROMPT)).toBe(false);
+  },
+);
+it("refuses an explicit Codex model when thread start omits its model", async () => {
+  const { d, m } = open({ FAKE_THREAD_MODEL: "" });
+  await expect(d.start(startOpts(m.dir, "hello"))).rejects.toMatchObject({
+    failureCode: "invalid_config",
+  });
+});

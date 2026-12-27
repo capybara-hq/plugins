@@ -40,6 +40,7 @@ import { serviceSpecLoader } from "../src/service.js";
 import { pgStore } from "../src/store.js";
 import { rawRequest, removeDir, startTestDaemon, type TestDaemon } from "./daemon/helpers.js";
 import { fakeDeviceHello } from "./fixtures/fake-dial-in/hello.js";
+import { detection } from "./fixtures/mem.js";
 
 /**
  * local-agents in one in-process kernel (api, worker and gateway roles), with a test device
@@ -159,6 +160,7 @@ async function connectMachine(credential: string, deviceId: string) {
             }),
         });
         services.add(service);
+        service.daemon.detectInBackground();
       }
       if (service && placement.placementId !== installed)
         throw Error("Unexpected replacement in kernel fixture.");
@@ -217,10 +219,22 @@ describe("local-agents in a kernel", () => {
     expect(rows.rows.map((r) => r.show_in_picker)).toEqual([true, true, true]);
     const store = pgStore(() => raw.withSchema("plugin_local_agents"));
     const person = { orgId: id, accountId: id };
-    expect(
-      await store.setShowInPicker({ ...person, accountId: randomUUID() }, id, "kimi", false),
-    ).toBe(false);
-    expect(await store.setShowInPicker(person, id, "kimi", false)).toBe(true);
+    const other = { ...person, accountId: randomUUID() };
+    await Promise.all([
+      store.setShowInPicker(other, id, "kimi", false),
+      store.setDefaults(other, id, "kimi", { model: "chosen" }),
+    ]);
+    expect(await store.addedAgent(other, id, "kimi")).toMatchObject({
+      showInPicker: false,
+      defaults: { model: "chosen" },
+    });
+    expect((await store.addedAgent(person, id, "kimi"))?.showInPicker).toBe(true);
+    await store.setDefaults(other, id, "kimi", {});
+    expect(await store.addedAgent(other, id, "kimi")).toMatchObject({
+      showInPicker: false,
+      defaults: {},
+    });
+    await store.setShowInPicker(person, id, "kimi", false);
     expect(
       (await store.addedAgents(person)).filter((a) => !a.showInPicker).map((a) => a.kind),
     ).toEqual(["kimi"]);
@@ -231,8 +245,54 @@ describe("local-agents in a kernel", () => {
     });
   });
 
-  async function addClaude(defaults: { mode?: string } = {}) {
-    const orgId = await createOrg(owner, `Manual-${randomUUID().slice(0, 8)}`);
+  it("fences stale stop and quota errors with the observed cache revision", async () => {
+    const orgId = await createOrg(owner, `Refresh-${randomUUID().slice(0, 8)}`);
+    await enable(owner, orgId, "local-agents");
+    const person = { orgId, accountId: ownerId };
+    const store = pgStore(() => raw.withSchema("plugin_local_agents"));
+    const id = randomUUID();
+    const stoppedStartAt = new Date().toISOString();
+    expect(await store.markStopped(person, id, undefined, stoppedStartAt)).toBe(true);
+    const [stopped] = await store.deviceStates(person, [id]);
+    expect(stopped?.blocked).toMatchObject({ code: "not_running", stoppedStartAt });
+    await store.saveBlocked(person, id, null);
+    expect(await store.markStopped(person, id, stopped?.revision, stoppedStartAt)).toBe(false);
+    const [running] = await store.deviceStates(person, [id]);
+    expect(running?.blocked).toBeNull();
+    expect(await store.markStopped(person, id, running?.revision, stoppedStartAt)).toBe(true);
+    const now = Date.now();
+    const report = (age: number) =>
+      detection("codex", { checkedAt: new Date(now - age).toISOString(), loggedIn: age !== 0 });
+    expect(await store.saveDetect(person, id, [report(61000)], 60000)).toBe(false);
+    expect(await store.saveDetect(person, id, [report(0)], 60000)).toBe(true);
+    const [negative] = await store.deviceStates(person, [id]);
+    expect(await store.markStopped(person, id, negative?.revision, stoppedStartAt)).toBe(true);
+    expect(await store.saveDetect(person, id, [report(1000)], 60000)).toBe(false);
+    expect((await store.deviceStates(person, [id]))[0]?.detect?.[0]?.loggedIn).toBe(false);
+    const stamp = (ms: number) => ({
+      inventoryAt: new Date(now).toISOString(),
+      startedAt: new Date(now + ms).toISOString(),
+    });
+    await store.saveUsage(person, id, "codex", { windows: [] }, null, stamp(1));
+    const [prior] = await store.usage(person, [id]);
+    if (!prior) throw Error("No prior quota");
+    await store.saveUsage(person, id, "codex", { windows: [], plan: "new" }, null, stamp(3));
+    await store.saveUsage(person, id, "codex", { windows: [] }, null, stamp(2));
+    await store.invalidateUsage(person, prior);
+    const [current] = await store.usage(person, [id]);
+    if (!current) throw Error("Missing newer quota");
+    expect(current.report).toMatchObject({ plan: "new" });
+    await store.invalidateUsage(person, current);
+    await store.saveUsage(person, id, "codex", { windows: [] }, null, stamp(2));
+    expect(await store.usage(person, [id])).toEqual([]);
+    await store.saveUsage(person, id, "codex", { windows: [] }, null, stamp(4));
+    expect(await store.saveDetect(person, id, [report(-5)], 60000)).toBe(true);
+    await store.saveUsage(person, id, "codex", { windows: [] }, null, stamp(6));
+    expect(await store.usage(person, [id])).toEqual([]);
+  });
+
+  async function discoverClaude() {
+    const orgId = await createOrg(owner, `Discovery-${randomUUID().slice(0, 8)}`);
     await enable(owner, orgId, "fake-dial-in");
     await enable(owner, orgId, "local-agents");
 
@@ -265,13 +325,18 @@ describe("local-agents in a kernel", () => {
           }),
         })
         .execute();
-    // the plugin page adds agents (Task 6); here the row is written directly
-    await sql`
-      INSERT INTO plugin_local_agents.added_agents (org_id, account_id, device_id, kind, defaults)
-      VALUES (${orgId}, ${ownerId}, ${deviceId}, 'claude',${JSON.stringify(defaults)})`.execute(
-      raw,
-    );
-
+    const action = async (actionId: string, fields: Record<string, string | boolean> = {}) => {
+      const response = await owner({
+        method: "POST",
+        url: `/api/v1/orgs/${orgId}/ui/actions/local-agents/agents`,
+        payload: { actionId, payload: { deviceId, ...fields }, locale: "en" },
+      });
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json()).not.toMatchObject({ tone: "error" });
+    };
+    await action("setup");
+    const store = pgStore(() => raw.withSchema("plugin_local_agents"));
+    const person = { orgId, accountId: ownerId };
     const targets = await waitFor(async () => {
       const r = await owner({ method: "GET", url: `/api/v1/orgs/${orgId}/conversation-targets` });
       expect(r.statusCode, r.body).toBe(200);
@@ -285,9 +350,11 @@ describe("local-agents in a kernel", () => {
       ).targets.filter((t) => t.extension === "local-agents");
       return list.length > 0 ? list : null;
     });
-    expect(targets.map((t) => t.target.key)).toEqual(["claude"]);
+    expect(targets.map((t) => t.target.key)).toEqual(["claude", "codex", "agy"]);
     expect(targets[0]?.target.devices.map((d) => d.deviceId)).toEqual([deviceId]);
-    // the first read asked for a background detect; its device event fills the cache
+    expect(await store.addedAgents(person)).toEqual([]);
+    expect((await store.claimTimes(person, [deviceId], "starting")).size).toBe(0);
+    // Startup supplies the inventory, including for subsequent reads.
     const ready = await waitFor(async () => {
       const r = await owner({ method: "GET", url: `/api/v1/orgs/${orgId}/conversation-targets` });
       const t = (
@@ -302,8 +369,9 @@ describe("local-agents in a kernel", () => {
       deviceId,
       models: expect.arrayContaining([expect.objectContaining({ id: "fake-fast" })]),
       efforts: ["low", "high"],
+      defaults: { mode: "manual" },
     });
-    expect(daemon.ops.filter((o) => o.op === "detect")).toHaveLength(1);
+    expect(daemon.ops.filter((o) => o.op === "detect")).toHaveLength(0);
 
     const message = { text: "hello there", clientMessageId: randomUUID() };
     const first = (text = message.text) =>
@@ -316,7 +384,7 @@ describe("local-agents in a kernel", () => {
           message: { ...message, text },
         },
       });
-    return { orgId, deviceId, daemon, first };
+    return { orgId, deviceId, daemon, first, action, store, person };
   }
 
   async function expectMirrored(orgId: string, conversationId: string) {
@@ -346,12 +414,18 @@ describe("local-agents in a kernel", () => {
     }, 30_000);
   }
 
-  it("the first message to an added Claude Code reaches the daemon and its reply is mirrored", async () => {
-    const { orgId, daemon, first } = await addClaude();
+  it("the first message to Claude Code without preferences reaches the daemon and its reply is mirrored", async () => {
+    const { orgId, daemon, first, action, store, person } = await discoverClaude();
     const created = await first();
     expect(created.statusCode, created.body).toBe(201);
     const conversationId = (created.json() as { conversation: { id: string } }).conversation.id;
     await expectMirrored(orgId, conversationId);
+    expect(await store.addedAgents(person)).toEqual([]);
+    await action("setShowInPicker", { kind: "claude", showInPicker: false });
+    expect(await store.conversation(orgId, conversationId)).toMatchObject({
+      kind: "claude",
+      started: true,
+    });
     expect(daemon.ops.filter((o) => o.op === "start")).toEqual([
       expect.objectContaining({
         op: "start",
@@ -369,8 +443,27 @@ describe("local-agents in a kernel", () => {
     ]);
   });
 
+  it("applies selected defaults from the first explicit settings edit", async () => {
+    const { daemon, first, action } = await discoverClaude();
+    await action("setDefaults", {
+      kind: "claude",
+      model: "fake-deep",
+      effort: "high",
+      mode: "manual",
+    });
+    const result = await first();
+    expect(result.statusCode, result.body).toBe(201);
+    await waitFor(() => Promise.resolve(daemon.ops.some((o) => o.op === "start")));
+    expect(daemon.ops.find((o) => o.op === "start")).toMatchObject({
+      kind: "claude",
+      model: "fake-deep",
+      effort: "high",
+      mode: "manual",
+    });
+  });
+
   it("checks the kernel launch digest on the daemon socket before accepting the original admission", async () => {
-    const { orgId, daemon, first } = await addClaude();
+    const { orgId, daemon, first } = await discoverClaude();
     const probes: unknown[] = [];
     daemon.beforeLaunch = async (socket, payload, admission) => {
       const { modeDigest, ...missing } = admission;
@@ -398,7 +491,7 @@ describe("local-agents in a kernel", () => {
   });
 
   it("carries the current tree and turn from the kernel through the service socket for an owner denial", async () => {
-    const { orgId, daemon, first } = await addClaude();
+    const { orgId, daemon, first } = await discoverClaude();
     const created = await first("ask permission");
     expect(created.statusCode, created.body).toBe(201);
     const conversationId = created.json().conversation.id as string;

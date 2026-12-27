@@ -21,8 +21,21 @@ import type {
 import type { AgentDetection, ChoiceOption, UsageReport, UsageWindow } from "../daemon/protocol.js";
 import type { Store } from "./store.js";
 
-/** How long a detect result stays fresh before `targets()` asks for a new one. */
-export const DETECT_FRESH_MS = 60_000;
+/** Maximum delay at receipt. Stored inventory does not age out. */
+export const DETECT_MAX_DELAY_MS = 60_000;
+
+export const DETECT_CLOCK_LEAD_MS = 5_000;
+
+// The daemon timestamps every tool at probe start on the device clock. Use
+// the oldest observation in the batch. Allow small positive clock drift, but
+// reject impossible dates before comparing batches.
+export function detectionTime(agents: AgentDetection[], receivedAt: number): number | undefined {
+  if (!agents.length) return undefined;
+  const times = agents.map((d) => Date.parse(d.checkedAt ?? ""));
+  if (times.some((t) => !Number.isFinite(t) || t > receivedAt + DETECT_CLOCK_LEAD_MS))
+    return undefined;
+  return Math.min(...times);
+}
 
 // capybara:allow-module-state read-only list of the external conversation states, never written
 const STATES: readonly string[] = ["running", "waiting", "idle", "ended"];
@@ -198,7 +211,7 @@ export function createMirror(deps: MirrorDeps): (e: ServiceEvent) => Promise<voi
     if ("detect" in body) {
       const agents = parseDetections(body.detect);
       if (agents === null) log.warn("local-agents: a malformed detect report was dropped", where);
-      else await store.saveDetect(owner, e.deviceId, agents, DETECT_FRESH_MS);
+      else await store.saveDetect(owner, e.deviceId, agents, DETECT_MAX_DELAY_MS);
       return;
     }
     if ("usage" in body) {
@@ -206,11 +219,20 @@ export function createMirror(deps: MirrorDeps): (e: ServiceEvent) => Promise<voi
       const kind = record(u) && isKind(u.kind) ? u.kind : undefined;
       const report =
         kind === undefined ? null : parseUsageReport((u as { report?: unknown }).report);
-      if (kind === undefined || report === null) {
+      if (
+        !record(u) ||
+        typeof u.inventoryAt !== "string" ||
+        typeof u.startedAt !== "string" ||
+        kind === undefined ||
+        report === null
+      ) {
         log.warn("local-agents: a malformed usage report was dropped", where);
         return;
       }
-      await store.saveUsage(owner, e.deviceId, kind, report, usageHint(report));
+      await store.saveUsage(owner, e.deviceId, kind, report, usageHint(report), {
+        inventoryAt: u.inventoryAt,
+        startedAt: u.startedAt,
+      });
       return;
     }
 

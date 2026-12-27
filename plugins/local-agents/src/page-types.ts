@@ -10,13 +10,19 @@ export const PAGE = "agents";
 
 /** The queries of the page. */
 export const QUERY_DEVICES = "devices";
+export const QUERY_SETUP_STATUS = "setupStatus";
 export const QUERY_USAGE = "usage";
 
-/** The actions of the page. */
-export const ACTION_ADD = "add";
-export const ACTION_REMOVE = "remove";
+/** Both setup operations accept exactly {deviceId}. Setup never refreshes the fleet. */
+export const ACTION_SETUP = "setup";
+export type SetupState = "unknown" | "setup" | "waiting" | "restarting" | "blocked" | "running";
+export type SetupResult = { state: SetupState; name?: string };
+/** Both preference actions require deviceId and kind. Defaults replace only the options. */
 export const ACTION_SET_SHOW_IN_PICKER = "setShowInPicker";
 export const ACTION_SET_DEFAULTS = "setDefaults";
+/** Rescan the tools on exactly one running device with {deviceId}. */
+export const ACTION_RESCAN = "rescan";
+/** Refresh quota on a running service with {deviceId}, or all running services with {}. */
 export const ACTION_REFRESH_USAGE = "refreshUsage";
 
 export interface Text {
@@ -43,18 +49,14 @@ export interface AgentDefaultsView {
   mode?: string;
 }
 
-/**
- * One agent on one device. `ready`: added and usable; `pending`: added, waiting for `step`
- * (it turns ready by itself once the step is done); `not_added`: not added yet; `unknown`:
- * added, the device has not reported yet.
- */
+/** One supported agent on a device. Visibility is independent of readiness. */
 export interface AgentView {
   kind: AgentKind;
   label: string;
-  status: "ready" | "pending" | "not_added" | "unknown";
+  status: "ready" | "pending" | "unknown";
   /** The version the device reported, when the agent is installed. */
   version?: string;
-  /** Whether detect found the agent on the device (not added agents show it), null: not known. */
+  /** Whether detect found the agent on the device, null: not known. */
   found: boolean | null;
   showInPicker: boolean;
   minVersion?: string;
@@ -87,6 +89,7 @@ export interface AgentView {
 }
 
 export interface DeviceView {
+  setupState: SetupState;
   deviceId: string;
   name: string;
   online: boolean;
@@ -117,8 +120,10 @@ export interface UsageWindowView {
   resetsAt: string | null;
 }
 
-/** An added agent's usage: windows, or `unsupported` with the reason. */
+/** An agent's usage: windows, or `unsupported` with the reason. */
 export interface UsageView {
+  /** The tool observation this reading belongs to, matched against AgentView.checkedAt. */
+  inventoryAt: string;
   deviceId: string;
   kind: AgentKind;
   windows?: UsageWindowView[];

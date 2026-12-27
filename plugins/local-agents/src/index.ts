@@ -22,8 +22,8 @@ export default defineExtension({
     {
       value: "conversation-target@1",
       purpose: {
-        zh: "把本人电脑上已添加的编程智能体（Claude Code、Codex、Antigravity）作为会话对象，接收会话消息并返回它们的回复",
-        en: "Offers the coding agents added on the person's own computer (Claude Code, Codex, Antigravity) as conversation targets that receive the conversation's messages and return their replies",
+        zh: "把本人电脑上检测到的编程智能体（Claude Code、Codex、Antigravity）作为会话对象，接收会话消息并返回它们的回复",
+        en: "Offers the coding agents detected on the person's own computer (Claude Code, Codex, Antigravity) as conversation targets that receive the conversation's messages and return their replies",
       },
     },
   ],
@@ -40,8 +40,8 @@ export default defineExtension({
   permissions: {
     client: {
       purpose: {
-        zh: "在成员的浏览器中运行「本地智能体」页面的代码，用于添加智能体和查看其用量",
-        en: "Runs the code of the Local agents page in members' browsers, where they add agents and see their usage",
+        zh: "在成员的浏览器中运行「本地智能体」页面的代码，用于配置智能体和查看其用量",
+        en: "Runs the code of the Local agents page in members' browsers, where they configure agents and see their usage",
       },
     },
     ui: {
@@ -49,8 +49,8 @@ export default defineExtension({
         {
           value: PAGE,
           purpose: {
-            zh: "在组织导航中显示「本地智能体」页面，列出本人设备上检测到和已添加的智能体",
-            en: "Shows the Local agents page in the org navigation, listing the agents detected and added on the person's devices",
+            zh: "在组织导航中显示「本地智能体」页面，列出本人设备上检测到的智能体",
+            en: "Shows the Local agents page in the org navigation, listing the agents detected on the person's devices",
           },
         },
       ],
@@ -82,8 +82,8 @@ export default defineExtension({
       {
         value: "added_agents",
         purpose: {
-          zh: "保存成员在自己设备上添加的智能体及其默认模型、推理强度和模式",
-          en: "Stores the agents each member added on their own devices with their default model, effort and mode",
+          zh: "保存成员在自己设备上为智能体设置的可见性和默认模型、推理强度和模式",
+          en: "Stores each member’s agent visibility on their own devices and the default model, effort and mode",
         },
       },
       {
@@ -96,8 +96,8 @@ export default defineExtension({
       {
         value: "agent_usage",
         purpose: {
-          zh: "保存每个已添加智能体最近一次测得的用量及据此生成的提示",
-          en: "Stores each added agent's last measured usage report and the hint computed from it",
+          zh: "保存每个智能体最近一次测得的用量及据此生成的提示",
+          en: "Stores each agent's last measured usage report and the hint computed from it",
         },
       },
       {
@@ -117,8 +117,8 @@ export default defineExtension({
       {
         value: "pending_deletes",
         purpose: {
-          zh: "记录已删除、但设备尚未清理其会话记录的会话，待下次连上该设备时再删除",
-          en: "Records deleted conversations whose session the device has not removed yet, delivered on the next contact with that device",
+          zh: "记录设备尚未清理的会话，仅在重试对应会话的删除操作时继续清理",
+          en: "Tracks pending device session removal for retries of the matching conversation deletion",
         },
       },
     ],
