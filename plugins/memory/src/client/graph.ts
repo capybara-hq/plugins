@@ -526,10 +526,10 @@ function agentCaption(ctx: CanvasRenderingContext2D, name: string, room: number)
   if (!graphemes) return "…";
   let prefix = "";
   for (const { segment } of graphemes.segment(name)) {
-    if (ctx.measureText(prefix + segment + "…").width > room) break;
+    if (ctx.measureText(`${prefix + segment}…`).width > room) break;
     prefix += segment;
   }
-  return prefix + "…";
+  return `${prefix}…`;
 }
 
 /** Draws one frame. */

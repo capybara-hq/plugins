@@ -6,6 +6,7 @@ import { act, createElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as graph from "../src/client/graph.js";
 import { DELETE_CONFIRM } from "../src/client/i18n.js";
+import { navigationTarget } from "../src/client/memory-controls.js";
 import { MemoryPage } from "../src/client/page.js";
 import extension from "../src/client.js";
 import type { GraphNode, MemoryDetail, MemoryPageData } from "../src/page.js";
@@ -217,6 +218,16 @@ afterEach(() => {
   host = undefined;
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+it("enters the graph at the last memory when navigating backwards", () => {
+  const order = [2, 5, 8];
+  for (const key of ["ArrowLeft", "ArrowUp"]) {
+    expect(navigationTarget(key, order, -1)).toBe(8);
+    expect(navigationTarget(key, order, 2)).toBe(8);
+    expect(navigationTarget(key, order, 8)).toBe(5);
+  }
+  expect(navigationTarget("ArrowRight", order, -1)).toBe(2);
 });
 
 describe("memory page", () => {

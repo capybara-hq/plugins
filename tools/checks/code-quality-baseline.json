@@ -305,9 +305,9 @@
     "nestedTernaries": 3
   },
   "plugins/memory/src/client/page.tsx": {
-    "lines": 1292,
+    "lines": 1280,
     "complexFunctions": 4,
-    "nestedTernaries": 3
+    "nestedTernaries": 2
   },
   "plugins/memory/src/page.ts": {
     "complexFunctions": 1,

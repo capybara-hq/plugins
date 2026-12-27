@@ -287,7 +287,7 @@ describe("drawing", () => {
   });
 
   it("fits the agent name beside the graph edge without splitting a grapheme or changing the original", () => {
-    const name = "Dev👩‍💻" + "团队".repeat(30);
+    const name = `Dev👩‍💻${"团队".repeat(30)}`;
     const sim = layout({ nodes: NODES, edges: EDGES, agentLabel: name }, { now: NOW });
     const r = recorder();
     draw(r.ctx, sim, { k: 1, x: 32, y: 100 }, palette, { ...state(false), width: 286 });

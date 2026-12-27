@@ -27,11 +27,6 @@
   min-height: 520px;
 }
 
-/* No memories: the page is as tall as what it shows, not a viewport-high empty box. */
-.cx-memory-page[data-empty="true"] {
-  height: auto;
-}
-
 /*
  * 全屏: the page fills the browser tab as an overlay of the web page (the shell behind it stays
  * in the document), never the display's fullscreen; below the sheets and dialogs (40 and up).
@@ -246,12 +241,6 @@
   text-align: center;
 }
 
-/* No memories: a compact empty state, not a viewport-high blank panel. */
-.cx-memory-page[data-empty="true"] .cx-memory-main {
-  justify-content: center;
-  min-height: 220px;
-}
-
 .cx-memory-state-icon {
   display: inline-flex;
   align-items: center;
@@ -290,6 +279,17 @@
       transparent 60%
     ),
     var(--cb-panel-2);
+}
+
+/* No memories: the page is as tall as what it shows, not a viewport-high empty box. */
+.cx-memory-page[data-empty="true"] {
+  height: auto;
+}
+
+/* No memories: a compact empty state, not a viewport-high blank panel. */
+.cx-memory-page[data-empty="true"] .cx-memory-main {
+  justify-content: center;
+  min-height: 220px;
 }
 
 .cx-memory-stage {
