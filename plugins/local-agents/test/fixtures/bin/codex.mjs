@@ -30,6 +30,16 @@ logStart("codex");
 startChild();
 garbage();
 
+function threadInfo(id, cwd) {
+  return {
+    id,
+    cwd,
+    ephemeral: false,
+    path: join(cwd, "history"),
+    ...JSON.parse(process.env.FAKE_THREAD_FIELDS ?? "{}"),
+  };
+}
+
 let threadN = 0;
 let turnN = 0;
 let itemN = 0;
@@ -265,7 +275,7 @@ readJsonLines((m) => {
       const id = `thr_${process.pid}_${++threadN}`;
       rememberSession(id);
       reply(m.id, {
-        thread: { id },
+        thread: threadInfo(id, p.cwd),
         model:
           process.env.FAKE_THREAD_MODEL === ""
             ? undefined
@@ -276,7 +286,7 @@ readJsonLines((m) => {
     }
     case "thread/resume":
       if (!knownSessions().includes(p.threadId)) fail(m.id, `thread not found: ${p.threadId}`);
-      else reply(m.id, { thread: { id: p.threadId } });
+      else reply(m.id, { thread: threadInfo(p.threadId, p.cwd), cwd: p.cwd });
       return;
     case "turn/start": {
       if (process.env.FAKE_PROMPT) writeFileSync(process.env.FAKE_PROMPT, "prompt");

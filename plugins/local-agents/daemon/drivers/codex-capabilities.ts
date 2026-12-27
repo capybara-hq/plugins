@@ -43,6 +43,24 @@ export async function codexCapabilities(peer: JsonRpcPeer, timeoutMs: number, li
   return { loggedIn, models, efforts: [...efforts] };
 }
 
+/** A successful turn alone says nothing about whether the thread has a rollout. */
+export function threadStorage(result: unknown, id: string, cwd: string) {
+  const response = obj(result);
+  const thread = obj(response?.thread);
+  if (!thread || thread.id !== id || response?.cwd !== cwd || thread.cwd !== cwd) return undefined;
+  if (thread.ephemeral === true && thread.path == null) return "new_conversation";
+  const path = str(thread.path);
+  if (thread.ephemeral !== false || !path?.startsWith("/") || path.includes("\0")) return undefined;
+  if (
+    path
+      .slice(1)
+      .split("/")
+      .some((part) => !part || part === "." || part === "..")
+  )
+    return undefined;
+  return "attempt";
+}
+
 export function checkThreadModel(
   opts: { model?: string; effort?: string },
   model: string | undefined,

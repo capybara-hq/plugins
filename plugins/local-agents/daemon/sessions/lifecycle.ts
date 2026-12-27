@@ -2,8 +2,87 @@
 
 import type { ServiceControlEnvelope, TreeStop } from "@capybara-hq/plugin-sdk";
 import { sameTree, targetOf } from "../trees.js";
+import { stillAdmittedDirectory } from "../workspace.js";
 import { closeRequests, emitExternal, emitState, endTurn } from "./driver-events.js";
 import { closeEvents, type EndReason, exclusive, type Live, type SessionContext } from "./types.js";
+
+/** Freeze the driver response while the original live binding still owns the tree. */
+function candidate(ctx: SessionContext, live: Live) {
+  const { meta, binding } = live;
+  if (
+    !live.launched ||
+    !live.settled ||
+    live.unconfirmedIdentities ||
+    live.endReason === "failed" ||
+    meta.running ||
+    meta.pendingTurns.length ||
+    live.requests.size ||
+    ctx.live.get(binding.conversationId) !== live ||
+    meta.conversationId !== binding.conversationId ||
+    meta.orgId !== binding.orgId ||
+    meta.deviceId !== binding.deviceId ||
+    meta.accountId !== binding.accountId ||
+    meta.kind !== binding.agent ||
+    meta.mode !== binding.mode
+  )
+    return;
+  const latest = meta.handled.at(-1);
+  if (!latest || typeof latest === "string" || !sameTree(latest.work, binding)) return;
+  const proof = live.driver.resumeEvidence?.();
+  if (
+    !proof?.sessionId ||
+    proof.sessionId !== meta.driverSessionId ||
+    proof.cwd !== live.launchCwd ||
+    (meta.driverCwd !== undefined && meta.driverCwd !== proof.cwd)
+  )
+    return;
+  return proof.disposition;
+}
+
+const VERIFY_MS = 200;
+
+/** A stalled filesystem may occupy one slot, never a growing backlog of optional reads. */
+async function verified(ctx: SessionContext, live: Live): Promise<boolean> {
+  if (ctx.verifyingResume) return false;
+  ctx.verifyingResume = true;
+  const deadline = performance.now() + VERIFY_MS;
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), VERIFY_MS);
+  });
+  // The losing promise cannot mutate a fence. Release the slot only once its I/O has settled.
+  const check = stillAdmittedDirectory(live.binding, ctx.home, live.launchCwd)
+    .then((ok) => ok && performance.now() < deadline && ctx.store.matches(live.meta))
+    .catch(() => false)
+    .finally(() => {
+      ctx.verifyingResume = false;
+    });
+  try {
+    return (await Promise.race([check, timeout])) && performance.now() < deadline;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function stopFenced(ctx: SessionContext, live: Live, mode: "shutdown" | "terminate") {
+  let seal: ReturnType<SessionContext["trees"]["fence"]>;
+  let resume: ReturnType<typeof candidate>;
+  try {
+    seal = ctx.trees.fence(live.binding, live.endReason);
+    try {
+      if (seal) resume = candidate(ctx, live);
+    } catch {
+      // Failure to collect optional evidence cannot change the stop.
+    }
+  } finally {
+    live.settled = false;
+    await live.driver.stop();
+  }
+  // An exited leader can leave descendants behind. Reap those before any hint I/O.
+  // Shutdown retains its existing recovery-time confirmation before publication.
+  if (mode === "terminate") await ctx.trees.confirm(live.binding);
+  if (seal && resume && (await verified(ctx, live))) seal(live.binding.conversationId, resume);
+}
 
 /**
  * The daemon exits: every agent process ends and what the drivers still report is dropped (a
@@ -16,14 +95,11 @@ export async function closeAllSessions(ctx: SessionContext): Promise<void> {
   for (const live of lives) {
     live.revoked = true;
     clearTimeout(live.timer);
-    try {
-      ctx.trees.fence(live.binding);
-    } catch {
-      ctx.log("Could not persist tree fence on shutdown.");
-    }
   }
   await Promise.all(
-    lives.map((l) => l.driver.stop().catch((e: unknown) => ctx.log(`stop on close: ${String(e)}`))),
+    lives.map((l) =>
+      stopFenced(ctx, l, "shutdown").catch((e: unknown) => ctx.log(`stop on close: ${String(e)}`)),
+    ),
   );
   await Promise.all(lives.map((l) => l.chain.catch(() => undefined)));
 }
@@ -102,12 +178,7 @@ async function runTermination(
   reason: "cancelled" | "interrupted",
 ): Promise<void> {
   // Even a failed journal write must stop execution. Never acknowledge it as durable.
-  try {
-    ctx.trees.fence(live.binding, live.endReason);
-  } finally {
-    await live.driver.stop();
-  }
-  await ctx.trees.confirm(live.binding);
+  await stopFenced(ctx, live, "terminate");
   await exclusive(live, async () => {
     if (ctx.isClosed()) return;
     await closeRequests(ctx, live, reason === "cancelled" ? "cancelled" : "stopped");

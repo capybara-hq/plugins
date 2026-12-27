@@ -31,6 +31,7 @@ import {
   codexCapabilities,
   codexLogin,
   codexUsageReport,
+  threadStorage,
 } from "./codex-capabilities.js";
 import {
   type Env,
@@ -390,6 +391,7 @@ interface CodexTurn {
 export class CodexDriver extends BaseDriver {
   private peer: JsonRpcPeer | undefined;
   private active: CodexTurn | undefined;
+  private storage: ReturnType<typeof threadStorage>;
   protected readonly requests = new Map<
     string,
     { rpcId: number | string; peer: JsonRpcPeer; results: Map<string, unknown> }
@@ -564,20 +566,22 @@ export class CodexDriver extends BaseDriver {
           "not_logged_in",
         );
       if (selected) checkChoices(opts, capabilities);
+      let r: Json;
       if (this.sessionId !== undefined) {
-        await peer.request(
+        r = await peer.request<Json>(
           "thread/resume",
           { threadId: this.sessionId, ...settings, excludeTurns: true },
           this.ms(REQUEST_TIMEOUT_MS),
         );
       } else {
-        const r = await peer.request<Json>("thread/start", settings, this.ms(REQUEST_TIMEOUT_MS));
+        r = await peer.request<Json>("thread/start", settings, this.ms(REQUEST_TIMEOUT_MS));
         if (selected) checkThreadModel(opts, str(r.model), capabilities);
         const id = str(obj(r.thread)?.id);
         if (id === undefined) throw new Error("Codex started no thread.");
         this.sessionId = id;
         this.emit({ type: "session", sessionId: id }, epoch);
       }
+      this.storage = threadStorage(r, this.sessionId, opts.cwd);
     } catch (e) {
       await killTree(proc, 1000);
       if (e instanceof LaunchError) throw e;
@@ -662,7 +666,7 @@ export class CodexDriver extends BaseDriver {
           params.threadId === this.sessionId &&
           this.active?.confirmedStart
         )
-          this.confirmed("idle");
+          this.confirmed("idle", this.storage);
         if (status === "failed") {
           const why = str(obj(turn?.error)?.message) ?? this.lastError ?? "Codex failed the turn.";
           this.endTurn("failed", vendorFailure(why), epoch);

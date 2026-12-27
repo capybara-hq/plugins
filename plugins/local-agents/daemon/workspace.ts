@@ -1,4 +1,5 @@
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 function expand(value: string, home: string): string {
@@ -50,4 +51,17 @@ export function admittedDirectory(
   if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel))
     throw Error("Working directory is outside the selected root.");
   return cwd;
+}
+
+/** Recheck previously admitted canonical paths for a display hint only. Never create a directory. */
+export async function stillAdmittedDirectory(
+  binding: { root: string; cwd: string },
+  home: string,
+  launchCwd: string,
+): Promise<boolean> {
+  if (expand(binding.cwd, home) !== launchCwd) return false;
+  for (const path of new Set([expand(binding.root, home), launchCwd])) {
+    if (!(await lstat(path)).isDirectory() || (await realpath(path)) !== path) return false;
+  }
+  return true;
 }

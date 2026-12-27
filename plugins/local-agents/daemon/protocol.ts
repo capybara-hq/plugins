@@ -209,6 +209,13 @@ export type DriverTurn = Pick<DriverStartOptions, "messageId" | "checkTurn"> & {
 /** Positive in-memory evidence only. Missing observations are unknown. */
 export type DriverObservation = "idle" | "running";
 
+/** Private to the daemon. Match against durable identity and admission before using. */
+export type DriverResumeEvidence = Readonly<{
+  sessionId: string;
+  cwd: string;
+  disposition: "attempt" | "new_conversation";
+}>;
+
 /**
  * One agent process of one conversation. Every `start` and every `send` that resolves ends in
  * exactly one `turn` event (a send queued behind a running turn too); a call that throws reports
@@ -217,6 +224,7 @@ export type DriverObservation = "idle" | "running";
 export interface Driver {
   /** Passive snapshot. Must never probe, launch, dispatch or refresh the driver. */
   observe?(): DriverObservation | undefined;
+  resumeEvidence?(): DriverResumeEvidence | undefined;
   readonly interruptReason?: "cancelled";
   /** Starts the first turn; returns once it runs (its events come through the sink). */
   start(opts: DriverStartOptions): Promise<void>;

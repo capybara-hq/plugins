@@ -108,6 +108,7 @@ export class AcpDriver extends BaseDriver {
   private version: string | undefined;
   private mode!: LocalAgentModeSpec;
   private session: Json = {};
+  private resumable = false;
   private readonly configured = new Map<string, string>();
   private restore = false;
   private applying = false;
@@ -303,9 +304,7 @@ export class AcpDriver extends BaseDriver {
       );
       if (init.protocolVersion !== 1)
         throw new LaunchError(
-          "This version speaks ACP protocol " +
-            String(init.protocolVersion) +
-            "; Capybara supports 1.",
+          `This version speaks ACP protocol ${String(init.protocolVersion)}; Capybara supports 1.`,
           "invalid_config",
         );
       if (d.agentName && !d.agentName.test(str(obj(init.agentInfo)?.name) ?? ""))
@@ -324,21 +323,16 @@ export class AcpDriver extends BaseDriver {
         this.observed = current(session);
         this.opened = true;
       };
+      const method = obj(obj(caps?.sessionCapabilities)?.resume)
+        ? "session/resume"
+        : caps?.loadSession === true
+          ? "session/load"
+          : undefined;
       if (this.sessionId !== undefined) {
-        const method = obj(obj(caps?.sessionCapabilities)?.resume)
-          ? "session/resume"
-          : caps?.loadSession === true
-            ? "session/load"
-            : undefined;
         if (!method)
           throw new LaunchError("This version cannot pick a session up.", "resume_failed");
-        await this.call(
-          peer,
-          method,
-          { ...args, sessionId: this.sessionId },
-          REQUEST_TIMEOUT_MS,
-          opened,
-        );
+        const request = { ...args, sessionId: this.sessionId };
+        await this.call(peer, method, request, REQUEST_TIMEOUT_MS, opened);
       } else {
         await this.call(peer, "session/new", args, REQUEST_TIMEOUT_MS, opened);
         const sessionId = str(this.session.sessionId);
@@ -359,6 +353,9 @@ export class AcpDriver extends BaseDriver {
       }
       await this.setMode(peer);
       await this.keepIfCurrent(epoch, proc);
+      const { sessionId: id, cwd } = this.session;
+      const same = id === undefined || id === this.sessionId;
+      this.resumable = !!method && same && (cwd === undefined || cwd === opts.cwd);
       this.verifyConfig(this.session);
       this.configured.clear();
       if (closed !== undefined) throw this.failure(new Error(closed), "process");
@@ -543,7 +540,9 @@ export class AcpDriver extends BaseDriver {
         if (epoch !== this.epoch) return;
         this.flushMessage();
         this.prompting = false;
-        const reason = result.stopReason;
+        const { stopReason: reason, sessionId, cwd } = result;
+        if (cwd !== undefined && cwd !== this.opts?.cwd) this.resumable = false;
+        if (sessionId !== undefined && sessionId !== this.sessionId) this.resumable = false;
         if (reason === "max_tokens" || reason === "max_turn_requests") this.reportLimit();
         if (this.cancelling) return this.endTurn("ended");
         this.output?.drain(() => {
@@ -559,7 +558,8 @@ export class AcpDriver extends BaseDriver {
             reason === "max_turn_requests" ||
             reason === "cancelled"
           ) {
-            this.confirmed("idle");
+            const ok = reason === "end_turn" && this.resumable && !this.cancelling;
+            this.confirmed("idle", ok ? "attempt" : undefined);
             this.endTurn("ended");
           } else this.endTurn("failed", "Unexpected ACP stop reason.");
         });

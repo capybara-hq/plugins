@@ -158,6 +158,7 @@ export class ClaudeDriver extends BaseDriver {
   private currentMessage: string | undefined;
   private input: ClaudeInput | undefined;
   private interrupting = false;
+  private launchSession: string | undefined;
   private controlSeq = 0;
 
   override observe() {
@@ -262,6 +263,7 @@ export class ClaudeDriver extends BaseDriver {
     this.claimLaunch(original);
     const resume = this.sessionId !== undefined;
     const sessionId = this.sessionId ?? randomUUID();
+    this.launchSession = sessionId;
     const args = claudeArgs(opts, native, sessionId, resume);
     const proc = spawnAgent(original.file, args, { cwd: opts.cwd, env: this.ctx.env }, (child) =>
       this.recordLaunch(child),
@@ -369,7 +371,13 @@ export class ClaudeDriver extends BaseDriver {
 
   private onSystem(m: Json): void {
     const id = str(m.session_id);
-    if (m.subtype !== "init" || !id || id === this.sessionId) return;
+    if (m.subtype !== "init") return;
+    const cwdChanged = m.cwd !== undefined && m.cwd !== this.opts?.cwd;
+    if (cwdChanged || (id && id !== this.launchSession)) {
+      this.launchSession = undefined;
+      this.resumeProof = undefined;
+    }
+    if (!id || id === this.sessionId) return;
     if (this.input) this.input.changed = true;
     this.sessionId = id;
     this.emit({ type: "session", sessionId: id });
@@ -461,7 +469,8 @@ export class ClaudeDriver extends BaseDriver {
     // evidence additionally requires the original session to have stayed bound.
     const stableSession = !this.input.changed && this.input.session === this.sessionId;
     if (m.type === "result") {
-      if (stableSession && m.subtype === "success" && m.is_error === false) this.confirmed("idle");
+      if (stableSession && m.subtype === "success" && m.is_error === false)
+        this.confirmed("idle", this.sessionId === this.launchSession ? "attempt" : undefined);
     } else if (mainReply(m)) {
       this.input.acknowledged = true;
       if (stableSession) this.confirmed("running");

@@ -52,7 +52,7 @@ readJsonLines((msg) => {
       return reply({
         protocolVersion: cfg.protocol ?? 1,
         agentInfo: { name: cfg.name ?? "Fake" },
-        agentCapabilities: {
+        agentCapabilities: cfg.caps ?? {
           loadSession: true,
           sessionCapabilities: cfg.load ? {} : { resume: {} },
         },
@@ -67,6 +67,7 @@ readJsonLines((msg) => {
       }
       return reply({
         sessionId,
+        cwd: cfg.sessionCwd,
         modes,
         models: { availableModels: [{ modelId: "m" }] },
         configOptions: cfg.config ? configOptions : undefined,
@@ -186,7 +187,11 @@ readJsonLines((msg) => {
       if (cfg.unknown) emit({ method: "fs/read_text_file", id: 85 });
       if (params.prompt[0].text === "ask") return ask();
       update(text);
-      return reply({ stopReason: cfg.stop ?? "end_turn" });
+      return reply({
+        stopReason: cfg.stop ?? "end_turn",
+        sessionId: cfg.promptSession,
+        cwd: cfg.promptCwd,
+      });
     case "session/cancel":
       if (deferredMode) {
         const done = deferredMode;
