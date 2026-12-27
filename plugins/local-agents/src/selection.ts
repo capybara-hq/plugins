@@ -6,6 +6,7 @@ import {
 import type { AgentDetection, AgentKind } from "../daemon/protocol.js";
 import { restarting } from "./device-link.js";
 import { effortsFor } from "./efforts.js";
+import { DETECT_FRESH_MS, detectionTime } from "./mirror.js";
 import { SERVICE } from "./service.js";
 import type { AddedAgent, AgentDefaults, DeviceState } from "./store.js";
 
@@ -27,9 +28,10 @@ export function canDetect({ device, state, starting }: DiscoveryDevice): boolean
 }
 
 export function freshDetection(state: DeviceState | undefined, at: number): boolean {
-  return (
-    state?.detect != null && state.detectExpiresAt !== null && state.detectExpiresAt.getTime() > at
-  );
+  if (!state?.detect || !state.detectExpiresAt || state.detectExpiresAt.getTime() <= at)
+    return false;
+  const measured = detectionTime(state.detect, at);
+  return measured !== undefined && measured + DETECT_FRESH_MS > at;
 }
 
 export function readiness(d: AgentDetection | undefined): boolean | null {
@@ -83,7 +85,8 @@ export function selectAgent(
   const { mode, modes } = modesFor(kind, detected, defaults.mode);
   defaults.mode = mode;
   const fresh = freshDetection(state, at);
-  const available = canDetect(source) && fresh;
+  const eligible = canDetect(source);
+  const available = eligible && fresh;
   let ready: boolean | null = false;
   if (!device.online || restarting(device)) ready = null;
   else if (available) ready = readiness(detected);
@@ -96,6 +99,7 @@ export function selectAgent(
     ready,
     fresh,
     visible: preference?.showInPicker !== false && (installed || offlinePreference),
+    awaitingDetection: eligible && !fresh,
     launchable: available && installed && ready !== false,
   };
 }

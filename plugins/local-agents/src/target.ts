@@ -276,6 +276,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     b: Budget,
   ) => {
     const blocked = await reach(a, row.deviceId, b, true);
+    if (blocked === "offline") throw new Error(OFFLINE_TEXT);
     if (blocked !== undefined)
       return failTurn(a, blocked === "host_consent_missing" ? "policy" : "target_unavailable");
     // A slow ensure can outlive the report, a preference edit or the enrollment.
@@ -287,14 +288,9 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       store.addedAgent(owner, row.deviceId, row.kind),
     ]);
     if (!source) return failTurn(a, "target_unavailable");
+    if (!device.online) throw new Error(OFFLINE_TEXT);
     const latest = selectAgent(source, row.kind, preference ? [preference] : [], now().getTime());
-    if (
-      !latest.visible ||
-      !latest.launchable ||
-      !latest.detected ||
-      !validChoices(latest.detected, row.options)
-    )
-      return failTurn(a, "target_unavailable");
+    if (!mayLaunch(latest, row)) return failTurn(a, "target_unavailable");
     // a start the daemon already took (its reply was lost) is taken as this message: the daemon
     // answers ok either way, and the row is marked started
     const reply = await ask(
@@ -397,15 +393,25 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     };
   }
 
-  // An unconfirmed delivery can be retried by start or by a later send. The
-  // recorded binding wins, but a retry must still pass current admission.
+  // Resolving a start without a receipt ends the conversation. When a probe is
+  // still outstanding, throw so the kernel can redeliver the original message.
+  function mayLaunch(selected: ReturnType<typeof selectAgent>, row: ConversationRow) {
+    if (selected.awaitingDetection)
+      throw new Error("Local agent detection is pending. Retry the first message.");
+    return (
+      selected.visible &&
+      selected.launchable &&
+      selected.detected &&
+      validChoices(selected.detected, row.options)
+    );
+  }
+
   async function launch(
-    a: ConversationTargetCall & { conversationId: string; text: string; messageId: string },
+    a: StartCall,
     deviceId: string,
     kind: AgentKind,
     b: Budget,
     recorded: ConversationRow | undefined,
-    first?: StartCall,
   ) {
     const owner = { orgId: a.orgId, accountId: a.accountId };
     const device = await deviceOf(a, deviceId, b);
@@ -415,8 +421,8 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     if (!source || preference?.showInPicker === false) return failTurn(a, "target_unavailable");
     const selected = selectAgent(source, kind, preference ? [preference] : [], now().getTime());
     let row = recorded;
-    if (!row && first) {
-      const options = firstOptions(first, kind, selected);
+    if (!row) {
+      const options = firstOptions(a, kind, selected);
       if (selected.fresh && selected.detected && !validChoices(selected.detected, options))
         return failTurn(a, "target_unavailable");
       row = await store.recordConversation({
@@ -427,11 +433,10 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
         options,
       });
     }
-    if (!row || row.accountId !== a.accountId || row.deviceId !== deviceId || row.kind !== kind)
+    if (row.accountId !== a.accountId || row.deviceId !== deviceId || row.kind !== kind)
       return failTurn(a, "target_unavailable");
     if (row.started) return;
-    if (!selected.launchable || !selected.detected || !validChoices(selected.detected, row.options))
-      return failTurn(a, "target_unavailable");
+    if (!mayLaunch(selected, row)) return failTurn(a, "target_unavailable");
     await deliverStart(a, row, a.text, a.messageId, b);
   }
 
@@ -439,7 +444,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     async targets(a) {
       const owner = { orgId: a.orgId, accountId: a.accountId };
       const devices = await deviceAccess.personalDevices(owner);
-      const sources = await refresher.discover(a, devices, true);
+      const sources = await refresher.discover(a, devices);
       const preferences = await store.addedAgents(owner);
       const at = now().getTime();
       const out: ConversationTargetInfo[] = [];
@@ -473,16 +478,15 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
           return failTurn(a, "target_unavailable");
         if (row.started) return;
       }
-      return launch(a, a.deviceId, a.targetKey, b, row, a);
+      return launch(a, a.deviceId, a.targetKey, b, row);
     },
 
     async send(a): Promise<ConversationTargetResult> {
       const b = budgetOf(a, START_BUDGET_MS);
       const row = await ownRow(a);
       if (row === undefined) return failTurn(a, "resume_failed");
-      // Retry an unconfirmed start. The daemon deduplicates by message ID and refuses
-      // to replace a live tree with another launch.
-      if (!row.started) return launch(a, row.deviceId, row.kind, b, row);
+      // The kernel accepted the first message before issuing send. A lost
+      // markStarted write cannot turn this new message into another launch.
       const blocked = await reach(a, row.deviceId, b);
       if (blocked !== undefined)
         return failTurn(a, blocked === "host_consent_missing" ? "policy" : "target_unavailable");
@@ -580,9 +584,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     /**
      * Removes the session (its transcript) from the device. A host service gets no
      * conversation-deleted notice from the kernel, so the deletion is owed (`pending_deletes`)
-     * until the daemon confirms it: this call throws while the device is offline or does not
-     * answer (the kernel delivers it again), and the next contact with the device (a page load,
-     * the new conversation page) delivers what is still owed after the kernel's retries ended.
+     * until the daemon confirms it. Only the matching deleted invocation can deliver it.
      * Handling it again is harmless: the owed row names the device after the conversation's own
      * row is gone, and the daemon's delete of an unknown session is ok.
      */

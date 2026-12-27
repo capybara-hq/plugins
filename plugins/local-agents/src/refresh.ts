@@ -32,9 +32,6 @@ export const STARTING_GUARD_MS = 120_000;
 const USAGE_CLAIM_GUARD_MS = 60_000;
 /** How often a blocked device (consent) is checked again by passive reads. */
 const UNBLOCK_CLAIM_GUARD_MS = 5_000;
-/** How often owed deletions are tried on a device by passive reads. */
-const DELETES_CLAIM_GUARD_MS = 30_000;
-
 /**
  * The longest a passive read waits for the background work it started (the service's start may
  * take far longer on a device that never ran it): it answers from the cache after that.
@@ -65,26 +62,6 @@ export function createRefresher(deps: RefreshDeps) {
   const { store, deviceAccess, log, now } = deps;
   const request = daemonRequest(deviceAccess);
   const waitMs = deps.waitMs ?? BACKGROUND_WAIT_MS;
-
-  /** Delivers one owed deletion to the device's running daemon (kept owed on any failure). */
-  async function deliverDelete(
-    scope: { person: DevicePersonHandle; deviceId: string },
-    owner: Owner,
-    conversationId: string,
-  ): Promise<void> {
-    try {
-      const r = await request(scope, { op: "delete", conversationId }, SHORT_TIMEOUT_MS, true);
-      if (!r.ok) throw new Error(r.error);
-      await store.clearPendingDelete(owner.orgId, conversationId);
-    } catch (e) {
-      log.warn("local-agents: an owed deletion did not reach the device; it stays owed", {
-        orgId: owner.orgId,
-        deviceId: scope.deviceId,
-        conversationId,
-        err: errText(e),
-      });
-    }
-  }
 
   /**
    * Starts the background work due on the device and waits for it at most {@link waitMs}.
@@ -136,11 +113,8 @@ export function createRefresher(deps: RefreshDeps) {
     // probe's claim to pass
     const recheck =
       blocked !== null && asks.length === 0 && (await claim("unblock", UNBLOCK_CLAIM_GUARD_MS));
-    const deletes = await store.pendingDeletes(owner, deviceId);
-    const deliver = deletes.length > 0 && (await claim("deletes", DELETES_CLAIM_GUARD_MS));
     // a probe claimed by another call or replica is still running: fresh results are coming
-    if (asks.length === 0 && !recheck && !deliver)
-      return { blocked, asked: due && blocked === null };
+    if (asks.length === 0 && !recheck) return { blocked, asked: due && blocked === null };
 
     const scope = { person: a.person, deviceId };
     let detached = false;
@@ -180,9 +154,8 @@ export function createRefresher(deps: RefreshDeps) {
         return { blocked: null, asked: false };
       }
       let rotating = false;
-      await Promise.all([
-        ...(deliver ? deletes.map((id) => deliverDelete(scope, owner, id)) : []),
-        ...asks.map((ask) =>
+      await Promise.all(
+        asks.map((ask) =>
           request(scope, ask, SHORT_TIMEOUT_MS).then(
             (r) => {
               if (!r.ok)
@@ -206,7 +179,7 @@ export function createRefresher(deps: RefreshDeps) {
             },
           ),
         ),
-      ]);
+      );
       return rotating
         ? { blocked: null, asked: true, restarting: true }
         : { blocked: null, asked: due };
@@ -297,11 +270,7 @@ export function createRefresher(deps: RefreshDeps) {
 
   /** Ask only running services. Acknowledgement precedes the actual event, so
    * wait briefly for the shared cache, including claims held by other replicas. */
-  async function discover(
-    a: ConversationTargetCall,
-    devices: PersonalDeviceView[],
-    deliverDeletes = false,
-  ) {
+  async function discover(a: ConversationTargetCall, devices: PersonalDeviceView[]) {
     const owner = { orgId: a.orgId, accountId: a.accountId };
     const initial = await snapshot(owner, devices);
     const eligible = initial.filter(canDetect);
@@ -309,25 +278,7 @@ export function createRefresher(deps: RefreshDeps) {
     let detached = false;
     const expired = () => detached || a.signal.aborted;
     a.signal.throwIfAborted();
-    const deletes = deliverDeletes
-      ? eligible.map(async ({ device: { deviceId } }) => {
-          const ids = await store.pendingDeletes(owner, deviceId);
-          if (
-            !ids.length ||
-            !(await store.claimRefresh(owner, deviceId, "deletes", DELETES_CLAIM_GUARD_MS))
-          )
-            return;
-          if (expired()) return;
-          await Promise.all(
-            ids.map((id) => deliverDelete({ person: a.person, deviceId }, owner, id)),
-          );
-        })
-      : [];
-    await within(
-      Promise.all([...deletes, waitForEvents(a, owner, due, expired)]),
-      waitMs,
-      a.signal,
-    );
+    await within(waitForEvents(a, owner, due, expired), waitMs, a.signal);
     detached = true;
     a.signal.throwIfAborted();
     if (!due.length) return initial;

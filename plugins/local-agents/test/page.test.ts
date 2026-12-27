@@ -22,8 +22,8 @@ import {
 import type { DevicesResult, UsageResult } from "../src/page-types.js";
 import {
   BOX,
-  detection,
   fakeCtx,
+  detection as fixtureDetection,
   MAC,
   ME,
   MemStore,
@@ -38,6 +38,8 @@ const OWNER = { orgId: ORG, accountId: ME };
 let store: MemStore;
 let c: ReturnType<typeof fakeCtx>;
 let now: number;
+const detection = (kind: AgentKind, over: Partial<AgentDetection> = {}) =>
+  fixtureDetection(kind, { checkedAt: new Date(now).toISOString(), ...over });
 
 beforeEach(() => {
   store = new MemStore();
@@ -778,6 +780,7 @@ describe("remove and defaults", () => {
     expect(await save("limited", "raw-id")).toHaveProperty("invalidate");
     const view = async () => (await devices()).devices[0]?.agents.find((a) => a.kind === "codex");
     expect((await view())?.defaults.effort).toBe("raw-id");
+    now++;
     await saveDetect([
       detection("codex", { models: [{ id: "limited", label: "Limited", efforts: [] }] }),
     ]);

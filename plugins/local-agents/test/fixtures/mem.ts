@@ -7,6 +7,7 @@ import type {
 } from "@capybara-hq/plugin-sdk";
 import { DeviceAccessError } from "@capybara-hq/plugin-sdk";
 import type { AgentDetection, AgentKind, AgentReply, UsageReport } from "../../daemon/protocol.js";
+import { DETECT_CLOCK_LEAD_MS, detectionTime } from "../../src/mirror.js";
 import type {
   AddedAgent,
   AgentDefaults,
@@ -141,8 +142,27 @@ export class MemStore implements Store {
   }
   async saveDetect(o: Owner, deviceId: string, detect: AgentDetection[], freshMs: number) {
     const s = this.state(o, deviceId);
+    const receivedAt = this.clock();
+    const measured = detectionTime(detect, receivedAt);
+    if (!detect.length) {
+      s.detect = [];
+      s.detectExpiresAt = new Date(receivedAt);
+      return;
+    }
+    if (s.detectExpiresAt) {
+      if (measured === undefined) return;
+      if (s.detect?.length === 0 && s.detectExpiresAt.getTime() >= measured) return;
+      if (
+        s.detect?.some((d) => {
+          const t = Date.parse(d.checkedAt ?? "");
+          return t >= measured && t <= receivedAt + DETECT_CLOCK_LEAD_MS;
+        })
+      )
+        return;
+    }
     s.detect = detect;
-    s.detectExpiresAt = new Date(this.clock() + freshMs);
+    s.detectExpiresAt =
+      measured === undefined ? null : new Date(Math.min(measured, receivedAt) + freshMs);
   }
   async saveBlocked(o: Owner, deviceId: string, blocked: Blocked | null) {
     this.state(o, deviceId).blocked = blocked;

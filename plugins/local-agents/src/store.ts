@@ -7,6 +7,7 @@
 import type { LocalizedName } from "@capybara-hq/plugin-sdk";
 import { type Kysely, sql } from "kysely";
 import type { AgentDetection, AgentKind, UsageReport } from "../daemon/protocol.js";
+import { DETECT_CLOCK_LEAD_MS, detectionTime } from "./mirror.js";
 
 /** The options a person set as an added agent's defaults (the plugin page writes them). */
 export interface AgentDefaults {
@@ -365,7 +366,19 @@ export function pgStore(getDb: () => Kysely<any>): Store {
     },
 
     async saveDetect(o, deviceId, detect, freshMs) {
-      const expires = sql<Date>`now() + make_interval(secs => ${freshMs / 1000})`;
+      const receivedAt = Date.now();
+      const measured = detectionTime(detect, receivedAt);
+      const checkedAt = measured === undefined ? null : new Date(measured).toISOString();
+      const ceiling = new Date(receivedAt + DETECT_CLOCK_LEAD_MS).toISOString();
+      // An empty scan invalidates the previous result. With no device timestamp,
+      // its immediate expiry also fences older reports by receipt time.
+      let expires =
+        checkedAt === null
+          ? null
+          : sql<Date>`least(now(), ${checkedAt}::timestamptz) + make_interval(secs => ${freshMs / 1000})`;
+      if (!detect.length) expires = sql<Date>`${new Date(receivedAt).toISOString()}::timestamptz`;
+      // Compare under the conflict lock. All incoming measurements must follow
+      // the previous batch. Ignore impossible dates already in the database.
       await getDb()
         .insertInto("device_state")
         .values({
@@ -376,11 +389,23 @@ export function pgStore(getDb: () => Kysely<any>): Store {
           detect_expires_at: expires,
         })
         .onConflict((oc) =>
-          oc.columns(["org_id", "account_id", "device_id"]).doUpdateSet({
-            detect: json(detect),
-            detect_expires_at: expires,
-            updated_at: sql`now()`,
-          }),
+          oc
+            .columns(["org_id", "account_id", "device_id"])
+            .doUpdateSet({
+              detect: json(detect),
+              detect_expires_at: expires,
+              updated_at: sql`now()`,
+            })
+            .where(sql<boolean>`
+              excluded.detect = '[]'::jsonb or device_state.detect_expires_at is null or (
+                excluded.detect_expires_at is not null and
+                (device_state.detect <> '[]'::jsonb or device_state.detect_expires_at < ${checkedAt}::timestamptz)
+                and not exists (
+                  select 1 from jsonb_array_elements(device_state.detect) as item
+                  where item->>'checkedAt' between ${checkedAt}::text and ${ceiling}::text
+                )
+              )
+            `),
         )
         .execute();
     },

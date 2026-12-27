@@ -30,6 +30,7 @@ export function fakeDetection(kind: AgentKind): AgentDetection {
   return {
     kind,
     installed: true,
+    checkedAt: new Date().toISOString(),
     version: "0.0.0-fake",
     minVersion: "0.0",
     outdated: false,
