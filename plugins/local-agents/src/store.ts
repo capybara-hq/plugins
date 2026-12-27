@@ -38,7 +38,7 @@ export interface DeviceState {
   deviceId: string;
   /** The agents the daemon last detected, null before any report. */
   detect: AgentDetection[] | null;
-  /** When `detect` stops being fresh. */
+  /** Observation ordering marker. Null means no validated batch. */
   detectExpiresAt: Date | null;
   blocked: Blocked | null;
 }
@@ -115,7 +115,12 @@ export interface Store {
   ): Promise<void>;
   /** Gives a claim up (the refresh it guarded did not happen), so the next read may ask again. */
   releaseClaim(o: Owner, deviceId: string, what: string): Promise<void>;
-  saveDetect(o: Owner, deviceId: string, detect: AgentDetection[], freshMs: number): Promise<void>;
+  saveDetect(
+    o: Owner,
+    deviceId: string,
+    detect: AgentDetection[],
+    freshMs: number,
+  ): Promise<boolean>;
   /** Ignore errors for an observation another replica already replaced. */
   markStopped(o: Owner, deviceId: string, revision: string | undefined): Promise<boolean>;
   invalidateUsage(o: Owner, previous: UsageRow): Promise<void>;
@@ -380,6 +385,8 @@ export function pgStore(getDb: () => Kysely<any>): Store {
     async saveDetect(o, deviceId, detect, freshMs) {
       const receivedAt = Date.now();
       const measured = detectionTime(detect, receivedAt);
+      if (detect.length && (measured === undefined || receivedAt - measured >= freshMs))
+        return false;
       const checkedAt = measured === undefined ? null : new Date(measured).toISOString();
       const ceiling = new Date(receivedAt + DETECT_CLOCK_LEAD_MS).toISOString();
       // An empty scan invalidates the previous result. With no device timestamp,
@@ -391,7 +398,7 @@ export function pgStore(getDb: () => Kysely<any>): Store {
       if (!detect.length) expires = sql<Date>`${new Date(receivedAt).toISOString()}::timestamptz`;
       // Compare under the conflict lock. All incoming measurements must follow
       // the previous batch. Ignore impossible dates already in the database.
-      await getDb()
+      const saved = await getDb()
         .insertInto("device_state")
         .values({
           org_id: o.orgId,
@@ -419,7 +426,9 @@ export function pgStore(getDb: () => Kysely<any>): Store {
               )
             `),
         )
-        .execute();
+        .returning("device_id")
+        .executeTakeFirst();
+      return saved !== undefined;
     },
 
     async markStopped(o, deviceId, revision) {
@@ -436,7 +445,6 @@ export function pgStore(getDb: () => Kysely<any>): Store {
             .doUpdateSet({
               blocked,
               updated_at: sql`now()`,
-              detect_expires_at: null,
             })
             .where(sql<boolean>`device_state.updated_at::text=${revision ?? null}`),
         )

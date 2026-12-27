@@ -21,15 +21,14 @@ import type {
 import type { AgentDetection, ChoiceOption, UsageReport, UsageWindow } from "../daemon/protocol.js";
 import type { Store } from "./store.js";
 
-/** How long a detect result stays fresh before `targets()` asks for a new one. */
-export const DETECT_FRESH_MS = 60_000;
+/** Maximum delay at receipt. Stored inventory does not age out. */
+export const DETECT_MAX_DELAY_MS = 60_000;
 
 export const DETECT_CLOCK_LEAD_MS = 5_000;
 
 // The daemon timestamps every tool at probe start on the device clock. Use
 // the oldest observation in the batch. Allow small positive clock drift, but
-// never let the cache outlive a full interval from receipt or a future report
-// prevent later valid observations from being recorded.
+// reject impossible dates before comparing batches.
 export function detectionTime(agents: AgentDetection[], receivedAt: number): number | undefined {
   if (!agents.length) return undefined;
   const times = agents.map((d) => Date.parse(d.checkedAt ?? ""));
@@ -212,7 +211,7 @@ export function createMirror(deps: MirrorDeps): (e: ServiceEvent) => Promise<voi
     if ("detect" in body) {
       const agents = parseDetections(body.detect);
       if (agents === null) log.warn("local-agents: a malformed detect report was dropped", where);
-      else await store.saveDetect(owner, e.deviceId, agents, DETECT_FRESH_MS);
+      else await store.saveDetect(owner, e.deviceId, agents, DETECT_MAX_DELAY_MS);
       return;
     }
     if ("usage" in body) {

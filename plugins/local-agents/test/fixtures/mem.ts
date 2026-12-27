@@ -138,31 +138,32 @@ export class MemStore implements Store {
     const s = this.state(o, deviceId);
     const receivedAt = this.clock();
     const measured = detectionTime(detect, receivedAt);
+    if (detect.length && (measured === undefined || receivedAt - measured >= freshMs)) return false;
     if (!detect.length) {
       s.revision = String(++this.revision);
       s.detect = [];
       s.detectExpiresAt = new Date(receivedAt);
-      return;
+      return true;
     }
     if (s.detectExpiresAt) {
-      if (measured === undefined) return;
-      if (s.detect?.length === 0 && s.detectExpiresAt.getTime() >= measured) return;
+      if (measured === undefined) return false;
+      if (s.detect?.length === 0 && s.detectExpiresAt.getTime() >= measured) return false;
       if (
         s.detect?.some((d) => {
           const t = Date.parse(d.checkedAt ?? "");
           return t >= measured && t <= receivedAt + DETECT_CLOCK_LEAD_MS;
         })
       )
-        return;
+        return false;
     }
     s.revision = String(++this.revision);
     s.detect = detect;
     s.detectExpiresAt =
       measured === undefined ? null : new Date(Math.min(measured, receivedAt) + freshMs);
+    return true;
   }
   async markStopped(o: Owner, deviceId: string, revision: string | undefined) {
     if (this.states.get(this.key(o, deviceId))?.revision !== revision) return false;
-    this.state(o, deviceId).detectExpiresAt = null;
     await this.saveBlocked(o, deviceId, { code: "not_running", message: "Stopped" });
     return true;
   }

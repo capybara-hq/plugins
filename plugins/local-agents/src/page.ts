@@ -19,18 +19,11 @@ import type {
 import { localAgentModePolicy } from "@capybara-hq/plugin-sdk";
 import type { AgentDetection, AgentKind } from "../daemon/protocol.js";
 import { MODE_LABELS } from "./client/copy.js";
-import {
-  daemonRequest,
-  isRestarting,
-  REFUSAL_TEXT,
-  refusalOf,
-  restarting,
-  within,
-} from "./device-link.js";
+import { isRestarting, REFUSAL_TEXT, refusalOf, restarting, within } from "./device-link.js";
 import { INSTALL, LOGIN_COMMAND, UPGRADE_COMMAND } from "./guidance.js";
-import { DETECT_FRESH_MS, parseDetections, parseUsageReport, usageHint } from "./mirror.js";
 import {
   ACTION_REFRESH_USAGE,
+  ACTION_RESCAN,
   ACTION_SET_DEFAULTS,
   ACTION_SET_SHOW_IN_PICKER,
   ACTION_SETUP,
@@ -55,19 +48,11 @@ import {
   setupState,
   startPending,
 } from "./refresh.js";
-import {
-  canDetect,
-  type DiscoveryDevice,
-  readiness,
-  selectAgent,
-  validChoices,
-} from "./selection.js";
+import { canDetect, type DiscoveryDevice, selectAgent, validChoices } from "./selection.js";
 import { SERVICE } from "./service.js";
 import type { AddedAgent, AgentDefaults, Blocked, Owner, Store } from "./store.js";
 import { AGENT_TARGETS, defaultModelUnavailable, isKind, labelOf } from "./target.js";
 
-/** The daemon's answer to a probe the person waits for (agy's usage takes 4–8 s). */
-const PROBE_TIMEOUT_MS = 30_000;
 const text = (zh: string, en: string): Text => ({ zh, en });
 
 /** The device program is too old for host services, or the machine is not a Mac. */
@@ -295,11 +280,9 @@ function refusal(state: DiscoveryDevice["state"]) {
 export function createPage(deps: PageDeps) {
   const { store, deviceAccess, log } = deps;
   const now = deps.now ?? (() => new Date());
-  const request = daemonRequest(deviceAccess);
   const refresher = createRefresher({
     store,
     deviceAccess,
-    spec: deps.spec,
     log,
     now,
     ...(deps.backgroundWaitMs !== undefined && { waitMs: deps.backgroundWaitMs }),
@@ -338,14 +321,6 @@ export function createPage(deps: PageDeps) {
     await store.finishClaim(owner, deviceId, STARTING_CLAIM, claimedAt, NOT_STARTED);
   }
 
-  function quotaKinds(source: DiscoveryDevice, preferences: AddedAgent[]) {
-    const at = now().getTime();
-    return AGENT_TARGETS.map((t) => t.kind).filter((kind) => {
-      const selected = selectAgent(source, kind, preferences, at);
-      return selected.visible && selected.launchable;
-    });
-  }
-
   async function load(a: UiOrgQueryArgs) {
     const owner = ownerOf(a);
     const devices = await deviceAccess.personalDevices(owner);
@@ -369,28 +344,47 @@ export function createPage(deps: PageDeps) {
     const sources = await refresher.snapshot(owner, devices);
     const rows = await Promise.all(
       sources.map(async (source) => {
-        const kinds = a.query === QUERY_USAGE ? quotaKinds(source, preferences) : [];
+        const kinds = a.query === QUERY_USAGE ? refresher.quotaKinds(source, preferences) : [];
         const result = await refresher.refreshIfDue(a, source, kinds, usage);
         return {
-          source: result.stopped
-            ? ((await refresher.snapshot(owner, [source.device]))[0] ?? source)
-            : source,
+          source,
           rotating: restarting(source.device) || result.restarting,
           asked: result.asked,
-          invalidated: result.invalidated,
+          probed: result.probed,
         };
       }),
     );
     const asked = rows.some((r) => r.asked || r.rotating || setupState(r.source) === "waiting");
-    const current = rows.some((r) => r.invalidated) ? await store.usage(owner, ids) : usage;
-    return { rows, preferences, usage: current, asked };
+    if (!rows.some((r) => r.probed)) return { rows, preferences, usage, asked };
+    // A slow quota call can outlive a connection, a preference or a sign-in.
+    const current = (await deviceAccess.personalDevices(owner)).filter((d) =>
+      ids.includes(d.deviceId),
+    );
+    const [latest, saved, reports] = await Promise.all([
+      refresher.snapshot(owner, current),
+      store.addedAgents(owner),
+      store.usage(
+        owner,
+        current.map((d) => d.deviceId),
+      ),
+    ]);
+    return {
+      rows: latest.map((source) => ({
+        source,
+        rotating: rows.some(
+          (r) => r.source.device.deviceId === source.device.deviceId && r.rotating,
+        ),
+      })),
+      preferences: saved,
+      usage: reports,
+      asked,
+    };
   }
 
   function agentView(
     kind: AgentKind,
     source: DiscoveryDevice,
     preferences: AddedAgent[],
-    checking: boolean,
   ): AgentView {
     const { device, state } = source;
     const added = preferences.find((x) => x.deviceId === device.deviceId && x.kind === kind);
@@ -436,9 +430,7 @@ export function createPage(deps: PageDeps) {
       if (detect.versionStatus) view.versionStatus = detect.versionStatus;
     }
     if (!device.online) return view;
-    if (checking && selected.awaitingDetection && selected.visible && readiness(detect) !== false)
-      view.rechecking = true;
-    if ((selected.launchable || view.rechecking) && detect?.loggedIn === null) {
+    if (selected.launchable && detect?.loggedIn === null) {
       const command = kind === "qwen" ? "qwen → /auth" : LOGIN_COMMAND[kind];
       view.loginHint = text(
         `无法确认登录状态。你可以先启动，如需登录，请在终端使用 ${command}。`,
@@ -456,7 +448,7 @@ export function createPage(deps: PageDeps) {
 
   async function devicesQuery(a: UiOrgQueryArgs): Promise<DevicesResult> {
     const { rows, preferences, asked } = await load(a);
-    const out: DeviceView[] = rows.map(({ source, rotating, asked: checking }) => {
+    const out: DeviceView[] = rows.map(({ source, rotating }) => {
       const { device: d, state } = source;
       const blocked = refusal(state);
       const kinds = displayedKinds(source, preferences);
@@ -468,7 +460,7 @@ export function createPage(deps: PageDeps) {
         lastSeenAt: d.lastSeenAt ?? null,
         serviceVersion: start?.version ?? null,
         setupState: rotating ? "restarting" : setupState(source),
-        agents: kinds.map((kind) => agentView(kind, source, preferences, checking && !rotating)),
+        agents: kinds.map((kind) => agentView(kind, source, preferences)),
       };
       if (start) view.serviceState = start.state;
       if (rotating) {
@@ -495,9 +487,8 @@ export function createPage(deps: PageDeps) {
       const matched = rows.find((r) => r.source.device.deviceId === row.deviceId);
       if (!matched || matched.rotating || !canDetect(matched.source)) continue;
       const { source } = matched;
-      // A recheck preserves the previous report and its age.
       const selected = selectAgent(source, row.kind, preferences, now().getTime());
-      if (!selected.visible || readiness(selected.detected) === false) continue;
+      if (!selected.visible || !selected.launchable) continue;
       const base = {
         deviceId: row.deviceId,
         kind: row.kind,
@@ -681,45 +672,19 @@ export function createPage(deps: PageDeps) {
     return DONE;
   }
 
-  async function refreshDevice(a: UiOrgActionArgs, source: DiscoveryDevice) {
-    if (!canDetect(source)) return;
-    const owner = ownerOf(a);
-    const { device } = source;
-    const scope = { person: a.person, deviceId: device.deviceId };
-    const probe = async (current: DiscoveryDevice, kind?: AgentKind) => {
-      try {
-        return await request(
-          scope,
-          kind ? { op: "usage", kind } : { op: "detect" },
-          PROBE_TIMEOUT_MS,
-          true,
-        );
-      } catch (error) {
-        await refresher.noteStopped(owner, current, error);
-        throw error;
-      }
-    };
-    const reply = await probe(source);
-    const agents = reply.ok && "agents" in reply ? parseDetections(reply.agents) : null;
-    if (!agents) throw new Error("Detection failed.");
-    await store.saveDetect(owner, device.deviceId, agents, DETECT_FRESH_MS);
-    const [updated] = await refresher.snapshot(owner, [device]);
-    if (!updated) return;
-    const kinds = quotaKinds(updated, await store.addedAgents(owner));
-    const reports = await store.usage(owner, [device.deviceId]);
-    const results = await Promise.allSettled(
-      kinds.map(async (kind) => {
-        const reply = await probe(updated, kind);
-        const report = reply.ok && "usage" in reply ? parseUsageReport(reply.usage) : null;
-        if (!report) {
-          const prior = reports.find((r) => r.kind === kind);
-          if (prior) await store.invalidateUsage(owner, prior);
-          throw new Error("Quota refresh failed.");
-        }
-        await store.saveUsage(owner, device.deviceId, kind, report, usageHint(report));
-      }),
-    );
-    for (const result of results) if (result.status === "rejected") throw result.reason;
+  async function rescan(a: UiOrgActionArgs, deviceId: string) {
+    const device = await deviceOf(a, deviceId);
+    if (!device) return refuse(NOT_YOUR_DEVICE);
+    if (!device.online) return refuse(OFFLINE);
+    if (restarting(device)) return ROTATING;
+    const [source] = await refresher.snapshot(ownerOf(a), [device]);
+    if (!source || !canDetect(source)) return refuse(UNREACHABLE);
+    try {
+      await refresher.rescan(a, source);
+      return DONE;
+    } catch (error) {
+      return isRestarting(error) ? ROTATING : { ...DONE, ...refuse(UNREACHABLE) };
+    }
   }
 
   async function refreshUsage(a: UiOrgActionArgs, deviceId?: string) {
@@ -730,7 +695,7 @@ export function createPage(deps: PageDeps) {
     if (deviceId !== undefined && targets.length !== 1) return refuse(NOT_YOUR_DEVICE);
     if (deviceId !== undefined && !targets[0]?.online) return refuse(OFFLINE);
     const sources = await refresher.snapshot(owner, targets);
-    const results = await Promise.allSettled(sources.map((s) => refreshDevice(a, s)));
+    const results = await Promise.allSettled(sources.map((s) => refresher.refreshDevice(a, s)));
     if (
       targets.some(restarting) ||
       results.some((r) => r.status === "rejected" && isRestarting(r.reason))
@@ -766,6 +731,7 @@ export function createPage(deps: PageDeps) {
       if (a.actionId === ACTION_REFRESH_USAGE && Object.keys(p).length === 0)
         return refreshUsage(a);
       const id = singleId(p);
+      if (a.actionId === ACTION_RESCAN) return id ? rescan(a, id) : malformed;
       if (a.actionId === ACTION_SETUP) return id ? setup(a, id) : malformed;
       if (a.actionId === ACTION_REFRESH_USAGE) return id ? refreshUsage(a, id) : malformed;
       if (

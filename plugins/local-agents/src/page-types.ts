@@ -20,7 +20,9 @@ export type SetupResult = { state: SetupState; name?: string };
 /** Both preference actions require deviceId and kind. Defaults replace only the options. */
 export const ACTION_SET_SHOW_IN_PICKER = "setShowInPicker";
 export const ACTION_SET_DEFAULTS = "setDefaults";
-/** Refresh a running service with {deviceId}, or all running services with {}. */
+/** Rescan the tools on exactly one running device with {deviceId}. */
+export const ACTION_RESCAN = "rescan";
+/** Refresh quota on a running service with {deviceId}, or all running services with {}. */
 export const ACTION_REFRESH_USAGE = "refreshUsage";
 
 export interface Text {
@@ -52,8 +54,6 @@ export interface AgentView {
   kind: AgentKind;
   label: string;
   status: "ready" | "pending" | "unknown";
-  /** Keep the chat link during a recheck. This never authorizes launch. */
-  rechecking?: true;
   /** The version the device reported, when the agent is installed. */
   version?: string;
   /** Whether detect found the agent on the device, null: not known. */

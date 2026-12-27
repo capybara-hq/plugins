@@ -231,48 +231,103 @@ describe("devices", () => {
     expect(c.requests).toEqual([]);
   });
 
-  it("asks for a background detect when the cache is stale, with the person's handle", async () => {
-    const who = person();
-    await page().query({
-      ...base(),
-      person: who,
-      query: "devices",
-      params: {},
-      signal: new AbortController().signal,
-    } as unknown as UiOrgQueryArgs);
-    expect(c.requests.map((r) => r.body)).toEqual([{ op: "detect", background: true }]);
+  it("waits for startup inventory without probing, then rescans only the requested device", async () => {
+    c.devices.push({ ...(c.devices[0] as PersonalDeviceView), deviceId: BOX });
+    expect((await devices()).devices[0]?.agents[0]?.found).toBeNull();
+    await usage();
+    await act("refreshUsage", {});
+    expect(c.requests).toEqual([]);
+    daemon([detection("claude")]);
+    expect(await act("rescan", { deviceId: MAC })).toEqual({ invalidate: ["devices", "usage"] });
+    expect(c.requests.map((r) => [r.deviceId, r.body])).toEqual([[MAC, { op: "detect" }]]);
     expect(c.ensured).toEqual([]);
     expect(c.requestOpts[0]?.ifRunning).toBe(true);
-    expect(c.requests[0]?.person).toBe(who);
-    expect(c.requests[0]?.deviceId).toBe(MAC);
+    expect((await devices()).devices[0]?.agents[0]?.status).toBe("ready");
+    expect(store.added).toEqual([]);
   });
 
+  it.each([
+    "offline",
+    "disabled",
+    "waiting",
+    "denied",
+    "ambiguous",
+    "missing",
+    "blocked",
+    "rotating",
+    "starting",
+  ])("never rescans a %s device", async (state) => {
+    const d = c.devices[0] as PersonalDeviceView;
+    if (state === "offline") d.online = false;
+    if (state === "disabled") d.hostServices = false;
+    if (state === "waiting" || state === "denied") d.hostServiceStarts = [outcome(state)];
+    if (state === "missing") d.hostServiceStarts = [];
+    if (state === "ambiguous") d.hostServiceStarts.push(outcome("denied"));
+    if (state === "blocked") await store.saveBlocked(OWNER, MAC, NOT_STARTED);
+    if (state === "rotating") d.restartingHostServices = ["agents"];
+    if (state === "starting") await store.claimRefresh(OWNER, MAC, "starting", 120000);
+    await act("rescan", { deviceId: MAC });
+    expect(c.requests).toEqual([]);
+    expect(c.ensured).toEqual([]);
+  });
+
+  it.each(["revoked", "late", "bad", "newer", "rotation"])(
+    "rejects a %s rescan result",
+    async (change) => {
+      await saveDetect([detection("claude", { loggedIn: false })]);
+      now++;
+      const old = detection("claude");
+      c.answer(async () => {
+        if (change === "revoked") c.devices.length = 0;
+        if (change === "late") now += 61000;
+        if (change === "bad") delete old.checkedAt;
+        if (change === "newer") {
+          now++;
+          await saveDetect([detection("claude", { installed: false })]);
+        }
+        if (change === "rotation")
+          (c.devices[0] as PersonalDeviceView).restartingHostServices = ["agents"];
+        return { ok: true, agents: [old] };
+      });
+      const result = await act("rescan", { deviceId: MAC });
+      expect(result).toHaveProperty("tone", "error");
+      const [state] = await store.deviceStates(OWNER, [MAC]);
+      expect(state?.detect?.[0]).toMatchObject(
+        change === "newer" ? { installed: false } : { loggedIn: false },
+      );
+    },
+  );
+
   it.each([true, null])(
-    "preserves the chat affordance during a delayed recheck with login %s",
+    "preserves the chat affordance after 60 seconds with login %s",
     async (loggedIn) => {
       const checkedAt = new Date(now).toISOString();
       await saveDetect([detection("claude", { loggedIn })]);
       now += 60001;
       const pending = await devices();
       const agent = pending.devices[0]?.agents[0];
-      expect(agent).toMatchObject({ checkedAt, rechecking: true, status: "unknown" });
+      expect(agent).toMatchObject({ checkedAt, status: "ready" });
       if (loggedIn === null) expect(agent?.loginHint?.en).toContain("login");
       expect(
         await act("setDefaults", { deviceId: MAC, kind: "claude", mode: "manual" }),
-      ).toHaveProperty("tone", "error");
-      expect(c.requests.map((r) => r.body)).toEqual([{ op: "detect", background: true }]);
+      ).not.toHaveProperty("tone", "error");
+      expect(c.requests).toEqual([]);
       await saveDetect([detection("claude", { loggedIn: false })]);
       const result = (await devices()).devices[0]?.agents[0];
       expect(result).not.toHaveProperty("rechecking");
       expect(result).toMatchObject({ loggedIn: false, status: "pending" });
     },
   );
-  it.each(["passive", "manual"])(
+  it.each(["passive", "manual", "rescan"])(
     "permits explicit recovery after %s observation of a stopped service",
     async (mode) => {
+      await saveDetect([detection("claude")]);
       c.setRunning(false);
-      if (mode === "passive") expect((await devices()).devices[0]?.setupState).toBe("setup");
-      else expect(await act("refreshUsage", { deviceId: MAC })).toHaveProperty("tone", "error");
+      if (mode === "passive") await usage();
+      else
+        expect(
+          await act(mode === "manual" ? "refreshUsage" : "rescan", { deviceId: MAC }),
+        ).toHaveProperty("tone", "error");
       expect(await status()).toEqual({ name: "Mac", state: "setup" });
       expect(c.ensured).toEqual([]);
       await setup();
@@ -284,7 +339,7 @@ describe("devices", () => {
     "preserves an observed stop after ambiguous setup failure until %s",
     async (recovery) => {
       c.setRunning(false);
-      await devices();
+      await act("rescan", { deviceId: MAC });
       c.failEnsure(new Error("transport unavailable"));
       expect(await setup()).toHaveProperty("tone", "error");
       expect(await status()).toEqual({ state: "setup", name: "Mac" });
@@ -309,7 +364,7 @@ describe("devices", () => {
       await setup();
       throw new DeviceAccessError("not_running", "stopped");
     });
-    await devices();
+    await usage();
     expect(c.ensured).toHaveLength(1);
     expect(await status()).toEqual({ name: "Mac", state: "running" });
   });
@@ -317,7 +372,7 @@ describe("devices", () => {
     c.answer(() => {
       throw new Error("not_running");
     });
-    await devices();
+    await act("rescan", { deviceId: MAC });
     await setup();
     expect(await status()).toEqual({ name: "Mac", state: "running" });
     expect(c.ensured).toEqual([]);
@@ -426,6 +481,7 @@ describe("scoped setup", () => {
       { deviceId: MAC, extra: true },
     ]) {
       expect(await status(payload)).toEqual({ state: "unknown" });
+      expect(await act("rescan", payload)).toHaveProperty("tone", "error");
       expect(await act("setup", payload)).toHaveProperty("tone", "error");
       if (JSON.stringify(payload) !== "{}")
         expect(await act("refreshUsage", payload)).toHaveProperty("tone", "error");
@@ -625,7 +681,7 @@ describe("scoped setup", () => {
       kernelSaw("running", now + 1);
       const r = await devices();
       expect(r.devices[0]?.starting).toBeUndefined();
-      expect(c.requests.map((r) => r.body)).toEqual([{ op: "detect", background: true }]);
+      expect(c.requests).toEqual([]);
       await saveDetect([detection("claude")]);
       expect((await devices()).devices[0]?.agents.find((x) => x.kind === "claude")?.status).toBe(
         "ready",
@@ -802,7 +858,7 @@ describe("preferences", () => {
     await act("setShowInPicker", { ...key, showInPicker: true });
     expect((await devices()).devices[0]?.agents[0]?.showInPicker).toBe(true);
   });
-  it("refuses stale, absent and revoked-device options even with saved preferences", async () => {
+  it("refuses absent and revoked-device options even with saved preferences", async () => {
     await saveDetect([detection("claude")]);
     const key = { deviceId: MAC, kind: "claude" };
     await store.setDefaults(OWNER, MAC, "claude", {});
@@ -811,6 +867,7 @@ describe("preferences", () => {
       "error",
     );
     now += 61000;
+    await saveDetect([detection("claude", { loggedIn: false })]);
     expect(await act("setDefaults", { ...key, model: "claude-big" })).toHaveProperty(
       "tone",
       "error",
@@ -902,7 +959,7 @@ describe("usage", () => {
     const mac = c.devices[0] as PersonalDeviceView;
     await saveDetect([detection("codex")]);
     await store.saveUsage(OWNER, MAC, "codex", report, null);
-    now += 60001;
+    now += 610000;
     if (state === "offline") mac.online = false;
     if (state === "disabled") mac.hostServices = false;
     if (state === "unknown") mac.hostServices = null;
@@ -973,7 +1030,43 @@ describe("usage", () => {
     expect(c.ensured).toEqual([]);
     expect(store.added).toHaveLength(1);
   });
-  it("returns a ready list without reading quota, preserving historical quota through stale detection", async () => {
+  it.each(["revoked", "hidden", "signed out", "error"])(
+    "withholds historical quota after a concurrent change (%s)",
+    async (change) => {
+      await saveDetect([detection("codex")]);
+      await store.saveUsage(OWNER, MAC, "codex", report, null);
+      now += 660000;
+      c.answer(async () => {
+        if (change === "revoked") c.devices.length = 0;
+        if (change === "hidden") await store.setShowInPicker(OWNER, MAC, "codex", false);
+        if (change === "signed out") await saveDetect([detection("codex", { loggedIn: false })]);
+        if (change === "error") throw Error("No connection");
+        return { ok: true };
+      });
+      expect((await usage()).usage).toEqual([]);
+      expect(c.requests.map((r) => r.body.op)).toEqual(["usage"]);
+    },
+  );
+
+  it("discards quota from before an account rescan and preserves concurrent or unrelated readings", async () => {
+    await saveDetect([detection("codex"), detection("claude")]);
+    await store.saveUsage(OWNER, MAC, "codex", report, null);
+    await store.saveUsage(OWNER, MAC, "claude", report, null);
+    await store.saveUsage(OWNER, BOX, "codex", report, null);
+    now++;
+    c.answer(async () => {
+      await store.saveUsage(OWNER, MAC, "claude", { windows: [], account: "new" }, null);
+      return { ok: true, agents: [detection("codex"), detection("claude")] };
+    });
+    expect(await act("rescan", { deviceId: MAC })).toEqual({ invalidate: ["devices", "usage"] });
+    expect(await store.usage(OWNER, [MAC])).toMatchObject([
+      { kind: "claude", report: { account: "new" } },
+    ]);
+    expect(await store.usage(OWNER, [BOX])).toHaveLength(1);
+    expect(c.requests.map((r) => r.body.op)).toEqual(["detect"]);
+  });
+
+  it("returns a ready list without reading quota, preserving historical quota through a quota refresh", async () => {
     const at = new Date(now).toISOString();
     await saveDetect([detection("codex")]);
     const read = vi.spyOn(store, "usage");
@@ -983,9 +1076,11 @@ describe("usage", () => {
     await store.saveUsage(OWNER, MAC, "codex", report, null);
     now += 11 * 60_000;
     const result = await devices();
-    expect(result.devices[0]?.agents[1]).toMatchObject({ checkedAt: at, status: "unknown" });
+    expect(result.devices[0]?.agents[1]).toMatchObject({ checkedAt: at, status: "ready" });
     expect((await usage()).usage[0]).toMatchObject({ fetchedAt: at, kind: "codex" });
-    expect(c.requests.map((r) => r.body)).toEqual([{ op: "detect", background: true }]);
+    expect(c.requests.map((r) => r.body)).toEqual([
+      { op: "usage", kind: "codex", background: true },
+    ]);
     expect(c.ensured).toEqual([]);
   });
 
@@ -1052,9 +1147,7 @@ describe("usage", () => {
     expect(await act("refreshUsage", { deviceId: MAC })).toEqual({
       invalidate: ["devices", "usage"],
     });
-    expect(c.requests.map((x) => x.body)).toEqual(
-      expect.arrayContaining([{ op: "detect" }, { op: "usage", kind: "codex" }]),
-    );
+    expect(c.requests.map((x) => x.body)).toEqual([{ op: "usage", kind: "codex" }]);
     const [row] = await store.usage(OWNER, [MAC]);
     expect(row?.report).toEqual(report);
     expect(row?.hint).toEqual({ zh: "每周剩 7%", en: "7% left this week" });
@@ -1068,6 +1161,7 @@ describe("usage", () => {
 
   it("refreshes every online device when no device is named", async () => {
     await store.setShowInPicker(OWNER, MAC, "codex", true);
+    await saveDetect([detection("codex")]);
     c.devices.push({
       deviceId: BOX,
       name: "Box",
@@ -1165,10 +1259,12 @@ it.each(["ensure", "request"])(
     if (phase === "ensure") {
       (c.devices[0] as PersonalDeviceView).hostServiceStarts = [];
       c.failEnsure(e);
-    } else
+    } else {
+      await saveDetect([detection("codex")]);
       c.answer(() => {
         throw e;
       });
+    }
     const result =
       phase === "ensure" ? await setup() : await act("refreshUsage", { deviceId: MAC });
     expect(result).toEqual({
@@ -1238,7 +1334,7 @@ it("projects bounded detection metadata and only this service's latest start sta
     versionStatus: "unverified" as const,
     loggedIn: null,
   };
-  await saveDetect(
+  const parsed =
     parseDetections([
       { ...detection("claude"), ...metadata },
       {
@@ -1247,8 +1343,10 @@ it("projects bounded detection metadata and only this service's latest start sta
         executablePath: "bad",
         installSource: "shell",
       },
-    ]) ?? [],
-  );
+    ]) ?? [];
+  for (const key of ["checkedAt", "executablePath", "installSource"])
+    expect(parsed[1]).not.toHaveProperty(key);
+  await saveDetect(parsed.slice(0, 1));
   const device = (await devices()).devices[0];
   expect(device).toMatchObject({ lastSeenAt, serviceState: "running", serviceVersion: "1.2.3" });
   expect(device?.agents[0]).toMatchObject({

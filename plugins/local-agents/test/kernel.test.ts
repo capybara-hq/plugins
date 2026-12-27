@@ -40,6 +40,7 @@ import { serviceSpecLoader } from "../src/service.js";
 import { pgStore } from "../src/store.js";
 import { rawRequest, removeDir, startTestDaemon, type TestDaemon } from "./daemon/helpers.js";
 import { fakeDeviceHello } from "./fixtures/fake-dial-in/hello.js";
+import { detection } from "./fixtures/mem.js";
 
 /**
  * local-agents in one in-process kernel (api, worker and gateway roles), with a test device
@@ -159,6 +160,7 @@ async function connectMachine(credential: string, deviceId: string) {
             }),
         });
         services.add(service);
+        service.daemon.detectInBackground();
       }
       if (service && placement.placementId !== installed)
         throw Error("Unexpected replacement in kernel fixture.");
@@ -257,6 +259,15 @@ describe("local-agents in a kernel", () => {
     const [running] = await store.deviceStates(person, [id]);
     expect(running?.blocked).toBeNull();
     expect(await store.markStopped(person, id, running?.revision)).toBe(true);
+    const now = Date.now();
+    const report = (age: number) =>
+      detection("codex", { checkedAt: new Date(now - age).toISOString(), loggedIn: age !== 0 });
+    expect(await store.saveDetect(person, id, [report(61000)], 60000)).toBe(false);
+    expect(await store.saveDetect(person, id, [report(0)], 60000)).toBe(true);
+    const [negative] = await store.deviceStates(person, [id]);
+    expect(await store.markStopped(person, id, negative?.revision)).toBe(true);
+    expect(await store.saveDetect(person, id, [report(1000)], 60000)).toBe(false);
+    expect((await store.deviceStates(person, [id]))[0]?.detect?.[0]?.loggedIn).toBe(false);
     await store.saveUsage(person, id, "codex", { windows: [] }, null);
     const [prior] = await store.usage(person, [id]);
     if (!prior) throw Error("No prior quota");
@@ -332,7 +343,7 @@ describe("local-agents in a kernel", () => {
     expect(targets[0]?.target.devices.map((d) => d.deviceId)).toEqual([deviceId]);
     expect(await store.addedAgents(person)).toEqual([]);
     expect((await store.claimTimes(person, [deviceId], "starting")).size).toBe(0);
-    // the first read asked for a background detect; its device event fills the cache
+    // Startup supplies the inventory, including for subsequent reads.
     const ready = await waitFor(async () => {
       const r = await owner({ method: "GET", url: `/api/v1/orgs/${orgId}/conversation-targets` });
       const t = (
@@ -349,7 +360,7 @@ describe("local-agents in a kernel", () => {
       efforts: ["low", "high"],
       defaults: { mode: "manual" },
     });
-    expect(daemon.ops.filter((o) => o.op === "detect")).toHaveLength(1);
+    expect(daemon.ops.filter((o) => o.op === "detect")).toHaveLength(0);
 
     const message = { text: "hello there", clientMessageId: randomUUID() };
     const first = (text = message.text) =>

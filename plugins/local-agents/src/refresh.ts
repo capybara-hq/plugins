@@ -1,31 +1,31 @@
-// Discovery and management share the device cache, refresh claims and event mirror.
-// Only the management path can ensure a service or request quota. Discovery sends
-// requests with ifRunning and never falls back to starting a stopped service.
-
+// Inventory comes from service startup and explicit rescans. Only the usage
+// query sends background requests, and only to already running services.
 import type {
-  ConversationTargetCall,
   DeviceAccessCtx,
   DevicePersonHandle,
-  DeviceServiceSpec,
   Logger,
   PersonalDeviceView,
+  UiOrgActionArgs,
 } from "@capybara-hq/plugin-sdk";
-import type { AgentKind, AgentRequest } from "../daemon/protocol.js";
+import {
+  AGENT_KINDS,
+  type AgentKind,
+  type AgentRequest,
+  type UsageReport,
+} from "../daemon/protocol.js";
 import {
   daemonRequest,
   isRestarting,
-  isScopeRefusal,
   restarting,
   SHORT_TIMEOUT_MS,
   within,
 } from "./device-link.js";
+import { DETECT_MAX_DELAY_MS, parseDetections, parseUsageReport, usageHint } from "./mirror.js";
 import { type SetupState, USAGE_REFRESH_MS } from "./page-types.js";
-import { canDetect, type DiscoveryDevice, freshDetection } from "./selection.js";
+import { canDetect, type DiscoveryDevice, selectAgent } from "./selection.js";
 import { SERVICE } from "./service.js";
-import type { Owner, Store, UsageRow } from "./store.js";
+import type { AddedAgent, Owner, Store, UsageRow } from "./store.js";
 
-/** How long one asked-for detect may run before another replica or call asks again. */
-const DETECT_CLAIM_GUARD_MS = 30_000;
 export const STARTING_CLAIM = "starting";
 export const STARTING_GUARD_MS = 120_000;
 /** How long one asked-for usage probe may run before it is asked again (agy takes 4–8 s). */
@@ -35,8 +35,7 @@ export const BACKGROUND_WAIT_MS = 2_000;
 
 export interface RefreshDeps {
   store: Store;
-  deviceAccess: Pick<DeviceAccessCtx, "ensureHostService" | "hostRequest" | "personalDevices">;
-  spec: () => Promise<DeviceServiceSpec>;
+  deviceAccess: Pick<DeviceAccessCtx, "hostRequest" | "personalDevices">;
   log: Logger;
   now: () => Date;
   /** {@link BACKGROUND_WAIT_MS}, shorter in tests. */
@@ -102,20 +101,16 @@ export function createRefresher(deps: RefreshDeps) {
     usage: UsageRow[],
   ) {
     const previous = usage.find((r) => r.deviceId === deviceId && r.kind === kind);
-    if (!previous) return false;
-    await store.invalidateUsage(owner, previous);
-    return true;
+    if (previous) await store.invalidateUsage(owner, previous);
   }
 
   function dueProbes(source: DiscoveryDevice, kinds: AgentKind[], usage: UsageRow[]) {
     const deviceId = source.device.deviceId;
     const at = now().getTime();
-    const probes: AgentRequest[] = [];
-    if (!freshDetection(source.state, at)) probes.push({ op: "detect", background: true });
+    const probes: AgentKind[] = [];
     for (const kind of kinds) {
       const row = usage.find((r) => r.deviceId === deviceId && r.kind === kind);
-      if (!row || at - row.fetchedAt.getTime() > USAGE_REFRESH_MS)
-        probes.push({ op: "usage", kind, background: true });
+      if (!row || at - row.fetchedAt.getTime() > USAGE_REFRESH_MS) probes.push(kind);
     }
     return probes;
   }
@@ -139,36 +134,30 @@ export function createRefresher(deps: RefreshDeps) {
     if (!probes.length) return { asked: false, restarting: false };
     let detached = false;
     let rotating = false;
-    let stopped = false;
-    let invalidated = false;
     const work = Promise.all(
-      probes.map(async (ask) => {
-        const quota = ask.op === "usage";
-        const key = quota ? `usage-${ask.kind}` : "detect";
-        if (
-          !(await store.claimRefresh(
-            owner,
-            deviceId,
-            key,
-            quota ? USAGE_CLAIM_GUARD_MS : DETECT_CLAIM_GUARD_MS,
-          ))
-        )
-          return true;
+      probes.map(async (kind) => {
+        const key = `usage-${kind}`;
+        if (!(await store.claimRefresh(owner, deviceId, key, USAGE_CLAIM_GUARD_MS))) return true;
         if (detached || a.signal?.aborted) {
           await store.releaseClaim(owner, deviceId, key);
           return false;
         }
         try {
-          const reply = await request({ person: a.person, deviceId }, ask, SHORT_TIMEOUT_MS, true);
-          if (!reply.ok && quota)
-            invalidated =
-              (await invalidatePrevious(owner, deviceId, ask.kind, usage)) || invalidated;
+          const reply = await request(
+            { person: a.person, deviceId },
+            { op: "usage", kind, background: true },
+            SHORT_TIMEOUT_MS,
+            true,
+          );
+          if (!reply.ok) await invalidatePrevious(owner, deviceId, kind, usage);
           return reply.ok;
         } catch (e) {
           await store.releaseClaim(owner, deviceId, key);
           if (isRestarting(e)) rotating = true;
-          else if (await noteStopped(owner, source, e)) stopped = true;
-          else log.info("local-agents: background probe unavailable", { deviceId, key });
+          else if (!(await noteStopped(owner, source, e))) {
+            await invalidatePrevious(owner, deviceId, kind, usage);
+            log.info("local-agents: background probe unavailable", { deviceId, key });
+          }
           return rotating;
         }
       }),
@@ -178,8 +167,7 @@ export function createRefresher(deps: RefreshDeps) {
     return {
       asked: results === undefined || results.some(Boolean),
       restarting: rotating,
-      stopped,
-      invalidated,
+      probed: true,
     };
   }
 
@@ -207,83 +195,74 @@ export function createRefresher(deps: RefreshDeps) {
     });
   }
 
-  async function probe(
-    a: ConversationTargetCall,
-    owner: Owner,
-    source: DiscoveryDevice,
-    expired: () => boolean,
-  ) {
-    const deviceId = source.device.deviceId;
-    if (!(await store.claimRefresh(owner, deviceId, "detect", DETECT_CLAIM_GUARD_MS))) return true;
-    if (expired()) {
-      await store.releaseClaim(owner, deviceId, "detect");
-      return false;
-    }
-    try {
-      const reply = await request(
-        { person: a.person, deviceId },
-        { op: "detect", background: true },
-        SHORT_TIMEOUT_MS,
-        true,
-      );
-      return reply.ok;
-    } catch (e) {
-      // During creation the handle may allow only the chosen device. A scope
-      // refusal says nothing about this other device or its service.
-      if (isScopeRefusal(e) || (await noteStopped(owner, source, e)))
-        await store.releaseClaim(owner, deviceId, "detect");
-      else log.info("local-agents: passive detection unavailable", { deviceId });
-      return false;
-    }
+  function quotaKinds(source: DiscoveryDevice, preferences: AddedAgent[]) {
+    const at = now().getTime();
+    return AGENT_KINDS.filter((kind) => {
+      const selected = selectAgent(source, kind, preferences, at);
+      return selected.visible && selected.launchable;
+    });
   }
 
-  async function waitForEvents(
-    a: ConversationTargetCall,
-    owner: Owner,
-    due: DiscoveryDevice[],
-    expired: () => boolean,
-  ) {
-    const waiting = await Promise.all(
-      due.map(async (source) =>
-        (await probe(a, owner, source, expired)) ? source.device.deviceId : undefined,
-      ),
-    );
-    const ids = waiting.filter((id): id is string => id !== undefined);
-    if (!ids.length) return;
-    // One batched read per interval, independent of the number of tools or devices.
-    for (const delay of [100, 300, 600, 1000]) {
-      if (expired()) return;
-      const states = await store.deviceStates(owner, ids);
-      if (
-        states.length === ids.length &&
-        states.every((state) => freshDetection(state, now().getTime()))
-      )
-        return;
-      if (expired()) return;
-      await new Promise<void>((resolve) =>
-        AbortSignal.timeout(delay).addEventListener("abort", () => resolve(), { once: true }),
-      );
-    }
-  }
-
-  /** Ask only running services. Acknowledgement precedes the actual event, so
-   * wait briefly for the shared cache, including claims held by other replicas. */
-  async function discover(a: ConversationTargetCall, devices: PersonalDeviceView[]) {
+  async function probe(a: UiOrgActionArgs, source: DiscoveryDevice, body: AgentRequest) {
+    const { deviceId } = source.device;
     const owner = { orgId: a.orgId, accountId: a.accountId };
-    const initial = await snapshot(owner, devices);
-    const eligible = initial.filter(canDetect);
-    const due = eligible.filter((s) => !freshDetection(s.state, now().getTime()));
-    let detached = false;
-    const expired = () => detached || a.signal.aborted;
-    a.signal.throwIfAborted();
-    await within(waitForEvents(a, owner, due, expired), waitMs, a.signal);
-    detached = true;
-    a.signal.throwIfAborted();
-    if (!due.length) return initial;
-    const ids = new Set(initial.map((s) => s.device.deviceId));
-    const current = (await deviceAccess.personalDevices(owner)).filter((d) => ids.has(d.deviceId));
-    return snapshot(owner, current);
+    try {
+      return await request({ person: a.person, deviceId }, body, 30000, true);
+    } catch (error) {
+      await noteStopped(owner, source, error);
+      throw error;
+    }
   }
 
-  return { refreshIfDue, discover, snapshot, noteStopped };
+  async function currentDevice(owner: Owner, deviceId: string) {
+    const matches = (await deviceAccess.personalDevices(owner)).filter(
+      (d) => d.deviceId === deviceId,
+    );
+    const [latest] = await snapshot(owner, matches);
+    if (matches.length !== 1 || !latest || !canDetect(latest))
+      throw new Error("Device unavailable.");
+    return latest;
+  }
+
+  async function rescan(a: UiOrgActionArgs, source: DiscoveryDevice) {
+    const owner = { orgId: a.orgId, accountId: a.accountId };
+    const { deviceId } = source.device;
+    const prior = await store.usage(owner, [deviceId]);
+    const reply = await probe(a, source, { op: "detect" });
+    const agents = reply.ok && "agents" in reply ? parseDetections(reply.agents) : null;
+    if (!agents) throw new Error("Detection failed.");
+    await currentDevice(owner, deviceId);
+    if (!(await store.saveDetect(owner, deviceId, agents, DETECT_MAX_DELAY_MS)))
+      throw new Error("No current detection report.");
+    // A rescan may follow an account switch. Invalidate only the observed
+    // revisions so a newer reading from another replica survives.
+    await Promise.all(prior.map((row) => store.invalidateUsage(owner, row)));
+  }
+
+  async function refreshDevice(a: UiOrgActionArgs, source: DiscoveryDevice) {
+    if (!canDetect(source)) return;
+    const owner = { orgId: a.orgId, accountId: a.accountId };
+    const { deviceId } = source.device;
+    const kinds = quotaKinds(source, await store.addedAgents(owner));
+    const reports = await store.usage(owner, [deviceId]);
+    const results = await Promise.allSettled(
+      kinds.map(async (kind) => {
+        let report: UsageReport | null;
+        try {
+          const reply = await probe(a, source, { op: "usage", kind });
+          report = reply.ok && "usage" in reply ? parseUsageReport(reply.usage) : null;
+          if (!report) throw new Error("Quota refresh failed.");
+        } catch (error) {
+          await invalidatePrevious(owner, deviceId, kind, reports);
+          throw error;
+        }
+        const latest = await currentDevice(owner, deviceId);
+        if (!quotaKinds(latest, await store.addedAgents(owner)).includes(kind)) return;
+        await store.saveUsage(owner, deviceId, kind, report, usageHint(report));
+      }),
+    );
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+  }
+
+  return { refreshIfDue, snapshot, quotaKinds, rescan, refreshDevice };
 }

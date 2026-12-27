@@ -92,8 +92,6 @@ export interface TargetDeps {
   spec: () => Promise<DeviceServiceSpec>;
   log: Logger;
   now?: () => Date;
-  /** How long a passive read waits for background work (refresh.ts), shorter in tests. */
-  backgroundWaitMs?: number;
 }
 
 /** The time a call has left, and its abort. */
@@ -131,15 +129,17 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
   const request = daemonRequest(deviceAccess);
 
   /** The person's device, or undefined when it is not one of their personal devices. */
-  const deviceOf = async (a: ConversationTargetCall, deviceId: string, b: Budget) =>
-    (
+  const deviceOf = async (a: ConversationTargetCall, deviceId: string, b: Budget) => {
+    const matches = (
       await bounded(
         deviceAccess.personalDevices({ orgId: a.orgId, accountId: a.accountId }),
         b.left(),
         b.signal,
         "Listing your devices",
       )
-    ).find((d) => d.deviceId === deviceId);
+    ).filter((d) => d.deviceId === deviceId);
+    return matches.length === 1 ? matches[0] : undefined;
+  };
 
   /** One daemon request within the call's budget (and at most `cap`). */
   const ask = (
@@ -283,11 +283,20 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     const owner = { orgId: a.orgId, accountId: a.accountId };
     const device = await deviceOf(a, row.deviceId, b);
     if (!device) return failTurn(a, "target_unavailable");
-    const [[source], preference] = await Promise.all([
+    const [[source], preference, current, deleting] = await Promise.all([
       refresher.snapshot(owner, [device]),
       store.addedAgent(owner, row.deviceId, row.kind),
+      store.conversation(a.orgId, row.conversationId),
+      store.pendingDelete(a.orgId, row.conversationId),
     ]);
-    if (!source) return failTurn(a, "target_unavailable");
+    if (!current || current.started || deleting) return;
+    if (
+      !source ||
+      current.accountId !== a.accountId ||
+      current.kind !== row.kind ||
+      current.deviceId !== row.deviceId
+    )
+      return failTurn(a, "target_unavailable");
     if (!device.online) throw new Error(OFFLINE_TEXT);
     const latest = selectAgent(source, row.kind, preference ? [preference] : [], now().getTime());
     if (!mayLaunch(latest, row)) return failTurn(a, "target_unavailable");
@@ -339,10 +348,8 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
   const refresher = createRefresher({
     store,
     deviceAccess,
-    spec: deps.spec,
     log,
     now,
-    ...(deps.backgroundWaitMs !== undefined && { waitMs: deps.backgroundWaitMs }),
   });
 
   const deviceOptions = (
@@ -374,7 +381,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     kind: AgentKind,
     selected: ReturnType<typeof selectAgent>,
   ): ConversationOptions {
-    const defaults = selected.fresh ? selected.defaults : {};
+    const defaults = selected.known ? selected.defaults : {};
     const model = a.model ?? defaults.model;
     const savedEffort = defaults.effort;
     let effort = a.effort;
@@ -393,8 +400,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     };
   }
 
-  // Resolving a start without a receipt ends the conversation. When a probe is
-  // still outstanding, throw so the kernel can redeliver the original message.
+  // Until the startup event arrives, leave the first message retryable.
   function mayLaunch(selected: ReturnType<typeof selectAgent>, row: ConversationRow) {
     if (selected.awaitingDetection)
       throw new Error("Local agent detection is pending. Retry the first message.");
@@ -416,7 +422,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     const owner = { orgId: a.orgId, accountId: a.accountId };
     const device = await deviceOf(a, deviceId, b);
     if (!device) return failTurn(a, "target_unavailable");
-    const [source] = await refresher.discover(a, [device]);
+    const [source] = await refresher.snapshot(owner, [device]);
     const preference = await store.addedAgent(owner, deviceId, kind);
     if (!source || preference?.showInPicker === false) return failTurn(a, "target_unavailable");
     if (!source.device.online) throw new Error(OFFLINE_TEXT);
@@ -424,7 +430,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     let row = recorded;
     if (!row) {
       const options = firstOptions(a, kind, selected);
-      if (selected.fresh && selected.detected && !validChoices(selected.detected, options))
+      if (selected.known && selected.detected && !validChoices(selected.detected, options))
         return failTurn(a, "target_unavailable");
       row = await store.recordConversation({
         ...owner,
@@ -443,10 +449,12 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
 
   return {
     async targets(a) {
+      a.signal.throwIfAborted();
       const owner = { orgId: a.orgId, accountId: a.accountId };
       const devices = await deviceAccess.personalDevices(owner);
-      const sources = await refresher.discover(a, devices);
+      const sources = await refresher.snapshot(owner, devices);
       const preferences = await store.addedAgents(owner);
+      a.signal.throwIfAborted();
       const at = now().getTime();
       const out: ConversationTargetInfo[] = [];
       for (const t of AGENT_TARGETS) {
@@ -469,6 +477,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     async start(a) {
       const b = budgetOf(a, START_BUDGET_MS);
       if (!isKind(a.targetKey) || a.deviceId === null) return failTurn(a, "target_unavailable");
+      if (await store.pendingDelete(a.orgId, a.conversationId)) return;
       const row = await store.conversation(a.orgId, a.conversationId);
       if (row) {
         if (

@@ -6,7 +6,7 @@ import {
 import type { AgentDetection, AgentKind } from "../daemon/protocol.js";
 import { restarting } from "./device-link.js";
 import { effortsFor } from "./efforts.js";
-import { DETECT_FRESH_MS, detectionTime } from "./mirror.js";
+import { detectionTime } from "./mirror.js";
 import { SERVICE } from "./service.js";
 import type { AddedAgent, AgentDefaults, DeviceState } from "./store.js";
 
@@ -17,21 +17,23 @@ export interface DiscoveryDevice {
 }
 
 export function canDetect({ device, state, starting }: DiscoveryDevice): boolean {
+  const starts = device.hostServiceStarts.filter((s) => s.service === SERVICE);
   return (
     device.online &&
     device.hostServices === true &&
     !restarting(device) &&
     !starting &&
     !state?.blocked &&
-    device.hostServiceStarts.find((s) => s.service === SERVICE)?.state === "running"
+    starts.length === 1 &&
+    starts[0]?.state === "running"
   );
 }
 
-export function freshDetection(state: DeviceState | undefined, at: number): boolean {
-  if (!state?.detect || !state.detectExpiresAt || state.detectExpiresAt.getTime() <= at)
-    return false;
-  const measured = detectionTime(state.detect, at);
-  return measured !== undefined && measured + DETECT_FRESH_MS > at;
+// The store checks age at receipt. A valid observation remains useful until
+// superseded, but a missing timestamp or an impossible clock is inconclusive.
+function hasInventory(state: DeviceState | undefined, at: number): boolean {
+  if (!state?.detect || !state.detectExpiresAt) return false;
+  return !state.detect.length || detectionTime(state.detect, at) !== undefined;
 }
 
 export function readiness(d: AgentDetection | undefined): boolean | null {
@@ -84,9 +86,9 @@ export function selectAgent(
     delete defaults.effort;
   const { mode, modes } = modesFor(kind, detected, defaults.mode);
   defaults.mode = mode;
-  const fresh = freshDetection(state, at);
+  const known = hasInventory(state, at);
   const eligible = canDetect(source);
-  const available = eligible && fresh;
+  const available = eligible && known;
   let ready: boolean | null = false;
   if (!device.online || restarting(device)) ready = null;
   else if (available) ready = readiness(detected);
@@ -97,9 +99,9 @@ export function selectAgent(
     defaults,
     modes,
     ready,
-    fresh,
+    known,
     visible: preference?.showInPicker !== false && (installed || offlinePreference),
-    awaitingDetection: eligible && !fresh,
+    awaitingDetection: eligible && !known,
     launchable: available && installed && ready !== false,
   };
 }
