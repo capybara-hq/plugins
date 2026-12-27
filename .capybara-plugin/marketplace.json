@@ -728,7 +728,7 @@
     },
     {
       "name": "memory",
-      "version": "0.1.0-rc.18",
+      "version": "0.1.0-rc.19",
       "summary": {
         "en": "Let agents remember each member across conversations, with search and a memory page.",
         "zh": "让智能体跨对话记住每位成员的偏好与信息，并支持检索管理。"
@@ -785,8 +785,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-memory",
-          "version": "0.1.0-rc.18",
-          "integrity": "sha512-p8HIynFhoOnhjyPE1mfLECSpHjBY6fPcA4hwNI0peEIJZu6jE4tMbWc9DB+FXDgSynS9/N02/mH3wrgHop3PUw=="
+          "version": "0.1.0-rc.19",
+          "integrity": "sha512-svNTZ+sk/Q0DO1AO9vHnC/ImvDQ3LlggF0fXXoH6A8uYX37tzoMda41qsKYa1LUm5BpkLDaSMu4ghIk9G7b9Aw=="
         }
       }
     },
@@ -1269,7 +1269,7 @@
     },
     {
       "name": "collab",
-      "version": "0.1.0-rc.19",
+      "version": "0.1.0-rc.20",
       "summary": {
         "en": "Manage projects, requirements, tasks, bugs, and decisions with people and agents together.",
         "zh": "让人与智能体共同管理项目、需求、任务、缺陷与决策产物。"
@@ -1390,15 +1390,15 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-collab",
-          "version": "0.1.0-rc.19",
-          "integrity": "sha512-Zo9HE5GRDIplbPWomhVKYRu/ZCdPvFCI+XeMNoM1kwOhusWm5dDKC4UgN5FRijZqn8tCFQPSTgMV2MPxF2LhCA=="
+          "version": "0.1.0-rc.20",
+          "integrity": "sha512-wzs4T36FS1ul779Lq9PmFE/bQD5JyGpYBR1TvuaXLhm9PHEpPiZQ0KAWGIHDLhkEABRWTqSAkx5dLytSASFFUA=="
         }
       }
     },
     {
       "name": "local-agents",
-      "version": "0.1.0-rc.24",
-      "minKernel": "0.1.0-rc.232",
+      "version": "0.1.0-rc.25",
+      "minKernel": "0.1.0-rc.234",
       "summary": {
         "en": "Use Claude Code, Codex and Antigravity on your own computer as conversation targets.",
         "zh": "在自己的电脑上使用 Claude Code、Codex、Antigravity，作为会话的对话对象。"
@@ -1434,8 +1434,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-local-agents",
-          "version": "0.1.0-rc.24",
-          "integrity": "sha512-ajBfzK86f7EIsyW078OLxUWTgVMPp9UwAnDc7zcNalDMVv+ViAa1RuQ9LLMZ8NTShoJsixEi5RgcoIps5Ylz6w=="
+          "version": "0.1.0-rc.25",
+          "integrity": "sha512-R3xQ4HI5uOK1MeTYMpZ5pK9IKqN+FRvwgm9ZS73m0Wduyx7PyuLfyIXzkPnbIM9M6QRdZcZhXd9mwD7ULxPfrA=="
         }
       }
     }
