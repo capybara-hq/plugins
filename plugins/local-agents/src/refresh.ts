@@ -1,11 +1,10 @@
 import { USAGE_REFRESH_MS } from "./page-types.js";
-// The background work on a device's daemon, shared by the conversation target and the plugin
-// page: a passive read asks for the detect or usage probes that are due (each claimed across
-// replicas), checks again whether a blocked device can be reached, and delivers the deletions the
-// device still owes. A read never waits for any of it longer than a short bounded wait: it
-// answers from the cache, and the daemon's probe answers come back as device events (mirror.ts).
+// Discovery and management share the device cache, refresh claims and event mirror.
+// Only the management path can ensure a service or request quota. Discovery sends
+// requests with ifRunning and never falls back to starting a stopped service.
 
 import type {
+  ConversationTargetCall,
   DeviceAccessCtx,
   DevicePersonHandle,
   DeviceServiceSpec,
@@ -22,10 +21,13 @@ import {
   SHORT_TIMEOUT_MS,
   within,
 } from "./device-link.js";
+import { canDetect, type DiscoveryDevice, freshDetection } from "./selection.js";
 import type { Blocked, DeviceState, Owner, Store, UsageRow } from "./store.js";
 
 /** How long one asked-for detect may run before another replica or call asks again. */
 const DETECT_CLAIM_GUARD_MS = 30_000;
+export const STARTING_CLAIM = "starting";
+export const STARTING_GUARD_MS = 120_000;
 /** How long one asked-for usage probe may run before it is asked again (agy takes 4–8 s). */
 const USAGE_CLAIM_GUARD_MS = 60_000;
 /** How often a blocked device (consent) is checked again by passive reads. */
@@ -41,7 +43,7 @@ export const BACKGROUND_WAIT_MS = 2_000;
 
 export interface RefreshDeps {
   store: Store;
-  deviceAccess: Pick<DeviceAccessCtx, "ensureHostService" | "hostRequest">;
+  deviceAccess: Pick<DeviceAccessCtx, "ensureHostService" | "hostRequest" | "personalDevices">;
   spec: () => Promise<DeviceServiceSpec>;
   log: Logger;
   now: () => Date;
@@ -71,7 +73,7 @@ export function createRefresher(deps: RefreshDeps) {
     conversationId: string,
   ): Promise<void> {
     try {
-      const r = await request(scope, { op: "delete", conversationId }, SHORT_TIMEOUT_MS);
+      const r = await request(scope, { op: "delete", conversationId }, SHORT_TIMEOUT_MS, true);
       if (!r.ok) throw new Error(r.error);
       await store.clearPendingDelete(owner.orgId, conversationId);
     } catch (e) {
@@ -221,5 +223,118 @@ export function createRefresher(deps: RefreshDeps) {
     return { blocked, asked: true };
   }
 
-  return { refreshIfDue };
+  // "starting" is owned by the management action. While it is live even a previous
+  // running outcome can refer to the service being replaced.
+  async function snapshot(owner: Owner, devices: PersonalDeviceView[]): Promise<DiscoveryDevice[]> {
+    const ids = devices.map((d) => d.deviceId);
+    const [states, starting] = await Promise.all([
+      store.deviceStates(owner, ids),
+      store.claimedWithin(owner, ids, STARTING_CLAIM, STARTING_GUARD_MS),
+    ]);
+    return devices.map((device) => ({
+      device,
+      state: states.find((s) => s.deviceId === device.deviceId),
+      starting: starting.includes(device.deviceId),
+    }));
+  }
+
+  async function probe(
+    a: ConversationTargetCall,
+    owner: Owner,
+    deviceId: string,
+    expired: () => boolean,
+  ) {
+    if (!(await store.claimRefresh(owner, deviceId, "detect", DETECT_CLAIM_GUARD_MS))) return true;
+    if (expired()) {
+      await store.releaseClaim(owner, deviceId, "detect");
+      return false;
+    }
+    try {
+      const reply = await request(
+        { person: a.person, deviceId },
+        { op: "detect", background: true },
+        SHORT_TIMEOUT_MS,
+        true,
+      );
+      return reply.ok;
+    } catch (e) {
+      // During creation the handle may allow only the chosen device. A scope
+      // refusal says nothing about this other device or its service.
+      if (isScopeRefusal(e)) await store.releaseClaim(owner, deviceId, "detect");
+      else log.info("local-agents: passive detection unavailable", { deviceId });
+      return false;
+    }
+  }
+
+  async function waitForEvents(
+    a: ConversationTargetCall,
+    owner: Owner,
+    due: DiscoveryDevice[],
+    expired: () => boolean,
+  ) {
+    const waiting = await Promise.all(
+      due.map(async ({ device: { deviceId } }) =>
+        (await probe(a, owner, deviceId, expired)) ? deviceId : undefined,
+      ),
+    );
+    const ids = waiting.filter((id): id is string => id !== undefined);
+    if (!ids.length) return;
+    // One batched read per interval, independent of the number of tools or devices.
+    for (const delay of [100, 300, 600, 1000]) {
+      if (expired()) return;
+      const states = await store.deviceStates(owner, ids);
+      if (
+        states.length === ids.length &&
+        states.every((state) => freshDetection(state, now().getTime()))
+      )
+        return;
+      if (expired()) return;
+      await new Promise<void>((resolve) =>
+        AbortSignal.timeout(delay).addEventListener("abort", () => resolve(), { once: true }),
+      );
+    }
+  }
+
+  /** Ask only running services. Acknowledgement precedes the actual event, so
+   * wait briefly for the shared cache, including claims held by other replicas. */
+  async function discover(
+    a: ConversationTargetCall,
+    devices: PersonalDeviceView[],
+    deliverDeletes = false,
+  ) {
+    const owner = { orgId: a.orgId, accountId: a.accountId };
+    const initial = await snapshot(owner, devices);
+    const eligible = initial.filter(canDetect);
+    const due = eligible.filter((s) => !freshDetection(s.state, now().getTime()));
+    let detached = false;
+    const expired = () => detached || a.signal.aborted;
+    a.signal.throwIfAborted();
+    const deletes = deliverDeletes
+      ? eligible.map(async ({ device: { deviceId } }) => {
+          const ids = await store.pendingDeletes(owner, deviceId);
+          if (
+            !ids.length ||
+            !(await store.claimRefresh(owner, deviceId, "deletes", DELETES_CLAIM_GUARD_MS))
+          )
+            return;
+          if (expired()) return;
+          await Promise.all(
+            ids.map((id) => deliverDelete({ person: a.person, deviceId }, owner, id)),
+          );
+        })
+      : [];
+    await within(
+      Promise.all([...deletes, waitForEvents(a, owner, due, expired)]),
+      waitMs,
+      a.signal,
+    );
+    detached = true;
+    a.signal.throwIfAborted();
+    if (!due.length) return initial;
+    const ids = new Set(initial.map((s) => s.device.deviceId));
+    const current = (await deviceAccess.personalDevices(owner)).filter((d) => ids.has(d.deviceId));
+    return snapshot(owner, current);
+  }
+
+  return { refreshIfDue, discover, snapshot };
 }

@@ -287,8 +287,8 @@
     "nestedTernaries": 1
   },
   "plugins/local-agents/src/target.ts": {
-    "complexFunctions": 2,
-    "nestedTernaries": 2
+    "complexFunctions": 1,
+    "nestedTernaries": 1
   },
   "plugins/memory/src/client/graph.ts": {
     "complexFunctions": 3,

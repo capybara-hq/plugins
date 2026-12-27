@@ -41,9 +41,22 @@ beforeEach(() => {
   now = Date.parse("2026-12-04T10:00:00Z");
   store.clock = () => now;
   c = fakeCtx();
+  mac().hostServiceStarts = [
+    { service: "agents", state: "running", version: null, at: new Date(now).toISOString() },
+  ];
 });
 
-const target = (backgroundWaitMs?: number) =>
+const mac = () => c.devices[0] as PersonalDeviceView;
+const me = { orgId: ORG, accountId: ME };
+const cache = (...kinds: AgentKind[]) =>
+  store.saveDetect(
+    me,
+    MAC,
+    kinds.map((k) => detection(k)),
+    60000,
+  );
+
+const target = (backgroundWaitMs = 10) =>
   createTarget({
     store,
     deviceAccess: c.deviceAccess,
@@ -73,7 +86,7 @@ const add = (kind: AgentKind, deviceId = MAC, defaults = {}) =>
 
 describe("targets", () => {
   it("uses the tool kind as the named icon key for each registered target", async () => {
-    for (const kind of AGENT_KINDS) add(kind);
+    await cache(...AGENT_KINDS);
     const targets = await target().targets(call());
     expect(targets).toHaveLength(AGENT_KINDS.length);
     for (const kind of AGENT_KINDS) {
@@ -114,7 +127,7 @@ describe("targets", () => {
     expect(agent?.devices[0]?.modes.map((m) => m.id)).toEqual(["default"]);
   });
 
-  it("lists only the added kinds, with detect options, readiness and defaults", async () => {
+  it("lists installed kinds, with detect options, readiness and defaults", async () => {
     add("claude", MAC, { model: "claude-big" });
     add("agy");
     await store.saveDetect(
@@ -128,7 +141,7 @@ describe("targets", () => {
       60_000,
     );
     const list = await target().targets(call());
-    expect(list.map((t) => t.key)).toEqual(["claude", "agy"]);
+    expect(list.map((t) => t.key)).toEqual(["claude", "codex", "agy"]);
     expect(list[0]).toEqual({
       key: "claude",
       icon: "claude",
@@ -151,10 +164,13 @@ describe("targets", () => {
         },
       ],
     });
-    expect(list[1]?.devices[0]?.ready).toBe(false);
+    expect(list[2]?.devices[0]?.ready).toBe(false);
   });
 
-  it("lists nothing and asks no device when nothing is added", async () => {
+  it("lists nothing and asks no device before service setup", async () => {
+    mac().hostServiceStarts = [];
+    expect(await target().targets(call())).toEqual([]);
+    expect(c.requests).toEqual([]);
     expect(await target().targets(call())).toEqual([]);
     expect(c.ensured).toEqual([]);
   });
@@ -170,39 +186,88 @@ describe("targets", () => {
     expect(c.requests).toEqual([]);
   });
 
+  it("keeps a valid saved mode offline and filters obsolete defaults on a new report", async () => {
+    add("claude", MAC, { mode: "plan" });
+    mac().online = false;
+    const offline = await target().targets(call());
+    expect(offline[0]?.devices[0]?.defaults.mode).toBe("plan");
+    mac().online = true;
+    await store.saveDetect(
+      me,
+      MAC,
+      [detection("claude", { modes: [{ id: "obsolete", label: "obsolete" }] })],
+      60000,
+    );
+    const current = await target().targets(call());
+    expect(current[0]?.devices[0]?.defaults.mode).toBe("manual");
+    expect(current[0]?.devices[0]?.modes.map((m) => m.id)).toEqual(["manual"]);
+  });
+
   it("leaves out an agent added on a device that is no longer the person's", async () => {
     add("codex", BOX);
     expect(await target().targets(call())).toEqual([]);
   });
 
-  it("asks stale probes in the background with the call's person handle, never waiting for them", async () => {
-    add("claude");
+  it("uses a mirrored event on the first read, sharing one passive claim without defaults or quota writes", async () => {
     const p = person();
-    await target().targets(call(p));
-    expect(c.ensured).toEqual([{ person: p, deviceId: MAC, spec: SPEC }]);
-    expect(c.requests.map((r) => r.body)).toEqual([
-      { op: "detect", background: true },
-      { op: "usage", kind: "claude", background: true },
+    c.answer(async () => {
+      await mirror()(event({ detect: [detection("claude")] }));
+      return { ok: true };
+    });
+    const lists = await Promise.all([target().targets(call(p)), target().targets(call(p))]);
+    for (const list of lists)
+      expect(list[0]?.devices[0]).toMatchObject({ ready: true, defaults: { mode: "manual" } });
+    expect(c.requests).toEqual([
+      { person: p, deviceId: MAC, body: { op: "detect", background: true } },
     ]);
-    expect(c.requests.every((r) => r.person === p && r.deviceId === MAC)).toBe(true);
-    // a second read within the claims' guard asks nothing again
+    expect(c.requestOpts[0]?.ifRunning).toBe(true);
+    expect(c.ensured).toEqual([]);
+    expect(store.added).toEqual([]);
+    now += 60000;
     await target().targets(call());
-    expect(c.requests).toHaveLength(2);
+    expect(c.requests.map((r) => r.body.op)).toEqual(["detect", "detect"]);
   });
 
-  it("refreshes a cached detect after a minute and usage only after ten minutes", async () => {
-    add("claude");
-    const owner = { orgId: ORG, accountId: ME };
-    await store.saveDetect(owner, MAC, [detection("claude")], 60_000);
-    await store.saveUsage(owner, MAC, "claude", { windows: [] }, null);
-    await target().targets(call());
+  it.each([true, false])(
+    "consumes a delayed event after acknowledgement with revoked ownership = %s",
+    async (revoked) => {
+      vi.spyOn(c.deviceAccess, "personalDevices").mockResolvedValueOnce([...c.devices]);
+      const read = store.deviceStates.bind(store);
+      let count = 0;
+      vi.spyOn(store, "deviceStates").mockImplementation(async (o, ids) => {
+        const states = await read(o, ids);
+        if (++count === 2) {
+          await mirror()(event({ detect: [detection("claude")] }));
+          if (revoked) c.devices.splice(0);
+        }
+        return states;
+      });
+      const targets = await target().targets(call());
+      expect(targets.map((t) => t.key)).toEqual(revoked ? [] : ["claude"]);
+      expect(c.requests).toHaveLength(1);
+      expect(count).toBeGreaterThanOrEqual(2);
+    },
+  );
+
+  it("keeps each device's options separate and applies only the owner's exact hide", async () => {
+    c.devices.push({ ...mac(), deviceId: BOX });
+    await cache("claude", "codex");
+    await store.saveDetect(
+      me,
+      BOX,
+      [detection("claude", { models: [] }), detection("codex")],
+      60000,
+    );
+    add("claude", MAC, { model: "claude-big" });
+    add("codex");
+    await store.setShowInPicker(me, MAC, "codex", false);
+    const list = await target().targets(call());
+    expect(list[0]?.devices.map((d) => [d.deviceId, d.defaults.model])).toEqual([
+      [MAC, "claude-big"],
+      [BOX, undefined],
+    ]);
+    expect(list[1]?.devices.map((d) => d.deviceId)).toEqual([BOX]);
     expect(c.requests).toEqual([]);
-    now += 2 * 60_000;
-    await target().targets(call());
-    expect(c.requests.map((r) => r.body)).toEqual([{ op: "detect", background: true }]);
-    now += 9 * 60_000;
-    await target().targets(call());
-    expect(c.requests.map((r) => r.body.op)).toEqual(["detect", "detect", "usage"]);
   });
 
   it("lists an agent as not ready while disabled consent holds the device back", async () => {
@@ -214,28 +279,13 @@ describe("targets", () => {
     expect((await target().targets(call()))[0]?.devices[0]?.ready).toBe(true);
   });
 
-  it("lists an agent pending on consent as not ready and keeps the step, ready once allowed", async () => {
-    add("claude");
-    const owner = { orgId: ORG, accountId: ME };
-    await store.saveDetect(owner, MAC, [detection("claude")], 60_000);
-    now += 2 * 60_000;
-    const consent = new DeviceAccessError(
-      "host_consent_missing",
-      "The owner of this computer has not allowed trusted plugins to run programs on it.",
-    );
-    c.failEnsure(consent);
-    const list = await target().targets(call());
-    expect(list[0]?.devices[0]?.ready).toBe(false);
-    expect((await store.deviceStates(owner, [MAC]))[0]?.blocked).toEqual({
-      code: "host_consent_missing",
-      message: consent.message,
-    });
-    // the owner allowed it: the next read past the claim's guard finds it ready
-    c.failEnsure(undefined);
-    now += 31_000;
-    const again = await target().targets(call());
-    expect(again[0]?.devices[0]?.ready).toBe(true);
-    expect((await store.deviceStates(owner, [MAC]))[0]?.blocked).toBeNull();
+  it("keeps a consent block until explicit recovery", async () => {
+    await cache("claude");
+    await store.saveBlocked(me, MAC, { code: "host_consent_missing", message: "missing" });
+    now += 61000;
+    expect((await target().targets(call()))[0]?.devices[0]?.ready).toBe(false);
+    expect(c.requests).toEqual([]);
+    expect(c.ensured).toEqual([]);
   });
 });
 
@@ -251,8 +301,143 @@ describe("conversation calls", () => {
     ...over,
   });
 
+  beforeEach(async () => cache("claude"));
+
+  it.each([
+    "waiting",
+    "denied",
+    "disabled",
+    "unknown",
+    "offline",
+    "rotating",
+    "starting",
+    "blocked",
+    "lost",
+    "cold",
+  ] as const)("never probes or launches a %s device", async (state) => {
+    if (state === "waiting" || state === "denied")
+      mac().hostServiceStarts = [
+        { service: "agents", state, at: new Date(now).toISOString(), version: null },
+      ];
+    if (state === "cold") mac().hostServiceStarts = [];
+    if (state === "disabled") mac().hostServices = false;
+    if (state === "unknown") mac().hostServices = null;
+    if (state === "offline") mac().online = false;
+    if (state === "rotating") mac().restartingHostServices = ["agents"];
+    if (state === "starting") await store.claimRefresh(me, MAC, "starting", 120000);
+    if (state === "blocked")
+      await store.saveBlocked(me, MAC, { code: "start_denied", message: "denied" });
+    if (state === "lost") c.devices.length = 0;
+    add("claude");
+    await target().start(startArgs());
+    now += 61000;
+    await target().targets(call());
+    expect(c.requests).toEqual([]);
+    expect(c.ensured).toEqual([]);
+    expect(c.mirrored[0]).toMatchObject({ events: [{ payload: { code: "target_unavailable" } }] });
+  });
+
+  it.each([{ installed: false }, { loggedIn: false }, { outdated: true }])(
+    "refuses negative detection despite preferences %j",
+    async (over) => {
+      add("claude");
+      await store.saveDetect(me, MAC, [detection("claude", over)], 60000);
+      await target().start(startArgs());
+      expect(c.requests).toEqual([]);
+      expect(c.ensured).toEqual([]);
+    },
+  );
+
+  it("checks for a denial between discovery and service admission", async () => {
+    vi.spyOn(c.deviceAccess, "personalDevices")
+      .mockResolvedValueOnce(c.devices)
+      .mockResolvedValueOnce([
+        {
+          ...mac(),
+          hostServiceStarts: [
+            { service: "agents", state: "denied", version: null, at: new Date(now).toISOString() },
+          ],
+        },
+      ]);
+    await target().start(startArgs());
+    expect(c.ensured).toEqual([]);
+    expect(c.requests).toEqual([]);
+  });
+
+  it("rechecks changed detection before dispatch after a slow ensure", async () => {
+    const ensure = c.deviceAccess.ensureHostService;
+    vi.spyOn(c.deviceAccess, "ensureHostService").mockImplementationOnce(async (...args) => {
+      await store.saveDetect(me, MAC, [detection("claude", { loggedIn: false })], 60000);
+      return ensure(...args);
+    });
+    await target().start(startArgs());
+    expect(c.requests).toEqual([]);
+  });
+
+  it("starts an unknown-login tool, deduplicates after hiding, and allows stopping", async () => {
+    await store.saveDetect(
+      me,
+      MAC,
+      [detection("claude", { loggedIn: null, versionStatus: "unverified" })],
+      60000,
+    );
+    expect((await target().targets(call()))[0]?.devices[0]?.ready).toBeNull();
+    await target().start(startArgs());
+    add("claude");
+    await store.setShowInPicker(me, MAC, "claude", false);
+    await target().start(startArgs());
+    await target().start(startArgs({ conversationId: "hidden" }));
+    await target().stop(startArgs());
+    expect(c.requests.map((r) => r.body.op)).toEqual(["start", "stop"]);
+    expect(c.mirrored).toHaveLength(2);
+  });
+
+  it("does not substitute new preferences for an unconfirmed launch", async () => {
+    c.answer(() => {
+      throw new Error("reply lost");
+    });
+    await expect(target().start(startArgs({ model: "claude-big" }))).rejects.toThrow("reply lost");
+    add("claude", MAC, { effort: "high" });
+    c.answer(() => ({ ok: true }));
+    await target().start(startArgs());
+    expect(c.requests[1]?.body).toEqual(c.requests[0]?.body);
+  });
+
+  it("refreshes only the bound device on start and checks new options", async () => {
+    c.devices.push({ ...mac(), deviceId: BOX });
+    now += 61000;
+    c.answer(async (body) => {
+      if (body.op === "detect")
+        await mirror()(event({ detect: [detection("claude", { models: [] })] }));
+      return { ok: true };
+    });
+    await target().start(startArgs({ model: "claude-big" }));
+    expect(c.requests.map((r) => [r.deviceId, r.body.op])).toEqual([[MAC, "detect"]]);
+    expect(c.ensured).toEqual([]);
+    await target().start(startArgs({ mode: "full-access" }));
+    expect(c.requests).toHaveLength(1);
+    await target().start(startArgs());
+    expect(c.requests[1]?.body).toMatchObject({ op: "start", mode: "manual" });
+  });
+
+  it("does not start from stale detection when the shared probe has not returned", async () => {
+    now += 61000;
+    add("claude");
+    await store.claimRefresh(me, MAC, "detect", 30000);
+    await target().start(startArgs());
+    expect(c.requests).toEqual([]);
+    expect(c.ensured).toEqual([]);
+    expect((await store.conversation(ORG, "conv-1"))?.started).toBe(false);
+    const send = () => target().send({ ...startArgs(), messageId: "m2", interrupt: false });
+    await send();
+    expect(c.requests).toEqual([]);
+    await cache("claude");
+    await send();
+    expect(c.requests[0]?.body).toMatchObject({ op: "start", messageId: "m2", mode: "manual" });
+  });
+
   it("start ensures the host service with the call's person handle and device, then starts the daemon", async () => {
-    add("claude", MAC, { model: "claude-big", mode: "default" });
+    add("claude", MAC, { model: "claude-big", mode: "manual" });
     const p = person();
     await target().start({ ...startArgs(), person: p, effort: "high" });
     expect(c.ensured).toEqual([{ person: p, deviceId: MAC, spec: SPEC }]);
@@ -267,7 +452,7 @@ describe("conversation calls", () => {
           cwd: "/work/p",
           model: "claude-big",
           effort: "high",
-          mode: "default",
+          mode: "manual",
           text: "hello",
           messageId: "m1",
         },
@@ -293,7 +478,7 @@ describe("conversation calls", () => {
       expect(c.requests.find((r) => r.body.op === "start")?.body).not.toHaveProperty("model");
       await target().start({ ...startArgs(), conversationId: "conv-2", model: "current" });
       expect(c.requests.find((r) => r.body.conversationId === "conv-2")?.body.model).toBe(
-        "current",
+        models[0]?.id,
       );
     },
   );
@@ -321,7 +506,7 @@ describe("conversation calls", () => {
   });
 
   it("free mode starts the daemon with cwd null", async () => {
-    add("codex");
+    await cache("codex");
     await target().start(startArgs({ targetKey: "codex", project: null }));
     expect(c.requests[0]?.body).toMatchObject({ op: "start", cwd: null, kind: "codex" });
   });
@@ -358,9 +543,11 @@ describe("conversation calls", () => {
     expect((await store.conversation(ORG, "conv-1"))?.started).toBe(false);
   });
 
-  it("an offline device ends the turn failed, and a later send starts the conversation", async () => {
+  it("a device going offline after recording ends the turn failed, and a later send starts the conversation", async () => {
     add("claude");
-    (c.devices[0] as PersonalDeviceView).online = false;
+    vi.spyOn(c.deviceAccess, "personalDevices")
+      .mockResolvedValueOnce(c.devices)
+      .mockResolvedValueOnce([{ ...mac(), online: false }]);
     await target().start(startArgs());
     expect(c.mirrored[0]).toEqual({
       kind: "append",
@@ -497,7 +684,7 @@ describe("bounded calls, one writer of state, owed deletions", () => {
   it.each(["start", "send", "answer"] as const)(
     "propagates typed rotation before %s without replay or failure events",
     async (op) => {
-      if (op === "start") add("claude");
+      if (op === "start") await cache("claude");
       else await started();
       const error = new DeviceAccessError("host_service_restarting", "replacing");
       c.failEnsure(error);
@@ -528,7 +715,7 @@ describe("bounded calls, one writer of state, owed deletions", () => {
   it.each(["placement_sealed", "reconciliation_pending"] as const)(
     "maps a pre-acceptance %s response only on the original request",
     async (reason) => {
-      add("claude");
+      await cache("claude");
       c.answer(() => ({
         ok: false,
         code: "service_restarting",
@@ -576,35 +763,24 @@ describe("bounded calls, one writer of state, owed deletions", () => {
     expect(c.mirrored).toEqual([]);
   });
 
-  it("targets() answers from the cache while the service is still starting, then asks again", async () => {
-    add("claude");
-    let started: () => void = () => undefined;
-    c.holdEnsure(
-      new Promise<void>((r) => {
-        started = r;
-      }),
-    );
-    const list = await target(20).targets(call());
-    // nothing is known yet and nothing waited for the start
-    expect(list[0]?.devices[0]?.ready).toBeNull();
-    expect(c.requests).toEqual([]);
-    // the start finishes after the call answered: its claims are given up, nothing is asked
-    // with the call's handle, and the next read asks the probes
-    started();
-    c.holdEnsure(undefined);
-    await new Promise((r) => setTimeout(r, 0));
+  it("never starts a stopped service or repeatedly probes a miss", async () => {
+    c.setRunning(false);
     await target().targets(call());
-    expect(c.requests.map((r) => r.body.op)).toEqual(["detect", "usage"]);
+    await target().targets(call());
+    expect(c.requestOpts.map((r) => [r.op, r.ifRunning])).toEqual([["detect", true]]);
+    expect(c.ensured).toEqual([]);
   });
 
-  it("a handle bound to another device skips that device quietly and keeps its claims free", async () => {
-    add("claude");
-    c.failEnsure(new DeviceAccessError("invalid_request", "not this device"));
+  it("releases a claim refused by a device-bound handle without saving a block", async () => {
+    c.answer(() => {
+      throw new DeviceAccessError("invalid_request", "not this device");
+    });
     await target().targets(call());
     expect(c.logs.filter((l) => l.level === "warn")).toEqual([]);
-    c.failEnsure(undefined);
+    expect(store.states.size).toBe(0);
+    c.answer(() => ({ ok: true }));
     await target().targets(call());
-    expect(c.requests.map((r) => r.body.op)).toEqual(["detect", "usage"]);
+    expect(c.requests.map((r) => r.body.op)).toEqual(["detect", "detect"]);
   });
 
   it("asks the daemon within the call budget, below the kernel's", async () => {
@@ -1008,6 +1184,7 @@ it("does not offer a legacy or foreign executable and keeps outdated targets una
 
 it("hides just the selected device and tool without removing it", async () => {
   const owner = { orgId: ORG, accountId: ME };
+  await cache("claude", "codex");
   add("claude");
   add("codex");
   await store.setShowInPicker(owner, MAC, "claude", false);

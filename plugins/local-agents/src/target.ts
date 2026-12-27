@@ -1,16 +1,6 @@
 import { effortsFor } from "./efforts.js";
-// The `conversation-target@1` provider (local agents spec, calls 6, 7, 11, 12): the agents a
-// person added on their personal devices as targets of the new conversation page, and the calls
-// the kernel owes an external conversation, each relayed to the device's `agents` host service
-// with the kernel's person handle and the conversation's device.
-//
-// `targets()` never waits for a probe or a service start: it lists what the cache holds
-// (device_state, agent_usage) and, when the detect result is older than a minute or an agent's
-// usage older than ten, starts a background probe whose result comes back as a device event
-// (mirror.ts), waiting for that work at most a short bounded time (refresh.ts). Readiness is
-// false with a reason (kept on the device's row for the plugin page) when the agent is not
-// installed, too old, not logged in or the service cannot be reached (consent missing), and null
-// while the device is offline or nothing was detected yet.
+// The personal conversation target lists detected tools. Preferences only control
+// defaults and visibility. Passive discovery cannot start a service or ask for consent.
 //
 // The conversation's state has one writer, the daemon: the plugin writes a failed turn (and the
 // state `idle`) only when the call never reached the daemon (no such agent or conversation, the
@@ -30,7 +20,6 @@ import type {
   ExternalTurnFailureCode,
   LocalizedName,
   Logger,
-  PersonalDeviceView,
   TargetDeviceOptions,
   TargetOption,
 } from "@capybara-hq/plugin-sdk";
@@ -49,19 +38,12 @@ import {
   isRestarting,
   REFUSAL_TEXT,
   refusalOf,
-  restarting,
   SHORT_TIMEOUT_MS,
   START_BUDGET_MS,
 } from "./device-link.js";
 import { createRefresher } from "./refresh.js";
-import type {
-  AddedAgent,
-  Blocked,
-  ConversationOptions,
-  ConversationRow,
-  DeviceState,
-  Store,
-} from "./store.js";
+import { canDetect, selectAgent, validChoices } from "./selection.js";
+import type { AddedAgent, ConversationOptions, ConversationRow, Store } from "./store.js";
 
 export const OFFLINE_TEXT = "The device is offline.";
 
@@ -142,13 +124,6 @@ export function defaultModelUnavailable(
   );
 }
 
-/** Whether the agent is ready on an online, reachable device, from its detect result. */
-export function readiness(d: AgentDetection | undefined): boolean | null {
-  if (d === undefined) return null;
-  if (!d.installed || d.outdated || d.loggedIn === false) return false;
-  return d.loggedIn === true ? true : null;
-}
-
 export function createTarget(deps: TargetDeps): ConversationTarget {
   const { store, deviceAccess, conversations, log } = deps;
   const now = deps.now ?? (() => new Date());
@@ -193,10 +168,17 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     a: ConversationTargetCall,
     deviceId: string,
     b: Budget,
+    launching = false,
   ): Promise<string | undefined> => {
     const device = await deviceOf(a, deviceId, b);
     if (device === undefined) return "not_personal_device";
     if (!device.online) return "offline";
+    if (launching) {
+      const [source] = await refresher.snapshot({ orgId: a.orgId, accountId: a.accountId }, [
+        device,
+      ]);
+      if (!source || !canDetect(source)) return "not_running";
+    }
     try {
       await bounded(
         (async () =>
@@ -293,9 +275,26 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     messageId: string,
     b: Budget,
   ) => {
-    const blocked = await reach(a, row.deviceId, b);
+    const blocked = await reach(a, row.deviceId, b, true);
     if (blocked !== undefined)
       return failTurn(a, blocked === "host_consent_missing" ? "policy" : "target_unavailable");
+    // A slow ensure can outlive the report, a preference edit or the enrollment.
+    const owner = { orgId: a.orgId, accountId: a.accountId };
+    const device = await deviceOf(a, row.deviceId, b);
+    if (!device) return failTurn(a, "target_unavailable");
+    const [[source], preference] = await Promise.all([
+      refresher.snapshot(owner, [device]),
+      store.addedAgent(owner, row.deviceId, row.kind),
+    ]);
+    if (!source) return failTurn(a, "target_unavailable");
+    const latest = selectAgent(source, row.kind, preference ? [preference] : [], now().getTime());
+    if (
+      !latest.visible ||
+      !latest.launchable ||
+      !latest.detected ||
+      !validChoices(latest.detected, row.options)
+    )
+      return failTurn(a, "target_unavailable");
     // a start the daemon already took (its reply was lost) is taken as this message: the daemon
     // answers ok either way, and the row is marked started
     const reply = await ask(
@@ -351,150 +350,130 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
   });
 
   const deviceOptions = (
-    added: AddedAgent,
-    device: PersonalDeviceView,
-    state: DeviceState | undefined,
-    blocked: Blocked | null,
-  ): TargetDeviceOptions => {
-    const d = state?.detect?.find((x) => x.kind === added.kind);
-    const defaults = { ...added.defaults };
-    if (defaultModelUnavailable(added, d)) delete defaults.model;
-    if (d && defaults.effort && !effortsFor(d, defaults.model).includes(defaults.effort))
-      delete defaults.effort;
-    const modes = (d?.modes ?? []).slice(0, 50);
-    if (!defaults.mode) {
-      const { mode } = localAgentModePolicy(added.kind, "person");
-      defaults.mode = mode;
-      // A cold or incomplete detection cache must still offer the selected mode.
-      if (!modes.some((m) => m.id === mode)) {
-        if (modes.length === 50) modes.pop();
-        modes.push({ id: mode, label: mode });
-      }
-    }
-    // a machine whose owner refused host services keeps the agent from running
-    const ready =
-      !device.online || restarting(device)
-        ? null
-        : blocked !== null || device.hostServices !== true
-          ? false
-          : readiness(d);
+    kind: AgentKind,
+    deviceId: string,
+    { detected: d, defaults, modes, ready }: ReturnType<typeof selectAgent>,
+  ): TargetDeviceOptions => ({
+    deviceId,
+    ready,
+    models: (d?.models ?? []).slice(0, 200).map((m) => ({
+      ...option(m),
+      ...(m.efforts !== undefined && { efforts: m.efforts }),
+    })),
+    efforts: (d?.efforts ?? []).slice(0, 50),
+    modes: modes.map((m) => ({
+      id: m.id,
+      label: MODE_LABELS[kind][m.id] ?? option(m).label,
+      launch: { agent: kind, mode: localAgentModePolicy(kind, "person", m.id).mode },
+    })),
+    defaults,
+  });
+
+  type StartCall = Parameters<ConversationTarget["start"]>[0];
+
+  // A cold or unavailable device must not lose a message already committed by
+  // the kernel. Keep explicit choices for retry, without inferring stale defaults.
+  function firstOptions(
+    a: StartCall,
+    kind: AgentKind,
+    selected: ReturnType<typeof selectAgent>,
+  ): ConversationOptions {
+    const defaults = selected.fresh ? selected.defaults : {};
+    const model = a.model ?? defaults.model;
+    const savedEffort = defaults.effort;
+    let effort = a.effort;
+    if (
+      effort === undefined &&
+      savedEffort &&
+      selected.detected &&
+      effortsFor(selected.detected, model).includes(savedEffort)
+    )
+      effort = savedEffort;
     return {
-      deviceId: device.deviceId,
-      ready,
-      models: (d?.models ?? []).slice(0, 200).map((m) => ({
-        ...option(m),
-        ...(m.efforts !== undefined && { efforts: m.efforts }),
-      })),
-      efforts: (d?.efforts ?? []).slice(0, 50),
-      modes: modes.map((m) => ({
-        id: m.id,
-        label: MODE_LABELS[added.kind][m.id] ?? option(m).label,
-        launch: { agent: added.kind, mode: localAgentModePolicy(added.kind, "person", m.id).mode },
-      })),
-      defaults,
+      cwd: a.project?.path ?? null,
+      ...(model !== undefined && { model }),
+      ...(effort !== undefined && { effort }),
+      mode: a.mode ?? defaults.mode ?? localAgentModePolicy(kind, "person").mode,
     };
-  };
+  }
+
+  // An unconfirmed delivery can be retried by start or by a later send. The
+  // recorded binding wins, but a retry must still pass current admission.
+  async function launch(
+    a: ConversationTargetCall & { conversationId: string; text: string; messageId: string },
+    deviceId: string,
+    kind: AgentKind,
+    b: Budget,
+    recorded: ConversationRow | undefined,
+    first?: StartCall,
+  ) {
+    const owner = { orgId: a.orgId, accountId: a.accountId };
+    const device = await deviceOf(a, deviceId, b);
+    if (!device) return failTurn(a, "target_unavailable");
+    const [source] = await refresher.discover(a, [device]);
+    const preference = await store.addedAgent(owner, deviceId, kind);
+    if (!source || preference?.showInPicker === false) return failTurn(a, "target_unavailable");
+    const selected = selectAgent(source, kind, preference ? [preference] : [], now().getTime());
+    let row = recorded;
+    if (!row && first) {
+      const options = firstOptions(first, kind, selected);
+      if (selected.fresh && selected.detected && !validChoices(selected.detected, options))
+        return failTurn(a, "target_unavailable");
+      row = await store.recordConversation({
+        ...owner,
+        conversationId: a.conversationId,
+        deviceId,
+        kind,
+        options,
+      });
+    }
+    if (!row || row.accountId !== a.accountId || row.deviceId !== deviceId || row.kind !== kind)
+      return failTurn(a, "target_unavailable");
+    if (row.started) return;
+    if (!selected.launchable || !selected.detected || !validChoices(selected.detected, row.options))
+      return failTurn(a, "target_unavailable");
+    await deliverStart(a, row, a.text, a.messageId, b);
+  }
 
   return {
     async targets(a) {
       const owner = { orgId: a.orgId, accountId: a.accountId };
-      const added = await store.addedAgents(owner);
-      if (added.length === 0) return [];
-      const devices = new Map(
-        (await deviceAccess.personalDevices(owner)).map((d) => [d.deviceId, d] as const),
-      );
-      // an agent added on a device that is no longer the person's is not listed
-      const listed = added.filter((x) => x.showInPicker && devices.has(x.deviceId));
-      const deviceIds = [...new Set(listed.map((x) => x.deviceId))];
-      const [states, usage] = await Promise.all([
-        store.deviceStates(owner, deviceIds),
-        store.usage(owner, deviceIds),
-      ]);
-      const blockedBy = new Map<string, Blocked | null>();
-      await Promise.all(
-        deviceIds.map(async (id) => {
-          const kinds = listed.filter((x) => x.deviceId === id).map((x) => x.kind);
-          const state = states.find((s) => s.deviceId === id);
-          blockedBy.set(
-            id,
-            (
-              await refresher.refreshIfDue(
-                a,
-                devices.get(id) as PersonalDeviceView,
-                state,
-                kinds,
-                usage,
-              )
-            ).blocked,
-          );
-        }),
-      );
+      const devices = await deviceAccess.personalDevices(owner);
+      const sources = await refresher.discover(a, devices, true);
+      const preferences = await store.addedAgents(owner);
+      const at = now().getTime();
       const out: ConversationTargetInfo[] = [];
       for (const t of AGENT_TARGETS) {
-        const on = listed.filter(
-          (x) =>
-            x.kind === t.kind &&
-            states.find((s) => s.deviceId === x.deviceId)?.detect?.find((d) => d.kind === x.kind)
-              ?.installed !== false,
-        );
-        if (on.length === 0) continue;
-        out.push({
-          key: t.kind,
-          label: t.label,
-          icon: t.kind,
-          description: capabilities(t.kind),
-          devices: on.map((x) =>
-            deviceOptions(
-              x,
-              devices.get(x.deviceId) as PersonalDeviceView,
-              states.find((s) => s.deviceId === x.deviceId),
-              blockedBy.get(x.deviceId) ?? null,
-            ),
-          ),
+        const on = sources.flatMap((source) => {
+          const selected = selectAgent(source, t.kind, preferences, at);
+          return selected.visible ? [deviceOptions(t.kind, source.device.deviceId, selected)] : [];
         });
+        if (on.length)
+          out.push({
+            key: t.kind,
+            label: t.label,
+            icon: t.kind,
+            description: capabilities(t.kind),
+            devices: on,
+          });
       }
       return out;
     },
 
     async start(a) {
       const b = budgetOf(a, START_BUDGET_MS);
-      if (!isKind(a.targetKey)) return failTurn(a, "target_unavailable");
-      if (a.deviceId === null) return failTurn(a, "target_unavailable");
-      const owner = { orgId: a.orgId, accountId: a.accountId };
-      const added = await store.addedAgent(owner, a.deviceId, a.targetKey);
-      if (added === undefined) return failTurn(a, "target_unavailable");
-      let model = a.model ?? added.defaults.model;
-      let effort = a.effort ?? added.defaults.effort;
-      if ((a.model == null && model !== undefined) || effort !== undefined) {
-        const [state] = await store.deviceStates(owner, [a.deviceId]);
-        const detected = state?.detect?.find((d) => d.kind === added.kind);
-        if (a.model == null && defaultModelUnavailable(added, detected)) model = undefined;
-        if (detected && effort !== undefined && !effortsFor(detected, model).includes(effort)) {
-          if (a.effort != null) return failTurn(a, "target_unavailable");
-          effort = undefined;
-        }
+      if (!isKind(a.targetKey) || a.deviceId === null) return failTurn(a, "target_unavailable");
+      const row = await store.conversation(a.orgId, a.conversationId);
+      if (row) {
+        if (
+          row.accountId !== a.accountId ||
+          row.deviceId !== a.deviceId ||
+          row.kind !== a.targetKey
+        )
+          return failTurn(a, "target_unavailable");
+        if (row.started) return;
       }
-      const options: ConversationOptions = {
-        cwd: a.project?.path ?? null,
-        ...(model !== undefined && { model }),
-        ...(effort !== undefined && { effort }),
-        ...((a.mode ?? added.defaults.mode) !== undefined && {
-          mode: a.mode ?? added.defaults.mode,
-        }),
-      };
-      const row = await store.recordConversation({
-        orgId: a.orgId,
-        conversationId: a.conversationId,
-        accountId: a.accountId,
-        deviceId: a.deviceId,
-        kind: a.targetKey,
-        options,
-      });
-      if (row.accountId !== a.accountId || row.deviceId !== a.deviceId)
-        throw new Error("The conversation is held for another person or device.");
-      // a retried start the daemon already took
-      if (row.started) return;
-      await deliverStart(a, row, a.text, a.messageId, b);
+      return launch(a, a.deviceId, a.targetKey, b, row, a);
     },
 
     async send(a): Promise<ConversationTargetResult> {
@@ -503,7 +482,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       if (row === undefined) return failTurn(a, "resume_failed");
       // Retry an unconfirmed start. The daemon deduplicates by message ID and refuses
       // to replace a live tree with another launch.
-      if (!row.started) return deliverStart(a, row, a.text, a.messageId, b);
+      if (!row.started) return launch(a, row.deviceId, row.kind, b, row);
       const blocked = await reach(a, row.deviceId, b);
       if (blocked !== undefined)
         return failTurn(a, blocked === "host_consent_missing" ? "policy" : "target_unavailable");
