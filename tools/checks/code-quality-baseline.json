@@ -107,10 +107,6 @@
     "lines": 845,
     "complexFunctions": 1
   },
-  "plugins/collab/src/page/actions.ts": {
-    "lines": 946,
-    "complexFunctions": 7
-  },
   "plugins/collab/src/page/contract.ts": {
     "lines": 817
   },
