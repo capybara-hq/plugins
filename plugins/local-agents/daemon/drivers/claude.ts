@@ -444,13 +444,12 @@ export class ClaudeDriver extends BaseDriver {
     const echo = inputEcho(m, this.input);
     if (echo === "other") return false;
     if (typeof m.session_id === "string" && m.session_id !== this.sessionId) return false;
-    if (this.input.changed) {
-      return this.afterSessionChange(m, echo);
-    }
+    if (this.input.changed && m.session_id !== this.sessionId) return false;
+    if (echo === "unknown") return this.acceptUncorrelated(m);
     if (
+      this.input.changed ||
       !this.input.session ||
       m.session_id !== this.input.session ||
-      echo !== "current" ||
       this.interrupting
     )
       return true;
@@ -463,11 +462,10 @@ export class ClaudeDriver extends BaseDriver {
     return true;
   }
 
-  private afterSessionChange(m: Json, echo: "current" | "unknown"): boolean {
-    if (m.session_id !== this.sessionId) return false;
+  private acceptUncorrelated(m: Json): boolean {
     // The first reply can carry an ID even when later deltas and failures do not.
     // An untagged success must not clear an acknowledged input's pending decision.
-    if (m.type !== "result" || this.interrupting || echo === "current") return true;
+    if (m.type !== "result" || this.interrupting) return true;
     if (m.is_error === true || (typeof m.subtype === "string" && m.subtype !== "success"))
       return true;
     return !this.input?.acknowledged || !this.requests.size;

@@ -660,3 +660,66 @@ it.each(["error", "interrupt", "success"])(
     expect(d.observe()).toBeUndefined();
   },
 );
+
+async function awaitingDecision(acknowledged = true) {
+  const held = await heldClaude();
+  held.emit(held.result(0));
+  await held.d.send("hold", false);
+  if (acknowledged) held.emit(held.stream(1));
+  held.emit({
+    type: "control_request",
+    request_id: "ask",
+    request: { subtype: "can_use_tool", tool_name: "Read", input: {} },
+  });
+  const { requestId } = await held.rec.next(isRequest);
+  const untagged = { ...held.result(0), user_message_uuid: undefined };
+  return { ...held, requestId, untagged };
+}
+
+it("keeps an acknowledged turn and its queued successor waiting through an untagged success", async () => {
+  const { d, rec, emit, inputs, result, requestId, untagged } = await awaitingDecision();
+  await d.send("hold", false);
+  emit(untagged);
+  emit({ ...untagged, session_id: undefined });
+  expect(rec.turns()).toHaveLength(1);
+  expect(inputs()).toHaveLength(2);
+  expect(d.observe()).toBeUndefined();
+  expect(await d.answer(requestId, "deny")).toBe(true);
+  expect(await d.answer(requestId, "deny")).toBe(false);
+  expect(inputs()).toHaveLength(2);
+  emit(result(1));
+  expect(rec.turns()).toHaveLength(2);
+  expect(inputs()).toHaveLength(3);
+  emit(result(2));
+  expect(d.observe()).toBe("idle");
+});
+
+it("accepts an untagged completion after the decision is cancelled", async () => {
+  const { d, rec, emit, requestId, untagged } = await awaitingDecision();
+  emit(untagged);
+  expect(rec.turns()).toHaveLength(1);
+  emit({ type: "control_cancel_request", request_id: "ask" });
+  expect(await d.answer(requestId, "deny")).toBe(false);
+  emit(untagged);
+  expect(rec.turns()).toHaveLength(2);
+  expect(d.observe()).toBeUndefined();
+});
+
+it.each(["legacy", "error", "interrupt"])(
+  "still ends a pending turn on an untagged %s result",
+  async (kind) => {
+    const { d, rec, emit, requestId, untagged, interrupted } = await awaitingDecision(
+      kind !== "legacy",
+    );
+    const next = kind === "interrupt" ? d.send("hold", true) : undefined;
+    if (next) await interrupted;
+    emit({ ...untagged, is_error: kind === "error" });
+    await next;
+    expect(rec.turns().map((turn) => turn.state)).toEqual([
+      "ended",
+      kind === "error" ? "failed" : "ended",
+    ]);
+    expect(await d.answer(requestId, "deny")).toBe(false);
+    expect(d.observe()).toBeUndefined();
+  },
+);
