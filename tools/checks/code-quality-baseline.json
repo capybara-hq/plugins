@@ -75,11 +75,6 @@
   "plugins/browser/ui-src/panel/input.ts": {
     "complexFunctions": 1
   },
-  "plugins/browser/ui-src/panel/panel.ts": {
-    "lines": 1749,
-    "complexFunctions": 4,
-    "nestedTernaries": 3
-  },
   "plugins/collab/src/client/board-drop.ts": {
     "complexFunctions": 1
   },
@@ -124,10 +119,6 @@
   "plugins/collab/src/page/contract.ts": {
     "lines": 817
   },
-  "plugins/collab/src/page/queries.ts": {
-    "lines": 1647,
-    "complexFunctions": 2
-  },
   "plugins/collab/src/tools/decisions.ts": {
     "complexFunctions": 1
   },
@@ -155,11 +146,6 @@
   },
   "plugins/deepseek/src/map-stream.ts": {
     "complexFunctions": 1
-  },
-  "plugins/device-docker/egress-proxy/proxy.mjs": {
-    "lines": 2446,
-    "complexFunctions": 14,
-    "nestedTernaries": 3
   },
   "plugins/device-local/src/hello.ts": {
     "complexFunctions": 1,
@@ -303,11 +289,6 @@
   "plugins/memory/src/client/graph.ts": {
     "complexFunctions": 3,
     "nestedTernaries": 3
-  },
-  "plugins/memory/src/client/page.tsx": {
-    "lines": 1280,
-    "complexFunctions": 4,
-    "nestedTernaries": 2
   },
   "plugins/memory/src/page.ts": {
     "complexFunctions": 1,
