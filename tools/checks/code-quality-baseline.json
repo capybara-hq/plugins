@@ -294,11 +294,6 @@
     "complexFunctions": 3,
     "nestedTernaries": 3
   },
-  "plugins/memory/src/client/page.tsx": {
-    "lines": 1292,
-    "complexFunctions": 4,
-    "nestedTernaries": 3
-  },
   "plugins/memory/src/page.ts": {
     "complexFunctions": 1,
     "nestedTernaries": 1
