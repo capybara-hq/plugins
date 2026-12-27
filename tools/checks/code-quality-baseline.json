@@ -75,11 +75,6 @@
   "plugins/browser/ui-src/panel/input.ts": {
     "complexFunctions": 1
   },
-  "plugins/browser/ui-src/panel/panel.ts": {
-    "lines": 1749,
-    "complexFunctions": 4,
-    "nestedTernaries": 3
-  },
   "plugins/collab/src/client/board-drop.ts": {
     "complexFunctions": 1
   },
