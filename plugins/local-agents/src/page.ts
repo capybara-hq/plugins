@@ -377,11 +377,13 @@ export function createPage(deps: PageDeps) {
             : source,
           rotating: restarting(source.device) || result.restarting,
           asked: result.asked,
+          invalidated: result.invalidated,
         };
       }),
     );
     const asked = rows.some((r) => r.asked || r.rotating || setupState(r.source) === "waiting");
-    return { rows, preferences, usage, asked };
+    const current = rows.some((r) => r.invalidated) ? await store.usage(owner, ids) : usage;
+    return { rows, preferences, usage: current, asked };
   }
 
   function agentView(
@@ -493,8 +495,7 @@ export function createPage(deps: PageDeps) {
       const matched = rows.find((r) => r.source.device.deviceId === row.deviceId);
       if (!matched || matched.rotating || !canDetect(matched.source)) continue;
       const { source } = matched;
-      // Keep the previous report and its age during a recheck. Only fresh,
-      // launchable tools trigger a new quota probe.
+      // A recheck preserves the previous report and its age.
       const selected = selectAgent(source, row.kind, preferences, now().getTime());
       if (!selected.visible || readiness(selected.detected) === false) continue;
       const base = {
@@ -550,11 +551,14 @@ export function createPage(deps: PageDeps) {
     // Only the claim holder asks the device to start.
     if (!(await store.claimRefresh(owner, deviceId, STARTING_CLAIM, STARTING_GUARD_MS)))
       return undefined;
-    // Explicit retry supersedes a cached refusal. The claim gates passive reads.
     const claimedAt = (await store.claimTimes(owner, [deviceId], STARTING_CLAIM)).get(deviceId);
     if (!claimedAt) return undefined;
     const [prior] = await store.deviceStates(owner, [deviceId]);
-    if (prior?.blocked) await store.saveBlocked(owner, deviceId, null);
+    const stopped =
+      prior?.blocked?.code === "not_running"
+        ? { ...prior.blocked, retryAt: claimedAt.getTime() }
+        : null;
+    if (prior?.blocked) await store.saveBlocked(owner, deviceId, stopped);
     let detached = false;
     // a consent refusal without a reason is a denial in the dialog when the kernel saw one since
     // this start's claim (a disabled or unreadable machine setting comes with its reason)
@@ -568,14 +572,11 @@ export function createPage(deps: PageDeps) {
     };
     const running = (async (): Promise<StartOutcome> => {
       try {
-        // the one use of the person handle: the kernel checks it at entry only
         await deviceAccess.ensureHostService(scope, spec);
       } catch (e) {
         const found = refusalOf(e);
         if (found === null) return { error: e };
         const inferred = await deniedNow(found);
-        // told apart from a denial the page read observed (settleStart): this one is inferred from
-        // a reasonless consent refusal plus the kernel's record
         if (inferred)
           log.info("local-agents: a start was refused as denied on the device", {
             orgId: a.orgId,
@@ -599,7 +600,8 @@ export function createPage(deps: PageDeps) {
           });
           return out;
         }
-        const block = "refused" in out ? out.refused : null;
+        let block = "refused" in out ? out.refused : null;
+        if ("error" in out) block = stopped;
         await store.finishClaim(owner, deviceId, STARTING_CLAIM, claimedAt, block);
         return out;
       });

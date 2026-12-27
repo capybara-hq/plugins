@@ -29,6 +29,8 @@ export interface Blocked {
   message: string;
   /** The machine's reason for a consent refusal (`DeviceAccessError.details.reason`). */
   reason?: string;
+  /** An ambiguous retry cannot disprove a stop. A later running outcome can. */
+  retryAt?: number;
 }
 
 export interface DeviceState {

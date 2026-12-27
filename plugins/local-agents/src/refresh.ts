@@ -95,6 +95,31 @@ export function createRefresher(deps: RefreshDeps) {
     return store.markStopped(owner, deviceId, source.state?.revision);
   }
 
+  async function invalidatePrevious(
+    owner: Owner,
+    deviceId: string,
+    kind: AgentKind,
+    usage: UsageRow[],
+  ) {
+    const previous = usage.find((r) => r.deviceId === deviceId && r.kind === kind);
+    if (!previous) return false;
+    await store.invalidateUsage(owner, previous);
+    return true;
+  }
+
+  function dueProbes(source: DiscoveryDevice, kinds: AgentKind[], usage: UsageRow[]) {
+    const deviceId = source.device.deviceId;
+    const at = now().getTime();
+    const probes: AgentRequest[] = [];
+    if (!freshDetection(source.state, at)) probes.push({ op: "detect", background: true });
+    for (const kind of kinds) {
+      const row = usage.find((r) => r.deviceId === deviceId && r.kind === kind);
+      if (!row || at - row.fetchedAt.getTime() > USAGE_REFRESH_MS)
+        probes.push({ op: "usage", kind, background: true });
+    }
+    return probes;
+  }
+
   /** Only management reads ask for quota. All passive calls require a running service. */
   async function refreshIfDue(
     a: {
@@ -110,18 +135,12 @@ export function createRefresher(deps: RefreshDeps) {
     if (!canDetect(source)) return { asked: false, restarting: false };
     const owner = { orgId: a.orgId, accountId: a.accountId };
     const deviceId = source.device.deviceId;
-    const at = now().getTime();
-    const probes: AgentRequest[] = [];
-    if (!freshDetection(source.state, at)) probes.push({ op: "detect", background: true });
-    for (const kind of kinds) {
-      const row = usage.find((r) => r.deviceId === deviceId && r.kind === kind);
-      if (!row || at - row.fetchedAt.getTime() > USAGE_REFRESH_MS)
-        probes.push({ op: "usage", kind, background: true });
-    }
+    const probes = dueProbes(source, kinds, usage);
     if (!probes.length) return { asked: false, restarting: false };
     let detached = false;
     let rotating = false;
     let stopped = false;
+    let invalidated = false;
     const work = Promise.all(
       probes.map(async (ask) => {
         const quota = ask.op === "usage";
@@ -141,6 +160,9 @@ export function createRefresher(deps: RefreshDeps) {
         }
         try {
           const reply = await request({ person: a.person, deviceId }, ask, SHORT_TIMEOUT_MS, true);
+          if (!reply.ok && quota)
+            invalidated =
+              (await invalidatePrevious(owner, deviceId, ask.kind, usage)) || invalidated;
           return reply.ok;
         } catch (e) {
           await store.releaseClaim(owner, deviceId, key);
@@ -153,7 +175,12 @@ export function createRefresher(deps: RefreshDeps) {
     );
     const results = await within(work, waitMs, a.signal);
     detached = true;
-    return { asked: results === undefined || results.some(Boolean), restarting: rotating, stopped };
+    return {
+      asked: results === undefined || results.some(Boolean),
+      restarting: rotating,
+      stopped,
+      invalidated,
+    };
   }
 
   // "starting" is owned by the management action. While it is live even a previous
@@ -165,11 +192,19 @@ export function createRefresher(deps: RefreshDeps) {
       store.claimedWithin(owner, ids, STARTING_CLAIM, STARTING_GUARD_MS),
     ]);
     const times = await store.claimTimes(owner, starting, STARTING_CLAIM);
-    return devices.map((device) => ({
-      device,
-      state: states.find((s) => s.deviceId === device.deviceId),
-      starting: startPending(device, times.get(device.deviceId)),
-    }));
+    return devices.map((device) => {
+      let state = states.find((s) => s.deviceId === device.deviceId);
+      const retryAt = state?.blocked?.retryAt;
+      const start = device.hostServiceStarts.find((s) => s.service === SERVICE);
+      if (
+        state &&
+        retryAt !== undefined &&
+        start?.state === "running" &&
+        Date.parse(start.at) >= retryAt
+      )
+        state = { ...state, blocked: null };
+      return { device, state, starting: startPending(device, times.get(device.deviceId)) };
+    });
   }
 
   async function probe(

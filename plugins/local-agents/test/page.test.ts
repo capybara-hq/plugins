@@ -280,6 +280,27 @@ describe("devices", () => {
       expect(await status()).toEqual({ name: "Mac", state: "running" });
     },
   );
+  it.each(["retry", "late success"])(
+    "preserves an observed stop after ambiguous setup failure until %s",
+    async (recovery) => {
+      c.setRunning(false);
+      await devices();
+      c.failEnsure(new Error("transport unavailable"));
+      expect(await setup()).toHaveProperty("tone", "error");
+      expect(await status()).toEqual({ state: "setup", name: "Mac" });
+      expect((await devices()).devices[0]?.setupState).toBe("setup");
+      expect(c.ensured).toHaveLength(1);
+      c.failEnsure(undefined);
+      if (recovery === "retry") {
+        await setup();
+        expect(c.ensured).toHaveLength(2);
+      } else {
+        (c.devices[0] as PersonalDeviceView).hostServiceStarts = [outcome("running", now + 1)];
+        expect(c.ensured).toHaveLength(1);
+      }
+      expect(await status()).toEqual({ state: "running", name: "Mac" });
+    },
+  );
   it("ignores late not_running after successful setup even with an unchanged kernel timestamp", async () => {
     await saveDetect([detection("claude")]);
     now += 60001;
@@ -913,6 +934,24 @@ describe("usage", () => {
         tone: "error",
         invalidate: expect.arrayContaining(["usage"]),
       });
+      const rows = await store.usage(OWNER, [MAC]);
+      if (newer) expect(rows[0]?.report).toMatchObject({ plan: "new" });
+      else expect(rows).toEqual([]);
+    },
+  );
+  it.each([false, true])(
+    "withholds a refused background quota reading without erasing newer reports (newer %s)",
+    async (newer) => {
+      await store.saveUsage(OWNER, MAC, "codex", report, null);
+      now += 11 * 60_000;
+      await saveDetect([detection("codex")]);
+      c.answer(async (body) => {
+        expect(body).toMatchObject({ op: "usage", kind: "codex", background: true });
+        if (newer) await store.saveUsage(OWNER, MAC, "codex", { windows: [], plan: "new" }, null);
+        return { ok: false, error: "unavailable" };
+      });
+      const result = await usage();
+      expect(result.usage.map((r) => r.plan)).toEqual(newer ? ["new"] : []);
       const rows = await store.usage(OWNER, [MAC]);
       if (newer) expect(rows[0]?.report).toMatchObject({ plan: "new" });
       else expect(rows).toEqual([]);
