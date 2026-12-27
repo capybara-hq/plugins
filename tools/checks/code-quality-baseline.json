@@ -35,11 +35,6 @@
     "complexFunctions": 2,
     "nestedTernaries": 1
   },
-  "plugins/browser/daemon/actions.ts": {
-    "lines": 4687,
-    "complexFunctions": 8,
-    "nestedTernaries": 6
-  },
   "plugins/browser/daemon/chromium.ts": {
     "complexFunctions": 1,
     "nestedTernaries": 1
