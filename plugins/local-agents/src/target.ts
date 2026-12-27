@@ -419,6 +419,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     const [source] = await refresher.discover(a, [device]);
     const preference = await store.addedAgent(owner, deviceId, kind);
     if (!source || preference?.showInPicker === false) return failTurn(a, "target_unavailable");
+    if (!source.device.online) throw new Error(OFFLINE_TEXT);
     const selected = selectAgent(source, kind, preference ? [preference] : [], now().getTime());
     let row = recorded;
     if (!row) {
@@ -584,7 +585,8 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     /**
      * Removes the session (its transcript) from the device. A host service gets no
      * conversation-deleted notice from the kernel, so the deletion is owed (`pending_deletes`)
-     * until the daemon confirms it. Only the matching deleted invocation can deliver it.
+     * until the daemon confirms it. Only a matching deleted invocation can deliver it.
+     * The owed row remains after the kernel exhausts its delivery attempts.
      * Handling it again is harmless: the owed row names the device after the conversation's own
      * row is gone, and the daemon's delete of an unknown session is ok.
      */
@@ -615,13 +617,12 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
         await store.clearPendingDelete(a.orgId, a.conversationId);
         return;
       }
-      if (!device.online)
-        throw new Error(`${OFFLINE_TEXT} The conversation's session is removed once it is back.`);
+      if (!device.online) throw new Error(OFFLINE_TEXT);
       const blocked = await reach(a, owed.deviceId, b);
       if (blocked === "offline") throw new Error(OFFLINE_TEXT);
       if (blocked !== undefined) {
-        // a refusal only the person can lift: kept owed for the next contact
-        log.warn("local-agents: a deletion stays owed until the device can be reached", {
+        // Only a matching deletion callback can retry after the owner lifts the refusal.
+        log.warn("local-agents: device refused deletion, session removal remains pending", {
           orgId: a.orgId,
           conversationId: a.conversationId,
           code: blocked,

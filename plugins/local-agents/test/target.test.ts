@@ -349,7 +349,6 @@ describe("conversation calls", () => {
     "denied",
     "disabled",
     "unknown",
-    "offline",
     "rotating",
     "starting",
     "blocked",
@@ -363,7 +362,6 @@ describe("conversation calls", () => {
     if (state === "cold") mac().hostServiceStarts = [];
     if (state === "disabled") mac().hostServices = false;
     if (state === "unknown") mac().hostServices = null;
-    if (state === "offline") mac().online = false;
     if (state === "rotating") mac().restartingHostServices = ["agents"];
     if (state === "starting") await store.claimRefresh(me, MAC, "starting", 120000);
     if (state === "blocked")
@@ -648,16 +646,35 @@ describe("conversation calls", () => {
     expect((await store.conversation(ORG, "conv-1"))?.started).toBe(false);
   });
 
-  it("keeps a transient offline race retryable before dispatch", async () => {
-    vi.spyOn(c.deviceAccess, "personalDevices")
-      .mockResolvedValueOnce(c.devices)
-      .mockResolvedValueOnce([{ ...mac(), online: false }]);
-    await expect(target().start(startArgs())).rejects.toThrow(/offline/);
-    expect(c.mirrored).toEqual([]);
-    await target().start(startArgs());
-    expect(c.requests.map((r) => r.body.op)).toEqual(["start"]);
-    expect(c.requests[0]?.body.messageId).toBe("m1");
-  });
+  it.each(["initial lookup", "post-probe lookup", "admission"])(
+    "retries an offline %s and a second offline delivery before reconnect",
+    async (stage) => {
+      if (stage === "post-probe lookup") {
+        now += 61000;
+        c.answer(async (body) => {
+          if (body.op === "detect") await mirror()(event({ detect: [detection("claude")] }));
+          return { ok: true };
+        });
+      }
+      if (stage !== "initial lookup")
+        vi.spyOn(c.deviceAccess, "personalDevices").mockResolvedValueOnce([{ ...mac() }]);
+      mac().online = false;
+      const start = () => target().start(startArgs());
+      await expect(start()).rejects.toThrow(OFFLINE_TEXT);
+      await expect(start()).rejects.toThrow(OFFLINE_TEXT);
+      expect(c.mirrored).toEqual([]);
+      expect(c.ensured).toEqual([]);
+      expect(c.requests.map((r) => r.body.op)).toEqual(
+        stage === "post-probe lookup" ? ["detect"] : [],
+      );
+      mac().online = true;
+      await start();
+      await start();
+      expect(c.requests.filter((r) => r.body.op === "start").map((r) => r.body.messageId)).toEqual([
+        "m1",
+      ]);
+    },
+  );
 
   it("a machine that does not answer throws for the kernel to retry", async () => {
     add("claude");
