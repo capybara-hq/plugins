@@ -119,10 +119,6 @@
   "plugins/collab/src/page/contract.ts": {
     "lines": 817
   },
-  "plugins/collab/src/page/queries.ts": {
-    "lines": 1647,
-    "complexFunctions": 2
-  },
   "plugins/collab/src/tools/decisions.ts": {
     "complexFunctions": 1
   },
@@ -276,11 +272,6 @@
   },
   "plugins/memory/src/client/graph.ts": {
     "complexFunctions": 3,
-    "nestedTernaries": 3
-  },
-  "plugins/memory/src/client/page.tsx": {
-    "lines": 1292,
-    "complexFunctions": 4,
     "nestedTernaries": 3
   },
   "plugins/memory/src/page.ts": {
