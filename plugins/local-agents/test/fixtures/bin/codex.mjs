@@ -281,7 +281,14 @@ readJsonLines((m) => {
     case "turn/start": {
       if (process.env.FAKE_PROMPT) writeFileSync(process.env.FAKE_PROMPT, "prompt");
       const turnId = `turn_${++turnN}`;
-      reply(m.id, { turn: { id: turnId, status: "inProgress", items: [] } });
+      const turn = { id: turnId, status: "inProgress", items: [] };
+      if (process.env.FAKE_REPLAY_COMPLETION && turnN === 2) {
+        const started = process.env.FAKE_REPLAY_COMPLETION === "legacy" ? { id: turnId } : turn;
+        const response = { id: m.id, result: { turn: started } };
+        const params = { threadId: p.threadId, turn: { id: "turn_1", status: "completed" } };
+        const replay = { method: "turn/completed", params };
+        process.stdout.write(`${JSON.stringify(response)}\n${JSON.stringify(replay)}\n`);
+      } else reply(m.id, { turn });
       void runTurn(p.threadId, turnId, p.input.map((i) => i.text).join(""));
       return;
     }
