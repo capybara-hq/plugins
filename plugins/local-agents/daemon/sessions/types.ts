@@ -105,6 +105,7 @@ export interface SessionStoreHandle {
 }
 
 export interface SessionContext {
+  verifyingResume?: boolean;
   readonly live: Map<string, Live>;
   readonly store: SessionStoreHandle;
   readonly emitter: EventEmitter;
