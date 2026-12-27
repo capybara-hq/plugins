@@ -1,4 +1,5 @@
 import type { ChoiceOption } from "../protocol.js";
+import { checkChoices, LaunchError } from "./base.js";
 import type { JsonRpcPeer } from "./process.js";
 
 type Json = Record<string, unknown>;
@@ -40,4 +41,17 @@ export async function codexCapabilities(peer: JsonRpcPeer, timeoutMs: number, li
     models.push(model);
   }
   return { loggedIn, models, efforts: [...efforts] };
+}
+
+export function checkThreadModel(
+  opts: { model?: string; effort?: string },
+  model: string | undefined,
+  offered: Awaited<ReturnType<typeof codexCapabilities>>,
+) {
+  if (!model || (opts.model !== undefined && model !== opts.model))
+    throw new LaunchError(
+      "Could not confirm the Codex thread model. Rescan the device and choose again.",
+      "invalid_config",
+    );
+  checkChoices({ ...opts, model }, offered);
 }

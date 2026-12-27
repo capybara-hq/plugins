@@ -26,7 +26,7 @@ import {
   newNonce,
 } from "./base.js";
 import { checkValue } from "./claude.js";
-import { codexCapabilities, codexLogin } from "./codex-capabilities.js";
+import { checkThreadModel, codexCapabilities, codexLogin } from "./codex-capabilities.js";
 import {
   type Env,
   isoTime,
@@ -573,11 +573,7 @@ export class CodexDriver extends BaseDriver {
         );
       } else {
         const r = await peer.request<Json>("thread/start", settings, this.ms(REQUEST_TIMEOUT_MS));
-        if (opts.model !== undefined && r.model !== undefined && r.model !== opts.model)
-          throw new LaunchError(
-            "Codex selected another model. Rescan the device and choose again.",
-            "invalid_config",
-          );
+        if (selected) checkThreadModel(opts, str(r.model), capabilities);
         const id = str(obj(r.thread)?.id);
         if (id === undefined) throw new Error("Codex started no thread.");
         this.sessionId = id;

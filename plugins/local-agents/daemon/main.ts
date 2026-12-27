@@ -18,10 +18,11 @@ import { RealRegistry } from "./drivers/registry.js";
 import { EventEmitter } from "./events.js";
 import { LaunchError } from "./failure.js";
 import {
+  type AgentDetection,
+  type AgentKind,
   type AgentRegistry,
   type AgentReply,
   type AgentRequest,
-  type DeviceReportBody,
   isAgentKind,
 } from "./protocol.js";
 import {
@@ -184,24 +185,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   await sessions.recover();
   emitter.resumeDelivery();
 
-  /** Background probes in flight, by what they measure: a second ask joins the running one. */
-  const probes = new Map<string, Promise<void>>();
-  const inBackground = (key: string, run: () => Promise<DeviceReportBody>): void => {
-    if (probes.has(key)) return;
-    const p = run()
-      .then((body) => emitter.emit(body))
-      .catch((e: unknown) => log(`background ${key}: ${String(e)}`))
-      .finally(() => probes.delete(key));
-    probes.set(key, p);
-  };
-
-  // Startup and page requests share one probe, including a foreground add during startup.
-  let checking: ReturnType<AgentRegistry["detect"]> | undefined;
-  const detect = () =>
-    (checking ??= registry.detect().finally(() => {
-      checking = undefined;
-    }));
-  const detectInBackground = () => inBackground("detect", async () => ({ detect: await detect() }));
+  const probes = inventoryProbes(registry, emitter, log);
 
   async function handle(req: AgentRequest, envelope: ServiceRequestEnvelope): Promise<AgentReply> {
     if (envelope.admission && !["start", "send", "answer"].includes(req.op))
@@ -209,17 +193,13 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     switch (req.op) {
       case "detect":
         if (req.background === true) {
-          detectInBackground();
+          probes.detectInBackground();
           return { ok: true };
         }
-        return { ok: true, agents: await detect() };
+        return { ok: true, agents: await probes.detect() };
       case "usage":
         if (req.background === true) {
-          const kind = req.kind;
-          inBackground(`usage-${kind}`, async () => ({
-            usage: { kind, report: await registry.usage(kind) },
-          }));
-          return { ok: true };
+          return probes.usage(req.kind);
         }
         return { ok: true, usage: await registry.usage(req.kind) };
       default: {
@@ -331,7 +311,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   let closing = false;
   return {
     sessions,
-    detectInBackground,
+    detectInBackground: probes.startup,
     async close() {
       if (closing) return;
       closing = true;
@@ -353,6 +333,76 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
           // already gone
         }
       }
+    },
+  };
+}
+
+// At most one startup scan and one on-demand scan. Waiting behind startup
+// would spend the manual request's deadline on observations it cannot use.
+function inventoryProbes(
+  registry: AgentRegistry,
+  emitter: EventEmitter,
+  log: (message: string) => void,
+) {
+  let generation = 0;
+  let inventory: AgentDetection[] | undefined;
+  let manual: ReturnType<AgentRegistry["detect"]> | undefined;
+  let publishManual = false;
+  const usage = new Map<AgentKind, number>();
+  async function scan(startup: boolean) {
+    const id = ++generation;
+    inventory = undefined;
+    const agents = await registry.detect();
+    if (id === generation) {
+      inventory = agents;
+      if (startup || publishManual) await emitter.emit({ detect: agents });
+    }
+    return agents;
+  }
+  function detect(background = false) {
+    if (background) publishManual = true;
+    manual ??= scan(false).finally(() => {
+      manual = undefined;
+      publishManual = false;
+    });
+    return manual;
+  }
+  const failed = (e: unknown) => log(`background detect: ${String(e)}`);
+  return {
+    startup() {
+      if (!generation) void scan(true).catch(failed);
+    },
+    detect,
+    detectInBackground() {
+      if (!publishManual) void detect(true).catch(failed);
+    },
+    usage(kind: AgentKind): AgentReply {
+      const inventoryAt = inventory?.find((a) => a.kind === kind)?.checkedAt;
+      const active = usage.get(kind);
+      if (
+        inventoryAt?.length !== 24 ||
+        !Number.isFinite(Date.parse(inventoryAt)) ||
+        new Date(inventoryAt).toISOString() !== inventoryAt ||
+        (active !== undefined && active !== generation)
+      )
+        return {
+          ok: false,
+          error: "Device inventory is unavailable. Retry after the scan completes.",
+        };
+      if (active !== undefined) return { ok: true };
+      const id = generation;
+      usage.set(kind, id);
+      const startedAt = new Date().toISOString();
+      void registry
+        .usage(kind)
+        .catch(() => ({ unsupported: true as const, reason: "The agent did not report usage." }))
+        .then((report) => {
+          if (id === generation)
+            return emitter.emit({ usage: { kind, inventoryAt, startedAt, report } });
+        })
+        .catch((e: unknown) => log(`background usage-${kind}: ${String(e)}`))
+        .finally(() => usage.delete(kind));
+      return { ok: true };
     },
   };
 }

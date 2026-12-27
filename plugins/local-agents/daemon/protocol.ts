@@ -130,7 +130,7 @@ export type AgentReply =
 /** What a background `detect` or `usage` emits once it is done (no conversation of its own). */
 export type DeviceReportBody =
   | { detect: AgentDetection[] }
-  | { usage: { kind: AgentKind; report: UsageReport } };
+  | { usage: { kind: AgentKind; report: UsageReport; inventoryAt: string; startedAt: string } };
 
 /** What a driver reports, before the daemon turns it into external events. */
 export type DriverEvent =

@@ -751,3 +751,17 @@ it("rejects a model left unchanged by an ACP config write", async () => {
   });
   expect(methods()).not.toContain("session/prompt");
 });
+it.each([
+  ["model", false],
+  ["thought_level", true],
+  ["mode", true],
+] as const)(
+  "rejects ACP reset of %s during mode selection (same chunk %s)",
+  async (reset, sameChunk) => {
+    const { d, opts, methods } = open({ config: true, reset, sameChunk });
+    await expect(d.start({ ...opts, model: "m", effort: "high" })).rejects.toMatchObject({
+      failureCode: reset === "mode" ? "mode_rejected" : "invalid_config",
+    });
+    expect(methods()).not.toContain("session/prompt");
+  },
+);

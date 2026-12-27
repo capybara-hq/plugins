@@ -497,3 +497,26 @@ it("keeps Codex defaults without a model list", async () => {
   await rec.turn(1);
   expect(existsSync(m.env.FAKE_LISTS)).toBe(false);
 });
+it.each(["basic", "", "unlisted"])(
+  "refuses effort-only Codex choice when thread model %j cannot confirm it",
+  async (model) => {
+    const { d, m, rec } = open({
+      FAKE_THREAD_MODEL: model,
+      FAKE_MODELS: JSON.stringify([
+        { model: "basic", supportedReasoningEfforts: [] },
+        { model: "advanced", supportedReasoningEfforts: [{ reasoningEffort: "high" }] },
+      ]),
+    });
+    m.env.FAKE_PROMPT = join(m.dir, "prompt");
+    const { model: unused, ...opts } = startOpts(m.dir, "hello");
+    await expect(d.start(opts)).rejects.toMatchObject({ failureCode: "invalid_config" });
+    expect(rec.types()).not.toContain("session");
+    expect(existsSync(m.env.FAKE_PROMPT)).toBe(false);
+  },
+);
+it("refuses an explicit Codex model when thread start omits its model", async () => {
+  const { d, m } = open({ FAKE_THREAD_MODEL: "" });
+  await expect(d.start(startOpts(m.dir, "hello"))).rejects.toMatchObject({
+    failureCode: "invalid_config",
+  });
+});

@@ -327,3 +327,8 @@ it("refuses explicit choices when Claude does not list models", async () => {
     failureCode: "invalid_config",
   });
 });
+it("refuses effort-only Claude choice unavailable on the default model", async () => {
+  const { d, m } = open();
+  const { model, ...opts } = startOpts(m.dir, "hello");
+  await expect(d.start(opts)).rejects.toMatchObject({ failureCode: "invalid_config" });
+});
