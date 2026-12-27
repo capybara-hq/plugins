@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.23
+
+### Patch Changes
+
+- 5ac4490: Show the last measured quota and its local time after ten minutes. Hide the values after thirty minutes or when their windows reset.
+
 ## 0.1.0-rc.22
 
 ### Patch Changes
