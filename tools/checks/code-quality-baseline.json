@@ -45,11 +45,6 @@
   "plugins/browser/daemon/devtools-site.ts": {
     "complexFunctions": 3
   },
-  "plugins/browser/daemon/main.ts": {
-    "lines": 1252,
-    "complexFunctions": 7,
-    "nestedTernaries": 2
-  },
   "plugins/browser/daemon/private-contexts.ts": {
     "complexFunctions": 1
   },
