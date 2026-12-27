@@ -1,6 +1,6 @@
 ---
 name: writing-connectors
-description: 'Use when creating or changing a connector extension in this repository (provides connector@1, e.g. plugins/connector-mcp, plugins/connector-openapi): the terms connector / connector extension / connector template, no stdio MCP support, endpointSchema, the per-call open / close session lifecycle, auth() before every request and a single onUnauthorized retry, every request through ctx.net.fetch with the org (NetDeniedError mapping), no redirect following, ToolError kind and the circuit breaker, connectorData and routing by the reviewed definition (ctx.spec), deterministic listTools, inspect and the install preview, onToolsChanged, onElicit and elicitation resumption, optional resources / prompts methods, what connector templates need from endpointSchema, what the kernel owns (OAuth, redaction), and tests with startFakeMcpServer / startFakeOpenApiServer / startFakeOAuthServer and live tests.'
+description: 'Use when creating or changing a connector@1 extension (e.g. plugins/connector-mcp, plugins/connector-openapi): endpointSchema, per-call sessions, auth() and onUnauthorized retry, ctx.net.fetch and NetDeniedError, ToolError kinds, connectorData and ctx.spec routing, inspect, onToolsChanged, onElicit, resources/prompts, and fake or live tests.'
 ---
 
 # Writing connectors
