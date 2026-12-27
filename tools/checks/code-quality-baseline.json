@@ -54,10 +54,6 @@
   "plugins/browser/daemon/session-file.ts": {
     "complexFunctions": 2
   },
-  "plugins/browser/daemon/viewer.ts": {
-    "lines": 1104,
-    "complexFunctions": 3
-  },
   "plugins/browser/src/browser.ts": {
     "complexFunctions": 2
   },
