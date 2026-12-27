@@ -224,6 +224,7 @@ readJsonLines((m) => {
       return;
     }
     case "model/list":
+      if (process.env.FAKE_LISTS) appendFileSync(process.env.FAKE_LISTS, "list");
       reply(m.id, {
         data: [
           {
@@ -258,7 +259,11 @@ readJsonLines((m) => {
       }
       const id = `thr_${process.pid}_${++threadN}`;
       rememberSession(id);
-      reply(m.id, { thread: { id }, model: p.model ?? "gpt-fake", cwd: p.cwd });
+      reply(m.id, {
+        thread: { id },
+        model: process.env.FAKE_THREAD_MODEL ?? p.model ?? "gpt-fake",
+        cwd: p.cwd,
+      });
       return;
     }
     case "thread/resume":

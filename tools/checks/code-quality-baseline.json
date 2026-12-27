@@ -224,12 +224,12 @@
     "complexFunctions": 2
   },
   "plugins/local-agents/daemon/drivers/acp.ts": {
-    "lines": 858,
+    "lines": 853,
     "complexFunctions": 5,
     "nestedTernaries": 4
   },
   "plugins/local-agents/daemon/drivers/codex.ts": {
-    "lines": 837,
+    "lines": 819,
     "complexFunctions": 2,
     "nestedTernaries": 2
   },

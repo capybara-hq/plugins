@@ -5,6 +5,7 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { type ExternalNoticeCode, localAgentModePolicy } from "@capybara-hq/plugin-sdk";
+import { effortsFor } from "../../src/efforts.js";
 import { descriptors } from "../agents/index.js";
 import { failureFields, LaunchError, vendorFailure } from "../failure.js";
 import type {
@@ -409,4 +410,20 @@ export abstract class BaseDriver implements Driver {
   protected abstract onProcessGone(): void;
   /** Forgets what belonged to the turn that just ended. */
   protected onTurnEnded(): void {}
+}
+
+/** Defaults need no inventory. A choice must still be offered by the admitted CLI. */
+export function checkChoices(
+  { model, effort }: Pick<DriverSessionOptions, "model" | "effort">,
+  offered: { models: { id: string; efforts?: string[] }[]; efforts: string[] },
+) {
+  if (
+    (model !== undefined && !offered.models.some((m) => m.id === model)) ||
+    (effort !== undefined && !effortsFor(offered, model).includes(effort))
+  ) {
+    throw new LaunchError(
+      "Could not confirm the selected model or effort. Rescan the device and choose again.",
+      "invalid_config",
+    );
+  }
 }

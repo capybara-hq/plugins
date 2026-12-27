@@ -39,7 +39,7 @@ const startOpts = (cwd: string, text: string) => ({
   text,
   messageId: "m1",
   model: "sonnet",
-  effort: "high",
+  effort: "max",
   mode: "acceptEdits",
 });
 
@@ -80,7 +80,7 @@ describe("claude driver", () => {
       ]),
     );
     expect(start?.argv.join(" ")).toContain(
-      "--model sonnet --effort high --permission-mode acceptEdits",
+      "--model sonnet --effort max --permission-mode acceptEdits",
     );
     expect(start?.argv.join(" ")).toContain(
       `--session-id ${(session as { sessionId: string }).sessionId}`,
@@ -283,7 +283,8 @@ it.each([
     const marker = join(m.dir, "prompt");
     m.env.FAKE_PROMPT = marker;
     expect((await detectAgent("claude", { env: m.env, home: m.dir })).loggedIn).toBe(expected);
-    const start = d.start(startOpts(m.dir, "hello"));
+    const { model, effort, ...defaults } = startOpts(m.dir, "hello");
+    const start = d.start(defaults);
     if (expected === false) {
       await expect(start).rejects.toThrow(/sign in/);
       expect(existsSync(marker)).toBe(false);
@@ -294,3 +295,35 @@ it.each([
     }
   },
 );
+
+it.each([
+  { model: "gone", effort: "low" },
+  { model: "sonnet", effort: "high" },
+  { model: "claude-haiku-old", effort: "low" },
+])("rejects unconfirmed Claude choices %j before prompting", async (selection) => {
+  const { m, d, rec } = open();
+  m.env.FAKE_PROMPT = join(m.dir, "prompt");
+  await expect(d.start({ ...startOpts(m.dir, "hello"), ...selection })).rejects.toMatchObject({
+    failureCode: "invalid_config",
+  });
+  expect(rec.types()).not.toContain("session");
+  expect(existsSync(m.env.FAKE_PROMPT)).toBe(false);
+  expect(m.starts()).toHaveLength(1);
+});
+
+it("inherits efforts only when Claude omits the model's own list", async () => {
+  const { m, d, rec } = open({
+    FAKE_INIT: JSON.stringify({
+      models: [{ value: "sonnet" }, { value: "other", supportedEffortLevels: ["max"] }],
+    }),
+  });
+  await d.start(startOpts(m.dir, "hello"));
+  await rec.turn(1);
+  expect(rec.messages()).toEqual(["echo: hello"]);
+});
+it("refuses explicit choices when Claude does not list models", async () => {
+  const { m, d } = open({ FAKE_INIT: "{}" });
+  await expect(d.start(startOpts(m.dir, "hello"))).rejects.toMatchObject({
+    failureCode: "invalid_config",
+  });
+});

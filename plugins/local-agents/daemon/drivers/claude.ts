@@ -14,7 +14,14 @@ import { randomUUID } from "node:crypto";
 import { safeId } from "../events.js";
 import { vendorFailure } from "../failure.js";
 import type { ChoiceOption, DriverSink, UsageReport, UsageWindow } from "../protocol.js";
-import { BaseDriver, type DriverContext, errorText, LaunchError, newNonce } from "./base.js";
+import {
+  BaseDriver,
+  checkChoices,
+  type DriverContext,
+  errorText,
+  LaunchError,
+  newNonce,
+} from "./base.js";
 import {
   isoTime,
   killTree,
@@ -243,6 +250,12 @@ export class ClaudeDriver extends BaseDriver {
       );
     }
     if (!resume) {
+      try {
+        checkChoices(opts, claudeModels(info));
+      } catch (error) {
+        await this.stop();
+        throw error;
+      }
       this.sessionId = sessionId;
       this.emit({ type: "session", sessionId });
     }

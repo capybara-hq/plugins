@@ -17,8 +17,16 @@ import type {
   UsageReport,
   UsageWindow,
 } from "../protocol.js";
-import { BaseDriver, type DriverContext, errorText, LaunchError, newNonce } from "./base.js";
+import {
+  BaseDriver,
+  checkChoices,
+  type DriverContext,
+  errorText,
+  LaunchError,
+  newNonce,
+} from "./base.js";
 import { checkValue } from "./claude.js";
+import { codexCapabilities, codexLogin } from "./codex-capabilities.js";
 import {
   type Env,
   isoTime,
@@ -520,6 +528,11 @@ export class CodexDriver extends BaseDriver {
     const file = this.binary();
     const policy = this.admittedMode().native.settings;
     if (!policy) throw Error("Missing Codex settings.");
+    const settings = {
+      cwd: opts.cwd,
+      ...(opts.model !== undefined && { model: checkValue("model", opts.model) }),
+      ...policy,
+    };
     const original = await this.checkDedicatedVersion(file);
     this.claimLaunch(original);
     const epoch = this.epoch;
@@ -541,21 +554,17 @@ export class CodexDriver extends BaseDriver {
         this.recordLaunch(proc);
       },
     );
-    const settings = {
-      cwd: opts.cwd,
-      ...(opts.model !== undefined && { model: checkValue("model", opts.model) }),
-      ...policy,
-    };
     try {
-      const account = await peer
-        .request<Json>("account/read", {}, this.ms(INIT_TIMEOUT_MS))
-        .catch(() => undefined);
+      const selected =
+        this.sessionId === undefined && (opts.model !== undefined || opts.effort !== undefined);
+      const capabilities = await codexCapabilities(peer, this.ms(INIT_TIMEOUT_MS), selected);
       await this.keepIfCurrent(epoch, proc);
-      if (codexLogin(account) === false)
+      if (capabilities.loggedIn === false)
         throw new LaunchError(
           "Codex is not logged in. Run `codex login` on this computer.",
           "not_logged_in",
         );
+      if (selected) checkChoices(opts, capabilities);
       if (this.sessionId !== undefined) {
         await peer.request(
           "thread/resume",
@@ -564,6 +573,11 @@ export class CodexDriver extends BaseDriver {
         );
       } else {
         const r = await peer.request<Json>("thread/start", settings, this.ms(REQUEST_TIMEOUT_MS));
+        if (opts.model !== undefined && r.model !== undefined && r.model !== opts.model)
+          throw new LaunchError(
+            "Codex selected another model. Rescan the device and choose again.",
+            "invalid_config",
+          );
         const id = str(obj(r.thread)?.id);
         if (id === undefined) throw new Error("Codex started no thread.");
         this.sessionId = id;
@@ -724,44 +738,12 @@ async function withAppServer<T>(
   }
 }
 
-/** A missing field is inconclusive. Custom providers need no OpenAI account. */
-function codexLogin(account: Json | undefined): boolean | null {
-  if (obj(account?.account)) return true;
-  if (account?.account !== null || typeof account.requiresOpenaiAuth !== "boolean") return null;
-  return !account.requiresOpenaiAuth;
-}
-
 /** Codex's login, models and effort levels. */
 export async function codexProbe(
   file: string,
   opts: { env: Env; cwd: string; timeoutMs: number },
 ): Promise<{ loggedIn: boolean | null; models: ChoiceOption[]; efforts: string[] }> {
-  return withAppServer(file, opts, async (peer) => {
-    const [account, list] = await Promise.all([
-      peer.request<Json>("account/read", {}, opts.timeoutMs).catch(() => undefined),
-      peer.request<Json>("model/list", { limit: 100 }, opts.timeoutMs).catch(() => undefined),
-    ]);
-    const loggedIn = codexLogin(account);
-    const models: ChoiceOption[] = [];
-    const efforts = new Set<string>();
-    for (const raw of Array.isArray(list?.data) ? list.data : []) {
-      const m = obj(raw);
-      const id = str(m?.model) ?? str(m?.id);
-      if (m === undefined || id === undefined || m.hidden === true) continue;
-      const model: ChoiceOption = { id, label: str(m.displayName) ?? id };
-      if (Array.isArray(m.supportedReasoningEfforts)) {
-        const levels = new Set<string>();
-        for (const e of m.supportedReasoningEfforts) {
-          const effort = str(obj(e)?.reasoningEffort);
-          if (effort) levels.add(effort);
-        }
-        model.efforts = [...levels];
-        for (const effort of levels) efforts.add(effort);
-      }
-      models.push(model);
-    }
-    return { loggedIn, models, efforts: [...efforts] };
-  });
+  return withAppServer(file, opts, (peer) => codexCapabilities(peer, opts.timeoutMs, true));
 }
 
 function windowName(mins: number | null): { id: string; label: string } {
