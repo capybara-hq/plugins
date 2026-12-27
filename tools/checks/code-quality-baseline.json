@@ -119,10 +119,6 @@
   "plugins/collab/src/page/contract.ts": {
     "lines": 817
   },
-  "plugins/collab/src/page/queries.ts": {
-    "lines": 1647,
-    "complexFunctions": 2
-  },
   "plugins/collab/src/tools/decisions.ts": {
     "complexFunctions": 1
   },
