@@ -676,10 +676,15 @@ it("never retains titles from already completed calls in a long turn", async () 
   // Keep the process alive while feeding a sustained stream below the bucket rate.
   const clock = vi.spyOn(performance, "now");
   const now = performance.now();
+  const internals = d as unknown as {
+    onNotification: (method: string, params: Record<string, unknown>, epoch: number) => void;
+    epoch: number;
+    titles: Map<string, string>;
+  };
   try {
     for (let i = 0; i < 2100; i++) {
       clock.mockReturnValue(now + (i + 1) * 60);
-      d["onNotification"](
+      internals.onNotification(
         "session/update",
         {
           sessionId: "abc",
@@ -690,9 +695,9 @@ it("never retains titles from already completed calls in a long turn", async () 
             status: "completed",
           },
         },
-        d["epoch"],
+        internals.epoch,
       );
-      expect(d["titles"].size).toBe(0);
+      expect(internals.titles.size).toBe(0);
     }
     expect(rec.types().filter((t) => t === "activity")).toHaveLength(2100);
   } finally {
@@ -709,7 +714,7 @@ it("paces distinct notice IDs and flushes queued notices on abnormal exit", asyn
   });
   try {
     const notice = (i: number) =>
-      ({ type: "notice", noticeId: "n" + i, code: "mode_change_required" }) as const;
+      ({ type: "notice", noticeId: `n${i}`, code: "mode_change_required" }) as const;
     for (let i = 0; i < 102; i++) events.push(notice(i));
     expect(deliver).toHaveBeenCalledTimes(100);
     events.flushOutput();
@@ -721,8 +726,7 @@ it("paces distinct notice IDs and flushes queued notices on abnormal exit", asyn
 });
 
 it("masks credentials before the RPC detail length limit", async () => {
-  const message =
-    "x".repeat(991) + " https://account:private" + "z".repeat(50) + "@example.invalid";
+  const message = `${"x".repeat(991)} https://account:private${"z".repeat(50)}@example.invalid`;
   const { d, rec, opts } = open({ fail: "session/prompt", error: { code: -1, message } });
   await d.start(opts);
   const turn = await rec.turn(1);

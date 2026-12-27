@@ -6,7 +6,7 @@ import { vendorFailure } from "../../daemon/failure.js";
 const binding = { treeId: "t", turnId: "m" };
 
 it("masks credentials before writing a UTF-8 bounded diagnostic to the outbox", () => {
-  const diagnostic = "Bearer sensitive sk-sensitive " + "界".repeat(600);
+  const diagnostic = `Bearer sensitive sk-sensitive ${"界".repeat(600)}`;
   const events = toExternalEvents(
     { type: "turn", state: "failed", code: "network", diagnostic },
     binding,
@@ -42,8 +42,7 @@ it.each([
 });
 
 it("does not leak URL credentials when truncation would hide the delimiter", () => {
-  const diagnostic =
-    "x".repeat(990) + " https://account:sensitive" + "z".repeat(50) + "@example.invalid";
+  const diagnostic = `${"x".repeat(990)} https://account:sensitive${"z".repeat(50)}@example.invalid`;
   const events = toExternalEvents(
     { type: "turn", state: "failed", code: "network", diagnostic },
     binding,
@@ -61,7 +60,7 @@ it("keeps only a single masked, byte-bounded vendor line before constructing a f
     "sk-test",
     "https://user:pass@example.org",
   ];
-  const raw = "configuration dump\ncrash: " + tokens.join(" ") + " " + "界".repeat(500);
+  const raw = `configuration dump\ncrash: ${tokens.join(" ")} ${"界".repeat(500)}`;
   const failure = vendorFailure(raw, "process_exited");
   expect(failure.diagnostic).toMatch(/^crash: /);
   expect(failure.diagnostic).not.toMatch(/dump|\n|user:pass|�/);
@@ -70,7 +69,7 @@ it("keeps only a single masked, byte-bounded vendor line before constructing a f
 });
 
 it("masks expanding credentials before the byte cap and retains the detail", () => {
-  const diagnostic = "token=x " + "a".repeat(1016);
+  const diagnostic = `token=x ${"a".repeat(1016)}`;
   const events = toExternalEvents(
     { type: "turn", state: "failed", code: "network", diagnostic },
     binding,

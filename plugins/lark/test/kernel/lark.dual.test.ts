@@ -218,7 +218,7 @@ describe("Lark 插件接内核（双副本）", () => {
     const status = async () =>
       (await call(ownerJar, "GET", `${base}/channels/${channelId}`)).json.channel;
     const poisoned = push(
-      lark.pushEvent(dm("do not store this body " + lark.appSecret, "om_poison")),
+      lark.pushEvent(dm(`do not store this body ${lark.appSecret}`, "om_poison")),
     );
     expect((await lark.waitForAck(poisoned)).code).toBe(200);
     expect(await status()).toMatchObject({

@@ -61,7 +61,7 @@ function st(
   };
 }
 
-const WORKFLOWS: Record<string, StatusInfo[]> = {
+const WORKFLOWS = {
   requirement: [
     st("backlog", "backlog", ["drafting", "canceled"]),
     st("drafting", "in_progress", ["review", "backlog", "canceled"]),
@@ -92,7 +92,7 @@ const WORKFLOWS: Record<string, StatusInfo[]> = {
     st("wont", "canceled", []),
     st("shipped", "done", []),
   ],
-};
+} satisfies Record<string, StatusInfo[]>;
 
 const CATEGORY_BOARD = {
   type: null,
@@ -102,7 +102,7 @@ const CATEGORY_BOARD = {
 
 describe("cardColumnId", () => {
   it("maps cards to their statusKey on a single-type board", () => {
-    const singleCols: BoardColumn[] = WORKFLOWS.task!.map((s) => ({ ...s, locked: false }));
+    const singleCols: BoardColumn[] = WORKFLOWS.task.map((s) => ({ ...s, locked: false }));
     expect(
       cardColumnId({ statusKey: "testing", statusCategory: "review" }, singleCols, false),
     ).toBe("testing");
@@ -134,7 +134,7 @@ describe("resolveBoardDrop", () => {
   it("resolves single-type drops respecting next transitions", () => {
     const taskBoard = {
       type: "task",
-      columns: WORKFLOWS.task!.map((s) => ({ ...s, locked: s.gate !== null })),
+      columns: WORKFLOWS.task.map((s) => ({ ...s, locked: s.gate !== null })),
       workflows: WORKFLOWS,
     };
     const c = { type: "task", statusKey: "todo", statusCategory: "todo" as const };
