@@ -109,6 +109,7 @@ it("keeps full-access prompts for the owner and drops unverified persistent opti
   });
   await start("allow-all", "ask");
   const req = await rec.next(isRequest);
+  expect(req.purpose).toBe("approval");
   expect(req.options.map((o) => o.decision)).toEqual(["allow", "deny"]);
   await driver.answer(req.requestId, "o2");
   expect((await rec.turn(1)).state).toBe("ended");

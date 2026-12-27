@@ -174,7 +174,9 @@ it.each([
   async ({ ids, expected }) => {
     const { d, rec, opts } = setup({ toolCall: question, options: options(...ids) });
     await d.start({ ...opts, text: "ask" });
-    expect((await rec.next(isRequest)).options.map((o) => o.decision)).toEqual(expected);
+    const req = await rec.next(isRequest);
+    expect(req.options.map((o) => o.decision)).toEqual(expected);
+    expect(req.purpose).toBeUndefined();
   },
 );
 it.each([
@@ -249,7 +251,9 @@ it("verifies identity again after a successful probe", async () => {
 it("never treats a non-question call as a choice", async () => {
   const { d, rec, opts } = setup({ options: options("one", "reject") });
   await d.start({ ...opts, text: "ask" });
-  expect((await rec.next(isRequest)).options.map((o) => o.decision)).toEqual(["allow", "deny"]);
+  const req = await rec.next(isRequest);
+  expect(req.purpose).toBe("approval");
+  expect(req.options.map((o) => o.decision)).toEqual(["allow", "deny"]);
 });
 
 it("guards direct version probes before calling the command runner", async () => {
@@ -341,6 +345,23 @@ it.each(["approve_once", "allow_once", "yes", "proceed_once", "accept", "plan_ap
     await d.start({ ...opts, text: "ask" });
     const req = await rec.next(isRequest);
     expect(req.options.at(-1)?.decision).toBe(optionId === "neutral" ? "choice" : "deny");
+    const events = toExternalEvents(req, { treeId: "tree", turnId: "turn" });
+    const [parsed] = parseExternalEvents(JSON.parse(JSON.stringify(events)));
+    if (parsed?.type !== "external_request") throw Error("Missing request");
+    expect(parsed.payload.purpose).toBe(optionId === "neutral" ? "question" : undefined);
+  },
+);
+it.each([null, { optionId: "forever", kind: "reject_once" }])(
+  "does not label a partial question when an option was dropped (%j)",
+  async (dropped) => {
+    const { d, opts, rec } = setup({
+      toolCall: question,
+      options: [{ optionId: "one", kind: "reject_once" }, dropped],
+    });
+    await d.start({ ...opts, text: "ask" });
+    const req = await rec.next(isRequest);
+    expect(req.options[0]?.decision).toBe("choice");
+    expect(req.purpose).toBeUndefined();
   },
 );
 it("filters persistent kinds and IDs even on one-time options", async () => {

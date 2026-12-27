@@ -4,6 +4,7 @@
 
 import type {
   AnswerDecision,
+  ExternalEvent,
   ExternalNoticeCode,
   ExternalTurnFailureCode,
   LocalizedName,
@@ -132,6 +133,12 @@ export type DeviceReportBody =
   | { detect: AgentDetection[] }
   | { usage: { kind: AgentKind; report: UsageReport; inventoryAt: string; startedAt: string } };
 
+/** Display only. Answer decisions remain bound to each option. */
+export type RequestPurpose = Extract<
+  ExternalEvent,
+  { type: "external_request" }
+>["payload"]["purpose"];
+
 /** What a driver reports, before the daemon turns it into external events. */
 export type DriverEvent =
   | { type: "session"; sessionId: string; version?: string; cwd?: string }
@@ -147,6 +154,7 @@ export type DriverEvent =
     }
   | {
       type: "request";
+      purpose?: RequestPurpose;
       requestId: string;
       title: string;
       detail?: string;

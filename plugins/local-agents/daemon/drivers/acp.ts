@@ -18,6 +18,7 @@ import type {
 } from "../protocol.js";
 import { OPEN_REQUESTS_MAX } from "../protocol.js";
 import { AcpEvents } from "./acp-events.js";
+import { acpPurpose, permissionLabel } from "./acp-requests.js";
 import { BaseDriver, checkDirectory, type DriverContext, errorText, LaunchError } from "./base.js";
 import { acpEnv, probeLogin, probeVersion } from "./detect.js";
 import { acpCommand, acpExecutable } from "./probe.js";
@@ -32,30 +33,6 @@ import {
   summarize,
 } from "./process.js";
 import { versionNotice, versionWarning } from "./version.js";
-
-// Only expand generic one-shot labels. Keep named choices and scopes as supplied.
-function permissionLabel(
-  kind: unknown,
-  decision: AnswerDecision,
-  optionKind: unknown,
-  name: string,
-) {
-  if (kind === "read" || kind === "edit") {
-    if (decision === "allow" && optionKind === "allow_once" && name === "Allow")
-      return kind === "read"
-        ? { zh: "允许本次读取", en: "Allow read once" }
-        : { zh: "允许本次编辑", en: "Allow edit once" };
-    if (
-      decision === "deny" &&
-      optionKind === "reject_once" &&
-      (name === "Reject" || name === "Deny")
-    )
-      return kind === "read"
-        ? { zh: "拒绝读取", en: `${name} read` }
-        : { zh: "拒绝编辑", en: `${name} edit` };
-  }
-  return { zh: name, en: name };
-}
 
 const CLIENT_INFO = { name: "capybara-local-agents", title: "Capybara", version: "1" };
 const INIT_TIMEOUT_MS = 30_000;
@@ -838,6 +815,12 @@ export class AcpDriver extends BaseDriver {
     const command = str(obj(call.rawInput)?.command)?.slice(0, 4000);
     this.output?.push({
       type: "request",
+      purpose: acpPurpose(
+        call,
+        params.options,
+        rules.questionSet !== undefined && questions,
+        shown,
+      ),
       requestId,
       ...(command && { command }),
       ...(this.opts && { cwd: this.opts.cwd }),

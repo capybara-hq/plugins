@@ -203,6 +203,7 @@ it.each([
     });
     await driver.start({ ...opts, text: "ask" });
     const req = await rec.next(isRequest);
+    expect(req.purpose).toBe("approval");
     expect(req.title).toBe(path);
     expect(req.detail).toBe(path);
     expect(req.options).toEqual([
