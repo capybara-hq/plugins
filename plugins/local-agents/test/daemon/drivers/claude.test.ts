@@ -347,7 +347,7 @@ it("refuses effort-only Claude choice when no default descriptor is known", asyn
   await expect(d.start(opts)).rejects.toMatchObject({ failureCode: "invalid_config" });
 });
 
-it("waits for the session result and never guesses acceptance from stream messages", async () => {
+it("keeps activity unknown for session-scoped messages and results", async () => {
   const { d, m, rec } = open();
   let delayedMessage: () => void = () => {
     throw Error("Missing child");
@@ -371,16 +371,45 @@ it("waits for the session result and never guesses acceptance from stream messag
     },
   });
   await rec.turn(1);
-  expect(d.observe()).toBe("idle");
+  expect(d.observe()).toBeUndefined();
   await d.send("ask", false);
   const req = await rec.next(isRequest);
   expect(d.observe()).toBeUndefined();
   await d.answer(req.requestId, "deny");
   await rec.turn(2);
-  expect(d.observe()).toBe("idle");
+  expect(d.observe()).toBeUndefined();
   await d.send("hold", false);
   delayedMessage();
   expect(d.observe()).toBeUndefined();
   await d.stop();
+  expect(d.observe()).toBeUndefined();
+});
+
+it("keeps activity unknown when a previous successful result arrives during a second turn", async () => {
+  const { d, m, rec } = open();
+  let output = "";
+  let replay: (line: string) => void = () => {
+    throw Error("Missing child");
+  };
+  await d.start({
+    ...startOpts(m.dir, "hello"),
+    launch: {
+      ...testLaunch,
+      record(child) {
+        child.stdout.on("data", (chunk: string) => {
+          output += chunk;
+        });
+        replay = (line) => child.stdout.emit("data", `${line}\n`);
+      },
+    },
+  });
+  await rec.turn(1);
+  const result = output.split("\n").find((line) => line && JSON.parse(line).type === "result");
+  if (!result) throw Error("Missing first result");
+  expect(JSON.parse(result)).toMatchObject({ subtype: "success", is_error: false });
+  await d.send("hold", false);
+  expect(d.observe()).toBeUndefined();
+  replay(result);
+  expect(rec.turns()).toHaveLength(2);
   expect(d.observe()).toBeUndefined();
 });
