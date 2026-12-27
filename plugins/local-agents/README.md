@@ -1,6 +1,6 @@
 # @capybara-hq/plugin-local-agents
 
-Coding agents installed on the person's own computer (Claude Code, Codex, Antigravity) as
+Coding agents installed on the person's own computer as
 conversation targets: the person picks one on the new conversation page and chats with it from
 the web or the mobile app, while it runs on their computer with their own login (local agents spec,
 `docs/superpowers/specs/2026-12-01-local-agents-design.md` in capybara-hq/core, Part 4).
@@ -12,7 +12,7 @@ the web or the mobile app, while it runs on their computer with their own login 
   machine, outside the device sandbox, as the machine user, with the user's login environment.
   The daemon keeps one session per conversation and drives the agent's own CLI: `claude`
   (stream-json, permission prompts over stdio), `codex app-server` and `agy acp`.
-- **Conversation targets** (`conversation-target@1`). An agent the person added on a device is
+- **Conversation targets** (`conversation-target@1`). A detected, visible tool on a running device is
   listed on the new conversation page with the models, efforts and permission modes the agent
   reports. Start, send, answer, stop and delete go to the device's daemon, with the kernel's
   person handle for the conversation's device.
@@ -31,27 +31,29 @@ the web or the mobile app, while it runs on their computer with their own login 
   (`stopped`) or a turn ending without an answer (`turn_ended`). The kernel resolves the inbox
   item and refuses later answers. When filtering a Kimi mode change leaves no usable options,
   the daemon cancels the request and sends a `mode_change_required` notice for the viewer.
-- **The Local agents page** (本地智能体). For each personal device, the person sees what is
-  installed, adds agents (the add is checked against what the device reports), sets their default
-  model, effort and mode, and sees each agent's usage windows (weekly and 5-hour, with reset
-  times). Opening a page uses the cached usage and refreshes it in the background when it is older
-  than 10 minutes. The refresh button always refreshes.
+- **The Local agents page** (本地智能体). Each personal device lists its detected tools in a
+  stable order. Start a chat directly or open details to see the installation, sign-in guidance,
+  version checks, usage windows, defaults and visibility.
 
-### Registration and defaults
+### Discovery and defaults
 
-Select installed tools on one device. The plugin validates them against one fresh detection
-and inserts the selection together, preserving any existing defaults. A new row has no
-overrides. New conversations resolve the SDK's safe person mode, and the tool selects its
-own model and effort. Settings open for the first selected tool. Saved overrides belong to
-the organization, account, device and tool. They do not change running conversations.
+Use **Set up local agents** on the chosen device to start its service. Review any service
+file request on device details. The service reports inventory on startup. Use **Rescan**
+after an installation or sign-in change. Reading the list and refreshing quota do not
+start a service or rescan tools.
 
-Cards show the smallest fresh remaining quota window. Open a card for all windows,
-account details and reset times. A hidden tool keeps its settings and history and has
-no launch link. A saved model that the device no longer lists can be cleared, replaced
-or retained while changing another setting. It is ignored at launch. The model filter
-only selects IDs from the device report.
+New chats use the safe personal permission mode and the tool's own model and effort unless
+the owner saves overrides. Preferences belong to the organization, account, device and
+tool. Hiding a tool removes it from the new chat picker and keeps its settings and history.
+Choose **Show** to restore it. The plugin ignores unavailable model choices at launch.
 
-Future `peer_start` support must explicitly read that same row and revalidate the selected
+The list shows the tightest eligible quota window. Open details for all windows, account
+information and reset times. Readings are current for ten minutes, then shown as historical
+for up to thirty minutes from collection. Reset windows disappear. Usage refreshes in the
+background on eligible running devices. **Refresh usage** in details requests fresh readings
+for that device.
+
+Future `peer_start` support must explicitly read those preferences and revalidate the selected
 model, effort and mode for the requested tool, version and initiator. Reject missing or
 incompatible choices that would widen access. Never fall back to a higher permission tier.
 The page does not start peers.

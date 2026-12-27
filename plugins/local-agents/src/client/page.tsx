@@ -2,16 +2,13 @@ import {
   Badge,
   Button,
   Card,
-  CardGrid,
   CopyCode,
   DetailPage,
   EmptyState,
-  Field,
   FormSection,
   ItemList,
   ItemListItem,
   ListPage,
-  Select,
   Stack,
   Text,
   TextLink,
@@ -29,46 +26,14 @@ import {
   RESTARTING,
   type UsageResult,
 } from "../page-types.js";
-import { candidates, Found, type Open, Supported } from "./add.js";
-import { AgentCard, StepBlock } from "./cards.js";
+import { AgentRow, StepBlock } from "./cards.js";
 import { COPY, UI, words } from "./copy.js";
 import { Detail } from "./detail.js";
-import { Refresh } from "./refresh.js";
-import { busy, type Device, entries, type Run, stamp } from "./state.js";
+import { Refresh, usePolling } from "./refresh.js";
+import { DeviceLink, DeviceName, Setup, setupTitle } from "./setup.js";
+import { type Device, type Entry, entries, type Run, running, stamp } from "./state.js";
 
-const POLL_MS = 5000,
-  POLL_MAX = 24;
-
-function DeviceBadge({ d }: { d: Device }) {
-  const { t, locale } = useLocale();
-  const service = d.restarting
-    ? UI.restart
-    : d.serviceState === "denied"
-      ? words("已拒绝", "Denied")
-      : d.starting
-        ? words("启动中", "Starting")
-        : d.serviceState === "waiting" && !d.step
-          ? UI.checkingService
-          : busy(d)
-            ? UI.waiting
-            : d.serviceState === "running"
-              ? UI.running
-              : null;
-  return (
-    <Badge wrap>
-      <Text variant="small" icon="cpu">
-        {d.name} ·{" "}
-        <Text variant="small" tone={!d.online ? "muted" : busy(d) ? "warn" : "ok"}>
-          {d.online
-            ? t(COPY.online) + (service ? ` · ${t(service)}` : "")
-            : t(COPY.offline) +
-              (d.lastSeenAt ? ` · ${t(UI.seen)} ${stamp(d.lastSeenAt, locale)}` : "")}
-        </Text>
-      </Text>
-    </Badge>
-  );
-}
-function System({ devices, run }: { devices: Device[]; run: Run }) {
+function System({ devices }: { devices: Device[] }) {
   const { t, locale } = useLocale();
   function deviceMeta(d: Device) {
     const lastSeen = !d.online && d.lastSeenAt;
@@ -88,10 +53,6 @@ function System({ devices, run }: { devices: Device[]; run: Run }) {
       </>
     );
   }
-  const last = devices
-    .flatMap((d) => d.agents.flatMap((a) => (a.checkedAt ? [a.checkedAt] : [])))
-    .sort()
-    .at(-1);
   return (
     <DetailPage header={{ title: t(UI.settings) }}>
       <FormSection id="devices" title={t(UI.device)} flush>
@@ -107,16 +68,6 @@ function System({ devices, run }: { devices: Device[]; run: Run }) {
           ))}
         </ItemList>
       </FormSection>
-      <FormSection id="detection" title={t(UI.detection)}>
-        <Stack gap={8}>
-          {last && (
-            <Text tone="muted" variant="small">
-              {t(UI.checked)} · {stamp(last, locale)}
-            </Text>
-          )}
-          <Refresh run={run} all disabled={!devices.some((d) => d.online)} />
-        </Stack>
-      </FormSection>
       <FormSection id="links" title="Capybara">
         <TextLink href="/account/notifications">{t(UI.notifications)}</TextLink>
       </FormSection>
@@ -125,40 +76,34 @@ function System({ devices, run }: { devices: Device[]; run: Run }) {
 }
 /** The local agents page (`org.page` "agents"). The server half is `../page.ts`. */
 export function AgentsPage() {
+  const page = usePageParams();
+  if (page.view === "setup") return <Setup deviceId={page.deviceId ?? ""} />;
+  return <Management />;
+}
+
+function Management() {
   const { t } = useLocale();
   const action = useAction();
   const devices = usePluginQuery<DevicesResult>(QUERY_DEVICES, {});
   const usage = usePluginQuery<UsageResult>(QUERY_USAGE, {});
-  const [polls, setPolls] = useState(0);
-
-  const pendingStart = devices.data?.devices.some(
-    (d) => d.online && (d.starting || (d.serviceState === "waiting" && !d.step && !d.restarting)),
+  const all = devices.status === "error" ? undefined : devices.data?.devices;
+  const pending = all?.some(
+    (d) => d.online && (d.setupState === "waiting" || d.setupState === "restarting"),
   );
-  const measuring =
-    pendingStart || devices.data?.refreshing === true || usage.data?.refreshing === true;
-  // a passive load asked the devices for fresh probes: read their answers once they are in
-  useEffect(() => {
-    if (!measuring) {
-      setPolls(0);
-      return;
-    }
-    if (polls >= POLL_MAX) return;
-    const timer = setTimeout(
-      () => {
-        setPolls(polls + 1);
-        devices.refetch();
-        usage.refetch();
-      },
-      pendingStart && polls < 3 ? 1500 : POLL_MS,
-    );
-    return () => clearTimeout(timer);
-  }, [measuring, pendingStart, polls, devices.refetch, usage.refetch]);
-
+  const awaiting = all?.some((d) => running(d) && d.agents.every((a) => a.found === null));
+  const polling = usePolling(
+    !!pending || !!devices.data?.refreshing || !!usage.data?.refreshing,
+    !!awaiting,
+    () => {
+      devices.refetch();
+      usage.refetch();
+    },
+  );
   /** Runs an action; a result without `invalidate` is a refusal whose toast is the fix. */
   const run: Run = async (id, payload) => {
     try {
       const out = await action(id, { payload });
-      setPolls(0);
+      polling.reset();
       return out.invalidate === undefined ? (out.toast ?? t(COPY.actionFailed)) : null;
     } catch {
       return t(COPY.actionFailed);
@@ -167,11 +112,10 @@ export function AgentsPage() {
 
   const page = usePageParams(),
     navigate = useNavigate(),
-    [choice, choose] = useState(""),
     [, tick] = useState(0);
   const now = Date.now();
-  const all = devices.status === "ready" ? devices.data?.devices : undefined;
-  const reports = usage.status === "ready" ? usage.data?.usage : undefined;
+
+  const reports = usage.status === "error" ? undefined : usage.data?.usage;
   const cards = entries(all ?? [], reports ?? [], now);
   // Keep countdowns moving and wake at exact quota boundaries without polling the device.
   const wakeAt = cards.reduce(
@@ -184,7 +128,7 @@ export function AgentsPage() {
   });
   const back = () =>
     navigate({ params: { view: null, deviceId: null, kind: null }, replace: true });
-  const open: Open = (d, a) =>
+  const open = ({ d, a }: Entry) =>
     navigate({ params: { view: "detail", deviceId: d.deviceId, kind: a.kind } });
   const header = { title: t(COPY.title) };
   if (devices.status === "error")
@@ -198,7 +142,7 @@ export function AgentsPage() {
       </DetailPage>
     );
   if (!all) return <DetailPage header={header} loading={{ blocks: 2 }} />;
-  if (page.view === "settings") return <System devices={all} run={run} />;
+  if (page.view === "settings") return <System devices={all} />;
   if (page.view === "detail") {
     const entry = cards.find((c) => c.d.deviceId === page.deviceId && c.a.kind === page.kind);
     return entry ? (
@@ -212,58 +156,21 @@ export function AgentsPage() {
       </DetailPage>
     );
   }
-  const adding = page.view === "add",
-    selected =
-      all.find((d) => d.deviceId === choice) ?? all.find((d) => candidates(d).length) ?? all[0];
-  const visible = adding && selected ? [selected] : all;
-  const pools = visible.filter((d) => candidates(d).length);
-  const notFound = visible.filter(
-    (d) =>
-      d.online &&
-      !busy(d) &&
-      !candidates(d).length &&
-      !d.agents.some((a) => a.status !== "not_added"),
-  );
-  const offline = visible.filter((d) => !d.online);
   return (
     <ListPage
-      header={
-        adding
-          ? {
-              title: t(UI.add),
-              actions: [{ label: t(UI.back), variant: "default", onSelect: back }],
-            }
-          : {
-              ...header,
-              count: cards.length || undefined,
-              actions: [
-                {
-                  label: t(UI.settings),
-                  variant: "default",
-                  icon: "settings",
-                  onSelect: () => navigate({ params: { view: "settings" } }),
-                },
-                {
-                  label: t(UI.add),
-                  variant: "primary",
-                  icon: "plus",
-                  disabled: !all.length,
-                  onSelect: () => navigate({ params: { view: "add" } }),
-                },
-              ],
-            }
-      }
+      header={{
+        ...header,
+        actions: [
+          {
+            label: t(UI.settings),
+            variant: "primary",
+            icon: "settings",
+            onSelect: () => navigate({ params: { view: "settings" } }),
+          },
+        ],
+      }}
     >
       <Stack gap={24}>
-        {adding && selected && (
-          <Field label={t(UI.device)}>
-            <Select
-              value={selected.deviceId}
-              options={all.map((d) => ({ label: d.name, value: d.deviceId }))}
-              onChange={(e) => choose(e.target.value)}
-            />
-          </Field>
-        )}
         {!all.length && (
           <Stack gap={12}>
             <EmptyState size="page" text={t(COPY.noDevices)} hint={t(COPY.noDevicesHint)} />
@@ -273,101 +180,112 @@ export function AgentsPage() {
             />
           </Stack>
         )}
-        {!!visible.length && (
-          <Stack direction="row" gap={12} wrap>
-            {visible.map((d) => (
-              <DeviceBadge key={d.deviceId} d={d} />
-            ))}
-          </Stack>
-        )}
-        {measuring && polls >= POLL_MAX && <Text tone="warn">{t(COPY.timeout)}</Text>}
-        {visible
-          .filter((d) => d.online && busy(d))
-          .map((d) => (
-            <Card key={d.deviceId}>
-              <Stack gap={8}>
-                <Text variant="h3">{d.name}</Text>
-                {d.restarting ? (
-                  <Text>{t(RESTARTING)}</Text>
-                ) : d.step ? (
-                  <StepBlock step={d.step} />
-                ) : (
-                  <Text>{t(d.starting ? COPY.starting : COPY.checkingService)}</Text>
-                )}
-                {d.step?.reviewDevice && !d.restarting && (
-                  <TextLink href={`/devices/${encodeURIComponent(d.deviceId)}`}>
-                    {t(words("打开设备详情", "Open device details"))}
-                  </TextLink>
-                )}
-                {d.serviceState === "denied" ? (
-                  <Refresh d={d} run={run} check />
-                ) : (
-                  !d.restarting && (
-                    <Button
-                      onClick={() => {
-                        setPolls(0);
-                        devices.refetch();
-                        usage.refetch();
-                      }}
-                    >
-                      {t(d.starting ? COPY.check : UI.check)}
-                    </Button>
-                  )
-                )}
-              </Stack>
-            </Card>
-          ))}
-        {!adding && cards.length > 0 && (
-          <CardGrid variant="content" label={t(COPY.title)}>
-            {cards.map((entry) => (
-              <AgentCard
-                key={`${entry.d.deviceId}:${entry.a.kind}`}
-                entry={entry}
-                open={() => open(entry.d, entry.a)}
-              />
-            ))}
-          </CardGrid>
-        )}
-        {adding && offline.length > 0 && <Text tone="muted">{t(COPY.offlineMessage)}</Text>}
-        {(!!pools.length || !!notFound.length || adding) && (
-          <Stack gap={12}>
-            <Stack direction="row" justify="between" align="center" wrap>
-              {!!pools.length && <Text variant="h2">{t(UI.found)}</Text>}
-              <Supported />
-            </Stack>
-            {pools.map((d) => (
-              <Found key={d.deviceId} d={d} open={open} run={run} />
-            ))}
-            {notFound.map((d) => (
-              <Stack key={d.deviceId} gap={8}>
-                <Text>
-                  {measuring && d.agents.every((a) => a.found === null)
-                    ? t(COPY.scanning)
-                    : t(
-                        words(
-                          `${d.name} 上未发现支持的工具`,
-                          `No supported tools found on ${d.name}`,
-                        ),
-                      )}
-                </Text>
-                <Refresh run={run} d={d} check />
-              </Stack>
-            ))}
-            {adding && selected?.online && !busy(selected) && !notFound.length && !pools.length && (
-              <Text>{t(UI.allAdded)}</Text>
-            )}
-          </Stack>
-        )}
-        {visible.flatMap((d) =>
-          d.online && !busy(d)
-            ? d.agents.map((a) =>
-                a.status === "not_added" && a.unavailable && a.step ? (
-                  <StepBlock key={d.deviceId + a.kind} step={a.step} />
-                ) : null,
-              )
-            : [],
-        )}
+
+        {all.map((d) => (
+          <DeviceGroup
+            key={d.deviceId}
+            d={d}
+            rows={cards.filter((c) => c.d === d)}
+            open={open}
+            run={run}
+            exhausted={polling.exhausted}
+          />
+        ))}
       </Stack>
     </ListPage>
+  );
+}
+function Guidance({ d, exhausted }: { d: Device; exhausted: boolean }) {
+  const { t, locale } = useLocale();
+  const navigate = useNavigate();
+  if (!d.online)
+    return (
+      <Text variant="small" tone="muted">
+        {d.lastSeenAt && `${t(UI.seen)} ${stamp(d.lastSeenAt, locale)} · `}
+        {t(COPY.offlineMessage)}
+      </Text>
+    );
+  if (d.setupState === "restarting") return <Text>{t(RESTARTING)}</Text>;
+  if (d.setupState === "waiting")
+    return <Text>{t(exhausted ? COPY.timeout : COPY.checkingService)}</Text>;
+  if (d.setupState === "running") {
+    if (d.agents.every((a) => a.found === null))
+      return (
+        <Text tone="muted">
+          {t(
+            exhausted
+              ? COPY.timeout
+              : words("等待设备报告工具列表…", "Waiting for the device to report installed tools…"),
+          )}
+        </Text>
+      );
+    if (!d.agents.some((a) => a.found || a.unavailable))
+      return (
+        <Text tone="muted">
+          {t(
+            words(
+              "未发现支持的工具。安装后请重新检测。",
+              "No supported tools found. Rescan after installing a tool.",
+            ),
+          )}
+        </Text>
+      );
+    return null;
+  }
+  return (
+    <Stack gap={8} align="start">
+      {d.step && <StepBlock step={d.step} />}
+      {(d.step?.reviewDevice || d.setupState === "unknown") && <DeviceLink deviceId={d.deviceId} />}
+      {(d.setupState === "setup" || d.setupState === "blocked") && (
+        <Button onClick={() => navigate({ params: { view: "setup", deviceId: d.deviceId } })}>
+          {t(setupTitle)}
+        </Button>
+      )}
+    </Stack>
+  );
+}
+
+function DeviceGroup({
+  d,
+  rows,
+  open,
+  run,
+  exhausted,
+}: {
+  d: Device;
+  rows: Entry[];
+  open: (entry: Entry) => void;
+  run: Run;
+  exhausted: boolean;
+}) {
+  const { t } = useLocale();
+  const count = rows.filter((r) => r.a.found).length;
+  return (
+    <Stack gap={12}>
+      <Stack direction="row" justify="between" align="center" gap={8} wrap>
+        <DeviceName name={d.name} online={d.online} />
+        <Refresh run={run} d={d} check />
+      </Stack>
+      <Guidance d={d} exhausted={exhausted} />
+      {rows.length > 0 && (
+        <Card>
+          <ItemList label={d.name}>
+            {rows.map((entry) => (
+              <AgentRow key={entry.a.kind} entry={entry} open={() => open(entry)} run={run} />
+            ))}
+          </ItemList>
+        </Card>
+      )}
+      {count > 0 && running(d) && (
+        <Text variant="small" tone="muted">
+          {t(
+            words(
+              `已检测到 ${count} 个工具。点开工具可设置默认模型、权限和可见性。`,
+              `${count} ${count === 1 ? "tool" : "tools"} detected. Open details to set the default model, permissions and visibility.`,
+            ),
+          )}
+        </Text>
+      )}
+    </Stack>
   );
 }

@@ -15,6 +15,14 @@ afterEach(() => {
   host = undefined;
 });
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 const flush = () =>
   act(async () => {
     for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
@@ -31,7 +39,13 @@ function richer() {
   wrapped.Button = (p) =>
     createElement(
       "button",
-      { type: "button", onClick: p.onClick as () => void, "data-fake-design": "Button" },
+      {
+        type: "button",
+        onClick: p.onClick as () => void,
+        "aria-label": String(p["aria-label"] ?? ""),
+        disabled: Boolean(p.disabled || p.loading),
+        "data-fake-design": "Button",
+      },
       p.children as ReactNode,
     );
   wrapped.ItemListItem = (p) =>
@@ -59,6 +73,7 @@ function richer() {
       null,
       p.title as ReactNode,
       p.description as ReactNode,
+      p.marks as ReactNode,
       p.children as ReactNode,
     );
   const template: Design[string] = (p) => {
@@ -93,6 +108,7 @@ const DEVICES: DevicesResult = {
       deviceId: "dev-mac",
       name: "Mac",
       online: true,
+      setupState: "running",
       lastSeenAt: null,
       serviceVersion: null,
       agents: [
@@ -128,7 +144,7 @@ const DEVICES: DevicesResult = {
         {
           kind: "agy",
           label: "Antigravity",
-          status: "not_added",
+          status: "pending",
           found: false,
           showInPicker: true,
           defaults: {},
@@ -142,6 +158,7 @@ const DEVICES: DevicesResult = {
       deviceId: "dev-box",
       name: "Box",
       online: false,
+      setupState: "unknown",
       lastSeenAt: null,
       serviceVersion: null,
       agents: [],
@@ -178,20 +195,28 @@ let params: Record<string, string> = {};
 function mount(
   over: {
     locale?: "zh" | "en";
-    usage?: UsageResult;
+    usage?: UsageResult | Promise<UsageResult>;
+    setupStatus?: (input: unknown) => unknown;
+    params?: Record<string, string>;
+    sizeClass?: "compact" | "medium" | "expanded";
     devices?: DevicesResult;
     answer?: (id: string) => { toast?: string; invalidate?: string[] };
   } = {},
 ) {
   calls.length = 0;
-  params = {};
+  params = over.params ?? {};
   host = renderWithFakeHost(createElement(AgentsPage), {
     slot: "org.page",
     params,
     plugin: "local-agents",
     contribution: "agents",
     locale: over.locale ?? "en",
-    queries: { devices: () => over.devices ?? DEVICES, usage: () => over.usage ?? USAGE },
+    sizeClass: over.sizeClass ?? "expanded",
+    queries: {
+      setupStatus: over.setupStatus ?? (() => ({ state: "unknown" })),
+      devices: () => over.devices ?? DEVICES,
+      usage: () => over.usage ?? USAGE,
+    },
     onAction: async (id, input) => {
       calls.push({ id, payload: input?.payload });
       return over.answer?.(id) ?? { invalidate: ["devices", "usage"] };
@@ -220,9 +245,10 @@ describe("the local agents page", () => {
     expect(text()).toContain("Mac");
     expect(text()).toContain("Online");
     expect(text()).toContain("Claude Code");
-    expect(text()).toContain("2.1.3");
-    expect(text()).toContain("Ready");
-    expect(text()).toContain("Signed out");
+    expect(text().match(/Mac/g)).toHaveLength(1);
+    expect(text()).not.toContain("2.1.3");
+    expect(text()).toContain("Default mode");
+    expect(text()).toContain("Sign in required");
     expect(text()).not.toContain("Antigravity");
     expect(text()).not.toContain("Not found");
   });
@@ -230,6 +256,7 @@ describe("the local agents page", () => {
   it("shows the pending step with its command and a copy action", async () => {
     mount();
     await flush();
+    await click(button("View steps"));
     expect(text()).toContain("Run `codex login`.");
     expect(text()).toContain("codex login");
     expect(document.querySelector("code")?.textContent).toBe("codex login");
@@ -238,8 +265,8 @@ describe("the local agents page", () => {
     mount();
     await flush();
     expect(text()).not.toContain("me@example.com");
-    expect(document.querySelectorAll("meter")).toHaveLength(1);
-    expect(document.querySelector("meter")?.value).toBe(7);
+    expect(text()).toContain("Week left 7%");
+    expect(text()).not.toContain("60%");
     expect(document.querySelector("a")?.getAttribute("href")).toBe(
       "/?agent=target%3Alocal-agents%3Aclaude&deviceId=dev-mac",
     );
@@ -255,7 +282,7 @@ describe("the local agents page", () => {
     windows[1].leftPercent = 0;
     mount({ usage });
     await flush();
-    expect(document.querySelector("meter")?.value).toBe(0);
+    expect(text()).toContain("0%");
   });
   it("does not display old quota reports", async () => {
     mount({
@@ -267,15 +294,25 @@ describe("the local agents page", () => {
     await flush();
     expect(document.querySelector("meter")).toBeNull();
   });
-  it("keeps hidden cards last and never links them", async () => {
+  it("keeps hidden tools in place and permits explicit restoration", async () => {
     const devices = structuredClone(DEVICES);
     const row = devices.devices[0]?.agents[0];
     if (!row) throw Error("fixture");
     row.showInPicker = false;
+    const codex = devices.devices[0]?.agents[1];
+    if (!codex) throw Error("fixture");
+    codex.showInPicker = false;
     mount({ devices });
     await flush();
     expect(text()).toContain("Hidden");
     expect(text().indexOf("Claude Code")).toBeGreaterThan(text().indexOf("Codex"));
+    await click(button("Show"));
+    expect(calls).toEqual([
+      {
+        id: "setShowInPicker",
+        payload: { deviceId: "dev-mac", kind: "codex", showInPicker: true },
+      },
+    ]);
     expect(document.querySelector("a")).toBeNull();
   });
   it("keeps unlisted defaults visible only with a confirmed detection", async () => {
@@ -286,9 +323,9 @@ describe("the local agents page", () => {
     row.defaults.model = "old";
     mount({ devices });
     await flush();
-    expect(text()).toContain("Default model unavailable");
     await openDetails();
-    expect(text()).toContain("old (not listed)");
+    expect(text()).toContain("Default model unavailable");
+    expect(text()).not.toContain("old (not listed)");
   });
   it("permits owner launches for unknown sign-in and untested versions", async () => {
     const devices = structuredClone(DEVICES);
@@ -304,6 +341,7 @@ describe("the local agents page", () => {
     mount({ devices });
     await flush();
     expect(document.querySelectorAll("a")).toHaveLength(3);
+    await click(button("Details · Antigravity · Mac"));
     expect(text()).toContain("Untested");
   });
   it.each(["zh", "en"] as const)(
@@ -357,8 +395,7 @@ describe("the local agents page", () => {
     );
     expect(text()).not.toMatch(/Token usage|Last seen|Service version/);
     expect(document.querySelector('a[href="/account/notifications"]')).toBeTruthy();
-    await click(button("Check all devices now"));
-    expect(calls.at(-1)).toEqual({ id: "refreshUsage", payload: {} });
+    expect(calls).toEqual([]);
   });
   it("uses localized copy and leaves unavailable service details out", async () => {
     mount({ locale: "zh" });
@@ -369,7 +406,9 @@ describe("the local agents page", () => {
 });
 const openDetails = () => click(button("Details · Claude Code · Mac"));
 const button = (label: string) => {
-  const b = [...document.querySelectorAll("button")].find((x) => x.textContent === label);
+  const b = [...document.querySelectorAll("button")].find(
+    (x) => x.textContent === label || x.getAttribute("aria-label") === label,
+  );
   if (b === undefined) throw new Error(`no button "${label}"`);
   return b;
 };
@@ -390,26 +429,19 @@ const click = async (el: Element) => {
 };
 
 describe("the page's actions", () => {
-  function candidates() {
-    const devices = structuredClone(DEVICES);
-    const mac = devices.devices[0];
-    if (!mac) throw Error("Missing fixture");
-    mac.agents = mac.agents
-      .slice(0, 2)
-      .map(({ step, ...row }) => ({ ...row, status: "not_added", found: true }));
-    return devices;
-  }
   it("explains unsupported installations separately from missing tools", async () => {
-    const devices = candidates();
+    const devices = structuredClone(DEVICES);
     const row = devices.devices[0]?.agents[0];
     if (!row) throw Error("Missing fixture");
     row.found = false;
     row.unavailable = "identity";
+    row.status = "pending";
     row.step = { text: { zh: "无法确认程序身份", en: "Check the executable" } };
     mount({ devices });
     await flush();
+    await openDetails();
     expect(text()).toContain("Check the executable");
-    expect(document.querySelectorAll('input[type="checkbox"]')).toHaveLength(1);
+    expect(document.querySelectorAll('input[type="checkbox"]')).toHaveLength(0);
   });
 
   it("keeps settings open after a refused save and hides unreported effort", async () => {
@@ -423,52 +455,19 @@ describe("the page's actions", () => {
     expect(button("Save")).toBeTruthy();
   });
 
-  it("adds checked tools together and opens just the first settings on refresh", async () => {
-    const devices = candidates();
-    mount({
-      devices,
-      answer: () => {
-        for (const row of devices.devices[0]?.agents ?? []) row.status = "ready";
-        return { invalidate: ["devices", "usage"] };
-      },
-    });
+  it("directly offers detected tools and only rescans the selected device", async () => {
+    mount({ answer: () => ({ toast: "Try later" }) });
     await flush();
-    for (const box of document.querySelectorAll('input[type="checkbox"]')) await click(box);
-    await click(button("Add selected"));
-    expect(calls).toEqual([
-      { id: "add", payload: { deviceId: "dev-mac", kinds: ["claude", "codex"] } },
-    ]);
-    host?.rerender();
-    await flush();
-    expect(
-      [...document.querySelectorAll("button")].filter((b) => b.textContent === "Save"),
-    ).toHaveLength(1);
-    await click(document.querySelector('[role="switch"]') as Element);
-    await click(button("Save"));
-    expect(calls.at(-1)?.payload).toMatchObject({ kind: "claude", deviceId: "dev-mac" });
-  });
-
-  it("shows a refusal inline and keeps the selection", async () => {
-    mount({ devices: candidates(), answer: () => ({ toast: "Run codex login." }) });
-    await flush();
-    const box = document.querySelector('input[type="checkbox"]') as HTMLInputElement;
-    await click(box);
-    await click(button("Add selected"));
-    expect(text()).toContain("Run codex login.");
-    expect(box.checked).toBe(true);
-  });
-
-  it("removes an added agent", async () => {
-    mount();
-    await flush();
+    expect(text()).not.toMatch(/Add selected|Remove from/);
+    expect(document.querySelector('input[type="checkbox"]')).toBeNull();
+    await click(button("Rescan"));
+    expect(calls).toEqual([{ id: "rescan", payload: { deviceId: "dev-mac" } }]);
+    expect(text()).toContain("Try later");
     await openDetails();
-    await click(button("Remove from Capybara"));
-    expect(calls).toHaveLength(0);
-    await click(button("Remove"));
-    expect(calls[0]).toEqual({ id: "remove", payload: { deviceId: "dev-mac", kind: "claude" } });
+    expect(text()).toContain("2.1.3");
+    expect(text()).not.toContain("Remove from");
   });
-
-  it("refreshes one device's usage and all of it", async () => {
+  it("refreshes one device's usage independently of detection", async () => {
     mount();
     await flush();
     await openDetails();
@@ -547,7 +546,7 @@ it.each(["zh", "en"] as const)(
         refreshing: false,
         devices: DEVICES.devices
           .slice(0, 1)
-          .map((d) => ({ ...d, starting: true, restarting: true })),
+          .map((d) => ({ ...d, setupState: "restarting", starting: true, restarting: true })),
       },
     });
     await flush();
@@ -559,15 +558,18 @@ it.each(["zh", "en"] as const)(
     );
   },
 );
-it("keeps the normal first start prompt", async () => {
+it("does not infer a decision from a start attempt", async () => {
   mount({
     devices: {
       refreshing: false,
-      devices: DEVICES.devices.slice(0, 1).map((d) => ({ ...d, starting: true })),
+      devices: DEVICES.devices
+        .slice(0, 1)
+        .map((d) => ({ ...d, setupState: "waiting", starting: true })),
     },
   });
   await flush();
-  expect(text()).toContain("Starting; confirm on this computer.");
+  expect(text()).toContain("Checking service status");
+  expect(text()).not.toContain("confirm on this computer");
   expect(text()).not.toContain("Restarting");
 });
 it.each(["zh", "en"] as const)(
@@ -621,8 +623,8 @@ it.each(["zh", "en"] as const)(
 
 it.each([
   ["update", { outdated: true }, "Update needed"],
-  ["missing", { found: false }, "Not found"],
-  ["checking", { status: "unknown" as const }, "Checking"],
+  ["missing", { found: false }, "No supported tools found"],
+  ["checking", { status: "unknown" as const }, "Claude Code"],
   ["offline", {}, "Offline"],
 ] as const)("does not offer a launch for a %s tool", async (reason, fields, label) => {
   const d = DEVICES.devices[0],
@@ -668,7 +670,7 @@ it("saves visibility alone without clearing any defaults", async () => {
     },
   ]);
 });
-it("sends an unlisted model unchanged when only the effort changes", async () => {
+it("never submits a model known to be unavailable", async () => {
   const d = DEVICES.devices[0],
     a = d?.agents[0];
   if (!d || !a) throw Error("fixture");
@@ -698,7 +700,7 @@ it("sends an unlisted model unchanged when only the effort changes", async () =>
     field.dispatchEvent(new Event("change", { bubbles: true }));
   });
   await click(button("Save"));
-  expect(calls[0]?.payload).toMatchObject({ model: "legacy", effort: "high" });
+  expect(calls[0]?.payload).toMatchObject({ model: "", effort: "high" });
 });
 
 it.each([
@@ -724,7 +726,7 @@ it.each(["zh", "en"] as const)(
   async (locale) => {
     const devices: DevicesResult = {
       refreshing: false,
-      devices: DEVICES.devices.slice(0, 1).map((d) => ({ ...d, serviceState: "waiting" })),
+      devices: DEVICES.devices.slice(0, 1).map((d) => ({ ...d, setupState: "waiting" })),
     };
     vi.useFakeTimers();
     try {
@@ -736,11 +738,11 @@ it.each(["zh", "en"] as const)(
       expect(text()).not.toContain(locale === "zh" ? "已确认" : "Check confirmation");
       expect(text()).toContain(locale === "zh" ? "正在检查服务状态" : "Checking service status");
       expect(document.querySelector("a")).toBeNull();
-      devices.devices = devices.devices.map((d) => ({ ...d, serviceState: "running" }));
+      devices.devices = devices.devices.map((d) => ({ ...d, setupState: "running" }));
       await act(async () => {
         await vi.advanceTimersByTimeAsync(1500);
       });
-      expect(text()).toContain(locale === "zh" ? "运行中" : "Running");
+      expect(text()).toContain(locale === "zh" ? "在线" : "Online");
       expect(document.querySelector("a")).toBeTruthy();
       expect(calls).toEqual([]);
     } finally {
@@ -756,6 +758,7 @@ it("links to the affected device for file review without submitting a decision",
       devices: DEVICES.devices.slice(0, 1).map((d) => ({
         ...d,
         deviceId: "a/b",
+        setupState: "blocked",
         step: { text: { zh: "审核", en: "Review" }, reviewDevice: true },
       })),
     },
@@ -849,7 +852,7 @@ describe("quota freshness", () => {
       const history = `${locale === "zh" ? "上次记录" : "Last reading"} · ${stamp(iso(0), locale)}`;
       const pending = locale === "zh" ? "额度待刷新" : "Quota refresh pending";
       await advance(minutes(10));
-      expect(document.querySelector("meter")?.value).toBe(0);
+      expect(text()).toContain("0%");
       await advance(1);
       expect(text()).toContain(history);
       expect(text()).toContain("0%");
@@ -868,20 +871,21 @@ describe("quota freshness", () => {
       expect(text()).toContain(pending);
       expect(text()).not.toMatch(/%|me@example/);
       detail(false);
-      expect(text()).toContain(pending);
+      expect(text()).not.toContain(pending);
       expect(text()).not.toContain("%");
       expect(host?.queryCalls("usage")).toBe(1);
       expect(host?.queryCalls("devices")).toBe(1);
       report.fetchedAt = new Date().toISOString();
       host?.invalidate(["usage"]);
       await advance(0);
-      expect(document.querySelector("meter")?.value).toBe(0);
+      expect(text()).toContain("0%");
       expect(text()).not.toContain(pending);
     },
   );
   it("rejects malformed, future, expired and out-of-range readings", () => {
     const { report, windows } = reading();
-    const select = () => entries(DEVICES.devices, [report], start)[0]?.quota;
+    const select = () =>
+      entries(DEVICES.devices, [report], start).find((e) => e.a.kind === "claude")?.quota;
     for (const fetchedAt of ["bad", "0", "2026-02-30T00:00:00.000Z", iso(1)]) {
       report.fetchedAt = fetchedAt;
       expect(select()).toMatchObject({ status: "unavailable" });
@@ -905,7 +909,9 @@ describe("quota freshness", () => {
       { ...row, resetsAt: "2026-12-27T15:00:00Z" },
       { ...row, id: "invalid", resetsAt: "2027-02-30T15:00:00Z" },
     ];
-    expect(entries(DEVICES.devices, [report], start)[0]?.quota).toMatchObject({
+    expect(
+      entries(DEVICES.devices, [report], start).find((e) => e.a.kind === "claude")?.quota,
+    ).toMatchObject({
       status: "current",
       rows: [{ id: row.id }],
     });
@@ -913,7 +919,10 @@ describe("quota freshness", () => {
   it("keeps only the pending message for a stale report even after the last reset", () => {
     const { report, windows } = reading();
     report.windows = windows.slice(0, 1);
-    expect(entries(DEVICES.devices, [report], start + minutes(30) + 1)[0]?.quota).toEqual({
+    expect(
+      entries(DEVICES.devices, [report], start + minutes(30) + 1).find((e) => e.a.kind === "claude")
+        ?.quota,
+    ).toEqual({
       status: "pending",
     });
   });
@@ -949,47 +958,203 @@ describe("quota freshness", () => {
     });
     expect(calls.at(-1)).toEqual({ id: "refreshUsage", payload: { deviceId: d.deviceId } });
     delete report.unsupported;
-    d.agents[0].status = "not_added";
+    d.agents[0].found = false;
     delete params.view;
     await refresh();
     expect(text()).not.toContain("Details · Claude Code · Mac");
+  });
+  it("explains a known missing quota only in details", async () => {
+    const usage = structuredClone(USAGE);
+    const [row] = usage.usage;
+    if (!row) throw Error("fixture");
+    row.unsupported = "Claude Code reported no usage windows for this login.";
+    mount({ usage });
+    await flush();
+    expect(text()).not.toMatch(/%|No quota reported/);
+    await openDetails();
+    expect(text()).toContain("No quota reported for this account");
+    expect(text()).not.toMatch(/%|me@example/);
   });
   it("keeps a failed probe neutral and retryable in Chinese", async () => {
     const { usage, report } = reading();
     report.unsupported = "raw provider error";
     mount({ usage, locale: "zh" });
     await flush();
-    expect(text()).toContain("未报告额度");
+    expect(text()).not.toContain("未报告额度");
     Object.assign(params, { view: "detail", deviceId: report.deviceId, kind: report.kind });
     host?.rerender();
     expect(text()).toContain("未报告额度");
     expect(text()).toContain("刷新用量");
     expect(text()).not.toMatch(/%|raw provider error/);
   });
-  it.each(["usage", "devices"])("hides retained data when %s fails", async (query) => {
-    const original = client.usePluginQuery;
-    let override: "error" | "loading" | undefined;
-    vi.spyOn(client, "usePluginQuery").mockImplementation(
-      <T>(...args: Parameters<typeof original>) => {
-        const result = original<T>(...args);
-        if (override && args[0] === query)
-          return { ...result, status: override, error: "raw provider error" };
-        return result;
-      },
-    );
-    mount();
+  it.each(["usage", "devices"])(
+    "keeps the previous observation during a %s refresh and hides it on error",
+    async (query) => {
+      const original = client.usePluginQuery;
+      let override: "error" | "loading" | undefined;
+      vi.spyOn(client, "usePluginQuery").mockImplementation(
+        <T>(...args: Parameters<typeof original>) => {
+          const result = original<T>(...args);
+          if (override && args[0] === query)
+            return { ...result, status: override, error: "raw provider error" };
+          return result;
+        },
+      );
+      mount();
+      await flush();
+      await openDetails();
+      expect(text()).toContain("7%");
+      override = "loading";
+      host?.rerender();
+      expect(text()).toContain("7%");
+      override = "error";
+      host?.rerender();
+      expect(text()).not.toMatch(/%|me@example|raw provider error/);
+      if (query === "usage") expect(text()).toContain("Refresh usage");
+      override = undefined;
+      host?.rerender();
+      expect(text()).toContain("7%");
+    },
+  );
+});
+
+describe("setup for a single personal device", () => {
+  const single = () => {
+    expect(host?.queryCalls("devices")).toBe(0);
+    expect(host?.queryCalls("usage")).toBe(0);
+  };
+  it.each(["", "   ", undefined])("never falls through for invalid id %s", async (deviceId) => {
+    mount({ params: { view: "setup", ...(deviceId !== undefined && { deviceId }) } });
     await flush();
-    await openDetails();
-    expect(text()).toContain("7%");
-    override = "loading";
+    single();
+    expect(host?.queryCalls("setupStatus")).toBe(0);
+    expect(text()).toContain("Device status unavailable");
+    expect(calls).toEqual([]);
+  });
+  it.each(["zh", "en"] as const)(
+    "starts only on explicit selection and preserves device in %s",
+    async (locale) => {
+      const setupStatus = vi.fn(() => ({ state: "setup", name: "Tablet" }));
+      mount({
+        locale,
+        params: { view: "setup", deviceId: "desk/1", returnUrl: "/other" },
+        setupStatus,
+        answer: () => ({ invalidate: ["setupStatus"] }),
+      });
+      await flush();
+      expect(setupStatus).toHaveBeenCalledExactlyOnceWith({ deviceId: "desk/1" });
+      expect(text()).toContain("Tablet");
+      expect(document.querySelector("a")).toBeNull();
+      expect(calls).toEqual([]);
+      await click(button(locale === "zh" ? "启动并检测" : "Start and detect"));
+      expect(calls).toEqual([{ id: "setup", payload: { deviceId: "desk/1" } }]);
+      single();
+      await click(button(locale === "zh" ? "返回列表" : "Back to list"));
+      expect(host?.navigations.at(-1)).toEqual({
+        params: { view: null, deviceId: null, kind: null },
+        replace: true,
+      });
+      expect(text()).toContain("Claude Code");
+    },
+  );
+  it.each(["waiting", "restarting", "running", "blocked", "unknown"])(
+    "limits the %s state to status and owner controls",
+    async (state) => {
+      mount({
+        params: { view: "setup", deviceId: "dev-box" },
+        setupStatus: () => ({ state, name: "Box" }),
+      });
+      await flush();
+      expect(text()).not.toMatch(/Start and detect|Approve|Check confirmation/);
+      if (state !== "running")
+        expect(document.querySelector('a[href="/devices/dev-box"]')).toBeTruthy();
+      expect(calls).toEqual([]);
+      if (state === "blocked") {
+        await click(button("Retry"));
+        expect(calls).toEqual([{ id: "setup", payload: { deviceId: "dev-box" } }]);
+      }
+      single();
+    },
+  );
+  it("ignores a late response for the previous device and refuses an unmatched one", async () => {
+    const late = deferred<unknown>();
+    mount({
+      params: { view: "setup", deviceId: "dev-mac" },
+      setupStatus: (input) =>
+        (input as { deviceId: string }).deviceId === "dev-mac"
+          ? late.promise
+          : { state: "unknown" },
+    });
+    await flush();
+    params.deviceId = "foreign";
     host?.rerender();
-    expect(text()).not.toMatch(/%|me@example|raw provider error/);
-    override = "error";
-    host?.rerender();
-    expect(text()).not.toMatch(/%|me@example|raw provider error/);
-    if (query === "usage") expect(text()).toContain("Refresh usage");
-    override = undefined;
-    host?.rerender();
-    expect(text()).toContain("7%");
+    await flush();
+    late.resolve({ name: "Mac", state: "setup" });
+    await flush();
+    single();
+    expect(text()).not.toMatch(/Mac|Start and detect/);
+    expect(document.querySelector('a[href^="/devices/"]')).toBeNull();
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("stable detection results", () => {
+  it.each(["compact", "medium", "expanded"] as const)(
+    "does not wait for quota, move a tool or drop chat at %s",
+    async (sizeClass) => {
+      const devices = structuredClone(DEVICES);
+      const d = devices.devices[0];
+      if (!d?.agents[0]) throw Error("fixture");
+      const ready = d.agents[0];
+      d.agents = (["claude", "kimi", "copilot", "codex", "qwen", "agy"] as const).map((kind) => ({
+        ...ready,
+        kind,
+        label: kind,
+      }));
+      devices.devices.push({ ...d, deviceId: "other", name: "Work", agents: [ready] });
+      const late = deferred<UsageResult>();
+      mount({ devices, usage: late.promise, locale: "zh", sizeClass });
+      await flush();
+      const links = () => [...document.querySelectorAll("a")].map((a) => a.getAttribute("href"));
+      const before = links();
+      expect(before).toEqual(
+        ["codex", "claude", "agy", "copilot", "kimi", "qwen", "claude"].map(
+          (kind, i) =>
+            `/?agent=target%3Alocal-agents%3A${kind}&deviceId=${i === 6 ? "other" : "dev-mac"}`,
+        ),
+      );
+      expect(text()).not.toMatch(/%|等待确认|正在启动/);
+      late.resolve(USAGE);
+      await flush();
+      expect(links()).toEqual(before);
+      expect(text()).toContain("本周剩余 7%");
+      expect(text()).not.toContain("Week");
+      expect(calls).toEqual([]);
+    },
+  );
+  it.each([true, false])("bounds both reads while refreshing=%s", async (refreshing) => {
+    vi.useFakeTimers();
+    try {
+      const devices = structuredClone(DEVICES);
+      const first = devices.devices[0];
+      if (!first) throw Error("fixture");
+      if (!refreshing)
+        first.agents = first.agents.map((a) => ({ ...a, found: null, status: "unknown" }));
+      mount({ devices, usage: { ...USAGE, refreshing } });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      for (let i = 0; i < 30; i++)
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(5000);
+        });
+      const expected = refreshing ? 25 : 5;
+      expect(host?.queryCalls("devices")).toBe(expected);
+      expect(host?.queryCalls("usage")).toBe(expected);
+      expect(calls).toEqual([]);
+      if (!refreshing) expect(text()).toContain("No reply yet");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

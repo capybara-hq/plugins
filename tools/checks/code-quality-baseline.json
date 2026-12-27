@@ -257,20 +257,6 @@
   "plugins/local-agents/daemon/workspace.ts": {
     "nestedTernaries": 1
   },
-  "plugins/local-agents/src/client/cards.tsx": {
-    "nestedTernaries": 5
-  },
-  "plugins/local-agents/src/client/detail.tsx": {
-    "complexFunctions": 1,
-    "nestedTernaries": 3
-  },
-  "plugins/local-agents/src/client/page.tsx": {
-    "complexFunctions": 2,
-    "nestedTernaries": 7
-  },
-  "plugins/local-agents/src/client/refresh.tsx": {
-    "nestedTernaries": 1
-  },
   "plugins/local-agents/src/mirror.ts": {
     "complexFunctions": 2
   },
