@@ -1,5 +1,5 @@
-// Inventory comes from service startup and explicit rescans. Only the usage
-// query sends background requests, and only to already running services.
+// Inventory comes from service startup and explicit rescans. All probes
+// run in the background on an already running service.
 import type {
   DeviceAccessCtx,
   DevicePersonHandle,
@@ -7,20 +7,9 @@ import type {
   PersonalDeviceView,
   UiOrgActionArgs,
 } from "@capybara-hq/plugin-sdk";
-import {
-  AGENT_KINDS,
-  type AgentKind,
-  type AgentRequest,
-  type UsageReport,
-} from "../daemon/protocol.js";
-import {
-  daemonRequest,
-  isRestarting,
-  restarting,
-  SHORT_TIMEOUT_MS,
-  within,
-} from "./device-link.js";
-import { DETECT_MAX_DELAY_MS, parseDetections, parseUsageReport, usageHint } from "./mirror.js";
+import { AGENT_KINDS, type AgentKind } from "../daemon/protocol.js";
+import { daemonRequest, isRestarting, restarting, within } from "./device-link.js";
+
 import { type SetupState, USAGE_REFRESH_MS } from "./page-types.js";
 import { canDetect, type DiscoveryDevice, selectAgent } from "./selection.js";
 import { SERVICE } from "./service.js";
@@ -29,7 +18,7 @@ import type { AddedAgent, Owner, Store, UsageRow } from "./store.js";
 export const STARTING_CLAIM = "starting";
 export const STARTING_GUARD_MS = 120_000;
 /** How long one asked-for usage probe may run before it is asked again (agy takes 4–8 s). */
-const USAGE_CLAIM_GUARD_MS = 60_000;
+export const PROBE_GUARD_MS = 60_000;
 /** A management read can return from cache while the daemon finishes a background probe. */
 export const BACKGROUND_WAIT_MS = 2_000;
 
@@ -115,57 +104,63 @@ export function createRefresher(deps: RefreshDeps) {
     return probes;
   }
 
-  /** Only management reads ask for quota. All passive calls require a running service. */
+  type Caller = Owner & { person: DevicePersonHandle; signal?: AbortSignal | undefined };
+
+  // A slow acknowledgement leaves its claim visible to polling. Never
+  // dispatch a new request after losing the caller's person handle.
+  function acknowledge<A extends Caller, T>(a: A, operation: (args: A) => Promise<T>) {
+    const deadline = AbortSignal.timeout(waitMs);
+    const signal = a.signal ? AbortSignal.any([a.signal, deadline]) : deadline;
+    return within(operation({ ...a, signal }), waitMs, signal);
+  }
+
+  async function background(
+    a: Caller,
+    source: DiscoveryDevice,
+    usage: UsageRow[],
+    kind?: AgentKind,
+  ) {
+    const owner = { orgId: a.orgId, accountId: a.accountId };
+    const { deviceId } = source.device;
+    const key = kind ? `usage-${kind}` : "detect";
+    if (!(await store.claimRefresh(owner, deviceId, key, PROBE_GUARD_MS))) return;
+    if (a.signal?.aborted) {
+      await store.releaseClaim(owner, deviceId, key);
+      return;
+    }
+    try {
+      const reply = await request(
+        { person: a.person, deviceId },
+        kind ? { op: "usage", kind, background: true } : { op: "detect", background: true },
+        BACKGROUND_WAIT_MS,
+        true,
+      );
+      if (!reply.ok) throw Error("Background probe was refused.");
+    } catch (error) {
+      await store.releaseClaim(owner, deviceId, key);
+      if (!isRestarting(error) && !(await noteStopped(owner, source, error)) && kind)
+        await invalidatePrevious(owner, deviceId, kind, usage);
+      throw error;
+    }
+  }
+
   async function refreshIfDue(
-    a: {
-      orgId: string;
-      accountId: string;
-      person: DevicePersonHandle;
-      signal?: AbortSignal | undefined;
-    },
+    a: Caller,
     source: DiscoveryDevice,
     kinds: AgentKind[],
     usage: UsageRow[],
   ) {
-    if (!canDetect(source)) return { asked: false, restarting: false };
-    const owner = { orgId: a.orgId, accountId: a.accountId };
-    const deviceId = source.device.deviceId;
     const probes = dueProbes(source, kinds, usage);
-    if (!probes.length) return { asked: false, restarting: false };
-    let detached = false;
-    let rotating = false;
-    const work = Promise.all(
-      probes.map(async (kind) => {
-        const key = `usage-${kind}`;
-        if (!(await store.claimRefresh(owner, deviceId, key, USAGE_CLAIM_GUARD_MS))) return true;
-        if (detached || a.signal?.aborted) {
-          await store.releaseClaim(owner, deviceId, key);
-          return false;
-        }
-        try {
-          const reply = await request(
-            { person: a.person, deviceId },
-            { op: "usage", kind, background: true },
-            SHORT_TIMEOUT_MS,
-            true,
-          );
-          if (!reply.ok) await invalidatePrevious(owner, deviceId, kind, usage);
-          return reply.ok;
-        } catch (e) {
-          await store.releaseClaim(owner, deviceId, key);
-          if (isRestarting(e)) rotating = true;
-          else if (!(await noteStopped(owner, source, e))) {
-            await invalidatePrevious(owner, deviceId, kind, usage);
-            log.info("local-agents: background probe unavailable", { deviceId, key });
-          }
-          return rotating;
-        }
-      }),
+    if (!probes.length || !canDetect(source)) return { asked: false, restarting: false };
+    const results = await acknowledge(a, (args) =>
+      Promise.allSettled(probes.map((kind) => background(args, source, usage, kind))),
     );
-    const results = await within(work, waitMs, a.signal);
-    detached = true;
+    const rotating =
+      results?.some((r) => r.status === "rejected" && isRestarting(r.reason)) ?? false;
+    if (results?.some((r) => r.status === "rejected") && !rotating)
+      log.info("local-agents: background probe unavailable", { deviceId: source.device.deviceId });
     return {
-      asked: results === undefined || results.some(Boolean),
+      asked: !results || results.some((r) => r.status === "fulfilled"),
       restarting: rotating,
       probed: true,
     };
@@ -203,66 +198,22 @@ export function createRefresher(deps: RefreshDeps) {
     });
   }
 
-  async function probe(a: UiOrgActionArgs, source: DiscoveryDevice, body: AgentRequest) {
-    const { deviceId } = source.device;
-    const owner = { orgId: a.orgId, accountId: a.accountId };
-    try {
-      return await request({ person: a.person, deviceId }, body, 30000, true);
-    } catch (error) {
-      await noteStopped(owner, source, error);
-      throw error;
-    }
-  }
-
-  async function currentDevice(owner: Owner, deviceId: string) {
-    const matches = (await deviceAccess.personalDevices(owner)).filter(
-      (d) => d.deviceId === deviceId,
-    );
-    const [latest] = await snapshot(owner, matches);
-    if (matches.length !== 1 || !latest || !canDetect(latest))
-      throw new Error("Device unavailable.");
-    return latest;
-  }
-
   async function rescan(a: UiOrgActionArgs, source: DiscoveryDevice) {
-    const owner = { orgId: a.orgId, accountId: a.accountId };
-    const { deviceId } = source.device;
-    const prior = await store.usage(owner, [deviceId]);
-    const reply = await probe(a, source, { op: "detect" });
-    const agents = reply.ok && "agents" in reply ? parseDetections(reply.agents) : null;
-    if (!agents) throw new Error("Detection failed.");
-    await currentDevice(owner, deviceId);
-    if (!(await store.saveDetect(owner, deviceId, agents, DETECT_MAX_DELAY_MS)))
-      throw new Error("No current detection report.");
-    // A rescan may follow an account switch. Invalidate only the observed
-    // revisions so a newer reading from another replica survives.
-    await Promise.all(prior.map((row) => store.invalidateUsage(owner, row)));
+    await background(a, source, []);
   }
 
   async function refreshDevice(a: UiOrgActionArgs, source: DiscoveryDevice) {
     if (!canDetect(source)) return;
     const owner = { orgId: a.orgId, accountId: a.accountId };
     const { deviceId } = source.device;
+    if (await store.pendingRefresh(owner, [deviceId], false, PROBE_GUARD_MS)) return;
     const kinds = quotaKinds(source, await store.addedAgents(owner));
     const reports = await store.usage(owner, [deviceId]);
     const results = await Promise.allSettled(
-      kinds.map(async (kind) => {
-        let report: UsageReport | null;
-        try {
-          const reply = await probe(a, source, { op: "usage", kind });
-          report = reply.ok && "usage" in reply ? parseUsageReport(reply.usage) : null;
-          if (!report) throw new Error("Quota refresh failed.");
-        } catch (error) {
-          await invalidatePrevious(owner, deviceId, kind, reports);
-          throw error;
-        }
-        const latest = await currentDevice(owner, deviceId);
-        if (!quotaKinds(latest, await store.addedAgents(owner)).includes(kind)) return;
-        await store.saveUsage(owner, deviceId, kind, report, usageHint(report));
-      }),
+      kinds.map((kind) => background(a, source, reports, kind)),
     );
     for (const result of results) if (result.status === "rejected") throw result.reason;
   }
 
-  return { refreshIfDue, snapshot, quotaKinds, rescan, refreshDevice };
+  return { acknowledge, refreshIfDue, snapshot, quotaKinds, rescan, refreshDevice };
 }

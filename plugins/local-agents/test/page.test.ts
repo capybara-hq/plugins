@@ -10,7 +10,7 @@ import {
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentDetection, AgentKind, UsageReport } from "../daemon/protocol.js";
 import { CALL_BUDGET_MS, START_BUDGET_MS } from "../src/device-link.js";
-import { parseDetections } from "../src/mirror.js";
+import { createMirror, parseDetections } from "../src/mirror.js";
 import {
   createPage,
   NOT_STARTED,
@@ -124,6 +124,13 @@ const outcome = (state: "running" | "denied" | "waiting", at = now) => ({
   version: null,
   at: new Date(at).toISOString(),
 });
+const emit = async (body: unknown) =>
+  createMirror({ store, conversations: c.conversations, log: c.log })({
+    ...OWNER,
+    deviceId: MAC,
+    seq: 1,
+    body: new TextEncoder().encode(JSON.stringify(body)),
+  });
 const setup = () => act("setup", { deviceId: MAC });
 const status = (params: unknown = { deviceId: MAC }) =>
   page().query({
@@ -239,9 +246,14 @@ describe("devices", () => {
     expect(c.requests).toEqual([]);
     daemon([detection("claude")]);
     expect(await act("rescan", { deviceId: MAC })).toEqual({ invalidate: ["devices", "usage"] });
-    expect(c.requests.map((r) => [r.deviceId, r.body])).toEqual([[MAC, { op: "detect" }]]);
+    expect(c.requests.map((r) => [r.deviceId, r.body])).toEqual([
+      [MAC, { op: "detect", background: true }],
+    ]);
     expect(c.ensured).toEqual([]);
     expect(c.requestOpts[0]?.ifRunning).toBe(true);
+    expect((await devices()).refreshing).toBe(true);
+    await emit({ detect: [detection("claude")] });
+    expect((await devices()).refreshing).toBe(false);
     expect((await devices()).devices[0]?.agents[0]?.status).toBe("ready");
     expect(store.added).toEqual([]);
   });
@@ -271,32 +283,52 @@ describe("devices", () => {
     expect(c.ensured).toEqual([]);
   });
 
-  it.each(["revoked", "late", "bad", "newer", "rotation"])(
-    "rejects a %s rescan result",
-    async (change) => {
-      await saveDetect([detection("claude", { loggedIn: false })]);
-      now++;
-      const old = detection("claude");
-      c.answer(async () => {
-        if (change === "revoked") c.devices.length = 0;
-        if (change === "late") now += 61000;
-        if (change === "bad") delete old.checkedAt;
-        if (change === "newer") {
-          now++;
-          await saveDetect([detection("claude", { installed: false })]);
-        }
-        if (change === "rotation")
-          (c.devices[0] as PersonalDeviceView).restartingHostServices = ["agents"];
-        return { ok: true, agents: [old] };
+  it.each(["rescan", "refreshUsage"])(
+    "bounds a slow %s acknowledgement and shares pending work",
+    async (action) => {
+      await saveDetect([detection("claude")]);
+      waitMs = 10;
+      let release!: () => void;
+      const hold = new Promise<void>((r) => {
+        release = r;
       });
-      const result = await act("rescan", { deviceId: MAC });
-      expect(result).toHaveProperty("tone", "error");
-      const [state] = await store.deviceStates(OWNER, [MAC]);
-      expect(state?.detect?.[0]).toMatchObject(
-        change === "newer" ? { installed: false } : { loggedIn: false },
-      );
+      c.answer(async () => {
+        await hold;
+        return { ok: true };
+      });
+      const work = act(action, { deviceId: MAC });
+      await vi.waitFor(() => expect(c.requests).toHaveLength(1));
+      try {
+        expect(c.requests[0]?.body.background).toBe(true);
+        expect(c.requestOpts[0]?.timeoutMs).toBeLessThan(5000);
+        expect(await work).toMatchObject({ invalidate: ["devices", "usage"] });
+        await act(action, { deviceId: MAC });
+        expect(c.requests).toHaveLength(1);
+        expect((await devices()).devices[0]?.agents[0]?.status).toBe("ready");
+        expect((await (action === "rescan" ? devices() : usage())).refreshing).toBe(true);
+      } finally {
+        release();
+        await work;
+      }
     },
   );
+
+  it.each(["late", "bad", "newer"])("rejects a %s rescan event", async (change) => {
+    await saveDetect([detection("claude", { loggedIn: false })]);
+    now++;
+    const old = detection("claude");
+    await act("rescan", { deviceId: MAC });
+    if (change === "late") now += 61000;
+    if (change === "bad") delete old.checkedAt;
+    if (change === "newer") {
+      now++;
+      await saveDetect([detection("claude", { installed: false })]);
+    }
+    await emit({ detect: [old] });
+    expect((await store.deviceStates(OWNER, [MAC]))[0]?.detect?.[0]).toMatchObject(
+      change === "newer" ? { installed: false } : { loggedIn: false },
+    );
+  });
 
   it.each([true, null])(
     "preserves the chat affordance after 60 seconds with login %s",
@@ -999,9 +1031,9 @@ describe("usage", () => {
   it.each([false, true])(
     "withholds a refused background quota reading without erasing newer reports (newer %s)",
     async (newer) => {
+      await saveDetect([detection("codex")]);
       await store.saveUsage(OWNER, MAC, "codex", report, null);
       now += 11 * 60_000;
-      await saveDetect([detection("codex")]);
       c.answer(async (body) => {
         expect(body).toMatchObject({ op: "usage", kind: "codex", background: true });
         if (newer) await store.saveUsage(OWNER, MAC, "codex", { windows: [], plan: "new" }, null);
@@ -1054,11 +1086,26 @@ describe("usage", () => {
     await store.saveUsage(OWNER, MAC, "claude", report, null);
     await store.saveUsage(OWNER, BOX, "codex", report, null);
     now++;
-    c.answer(async () => {
-      await store.saveUsage(OWNER, MAC, "claude", { windows: [], account: "new" }, null);
-      return { ok: true, agents: [detection("codex"), detection("claude")] };
-    });
     expect(await act("rescan", { deviceId: MAC })).toEqual({ invalidate: ["devices", "usage"] });
+    expect(await usage()).toEqual({ usage: [], refreshing: true });
+    await emit({ detect: [detection("codex"), detection("claude")] });
+    const time = new Date(now).toISOString();
+    await emit({
+      usage: {
+        kind: "claude",
+        report: { windows: [], account: "new" },
+        inventoryAt: time,
+        startedAt: time,
+      },
+    });
+    await emit({
+      usage: {
+        kind: "codex",
+        report,
+        inventoryAt: new Date(now - 1).toISOString(),
+        startedAt: time,
+      },
+    });
     expect(await store.usage(OWNER, [MAC])).toMatchObject([
       { kind: "claude", report: { account: "new" } },
     ]);
@@ -1118,11 +1165,10 @@ describe("usage", () => {
     await saveDetect([detection("codex")]);
     await store.saveUsage(OWNER, MAC, "codex", report, null);
     now += 9 * 60_000;
-    await store.saveDetect(OWNER, MAC, [detection("codex")], 60 * 60_000);
+
     await usage();
     expect(c.requests).toEqual([]);
     now += 2 * 60_000;
-    await saveDetect([detection("codex")]);
     const r = await usage();
     expect(r.refreshing).toBe(true);
     expect(c.requests.map((x) => x.body)).toEqual([
@@ -1147,7 +1193,16 @@ describe("usage", () => {
     expect(await act("refreshUsage", { deviceId: MAC })).toEqual({
       invalidate: ["devices", "usage"],
     });
-    expect(c.requests.map((x) => x.body)).toEqual([{ op: "usage", kind: "codex" }]);
+    expect(c.requests.map((x) => x.body)).toEqual([
+      { op: "usage", kind: "codex", background: true },
+    ]);
+    expect((await usage()).refreshing).toBe(true);
+    const inventoryAt = new Date(now).toISOString();
+    now++;
+    await emit({
+      usage: { kind: "codex", report, inventoryAt, startedAt: new Date(now).toISOString() },
+    });
+    expect((await usage()).refreshing).toBe(false);
     const [row] = await store.usage(OWNER, [MAC]);
     expect(row?.report).toEqual(report);
     expect(row?.hint).toEqual({ zh: "每周剩 7%", en: "7% left this week" });

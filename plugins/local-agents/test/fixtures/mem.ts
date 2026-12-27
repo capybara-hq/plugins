@@ -19,6 +19,7 @@ import type {
   Store,
   UsageRow,
 } from "../../src/store.js";
+import { type UsageStamp, validStamp } from "../../src/store.js";
 
 export const ORG = "org-1";
 export const ME = "acc-me";
@@ -91,6 +92,13 @@ export class MemStore implements Store {
     this.claims.set(k, this.clock());
     return true;
   }
+  async pendingRefresh(o: Owner, ids: string[], usage: boolean, withinMs: number) {
+    return [...this.claims].some(
+      ([key, t]) =>
+        t > this.clock() - withinMs &&
+        ids.some((id) => key.startsWith(this.key(o, id) + (usage ? "/usage-" : "/detect"))),
+    );
+  }
   async claimedWithin(o: Owner, deviceIds: string[], what: string, withinMs: number) {
     return deviceIds.filter((id) => {
       const at = this.claims.get(`${this.key(o, id)}/${what}`);
@@ -134,6 +142,17 @@ export class MemStore implements Store {
     this.states.set(k, s);
     return s;
   }
+  private usageStarts = new Map<string, string>();
+  private clearReadings(o: Owner, deviceId: string) {
+    this.usageRows = this.usageRows.filter(
+      (r) => r.orgId !== o.orgId || r.accountId !== o.accountId || r.deviceId !== deviceId,
+    );
+    const prefix = `${this.key(o, deviceId)}/`;
+    for (const key of this.usageStarts.keys())
+      if (key.startsWith(prefix)) this.usageStarts.delete(key);
+    for (const key of this.claims.keys())
+      if (key === `${prefix}detect` || key.startsWith(`${prefix}usage-`)) this.claims.delete(key);
+  }
   async saveDetect(o: Owner, deviceId: string, detect: AgentDetection[], freshMs: number) {
     const s = this.state(o, deviceId);
     const receivedAt = this.clock();
@@ -141,6 +160,7 @@ export class MemStore implements Store {
     if (detect.length && (measured === undefined || receivedAt - measured >= freshMs)) return false;
     if (!detect.length) {
       s.revision = String(++this.revision);
+      this.clearReadings(o, deviceId);
       s.detect = [];
       s.detectExpiresAt = new Date(receivedAt);
       return true;
@@ -157,6 +177,7 @@ export class MemStore implements Store {
         return false;
     }
     s.revision = String(++this.revision);
+    this.clearReadings(o, deviceId);
     s.detect = detect;
     s.detectExpiresAt =
       measured === undefined ? null : new Date(Math.min(measured, receivedAt) + freshMs);
@@ -189,7 +210,20 @@ export class MemStore implements Store {
     kind: AgentKind,
     report: UsageReport,
     hint: LocalizedName | null,
+    stamp?: UsageStamp,
   ) {
+    const key = `${this.key(o, deviceId)}/${kind}`;
+    const inventoryAt =
+      this.states.get(this.key(o, deviceId))?.detect?.find((d) => d.kind === kind)?.checkedAt ?? "";
+    if (
+      stamp &&
+      (!validStamp(stamp, this.clock()) ||
+        inventoryAt !== stamp.inventoryAt ||
+        stamp.startedAt <= (this.usageStarts.get(key) ?? ""))
+    )
+      return;
+    this.usageStarts.set(key, stamp?.startedAt ?? new Date(this.clock()).toISOString());
+    await this.releaseClaim(o, deviceId, `usage-${kind}`);
     this.usageRows = this.usageRows.filter(
       (u) =>
         !(
@@ -200,6 +234,7 @@ export class MemStore implements Store {
         ),
     );
     this.usageRows.push({
+      inventoryAt,
       ...o,
       deviceId,
       kind,

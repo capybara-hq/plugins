@@ -268,15 +268,25 @@ describe("local-agents in a kernel", () => {
     expect(await store.markStopped(person, id, negative?.revision)).toBe(true);
     expect(await store.saveDetect(person, id, [report(1000)], 60000)).toBe(false);
     expect((await store.deviceStates(person, [id]))[0]?.detect?.[0]?.loggedIn).toBe(false);
-    await store.saveUsage(person, id, "codex", { windows: [] }, null);
+    const stamp = (ms: number) => ({
+      inventoryAt: new Date(now).toISOString(),
+      startedAt: new Date(now + ms).toISOString(),
+    });
+    await store.saveUsage(person, id, "codex", { windows: [] }, null, stamp(1));
     const [prior] = await store.usage(person, [id]);
     if (!prior) throw Error("No prior quota");
-    await store.saveUsage(person, id, "codex", { windows: [], plan: "new" }, null);
+    await store.saveUsage(person, id, "codex", { windows: [], plan: "new" }, null, stamp(3));
+    await store.saveUsage(person, id, "codex", { windows: [] }, null, stamp(2));
     await store.invalidateUsage(person, prior);
     const [current] = await store.usage(person, [id]);
     if (!current) throw Error("Missing newer quota");
     expect(current.report).toMatchObject({ plan: "new" });
     await store.invalidateUsage(person, current);
+    await store.saveUsage(person, id, "codex", { windows: [] }, null, stamp(2));
+    expect(await store.usage(person, [id])).toEqual([]);
+    await store.saveUsage(person, id, "codex", { windows: [] }, null, stamp(4));
+    expect(await store.saveDetect(person, id, [report(-5)], 60000)).toBe(true);
+    await store.saveUsage(person, id, "codex", { windows: [] }, null, stamp(6));
     expect(await store.usage(person, [id])).toEqual([]);
   });
 

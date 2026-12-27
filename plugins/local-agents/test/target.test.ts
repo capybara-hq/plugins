@@ -1207,6 +1207,34 @@ describe("the mirror of device events", () => {
     expect((await store.conversation(ORG, "conv-1"))?.lastFrameId).toBe(2);
   });
 
+  it("rejects missing, delayed, future, out of order and previous inventory quota", async () => {
+    const stamp = () => new Date(now).toISOString();
+    const send = (inventoryAt?: string, startedAt?: string, account = "bad") =>
+      mirror()(
+        event({
+          usage: { kind: "codex", inventoryAt, startedAt, report: { windows: [], account } },
+        }),
+      );
+    await cache("codex");
+    const first = stamp();
+    now++;
+    await cache("codex");
+    const latest = stamp();
+    now += 61000;
+    await send(latest, latest);
+    await send(latest, new Date(now + 6000).toISOString());
+    await send(first, stamp());
+    await send();
+    await send(latest);
+    expect(await store.usage(owner, [MAC])).toEqual([]);
+    const prior = stamp();
+    now++;
+    await send(latest, stamp(), "current");
+    await send(latest, prior);
+    await send(latest, stamp());
+    expect(await store.usage(owner, [MAC])).toMatchObject([{ report: { account: "current" } }]);
+  });
+
   it("stores a background detect and usage report as the device's cache, with the usage hint", async () => {
     await mirror()(event({ id: 1, detect: [detection("claude"), { kind: "evil" }] }));
     const [state] = await store.deviceStates(owner, [MAC]);
@@ -1216,7 +1244,9 @@ describe("the mirror of device events", () => {
       event({
         id: 2,
         usage: {
-          kind: "codex",
+          kind: "claude",
+          inventoryAt: new Date(now).toISOString(),
+          startedAt: new Date(now).toISOString(),
           report: {
             windows: [
               { id: "5h", label: "5 hours", usedPercent: 40, resetsAt: null },
@@ -1229,7 +1259,7 @@ describe("the mirror of device events", () => {
       }),
     );
     const [u] = await store.usage(owner, [MAC]);
-    expect(u?.kind).toBe("codex");
+    expect(u?.kind).toBe("claude");
     expect(u?.hint).toEqual({ zh: "每周剩 8%", en: "8% left this week" });
     expect(c.mirrored).toEqual([]);
   });

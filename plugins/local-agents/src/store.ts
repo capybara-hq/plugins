@@ -7,7 +7,7 @@
 import type { LocalizedName } from "@capybara-hq/plugin-sdk";
 import { type Kysely, sql } from "kysely";
 import type { AgentDetection, AgentKind, UsageReport } from "../daemon/protocol.js";
-import { DETECT_CLOCK_LEAD_MS, detectionTime } from "./mirror.js";
+import { DETECT_CLOCK_LEAD_MS, DETECT_MAX_DELAY_MS, detectionTime } from "./mirror.js";
 
 /** The options a person set as an agent's defaults (the plugin page writes them). */
 export interface AgentDefaults {
@@ -43,7 +43,27 @@ export interface DeviceState {
   blocked: Blocked | null;
 }
 
+export interface UsageStamp {
+  inventoryAt: string;
+  startedAt: string;
+}
+
+export function validStamp(stamp: UsageStamp, receivedAt: number) {
+  const { inventoryAt, startedAt } = stamp;
+  const canonical = (iso: string) =>
+    iso.length === 24 && Number.isFinite(Date.parse(iso)) && new Date(iso).toISOString() === iso;
+  const age = receivedAt - Date.parse(startedAt);
+  return (
+    canonical(inventoryAt) &&
+    canonical(startedAt) &&
+    startedAt >= inventoryAt &&
+    age >= -DETECT_CLOCK_LEAD_MS &&
+    age < DETECT_MAX_DELAY_MS
+  );
+}
+
 export interface UsageRow {
+  inventoryAt: string;
   revision: string;
   deviceId: string;
   kind: AgentKind;
@@ -102,6 +122,7 @@ export interface Store {
    */
   claimRefresh(o: Owner, deviceId: string, what: string, guardMs: number): Promise<boolean>;
   /** The devices among `deviceIds` whose claim `what` is younger than `withinMs`. */
+  pendingRefresh(o: Owner, ids: string[], usage: boolean, withinMs: number): Promise<boolean>;
   claimedWithin(o: Owner, deviceIds: string[], what: string, withinMs: number): Promise<string[]>;
   /** When each device's claim `what` was taken (devices without one are absent). */
   claimTimes(o: Owner, deviceIds: string[], what: string): Promise<Map<string, Date>>;
@@ -131,6 +152,7 @@ export interface Store {
     kind: AgentKind,
     report: UsageReport,
     hint: LocalizedName | null,
+    stamp: UsageStamp,
   ): Promise<void>;
   conversation(orgId: string, conversationId: string): Promise<ConversationRow | undefined>;
   /** Writes the row unless the conversation has one; returns the row as stored. */
@@ -285,7 +307,10 @@ export function pgStore(getDb: () => Kysely<any>): Store {
       if (deviceIds.length === 0) return [];
       const rows = await getDb()
         .selectFrom("agent_usage")
-        .select(["device_id", "kind", "report", "hint", "fetched_at"])
+        .select(["device_id", "kind", "hint", "fetched_at"])
+        .select(sql<string>`report->>'inventoryAt'`.as("inventoryAt"))
+        .select(sql<UsageReport>`report - 'inventoryAt' - 'startedAt'`.as("report"))
+        .where(sql<boolean>`report ? 'inventoryAt' and not (report ? 'invalidated')`)
         .select(sql<string>`fetched_at::text`.as("revision"))
         .where("org_id", "=", o.orgId)
         .where("account_id", "=", o.accountId)
@@ -296,6 +321,7 @@ export function pgStore(getDb: () => Kysely<any>): Store {
         kind: r.kind as AgentKind,
         revision: r.revision,
         report: r.report as UsageReport,
+        inventoryAt: r.inventoryAt,
         hint: (r.hint as LocalizedName | null) ?? null,
         fetchedAt: asDate(r.fetched_at) ?? new Date(0),
       }));
@@ -327,6 +353,19 @@ export function pgStore(getDb: () => Kysely<any>): Store {
       return r.length > 0;
     },
 
+    async pendingRefresh(o, ids, usage, withinMs) {
+      if (!ids.length) return false;
+      const row = await getDb()
+        .selectFrom("refresh_claims")
+        .select("what")
+        .where("org_id", "=", o.orgId)
+        .where("account_id", "=", o.accountId)
+        .where("device_id", "in", ids)
+        .where("what", "like", usage ? "usage-%" : "detect")
+        .where("claimed_at", ">", sql<Date>`now() - make_interval(secs => ${withinMs / 1000})`)
+        .executeTakeFirst();
+      return !!row;
+    },
     async claimedWithin(o, deviceIds, what, withinMs) {
       if (deviceIds.length === 0) return [];
       const rows = await getDb()
@@ -398,24 +437,27 @@ export function pgStore(getDb: () => Kysely<any>): Store {
       if (!detect.length) expires = sql<Date>`${new Date(receivedAt).toISOString()}::timestamptz`;
       // Compare under the conflict lock. All incoming measurements must follow
       // the previous batch. Ignore impossible dates already in the database.
-      const saved = await getDb()
-        .insertInto("device_state")
-        .values({
-          org_id: o.orgId,
-          account_id: o.accountId,
-          device_id: deviceId,
-          detect: json(detect),
-          detect_expires_at: expires,
-        })
-        .onConflict((oc) =>
-          oc
-            .columns(["org_id", "account_id", "device_id"])
-            .doUpdateSet({
+      return getDb()
+        .transaction()
+        .execute(async (tx) => {
+          const saved = await tx
+            .insertInto("device_state")
+            .values({
+              org_id: o.orgId,
+              account_id: o.accountId,
+              device_id: deviceId,
               detect: json(detect),
               detect_expires_at: expires,
-              updated_at: sql`now()`,
             })
-            .where(sql<boolean>`
+            .onConflict((oc) =>
+              oc
+                .columns(["org_id", "account_id", "device_id"])
+                .doUpdateSet({
+                  detect: json(detect),
+                  detect_expires_at: expires,
+                  updated_at: sql`now()`,
+                })
+                .where(sql<boolean>`
               excluded.detect = '[]'::jsonb or device_state.detect_expires_at is null or (
                 excluded.detect_expires_at is not null and
                 (device_state.detect <> '[]'::jsonb or device_state.detect_expires_at < ${checkedAt}::timestamptz)
@@ -425,10 +467,27 @@ export function pgStore(getDb: () => Kysely<any>): Store {
                 )
               )
             `),
-        )
-        .returning("device_id")
-        .executeTakeFirst();
-      return saved !== undefined;
+            )
+            .returning("device_id")
+            .executeTakeFirst();
+          if (!saved) return false;
+          // Inventory and quota writers take the device row first. No previous
+          // account reading can race past this replacement.
+          await tx
+            .deleteFrom("agent_usage")
+            .where("org_id", "=", o.orgId)
+            .where("account_id", "=", o.accountId)
+            .where("device_id", "=", deviceId)
+            .execute();
+          await tx
+            .deleteFrom("refresh_claims")
+            .where("org_id", "=", o.orgId)
+            .where("account_id", "=", o.accountId)
+            .where("device_id", "=", deviceId)
+            .where(sql<boolean>`what='detect' or what like 'usage-%'`)
+            .execute();
+          return true;
+        });
     },
 
     async markStopped(o, deviceId, revision) {
@@ -454,7 +513,11 @@ export function pgStore(getDb: () => Kysely<any>): Store {
     },
     async invalidateUsage(o, row) {
       await getDb()
-        .deleteFrom("agent_usage")
+        .updateTable("agent_usage")
+        .set({
+          hint: null,
+          report: sql`jsonb_build_object('invalidated', true, 'inventoryAt', report->>'inventoryAt','startedAt',report->>'startedAt')`,
+        })
         .where("org_id", "=", o.orgId)
         .where("account_id", "=", o.accountId)
         .where("device_id", "=", row.deviceId)
@@ -475,19 +538,50 @@ export function pgStore(getDb: () => Kysely<any>): Store {
         .execute();
     },
 
-    async saveUsage(o, deviceId, kind, report, hint) {
-      const values = {
-        report: json(report),
-        hint: hint === null ? null : json(hint),
-        fetched_at: sql`now()`,
-      };
+    async saveUsage(o, deviceId, kind, report, hint, stamp) {
       await getDb()
-        .insertInto("agent_usage")
-        .values({ org_id: o.orgId, account_id: o.accountId, device_id: deviceId, kind, ...values })
-        .onConflict((oc) =>
-          oc.columns(["org_id", "account_id", "device_id", "kind"]).doUpdateSet(values),
-        )
-        .execute();
+        .transaction()
+        .execute(async (tx) => {
+          const state = await tx
+            .selectFrom("device_state")
+            .select("detect")
+            .where("org_id", "=", o.orgId)
+            .where("account_id", "=", o.accountId)
+            .where("device_id", "=", deviceId)
+            .forUpdate()
+            .executeTakeFirst();
+          if (
+            !validStamp(stamp, Date.now()) ||
+            !Array.isArray(state?.detect) ||
+            !state.detect.some((d) => d.kind === kind && d.checkedAt === stamp.inventoryAt)
+          )
+            return;
+          const values = {
+            report: json({ ...report, ...stamp }),
+            hint: hint === null ? null : json(hint),
+            fetched_at: sql`clock_timestamp()`,
+          };
+          const saved = await tx
+            .insertInto("agent_usage")
+            .values({
+              org_id: o.orgId,
+              account_id: o.accountId,
+              device_id: deviceId,
+              kind,
+              ...values,
+            })
+            .onConflict((oc) =>
+              oc
+                .columns(["org_id", "account_id", "device_id", "kind"])
+                .doUpdateSet(values)
+                .where(
+                  sql<boolean>`coalesce(agent_usage.report->>'startedAt','') < ${stamp.startedAt}`,
+                ),
+            )
+            .returning("kind")
+            .executeTakeFirst();
+          if (saved) await pgStore(() => tx).releaseClaim(o, deviceId, `usage-${kind}`);
+        });
     },
 
     async conversation(orgId, conversationId) {

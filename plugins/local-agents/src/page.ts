@@ -43,6 +43,7 @@ import {
 } from "./page-types.js";
 import {
   createRefresher,
+  PROBE_GUARD_MS,
   STARTING_CLAIM,
   STARTING_GUARD_MS,
   setupState,
@@ -341,7 +342,14 @@ export function createPage(deps: PageDeps) {
         await settleStart(a, d, times.get(d.deviceId), !fresh.includes(d.deviceId));
       }),
     );
-    const sources = await refresher.snapshot(owner, devices);
+    const scanning =
+      a.query === QUERY_USAGE
+        ? await store.claimedWithin(owner, ids, "detect", PROBE_GUARD_MS)
+        : [];
+    const sources = await refresher.snapshot(
+      owner,
+      devices.filter((d) => !scanning.includes(d.deviceId)),
+    );
     const rows = await Promise.all(
       sources.map(async (source) => {
         const kinds = a.query === QUERY_USAGE ? refresher.quotaKinds(source, preferences) : [];
@@ -354,11 +362,19 @@ export function createPage(deps: PageDeps) {
         };
       }),
     );
-    const asked = rows.some((r) => r.asked || r.rotating || setupState(r.source) === "waiting");
+    const asked =
+      scanning.length > 0 ||
+      (await store.pendingRefresh(
+        owner,
+        sources.filter(canDetect).map((s) => s.device.deviceId),
+        a.query === QUERY_USAGE,
+        PROBE_GUARD_MS,
+      )) ||
+      rows.some((r) => r.asked || r.rotating || setupState(r.source) === "waiting");
     if (!rows.some((r) => r.probed)) return { rows, preferences, usage, asked };
     // A slow quota call can outlive a connection, a preference or a sign-in.
-    const current = (await deviceAccess.personalDevices(owner)).filter((d) =>
-      ids.includes(d.deviceId),
+    const current = (await deviceAccess.personalDevices(owner)).filter(
+      (d) => ids.includes(d.deviceId) && !scanning.includes(d.deviceId),
     );
     const [latest, saved, reports] = await Promise.all([
       refresher.snapshot(owner, current),
@@ -488,7 +504,12 @@ export function createPage(deps: PageDeps) {
       if (!matched || matched.rotating || !canDetect(matched.source)) continue;
       const { source } = matched;
       const selected = selectAgent(source, row.kind, preferences, now().getTime());
-      if (!selected.visible || !selected.launchable) continue;
+      if (
+        !selected.visible ||
+        !selected.launchable ||
+        selected.detected?.checkedAt !== row.inventoryAt
+      )
+        continue;
       const base = {
         deviceId: row.deviceId,
         kind: row.kind,
@@ -705,6 +726,15 @@ export function createPage(deps: PageDeps) {
     return DONE;
   }
 
+  async function manual(
+    a: UiOrgActionArgs,
+    operation: (args: UiOrgActionArgs) => Promise<UiActionResult>,
+  ) {
+    const run = (args: UiOrgActionArgs) =>
+      operation(args).catch(() => ({ ...DONE, ...refuse(UNREACHABLE) }));
+    return (await refresher.acknowledge(a, run)) ?? DONE;
+  }
+
   return {
     query(a: UiOrgQueryArgs): Promise<JsonValue> {
       switch (a.query) {
@@ -729,11 +759,13 @@ export function createPage(deps: PageDeps) {
       );
       if (!record(p)) return malformed;
       if (a.actionId === ACTION_REFRESH_USAGE && Object.keys(p).length === 0)
-        return refreshUsage(a);
+        return manual(a, refreshUsage);
       const id = singleId(p);
-      if (a.actionId === ACTION_RESCAN) return id ? rescan(a, id) : malformed;
+      if (a.actionId === ACTION_RESCAN)
+        return id ? manual(a, (args) => rescan(args, id)) : malformed;
       if (a.actionId === ACTION_SETUP) return id ? setup(a, id) : malformed;
-      if (a.actionId === ACTION_REFRESH_USAGE) return id ? refreshUsage(a, id) : malformed;
+      if (a.actionId === ACTION_REFRESH_USAGE)
+        return id ? manual(a, (args) => refreshUsage(args, id)) : malformed;
       if (
         typeof p.deviceId !== "string" ||
         !p.deviceId ||

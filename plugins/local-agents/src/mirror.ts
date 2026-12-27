@@ -219,11 +219,20 @@ export function createMirror(deps: MirrorDeps): (e: ServiceEvent) => Promise<voi
       const kind = record(u) && isKind(u.kind) ? u.kind : undefined;
       const report =
         kind === undefined ? null : parseUsageReport((u as { report?: unknown }).report);
-      if (kind === undefined || report === null) {
+      if (
+        !record(u) ||
+        typeof u.inventoryAt !== "string" ||
+        typeof u.startedAt !== "string" ||
+        kind === undefined ||
+        report === null
+      ) {
         log.warn("local-agents: a malformed usage report was dropped", where);
         return;
       }
-      await store.saveUsage(owner, e.deviceId, kind, report, usageHint(report));
+      await store.saveUsage(owner, e.deviceId, kind, report, usageHint(report), {
+        inventoryAt: u.inventoryAt,
+        startedAt: u.startedAt,
+      });
       return;
     }
 
