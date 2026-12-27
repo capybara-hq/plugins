@@ -9,6 +9,7 @@ import { entries, stamp } from "../src/client/state.js";
 import extension from "../src/client.js";
 import type { DevicesResult, UsageResult } from "../src/page-types.js";
 
+const quotaRing = () => document.querySelector('button[aria-label*="%"]');
 let host: FakeHost | undefined;
 afterEach(() => {
   host?.unmount();
@@ -268,8 +269,15 @@ describe("the local agents page", () => {
     mount();
     await flush();
     expect(text()).not.toContain("me@example.com");
-    expect(text()).toContain("Week left 7%");
+    expect(quotaRing()?.getAttribute("aria-label")).toContain("Week left 7%");
     expect(text()).not.toContain("60%");
+    const ring = quotaRing();
+    if (!ring) throw new Error("Missing quota control");
+    await click(ring);
+    const tip = document.querySelector('[role="tooltip"]');
+    expect(tip?.textContent).toContain("Week left 7%");
+    expect(tip?.textContent).toContain("5 hours left 60%");
+    expect(tip?.textContent).not.toContain("me@example.com");
     expect(document.querySelector("a")?.getAttribute("href")).toBe(
       "/?agent=target%3Alocal-agents%3Aclaude&deviceId=dev-mac",
     );
@@ -285,7 +293,7 @@ describe("the local agents page", () => {
     windows[1].leftPercent = 0;
     mount({ usage });
     await flush();
-    expect(text()).toContain("0%");
+    expect(quotaRing()?.getAttribute("aria-label")).toContain("0%");
   });
   it("does not display old quota reports", async () => {
     mount({
@@ -295,7 +303,7 @@ describe("the local agents page", () => {
       },
     });
     await flush();
-    expect(document.querySelector("meter")).toBeNull();
+    expect(quotaRing()).toBeNull();
   });
   it("keeps hidden tools in place and permits explicit restoration", async () => {
     const devices = structuredClone(DEVICES);
@@ -403,7 +411,7 @@ describe("the local agents page", () => {
   it("uses localized copy and leaves unavailable service details out", async () => {
     mount({ locale: "zh" });
     await flush();
-    expect(text()).toContain("剩余");
+    expect(quotaRing()?.getAttribute("aria-label")).toContain("剩余");
     expect(text()).not.toMatch(/\bagents?\b|企业|undefined|null/i);
   });
 });
@@ -855,11 +863,12 @@ describe("quota freshness", () => {
       const history = `${locale === "zh" ? "上次记录" : "Last reading"} · ${stamp(iso(0), locale)}`;
       const pending = locale === "zh" ? "额度待刷新" : "Quota refresh pending";
       await advance(minutes(10));
-      expect(text()).toContain("0%");
+      expect(quotaRing()?.getAttribute("aria-label")).toContain("0%");
+
       await advance(1);
       expect(text()).toContain(history);
       expect(text()).toContain("0%");
-      expect(document.querySelector("meter")).toBeNull();
+      expect(quotaRing()).toBeNull();
       detail(true);
       expect(text()).toContain(history);
       expect(text()).toContain("60%");
@@ -870,6 +879,7 @@ describe("quota freshness", () => {
       await advance(minutes(15));
       expect(text()).toContain(history);
       expect(text()).toContain("0%");
+      expect(document.querySelector("meter")).toBeNull();
       await advance(1);
       expect(text()).toContain(pending);
       expect(text()).not.toMatch(/%|me@example/);
@@ -881,7 +891,7 @@ describe("quota freshness", () => {
       report.fetchedAt = new Date().toISOString();
       host?.invalidate(["usage"]);
       await advance(0);
-      expect(text()).toContain("0%");
+      expect(quotaRing()?.getAttribute("aria-label")).toContain("0%");
       expect(text()).not.toContain(pending);
     },
   );
@@ -937,12 +947,12 @@ describe("quota freshness", () => {
     if (!d?.agents[0]) throw Error("fixture");
     mount({ devices, usage });
     await advance(0);
-    expect(text()).toContain("0%");
+    expect(quotaRing()?.getAttribute("aria-label")).toContain("0%");
     const refresh = async () => {
       host?.invalidate(["devices", "usage"]);
       await advance(0);
       expect(text()).not.toMatch(/%|raw provider error/);
-      expect(document.querySelector("meter")).toBeNull();
+      expect(quotaRing()).toBeNull();
     };
     d.online = false;
     await refresh();
@@ -1130,7 +1140,9 @@ describe("stable detection results", () => {
       late.resolve(USAGE);
       await flush();
       expect(links()).toEqual(before);
-      expect(text()).toContain("本周剩余 7%");
+      expect(quotaRing()?.getAttribute("aria-label")).toContain("本周剩余 7%");
+      expect(document.querySelectorAll('button[aria-label*="%"]')).toHaveLength(1);
+
       expect(text()).not.toContain("Week");
       expect(calls).toEqual([]);
     },

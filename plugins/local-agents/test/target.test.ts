@@ -665,7 +665,7 @@ describe("conversation calls", () => {
     },
   );
 
-  it("a consent refusal reports policy without device text", async () => {
+  it("a consent refusal reports missing host approval without device text", async () => {
     add("claude");
     // an isolated kernel sends one fixed message for every refusal: only the code counts
     c.failEnsure(new DeviceAccessError("host_consent_missing", "Device access was refused"));
@@ -676,7 +676,9 @@ describe("conversation calls", () => {
         kind: "append",
         orgId: ORG,
         conversationId: "conv-1",
-        events: [{ type: "external_turn", payload: { state: "failed", code: "policy" } }],
+        events: [
+          { type: "external_turn", payload: { state: "failed", code: "host_consent_missing" } },
+        ],
       },
       { kind: "state", orgId: ORG, conversationId: "conv-1", state: "idle" },
     ]);
@@ -817,6 +819,23 @@ describe("bounded calls, one writer of state, owed deletions", () => {
     text: "hello",
     messageId: "m2",
     interrupt: false,
+  });
+  it("reports missing host approval before delivering a follow-up message", async () => {
+    await started();
+    c.failEnsure(new DeviceAccessError("host_consent_missing", "private refusal detail"));
+    await target().send(sendArgs());
+    expect(c.requests).toEqual([]);
+    expect(c.mirrored).toEqual([
+      {
+        kind: "append",
+        orgId: ORG,
+        conversationId: "conv-1",
+        events: [
+          { type: "external_turn", payload: { state: "failed", code: "host_consent_missing" } },
+        ],
+      },
+      { kind: "state", orgId: ORG, conversationId: "conv-1", state: "idle" },
+    ]);
   });
   it.each(["start", "send", "answer"] as const)(
     "propagates typed rotation before %s without replay or failure events",
