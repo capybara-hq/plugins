@@ -1,5 +1,12 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.24
+
+### Patch Changes
+
+- 239d8a0: Start chats with detected local tools without registering them first. Manage setup, rescans,
+  defaults and picker visibility per device. Quota refreshes keep available tools in place.
+
 ## 0.1.0-rc.23
 
 ### Patch Changes
