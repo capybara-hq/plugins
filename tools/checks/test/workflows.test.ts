@@ -270,6 +270,7 @@ describe("ci.yml", () => {
     expect(text).toContain("pnpm check:synced-skills");
     expect(text).toContain("pnpm check:skills-frontmatter");
     expect(text).toContain("pnpm check:skill-docs-budget");
+    expect(text).toContain("pnpm check:code-quality");
     expect(text).toContain("pnpm lint");
     expect(text).toContain("pnpm typecheck");
   });

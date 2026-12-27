@@ -52,11 +52,11 @@ it("registers only the reviewed transport without accessing secrets, network or 
   expect(extensionDeploymentSecretValues(plugin, config)).toEqual([config.apiKey]);
 });
 it("ships the connection guides", () => {
-  const read = (file: string) => readFileSync(new URL("../" + file, import.meta.url), "utf8");
+  const read = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
   expect(JSON.parse(read(".capybara-plugin/plugin.json")).setupGuides).toEqual([
     { id: "connect", place: "device-connection" },
   ]);
-  for (const file of ["connect.md", "connect.zh.md"]) expect(read("guides/" + file)).toMatch(/^# /);
+  for (const file of ["connect.md", "connect.zh.md"]) expect(read(`guides/${file}`)).toMatch(/^# /);
 });
 it("requires explicit routing, accepts only the six reviewed fields and bounds the timeout", () => {
   expect(DeploymentConfig.parse(config)).toEqual(config);

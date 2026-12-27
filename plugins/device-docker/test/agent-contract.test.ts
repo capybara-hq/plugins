@@ -308,7 +308,7 @@ PY`,
       expect(await start(c)).toEqual(first);
       const old = await open(c);
       await echo(c, old);
-      const next = await start(c, source + "\n// second launch");
+      const next = await start(c, `${source}\n// second launch`);
       expect(next.filesDigest).not.toEqual(first.filesDigest);
       const active = await open(c);
       expect(codeOf(await send(c, old, 1, Buffer.from("old")))).toBeDefined();
@@ -408,7 +408,7 @@ open("${stateDir}/result","w").write("empty" if not client.recv(1) else "data")
     it("rejects malformed replacement specs before stopping the reviewed launch", async () => {
       const c = await ready(),
         first = await start(c);
-      const valid = launch(source + "\n// invalid replacement");
+      const valid = launch(`${source}\n// invalid replacement`);
       for (const spec of [
         { ...valid.spec, host: true },
         { ...valid.spec, entry: "../outside" },
@@ -457,7 +457,7 @@ open("${stateDir}/result","w").write("empty" if not client.recv(1) else "data")
       const c = await ready();
       await start(c);
       const old = await open(c);
-      await start(c, source + "\n// replacement");
+      await start(c, `${source}\n// replacement`);
       expect(
         codeOf(
           await sv(c, "service.open", [old], {
@@ -641,7 +641,7 @@ with open("/var/lib/capybara/root/service.lock","rb") as lock:fcntl.flock(lock,f
         const c = await ready();
         const first = await start(c);
         const second = okValue<{ stateDir: string }>(
-          await named(c, "demo.other", source + '\nfs.writeFileSync("pid",String(process.pid))'),
+          await named(c, "demo.other", `${source}\nfs.writeFileSync("pid",String(process.pid))`),
         );
         const uid = async (dir: string) => (await sh(c, "root", `stat -c %u ${dir}`)).trim();
         const a = await uid(first.stateDir),
@@ -674,7 +674,7 @@ for op in [lambda:os.chdir(os.path.dirname("${second.stateDir}")),lambda:os.unli
       it("reserves slots for persistent state and refuses exhaustion", async () => {
         const c = await ready();
         for (let i = 0; i < 16; i++) {
-          const n = "demo.test" + i;
+          const n = `demo.test${i}`;
           okValue(await named(c, n));
           okValue(await sv(c, "service.stop", [], { name: n }));
         }

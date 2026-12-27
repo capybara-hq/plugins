@@ -137,7 +137,6 @@ function errorOf(text: string): { code?: number; message: string } {
     return { message: "" };
   }
 }
-const errorCodeOf = (text: string) => errorOf(text).code;
 
 /** Retry-After (seconds), else JPush's X-Rate-Limit-Reset (seconds to the window reset). */
 function retryAfterMsOf(h: Headers): number | undefined {
