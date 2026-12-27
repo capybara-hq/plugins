@@ -1,9 +1,6 @@
-// The local agents page (`org.page` component "agents"): the server half. Queries read the
-// caches the daemon's device events fill (store, mirror.ts) and ask for background refreshes;
-// actions start a service or configure the person's agents per personal device. Everything is
-// scoped to the acting person: the org and account come from the kernel's call args, the device
-// calls go through the kernel's person handle (`{ person, deviceId }`), and a device that is not
-// one of the person's personal devices is refused before anything is asked of it.
+// Local agents management. Queries read cached device events and may refresh quota.
+// Actions configure tools or start a service on the caller's own device. The kernel
+// supplies the org, account and person handle for every device request.
 
 import type {
   DeviceAccessCtx,
@@ -376,14 +373,16 @@ export function createPage(deps: PageDeps) {
     const current = (await deviceAccess.personalDevices(owner)).filter(
       (d) => ids.includes(d.deviceId) && !scanning.includes(d.deviceId),
     );
+    const currentIds = current.map((d) => d.deviceId);
     const [latest, saved, reports] = await Promise.all([
       refresher.snapshot(owner, current),
       store.addedAgents(owner),
-      store.usage(
-        owner,
-        current.map((d) => d.deviceId),
-      ),
+      store.usage(owner, currentIds),
     ]);
+    // The devices query can finish before quota observes a stop. Re-read both
+    // once on loss of eligibility, without polling on ordinary probe failures.
+    const eligible = new Set(latest.filter(canDetect).map((s) => s.device.deviceId));
+    const lostService = rows.some((r) => r.probed && !eligible.has(r.source.device.deviceId));
     return {
       rows: latest.map((source) => ({
         source,
@@ -393,7 +392,7 @@ export function createPage(deps: PageDeps) {
       })),
       preferences: saved,
       usage: reports,
-      asked,
+      asked: asked || lostService,
     };
   }
 

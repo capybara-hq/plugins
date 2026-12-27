@@ -548,12 +548,27 @@ describe("conversation calls", () => {
     expect(c.requests.map((r) => r.body.op)).toEqual(["start"]);
   });
 
+  it("offers chats after a send on an existing conversation restarts a stopped service", async () => {
+    await target().start(startArgs());
+    const [state] = await store.deviceStates(me, [MAC]);
+    await store.markStopped(me, MAC, state?.revision, new Date(now).toISOString());
+    expect((await target().targets(call()))[0]?.devices[0]?.ready).not.toBe(true);
+    c.setRunning(false);
+    await target().send({ ...startArgs(), text: "next", messageId: "m2", interrupt: false });
+    expect(c.requests.map((r) => r.body.op)).toEqual(["start", "send"]);
+    now++;
+    mac().hostServiceStarts = [
+      { service: "agents", state: "running", at: new Date(now).toISOString(), version: null },
+    ];
+    await mirror()(event({ detect: [detection("claude")] }));
+    expect((await target().targets(call()))[0]?.devices[0]?.ready).toBe(true);
+  });
   it("never reopens a negative result when a stopped service recovers", async () => {
     const old = detection("claude");
     now++;
     await mirror()(event({ detect: [detection("claude", { loggedIn: false })] }));
     const [state] = await store.deviceStates(me, [MAC]);
-    await store.markStopped(me, MAC, state?.revision);
+    await store.markStopped(me, MAC, state?.revision, new Date(now).toISOString());
     await store.saveBlocked(me, MAC, null);
     await mirror()(event({ detect: [old] }));
     await target().start(startArgs());

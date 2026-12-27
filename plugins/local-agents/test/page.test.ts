@@ -350,6 +350,53 @@ describe("devices", () => {
       expect(result).toMatchObject({ loggedIn: false, status: "pending" });
     },
   );
+  it("signals one follow-up when quota observes a stop after the device list returned", async () => {
+    await saveDetect([detection("claude")]);
+    const first = await devices();
+    expect(first.refreshing).toBe(false);
+    expect(first.devices[0]?.agents[0]?.status).toBe("ready");
+    c.setRunning(false);
+    expect(await usage()).toEqual({ usage: [], refreshing: true });
+    const next = await devices();
+    expect(next.devices[0]?.setupState).toBe("setup");
+    expect(next.devices[0]?.agents[0]?.status).not.toBe("ready");
+    expect(next.refreshing).toBe(false);
+    expect(await usage()).toEqual({ usage: [], refreshing: false });
+    expect(c.requests).toHaveLength(1);
+    expect(c.ensured).toEqual([]);
+  });
+  it("supersedes a stopped observation only with a strictly newer running outcome", async () => {
+    const d = c.devices[0] as PersonalDeviceView;
+    const at = now;
+    d.hostServiceStarts = [outcome("running", at)];
+    await saveDetect([detection("claude")]);
+    c.setRunning(false);
+    await usage();
+    c.setRunning(true);
+    now += 100;
+    await saveDetect([detection("claude")]);
+    for (const time of [at - 1, at]) {
+      d.hostServiceStarts = [outcome("running", time)];
+      expect(await status()).toMatchObject({ state: "setup" });
+    }
+    d.hostServiceStarts = [outcome("running", now), outcome("running", at)];
+    expect(await status()).toMatchObject({ state: "unknown" });
+    d.hostServiceStarts = [outcome("running", now)];
+    expect(await status()).toMatchObject({ state: "running" });
+    expect((await devices()).devices[0]?.agents[0]?.status).toBe("ready");
+    await usage();
+    await act("rescan", { deviceId: MAC });
+    expect(c.requests.map((r) => r.body.op)).toEqual(["usage", "usage", "detect"]);
+    expect(c.ensured).toEqual([]);
+  });
+  it("keeps a stopped observation when an ambiguous retry sees the same running timestamp", async () => {
+    (c.devices[0] as PersonalDeviceView).hostServiceStarts = [outcome("running", now)];
+    c.setRunning(false);
+    await act("rescan", { deviceId: MAC });
+    c.failEnsure(new Error("connection lost"));
+    await setup();
+    expect(await status()).toMatchObject({ state: "setup" });
+  });
   it.each(["passive", "manual", "rescan"])(
     "permits explicit recovery after %s observation of a stopped service",
     async (mode) => {
@@ -1040,6 +1087,7 @@ describe("usage", () => {
         return { ok: false, error: "unavailable" };
       });
       const result = await usage();
+      expect(result.refreshing).toBe(false);
       expect(result.usage.map((r) => r.plan)).toEqual(newer ? ["new"] : []);
       const rows = await store.usage(OWNER, [MAC]);
       if (newer) expect(rows[0]?.report).toMatchObject({ plan: "new" });

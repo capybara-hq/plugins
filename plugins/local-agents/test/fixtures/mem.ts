@@ -183,9 +183,18 @@ export class MemStore implements Store {
       measured === undefined ? null : new Date(Math.min(measured, receivedAt) + freshMs);
     return true;
   }
-  async markStopped(o: Owner, deviceId: string, revision: string | undefined) {
+  async markStopped(
+    o: Owner,
+    deviceId: string,
+    revision: string | undefined,
+    stoppedStartAt: string,
+  ) {
     if (this.states.get(this.key(o, deviceId))?.revision !== revision) return false;
-    await this.saveBlocked(o, deviceId, { code: "not_running", message: "Stopped" });
+    await this.saveBlocked(o, deviceId, {
+      code: "not_running",
+      stoppedStartAt,
+      message: "Stopped",
+    });
     return true;
   }
   async invalidateUsage(o: Owner, row: UsageRow) {

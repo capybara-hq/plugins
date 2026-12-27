@@ -13,7 +13,7 @@ import { daemonRequest, isRestarting, restarting, within } from "./device-link.j
 import { type SetupState, USAGE_REFRESH_MS } from "./page-types.js";
 import { canDetect, type DiscoveryDevice, selectAgent } from "./selection.js";
 import { SERVICE } from "./service.js";
-import type { AddedAgent, Owner, Store, UsageRow } from "./store.js";
+import type { AddedAgent, Blocked, Owner, Store, UsageRow } from "./store.js";
 
 export const STARTING_CLAIM = "starting";
 export const STARTING_GUARD_MS = 120_000;
@@ -57,6 +57,21 @@ export function setupState({ device, state, starting }: DiscoveryDevice): SetupS
   return "unknown";
 }
 
+function runningAt(device: PersonalDeviceView) {
+  const starts = device.hostServiceStarts.filter((s) => s.service === SERVICE);
+  return starts.length === 1 && starts[0]?.state === "running" ? starts[0].at : undefined;
+}
+
+/** A later start (including from an existing conversation) can disprove a stop.
+ * Inventory alone and the original running outcome cannot. */
+function supersedesStop(device: PersonalDeviceView, block: Blocked | null) {
+  if (block?.code !== "not_running" || !block.stoppedStartAt) return false;
+  const at = Date.parse(runningAt(device) ?? "");
+  return (
+    at > Date.parse(block.stoppedStartAt) && (block.retryAt === undefined || at >= block.retryAt)
+  );
+}
+
 export function createRefresher(deps: RefreshDeps) {
   const { store, deviceAccess, log, now } = deps;
   const request = daemonRequest(deviceAccess);
@@ -64,7 +79,12 @@ export function createRefresher(deps: RefreshDeps) {
 
   /** A confirmed stop supersedes a recorded running outcome only for this
    * observation. A newer start or a newer cache write wins over a late error. */
-  async function noteStopped(owner: Owner, source: DiscoveryDevice, error: unknown) {
+  async function noteStopped(
+    owner: Owner,
+    source: DiscoveryDevice,
+    observedAt: string | undefined,
+    error: unknown,
+  ) {
     if (
       typeof error !== "object" ||
       !error ||
@@ -77,10 +97,8 @@ export function createRefresher(deps: RefreshDeps) {
     const { deviceId } = source.device;
     const latest = (await deviceAccess.personalDevices(owner)).find((d) => d.deviceId === deviceId);
     if (!latest || !canDetect({ ...source, device: latest })) return false;
-    const recordedAt = (d: PersonalDeviceView) =>
-      d.hostServiceStarts.find((s) => s.service === SERVICE)?.at;
-    if (recordedAt(latest) !== recordedAt(source.device)) return false;
-    return store.markStopped(owner, deviceId, source.state?.revision);
+    if (!observedAt || runningAt(latest) !== observedAt) return false;
+    return store.markStopped(owner, deviceId, source.state?.revision, observedAt);
   }
 
   async function invalidatePrevious(
@@ -122,6 +140,7 @@ export function createRefresher(deps: RefreshDeps) {
   ) {
     const owner = { orgId: a.orgId, accountId: a.accountId };
     const { deviceId } = source.device;
+    const observedAt = runningAt(source.device);
     const key = kind ? `usage-${kind}` : "detect";
     if (!(await store.claimRefresh(owner, deviceId, key, PROBE_GUARD_MS))) return;
     if (a.signal?.aborted) {
@@ -138,7 +157,7 @@ export function createRefresher(deps: RefreshDeps) {
       if (!reply.ok) throw Error("Background probe was refused.");
     } catch (error) {
       await store.releaseClaim(owner, deviceId, key);
-      if (!isRestarting(error) && !(await noteStopped(owner, source, error)) && kind)
+      if (!isRestarting(error) && !(await noteStopped(owner, source, observedAt, error)) && kind)
         await invalidatePrevious(owner, deviceId, kind, usage);
       throw error;
     }
@@ -177,15 +196,7 @@ export function createRefresher(deps: RefreshDeps) {
     const times = await store.claimTimes(owner, starting, STARTING_CLAIM);
     return devices.map((device) => {
       let state = states.find((s) => s.deviceId === device.deviceId);
-      const retryAt = state?.blocked?.retryAt;
-      const start = device.hostServiceStarts.find((s) => s.service === SERVICE);
-      if (
-        state &&
-        retryAt !== undefined &&
-        start?.state === "running" &&
-        Date.parse(start.at) >= retryAt
-      )
-        state = { ...state, blocked: null };
+      if (state && supersedesStop(device, state.blocked)) state = { ...state, blocked: null };
       return { device, state, starting: startPending(device, times.get(device.deviceId)) };
     });
   }

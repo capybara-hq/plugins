@@ -29,6 +29,8 @@ export interface Blocked {
   message: string;
   /** The machine's reason for a consent refusal (`DeviceAccessError.details.reason`). */
   reason?: string;
+  /** Kernel running outcome that a not_running response disproved. */
+  stoppedStartAt?: string;
   /** An ambiguous retry cannot disprove a stop. A later running outcome can. */
   retryAt?: number;
 }
@@ -143,7 +145,12 @@ export interface Store {
     freshMs: number,
   ): Promise<boolean>;
   /** Ignore errors for an observation another replica already replaced. */
-  markStopped(o: Owner, deviceId: string, revision: string | undefined): Promise<boolean>;
+  markStopped(
+    o: Owner,
+    deviceId: string,
+    revision: string | undefined,
+    stoppedStartAt: string,
+  ): Promise<boolean>;
   invalidateUsage(o: Owner, previous: UsageRow): Promise<void>;
   saveBlocked(o: Owner, deviceId: string, blocked: Blocked | null): Promise<void>;
   saveUsage(
@@ -490,9 +497,10 @@ export function pgStore(getDb: () => Kysely<any>): Store {
         });
     },
 
-    async markStopped(o, deviceId, revision) {
+    async markStopped(o, deviceId, revision, stoppedStartAt) {
       const blocked = json({
         code: "not_running",
+        stoppedStartAt,
         message: "The local agents service is stopped.",
       });
       const saved = await getDb()

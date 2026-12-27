@@ -162,15 +162,16 @@ Start a new conversation with a fresh admission. The daemon ignores old signatur
 a new tree and turn cannot be inferred safely. Other queued events retain their epoch and
 IDs. The device owns legacy host process records and verifies retirement independently.
 
-Deleting the conversation removes its session directory. If the device is offline, the deletion
-is retried, and it is delivered on the next contact with that device.
+Deleting a conversation requests removal of its session directory on the device. If the device
+is offline, only a retry of that conversation’s deletion can deliver the request. The removal
+can remain pending after the kernel exhausts its retries.
 
 ## Layout and commands
 
 - `daemon/`: the session daemon (`main.ts`, `sessions.ts`, `events.ts`) and the drivers
   (`drivers/`), plus `fake-driver.ts`, a scripted agent for tests.
 - `src/`: the extension. `target.ts` holds the conversation target, `mirror.ts` the device events,
-  `refresh.ts` the background probes and owed deletions, `page.ts` with `client/` the plugin page,
+  `refresh.ts` the background probes, `page.ts` with `client/` the plugin page,
   and `store.ts` the plugin's tables (`migrations/`).
 - `pnpm --filter @capybara-hq/plugin-local-agents build:ui` writes `ui/service/daemon.mjs`, which
   the repository's `pnpm build:ui` runs before pack. Tests: `pnpm exec vitest run

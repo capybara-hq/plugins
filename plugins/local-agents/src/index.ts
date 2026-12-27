@@ -117,8 +117,8 @@ export default defineExtension({
       {
         value: "pending_deletes",
         purpose: {
-          zh: "记录已删除、但设备尚未清理其会话记录的会话，待下次连上该设备时再删除",
-          en: "Records deleted conversations whose session the device has not removed yet, delivered on the next contact with that device",
+          zh: "记录设备尚未清理的会话，仅在重试对应会话的删除操作时继续清理",
+          en: "Tracks pending device session removal for retries of the matching conversation deletion",
         },
       },
     ],

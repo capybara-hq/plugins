@@ -251,21 +251,22 @@ describe("local-agents in a kernel", () => {
     const person = { orgId, accountId: ownerId };
     const store = pgStore(() => raw.withSchema("plugin_local_agents"));
     const id = randomUUID();
-    expect(await store.markStopped(person, id, undefined)).toBe(true);
+    const stoppedStartAt = new Date().toISOString();
+    expect(await store.markStopped(person, id, undefined, stoppedStartAt)).toBe(true);
     const [stopped] = await store.deviceStates(person, [id]);
-    expect(stopped?.blocked?.code).toBe("not_running");
+    expect(stopped?.blocked).toMatchObject({ code: "not_running", stoppedStartAt });
     await store.saveBlocked(person, id, null);
-    expect(await store.markStopped(person, id, stopped?.revision)).toBe(false);
+    expect(await store.markStopped(person, id, stopped?.revision, stoppedStartAt)).toBe(false);
     const [running] = await store.deviceStates(person, [id]);
     expect(running?.blocked).toBeNull();
-    expect(await store.markStopped(person, id, running?.revision)).toBe(true);
+    expect(await store.markStopped(person, id, running?.revision, stoppedStartAt)).toBe(true);
     const now = Date.now();
     const report = (age: number) =>
       detection("codex", { checkedAt: new Date(now - age).toISOString(), loggedIn: age !== 0 });
     expect(await store.saveDetect(person, id, [report(61000)], 60000)).toBe(false);
     expect(await store.saveDetect(person, id, [report(0)], 60000)).toBe(true);
     const [negative] = await store.deviceStates(person, [id]);
-    expect(await store.markStopped(person, id, negative?.revision)).toBe(true);
+    expect(await store.markStopped(person, id, negative?.revision, stoppedStartAt)).toBe(true);
     expect(await store.saveDetect(person, id, [report(1000)], 60000)).toBe(false);
     expect((await store.deviceStates(person, [id]))[0]?.detect?.[0]?.loggedIn).toBe(false);
     const stamp = (ms: number) => ({
