@@ -62,6 +62,7 @@ describe("agy driver", () => {
     await d.start(startOpts(m.dir, "hello"));
     expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
     expect(d.observe()).toBe("idle");
+    expect(d.resumeEvidence?.()?.disposition).toBe("attempt");
     expect(rec.events.find((e) => e.type === "session")).toMatchObject({ type: "session" });
     expect(rec.events.filter((e) => e.type === "delta").at(-1)).toMatchObject({
       text: "echo: hello",

@@ -114,6 +114,7 @@ it("keeps full-access prompts for the owner and drops unverified persistent opti
   await driver.answer(req.requestId, "o2");
   expect((await rec.turn(1)).state).toBe("ended");
   expect(driver.observe?.()).toBe("idle");
+  expect(driver.resumeEvidence?.()?.disposition).toBe("attempt");
 });
 
 it("preserves the server refusal and never sends a prompt when a policy blocks launch", async () => {

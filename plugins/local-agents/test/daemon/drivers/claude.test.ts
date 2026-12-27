@@ -475,7 +475,7 @@ async function heldClaude() {
     event: { type: "message_start", message: { id: "m" } },
     ...echo(index),
   });
-  return { d, rec, inputs, input, emit, interrupted, result, stream };
+  return { d, m, rec, inputs, input, emit, interrupted, result, stream };
 }
 
 it("correlates distinct sends of the same text without exposing the UUID in the prompt or events", async () => {
@@ -775,3 +775,27 @@ it.each(["before", "after"])(
     expect(d.observe()).toBeUndefined();
   },
 );
+
+it("requires an exact Claude success after allocation and discards it on a session change", async () => {
+  const { d, m, input, emit, result } = await heldClaude();
+  expect(d.resumeEvidence()).toBeUndefined();
+  emit({ ...result(0), session_id: "foreign" });
+  expect(d.resumeEvidence()).toBeUndefined();
+  emit(result(0));
+  const proof = d.resumeEvidence();
+  expect(proof).toEqual({ sessionId: input(0).session_id, cwd: m.dir, disposition: "attempt" });
+  expect(Object.isFrozen(proof)).toBe(true);
+  emit({ type: "system", subtype: "init", session_id: "new" });
+  expect(d.resumeEvidence()).toBeUndefined();
+  emit({ type: "system", subtype: "init", session_id: input(0).session_id });
+  await d.stop();
+  expect(d.resumeEvidence()).toBeUndefined();
+});
+it("never infers Claude recoverability from a failure or an untagged result", async () => {
+  const { d, emit, result } = await heldClaude();
+  emit({ ...result(0), subtype: "error_during_execution", is_error: true });
+  expect(d.resumeEvidence()).toBeUndefined();
+  await d.send("hold", false);
+  emit({ ...result(1), user_message_uuid: undefined });
+  expect(d.resumeEvidence()).toBeUndefined();
+});

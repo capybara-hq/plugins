@@ -158,8 +158,10 @@ describe("codex driver", () => {
         cwd: m.dir,
       }),
     ).toBe(true);
+    expect(driver.resumeEvidence()).toBeUndefined();
     await driver.send("two", false);
     await rec2.turn(1);
+    expect(driver.resumeEvidence()).toEqual({ sessionId, cwd: m.dir, disposition: "attempt" });
     expect(rec2.messages()).toEqual(["echo: two"]);
 
     const rec3 = new Recorder();
@@ -598,8 +600,11 @@ it("withdraws on a blocked request, queued delivery and child loss", async () =>
   await d.answer(req.requestId, "decline");
   await rec.turn(2);
   expect(d.observe()).toBe("idle");
+  const proof = d.resumeEvidence();
+  expect(proof?.disposition).toBe("attempt");
   crash();
   await until(() => d.observe() === undefined);
+  expect(d.resumeEvidence()).toEqual(proof);
 });
 
 it.each(["current", "legacy"])(
@@ -641,3 +646,24 @@ it("ignores another thread's completion but accepts a legacy completion without 
   expect(rec.turns()).toHaveLength(1);
   expect(d.observe()).toBeUndefined();
 });
+
+it.each([
+  [{}, "attempt"],
+  [{ ephemeral: true, path: null }, "new_conversation"],
+  [{ path: null }, undefined],
+  [{ cwd: "/different" }, undefined],
+  [{ ephemeral: null }, undefined],
+] as const)(
+  "requires a completed Codex exchange and explicit thread storage evidence %j",
+  async (fields, disposition) => {
+    const { d, m, rec } = open({ FAKE_THREAD_FIELDS: JSON.stringify(fields) });
+    await d.start(startOpts(m.dir, "hello"));
+    await rec.turn(1);
+    const sessionId = rec.events.find((e) => e.type === "session")?.sessionId;
+    expect(d.resumeEvidence()).toEqual(
+      disposition ? { sessionId, cwd: m.dir, disposition } : undefined,
+    );
+    await d.send("hold", false);
+    expect(d.resumeEvidence()).toBeUndefined();
+  },
+);

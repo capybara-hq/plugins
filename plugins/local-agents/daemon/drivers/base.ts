@@ -13,6 +13,7 @@ import type {
   Driver,
   DriverEvent,
   DriverObservation,
+  DriverResumeEvidence,
   DriverSessionOptions,
   DriverSink,
   DriverStartOptions,
@@ -98,6 +99,7 @@ function unchanged(original: Executable) {
 
 export abstract class BaseDriver implements Driver {
   private runningBinary?: Executable;
+  private launchOptions: DriverSessionOptions | undefined;
   protected snapshot(path: string) {
     try {
       return executable(path);
@@ -143,9 +145,28 @@ export abstract class BaseDriver implements Driver {
     | { epoch: number; child: ChildProcessWithoutNullStreams; state: DriverObservation }
     | undefined;
 
+  protected resumeProof: DriverResumeEvidence | undefined;
+
+  /** A confirmed final exchange can outlive its process. The next turn starts unknown. */
+  resumeEvidence(): DriverResumeEvidence | undefined {
+    const proof = this.resumeProof;
+    if (!proof || this.busy || this.requests.size || !this.runningBinary) return undefined;
+    if (this.opts !== this.launchOptions) return undefined;
+    if (proof.sessionId !== this.sessionId || proof.cwd !== this.opts?.cwd) return undefined;
+    return proof;
+  }
+
   /** Called only on protocol acknowledgement. A queued or written message is insufficient. */
-  protected confirmed(state: DriverObservation): void {
-    if (this.busy && this.proc) this.evidence = { epoch: this.epoch, child: this.proc, state };
+  protected confirmed(
+    state: DriverObservation,
+    disposition?: DriverResumeEvidence["disposition"],
+  ): void {
+    if (!this.busy || !this.proc) return;
+    this.evidence = { epoch: this.epoch, child: this.proc, state };
+    const sessionId = this.sessionId;
+    const cwd = this.opts?.cwd;
+    if (state === "idle" && disposition && sessionId && cwd && !this.requests.size)
+      this.resumeProof = Object.freeze({ sessionId, cwd, disposition });
   }
 
   observe(): DriverObservation | undefined {
@@ -273,6 +294,7 @@ export abstract class BaseDriver implements Driver {
   }
 
   async resume(sessionId: string, opts: DriverSessionOptions): Promise<boolean> {
+    this.resumeProof = undefined;
     this.opts = {
       ...opts,
       mode: localAgentModePolicy(this.kind, opts.initiator, opts.mode).mode,
@@ -391,6 +413,7 @@ export abstract class BaseDriver implements Driver {
     this.opts.launch.claim();
     if (!unchanged(original))
       throw new LaunchError("The binary changed before launch.", "identity_mismatch");
+    this.launchOptions = this.opts;
     this.runningBinary = original;
     this.launched = true;
   }
@@ -409,6 +432,7 @@ export abstract class BaseDriver implements Driver {
   }
   private async runTurn(text: string, turn: DriverTurn | undefined): Promise<void> {
     this.evidence = undefined;
+    this.resumeProof = undefined;
     const seq = ++this.turnSeq;
     this.busy = true;
     try {

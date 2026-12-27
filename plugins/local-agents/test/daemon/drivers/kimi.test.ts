@@ -146,6 +146,7 @@ it.each(["default", "plan", "yolo", "auto"])(
     await d.start({ ...opts, mode });
     expect((await rec.turn(1)).state).toBe("ended");
     expect(d.observe?.()).toBe("idle");
+    expect(d.resumeEvidence?.()?.disposition).toBe("attempt");
     expect(log("calls")).toEqual([
       [["--version"], "1"],
       [["acp"], "1"],

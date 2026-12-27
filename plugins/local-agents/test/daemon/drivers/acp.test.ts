@@ -807,3 +807,30 @@ it("only the prompt response confirms idle, session notifications have no prompt
   await d.stop();
   expect(d.observe()).toBeUndefined();
 });
+
+it.each([
+  [{ caps: { loadSession: true } }, "attempt"],
+  [{ caps: { sessionCapabilities: { resume: {} } } }, "attempt"],
+  [{ caps: {} }, undefined],
+  [{ caps: { sessionCapabilities: { resume: true }, loadSession: "true" } }, undefined],
+  [{ promptSession: "different" }, undefined],
+  [{ stop: "cancelled" }, undefined],
+  [{ stop: "max_tokens" }, undefined],
+  [{ stop: "refusal" }, undefined],
+] as const)("requires ACP capabilities and a successful end turn %j", async (cfg, disposition) => {
+  const { d, rec, opts, wire } = open(cfg);
+  await d.start(opts);
+  await rec.turn(1);
+  const before = wire();
+  expect(d.resumeEvidence()).toEqual(
+    disposition ? { sessionId: "abc", cwd: opts.cwd, disposition } : undefined,
+  );
+  expect(wire()).toEqual(before);
+});
+it("rejects a replacement session id on ACP resume as continuity evidence", async () => {
+  const { d, rec, opts } = open({ sessionId: "different" });
+  expect(await d.resume("abc", opts)).toBe(true);
+  await d.send("hello", false);
+  await rec.turn(1);
+  expect(d.resumeEvidence()).toBeUndefined();
+});
