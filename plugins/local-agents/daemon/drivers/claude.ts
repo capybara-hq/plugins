@@ -104,6 +104,47 @@ export function claudeLoggedOut(init: Json, env: Record<string, string | undefin
   );
 }
 
+type ClaudeInput = {
+  uuid: string;
+  session: string | undefined;
+  changed: boolean;
+  acknowledged: boolean;
+};
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+// Only one prompt is ever submitted at a time. A merged reply may finish the prompt
+// but cannot establish which input is being processed. Older builds omit both fields.
+function inputEcho(m: Json, input: ClaudeInput): "current" | "other" | "unknown" {
+  const id = m.user_message_uuid;
+  const ids = m.user_message_uuids;
+  if (ids !== undefined) {
+    if (
+      !Array.isArray(ids) ||
+      !ids.length ||
+      ids.length > 64 ||
+      !ids.every((item) => typeof item === "string" && UUID.test(item))
+    )
+      return "other";
+    const unique = new Set(ids);
+    if (unique.size !== ids.length || !unique.has(id) || !unique.has(input.uuid)) return "other";
+    if (ids.length !== 1) return "unknown";
+  }
+  if (id === undefined) return "unknown";
+  if (id !== input.uuid) return "other";
+  return m.resume_reason === undefined ? "current" : "unknown";
+}
+
+function mainReply(m: Json) {
+  if (m.parent_tool_use_id !== null) return false;
+  if (m.type === "assistant") {
+    const message = obj(m.message);
+    return !!str(message?.id) && Array.isArray(message?.content);
+  }
+  const event = obj(m.event);
+  return event?.type === "message_start" && !!str(obj(event.message)?.id);
+}
+
 export class ClaudeDriver extends BaseDriver {
   private initialized: ((info: Json) => void) | undefined;
   protected readonly requests = new Map<string, OpenRequest>();
@@ -112,8 +153,14 @@ export class ClaudeDriver extends BaseDriver {
   private readonly blocks = new Map<string, number>();
   private readonly tools = new Map<string, string>();
   private currentMessage: string | undefined;
+  private input: ClaudeInput | undefined;
   private interrupting = false;
   private controlSeq = 0;
+
+  override observe() {
+    if (this.input?.changed || this.interrupting) return undefined;
+    return super.observe();
+  }
 
   constructor(ctx: DriverContext, sink: DriverSink) {
     super("claude", ctx, sink);
@@ -129,9 +176,16 @@ export class ClaudeDriver extends BaseDriver {
     const proc = this.proc ?? (await this.launch());
     this.checkDelivery();
     this.interrupting = false;
+    this.input = {
+      uuid: randomUUID(),
+      session: this.sessionId,
+      changed: false,
+      acknowledged: false,
+    };
     proc.stdin.write(
       `${JSON.stringify({
         type: "user",
+        uuid: this.input.uuid,
         message: { role: "user", content: [{ type: "text", text }] },
         parent_tool_use_id: null,
         session_id: this.sessionId,
@@ -145,6 +199,7 @@ export class ClaudeDriver extends BaseDriver {
   }
 
   protected onProcessGone(): void {
+    this.input = undefined;
     this.initialized?.({});
     this.initialized = undefined;
     this.requests.clear();
@@ -281,25 +336,20 @@ export class ClaudeDriver extends BaseDriver {
           this.initialized?.(r.subtype === "success" ? (obj(r.response) ?? {}) : {});
         return;
       }
-      case "system": {
-        const id = str(m.session_id);
-        if (m.subtype === "init" && id !== undefined && id !== this.sessionId) {
-          this.sessionId = id;
-          this.emit({ type: "session", sessionId: id });
-        }
+      case "system":
+        this.onSystem(m);
         return;
-      }
       case "stream_event":
-        if (m.parent_tool_use_id == null) this.onStreamEvent(obj(m.event));
+        if (this.acceptReply(m)) this.onStreamEvent(obj(m.event));
         return;
       case "assistant":
-        if (m.parent_tool_use_id == null) this.onAssistant(obj(m.message));
+        if (this.acceptReply(m)) this.onAssistant(obj(m.message));
         return;
       case "user":
         if (m.parent_tool_use_id == null) this.onToolResults(obj(m.message));
         return;
       case "result":
-        this.onResult(m);
+        if (this.acceptReply(m)) this.onResult(m);
         return;
       case "control_request":
         this.onControlRequest(str(m.request_id), obj(m.request));
@@ -311,6 +361,14 @@ export class ClaudeDriver extends BaseDriver {
       }
       default:
     }
+  }
+
+  private onSystem(m: Json): void {
+    const id = str(m.session_id);
+    if (m.subtype !== "init" || !id || id === this.sessionId) return;
+    if (this.input) this.input.changed = true;
+    this.sessionId = id;
+    this.emit({ type: "session", sessionId: id });
   }
 
   private onStreamEvent(e: Json | undefined): void {
@@ -381,6 +439,40 @@ export class ClaudeDriver extends BaseDriver {
     }
   }
 
+  private acceptReply(m: Json): boolean {
+    if (!this.busy || !this.input || m.parent_tool_use_id != null) return false;
+    const echo = inputEcho(m, this.input);
+    if (echo === "other") return false;
+    if (typeof m.session_id === "string" && m.session_id !== this.sessionId) return false;
+    if (this.input.changed) {
+      return this.afterSessionChange(m, echo);
+    }
+    if (
+      !this.input.session ||
+      m.session_id !== this.input.session ||
+      echo !== "current" ||
+      this.interrupting
+    )
+      return true;
+    if (m.type === "result") {
+      if (m.subtype === "success" && m.is_error === false) this.confirmed("idle");
+    } else if (mainReply(m)) {
+      this.input.acknowledged = true;
+      this.confirmed("running");
+    }
+    return true;
+  }
+
+  private afterSessionChange(m: Json, echo: "current" | "unknown"): boolean {
+    if (m.session_id !== this.sessionId) return false;
+    // The first reply can carry an ID even when later deltas and failures do not.
+    // An untagged success must not clear an acknowledged input's pending decision.
+    if (m.type !== "result" || this.interrupting || echo === "current") return true;
+    if (m.is_error === true || (typeof m.subtype === "string" && m.subtype !== "success"))
+      return true;
+    return !this.input?.acknowledged || !this.requests.size;
+  }
+
   private onResult(m: Json): void {
     if (this.interrupting) {
       this.interrupting = false;
@@ -394,8 +486,6 @@ export class ClaudeDriver extends BaseDriver {
       this.endTurn("failed", vendorFailure(why));
       return;
     }
-    // A session-scoped result can be replayed during a later turn. Preserve the terminal event
-    // but leave observation unknown until the protocol can tie a result to a submitted input.
     this.endTurn("ended");
   }
 

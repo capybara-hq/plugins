@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClaudeDriver, claudeArgs } from "../../../daemon/drivers/claude.js";
 import { detectAgent } from "../../../daemon/drivers/detect.js";
 import { driverMode, modeChoices } from "../../../daemon/drivers/modes.js";
@@ -413,3 +413,250 @@ it("keeps activity unknown when a previous successful result arrives during a se
   expect(rec.turns()).toHaveLength(2);
   expect(d.observe()).toBeUndefined();
 });
+
+// Keep the fixture busy and drive its output explicitly, including out-of-order records.
+async function heldClaude() {
+  const { d, rec, m } = open({ FAKE_IGNORE_INTERRUPT: "1" });
+  type Frame = Record<string, unknown>;
+  let emit!: (frame: Frame) => void;
+  let interrupted!: Promise<void>;
+  let initialized!: Promise<void>;
+  let inputs!: () => { uuid: string; session_id: string; message: unknown }[];
+  await d.start({
+    ...startOpts(m.dir, "hold"),
+    launch: {
+      ...testLaunch,
+      record(child) {
+        const waitForLine = (marker: string) =>
+          new Promise<void>((resolve) => {
+            let output = "";
+            const onData = (chunk: string) => {
+              output += chunk;
+              const lines = output.split("\n");
+              output = lines.pop() ?? "";
+              if (lines.some((line) => line.includes(marker))) {
+                child.stdout.off("data", onData);
+                resolve();
+              }
+            };
+            child.stdout.on("data", onData);
+          });
+        initialized = waitForLine('"subtype":"init"');
+        interrupted = waitForLine('"request_id":"cap-1"');
+        const writes = vi.spyOn(child.stdin, "write");
+        inputs = () =>
+          writes.mock.calls
+            .map(([chunk]) => JSON.parse(String(chunk)))
+            .filter((frame) => frame.type === "user");
+        emit = (frame) => child.stdout.emit("data", `${JSON.stringify(frame)}\n`);
+      },
+    },
+  });
+  // Drain the real fixture init before injecting a different session.
+  await initialized;
+  const input = (index: number) => {
+    const sent = inputs()[index];
+    if (!sent) throw Error("Missing input");
+    return sent;
+  };
+  const echo = (index: number) => ({
+    session_id: input(index).session_id,
+    user_message_uuid: input(index).uuid,
+  });
+  const result = (index: number) => ({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    ...echo(index),
+  });
+  const stream = (index: number) => ({
+    type: "stream_event",
+    parent_tool_use_id: null,
+    event: { type: "message_start", message: { id: "m" } },
+    ...echo(index),
+  });
+  return { d, rec, inputs, input, emit, interrupted, result, stream };
+}
+
+it("correlates distinct sends of the same text without exposing the UUID in the prompt or events", async () => {
+  const { d, rec, emit, inputs, input, stream, result } = await heldClaude();
+  const first = input(0);
+  expect(first.uuid).toMatch(
+    /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/,
+  );
+  expect(first.message).toEqual({ role: "user", content: [{ type: "text", text: "hold" }] });
+  await d.send("hold", false);
+  expect(inputs()).toHaveLength(1);
+  expect(d.observe()).toBeUndefined();
+  emit(stream(0));
+  expect(d.observe()).toBe("running");
+  emit(result(0));
+  expect(d.observe()).toBeUndefined();
+  expect(input(1).uuid).not.toEqual(first.uuid);
+  expect(input(1).message).toEqual(first.message);
+  emit(stream(0));
+  emit(result(0));
+  emit({ ...result(0), subtype: "error_during_execution", is_error: true });
+  expect(rec.turns()).toHaveLength(1);
+  expect(d.observe()).toBeUndefined();
+  emit({
+    ...stream(1),
+    type: "assistant",
+    message: { id: "msg", content: [{ type: "text", text: "reply" }] },
+    user_message_uuids: [input(1).uuid],
+  });
+  expect(d.observe()).toBe("running");
+  emit({ ...result(1), user_message_uuids: [input(1).uuid] });
+  expect(d.observe()).toBe("idle");
+  expect(rec.messages()).toEqual(["reply"]);
+  for (const { uuid } of inputs()) expect(JSON.stringify(rec.events)).not.toContain(uuid);
+  await d.stop();
+  emit(stream(1));
+  expect(d.observe()).toBeUndefined();
+});
+
+it("does not attribute a ping, child output, invalid echo or foreign session to the current input", async () => {
+  const { d, rec, emit, stream, result } = await heldClaude();
+  for (const patch of [
+    { event: { type: "ping" } },
+    { event: {} },
+    { event: { type: "unknown" } },
+    { parent_tool_use_id: "child" },
+    { session_id: "other" },
+    { session_id: undefined },
+    { user_message_uuid: null },
+    { user_message_uuids: [] },
+    { user_message_uuids: "invalid" },
+    { resume_reason: "interrupted" },
+    { type: "assistant", message: {} },
+  ]) {
+    emit({ ...stream(0), ...patch });
+    expect(d.observe()).toBeUndefined();
+  }
+  emit({ ...result(0), parent_tool_use_id: "child" });
+  emit({ ...result(0), session_id: "other" });
+  expect(rec.turns()).toHaveLength(0);
+  emit(stream(0));
+  expect(d.observe()).toBe("running");
+  emit({ ...result(0), is_error: true, result: "failed" });
+  expect(rec.turns()[0]?.state).toBe("failed");
+  expect(d.observe()).toBeUndefined();
+});
+
+it("keeps uncorrelated, merged and malformed results unknown", async () => {
+  const { d, rec, emit, stream, result, input } = await heldClaude();
+  emit(stream(0));
+  expect(d.observe()).toBe("running");
+  emit({ ...result(0), user_message_uuid: undefined });
+  expect(d.observe()).toBeUndefined();
+  await d.send("hold", false);
+  const ids = [input(0).uuid, input(1).uuid];
+  emit({ ...stream(1), user_message_uuids: ids });
+  expect(d.observe()).toBeUndefined();
+  emit({ ...result(1), user_message_uuids: ids });
+  expect(rec.turns()).toHaveLength(2);
+  expect(d.observe()).toBeUndefined();
+  await d.send("hold", false);
+  emit({ ...result(2), user_message_uuids: null });
+  expect(d.observe()).toBeUndefined();
+});
+
+it("rejects a stale result while waiting for permission or an interrupt", async () => {
+  const { d, rec, emit, interrupted, stream, result } = await heldClaude();
+  emit(result(0));
+  await d.send("hold", false);
+  emit(stream(1));
+  emit({
+    type: "control_request",
+    request_id: "ask",
+    request: { subtype: "can_use_tool", tool_name: "Read", input: {} },
+  });
+  const req = await rec.next(isRequest);
+  expect(d.observe()).toBeUndefined();
+  emit(result(0));
+  expect(rec.turns()).toHaveLength(1);
+  expect(await d.answer(req.requestId, "deny")).toBe(true);
+  const interrupt = d.send("hold", true);
+  await interrupted;
+  emit({ ...result(0), is_error: true });
+  expect(rec.turns()).toHaveLength(1);
+  emit({ ...result(1), is_error: true });
+  await interrupt;
+  expect(rec.turns().map((t) => t.state)).toEqual(["ended", "ended"]);
+  expect(d.observe()).toBeUndefined();
+  emit(result(2));
+  expect(d.observe()).toBe("idle");
+});
+
+it("keeps approvals on an old UUID list or an unsolicited session change", async () => {
+  const { d, rec, input, emit, stream, result } = await heldClaude();
+  emit(result(0));
+  await d.send("hold", false);
+  emit(stream(1));
+  emit({
+    type: "control_request",
+    request_id: "ask",
+    request: { subtype: "can_use_tool", tool_name: "Read", input: {} },
+  });
+  const req = await rec.next(isRequest);
+  emit({ ...result(0), user_message_uuid: undefined, user_message_uuids: [input(0).uuid] });
+  emit({ ...result(1), user_message_uuids: [input(0).uuid] });
+  emit({ ...result(0), user_message_uuids: [input(1).uuid] });
+  emit({ ...result(1), user_message_uuid: undefined, user_message_uuids: [input(1).uuid] });
+  for (const bad of [input(1).uuid, "bad", "", 1, null]) {
+    emit({ ...result(1), user_message_uuids: [bad, input(1).uuid] });
+  }
+  expect(rec.turns()).toHaveLength(1);
+  emit({ type: "system", subtype: "init", session_id: "other" });
+  for (const session_id of [input(0).session_id, "other"]) {
+    emit({ ...result(0), session_id });
+    emit({ ...result(0), session_id, user_message_uuid: undefined });
+  }
+  expect(rec.turns()).toHaveLength(1);
+  expect(await d.answer(req.requestId, "deny")).toBe(true);
+  expect(d.observe()).toBeUndefined();
+  emit({ ...result(1), session_id: "other" });
+  expect(rec.turns()).toHaveLength(2);
+  expect(d.observe()).toBeUndefined();
+});
+
+it("lets a legacy process finish under its new session identity without an input echo", async () => {
+  const { d, rec, emit, result } = await heldClaude();
+  emit({ type: "system", subtype: "init", session_id: "new" });
+  emit({ ...result(0), user_message_uuid: undefined });
+  expect(rec.turns()).toHaveLength(0);
+  emit({ ...result(0), session_id: "new", user_message_uuid: undefined });
+  expect(rec.turns()).toHaveLength(1);
+  expect(d.observe()).toBeUndefined();
+});
+
+it.each(["error", "interrupt", "success"])(
+  "keeps untagged output after an acknowledged session changes (%s)",
+  async (kind) => {
+    const { d, rec, emit, stream, result, interrupted } = await heldClaude();
+    emit(stream(0));
+    expect(d.observe()).toBe("running");
+    emit({ type: "system", subtype: "init", session_id: "new" });
+    expect(d.observe()).toBeUndefined();
+    const current = { session_id: "new", user_message_uuid: undefined };
+    emit({ ...stream(0), ...current });
+    emit({
+      ...stream(0),
+      ...current,
+      event: {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "text_delta", text: "new text" },
+      },
+    });
+    expect(rec.events).toContainEqual(expect.objectContaining({ type: "delta", text: "new text" }));
+    const next = kind === "interrupt" ? d.send("hold", true) : undefined;
+    if (next) await interrupted;
+    emit({ ...result(0), is_error: true });
+    expect(rec.turns()).toHaveLength(0);
+    emit({ ...result(0), ...current, is_error: kind !== "success" });
+    await next;
+    expect(rec.turns().map((t) => t.state)).toEqual([kind === "error" ? "failed" : "ended"]);
+    expect(d.observe()).toBeUndefined();
+  },
+);
