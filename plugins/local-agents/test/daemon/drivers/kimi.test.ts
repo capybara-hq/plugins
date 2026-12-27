@@ -204,6 +204,31 @@ it.each([
   expect(parseExternalEvents(notices)).toEqual(notices);
   expect(rec.events.filter((e) => e.type === "activity").map((e) => e.title)).toEqual([]);
 });
+it.each(["session/new", "session/prompt"])(
+  "keeps a Kimi subscription refusal at %s separate from login evidence",
+  async (fail) => {
+    const message =
+      "Authentication required: Your current subscription does not have access to Kimi Code right now. Upgrade your plan to keep coding with Kimi Code.";
+    const { d, opts, detect, log, rec } = setup({
+      fail,
+      error: { code: -32000, message },
+    });
+    if (fail === "session/new") {
+      await expect(d.start(opts)).rejects.toMatchObject({
+        failureCode: "subscription_required",
+        diagnostic: message,
+      });
+    } else {
+      await d.start(opts);
+      expect(await rec.turn(1)).toMatchObject({
+        code: "subscription_required",
+        diagnostic: message,
+      });
+    }
+    expect(log("wire").filter((x) => x.method === fail)).toHaveLength(1);
+    expect(await detect()).toMatchObject({ loggedIn: null });
+  },
+);
 it("records authentication failure without issuing a prompt", async () => {
   const { d, opts, detect, log } = setup({
     fail: "session/new",

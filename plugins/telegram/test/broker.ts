@@ -11,7 +11,7 @@ function transport(o: Transport, token: string): Pick<ChannelBroker, "request"> 
   return {
     async request(api, body, signal) {
       if (api.platform !== "telegram") throw new Error("Wrong API");
-      return o.fetch(o.apiUrl.replace(/\/+$/, "") + "/bot" + token + "/" + api.method, {
+      return o.fetch(`${o.apiUrl.replace(/\/+$/, "")}/bot${token}/${api.method}`, {
         method: "POST",
         redirect: "error",
         ...(signal && { signal }),

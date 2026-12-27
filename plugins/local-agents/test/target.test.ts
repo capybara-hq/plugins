@@ -297,6 +297,29 @@ describe("conversation calls", () => {
       );
     },
   );
+  it("mirrors model effort options and drops unsupported saved effort before start", async () => {
+    add("claude", MAC, { model: "m", effort: "high" });
+    const models = [
+      { id: "m", label: "M", efforts: ["low"] },
+      { id: "off", label: "Off", efforts: [] },
+      { id: "legacy", label: "Legacy" },
+    ];
+    const detected = parseDetections([detection("claude", { models })]) ?? [];
+    await store.saveDetect({ orgId: ORG, accountId: ME }, MAC, detected, 60000);
+    const device = (await target().targets(call()))[0]?.devices[0];
+    expect(device?.models).toMatchObject([{ efforts: ["low"] }, { efforts: [] }, { id: "legacy" }]);
+    expect(device?.models[2]).not.toHaveProperty("efforts");
+    expect(device?.defaults).not.toHaveProperty("effort");
+    await target().start(startArgs());
+    expect(c.requests.find((r) => r.body.op === "start")?.body).not.toHaveProperty("effort");
+    await target().start({ ...startArgs(), conversationId: "allowed", model: "m", effort: "low" });
+    expect(c.requests.find((r) => r.body.conversationId === "allowed")?.body.effort).toBe("low");
+    await target().start({ ...startArgs(), conversationId: "off", model: "off", effort: "high" });
+    expect(c.requests.some((r) => r.body.conversationId === "off" && r.body.op === "start")).toBe(
+      false,
+    );
+  });
+
   it("free mode starts the daemon with cwd null", async () => {
     add("codex");
     await target().start(startArgs({ targetKey: "codex", project: null }));

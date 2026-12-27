@@ -222,7 +222,7 @@ afterEach(() => {
 describe("memory page", () => {
   it("is the org.page component of the client entry", () => {
     expect(extension.name).toBe("memory");
-    expect(extension.components?.["overview"]?.slot).toBe("org.page");
+    expect(extension.components?.overview?.slot).toBe("org.page");
   });
 
   it("renders the memories: the count, the canvas and one list row per node", async () => {

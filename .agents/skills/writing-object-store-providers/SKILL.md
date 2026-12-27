@@ -1,6 +1,6 @@
 ---
 name: writing-object-store-providers
-description: 'Use when creating or changing an object store extension (provides object-store@1, e.g. plugins/object-store-s3), or when using ctx.storage in an extension: the brokered provider (BrokeredObjectStore, its execute step sequences and uri, the config shape the host reviews), the semantics of each ObjectStore method (range, list pagination, deletePrefix, null when missing), presigned uploads whose size the store must enforce (POST policy key / content-length-range / Content-Type conditions), rejecting keys containing ${, presignGet disposition and responseContentType, publicEndpoint, what the kernel adds (key prefixes, StorageKeyError, TTL clamping, org cleanup), running under the CLI, and tests with SeaweedFS (startTestS3).'
+description: 'Use when creating or changing an object-store@1 extension (e.g. plugins/object-store-s3) or using ctx.storage: BrokeredObjectStore steps and config shape, ObjectStore method semantics, presigned upload size enforcement and key rules, presignGet disposition, publicEndpoint, kernel prefixes and TTL clamping, CLI mode, and SeaweedFS tests.'
 ---
 
 # Writing object store extensions

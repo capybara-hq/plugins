@@ -65,7 +65,9 @@ export const kimi: AcpDescriptor<"kimi"> = {
     },
     question: (_, o) => o.kind === "reject_once",
   },
-  errors: {},
+  errors: {
+    subscription: /your current subscription does not have access to Kimi Code\b/i,
+  },
   quirks: [
     "Only Node entry points from the npm distribution are supported. Verify the official installer format on hardware before adding native binaries.",
     "Legacy set_mode can return without reporting the effective mode.",

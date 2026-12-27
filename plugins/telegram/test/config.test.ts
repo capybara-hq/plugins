@@ -26,7 +26,7 @@ describe("config", () => {
   });
 
   it("bot id and tenants", () => {
-    expect(TelegramConnection.safeParse({ botToken: "1".repeat(21) + ":abc" }).success).toBe(false);
+    expect(TelegramConnection.safeParse({ botToken: `${"1".repeat(21)}:abc` }).success).toBe(false);
     expect(connectionTenant(123456)).toBe("bot123456");
     expect(connectionTenant("7")).toBe("bot7");
     expect(connectionTenant(1)).not.toBe(SENDER_TENANT);

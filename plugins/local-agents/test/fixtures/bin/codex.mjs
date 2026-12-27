@@ -178,7 +178,7 @@ readJsonLines((m) => {
   }
   const p = m.params ?? {};
   if (m.method.startsWith("turn/") && process.env.FAKE_TURNS)
-    appendFileSync(process.env.FAKE_TURNS, JSON.stringify(m) + "\n");
+    appendFileSync(process.env.FAKE_TURNS, `${JSON.stringify(m)}\n`);
   if (m.method === process.env.FAKE_REFUSE_RPC) {
     fail(m.id, "rate limit exceeded");
     return;
@@ -299,7 +299,7 @@ readJsonLines((m) => {
       notify("item/completed", {
         threadId,
         turnId,
-        item: { type: "agentMessage", id: "answer", text: "received: " + text },
+        item: { type: "agentMessage", id: "answer", text: `received: ${text}` },
       });
       if (text === "fail") completed(threadId, turnId, "failed", { message: "Failed after input" });
       else completed(threadId, turnId, "completed");

@@ -1,0 +1,396 @@
+{
+  "plugins/anthropic/src/errors.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/anthropic/src/index.ts": {
+    "complexFunctions": 1,
+    "nestedTernaries": 1
+  },
+  "plugins/anthropic/src/map-stream.ts": {
+    "complexFunctions": 2
+  },
+  "plugins/ark/src/image.ts": {
+    "nestedTernaries": 1
+  },
+  "plugins/ark/src/index.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/ark/src/list.ts": {
+    "complexFunctions": 1,
+    "nestedTernaries": 1
+  },
+  "plugins/ark/src/map-stream.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/bailian/src/embed.ts": {
+    "nestedTernaries": 1
+  },
+  "plugins/bailian/src/errors.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/bailian/src/list.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/bailian/src/map-stream.ts": {
+    "complexFunctions": 2,
+    "nestedTernaries": 1
+  },
+  "plugins/browser/daemon/chromium.ts": {
+    "complexFunctions": 1,
+    "nestedTernaries": 1
+  },
+  "plugins/browser/daemon/devtools-form.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/browser/daemon/devtools-site.ts": {
+    "complexFunctions": 3
+  },
+  "plugins/browser/daemon/main.ts": {
+    "lines": 1252,
+    "complexFunctions": 7,
+    "nestedTernaries": 2
+  },
+  "plugins/browser/daemon/private-contexts.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/browser/daemon/protocol.ts": {
+    "lines": 880
+  },
+  "plugins/browser/daemon/session-file.ts": {
+    "complexFunctions": 2
+  },
+  "plugins/browser/daemon/viewer.ts": {
+    "lines": 1104,
+    "complexFunctions": 3
+  },
+  "plugins/browser/src/browser.ts": {
+    "complexFunctions": 2
+  },
+  "plugins/browser/src/devtools.ts": {
+    "nestedTernaries": 1
+  },
+  "plugins/browser/src/wait.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/browser/ui-src/panel/input.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/browser/ui-src/panel/panel.ts": {
+    "lines": 1749,
+    "complexFunctions": 4,
+    "nestedTernaries": 3
+  },
+  "plugins/collab/src/client/board-drop.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/collab/src/client/board.tsx": {
+    "complexFunctions": 2,
+    "nestedTernaries": 1
+  },
+  "plugins/collab/src/client/item-detail.tsx": {
+    "complexFunctions": 1,
+    "nestedTernaries": 1
+  },
+  "plugins/collab/src/client/item-form.tsx": {
+    "complexFunctions": 1,
+    "nestedTernaries": 1
+  },
+  "plugins/collab/src/client/items-table.tsx": {
+    "complexFunctions": 1,
+    "nestedTernaries": 1
+  },
+  "plugins/collab/src/client/panel.tsx": {
+    "nestedTernaries": 1
+  },
+  "plugins/collab/src/client/settings.tsx": {
+    "complexFunctions": 1,
+    "nestedTernaries": 3
+  },
+  "plugins/collab/src/decisions-queue.ts": {
+    "complexFunctions": 1,
+    "nestedTernaries": 1
+  },
+  "plugins/collab/src/domain/decisions.ts": {
+    "complexFunctions": 2
+  },
+  "plugins/collab/src/domain/items.ts": {
+    "lines": 845,
+    "complexFunctions": 1
+  },
+  "plugins/collab/src/page/actions.ts": {
+    "lines": 946,
+    "complexFunctions": 7
+  },
+  "plugins/collab/src/page/contract.ts": {
+    "lines": 817
+  },
+  "plugins/collab/src/page/queries.ts": {
+    "lines": 1647,
+    "complexFunctions": 2
+  },
+  "plugins/collab/src/tools/decisions.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/collab/src/tools/items.ts": {
+    "lines": 1181,
+    "complexFunctions": 3
+  },
+  "plugins/collab/src/tools/projects.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/connector-mcp/src/session.ts": {
+    "complexFunctions": 2,
+    "nestedTernaries": 1
+  },
+  "plugins/connector-openapi/src/http.ts": {
+    "complexFunctions": 2,
+    "nestedTernaries": 4
+  },
+  "plugins/connector-openapi/src/spec.ts": {
+    "complexFunctions": 3,
+    "nestedTernaries": 1
+  },
+  "plugins/deepseek/src/list.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/deepseek/src/map-stream.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/device-docker/egress-proxy/proxy.mjs": {
+    "lines": 2446,
+    "complexFunctions": 14,
+    "nestedTernaries": 3
+  },
+  "plugins/device-local/src/hello.ts": {
+    "complexFunctions": 1,
+    "nestedTernaries": 1
+  },
+  "plugins/device-local/src/pg-rows.ts": {
+    "complexFunctions": 2,
+    "nestedTernaries": 2
+  },
+  "plugins/device-local/src/provider.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/example-board/src/index.ts": {
+    "complexFunctions": 2
+  },
+  "plugins/file-preview/ui-src/app/main.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/file-preview/ui-src/app/sanitize.ts": {
+    "lines": 895,
+    "complexFunctions": 5
+  },
+  "plugins/file-preview/ui-src/app/worker-host.ts": {
+    "complexFunctions": 2
+  },
+  "plugins/file-preview/ui-src/build.ts": {
+    "complexFunctions": 1,
+    "nestedTernaries": 3
+  },
+  "plugins/file-preview/ui-src/renderers/pdf.ts": {
+    "complexFunctions": 2,
+    "nestedTernaries": 1
+  },
+  "plugins/file-preview/ui-src/renderers/sheet.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/file-preview/ui-src/renderers/zip.ts": {
+    "complexFunctions": 3,
+    "nestedTernaries": 1
+  },
+  "plugins/file-preview/ui-src/workers/sheet.worker.ts": {
+    "complexFunctions": 3,
+    "nestedTernaries": 2
+  },
+  "plugins/file-preview/ui-src/workers/zip.logic.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/google/src/identity.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/google/src/setup-checks.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/lark/src/api.ts": {
+    "complexFunctions": 2,
+    "nestedTernaries": 1
+  },
+  "plugins/lark/src/channel.ts": {
+    "complexFunctions": 1,
+    "nestedTernaries": 1
+  },
+  "plugins/lark/src/directory.ts": {
+    "complexFunctions": 2
+  },
+  "plugins/lark/src/identity.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/lark/src/inbound.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/lark/src/markdown.ts": {
+    "complexFunctions": 2
+  },
+  "plugins/local-agents/daemon/drivers/acp.ts": {
+    "lines": 858,
+    "complexFunctions": 5,
+    "nestedTernaries": 4
+  },
+  "plugins/local-agents/daemon/drivers/codex.ts": {
+    "lines": 837,
+    "complexFunctions": 2,
+    "nestedTernaries": 2
+  },
+  "plugins/local-agents/daemon/drivers/detect.ts": {
+    "nestedTernaries": 2
+  },
+  "plugins/local-agents/daemon/drivers/process.ts": {
+    "lines": 880,
+    "complexFunctions": 3
+  },
+  "plugins/local-agents/daemon/events.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/local-agents/daemon/main.ts": {
+    "complexFunctions": 4,
+    "nestedTernaries": 1
+  },
+  "plugins/local-agents/daemon/sessions.ts": {
+    "lines": 891,
+    "complexFunctions": 3
+  },
+  "plugins/local-agents/daemon/trees.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/local-agents/daemon/workspace.ts": {
+    "nestedTernaries": 1
+  },
+  "plugins/local-agents/src/client/cards.tsx": {
+    "nestedTernaries": 5
+  },
+  "plugins/local-agents/src/client/detail.tsx": {
+    "complexFunctions": 1,
+    "nestedTernaries": 3
+  },
+  "plugins/local-agents/src/client/page.tsx": {
+    "complexFunctions": 2,
+    "nestedTernaries": 7
+  },
+  "plugins/local-agents/src/client/refresh.tsx": {
+    "nestedTernaries": 1
+  },
+  "plugins/local-agents/src/mirror.ts": {
+    "complexFunctions": 2
+  },
+  "plugins/local-agents/src/page.ts": {
+    "lines": 963,
+    "complexFunctions": 5,
+    "nestedTernaries": 1
+  },
+  "plugins/local-agents/src/refresh.ts": {
+    "complexFunctions": 2
+  },
+  "plugins/local-agents/src/store.ts": {
+    "complexFunctions": 1,
+    "nestedTernaries": 1
+  },
+  "plugins/local-agents/src/target.ts": {
+    "complexFunctions": 2,
+    "nestedTernaries": 2
+  },
+  "plugins/memory/src/client/graph.ts": {
+    "complexFunctions": 3,
+    "nestedTernaries": 3
+  },
+  "plugins/memory/src/client/page.tsx": {
+    "lines": 1292,
+    "complexFunctions": 4,
+    "nestedTernaries": 3
+  },
+  "plugins/memory/src/page.ts": {
+    "complexFunctions": 1,
+    "nestedTernaries": 1
+  },
+  "plugins/openai-compatible/src/errors.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/openai-compatible/src/map-stream.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/openai/src/errors.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/openai/src/index.ts": {
+    "complexFunctions": 2
+  },
+  "plugins/openai/src/map-stream.ts": {
+    "complexFunctions": 2
+  },
+  "plugins/slack/src/channel.ts": {
+    "lines": 819,
+    "complexFunctions": 2
+  },
+  "plugins/slack/src/directory.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/slack/src/identity.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/slack/src/inbound.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/slack/src/mrkdwn.ts": {
+    "complexFunctions": 1,
+    "nestedTernaries": 1
+  },
+  "plugins/telegram/src/actions.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/telegram/src/api.ts": {
+    "nestedTernaries": 1
+  },
+  "plugins/telegram/src/channel.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/telegram/src/html.ts": {
+    "complexFunctions": 1,
+    "nestedTernaries": 1
+  },
+  "plugins/telegram/src/inbound.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/telegram/src/poll.ts": {
+    "complexFunctions": 1
+  },
+  "plugins/telegram/src/tables.ts": {
+    "nestedTernaries": 2
+  },
+  "plugins/theme-cyberpunk/src/hud.tsx": {
+    "complexFunctions": 1,
+    "nestedTernaries": 1
+  },
+  "plugins/todo/src/index.ts": {
+    "nestedTernaries": 1
+  },
+  "tools/checks/src/skill-docs-budget.ts": {
+    "complexFunctions": 1
+  },
+  "tools/checks/src/synced-skills.ts": {
+    "nestedTernaries": 1
+  },
+  "tools/ci/src/affected.ts": {
+    "complexFunctions": 2
+  },
+  "tools/ci/src/shards.ts": {
+    "nestedTernaries": 1
+  },
+  "tools/dev/src/doctor.ts": {
+    "complexFunctions": 1,
+    "nestedTernaries": 4
+  },
+  "tools/worktree/src/worktree.ts": {
+    "complexFunctions": 1
+  }
+}

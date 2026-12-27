@@ -193,6 +193,8 @@ export class AcpDriver extends BaseDriver {
     if (e instanceof LaunchError) return e;
     const { label, errors, loginSteps } = this.descriptor;
     const msg = vendorDiagnostic(errorText(e));
+    // Some providers wrap plan restrictions in the same RPC error as a missing login.
+    if (errors.subscription?.test(msg)) return new LaunchError(msg, "subscription_required", msg);
     const rpc = e instanceof RpcError ? e : undefined;
     if (
       rpc?.code === -32000 ||

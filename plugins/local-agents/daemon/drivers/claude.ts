@@ -505,9 +505,16 @@ export function claudeModels(init: Json): { models: ChoiceOption[]; efforts: str
     const m = obj(raw);
     const id = str(m?.value);
     if (m === undefined || id === undefined) continue;
-    models.push({ id, label: str(m.displayName) ?? id });
-    if (Array.isArray(m.supportedEffortLevels))
-      for (const e of m.supportedEffortLevels) if (typeof e === "string") efforts.add(e);
+    const model: ChoiceOption = { id, label: str(m.displayName) ?? id };
+    if (Array.isArray(m.supportedEffortLevels)) {
+      model.efforts = [
+        ...new Set(
+          m.supportedEffortLevels.filter((e): e is string => typeof e === "string" && e !== ""),
+        ),
+      ];
+      for (const e of model.efforts) efforts.add(e);
+    }
+    models.push(model);
   }
   return { models, efforts: [...efforts] };
 }
