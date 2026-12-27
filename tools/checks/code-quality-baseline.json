@@ -147,10 +147,6 @@
   "plugins/file-preview/ui-src/app/main.ts": {
     "complexFunctions": 1
   },
-  "plugins/file-preview/ui-src/app/sanitize.ts": {
-    "lines": 895,
-    "complexFunctions": 5
-  },
   "plugins/file-preview/ui-src/app/worker-host.ts": {
     "complexFunctions": 2
   },
