@@ -226,10 +226,6 @@
     "complexFunctions": 4,
     "nestedTernaries": 1
   },
-  "plugins/local-agents/daemon/sessions.ts": {
-    "lines": 891,
-    "complexFunctions": 3
-  },
   "plugins/local-agents/daemon/trees.ts": {
     "complexFunctions": 1
   },
