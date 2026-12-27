@@ -74,7 +74,7 @@
   align-self: end;
   font-family: var(--cb-font);
   font-size: var(--cb-type-micro-size);
-  color: var(--cb-faint);
+  color: var(--cb-muted);
 }
 
 .cx-memory-field-note[data-over="true"] {
@@ -543,7 +543,7 @@
 
 .cx-memory-hit-snippet {
   font-size: var(--cb-type-micro-size);
-  color: var(--cb-faint);
+  color: var(--cb-muted);
 }
 
 /* ---------- List view ---------- */
@@ -698,7 +698,7 @@
 }
 
 .cx-memory-link[data-dangling="true"] {
-  color: var(--cb-faint);
+  color: var(--cb-muted);
   cursor: default;
 }
 

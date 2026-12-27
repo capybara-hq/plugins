@@ -145,7 +145,7 @@ export function ItemsTable(props: {
             compact: "hidden",
             cell: (r) =>
               r.responsible === null ? (
-                <Text tone="faint">{t(COPY.none)}</Text>
+                <Text tone="muted">{t(COPY.none)}</Text>
               ) : (
                 <PersonName
                   name={r.responsible.name}
@@ -160,7 +160,7 @@ export function ItemsTable(props: {
             compact: "hidden",
             cell: (r) =>
               r.agent === null ? (
-                <Text tone="faint">{t(COPY.none)}</Text>
+                <Text tone="muted">{t(COPY.none)}</Text>
               ) : (
                 <AgentName
                   agent={r.agent}
@@ -181,7 +181,7 @@ export function ItemsTable(props: {
             sortable: true,
             compact: "hidden",
             cell: (r) => {
-              if (r.dueDate === null) return <Text tone="faint">{t(COPY.none)}</Text>;
+              if (r.dueDate === null) return <Text tone="muted">{t(COPY.none)}</Text>;
               const closed = r.statusCategory === "done" || r.statusCategory === "canceled";
               return isOverdue(r.dueDate, closed) ? (
                 <Stack direction="row" gap={4} align="center">
