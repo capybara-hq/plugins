@@ -62,11 +62,13 @@ type Quota =
       expiresAt: number;
     };
 
-// Both the device and the server serialize timestamps with toISOString.
+// UTC resets may omit milliseconds when the timestamp is an exact second.
 // Date.parse alone accepts partial dates and rolls impossible days forward.
 function timestamp(iso: string) {
   const time = Date.parse(iso);
-  return Number.isFinite(time) && new Date(time).toISOString() === iso ? time : NaN;
+  if (!Number.isFinite(time)) return NaN;
+  const canonical = new Date(time).toISOString();
+  return iso === canonical || iso === canonical.replace(".000Z", "Z") ? time : NaN;
 }
 
 function quota(usage: UsageView | undefined, now: number): Quota {

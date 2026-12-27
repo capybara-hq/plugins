@@ -897,6 +897,19 @@ describe("quota freshness", () => {
     report.windows.push({ ...row, leftPercent: 100 });
     expect(select()).toMatchObject({ status: "current", rows: [{ leftPercent: 100 }] });
   });
+  it("accepts whole-second UTC resets and rejects impossible calendar days", () => {
+    const { report, windows } = reading();
+    const row = windows[0];
+    if (!row) throw Error("fixture");
+    report.windows = [
+      { ...row, resetsAt: "2026-12-27T15:00:00Z" },
+      { ...row, id: "invalid", resetsAt: "2027-02-30T15:00:00Z" },
+    ];
+    expect(entries(DEVICES.devices, [report], start)[0]?.quota).toMatchObject({
+      status: "current",
+      rows: [{ id: row.id }],
+    });
+  });
   it("keeps only the pending message for a stale report even after the last reset", () => {
     const { report, windows } = reading();
     report.windows = windows.slice(0, 1);
@@ -929,13 +942,29 @@ describe("quota freshness", () => {
     await refresh();
     Object.assign(params, { view: "detail", deviceId: d.deviceId, kind: report.kind });
     host?.rerender();
-    expect(text()).toContain("Quota reporting unsupported");
-    expect(text()).not.toMatch(/%|raw provider error|Refresh usage/);
+    expect(text()).toContain("No quota reported");
+    expect(text()).not.toMatch(/%|raw provider error/);
+    await act(async () => {
+      button("Refresh usage").click();
+    });
+    expect(calls.at(-1)).toEqual({ id: "refreshUsage", payload: { deviceId: d.deviceId } });
     delete report.unsupported;
     d.agents[0].status = "not_added";
     delete params.view;
     await refresh();
     expect(text()).not.toContain("Details · Claude Code · Mac");
+  });
+  it("keeps a failed probe neutral and retryable in Chinese", async () => {
+    const { usage, report } = reading();
+    report.unsupported = "raw provider error";
+    mount({ usage, locale: "zh" });
+    await flush();
+    expect(text()).toContain("未报告额度");
+    Object.assign(params, { view: "detail", deviceId: report.deviceId, kind: report.kind });
+    host?.rerender();
+    expect(text()).toContain("未报告额度");
+    expect(text()).toContain("刷新用量");
+    expect(text()).not.toMatch(/%|raw provider error/);
   });
   it.each(["usage", "devices"])("hides retained data when %s fails", async (query) => {
     const original = client.usePluginQuery;

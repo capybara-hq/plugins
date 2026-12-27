@@ -23,7 +23,7 @@ import { Refresh } from "./refresh.js";
 import { type Entry, key, type Run, stamp, title } from "./state.js";
 
 export function Detail({ entry, back, run }: { entry: Entry; back: () => void; run: Run }) {
-  const { a, d, s, quota } = entry,
+  const { a, d, s } = entry,
     { t, locale } = useLocale();
   const saved = a.defaults,
     initial = saved.mode || a.defaultMode || "";
@@ -211,7 +211,7 @@ export function Detail({ entry, back, run }: { entry: Entry; back: () => void; r
       <FormSection id="quota" title={t(COPY.remaining)}>
         <Stack gap={16}>
           <QuotaDisplay entry={entry} detail />
-          {quota.status !== "unsupported" && <Refresh d={d} run={run} />}
+          <Refresh d={d} run={run} />
         </Stack>
       </FormSection>
       <FormSection id="visibility" title={t(UI.visibility)} description={t(UI.visibilityHint)}>

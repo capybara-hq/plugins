@@ -115,7 +115,7 @@ export const COPY = {
 
   historical: { zh: "上次记录", en: "Last reading" },
   pending: { zh: "额度待刷新", en: "Quota refresh pending" },
-  unsupported: { zh: "此工具不提供额度信息", en: "Quota reporting unsupported" },
+  unsupported: { zh: "未报告额度", en: "No quota reported" },
   usageNotAvailable: { zh: "暂无用量信息", en: "Usage not available" },
   actionFailed: {
     zh: "无法完成这个操作，请稍后重试。",
