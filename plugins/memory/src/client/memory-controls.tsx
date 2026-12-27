@@ -1,5 +1,5 @@
-import { Button, Disclosure, Icon, Stack, Text, useLocale } from "@capybara-hq/plugin-client";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { Button, Icon, Text, useLocale } from "@capybara-hq/plugin-client";
+import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { GraphNode, MemorySearchHit } from "../page.js";
 import { type Camera, type Sim, TYPES } from "./graph.js";
 import { COPY, count, relative, TYPE_LABEL } from "./i18n.js";
@@ -20,10 +20,10 @@ export function TypeDot({ type }: { type: GraphNode["type"] }) {
   return <span className="cx-memory-dot" data-type={type} aria-hidden="true" />;
 }
 
-function Legend() {
-  const { t } = useLocale();
+function Legend({ id }: { id: string }) {
+  const { locale, t } = useLocale();
   return (
-    <div className="cx-memory-legend">
+    <div className="cx-memory-legend" id={id} lang={locale}>
       <div className="cx-memory-legend-row">
         {TYPES.map((type) => (
           <span key={type} className="cx-memory-legend-item">
@@ -43,8 +43,18 @@ function Legend() {
         </span>
       </div>
       <div className="cx-memory-legend-row">
-        <span className="cx-memory-legend-item">{t(COPY.sizeLegend)}</span>
-        <span className="cx-memory-legend-item">{t(COPY.glowLegend)}</span>
+        <span className="cx-memory-legend-item">
+          <span className="cx-memory-key" aria-hidden="true" />
+          {t(COPY.sizeLegend)}
+        </span>
+        <span className="cx-memory-legend-item">
+          <span className="cx-memory-key" data-kind="brightness" aria-hidden="true" />
+          {t(COPY.glowLegend)}
+        </span>
+      </div>
+      <div className="cx-memory-hints">
+        <span>{t(COPY.dragHint)}</span>
+        <span>{t(COPY.keyHint)}</span>
       </div>
     </div>
   );
@@ -53,6 +63,7 @@ function Legend() {
 /** Keep the controls inside the stage, including when the legend needs to scroll. */
 export function GraphControls({ onZoom, onFit }: { onZoom(factor: number): void; onFit(): void }) {
   const { t } = useLocale();
+  const id = useId();
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -78,40 +89,69 @@ export function GraphControls({ onZoom, onFit }: { onZoom(factor: number): void;
 
   return (
     <div className="cx-memory-controls" ref={ref}>
-      <Disclosure
-        summary={
-          <span className="cx-memory-controls-summary" title={t(COPY.controls)}>
-            <span className="cx-memory-controls-label">{t(COPY.controls)}</span>
-            <span className="cx-memory-controls-icon" aria-hidden="true">
-              <Icon name="sliders" size={16} />
-            </span>
+      <div className="cx-memory-tools">
+        <button
+          type="button"
+          className="cx-memory-tool"
+          aria-label={t(COPY.controls)}
+          title={t(COPY.controls)}
+          aria-expanded={open}
+          aria-controls={open ? id : undefined}
+          onClick={() => setOpen(!open)}
+        >
+          <span className="cx-memory-controls-icon" aria-hidden="true">
+            {TYPES.map((type) => (
+              <TypeDot key={type} type={type} />
+            ))}
           </span>
-        }
-        open={open}
-        onOpenChange={setOpen}
-      >
-        <Stack gap={8}>
-          <Stack direction="row" gap={4} wrap>
-            <Button
-              title={t(COPY.zoomOut)}
-              aria-label={t(COPY.zoomOut)}
-              onClick={() => onZoom(0.8)}
-            >
-              <Icon name="zoom-out" size={16} />
-            </Button>
-            <Button title={t(COPY.zoomIn)} aria-label={t(COPY.zoomIn)} onClick={() => onZoom(1.25)}>
-              <Icon name="zoom-in" size={16} />
-            </Button>
-            <Button onClick={onFit}>{t(COPY.fit)}</Button>
-          </Stack>
-          <Legend />
-          <Text variant="small" tone="muted">
-            {t(COPY.hint)}
-          </Text>
-        </Stack>
-      </Disclosure>
+          <span className="cx-memory-controls-label">{t(COPY.legend)}</span>
+          <Icon name={open ? "chevron-up" : "chevron-down"} size={12} />
+        </button>
+        <span className="cx-memory-divider" aria-hidden="true" />
+        <button
+          type="button"
+          className="cx-memory-tool"
+          title={t(COPY.zoomOut)}
+          aria-label={t(COPY.zoomOut)}
+          onClick={() => onZoom(0.8)}
+        >
+          <Icon name="zoom-out" size={16} />
+        </button>
+        <button
+          type="button"
+          className="cx-memory-tool"
+          title={t(COPY.zoomIn)}
+          aria-label={t(COPY.zoomIn)}
+          onClick={() => onZoom(1.25)}
+        >
+          <Icon name="zoom-in" size={16} />
+        </button>
+        <button
+          type="button"
+          className="cx-memory-tool"
+          title={t(COPY.fit)}
+          aria-label={t(COPY.fit)}
+          onClick={onFit}
+        >
+          {t(COPY.fitShort)}
+        </button>
+      </div>
+      {open ? <Legend id={id} /> : null}
     </div>
   );
+}
+
+export function setCompactControls(stage: HTMLElement, availableWidth: number) {
+  const compact = availableWidth < 280 ? "true" : "false";
+  if (stage.dataset.compact !== compact) {
+    // A zoom action can shrink the free strip and hide its own focused button.
+    if (compact === "true" && stage.querySelector(".cx-memory-tool:focus")) {
+      stage
+        .querySelector<HTMLElement>('.cx-memory-tool[aria-expanded="false"]')
+        ?.focus({ preventScroll: true });
+    }
+    stage.dataset.compact = compact;
+  }
 }
 
 export function selectionPoint(sim: Sim, id: string | null, camera: Camera) {

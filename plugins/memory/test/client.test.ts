@@ -525,10 +525,10 @@ describe("memory page", () => {
       await act(async () => input.form?.requestSubmit());
       await flush();
       expect(canvas.parentElement?.hasAttribute("inert")).toBe(true);
-      expect(buttons("Legend and zoom")).toHaveLength(0);
+      expect(buttons("Legend")).toHaveLength(0);
       expect(document.querySelector(".cx-memory-hit")).not.toBeNull();
     };
-    await click(buttons("Legend and zoom")[0]);
+    await click(buttons("Legend")[0]);
     await search();
     await act(async () => {
       const hit = document.querySelector<HTMLButtonElement>(".cx-memory-hit");
@@ -539,7 +539,7 @@ describe("memory page", () => {
     });
     expect(document.activeElement).toBe(input);
     expect(canvas.parentElement?.hasAttribute("inert")).toBe(false);
-    expect(buttons("Legend and zoom")[0]?.getAttribute("aria-expanded")).toBe("false");
+    expect(buttons("Legend")[0]?.getAttribute("aria-expanded")).toBe("false");
     const initial = draws.mock.calls.at(-1)?.[2];
     await act(async () => {
       canvas.dispatchEvent(new WheelEvent("wheel", { deltaY: -4000, clientX: 0, clientY: 0 }));
@@ -561,7 +561,7 @@ describe("memory page", () => {
     expect(input.value).toBe("");
     expect(document.querySelector("canvas")).toBe(canvas);
     expect(canvas.parentElement?.hasAttribute("inert")).toBe(false);
-    expect(buttons("Legend and zoom")).toHaveLength(1);
+    expect(buttons("Legend")).toHaveLength(1);
     expect(draws.mock.calls.at(-1)?.[2]).toEqual(initial);
     expect(draws.mock.calls.at(-1)?.[4].selectedId).toBe("m1");
     expect(text()).toContain("Body of user/coffee.md");
@@ -704,10 +704,10 @@ describe("memory page", () => {
       };
     };
     const before = position();
-    const toggle = buttons("Legend and zoom")[0];
+    const toggle = buttons("Legend")[0];
     expect(canvas.parentElement?.dataset.controls).toBe(before.y < 108 ? "bottom" : "top");
     await click(toggle);
-    expect(text()).toContain("Brightness: last recalled");
+    expect(text()).toContain("Last recalled");
     expect(position()).toEqual(before);
     expect(document.querySelector("canvas")).toBe(canvas);
     expect(canvas.height).toBe(216);
@@ -748,6 +748,19 @@ describe("memory page", () => {
     expect(buttons(fit)).toHaveLength(1);
   });
 
+  it("keeps keyboard focus when zoom leaves only the closed legend visible", async () => {
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(340);
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(216);
+    const strip = vi.spyOn(graph, "controlStrip").mockReturnValue({ edge: "left", space: 280 });
+    render({});
+    const zoom = buttons("Zoom in")[0];
+    zoom?.focus();
+    expect(document.activeElement).toBe(zoom);
+    strip.mockReturnValue({ edge: "left", space: 279 });
+    await click(zoom);
+    expect(document.activeElement).toBe(buttons("Legend and zoom")[0]);
+  });
+
   it("restores controls with keyboard fit after a selection fills the stage", async () => {
     vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(340);
     vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(216);
@@ -769,7 +782,7 @@ describe("memory page", () => {
     // Pin zoom to the center of the stage with the selected memory under it.
     selected.x = (170 - cam.x) / cam.k;
     selected.y = (108 - cam.y) / cam.k;
-    await click(buttons("Legend and zoom")[0]);
+    await click(buttons("Legend")[0]);
     await act(async () => {
       buttons("Zoom in")[0]?.focus();
       canvas.dispatchEvent(new WheelEvent("wheel", { deltaY: -4000, clientX: 170, clientY: 108 }));
@@ -781,7 +794,7 @@ describe("memory page", () => {
     });
     expect(canvas.parentElement?.dataset.controls).not.toBe("hidden");
     expect(draws.mock.calls.at(-1)?.[4].selectedId).toBe("m2");
-    expect(buttons("Legend and zoom")[0]?.getAttribute("aria-expanded")).toBe("false");
+    expect(buttons("Legend")[0]?.getAttribute("aria-expanded")).toBe("false");
   });
 
   it("pinches around the moving midpoint without interpreting either release as a tap", async () => {
@@ -824,7 +837,7 @@ describe("memory page", () => {
         canvas.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
       }
     });
-    const toggle = buttons("图例与缩放")[0];
+    const toggle = buttons("图例")[0];
     await click(toggle);
     await act(async () => {
       const zoom = buttons("放大")[0];
@@ -834,7 +847,8 @@ describe("memory page", () => {
       );
     });
     expect(document.activeElement).toBe(toggle);
-    expect(buttons("放大")).toHaveLength(0);
+    expect(buttons("放大")).toHaveLength(1);
+    expect(document.querySelector(".cx-memory-legend")).toBeNull();
     expect(buttons("退出全屏")).toHaveLength(1);
     expect(document.querySelector(".cx-memory-panel")).not.toBeNull();
     await click(toggle);
@@ -846,11 +860,18 @@ describe("memory page", () => {
   it("offers full screen, and fit only while a graph is drawn", async () => {
     render({});
     expect(buttons("Full screen")).toHaveLength(1);
-    expect(buttons("Fit to view")).toHaveLength(0);
-    await click(buttons("Legend and zoom")[0]);
+    expect(buttons("Fit to view")).toHaveLength(1);
+    const zoom = buttons("Zoom in")[0];
+    await click(zoom);
+    expect(document.querySelector(".cx-memory-legend")).toBeNull();
+    await click(buttons("Legend")[0]);
+    expect(buttons("Zoom in")[0]).toBe(zoom);
+    expect(document.querySelector(".cx-memory-legend")?.id).toBe(
+      buttons("Legend")[0]?.getAttribute("aria-controls"),
+    );
     expect(buttons("Fit to view")).toHaveLength(1);
     await toList();
-    expect(buttons("Legend and zoom")).toHaveLength(0);
+    expect(buttons("Legend")).toHaveLength(0);
     host?.unmount();
     render({ data: pageData({ nodes: [], edges: [], total: 0 }) });
     expect(buttons("Full screen")).toHaveLength(1);

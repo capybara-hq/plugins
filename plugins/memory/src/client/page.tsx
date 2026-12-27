@@ -72,6 +72,7 @@ import {
   SearchResults,
   State,
   selectionPoint,
+  setCompactControls,
   TypeDot,
 } from "./memory-controls.js";
 
@@ -727,8 +728,7 @@ function GraphView(props: GraphViewProps) {
         stage.dataset.controls = edge;
       }
       const availableWidth = edge === "left" || edge === "right" ? space : w;
-      const compact = availableWidth < 212 ? "true" : "false";
-      if (stage.dataset.compact !== compact) stage.dataset.compact = compact;
+      setCompactControls(stage, availableWidth);
       const limit = `${space}px`;
       if (stage.style.getPropertyValue("--cx-memory-space") !== limit) {
         stage.style.setProperty("--cx-memory-space", limit);
