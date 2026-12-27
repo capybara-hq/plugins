@@ -278,7 +278,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
     const blocked = await reach(a, row.deviceId, b, true);
     if (blocked === "offline") throw new Error(OFFLINE_TEXT);
     if (blocked !== undefined)
-      return failTurn(a, blocked === "host_consent_missing" ? "policy" : "target_unavailable");
+      return failTurn(a, blocked === "host_consent_missing" ? blocked : "target_unavailable");
     // A slow ensure can outlive the report, a preference edit or the enrollment.
     const owner = { orgId: a.orgId, accountId: a.accountId };
     const device = await deviceOf(a, row.deviceId, b);
@@ -499,7 +499,7 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
       // markStarted write cannot turn this new message into another launch.
       const blocked = await reach(a, row.deviceId, b);
       if (blocked !== undefined)
-        return failTurn(a, blocked === "host_consent_missing" ? "policy" : "target_unavailable");
+        return failTurn(a, blocked === "host_consent_missing" ? blocked : "target_unavailable");
       const reply = await ask(
         a,
         row.deviceId,
