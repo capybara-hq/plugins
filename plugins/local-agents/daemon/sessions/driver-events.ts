@@ -9,6 +9,7 @@ import type {
 import { toExternalEvents } from "../events.js";
 import { failureFields } from "../failure.js";
 import { type DriverEvent, OPEN_REQUESTS_MAX } from "../protocol.js";
+import { persistDriverIdentity } from "./store.js";
 import { closeEvents, exclusive, type Live, type SessionContext, takeOpen } from "./types.js";
 
 export async function emitExternal(
@@ -142,8 +143,7 @@ async function applyDriverEvent(
     return;
   switch (e.type) {
     case "session":
-      live.meta.driverSessionId = e.sessionId;
-      await ctx.store.write(live.meta);
+      await persistDriverIdentity(ctx.store, live.meta, { driverSessionId: e.sessionId });
       return;
     case "turn":
       if (turnId) await endTurn(ctx, live, e, turnId);
