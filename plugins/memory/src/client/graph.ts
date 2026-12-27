@@ -513,6 +513,25 @@ function bezier(
 const colourOf = (pal: Palette, n: SimNode): string =>
   n.kind === "agent" ? pal.agent : n.type === null ? pal.muted : pal.type[n.type];
 
+const graphemes =
+  typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+
+/** Preserve the full name in the selector and layout. Only the canvas caption is shortened. */
+function agentCaption(ctx: CanvasRenderingContext2D, name: string, room: number): string {
+  if (room <= 0) return "";
+  if (ctx.measureText(name).width <= room) return name;
+  if (ctx.measureText("…").width > room) return "";
+  if (!graphemes) return "…";
+  let prefix = "";
+  for (const { segment } of graphemes.segment(name)) {
+    if (ctx.measureText(prefix + segment + "…").width > room) break;
+    prefix += segment;
+  }
+  return prefix + "…";
+}
+
 /** Draws one frame. */
 export function draw(
   ctx: CanvasRenderingContext2D,
@@ -727,7 +746,9 @@ export function draw(
     ctx.fillStyle = n.kind === "dir" ? pal.muted : pal.ink;
     if (n.kind === "agent") {
       ctx.textAlign = "center";
-      ctx.fillText(n.label, p.x, p.y + n.r + 18 * px);
+      const center = cam.x + p.x * k;
+      const room = Math.min(168, st.width * 0.4, 2 * (Math.min(center, st.width - center) - 8));
+      ctx.fillText(agentCaption(ctx, n.label, room * px), p.x, p.y + n.r + 18 * px);
     } else {
       ctx.textAlign = "left";
       const label = n.kind === "dir" ? `${n.label}/` : n.label;

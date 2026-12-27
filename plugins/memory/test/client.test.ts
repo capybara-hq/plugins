@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import type { EmptyStateProps, SegmentedProps } from "@capybara-hq/plugin-client";
 import { type FakeHost, renderWithFakeHost } from "@capybara-hq/plugin-client/testing";
 import { act, createElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -82,6 +83,25 @@ function installDesign(): void {
           "data-fake-design": "Button",
         },
         p.children,
+      ),
+    EmptyState: ({ text, hint }: EmptyStateProps) =>
+      createElement("div", { "data-fake-design": "EmptyState" }, text, hint),
+    Segmented: ({ options, value, onChange, label }: SegmentedProps) =>
+      createElement(
+        "div",
+        { "aria-label": label, "data-fake-design": "Segmented" },
+        options.map((option) =>
+          createElement(
+            "button",
+            {
+              type: "button",
+              key: option.value,
+              "aria-pressed": value === option.value,
+              onClick: () => onChange(option.value),
+            },
+            option.label,
+          ),
+        ),
       ),
     KeyValue: ({ rows }: { rows: { k: ReactNode; v: ReactNode }[] }) =>
       createElement(
@@ -178,7 +198,11 @@ beforeEach(() => {
     () =>
       new Proxy(
         {},
-        { get: () => () => {}, set: () => true },
+        {
+          get: (_, key) =>
+            key === "measureText" ? (value: string) => ({ width: value.length * 8 }) : () => {},
+          set: () => true,
+        },
       ) as unknown as CanvasRenderingContext2D,
   );
   vi.stubGlobal("requestAnimationFrame", () => {
@@ -207,23 +231,30 @@ describe("memory page", () => {
     expect(document.querySelector("canvas.cx-memory-canvas")?.getAttribute("aria-label")).toContain(
       "3 memories",
     );
+    expect(
+      document.querySelector('[data-fake-design="Segmented"]')?.getAttribute("aria-label"),
+    ).toBe("View");
     await toList();
+    expect(buttons("List")[0]?.getAttribute("aria-pressed")).toBe("true");
     expect(rows().map((r) => r.dataset.memoryId)).toEqual(["m2", "m3", "m1"]);
   });
 
-  it("fills the page with the 全屏 button (no Fullscreen API) and leaves it with Escape", async () => {
+  it("requests leftover space only while the populated view is inside the host frame", async () => {
     render({});
     await flush();
     const page = () => document.querySelector<HTMLElement>(".cx-memory-page");
     expect(page()?.dataset.fullscreen).toBe("false");
+    expect(page()?.dataset.cbFillBody).toBe("true");
     await click(buttons("Full screen")[0]);
     expect(page()?.dataset.fullscreen).toBe("true");
+    expect(page()?.dataset.cbFillBody).toBeUndefined();
     expect(buttons("Exit full screen")).toHaveLength(1);
     await act(async () => {
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     });
     await flush();
     expect(page()?.dataset.fullscreen).toBe("false");
+    expect(page()?.dataset.cbFillBody).toBe("true");
     expect(buttons("Full screen")).toHaveLength(1);
   });
 
@@ -615,16 +646,24 @@ describe("memory page", () => {
         total: 0,
       }),
     });
-    expect(text()).toContain("No memories yet");
+    expect(document.querySelector('[data-fake-design="EmptyState"]')?.textContent).toContain(
+      "No memories yet",
+    );
     expect(document.querySelector("canvas")).toBeNull();
   });
 
   it("a selection with no memories keeps the toolbar thin: no search, no view toggle, a compact page", () => {
     render({ data: pageData({ nodes: [], edges: [], total: 0 }) });
-    expect(text()).toContain("No memories yet");
+    expect(document.querySelector('[data-fake-design="EmptyState"]')?.textContent).toContain(
+      "No memories yet",
+    );
     expect(document.querySelector(".cx-memory-search")).toBeNull();
-    expect(document.querySelector(".cx-memory-toggle")).toBeNull();
+    expect(buttons("Full screen")).toHaveLength(1);
+    expect(document.querySelector('[data-fake-design="Segmented"]')).toBeNull();
     expect(document.querySelector(".cx-memory-page")?.getAttribute("data-empty")).toBe("true");
+    expect(document.querySelector(".cx-memory-page")?.hasAttribute("data-cb-fill-body")).toBe(
+      false,
+    );
   });
 
   it("keeps the graph and selection stable when opening controls and zooming on touch", async () => {

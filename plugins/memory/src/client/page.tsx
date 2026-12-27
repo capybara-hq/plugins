@@ -2,8 +2,10 @@ import {
   Badge,
   Button,
   Disclosure,
+  EmptyState,
   Icon,
   KeyValue,
+  Segmented,
   Select,
   Spinner,
   Stack,
@@ -462,7 +464,7 @@ export function MemoryPage() {
     );
   }
   if (data.selection.agentId === null && data.agents.length === 0 && !data.canAdmin) {
-    return <State icon="empty" title={t(COPY.emptyTitle)} body={t(COPY.emptyBody)} />;
+    return <EmptyState text={t(COPY.emptyTitle)} hint={t(COPY.emptyBody)} />;
   }
 
   const nodes = loaded.nodes;
@@ -476,12 +478,14 @@ export function MemoryPage() {
     data.members?.find((m) => m.id === data.selection.accountId)?.name ?? data.selection.accountId;
   const highlight = hits === null ? null : new Set(hits.map((h) => h.id));
   const empty = nodes.length === 0;
+  const emptyPage = empty && hits === null;
 
   return (
     <div
       className="cx-memory-page"
       data-panel={openId !== null ? "open" : "closed"}
-      data-empty={empty && hits === null ? "true" : "false"}
+      data-empty={emptyPage ? "true" : "false"}
+      data-cb-fill-body={!emptyPage && !fullscreen ? "true" : undefined}
       data-fullscreen={fullscreen ? "true" : "false"}
     >
       <form
@@ -524,7 +528,7 @@ export function MemoryPage() {
               type="search"
               ref={searchInput}
               value={query}
-              placeholder={t(COPY.search)}
+              placeholder={t(COPY.searchPlaceholder)}
               aria-label={t(COPY.search)}
               maxLength={500}
               disabled={data.selection.agentId === null}
@@ -542,25 +546,17 @@ export function MemoryPage() {
               : t(count(Math.max(data.total, nodes.length)))}
           </Text>
           {empty ? null : (
-            <fieldset className="cx-memory-toggle">
-              <legend className="cx-memory-sr">{t(COPY.view)}</legend>
-              <button
-                type="button"
-                className="cx-memory-toggle-item"
-                aria-pressed={shown === "graph"}
-                onClick={() => setShown("graph")}
-              >
-                {t(COPY.graph)}
-              </button>
-              <button
-                type="button"
-                className="cx-memory-toggle-item"
-                aria-pressed={shown === "list"}
-                onClick={() => setShown("list")}
-              >
-                {t(COPY.list)}
-              </button>
-            </fieldset>
+            <Segmented
+              label={t(COPY.view)}
+              options={[
+                { value: "graph", label: t(COPY.graph) },
+                { value: "list", label: t(COPY.list) },
+              ]}
+              value={shown}
+              onChange={(value) => {
+                if (value === "graph" || value === "list") setShown(value);
+              }}
+            />
           )}
           <Button
             variant="ghost"
@@ -568,7 +564,7 @@ export function MemoryPage() {
             aria-label={fullscreen ? t(COPY.exitFullscreen) : t(COPY.fullscreen)}
             onClick={toggleFullscreen}
           >
-            <Icon name={fullscreen ? "minimize-2" : "maximize-2"} size={14} />
+            <Icon name={fullscreen ? "minimize-2" : "maximize-2"} size={16} />
           </Button>
         </div>
       </form>
@@ -603,10 +599,10 @@ export function MemoryPage() {
             />
           ) : null}
           {empty ? (
-            <State
-              icon="empty"
-              title={t(COPY.emptyTitle)}
-              body={t(
+            <EmptyState
+              size="panel"
+              text={t(COPY.emptyTitle)}
+              hint={t(
                 data.selection.agentId === null
                   ? COPY.emptyBody
                   : editable
@@ -655,14 +651,13 @@ export function MemoryPage() {
   );
 }
 
-function State(props: { icon: string; title: string; body?: string; children?: ReactNode }) {
+function State(props: { icon: string; title: string; children?: ReactNode }) {
   return (
     <div className="cx-memory-state">
       <span className="cx-memory-state-icon" aria-hidden="true">
         <Icon name={props.icon} size={16} />
       </span>
       <Text variant="h3">{props.title}</Text>
-      {props.body !== undefined ? <Text tone="muted">{props.body}</Text> : null}
       {props.children}
     </div>
   );

@@ -27,6 +27,7 @@ export const COPY = {
   agent: { zh: "智能体", en: "Agent" },
   member: { zh: "成员", en: "Member" },
   search: { zh: "搜索记忆", en: "Search memories" },
+  searchPlaceholder: { zh: "搜索记忆", en: "Search" },
   clearSearch: { zh: "清除搜索", en: "Clear search" },
   noHits: { zh: "没有找到相关的记忆。", en: "No matching memories." },
   graph: { zh: "图谱", en: "Graph" },

@@ -244,6 +244,7 @@ describe("drawing", () => {
 
   /** A 2D context that records the fill styles of the arcs it fills, and the dashes it strokes. */
   function recorder() {
+    const labels: string[] = [];
     const fills: string[] = [];
     const dashes: number[][] = [];
     let fillStyle = "";
@@ -252,6 +253,9 @@ describe("drawing", () => {
       {},
       {
         get(_t, key) {
+          if (key === "measureText")
+            return (text: string) => ({ width: Array.from(text).length * 8 });
+          if (key === "fillText") return (text: string) => labels.push(text);
           if (key === "fill") return () => fills.push(fillStyle);
           if (key === "setLineDash")
             return (d: number[]) => {
@@ -267,7 +271,7 @@ describe("drawing", () => {
         },
       },
     ) as unknown as CanvasRenderingContext2D;
-    return { ctx, fills, dashes };
+    return { ctx, fills, dashes, labels };
   }
 
   const state = (motion: boolean) => ({
@@ -280,6 +284,18 @@ describe("drawing", () => {
     focus: -1,
     selectedId: null,
     highlight: null,
+  });
+
+  it("fits the agent name beside the graph edge without splitting a grapheme or changing the original", () => {
+    const name = "Dev👩‍💻" + "团队".repeat(30);
+    const sim = layout({ nodes: NODES, edges: EDGES, agentLabel: name }, { now: NOW });
+    const r = recorder();
+    draw(r.ctx, sim, { k: 1, x: 32, y: 100 }, palette, { ...state(false), width: 286 });
+    expect(r.labels[0]).toBe("Dev…");
+    expect(sim.nodes[0]?.label).toBe(name);
+    const short = recorder();
+    draw(short.ctx, build(), { k: 1, x: 143, y: 100 }, palette, { ...state(false), width: 286 });
+    expect(short.labels[0]).toBe("Helper");
   });
 
   it("colours memories by type from the palette and dashes only semantic edges", () => {

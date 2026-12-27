@@ -16,10 +16,15 @@
   display: flex;
   flex-direction: column;
   gap: var(--cb-space-3);
+  /* Intrinsic height for hosts without the detail frame fill contract. */
   height: clamp(520px, calc(100dvh - 180px), 1400px);
   min-height: 0;
   font-family: var(--cb-font-prose);
   color: var(--cb-ink);
+}
+
+.cx-memory-page[data-cb-fill-body="true"] {
+  min-height: 520px;
 }
 
 /* No memories: the page is as tall as what it shows, not a viewport-high empty box. */
@@ -123,8 +128,7 @@
 .cx-memory-canvas:focus-visible,
 .cx-memory-row:focus-visible,
 .cx-memory-hit:focus-visible,
-.cx-memory-link:focus-visible,
-.cx-memory-toggle-item:focus-visible {
+.cx-memory-link:focus-visible {
   outline: none;
   border-color: var(--cb-accent);
   box-shadow: 0 0 0 3px var(--cb-focus-ring);
@@ -183,28 +187,33 @@
   margin-left: auto;
 }
 
-.cx-memory-toggle {
-  display: inline-flex;
-  padding: 2px;
-  border: 1px solid var(--cb-line);
-  border-radius: var(--cb-radius-sm);
-  background: var(--cb-panel-2);
+/* Put a short agent name and search on one line when they fit. A member
+   picker or a long name can still give search its own line. */
+@media (max-width: 599px) {
+  .cx-memory-toolbar {
+    gap: var(--cb-space-2);
+  }
+  .cx-memory-toolbar:has(.cx-memory-field + .cx-memory-field) .cx-memory-field-label {
+    flex: 0 0 4em;
+  }
+  .cx-memory-search {
+    flex-basis: 128px;
+    min-width: 0;
+    max-width: none;
+  }
+  .cx-memory-page[data-empty="false"] .cx-memory-toolbar-end {
+    width: 100%;
+    gap: var(--cb-space-2);
+  }
+  .cx-memory-toolbar-end > :first-child {
+    margin-inline-end: auto;
+  }
 }
 
-.cx-memory-toggle-item {
-  padding: 2px var(--cb-space-2);
-  border: 1px solid transparent;
-  border-radius: calc(var(--cb-radius-sm) - 1px);
-  background: none;
-  color: var(--cb-muted);
-  font: inherit;
-  font-size: var(--cb-type-small-size);
-  cursor: pointer;
-}
-
-.cx-memory-toggle-item[aria-pressed="true"] {
-  background: var(--cb-selected);
-  color: var(--cb-ink);
+@media (max-width: 599px), (any-pointer: coarse) {
+  .cx-memory-search {
+    height: var(--cb-touch-hit, 44px);
+  }
 }
 
 /* ---------- Banners and states ---------- */
@@ -238,7 +247,8 @@
 }
 
 /* No memories: a compact empty state, not a viewport-high blank panel. */
-.cx-memory-page[data-empty="true"] .cx-memory-state {
+.cx-memory-page[data-empty="true"] .cx-memory-main {
+  justify-content: center;
   min-height: 220px;
 }
 
@@ -743,11 +753,6 @@
 
 [data-cap-state~="motion=reduced"] .cx-memory-panel {
   animation: none;
-}
-
-.cx-memory-toggle {
-  margin: 0;
-  min-width: 0;
 }
 
 .cx-memory-rows {
