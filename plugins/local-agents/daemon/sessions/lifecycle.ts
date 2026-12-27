@@ -2,7 +2,7 @@
 
 import type { ServiceControlEnvelope, TreeStop } from "@capybara-hq/plugin-sdk";
 import { sameTree, targetOf } from "../trees.js";
-import { admittedDirectory } from "../workspace.js";
+import { stillAdmittedDirectory } from "../workspace.js";
 import { closeRequests, emitExternal, emitState, endTurn } from "./driver-events.js";
 import { closeEvents, type EndReason, exclusive, type Live, type SessionContext } from "./types.js";
 
@@ -39,7 +39,32 @@ function candidate(ctx: SessionContext, live: Live) {
   return proof.disposition;
 }
 
-async function stopFenced(ctx: SessionContext, live: Live) {
+const VERIFY_MS = 200;
+
+/** A stalled filesystem may occupy one slot, never a growing backlog of optional reads. */
+async function verified(ctx: SessionContext, live: Live): Promise<boolean> {
+  if (ctx.verifyingResume) return false;
+  ctx.verifyingResume = true;
+  const deadline = performance.now() + VERIFY_MS;
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), VERIFY_MS);
+  });
+  // The losing promise cannot mutate a fence. Release the slot only once its I/O has settled.
+  const check = stillAdmittedDirectory(live.binding, ctx.home, live.launchCwd)
+    .then((ok) => ok && performance.now() < deadline && ctx.store.matches(live.meta))
+    .catch(() => false)
+    .finally(() => {
+      ctx.verifyingResume = false;
+    });
+  try {
+    return (await Promise.race([check, timeout])) && performance.now() < deadline;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function stopFenced(ctx: SessionContext, live: Live, mode: "shutdown" | "terminate") {
   let seal: ReturnType<SessionContext["trees"]["fence"]>;
   let resume: ReturnType<typeof candidate>;
   try {
@@ -53,19 +78,10 @@ async function stopFenced(ctx: SessionContext, live: Live) {
     live.settled = false;
     await live.driver.stop();
   }
-  // No extra filesystem reads before stop. Verify the last successful turn's
-  // exact journal, including its owner and tree receipt, before committing the hint.
-  if (!seal || !resume) return;
-  try {
-    if (
-      admittedDirectory(live.binding, live.meta.cwd, ctx.home) !== live.launchCwd ||
-      !(await ctx.store.matches(live.meta))
-    )
-      return;
-  } catch {
-    return;
-  }
-  seal(live.binding.conversationId, resume);
+  // An exited leader can leave descendants behind. Reap those before any hint I/O.
+  // Shutdown retains its existing recovery-time confirmation before publication.
+  if (mode === "terminate") await ctx.trees.confirm(live.binding);
+  if (seal && resume && (await verified(ctx, live))) seal(live.binding.conversationId, resume);
 }
 
 /**
@@ -82,7 +98,7 @@ export async function closeAllSessions(ctx: SessionContext): Promise<void> {
   }
   await Promise.all(
     lives.map((l) =>
-      stopFenced(ctx, l).catch((e: unknown) => ctx.log(`stop on close: ${String(e)}`)),
+      stopFenced(ctx, l, "shutdown").catch((e: unknown) => ctx.log(`stop on close: ${String(e)}`)),
     ),
   );
   await Promise.all(lives.map((l) => l.chain.catch(() => undefined)));
@@ -162,8 +178,7 @@ async function runTermination(
   reason: "cancelled" | "interrupted",
 ): Promise<void> {
   // Even a failed journal write must stop execution. Never acknowledge it as durable.
-  await stopFenced(ctx, live);
-  await ctx.trees.confirm(live.binding);
+  await stopFenced(ctx, live, "terminate");
   await exclusive(live, async () => {
     if (ctx.isClosed()) return;
     await closeRequests(ctx, live, reason === "cancelled" ? "cancelled" : "stopped");

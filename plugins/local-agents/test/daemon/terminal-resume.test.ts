@@ -8,6 +8,7 @@ import { EventEmitter } from "../../daemon/events.js";
 import { type FakeDriver, FakeRegistry } from "../../daemon/fake-driver.js";
 import type { AgentKind, AgentRegistry, Driver, DriverSink } from "../../daemon/protocol.js";
 import { SessionStore } from "../../daemon/sessions.js";
+import { TreeStore } from "../../daemon/trees.js";
 import { fakeMachine } from "./drivers/helpers.js";
 import {
   admittedRequest,
@@ -105,7 +106,7 @@ async function ready(cwd: string | null = process.cwd()) {
   const proof = { sessionId: "fake-c", cwd: driver.cwd, disposition: "attempt" as const };
   driver.resumeEvidence = () => proof;
   const store = new SessionStore(d.stateDir);
-  return { d, driver, proof, store, file: join(store.dir("c"), "meta.json") };
+  return { d, driver, registry, proof, store, file: join(store.dir("c"), "meta.json") };
 }
 
 it("binds free mode to the admitted device directory", async () => {
@@ -269,4 +270,57 @@ it.each(["hold", "fail"])("forgets a completed turn when a later turn enters %s"
       (b) => !!b.events?.some((e) => e.type === "external_turn" && e.payload.state === "failed"),
     );
   await end(d);
+});
+
+it("confirms exit and acknowledges stop while the journal check is stalled", async () => {
+  const { d, driver, registry } = await ready();
+  const gate = deferred();
+  const entered = deferred();
+  const stopped = vi.spyOn(driver, "stop");
+  const confirmed = vi.spyOn(TreeStore.prototype, "confirm");
+  const checked = vi.spyOn(SessionStore.prototype, "matches").mockImplementation(async () => {
+    entered.resolve();
+    await gate.promise;
+    return true;
+  });
+  const stopping = d.daemon.sessions.control({ kind: "stopTree", ...work });
+  try {
+    await entered.promise;
+    expect(stopped).toHaveBeenCalledOnce();
+    expect(confirmed).toHaveBeenCalledOnce();
+    expect(await stopping).toEqual(work);
+    await terminal(d);
+    // Timed-out work retains the only slot until it actually completes.
+    expect(
+      await admittedRequest(d.socketPath, { ...start, conversationId: "other" }, "next"),
+    ).toEqual({ ok: true });
+    await d.events.next(turnEnded("other"));
+    const next = registry.drivers[1] as Driver;
+    next.resumeEvidence = () => ({
+      sessionId: "fake-other",
+      cwd: start.cwd,
+      disposition: "attempt",
+    });
+    expect(await rawRequest(d.socketPath, undefined, { ...stop, treeId: "next" })).toEqual({
+      ...work,
+      treeId: "next",
+    });
+    expect(checked).toHaveBeenCalledOnce();
+  } finally {
+    gate.resolve();
+    await stopping;
+  }
+  expect(await rawRequest(d.socketPath, undefined, stop)).toEqual(work);
+  await d.events.next(
+    (b) => b.conversationId === "other" && !!b.events?.some((e) => e.type === "tree_ended"),
+  );
+  expect(
+    d.events.bodies
+      .flatMap((b) => b.events ?? [])
+      .filter((e) => e.type === "tree_ended")
+      .map((e) => e.payload),
+  ).toEqual([
+    { ...work, reason: "interrupted" },
+    { ...work, treeId: "next", reason: "interrupted" },
+  ]);
 });
