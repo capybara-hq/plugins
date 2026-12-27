@@ -24,12 +24,14 @@ export class ServiceRestarting extends Error {
     super("Restarting the local agent service…");
   }
 }
+type Disposition = "attempt" | "new_conversation";
 interface TreeRecord {
   work: TreeStop;
   stopped: boolean;
   launching?: boolean;
   conversationId?: string;
   group?: AgentGroup;
+  resume?: Disposition;
   reason?: TreeEnded["payload"]["reason"];
   processes: [number, string][];
 }
@@ -216,6 +218,14 @@ export class TreeStore {
           r.group.start !== r.processes[0]?.[1]))
     )
       throw Error("Invalid tree record.");
+    // Optional display evidence must never quarantine a stop obligation.
+    if (
+      !r.stopped ||
+      !r.reason ||
+      r.reason === "failed" ||
+      (r.resume !== "attempt" && r.resume !== "new_conversation")
+    )
+      delete r.resume;
     return r;
   }
   private save(r: TreeRecord, dir = this.dir) {
@@ -282,7 +292,24 @@ export class TreeStore {
     const r = this.read(work);
     if (!r) {
       if (!this.sealed) this.reserve({ work: targetOf(work), stopped: true, processes: [] });
-    } else if (!r.stopped) this.save({ ...r, stopped: true, reason });
+    } else if (!r.stopped) {
+      this.save({ ...r, stopped: true, reason });
+      // Only the first fence can seal a disposition, after stop and before notification.
+      // A crash before verification leaves the reason alone. Recovery cannot guess.
+      return (conversationId: string, resume: Disposition) => {
+        const current = this.read(work);
+        if (
+          current?.stopped &&
+          current.reason === reason &&
+          !current.resume &&
+          current.conversationId === conversationId &&
+          current.conversationId === r.conversationId &&
+          !this.reconciling.has(this.path(work))
+        )
+          this.save({ ...current, resume });
+      };
+    }
+    return undefined;
   }
   async confirm(work: TreeStop, dir = this.dir) {
     const r = this.read(work, dir);
@@ -307,7 +334,7 @@ export class TreeStore {
       if (!r.conversationId) throw Error("Missing tree conversation.");
       await this.notify(r.conversationId, {
         type: "tree_ended",
-        payload: { ...targetOf(work), reason: r.reason },
+        payload: { ...targetOf(work), reason: r.reason, ...(r.resume && { resume: r.resume }) },
       });
       this.save({ work: r.work, stopped: true, processes: [] }, dir);
       this.pending.delete(file);

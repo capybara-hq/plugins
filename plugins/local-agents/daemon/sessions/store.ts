@@ -1,7 +1,18 @@
 // On-disk session journal store: `<state>/sessions/<conversation>/{meta.json,events.jsonl}`.
 
 import { randomUUID } from "node:crypto";
-import { appendFile, lstat, mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
+import { constants } from "node:fs";
+import {
+  appendFile,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+} from "node:fs/promises";
 import { join } from "node:path";
 import type { ExternalEvent } from "@capybara-hq/plugin-sdk";
 import { MAX_CONVERSATION_ID, type SessionMeta, type SessionStoreHandle } from "./types.js";
@@ -65,6 +76,31 @@ export class SessionStore implements SessionStoreHandle {
     }
     // A failure here leaves the replacement visible, but we must not acknowledge it.
     await syncDirectory(dir);
+  }
+
+  /** Only check a known, synced snapshot. A readable journal alone cannot establish recovery. */
+  async matches(meta: SessionMeta): Promise<boolean> {
+    const dir = this.dir(meta.conversationId);
+    if ((await realpath(dir)) !== dir) return false;
+    const expected = Buffer.from(JSON.stringify(meta));
+    const path = join(dir, "meta.json");
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = await file.stat({ bigint: true });
+      if (!stat.isFile() || stat.nlink !== 1n || stat.size !== BigInt(expected.length))
+        return false;
+      const buffer = Buffer.alloc(expected.length + 1);
+      const { bytesRead } = await file.read(buffer);
+      if (bytesRead !== expected.length || !expected.equals(buffer.subarray(0, bytesRead)))
+        return false;
+      // An atomic replacement leaves a readable handle to the previous session.
+      const current = await lstat(path, { bigint: true });
+      return (
+        current.dev === stat.dev && current.ino === stat.ino && current.ctimeNs === stat.ctimeNs
+      );
+    } finally {
+      await file.close();
+    }
   }
 
   async read(conversationId: string): Promise<SessionMeta | undefined> {

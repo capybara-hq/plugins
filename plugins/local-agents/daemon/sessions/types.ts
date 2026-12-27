@@ -78,6 +78,11 @@ export interface Live {
   /** Driver events and the calls that change a session run one after another. */
   chain: Promise<unknown>;
   binding: ServiceAdmission;
+  readonly launchCwd: string;
+  launched?: boolean;
+  settled?: boolean;
+  /** Count before enqueueing a session event. A failed write never releases its slot. */
+  unconfirmedIdentities: number;
   requests: Map<string, Extract<DriverEvent, { type: "request" }>>;
   revoked?: boolean;
   stopping?: Promise<void>;
@@ -92,6 +97,7 @@ export interface SessionStoreHandle {
   readonly stateDir: string;
   dir(conversationId: string): string;
   write(meta: SessionMeta): Promise<void>;
+  matches(meta: SessionMeta): Promise<boolean>;
   read(conversationId: string): Promise<SessionMeta | undefined>;
   list(): Promise<SessionMeta[]>;
   appendEvents(conversationId: string, events: ExternalEvent[]): Promise<void>;
