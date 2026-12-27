@@ -1141,6 +1141,7 @@ describe("usage", () => {
       {
         deviceId: MAC,
         kind: "codex",
+        inventoryAt: new Date(now).toISOString(),
         fetchedAt: new Date(now).toISOString(),
         plan: "pro",
         account: "me@example.com",

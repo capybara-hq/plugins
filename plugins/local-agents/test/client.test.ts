@@ -101,6 +101,7 @@ function richer() {
   g.design = wrapped;
 }
 
+const INVENTORY = "2026-12-21T00:00:00.000Z";
 const DEVICES: DevicesResult = {
   refreshing: false,
   devices: [
@@ -114,6 +115,7 @@ const DEVICES: DevicesResult = {
       agents: [
         {
           kind: "claude",
+          checkedAt: INVENTORY,
           label: "Claude Code",
           status: "ready",
           version: "2.1.3",
@@ -172,6 +174,7 @@ const USAGE: UsageResult = {
     {
       deviceId: "dev-mac",
       kind: "claude",
+      inventoryAt: INVENTORY,
       fetchedAt: new Date().toISOString(),
       plan: "Max",
       account: "me@example.com",
@@ -1253,3 +1256,35 @@ it.each(["zh", "en"] as const)(
     expect(document.querySelectorAll("a")).toHaveLength(2);
   },
 );
+it("drops the previous account when its usage arrives after a rescan", async () => {
+  const devices = structuredClone(DEVICES);
+  const agent = devices.devices[0]?.agents[0];
+  if (!agent) throw Error("fixture");
+  const late = deferred<UsageResult>();
+  const options = { devices, usage: late.promise };
+  mount(options);
+  await flush();
+  await openDetails();
+  agent.checkedAt = "2026-12-22T00:00:00.000Z";
+  host?.invalidate(["devices"]);
+  await flush();
+  late.resolve(USAGE);
+  await flush();
+  expect(text()).not.toMatch(/%|me@example|Max/);
+  options.usage = Promise.resolve({
+    ...USAGE,
+    usage: USAGE.usage.map((row) => ({
+      ...row,
+      inventoryAt: String(agent.checkedAt),
+      account: "current@example.com",
+    })),
+  });
+  host?.invalidate(["usage"]);
+  await flush();
+  expect(text()).toContain("current@example.com");
+  expect(text()).toContain("7%");
+  delete agent.checkedAt;
+  host?.invalidate(["devices"]);
+  await flush();
+  expect(text()).not.toMatch(/%|current@example|Max/);
+});

@@ -122,6 +122,8 @@ export interface UsageWindowView {
 
 /** An agent's usage: windows, or `unsupported` with the reason. */
 export interface UsageView {
+  /** The tool observation this reading belongs to, matched against AgentView.checkedAt. */
+  inventoryAt: string;
   deviceId: string;
   kind: AgentKind;
   windows?: UsageWindowView[];

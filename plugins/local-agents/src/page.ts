@@ -513,6 +513,7 @@ export function createPage(deps: PageDeps) {
       const base = {
         deviceId: row.deviceId,
         kind: row.kind,
+        inventoryAt: row.inventoryAt,
         fetchedAt: row.fetchedAt.toISOString(),
       };
       if ("unsupported" in row.report) out.push({ ...base, unsupported: row.report.reason });

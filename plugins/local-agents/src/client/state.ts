@@ -125,8 +125,11 @@ export function entries(devices: Device[], reports: UsageView[], now: number): E
       .map((a) => {
         const s = state(d, a);
         const usage =
-          a.showInPicker && canStart(s)
-            ? reports.find((u) => u.deviceId === d.deviceId && u.kind === a.kind)
+          a.checkedAt && a.showInPicker && canStart(s)
+            ? reports.find(
+                (u) =>
+                  u.deviceId === d.deviceId && u.kind === a.kind && u.inventoryAt === a.checkedAt,
+              )
             : undefined;
         return { a, d, s, quota: quota(usage, now), now };
       }),
