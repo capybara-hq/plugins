@@ -14,7 +14,7 @@ import {
   useNavigate,
   usePageParams,
 } from "@capybara-hq/plugin-client";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useState, useTransition } from "react";
 import type { BoardCard, ItemFilter, ItemTypeInfo, ProjectHeader } from "../page/contract.js";
 import { cardColumnId, resolveBoardDrop } from "./board-drop.js";
 import { COPY, PRIORITY_LABEL } from "./i18n.js";
@@ -81,8 +81,20 @@ export function ProjectFrame(props: {
       params: { ...filter, ...((view === "list" || params.page !== undefined) && { page: null }) },
       replace: true,
     });
+  // The URL can lag behind a controlled input. Keep keystrokes synchronous until
+  // the host finishes navigation, then use its value again (including Back).
+  const [draft, setDraft] = useState("");
+  const [searching, startSearch] = useTransition();
   const mine = params.mine === "1";
-  const types = props.types ?? [];
+  // Removing the scope while the next query loads moves the search input into a
+  // different toolbar. Preserve only this project's type options across that gap.
+  const [scope, setScope] = useState<{ project: string; types: ItemTypeInfo[] }>();
+  useEffect(() => {
+    if (props.types) setScope({ project: props.projectKey, types: props.types });
+    else if (!props.loading) setScope(undefined);
+  }, [props.types, props.projectKey, props.loading]);
+  const types =
+    props.types ?? (props.loading && scope?.project === props.projectKey ? scope.types : []);
   const activeType = props.activeType !== undefined ? props.activeType : filterText(params.type);
 
   if (props.notFound) {
@@ -147,8 +159,12 @@ export function ProjectFrame(props: {
         activeTab: view,
         search: {
           label: t(COPY.searchItems),
-          value: filterText(params.q) ?? "",
-          onChange: (v) => changeFilter({ q: filterText(v) ?? null }),
+          value: searching ? draft : (filterText(params.q) ?? ""),
+          onChange: (v) => {
+            const q = filterText(v);
+            setDraft(q ?? "");
+            startSearch(() => changeFilter({ q: q ?? null }));
+          },
         },
       }}
       loading={props.loading}

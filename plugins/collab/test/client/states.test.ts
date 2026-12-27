@@ -2,8 +2,9 @@
 
 import type { JsonValue } from "@capybara-hq/plugin-client";
 import type { FakeHost } from "@capybara-hq/plugin-client/testing";
-import { act, createElement } from "react";
+import { act, createElement, Profiler, useState } from "react";
 import { afterEach, describe, expect, it } from "vitest";
+import { ProjectFrame } from "../../src/client/board.js";
 import { ItemForm } from "../../src/client/item-form.js";
 import { ItemPanel, ItemProperties } from "../../src/client/panel.js";
 import { ProjectsPage } from "../../src/client/router.js";
@@ -154,6 +155,73 @@ describe("project list URL state", () => {
     page: (p as unknown as ProjectItemsParams).page,
     pageSize: 50,
     canEdit: true,
+  });
+
+  it("keeps the search toolbar mounted across queries only within the same project", async () => {
+    let load: (project: string) => void;
+    function Frame() {
+      const [next, setNext] = useState<string>();
+      load = setNext;
+      const props = {
+        projectKey: next ?? "APP",
+        project: next ? undefined : PROJECT,
+        types: next ? undefined : TYPES,
+        canEdit: false,
+        notFound: false,
+        loading: Boolean(next),
+        children: null,
+      };
+      return createElement(ProjectFrame, props);
+    }
+    host = render(createElement(Frame), {
+      slot: "org.page",
+      contribution: "projects",
+      params: list,
+    });
+    await flush();
+    const scope = lastProps.ListPage?.scope;
+    expect(scope).toBeDefined();
+    await act(async () => load("APP"));
+    expect(lastProps.ListPage?.scope).toMatchObject({
+      options: (scope as { options: unknown[] }).options,
+    });
+    await act(async () => load("OTHER"));
+    expect(lastProps.ListPage?.scope).toBeUndefined();
+  });
+
+  it("keeps each keystroke visible before the host commits the search URL", async () => {
+    const search = () =>
+      (
+        lastProps.ListPage as {
+          header: { search: { value: string; onChange(value: string): void } };
+        }
+      ).header.search;
+    const seen: string[] = [];
+    host = render(
+      createElement(
+        Profiler,
+        {
+          id: "search",
+          onRender: () => {
+            if (lastProps.ListPage) seen.push(search().value);
+          },
+        },
+        createElement(ProjectsPage),
+      ),
+      {
+        slot: "org.page",
+        contribution: "projects",
+        params: { ...list, q: "old", page: "2" },
+        queries: { "project.items": items },
+      },
+    );
+    await flush();
+    for (const value of ["", "l", "lo", "log", "logi", "login"]) {
+      seen.length = 0;
+      await act(async () => search().onChange(value));
+      expect(seen[0]).toBe(value);
+    }
+    expect(host.navigations.at(-1)).toEqual({ params: { q: "login", page: null }, replace: true });
   });
 
   it("resets the page in the same navigation as each filter or sort change", async () => {
