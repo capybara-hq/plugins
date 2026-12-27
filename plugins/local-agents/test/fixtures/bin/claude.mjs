@@ -79,12 +79,20 @@ const init = () => {
 const queue = [];
 let running = false;
 let interrupted;
+let inputId;
 const permissions = new Map();
 let msgN = 0;
 let controlN = 0;
 
 const result = (isError, text, subtype = isError ? "error_during_execution" : "success") =>
-  send({ type: "result", subtype, is_error: isError, result: text, session_id: sessionId });
+  send({
+    type: "result",
+    user_message_uuid: inputId,
+    subtype,
+    is_error: isError,
+    result: text,
+    session_id: sessionId,
+  });
 
 async function runTurn(text) {
   running = true;
@@ -185,6 +193,7 @@ async function runTurn(text) {
 readJsonLines(
   (m) => {
     if (m.type === "user") {
+      if (process.env.FAKE_ECHO) inputId = m.uuid;
       if (process.env.FAKE_PROMPT) writeFileSync(process.env.FAKE_PROMPT, "prompt");
       const text = m.message.content.map((c) => c.text).join("");
       if (running) queue.push(text);

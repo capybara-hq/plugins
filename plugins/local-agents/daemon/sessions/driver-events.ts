@@ -67,6 +67,12 @@ export async function endTurn(
   pending.splice(index, 1);
   live.meta.running = pending.length > 0;
   await ctx.store.write(live.meta);
+  live.settled =
+    !live.revoked &&
+    !live.meta.running &&
+    e.state === "ended" &&
+    !e.cancelled &&
+    !live.unconfirmedIdentities;
   if (!live.meta.running) await emitState(ctx, live.meta.conversationId, "idle");
 }
 
@@ -144,6 +150,7 @@ async function applyDriverEvent(
   switch (e.type) {
     case "session":
       await persistDriverIdentity(ctx.store, live.meta, { driverSessionId: e.sessionId });
+      if (e.cwd === undefined || e.cwd === live.launchCwd) live.unconfirmedIdentities--;
       return;
     case "turn":
       if (turnId) await endTurn(ctx, live, e, turnId);
@@ -163,6 +170,10 @@ export function onDriverEvent(
   turnId?: string,
 ): void {
   if (live.revoked) return;
+  if (e.type === "session") {
+    live.settled = false;
+    live.unconfirmedIdentities++;
+  }
   if (e.type === "delta") {
     // live text, best effort: coalesced and never queued behind (or ahead of) durable events
     if (!ctx.isClosed()) ctx.deltas.offer(live.meta.conversationId, e.messageId, e.text);

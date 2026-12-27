@@ -96,11 +96,13 @@ function buildLaunchOptions(
       persist: async (session) => {
         checkLiveAdmission(ctx, live, a, generation);
         if (session.cwd !== cwd) throw Error("Session directory differs from admission.");
+        live.unconfirmedIdentities++;
         await persistDriverIdentity(ctx.store, meta, {
           driverSessionId: session.sessionId,
           driverCwd: cwd,
           ...(session.version !== undefined && { driverVersion: session.version }),
         });
+        live.unconfirmedIdentities--;
         checkLiveAdmission(ctx, live, a, generation);
       },
       claim: () => checkLiveAdmission(ctx, live, a, generation),
@@ -172,6 +174,7 @@ async function dispatchTurn(
     meta.handled = [...meta.handled, { messageId: req.messageId, work: targetOf(a) }].slice(
       -HANDLED_MAX,
     );
+    current.settled = false;
     meta.running = true;
     meta.pendingTurns.push({ treeId: a.treeId, turnId: req.messageId });
     await ctx.store.write(meta);
@@ -244,6 +247,8 @@ async function launchSession(
     meta,
     driver: ctx.registry.create(meta.kind, (e, turnId) => onDriverEvent(ctx, live, e, turnId)),
     binding: a,
+    launchCwd: cwd,
+    unconfirmedIdentities: 0,
     chain: Promise.resolve(),
     requests: new Map(),
   };
@@ -263,6 +268,7 @@ async function launchSession(
       } else {
         await live.driver.start({ ...opts, text: req.text, messageId: req.messageId });
       }
+      live.launched = true;
     });
   } catch (e) {
     await handleLaunchFailure(ctx, live, req, existing, e);
@@ -333,6 +339,7 @@ export async function executeRequest(
   if (ctx.isClosed()) throw Error("Service is closing.");
   if (req.op === "delete" || req.op === "stop") {
     const live = ctx.live.get(id);
+    if (live && req.op === "delete") live.settled = false;
     if (live) await terminateLive(ctx, live, "cancelled");
     if (req.op === "delete") await ctx.store.remove(id);
     return;
