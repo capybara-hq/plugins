@@ -1,5 +1,16 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.27
+
+### Patch Changes
+
+- d61855f: Correlate Claude Code replies with submitted inputs when supported. Ignore late replies for other inputs. An untagged success no longer dismisses a pending approval after Claude acknowledges the current input. Builds without matching echoes keep activity unknown. A conflicting result withdraws the running indicator without releasing queued input.
+- 05caf68: Keep a Codex turn active when a delayed completion belongs to an earlier turn or another thread.
+- c0cc374: Expose passive, placement-scoped activity snapshots inside the local agent daemon. Codex can confirm running and idle, and ACP can confirm idle. Claude Code can confirm activity when a reply identifies the current input. No observation launches a process or requests a refresh.
+- d0d1b72: Keep private, per-launch recovery evidence after a confirmed exchange. Missing session or storage evidence leaves recovery unknown.
+- 5ad310c: Flush session metadata before confirming a write. Keep rejected driver identity updates out of later writes by the same live session.
+- e888eae: Report whether the next message can try resuming a stopped local conversation or needs a new conversation, only when the driver and its saved session agree. Missing evidence leaves recovery unknown.
+
 ## 0.1.0-rc.26
 
 ### Patch Changes
