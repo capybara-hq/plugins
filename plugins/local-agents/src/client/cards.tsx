@@ -192,12 +192,12 @@ export function LaunchNotes({ rows }: { rows: Entry[] }) {
   );
 }
 
-function caption({ a, s }: Entry) {
+function caption({ a, s }: Entry, compact: boolean) {
   if (!a.showInPicker) return UI.hidden;
   if (s === "signedOut" || s === "update" || s === "missing") return UI[s];
   const mode = a.modes.find((m) => m.id === (a.defaults.mode || a.defaultMode));
   if (mode?.requiresOwnerReview) return TIERS[mode.tier];
-  return mode?.label ?? words("默认模式", "Default mode");
+  return mode?.label ?? (compact ? words("默认", "Default") : words("默认模式", "Default mode"));
 }
 
 function Summary({ entry }: { entry: Entry }) {
@@ -206,26 +206,40 @@ function Summary({ entry }: { entry: Entry }) {
   if (!("rows" in quota)) return null;
   const row = quota.rows[0];
   if (!row) return null;
-  const history = quota.status === "historical";
-  return (
-    <Stack gap={4}>
-      {history && (
+  const label = (window: UsageWindowView) =>
+    `${windowLabel(window, locale)}${t(words("剩余", " left"))} ${window.leftPercent}%`;
+  if (quota.status === "historical")
+    return (
+      <Stack gap={0}>
         <Text variant="small" tone="muted">
           {t(COPY.historical)} · {stamp(quota.usage.fetchedAt, locale)}
         </Text>
-      )}
-      <Text variant="small" tone="muted" title={stamp(quota.usage.fetchedAt, locale)}>
-        {windowLabel(row, locale)}
-        {t(words("剩余", " left"))} {row.leftPercent}%
-      </Text>
-      {!history && (
-        <UsageMeter
-          label={`${t(COPY.remaining)} · ${windowLabel(row, locale)}`}
-          pct={row.leftPercent}
-          remaining
-        />
-      )}
-    </Stack>
+        <Text variant="small" tone="muted">
+          {label(row)}
+        </Text>
+      </Stack>
+    );
+  return (
+    <UsageMeter
+      label={`${entry.a.label} · ${label(row)}`}
+      pct={row.leftPercent}
+      remaining
+      ringDetails={
+        <Stack gap={8}>
+          {quota.rows.map((window) => (
+            <Stack key={window.id} gap={0}>
+              <Text variant="small">{label(window)}</Text>
+              {window.resetsAt && (
+                <Text variant="micro" tone="muted">
+                  {countdown(Date.parse(window.resetsAt) - entry.now, locale === "zh")} ·{" "}
+                  {stamp(window.resetsAt, locale)}
+                </Text>
+              )}
+            </Stack>
+          ))}
+        </Stack>
+      }
+    />
   );
 }
 
@@ -265,6 +279,7 @@ export function AgentRow(props: RowProps) {
   const { a, d, s } = entry;
   const { t } = useLocale();
   const compact = useSizeClass() === "compact";
+  const inlineHistory = compact && entry.quota.status === "historical";
   const warn = a.showInPicker && (s === "signedOut" || s === "update" || s === "missing");
   const details = `${t(UI.details)} · ${title(d, a)}`;
   // ItemListItem's title only accepts a string. Keep the icon and both lines
@@ -273,20 +288,20 @@ export function AgentRow(props: RowProps) {
     <ItemListItem
       title=""
       marks={
-        <Stack direction="row" gap={12} align="center">
+        <Stack direction="row" gap={compact ? 8 : 12} align="center">
           <Avatar name={a.label} value={{ pluginIcon: a.kind }} shape="square" size={28} />
           <Stack gap={0}>
             <Text variant="h3">{a.label.replace(/ CLI$/, "")}</Text>
             <Text tone={warn ? "warn" : "muted"} variant="small">
-              {t(caption(entry))}
+              {t(caption(entry, compact))}
             </Text>
-            {compact && <Summary entry={entry} />}
+            {inlineHistory && <Summary entry={entry} />}
           </Stack>
         </Stack>
       }
       actions={
-        <Stack direction="row" align="center" gap={8}>
-          {!compact && <Summary entry={entry} />}
+        <Stack direction="row" align="center" gap={compact ? 0 : 8}>
+          {!inlineHistory && <Summary entry={entry} />}
           <QuickAction {...props} />
           <Button variant="ghost" aria-label={details} title={details} onClick={open}>
             <Icon name="chevron-right" size={16} />
