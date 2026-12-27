@@ -601,3 +601,43 @@ it("withdraws on a blocked request, queued delivery and child loss", async () =>
   crash();
   await until(() => d.observe() === undefined);
 });
+
+it.each(["current", "legacy"])(
+  "ignores a previous completion in the chunk acknowledging the next turn (%s)",
+  async (version) => {
+    const { d, m, rec } = open({ FAKE_REPLAY_COMPLETION: version });
+    await d.start(startOpts(m.dir, "hello"));
+    await rec.turn(1);
+    await d.send("ask", false);
+    const request = await rec.next(isRequest);
+    expect(rec.turns()).toHaveLength(1);
+    expect(await d.answer(request.requestId, "decline")).toBe(true);
+    expect(await rec.turn(2)).toMatchObject({ state: "ended" });
+    expect(d.observe()).toBe(version === "current" ? "idle" : undefined);
+  },
+);
+
+it("ignores another thread's completion but accepts a legacy completion without a thread", async () => {
+  const { d, m, rec } = open();
+  let complete: (threadId?: string) => void = () => {
+    throw Error("Missing child");
+  };
+  await d.start({
+    ...startOpts(m.dir, "hold"),
+    launch: {
+      ...testLaunch,
+      record(child) {
+        complete = (threadId) => {
+          const params = { threadId, turn: { id: "turn_1", status: "completed" } };
+          child.stdout.emit("data", `${JSON.stringify({ method: "turn/completed", params })}\n`);
+        };
+      },
+    },
+  });
+  complete("another-thread");
+  expect(rec.turns()).toHaveLength(0);
+  expect(d.observe()).toBe("running");
+  complete();
+  expect(rec.turns()).toHaveLength(1);
+  expect(d.observe()).toBeUndefined();
+});

@@ -381,6 +381,7 @@ function completedDetail(item: Json): string | undefined {
 type Terminal = Extract<DriverEvent, { type: "turn" }>;
 interface CodexTurn {
   acknowledgedId?: string;
+  confirmedStart?: boolean;
   id?: string;
   steered: string[];
   terminal?: Terminal;
@@ -414,7 +415,7 @@ export class CodexDriver extends BaseDriver {
     const model = this.opts?.model;
     const active: CodexTurn = { steered: [] };
     this.active = active;
-    const r = await peer.request<Json>(
+    await peer.request<Json>(
       "turn/start",
       {
         threadId: this.sessionId,
@@ -427,15 +428,15 @@ export class CodexDriver extends BaseDriver {
         // Capture before another line in this chunk. Keep steering's async timing unchanged.
         const turn = obj(obj(response)?.turn);
         const id = str(turn?.id);
-        if (id && turn?.status === "inProgress" && this.active === active && this.peer === peer) {
-          active.acknowledgedId = id;
+        if (!id || this.active !== active || this.peer !== peer) return;
+        active.acknowledgedId = id;
+        if (turn?.status === "inProgress") {
+          active.confirmedStart = true;
           this.confirmed("running");
         }
       },
     );
-    // A completion can arrive in the same stdout chunk as the start response.
-    const id = str(obj(obj(r)?.turn)?.id);
-    if (id) active.id = id;
+    if (active.acknowledgedId) active.id = active.acknowledgedId;
   }
 
   override async send(text: string, interrupt: boolean, turn?: DriverTurn): Promise<void> {
@@ -653,13 +654,13 @@ export class CodexDriver extends BaseDriver {
       }
       case "turn/completed": {
         const turn = obj(params.turn);
-        if (this.active?.id && turn?.id !== this.active.id) return;
+        if (params.threadId !== undefined && params.threadId !== this.sessionId) return;
+        if (this.active?.acknowledgedId && turn?.id !== this.active.acknowledgedId) return;
         const status = str(turn?.status);
         if (
           status === "completed" &&
           params.threadId === this.sessionId &&
-          this.active?.acknowledgedId &&
-          turn?.id === this.active.acknowledgedId
+          this.active?.confirmedStart
         )
           this.confirmed("idle");
         if (status === "failed") {
