@@ -84,6 +84,7 @@ describe("agy driver", () => {
     const { rec, d, m } = open();
     await d.start(startOpts(m.dir, "ask please"));
     const req = await rec.next(isRequest);
+    expect(req.purpose).toBe("approval");
     expect(req.title).toBe("Run rm -rf build");
     expect(req.detail).toContain("rm -rf build");
     expect(req.options).toMatchObject([

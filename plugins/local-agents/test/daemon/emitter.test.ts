@@ -1,11 +1,13 @@
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseExternalEvents } from "@capybara-hq/plugin-sdk";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   EventEmitter,
   type EventEmitterOptions,
   LIVE_FRAMES_PER_SECOND,
+  toExternalEvents,
 } from "../../daemon/events.js";
 import { removeDir, startEventSink } from "./helpers.js";
 
@@ -38,6 +40,41 @@ function emitter(d: string, socketPath: string, extra: Partial<EventEmitterOptio
 type Numbered = { conversationId: string; id?: number; epoch?: string };
 
 describe("event outbox", () => {
+  it("replays the request purpose without changing the bound answer", async () => {
+    const d = dir();
+    const events = toExternalEvents(
+      {
+        type: "request",
+        requestId: "r1",
+        purpose: "question",
+        title: "Choose a color",
+        options: [{ id: "o1", decision: "choice", label: { en: "Blue", zh: "蓝色" } }],
+      },
+      { treeId: "tree", turnId: "turn" },
+    );
+    const offline = emitter(d, join(d, "offline.sock"));
+    await offline.init();
+    await offline.emit({ conversationId: "c1", events });
+    await offline.close();
+    const sink = await startEventSink(d);
+    const online = emitter(d, sink.socketPath);
+    try {
+      await online.init();
+      const body = await sink.next((b) => b.conversationId === "c1");
+      expect(parseExternalEvents(body.events)).toEqual(events);
+      expect(body.events?.[0]?.payload).toMatchObject({
+        purpose: "question",
+        requestId: "r1",
+        treeId: "tree",
+        turnId: "turn",
+        options: [{ id: "o1", answer: { decision: "choice" } }],
+      });
+    } finally {
+      await online.close();
+      await sink.close();
+    }
+  });
+
   it("keeps one epoch across restarts with growing ids, and a new state directory gets a new epoch", async () => {
     const d = dir();
     const sink = await startEventSink(d);

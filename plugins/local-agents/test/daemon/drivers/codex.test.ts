@@ -92,6 +92,7 @@ describe("codex driver", () => {
     expect(req.title).toBe("Allow this command?");
     const [event] = toExternalEvents(req, { treeId: "tree", turnId: "turn" });
     if (event?.type !== "external_request") throw Error();
+    expect(event.payload.purpose).toBe("approval");
     expect(event.payload.options.map((o) => o.answer?.decision)).toEqual([
       "allow",
       "allow-session",
@@ -233,6 +234,7 @@ describe("codex driver", () => {
     const { rec, d, m } = open();
     await d.start(startOpts(m.dir, "perm please"));
     const req = await rec.next(isRequest);
+    expect(req.purpose).toBe("approval");
     expect(req.title).toBe("Allow these extra permissions?");
     expect(req.detail).toContain("needs the network");
     expect(req.options.map((o) => o.id)).toEqual(["grant-turn", "grant-session", "deny"]);
@@ -247,6 +249,8 @@ describe("codex driver", () => {
     const { rec, d, m } = open();
     await d.start(startOpts(m.dir, "other"));
     const req = await rec.next(isRequest);
+    const [event] = toExternalEvents(req, { treeId: "tree", turnId: "turn" });
+    expect(event?.payload).not.toHaveProperty("purpose");
     expect(req.title).toBe("Codex asks: item/future/requestSomething");
     expect(req.options.map((o) => o.id)).toEqual(["accept", "decline"]);
     await d.answer(req.requestId, "decline");
@@ -359,6 +363,19 @@ describe("codex driver", () => {
 });
 
 describe("Codex decisions", () => {
+  it("identifies user input only from the Codex RPC", () => {
+    const ask = codexAsk("item/tool/requestUserInput", {
+      questions: [{ id: "q", header: "Allow?", options: [{ label: "Approve" }] }],
+    });
+    expect(ask?.purpose).toBe("question");
+    expect(ask?.options[0]).toMatchObject({
+      decision: "choice",
+      result: { answers: { q: { answers: ["Approve"] } } },
+    });
+    expect(
+      codexAsk("mcpServer/elicitation/request", { mode: "url", url: "https://example.org" }),
+    ).not.toHaveProperty("purpose");
+  });
   it("preserves MCP elicitation actions without granting form approval", () => {
     const ask = (params: Record<string, unknown>) =>
       codexAsk("mcpServer/elicitation/request", params)?.options.map((o) => [
@@ -382,7 +399,9 @@ describe("Codex decisions", () => {
     "execCommandApproval",
     "applyPatchApproval",
   ])("keeps decline and abort distinct for %s", (method) => {
-    const opts = codexAsk(method, {})?.options;
+    const ask = codexAsk(method, {});
+    expect(ask?.purpose).toBe("approval");
+    const opts = ask?.options;
     const modern = method.startsWith("item/");
     expect(opts?.map((o) => [o.id, o.decision])).toEqual([
       ["accept", "allow"],

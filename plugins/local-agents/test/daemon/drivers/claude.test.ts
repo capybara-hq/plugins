@@ -91,6 +91,7 @@ describe("claude driver", () => {
     const { rec, d, m } = open();
     await d.start(startOpts(m.dir, "ask please"));
     const req = await rec.next(isRequest);
+    expect(req.purpose).toBe("approval");
     expect(req.title).toBe("Allow Bash?");
     expect(req.detail).toContain("rm -rf build");
     expect(req.options.map((o) => o.id)).toEqual(["allow", "allow-session", "deny"]);

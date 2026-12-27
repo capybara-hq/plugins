@@ -194,6 +194,7 @@ export function toExternalEvents(
           type: "external_request",
           payload: {
             requestId: safeId(e.requestId, 128),
+            ...(e.purpose !== undefined && { purpose: e.purpose }),
             treeId: binding.treeId,
             turnId: binding.turnId,
             title: trimTitle(e.title),

@@ -421,6 +421,7 @@ export class ClaudeDriver extends BaseDriver {
     const what = summarize(input, 4000);
     this.emit({
       type: "request",
+      purpose: "approval",
       requestId,
       ...(typeof input.command === "string" && { command: input.command }),
       ...(this.opts && { cwd: this.opts.cwd }),

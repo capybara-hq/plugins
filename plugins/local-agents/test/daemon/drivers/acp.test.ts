@@ -240,7 +240,9 @@ it.each(["1.2.3", "1.2.4"])("retains exact verified scope and raw ids for %s", a
 it("keeps question choices", async () => {
   const { d, opts, rec } = open({ options: [option("answer")] });
   await d.start({ ...opts, text: "ask" });
-  expect((await rec.next(isRequest)).options[0]?.decision).toBe("choice");
+  const req = await rec.next(isRequest);
+  expect(req.options[0]?.decision).toBe("choice");
+  expect(req.purpose).toBeUndefined();
 });
 it("cancels an unusable permission with a notice", async () => {
   const { d, opts, rec, wire } = open({ options: [option("forever", "allow_always")] });

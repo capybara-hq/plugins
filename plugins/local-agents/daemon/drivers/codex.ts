@@ -14,6 +14,7 @@ import type {
   DriverEvent,
   DriverSink,
   DriverTurn,
+  RequestPurpose,
   UsageReport,
   UsageWindow,
 } from "../protocol.js";
@@ -60,6 +61,7 @@ const DENY: Label = { zh: "拒绝并继续", en: "Deny and continue" };
 
 /** One server request as the person sees it: each option carries the result it answers with. */
 export interface CodexAsk {
+  purpose?: RequestPurpose;
   title: string;
   detail: string;
   options: {
@@ -68,6 +70,35 @@ export interface CodexAsk {
     label: Label;
     result: unknown;
   }[];
+}
+
+function approvalOptions(): CodexAsk["options"] {
+  return [
+    {
+      id: "accept",
+      decision: "allow",
+      label: ALLOW,
+      result: { decision: "accept" },
+    },
+    {
+      id: "accept-session",
+      decision: "allow-session",
+      label: ALLOW_SESSION,
+      result: { decision: "acceptForSession" },
+    },
+    {
+      id: "decline",
+      decision: "deny",
+      label: DENY,
+      result: { decision: "decline" },
+    },
+    {
+      id: "abort",
+      decision: "cancel",
+      label: { zh: "拒绝并停止本轮", en: "Deny and stop this turn" },
+      result: { decision: "cancel" },
+    },
+  ];
 }
 
 const join = (...parts: (string | undefined | null | false)[]): string =>
@@ -95,74 +126,27 @@ export function codexAsk(method: string, params: Json): CodexAsk | undefined {
   switch (method) {
     case "item/commandExecution/requestApproval":
       return {
+        purpose: "approval",
         title: "Allow this command?",
         detail: join(reason, str(params.command), str(params.cwd) && `in ${str(params.cwd)}`),
-        options: [
-          {
-            id: "accept",
-            decision: "allow" as const,
-            label: ALLOW,
-            result: { decision: "accept" },
-          },
-          {
-            id: "accept-session",
-            decision: "allow-session" as const,
-            label: ALLOW_SESSION,
-            result: { decision: "acceptForSession" },
-          },
-          {
-            id: "decline",
-            decision: "deny" as const,
-            label: DENY,
-            result: { decision: "decline" },
-          },
-          {
-            id: "abort",
-            decision: "cancel",
-            label: { zh: "拒绝并停止本轮", en: "Deny and stop this turn" },
-            result: { decision: "cancel" },
-          },
-        ],
+        options: approvalOptions(),
       };
     case "item/fileChange/requestApproval":
       return {
+        purpose: "approval",
         title: "Allow these file changes?",
         detail: join(
           reason,
           str(params.grantRoot) && `write access under ${str(params.grantRoot)}`,
         ),
-        options: [
-          {
-            id: "accept",
-            decision: "allow" as const,
-            label: ALLOW,
-            result: { decision: "accept" },
-          },
-          {
-            id: "accept-session",
-            decision: "allow-session" as const,
-            label: ALLOW_SESSION,
-            result: { decision: "acceptForSession" },
-          },
-          {
-            id: "decline",
-            decision: "deny" as const,
-            label: DENY,
-            result: { decision: "decline" },
-          },
-          {
-            id: "abort",
-            decision: "cancel",
-            label: { zh: "拒绝并停止本轮", en: "Deny and stop this turn" },
-            result: { decision: "cancel" },
-          },
-        ],
+        options: approvalOptions(),
       };
     case "item/permissions/requestApproval": {
       // grant exactly what was asked (its non-null parts), for the turn or the session
       const asked = obj(params.permissions) ?? {};
       const granted = Object.fromEntries(Object.entries(asked).filter(([, v]) => v != null));
       return {
+        purpose: "approval",
         title: "Allow these extra permissions?",
         detail: join(reason, summarize(granted, 4000), str(params.cwd) && `in ${str(params.cwd)}`),
         options: [
@@ -190,6 +174,7 @@ export function codexAsk(method: string, params: Json): CodexAsk | undefined {
     case "execCommandApproval":
     case "applyPatchApproval":
       return {
+        purpose: "approval",
         title:
           method === "execCommandApproval" ? "Allow this command?" : "Allow these file changes?",
         detail: join(
@@ -238,6 +223,7 @@ export function codexAsk(method: string, params: Json): CodexAsk | undefined {
         .filter((l): l is string => l !== undefined)
         .slice(0, 7);
       return {
+        purpose: "question",
         title: str(q?.header) ?? "Codex asks a question",
         detail: join(...questions.map((x) => str(x.question))),
         options: [
@@ -692,6 +678,7 @@ export class CodexDriver extends BaseDriver {
     this.emit({
       type: "request",
       requestId,
+      purpose: ask.purpose,
       title: ask.title,
       detail: ask.detail,
       ...(typeof params.command === "string"
