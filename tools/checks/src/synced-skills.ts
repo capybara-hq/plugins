@@ -32,8 +32,14 @@ function dropShaLines(content: string): string {
   return [...lines.slice(0, end).filter((l) => !SHA_LINE.test(l)), ...lines.slice(end)].join("\n");
 }
 
+function compareAscii(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
 export function skillHash(files: SkillFile[]): string {
-  const sorted = [...files].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const sorted = [...files].sort((a, b) => compareAscii(a.path, b.path));
   const hash = createHash("sha256");
   for (const f of sorted) {
     const content = f.path === "SKILL.md" ? dropShaLines(f.content) : f.content;

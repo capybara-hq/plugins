@@ -326,6 +326,89 @@ export function cmdRm(argv: string[], opts: RunOptions = {}): string {
   return candidate;
 }
 
+function safeRealpath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+function isSameOrInside(cwd: string, dir: string): boolean {
+  return cwd === dir || cwd.startsWith(`${dir}/`);
+}
+
+function isWorktreeClean(entryPath: string): boolean {
+  const status = spawnSync("git", ["--no-optional-locks", "status", "--porcelain"], {
+    cwd: entryPath,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  return status.status === 0 && (status.stdout ?? "").trim() === "";
+}
+
+function isHeadMerged(
+  root: string,
+  baseRef: string,
+  mainTree: string,
+  mainCommits: Set<string>,
+  head: string,
+): boolean {
+  if (mainCommits.has(head)) return true;
+  const mt = spawnSync("git", ["merge-tree", "--write-tree", baseRef, head], {
+    cwd: root,
+    encoding: "utf8",
+  });
+  return mt.status === 0 && (mt.stdout ?? "").trim() === mainTree;
+}
+
+function skipReasonForEntry(
+  entry: WorktreeEntry,
+  callerCwd: string,
+  root: string,
+  baseRef: string,
+  mainTree: string,
+  mainCommits: Set<string>,
+): SkippedItem["reason"] | null {
+  const entryReal = safeRealpath(entry.path);
+  if (isSameOrInside(callerCwd, entry.path) || isSameOrInside(callerCwd, entryReal)) {
+    return "current";
+  }
+  if (entry.locked) return "locked";
+  if (!isWorktreeClean(entry.path)) return "dirty";
+  if (!isHeadMerged(root, baseRef, mainTree, mainCommits, entry.head)) return "unmerged";
+  return null;
+}
+
+function spawnTrashCleanup(trashDir: string): void {
+  const rmBin = existsSync("/bin/rm") ? "/bin/rm" : null;
+  const child = rmBin
+    ? spawn(rmBin, ["-rf", trashDir], { detached: true, stdio: "ignore" })
+    : spawn(
+        process.execPath,
+        ["-e", "require('node:fs').rmSync(process.argv[1],{recursive:true,force:true})", trashDir],
+        { detached: true, stdio: "ignore" },
+      );
+  child.unref();
+}
+
+function removePrunedWorktrees(root: string, pruned: PrunedItem[], backgroundRm: boolean): void {
+  let trashDir: string | null = null;
+  pruned.forEach((item, idx) => {
+    if (backgroundRm && existsSync(join(item.path, "node_modules"))) {
+      if (!trashDir) {
+        trashDir = resolve(root, WORKTREE_DIR, `.trash-${process.pid}-${Date.now()}`);
+        mkdirSync(trashDir, { recursive: true });
+      }
+      renameSync(item.path, join(trashDir, `${idx}-${basename(item.path)}`));
+    } else {
+      rmSync(item.path, { recursive: true, force: true });
+    }
+  });
+  execFileSync("git", ["worktree", "prune"], { cwd: root, stdio: "inherit" });
+  if (trashDir) spawnTrashCleanup(trashDir);
+}
+
 export function cmdPrune(argv: string[], opts: RunOptions = {}): PruneResult {
   const log = opts.log ?? console.log;
   const { dryRun, fetch } = parsePruneArgs(argv);
@@ -346,95 +429,23 @@ export function cmdPrune(argv: string[], opts: RunOptions = {}): PruneResult {
   );
 
   const dirs = managedDirs(root);
-  const rawCwd = resolve(opts.cwd ?? process.cwd());
-  let callerCwd = rawCwd;
-  try {
-    callerCwd = realpathSync(rawCwd);
-  } catch {
-    // Keep resolved path when realpath is unavailable.
-  }
+  const callerCwd = safeRealpath(resolve(opts.cwd ?? process.cwd()));
   const pruned: PrunedItem[] = [];
   const skipped: SkippedItem[] = [];
 
   for (const entry of listWorktrees(root).slice(1)) {
-    if (!isManagedPath(entry.path, dirs)) continue;
+    if (!isManagedPath(entry.path, dirs) || !existsSync(entry.path)) continue;
     const branch = entry.branch ? entry.branch.replace(/^refs\/heads\//, "") : "(detached)";
-    if (!existsSync(entry.path)) continue;
-    let entryReal = entry.path;
-    try {
-      entryReal = realpathSync(entry.path);
-    } catch {
-      // Keep entry.path fallback.
-    }
-    if (
-      callerCwd === entry.path ||
-      callerCwd.startsWith(`${entry.path}/`) ||
-      callerCwd === entryReal ||
-      callerCwd.startsWith(`${entryReal}/`)
-    ) {
-      skipped.push({ path: entry.path, branch, reason: "current" });
-      continue;
-    }
-    if (entry.locked) {
-      skipped.push({ path: entry.path, branch, reason: "locked" });
-      continue;
-    }
-    const status = spawnSync("git", ["--no-optional-locks", "status", "--porcelain"], {
-      cwd: entry.path,
-      encoding: "utf8",
-      maxBuffer: 16 * 1024 * 1024,
-    });
-    if (status.status !== 0 || (status.stdout ?? "").trim() !== "") {
-      skipped.push({ path: entry.path, branch, reason: "dirty" });
-      continue;
-    }
-    let merged = mainCommits.has(entry.head);
-    if (!merged) {
-      const mt = spawnSync("git", ["merge-tree", "--write-tree", baseRef, entry.head], {
-        cwd: root,
-        encoding: "utf8",
-      });
-      if (mt.status === 0 && (mt.stdout ?? "").trim() === mainTree) {
-        merged = true;
-      }
-    }
-    if (!merged) {
-      skipped.push({ path: entry.path, branch, reason: "unmerged" });
+    const reason = skipReasonForEntry(entry, callerCwd, root, baseRef, mainTree, mainCommits);
+    if (reason !== null) {
+      skipped.push({ path: entry.path, branch, reason });
       continue;
     }
     pruned.push({ path: entry.path, branch, head: entry.head.slice(0, 9) });
   }
 
   if (!dryRun) {
-    const backgroundRm = opts.backgroundRm !== false;
-    let trashDir: string | null = null;
-    pruned.forEach((item, idx) => {
-      if (backgroundRm && existsSync(join(item.path, "node_modules"))) {
-        if (!trashDir) {
-          trashDir = resolve(root, WORKTREE_DIR, `.trash-${process.pid}-${Date.now()}`);
-          mkdirSync(trashDir, { recursive: true });
-        }
-        renameSync(item.path, join(trashDir, `${idx}-${basename(item.path)}`));
-      } else {
-        rmSync(item.path, { recursive: true, force: true });
-      }
-    });
-    execFileSync("git", ["worktree", "prune"], { cwd: root, stdio: "inherit" });
-    if (trashDir) {
-      const rmBin = existsSync("/bin/rm") ? "/bin/rm" : null;
-      const child = rmBin
-        ? spawn(rmBin, ["-rf", trashDir], { detached: true, stdio: "ignore" })
-        : spawn(
-            process.execPath,
-            [
-              "-e",
-              "require('node:fs').rmSync(process.argv[1],{recursive:true,force:true})",
-              trashDir,
-            ],
-            { detached: true, stdio: "ignore" },
-          );
-      child.unref();
-    }
+    removePrunedWorktrees(root, pruned, opts.backgroundRm !== false);
   }
 
   const result: PruneResult = { base: baseRef, dryRun, pruned, skipped };

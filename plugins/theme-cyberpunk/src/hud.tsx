@@ -86,6 +86,140 @@ function clock(iso: string): string | null {
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
+type Translate = (label: Label) => string;
+
+function formatRole(r: string, t: Translate): string {
+  const label = ROLE_LABEL[r];
+  return label === undefined ? r.toUpperCase() : t(label);
+}
+
+function formatServerValue(
+  v: string | null | undefined,
+  status: string,
+  offline: string,
+  pending: string,
+): string {
+  if (status === "failed") return offline;
+  if (v === null || v === undefined) return pending;
+  return v;
+}
+
+function buildSoundHelp(sound: boolean, reducedMotion: boolean, t: Translate): string {
+  const parts = [
+    t({
+      en: "Short synthesized cues on run start, finish, approvals and tool results.",
+      zh: "运行开始、结束、审批与工具结果时播放简短的合成提示音。",
+    }),
+  ];
+  if (sound && reducedMotion) {
+    parts.push(
+      t({
+        en: "Muted while your system asks for reduced motion.",
+        zh: "系统开启了减少动态效果，音效保持静音。",
+      }),
+    );
+  }
+  return parts.join(" ");
+}
+
+function buildHudRows(params: {
+  conversationId: string;
+  data: ReturnType<typeof parseHudData>;
+  counts: ReturnType<typeof readCounts>;
+  status: string;
+  t: Translate;
+}) {
+  const { conversationId, data, counts, status, t } = params;
+  const pending = t({ en: "syncing…", zh: "同步中…" });
+  const offline = t({ en: "offline", zh: "离线" });
+  const countsHelp = t({
+    en: "Runs, tools and approvals: seen live in this browser tab.",
+    zh: "运行、工具调用与审批：本标签页实时看到的次数。",
+  });
+  const serverValue = (v: string | null | undefined) =>
+    formatServerValue(v, status, offline, pending);
+  return [
+    {
+      k: t({ en: "Node", zh: "节点" }),
+      v: `#${conversationId.slice(-6).toUpperCase()}`,
+    },
+    {
+      k: t({ en: "Operator", zh: "操作员" }),
+      v: serverValue(data === null ? null : formatRole(data.operator, t)),
+    },
+    {
+      k: t({ en: "Uplink", zh: "上行链路" }),
+      v: serverValue(data === null ? null : clock(data.uplink)),
+    },
+    {
+      k: t({ en: "Runs", zh: "运行" }),
+      v: counts === null ? NONE : String(counts.runs),
+    },
+    {
+      k: (
+        <Stack direction="row" align="center" gap={4}>
+          {t({ en: "Tools", zh: "工具调用" })}
+          <Tooltip content={countsHelp}>
+            <span className={cx("hud-info")}>
+              <Icon name="info" size={12} label={countsHelp} />
+            </span>
+          </Tooltip>
+        </Stack>
+      ),
+      v:
+        counts === null
+          ? NONE
+          : t({
+              en: `${counts.tools} ok / ${counts.errors} err`,
+              zh: `${counts.tools} 成功 / ${counts.errors} 出错`,
+            }),
+    },
+    {
+      k: t({ en: "Approvals", zh: "审批" }),
+      v: counts === null ? NONE : String(counts.approvals),
+    },
+  ];
+}
+
+function HudStatusHeader({
+  state,
+  themed,
+  elapsed,
+  t,
+}: {
+  state: RunState;
+  themed: boolean;
+  elapsed: number | null;
+  t: Translate;
+}) {
+  return (
+    <Stack gap={8}>
+      <Stack direction="row" justify="between" align="center" gap={8}>
+        <Stack direction="row" align="center" gap={8}>
+          {themed ? <span aria-hidden="true" className={cx("hud-dot")} /> : null}
+          <span className={cx("hud-state")}>{t(STATE_LABEL[state])}</span>
+        </Stack>
+        {elapsed === null ? null : (
+          <span
+            className={cx("hud-ticker")}
+            title={t({ en: "Time of the current or last run", zh: "本次或上次运行的用时" })}
+          >
+            {ticker(elapsed)}
+          </span>
+        )}
+      </Stack>
+      {themed ? (
+        <div aria-hidden="true" className={cx("hud-meter")}>
+          {Array.from({ length: BARS }, (_, i) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: a fixed row of identical bars
+            <span key={i} />
+          ))}
+        </div>
+      ) : null}
+    </Stack>
+  );
+}
+
 /**
  * The run HUD (slot `conversation.properties.section`, inside the host's section frame): a status
  * row with the open conversation's run state and the elapsed time of the run (a ticker, shown once
@@ -134,109 +268,23 @@ export function RunHud({ conversationId }: ComponentProps<"conversation.properti
     if (next && !reducedMotion) playCue("on");
   };
 
-  const data = parseHudData(view?.data);
-  const pending = t({ en: "syncing…", zh: "同步中…" });
-  const offline = t({ en: "offline", zh: "离线" });
-  const role = (r: string) => {
-    const label = ROLE_LABEL[r];
-    return label === undefined ? r.toUpperCase() : t(label);
-  };
-  const serverValue = (v: string | null | undefined) =>
-    status === "failed" ? offline : v === null || v === undefined ? pending : v;
-
-  const soundLabel = t({ en: "Sound", zh: "音效" });
-  const soundHelp = [
-    t({
-      en: "Short synthesized cues on run start, finish, approvals and tool results.",
-      zh: "运行开始、结束、审批与工具结果时播放简短的合成提示音。",
-    }),
-    ...(sound && reducedMotion
-      ? [
-          t({
-            en: "Muted while your system asks for reduced motion.",
-            zh: "系统开启了减少动态效果，音效保持静音。",
-          }),
-        ]
-      : []),
-  ].join(" ");
-  const countsHelp = t({
-    en: "Runs, tools and approvals: seen live in this browser tab.",
-    zh: "运行、工具调用与审批：本标签页实时看到的次数。",
+  const rows = buildHudRows({
+    conversationId,
+    data: parseHudData(view?.data),
+    counts,
+    status,
+    t,
   });
+  const soundLabel = t({ en: "Sound", zh: "音效" });
+  const soundHelp = buildSoundHelp(sound, reducedMotion, t);
 
   return (
     <div className={cx("hud")}>
       <Stack gap={12}>
-        <Stack gap={8}>
-          <Stack direction="row" justify="between" align="center" gap={8}>
-            <Stack direction="row" align="center" gap={8}>
-              {themed ? <span aria-hidden="true" className={cx("hud-dot")} /> : null}
-              <span className={cx("hud-state")}>{t(STATE_LABEL[state])}</span>
-            </Stack>
-            {elapsed === null ? null : (
-              <span
-                className={cx("hud-ticker")}
-                title={t({ en: "Time of the current or last run", zh: "本次或上次运行的用时" })}
-              >
-                {ticker(elapsed)}
-              </span>
-            )}
-          </Stack>
-          {themed ? (
-            <div aria-hidden="true" className={cx("hud-meter")}>
-              {Array.from({ length: BARS }, (_, i) => (
-                // biome-ignore lint/suspicious/noArrayIndexKey: a fixed row of identical bars
-                <span key={i} />
-              ))}
-            </div>
-          ) : null}
-        </Stack>
+        <HudStatusHeader state={state} themed={themed} elapsed={elapsed} t={t} />
         {/* 12ch: the widest key, "工具调用" with its info icon, needs about 10ch in a narrow CJK
             font and more in a wide one; the key column clips (overflow: hidden), so leave room. */}
-        <KeyValue
-          keyWidth="12ch"
-          rows={[
-            {
-              k: t({ en: "Node", zh: "节点" }),
-              v: `#${conversationId.slice(-6).toUpperCase()}`,
-            },
-            {
-              k: t({ en: "Operator", zh: "操作员" }),
-              v: serverValue(data === null ? null : role(data.operator)),
-            },
-            {
-              k: t({ en: "Uplink", zh: "上行链路" }),
-              v: serverValue(data === null ? null : clock(data.uplink)),
-            },
-            {
-              k: t({ en: "Runs", zh: "运行" }),
-              v: counts === null ? NONE : String(counts.runs),
-            },
-            {
-              k: (
-                <Stack direction="row" align="center" gap={4}>
-                  {t({ en: "Tools", zh: "工具调用" })}
-                  <Tooltip content={countsHelp}>
-                    <span className={cx("hud-info")}>
-                      <Icon name="info" size={12} label={countsHelp} />
-                    </span>
-                  </Tooltip>
-                </Stack>
-              ),
-              v:
-                counts === null
-                  ? NONE
-                  : t({
-                      en: `${counts.tools} ok / ${counts.errors} err`,
-                      zh: `${counts.tools} 成功 / ${counts.errors} 出错`,
-                    }),
-            },
-            {
-              k: t({ en: "Approvals", zh: "审批" }),
-              v: counts === null ? NONE : String(counts.approvals),
-            },
-          ]}
-        />
+        <KeyValue keyWidth="12ch" rows={rows} />
         <Stack direction="row" justify="between" align="center" gap={8}>
           <Stack direction="row" align="center" gap={4}>
             <Icon name="volume" size={12} />

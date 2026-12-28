@@ -132,6 +132,25 @@ function closure(start: Iterable<string>, next: (dir: string) => string[]): Set<
   return seen;
 }
 
+function buildDependentsMap(packages: WorkspacePackage[]): Map<string, string[]> {
+  // Dependency edges: npm package names and `plugin:<name>` both resolve to a package directory.
+  const byKey = new Map<string, WorkspacePackage>();
+  for (const p of packages) {
+    byKey.set(p.name, p);
+    if (p.plugin !== undefined) byKey.set(`plugin:${p.plugin}`, p);
+  }
+  const dependents = new Map<string, string[]>();
+  for (const p of packages) {
+    for (const dep of p.deps) {
+      const d = byKey.get(dep);
+      if (d !== undefined && d.dir !== p.dir) {
+        dependents.set(d.dir, [...(dependents.get(d.dir) ?? []), p.dir]);
+      }
+    }
+  }
+  return dependents;
+}
+
 export function planFromFiles(files: string[], ws: Workspace): Plan {
   const changed = new Set<string>();
   for (const f of files.map((x) => x.trim()).filter((x) => x !== "")) {
@@ -152,22 +171,8 @@ export function planFromFiles(files: string[], ws: Workspace): Plan {
   }
   if (changed.size === 0) return planNone("no test reads the changed files");
 
-  // Dependency edges: npm package names and `plugin:<name>` both resolve to a package directory.
-  const byKey = new Map<string, WorkspacePackage>();
-  for (const p of ws.packages) {
-    byKey.set(p.name, p);
-    if (p.plugin !== undefined) byKey.set(`plugin:${p.plugin}`, p);
-  }
   const byDir = new Map(ws.packages.map((p) => [p.dir, p]));
-  const dependents = new Map<string, string[]>();
-  for (const p of ws.packages) {
-    for (const dep of p.deps) {
-      const d = byKey.get(dep);
-      if (d !== undefined && d.dir !== p.dir)
-        dependents.set(d.dir, [...(dependents.get(d.dir) ?? []), p.dir]);
-    }
-  }
-
+  const dependents = buildDependentsMap(ws.packages);
   const affected = closure(changed, (d) => dependents.get(d) ?? []);
   const testDirs = [...affected].filter((d) => byDir.get(d)?.hasTests === true).sort();
   return {
@@ -181,6 +186,58 @@ export function planFromFiles(files: string[], ws: Workspace): Plan {
 
 function readJson(file: string): Record<string, unknown> {
   return JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+}
+
+const DEP_FIELDS = [
+  "dependencies",
+  "devDependencies",
+  "peerDependencies",
+  "optionalDependencies",
+] as const;
+
+function collectPackageDeps(pkg: Record<string, unknown>): Set<string> {
+  const deps = new Set<string>();
+  for (const kind of DEP_FIELDS) {
+    for (const n of Object.keys((pkg[kind] as Record<string, string> | undefined) ?? {})) {
+      deps.add(n);
+    }
+  }
+  return deps;
+}
+
+function readPluginMetadata(root: string, dir: string, deps: Set<string>): string | undefined {
+  const pluginJson = join(root, dir, ".capybara-plugin/plugin.json");
+  if (!existsSync(pluginJson)) return undefined;
+  const pj = readJson(pluginJson);
+  if (typeof pj.name !== "string") throw new Error(`${dir}: plugin.json has no name`);
+  // plugin.json dependencies: a list of { name, version } (version a semver range).
+  const pd = Array.isArray(pj.dependencies) ? (pj.dependencies as unknown[]) : [];
+  for (const x of pd) {
+    const n = (x as { name?: unknown } | null)?.name;
+    if (typeof n === "string") deps.add(`plugin:${n}`);
+  }
+  return pj.name;
+}
+
+function loadPackagesInBase(root: string, base: string): WorkspacePackage[] {
+  if (!existsSync(join(root, base))) return [];
+  const packages: WorkspacePackage[] = [];
+  for (const e of readdirSync(join(root, base), { withFileTypes: true })) {
+    const dir = `${base}/${e.name}`;
+    const manifest = join(root, dir, "package.json");
+    if (!e.isDirectory() || !existsSync(manifest)) continue;
+    const pkg = readJson(manifest);
+    const deps = collectPackageDeps(pkg);
+    const plugin = readPluginMetadata(root, dir, deps);
+    packages.push({
+      dir,
+      name: String(pkg.name),
+      deps: [...deps].sort(),
+      ...(plugin === undefined ? {} : { plugin }),
+      hasTests: existsSync(join(root, dir, "test")),
+    });
+  }
+  return packages;
 }
 
 /**
@@ -197,45 +254,7 @@ export function loadWorkspace(root: string): Workspace {
     const base = glob === undefined ? undefined : /^([\w.-]+)\/\*$/.exec(glob)?.[1];
     if (base === undefined)
       throw new Error(`pnpm-workspace.yaml: unsupported entry ${line.trim()}`);
-    if (!existsSync(join(root, base))) continue;
-    for (const e of readdirSync(join(root, base), { withFileTypes: true })) {
-      const dir = `${base}/${e.name}`;
-      const manifest = join(root, dir, "package.json");
-      if (!e.isDirectory() || !existsSync(manifest)) continue;
-      const pkg = readJson(manifest);
-      const deps = new Set<string>();
-      for (const kind of [
-        "dependencies",
-        "devDependencies",
-        "peerDependencies",
-        "optionalDependencies",
-      ]) {
-        for (const n of Object.keys((pkg[kind] as Record<string, string> | undefined) ?? {})) {
-          deps.add(n);
-        }
-      }
-      let plugin: string | undefined;
-      const pluginJson = join(root, dir, ".capybara-plugin/plugin.json");
-      if (existsSync(pluginJson)) {
-        const pj = readJson(pluginJson);
-        if (typeof pj.name !== "string") throw new Error(`${dir}: plugin.json has no name`);
-        plugin = pj.name;
-        // plugin.json dependencies: a list of { name, version } (version a semver range).
-        const pd = Array.isArray(pj.dependencies) ? (pj.dependencies as unknown[]) : [];
-        const names = pd.flatMap((x) => {
-          const n = (x as { name?: unknown } | null)?.name;
-          return typeof n === "string" ? [n] : [];
-        });
-        for (const n of names) deps.add(`plugin:${n}`);
-      }
-      packages.push({
-        dir,
-        name: String(pkg.name),
-        deps: [...deps].sort(),
-        ...(plugin === undefined ? {} : { plugin }),
-        hasTests: existsSync(join(root, dir, "test")),
-      });
-    }
+    packages.push(...loadPackagesInBase(root, base));
   }
   packages.sort((a, b) => a.dir.localeCompare(b.dir));
   return { packages };

@@ -69,6 +69,99 @@ function transient(e: TelegramApiError): boolean {
 const messageOf = (e: unknown) =>
   e instanceof TelegramApiError ? e.message : "unexpected error while polling Telegram";
 
+interface PollState {
+  offset: number | undefined;
+  failures: number;
+  rejections: number;
+}
+
+/** Fetches one batch of updates; returns `null` when retrying after a transient error or abort. */
+async function fetchUpdatesBatch(
+  pollApi: Pick<TelegramApi, "call">,
+  a: LongPollingArgs,
+  state: PollState,
+): Promise<unknown[] | null> {
+  try {
+    const result = await pollApi.call<unknown>(
+      "getUpdates",
+      {
+        ...(state.offset !== undefined && { offset: state.offset }),
+        timeout: a.pollTimeoutSec,
+        allowed_updates: ["message", "callback_query"],
+      },
+      a.signal,
+    );
+    state.failures = 0;
+    return Array.isArray(result) ? result : [];
+  } catch (e) {
+    if (a.signal.aborted) return null;
+    const refused = refusal(e);
+    if (refused) throw refused;
+    if (!(e instanceof TelegramApiError) || !transient(e)) throw new Error(messageOf(e));
+    state.failures++;
+    if (state.failures >= MAX_CONSECUTIVE_FAILURES) throw new Error(e.message);
+    const wait = Math.max(
+      backoffMs(a.backoffBaseMs, state.failures),
+      (e.retryAfterSec ?? 0) * 1000,
+    );
+    a.log.warn("telegram: getUpdates failed; retrying", {
+      connectionId: a.connectionId,
+      error: e.message,
+      attempt: state.failures,
+      waitMs: wait,
+    });
+    await pause(wait, a.signal);
+    return null;
+  }
+}
+
+async function processUpdatesBatch(
+  a: LongPollingArgs,
+  updates: unknown[],
+  bot: BotIdentity,
+  offsetKey: string,
+  state: PollState,
+): Promise<void> {
+  // No filter on ids below the offset: Telegram only returns unconfirmed updates (ids may restart
+  // after a long idle) and the kernel dedupes, so every returned update is processed.
+  let usable = 0;
+  for (const update of updates) {
+    const updateId = int(obj(update)?.update_id);
+    if (updateId === undefined) continue; // not an update; nothing to confirm by
+    usable++;
+
+    let delivered: boolean;
+    try {
+      delivered = await deliver(a, update, bot);
+    } catch (e) {
+      if (a.signal.aborted) return; // the rejection came from the shutdown; nothing to report
+      // onEvent rejected (or the parser's kv failed): do not confirm; fetch it again later.
+      state.rejections++;
+      const wait = backoffMs(a.backoffBaseMs, state.rejections);
+      a.log.warn("telegram: an update was not accepted; fetching it again", {
+        connectionId: a.connectionId,
+        updateId,
+        error: e instanceof Error ? e.message : String(e),
+        waitMs: wait,
+      });
+      await pause(wait, a.signal);
+      break;
+    }
+    if (delivered) state.rejections = 0;
+    state.offset = updateId + 1;
+    await writeOffset(a.kv, offsetKey, state.offset, a.log);
+    const callbackId = obj(obj(update)?.callback_query)?.id;
+    if (typeof callbackId === "string" && callbackId !== "") {
+      await answerCallback(a, callbackId);
+    }
+    if (a.signal.aborted) return;
+  }
+  // A batch with nothing to confirm by would come back unchanged: do not hammer the API.
+  if (updates.length > 0 && usable === 0) {
+    await pause(backoffMs(a.backoffBaseMs, 1), a.signal);
+  }
+}
+
 /**
  * The long-polling loop behind `connect` (spec "Long polling"). Every update is confirmed to
  * Telegram (by the next `getUpdates` offset) only after its `onEvent` resolved or it was ignored;
@@ -84,81 +177,16 @@ export async function runLongPolling(a: LongPollingArgs): Promise<void> {
   const bot = await startup(a);
   if (!bot) return; // aborted
   const offsetKey = `offset/${bot.id}`;
-  let offset = await readOffset(a.kv, offsetKey, log);
-
-  let failures = 0; // getUpdates failures in a row
-  let rejections = 0; // onEvent rejections in a row (backoff only; the kernel recovers)
+  const state: PollState = {
+    offset: await readOffset(a.kv, offsetKey, log),
+    failures: 0,
+    rejections: 0,
+  };
 
   while (!signal.aborted) {
-    let updates: unknown[];
-    try {
-      const result = await pollApi.call<unknown>(
-        "getUpdates",
-        {
-          ...(offset !== undefined && { offset }),
-          timeout: a.pollTimeoutSec,
-          allowed_updates: ["message", "callback_query"],
-        },
-        signal,
-      );
-      updates = Array.isArray(result) ? result : [];
-      failures = 0;
-    } catch (e) {
-      if (signal.aborted) return;
-      const refused = refusal(e);
-      if (refused) throw refused;
-      if (!(e instanceof TelegramApiError) || !transient(e)) throw new Error(messageOf(e));
-      failures++;
-      if (failures >= MAX_CONSECUTIVE_FAILURES) throw new Error(e.message);
-      const wait = Math.max(backoffMs(a.backoffBaseMs, failures), (e.retryAfterSec ?? 0) * 1000);
-      log.warn("telegram: getUpdates failed; retrying", {
-        connectionId: a.connectionId,
-        error: e.message,
-        attempt: failures,
-        waitMs: wait,
-      });
-      await pause(wait, signal);
-      continue;
-    }
-
-    // No filter on ids below the offset: Telegram only returns unconfirmed updates (ids may restart
-    // after a long idle) and the kernel dedupes, so every returned update is processed.
-    let usable = 0;
-    for (const update of updates) {
-      const updateId = int(obj(update)?.update_id);
-      if (updateId === undefined) continue; // not an update; nothing to confirm by
-      usable++;
-
-      let delivered: boolean;
-      try {
-        delivered = await deliver(a, update, bot);
-      } catch (e) {
-        if (signal.aborted) return; // the rejection came from the shutdown; nothing to report
-        // onEvent rejected (or the parser's kv failed): do not confirm; fetch it again later.
-        rejections++;
-        const wait = backoffMs(a.backoffBaseMs, rejections);
-        log.warn("telegram: an update was not accepted; fetching it again", {
-          connectionId: a.connectionId,
-          updateId,
-          error: e instanceof Error ? e.message : String(e),
-          waitMs: wait,
-        });
-        await pause(wait, signal);
-        break;
-      }
-      if (delivered) rejections = 0;
-      offset = updateId + 1;
-      await writeOffset(a.kv, offsetKey, offset, log);
-      const callbackId = obj(obj(update)?.callback_query)?.id;
-      if (typeof callbackId === "string" && callbackId !== "") {
-        await answerCallback(a, callbackId);
-      }
-      if (signal.aborted) return;
-    }
-    // A batch with nothing to confirm by would come back unchanged: do not hammer the API.
-    if (updates.length > 0 && usable === 0) {
-      await pause(backoffMs(a.backoffBaseMs, 1), signal);
-    }
+    const updates = await fetchUpdatesBatch(pollApi, a, state);
+    if (updates === null) continue;
+    await processUpdatesBatch(a, updates, bot, offsetKey, state);
   }
 }
 

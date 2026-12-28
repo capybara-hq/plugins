@@ -49,42 +49,61 @@ function isRelativeDocTarget(raw: string): boolean {
   return true;
 }
 
+interface FenceState {
+  char: string;
+  len: number;
+}
+
+function nextFenceState(
+  line: string,
+  fence: FenceState | null,
+): { fence: FenceState | null; isFenceLine: boolean } {
+  const fenceMatch = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+  if (!fenceMatch?.[1]) return { fence, isFenceLine: false };
+  const marker = fenceMatch[1];
+  const char = marker[0] ?? "`";
+  const rest = (fenceMatch[2] ?? "").trim();
+  if (!fence) return { fence: { char, len: marker.length }, isFenceLine: true };
+  if (char === fence.char && marker.length >= fence.len && rest === "") {
+    return { fence: null, isFenceLine: true };
+  }
+  return { fence, isFenceLine: false };
+}
+
+function checkLineRelativeLinks(
+  file: string,
+  baseDir: string,
+  line: string,
+  lineNumber: number,
+  findings: Finding[],
+): void {
+  const prose = line.replace(INLINE_CODE_RE, "");
+  for (const match of prose.matchAll(MD_LINK_RE)) {
+    const raw = match[1];
+    if (!raw || !isRelativeDocTarget(raw)) continue;
+    const target = raw.split("#")[0]?.split("?")[0] ?? "";
+    if (!target) continue;
+    if (!existsSync(resolve(baseDir, target))) {
+      findings.push({
+        rule: "skill-docs-broken-ref",
+        file,
+        line: lineNumber,
+        message: `Broken relative skill link "${raw}": target "${target}" does not exist`,
+      });
+    }
+  }
+}
+
 function checkRelativeLinks(file: string, lines: string[]): Finding[] {
   const findings: Finding[] = [];
   const baseDir = dirname(file);
-  let fence: { char: string; len: number } | null = null;
+  let fence: FenceState | null = null;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? "";
-    const fenceMatch = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
-    if (fenceMatch?.[1]) {
-      const marker = fenceMatch[1];
-      const char = marker[0] ?? "`";
-      const rest = (fenceMatch[2] ?? "").trim();
-      if (!fence) {
-        fence = { char, len: marker.length };
-        continue;
-      }
-      if (char === fence.char && marker.length >= fence.len && rest === "") {
-        fence = null;
-        continue;
-      }
-    }
-    if (fence) continue;
-    const prose = line.replace(INLINE_CODE_RE, "");
-    for (const match of prose.matchAll(MD_LINK_RE)) {
-      const raw = match[1];
-      if (!raw || !isRelativeDocTarget(raw)) continue;
-      const target = raw.split("#")[0]?.split("?")[0] ?? "";
-      if (!target) continue;
-      if (!existsSync(resolve(baseDir, target))) {
-        findings.push({
-          rule: "skill-docs-broken-ref",
-          file,
-          line: i + 1,
-          message: `Broken relative skill link "${raw}": target "${target}" does not exist`,
-        });
-      }
-    }
+    const updated = nextFenceState(line, fence);
+    fence = updated.fence;
+    if (updated.isFenceLine || fence) continue;
+    checkLineRelativeLinks(file, baseDir, line, i + 1, findings);
   }
   return findings;
 }

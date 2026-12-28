@@ -102,57 +102,72 @@ function cut(s: string, max: number): [string, string] {
   return [s.slice(0, at), s.slice(at)];
 }
 
+interface MrkdwnChunkState {
+  out: string[];
+  cur: string[];
+  len: number;
+  open: boolean;
+  limit: number;
+}
+
+function pushChunkLine(state: MrkdwnChunkState, line: string): void {
+  state.len += (state.cur.length > 0 ? 1 : 0) + line.length;
+  state.cur.push(line);
+}
+
+function flushChunk(state: MrkdwnChunkState, final = false): void {
+  const lines = [...state.cur];
+  while (lines.length > 0 && (lines[0] ?? "").trim() === "") lines.shift();
+  while (lines.length > 0 && (lines.at(-1) ?? "").trim() === "") lines.pop();
+  let s = lines.join("\n");
+  if (state.open && !final) s += "\n```";
+  if (s.trim() !== "" && s !== "```\n```") state.out.push(s);
+  state.cur = [];
+  state.len = 0;
+  if (state.open && !final) pushChunkLine(state, "```");
+}
+
+function remainingRoom(state: MrkdwnChunkState, reserve: number): number {
+  return state.limit - reserve - (state.cur.length > 0 ? state.len + 1 : 0);
+}
+
+function appendWrappedLine(state: MrkdwnChunkState, line: string, reserve: number): void {
+  let rest = line;
+  while (rest.length > 0) {
+    if (remainingRoom(state, reserve) < Math.min(rest.length, 8)) flushChunk(state);
+    const r = remainingRoom(state, reserve);
+    if (rest.length <= r) {
+      pushChunkLine(state, rest);
+      break;
+    }
+    const [piece, remainder] = cut(rest, r);
+    pushChunkLine(state, piece);
+    rest = remainder;
+    flushChunk(state);
+  }
+}
+
 /**
- * 把 mrkdwn 文本拆成每段不超过 `limit` 个字符（UTF-16 码元，不少于 Slack 的字符计数）：按行装箱（段落间的空行
- * 落在段首 / 段尾时去掉），单行过长时优先在空格处切；切在代码块中间时本段补上收尾的 ``` 、下一段重新开头。
+ * Splits mrkdwn text into chunks of at most `limit` UTF-16 code units, trimming leading/trailing
+ * blank lines per chunk, breaking long lines at spaces when possible, and balancing code fences.
  */
 export function splitMrkdwn(text: string, limit: number): string[] {
   if (text.length <= limit) return [text];
-  const out: string[] = [];
-  let cur: string[] = [];
-  let len = 0;
-  let open = false;
-  const push = (l: string) => {
-    len += (cur.length > 0 ? 1 : 0) + l.length;
-    cur.push(l);
-  };
-  const flush = (final = false) => {
-    const lines = [...cur];
-    while (lines.length > 0 && (lines[0] ?? "").trim() === "") lines.shift();
-    while (lines.length > 0 && (lines.at(-1) ?? "").trim() === "") lines.pop();
-    let s = lines.join("\n");
-    if (open && !final) s += "\n```";
-    if (s.trim() !== "" && s !== "```\n```") out.push(s);
-    cur = [];
-    len = 0;
-    if (open && !final) push("```");
-  };
+  const state: MrkdwnChunkState = { out: [], cur: [], len: 0, open: false, limit };
   for (const line of text.split("\n")) {
     const isFence = /^\s*```/.test(line);
-    const reserve = (isFence ? !open : open) ? 4 : 0;
-    const room = () => limit - reserve - (cur.length > 0 ? len + 1 : 0);
-    if (line.length <= room()) {
-      push(line);
-    } else if (cur.length > 0 && line.length <= limit - reserve - (open ? 4 : 0)) {
-      flush();
-      push(line);
+    const openAfterLine = isFence ? !state.open : state.open;
+    const reserve = openAfterLine ? 4 : 0;
+    if (line.length <= remainingRoom(state, reserve)) {
+      pushChunkLine(state, line);
+    } else if (state.cur.length > 0 && line.length <= limit - reserve - (state.open ? 4 : 0)) {
+      flushChunk(state);
+      pushChunkLine(state, line);
     } else {
-      let rest = line;
-      while (rest.length > 0) {
-        if (room() < Math.min(rest.length, 8)) flush();
-        const r = room();
-        if (rest.length <= r) {
-          push(rest);
-          break;
-        }
-        const [piece, remainder] = cut(rest, r);
-        push(piece);
-        rest = remainder;
-        flush();
-      }
+      appendWrappedLine(state, line, reserve);
     }
-    if (isFence) open = !open;
+    if (isFence) state.open = !state.open;
   }
-  flush(true);
-  return out;
+  flushChunk(state, true);
+  return state.out;
 }
