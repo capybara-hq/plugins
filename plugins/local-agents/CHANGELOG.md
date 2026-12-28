@@ -1,5 +1,12 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.30
+
+### Patch Changes
+
+- 8d7bcc6: Withhold idle status when an ACP agent reports a different session or working directory.
+- cf523c0: Connect the optional private status channel on supervised launches and report changes to selected sessions from existing process evidence. Keep live indicators disabled until each driver is verified.
+
 ## 0.1.0-rc.29
 
 ### Patch Changes
