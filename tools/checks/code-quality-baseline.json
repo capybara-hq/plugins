@@ -48,9 +48,6 @@
   "plugins/browser/daemon/private-contexts.ts": {
     "complexFunctions": 1
   },
-  "plugins/browser/daemon/protocol.ts": {
-    "lines": 880
-  },
   "plugins/browser/daemon/session-file.ts": {
     "complexFunctions": 2
   },

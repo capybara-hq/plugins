@@ -7,5 +7,5 @@
     "types": [],
     "emitDeclarationOnly": true
   },
-  "include": ["ui-src/panel", "daemon/protocol.ts"]
+  "include": ["ui-src/panel", "daemon/protocol.ts", "daemon/protocol"]
 }
