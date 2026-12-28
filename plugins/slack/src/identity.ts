@@ -104,6 +104,124 @@ async function slackPost(
  * - `emailVerified` 取 Slack 的 `email_verified`（必须是 true 才算）。
  * 错误消息只带错误码，不带 client secret、授权码或令牌。
  */
+type KeySetFn = (openidUrl: string) => ReturnType<typeof createRemoteJWKSet>;
+
+function buildAuthorizeUrl(
+  baseUrl: URL,
+  clientId: string,
+  redirectUri: string,
+  state: string,
+  nonce: string,
+): string {
+  baseUrl.searchParams.set("response_type", "code");
+  baseUrl.searchParams.set("scope", SLACK_OIDC_SCOPES);
+  baseUrl.searchParams.set("client_id", clientId);
+  baseUrl.searchParams.set("redirect_uri", redirectUri);
+  baseUrl.searchParams.set("state", state);
+  baseUrl.searchParams.set("nonce", nonce);
+  return baseUrl.toString();
+}
+
+async function verifyIdTokenClaims(
+  idToken: string,
+  keySet: KeySetFn,
+  openidUrl: string,
+  clientId: string,
+  nonce: string,
+  signal: AbortSignal,
+): Promise<{ teamId: string; userId: string }> {
+  let claims: JWTPayload;
+  try {
+    claims = (
+      await jwtVerify(idToken, keySet(openidUrl), {
+        issuer: SLACK_ISSUER,
+        audience: clientId,
+        algorithms: ["RS256"],
+        clockTolerance: 60,
+        requiredClaims: ["exp", "iat", "nonce"],
+      })
+    ).payload;
+  } catch (e) {
+    throw new Error(`Slack ID token rejected: ${(e as Error).message}`);
+  }
+  signal.throwIfAborted();
+  if (claims.nonce !== nonce) throw new Error("Slack ID token rejected: nonce mismatch");
+  const teamId = str(claims[TEAM_CLAIM]);
+  const userId = str(claims[USER_CLAIM]) ?? str(claims.sub);
+  if (!teamId || !userId) throw new Error("Slack ID token rejected: no team / user id");
+  return { teamId, userId };
+}
+
+function buildSlackIdentity(info: Claims, teamId: string, userId: string): ExternalIdentity {
+  const email = str(info.email);
+  const picture = str(info.picture);
+  return {
+    source: `slack:${teamId}`,
+    externalId: userId,
+    tenantId: teamId,
+    ...(email !== undefined && { email }),
+    emailVerified: email !== undefined && info.email_verified === true,
+    displayName: str(info.name) ?? str(info.given_name) ?? userId,
+    ...(picture !== undefined && isHttpUrl(picture) && { avatarUrl: picture }),
+  };
+}
+
+async function handleSlackCallback(
+  fetch: ExtensionNet["fetch"],
+  exchangeIdentity: ExtensionNet["exchangeIdentity"] | undefined,
+  keySet: KeySetFn,
+  args: Parameters<IdentitySource["callback"]>[0],
+): Promise<ExternalIdentity | { evidence: IdentityEvidence }> {
+  const { config, redirectUri, query, nonce, signal, exchange } = args;
+  if (exchange !== undefined) {
+    // Isolated: the kernel exchanged the code and verified the ID token (signature, issuer,
+    // audience, nonce, the team and user claims); only its evidence goes back.
+    if (exchangeIdentity === undefined) throw new Error("Slack sign-in exchange unavailable");
+    const { evidence } = await exchangeIdentity(exchange);
+    signal.throwIfAborted();
+    return { evidence };
+  }
+  const c = loginConfig(config);
+  if (query.error !== undefined) {
+    throw new Error(`Slack authorization failed: ${query.error.slice(0, 100)}`);
+  }
+  const code = query.code;
+  if (code === undefined || code === "") throw new Error("Slack authorization code missing");
+
+  const token = await slackPost(
+    fetch,
+    c.apiUrl,
+    "openid.connect.token",
+    {
+      client_id: c.clientId,
+      client_secret: c.clientSecret,
+      code,
+      redirect_uri: redirectUri,
+    },
+    signal,
+  );
+  const accessToken = str(token.access_token);
+  const idToken = str(token.id_token);
+  if (!accessToken || !idToken) {
+    throw new Error("Slack openid.connect.token failed: no access_token / id_token");
+  }
+
+  const { teamId, userId } = await verifyIdTokenClaims(
+    idToken,
+    keySet,
+    c.openidUrl,
+    c.clientId,
+    nonce,
+    signal,
+  );
+  const info = await slackPost(fetch, c.apiUrl, "openid.connect.userInfo", {}, signal, accessToken);
+  const infoUser = str(info[USER_CLAIM]) ?? str(info.sub);
+  if (infoUser !== userId || str(info[TEAM_CLAIM]) !== teamId) {
+    throw new Error("Slack userInfo does not match the ID token (user / team)");
+  }
+  return buildSlackIdentity(info, teamId, userId);
+}
+
 export function createSlackIdentitySource(
   fetch: ExtensionNet["fetch"],
   /**
@@ -112,15 +230,15 @@ export function createSlackIdentitySource(
    */
   exchangeIdentity?: ExtensionNet["exchangeIdentity"],
 ): IdentitySource {
-  /** 每个 JWKS 地址一个远程密钥集（jose 自带缓存与冷却；纯性能缓存，随实例存在）。 */
+  /** One remote JWK set per JWKS URL (jose manages its own cache and cooldown). */
   const jwks = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
-  const keySet = (openidUrl: string) => {
+  const keySet: KeySetFn = (openidUrl) => {
     const url = new URL("openid/connect/keys", openidUrl).toString();
     let set = jwks.get(url);
     if (!set) {
       set = createRemoteJWKSet(new URL(url), {
         timeoutDuration: REQUEST_TIMEOUT_MS,
-        [customFetch]: (url, init) => fetch(url, init),
+        [customFetch]: (u, init) => fetch(u, init),
       });
       jwks.set(url, set);
     }
@@ -141,111 +259,20 @@ export function createSlackIdentitySource(
             "Sign in with Slack is not configured: set clientId and clientSecret in the slack plugin deployment config",
           );
         }
-        const u = new URL(SLACK_AUTHORIZE_URL);
-        u.searchParams.set("response_type", "code");
-        u.searchParams.set("scope", SLACK_OIDC_SCOPES);
-        u.searchParams.set("client_id", clientId);
-        u.searchParams.set("redirect_uri", redirectUri);
-        u.searchParams.set("state", state);
-        u.searchParams.set("nonce", nonce);
-        return u.toString();
+        return buildAuthorizeUrl(new URL(SLACK_AUTHORIZE_URL), clientId, redirectUri, state, nonce);
       }
       const c = loginConfig(config);
-      const u = new URL("openid/connect/authorize", c.openidUrl);
-      u.searchParams.set("response_type", "code");
-      u.searchParams.set("scope", SLACK_OIDC_SCOPES);
-      u.searchParams.set("client_id", c.clientId);
-      u.searchParams.set("redirect_uri", redirectUri);
-      u.searchParams.set("state", state);
-      u.searchParams.set("nonce", nonce);
-      return u.toString();
+      return buildAuthorizeUrl(
+        new URL("openid/connect/authorize", c.openidUrl),
+        c.clientId,
+        redirectUri,
+        state,
+        nonce,
+      );
     },
 
-    async callback({
-      config,
-      redirectUri,
-      query,
-      nonce,
-      signal,
-      exchange,
-    }): Promise<ExternalIdentity | { evidence: IdentityEvidence }> {
-      if (exchange !== undefined) {
-        // Isolated: the kernel exchanged the code and verified the ID token (signature, issuer,
-        // audience, nonce, the team and user claims); only its evidence goes back.
-        if (exchangeIdentity === undefined) throw new Error("Slack sign-in exchange unavailable");
-        const { evidence } = await exchangeIdentity(exchange);
-        signal.throwIfAborted();
-        return { evidence };
-      }
-      const c = loginConfig(config);
-      if (query.error !== undefined) {
-        throw new Error(`Slack authorization failed: ${query.error.slice(0, 100)}`);
-      }
-      const code = query.code;
-      if (code === undefined || code === "") throw new Error("Slack authorization code missing");
-
-      const token = await slackPost(
-        fetch,
-        c.apiUrl,
-        "openid.connect.token",
-        {
-          client_id: c.clientId,
-          client_secret: c.clientSecret,
-          code,
-          redirect_uri: redirectUri,
-        },
-        signal,
-      );
-      const accessToken = str(token.access_token);
-      const idToken = str(token.id_token);
-      if (!accessToken || !idToken) {
-        throw new Error("Slack openid.connect.token failed: no access_token / id_token");
-      }
-
-      let claims: JWTPayload;
-      try {
-        claims = (
-          await jwtVerify(idToken, keySet(c.openidUrl), {
-            issuer: SLACK_ISSUER,
-            audience: c.clientId,
-            algorithms: ["RS256"],
-            clockTolerance: 60,
-            requiredClaims: ["exp", "iat", "nonce"],
-          })
-        ).payload;
-      } catch (e) {
-        throw new Error(`Slack ID token rejected: ${(e as Error).message}`);
-      }
-      signal.throwIfAborted();
-      if (claims.nonce !== nonce) throw new Error("Slack ID token rejected: nonce mismatch");
-      const teamId = str(claims[TEAM_CLAIM]);
-      const userId = str(claims[USER_CLAIM]) ?? str(claims.sub);
-      if (!teamId || !userId) throw new Error("Slack ID token rejected: no team / user id");
-
-      const info = await slackPost(
-        fetch,
-        c.apiUrl,
-        "openid.connect.userInfo",
-        {},
-        signal,
-        accessToken,
-      );
-      const infoUser = str(info[USER_CLAIM]) ?? str(info.sub);
-      if (infoUser !== userId || str(info[TEAM_CLAIM]) !== teamId) {
-        throw new Error("Slack userInfo does not match the ID token (user / team)");
-      }
-
-      const email = str(info.email);
-      const picture = str(info.picture);
-      return {
-        source: `slack:${teamId}`,
-        externalId: userId,
-        tenantId: teamId,
-        ...(email !== undefined && { email }),
-        emailVerified: email !== undefined && info.email_verified === true,
-        displayName: str(info.name) ?? str(info.given_name) ?? userId,
-        ...(picture !== undefined && isHttpUrl(picture) && { avatarUrl: picture }),
-      };
+    callback(args) {
+      return handleSlackCallback(fetch, exchangeIdentity, keySet, args);
     },
   };
 }

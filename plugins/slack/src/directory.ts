@@ -75,167 +75,209 @@ const SLACKBOT = "USLACKBOT";
  *   就抛错（内核把本轮记为不完整，不移除任何人），不会无限循环。
  * 错误消息只带错误码 / HTTP 状态，不带令牌。
  */
-export function createSlackDirectory(opts: SlackDirectoryOptions): Directory {
-  const pageSize = opts.pageSize ?? 200;
-  const timeout = opts.requestTimeoutMs ?? 15_000;
-  const maxRetries = opts.maxRateLimitRetries ?? 3;
-  const maxWait = opts.maxRateLimitWaitMs ?? 30_000;
+interface SlackDirectoryRuntime {
+  apiUrl: string;
+  fetch: ExtensionNet["fetch"];
+  pageSize: number;
+  timeout: number;
+  maxRetries: number;
+  maxWait: number;
+  configReference: SlackDirectoryOptions["configReference"];
+}
 
-  async function call(
-    method: string,
-    auth: SlackAuth,
-    form: Record<string, string>,
-    signal: AbortSignal,
-    budget: { leftMs: number },
-  ): Promise<Obj> {
-    for (let attempt = 0; ; attempt++) {
-      signal.throwIfAborted();
-      let res: Response;
-      try {
-        // A reference covers exactly one request, so every attempt claims its own.
-        const secretRef = "claim" in auth ? await auth.claim() : undefined;
-        res = await opts.fetch(
-          new URL(method, opts.apiUrl).href,
-          {
-            method: "POST",
-            headers: {
-              "content-type": "application/x-www-form-urlencoded",
-              ...("token" in auth && { authorization: `Bearer ${auth.token}` }),
-            },
-            body: new URLSearchParams(form).toString(),
-            signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
-          },
-          ...(secretRef === undefined
-            ? []
-            : [
-                {
-                  secretRef,
-                  ...("orgId" in auth && auth.orgId !== undefined && { orgId: auth.orgId }),
-                },
-              ]),
-        );
-      } catch (e) {
-        signal.throwIfAborted();
-        throw new Error(`Slack ${method} failed: network error`, { cause: e });
-      }
-      if (res.status === 429) {
-        await res.body?.cancel();
-        const retryAfter = Number(res.headers.get("retry-after") ?? "1");
-        const waitMs = Number.isFinite(retryAfter) && retryAfter >= 0 ? retryAfter * 1000 : 1000;
-        if (attempt >= maxRetries || waitMs > budget.leftMs) {
-          throw new Error(
-            `Slack ${method} rate limited (retry after ${waitMs / 1000}s); the sync will be retried later`,
-          );
-        }
-        budget.leftMs -= waitMs;
-        await pause(waitMs, signal);
-        continue;
-      }
-      if (res.status !== 200) {
-        await res.body?.cancel();
-        throw new Error(`Slack ${method} failed: HTTP ${res.status}`);
-      }
-      const body = obj(await res.json().catch(() => undefined));
-      if (body?.ok !== true) {
-        throw new Error(`Slack ${method} failed: ${str(body?.error) ?? "malformed response"}`);
-      }
-      return body;
-    }
-  }
+function parseRetryAfterMs(res: Response): number {
+  const retryAfter = Number(res.headers.get("retry-after") ?? "1");
+  return Number.isFinite(retryAfter) && retryAfter >= 0 ? retryAfter * 1000 : 1000;
+}
 
-  /**
-   * In process the config holds the bot token. In an isolated revision the kernel projects only its
-   * presence flag; the provider claims the reviewed placement for each request instead.
-   */
-  function resolveAuth(
-    config: unknown,
-    credentialPresent: Readonly<Record<string, boolean>> | undefined,
-    orgId: string | undefined,
-  ): { teamId: string; auth: SlackAuth } | undefined {
-    const c = directoryCredsOf(config);
-    if (c !== undefined) return { teamId: c.teamId, auth: { token: c.botToken } };
-    const teamId = directoryTeamOf(config);
-    const configReference = opts.configReference;
-    if (teamId === undefined || configReference === undefined) return undefined;
-    if (credentialPresent?.[BOT_TOKEN_FIELD] !== true) return undefined;
-    return {
-      teamId,
-      auth: {
-        claim: () => configReference(SLACK_DIRECTORY_PLACEMENT),
-        ...(orgId !== undefined && { orgId }),
+async function fetchSlackDirectoryMethod(
+  rt: SlackDirectoryRuntime,
+  method: string,
+  auth: SlackAuth,
+  form: Record<string, string>,
+  signal: AbortSignal,
+): Promise<Response> {
+  try {
+    // A reference covers exactly one request, so every attempt claims its own.
+    const secretRef = "claim" in auth ? await auth.claim() : undefined;
+    return await rt.fetch(
+      new URL(method, rt.apiUrl).href,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          ...("token" in auth && { authorization: `Bearer ${auth.token}` }),
+        },
+        body: new URLSearchParams(form).toString(),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(rt.timeout)]),
       },
-    };
+      ...(secretRef === undefined
+        ? []
+        : [
+            {
+              secretRef,
+              ...("orgId" in auth && auth.orgId !== undefined && { orgId: auth.orgId }),
+            },
+          ]),
+    );
+  } catch (e) {
+    signal.throwIfAborted();
+    throw new Error(`Slack ${method} failed: network error`, { cause: e });
   }
+}
+
+async function callSlackDirectory(
+  rt: SlackDirectoryRuntime,
+  method: string,
+  auth: SlackAuth,
+  form: Record<string, string>,
+  signal: AbortSignal,
+  budget: { leftMs: number },
+): Promise<Obj> {
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted();
+    const res = await fetchSlackDirectoryMethod(rt, method, auth, form, signal);
+    if (res.status === 429) {
+      await res.body?.cancel();
+      const waitMs = parseRetryAfterMs(res);
+      if (attempt >= rt.maxRetries || waitMs > budget.leftMs) {
+        throw new Error(
+          `Slack ${method} rate limited (retry after ${waitMs / 1000}s); the sync will be retried later`,
+        );
+      }
+      budget.leftMs -= waitMs;
+      await pause(waitMs, signal);
+      continue;
+    }
+    if (res.status !== 200) {
+      await res.body?.cancel();
+      throw new Error(`Slack ${method} failed: HTTP ${res.status}`);
+    }
+    const body = obj(await res.json().catch(() => undefined));
+    if (body?.ok !== true) {
+      throw new Error(`Slack ${method} failed: ${str(body?.error) ?? "malformed response"}`);
+    }
+    return body;
+  }
+}
+
+/**
+ * In process the config holds the bot token. In an isolated revision the kernel projects only its
+ * presence flag; the provider claims the reviewed placement for each request instead.
+ */
+function resolveDirectoryAuth(
+  configReference: SlackDirectoryOptions["configReference"],
+  config: unknown,
+  credentialPresent: Readonly<Record<string, boolean>> | undefined,
+  orgId: string | undefined,
+): { teamId: string; auth: SlackAuth } | undefined {
+  const c = directoryCredsOf(config);
+  if (c !== undefined) return { teamId: c.teamId, auth: { token: c.botToken } };
+  const teamId = directoryTeamOf(config);
+  if (teamId === undefined || configReference === undefined) return undefined;
+  if (credentialPresent?.[BOT_TOKEN_FIELD] !== true) return undefined;
+  return {
+    teamId,
+    auth: {
+      claim: () => configReference(SLACK_DIRECTORY_PLACEMENT),
+      ...(orgId !== undefined && { orgId }),
+    },
+  };
+}
+
+function toDirectoryMember(raw: unknown, teamId: string): DirectoryMember | null {
+  const u = obj(raw);
+  const id = str(u?.id);
+  if (!u || !id || id === SLACKBOT || u.is_bot === true) return null;
+  // Exclude guests and members of other workspaces under Enterprise Grid
+  if (u.is_restricted === true || u.is_ultra_restricted === true) return null;
+  const ownTeam = str(u.team_id);
+  if (ownTeam !== undefined && ownTeam !== teamId) return null;
+  const profile = obj(u.profile);
+  const email = str(profile?.email);
+  return {
+    externalId: id,
+    tenantId: teamId,
+    ...(email !== undefined && { email }),
+    emailVerified: false,
+    displayName:
+      str(profile?.display_name) ??
+      str(profile?.real_name) ??
+      str(u.real_name) ??
+      str(u.name) ??
+      id,
+    active: u.deleted !== true,
+  };
+}
+
+async function listSlackMembers(
+  rt: SlackDirectoryRuntime,
+  args: Parameters<Directory["listMembers"]>[0],
+): ReturnType<Directory["listMembers"]> {
+  const { config, cursor, orgId, credentialPresent, signal } = args;
+  const resolved = resolveDirectoryAuth(rt.configReference, config, credentialPresent, orgId);
+  if (resolved === undefined) {
+    throw new Error(
+      "Slack directory is not configured: set directory.teamId and directory.botToken in the extension config",
+    );
+  }
+  const { teamId, auth: credential } = resolved;
+  const budget = { leftMs: rt.maxWait };
+  const auth = await callSlackDirectory(rt, "auth.test", credential, {}, signal, budget);
+  const tokenTeam = str(auth.team_id);
+  const problem = workspaceTokenProblem(auth);
+  if (problem !== undefined) throw new Error(problem);
+  if (tokenTeam !== teamId) {
+    throw new Error(
+      `Slack bot token belongs to team ${tokenTeam ?? "(unknown)"}, not the configured teamId ${teamId}`,
+    );
+  }
+  const page = await callSlackDirectory(
+    rt,
+    "users.list",
+    credential,
+    {
+      limit: String(rt.pageSize),
+      team_id: teamId,
+      ...(cursor !== undefined && { cursor }),
+    },
+    signal,
+    budget,
+  );
+  if (!Array.isArray(page.members)) {
+    throw new Error("Slack users.list failed: no members array");
+  }
+  const members: DirectoryMember[] = [];
+  for (const raw of page.members) {
+    const member = toDirectoryMember(raw, teamId);
+    if (member !== null) members.push(member);
+  }
+  const next = str(obj(page.response_metadata)?.next_cursor);
+  return { members, ...(next !== undefined && { next }) };
+}
+
+export function createSlackDirectory(opts: SlackDirectoryOptions): Directory {
+  const rt: SlackDirectoryRuntime = {
+    apiUrl: opts.apiUrl,
+    fetch: opts.fetch,
+    pageSize: opts.pageSize ?? 200,
+    timeout: opts.requestTimeoutMs ?? 15_000,
+    maxRetries: opts.maxRateLimitRetries ?? 3,
+    maxWait: opts.maxRateLimitWaitMs ?? 30_000,
+    configReference: opts.configReference,
+  };
 
   return {
     configured(config, credentialPresent) {
       return (
         directoryCredsOf(config) !== undefined ||
-        (opts.configReference !== undefined &&
+        (rt.configReference !== undefined &&
           credentialPresent?.[BOT_TOKEN_FIELD] === true &&
           directoryTeamOf(config) !== undefined)
       );
     },
-
-    async listMembers({ config, cursor, orgId, credentialPresent, signal }) {
-      const resolved = resolveAuth(config, credentialPresent, orgId);
-      if (resolved === undefined) {
-        throw new Error(
-          "Slack directory is not configured: set directory.teamId and directory.botToken in the extension config",
-        );
-      }
-      const { teamId, auth: credential } = resolved;
-      const budget = { leftMs: maxWait };
-      const auth = await call("auth.test", credential, {}, signal, budget);
-      const tokenTeam = str(auth.team_id);
-      const problem = workspaceTokenProblem(auth);
-      if (problem !== undefined) throw new Error(problem);
-      if (tokenTeam !== teamId) {
-        throw new Error(
-          `Slack bot token belongs to team ${tokenTeam ?? "(unknown)"}, not the configured teamId ${teamId}`,
-        );
-      }
-      const page = await call(
-        "users.list",
-        credential,
-        {
-          limit: String(pageSize),
-          team_id: teamId,
-          ...(cursor !== undefined && { cursor }),
-        },
-        signal,
-        budget,
-      );
-      if (!Array.isArray(page.members)) {
-        throw new Error("Slack users.list failed: no members array");
-      }
-      const members: DirectoryMember[] = [];
-      for (const raw of page.members) {
-        const u = obj(raw);
-        const id = str(u?.id);
-        if (!u || !id || id === SLACKBOT || u.is_bot === true) continue;
-        // 访客（Ruling A29）与 Grid 下其他工作区的成员不同步
-        if (u.is_restricted === true || u.is_ultra_restricted === true) continue;
-        const ownTeam = str(u.team_id);
-        if (ownTeam !== undefined && ownTeam !== teamId) continue;
-        const profile = obj(u.profile);
-        const email = str(profile?.email);
-        members.push({
-          externalId: id,
-          tenantId: teamId,
-          ...(email !== undefined && { email }),
-          emailVerified: false,
-          displayName:
-            str(profile?.display_name) ??
-            str(profile?.real_name) ??
-            str(u.real_name) ??
-            str(u.name) ??
-            id,
-          active: u.deleted !== true,
-        });
-      }
-      const next = str(obj(page.response_metadata)?.next_cursor);
-      return { members, ...(next !== undefined && { next }) };
+    listMembers(args) {
+      return listSlackMembers(rt, args);
     },
   };
 }

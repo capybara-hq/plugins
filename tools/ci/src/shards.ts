@@ -142,5 +142,7 @@ export function balance<T extends FileSpec>(files: T[], count: number): T[][] {
 }
 
 function compare(a: string, b: string) {
-  return a < b ? -1 : a > b ? 1 : 0;
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
 }

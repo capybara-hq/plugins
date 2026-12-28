@@ -292,6 +292,12 @@ async function membersOf(db: Db, orgId: string, selected: string): Promise<Named
   return named;
 }
 
+function comparePath(a: GraphNode, b: GraphNode): number {
+  if (a.path < b.path) return -1;
+  if (a.path > b.path) return 1;
+  return 0;
+}
+
 /** The owner's nodes in path order (code point order, so the cursor is stable). */
 async function nodesOf(db: Db, owner: Owner): Promise<GraphNode[]> {
   const rows = await db
@@ -302,9 +308,7 @@ async function nodesOf(db: Db, owner: Owner): Promise<GraphNode[]> {
     .where("account_id", "=", owner.accountId)
     .limit(MAX_NODES)
     .execute();
-  return rows
-    .map((r) => nodeOf(r as Raw as MemoryRow & Raw))
-    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return rows.map((r) => nodeOf(r as Raw as MemoryRow & Raw)).sort(comparePath);
 }
 
 /** The owner's resolved links and semantic neighbour pairs (each unordered pair once). */
@@ -486,6 +490,95 @@ async function memoryOf(db: Db, sel: Selection, payload: unknown): Promise<Memor
   return row ?? null;
 }
 
+async function handleMoreAction(db: Db, sel: Selection, payload: unknown): Promise<UiActionResult> {
+  const cursor = optString(payload, "cursor");
+  if (typeof cursor !== "string") return toast(T.invalid);
+  const nodes = await nodesOf(db, sel.owner);
+  const edges = await edgesOf(db, sel.owner, nodes);
+  return viewOf(pageOf(nodes, edges, cursor, DATA_BUDGET));
+}
+
+async function handleOpenAction(
+  db: Db,
+  caller: Caller,
+  sel: Selection,
+  payload: unknown,
+): Promise<UiActionResult> {
+  const row = await memoryOf(db, sel, payload);
+  if (row === null) return toast(T.notFound);
+  await logAccess(db, caller, sel, "view", row.path);
+  return viewOf({ detail: await detailOf(db, sel.owner, row) });
+}
+
+async function handleSearchAction(
+  ctx: MemoryDeps,
+  caller: Caller,
+  sel: Selection,
+  args: UiActionArgs,
+): Promise<UiActionResult> {
+  const query = field(args.payload, "query");
+  if (typeof query !== "string" || query.length > MAX_QUERY_LENGTH) return toast(T.invalid);
+  await logAccess(ctx.db, caller, sel, "view", null);
+  if (query.trim() === "") return viewOf({ hits: [] });
+  const hits = await search(ctx, ctx.db, sel.owner, query, SEARCH_LIMIT, {
+    signal: args.signal,
+    touch: false,
+  });
+  const out: MemorySearchHit[] = hits.map((h) => ({
+    id: h.row.id,
+    path: h.row.path,
+    description: h.row.description,
+    snippet: h.snippet,
+  }));
+  return viewOf({ hits: out });
+}
+
+async function handleEditAction(
+  ctx: MemoryDeps,
+  sel: Selection,
+  payload: unknown,
+): Promise<UiActionResult> {
+  if (sel.other) return toast(T.noEdit);
+  const row = await memoryOf(ctx.db, sel, payload);
+  if (row === null) return toast(T.notFound);
+  const description = field(payload, "description");
+  const body = field(payload, "body");
+  if (typeof description !== "string" || typeof body !== "string") return toast(T.invalid);
+  try {
+    const { row: saved } = await put(ctx.db, sel.owner, {
+      path: row.path,
+      description,
+      body,
+      conversationId: null,
+    });
+    // the text changed: re-embed through the queue (a page call does not wait for a model)
+    await enqueueEmbed(ctx, sel.owner, saved).catch(() => {});
+    return viewOf({ detail: await detailOf(ctx.db, sel.owner, saved) });
+  } catch (e) {
+    if (e instanceof MemoryError) {
+      return toast({
+        zh: "无法保存：描述须为一行、不超过 200 字，正文不超过 8 KB。",
+        en: `Cannot save: ${e.message}`,
+      });
+    }
+    throw e;
+  }
+}
+
+async function handleDeleteAction(
+  db: Db,
+  caller: Caller,
+  sel: Selection,
+  accountId: string,
+  payload: unknown,
+): Promise<UiActionResult> {
+  const row = await memoryOf(db, sel, payload);
+  if (row === null) return toast(T.notFound);
+  await remove(db, sel.owner, row.path);
+  await logAccess(db, caller, sel, "delete", row.path);
+  return viewOf(await pageData(db, caller, sel, accountId));
+}
+
 /**
  * The page's actions (`args.actionId`), each with `agentId` and, for an admin, `accountId` in the
  * payload: `select` → page data; `more {cursor}` → the next nodes; `open {memoryId}` →
@@ -507,70 +600,16 @@ export async function pageAction(ctx: MemoryDeps, args: UiActionArgs): Promise<U
   }
   if (sel === null) return toast(T.invalid);
   switch (action) {
-    case "more": {
-      const cursor = optString(payload, "cursor");
-      if (typeof cursor !== "string") return toast(T.invalid);
-      const nodes = await nodesOf(db, sel.owner);
-      const edges = await edgesOf(db, sel.owner, nodes);
-      return viewOf(pageOf(nodes, edges, cursor, DATA_BUDGET));
-    }
-    case "open": {
-      const row = await memoryOf(db, sel, payload);
-      if (row === null) return toast(T.notFound);
-      await logAccess(db, caller, sel, "view", row.path);
-      return viewOf({ detail: await detailOf(db, sel.owner, row) });
-    }
-    case "search": {
-      const query = field(payload, "query");
-      if (typeof query !== "string" || query.length > MAX_QUERY_LENGTH) return toast(T.invalid);
-      await logAccess(db, caller, sel, "view", null);
-      if (query.trim() === "") return viewOf({ hits: [] });
-      const hits = await search(ctx, db, sel.owner, query, SEARCH_LIMIT, {
-        signal: args.signal,
-        touch: false,
-      });
-      const out: MemorySearchHit[] = hits.map((h) => ({
-        id: h.row.id,
-        path: h.row.path,
-        description: h.row.description,
-        snippet: h.snippet,
-      }));
-      return viewOf({ hits: out });
-    }
-    case "edit": {
-      if (sel.other) return toast(T.noEdit);
-      const row = await memoryOf(db, sel, payload);
-      if (row === null) return toast(T.notFound);
-      const description = field(payload, "description");
-      const body = field(payload, "body");
-      if (typeof description !== "string" || typeof body !== "string") return toast(T.invalid);
-      try {
-        const { row: saved } = await put(db, sel.owner, {
-          path: row.path,
-          description,
-          body,
-          conversationId: null,
-        });
-        // the text changed: re-embed through the queue (a page call does not wait for a model)
-        await enqueueEmbed(ctx, sel.owner, saved).catch(() => {});
-        return viewOf({ detail: await detailOf(db, sel.owner, saved) });
-      } catch (e) {
-        if (e instanceof MemoryError) {
-          return toast({
-            zh: "无法保存：描述须为一行、不超过 200 字，正文不超过 8 KB。",
-            en: `Cannot save: ${e.message}`,
-          });
-        }
-        throw e;
-      }
-    }
-    case "delete": {
-      const row = await memoryOf(db, sel, payload);
-      if (row === null) return toast(T.notFound);
-      await remove(db, sel.owner, row.path);
-      await logAccess(db, caller, sel, "delete", row.path);
-      return viewOf(await pageData(db, caller, sel, accountId));
-    }
+    case "more":
+      return handleMoreAction(db, sel, payload);
+    case "open":
+      return handleOpenAction(db, caller, sel, payload);
+    case "search":
+      return handleSearchAction(ctx, caller, sel, args);
+    case "edit":
+      return handleEditAction(ctx, sel, payload);
+    case "delete":
+      return handleDeleteAction(db, caller, sel, accountId, payload);
     default:
       return toast(T.invalid);
   }

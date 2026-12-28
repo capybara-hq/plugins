@@ -34,12 +34,11 @@ const WORD_JOINER = "\u2060";
 export function neutraliseHtmlMentions(html: string): string {
   return html.replace(
     /(<pre[\s\S]*?<\/pre>)|(<code>[\s\S]*?<\/code>)|(<a [^>]*>)|(https?:\/\/[^\s<]+)|(?<![A-Za-z0-9_])@(?=(?:<[^>]+>)*[A-Za-z0-9_])/g,
-    (m, pre?: string, code?: string, a?: string, url?: string) =>
-      pre || code || a
-        ? m
-        : url
-          ? url.replace(/(?<![A-Za-z0-9_/])@(?=[A-Za-z0-9_])/g, `@${WORD_JOINER}`)
-          : `@${WORD_JOINER}`,
+    (m, pre?: string, code?: string, a?: string, url?: string) => {
+      if (pre || code || a) return m;
+      if (url) return url.replace(/(?<![A-Za-z0-9_/])@(?=[A-Za-z0-9_])/g, `@${WORD_JOINER}`);
+      return `@${WORD_JOINER}`;
+    },
   );
 }
 
@@ -235,56 +234,84 @@ export function fitHtml(lead: string, body: string, limit = TEXT_LIMIT): string 
   return truncateHtml(body, limit);
 }
 
+interface SplitCandidate {
+  i: number;
+  vis: number;
+  stack: string[][];
+}
+
+interface HtmlSplitState {
+  parts: string[];
+  cur: Token[];
+  vis: number;
+  stack: string[][];
+  prefix: string;
+  cand: SplitCandidate | undefined;
+  nl: SplitCandidate | undefined;
+}
+
+function emitSplitPart(
+  parts: string[],
+  prefix: string,
+  toks: Token[],
+  count: number,
+  at: string[][],
+): void {
+  if (count > 0) parts.push(prefix + toks.map((t) => t.text).join("") + closers(at));
+}
+
+function updateTagStack(stack: string[][], t: Extract<Token, { kind: "tag" }>): string[][] {
+  if (!t.close) return [...stack, [t.text, t.name]];
+  const at = stack.findLastIndex((s) => s[1] === t.name);
+  return at >= 0 ? stack.slice(0, at) : stack;
+}
+
+function flushOverflow(state: HtmlSplitState, limit: number): void {
+  const cut = state.nl && state.nl.vis >= limit / 2 ? state.nl : state.cand;
+  if (cut && cut.vis >= limit / 2) {
+    emitSplitPart(state.parts, state.prefix, state.cur.slice(0, cut.i), cut.vis, cut.stack);
+    state.cur = state.cur.slice(cut.i + 1);
+    state.prefix = openers(cut.stack);
+    state.vis = state.vis - cut.vis - 1;
+  } else {
+    emitSplitPart(state.parts, state.prefix, state.cur, state.vis, state.stack);
+    state.prefix = openers(state.stack);
+    state.vis = 0;
+    state.cur = [];
+  }
+  state.cand = undefined;
+  state.nl = undefined;
+}
+
 /**
  * Splits Telegram HTML into parts of at most `limit` visible characters. Never cuts inside a tag or entity;
  * open tags are closed at the end of a part and reopened at the start of the next. Prefers cutting at a
  * newline (in the second half of the part), then at a space.
  */
 export function splitHtml(html: string, limit = TEXT_LIMIT): string[] {
-  const tokens = tokenise(html);
-  const parts: string[] = [];
-  let cur: Token[] = [];
-  let vis = 0;
-  let stack: string[][] = []; // [open tag text, name]
-  let prefix = "";
-  let cand: { i: number; vis: number; stack: string[][] } | undefined;
-  // The last newline in the part: a cut there keeps lines (a list item, a table row) whole.
-  let nl: typeof cand;
-
-  const emit = (toks: Token[], count: number, at: string[][]) => {
-    if (count > 0) parts.push(prefix + toks.map((t) => t.text).join("") + closers(at));
+  const state: HtmlSplitState = {
+    parts: [],
+    cur: [],
+    vis: 0,
+    stack: [],
+    prefix: "",
+    cand: undefined,
+    nl: undefined,
   };
-  for (const t of tokens) {
+  for (const t of tokenise(html)) {
     if (t.kind === "tag") {
-      if (t.close) {
-        const at = stack.findLastIndex((s) => s[1] === t.name);
-        if (at >= 0) stack = stack.slice(0, at);
-      } else stack = [...stack, [t.text, t.name]];
-      cur.push(t);
+      state.stack = updateTagStack(state.stack, t);
+      state.cur.push(t);
       continue;
     }
-    if (vis + t.len > limit) {
-      if (nl && nl.vis >= limit / 2) cand = nl;
-      if (cand && cand.vis >= limit / 2) {
-        emit(cur.slice(0, cand.i), cand.vis, cand.stack);
-        const rest = cur.slice(cand.i + 1);
-        prefix = openers(cand.stack);
-        vis = vis - cand.vis - 1;
-        cur = rest;
-      } else {
-        emit(cur, vis, stack);
-        prefix = openers(stack);
-        vis = 0;
-        cur = [];
-      }
-      cand = undefined;
-      nl = undefined;
+    if (state.vis + t.len > limit) flushOverflow(state, limit);
+    if (/^\s$/.test(t.text)) {
+      state.cand = { i: state.cur.length, vis: state.vis, stack: [...state.stack] };
     }
-    if (/^\s$/.test(t.text)) cand = { i: cur.length, vis, stack: [...stack] };
-    if (t.text === "\n") nl = cand;
-    cur.push(t);
-    vis += t.len;
+    if (t.text === "\n") state.nl = state.cand;
+    state.cur.push(t);
+    state.vis += t.len;
   }
-  emit(cur, vis, stack);
-  return parts.length > 0 ? parts : [""];
+  emitSplitPart(state.parts, state.prefix, state.cur, state.vis, state.stack);
+  return state.parts.length > 0 ? state.parts : [""];
 }

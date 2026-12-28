@@ -1,4 +1,7 @@
 import type { GraphEdge, GraphNode } from "../page.js";
+import { MEMORY_DRIFT, SELECTION_RING, SELECTION_STROKE } from "./graph-draw.js";
+
+export { type DrawState, draw, type Palette, readPalette } from "./graph-draw.js";
 
 /**
  * The directory neural tree of the memory page, framework-free: the layout (the agent at the
@@ -112,24 +115,53 @@ export interface LayoutOptions {
   previous?: Sim | null;
 }
 
-/**
- * Builds the tree (agent, the four type directories, deeper directories, memories in path order),
- * the cross edges, and a radial starting layout: each subtree gets an angular sector proportional to
- * its memories, directories sit on rings, leaves just outside their directory's ring.
- */
-export function layout(input: LayoutInput, opts: LayoutOptions): Sim {
-  const nodes: SimNode[] = [];
-  const index = new Map<string, number>();
-  const children: number[][] = [];
-  const add = (n: Omit<SimNode, "x" | "y" | "vx" | "vy" | "ring">): number => {
-    const i = nodes.length;
-    nodes.push({ ...n, x: 0, y: 0, vx: 0, vy: 0, ring: 0 });
-    index.set(n.id, i);
-    children.push([]);
-    if (n.parent >= 0) children[n.parent]?.push(i);
-    return i;
-  };
-  add({
+function comparePath(a: GraphNode, b: GraphNode): number {
+  if (a.path < b.path) return -1;
+  if (a.path > b.path) return 1;
+  return 0;
+}
+
+interface TreeBuild {
+  nodes: SimNode[];
+  index: Map<string, number>;
+  children: number[][];
+}
+
+function addSimNode(tree: TreeBuild, n: Omit<SimNode, "x" | "y" | "vx" | "vy" | "ring">): number {
+  const i = tree.nodes.length;
+  tree.nodes.push({ ...n, x: 0, y: 0, vx: 0, vy: 0, ring: 0 });
+  tree.index.set(n.id, i);
+  tree.children.push([]);
+  if (n.parent >= 0) tree.children[n.parent]?.push(i);
+  return i;
+}
+
+function ensureDirNode(tree: TreeBuild, path: string): number {
+  const found = tree.index.get(dirId(path));
+  if (found !== undefined) return found;
+  const slash = path.lastIndexOf("/");
+  const parent = slash === -1 ? 0 : ensureDirNode(tree, path.slice(0, slash));
+  const first = path.split("/")[0] as MemoryType;
+  return addSimNode(tree, {
+    id: dirId(path),
+    kind: "dir",
+    label: path.slice(slash + 1),
+    path,
+    type: TYPES.includes(first) ? first : null,
+    parent,
+    depth: path.split("/").length,
+    pinned: false,
+    r: DIR_R,
+    brightness: 1,
+    recent: false,
+    phase: unit(path),
+    memory: null,
+  });
+}
+
+function buildTreeNodes(input: LayoutInput, now: number): TreeBuild {
+  const tree: TreeBuild = { nodes: [], index: new Map(), children: [] };
+  addSimNode(tree, {
     id: AGENT_ID,
     kind: "agent",
     label: input.agentLabel,
@@ -144,62 +176,43 @@ export function layout(input: LayoutInput, opts: LayoutOptions): Sim {
     phase: 0,
     memory: null,
   });
-  const dir = (path: string): number => {
-    const found = index.get(dirId(path));
-    if (found !== undefined) return found;
-    const slash = path.lastIndexOf("/");
-    const parent = slash === -1 ? 0 : dir(path.slice(0, slash));
-    const first = path.split("/")[0] as MemoryType;
-    return add({
-      id: dirId(path),
-      kind: "dir",
-      label: path.slice(slash + 1),
-      path,
-      type: TYPES.includes(first) ? first : null,
-      parent,
-      depth: path.split("/").length,
-      pinned: false,
-      r: DIR_R,
-      brightness: 1,
-      recent: false,
-      phase: unit(path),
-      memory: null,
-    });
-  };
-  for (const t of TYPES) dir(t);
-  const memories = [...input.nodes].sort((a, b) =>
-    a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
-  );
-  for (const m of memories) {
-    if (index.has(m.id)) continue;
-    const parent = m.dir === "" ? 0 : dir(m.dir);
+  for (const t of TYPES) ensureDirNode(tree, t);
+  for (const m of [...input.nodes].sort(comparePath)) {
+    if (tree.index.has(m.id)) continue;
+    const parent = m.dir === "" ? 0 : ensureDirNode(tree, m.dir);
     const name = m.path.slice(m.path.lastIndexOf("/") + 1).replace(/\.md$/, "");
-    const brightness = brightnessOf(m.lastRecalledAt, opts.now);
     const last = m.lastRecalledAt === null ? Number.NaN : Date.parse(m.lastRecalledAt);
-    add({
+    addSimNode(tree, {
       id: m.id,
       kind: "memory",
       label: name,
       path: m.path,
       type: m.type,
       parent,
-      depth: (nodes[parent]?.depth ?? 0) + 1,
+      depth: (tree.nodes[parent]?.depth ?? 0) + 1,
       pinned: false,
       r: radiusOf(m.recalls),
-      brightness,
-      recent: !Number.isNaN(last) && opts.now - last < 7 * DAY_MS,
+      brightness: brightnessOf(m.lastRecalledAt, now),
+      recent: !Number.isNaN(last) && now - last < 7 * DAY_MS,
       phase: unit(m.id),
       memory: m,
     });
   }
+  return tree;
+}
 
+function buildSimEdges(
+  nodes: SimNode[],
+  index: Map<string, number>,
+  inputEdges: GraphEdge[],
+): { edges: SimEdge[]; adjacency: Set<number>[] } {
   const edges: SimEdge[] = [];
   for (let i = 1; i < nodes.length; i++) {
     const n = nodes[i] as SimNode;
     edges.push({ a: n.parent, b: i, kind: "tree", phase: n.phase });
   }
   const seen = new Set<string>();
-  for (const e of input.edges) {
+  for (const e of inputEdges) {
     const a = index.get(e.from);
     const b = index.get(e.to);
     if (a === undefined || b === undefined || a === b) continue;
@@ -213,7 +226,36 @@ export function layout(input: LayoutInput, opts: LayoutOptions): Sim {
     adjacency[e.a]?.add(e.b);
     adjacency[e.b]?.add(e.a);
   }
+  return { edges, adjacency };
+}
 
+function placeSubtree(
+  nodes: SimNode[],
+  children: number[][],
+  weight: number[],
+  i: number,
+  from: number,
+  to: number,
+): void {
+  const n = nodes[i] as SimNode;
+  const kids = children[i] ?? [];
+  let at = from;
+  const total = kids.reduce((s, c) => s + (weight[c] ?? 1), 0);
+  kids.forEach((c, k) => {
+    const span = ((to - from) * (weight[c] ?? 1)) / Math.max(1, total);
+    const child = nodes[c] as SimNode;
+    const angle = at + span / 2 + (child.phase - 0.5) * span * 0.3;
+    const baseRing = n.kind === "agent" ? 70 : n.ring;
+    child.ring =
+      child.kind === "dir" ? dirRing(child.depth) : baseRing + 46 + (k % 3) * 20 + child.r;
+    child.x = Math.cos(angle) * child.ring;
+    child.y = Math.sin(angle) * child.ring;
+    placeSubtree(nodes, children, weight, c, at, at + span);
+    at += span;
+  });
+}
+
+function applyRadialLayout(nodes: SimNode[], children: number[][]): void {
   // the radial start: sectors by weight (memories below a node, at least 1)
   const weight = new Array<number>(nodes.length).fill(0);
   for (let i = nodes.length - 1; i >= 0; i--) {
@@ -221,86 +263,90 @@ export function layout(input: LayoutInput, opts: LayoutOptions): Sim {
     const sum = (children[i] ?? []).reduce((s, c) => s + (weight[c] ?? 0), 0);
     weight[i] = Math.max(1, own + sum);
   }
-  const place = (i: number, from: number, to: number): void => {
-    const n = nodes[i] as SimNode;
-    const kids = children[i] ?? [];
-    let at = from;
-    const total = kids.reduce((s, c) => s + (weight[c] ?? 1), 0);
-    kids.forEach((c, k) => {
-      const span = ((to - from) * (weight[c] ?? 1)) / Math.max(1, total);
-      const child = nodes[c] as SimNode;
-      const angle = at + span / 2 + (child.phase - 0.5) * span * 0.3;
-      child.ring =
-        child.kind === "dir"
-          ? dirRing(child.depth)
-          : (n.kind === "agent" ? 70 : n.ring) + 46 + (k % 3) * 20 + child.r;
-      child.x = Math.cos(angle) * child.ring;
-      child.y = Math.sin(angle) * child.ring;
-      place(c, at, at + span);
-      at += span;
-    });
-  };
-  place(0, -Math.PI / 2, (3 * Math.PI) / 2);
+  placeSubtree(nodes, children, weight, 0, -Math.PI / 2, (3 * Math.PI) / 2);
+}
 
-  const prev = opts.previous ?? null;
-  if (prev !== null) {
-    for (const n of nodes) {
-      const j = prev.index.get(n.id);
-      const old = j === undefined ? undefined : prev.nodes[j];
-      if (old === undefined) continue;
-      n.x = old.x;
-      n.y = old.y;
-    }
+function restorePreviousPositions(nodes: SimNode[], prev: Sim | null): void {
+  if (prev === null) return;
+  for (const n of nodes) {
+    const j = prev.index.get(n.id);
+    const old = j === undefined ? undefined : prev.nodes[j];
+    if (old === undefined) continue;
+    n.x = old.x;
+    n.y = old.y;
   }
+}
+
+/**
+ * Builds the tree (agent, the four type directories, deeper directories, memories in path order),
+ * the cross edges, and a radial starting layout: each subtree gets an angular sector proportional to
+ * its memories, directories sit on rings, leaves just outside their directory's ring.
+ */
+export function layout(input: LayoutInput, opts: LayoutOptions): Sim {
+  const { nodes, index, children } = buildTreeNodes(input, opts.now);
+  const { edges, adjacency } = buildSimEdges(nodes, index, input.edges);
+  applyRadialLayout(nodes, children);
+  const prev = opts.previous ?? null;
+  restorePreviousPositions(nodes, prev);
   return { nodes, edges, index, adjacency, alpha: prev === null ? 1 : 0.4 };
 }
 
-/** One tick of the forces (repulsion and collision on a grid, tree springs, ring pull, link pull). */
-export function step(sim: Sim): number {
-  const { nodes } = sim;
-  const alpha = sim.alpha;
-  const CELL = 110;
+const GRID_CELL = 110;
+
+function buildSpatialGrid(nodes: SimNode[]): Map<string, number[]> {
   const grid = new Map<string, number[]>();
   nodes.forEach((n, i) => {
-    const key = `${Math.floor(n.x / CELL)},${Math.floor(n.y / CELL)}`;
+    const key = `${Math.floor(n.x / GRID_CELL)},${Math.floor(n.y / GRID_CELL)}`;
     const list = grid.get(key);
     if (list === undefined) grid.set(key, [i]);
     else list.push(i);
   });
-  for (let i = 0; i < nodes.length; i++) {
-    const a = nodes[i] as SimNode;
-    const gx = Math.floor(a.x / CELL);
-    const gy = Math.floor(a.y / CELL);
-    for (let ox = -1; ox <= 1; ox++) {
-      for (let oy = -1; oy <= 1; oy++) {
-        for (const j of grid.get(`${gx + ox},${gy + oy}`) ?? []) {
-          if (j <= i) continue;
-          const b = nodes[j] as SimNode;
-          let dx = b.x - a.x;
-          let dy = b.y - a.y;
-          let d2 = dx * dx + dy * dy;
-          if (d2 === 0) {
-            dx = (a.phase - b.phase) * 0.1 + 0.01;
-            dy = 0.01;
-            d2 = dx * dx + dy * dy;
-          }
-          if (d2 > CELL * CELL) continue;
-          const d = Math.sqrt(d2);
-          // a 1/d charge, plus a collision push when the circles (with a gap) overlap
-          let f = (60 * alpha) / d;
-          const min = a.r + b.r + 6;
-          if (d < min) f += (min - d) * 0.5;
-          const fx = (dx / d) * f;
-          const fy = (dy / d) * f;
-          a.vx -= fx;
-          a.vy -= fy;
-          b.vx += fx;
-          b.vy += fy;
-        }
+  return grid;
+}
+
+function applyPairRepulsion(a: SimNode, b: SimNode, alpha: number): void {
+  let dx = b.x - a.x;
+  let dy = b.y - a.y;
+  let d2 = dx * dx + dy * dy;
+  if (d2 === 0) {
+    dx = (a.phase - b.phase) * 0.1 + 0.01;
+    dy = 0.01;
+    d2 = dx * dx + dy * dy;
+  }
+  if (d2 > GRID_CELL * GRID_CELL) return;
+  const d = Math.sqrt(d2);
+  // a 1/d charge, plus a collision push when the circles (with a gap) overlap
+  let f = (60 * alpha) / d;
+  const min = a.r + b.r + 6;
+  if (d < min) f += (min - d) * 0.5;
+  const fx = (dx / d) * f;
+  const fy = (dy / d) * f;
+  a.vx -= fx;
+  a.vy -= fy;
+  b.vx += fx;
+  b.vy += fy;
+}
+
+function applyNodeRepulsion(
+  nodes: SimNode[],
+  grid: Map<string, number[]>,
+  i: number,
+  alpha: number,
+): void {
+  const a = nodes[i] as SimNode;
+  const gx = Math.floor(a.x / GRID_CELL);
+  const gy = Math.floor(a.y / GRID_CELL);
+  for (let ox = -1; ox <= 1; ox++) {
+    for (let oy = -1; oy <= 1; oy++) {
+      for (const j of grid.get(`${gx + ox},${gy + oy}`) ?? []) {
+        if (j > i) applyPairRepulsion(a, nodes[j] as SimNode, alpha);
       }
     }
   }
-  for (const e of sim.edges) {
+}
+
+function applyEdgeSprings(nodes: SimNode[], edges: SimEdge[], alpha: number): void {
+  for (const e of edges) {
     if (e.kind === "semantic") continue;
     const a = nodes[e.a] as SimNode;
     const b = nodes[e.b] as SimNode;
@@ -314,6 +360,9 @@ export function step(sim: Sim): number {
     b.vx -= dx * k * 0.5;
     b.vy -= dy * k * 0.5;
   }
+}
+
+function applyRingPull(nodes: SimNode[], alpha: number): void {
   for (const n of nodes) {
     if (n.kind === "agent") continue;
     const d = Math.sqrt(n.x * n.x + n.y * n.y) || 1;
@@ -321,6 +370,9 @@ export function step(sim: Sim): number {
     n.vx += n.x * k;
     n.vy += n.y * k;
   }
+}
+
+function integrateNodes(nodes: SimNode[]): void {
   for (const n of nodes) {
     if (n.pinned) {
       n.vx = 0;
@@ -336,6 +388,18 @@ export function step(sim: Sim): number {
     n.x += n.vx;
     n.y += n.vy;
   }
+}
+
+/** One tick of the forces (repulsion and collision on a grid, tree springs, ring pull, link pull). */
+export function step(sim: Sim): number {
+  const { nodes, edges, alpha } = sim;
+  const grid = buildSpatialGrid(nodes);
+  for (let i = 0; i < nodes.length; i++) {
+    applyNodeRepulsion(nodes, grid, i, alpha);
+  }
+  applyEdgeSprings(nodes, edges, alpha);
+  applyRingPull(nodes, alpha);
+  integrateNodes(nodes);
   sim.alpha += (0 - sim.alpha) * 0.03;
   return sim.alpha;
 }
@@ -370,10 +434,6 @@ export interface Camera {
 
 export const MIN_ZOOM = 0.15;
 export const MAX_ZOOM = 4;
-
-const MEMORY_DRIFT = 1.4;
-const SELECTION_RING = 3.5;
-const SELECTION_STROKE = 2;
 
 /** Largest unobstructed strip along an edge, measured in CSS pixels before the control inset.
  * Prefer a full-width row; a column keeps the actions reachable when the row is too short. */
@@ -431,329 +491,4 @@ export function zoomAt(cam: Camera, sx: number, sy: number, factor: number): Cam
   const k = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, cam.k * factor));
   const w = toWorld(cam, sx, sy);
   return { k, x: sx - w.x * k, y: sy - w.y * k };
-}
-
-/** The colours and font the canvas draws with, read from CSS custom properties. */
-export interface Palette {
-  type: Record<MemoryType, string>;
-  agent: string;
-  ink: string;
-  muted: string;
-  faint: string;
-  bg: string;
-  font: string;
-}
-
-/**
- * Reads the palette from the element's computed style: the plugin's `--cx-memory-type-*` tokens
- * (its stylesheet maps them to theme tokens, so a theme can restyle them), else the theme tokens
- * themselves, else CSS system colours.
- */
-export function readPalette(el: Element): Palette {
-  const cs = getComputedStyle(el);
-  const v = (name: string, fallback: string): string =>
-    cs.getPropertyValue(name).trim() || fallback;
-  const ink = v("--cb-ink", "CanvasText");
-  const accent = v("--cb-accent", ink);
-  return {
-    type: {
-      user: v("--cx-memory-type-user", accent),
-      feedback: v("--cx-memory-type-feedback", v("--cb-warn", ink)),
-      project: v("--cx-memory-type-project", v("--cb-ok", ink)),
-      reference: v("--cx-memory-type-reference", ink),
-    },
-    agent: v("--cx-memory-agent", accent),
-    ink,
-    muted: v("--cb-muted", "GrayText"),
-    faint: v("--cb-faint", "GrayText"),
-    bg: v("--cb-bg", "Canvas"),
-    font: v("--cb-font", "monospace"),
-  };
-}
-
-export interface DrawState {
-  width: number;
-  height: number;
-  dpr: number;
-  /** Milliseconds; only read when `motion` is on. */
-  time: number;
-  /** Drift and pulses (off under reduced motion). */
-  motion: boolean;
-  /** Hovered or keyboard-focused node index, or -1: it and its neighbours stay lit. */
-  hover: number;
-  /** Keyboard focus ring, or -1. */
-  focus: number;
-  /** The memory open in the side panel, or null. */
-  selectedId: string | null;
-  /** Search hits: when set, everything else dims. */
-  highlight: ReadonlySet<string> | null;
-}
-
-/** Quadratic control point of a tree edge: the parent's ring along the child's angle (a dendrogram curve). */
-function control(p: SimNode, c: SimNode): { x: number; y: number } {
-  const pr = Math.hypot(p.x, p.y);
-  const ca = Math.atan2(c.y, c.x);
-  if (pr < 1) return { x: (p.x + c.x) / 2, y: (p.y + c.y) / 2 };
-  return { x: Math.cos(ca) * pr, y: Math.sin(ca) * pr };
-}
-
-function bezier(
-  a: { x: number; y: number },
-  c: { x: number; y: number },
-  b: { x: number; y: number },
-  t: number,
-) {
-  const u = 1 - t;
-  return {
-    x: u * u * a.x + 2 * u * t * c.x + t * t * b.x,
-    y: u * u * a.y + 2 * u * t * c.y + t * t * b.y,
-  };
-}
-
-const colourOf = (pal: Palette, n: SimNode): string =>
-  n.kind === "agent" ? pal.agent : n.type === null ? pal.muted : pal.type[n.type];
-
-const graphemes =
-  typeof Intl.Segmenter === "function"
-    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
-    : null;
-
-/** Preserve the full name in the selector and layout. Only the canvas caption is shortened. */
-function agentCaption(ctx: CanvasRenderingContext2D, name: string, room: number): string {
-  if (room <= 0) return "";
-  if (ctx.measureText(name).width <= room) return name;
-  if (ctx.measureText("…").width > room) return "";
-  if (!graphemes) return "…";
-  let prefix = "";
-  for (const { segment } of graphemes.segment(name)) {
-    if (ctx.measureText(`${prefix + segment}…`).width > room) break;
-    prefix += segment;
-  }
-  return `${prefix}…`;
-}
-
-/** Draws one frame. */
-export function draw(
-  ctx: CanvasRenderingContext2D,
-  sim: Sim,
-  cam: Camera,
-  pal: Palette,
-  st: DrawState,
-): void {
-  const { nodes } = sim;
-  const k = cam.k;
-  ctx.setTransform(st.dpr, 0, 0, st.dpr, 0, 0);
-  ctx.clearRect(0, 0, st.width, st.height);
-  ctx.translate(cam.x, cam.y);
-  ctx.scale(k, k);
-
-  const lit = new Set<number>();
-  if (st.hover >= 0) {
-    lit.add(st.hover);
-    for (const j of sim.adjacency[st.hover] ?? []) lit.add(j);
-  }
-  const hit = (n: SimNode): boolean => st.highlight === null || st.highlight.has(n.id);
-  const dimOf = (i: number): number => {
-    const n = nodes[i] as SimNode;
-    if (lit.size > 0) return lit.has(i) ? 1 : 0.15;
-    if (st.highlight !== null) return n.kind !== "memory" || hit(n) ? 1 : 0.15;
-    return 1;
-  };
-  const drift = (n: SimNode): { x: number; y: number } => {
-    if (!st.motion || n.kind !== "memory") return { x: n.x, y: n.y };
-    const p = n.phase * Math.PI * 2;
-    return {
-      x: n.x + Math.sin(st.time / 1700 + p) * MEMORY_DRIFT,
-      y: n.y + Math.cos(st.time / 2100 + p) * MEMORY_DRIFT,
-    };
-  };
-  const pos = nodes.map(drift);
-  const px = 1 / k;
-
-  // semantic neighbours: faint dashes
-  ctx.setLineDash([3 * px, 4 * px]);
-  ctx.lineWidth = px;
-  ctx.strokeStyle = pal.muted;
-  for (const e of sim.edges) {
-    if (e.kind !== "semantic") continue;
-    const a = pos[e.a] as { x: number; y: number };
-    const b = pos[e.b] as { x: number; y: number };
-    ctx.globalAlpha = 0.28 * Math.min(dimOf(e.a), dimOf(e.b));
-    ctx.beginPath();
-    ctx.moveTo(a.x, a.y);
-    ctx.lineTo(b.x, b.y);
-    ctx.stroke();
-  }
-  ctx.setLineDash([]);
-
-  // the tree: dendrogram curves in the colour of the branch
-  for (const e of sim.edges) {
-    if (e.kind !== "tree") continue;
-    const p = nodes[e.a] as SimNode;
-    const c = nodes[e.b] as SimNode;
-    const a = pos[e.a] as { x: number; y: number };
-    const b = pos[e.b] as { x: number; y: number };
-    const cp = control(p, c);
-    ctx.globalAlpha =
-      (c.kind === "dir" ? 0.45 : 0.22 + 0.25 * c.brightness) * Math.min(dimOf(e.a), dimOf(e.b));
-    ctx.strokeStyle = colourOf(pal, c);
-    ctx.lineWidth = (c.kind === "dir" ? 1.4 : 1) * px;
-    ctx.beginPath();
-    ctx.moveTo(a.x, a.y);
-    ctx.quadraticCurveTo(cp.x, cp.y, b.x, b.y);
-    ctx.stroke();
-  }
-
-  // links the model wrote: solid
-  ctx.strokeStyle = pal.ink;
-  ctx.lineWidth = 1.2 * px;
-  for (const e of sim.edges) {
-    if (e.kind !== "link") continue;
-    const a = pos[e.a] as { x: number; y: number };
-    const b = pos[e.b] as { x: number; y: number };
-    ctx.globalAlpha = 0.5 * Math.min(dimOf(e.a), dimOf(e.b));
-    ctx.beginPath();
-    ctx.moveTo(a.x, a.y);
-    ctx.lineTo(b.x, b.y);
-    ctx.stroke();
-  }
-
-  // pulses: a spark along each link, and from each recently recalled memory's directory to it
-  if (st.motion) {
-    for (const e of sim.edges) {
-      const c = nodes[e.b] as SimNode;
-      if (e.kind === "semantic" || (e.kind === "tree" && !c.recent)) continue;
-      const t = (st.time / (e.kind === "link" ? 3200 : 2600) + e.phase) % 1;
-      const a = pos[e.a] as { x: number; y: number };
-      const b = pos[e.b] as { x: number; y: number };
-      const at =
-        e.kind === "tree"
-          ? bezier(a, control(nodes[e.a] as SimNode, c), b, t)
-          : { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
-      ctx.globalAlpha = Math.sin(Math.PI * t) * 0.9 * Math.min(dimOf(e.a), dimOf(e.b));
-      ctx.fillStyle = e.kind === "link" ? pal.ink : colourOf(pal, c);
-      ctx.beginPath();
-      ctx.arc(at.x, at.y, 1.8 * px, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }
-
-  // nodes
-  nodes.forEach((n, i) => {
-    const p = pos[i] as { x: number; y: number };
-    const dim = dimOf(i);
-    const colour = colourOf(pal, n);
-    if (n.kind === "dir") {
-      ctx.globalAlpha = dim;
-      ctx.fillStyle = pal.bg;
-      ctx.strokeStyle = colour;
-      ctx.lineWidth = 1.4 * px;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, n.r, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-      return;
-    }
-    if (n.kind === "agent") {
-      const breathe = st.motion ? Math.sin(st.time / 900) * 2 : 0;
-      ctx.fillStyle = colour;
-      ctx.globalAlpha = 0.12 * dim;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, n.r * 2.4 + breathe, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.globalAlpha = 0.35 * dim;
-      ctx.strokeStyle = colour;
-      ctx.lineWidth = px;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, n.r + 6 + breathe / 2, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.globalAlpha = dim;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, n.r, 0, Math.PI * 2);
-      ctx.fill();
-      return;
-    }
-    // a memory: glow, pulse ring, body
-    if (n.brightness > 0.4) {
-      ctx.globalAlpha = 0.14 * n.brightness * dim;
-      ctx.fillStyle = colour;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, n.r * 2.2, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    if (st.motion && n.recent) {
-      const t = (st.time / 2400 + n.phase) % 1;
-      ctx.globalAlpha = (1 - t) * 0.5 * dim;
-      ctx.strokeStyle = colour;
-      ctx.lineWidth = px;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, n.r + 2 + t * 10, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-    ctx.globalAlpha = (0.3 + 0.7 * n.brightness) * dim;
-    ctx.fillStyle = colour;
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, n.r, 0, Math.PI * 2);
-    ctx.fill();
-    if (st.highlight?.has(n.id) === true) {
-      ctx.globalAlpha = 0.9;
-      ctx.strokeStyle = colour;
-      ctx.lineWidth = 1.5 * px;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, n.r + 4, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-    if (n.id === st.selectedId) {
-      ctx.globalAlpha = 1;
-      ctx.strokeStyle = pal.ink;
-      ctx.lineWidth = SELECTION_STROKE * px;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, n.r + SELECTION_RING, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-  });
-  if (st.focus >= 0) {
-    const n = nodes[st.focus];
-    const p = pos[st.focus];
-    if (n !== undefined && p !== undefined) {
-      ctx.globalAlpha = 1;
-      ctx.strokeStyle = pal.agent;
-      ctx.setLineDash([3 * px, 3 * px]);
-      ctx.lineWidth = 1.5 * px;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, n.r + 7, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.setLineDash([]);
-    }
-  }
-
-  // labels: the agent and directories always; memories when zoomed in, lit, hit or selected
-  ctx.textBaseline = "middle";
-  nodes.forEach((n, i) => {
-    const p = pos[i] as { x: number; y: number };
-    const dim = dimOf(i);
-    const show =
-      n.kind !== "memory" ||
-      k >= 1.35 ||
-      lit.has(i) ||
-      i === st.focus ||
-      n.id === st.selectedId ||
-      (st.highlight?.has(n.id) ?? false);
-    if (!show) return;
-    const size = n.kind === "agent" ? 12 : 11;
-    ctx.font = `${n.kind === "dir" ? "" : "500 "}${size * px}px ${pal.font}`;
-    ctx.globalAlpha = (n.kind === "memory" ? 0.9 : n.kind === "dir" ? 0.75 : 1) * dim;
-    ctx.fillStyle = n.kind === "dir" ? pal.muted : pal.ink;
-    if (n.kind === "agent") {
-      ctx.textAlign = "center";
-      const center = cam.x + p.x * k;
-      const room = Math.min(168, st.width * 0.4, 2 * (Math.min(center, st.width - center) - 8));
-      ctx.fillText(agentCaption(ctx, n.label, room * px), p.x, p.y + n.r + 18 * px);
-    } else {
-      ctx.textAlign = "left";
-      const label = n.kind === "dir" ? `${n.label}/` : n.label;
-      ctx.fillText(label, p.x + n.r + 5 * px, p.y);
-    }
-  });
-  ctx.globalAlpha = 1;
 }

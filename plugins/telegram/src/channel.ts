@@ -99,219 +99,332 @@ const richOf = (message: ChannelSendArgs["message"]) =>
     ? markdownToRichHtml(message.text)
     : undefined;
 
-export function createTelegramChannel(o: TelegramChannelOptions): Channel {
-  const apiFor = (broker: ChannelBroker | undefined, signal?: AbortSignal) => {
-    const botId = broker?.identity?.botId;
-    if (!broker || typeof botId !== "string" || !/^[0-9]{1,20}$/.test(botId))
-      throw new Error("Telegram requires a public bot ID");
-    const api = telegramApi({
-      broker,
-      ...(o.requestTimeoutMs !== undefined && { timeoutMs: o.requestTimeoutMs }),
-    });
-    return {
-      api,
-      botId,
-      broker,
-      call: <T>(m: TelegramMethod, p?: Record<string, unknown>) => api.call<T>(m, p, signal),
-    };
+type TelegramCaller = { call<T>(m: TelegramMethod, p?: Record<string, unknown>): Promise<T> };
+
+function apiForBroker(
+  o: TelegramChannelOptions,
+  broker: ChannelBroker | undefined,
+  signal?: AbortSignal,
+) {
+  const botId = broker?.identity?.botId;
+  if (!broker || typeof botId !== "string" || !/^[0-9]{1,20}$/.test(botId))
+    throw new Error("Telegram requires a public bot ID");
+  const api = telegramApi({
+    broker,
+    ...(o.requestTimeoutMs !== undefined && { timeoutMs: o.requestTimeoutMs }),
+  });
+  return {
+    api,
+    botId,
+    broker,
+    call: <T>(m: TelegramMethod, p?: Record<string, unknown>) => api.call<T>(m, p, signal),
   };
+}
 
-  /**
-   * The posts of a message. Text alone: its parts (split at the limit). With cards: one post per
-   * card, never split (cut with an ellipsis instead), the text leading the first card's post unless
-   * it repeats a card's headline (the card carries it). The kernel sends a card with a fixed line
-   * of text and later updates it the same way, so a card and its text must stay one message.
-   */
-  async function render(
-    message: ChannelSendArgs["message"],
-    locale: ChannelSendArgs["locale"],
-    botId: string,
-  ): Promise<TelegramPost[]> {
-    const text = message.text.trim();
-    const cards = message.cards ?? [];
-    if (cards.length === 0) {
-      return text === ""
-        ? []
-        : splitHtml(markdownToTelegramHtml(message.text)).map((html) => ({ html }));
-    }
-    const dup = cards.some((c) => cardHeadline(c, locale)?.trim() === text);
-    const lead = text === "" || dup ? "" : markdownToTelegramHtml(message.text);
-    const fit = (p: TelegramPost, leading: string): TelegramPost => ({
-      ...p,
-      html: fitHtml(leading, p.html),
-      ...(p.withoutUrlButtons && { withoutUrlButtons: fit(p.withoutUrlButtons, leading) }),
-    });
-    const posts = await renderCards(cards, locale, cardTokenStore(o.kv, botId), o.log);
-    return posts.map((p, i) => fit(p, i === 0 ? lead : ""));
+function fitPost(p: TelegramPost, leading: string): TelegramPost {
+  return {
+    ...p,
+    html: fitHtml(leading, p.html),
+    ...(p.withoutUrlButtons && { withoutUrlButtons: fitPost(p.withoutUrlButtons, leading) }),
+  };
+}
+
+/**
+ * The posts of a message. Text alone: its parts (split at the limit). With cards: one post per
+ * card, never split (cut with an ellipsis instead), the text leading the first card's post unless
+ * it repeats a card's headline (the card carries it). The kernel sends a card with a fixed line
+ * of text and later updates it the same way, so a card and its text must stay one message.
+ */
+async function renderPosts(
+  o: TelegramChannelOptions,
+  message: ChannelSendArgs["message"],
+  locale: ChannelSendArgs["locale"],
+  botId: string,
+): Promise<TelegramPost[]> {
+  const text = message.text.trim();
+  const cards = message.cards ?? [];
+  if (cards.length === 0) {
+    return text === ""
+      ? []
+      : splitHtml(markdownToTelegramHtml(message.text)).map((html) => ({ html }));
   }
+  const dup = cards.some((c) => cardHeadline(c, locale)?.trim() === text);
+  const lead = text === "" || dup ? "" : markdownToTelegramHtml(message.text);
+  const posts = await renderCards(cards, locale, cardTokenStore(o.kv, botId), o.log);
+  return posts.map((p, i) => fitPost(p, i === 0 ? lead : ""));
+}
 
-  /**
-   * Calls `attempt` with `post`; when Telegram rejects one of its URL buttons, once more with the
-   * post without URL buttons (the link moves into the text).
-   */
-  async function withUrlButtonFallback<T>(
-    post: TelegramPost,
-    attempt: (p: TelegramPost) => Promise<T>,
-  ): Promise<T> {
-    try {
-      return await attempt(post);
-    } catch (e) {
-      if (!post.withoutUrlButtons || !urlButtonRejected(e)) throw e;
-      o.log.warn("telegram: Telegram rejected a card's URL button; the link is sent as text");
-      return attempt(post.withoutUrlButtons);
-    }
+/**
+ * Calls `attempt` with `post`; when Telegram rejects one of its URL buttons, once more with the
+ * post without URL buttons (the link moves into the text).
+ */
+async function withUrlButtonFallback<T>(
+  log: Logger,
+  post: TelegramPost,
+  attempt: (p: TelegramPost) => Promise<T>,
+): Promise<T> {
+  try {
+    return await attempt(post);
+  } catch (e) {
+    if (!post.withoutUrlButtons || !urlButtonRejected(e)) throw e;
+    log.warn("telegram: Telegram rejected a card's URL button; the link is sent as text");
+    return attempt(post.withoutUrlButtons);
   }
+}
 
-  const warnRichFallback = (e: unknown, method: string) =>
-    o.log.warn("telegram: Telegram refused a rich message; the reply is sent as plain HTML", {
-      method,
-      ...(e instanceof TelegramApiError && { error: e.description ?? e.message }),
+function warnRichFallback(log: Logger, e: unknown, method: string): void {
+  log.warn("telegram: Telegram refused a rich message; the reply is sent as plain HTML", {
+    method,
+    ...(e instanceof TelegramApiError && { error: e.description ?? e.message }),
+  });
+}
+
+function requireMessageId(r: { message_id?: number } | undefined): number {
+  if (typeof r?.message_id !== "number") {
+    throw new ChannelSendError("Telegram returned no message id", {
+      retryable: false,
+      reason: "rejected",
     });
+  }
+  return r.message_id;
+}
 
-  /** Sends one rich message; undefined when Telegram refused it for its content (fall back). */
-  async function sendRich(
-    api: { call<T>(m: TelegramMethod, p?: Record<string, unknown>): Promise<T> },
-    target: ChannelTarget,
-    html: string,
-    extra: Record<string, unknown>,
-  ): Promise<number | undefined> {
-    let r: { message_id?: number } | undefined;
-    try {
-      r = await api.call<{ message_id?: number } | undefined>("sendRichMessage", {
+/** Sends one rich message; undefined when Telegram refused it for its content (fall back). */
+async function sendRich(
+  log: Logger,
+  api: TelegramCaller,
+  target: ChannelTarget,
+  html: string,
+  extra: Record<string, unknown>,
+): Promise<number | undefined> {
+  let r: { message_id?: number } | undefined;
+  try {
+    r = await api.call<{ message_id?: number } | undefined>("sendRichMessage", {
+      chat_id: target.chatId,
+      rich_message: { html },
+      ...extra,
+    });
+  } catch (e) {
+    if (richRefused(e)) {
+      warnRichFallback(log, e, "sendRichMessage");
+      return undefined;
+    }
+    throw toChannelSendError(e);
+  }
+  return requireMessageId(r);
+}
+
+async function sendOne(
+  log: Logger,
+  api: TelegramCaller,
+  target: ChannelTarget,
+  post: TelegramPost,
+  extra: Record<string, unknown>,
+): Promise<number> {
+  let r: { message_id?: number } | undefined;
+  try {
+    r = await withUrlButtonFallback(log, post, (p) =>
+      api.call<{ message_id?: number } | undefined>("sendMessage", {
         chat_id: target.chatId,
-        rich_message: { html },
+        text: p.html,
+        parse_mode: "HTML",
+        link_preview_options: { is_disabled: true },
+        ...(p.replyMarkup && { reply_markup: p.replyMarkup }),
         ...extra,
-      });
-    } catch (e) {
-      if (richRefused(e)) {
-        warnRichFallback(e, "sendRichMessage");
-        return undefined;
-      }
-      throw toChannelSendError(e);
-    }
-    if (typeof r?.message_id !== "number") {
-      throw new ChannelSendError("Telegram returned no message id", {
-        retryable: false,
-        reason: "rejected",
-      });
-    }
-    return r.message_id;
+      }),
+    );
+  } catch (e) {
+    throw toChannelSendError(e);
   }
+  return requireMessageId(r);
+}
 
-  async function sendOne(
-    api: { call<T>(m: TelegramMethod, p?: Record<string, unknown>): Promise<T> },
-    target: ChannelTarget,
-    post: TelegramPost,
-    extra: Record<string, unknown>,
-  ): Promise<number> {
-    let r: { message_id?: number } | undefined;
-    try {
-      r = await withUrlButtonFallback(post, (p) =>
-        api.call<{ message_id?: number } | undefined>("sendMessage", {
-          chat_id: target.chatId,
-          text: p.html,
-          parse_mode: "HTML",
-          link_preview_options: { is_disabled: true },
-          ...(p.replyMarkup && { reply_markup: p.replyMarkup }),
-          ...extra,
-        }),
-      );
-    } catch (e) {
-      throw toChannelSendError(e);
-    }
-    if (typeof r?.message_id !== "number") {
-      throw new ChannelSendError("Telegram returned no message id", {
-        retryable: false,
-        reason: "rejected",
-      });
-    }
-    return r.message_id;
-  }
-
-  /**
-   * Where a message to `target` goes: in a group thread it replies to the thread root (in the
-   * recorded forum topic), and every sent message is recorded so a reply to it finds the thread.
-   */
-  async function threading(botId: string, target: ChannelTarget) {
-    const store = threadStore(o.kv, botId);
-    const threadId = target.chatType === "group" ? target.threadId : undefined;
-    const extra: { reply_parameters?: Record<string, unknown>; message_thread_id?: number } = {};
-    if (threadId !== undefined) {
-      extra.reply_parameters = {
-        message_id: parseMessageId(threadId).messageId,
-        allow_sending_without_reply: true,
-      };
-      const topic = await store.topicOf(threadId);
-      if (topic !== undefined) extra.message_thread_id = topic;
-    }
-    const record = async (sent: number) => {
-      if (threadId === undefined) return;
-      // The message is delivered: a failing record must not fail the send (the kernel would
-      // resend it). Only a later reply to this message loses its thread.
-      try {
-        await store.recordSent(target.chatId, sent, threadId);
-      } catch {
-        o.log.warn("telegram: could not record a sent message's thread", {
-          chatId: target.chatId,
-          messageId: sent,
-        });
-      }
+/**
+ * Where a message to `target` goes: in a group thread it replies to the thread root (in the
+ * recorded forum topic), and every sent message is recorded so a reply to it finds the thread.
+ */
+async function resolveThreading(o: TelegramChannelOptions, botId: string, target: ChannelTarget) {
+  const store = threadStore(o.kv, botId);
+  const threadId = target.chatType === "group" ? target.threadId : undefined;
+  const extra: { reply_parameters?: Record<string, unknown>; message_thread_id?: number } = {};
+  if (threadId !== undefined) {
+    extra.reply_parameters = {
+      message_id: parseMessageId(threadId).messageId,
+      allow_sending_without_reply: true,
     };
-    return { extra, record };
+    const topic = await store.topicOf(threadId);
+    if (topic !== undefined) extra.message_thread_id = topic;
   }
-
-  /**
-   * One file as one message: an image as a photo, once more as a document when Telegram refuses
-   * the picture (never a file as a photo); a file as a document. No caption.
-   */
-  async function sendFile({ broker, target, file, signal }: ChannelSendFileArgs) {
-    const { api, botId } = apiFor(broker);
-    const { extra, record } = await threading(botId, target);
-    const fields: Record<string, string> = { chat_id: target.chatId };
-    if (extra.reply_parameters) fields.reply_parameters = JSON.stringify(extra.reply_parameters);
-    if (extra.message_thread_id !== undefined) {
-      fields.message_thread_id = String(extra.message_thread_id);
-    }
-    const upload = (method: "sendPhoto" | "sendDocument") =>
-      api.upload<{ message_id?: number } | undefined>(
-        method,
-        fields,
-        {
-          field: method === "sendPhoto" ? "photo" : "document",
-          name: file.name,
-          contentType: file.contentType,
-          data: file.data,
-        },
-        signal,
-      );
-    let r: { message_id?: number } | undefined;
+  const record = async (sent: number) => {
+    if (threadId === undefined) return;
+    // The message is delivered: a failing record must not fail the send (the kernel would
+    // resend it). Only a later reply to this message loses its thread.
     try {
-      if (file.kind === "image") {
-        try {
-          r = await upload("sendPhoto");
-        } catch (e) {
-          if (!photoRefused(e)) throw e;
-          o.log.warn("telegram: Telegram refused an image as a photo; it is sent as a document", {
-            ...(e instanceof TelegramApiError && { error: e.description ?? e.message }),
-          });
-          r = await upload("sendDocument");
-        }
-      } else {
+      await store.recordSent(target.chatId, sent, threadId);
+    } catch {
+      o.log.warn("telegram: could not record a sent message's thread", {
+        chatId: target.chatId,
+        messageId: sent,
+      });
+    }
+  };
+  return { extra, record };
+}
+
+/**
+ * One file as one message: an image as a photo, once more as a document when Telegram refuses
+ * the picture (never a file as a photo); a file as a document. No caption.
+ */
+async function sendTelegramFile(
+  o: TelegramChannelOptions,
+  { broker, target, file, signal }: ChannelSendFileArgs,
+) {
+  const { api, botId } = apiForBroker(o, broker);
+  const { extra, record } = await resolveThreading(o, botId, target);
+  const fields: Record<string, string> = { chat_id: target.chatId };
+  if (extra.reply_parameters) fields.reply_parameters = JSON.stringify(extra.reply_parameters);
+  if (extra.message_thread_id !== undefined) {
+    fields.message_thread_id = String(extra.message_thread_id);
+  }
+  const upload = (method: "sendPhoto" | "sendDocument") =>
+    api.upload<{ message_id?: number } | undefined>(
+      method,
+      fields,
+      {
+        field: method === "sendPhoto" ? "photo" : "document",
+        name: file.name,
+        contentType: file.contentType,
+        data: file.data,
+      },
+      signal,
+    );
+  let r: { message_id?: number } | undefined;
+  try {
+    if (file.kind === "image") {
+      try {
+        r = await upload("sendPhoto");
+      } catch (e) {
+        if (!photoRefused(e)) throw e;
+        o.log.warn("telegram: Telegram refused an image as a photo; it is sent as a document", {
+          ...(e instanceof TelegramApiError && { error: e.description ?? e.message }),
+        });
         r = await upload("sendDocument");
       }
-    } catch (e) {
-      throw toChannelSendError(e);
+    } else {
+      r = await upload("sendDocument");
     }
-    if (typeof r?.message_id !== "number") {
-      throw new ChannelSendError("Telegram returned no message id", {
-        retryable: false,
-        reason: "rejected",
-      });
-    }
-    await record(r.message_id);
-    return { messageId: `${target.chatId}:${r.message_id}` };
+  } catch (e) {
+    throw toChannelSendError(e);
   }
+  const sentId = requireMessageId(r);
+  await record(sentId);
+  return { messageId: `${target.chatId}:${sentId}` };
+}
 
+async function verifyTelegramBot(
+  o: TelegramChannelOptions,
+  args: Parameters<Channel["verify"]>[0],
+) {
+  const { call } = apiForBroker(o, args.broker, args.signal);
+  const me = await call<Me | undefined>("getMe");
+  if (typeof me?.id !== "number" || !me.username) {
+    throw new Error("Telegram getMe returned no bot user");
+  }
+  // With privacy mode on, Telegram delivers group commands and replies to the bot but not a
+  // plain @mention (verified live 2026-11-10, although BotFather's text says otherwise).
+  if (!me.can_read_all_group_messages) {
+    o.log.warn(
+      "telegram: privacy mode is on, so in groups the bot gets only commands and replies to its messages, not plain @mentions; turn privacy mode off in BotFather (then remove and re-add the bot to each group) or make the bot a group admin",
+      { botId: me.id },
+    );
+  }
+  if (me.has_topics_enabled) {
+    o.log.warn("telegram: topic mode in private chats is not supported; turn it off in BotFather", {
+      botId: me.id,
+    });
+  }
+  return {
+    botUserId: String(me.id),
+    botName: `@${me.username}`,
+    tenantId: connectionTenant(me.id),
+  };
+}
+
+async function sendTelegramMessage(
+  o: TelegramChannelOptions,
+  { broker, target, message, locale, signal }: ChannelSendArgs,
+) {
+  const { call, botId } = apiForBroker(o, broker, signal);
+  const rich = richOf(message);
+  const posts = rich === undefined ? await renderPosts(o, message, locale, botId) : [];
+  if (rich === undefined && posts.length === 0) {
+    throw new ChannelSendError("nothing to send", { retryable: false });
+  }
+  const { extra, record } = await resolveThreading(o, botId, target);
+  if (rich !== undefined) {
+    const sent = await sendRich(o.log, { call }, target, rich, extra);
+    if (sent !== undefined) {
+      await record(sent);
+      return { messageId: `${target.chatId}:${sent}` };
+    }
+    posts.push(...(await renderPosts(o, message, locale, botId)));
+  }
+  let last = 0;
+  for (const post of posts) {
+    last = await sendOne(o.log, { call }, target, post, extra);
+    await record(last);
+  }
+  return { messageId: `${target.chatId}:${last}` };
+}
+
+async function updateTelegramMessage(
+  o: TelegramChannelOptions,
+  { broker, messageId, message, locale, signal }: Parameters<NonNullable<Channel["update"]>>[0],
+) {
+  const { call, botId } = apiForBroker(o, broker, signal);
+  const { chatId, messageId: id } = parseMessageId(messageId);
+  // A reply with a table is edited into a rich message (Telegram turns a text message into a
+  // rich one and back on edit); refused content falls back to the plain HTML edit below.
+  const rich = richOf(message);
+  if (rich !== undefined) {
+    try {
+      await call("editMessageText", {
+        chat_id: chatId,
+        message_id: id,
+        rich_message: { html: rich },
+      });
+      return;
+    } catch (e) {
+      if (notModified(e)) return;
+      if (!richRefused(e)) throw toChannelSendError(e);
+      warnRichFallback(o.log, e, "editMessageText");
+    }
+  }
+  // Like Slack: an update that renders to several messages (long text, several cards) is too
+  // large; the kernel then sends the full message fresh. Without reply_markup an edit removes
+  // an inline keyboard.
+  const posts = await renderPosts(o, message, locale, botId);
+  if (posts.length > 1) throw tooLarge();
+  const post = posts[0];
+  if (!post) throw new ChannelSendError("nothing to send", { retryable: false });
+  try {
+    await withUrlButtonFallback(o.log, post, (p) =>
+      call("editMessageText", {
+        chat_id: chatId,
+        message_id: id,
+        text: p.html,
+        parse_mode: "HTML",
+        link_preview_options: { is_disabled: true },
+        ...(p.replyMarkup && { reply_markup: p.replyMarkup }),
+      }),
+    );
+  } catch (e) {
+    if (notModified(e)) return;
+    throw toChannelSendError(e);
+  }
+}
+
+export function createTelegramChannel(o: TelegramChannelOptions): Channel {
   return {
     connectionSchema: TelegramConnection,
     features: {
@@ -324,35 +437,12 @@ export function createTelegramChannel(o: TelegramChannelOptions): Channel {
       files: { ...FILE_LIMITS },
     },
 
-    async verify({ broker, signal }) {
-      const { call } = apiFor(broker, signal);
-      const me = await call<Me | undefined>("getMe");
-      if (typeof me?.id !== "number" || !me.username) {
-        throw new Error("Telegram getMe returned no bot user");
-      }
-      // With privacy mode on, Telegram delivers group commands and replies to the bot but not a
-      // plain @mention (verified live 2026-11-10, although BotFather's text says otherwise).
-      if (!me.can_read_all_group_messages) {
-        o.log.warn(
-          "telegram: privacy mode is on, so in groups the bot gets only commands and replies to its messages, not plain @mentions; turn privacy mode off in BotFather (then remove and re-add the bot to each group) or make the bot a group admin",
-          { botId: me.id },
-        );
-      }
-      if (me.has_topics_enabled) {
-        o.log.warn(
-          "telegram: topic mode in private chats is not supported; turn it off in BotFather",
-          { botId: me.id },
-        );
-      }
-      return {
-        botUserId: String(me.id),
-        botName: `@${me.username}`,
-        tenantId: connectionTenant(me.id),
-      };
+    verify(args) {
+      return verifyTelegramBot(o, args);
     },
 
     async connect({ connectionId, broker, onEvent, signal }) {
-      const { api, botId, broker: authority } = apiFor(broker);
+      const { api, botId, broker: authority } = apiForBroker(o, broker);
       const pollTimeoutSec = o.pollTimeoutSec ?? 25;
       const pollApi = telegramApi({ broker: authority, timeoutMs: pollTimeoutSec * 1000 + 10_000 });
       await runLongPolling({
@@ -372,7 +462,7 @@ export function createTelegramChannel(o: TelegramChannelOptions): Channel {
 
     webhook: {
       async handle({ connectionId, broker, request, signal }) {
-        const { api, botId } = apiFor(broker);
+        const { api, botId } = apiForBroker(o, broker);
         return handleTelegramWebhook({
           request,
           toEvent: async (update) => {
@@ -398,74 +488,16 @@ export function createTelegramChannel(o: TelegramChannelOptions): Channel {
       },
     },
 
-    async send({ broker, target, message, locale, signal }) {
-      const { call, botId } = apiFor(broker, signal);
-      const rich = richOf(message);
-      const posts = rich === undefined ? await render(message, locale, botId) : [];
-      if (rich === undefined && posts.length === 0) {
-        throw new ChannelSendError("nothing to send", { retryable: false });
-      }
-      const { extra, record } = await threading(botId, target);
-      if (rich !== undefined) {
-        const sent = await sendRich({ call }, target, rich, extra);
-        if (sent !== undefined) {
-          await record(sent);
-          return { messageId: `${target.chatId}:${sent}` };
-        }
-        posts.push(...(await render(message, locale, botId)));
-      }
-      let last = 0;
-      for (const post of posts) {
-        last = await sendOne({ call }, target, post, extra);
-        await record(last);
-      }
-      return { messageId: `${target.chatId}:${last}` };
+    send(args) {
+      return sendTelegramMessage(o, args);
     },
 
-    sendFile,
+    sendFile(args) {
+      return sendTelegramFile(o, args);
+    },
 
-    async update({ broker, messageId, message, locale, signal }) {
-      const { call, botId } = apiFor(broker, signal);
-      const { chatId, messageId: id } = parseMessageId(messageId);
-      // A reply with a table is edited into a rich message (Telegram turns a text message into a
-      // rich one and back on edit); refused content falls back to the plain HTML edit below.
-      const rich = richOf(message);
-      if (rich !== undefined) {
-        try {
-          await call("editMessageText", {
-            chat_id: chatId,
-            message_id: id,
-            rich_message: { html: rich },
-          });
-          return;
-        } catch (e) {
-          if (notModified(e)) return;
-          if (!richRefused(e)) throw toChannelSendError(e);
-          warnRichFallback(e, "editMessageText");
-        }
-      }
-      // Like Slack: an update that renders to several messages (long text, several cards) is too
-      // large; the kernel then sends the full message fresh. Without reply_markup an edit removes
-      // an inline keyboard.
-      const posts = await render(message, locale, botId);
-      if (posts.length > 1) throw tooLarge();
-      const post = posts[0];
-      if (!post) throw new ChannelSendError("nothing to send", { retryable: false });
-      try {
-        await withUrlButtonFallback(post, (p) =>
-          call("editMessageText", {
-            chat_id: chatId,
-            message_id: id,
-            text: p.html,
-            parse_mode: "HTML",
-            link_preview_options: { is_disabled: true },
-            ...(p.replyMarkup && { reply_markup: p.replyMarkup }),
-          }),
-        );
-      } catch (e) {
-        if (notModified(e)) return;
-        throw toChannelSendError(e);
-      }
+    update(args) {
+      return updateTelegramMessage(o, args);
     },
   };
 }

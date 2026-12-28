@@ -46,12 +46,9 @@ function detail(init: TelegramApiErrorInit): string {
   if (init.timeout) return "timeout";
   if (init.network) return "network error";
   // Telegram's error_code; only the HTTP status when the body was no envelope (e.g. a proxy page).
-  const code =
-    init.errorCode !== undefined
-      ? String(init.errorCode)
-      : init.status !== undefined
-        ? `HTTP ${init.status}`
-        : "unknown error";
+  let code = "unknown error";
+  if (init.errorCode !== undefined) code = String(init.errorCode);
+  else if (init.status !== undefined) code = `HTTP ${init.status}`;
   return init.description ? `${code} ${init.description}` : code;
 }
 

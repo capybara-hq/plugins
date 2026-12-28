@@ -81,6 +81,13 @@ export function renderTodos(todos: Todo[]): string {
   return `Todo list updated (${todos.length} items):\n${lines.join("\n")}`;
 }
 
+function formatTodoCardItem(t: Todo): string {
+  const one = (s: string) => s.replace(/\s+/g, " ").trim();
+  if (t.status === "completed") return `- [x] ${one(t.content)}`;
+  if (t.status === "in_progress") return `- [ ] **${one(t.activeForm)}** (in progress)`;
+  return `- [ ] ${one(t.content)}`;
+}
+
 /**
  * The pinned card's Markdown text for channels (the progress card shows it): a heading line with
  * the count done, then the checklist as a Markdown list, one item per line (`- [x] done`,
@@ -91,14 +98,7 @@ export function renderTodos(todos: Todo[]): string {
 export function todosCardText(todos: Todo[]): string {
   if (todos.length === 0) return "The todo list is empty.";
   const done = todos.filter((t) => t.status === "completed").length;
-  const one = (s: string) => s.replace(/\s+/g, " ").trim();
-  const items = todos.map((t) =>
-    t.status === "completed"
-      ? `- [x] ${one(t.content)}`
-      : t.status === "in_progress"
-        ? `- [ ] **${one(t.activeForm)}** (in progress)`
-        : `- [ ] ${one(t.content)}`,
-  );
+  const items = todos.map(formatTodoCardItem);
   const full = [`Todos (${done}/${todos.length}):`, "", ...items].join("\n");
   if (full.length <= CARD_TEXT_MAX) return full;
   const room = CARD_TEXT_MAX - 4; // "\n- …"

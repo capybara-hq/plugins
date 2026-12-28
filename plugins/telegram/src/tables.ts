@@ -50,6 +50,15 @@ export function splitRow(line: string): string[] | undefined {
 
 const candidate = (line: string) => !/^\s{4,}/.test(line) && !/^\s*>/.test(line);
 
+function alignmentOf(cell: string): Align {
+  const left = cell.startsWith(":");
+  const right = cell.endsWith(":");
+  if (left && right) return "center";
+  if (left) return "left";
+  if (right) return "right";
+  return undefined;
+}
+
 /** The column alignments of a delimiter row of `width` cells, or undefined when it is none. */
 function delimiterRow(line: string | undefined, width: number): Align[] | undefined {
   if (line === undefined || !candidate(line)) return undefined;
@@ -57,15 +66,7 @@ function delimiterRow(line: string | undefined, width: number): Align[] | undefi
   if (cells === undefined || cells.length !== width || !cells.every((c) => DELIM_CELL.test(c))) {
     return undefined;
   }
-  return cells.map((c) =>
-    c.startsWith(":")
-      ? c.endsWith(":")
-        ? "center"
-        : "left"
-      : c.endsWith(":")
-        ? "right"
-        : undefined,
-  );
+  return cells.map(alignmentOf);
 }
 
 const fit = (cells: string[], width: number) =>
