@@ -1,12 +1,18 @@
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseExternalEvents } from "@capybara-hq/plugin-sdk";
+import {
+  localAgentModeDigest,
+  localAgentModePolicy,
+  parseExternalEvents,
+} from "@capybara-hq/plugin-sdk";
 import { afterEach, describe, expect, it } from "vitest";
 import { FakeRegistry } from "../../daemon/fake-driver.js";
-import { RESUME_FAILED_MESSAGE } from "../../daemon/sessions.js";
+import type { DriverSink } from "../../daemon/protocol.js";
+import { RESUME_FAILED_MESSAGE, SessionStore } from "../../daemon/sessions.js";
 import {
   admittedRequest,
+  rawRequest,
   removeDir,
   startTestDaemon,
   type TestDaemon,
@@ -69,6 +75,111 @@ describe("restart", () => {
       ),
     ).toEqual([]);
   });
+
+  it.each([310, -1])(
+    "closes approval once and never resumes with the old sample (used %i)",
+    async (used) => {
+      const conversationId = used < 0 ? "invalid" : "measured";
+      const registry = new FakeRegistry();
+      const create = registry.create.bind(registry);
+      let emit: DriverSink | undefined;
+      registry.create = (kind, sink) => {
+        emit = sink;
+        return create(kind, sink);
+      };
+      const d = await boot(registry);
+      expect(
+        await admittedRequest(
+          d.socketPath,
+          {
+            op: "start",
+            conversationId,
+            kind: "codex",
+            cwd: process.cwd(),
+            text: "ask",
+            messageId: "first",
+          },
+          `original-${conversationId}`,
+        ),
+      ).toEqual({ ok: true });
+      await d.events.next((b) => b.conversationId === conversationId && b.state === "waiting");
+      if (!emit) throw Error("Missing fake driver");
+      const event = { type: "turn", state: "ended", contextWindow: { used, total: 9500 } } as const;
+      emit(event);
+      emit(event, "provider");
+      emit(event, "first");
+      emit({ ...event, contextWindow: { used: 9, total: 10 } }, "first");
+      await d.events.next(turnEnded(conversationId));
+      await d.stop();
+      const events = d.events.bodies
+        .filter((b) => b.conversationId === conversationId)
+        .flatMap((b) => b.events ?? []);
+      const expected = {
+        treeId: `original-${conversationId}`,
+        turnId: "first",
+        state: "ended",
+        ...(used >= 0 && { contextWindow: event.contextWindow }),
+      };
+      const relevant = events.filter((e) => e.type !== "external_activity");
+      expect(relevant).toEqual([
+        { type: "external_request", payload: expect.anything() },
+        {
+          type: "external_request_closed",
+          payload: { requestId: relevant[0]?.payload.requestId, reason: "turn_ended" },
+        },
+        { type: "external_turn", payload: expected },
+      ]);
+      const dir = new SessionStore(stateDir).dir(conversationId);
+      expect(readFileSync(join(dir, "meta.json"), "utf8")).not.toContain("contextWindow");
+      expect(
+        readFileSync(join(dir, "events.jsonl"), "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line)),
+      ).toEqual(events);
+      const resumed = await boot(new FakeRegistry());
+      const mode = localAgentModePolicy("codex", "person").mode;
+      expect(
+        await rawRequest(
+          resumed.socketPath,
+          {
+            op: "send",
+            conversationId,
+            text: "two",
+            messageId: "second",
+            interrupt: false,
+          },
+          {
+            service: "local-agents.agents",
+            placementId: "placement",
+            treeId: `fresh-${conversationId}`,
+            orgId: "org",
+            accountId: "owner",
+            deviceId: "device",
+            conversationId,
+            agent: "codex",
+            initiator: "person",
+            root: process.cwd(),
+            cwd: process.cwd(),
+            mode,
+            modeDigest: localAgentModeDigest("codex", mode),
+            action: { kind: "launch", messageId: "second" },
+          },
+        ),
+      ).toEqual({ ok: true });
+      await resumed.events.next(turnEnded(conversationId));
+      expect(
+        resumed.events.bodies
+          .flatMap((b) => b.events ?? [])
+          .filter((e) => e.type === "external_turn"),
+      ).toEqual([
+        {
+          type: "external_turn",
+          payload: { treeId: `fresh-${conversationId}`, turnId: "second", state: "ended" },
+        },
+      ]);
+    },
+  );
 
   it("resumes an idle session on the next message, or reports the session lost", async () => {
     let r = new FakeRegistry();
