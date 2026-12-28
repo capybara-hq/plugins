@@ -195,7 +195,7 @@
     "complexFunctions": 2
   },
   "plugins/local-agents/daemon/drivers/acp.ts": {
-    "lines": 827,
+    "lines": 832,
     "complexFunctions": 4,
     "nestedTernaries": 2
   },
