@@ -11,7 +11,10 @@ import type { DriverObservation } from "./protocol.js";
 
 const FRAME = 8192;
 const REPORTS = 8;
+const MAX_BYTES = 128 * 1024;
+const MAX_FRAMES = 65;
 const LIFETIME = 25_000;
+type Receipt = { mono: number; wall: number };
 type Sample = (
   placementId: string,
   trees: ReadonlySet<string>,
@@ -20,11 +23,12 @@ type Registration = Extract<LocalObservationMachineFrame, { type: "register" }>;
 type State = DriverObservation | "withdrawn";
 
 /** Bound the input before decoding, including split headers and invalid frames. */
-function reader(receive: (raw: Buffer) => void, close: () => void) {
+function reader(receive: (raw: Buffer, receipt: Receipt) => void, close: () => void) {
   const storage = Buffer.allocUnsafe(FRAME + 4);
   let filled = 0;
   let need = 4;
   let start = performance.now();
+  let receipt: Receipt = { mono: start, wall: Date.now() };
   let bytes = 0;
   let frames = 0;
   return (chunk: Buffer) => {
@@ -35,10 +39,12 @@ function reader(receive: (raw: Buffer) => void, close: () => void) {
       frames = 0;
     }
     bytes += chunk.length;
-    if (bytes > 128 * 1024) return close();
+    if (bytes > MAX_BYTES) return close();
+    const arrival = { mono: now, wall: Date.now() };
     let offset = 0;
     try {
       while (offset < chunk.length) {
+        if (!filled) receipt = arrival;
         const size = Math.min(need - filled, chunk.length - offset);
         chunk.copy(storage, filled, offset, offset + size);
         filled += size;
@@ -46,10 +52,10 @@ function reader(receive: (raw: Buffer) => void, close: () => void) {
         if (filled < need) continue;
         if (need === 4) {
           const length = storage.readUInt32BE();
-          if (length === 0 || length > FRAME || ++frames > 65) return close();
+          if (length === 0 || length > FRAME || ++frames > MAX_FRAMES) return close();
           need += length;
         } else {
-          receive(storage.subarray(4, need));
+          receive(storage.subarray(4, need), receipt);
           need = 4;
           filled = 0;
         }
@@ -77,8 +83,6 @@ function readStates(sample: Sample, placement: string, selected: readonly string
 /** One server-selected window. Each initial report fits its own fragment. A later
  * change never uses a wider reply than a received fragment could accommodate. */
 class Selection {
-  private readonly started = performance.now();
-  private readonly wall = Date.now();
   private readonly seen = new Set<string>();
   private readonly sent = new Map<string, State>();
   private readonly pending = new Set<string>();
@@ -86,25 +90,23 @@ class Selection {
   private width = 0;
   private seq = 0;
   private updates = 0;
-  private flush: NodeJS.Immediate | undefined;
   constructor(
     readonly challenge: string,
     private readonly total: number,
     private readonly identity: Registration,
     private readonly socket: Socket,
     private readonly sample: Sample,
+    private readonly receipt: Receipt,
   ) {}
 
   close() {
-    if (this.flush) clearImmediate(this.flush);
-    this.flush = undefined;
     this.pending.clear();
     this.seq = REPORTS;
   }
 
   private live() {
-    const elapsed = performance.now() - this.started;
-    const wall = Date.now() - this.wall;
+    const elapsed = performance.now() - this.receipt.mono;
+    const wall = Date.now() - this.receipt.wall;
     return (
       elapsed >= 0 &&
       elapsed < LIFETIME &&
@@ -171,22 +173,23 @@ class Selection {
     if (!this.seen.has(treeId) || !this.canUpdate()) return;
     if (!this.live()) return this.close();
     this.pending.add(treeId);
-    if (this.flush) return;
-    this.flush = setImmediate(() => {
-      try {
-        const trees = [...this.pending];
-        this.pending.clear();
-        for (let i = 0; i < trees.length && this.canUpdate(); i += this.width) {
-          if (!this.live()) return this.close();
-          this.updates++;
-          this.report(trees.slice(i, i + this.width));
-        }
-      } catch {
-        this.close();
-      } finally {
-        this.flush = undefined;
-      }
-    }).unref();
+  }
+
+  get hasChanges() {
+    return this.pending.size > 0;
+  }
+
+  flushChanges() {
+    if (!this.live()) return this.close();
+    if (!this.canUpdate()) return this.pending.clear();
+    const batch: string[] = [];
+    for (const tree of this.pending) {
+      this.pending.delete(tree);
+      batch.push(tree);
+      if (batch.length === this.width) break;
+    }
+    this.updates++;
+    this.report(batch);
   }
 }
 
@@ -216,49 +219,97 @@ function register(socket: Socket, raw: Buffer, placementId: string) {
   return registration;
 }
 
-/** The caller owns launch verification. Only accept a dedicated inherited socket.
- * No service calls, transcript access, reconnects or timers that can keep it alive. */
-export function attachObservationPipe(socket: Socket, placementId: string, sample: Sample) {
-  let identity: Registration | undefined;
-  let window: Selection | undefined;
-  let closed = false;
-  const recent = new Map<string, number>();
+class ObservationPipe {
+  private identity: Registration | undefined;
+  private window: Selection | undefined;
+  private closed = false;
+  private readonly recent = new Map<string, number>();
+  private readonly queue: { raw: Buffer; receipt: Receipt }[] = [];
+  private bytes = 0;
+  private scheduled: NodeJS.Immediate | undefined;
 
-  function close() {
-    if (closed) return;
-    closed = true;
-    window?.close();
-    window = undefined;
-    socket.destroy();
-  }
+  constructor(
+    private readonly socket: Socket,
+    private readonly placementId: string,
+    private readonly sample: Sample,
+  ) {}
 
-  function receive(raw: Buffer) {
-    if (closed || socket.destroyed) return;
-    if (!identity) {
-      identity = register(socket, raw, placementId);
-      if (!identity) close();
-      return;
-    }
+  close = () => {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.scheduled) clearImmediate(this.scheduled);
+    this.queue.length = 0;
+    this.window?.close();
+    this.window = undefined;
+    this.socket.destroy();
+  };
+
+  private select(raw: Buffer, receipt: Receipt) {
+    const { identity, socket, sample } = this;
+    if (!identity) return;
     const frame = decodeLocalObservationKernelFrame(raw, FRAME);
     if (frame.generation !== identity.generation || frame.incarnation !== identity.incarnation)
       return;
-    if (frame.challenge !== window?.challenge) {
-      if (!admit(recent, frame)) return;
-      window?.close();
-      window = new Selection(frame.challenge, frame.total, identity, socket, sample);
+    if (frame.challenge !== this.window?.challenge) {
+      if (!admit(this.recent, frame)) return;
+      this.window?.close();
+      this.window = new Selection(frame.challenge, frame.total, identity, socket, sample, receipt);
     }
-    window.select(frame);
+    this.window.select(frame);
   }
 
-  socket.once("error", close);
-  socket.once("end", close);
-  socket.once("close", close);
-  socket.unref();
-  socket.on("data", reader(receive, close));
-  return {
-    changed(treeId: string) {
-      window?.changed(treeId);
-    },
-    close,
+  // Give stops and replies a poll phase between samples. Prioritize received
+  // challenges so a rotation discards pending changes from its predecessor.
+  private schedule() {
+    if (this.closed || this.scheduled || !(this.queue.length || this.window?.hasChanges)) return;
+    // A pending immediate needs a poll wakeup even when the service is idle.
+    // close() cancels the only callback before the owner starts shutdown.
+    this.scheduled = setImmediate(() => {
+      if (this.closed || this.socket.destroyed) return this.close();
+      try {
+        const frame = this.queue.shift();
+        if (frame) {
+          this.bytes -= frame.raw.length;
+          this.select(frame.raw, frame.receipt);
+        } else if (this.window?.hasChanges) {
+          this.window.flushChanges();
+        }
+      } catch {
+        return this.close();
+      }
+      this.scheduled = undefined;
+      this.schedule();
+    });
+  }
+
+  receive = (raw: Buffer, receipt: Receipt) => {
+    if (this.closed || this.socket.destroyed) return;
+    if (!this.identity) {
+      this.identity = register(this.socket, raw, this.placementId);
+      if (!this.identity) this.close();
+      return;
+    }
+    // The parser reuses its storage. Cap retained copies across quota windows.
+    if (this.queue.length >= MAX_FRAMES || this.bytes + raw.length > MAX_BYTES) return this.close();
+    this.bytes += raw.length;
+    this.queue.push({ raw: Buffer.from(raw), receipt });
+    this.schedule();
   };
+
+  changed = (treeId: string) => {
+    this.window?.changed(treeId);
+    this.schedule();
+  };
+}
+
+/** The caller owns launch verification. Only accept a dedicated inherited socket.
+ * No service calls, transcript access, reconnects or periodic wakeups. */
+export function attachObservationPipe(socket: Socket, placementId: string, sample: Sample) {
+  const pipe = new ObservationPipe(socket, placementId, sample);
+  socket.once("error", pipe.close);
+  socket.once("end", pipe.close);
+  socket.once("close", pipe.close);
+  socket.unref();
+  socket.on("data", reader(pipe.receive, pipe.close));
+  return { changed: pipe.changed, close: pipe.close };
 }

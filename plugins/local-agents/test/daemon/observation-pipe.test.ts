@@ -406,10 +406,134 @@ it("limits rapid challenge rotation and does not evict an unexpired ID", async (
 });
 
 it("bounds unsolicited traffic before sampling repeated challenges", async () => {
-  const { peer, daemon, sample } = await fixture();
+  const { daemon, sample } = await fixture();
   const closed = once(daemon, "close");
   const replay = challenge([randomUUID()]);
-  peer.write(Buffer.concat([register(), ...Array<Buffer>(65).fill(replay)]));
+  daemon.emit("data", Buffer.concat([register(), ...Array<Buffer>(65).fill(replay)]));
   await closed;
+  expect(sample).not.toHaveBeenCalled();
+});
+
+it("yields between coalesced challenge fragments and observes changes before sampling", async () => {
+  const { peer, daemon, states, sample, next } = await fixture();
+  peer.write(register());
+  await next();
+  const ids = Array.from({ length: 8 }, () => randomUUID());
+  const key = randomUUID();
+  const frames = ids.map((id, index) => challenge([id], { challenge: key, index, total: 8 }));
+  for (const id of ids) states.set(id, "running");
+  // Deliver exactly one chunk. Ordinary callbacks must run before the burst drains.
+  daemon.emit("data", Buffer.concat(frames));
+  await flushed();
   expect(sample).toHaveBeenCalledTimes(1);
+  states.clear();
+  for (const [i, treeId] of ids.entries()) {
+    expect(await next()).toMatchObject({
+      challenge: key,
+      seq: i + 1,
+      rows: [{ treeId, state: i ? "withdrawn" : "running" }],
+    });
+  }
+});
+
+it("discards queued challenges before sampling on close", async () => {
+  const { peer, daemon, next, pipe, sample } = await fixture();
+  peer.write(register());
+  await next();
+  daemon.emit("data", Buffer.concat(Array.from({ length: 8 }, () => challenge([randomUUID()]))));
+  pipe.close();
+  await flushed();
+  expect(sample).not.toHaveBeenCalled();
+});
+
+it("charges time waiting for the rest of a frame and its sampling slot", async () => {
+  const { peer, daemon, next, sample } = await fixture();
+  peer.write(register());
+  await next();
+  const mono = vi.spyOn(performance, "now").mockReturnValue(1_000);
+  const wall = vi.spyOn(Date, "now").mockReturnValue(1_000);
+  const split = challenge([randomUUID()]);
+  daemon.emit("data", split.subarray(0, 1));
+  mono.mockReturnValue(25_999);
+  wall.mockReturnValue(25_999);
+  daemon.emit("data", split.subarray(1));
+  mono.mockReturnValue(26_000);
+  wall.mockReturnValue(26_000);
+  await flushed();
+  expect(sample).not.toHaveBeenCalled();
+  const fresh = randomUUID();
+  peer.write(challenge([fresh]));
+  expect(await next()).toMatchObject({ seq: 1, rows: [{ treeId: fresh, state: "withdrawn" }] });
+});
+
+it("yields between batches of changed trees and cancels remaining work", async () => {
+  const { peer, states, pipe, sample, next } = await fixture();
+  const ids = [randomUUID(), randomUUID(), randomUUID()];
+  const key = randomUUID();
+  peer.write(register());
+  await next();
+  for (const [index, treeId] of ids.entries()) {
+    peer.write(challenge([treeId], { challenge: key, index, total: 3 }));
+    await next();
+  }
+  sample.mockClear();
+  for (const id of ids) {
+    states.set(id, "running");
+    pipe.changed(id);
+  }
+  await flushed();
+  expect(sample).toHaveBeenCalledTimes(1);
+  pipe.close();
+  await flushed();
+  expect(sample).toHaveBeenCalledTimes(1);
+});
+
+it("cancels a pending change on rotation before the next scheduled sample", async () => {
+  const { peer, daemon, states, sample, pipe, next } = await fixture();
+  const old = randomUUID(),
+    fresh = randomUUID();
+  peer.write(Buffer.concat([register(), challenge([old])]));
+  await next();
+  await next();
+  sample.mockClear();
+  states.set(old, "running");
+  pipe.changed(old);
+  daemon.emit("data", challenge([fresh]));
+  expect(await next()).toMatchObject({ seq: 1, rows: [{ treeId: fresh, state: "withdrawn" }] });
+  expect(sample.mock.calls).toEqual([[placementId, new Set([fresh])]]);
+});
+
+it("drops a queued sample if the writer blocks before its slot", async () => {
+  const { daemon, peer, next, sample } = await fixture();
+  peer.write(register());
+  await next();
+  daemon.emit("data", challenge([randomUUID()]));
+  const blocked = vi.spyOn(daemon, "writableNeedDrain", "get").mockReturnValue(true);
+  await flushed();
+  blocked.mockReturnValue(false);
+  const id = randomUUID();
+  peer.write(challenge([id]));
+  expect(await next()).toMatchObject({ seq: 1, rows: [{ treeId: id, state: "withdrawn" }] });
+  expect(sample.mock.calls).toEqual([[placementId, new Set([id])]]);
+});
+
+it.each(["frames", "bytes"])("caps queued %s across input quota windows", async (limit) => {
+  const { peer, daemon, sample, next } = await fixture();
+  peer.write(register());
+  await next();
+  const clock = vi.spyOn(performance, "now").mockReturnValue(performance.now());
+  const start = performance.now();
+  const frame =
+    limit === "frames"
+      ? challenge([randomUUID()])
+      : Buffer.from(encodeServiceMessage(Buffer.alloc(cap)));
+  const n = limit === "frames" ? 34 : 9;
+  const batch = Buffer.concat(Array<Buffer>(n).fill(frame));
+  daemon.emit("data", batch);
+  expect(daemon.destroyed).toBe(false);
+  clock.mockReturnValue(start + 20_001);
+  daemon.emit("data", batch);
+  expect(daemon.destroyed).toBe(true);
+  await flushed();
+  expect(sample).not.toHaveBeenCalled();
 });
