@@ -6,11 +6,27 @@ import type {
   ExternalRequestCloseReason,
   ExternalTurnFailureCode,
 } from "@capybara-hq/plugin-sdk";
+import { parseExternalEvents } from "@capybara-hq/plugin-sdk";
 import { toExternalEvents } from "../events.js";
 import { failureFields } from "../failure.js";
 import { type DriverEvent, OPEN_REQUESTS_MAX } from "../protocol.js";
+import { sameTree } from "../trees.js";
 import { persistDriverIdentity } from "./store.js";
 import { closeEvents, exclusive, type Live, type SessionContext, takeOpen } from "./types.js";
+
+async function journal(
+  ctx: SessionContext,
+  conversationId: string,
+  events: ExternalEvent[],
+): Promise<boolean> {
+  try {
+    await ctx.store.appendEvents(conversationId, events);
+    return true;
+  } catch (e) {
+    ctx.log(`events.jsonl: ${String(e)}`);
+    return false;
+  }
+}
 
 export async function emitExternal(
   ctx: SessionContext,
@@ -18,9 +34,10 @@ export async function emitExternal(
   events: ExternalEvent[],
 ): Promise<void> {
   if (events.length === 0) return;
-  await ctx.store.appendEvents(conversationId, events).catch((e: unknown) => {
-    ctx.log(`events.jsonl: ${String(e)}`);
-  });
+  if (!(await journal(ctx, conversationId, events))) {
+    const live = ctx.live.get(conversationId);
+    if (live) delete live.reply;
+  }
   await ctx.emitter.emitEvents(conversationId, events);
 }
 
@@ -48,6 +65,67 @@ export async function closeRequests(
   await emitExternal(ctx, live.meta.conversationId, closeEvents(open, reason));
 }
 
+function liveLaunch(ctx: SessionContext, live: Live, turnId: string): boolean {
+  const { binding, meta } = live;
+  const receipt = meta.handled[0];
+  return !!(
+    live.launched &&
+    !live.revoked &&
+    !live.processExited &&
+    !live.endReason &&
+    !live.stopping &&
+    !ctx.isClosed() &&
+    ctx.live.get(meta.conversationId) === live &&
+    meta.running &&
+    !live.unconfirmedIdentities &&
+    meta.driverSessionId?.trim() &&
+    meta.pendingTurns.length === 1 &&
+    meta.handled.length === 1 &&
+    receipt &&
+    typeof receipt !== "string" &&
+    receipt.messageId === turnId &&
+    sameTree(receipt.work, binding) &&
+    binding.action.kind === "launch" &&
+    binding.action.messageId === turnId
+  );
+}
+
+// Journal the ordinary terminal first. A stop or a second input can arrive during
+// that write. Only the outgoing terminal may carry the live, one-shot assertion.
+function projectReply(
+  ctx: SessionContext,
+  live: Live,
+  e: Extract<DriverEvent, { type: "turn" }>,
+  turnId: string,
+  events: ExternalEvent[],
+): ExternalEvent[] {
+  const reply = live.reply;
+  delete live.reply;
+  const terminal = events[0];
+  if (!reply) return events;
+  try {
+    if (
+      e.state !== "ended" ||
+      e.cancelled ||
+      e.error !== undefined ||
+      e.code !== undefined ||
+      e.diagnostic !== undefined ||
+      terminal?.type !== "external_turn" ||
+      !liveLaunch(ctx, live, turnId)
+    )
+      return events;
+    const proof = Object.getOwnPropertyDescriptor(e, "replyMessageId");
+    const messageIds = reply.finish(proof?.enumerable ? proof.value : undefined);
+    if (messageIds)
+      return parseExternalEvents([
+        { type: "external_turn", payload: { ...terminal.payload, completedReply: { messageIds } } },
+      ]);
+  } catch {
+    // Optional proof cannot interfere with ordinary settlement.
+  }
+  return events;
+}
+
 export async function endTurn(
   ctx: SessionContext,
   live: Live,
@@ -56,15 +134,17 @@ export async function endTurn(
 ): Promise<void> {
   const pending = live.meta.pendingTurns;
   const index = pending.findIndex((t) => t.turnId === turnId && t.treeId === live.binding.treeId);
-  if (index < 0) return;
+  if (index < 0) {
+    delete live.reply;
+    return;
+  }
   if (live.activeTurnId === turnId) delete live.activeTurnId;
   ctx.deltas.drop(live.meta.conversationId);
   await closeRequests(ctx, live, e.cancelled ? "cancelled" : "turn_ended", takeOpen(live, turnId));
-  await emitExternal(
-    ctx,
-    live.meta.conversationId,
-    toExternalEvents(e, { treeId: live.binding.treeId, turnId }),
-  );
+  const events = toExternalEvents(e, { treeId: live.binding.treeId, turnId });
+  const id = live.meta.conversationId;
+  if (!(await journal(ctx, id, events))) delete live.reply;
+  await ctx.emitter.emitEvents(id, projectReply(ctx, live, e, turnId, events));
   pending.splice(index, 1);
   live.meta.running = pending.length > 0;
   await ctx.store.write(live.meta);
@@ -129,7 +209,10 @@ async function handleRequestEvent(
   e: Extract<DriverEvent, { type: "request" }>,
   turnId?: string,
 ): Promise<void> {
-  if (!turnId || turnId !== live.activeTurnId) return;
+  if (!turnId || turnId !== live.activeTurnId) {
+    delete live.reply;
+    return;
+  }
   const events = toExternalEvents(e, { treeId: live.binding.treeId, turnId });
   const waiting = live.requests.size > 0;
   recordOpenRequests(live, e, turnId, events);
@@ -151,7 +234,19 @@ async function applyDriverEvent(
   )
     return;
   switch (e.type) {
+    case "message": {
+      const events = toExternalEvents(e);
+      const id = live.meta.conversationId;
+      if (!live.reply) return emitExternal(ctx, id, events);
+      const written = await journal(ctx, id, events);
+      const queued = await ctx.emitter.emitMessage(id, events);
+      if (!written || !queued || !live.meta.driverSessionId) delete live.reply;
+      else live.reply?.observe(e, events);
+      return;
+    }
     case "session":
+      if (live.reply && (live.meta.driverSessionId !== undefined || !e.sessionId.trim()))
+        delete live.reply;
       await persistDriverIdentity(ctx.store, live.meta, { driverSessionId: e.sessionId });
       if (e.cwd === undefined || e.cwd === live.launchCwd) live.unconfirmedIdentities--;
       return;
@@ -172,6 +267,20 @@ export function onDriverEvent(
   e: DriverEvent,
   turnId?: string,
 ): void {
+  // The active turn is cleared synchronously, before queued writes run. Check
+  // attribution here so a missing, foreign or duplicate terminal poisons the chain.
+  if (
+    live.reply &&
+    (live.revoked ||
+      live.processExited ||
+      ctx.isClosed() ||
+      !turnId ||
+      turnId !== live.activeTurnId ||
+      live.binding.action.kind !== "launch" ||
+      turnId !== live.binding.action.messageId ||
+      (e.type === "notice" && (e.code === "output_limit" || e.code === "binary_changed")))
+  )
+    delete live.reply;
   if (live.revoked) return;
   if (e.type === "session") {
     live.settled = false;
@@ -185,7 +294,13 @@ export function onDriverEvent(
   // the whole text goes out durably now: what still waits of its partial text is stale
   if (e.type === "message") ctx.deltas.drop(live.meta.conversationId, e.messageId);
   if (e.type === "turn" && live.activeTurnId === turnId) delete live.activeTurnId;
-  void exclusive(live, () => applyDriverEvent(ctx, live, e, turnId)).catch((err: unknown) =>
-    ctx.log(`driver event: ${String(err)}`),
-  );
+  void exclusive(live, async () => {
+    try {
+      await applyDriverEvent(ctx, live, e, turnId);
+    } catch (err) {
+      // Clear before the next queued event can run, including a waiting terminal.
+      delete live.reply;
+      ctx.log(`driver event: ${String(err)}`);
+    }
+  });
 }

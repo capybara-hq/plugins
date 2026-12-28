@@ -24,6 +24,7 @@ import {
   validateDispatchRequest,
 } from "./guards.js";
 import { retireLive, terminateLive } from "./lifecycle.js";
+import { ReplyFragments } from "./reply-fragments.js";
 import { persistDriverIdentity } from "./store.js";
 import {
   type DispatchResult,
@@ -170,6 +171,7 @@ async function dispatchTurn(
   if (previous || current.meta.pendingTurns.some((t) => t.turnId === req.messageId)) return;
   if (req.op !== "send") throw Error("A launch cannot replace a live tree.");
   checkLiveAdmission(ctx, current, a, generation);
+  delete current.reply;
   await exclusive(current, async () => {
     if (current.revoked) throw new TreeGone();
     checkLiveAdmission(ctx, current, a, generation);
@@ -255,6 +257,8 @@ async function launchSession(
     chain: Promise.resolve(),
     requests: new Map(),
   };
+  if (!current && !existing && req.op === "start" && agent === "codex" && a.initiator === "person")
+    live.reply = new ReplyFragments();
   ctx.live.set(id, live);
   const checkTurn = createTurnGuard(ctx, live, a, generation, req.messageId);
   const opts = buildLaunchOptions(ctx, live, id, a, generation, mapping, cwd, checkTurn);
@@ -274,6 +278,7 @@ async function launchSession(
       live.launched = true;
     });
   } catch (e) {
+    delete live.reply;
     await handleLaunchFailure(ctx, live, req, existing, e);
   }
 }
@@ -324,6 +329,7 @@ async function answerSession(
     if (!pending || !original || pending.turnId !== live.activeTurnId) throw requestClosed();
     assertAnswerMatchesPending(a, req, pending);
     requireDispatch(ctx, generation);
+    delete live.reply;
     if (!(await live.driver.answer(original.requestId, req.optionId))) throw requestClosed();
     live.requests.delete(req.requestId);
     if (!live.requests.size) ctx.observationChanged?.(live);

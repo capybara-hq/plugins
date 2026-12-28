@@ -40,6 +40,7 @@ import {
   itemActivity,
   itemStatus,
 } from "./codex-protocol.js";
+import { CodexReplyProof } from "./codex-reply-proof.js";
 import {
   type Env,
   JsonRpcPeer,
@@ -116,6 +117,10 @@ async function openAppServer(
 
 type Terminal = Extract<DriverEvent, { type: "turn" }>;
 interface CodexTurn {
+  proof?: CodexReplyProof;
+  startupId?: string;
+  superseded?: boolean;
+  firstMessageId?: string;
   acknowledgedId?: string;
   confirmedStart?: boolean;
   id?: string;
@@ -123,6 +128,32 @@ interface CodexTurn {
   terminal?: Terminal;
   sample?: CodexSample;
   threadId?: string | undefined;
+}
+
+// Older responses omit history. Explicit history must be empty in both the
+// start reply and the optional thread/started announcement.
+function freshThreadId(start: Json, cwd: string): string | undefined {
+  const thread = obj(start.thread);
+  const id = str(thread?.id);
+  if (!thread || !id?.trim()) return;
+  for (const source of [start, thread]) {
+    if (
+      source.error != null ||
+      source.forkedFromId != null ||
+      source.attachedToThreadId != null ||
+      source.parentThreadId != null ||
+      ("threadId" in source && source.threadId !== id) ||
+      ("cwd" in source && source.cwd !== cwd) ||
+      ("preview" in source && source.preview !== "") ||
+      ("turns" in source && (!Array.isArray(source.turns) || source.turns.length !== 0))
+    )
+      return;
+    if ("status" in source) {
+      const status = obj(source.status)?.type;
+      if (status !== "idle" && status !== "notLoaded") return;
+    }
+  }
+  return id;
 }
 
 export class CodexDriver extends BaseDriver {
@@ -147,12 +178,27 @@ export class CodexDriver extends BaseDriver {
     return true;
   }
 
-  protected async beginTurn(text: string): Promise<void> {
+  protected async beginTurn(text: string, initialMessageId?: string): Promise<void> {
+    const fresh =
+      initialMessageId?.trim() &&
+      this.opts?.initiator === "person" &&
+      !this.peer &&
+      this.sessionId === undefined;
+    const epoch = this.epoch;
     const active: CodexTurn = { steered: [] };
     this.active = active;
     const peer = this.peer ?? (await this.launch());
     this.checkDelivery();
     this.lastError = undefined;
+    if (
+      fresh &&
+      active.startupId === this.sessionId &&
+      !active.superseded &&
+      this.active === active &&
+      this.peer === peer &&
+      this.epoch === epoch
+    )
+      active.proof = new CodexReplyProof(this.sessionId, this.nonce, text);
     active.threadId = this.sessionId;
     const effort = this.opts?.effort;
     const model = this.opts?.model;
@@ -170,6 +216,7 @@ export class CodexDriver extends BaseDriver {
         const turn = obj(obj(response)?.turn);
         const id = str(turn?.id);
         if (!id || this.active !== active || this.peer !== peer) return;
+        if (epoch === this.epoch) active.proof?.acknowledge(response, this.sessionId);
         active.acknowledgedId = id;
         if (turn?.status === "inProgress") {
           active.confirmedStart = true;
@@ -180,9 +227,18 @@ export class CodexDriver extends BaseDriver {
     if (active.acknowledgedId) active.id = active.acknowledgedId;
   }
 
+  private discardReply(epoch = this.epoch) {
+    if (!this.active || epoch !== this.epoch) return;
+    this.active.superseded = true;
+    this.active.proof?.discard();
+  }
+
   override async send(text: string, interrupt: boolean, turn?: DriverTurn): Promise<void> {
     const active = this.active;
     const peer = this.peer;
+    // Even a refused steer can race completion. Invalidate before dispatch, including
+    // queued input or interruption while thread/start is still in flight.
+    this.discardReply();
     if (interrupt || !this.busy || !turn?.checkSteer || !peer || !active?.id)
       return super.send(text, interrupt, turn);
 
@@ -216,6 +272,9 @@ export class CodexDriver extends BaseDriver {
 
   protected override reportTurn(event: Terminal): void {
     const active = this.active;
+    const replyMessageId = active?.proof?.take(this.sessionId);
+    if (replyMessageId && replyMessageId === active?.firstMessageId && event.state === "ended")
+      event = Object.freeze({ ...event, replyMessageId });
     const sample = active?.sample;
     const terminal =
       sample && sample !== "discard" && event.state === "ended"
@@ -239,6 +298,7 @@ export class CodexDriver extends BaseDriver {
   }
 
   protected onProcessGone(): void {
+    this.active?.proof?.discard();
     if (this.active) this.active.sample = "discard";
     this.peer = undefined;
     this.lastCompletedId = undefined;
@@ -259,7 +319,10 @@ export class CodexDriver extends BaseDriver {
     if (r === undefined) return false; // answered already, or its turn is over
     if (!r.results.has(optionId)) throw new Error(`Unknown option "${optionId}".`);
     this.requests.delete(requestId);
-    if (optionId === "abort" && this.active) this.active.sample = "discard";
+    if (optionId === "abort" && this.active) {
+      this.active.proof?.discard();
+      this.active.sample = "discard";
+    }
     r.peer.respond(r.rpcId, r.results.get(optionId));
     return true;
   }
@@ -268,6 +331,14 @@ export class CodexDriver extends BaseDriver {
   private itemId(raw: unknown): string | undefined {
     const id = str(raw);
     return id === undefined ? undefined : safeId(`${this.nonce}-${id}`, 128);
+  }
+
+  private observeStartup(start: Json, cwd: string, epoch: number) {
+    const active = this.active;
+    if (epoch !== this.epoch || !active || active.superseded) return;
+    const id = freshThreadId(start, cwd);
+    if (!id || (active.startupId && active.startupId !== id)) this.discardReply(epoch);
+    else active.startupId = id;
   }
 
   private recordNewThread(
@@ -280,6 +351,7 @@ export class CodexDriver extends BaseDriver {
     if (selected) checkThreadModel(opts, str(r.model), capabilities);
     const id = str(obj(r.thread)?.id);
     if (id === undefined) throw new Error("Codex started no thread.");
+    this.observeStartup(r, opts.cwd, epoch);
     this.sessionId = id;
     this.emit({ type: "session", sessionId: id }, epoch);
     return id;
@@ -307,8 +379,12 @@ export class CodexDriver extends BaseDriver {
       { cwd: opts.cwd, env: this.ctx.env },
       {
         onNotification: (method, params) => {
+          if (method === "thread/started") this.observeStartup(params, opts.cwd, epoch);
           if (opened && this.peer === peer) this.onNotification(method, params, epoch);
+          else if (method.startsWith("turn/") || method.startsWith("item/") || method === "error")
+            this.discardReply(epoch);
         },
+        onLoss: () => this.discardReply(epoch),
         onRequest: (id, method, params, peer) => this.onRequest(peer, id, method, params, epoch),
         onClose: (why) => {
           if (opened && this.peer === peer) this.processExited(epoch, why);
@@ -387,7 +463,11 @@ export class CodexDriver extends BaseDriver {
     if (item.type === "agentMessage") {
       this.partial.delete(id);
       const text = str(item.text) ?? "";
-      if (text.trim() !== "") this.emit({ type: "message", messageId: id, text });
+      if (text.trim() !== "") {
+        const active = this.active;
+        this.emit({ type: "message", messageId: id, text });
+        if (active?.proof) active.firstMessageId ??= id;
+      }
       return;
     }
     const a = itemActivity(item);
@@ -411,6 +491,7 @@ export class CodexDriver extends BaseDriver {
     if (expected && turn?.id !== expected) return;
     // A completion can replay before the queued successor's start reply.
     if (!expected && this.lastCompletedId && turn?.id === this.lastCompletedId) return;
+    if (this.active?.proof && this.observe() !== "running") this.active.proof.discard();
     if (this.busy && this.active) this.lastCompletedId = str(turn?.id);
     if (
       turn?.status === "completed" &&
@@ -427,6 +508,7 @@ export class CodexDriver extends BaseDriver {
   private onNotification(method: string, params: Json, epoch: number): void {
     if (epoch !== this.epoch) return;
     const active = this.active;
+    active?.proof?.observe(method, params, this.sessionId);
     if (active?.confirmedStart)
       active.sample = observeContext(active, method, params, this.sessionId);
     switch (method) {
@@ -462,6 +544,19 @@ export class CodexDriver extends BaseDriver {
       peer.respondError(id, -32000, "The conversation moved on.");
       return;
     }
+    // A notification carrying an RPC ID goes down the request path instead.
+    if (
+      [
+        "error",
+        "thread/started",
+        "turn/started",
+        "turn/completed",
+        "item/started",
+        "item/completed",
+        "item/agentMessage/delta",
+      ].includes(method)
+    )
+      this.discardReply(epoch);
     const ask = codexAsk(method, params);
     if (ask === undefined) {
       peer.respondError(id, -32601, `Capybara does not handle ${method}.`);

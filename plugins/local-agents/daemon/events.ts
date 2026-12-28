@@ -383,6 +383,7 @@ const COMPACT_AFTER = 1000;
 interface Entry {
   n: number;
   body: EventBody;
+  evicted?: true;
 }
 
 /**
@@ -535,11 +536,11 @@ export class EventEmitter {
 
   /** Drops the oldest queued bodies over the cap, saying so once per outage. */
   private enforceCap(): void {
-    const over = this.pending.length - this.max;
-    if (over <= 0) return;
-    let remaining = over;
-    this.pending = this.pending.filter(({ body }) => {
-      if (remaining <= 0 || terminal(body)) return true;
+    let remaining = this.pending.length - this.max;
+    if (remaining <= 0) return;
+    this.pending = this.pending.filter((entry) => {
+      if (remaining <= 0 || terminal(entry.body)) return true;
+      entry.evicted = true;
       remaining--;
       return false;
     });
@@ -553,6 +554,10 @@ export class EventEmitter {
 
   /** Queues one body durably; resolves once it is on disk, never when it is delivered. */
   emit(body: EventBody): Promise<void> {
+    return this.enqueue(body);
+  }
+
+  private enqueue(body: EventBody, appended?: Entry[]): Promise<void> {
     if (this.opts.socketPath === undefined || this.closed) return Promise.resolve();
     if ("delta" in body) {
       this.emitLive(body);
@@ -572,6 +577,7 @@ export class EventEmitter {
         if (key) this.terminal.add(key);
         this.fileLines += 1;
         this.pending.push(entry);
+        appended?.push(entry);
       } finally {
         this.appending -= 1;
       }
@@ -616,6 +622,24 @@ export class EventEmitter {
   /** The events of `conversationId` as bodies within the limits. */
   async emitEvents(conversationId: string, events: ExternalEvent[]): Promise<void> {
     for (const batch of batchEvents(events)) await this.emit({ conversationId, events: batch });
+  }
+
+  // True if every batch survived enqueue. Later eviction is possible, so the kernel
+  // must still verify the committed message IDs.
+  async emitMessage(conversationId: string, events: ExternalEvent[]): Promise<boolean> {
+    const assistant = events.every(
+      (e) => e.type === "external_message" && e.payload.role === "assistant",
+    );
+    const batches = batchEvents(events);
+    const appended: Entry[] = [];
+    for (const batch of batches) await this.enqueue({ conversationId, events: batch }, appended);
+    return (
+      assistant &&
+      !this.closed &&
+      batches.length > 0 &&
+      appended.length === batches.length &&
+      appended.every((entry) => !entry.evicted)
+    );
   }
 
   private kick(): void {

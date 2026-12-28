@@ -3,6 +3,7 @@ export function readLines(
   stream: NodeJS.ReadableStream,
   onLine: (line: string) => void,
   maxBytes = 32 * 1024 * 1024,
+  onLoss?: () => void,
 ): void {
   let buf = "";
   let skipping = false;
@@ -16,6 +17,7 @@ export function readLines(
         if (buf.length > maxBytes) {
           buf = "";
           skipping = true;
+          onLoss?.();
         }
         return;
       }
@@ -28,7 +30,8 @@ export function readLines(
       try {
         onLine(line);
       } catch {
-        // a line the driver could not handle never takes the daemon down
+        // A line the driver could not handle never takes the daemon down.
+        onLoss?.();
       }
     }
   });

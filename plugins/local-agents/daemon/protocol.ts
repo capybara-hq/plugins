@@ -166,6 +166,8 @@ export type DriverEvent =
       type: "turn";
       state: "ended" | "failed";
       cancelled?: boolean;
+      /** Driver-local ID of the first completed reply. Never serialized as a terminal field. */
+      replyMessageId?: string;
       contextWindow?: Readonly<{ used: number; total: number }>;
       error?: string;
       code?: ExternalTurnFailureCode;

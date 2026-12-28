@@ -10,6 +10,7 @@ import type {
 import type { DeltaCoalescer, EventEmitter, TreeEnded } from "../events.js";
 import type { AgentKind, AgentRegistry, Driver, DriverEvent } from "../protocol.js";
 import type { TreeStore } from "../trees.js";
+import type { ReplyFragments } from "./reply-fragments.js";
 
 /** The longest conversation id a session is kept for (it names a directory). */
 export const MAX_CONVERSATION_ID = 160;
@@ -91,6 +92,8 @@ export interface Live {
   retryMs?: number;
   timer?: NodeJS.Timeout;
   activeTurnId?: string;
+  /** Exists only through the original person launch. Never recovered from the journal. */
+  reply?: ReplyFragments;
 }
 
 export interface SessionStoreHandle {
