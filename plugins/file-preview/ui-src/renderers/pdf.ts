@@ -144,6 +144,12 @@ function base64Bytes(b64: string): Uint8Array {
   return out;
 }
 
+function dataPrefix(kind: string): string | null {
+  if (kind === "cMapUrl") return "pdfjs-cmap-";
+  if (kind === "standardFontDataUrl") return "pdfjs-font-";
+  return null;
+}
+
 /**
  * pdf.js's `BinaryDataFactory` (called on the main thread with `useWorkerFetch: false`): reads
  * cmaps and standard fonts from the build's base64 modules instead of fetching them.
@@ -151,8 +157,7 @@ function base64Bytes(b64: string): Uint8Array {
 function dataFactory(importModule: PdfDeps["importModule"], assetBase: string) {
   return class AssetDataFactory {
     async fetch({ kind, filename }: { kind: string; filename: string }): Promise<Uint8Array> {
-      const prefix =
-        kind === "cMapUrl" ? "pdfjs-cmap-" : kind === "standardFontDataUrl" ? "pdfjs-font-" : null;
+      const prefix = dataPrefix(kind);
       if (prefix === null || !DATA_NAME_RE.test(filename)) {
         throw new Error(`pdf data "${kind}/${filename}" is not shipped`);
       }
@@ -192,144 +197,41 @@ interface Session {
   task: ReturnType<PdfLib["getDocument"]>;
 }
 
-/** Renders `file` with injectable pdf.js, worker and module loading. */
-export async function renderPdf(
-  file: PreviewFile,
-  ctx: RenderContext,
-  deps: PdfDeps,
-): Promise<void> {
-  const s: Strings = STRINGS[ctx.locale];
-  const zh = ctx.locale === "zh";
-  /** pdf.js's own reasons are English: the zh UI shows only the localized line. */
-  const withReason = (text: string, e: unknown) => (zh ? text : `${text}: ${message(e)}`);
-  const doc0 = ctx.root.ownerDocument;
-  // pdf.js transfers the buffer it is given to its worker: it always gets a copy, so the bytes
-  // stay valid for a reopen
-  const bytes = new Uint8Array(file.data);
+interface PdfFrameElements {
+  style: HTMLStyleElement;
+  frame: HTMLDivElement;
+  indicator: HTMLSpanElement;
+  zoomLabel: HTMLSpanElement;
+  zoomOut: HTMLButtonElement;
+  zoomIn: HTMLButtonElement;
+  fitButton: HTMLButtonElement;
+  actualButton: HTMLButtonElement;
+  scroller: HTMLDivElement;
+}
 
-  // ---- lifetime: the shell's abort counts until this renderer resolves, the lifetime always
-  let resolved = false;
-  let disposed = false;
-  const teardown: Array<() => void> = [];
-  let rejectAll: ((e: Error) => void) | undefined;
-  const gone = new Promise<never>((_, reject) => {
-    rejectAll = reject;
-  });
-  gone.catch(() => {});
-  /** `p`, or a rejection once the preview is torn down, so no await outlives it. */
-  const live = <T>(p: Promise<T>) => Promise.race([p, gone]);
+function createToolbarButton(
+  doc0: Document,
+  action: string,
+  text: string,
+  label: string,
+): HTMLButtonElement {
+  const b = doc0.createElement("button");
+  b.type = "button";
+  b.dataset.action = action;
+  b.textContent = text;
+  b.title = label;
+  b.setAttribute("aria-label", label);
+  return b;
+}
 
-  let session: Session | undefined;
-  const slots: PageSlot[] = [];
-  const closeSession = () => {
-    const current = session;
-    session = undefined;
-    if (!current) return;
-    for (const slot of slots) slot.page = undefined;
-    void current.task.destroy().catch(() => {});
-    current.worker.terminate();
-  };
-  const dispose = () => {
-    if (disposed) return;
-    disposed = true;
-    for (const slot of slots) slot.task?.cancel();
-    closeSession();
-    for (const undo of teardown.splice(0)) undo();
-    rejectAll?.(new Disposed());
-    ctx.signal.removeEventListener("abort", onSignal);
-    ctx.lifetime.removeEventListener("abort", dispose);
-  };
-  const onSignal = () => {
-    if (!resolved) dispose();
-  };
-  ctx.signal.addEventListener("abort", onSignal);
-  ctx.lifetime.addEventListener("abort", dispose);
-  if (ctx.signal.aborted || ctx.lifetime.aborted) dispose();
-
-  // ---- the document session: worker + loading task, (re)opened from the retained bytes
-  let lib: PdfLib | undefined;
-  /** Set once pdf.js got the bytes: later failures are the file's, earlier ones the embed's. */
-  let opened = false;
-  let workerSource: Promise<string> | undefined;
-  const loadWorkerSource = () => {
-    if (workerSource === undefined) {
-      const src = `${deps.assetBase}pdfjs.worker.js`;
-      const p = deps.importModule(src).then((mod) => {
-        if (typeof mod.default !== "string") throw new Error(`${src} has no worker source`);
-        return mod.default;
-      });
-      workerSource = p;
-      p.catch(() => {
-        if (workerSource === p) workerSource = undefined;
-      });
-    }
-    return workerSource;
-  };
-  const open = async (): Promise<PdfDocument> => {
-    if (session) return session.task.promise;
-    const pdfjs = lib ?? (await live(deps.loadPdfjs()));
-    lib = pdfjs;
-    const source = await live(loadWorkerSource());
-    if (session) return (session as Session).task.promise;
-    const worker = startWorker(source, deps);
-    if (disposed) {
-      worker.terminate();
-      throw new Disposed();
-    }
-    const task = pdfjs.getDocument({
-      data: bytes.slice(),
-      worker: new pdfjs.PDFWorker({ port: worker }),
-      // pdf.js wants these set (with a trailing slash) but never fetches them: the factory maps
-      // each request to its `pdfjs-<kind>-<file>.js` module
-      BinaryDataFactory: dataFactory(deps.importModule, deps.assetBase),
-      cMapUrl: `${deps.assetBase}pdfjs-cmap/`,
-      cMapPacked: true,
-      standardFontDataUrl: `${deps.assetBase}pdfjs-font/`,
-      useWorkerFetch: false,
-      useWasm: false,
-      enableXfa: false,
-      disableWorkerRendering: true,
-      isOffscreenCanvasSupported: true,
-      stopAtErrors: false,
-    });
-    opened = true;
-    const current: Session = { worker, task };
-    session = current;
-    // a session that failed to open is not kept: the next page tries again
-    task.promise.catch(() => {
-      if (session === current) closeSession();
-    });
-    return task.promise;
-  };
-
-  // ---- first open: errors go to the shell's inline error
-  let pdfDoc: PdfDocument;
-  let first: PdfPage;
-  try {
-    pdfDoc = await live(open());
-    if (pdfDoc.numPages === 0) {
-      const empty = doc0.createElement("div");
-      empty.className = "cap-pdf-empty";
-      empty.textContent = s.noPages;
-      ctx.root.replaceChildren(empty);
-      resolved = true;
-      dispose();
-      return;
-    }
-    first = await live(pdfDoc.getPage(1));
-  } catch (e) {
-    const wasDisposed = disposed;
-    dispose();
-    if (wasDisposed || e instanceof Disposed) return;
-    if (isPasswordError(e)) ctx.showError(s.password);
-    else if (!opened) ctx.showError(message(e));
-    else ctx.showError(withReason(s.invalid, e));
-    return;
-  }
-  const numPages = pdfDoc.numPages;
-  const firstBase = first.getViewport({ scale: 1 });
-
-  // ---- the frame: toolbar + scrolling pages
+function buildPdfFrame(
+  doc0: Document,
+  s: Strings,
+  numPages: number,
+  firstBase: PdfViewport,
+  first: PdfPage,
+  slots: PageSlot[],
+): PdfFrameElements {
   const style = doc0.createElement("style");
   style.textContent = CSS;
   const frame = doc0.createElement("div");
@@ -344,19 +246,10 @@ export async function renderPdf(
   indicator.setAttribute("aria-live", "polite");
   const zoomLabel = doc0.createElement("span");
   zoomLabel.className = "cap-pdf-zoom";
-  const mkButton = (action: string, text: string, label: string) => {
-    const b = doc0.createElement("button");
-    b.type = "button";
-    b.dataset.action = action;
-    b.textContent = text;
-    b.title = label;
-    b.setAttribute("aria-label", label);
-    return b;
-  };
-  const zoomOut = mkButton("zoom-out", "−", s.zoomOut);
-  const zoomIn = mkButton("zoom-in", "+", s.zoomIn);
-  const fitButton = mkButton("fit", s.fit, s.fit);
-  const actualButton = mkButton("actual", "100%", s.actual);
+  const zoomOut = createToolbarButton(doc0, "zoom-out", "−", s.zoomOut);
+  const zoomIn = createToolbarButton(doc0, "zoom-in", "+", s.zoomIn);
+  const fitButton = createToolbarButton(doc0, "fit", s.fit, s.fit);
+  const actualButton = createToolbarButton(doc0, "actual", "100%", s.actual);
   bar.append(indicator, zoomOut, zoomLabel, zoomIn, fitButton, actualButton);
   const scroller = doc0.createElement("div");
   scroller.className = "cap-pdf-pages";
@@ -371,240 +264,496 @@ export async function renderPdf(
     scroller.append(el);
   }
   (slots[0] as PageSlot).page = first;
+  return {
+    style,
+    frame,
+    indicator,
+    zoomLabel,
+    zoomOut,
+    zoomIn,
+    fitButton,
+    actualButton,
+    scroller,
+  };
+}
+
+function computePageTops(slots: PageSlot[], scale: number): number[] {
+  const out: number[] = [];
+  let y = PAD;
+  for (const slot of slots) {
+    out.push(y);
+    y += Math.floor(slot.base.height * scale) + PAD;
+  }
+  return out;
+}
+
+function findVisibleRange(
+  starts: number[],
+  slots: PageSlot[],
+  scale: number,
+  top: number,
+  bottom: number,
+): { firstVisible: number; lastVisible: number; current: number } {
+  let firstVisible = -1;
+  let lastVisible = -1;
+  let current = 1;
+  let best = -1;
+  starts.forEach((y, i) => {
+    const h = Math.floor((slots[i] as PageSlot).base.height * scale);
+    const overlap = Math.min(bottom, y + h) - Math.max(top, y);
+    if (overlap <= 0) return;
+    if (firstVisible < 0) firstVisible = i;
+    lastVisible = i;
+    if (overlap > best) {
+      best = overlap;
+      current = i + 1;
+    }
+  });
+  if (firstVisible < 0) {
+    // between pages (in a gap): the nearest page above
+    const above = starts.findLastIndex((y) => y <= top);
+    firstVisible = Math.max(0, above);
+    lastVisible = firstVisible;
+    current = firstVisible + 1;
+  }
+  return { firstVisible, lastVisible, current };
+}
+
+function evictDistantPages(slots: PageSlot[], windowFrom: number, windowTo: number): void {
+  // pages far from the viewport give their canvas back (a long PDF would hold one per page)
+  slots.forEach((slot, i) => {
+    if (i >= windowFrom - KEEP_PAINTED && i <= windowTo + KEEP_PAINTED) return;
+    if (slot.task !== undefined || slot.el.firstChild === null) return;
+    slot.el.replaceChildren();
+    slot.page?.cleanup();
+    slot.page = undefined;
+    slot.generation = -1;
+  });
+}
+
+function renderPageError(doc0: Document, slot: PageSlot, text: string): void {
+  const err = doc0.createElement("div");
+  err.className = "cap-pdf-page-error";
+  err.setAttribute("role", "alert");
+  err.textContent = text;
+  slot.el.replaceChildren(err);
+}
+
+interface PdfViewerState {
+  doc0: Document;
+  deps: PdfDeps;
+  s: Strings;
+  withReason: (text: string, e: unknown) => string;
+  bytes: Uint8Array;
+  slots: PageSlot[];
+  teardown: Array<() => void>;
+  resolved: boolean;
+  disposed: boolean;
+  opened: boolean;
+  session: Session | undefined;
+  lib: PdfLib | undefined;
+  workerSource: Promise<string> | undefined;
+  zoom: Zoom;
+  scale: number;
+  generation: number;
+  windowFrom: number;
+  windowTo: number;
+  queue: Promise<void>;
+  live: <T>(p: Promise<T>) => Promise<T>;
+  closeSession: () => void;
+  dispose: () => void;
+}
+
+function createPdfViewerState(
+  bytes: Uint8Array,
+  ctx: RenderContext,
+  deps: PdfDeps,
+): PdfViewerState {
+  const s: Strings = STRINGS[ctx.locale];
+  const zh = ctx.locale === "zh";
+  let rejectAll: ((e: Error) => void) | undefined;
+  const gone = new Promise<never>((_, reject) => {
+    rejectAll = reject;
+  });
+  gone.catch(() => {});
+
+  const closeSession = () => {
+    const current = state.session;
+    state.session = undefined;
+    if (!current) return;
+    for (const slot of state.slots) slot.page = undefined;
+    void current.task.destroy().catch(() => {});
+    current.worker.terminate();
+  };
+  const onSignal = () => {
+    if (!state.resolved) dispose();
+  };
+  const dispose = () => {
+    if (state.disposed) return;
+    state.disposed = true;
+    for (const slot of state.slots) slot.task?.cancel();
+    closeSession();
+    for (const undo of state.teardown.splice(0)) undo();
+    rejectAll?.(new Disposed());
+    ctx.signal.removeEventListener("abort", onSignal);
+    ctx.lifetime.removeEventListener("abort", dispose);
+  };
+
+  const state: PdfViewerState = {
+    doc0: ctx.root.ownerDocument,
+    deps,
+    s,
+    /** pdf.js's own reasons are English: the zh UI shows only the localized line. */
+    withReason: (text, e) => (zh ? text : `${text}: ${message(e)}`),
+    bytes,
+    slots: [],
+    teardown: [],
+    resolved: false,
+    disposed: false,
+    opened: false,
+    session: undefined,
+    lib: undefined,
+    workerSource: undefined,
+    zoom: "fit",
+    scale: 1,
+    generation: 0,
+    windowFrom: 0,
+    windowTo: 0,
+    queue: Promise.resolve(),
+    /** `p`, or a rejection once the preview is torn down, so no await outlives it. */
+    live: <T>(p: Promise<T>) => Promise.race([p, gone]),
+    closeSession,
+    dispose,
+  };
+
+  ctx.signal.addEventListener("abort", onSignal);
+  ctx.lifetime.addEventListener("abort", dispose);
+  if (ctx.signal.aborted || ctx.lifetime.aborted) dispose();
+  return state;
+}
+
+function loadPdfWorkerSource(state: PdfViewerState): Promise<string> {
+  if (state.workerSource === undefined) {
+    const src = `${state.deps.assetBase}pdfjs.worker.js`;
+    const p = state.deps.importModule(src).then((mod) => {
+      if (typeof mod.default !== "string") throw new Error(`${src} has no worker source`);
+      return mod.default;
+    });
+    state.workerSource = p;
+    p.catch(() => {
+      if (state.workerSource === p) state.workerSource = undefined;
+    });
+  }
+  return state.workerSource;
+}
+
+async function openPdfSession(state: PdfViewerState): Promise<PdfDocument> {
+  if (state.session) return state.session.task.promise;
+  const pdfjs = state.lib ?? (await state.live(state.deps.loadPdfjs()));
+  state.lib = pdfjs;
+  const source = await state.live(loadPdfWorkerSource(state));
+  if (state.session) return (state.session as Session).task.promise;
+  const worker = startWorker(source, state.deps);
+  if (state.disposed) {
+    worker.terminate();
+    throw new Disposed();
+  }
+  const task = pdfjs.getDocument({
+    data: state.bytes.slice(),
+    worker: new pdfjs.PDFWorker({ port: worker }),
+    // pdf.js wants these set (with a trailing slash) but never fetches them: the factory maps
+    // each request to its `pdfjs-<kind>-<file>.js` module
+    BinaryDataFactory: dataFactory(state.deps.importModule, state.deps.assetBase),
+    cMapUrl: `${state.deps.assetBase}pdfjs-cmap/`,
+    cMapPacked: true,
+    standardFontDataUrl: `${state.deps.assetBase}pdfjs-font/`,
+    useWorkerFetch: false,
+    useWasm: false,
+    enableXfa: false,
+    disableWorkerRendering: true,
+    isOffscreenCanvasSupported: true,
+    stopAtErrors: false,
+  });
+  state.opened = true;
+  const current: Session = { worker, task };
+  state.session = current;
+  // a session that failed to open is not kept: the next page tries again
+  task.promise.catch(() => {
+    if (state.session === current) state.closeSession();
+  });
+  return task.promise;
+}
+
+async function paintSinglePage(
+  state: PdfViewerState,
+  slot: PageSlot,
+  n: number,
+  gen: number,
+  dpr: number,
+  layout: () => void,
+  bounded: <T>(p: Promise<T>) => Promise<T>,
+): Promise<void> {
+  const page = slot.page ?? (await bounded((await bounded(openPdfSession(state))).getPage(n)));
+  if (gen !== state.generation || state.disposed) return;
+  slot.page = page;
+  const base = page.getViewport({ scale: 1 });
+  if (base.width !== slot.base.width || base.height !== slot.base.height) {
+    slot.base = base;
+    layout();
+  }
+  const viewport = page.getViewport({ scale: state.scale });
+  const ratio = Math.min(
+    dpr,
+    Math.sqrt(MAX_CANVAS_PIXELS / Math.max(1, viewport.width * viewport.height)),
+  );
+  const canvas = state.doc0.createElement("canvas");
+  canvas.width = Math.max(1, Math.floor(viewport.width * ratio));
+  canvas.height = Math.max(1, Math.floor(viewport.height * ratio));
+  const task = page.render({
+    canvas,
+    viewport,
+    ...(ratio !== 1 ? { transform: [ratio, 0, 0, ratio, 0, 0] } : {}),
+  });
+  slot.task = task;
+  await bounded(task.promise);
+  if (gen !== state.generation || state.disposed) return;
+  slot.el.replaceChildren(canvas);
+}
+
+/**
+ * Paints page `n` for zoom generation `gen`. Pages run one at a time (pdf.js's worker is one
+ * thread anyway), so the budget starts when this page's turn comes, not when it was queued.
+ */
+async function runPageSlot(
+  state: PdfViewerState,
+  n: number,
+  gen: number,
+  dpr: number,
+  layout: () => void,
+): Promise<void> {
+  const slot = state.slots[n - 1] as PageSlot;
+  if (state.disposed || gen !== state.generation || slot.generation !== gen) return;
+  if (n - 1 < state.windowFrom || n - 1 > state.windowTo) {
+    // scrolled away while it waited: painted when it comes back
+    slot.generation = -1;
+    return;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const budget = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      if (state.disposed) return;
+      timedOut = true;
+      slot.task?.cancel();
+      // the worker may still be stuck in this page: the next page gets a fresh one
+      state.closeSession();
+      reject(new Error(state.s.pageTimeout));
+    }, PAGE_BUDGET_MS);
+  });
+  budget.catch(() => {});
+  const bounded = <T>(p: Promise<T>) => state.live(Promise.race([p, budget]));
+  try {
+    await paintSinglePage(state, slot, n, gen, dpr, layout, bounded);
+  } catch (e) {
+    if (state.disposed || gen !== state.generation) return;
+    if (timedOut) renderPageError(state.doc0, slot, state.s.pageTimeout);
+    else if ((e as { name?: unknown } | null)?.name !== "RenderingCancelledException") {
+      renderPageError(state.doc0, slot, state.withReason(state.s.pageError, e));
+    }
+  } finally {
+    clearTimeout(timer);
+    if (slot.generation === gen) slot.task = undefined;
+  }
+}
+
+function bindPdfControls(
+  state: PdfViewerState,
+  ui: PdfFrameElements,
+  setZoom: (next: Zoom) => void,
+  update: () => Promise<void>[],
+): void {
+  ui.zoomIn.addEventListener("click", () => {
+    const next = ZOOM_STEPS.find((z) => z > state.scale + 1e-6);
+    if (next !== undefined) setZoom(next);
+  });
+  ui.zoomOut.addEventListener("click", () => {
+    const next = ZOOM_STEPS.findLast((z) => z < state.scale - 1e-6);
+    if (next !== undefined) setZoom(next);
+  });
+  ui.fitButton.addEventListener("click", () => setZoom("fit"));
+  ui.actualButton.addEventListener("click", () => setZoom(1));
+  const onScroll = () => void update();
+  ui.scroller.addEventListener("scroll", onScroll, { passive: true });
+  state.teardown.push(() => ui.scroller.removeEventListener("scroll", onScroll));
+  const view = state.doc0.defaultView as (Window & typeof globalThis) | null;
+  if (view && typeof view.ResizeObserver === "function") {
+    let lastWidth = ui.scroller.clientWidth;
+    const observer = new view.ResizeObserver(() => {
+      if (ui.scroller.clientWidth === lastWidth) return;
+      lastWidth = ui.scroller.clientWidth;
+      if (state.zoom === "fit") setZoom("fit");
+      else void update();
+    });
+    observer.observe(ui.scroller);
+    state.teardown.push(() => observer.disconnect());
+  }
+}
+
+async function openInitialPdf(
+  state: PdfViewerState,
+  ctx: RenderContext,
+): Promise<{ numPages: number; first: PdfPage } | undefined> {
+  try {
+    const pdfDoc = await state.live(openPdfSession(state));
+    if (pdfDoc.numPages === 0) {
+      const empty = state.doc0.createElement("div");
+      empty.className = "cap-pdf-empty";
+      empty.textContent = state.s.noPages;
+      ctx.root.replaceChildren(empty);
+      state.resolved = true;
+      state.dispose();
+      return undefined;
+    }
+    const first = await state.live(pdfDoc.getPage(1));
+    return { numPages: pdfDoc.numPages, first };
+  } catch (e) {
+    const wasDisposed = state.disposed;
+    state.dispose();
+    if (wasDisposed || e instanceof Disposed) return undefined;
+    if (isPasswordError(e)) ctx.showError(state.s.password);
+    else if (!state.opened) ctx.showError(message(e));
+    else ctx.showError(state.withReason(state.s.invalid, e));
+    return undefined;
+  }
+}
+
+function updatePdfViewport(
+  state: PdfViewerState,
+  ui: PdfFrameElements,
+  enqueue: (n: number) => Promise<void>,
+): Promise<void>[] {
+  if (state.disposed) return [];
+  const top = ui.scroller.scrollTop;
+  const bottom = top + Math.max(1, ui.scroller.clientHeight);
+  const starts = computePageTops(state.slots, state.scale);
+  const { firstVisible, lastVisible, current } = findVisibleRange(
+    starts,
+    state.slots,
+    state.scale,
+    top,
+    bottom,
+  );
+  ui.indicator.textContent = `${current} / ${state.slots.length}`;
+  state.windowFrom = Math.max(0, firstVisible - 1);
+  state.windowTo = Math.min(state.slots.length - 1, lastVisible + 1);
+  const work: Promise<void>[] = [];
+  // the page in view first, then its neighbours
+  const order = [];
+  for (let i = firstVisible; i <= lastVisible; i++) order.push(i);
+  order.push(state.windowFrom, state.windowTo);
+  for (const i of order) {
+    if ((state.slots[i] as PageSlot).generation !== state.generation) work.push(enqueue(i + 1));
+  }
+  evictDistantPages(state.slots, state.windowFrom, state.windowTo);
+  return work;
+}
+
+function applyPdfZoom(
+  state: PdfViewerState,
+  ui: PdfFrameElements,
+  next: Zoom,
+  fitScale: () => number,
+  layout: () => void,
+  update: () => Promise<void>[],
+): void {
+  if (state.disposed) return;
+  // keep the page at the top of the viewport where it is
+  const starts = computePageTops(state.slots, state.scale);
+  const anchor = Math.max(
+    0,
+    starts.findLastIndex((y) => y <= ui.scroller.scrollTop),
+  );
+  const offset = (ui.scroller.scrollTop - (starts[anchor] ?? 0)) / state.scale;
+  state.zoom = next;
+  const nextScale = next === "fit" ? fitScale() : next;
+  if (nextScale === state.scale) {
+    layout();
+    return;
+  }
+  state.scale = nextScale;
+  state.generation++;
+  for (const slot of state.slots) {
+    slot.task?.cancel();
+    slot.task = undefined;
+    slot.generation = -1;
+    // a stale page keeps its old paint, stretched to the new size, until it is visible again
+  }
+  layout();
+  ui.scroller.scrollTop =
+    (computePageTops(state.slots, state.scale)[anchor] ?? 0) + offset * state.scale;
+  void update();
+}
+
+/** Renders `file` with injectable pdf.js, worker and module loading. */
+export async function renderPdf(
+  file: PreviewFile,
+  ctx: RenderContext,
+  deps: PdfDeps,
+): Promise<void> {
+  // pdf.js transfers the buffer it is given to its worker: it always gets a copy, so the bytes
+  // stay valid for a reopen
+  const state = createPdfViewerState(new Uint8Array(file.data), ctx, deps);
+  const initialDoc = await openInitialPdf(state, ctx);
+  if (initialDoc === undefined) return;
+  const firstBase = initialDoc.first.getViewport({ scale: 1 });
+  const ui = buildPdfFrame(
+    state.doc0,
+    state.s,
+    initialDoc.numPages,
+    firstBase,
+    initialDoc.first,
+    state.slots,
+  );
   // the shell gives ctx.root a definite height: .cap-pdf-pages is the scroller
-  ctx.root.replaceChildren(style, frame);
+  ctx.root.replaceChildren(ui.style, ui.frame);
 
-  // ---- layout, arithmetic (no measuring per page): page i starts at PAD + sum(h_j + PAD), j < i
-  let zoom: Zoom = "fit";
-  let scale = 1;
-  let generation = 0;
-  /** The pages (0-based, inclusive) the last update wants painted. */
-  let windowFrom = 0;
-  let windowTo = 0;
   const dpr = deps.devicePixelRatio ?? 1;
-
   const fitScale = () => {
-    const width = scroller.clientWidth - 2 * PAD;
+    const width = ui.scroller.clientWidth - 2 * PAD;
     return width > 0 ? width / firstBase.width : 1;
   };
   const layout = () => {
-    for (const slot of slots) {
-      slot.el.style.width = `${Math.floor(slot.base.width * scale)}px`;
-      slot.el.style.height = `${Math.floor(slot.base.height * scale)}px`;
+    for (const slot of state.slots) {
+      slot.el.style.width = `${Math.floor(slot.base.width * state.scale)}px`;
+      slot.el.style.height = `${Math.floor(slot.base.height * state.scale)}px`;
     }
-    zoomLabel.textContent = `${Math.round(scale * 100)}%`;
+    ui.zoomLabel.textContent = `${Math.round(state.scale * 100)}%`;
   };
-  const tops = (): number[] => {
-    const out: number[] = [];
-    let y = PAD;
-    for (const slot of slots) {
-      out.push(y);
-      y += Math.floor(slot.base.height * scale) + PAD;
-    }
-    return out;
-  };
-
-  const pageError = (slot: PageSlot, text: string) => {
-    const err = doc0.createElement("div");
-    err.className = "cap-pdf-page-error";
-    err.setAttribute("role", "alert");
-    err.textContent = text;
-    slot.el.replaceChildren(err);
-  };
-
-  /**
-   * Paints page `n` for zoom generation `gen`. Pages run one at a time (pdf.js's worker is one
-   * thread anyway), so the budget starts when this page's turn comes, not when it was queued.
-   */
-  const runPage = async (n: number, gen: number): Promise<void> => {
-    const slot = slots[n - 1] as PageSlot;
-    if (disposed || gen !== generation || slot.generation !== gen) return;
-    if (n - 1 < windowFrom || n - 1 > windowTo) {
-      // scrolled away while it waited: painted when it comes back
-      slot.generation = -1;
-      return;
-    }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let timedOut = false;
-    const budget = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        if (disposed) return;
-        timedOut = true;
-        slot.task?.cancel();
-        // the worker may still be stuck in this page: the next page gets a fresh one
-        closeSession();
-        reject(new Error(s.pageTimeout));
-      }, PAGE_BUDGET_MS);
-    });
-    budget.catch(() => {});
-    const bounded = <T>(p: Promise<T>) => live(Promise.race([p, budget]));
-    try {
-      const page = slot.page ?? (await bounded((await bounded(open())).getPage(n)));
-      if (gen !== generation || disposed) return;
-      slot.page = page;
-      const base = page.getViewport({ scale: 1 });
-      if (base.width !== slot.base.width || base.height !== slot.base.height) {
-        slot.base = base;
-        layout();
-      }
-      const viewport = page.getViewport({ scale });
-      const ratio = Math.min(
-        dpr,
-        Math.sqrt(MAX_CANVAS_PIXELS / Math.max(1, viewport.width * viewport.height)),
-      );
-      const canvas = doc0.createElement("canvas");
-      canvas.width = Math.max(1, Math.floor(viewport.width * ratio));
-      canvas.height = Math.max(1, Math.floor(viewport.height * ratio));
-      const task = page.render({
-        canvas,
-        viewport,
-        ...(ratio !== 1 ? { transform: [ratio, 0, 0, ratio, 0, 0] } : {}),
-      });
-      slot.task = task;
-      await bounded(task.promise);
-      if (gen !== generation || disposed) return;
-      slot.el.replaceChildren(canvas);
-    } catch (e) {
-      if (disposed || gen !== generation) return;
-      if (timedOut) pageError(slot, s.pageTimeout);
-      else {
-        const name = (e as { name?: unknown } | null)?.name;
-        if (name === "RenderingCancelledException") return;
-        pageError(slot, withReason(s.pageError, e));
-      }
-    } finally {
-      clearTimeout(timer);
-      if (slot.generation === gen) slot.task = undefined;
-    }
-  };
-
-  let queue: Promise<void> = Promise.resolve();
   const enqueue = (n: number): Promise<void> => {
-    const slot = slots[n - 1] as PageSlot;
-    const gen = generation;
+    const slot = state.slots[n - 1] as PageSlot;
+    const gen = state.generation;
     slot.generation = gen;
-    const job = queue.then(() => runPage(n, gen));
-    queue = job;
+    const job = state.queue.then(() => runPageSlot(state, n, gen, dpr, layout));
+    state.queue = job;
     return job;
   };
+  const update = () => updatePdfViewport(state, ui, enqueue);
+  const setZoom = (next: Zoom) => applyPdfZoom(state, ui, next, fitScale, layout, update);
 
-  /** Updates the indicator and queues the visible pages ±1 not painted at this zoom yet. */
-  const update = (): Promise<void>[] => {
-    if (disposed) return [];
-    const top = scroller.scrollTop;
-    const height = Math.max(1, scroller.clientHeight);
-    const bottom = top + height;
-    const starts = tops();
-    let firstVisible = -1;
-    let lastVisible = -1;
-    let current = 1;
-    let best = -1;
-    starts.forEach((y, i) => {
-      const h = Math.floor((slots[i] as PageSlot).base.height * scale);
-      const overlap = Math.min(bottom, y + h) - Math.max(top, y);
-      if (overlap > 0) {
-        if (firstVisible < 0) firstVisible = i;
-        lastVisible = i;
-        if (overlap > best) {
-          best = overlap;
-          current = i + 1;
-        }
-      }
-    });
-    if (firstVisible < 0) {
-      // between pages (in a gap): the nearest page above
-      const above = starts.findLastIndex((y) => y <= top);
-      firstVisible = lastVisible = Math.max(0, above);
-      current = firstVisible + 1;
-    }
-    indicator.textContent = `${current} / ${slots.length}`;
-    windowFrom = Math.max(0, firstVisible - 1);
-    windowTo = Math.min(slots.length - 1, lastVisible + 1);
-    const work: Promise<void>[] = [];
-    // the page in view first, then its neighbours
-    const order = [];
-    for (let i = firstVisible; i <= lastVisible; i++) order.push(i);
-    order.push(windowFrom, windowTo);
-    for (const i of order) {
-      if ((slots[i] as PageSlot).generation !== generation) work.push(enqueue(i + 1));
-    }
-    // pages far from the viewport give their canvas back (a long PDF would hold one per page)
-    slots.forEach((slot, i) => {
-      if (i >= windowFrom - KEEP_PAINTED && i <= windowTo + KEEP_PAINTED) return;
-      if (slot.task !== undefined || slot.el.firstChild === null) return;
-      slot.el.replaceChildren();
-      slot.page?.cleanup();
-      slot.page = undefined;
-      slot.generation = -1;
-    });
-    return work;
-  };
+  bindPdfControls(state, ui, setZoom, update);
 
-  const setZoom = (next: Zoom) => {
-    if (disposed) return;
-    // keep the page at the top of the viewport where it is
-    const starts = tops();
-    const anchor = Math.max(
-      0,
-      starts.findLastIndex((y) => y <= scroller.scrollTop),
-    );
-    const offset = (scroller.scrollTop - (starts[anchor] ?? 0)) / scale;
-    zoom = next;
-    const nextScale = next === "fit" ? fitScale() : next;
-    if (nextScale === scale) {
-      layout();
-      return;
-    }
-    scale = nextScale;
-    generation++;
-    for (const slot of slots) {
-      slot.task?.cancel();
-      slot.task = undefined;
-      slot.generation = -1;
-      // a stale page keeps its old paint, stretched to the new size, until it is visible again
-    }
-    layout();
-    scroller.scrollTop = (tops()[anchor] ?? 0) + offset * scale;
-    void update();
-  };
-  zoomIn.addEventListener("click", () => {
-    const next = ZOOM_STEPS.find((z) => z > scale + 1e-6);
-    if (next !== undefined) setZoom(next);
-  });
-  zoomOut.addEventListener("click", () => {
-    const next = ZOOM_STEPS.findLast((z) => z < scale - 1e-6);
-    if (next !== undefined) setZoom(next);
-  });
-  fitButton.addEventListener("click", () => setZoom("fit"));
-  actualButton.addEventListener("click", () => setZoom(1));
-  const onScroll = () => void update();
-  scroller.addEventListener("scroll", onScroll, { passive: true });
-  teardown.push(() => scroller.removeEventListener("scroll", onScroll));
-  const view = doc0.defaultView as (Window & typeof globalThis) | null;
-  if (view && typeof view.ResizeObserver === "function") {
-    let lastWidth = scroller.clientWidth;
-    const observer = new view.ResizeObserver(() => {
-      if (scroller.clientWidth === lastWidth) return;
-      lastWidth = scroller.clientWidth;
-      if (zoom === "fit") setZoom("fit");
-      else void update();
-    });
-    observer.observe(scroller);
-    teardown.push(() => observer.disconnect());
-  }
-
-  scale = fitScale();
+  state.scale = fitScale();
   layout();
   const initial = update();
   // the shell shows the preview once the first page settled (painted or an inline error); the rest
   // keep painting after this resolves, until the lifetime ends
   try {
-    await live(initial[0] ?? Promise.resolve());
+    await state.live(initial[0] ?? Promise.resolve());
   } catch {
-    dispose();
+    state.dispose();
     return;
   }
-  resolved = true;
+  state.resolved = true;
 }
 
 const importModule = (url: string): Promise<{ default?: unknown }> => import(url);

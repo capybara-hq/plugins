@@ -158,250 +158,281 @@ function decodeCursor(s: string): Cursor {
  *   （默认 30 秒）；超出就抛「rate limited」，不会无限循环。
  * 错误消息只带步骤与错误码，不带 App Secret 或 token。
  */
-export function createLarkDirectory(opts: LarkDirectoryOptions): Directory {
-  const api = createLarkApi({
-    baseUrl: opts.apiUrl,
-    fetch: opts.fetch,
-    timeoutMs: opts.requestTimeoutMs ?? 15_000,
-  });
-  const pageSize = Math.min(50, Math.max(1, opts.pageSize ?? 50));
-  const maxRetries = opts.maxRateLimitRetries ?? 3;
-  const maxWait = opts.maxRateLimitWaitMs ?? 30_000;
+interface DirectoryRuntime {
+  api: ReturnType<typeof createLarkApi>;
+  opts: LarkDirectoryOptions;
+  pageSize: number;
+  maxRetries: number;
+  maxWait: number;
+}
 
-  /** 带限流退避的 GET（tenant token）。 */
-  const get = (
-    creds: LarkAuth,
-    path: string,
-    query: Record<string, string>,
-    what: string,
-    signal: AbortSignal,
-    budget: RateLimitBudget,
-  ) => getWithBackoff(api, creds, path, { query, what, signal, budget, maxRetries });
-
-  /** 一页子部门（递归）：部门 id 列表与下一页的 page_token。 */
-  async function departmentPage(
-    creds: LarkAuth,
-    pageToken: string | undefined,
-    signal: AbortSignal,
-    budget: RateLimitBudget,
-  ): Promise<{ ids: string[]; next?: string }> {
-    const r = await get(
-      creds,
-      `/open-apis/contact/v3/departments/${ROOT}/children`,
-      {
+/** Fetches one recursive page of child departments and its next page token. */
+async function fetchDepartmentPage(
+  rt: DirectoryRuntime,
+  creds: LarkAuth,
+  pageToken: string | undefined,
+  signal: AbortSignal,
+  budget: RateLimitBudget,
+): Promise<{ ids: string[]; next?: string }> {
+  const r = await getWithBackoff(
+    rt.api,
+    creds,
+    `/open-apis/contact/v3/departments/${ROOT}/children`,
+    {
+      query: {
         fetch_child: "true",
         department_id_type: "open_department_id",
         user_id_type: "open_id",
         page_size: String(DEPT_PAGE_SIZE),
         ...(pageToken !== undefined && { page_token: pageToken }),
       },
-      "department list (needs contact scope for all members)",
+      what: "department list (needs contact scope for all members)",
+      signal,
+      budget,
+      maxRetries: rt.maxRetries,
+    },
+  );
+  const data = obj(r.data);
+  const items = Array.isArray(data?.items) ? data.items : [];
+  const ids = items.map((d) => str(obj(d)?.open_department_id)).filter((x) => x !== undefined);
+  const next = data?.has_more === true ? str(data.page_token) : undefined;
+  return { ids, ...(next !== undefined && { next }) };
+}
+
+/** Finds the cursor for the next department starting at `from` in page `dp`, or undefined if done. */
+async function findNextDepartment(
+  rt: DirectoryRuntime,
+  creds: LarkAuth,
+  tenant: string,
+  start: { dp?: string; page?: { ids: string[]; next?: string }; from: number; h: string },
+  signal: AbortSignal,
+  budget: RateLimitBudget,
+): Promise<Cursor | undefined> {
+  let dp = start.dp;
+  let page = start.page ?? (await fetchDepartmentPage(rt, creds, dp, signal, budget));
+  let from = start.from;
+  for (let empty = 0; ; ) {
+    const id = page.ids[from];
+    if (id !== undefined) {
+      return {
+        t: tenant,
+        di: from,
+        dd: id,
+        h: chain(start.h, id),
+        ...(dp !== undefined && { dp }),
+      };
+    }
+    if (page.next === undefined || page.next === dp) return undefined;
+    if (page.ids.length === 0 && ++empty > MAX_EMPTY_DEPT_PAGES) {
+      throw new Error("Lark department list returned too many empty pages");
+    }
+    dp = page.next;
+    page = await fetchDepartmentPage(rt, creds, dp, signal, budget);
+    from = 0;
+  }
+}
+
+/** Re-lists all departments to compute the expected digest at the end of a full traversal. */
+async function computeFullDigest(
+  rt: DirectoryRuntime,
+  creds: LarkAuth,
+  signal: AbortSignal,
+  budget: RateLimitBudget,
+): Promise<string> {
+  let h = ROOT_DIGEST;
+  let dp: string | undefined;
+  for (let n = 0; ; n++) {
+    if (n >= MAX_DEPT_PAGES) throw new Error("Lark department list has too many pages");
+    const page = await fetchDepartmentPage(rt, creds, dp, signal, budget);
+    for (const id of page.ids) h = chain(h, id);
+    if (page.next === undefined || page.next === dp) return h;
+    dp = page.next;
+  }
+}
+
+/**
+ * The directory app and the login app to check. In process the config holds the secrets. In an
+ * isolated revision the kernel projects only their presence flags; the provider claims the
+ * reviewed placements instead.
+ */
+function resolveDirectoryApps(
+  opts: LarkDirectoryOptions,
+  config: unknown,
+  credentialPresent: Readonly<Record<string, boolean>> | undefined,
+  orgId: string | undefined,
+): { creds?: LarkAuth; loginApp?: LarkAuth } {
+  const plain = directoryAppOf(config);
+  const configReference = opts.configReference;
+  const brokered = (appId: string, id: string): LarkAuth => ({
+    appId,
+    claim: () => (configReference as (d: string) => Promise<SecretReference>)(id),
+    ...(orgId !== undefined && { orgId }),
+  });
+  const appId = directoryAppIdOf(config);
+  const creds: LarkAuth | undefined =
+    plain ??
+    (configReference !== undefined &&
+    appId !== undefined &&
+    credentialPresent?.[DIRECTORY_SECRET] === true
+      ? brokered(appId, LARK_DIRECTORY_PLACEMENT)
+      : undefined);
+  const loginApp: LarkAuth | undefined =
+    opts.loginApp ??
+    (configReference !== undefined &&
+    opts.loginAppId !== undefined &&
+    credentialPresent?.[LOGIN_SECRET] === true
+      ? brokered(opts.loginAppId, LARK_LOGIN_APP_PLACEMENT)
+      : undefined);
+  return { ...(creds && { creds }), ...(loginApp && { loginApp }) };
+}
+
+function parseDepartmentMembers(items: unknown[], tenant: string): DirectoryMember[] {
+  const members: DirectoryMember[] = [];
+  const seen = new Set<string>();
+  for (const raw of items) {
+    const u = obj(raw);
+    const openId = str(u?.open_id);
+    if (!u || openId === undefined || seen.has(openId)) continue;
+    seen.add(openId);
+    const status = obj(u.status);
+    if (!status) {
+      throw new Error(
+        "Lark user list has no status field; grant contact:user.employee:readonly (or contact:contact:readonly_as_app) so resigned users can be detected",
+      );
+    }
+    const inactive =
+      status.is_resigned === true || status.is_frozen === true || status.is_exited === true;
+    if (!inactive && (status.is_activated === false || status.is_unjoin === true)) continue;
+    const email = str(u.email) ?? str(u.enterprise_email);
+    members.push({
+      externalId: openId,
+      tenantId: tenant,
+      ...(email !== undefined && { email }),
+      emailVerified: false,
+      displayName: str(u.name) ?? str(u.en_name) ?? str(u.nickname) ?? openId,
+      active: !inactive,
+    });
+  }
+  return members;
+}
+
+async function resolveNextCursor(
+  rt: DirectoryRuntime,
+  creds: LarkAuth,
+  tenant: string,
+  at: Cursor,
+  deptPage: { ids: string[]; next?: string } | undefined,
+  data: Obj | undefined,
+  signal: AbortSignal,
+  budget: RateLimitBudget,
+): Promise<Cursor | undefined> {
+  const userNext = data?.has_more === true ? str(data.page_token) : undefined;
+  let next: Cursor | undefined;
+  if (userNext !== undefined && userNext !== at.up) {
+    next = { ...at, up: userNext };
+  } else if (at.di < 0) {
+    next = await findNextDepartment(rt, creds, tenant, { from: 0, h: at.h }, signal, budget);
+  } else {
+    next = await findNextDepartment(
+      rt,
+      creds,
+      tenant,
+      {
+        ...(at.dp !== undefined && { dp: at.dp }),
+        ...(deptPage && { page: deptPage }),
+        from: at.di + 1,
+        h: at.h,
+      },
       signal,
       budget,
     );
-    const data = obj(r.data);
-    const items = Array.isArray(data?.items) ? data.items : [];
-    const ids = items.map((d) => str(obj(d)?.open_department_id)).filter((x) => x !== undefined);
-    const next = data?.has_more === true ? str(data.page_token) : undefined;
-    return { ids, ...(next !== undefined && { next }) };
   }
+  if (next === undefined && (await computeFullDigest(rt, creds, signal, budget)) !== at.h) {
+    throw new Error("Lark department list changed during the sync; the sync will be retried later");
+  }
+  return next;
+}
 
-  /**
-   * 从部门页 `dp` 的第 `from` 个部门起，找下一个部门的游标（摘要接在 `h` 后面）；没有了返回 undefined。
-   */
-  async function nextDepartment(
-    creds: LarkAuth,
-    tenant: string,
-    start: { dp?: string; page?: { ids: string[]; next?: string }; from: number; h: string },
-    signal: AbortSignal,
-    budget: RateLimitBudget,
-  ): Promise<Cursor | undefined> {
-    let dp = start.dp;
-    let page = start.page ?? (await departmentPage(creds, dp, signal, budget));
-    let from = start.from;
-    for (let empty = 0; ; ) {
-      const id = page.ids[from];
-      if (id !== undefined) {
-        return {
-          t: tenant,
-          di: from,
-          dd: id,
-          h: chain(start.h, id),
-          ...(dp !== undefined && { dp }),
-        };
-      }
-      if (page.next === undefined || page.next === dp) return undefined;
-      if (page.ids.length === 0 && ++empty > MAX_EMPTY_DEPT_PAGES) {
-        throw new Error("Lark department list returned too many empty pages");
-      }
-      dp = page.next;
-      page = await departmentPage(creds, dp, signal, budget);
-      from = 0;
+async function listDirectoryMembers(
+  rt: DirectoryRuntime,
+  args: Parameters<Directory["listMembers"]>[0],
+): Promise<{ members: DirectoryMember[]; next?: string }> {
+  const { creds, loginApp } = resolveDirectoryApps(
+    rt.opts,
+    args.config,
+    args.credentialPresent,
+    args.orgId,
+  );
+  if (creds === undefined) {
+    throw new Error(
+      "Lark directory is not configured: set directory.appId and directory.appSecret in the extension config",
+    );
+  }
+  const budget: RateLimitBudget = { leftMs: rt.maxWait };
+  const cur = args.cursor !== undefined ? decodeCursor(args.cursor) : undefined;
+
+  const tenant = await tenantKeyOf(rt.api, creds, args.signal, budget);
+  if (cur !== undefined && cur.t !== tenant) {
+    throw new Error(
+      `Lark app now belongs to tenant ${tenant}, not ${cur.t} as earlier in this sync`,
+    );
+  }
+  await assertSameApp(rt.api, loginApp, creds.appId, tenant, args.signal, budget);
+
+  const at: Cursor = cur ?? { t: tenant, di: -1, h: ROOT_DIGEST };
+  let deptId = ROOT;
+  let deptPage: { ids: string[]; next?: string } | undefined;
+  if (at.di >= 0) {
+    deptPage = await fetchDepartmentPage(rt, creds, at.dp, args.signal, budget);
+    const id = deptPage.ids[at.di];
+    if (id === undefined || id !== at.dd) {
+      throw new Error(
+        "Lark department list changed during the sync; the sync will be retried later",
+      );
     }
+    deptId = id;
   }
 
-  /** 重列全部部门，算出完整走一遍时最后一页游标应有的摘要。 */
-  async function fullDigest(
-    creds: LarkAuth,
-    signal: AbortSignal,
-    budget: RateLimitBudget,
-  ): Promise<string> {
-    let h = ROOT_DIGEST;
-    let dp: string | undefined;
-    for (let n = 0; ; n++) {
-      if (n >= MAX_DEPT_PAGES) throw new Error("Lark department list has too many pages");
-      const page = await departmentPage(creds, dp, signal, budget);
-      for (const id of page.ids) h = chain(h, id);
-      if (page.next === undefined || page.next === dp) return h;
-      dp = page.next;
-    }
+  const r = await getWithBackoff(rt.api, creds, "/open-apis/contact/v3/users/find_by_department", {
+    query: {
+      department_id: deptId,
+      department_id_type: "open_department_id",
+      user_id_type: "open_id",
+      page_size: String(rt.pageSize),
+      ...(at.up !== undefined && { page_token: at.up }),
+    },
+    what: "user list (needs contact scope for all members)",
+    signal: args.signal,
+    budget,
+    maxRetries: rt.maxRetries,
+  });
+  const data = obj(r.data);
+  if (data !== undefined && data.items !== undefined && !Array.isArray(data.items)) {
+    throw new Error("Lark user list returned no items array");
   }
+  const items: unknown[] = Array.isArray(data?.items) ? data.items : [];
+  const members = parseDepartmentMembers(items, tenant);
+  const next = await resolveNextCursor(rt, creds, tenant, at, deptPage, data, args.signal, budget);
+  return { members, ...(next !== undefined && { next: encodeCursor(next) }) };
+}
 
-  /**
-   * The directory app and the login app to check. In process the config holds the secrets. In an
-   * isolated revision the kernel projects only their presence flags; the provider claims the
-   * reviewed placements instead.
-   */
-  function apps(
-    config: unknown,
-    credentialPresent: Readonly<Record<string, boolean>> | undefined,
-    orgId: string | undefined,
-  ): { creds?: LarkAuth; loginApp?: LarkAuth } {
-    const plain = directoryAppOf(config);
-    const configReference = opts.configReference;
-    const brokered = (appId: string, id: string): LarkAuth => ({
-      appId,
-      claim: () => (configReference as (d: string) => Promise<SecretReference>)(id),
-      ...(orgId !== undefined && { orgId }),
-    });
-    const appId = directoryAppIdOf(config);
-    const creds: LarkAuth | undefined =
-      plain ??
-      (configReference !== undefined &&
-      appId !== undefined &&
-      credentialPresent?.[DIRECTORY_SECRET] === true
-        ? brokered(appId, LARK_DIRECTORY_PLACEMENT)
-        : undefined);
-    const loginApp: LarkAuth | undefined =
-      opts.loginApp ??
-      (configReference !== undefined &&
-      opts.loginAppId !== undefined &&
-      credentialPresent?.[LOGIN_SECRET] === true
-        ? brokered(opts.loginAppId, LARK_LOGIN_APP_PLACEMENT)
-        : undefined);
-    return { ...(creds && { creds }), ...(loginApp && { loginApp }) };
-  }
+export function createLarkDirectory(opts: LarkDirectoryOptions): Directory {
+  const rt: DirectoryRuntime = {
+    api: createLarkApi({
+      baseUrl: opts.apiUrl,
+      fetch: opts.fetch,
+      timeoutMs: opts.requestTimeoutMs ?? 15_000,
+    }),
+    opts,
+    pageSize: Math.min(50, Math.max(1, opts.pageSize ?? 50)),
+    maxRetries: opts.maxRateLimitRetries ?? 3,
+    maxWait: opts.maxRateLimitWaitMs ?? 30_000,
+  };
 
   return {
     configured(config, credentialPresent) {
-      return apps(config, credentialPresent, undefined).creds !== undefined;
+      return resolveDirectoryApps(opts, config, credentialPresent, undefined).creds !== undefined;
     },
-
-    async listMembers({ config, cursor, orgId, credentialPresent, signal }) {
-      const { creds, loginApp } = apps(config, credentialPresent, orgId);
-      if (creds === undefined) {
-        throw new Error(
-          "Lark directory is not configured: set directory.appId and directory.appSecret in the extension config",
-        );
-      }
-      const budget: RateLimitBudget = { leftMs: maxWait };
-      const cur = cursor !== undefined ? decodeCursor(cursor) : undefined;
-
-      const tenant = await tenantKeyOf(api, creds, signal, budget);
-      if (cur !== undefined && cur.t !== tenant) {
-        throw new Error(
-          `Lark app now belongs to tenant ${tenant}, not ${cur.t} as earlier in this sync`,
-        );
-      }
-      await assertSameApp(api, loginApp, creds.appId, tenant, signal, budget);
-
-      const at: Cursor = cur ?? { t: tenant, di: -1, h: ROOT_DIGEST };
-      let deptId = ROOT;
-      let deptPage: { ids: string[]; next?: string } | undefined;
-      if (at.di >= 0) {
-        deptPage = await departmentPage(creds, at.dp, signal, budget);
-        const id = deptPage.ids[at.di];
-        if (id === undefined || id !== at.dd) {
-          throw new Error(
-            "Lark department list changed during the sync; the sync will be retried later",
-          );
-        }
-        deptId = id;
-      }
-
-      const r = await get(
-        creds,
-        "/open-apis/contact/v3/users/find_by_department",
-        {
-          department_id: deptId,
-          department_id_type: "open_department_id",
-          user_id_type: "open_id",
-          page_size: String(pageSize),
-          ...(at.up !== undefined && { page_token: at.up }),
-        },
-        "user list (needs contact scope for all members)",
-        signal,
-        budget,
-      );
-      const data = obj(r.data);
-      if (data !== undefined && data.items !== undefined && !Array.isArray(data.items)) {
-        throw new Error("Lark user list returned no items array");
-      }
-      const items: unknown[] = Array.isArray(data?.items) ? data.items : [];
-
-      const members: DirectoryMember[] = [];
-      const seen = new Set<string>();
-      for (const raw of items) {
-        const u = obj(raw);
-        const openId = str(u?.open_id);
-        if (!u || openId === undefined || seen.has(openId)) continue;
-        seen.add(openId);
-        const status = obj(u.status);
-        if (!status) {
-          throw new Error(
-            "Lark user list has no status field; grant contact:user.employee:readonly (or contact:contact:readonly_as_app) so resigned users can be detected",
-          );
-        }
-        const inactive =
-          status.is_resigned === true || status.is_frozen === true || status.is_exited === true;
-        if (!inactive && (status.is_activated === false || status.is_unjoin === true)) continue;
-        const email = str(u.email) ?? str(u.enterprise_email);
-        members.push({
-          externalId: openId,
-          tenantId: tenant,
-          ...(email !== undefined && { email }),
-          emailVerified: false,
-          displayName: str(u.name) ?? str(u.en_name) ?? str(u.nickname) ?? openId,
-          active: !inactive,
-        });
-      }
-
-      const userNext = data?.has_more === true ? str(data.page_token) : undefined;
-      let next: Cursor | undefined;
-      if (userNext !== undefined && userNext !== at.up) {
-        next = { ...at, up: userNext };
-      } else if (at.di < 0) {
-        next = await nextDepartment(creds, tenant, { from: 0, h: at.h }, signal, budget);
-      } else {
-        next = await nextDepartment(
-          creds,
-          tenant,
-          {
-            ...(at.dp !== undefined && { dp: at.dp }),
-            ...(deptPage && { page: deptPage }),
-            from: at.di + 1,
-            h: at.h,
-          },
-          signal,
-          budget,
-        );
-      }
-      if (next === undefined && (await fullDigest(creds, signal, budget)) !== at.h) {
-        throw new Error(
-          "Lark department list changed during the sync; the sync will be retried later",
-        );
-      }
-      return { members, ...(next !== undefined && { next: encodeCursor(next) }) };
-    },
+    listMembers: (args) => listDirectoryMembers(rt, args),
   };
 }

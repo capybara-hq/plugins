@@ -476,6 +476,27 @@ export class EventEmitter {
     }
   }
 
+  private parseOutboxLine(line: string, cursor: number): number | undefined {
+    try {
+      const entry = JSON.parse(line) as Entry;
+      if (!Number.isSafeInteger(entry.n)) return undefined;
+      const key = terminal(entry.body);
+      if (key) this.terminal.add(key);
+      if (entry.n > cursor) {
+        if ("events" in entry.body) {
+          // Protocol 8 requests have no tree or turn. Never invent a binding or
+          // replay signing options. Recovery closes open requests under fresh IDs.
+          entry.body.events = entry.body.events.filter(isValidOutboxEvent);
+        }
+        this.pending.push(entry);
+      }
+      return entry.n;
+    } catch {
+      // a torn last line is lost, never fatal
+      return undefined;
+    }
+  }
+
   /** Loads what an earlier process left undelivered and starts delivering it (never waits for it). */
   async init(deferDelivery = false): Promise<void> {
     this.recovering = deferDelivery;
@@ -499,30 +520,8 @@ export class EventEmitter {
       for (const line of text.split("\n")) {
         if (line === "") continue;
         this.fileLines += 1;
-        try {
-          const entry = JSON.parse(line) as Entry;
-          if (!Number.isSafeInteger(entry.n)) continue;
-          const key = terminal(entry.body);
-          if (key) this.terminal.add(key);
-          last = Math.max(last, entry.n);
-          if (entry.n <= cursor) continue;
-          if ("events" in entry.body) {
-            // Protocol 8 requests have no tree or turn. Never invent a binding or
-            // replay signing options. Recovery closes open requests under fresh IDs.
-            entry.body.events = entry.body.events.filter((event) => {
-              if (event.type !== "external_request") return true;
-              try {
-                parseExternalEvents([event]);
-                return true;
-              } catch {
-                return false;
-              }
-            });
-          }
-          this.pending.push(entry);
-        } catch {
-          // a torn last line is lost, never fatal
-        }
+        const n = this.parseOutboxLine(line, cursor);
+        if (n !== undefined) last = Math.max(last, n);
       }
     } catch {
       // no outbox yet
@@ -759,6 +758,16 @@ export class EventEmitter {
     this.socket?.end();
     this.socket = undefined;
     await this.writes;
+  }
+}
+
+function isValidOutboxEvent(event: ExternalEvent): boolean {
+  if (event.type !== "external_request") return true;
+  try {
+    parseExternalEvents([event]);
+    return true;
+  } catch {
+    return false;
   }
 }
 

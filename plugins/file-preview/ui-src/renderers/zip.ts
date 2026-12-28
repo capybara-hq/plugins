@@ -272,6 +272,257 @@ interface Budget {
   failed: Map<string, unknown>;
 }
 
+type ZipStrings = (typeof STRINGS)["en"] | (typeof STRINGS)["zh"];
+type ZipSender = <O>(
+  input: Omit<ZipListInput, "data"> | Omit<ZipExtractInput, "data">,
+) => Promise<O>;
+
+function compareStrings(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+function compareTreeNodes(a: Node, b: Node): number {
+  const fa = a.children.size > 0 || a.entry?.dir === true;
+  const fb = b.children.size > 0 || b.entry?.dir === true;
+  if (fa !== fb) return fa ? -1 : 1;
+  return compareStrings(a.name, b.name);
+}
+
+function zipErrorText(e: unknown, s: ZipStrings, locale: RenderContext["locale"]): string {
+  const m = e instanceof Error ? e.message : String(e);
+  const codes: Record<ZipErrorCode, string> = {
+    invalid: s.invalid,
+    "entry-too-large": s.tooLarge,
+    limit: s.limit,
+    corrupt: s.corrupt,
+    "unsupported-method": s.unsupported,
+    encrypted: s.encrypted,
+    "not-found": s.notFound,
+  };
+  return Object.hasOwn(codes, m) ? codes[m as ZipErrorCode] : workerReason(e, locale);
+}
+
+async function extractMissingEntryBytes(
+  entry: ZipEntry,
+  key: string,
+  budget: Budget,
+  send: ZipSender,
+  doc: Document,
+  pane: HTMLElement,
+  sel: AbortController,
+  fail: (text: string) => void,
+  s: ZipStrings,
+  locale: RenderContext["locale"],
+): Promise<ArrayBuffer | undefined> {
+  pane.replaceChildren(el(doc, "div", "cap-zip-note", s.loading));
+  let job = budget.pending.get(key);
+  if (job === undefined) {
+    // reserve the declared size first: concurrent and abandoned extractions all count
+    if (entry.size <= ENTRY_LIMIT && budget.reserved + entry.size > budget.limit) {
+      fail(s.limit);
+      return undefined;
+    }
+    const size = entry.size;
+    if (size <= ENTRY_LIMIT) budget.reserved += size;
+    const started = send<ZipExtractOutput>({
+      op: "extract",
+      index: entry.index,
+      budget: size,
+    }).then(
+      (out) => {
+        budget.cache.set(key, out.data);
+        budget.pending.delete(key);
+        return out.data;
+      },
+      (e: unknown) => {
+        // nothing was kept: the reservation goes back
+        if (size <= ENTRY_LIMIT) budget.reserved -= size;
+        budget.pending.delete(key);
+        budget.failed.set(key, e);
+        throw e;
+      },
+    );
+    budget.pending.set(key, started);
+    job = started;
+  }
+  try {
+    const bytes = await job;
+    return sel.signal.aborted ? undefined : bytes;
+  } catch (e) {
+    if (!sel.signal.aborted) fail(zipErrorText(e, s, locale));
+    return undefined;
+  }
+}
+
+interface ArchiveViewState {
+  doc: Document;
+  ctx: RenderContext;
+  s: ZipStrings;
+  depth: number;
+  budget: Budget;
+  prefix: string;
+  detail: HTMLElement;
+  send: ZipSender;
+  selection: AbortController | undefined;
+  imageUrl: string | undefined;
+  current: HTMLElement | undefined;
+  stop: () => void;
+}
+
+function mountBitmapEntry(
+  view: ArchiveViewState,
+  pane: HTMLElement,
+  bitmap: string,
+  name: string,
+  bytes: ArrayBuffer,
+): void {
+  view.imageUrl = URL.createObjectURL(new Blob([bytes.slice(0)], { type: bitmap }));
+  const img = el(view.doc, "img", "cap-zip-image");
+  img.src = view.imageUrl;
+  img.alt = name;
+  pane.replaceChildren(img);
+}
+
+async function selectArchiveEntry(
+  view: ArchiveViewState,
+  entry: ZipEntry,
+  rowEl: HTMLElement,
+): Promise<void> {
+  const { doc, ctx, s, depth, budget, prefix, detail, send } = view;
+  view.stop();
+  view.current?.removeAttribute("aria-current");
+  view.current = rowEl;
+  rowEl.setAttribute("aria-current", "true");
+  const sel = new AbortController();
+  view.selection = sel;
+  const pane = el(doc, "div", "cap-zip-pane");
+  detail.replaceChildren(pane);
+  const fail = (text: string) => {
+    pane.replaceChildren(el(doc, "div", "cap-zip-error", text));
+  };
+  if (entry.encrypted) {
+    fail(s.encrypted);
+    return;
+  }
+  const ext = extOf(entry.path);
+  const name = entry.path.split("/").pop() ?? entry.path;
+  const isZip = EXTENSIONS.zip.includes(ext);
+  if (isZip && depth >= MAX_NESTING) {
+    pane.replaceChildren(el(doc, "div", "cap-zip-note", s.nested));
+    return;
+  }
+  const bitmap = BITMAPS[ext];
+  const target = bitmap === undefined ? previewerFor(name) : undefined;
+  if (bitmap === undefined && target === undefined) {
+    pane.replaceChildren(el(doc, "div", "cap-zip-note", s.noPreview));
+    return;
+  }
+
+  const key = `${prefix}${entry.index}`;
+  if (budget.failed.has(key)) {
+    fail(zipErrorText(budget.failed.get(key), s, ctx.locale));
+    return;
+  }
+  let bytes = budget.cache.get(key);
+  if (bytes === undefined) {
+    bytes = await extractMissingEntryBytes(
+      entry,
+      key,
+      budget,
+      send,
+      doc,
+      pane,
+      sel,
+      fail,
+      s,
+      ctx.locale,
+    );
+    if (bytes === undefined || sel.signal.aborted) return;
+  }
+
+  if (bitmap !== undefined) {
+    mountBitmapEntry(view, pane, bitmap, name, bytes);
+    return;
+  }
+  const inner: PreviewFile = {
+    name,
+    contentType: target?.mime ?? "",
+    size: bytes.byteLength,
+    data: bytes.slice(0),
+  };
+  const subCtx: RenderContext = {
+    ...ctx,
+    root: pane,
+    signal: sel.signal,
+    lifetime: sel.signal,
+    showError: (reason) => {
+      if (!sel.signal.aborted) fail(reason);
+    },
+  };
+  try {
+    if (isZip) await renderArchive(inner, subCtx, depth + 1, budget, `${key}/`);
+    else await (await entryRenderer((target as { id: PreviewerId }).id))(inner, subCtx);
+  } catch (e) {
+    if (!sel.signal.aborted) fail(zipErrorText(e, s, ctx.locale));
+  }
+}
+
+function buildFileTreeItem(
+  doc: Document,
+  child: Node,
+  entry: ZipEntry,
+  s: ZipStrings,
+  onSelect: (entry: ZipEntry, btn: HTMLButtonElement) => void,
+): HTMLLIElement {
+  const li = el(doc, "li");
+  const btn = el(doc, "button", "cap-zip-row");
+  btn.type = "button";
+  btn.append(el(doc, "span", "cap-zip-name", child.name));
+  btn.dataset.encrypted = String(entry.encrypted);
+  if (entry.encrypted) btn.append(el(doc, "span", "cap-zip-lock", s.locked));
+  btn.append(el(doc, "span", "cap-zip-meta", formatSize(entry.size)));
+  if (entry.modified !== "") btn.title = entry.modified;
+  btn.addEventListener("click", () => onSelect(entry, btn));
+  li.append(btn);
+  return li;
+}
+
+function mountArchiveTree(
+  doc: Document,
+  node: Node,
+  into: HTMLElement,
+  level: number,
+  openAll: boolean,
+  s: ZipStrings,
+  onSelect: (entry: ZipEntry, btn: HTMLButtonElement) => void,
+): void {
+  const sorted = [...node.children.values()].sort(compareTreeNodes);
+  for (const child of sorted) {
+    const isFolder = child.children.size > 0 || child.entry?.dir === true;
+    if (isFolder) {
+      const li = el(doc, "li");
+      const btn = el(doc, "button", "cap-zip-row cap-zip-folder");
+      btn.type = "button";
+      btn.title = s.folder;
+      btn.append(el(doc, "span", "cap-zip-name", child.name));
+      const list = el(doc, "ul");
+      list.hidden = !(openAll || level === 0);
+      btn.setAttribute("aria-expanded", String(!list.hidden));
+      btn.addEventListener("click", () => {
+        list.hidden = !list.hidden;
+        btn.setAttribute("aria-expanded", String(!list.hidden));
+      });
+      li.append(btn, list);
+      mountArchiveTree(doc, child, list, level + 1, openAll, s, onSelect);
+      into.append(li);
+    } else if (child.entry !== undefined) {
+      into.append(buildFileTreeItem(doc, child, child.entry, s, onSelect));
+    }
+  }
+}
+
 async function renderArchive(
   file: PreviewFile,
   ctx: RenderContext,
@@ -286,7 +537,7 @@ async function renderArchive(
     return;
   }
   // a copy goes to each worker: transferring file.data would detach the archive for the next one
-  const send = <O>(
+  const send: ZipSender = <O>(
     input: Omit<ZipListInput, "data"> | Omit<ZipExtractInput, "data">,
   ): Promise<O> => {
     const data = file.data.slice(0);
@@ -325,179 +576,30 @@ async function renderArchive(
   side.append(treeEl);
   wrap.append(side, detail);
 
-  let selection: AbortController | undefined;
-  let imageUrl: string | undefined;
-  let current: HTMLElement | undefined;
-  const dropImage = () => {
-    if (imageUrl !== undefined) URL.revokeObjectURL(imageUrl);
-    imageUrl = undefined;
+  const view: ArchiveViewState = {
+    doc,
+    ctx,
+    s,
+    depth,
+    budget,
+    prefix,
+    detail,
+    send,
+    selection: undefined,
+    imageUrl: undefined,
+    current: undefined,
+    stop: () => {
+      view.selection?.abort();
+      if (view.imageUrl !== undefined) URL.revokeObjectURL(view.imageUrl);
+      view.imageUrl = undefined;
+    },
   };
-  const stop = () => {
-    selection?.abort();
-    dropImage();
-  };
-  ctx.lifetime.addEventListener("abort", stop, { once: true });
-
-  const errorText = (e: unknown): string => {
-    const m = e instanceof Error ? e.message : String(e);
-    const codes: Record<ZipErrorCode, string> = {
-      invalid: s.invalid,
-      "entry-too-large": s.tooLarge,
-      limit: s.limit,
-      corrupt: s.corrupt,
-      "unsupported-method": s.unsupported,
-      encrypted: s.encrypted,
-      "not-found": s.notFound,
-    };
-    return Object.hasOwn(codes, m) ? codes[m as ZipErrorCode] : workerReason(e, ctx.locale);
-  };
-
-  const select = async (entry: ZipEntry, rowEl: HTMLElement) => {
-    stop();
-    current?.removeAttribute("aria-current");
-    current = rowEl;
-    rowEl.setAttribute("aria-current", "true");
-    const sel = new AbortController();
-    selection = sel;
-    const pane = el(doc, "div", "cap-zip-pane");
-    detail.replaceChildren(pane);
-    const fail = (text: string) => {
-      pane.replaceChildren(el(doc, "div", "cap-zip-error", text));
-    };
-    if (entry.encrypted) {
-      fail(s.encrypted);
-      return;
-    }
-    const ext = extOf(entry.path);
-    const name = entry.path.split("/").pop() ?? entry.path;
-    const isZip = EXTENSIONS.zip.includes(ext);
-    if (isZip && depth >= MAX_NESTING) {
-      pane.replaceChildren(el(doc, "div", "cap-zip-note", s.nested));
-      return;
-    }
-    const target = BITMAPS[ext] === undefined ? previewerFor(name) : undefined;
-    if (BITMAPS[ext] === undefined && target === undefined) {
-      pane.replaceChildren(el(doc, "div", "cap-zip-note", s.noPreview));
-      return;
-    }
-
-    const key = `${prefix}${entry.index}`;
-    if (budget.failed.has(key)) {
-      fail(errorText(budget.failed.get(key)));
-      return;
-    }
-    let bytes = budget.cache.get(key);
-    if (bytes === undefined) {
-      pane.replaceChildren(el(doc, "div", "cap-zip-note", s.loading));
-      let job = budget.pending.get(key);
-      if (job === undefined) {
-        // reserve the declared size first: concurrent and abandoned extractions all count
-        if (entry.size <= ENTRY_LIMIT && budget.reserved + entry.size > budget.limit) {
-          fail(s.limit);
-          return;
-        }
-        const size = entry.size;
-        if (size <= ENTRY_LIMIT) budget.reserved += size;
-        const started = send<ZipExtractOutput>({
-          op: "extract",
-          index: entry.index,
-          budget: size,
-        }).then(
-          (out) => {
-            budget.cache.set(key, out.data);
-            budget.pending.delete(key);
-            return out.data;
-          },
-          (e: unknown) => {
-            // nothing was kept: the reservation goes back
-            if (size <= ENTRY_LIMIT) budget.reserved -= size;
-            budget.pending.delete(key);
-            budget.failed.set(key, e);
-            throw e;
-          },
-        );
-        budget.pending.set(key, started);
-        job = started;
-      }
-      try {
-        bytes = await job;
-      } catch (e) {
-        if (!sel.signal.aborted) fail(errorText(e));
-        return;
-      }
-      if (sel.signal.aborted) return;
-    }
-
-    const bitmap = BITMAPS[ext];
-    if (bitmap !== undefined) {
-      imageUrl = URL.createObjectURL(new Blob([bytes.slice(0)], { type: bitmap }));
-      const img = el(doc, "img", "cap-zip-image");
-      img.src = imageUrl;
-      img.alt = name;
-      pane.replaceChildren(img);
-      return;
-    }
-    const inner: PreviewFile = {
-      name,
-      contentType: target?.mime ?? "",
-      size: bytes.byteLength,
-      data: bytes.slice(0),
-    };
-    const subCtx: RenderContext = {
-      ...ctx,
-      root: pane,
-      signal: sel.signal,
-      lifetime: sel.signal,
-      showError: (reason) => {
-        if (!sel.signal.aborted) fail(reason);
-      },
-    };
-    try {
-      if (isZip) await renderArchive(inner, subCtx, depth + 1, budget, `${key}/`);
-      else await (await entryRenderer((target as { id: PreviewerId }).id))(inner, subCtx);
-    } catch (e) {
-      if (!sel.signal.aborted) fail(errorText(e));
-    }
-  };
+  ctx.lifetime.addEventListener("abort", view.stop, { once: true });
 
   const openAll = listing.entries.length <= OPEN_ALL_UP_TO;
-  const mount = (node: Node, into: HTMLElement, level: number) => {
-    const sorted = [...node.children.values()].sort((a, b) => {
-      const fa = a.children.size > 0 || a.entry?.dir === true;
-      const fb = b.children.size > 0 || b.entry?.dir === true;
-      if (fa !== fb) return fa ? -1 : 1;
-      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
-    });
-    for (const child of sorted) {
-      const li = el(doc, "li");
-      const isFolder = child.children.size > 0 || child.entry?.dir === true;
-      const btn = el(doc, "button", isFolder ? "cap-zip-row cap-zip-folder" : "cap-zip-row");
-      btn.type = "button";
-      btn.append(el(doc, "span", "cap-zip-name", child.name));
-      const entry = child.entry;
-      if (isFolder) {
-        btn.title = s.folder;
-        const list = el(doc, "ul");
-        list.hidden = !(openAll || level === 0);
-        btn.setAttribute("aria-expanded", String(!list.hidden));
-        btn.addEventListener("click", () => {
-          list.hidden = !list.hidden;
-          btn.setAttribute("aria-expanded", String(!list.hidden));
-        });
-        li.append(btn, list);
-        mount(child, list, level + 1);
-      } else if (entry !== undefined) {
-        btn.dataset.encrypted = String(entry.encrypted);
-        if (entry.encrypted) btn.append(el(doc, "span", "cap-zip-lock", s.locked));
-        btn.append(el(doc, "span", "cap-zip-meta", formatSize(entry.size)));
-        if (entry.modified !== "") btn.title = entry.modified;
-        btn.addEventListener("click", () => void select(entry, btn));
-        li.append(btn);
-      }
-      into.append(li);
-    }
-  };
-  mount(buildTree(listing.entries), treeEl, 0);
+  mountArchiveTree(doc, buildTree(listing.entries), treeEl, 0, openAll, s, (entry, btn) => {
+    void selectArchiveEntry(view, entry, btn);
+  });
 
   ctx.root.replaceChildren(wrap);
 }

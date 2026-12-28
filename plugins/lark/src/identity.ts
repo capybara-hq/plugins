@@ -75,11 +75,106 @@ export const LARK_TENANT: IdentitySourceTenant = {
  *   合并账号，这里不放宽。邮箱取 `email`，没有时取 `enterprise_email`。
  * 错误消息只带步骤与错误码，不带 client secret、授权码或令牌。
  */
+async function exchangeOAuthCode(
+  api: LarkApi,
+  c: LarkPlatformConfig & { appId: string; appSecret: string },
+  code: string,
+  redirectUri: string,
+  codeVerifier: string | undefined,
+  signal: AbortSignal,
+): Promise<string> {
+  let accessToken: string | undefined;
+  try {
+    const r = await api.raw<{ access_token?: unknown }>("/open-apis/authen/v2/oauth/token", {
+      method: "POST",
+      body: {
+        grant_type: "authorization_code",
+        client_id: c.appId,
+        client_secret: c.appSecret,
+        code,
+        redirect_uri: redirectUri,
+        ...(codeVerifier !== undefined && { code_verifier: codeVerifier }),
+      },
+      signal,
+      oauth: true,
+    });
+    accessToken = str(r.access_token);
+  } catch (e) {
+    signal.throwIfAborted();
+    throw describeError(e, "OAuth token exchange");
+  }
+  if (accessToken === undefined) {
+    throw new Error("Lark OAuth token exchange failed: no access_token");
+  }
+  return accessToken;
+}
+
+async function fetchLarkUserInfo(
+  api: LarkApi,
+  accessToken: string,
+  signal: AbortSignal,
+): Promise<Record<string, unknown>> {
+  try {
+    const r = await api.raw<{ data?: unknown }>("/open-apis/authen/v1/user_info", {
+      signal,
+      bearer: accessToken,
+    });
+    return typeof r.data === "object" && r.data !== null ? (r.data as Record<string, unknown>) : {};
+  } catch (e) {
+    signal.throwIfAborted();
+    throw describeError(e, "user info");
+  }
+}
+
+async function runDirectLarkCallback(
+  apiOf: (base: string) => LarkApi,
+  args: Parameters<IdentitySource["callback"]>[0],
+): Promise<ExternalIdentity> {
+  const c = loginConfig(args.config);
+  if (args.query.error !== undefined) {
+    throw new Error(`Lark authorization failed: ${args.query.error.slice(0, 100)}`);
+  }
+  const code = args.query.code;
+  if (code === undefined || code === "") throw new Error("Lark authorization code missing");
+  const api = apiOf(apiBaseOf(c));
+  const accessToken = await exchangeOAuthCode(
+    api,
+    c,
+    code,
+    args.redirectUri,
+    args.codeVerifier,
+    args.signal,
+  );
+  const info = await fetchLarkUserInfo(api, accessToken, args.signal);
+  const openId = str(info.open_id);
+  const tenantKey = str(info.tenant_key);
+  if (openId === undefined || tenantKey === undefined) {
+    throw new Error("Lark user info has no open_id / tenant_key");
+  }
+  const appTenant = await tenantKeyOf(api, { appId: c.appId, appSecret: c.appSecret }, args.signal);
+  if (tenantKey !== appTenant) {
+    throw new Error(
+      `Lark user belongs to tenant ${tenantKey}, not the login app's tenant ${appTenant}`,
+    );
+  }
+  const email = str(info.email) ?? str(info.enterprise_email);
+  const avatar = str(info.avatar_url) ?? str(info.avatar_thumb);
+  return {
+    source: `lark:${tenantKey}`,
+    externalId: openId,
+    tenantId: tenantKey,
+    ...(email !== undefined && { email }),
+    emailVerified: false,
+    displayName: str(info.name) ?? str(info.en_name) ?? openId,
+    ...(avatar !== undefined && isHttpUrl(avatar) && { avatarUrl: avatar }),
+  };
+}
+
 export function createLarkIdentitySource(
   fetch: ExtensionNet["fetch"],
   exchangeIdentity?: ExtensionNet["exchangeIdentity"],
 ): IdentitySource {
-  /** 每个开放平台根地址一个客户端（tenant token 缓存；纯性能缓存，随实例存在）。 */
+  /** One client per OpenAPI base URL (tenant token cache; performance-only, lives with instance). */
   const apis = new Map<string, LarkApi>();
   const apiOf = (base: string) => {
     let a = apis.get(base);
@@ -109,88 +204,14 @@ export function createLarkIdentitySource(
       return u.toString();
     },
 
-    async callback({
-      config,
-      redirectUri,
-      query,
-      signal,
-      codeVerifier,
-      exchange,
-    }): Promise<ExternalIdentity | { evidence: IdentityEvidence }> {
+    async callback(args): Promise<ExternalIdentity | { evidence: IdentityEvidence }> {
       if (exchangeIdentity) {
-        if (!exchange) throw new Error("Missing Lark sign-in exchange");
-        const { evidence } = await exchangeIdentity(exchange);
-        signal.throwIfAborted();
+        if (!args.exchange) throw new Error("Missing Lark sign-in exchange");
+        const { evidence } = await exchangeIdentity(args.exchange);
+        args.signal.throwIfAborted();
         return { evidence };
       }
-      const c = loginConfig(config);
-      if (query.error !== undefined) {
-        throw new Error(`Lark authorization failed: ${query.error.slice(0, 100)}`);
-      }
-      const code = query.code;
-      if (code === undefined || code === "") throw new Error("Lark authorization code missing");
-      const api = apiOf(apiBaseOf(c));
-
-      let accessToken: string | undefined;
-      try {
-        const r = await api.raw<{ access_token?: unknown }>("/open-apis/authen/v2/oauth/token", {
-          method: "POST",
-          body: {
-            grant_type: "authorization_code",
-            client_id: c.appId,
-            client_secret: c.appSecret,
-            code,
-            redirect_uri: redirectUri,
-            ...(codeVerifier !== undefined && { code_verifier: codeVerifier }),
-          },
-          signal,
-          oauth: true,
-        });
-        accessToken = str(r.access_token);
-      } catch (e) {
-        signal.throwIfAborted();
-        throw describeError(e, "OAuth token exchange");
-      }
-      if (accessToken === undefined) {
-        throw new Error("Lark OAuth token exchange failed: no access_token");
-      }
-
-      let info: Record<string, unknown>;
-      try {
-        const r = await api.raw<{ data?: unknown }>("/open-apis/authen/v1/user_info", {
-          signal,
-          bearer: accessToken,
-        });
-        info =
-          typeof r.data === "object" && r.data !== null ? (r.data as Record<string, unknown>) : {};
-      } catch (e) {
-        signal.throwIfAborted();
-        throw describeError(e, "user info");
-      }
-      const openId = str(info.open_id);
-      const tenantKey = str(info.tenant_key);
-      if (openId === undefined || tenantKey === undefined) {
-        throw new Error("Lark user info has no open_id / tenant_key");
-      }
-
-      const appTenant = await tenantKeyOf(api, { appId: c.appId, appSecret: c.appSecret }, signal);
-      if (tenantKey !== appTenant) {
-        throw new Error(
-          `Lark user belongs to tenant ${tenantKey}, not the login app's tenant ${appTenant}`,
-        );
-      }
-
-      const email = str(info.email) ?? str(info.enterprise_email);
-      const avatar = str(info.avatar_url) ?? str(info.avatar_thumb);
-      return {
-        source: `lark:${tenantKey}`,
-        externalId: openId,
-        tenantId: tenantKey,
-        ...(email !== undefined && { email }),
-        emailVerified: false,
-        displayName: str(info.name) ?? str(info.en_name) ?? openId,
-        ...(avatar !== undefined && isHttpUrl(avatar) && { avatarUrl: avatar }),
-      };
+      return runDirectLarkCallback(apiOf, args);
     },
   };
 }

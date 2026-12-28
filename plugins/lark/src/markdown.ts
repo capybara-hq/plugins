@@ -93,7 +93,21 @@ function readDest(s: string, open: number): { dest: string; end: number } | unde
   return undefined;
 }
 
-/** 代码之外的一段文本：认出允许的链接，其余转义（见文件注释）。 */
+function tryParseInlineLink(
+  s: string,
+  i: number,
+): { rendered: string; nextIndex: number } | undefined {
+  if (s[i - 1] === "!") return undefined;
+  const close = s.indexOf("]", i + 1);
+  if (close <= i || s[close + 1] !== "(") return undefined;
+  const label = s.slice(i + 1, close);
+  if (/[[\]\n]/.test(label)) return undefined;
+  const d = readDest(s, close + 1);
+  if (!d || !LINK_SCHEME.test(d.dest)) return undefined;
+  return { rendered: `[${escText(label)}](${encodeDest(d.dest)})`, nextIndex: d.end };
+}
+
+/** Escapes text outside code blocks while preserving allowed links. */
 function escapeText(s: string): string {
   let out = "";
   let i = 0;
@@ -108,16 +122,12 @@ function escapeText(s: string): string {
         continue;
       }
     }
-    if (c === "[" && s[i - 1] !== "!") {
-      const close = s.indexOf("]", i + 1);
-      const label = close > i ? s.slice(i + 1, close) : "";
-      if (close > i && !/[[\]\n]/.test(label) && s[close + 1] === "(") {
-        const d = readDest(s, close + 1);
-        if (d && LINK_SCHEME.test(d.dest)) {
-          out += `[${escText(label)}](${encodeDest(d.dest)})`;
-          i = d.end;
-          continue;
-        }
+    if (c === "[") {
+      const link = tryParseInlineLink(s, i);
+      if (link) {
+        out += link.rendered;
+        i = link.nextIndex;
+        continue;
       }
     }
     if (c === "\\" && s[i + 1] === "|") {
@@ -129,7 +139,7 @@ function escapeText(s: string): string {
     out += escChar(c);
     i++;
   }
-  // 非 http(s) 的 `scheme://`（`lark://`、`javascript://` 等）拆开，不给渲染器做自动链接的机会
+  // Break non-http(s) `scheme://` sequences (such as `lark://` or `javascript://`) so the renderer does not auto-link them.
   return out.replace(/([A-Za-z][A-Za-z0-9+.-]*):(?=\/\/)/g, (m, scheme: string) =>
     /^https?$/i.test(scheme) ? m : `${m}${ZWSP}`,
   );
@@ -345,110 +355,132 @@ function findTables(lines: string[]): Map<number, number> {
   return found;
 }
 
+interface SplitState {
+  limit: number;
+  out: string[];
+  /** Tables in the current part (Lark renders at most MAX_TABLES per component). */
+  count: number;
+  cur: string[];
+  len: number;
+  /** Currently open code fence (matches `toCardMarkdown` rules). */
+  open: Fence | undefined;
+}
+
+const fenceOpenerText = (f: Fence) => f.char.repeat(f.len) + f.info;
+const fenceCloserText = (f: Fence) => f.char.repeat(f.len);
+const linesSize = (ls: string[]) => ls.join("\n").length;
+
+function pushSplitLine(state: SplitState, line: string): void {
+  state.len += (state.cur.length > 0 ? 1 : 0) + line.length;
+  state.cur.push(line);
+}
+
+function availableRoom(state: SplitState, reserve = 0): number {
+  return state.limit - reserve - (state.cur.length > 0 ? state.len + 1 : 0);
+}
+
+function flushSplitPart(state: SplitState, final = false): void {
+  const lines = [...state.cur];
+  while (lines.length > 0 && (lines[0] ?? "").trim() === "") lines.shift();
+  while (lines.length > 0 && (lines.at(-1) ?? "").trim() === "") lines.pop();
+  if (state.open !== undefined && !final) lines.push(fenceCloserText(state.open));
+  const s = lines.join("\n");
+  const emptyBlock =
+    state.open !== undefined &&
+    lines.length === 2 &&
+    lines[0] === fenceOpenerText(state.open) &&
+    !final;
+  if (s.trim() !== "" && !emptyBlock) state.out.push(s);
+  state.cur = [];
+  state.len = 0;
+  state.count = 0;
+  if (state.open !== undefined && !final) pushSplitLine(state, fenceOpenerText(state.open));
+}
+
+function appendSplitLongLine(state: SplitState, line: string, reserve: number): void {
+  let rest = line;
+  while (rest.length > 0) {
+    if (availableRoom(state, reserve) < Math.min(rest.length, 8)) flushSplitPart(state);
+    const r = availableRoom(state, reserve);
+    if (rest.length <= r) {
+      pushSplitLine(state, rest);
+      break;
+    }
+    const [piece, remainder] = cut(rest, r);
+    pushSplitLine(state, piece);
+    rest = remainder;
+    flushSplitPart(state);
+  }
+}
+
+function appendSplitLine(state: SplitState, line: string): void {
+  const opens = state.open === undefined ? fenceOpener(line) : undefined;
+  const closes = state.open !== undefined && fenceCloses(line, state.open);
+  const inside = opens ?? (closes ? undefined : state.open);
+  // Reserve room for appending a closing fence (newline + fence length).
+  const reserve = inside !== undefined ? inside.len + 1 : 0;
+  const reopenCost = state.open !== undefined ? fenceOpenerText(state.open).length + 1 : 0;
+  if (line.length <= availableRoom(state, reserve)) {
+    pushSplitLine(state, line);
+  } else if (state.cur.length > 0 && line.length <= state.limit - reserve - reopenCost) {
+    flushSplitPart(state);
+    pushSplitLine(state, line);
+  } else {
+    appendSplitLongLine(state, line, reserve);
+  }
+  if (opens !== undefined) state.open = opens;
+  else if (closes) state.open = undefined;
+}
+
 /**
- * 把（已转换的）卡片 Markdown 拆成每段不超过 `limit` 个 UTF-16 码元：按行装箱（段首 / 段尾的空行去掉），
- * 单行过长时优先在空格处切；切在代码块中间时本段补上同字符、同长度的收尾围栏，下一段用原开头（含 info）重新打开。
+ * A table (never inside a fence): whole in the current part when it fits, else whole in a new
+ * part, else split by rows with the header and delimiter rows repeated in every part.
+ */
+function appendSplitTable(state: SplitState, rows: string[]): void {
+  const head = rows.slice(0, 2);
+  if (
+    state.cur.length > 0 &&
+    (state.count >= MAX_TABLES || linesSize(rows) > availableRoom(state))
+  ) {
+    flushSplitPart(state);
+  }
+  if (linesSize(rows) <= availableRoom(state)) {
+    for (const r of rows) pushSplitLine(state, r);
+    state.count++;
+    return;
+  }
+  for (const r of head) pushSplitLine(state, r);
+  state.count++;
+  for (const r of rows.slice(2)) {
+    if (r.length > availableRoom(state)) {
+      flushSplitPart(state);
+      for (const h of head) pushSplitLine(state, h);
+      state.count++;
+    }
+    if (r.length <= availableRoom(state)) pushSplitLine(state, r);
+    else appendSplitLine(state, r);
+  }
+}
+
+/**
+ * Splits converted card Markdown into chunks of at most `limit` UTF-16 code units, packing by line
+ * (trimming leading/trailing blank lines), breaking long lines at spaces when possible, and
+ * closing/reopening code fences across split boundaries.
  */
 export function splitMarkdown(text: string, limit: number): string[] {
   const lines = text.split("\n");
   const tables = findTables(lines);
   if (text.length <= limit && tables.size <= MAX_TABLES) return [text];
-  const out: string[] = [];
-  // Tables in the current part (Lark renders at most MAX_TABLES per component)
-  let count = 0;
-  let cur: string[] = [];
-  let len = 0;
-  // 当前打开的围栏（与 toCardMarkdown 同一套判定）；重开时用同样的字符、长度与 info，收尾用同样的字符与长度
-  let open: Fence | undefined;
-  const opener = (f: Fence) => f.char.repeat(f.len) + f.info;
-  const closer = (f: Fence) => f.char.repeat(f.len);
-  const push = (l: string) => {
-    len += (cur.length > 0 ? 1 : 0) + l.length;
-    cur.push(l);
-  };
-  const flush = (final = false) => {
-    const lines = [...cur];
-    while (lines.length > 0 && (lines[0] ?? "").trim() === "") lines.shift();
-    while (lines.length > 0 && (lines.at(-1) ?? "").trim() === "") lines.pop();
-    if (open !== undefined && !final) lines.push(closer(open));
-    const s = lines.join("\n");
-    const emptyBlock =
-      open !== undefined && lines.length === 2 && lines[0] === opener(open) && !final;
-    if (s.trim() !== "" && !emptyBlock) out.push(s);
-    cur = [];
-    len = 0;
-    count = 0;
-    if (open !== undefined && !final) push(opener(open));
-  };
-  const room = () => limit - (cur.length > 0 ? len + 1 : 0);
-  const size = (ls: string[]) => ls.join("\n").length;
-  /**
-   * A table (never inside a fence): whole in the current part when it fits, else whole in a new
-   * part, else split by rows with the header and delimiter rows repeated in every part.
-   */
-  const addTable = (rows: string[]) => {
-    const head = rows.slice(0, 2);
-    if (cur.length > 0 && (count >= MAX_TABLES || size(rows) > room())) flush();
-    if (size(rows) <= room()) {
-      for (const r of rows) push(r);
-      count++;
-      return;
-    }
-    for (const r of head) push(r);
-    count++;
-    for (const r of rows.slice(2)) {
-      if (r.length > room()) {
-        flush();
-        for (const h of head) push(h);
-        count++;
-      }
-      if (r.length <= room()) push(r);
-      else addLine(r);
-    }
-  };
+  const state: SplitState = { limit, out: [], count: 0, cur: [], len: 0, open: undefined };
   for (let i = 0; i < lines.length; i++) {
     const end = tables.get(i);
     if (end !== undefined) {
-      addTable(lines.slice(i, end));
+      appendSplitTable(state, lines.slice(i, end));
       i = end - 1;
       continue;
     }
-    addLine(lines[i] as string);
+    appendSplitLine(state, lines[i] as string);
   }
-  flush(true);
-  return out;
-
-  function addLine(line: string) {
-    const opens = open === undefined ? fenceOpener(line) : undefined;
-    const closes = open !== undefined && fenceCloses(line, open);
-    const inside = opens ?? (closes ? undefined : open);
-    // 留出补收尾围栏的位置（换行 + 围栏长度）
-    const reserve = inside !== undefined ? inside.len + 1 : 0;
-    const room = () => limit - reserve - (cur.length > 0 ? len + 1 : 0);
-    if (line.length <= room()) {
-      push(line);
-    } else if (
-      cur.length > 0 &&
-      line.length <= limit - reserve - (open !== undefined ? opener(open).length + 1 : 0)
-    ) {
-      flush();
-      push(line);
-    } else {
-      let rest = line;
-      while (rest.length > 0) {
-        if (room() < Math.min(rest.length, 8)) flush();
-        const r = room();
-        if (rest.length <= r) {
-          push(rest);
-          break;
-        }
-        const [piece, remainder] = cut(rest, r);
-        push(piece);
-        rest = remainder;
-        flush();
-      }
-    }
-    if (opens !== undefined) open = opens;
-    else if (closes) open = undefined;
-  }
+  flushSplitPart(state, true);
+  return state.out;
 }

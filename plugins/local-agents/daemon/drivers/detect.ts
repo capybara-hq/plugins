@@ -122,6 +122,21 @@ function installation(file: string) {
   return { executablePath, installSource: installSource(executablePath) };
 }
 
+function dedicatedDetectReason(
+  kind: Dedicated,
+  label: string,
+  minVersion: string,
+  testedUpTo: string,
+  version: string | undefined,
+  outdated: boolean,
+  p: Probe,
+): string | undefined {
+  if (outdated) return `${label} ${version} is older than ${minVersion}; update it.`;
+  if (p.loggedIn === false) return `${label} is not logged in. ${LOGIN_STEPS[kind]}`;
+  if (version === undefined) return `${label} did not report its version.`;
+  return p.reason ?? versionWarning({ label, testedUpTo }, version);
+}
+
 /** One agent on this machine. */
 export async function detectAgent(kind: AgentKind, o: AgentEnvOptions): Promise<AgentDetection> {
   if (kind !== "claude" && kind !== "codex") return detectAcpAgent(descriptors[kind], o);
@@ -158,13 +173,15 @@ export async function detectAgent(kind: AgentKind, o: AgentEnvOptions): Promise<
     probe(kind, file, o),
   ]);
   const outdated = version !== undefined && olderThan(version, minVersion);
-  const reason = outdated
-    ? `${label} ${version} is older than ${minVersion}; update it.`
-    : p.loggedIn === false
-      ? `${label} is not logged in. ${LOGIN_STEPS[kind]}`
-      : version === undefined
-        ? `${label} did not report its version.`
-        : (p.reason ?? versionWarning({ label, testedUpTo: base.testedUpTo }, version));
+  const reason = dedicatedDetectReason(
+    kind,
+    label,
+    minVersion,
+    base.testedUpTo,
+    version,
+    outdated,
+    p,
+  );
   return {
     ...base,
     ...location,

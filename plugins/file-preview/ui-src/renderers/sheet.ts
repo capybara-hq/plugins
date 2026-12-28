@@ -96,6 +96,83 @@ export function columnWidths(rows: string[][], nCols: number): number[] {
   return widths;
 }
 
+function indexMergesByRow(merges: SheetData["merges"]): Map<number, SheetData["merges"]> {
+  // merges by row: a merged cell is its origin with a colSpan; rows below it show it blank
+  const byRow = new Map<number, SheetData["merges"]>();
+  for (const m of merges) {
+    for (let r = m.r1; r <= m.r2; r++) {
+      const list = byRow.get(r);
+      if (list) list.push(m);
+      else byRow.set(r, [m]);
+    }
+  }
+  return byRow;
+}
+
+function buildSheetTable(
+  doc: Document,
+  rows: string[][],
+  nCols: number,
+): { scroller: HTMLDivElement; tbody: HTMLTableSectionElement } {
+  const scroller = el(doc, "div", "cap-sheet-scroll");
+  const table = el(doc, "table", "cap-sheet-table");
+  const widths = columnWidths(rows, nCols);
+  const colgroup = el(doc, "colgroup");
+  const numCol = el(doc, "col");
+  numCol.style.width = `${ROWNUM_PX}px`;
+  colgroup.append(numCol);
+  for (const w of widths) {
+    const col = el(doc, "col");
+    col.style.width = `${w}px`;
+    colgroup.append(col);
+  }
+  table.style.width = `${ROWNUM_PX + widths.reduce((a, b) => a + b, 0)}px`;
+  table.append(colgroup);
+  const thead = el(doc, "thead");
+  const headRow = el(doc, "tr");
+  headRow.style.height = `${ROW_HEIGHT}px`;
+  headRow.append(el(doc, "th", "cap-sheet-corner"));
+  for (let c = 0; c < nCols; c++) headRow.append(el(doc, "th", "cap-sheet-col", letters(c)));
+  thead.append(headRow);
+  const tbody = el(doc, "tbody");
+  table.append(thead, tbody);
+  scroller.append(table);
+  return { scroller, tbody };
+}
+
+function buildSpacerRow(doc: Document, nCols: number, height: number): HTMLTableRowElement {
+  const tr = el(doc, "tr", "cap-sheet-spacer");
+  const td = el(doc, "td");
+  td.colSpan = nCols + 1;
+  td.style.height = `${height}px`;
+  tr.append(td);
+  return tr;
+}
+
+function buildSheetRow(
+  doc: Document,
+  r: number,
+  cells: string[],
+  nCols: number,
+  merges: SheetData["merges"],
+): HTMLTableRowElement {
+  const tr = el(doc, "tr");
+  tr.style.height = `${ROW_HEIGHT}px`;
+  tr.append(el(doc, "th", "cap-sheet-rownum", String(r + 1)));
+  for (let c = 0; c < nCols; c++) {
+    const m = merges.find((x) => c >= x.c1 && c <= x.c2);
+    if (m !== undefined && c !== m.c1) continue;
+    const td = el(doc, "td", undefined, m !== undefined && r !== m.r1 ? "" : (cells[c] ?? ""));
+    if (m !== undefined) {
+      td.colSpan = m.c2 - m.c1 + 1;
+      td.className = "cap-sheet-merged";
+      c = m.c2;
+    }
+    tr.append(td);
+  }
+  return tr;
+}
+
 function mountSheet(
   sheet: SheetData,
   host: HTMLElement,
@@ -118,69 +195,9 @@ function mountSheet(
     return;
   }
 
-  // merges by row: a merged cell is its origin with a colSpan; rows below it show it blank
-  const byRow = new Map<number, SheetData["merges"]>();
-  for (const m of sheet.merges) {
-    for (let r = m.r1; r <= m.r2; r++) {
-      const list = byRow.get(r);
-      if (list) list.push(m);
-      else byRow.set(r, [m]);
-    }
-  }
-
-  const scroller = el(doc, "div", "cap-sheet-scroll");
-  const table = el(doc, "table", "cap-sheet-table");
-  const widths = columnWidths(sheet.rows, nCols);
-  const colgroup = el(doc, "colgroup");
-  const numCol = el(doc, "col");
-  numCol.style.width = `${ROWNUM_PX}px`;
-  colgroup.append(numCol);
-  for (const w of widths) {
-    const col = el(doc, "col");
-    col.style.width = `${w}px`;
-    colgroup.append(col);
-  }
-  table.style.width = `${ROWNUM_PX + widths.reduce((a, b) => a + b, 0)}px`;
-  table.append(colgroup);
-  const thead = el(doc, "thead");
-  const headRow = el(doc, "tr");
-  headRow.style.height = `${ROW_HEIGHT}px`;
-  headRow.append(el(doc, "th", "cap-sheet-corner"));
-  for (let c = 0; c < nCols; c++) headRow.append(el(doc, "th", "cap-sheet-col", letters(c)));
-  thead.append(headRow);
-  const tbody = el(doc, "tbody");
-  table.append(thead, tbody);
-  scroller.append(table);
+  const byRow = indexMergesByRow(sheet.merges);
+  const { scroller, tbody } = buildSheetTable(doc, sheet.rows, nCols);
   host.append(scroller);
-
-  const spacer = (h: number): HTMLTableRowElement => {
-    const tr = el(doc, "tr", "cap-sheet-spacer");
-    const td = el(doc, "td");
-    td.colSpan = nCols + 1;
-    td.style.height = `${h}px`;
-    tr.append(td);
-    return tr;
-  };
-
-  const rowEl = (r: number): HTMLTableRowElement => {
-    const tr = el(doc, "tr");
-    tr.style.height = `${ROW_HEIGHT}px`;
-    tr.append(el(doc, "th", "cap-sheet-rownum", String(r + 1)));
-    const merges = byRow.get(r) ?? [];
-    const cells = sheet.rows[r] as string[];
-    for (let c = 0; c < nCols; c++) {
-      const m = merges.find((x) => c >= x.c1 && c <= x.c2);
-      if (m !== undefined && c !== m.c1) continue;
-      const td = el(doc, "td", undefined, m !== undefined && r !== m.r1 ? "" : (cells[c] ?? ""));
-      if (m !== undefined) {
-        td.colSpan = m.c2 - m.c1 + 1;
-        td.className = "cap-sheet-merged";
-        c = m.c2;
-      }
-      tr.append(td);
-    }
-    return tr;
-  };
 
   const total = sheet.rows.length;
   let first = -1;
@@ -197,9 +214,11 @@ function mountSheet(
     if (start === first && end === last) return;
     first = start;
     last = end;
-    const nodes: HTMLElement[] = [spacer(start * ROW_HEIGHT)];
-    for (let r = start; r < end; r++) nodes.push(rowEl(r));
-    nodes.push(spacer((total - end) * ROW_HEIGHT));
+    const nodes: HTMLElement[] = [buildSpacerRow(doc, nCols, start * ROW_HEIGHT)];
+    for (let r = start; r < end; r++) {
+      nodes.push(buildSheetRow(doc, r, sheet.rows[r] as string[], nCols, byRow.get(r) ?? []));
+    }
+    nodes.push(buildSpacerRow(doc, nCols, (total - end) * ROW_HEIGHT));
     tbody.replaceChildren(...nodes);
   };
   // listeners go when the sheet is replaced or the preview ends
