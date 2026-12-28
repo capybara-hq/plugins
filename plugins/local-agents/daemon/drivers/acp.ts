@@ -19,6 +19,17 @@ import {
 } from "../protocol.js";
 import { AcpEvents } from "./acp-events.js";
 import { acpPurpose, permissionLabel } from "./acp-requests.js";
+import {
+  config,
+  current,
+  type Json,
+  list,
+  modeId,
+  obj,
+  settingOptions,
+  str,
+  verifyConfig,
+} from "./acp-settings.js";
 import { BaseDriver, checkDirectory, type DriverContext, errorText, LaunchError } from "./base.js";
 import { acpEnv, probeLogin, probeVersion } from "./detect.js";
 import { acpCommand, acpExecutable } from "./probe.js";
@@ -32,6 +43,7 @@ import {
   spawned,
   summarize,
 } from "./process.js";
+import { SessionCommands } from "./session-commands.js";
 import { versionNotice, versionWarning } from "./version.js";
 
 const CLIENT_INFO = { name: "capybara-local-agents", title: "Capybara", version: "1" };
@@ -39,11 +51,6 @@ const INIT_TIMEOUT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 60_000;
 const TURN_TIMEOUT_MS = 12 * 60 * 60 * 1000;
 const DELTA_MAX_CHARS = 16 * 1024;
-
-type Json = Record<string, unknown>;
-const obj = (x: unknown): Json | undefined =>
-  typeof x === "object" && x !== null && !Array.isArray(x) ? (x as Json) : undefined;
-const str = (x: unknown): string | undefined => (typeof x === "string" ? x : undefined);
 
 interface OpenRequest {
   rpcId: number | string;
@@ -70,28 +77,21 @@ function toolContentText(content: unknown): string {
 const activityStatus = (s: unknown): "running" | "done" | "failed" =>
   s === "completed" ? "done" : s === "failed" ? "failed" : "running";
 
-function list(value: unknown): Json[] {
-  return Array.isArray(value) ? value.map(obj).filter((v) => v !== undefined) : [];
-}
-function config(session: Json, category: string) {
-  return list(session.configOptions).find((o) => o.category === category);
-}
-function current(session: Json) {
-  return str(config(session, "mode")?.currentValue) ?? str(obj(session.modes)?.currentModeId);
-}
-const COPILOT_MODE_PREFIX = "https://agentclientprotocol.com/protocol/session-modes#";
-
 export class AcpDriver extends BaseDriver {
-  // Only these two exact Copilot identifiers have SDK equivalents. Never match arbitrary fragments.
-  private modeId(id: string | undefined) {
-    if (this.kind === "copilot") {
-      if (id === `${COPILOT_MODE_PREFIX}agent`) return "agent";
-      if (id === `${COPILOT_MODE_PREFIX}plan`) return "plan";
-    }
-    return id;
+  private peer: JsonRpcPeer | undefined;
+  private commands: SessionCommands | undefined;
+
+  private liveCommands() {
+    const child = this.proc;
+    if (!child?.pid || child.killed || child.exitCode !== null || child.signalCode !== null) return;
+    return child.stdin.writable && child.stdout.readable ? this.commands : undefined;
   }
 
-  private peer: JsonRpcPeer | undefined;
+  commandSnapshot() {
+    if (!this.peer || this.applying) return;
+    return this.liveCommands()?.read(this.epoch, this.sessionId);
+  }
+
   protected readonly requests = new Map<string, OpenRequest>();
   private readonly titles = new Map<string, string>();
   private output: AcpEvents | undefined;
@@ -275,15 +275,20 @@ export class AcpDriver extends BaseDriver {
       { cwd: opts.cwd, env: acpEnv(d, this.ctx.env) },
       (child) => this.recordLaunch(child),
     );
+    const commands = new SessionCommands("acp", epoch, this.sessionId);
     try {
       await spawned(proc);
       let closed: string | undefined;
       const peer = new JsonRpcPeer(proc, {
         jsonrpc: true,
         acpStderr: true,
-        onNotification: (method, params) => this.onNotification(method, params, epoch),
+        onNotification: (method, params) => {
+          // A natural exit does not advance the epoch. Bind the callback to this launch too.
+          if (commands === this.commands) this.onNotification(method, params, epoch);
+        },
         onRequest: (id, method, params, p) => this.onRequest(p, id, method, params, epoch),
         onClose: (why) => {
+          commands.reset();
           closed = why;
           if (this.peer === peer)
             this.processExited(epoch, this.failure(new Error(why), "process"));
@@ -311,6 +316,7 @@ export class AcpDriver extends BaseDriver {
         throw new LaunchError(`Unexpected ACP agent identity for ${d.label}.`, "identity_mismatch");
       const caps = obj(init.agentCapabilities);
       const args = { cwd: opts.cwd, mcpServers: [] };
+      this.commands = commands;
       const opened = (result: unknown) => {
         const session = obj(result) ?? {};
         if (!this.sessionId) {
@@ -319,6 +325,7 @@ export class AcpDriver extends BaseDriver {
             throw new LaunchError("Invalid ACP session identifier.");
           this.sessionId = id;
         }
+        commands.confirm(epoch, this.sessionId);
         this.session = session;
         this.observed = current(session);
         this.opened = true;
@@ -354,48 +361,40 @@ export class AcpDriver extends BaseDriver {
       await this.setMode(peer);
       await this.keepIfCurrent(epoch, proc);
       const { sessionId: id, cwd } = this.session;
-      const same = id === undefined || id === this.sessionId;
-      this.resumable = !!method && same && (cwd === undefined || cwd === opts.cwd);
-      this.verifyConfig(this.session);
+      const same = this.matchesSession(id, cwd);
+      if (!same) commands.reset();
+      this.resumable = !!method && same;
+      verifyConfig(this.session, this.configured);
       this.configured.clear();
       if (closed !== undefined) throw this.failure(new Error(closed), "process");
       this.peer = peer;
       return peer;
     } catch (e) {
+      commands.reset();
       await killTree(proc, 1000);
       throw e;
     }
   }
 
+  private matchesSession(id: unknown, cwd: unknown) {
+    return (
+      (id === undefined || id === this.sessionId) && (cwd === undefined || cwd === this.opts?.cwd)
+    );
+  }
+
   private async setting(peer: JsonRpcPeer, category: string, requested: string) {
-    const option = config(this.session, category);
-    const legacy =
-      category === "mode"
-        ? obj(this.session.modes)
-        : category === "model"
-          ? obj(this.session.models)
-          : undefined;
-    const offered = (
-      option
-        ? list(option.options)
-            .flatMap((item) => (item.options ? list(item.options) : [item]))
-            .map((item) => str(item.value))
-        : category === "mode"
-          ? list(legacy?.availableModes).map((m) => str(m.id))
-          : list(legacy?.availableModels).map((m) => str(m.modelId))
-    ).filter(Boolean);
-    const value =
-      category === "mode" && !offered.includes(requested)
-        ? (offered.find((id) => this.modeId(id) === requested) ?? requested)
-        : requested;
+    const { option, offered, value } = settingOptions(this.kind, this.session, category, requested);
     if (!offered.includes(value))
       throw new LaunchError(
         `this session does not offer the ${category} "${value}" (it offers ${offered.join(", ")}).`,
         category === "mode" ? "mode_rejected" : "invalid_config",
       );
     const args = { sessionId: this.sessionId };
+    const changesScope = (category === "mode" ? this.observed : option?.currentValue) !== value;
+    if (changesScope) this.commands?.clear(this.epoch);
     // Process replies in wire order with notifications, even in a single stdout chunk.
     const observe = (reply: unknown) => {
+      if (changesScope) this.commands?.clear(this.epoch);
       const snapshot = obj(reply) ?? {};
       if (Array.isArray(snapshot.configOptions))
         this.session.configOptions = snapshot.configOptions;
@@ -412,7 +411,7 @@ export class AcpDriver extends BaseDriver {
         observe,
       );
       this.configured.set(category, value);
-      this.verifyConfig(result);
+      verifyConfig(result, this.configured);
       return;
     }
     // Legacy set_mode can acknowledge with {}. Only mode evidence from this
@@ -425,21 +424,6 @@ export class AcpDriver extends BaseDriver {
       REQUEST_TIMEOUT_MS,
       observe,
     );
-  }
-
-  private verifyConfig(snapshot: Json) {
-    for (const [category, value] of this.configured) {
-      if (config(snapshot, category)?.currentValue === value) continue;
-      if (category === "mode")
-        throw new LaunchError(
-          "The agent did not apply the admitted permission mode.",
-          "mode_rejected",
-        );
-      throw new LaunchError(
-        "The agent did not apply the selected setting. Rescan the device and choose again.",
-        "invalid_config",
-      );
-    }
   }
 
   private async setMode(peer: JsonRpcPeer) {
@@ -463,7 +447,7 @@ export class AcpDriver extends BaseDriver {
 
     try {
       await this.setting(peer, "mode", wanted);
-      if (this.observed !== undefined && this.modeId(this.observed) !== wanted)
+      if (this.observed !== undefined && modeId(this.kind, this.observed) !== wanted)
         throw new LaunchError(
           "The agent did not apply the admitted permission mode.",
           "mode_rejected",
@@ -490,7 +474,7 @@ export class AcpDriver extends BaseDriver {
     void this.stop().then(retire, retire);
   }
   private changed(wireMode: string | undefined) {
-    const mode = this.modeId(wireMode);
+    const mode = modeId(this.kind, wireMode);
     this.observed = mode;
     if (!this.peer || this.applying) {
       return;
@@ -529,6 +513,7 @@ export class AcpDriver extends BaseDriver {
     if (peer !== this.peer) throw new LaunchError("The agent stopped.", "process_exited");
     this.checkDelivery();
     const epoch = this.epoch;
+    const commands = this.commands;
     this.prompting = true;
     void this.call(
       peer,
@@ -541,8 +526,10 @@ export class AcpDriver extends BaseDriver {
         this.flushMessage();
         this.prompting = false;
         const { stopReason: reason, sessionId, cwd } = result;
-        if (cwd !== undefined && cwd !== this.opts?.cwd) this.resumable = false;
-        if (sessionId !== undefined && sessionId !== this.sessionId) this.resumable = false;
+        if (!this.matchesSession(sessionId, cwd)) {
+          this.resumable = false;
+          commands?.reset();
+        }
         if (reason === "max_tokens" || reason === "max_turn_requests") this.reportLimit();
         if (this.cancelling) return this.endTurn("ended");
         this.output?.drain(() => {
@@ -567,6 +554,7 @@ export class AcpDriver extends BaseDriver {
       (e) => {
         if (epoch !== this.epoch) return;
         this.flushMessage();
+        if (e instanceof LaunchError && e.failureCode === "not_logged_in") commands?.reset();
         this.endTurn("failed", e instanceof LaunchError ? e : errorText(e));
       },
     );
@@ -594,6 +582,8 @@ export class AcpDriver extends BaseDriver {
     super.endTurn(state, error, epoch);
   }
   protected onProcessGone() {
+    this.commands?.reset();
+    this.commands = undefined;
     if (this.busy) {
       this.flushMessage();
       this.output?.flushOutput();
@@ -636,14 +626,24 @@ export class AcpDriver extends BaseDriver {
 
   private onNotification(method: string, params: Json, epoch: number): void {
     if (epoch !== this.epoch || method !== "session/update") return;
-    if (params.sessionId !== this.sessionId) return;
     const u = obj(params.update);
-    if (!this.opened) return;
+    if (u?.sessionUpdate === "available_commands_update") {
+      this.liveCommands()?.observe(epoch, params.sessionId, u.availableCommands);
+      return;
+    }
+    if (!this.opened) {
+      if (u?.sessionUpdate === "current_mode_update" || u?.sessionUpdate === "config_option_update")
+        this.commands?.clearMatching(epoch, params.sessionId);
+      return;
+    }
+    if (params.sessionId !== this.sessionId) return;
     if (u?.sessionUpdate === "current_mode_update") {
+      if (u.currentModeId !== this.observed) this.commands?.clear(epoch);
       this.changed(str(u.currentModeId));
       return;
     }
     if (u?.sessionUpdate === "config_option_update") {
+      this.commands?.clear(epoch);
       this.session.configOptions = u.configOptions;
       if (config(u, "mode")) this.changed(current(u));
       return;
