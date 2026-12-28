@@ -237,6 +237,23 @@ describe("Codex summary notifications", () => {
     return proof;
   }
 
+  it.each([
+    ["inProgress", "completed", "1234abcd-msg_1"],
+    ["failed", "completed", undefined],
+    ["completed", "completed", undefined],
+    ["inProgress", "failed", undefined],
+    ["inProgress", "inProgress", undefined],
+  ])(
+    "checks user message start %s and completion %s against the notification",
+    (startStatus, endStatus, expected) => {
+      const proof = open([]);
+      proof.observe("item/started", { ...binding, item: { ...user, status: startStatus } }, thread);
+      proof.observe("item/completed", { ...binding, item: { ...user, status: endStatus } }, thread);
+      proof.observe("item/completed", reply, thread);
+      expect(finish(proof, { ...terminal, turn: summary })).toBe(expected);
+    },
+  );
+
   it.each(["other", "", "first prompt", "first  prompt "])(
     "rejects even consistently repeated text that differs from the original RPC input %#",
     (text) => {

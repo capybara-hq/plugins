@@ -253,11 +253,16 @@ export class CodexReplyProof {
       return;
     }
     entry.completed = method === "item/completed";
+    if (type !== "userMessage" && type !== "agentMessage") return;
+    const expectedStatus = entry.completed ? "completed" : "inProgress";
+    if ("status" in item && item.status !== expectedStatus) {
+      this.discard();
+      return;
+    }
     if (type === "userMessage") {
       this.input(item, entry);
       return;
     }
-    if (type !== "agentMessage") return;
     if ((this.summaryExpected || this.user) && !this.user?.completed) {
       this.discard();
       return;
@@ -291,11 +296,7 @@ export class CodexReplyProof {
   private message(method: string, id: string, item: Json, delta: unknown, entry: Item): void {
     this.pending = id;
     if (method === "item/started") {
-      if (
-        ("text" in item && typeof item.text !== "string") ||
-        ("status" in item && item.status !== "inProgress")
-      )
-        this.discard();
+      if ("text" in item && typeof item.text !== "string") this.discard();
       else if (typeof item.text === "string" && item.text) entry.digest = digest(item.text);
       return;
     }
@@ -309,7 +310,7 @@ export class CodexReplyProof {
       this.deltas.update(delta, "utf16le");
       return;
     }
-    if (typeof item.text !== "string" || ("status" in item && item.status !== "completed")) {
+    if (typeof item.text !== "string") {
       this.discard();
       return;
     }
