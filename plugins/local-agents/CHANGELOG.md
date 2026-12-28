@@ -1,5 +1,12 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.29
+
+### Patch Changes
+
+- 3a4f58e: Keep a queued Codex message running if the previous turn repeats its completion before the new turn starts.
+- 4dc15db: Report the last response's measured Codex context usage on a matching successful turn when the effective token capacity is available.
+
 ## 0.1.0-rc.28
 
 ### Patch Changes
