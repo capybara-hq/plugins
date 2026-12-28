@@ -1,0 +1,132 @@
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { acpStderr, readLines, tail } from "./streams.js";
+
+/** An RPC rejected because the process closed without answering. */
+export class ProcessExited extends Error {}
+
+/** A JSON-RPC error a peer answered with. */
+export class RpcError extends Error {
+  constructor(
+    readonly code: number,
+    message: string,
+    readonly data?: unknown,
+  ) {
+    super(message);
+  }
+}
+
+type Json = Record<string, unknown>;
+
+/**
+ * JSON-RPC over a child's stdio, one JSON object per line (Codex's app-server leaves out the
+ * `jsonrpc` member, ACP requires it). Every request is bounded by a timeout.
+ */
+export class JsonRpcPeer {
+  private nextId = 1;
+  private readonly pending = new Map<
+    number,
+    { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }
+  >();
+  private closedError: Error | undefined;
+
+  constructor(
+    private readonly child: ChildProcessWithoutNullStreams,
+    private readonly handlers: {
+      jsonrpc: boolean;
+      acpStderr?: boolean;
+      onNotification: (method: string, params: Json) => void;
+      onRequest: (id: number | string, method: string, params: Json, peer: JsonRpcPeer) => void;
+      onClose: (reason: string) => void;
+    },
+  ) {
+    const stderr = handlers.acpStderr ? acpStderr(child.stderr) : tail(child.stderr);
+    readLines(child.stdout, (line) => this.onLine(line));
+    child.once("close", (code, signal) => {
+      const why = stderr() || `exited (${signal ?? `code ${code}`})`;
+      this.closedError = new ProcessExited(why);
+      for (const p of this.pending.values()) {
+        clearTimeout(p.timer);
+        p.reject(this.closedError);
+      }
+      this.pending.clear();
+      this.handlers.onClose(why);
+    });
+  }
+
+  private write(body: Json): void {
+    if (this.closedError !== undefined || this.child.stdin.destroyed) return;
+    this.child.stdin.write(
+      `${JSON.stringify(this.handlers.jsonrpc ? { jsonrpc: "2.0", ...body } : body)}\n`,
+    );
+  }
+
+  request<T = Json>(
+    method: string,
+    params: unknown,
+    timeoutMs: number,
+    onResult?: (result: unknown) => void,
+  ): Promise<T> {
+    if (this.closedError !== undefined) return Promise.reject(this.closedError);
+    const id = this.nextId++;
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`${method} got no answer within ${Math.round(timeoutMs / 1000)} s.`));
+      }, timeoutMs);
+      // Establish protocol boundaries before dispatching the next line of the same chunk.
+      this.pending.set(id, {
+        resolve: (value) => {
+          try {
+            onResult?.(value);
+            resolve(value as T);
+          } catch (error) {
+            reject(error);
+          }
+        },
+        reject,
+        timer,
+      });
+      this.write({ id, method, ...(params !== undefined && { params }) });
+    });
+  }
+
+  notify(method: string, params?: unknown): void {
+    this.write({ method, ...(params !== undefined && { params }) });
+  }
+
+  respond(id: number | string, result: unknown): void {
+    this.write({ id, result });
+  }
+
+  respondError(id: number | string, code: number, message: string): void {
+    this.write({ id, error: { code, message } });
+  }
+
+  private onLine(line: string): void {
+    let m: Json;
+    try {
+      m = JSON.parse(line) as Json;
+    } catch {
+      return; // not a protocol line
+    }
+    if (typeof m !== "object" || m === null) return;
+    const params = (typeof m.params === "object" && m.params !== null ? m.params : {}) as Json;
+    if (typeof m.method === "string") {
+      if (m.id !== undefined && m.id !== null)
+        this.handlers.onRequest(m.id as number | string, m.method, params, this);
+      else this.handlers.onNotification(m.method, params);
+      return;
+    }
+    if (typeof m.id !== "number") return;
+    const p = this.pending.get(m.id);
+    if (p === undefined) return;
+    this.pending.delete(m.id);
+    clearTimeout(p.timer);
+    if (m.error !== undefined && m.error !== null) {
+      const err = m.error as { code?: number; message?: string; data?: unknown };
+      p.reject(
+        new RpcError(err.code ?? -1, err.message ?? "The agent refused the request.", err.data),
+      );
+    } else p.resolve(m.result);
+  }
+}
