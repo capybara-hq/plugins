@@ -33,6 +33,7 @@ import {
   codexUsageReport,
   threadStorage,
 } from "./codex-capabilities.js";
+import { type CodexSample, observeContext } from "./codex-context.js";
 import {
   type Env,
   JsonRpcPeer,
@@ -386,6 +387,8 @@ interface CodexTurn {
   id?: string;
   steered: string[];
   terminal?: Terminal;
+  sample?: CodexSample;
+  threadId?: string | undefined;
 }
 
 export class CodexDriver extends BaseDriver {
@@ -411,13 +414,14 @@ export class CodexDriver extends BaseDriver {
   }
 
   protected async beginTurn(text: string): Promise<void> {
+    const active: CodexTurn = { steered: [] };
+    this.active = active;
     const peer = this.peer ?? (await this.launch());
     this.checkDelivery();
     this.lastError = undefined;
+    active.threadId = this.sessionId;
     const effort = this.opts?.effort;
     const model = this.opts?.model;
-    const active: CodexTurn = { steered: [] };
-    this.active = active;
     await peer.request<Json>(
       "turn/start",
       {
@@ -477,14 +481,19 @@ export class CodexDriver extends BaseDriver {
   }
 
   protected override reportTurn(event: Terminal): void {
-    super.reportTurn(event);
     const active = this.active;
-    if (!active) return;
-    active.terminal = event;
-    for (const id of active.steered) super.reportTurn(event, id);
+    const sample = active?.sample;
+    const terminal =
+      sample && sample !== "discard" && event.state === "ended"
+        ? Object.freeze({ ...event, contextWindow: sample })
+        : event;
+    if (active) active.terminal = terminal;
+    super.reportTurn(terminal);
+    for (const id of active?.steered ?? []) super.reportTurn(terminal, id);
   }
 
   protected async cancelTurn(): Promise<void> {
+    if (this.active) this.active.sample = "discard";
     const turnId = this.active?.id;
     if (this.peer === undefined || turnId === undefined) return;
     await this.peer.request(
@@ -496,6 +505,7 @@ export class CodexDriver extends BaseDriver {
   }
 
   protected onProcessGone(): void {
+    if (this.active) this.active.sample = "discard";
     this.peer = undefined;
     this.lastCompletedId = undefined;
     this.requests.clear();
@@ -515,6 +525,7 @@ export class CodexDriver extends BaseDriver {
     if (r === undefined) return false; // answered already, or its turn is over
     if (!r.results.has(optionId)) throw new Error(`Unknown option "${optionId}".`);
     this.requests.delete(requestId);
+    if (optionId === "abort" && this.active) this.active.sample = "discard";
     r.peer.respond(r.rpcId, r.results.get(optionId));
     return true;
   }
@@ -546,10 +557,12 @@ export class CodexDriver extends BaseDriver {
       original.file,
       { cwd: opts.cwd, env: this.ctx.env },
       {
-        onNotification: (method, params) => this.onNotification(method, params, epoch),
+        onNotification: (method, params) => {
+          if (opened && this.peer === peer) this.onNotification(method, params, epoch);
+        },
         onRequest: (id, method, params, peer) => this.onRequest(peer, id, method, params, epoch),
         onClose: (why) => {
-          if (opened) this.processExited(epoch, why);
+          if (opened && this.peer === peer) this.processExited(epoch, why);
         },
       },
       this.ms(INIT_TIMEOUT_MS),
@@ -603,6 +616,9 @@ export class CodexDriver extends BaseDriver {
 
   private onNotification(method: string, params: Json, epoch: number): void {
     if (epoch !== this.epoch) return;
+    const active = this.active;
+    if (active?.confirmedStart)
+      active.sample = observeContext(active, method, params, this.sessionId);
     switch (method) {
       case "item/agentMessage/delta": {
         const id = this.itemId(params.itemId);

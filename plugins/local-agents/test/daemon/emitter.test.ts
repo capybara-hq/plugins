@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseExternalEvents } from "@capybara-hq/plugin-sdk";
+import { EXTERNAL_EVENT_LIMITS, parseExternalEvents } from "@capybara-hq/plugin-sdk";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   EventEmitter,
@@ -38,6 +38,98 @@ function emitter(d: string, socketPath: string, extra: Partial<EventEmitterOptio
 }
 
 type Numbered = { conversationId: string; id?: number; epoch?: string };
+
+describe("terminal context", () => {
+  const binding = { treeId: "tree", turnId: "message" };
+  const pair = { used: 310, total: 9500 };
+  const ended = { type: "turn", state: "ended" } as const;
+
+  it("keeps only own counts on the admitted successful terminal", () => {
+    for (const used of [0, 310, 10000]) {
+      const contextWindow = { used, total: 9500, raw: "private" };
+      expect(toExternalEvents({ ...ended, contextWindow }, binding)).toEqual([
+        {
+          type: "external_turn",
+          payload: { ...binding, state: "ended", contextWindow: { used, total: 9500 } },
+        },
+      ]);
+    }
+    expect(() => toExternalEvents({ ...ended, contextWindow: pair })).toThrow(
+      "Missing turn binding",
+    );
+    expect(() =>
+      toExternalEvents({ ...ended, contextWindow: pair }, { ...binding, turnId: "bad id" }),
+    ).toThrow();
+    expect(
+      toExternalEvents({ ...ended, contextWindow: pair }, { treeId: "tree" } as typeof binding),
+    ).toEqual([{ type: "external_turn", payload: { treeId: "tree", state: "ended" } }]);
+  });
+
+  it("drops invalid, inherited, cancelled and failed readings without changing settlement", () => {
+    const bare = toExternalEvents(ended, binding);
+    for (const contextWindow of [
+      null,
+      {},
+      { used: "0", total: 9 },
+      { ...pair, used: -1 },
+      { ...pair, total: 0 },
+      { ...pair, total: 1.2 },
+      { ...pair, used: Number.MAX_SAFE_INTEGER + 1 },
+      Object.create(pair),
+      {
+        ...pair,
+        get total() {
+          throw Error("not data");
+        },
+      },
+    ]) {
+      expect(toExternalEvents({ ...ended, contextWindow }, binding)).toEqual(bare);
+    }
+    expect(
+      toExternalEvents(Object.assign(Object.create({ contextWindow: pair }), ended), binding),
+    ).toEqual(bare);
+    expect(toExternalEvents({ ...ended, cancelled: true, contextWindow: pair }, binding)).toEqual(
+      bare,
+    );
+    const failure = { ...ended, state: "failed", code: "process_exited" } as const;
+    expect(toExternalEvents({ ...failure, contextWindow: pair }, binding)).toEqual(
+      toExternalEvents(failure, binding),
+    );
+  });
+
+  it("replays the original pair only on its own terminal across a split offline batch", async () => {
+    const d = dir();
+    const offline = emitter(d, join(d, "offline.sock"));
+    const older = toExternalEvents(ended, { ...binding, turnId: "older" });
+    const messages = toExternalEvents({
+      type: "message",
+      messageId: "long",
+      text: "x".repeat(EXTERNAL_EVENT_LIMITS.callBytes),
+    });
+    const contextWindow = { ...pair, privateData: "never stored" };
+    const latest = toExternalEvents({ ...ended, contextWindow }, binding);
+    await offline.init(true);
+    await offline.emitEvents("c", [...older, ...messages, ...latest]);
+    await offline.emit(st("c", "idle"));
+    await offline.close();
+    expect(readFileSync(join(d, "outbox.jsonl"), "utf8")).not.toContain("never stored");
+    const sink = await startEventSink(d);
+    const online = emitter(d, sink.socketPath);
+    try {
+      await online.init();
+      await sink.next((b) => b.state === "idle");
+      const batches = sink.bodies.flatMap((b) => (b.events ? [parseExternalEvents(b.events)] : []));
+      expect(batches.length).toBeGreaterThan(1);
+      expect(batches.flat().filter((e) => e.type === "external_turn")).toEqual([
+        ...older,
+        { type: "external_turn", payload: { ...binding, state: "ended", contextWindow: pair } },
+      ]);
+    } finally {
+      await online.close();
+      await sink.close();
+    }
+  });
+});
 
 describe("event outbox", () => {
   it("replays the request purpose without changing the bound answer", async () => {

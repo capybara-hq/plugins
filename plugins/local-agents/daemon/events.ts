@@ -215,13 +215,19 @@ export function toExternalEvents(
       if (!binding) throw Error("Missing turn binding.");
       const diagnostic =
         e.state === "failed" && e.diagnostic ? vendorDiagnostic(e.diagnostic) : undefined;
-      // Apply the SDK credential masks before either the journal or the outbox sees the event.
+      // Only the SDK projection reaches the journal and outbox. It masks diagnostics and
+      // rebuilds the pair from own numeric fields when both admission IDs are present.
+      const contextWindow =
+        e.state === "ended" && !e.cancelled
+          ? Object.getOwnPropertyDescriptor(e, "contextWindow")?.value
+          : undefined;
       return parseExternalEvents([
         {
           type: "external_turn",
           payload: {
             ...binding,
             state: e.state,
+            contextWindow,
             ...(e.state === "failed" && { code: e.code ?? "other" }),
             ...(diagnostic && { diagnostic }),
           },

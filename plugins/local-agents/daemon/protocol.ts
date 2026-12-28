@@ -166,6 +166,7 @@ export type DriverEvent =
       type: "turn";
       state: "ended" | "failed";
       cancelled?: boolean;
+      contextWindow?: Readonly<{ used: number; total: number }>;
       error?: string;
       code?: ExternalTurnFailureCode;
       diagnostic?: string;
