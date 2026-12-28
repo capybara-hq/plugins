@@ -6,7 +6,7 @@
 import { homedir } from "node:os";
 import type { ServiceAdmission, ServiceControlEnvelope, TreeStop } from "@capybara-hq/plugin-sdk";
 import { DeltaCoalescer, type EventEmitter } from "./events.js";
-import type { AgentRegistry, AgentRequest, DriverObservation } from "./protocol.js";
+import type { AgentKind, AgentRegistry, AgentRequest, DriverObservation } from "./protocol.js";
 import { executeRequest } from "./sessions/dispatch.js";
 import { readDispatchGeneration } from "./sessions/guards.js";
 import { closeAllSessions, controlTree, recoverSessions } from "./sessions/lifecycle.js";
@@ -43,6 +43,9 @@ export {
   SessionStore,
   TreeGone,
 };
+
+// Enable a driver only after verifying its readiness and exit on a real device.
+const VERIFIED_DRIVERS: ReadonlySet<AgentKind> = new Set();
 
 export interface SessionManagerOptions {
   store: SessionStore;
@@ -111,9 +114,14 @@ export class SessionManager {
   }
 
   /** Sample the challenged subset in one pass without opening the store or checking the filesystem. */
-  observe(placementId: string, treeIds: ReadonlySet<string>): Map<string, DriverObservation> {
+  observe(
+    placementId: string,
+    treeIds: ReadonlySet<string>,
+    verified: ReadonlySet<AgentKind> = VERIFIED_DRIVERS,
+  ): Map<string, DriverObservation> {
     const result = new Map<string, DriverObservation>();
-    if (this.closed || this.dispatchClosed || !placementId || !treeIds.size) return result;
+    if (this.closed || this.dispatchClosed || !placementId || !treeIds.size || !verified.size)
+      return result;
     const seen = new Set<string>();
     for (const live of this.live.values()) {
       const binding = live.binding;
@@ -129,6 +137,7 @@ export class SessionManager {
       }
       seen.add(binding.treeId);
       if (
+        !verified.has(live.meta.kind) ||
         live.revoked ||
         live.stopping ||
         live.endReason ||

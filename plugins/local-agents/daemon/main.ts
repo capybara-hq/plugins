@@ -17,6 +17,7 @@ import {
 import { RealRegistry } from "./drivers/registry.js";
 import { EventEmitter } from "./events.js";
 import { LaunchError } from "./failure.js";
+import { observeLaunch } from "./observation-channel.js";
 import {
   type AgentDetection,
   type AgentKind,
@@ -308,6 +309,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   });
   chmodSync(opts.socketPath, 0o600);
 
+  const observation = observeLaunch(opts.placementId, sessions);
   let closing = false;
   return {
     sessions,
@@ -318,6 +320,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       // The device lifeline guard signals SIGTERM on EOF. Fence buffered calls
       // synchronously, even if the crashed device left its marker behind.
       sessions.invalidateDispatch();
+      observation?.close();
       probes.close();
       await new Promise<void>((r) => {
         server.close(() => r());
