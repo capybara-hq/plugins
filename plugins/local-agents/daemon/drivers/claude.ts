@@ -540,7 +540,9 @@ export class ClaudeDriver extends BaseDriver {
       const errors = Array.isArray(m.errors) ? m.errors.filter((x) => typeof x === "string") : [];
       const why =
         str(m.result) || errors.join("\n") || `Claude Code ended the turn (${String(m.subtype)}).`;
-      this.endTurn("failed", vendorFailure(why));
+      const failure = vendorFailure(why);
+      if (failure.failureCode === "not_logged_in") this.commands?.reset();
+      this.endTurn("failed", failure);
       return;
     }
     this.endTurn("ended");

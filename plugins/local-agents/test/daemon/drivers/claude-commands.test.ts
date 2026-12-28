@@ -132,6 +132,37 @@ describe("Claude command evidence", () => {
     expect(driver.commandSnapshot()).toBeUndefined();
   });
 
+  it.each([
+    { result: "Not logged in · Please run /login", code: "not_logged_in" },
+    { result: "Network error", code: "network" },
+  ])(
+    "retires command evidence only for login loss on a failed result ($code)",
+    async ({ result, code }) => {
+      const { driver, recorder, start, frame, child } = open();
+      await start("hello");
+      await recorder.turn(1);
+      frame({ slash_commands: ["current"] });
+      const snapshot = driver.commandSnapshot();
+      expect(snapshot?.commands).toEqual([{ name: "current" }]);
+      await driver.send("hold", false);
+      frame({ type: "result", subtype: "success", is_error: true, result });
+      expect(await recorder.turn(2)).toMatchObject({
+        state: "failed",
+        code,
+        error: result,
+        diagnostic: result,
+      });
+      expect(child().exitCode).toBeNull();
+      if (code === "network") {
+        expect(driver.commandSnapshot()).toEqual(snapshot);
+        return;
+      }
+      expect(driver.commandSnapshot()).toBeUndefined();
+      frame({ slash_commands: ["late"] });
+      expect(driver.commandSnapshot()).toBeUndefined();
+    },
+  );
+
   it("keeps a pending approval intact and ignores a separate control probe", async () => {
     const { driver, recorder, start, frame, writes } = open();
     await start("ask");
