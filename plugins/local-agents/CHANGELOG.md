@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.28
+
+### Patch Changes
+
+- 0e0aa38: Keep command names and argument hints reported by Claude Code and ACP tools inside the current local session. Discard them when the process stops or the session changes. This prepares command suggestions without enabling command execution or requesting extra permissions.
+
 ## 0.1.0-rc.27
 
 ### Patch Changes
