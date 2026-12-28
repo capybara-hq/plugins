@@ -123,6 +123,9 @@ function buildLaunchOptions(
         });
         checkLiveAdmission(ctx, live, a, generation);
       },
+      ...(ctx.observationChanged && {
+        observationChanged: () => ctx.observationChanged?.(live),
+      }),
       exited: (reason) => {
         live.processExited = true;
         retireLive(ctx, live, reason);
@@ -323,6 +326,7 @@ async function answerSession(
     requireDispatch(ctx, generation);
     if (!(await live.driver.answer(original.requestId, req.optionId))) throw requestClosed();
     live.requests.delete(req.requestId);
+    if (!live.requests.size) ctx.observationChanged?.(live);
     live.meta.openRequests = (live.meta.openRequests ?? []).filter((r) => r !== pending);
     await ctx.store.write(live.meta);
     await emitState(ctx, req.conversationId, "running");

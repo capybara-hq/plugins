@@ -219,6 +219,7 @@ export class ClaudeDriver extends BaseDriver {
 
   protected async cancelTurn(): Promise<void> {
     this.interrupting = true;
+    this.observationChanged();
     this.control({ subtype: "interrupt" });
   }
 
@@ -393,11 +394,9 @@ export class ClaudeDriver extends BaseDriver {
       case "control_request":
         this.onControlRequest(str(m.request_id), obj(m.request));
         return;
-      case "control_cancel_request": {
-        const id = str(m.request_id);
-        for (const [k, r] of this.requests) if (r.controlId === id) this.requests.delete(k);
+      case "control_cancel_request":
+        this.cancelRequest(str(m.request_id));
         return;
-      }
       default:
     }
   }
@@ -421,7 +420,10 @@ export class ClaudeDriver extends BaseDriver {
       else this.commands?.clear(this.epoch);
     }
     if (!id || id === this.sessionId) return;
-    if (this.input) this.input.changed = true;
+    if (this.input && !this.input.changed) {
+      this.input.changed = true;
+      this.observationChanged();
+    }
     this.sessionId = id;
     this.emit({ type: "session", sessionId: id });
   }
@@ -503,7 +505,10 @@ export class ClaudeDriver extends BaseDriver {
     if (echo === "ambiguous") {
       // A conflicting terminal can invalidate activity but cannot settle a decision or
       // advance the queue. Late stream frames must not renew the old running signal.
-      if (m.type === "result") this.input.uncertainEnd = true;
+      if (m.type === "result" && !this.input.uncertainEnd) {
+        this.input.uncertainEnd = true;
+        this.observationChanged();
+      }
       return false;
     }
     if (echo === "unknown") return this.acceptUncorrelated(m);
@@ -548,6 +553,12 @@ export class ClaudeDriver extends BaseDriver {
     this.endTurn("ended");
   }
 
+  private cancelRequest(id: string | undefined) {
+    const waiting = this.requests.size > 0;
+    for (const [k, r] of this.requests) if (r.controlId === id) this.requests.delete(k);
+    if (waiting && !this.requests.size) this.observationChanged();
+  }
+
   private onControlRequest(controlId: string | undefined, request: Json | undefined): void {
     if (controlId === undefined) return;
     if (request?.subtype !== "can_use_tool") {
@@ -567,7 +578,7 @@ export class ClaudeDriver extends BaseDriver {
       ? request.permission_suggestions
       : [];
     const requestId = safeId(`perm-${this.nonce}-${controlId}`, 128);
-    this.requests.set(requestId, { controlId, input, suggestions });
+    this.trackRequest(this.requests, requestId, { controlId, input, suggestions });
     const reason = str(request.decision_reason);
     const what = summarize(input, 4000);
     this.emit({

@@ -468,7 +468,7 @@ export class CodexDriver extends BaseDriver {
       return;
     }
     const requestId = safeId(`a${this.nonce}-${String(id)}`, 128);
-    this.requests.set(requestId, {
+    this.trackRequest(this.requests, requestId, {
       rpcId: id,
       peer,
       results: new Map(ask.options.map((o) => [o.id, o.result])),
