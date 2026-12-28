@@ -377,3 +377,28 @@ it("does not attribute a late mutation response to a replacement process", async
   expect(await result).toEqual({ ack: "unknown", goal: undefined });
   expect(s.calls).toEqual([get, pause]);
 });
+
+it("observes terminal rejection while pause is still stalled", async () => {
+  const s = setup({ turnId: "one" });
+  s.replies.push({ goal: active }, deferred().promise, {}, { goal: paused });
+  const result = s.stop();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(s.calls).toEqual([get, pause]);
+  s.terminal.resolve(Promise.reject(new Error("Terminal stream closed")));
+  await vi.advanceTimersByTimeAsync(50);
+  expect(await result).toEqual({ goal: paused, turn: "unknown" });
+  expect(s.calls).toEqual([get, pause, interrupt, get]);
+});
+
+it.each([{ tokensUsed: 5 }, { timeUsedSeconds: 4 }])(
+  "discards a pause overtaken by usage at the same timestamp %#",
+  async (usage) => {
+    const s = setup({ turnId: "one" });
+    s.replies.push({ goal: active }, { goal: paused }, {}, { goal: paused });
+    const result = s.stop();
+    await vi.advanceTimersByTimeAsync(0);
+    s.live.goal = { ...active, ...usage };
+    s.finish();
+    expect(await result).toEqual({ goal: undefined, turn: "interrupted" });
+  },
+);

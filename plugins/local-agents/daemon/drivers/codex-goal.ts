@@ -94,7 +94,13 @@ function sameGoal(a: Goal, b: Goal): boolean {
 }
 function unchanged(a: Observation, b: Observation): boolean {
   if (!a || !b) return a === b;
-  return sameGoal(a, b) && a.updatedAt === b.updatedAt && a.status === b.status;
+  return (
+    sameGoal(a, b) &&
+    a.updatedAt === b.updatedAt &&
+    a.status === b.status &&
+    a.tokensUsed === b.tokensUsed &&
+    a.timeUsedSeconds === b.timeUsedSeconds
+  );
 }
 
 // The peer has its own request IDs and timeout. Bound this wait independently
@@ -121,14 +127,17 @@ async function bounded(work: Promise<unknown>, ms: number, signal: AbortSignal):
 export class CodexGoalOperation {
   private readonly pinned: Readonly<GoalBinding>;
   private readonly action: Readonly<GoalAction>;
+  private readonly terminal: Promise<unknown>;
   private used = false;
   constructor(
     action: GoalAction,
     private readonly live: () => GoalBinding | undefined,
     private readonly signal: AbortSignal,
     // Bound by the driver when this turn starts. Never use the next terminal event.
-    private readonly terminal: Promise<unknown>,
+    terminal: Promise<unknown>,
   ) {
+    // The terminal stream may close during a pending pause or before an early return.
+    this.terminal = terminal.catch(() => undefined);
     const binding = live();
     if (!binding) throw Error("No live Codex thread.");
     this.pinned = { ...binding, goal: binding.goal && { ...binding.goal } };
