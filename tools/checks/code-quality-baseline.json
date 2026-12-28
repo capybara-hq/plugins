@@ -259,10 +259,6 @@
   "plugins/openai/src/map-stream.ts": {
     "complexFunctions": 2
   },
-  "plugins/slack/src/channel.ts": {
-    "lines": 819,
-    "complexFunctions": 2
-  },
   "plugins/slack/src/directory.ts": {
     "complexFunctions": 1
   },
