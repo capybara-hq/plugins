@@ -81,10 +81,15 @@ export class AcpDriver extends BaseDriver {
   private peer: JsonRpcPeer | undefined;
   private commands: SessionCommands | undefined;
 
+  private liveCommands() {
+    const child = this.proc;
+    if (!child?.pid || child.killed || child.exitCode !== null || child.signalCode !== null) return;
+    return child.stdin.writable && child.stdout.readable ? this.commands : undefined;
+  }
+
   commandSnapshot() {
-    return this.peer && !this.applying
-      ? this.commands?.read(this.epoch, this.sessionId)
-      : undefined;
+    if (!this.peer || this.applying) return;
+    return this.liveCommands()?.read(this.epoch, this.sessionId);
   }
 
   protected readonly requests = new Map<string, OpenRequest>();
@@ -623,7 +628,7 @@ export class AcpDriver extends BaseDriver {
     if (epoch !== this.epoch || method !== "session/update") return;
     const u = obj(params.update);
     if (u?.sessionUpdate === "available_commands_update") {
-      this.commands?.observe(epoch, params.sessionId, u.availableCommands);
+      this.liveCommands()?.observe(epoch, params.sessionId, u.availableCommands);
       return;
     }
     if (!this.opened) {

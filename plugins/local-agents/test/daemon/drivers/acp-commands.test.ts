@@ -173,8 +173,17 @@ it("does not reuse a catalog after natural exit, even with the same epoch and ID
   const original = hooks();
   const child = launch.record.mock.calls[0]?.[0];
   const closed = once(child, "close");
+  const observations: Array<ReturnType<AcpDriver["commandSnapshot"]>> = [];
+  child.once("exit", () => {
+    observations.push(driver.commandSnapshot());
+    notify(report("buffered"));
+    observations.push(driver.commandSnapshot());
+  });
   child.stdin.end();
+  const afterEnd = driver.commandSnapshot();
   await closed;
+  expect(observations).toEqual([undefined, undefined]);
+  expect(afterEnd).toBeUndefined();
   expect(launch.exited).toHaveBeenCalledTimes(1);
   expect(driver.commandSnapshot()).toBeUndefined();
   vi.restoreAllMocks();
