@@ -118,6 +118,7 @@ async function openAppServer(
 type Terminal = Extract<DriverEvent, { type: "turn" }>;
 interface CodexTurn {
   proof?: CodexReplyProof;
+  startupId?: string;
   superseded?: boolean;
   firstMessageId?: string;
   acknowledgedId?: string;
@@ -127,6 +128,31 @@ interface CodexTurn {
   terminal?: Terminal;
   sample?: CodexSample;
   threadId?: string | undefined;
+}
+
+// Older responses omit history. Explicit history must be empty in both the
+// start reply and the optional thread/started announcement.
+function freshThreadId(start: Json, cwd: string): string | undefined {
+  const thread = obj(start.thread);
+  const id = str(thread?.id);
+  if (!thread || !id?.trim()) return;
+  for (const source of [start, thread]) {
+    if (
+      source.error != null ||
+      source.forkedFromId != null ||
+      source.parentThreadId != null ||
+      ("threadId" in source && source.threadId !== id) ||
+      ("cwd" in source && source.cwd !== cwd) ||
+      ("preview" in source && source.preview !== "") ||
+      ("turns" in source && (!Array.isArray(source.turns) || source.turns.length !== 0))
+    )
+      return;
+    if ("status" in source) {
+      const status = obj(source.status)?.type;
+      if (status !== "idle" && status !== "notLoaded") return;
+    }
+  }
+  return id;
 }
 
 export class CodexDriver extends BaseDriver {
@@ -165,7 +191,7 @@ export class CodexDriver extends BaseDriver {
     this.lastError = undefined;
     if (
       fresh &&
-      active.threadId === this.sessionId &&
+      active.startupId === this.sessionId &&
       !active.superseded &&
       this.active === active &&
       this.peer === peer &&
@@ -306,6 +332,14 @@ export class CodexDriver extends BaseDriver {
     return id === undefined ? undefined : safeId(`${this.nonce}-${id}`, 128);
   }
 
+  private observeStartup(start: Json, cwd: string, epoch: number) {
+    const active = this.active;
+    if (epoch !== this.epoch || !active || active.superseded) return;
+    const id = freshThreadId(start, cwd);
+    if (!id || (active.startupId && active.startupId !== id)) this.discardReply(epoch);
+    else active.startupId = id;
+  }
+
   private recordNewThread(
     r: Json,
     opts: NonNullable<CodexDriver["opts"]>,
@@ -316,13 +350,13 @@ export class CodexDriver extends BaseDriver {
     if (selected) checkThreadModel(opts, str(r.model), capabilities);
     const id = str(obj(r.thread)?.id);
     if (id === undefined) throw new Error("Codex started no thread.");
+    this.observeStartup(r, opts.cwd, epoch);
     this.sessionId = id;
     this.emit({ type: "session", sessionId: id }, epoch);
     return id;
   }
 
   private async launch(): Promise<JsonRpcPeer> {
-    const opening = this.active;
     const opts = this.opts;
     if (opts === undefined) throw new Error("This conversation has not started.");
     const file = this.binary();
@@ -344,6 +378,7 @@ export class CodexDriver extends BaseDriver {
       { cwd: opts.cwd, env: this.ctx.env },
       {
         onNotification: (method, params) => {
+          if (method === "thread/started") this.observeStartup(params, opts.cwd, epoch);
           if (opened && this.peer === peer) this.onNotification(method, params, epoch);
           else if (method.startsWith("turn/") || method.startsWith("item/") || method === "error")
             this.discardReply(epoch);
@@ -382,7 +417,6 @@ export class CodexDriver extends BaseDriver {
       } else {
         r = await peer.request<Json>("thread/start", settings, this.ms(REQUEST_TIMEOUT_MS));
         threadId = this.recordNewThread(r, opts, selected, capabilities, epoch);
-        if (opening) opening.threadId = threadId;
       }
       this.storage = threadStorage(r, threadId, opts.cwd);
     } catch (e) {
@@ -513,6 +547,7 @@ export class CodexDriver extends BaseDriver {
     if (
       [
         "error",
+        "thread/started",
         "turn/started",
         "turn/completed",
         "item/started",

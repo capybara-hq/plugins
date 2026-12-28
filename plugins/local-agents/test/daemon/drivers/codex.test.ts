@@ -796,6 +796,38 @@ it.each([
   },
 );
 
+it.each([
+  { turns: [{ id: "prior", status: "completed" }] },
+  { turns: null },
+  { turns: {} },
+  { turns: "unknown" },
+  { turns: [], preview: "previous prompt" },
+  { turns: [], forkedFromId: "previous" },
+  { turns: [], status: { type: "active" } },
+  { turns: [], error: { message: "failure" } },
+  { turns: [], threadId: "other" },
+  { turns: [], cwd: "/different" },
+])("keeps chat without first reply evidence on contradictory thread/start %j", async (fields) => {
+  const { d, m, rec } = open({ FAKE_THREAD_FIELDS: JSON.stringify(fields) });
+  await d.start(startOpts(m.dir, "hello"));
+  expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
+  expect(rec.messages()).toEqual(["echo: hello"]);
+  expect(d.observe()).toBe("idle");
+});
+
+it("accepts an explicitly empty idle thread", async () => {
+  const { d, m, rec } = open({
+    FAKE_THREAD_FIELDS: JSON.stringify({
+      turns: [],
+      preview: "",
+      forkedFromId: null,
+      status: { type: "idle" },
+    }),
+  });
+  await d.start(startOpts(m.dir, "hello"));
+  expect(await rec.turn(1)).toHaveProperty("replyMessageId", expect.any(String));
+});
+
 describe("Codex terminal evidence", () => {
   // Keep the fixture launch and real JSON-RPC parser. Take over only turn RPCs to control
   // notification order, including multiple frames delivered by one stdout callback.
@@ -1074,6 +1106,23 @@ describe("Codex terminal evidence", () => {
     expect(rec.messages()).toEqual(["OK_1"]);
     expect(rec.turns()).toEqual([{ type: "turn", state: "ended", contextWindow: window }]);
   });
+
+  it.each(["foreign", "prior", "empty"])(
+    "matches thread/started against the fresh launch (%s)",
+    async (mode) => {
+      const { started, id, threadId: t, emit, rec } = await begin();
+      const thread = {
+        id: mode === "foreign" ? "other" : t,
+        turns: mode === "prior" ? [{ id: "previous" }] : [],
+      };
+      emit({ method: "thread/started", params: { thread } }, ack(id), reply(t), done(t));
+      await started;
+      expect(rec.messages()).toEqual(["OK_1"]);
+      const terminal = await rec.turn(1);
+      if (mode === "empty") expect(terminal).toHaveProperty("replyMessageId", expect.any(String));
+      else expect(terminal).toEqual({ type: "turn", state: "ended" });
+    },
+  );
 
   it("never retries the first exchange after a failed start", async () => {
     const { started, id, threadId: t, emit, rec, d, next } = await begin();
