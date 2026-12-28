@@ -44,6 +44,7 @@ function setup(initial: Partial<GoalBinding> = {}) {
   const live: GoalBinding = {
     peer,
     generation: 1,
+    goalRevision: 1,
     threadId,
     version: "0.180.0-alpha.5.1",
     turnId: null,
@@ -402,3 +403,39 @@ it.each([{ tokensUsed: 5 }, { timeUsedSeconds: 4 }])(
     expect(await result).toEqual({ goal: undefined, turn: "interrupted" });
   },
 );
+
+it.each(["received", "lost"])(
+  "reconciles resume on the same thread when a new turn precedes a %s reply",
+  async (delivery) => {
+    const s = setup({ goal: paused });
+    const reply = deferred();
+    s.replies.push({ goal: paused }, reply.promise, { goal: active });
+    const result = s.run({ kind: "resume" });
+    await vi.advanceTimersByTimeAsync(0);
+    s.live.turnId = "next";
+    if (delivery === "received") reply.resolve({ goal: active });
+    else await vi.advanceTimersByTimeAsync(50);
+    expect(await result).toEqual({
+      ack: delivery === "received" ? "accepted" : "unknown",
+      goal: active,
+    });
+    expect(s.calls).toEqual([
+      get,
+      ["thread/goal/set", { threadId, origin: "user", status: "active" }],
+      get,
+    ]);
+  },
+);
+
+it("rejects a stale pause when reactivation restores identical values before the terminal", async () => {
+  const s = setup({ turnId: "one" });
+  s.replies.push({ goal: active }, { goal: paused }, {}, { goal: paused });
+  const result = s.stop();
+  await vi.advanceTimersByTimeAsync(0);
+  s.live.goal = paused;
+  s.live.goalRevision++;
+  s.live.goal = active;
+  s.live.goalRevision++;
+  s.finish();
+  expect(await result).toEqual({ goal: undefined, turn: "interrupted" });
+});

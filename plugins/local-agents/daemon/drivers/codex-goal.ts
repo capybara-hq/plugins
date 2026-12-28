@@ -22,6 +22,8 @@ export type GoalAction =
 export interface GoalBinding {
   peer: { request(method: Method, params: unknown, timeoutMs: number): Promise<unknown> };
   generation: number;
+  // Advance on every goal notification, even if the values repeat within one second.
+  goalRevision: number;
   version: string;
   threadId: string;
   turnId: string | null;
@@ -161,24 +163,29 @@ export class CodexGoalOperation {
     return now;
   }
 
-  private matches(): boolean {
+  private matches(scope: "turn" | "thread" = "turn"): boolean {
     const now = this.current();
     if (!now) return false;
-    if (now.turnId === this.pinned.turnId) return true;
+    if (scope === "thread" || now.turnId === this.pinned.turnId) return true;
     return this.action.kind === "stop" && now.turnId === null;
   }
 
   // A notification can overtake a read while we wait for terminal evidence.
   // Accept it only if the live binding stayed pinned or agrees with the read.
-  private confirmed(readback: Observation): Observation {
+  private confirmed(readback: Observation, scope: "turn" | "thread" = "turn"): Observation {
     const now = this.current();
-    if (!now || !this.matches()) return;
-    if (unchanged(this.pinned.goal, now.goal) || unchanged(now.goal, readback)) return readback;
+    if (!now || !this.matches(scope)) return;
+    const pinned =
+      now.goalRevision === this.pinned.goalRevision && unchanged(this.pinned.goal, now.goal);
+    if (pinned || unchanged(now.goal, readback)) return readback;
   }
 
   private async request(method: Method, fields: Record<string, unknown>, until: number) {
     const ms = Math.floor(until - performance.now());
-    if (ms <= 0 || !this.matches()) return;
+    // Dispatch writes only against the pinned turn. A get is read-only and
+    // the caller may be reconciling a mutation that has already started work.
+    if (ms <= 0 || !this.current()) return;
+    if (method !== "thread/goal/get" && !this.matches()) return;
     const { peer, threadId, version } = this.pinned;
     if (method !== "turn/interrupt" && version !== reviewedVersion) return;
     try {
@@ -187,15 +194,16 @@ export class CodexGoalOperation {
         ms,
         this.signal,
       );
-      if (this.matches()) return result;
+      if (this.current()) return result;
     } catch {
       return undefined;
     }
   }
 
-  private async read(until: number): Promise<Observation> {
+  private async read(until: number, scope: "turn" | "thread" = "turn"): Promise<Observation> {
+    if (!this.matches(scope)) return;
     const reply = await this.request("thread/goal/get", {}, until);
-    if (this.matches()) return observation(reply, this.pinned.threadId);
+    if (this.matches(scope)) return observation(reply, this.pinned.threadId);
   }
 
   private allowed(): boolean {
@@ -204,6 +212,7 @@ export class CodexGoalOperation {
     if (
       !now ||
       now.turnId !== p.turnId ||
+      now.goalRevision !== p.goalRevision ||
       !unchanged(p.goal, now.goal) ||
       p.version !== reviewedVersion
     )
@@ -249,7 +258,7 @@ export class CodexGoalOperation {
     } else fields.status = action.kind === "resume" ? "active" : "paused";
     const reply = await this.request("thread/goal/set", fields, until);
     const after = observation(reply, this.pinned.threadId);
-    if (!after || !this.matches()) return "unknown";
+    if (!after || !this.current()) return "unknown";
     if (action.kind === "set") {
       if (
         after.objective !== action.objective ||
@@ -306,9 +315,10 @@ export class CodexGoalOperation {
     }
     const ack = await this.mutate(half);
     if (!ack) return { goal: undefined };
-    if (!this.matches()) return { ack: "unknown", goal: undefined };
-    const goal = await this.read(end);
-    if (!this.matches()) return { ack: "unknown", goal: undefined };
-    return { ack, goal: this.confirmed(goal) };
+    // Resume may already have launched another turn. Report only thread
+    // evidence, without attributing that turn to this operation.
+    const goal = await this.read(end, "thread");
+    if (!this.current()) return { ack: "unknown", goal: undefined };
+    return { ack, goal: this.confirmed(goal, "thread") };
   }
 }
