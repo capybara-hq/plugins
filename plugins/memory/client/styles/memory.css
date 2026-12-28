@@ -862,7 +862,8 @@
   .cx-memory-panel {
     width: auto;
     max-width: none;
-    max-height: 50%;
+    /* Reserve the same share while loading, reading and editing to keep the graph stable. */
+    flex-basis: 50%;
   }
 }
 
