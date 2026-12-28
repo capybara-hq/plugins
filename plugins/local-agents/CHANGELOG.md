@@ -1,5 +1,16 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.31
+
+### Patch Changes
+
+- 52a6a92: Confirm the ordered reply fragments for eligible new Codex conversations. If policy permits,
+  the platform may send up to 256 Unicode code points each from the first prompt and first visible
+  reply to the configured title model. Existing conversations, failed turns and turns with extra
+  user input are excluded. Manual titles take precedence.
+- d9e39da: Prepare a version-gated Codex adapter for goal controls and bounded interruption.
+  The adapter is internal and does not enable commands or change the current Stop button.
+
 ## 0.1.0-rc.30
 
 ### Patch Changes
