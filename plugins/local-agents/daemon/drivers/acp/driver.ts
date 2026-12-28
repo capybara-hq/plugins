@@ -40,6 +40,7 @@ export class AcpDriver extends BaseDriver {
   private version: string | undefined;
   private mode!: LocalAgentModeSpec;
   private session: Json = {};
+  private sessionBound = false;
   private resumable = false;
   private readonly configured = new Map<string, string>();
   private restore = false;
@@ -198,8 +199,9 @@ export class AcpDriver extends BaseDriver {
         this.opened = true;
       },
       matchesSession: (id, cwd) => this.matchesSession(id, cwd),
-      setResumable: (resumable) => {
-        this.resumable = resumable;
+      setSessionBinding: (same, canResume) => {
+        this.sessionBound = same;
+        this.resumable = same && canResume;
       },
       emit: (event, eventEpoch) => this.emit(event, eventEpoch),
       onNotification: (method, params, ep) => this.onNotification(method, params, ep),
@@ -326,6 +328,8 @@ export class AcpDriver extends BaseDriver {
     this.prompting = false;
     const { stopReason: reason, sessionId, cwd } = result;
     if (!this.matchesSession(sessionId, cwd)) {
+      // A later prompt can omit both fields. Only opening a session can restore the binding.
+      this.sessionBound = false;
       this.resumable = false;
       commands?.reset();
     }
@@ -349,7 +353,7 @@ export class AcpDriver extends BaseDriver {
       this.endTurn("failed", outcome.error);
       return;
     }
-    this.confirmed("idle", outcome.confirmedAttempt ? "attempt" : undefined);
+    if (this.sessionBound) this.confirmed("idle", outcome.confirmedAttempt ? "attempt" : undefined);
     this.endTurn("ended");
   }
 

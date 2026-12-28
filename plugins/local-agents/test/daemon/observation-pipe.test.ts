@@ -1,89 +1,26 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
-import { connect, createServer, type Socket } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import {
-  decodeLocalObservationMachineFrame,
-  encodeLocalObservationKernelFrame,
-  encodeLocalObservationMachineFrame,
-  encodeServiceMessage,
-  type LocalObservationKernelFrame,
-  type LocalObservationMachineFrame,
-  ServiceMessageDecoder,
-} from "@capybara-hq/plugin-sdk";
+import { encodeServiceMessage } from "@capybara-hq/plugin-sdk";
 import { afterEach, expect, it, vi } from "vitest";
-import { attachObservationPipe } from "../../daemon/observation-pipe.js";
 import type { DriverObservation } from "../../daemon/protocol.js";
-
-const identity = { generation: 20, incarnation: randomUUID() };
-const placementId = randomUUID();
-const registration = {
-  ...identity,
-  type: "register" as const,
+import {
+  cap,
+  challenge,
+  identity,
+  observationWire,
   placementId,
-  digest: `sha256:${"a".repeat(64)}`,
-};
-const cap = 8192;
-const register = (frame = registration) =>
-  Buffer.from(encodeServiceMessage(encodeLocalObservationMachineFrame(frame, cap)));
-function challenge(treeIds: string[], overrides: Partial<LocalObservationKernelFrame> = {}) {
-  return Buffer.from(
-    encodeServiceMessage(
-      encodeLocalObservationKernelFrame(
-        {
-          ...identity,
-          type: "challenge",
-          index: 0,
-          total: 1,
-          challenge: randomUUID(),
-          treeIds,
-          ...overrides,
-        },
-        cap,
-      ),
-    ),
-  );
-}
+  register,
+  registration,
+} from "./observation-wire.js";
 
-const cleanups: (() => void)[] = [];
 afterEach(() => {
-  for (const cleanup of cleanups.splice(0)) cleanup();
   vi.restoreAllMocks();
 });
 
 async function fixture() {
-  const dir = mkdtempSync(join(tmpdir(), "obs-"));
-  const path = join(dir, "io");
-  const server = createServer();
-  const sockets: Socket[] = [];
-  cleanups.push(() => {
-    for (const s of sockets) s.destroy();
-    server.close();
-    rmSync(dir, { recursive: true, force: true });
-  });
-  server.listen(path);
-  await once(server, "listening");
-  const accepted = once(server, "connection");
-  const daemon = connect(path);
-  sockets.push(daemon);
-  const [peer] = (await accepted) as [Socket];
-  sockets.push(peer);
   const states = new Map<string, DriverObservation>();
   const sample = vi.fn((_placement: string, _selected: ReadonlySet<string>) => states);
-  const decoder = new ServiceMessageDecoder();
-  const replies: LocalObservationMachineFrame[] = [];
-  peer.on("data", (chunk: Buffer) => {
-    for (const raw of decoder.push(chunk))
-      replies.push(decodeLocalObservationMachineFrame(raw, cap));
-  });
-  const pipe = attachObservationPipe(daemon, placementId, sample);
-  async function next() {
-    while (!replies.length) await once(peer, "data");
-    return replies.shift();
-  }
-  return { peer, daemon, states, sample, pipe, next };
+  return { ...(await observationWire(sample)), states, sample };
 }
 
 it("echoes exactly one split register and samples coalesced fragments in server order", async () => {
