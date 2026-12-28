@@ -148,117 +148,121 @@ function recommendationOf(
   return { optionId: String(r.optionId ?? ""), why: String(r.why ?? "") };
 }
 
+type ToolCall = Parameters<Parameters<typeof guarded>[0]>[1];
+
+async function handleDecisionAsk(deps: ToolDeps, input: Record<string, unknown>, call: ToolCall) {
+  const { db } = deps;
+  const person = personOf(call);
+  const { item, project } = await itemByKey(db, call.orgId, person, str(input, "key"));
+  if (typeof input.blocking !== "boolean") {
+    throw new CollabError("invalid_input", 'Missing "blocking" (true or false).');
+  }
+  const blocking = input.blocking;
+  const addresseeArg = optStr(input, "addressee");
+  const addressee = addresseeArg
+    ? await resolvePerson(deps, call.orgId, project.id, person, addresseeArg)
+    : undefined;
+  const deadlineHours = typeof input.deadlineHours === "number" ? input.deadlineHours : undefined;
+  const id = randomUUID();
+  const decision = await writing(deps, call, (actor) =>
+    askDecision(
+      db,
+      call.orgId,
+      actor,
+      {
+        itemId: item.id,
+        question: str(input, "question"),
+        options: optionsOf(input),
+        recommendation: recommendationOf(input),
+        blocking,
+        addressee,
+        deadlineHours,
+      },
+      { id, guard: stillAssignedGuard(deps, call), decisions: decisionEffects },
+    ),
+  );
+  const names = await namesOf(deps, call.orgId, [decision.addressee_account_id]);
+  const who = names.get(decision.addressee_account_id) ?? decision.addressee_account_id;
+  const key = keyOf(project.key, item);
+  const next = blocking
+    ? "Stop work that depends on this answer; the answer will arrive in this conversation."
+    : "Proceed with the recommended option; the answer will arrive in this conversation.";
+  if (decision.id !== id) {
+    return result(
+      `You already asked ${who} this on ${key}; it is still open (decision ${decision.id}). ${next}`,
+      { zh: `已询问过 ${who}`, en: `Already asked ${who}` },
+    );
+  }
+  return result(`Asked ${who}. ${next} (decision ${decision.id} on ${key})`, {
+    zh: `已询问 ${who}`,
+    en: `Asked ${who}`,
+  });
+}
+
+async function handleDecisionList(deps: ToolDeps, input: Record<string, unknown>, call: ToolCall) {
+  const { db } = deps;
+  const person = personOf(call);
+  const limit =
+    typeof input.limit === "number"
+      ? Math.min(Math.max(1, Math.trunc(input.limit)), MAX_LIMIT)
+      : DEFAULT_LIMIT;
+  let q = db
+    .selectFrom("decisions as d")
+    .innerJoin("items as i", "i.id", "d.item_id")
+    .innerJoin("projects as p", "p.id", "i.project_id")
+    .innerJoin("project_members as m", (j) =>
+      j.onRef("m.project_id", "=", "p.id").on("m.account_id", "=", person),
+    )
+    .selectAll("d")
+    .select(["p.key as project_key", "i.number", "i.title"])
+    .where("d.org_id", "=", call.orgId)
+    .where("i.org_id", "=", call.orgId)
+    .where("p.org_id", "=", call.orgId)
+    .where("m.org_id", "=", call.orgId);
+  const key = optStr(input, "key");
+  if (key) q = q.where("d.item_id", "=", (await itemByKey(db, call.orgId, person, key)).item.id);
+  const state = optStr(input, "state") ?? "open";
+  if (state !== "any") q = q.where("d.state", "=", state as DecisionState);
+  // Every recipient counts (each confirmer of a gate several members may confirm).
+  if (input.addressedToMe === true) {
+    q = q.where(
+      sql<SqlBool>`(d.addressee_account_id = ${person} OR ${person} = ANY(d.addressees))`,
+    );
+  }
+  const rows = await q.orderBy("d.created_at", "desc").limit(limit).execute();
+  if (rows.length === 0) {
+    return result(`No ${state === "any" ? "" : `${state} `}decisions match.`);
+  }
+  const names = await namesOf(deps, call.orgId, [
+    ...rows.map((r) => r.addressee_account_id),
+    ...rows.map((r) => r.asker.accountId),
+  ]);
+  const lines = rows.map((r) => {
+    const options = (r.options as { id: string; label: string }[])
+      .map((o) => `${o.id} "${o.label}"`)
+      .join(", ");
+    const gate = r.gate_target ? ` gate to "${r.gate_target}";` : "";
+    const answer = r.answer ? ` answer: ${JSON.stringify(r.answer)};` : "";
+    return (
+      `- ${r.id} on ${r.project_key}-${r.number} "${r.title}" [${r.kind}, ${r.state}${r.blocking ? ", blocking" : ""}]:${gate} ` +
+      `"${r.question}" asked by ${actorLabel(names, r.asker)}, waiting on ${personLabel(names, r.addressee_account_id)}; options: ${options || "free text"};${answer}`
+    );
+  });
+  return result(`${rows.length} decisions:\n${lines.join("\n")}`, {
+    zh: `列出 ${rows.length} 个决策`,
+    en: `Listed ${rows.length} decisions`,
+  });
+}
+
 /** Registers decision_ask and decision_list (no answer tool: only a person answers). */
 export function registerDecisionTools(deps: ToolDeps): void {
   const { ctx } = deps;
   ctx.tools.register(
     DECISION_ASK,
-    guarded(async (input, call) => {
-      const { db } = deps;
-      const person = personOf(call);
-      const { item, project } = await itemByKey(db, call.orgId, person, str(input, "key"));
-      if (typeof input.blocking !== "boolean") {
-        throw new CollabError("invalid_input", 'Missing "blocking" (true or false).');
-      }
-      const blocking = input.blocking;
-      const addresseeArg = optStr(input, "addressee");
-      const addressee = addresseeArg
-        ? await resolvePerson(deps, call.orgId, project.id, person, addresseeArg)
-        : undefined;
-      const deadlineHours =
-        typeof input.deadlineHours === "number" ? input.deadlineHours : undefined;
-      const id = randomUUID();
-      const decision = await writing(deps, call, (actor) =>
-        askDecision(
-          db,
-          call.orgId,
-          actor,
-          {
-            itemId: item.id,
-            question: str(input, "question"),
-            options: optionsOf(input),
-            recommendation: recommendationOf(input),
-            blocking,
-            addressee,
-            deadlineHours,
-          },
-          { id, guard: stillAssignedGuard(deps, call), decisions: decisionEffects },
-        ),
-      );
-      const names = await namesOf(deps, call.orgId, [decision.addressee_account_id]);
-      const who = names.get(decision.addressee_account_id) ?? decision.addressee_account_id;
-      const key = keyOf(project.key, item);
-      const next = blocking
-        ? "Stop work that depends on this answer; the answer will arrive in this conversation."
-        : "Proceed with the recommended option; the answer will arrive in this conversation.";
-      if (decision.id !== id) {
-        return result(
-          `You already asked ${who} this on ${key}; it is still open (decision ${decision.id}). ${next}`,
-          { zh: `已询问过 ${who}`, en: `Already asked ${who}` },
-        );
-      }
-      return result(`Asked ${who}. ${next} (decision ${decision.id} on ${key})`, {
-        zh: `已询问 ${who}`,
-        en: `Asked ${who}`,
-      });
-    }),
+    guarded((input, call) => handleDecisionAsk(deps, input, call)),
   );
   ctx.tools.register(
     DECISION_LIST,
-    guarded(async (input, call) => {
-      const { db } = deps;
-      const person = personOf(call);
-      const limit =
-        typeof input.limit === "number"
-          ? Math.min(Math.max(1, Math.trunc(input.limit)), MAX_LIMIT)
-          : DEFAULT_LIMIT;
-      let q = db
-        .selectFrom("decisions as d")
-        .innerJoin("items as i", "i.id", "d.item_id")
-        .innerJoin("projects as p", "p.id", "i.project_id")
-        .innerJoin("project_members as m", (j) =>
-          j.onRef("m.project_id", "=", "p.id").on("m.account_id", "=", person),
-        )
-        .selectAll("d")
-        .select(["p.key as project_key", "i.number", "i.title"])
-        .where("d.org_id", "=", call.orgId)
-        .where("i.org_id", "=", call.orgId)
-        .where("p.org_id", "=", call.orgId)
-        .where("m.org_id", "=", call.orgId);
-      const key = optStr(input, "key");
-      if (key)
-        q = q.where("d.item_id", "=", (await itemByKey(db, call.orgId, person, key)).item.id);
-      const state = optStr(input, "state") ?? "open";
-      if (state !== "any") q = q.where("d.state", "=", state as DecisionState);
-      // Every recipient counts (each confirmer of a gate several members may confirm).
-      if (input.addressedToMe === true) {
-        q = q.where(
-          sql<SqlBool>`(d.addressee_account_id = ${person} OR ${person} = ANY(d.addressees))`,
-        );
-      }
-      const rows = await q.orderBy("d.created_at", "desc").limit(limit).execute();
-      if (rows.length === 0) {
-        return result(`No ${state === "any" ? "" : `${state} `}decisions match.`);
-      }
-      const names = await namesOf(deps, call.orgId, [
-        ...rows.map((r) => r.addressee_account_id),
-        ...rows.map((r) => r.asker.accountId),
-      ]);
-      const lines = rows.map((r) => {
-        const options = (r.options as { id: string; label: string }[])
-          .map((o) => `${o.id} "${o.label}"`)
-          .join(", ");
-        const gate = r.gate_target ? ` gate to "${r.gate_target}";` : "";
-        const answer = r.answer ? ` answer: ${JSON.stringify(r.answer)};` : "";
-        return (
-          `- ${r.id} on ${r.project_key}-${r.number} "${r.title}" [${r.kind}, ${r.state}${r.blocking ? ", blocking" : ""}]:${gate} ` +
-          `"${r.question}" asked by ${actorLabel(names, r.asker)}, waiting on ${personLabel(names, r.addressee_account_id)}; options: ${options || "free text"};${answer}`
-        );
-      });
-      return result(`${rows.length} decisions:\n${lines.join("\n")}`, {
-        zh: `列出 ${rows.length} 个决策`,
-        en: `Listed ${rows.length} decisions`,
-      });
-    }),
+    guarded((input, call) => handleDecisionList(deps, input, call)),
   );
 }

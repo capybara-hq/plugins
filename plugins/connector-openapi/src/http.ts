@@ -193,10 +193,13 @@ export function resolveBaseUrl(server: string | null, baseUrl: string | undefine
   return u;
 }
 
-const scalar = (v: unknown): string =>
-  v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+function scalar(v: unknown): string {
+  if (v === null || v === undefined) return "";
+  if (typeof v === "object") return JSON.stringify(v);
+  return String(v);
+}
 
-/** 路径参数（simple 风格）：数组逗号拼接，对象 `k,v,k,v`（explode 时 `k=v,k=v`）。 */
+/** Path parameter (simple style): comma-joined arrays, `k,v,k,v` objects (`k=v,k=v` when exploded). */
 function pathValue(p: RouteParam, v: unknown): string {
   if (p.json) return JSON.stringify(v);
   if (Array.isArray(v)) return v.map(scalar).join(",");
@@ -208,57 +211,68 @@ function pathValue(p: RouteParam, v: unknown): string {
   return scalar(v);
 }
 
-/** query 参数：form（默认 explode）、spaceDelimited / pipeDelimited、deepObject。 */
+function queryArraySeparator(style: string): string {
+  if (style === "spaceDelimited") return " ";
+  if (style === "pipeDelimited") return "|";
+  return ",";
+}
+
+function appendQueryArray(q: URLSearchParams, p: RouteParam, v: readonly unknown[]): void {
+  if (p.explode) {
+    for (const x of v) q.append(p.name, scalar(x));
+    return;
+  }
+  q.append(p.name, v.map(scalar).join(queryArraySeparator(p.style)));
+}
+
+function appendQueryObject(q: URLSearchParams, p: RouteParam, v: Record<string, unknown>): void {
+  if (p.style === "deepObject") {
+    for (const [k, x] of Object.entries(v)) q.append(`${p.name}[${k}]`, scalar(x));
+    return;
+  }
+  if (p.explode) {
+    for (const [k, x] of Object.entries(v)) q.append(k, scalar(x));
+    return;
+  }
+  q.append(
+    p.name,
+    Object.entries(v)
+      .flatMap(([k, x]) => [k, scalar(x)])
+      .join(","),
+  );
+}
+
+/** Query parameter: form (default explode), spaceDelimited / pipeDelimited, deepObject. */
 function appendQuery(q: URLSearchParams, p: RouteParam, v: unknown): void {
   if (p.json) {
     q.append(p.name, JSON.stringify(v));
     return;
   }
   if (Array.isArray(v)) {
-    if (p.explode) {
-      for (const x of v) q.append(p.name, scalar(x));
-    } else {
-      const sep = p.style === "spaceDelimited" ? " " : p.style === "pipeDelimited" ? "|" : ",";
-      q.append(p.name, v.map(scalar).join(sep));
-    }
+    appendQueryArray(q, p, v);
     return;
   }
   if (isObj(v)) {
-    if (p.style === "deepObject") {
-      for (const [k, x] of Object.entries(v)) q.append(`${p.name}[${k}]`, scalar(x));
-    } else if (p.explode) {
-      for (const [k, x] of Object.entries(v)) q.append(k, scalar(x));
-    } else {
-      q.append(
-        p.name,
-        Object.entries(v)
-          .flatMap(([k, x]) => [k, scalar(x)])
-          .join(","),
-      );
-    }
+    appendQueryObject(q, p, v);
     return;
   }
   q.append(p.name, scalar(v));
 }
 
 interface BuiltRequest {
-  /** 路径与 query（不含鉴权注入），每次发送时再补上鉴权。 */
+  /** Path and query without auth injection; auth is attached on each send. */
   url: URL;
   headers: Record<string, string>;
   body?: string;
 }
 
-/** 由工具参数构造请求（不含鉴权）；参数问题 → ToolError（说明哪个参数、怎么改）。 */
-export function buildRequest(op: Route, input: unknown, base: URL): BuiltRequest {
-  const inp = isObj(input) ? input : {};
-  const group = (k: string) => (isObj(inp[k]) ? (inp[k] as Record<string, unknown>) : {});
-  const pathArgs = group("path");
-  const queryArgs = group("query");
-  const headerArgs = group("headers");
-  const byLoc = (loc: RouteParam["in"]) => op.params.filter((p) => p.in === loc);
-
-  const path = op.path.replace(/\{([^}]+)\}/g, (_m, name: string) => {
-    const p = byLoc("path").find((x) => x.name === name);
+function buildEncodedPath(
+  op: Route,
+  pathParams: readonly RouteParam[],
+  pathArgs: Record<string, unknown>,
+): string {
+  return op.path.replace(/\{([^}]+)\}/g, (_m, name: string) => {
+    const p = pathParams.find((x) => x.name === name);
     const v = pathArgs[name];
     if (v === undefined || v === null || !p) {
       throw new ToolError(`Missing path parameter "${name}"; pass it as path.${name} and retry.`);
@@ -271,11 +285,14 @@ export function buildRequest(op: Route, input: unknown, base: URL): BuiltRequest
     }
     return encodeURIComponent(s);
   });
+}
 
-  // 多个参数拼起来也可能成为 `.` / `..` 段（如 `/{a}{b}`，a = b = "."）；逐段检查，含逐层解码后的 %2e 形式
-  // 取值都经 encodeURIComponent（"/" 被编码），替换前后段数一致，可按下标找回模板段里的参数名
-  const templateSegs = op.path.split("/");
-  for (const [i, seg] of path.split("/").entries()) {
+function assertNoDotSegments(templatePath: string, encodedPath: string): void {
+  // Multiple parameters can combine into `.` / `..` (e.g. `/{a}{b}` with a = b = "."); inspect
+  // each segment including percent-decoded forms. Because values are encodeURIComponent-encoded,
+  // segment indexes match the template so we can report the contributing parameter names.
+  const templateSegs = templatePath.split("/");
+  for (const [i, seg] of encodedPath.split("/").entries()) {
     let d = seg;
     for (let round = 0; round < 3; round++) {
       if (d === "." || d === "..") {
@@ -291,17 +308,20 @@ export function buildRequest(op: Route, input: unknown, base: URL): BuiltRequest
       }
     }
   }
+}
 
-  const url = new URL(base.href);
-  url.hash = "";
-  url.pathname = `${url.pathname.replace(/\/+$/, "")}${path}`;
-  for (const p of byLoc("query")) {
-    const v = queryArgs[p.name];
-    if (v !== undefined) appendQuery(url.searchParams, p, v);
-  }
+function formatHeaderValue(p: RouteParam, v: unknown): string {
+  if (p.json) return JSON.stringify(v);
+  if (Array.isArray(v)) return v.map(scalar).join(",");
+  return scalar(v);
+}
 
+function buildRequestHeaders(
+  headerParams: readonly RouteParam[],
+  headerArgs: Record<string, unknown>,
+): Record<string, string> {
   const headers: Record<string, string> = { accept: "application/json, */*;q=0.8" };
-  const declared = new Map(byLoc("header").map((p) => [p.name.toLowerCase(), p]));
+  const declared = new Map(headerParams.map((p) => [p.name.toLowerCase(), p]));
   for (const [name, v] of Object.entries(headerArgs)) {
     const lower = name.toLowerCase();
     if (RESERVED_HEADERS.has(lower) || CREDENTIAL_HEADER.test(lower)) {
@@ -316,12 +336,8 @@ export function buildRequest(op: Route, input: unknown, base: URL): BuiltRequest
       );
     }
     if (v === undefined) continue;
-    const value = p.json
-      ? JSON.stringify(v)
-      : Array.isArray(v)
-        ? v.map(scalar).join(",")
-        : scalar(v);
-    // 头值只能是可见 ASCII / Latin-1 与空格、制表符（换行会被拒绝，也防请求头注入）
+    const value = formatHeaderValue(p, v);
+    // Header values must contain only visible ASCII / Latin-1, spaces, and tabs (rejects CR/LF).
     if (!/^[\t\x20-\x7e\x80-\xff]*$/.test(value)) {
       throw new ToolError(
         `Header "${name}" has characters that are not allowed in HTTP headers (such as line breaks or non-Latin-1 text); pass a plain ASCII value.`,
@@ -329,23 +345,43 @@ export function buildRequest(op: Route, input: unknown, base: URL): BuiltRequest
     }
     headers[p.name] = value;
   }
+  return headers;
+}
 
-  if (op.body) {
-    if (inp.body === undefined) {
-      if (op.body.required) {
-        throw new ToolError("This operation needs a request body; pass it as body and retry.");
-      }
-    } else {
-      headers["content-type"] = op.body.mediaType;
-      const body = op.body.json
-        ? JSON.stringify(inp.body)
-        : typeof inp.body === "string"
-          ? inp.body
-          : JSON.stringify(inp.body);
-      return { url, headers, body };
-    }
+function serializeRequestBody(json: boolean, rawBody: unknown): string {
+  if (json) return JSON.stringify(rawBody);
+  if (typeof rawBody === "string") return rawBody;
+  return JSON.stringify(rawBody);
+}
+
+/** Builds a request from tool arguments (without auth); parameter errors throw ToolError. */
+export function buildRequest(op: Route, input: unknown, base: URL): BuiltRequest {
+  const inp = isObj(input) ? input : {};
+  const group = (k: string) => (isObj(inp[k]) ? (inp[k] as Record<string, unknown>) : {});
+  const byLoc = (loc: RouteParam["in"]) => op.params.filter((p) => p.in === loc);
+
+  const path = buildEncodedPath(op, byLoc("path"), group("path"));
+  assertNoDotSegments(op.path, path);
+
+  const url = new URL(base.href);
+  url.hash = "";
+  url.pathname = `${url.pathname.replace(/\/+$/, "")}${path}`;
+  const queryArgs = group("query");
+  for (const p of byLoc("query")) {
+    const v = queryArgs[p.name];
+    if (v !== undefined) appendQuery(url.searchParams, p, v);
   }
-  return { url, headers };
+
+  const headers = buildRequestHeaders(byLoc("header"), group("headers"));
+  if (!op.body) return { url, headers };
+  if (inp.body === undefined) {
+    if (op.body.required) {
+      throw new ToolError("This operation needs a request body; pass it as body and retry.");
+    }
+    return { url, headers };
+  }
+  headers["content-type"] = op.body.mediaType;
+  return { url, headers, body: serializeRequestBody(op.body.json, inp.body) };
 }
 
 const TEXT_TYPE =

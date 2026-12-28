@@ -132,6 +132,13 @@ function displayTitle(raw: unknown): string | undefined {
   return cut === "" ? undefined : cut;
 }
 
+function firstNonEmptyString(...values: unknown[]): string | undefined {
+  for (const v of values) {
+    if (typeof v === "string" && v.trim() !== "") return v.trim();
+  }
+  return undefined;
+}
+
 /**
  * An MCP tool list item -> ToolSpec: only name / description / inputSchema / annotations, plus the
  * display-only title (the MCP `title`, else `annotations.title`, cleaned by {@link displayTitle}).
@@ -140,12 +147,7 @@ function mapTool(raw: Record<string, unknown>, log: Logger): ToolSpec {
   const name = String(raw.name);
   const ann = isObj(raw.annotations) ? raw.annotations : {};
   // The description fallback keeps the raw (trimmed) MCP title, as before.
-  const mcpTitle =
-    typeof raw.title === "string" && raw.title.trim() !== ""
-      ? raw.title.trim()
-      : typeof ann.title === "string" && ann.title.trim() !== ""
-        ? ann.title.trim()
-        : undefined;
+  const mcpTitle = firstNonEmptyString(raw.title, ann.title);
   const title = displayTitle(raw.title) ?? displayTitle(ann.title);
   let description = typeof raw.description === "string" ? raw.description.trim() : "";
   if (description === "") {
@@ -296,6 +298,43 @@ async function guarded<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
+async function sendOnce(
+  net: NetFetch,
+  endpoint: McpEndpoint,
+  args: ConnectorOpenArgs,
+  input: string | URL,
+  init?: RequestInit,
+): Promise<Response> {
+  // a one-use reference: ctx.net attaches the credential itself, the plugin never sees it
+  const { secretRef } = await args.auth();
+  const url = new URL(input);
+  const headers = new Headers(init?.headers);
+  for (const [k, v] of Object.entries(endpoint.headers)) if (!headers.has(k)) headers.set(k, v);
+  const signal = init?.signal ? AbortSignal.any([init.signal, args.signal]) : args.signal;
+  // Never follow redirects: that would carry the body and the injected credential headers to
+  // another origin. Every request goes through ctx.net with the session's org.
+  try {
+    return await net(
+      url.toString(),
+      { ...init, headers, signal, redirect: "manual" },
+      {
+        orgId: args.orgId,
+        ...(secretRef !== undefined && { secretRef }),
+      },
+    );
+  } catch (e) {
+    if (isNetDeniedError(e)) throw new ToolError(netDeniedText(e.host, e.message));
+    throw e;
+  }
+}
+
+async function assertNoRedirect(r: Response): Promise<void> {
+  if (r.status >= 300 && r.status < 400) {
+    await r.body?.cancel();
+    throw new ToolError(redirectText(r.status));
+  }
+}
+
 /**
  * Before every HTTP request, calls `auth()` for a fresh one-use credential reference and passes it
  * to `ctx.net.fetch`, which attaches the credential (the plugin never sees it); the endpoint's fixed
@@ -306,43 +345,14 @@ async function guarded<T>(work: () => Promise<T>): Promise<T> {
 function authedFetch(net: NetFetch, endpoint: McpEndpoint, args: ConnectorOpenArgs, log: Logger) {
   return async (input: string | URL, init?: RequestInit): Promise<Response> => {
     const method = (init?.method ?? "GET").toUpperCase();
-    const send = async (): Promise<Response> => {
-      // a one-use reference: ctx.net attaches the credential itself, the plugin never sees it
-      const { secretRef } = await args.auth();
-      const url = new URL(input);
-      const headers = new Headers(init?.headers);
-      for (const [k, v] of Object.entries(endpoint.headers)) if (!headers.has(k)) headers.set(k, v);
-      const signal = init?.signal ? AbortSignal.any([init.signal, args.signal]) : args.signal;
-      // Never follow redirects: that would carry the body and the injected credential headers to
-      // another origin. Every request goes through ctx.net with the session's org.
-      try {
-        return await net(
-          url.toString(),
-          { ...init, headers, signal, redirect: "manual" },
-          {
-            orgId: args.orgId,
-            ...(secretRef !== undefined && { secretRef }),
-          },
-        );
-      } catch (e) {
-        if (isNetDeniedError(e)) throw new ToolError(netDeniedText(e.host, e.message));
-        throw e;
-      }
-    };
-    const noRedirect = async (r: Response) => {
-      if (r.status >= 300 && r.status < 400) {
-        await r.body?.cancel();
-        throw new ToolError(redirectText(r.status));
-      }
-    };
-    let res = await send();
-    await noRedirect(res);
-    // GET 是可选的独立 SSE 流，失败由 SDK 自己忽略，不触发刷新
+    let res = await sendOnce(net, endpoint, args, input, init);
+    await assertNoRedirect(res);
+    // GET is an optional standalone SSE stream; the SDK ignores its failure, so skip auth refresh.
     if (res.status === 401 && method !== "GET") {
       await res.body?.cancel();
       await args.onUnauthorized();
-      res = await send();
-      await noRedirect(res);
+      res = await sendOnce(net, endpoint, args, input, init);
+      await assertNoRedirect(res);
       if (res.status === 401) {
         await res.body?.cancel();
         throw new ToolError(AUTH_FAILED_TEXT);
@@ -359,26 +369,10 @@ function authedFetch(net: NetFetch, endpoint: McpEndpoint, args: ConnectorOpenAr
   };
 }
 
-/**
- * 打开一次 MCP 会话（Streamable HTTP）。会话只活在这一次操作里（内核每次工具调用打开、用完关闭），
- * 不在进程内缓存连接。服务声明了 resources 能力时会话才带 listResources / readResource。
- */
-async function openSession(
-  net: NetFetch,
-  endpoint: McpEndpoint,
-  args: ConnectorOpenArgs,
-  log: Logger,
-): Promise<ConnectorSession> {
-  // The SDK uses the same fetch for JSON-RPC and its optional SSE GET stream.
-  const transport = new StreamableHTTPClientTransport(new URL(endpoint.url), {
-    fetch: authedFetch(net, endpoint, args, log),
-  });
-  // 内核提供 onElicit 才声明 elicitation 能力（表单与 URL 两种模式）；否则服务不会发起
+type RequestOpts = (signal?: AbortSignal) => { signal: AbortSignal; timeout: number };
+
+function configureClientHandlers(client: Client, args: ConnectorOpenArgs, log: Logger): void {
   const onElicit = args.onElicit;
-  const client = new Client(CLIENT_INFO, {
-    capabilities: onElicit ? { elicitation: { form: {}, url: {} } } : {},
-  });
-  client.onerror = () => {};
   if (onElicit) {
     client.setRequestHandler(ElicitRequestSchema, async (req) => {
       const p = req.params;
@@ -396,7 +390,7 @@ async function openSession(
         : { action: r.action };
     });
   }
-  // 服务在本次会话里报告工具清单变了：告诉内核（安排漂移检查）；回调出错只记日志，不影响本次调用
+  // Notify the kernel when the server reports a tool list change (schedules drift check); log errors only.
   const onToolsChanged = args.onToolsChanged;
   if (onToolsChanged) {
     client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
@@ -408,9 +402,146 @@ async function openSession(
       }
     });
   }
-  const opts = (signal: AbortSignal = args.signal) => ({ signal, timeout: REQUEST_TIMEOUT_MS });
+}
+
+async function listAllTools(client: Client, opts: RequestOpts, log: Logger): Promise<ToolSpec[]> {
+  const out: ToolSpec[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const r = await client.listTools(cursor === undefined ? {} : { cursor }, opts());
+    for (const t of r.tools) out.push(mapTool(t as Record<string, unknown>, log));
+    cursor = r.nextCursor;
+    if (!cursor) break;
+  }
+  return out;
+}
+
+async function callToolWithElicitation(
+  client: Client,
+  args: ConnectorOpenArgs,
+  opts: RequestOpts,
+  name: string,
+  input: unknown,
+  signal: AbortSignal,
+): Promise<ToolResult> {
+  const call = async () =>
+    mapCallResult(
+      (await client.callTool(
+        { name, arguments: isObj(input) ? input : {} },
+        undefined,
+        opts(AbortSignal.any([signal, args.signal])),
+      )) as Record<string, unknown>,
+    );
   try {
-    // exactOptionalPropertyTypes 下 SDK 自身的 Transport 类型不兼容（sessionId 可为 undefined），按 SDK 文档用法转型
+    return await call();
+  } catch (e) {
+    // URL-mode elicitation can also arrive as error -32042: forward each step to the kernel, then retry once.
+    const steps = urlElicitations(e);
+    if (!steps) throw e;
+    if (!args.onElicit) throw new ToolError(urlRequiredText(steps));
+    for (const step of steps) {
+      const r = await args.onElicit(step);
+      if (r.action !== "accept") throw new ToolError(urlNotCompletedText(step.message));
+    }
+    return call();
+  }
+}
+
+function attachResourceMethods(session: ConnectorSession, client: Client, opts: RequestOpts): void {
+  session.listResources = () =>
+    guarded(async () => {
+      const out: Awaited<ReturnType<NonNullable<ConnectorSession["listResources"]>>> = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < MAX_PAGES; page++) {
+        const r = await client.listResources(cursor === undefined ? {} : { cursor }, opts());
+        for (const x of r.resources) {
+          out.push({
+            uri: x.uri,
+            name: x.name,
+            ...(typeof x.description === "string" && { description: x.description }),
+            ...(typeof x.mimeType === "string" && { mimeType: x.mimeType }),
+            ...(typeof x.size === "number" && { size: x.size }),
+          });
+        }
+        cursor = r.nextCursor;
+        if (!cursor) break;
+      }
+      return out;
+    });
+  session.readResource = (uri) =>
+    guarded(async () => {
+      const r = await client.readResource({ uri }, opts());
+      const prefix = r.contents.length > 1;
+      return {
+        content: r.contents.map((c) => mapResourceContents(c as Record<string, unknown>, prefix)),
+      };
+    });
+}
+
+function attachPromptMethods(session: ConnectorSession, client: Client, opts: RequestOpts): void {
+  session.listPrompts = () =>
+    guarded(async () => {
+      const out: PromptInfo[] = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < MAX_PAGES; page++) {
+        const r = await client.listPrompts(cursor === undefined ? {} : { cursor }, opts());
+        for (const p of r.prompts) {
+          out.push({
+            name: p.name,
+            ...(typeof p.title === "string" && { title: p.title }),
+            ...(typeof p.description === "string" && { description: p.description }),
+            arguments: (p.arguments ?? []).map((a) => ({
+              name: a.name,
+              ...(typeof a.description === "string" && { description: a.description }),
+              ...(typeof a.required === "boolean" && { required: a.required }),
+            })),
+          });
+        }
+        cursor = r.nextCursor;
+        if (!cursor) break;
+      }
+      return out;
+    });
+  session.getPrompt = (name, promptArgs) =>
+    guarded(async () => {
+      const r = await client.getPrompt({ name, arguments: promptArgs }, opts());
+      return {
+        ...(typeof r.description === "string" && { description: r.description }),
+        messages: r.messages.map((m) => ({
+          role: m.role === "assistant" ? ("assistant" as const) : ("user" as const),
+          content: [mapContent(m.content)],
+        })),
+      };
+    });
+}
+
+/**
+ * Opens an MCP session (Streamable HTTP) scoped to a single operation without in-process caching.
+ * Exposes listResources / readResource and listPrompts / getPrompt only when advertised by the server.
+ */
+async function openSession(
+  net: NetFetch,
+  endpoint: McpEndpoint,
+  args: ConnectorOpenArgs,
+  log: Logger,
+): Promise<ConnectorSession> {
+  // The SDK uses the same fetch for JSON-RPC and its optional SSE GET stream.
+  const transport = new StreamableHTTPClientTransport(new URL(endpoint.url), {
+    fetch: authedFetch(net, endpoint, args, log),
+  });
+  // Advertise elicitation capabilities (form and url) only when the kernel provides onElicit.
+  const client = new Client(CLIENT_INFO, {
+    capabilities: args.onElicit ? { elicitation: { form: {}, url: {} } } : {},
+  });
+  client.onerror = () => {};
+  configureClientHandlers(client, args, log);
+
+  const opts: RequestOpts = (signal: AbortSignal = args.signal) => ({
+    signal,
+    timeout: REQUEST_TIMEOUT_MS,
+  });
+  try {
+    // Under exactOptionalPropertyTypes the SDK Transport type disagrees on sessionId; cast per SDK docs.
     const t = transport as unknown as Parameters<Client["connect"]>[0];
     await guarded(() => client.connect(t, opts()));
   } catch (e) {
@@ -419,114 +550,17 @@ async function openSession(
   }
 
   const session: ConnectorSession = {
-    listTools: () =>
-      guarded(async () => {
-        const out: ToolSpec[] = [];
-        let cursor: string | undefined;
-        for (let page = 0; page < MAX_PAGES; page++) {
-          const r = await client.listTools(cursor === undefined ? {} : { cursor }, opts());
-          for (const t of r.tools) out.push(mapTool(t as Record<string, unknown>, log));
-          cursor = r.nextCursor;
-          if (!cursor) break;
-        }
-        return out;
-      }),
+    listTools: () => guarded(() => listAllTools(client, opts, log)),
     callTool: (name, input, signal) =>
-      guarded(async () => {
-        const call = async () =>
-          mapCallResult(
-            (await client.callTool(
-              { name, arguments: isObj(input) ? input : {} },
-              undefined,
-              opts(AbortSignal.any([signal, args.signal])),
-            )) as Record<string, unknown>,
-          );
-        try {
-          return await call();
-        } catch (e) {
-          // URL 模式的 elicitation 也可以以错误 -32042 的形式出现：逐个交给内核（用户完成后接受），全部接受后重试一次
-          const steps = urlElicitations(e);
-          if (!steps) throw e;
-          if (!onElicit) throw new ToolError(urlRequiredText(steps));
-          for (const step of steps) {
-            const r = await onElicit(step);
-            if (r.action !== "accept") throw new ToolError(urlNotCompletedText(step.message));
-          }
-          return call();
-        }
-      }),
+      guarded(() => callToolWithElicitation(client, args, opts, name, input, signal)),
     async close() {
       if (transport.sessionId) await transport.terminateSession().catch(() => {});
       await client.close();
     },
   };
 
-  if (client.getServerCapabilities()?.resources) {
-    session.listResources = () =>
-      guarded(async () => {
-        const out: Awaited<ReturnType<NonNullable<ConnectorSession["listResources"]>>> = [];
-        let cursor: string | undefined;
-        for (let page = 0; page < MAX_PAGES; page++) {
-          const r = await client.listResources(cursor === undefined ? {} : { cursor }, opts());
-          for (const x of r.resources) {
-            out.push({
-              uri: x.uri,
-              name: x.name,
-              ...(typeof x.description === "string" && { description: x.description }),
-              ...(typeof x.mimeType === "string" && { mimeType: x.mimeType }),
-              ...(typeof x.size === "number" && { size: x.size }),
-            });
-          }
-          cursor = r.nextCursor;
-          if (!cursor) break;
-        }
-        return out;
-      });
-    session.readResource = (uri) =>
-      guarded(async () => {
-        const r = await client.readResource({ uri }, opts());
-        const prefix = r.contents.length > 1;
-        return {
-          content: r.contents.map((c) => mapResourceContents(c as Record<string, unknown>, prefix)),
-        };
-      });
-  }
-  if (client.getServerCapabilities()?.prompts) {
-    session.listPrompts = () =>
-      guarded(async () => {
-        const out: PromptInfo[] = [];
-        let cursor: string | undefined;
-        for (let page = 0; page < MAX_PAGES; page++) {
-          const r = await client.listPrompts(cursor === undefined ? {} : { cursor }, opts());
-          for (const p of r.prompts) {
-            out.push({
-              name: p.name,
-              ...(typeof p.title === "string" && { title: p.title }),
-              ...(typeof p.description === "string" && { description: p.description }),
-              arguments: (p.arguments ?? []).map((a) => ({
-                name: a.name,
-                ...(typeof a.description === "string" && { description: a.description }),
-                ...(typeof a.required === "boolean" && { required: a.required }),
-              })),
-            });
-          }
-          cursor = r.nextCursor;
-          if (!cursor) break;
-        }
-        return out;
-      });
-    session.getPrompt = (name, promptArgs) =>
-      guarded(async () => {
-        const r = await client.getPrompt({ name, arguments: promptArgs }, opts());
-        return {
-          ...(typeof r.description === "string" && { description: r.description }),
-          messages: r.messages.map((m) => ({
-            role: m.role === "assistant" ? ("assistant" as const) : ("user" as const),
-            content: [mapContent(m.content)],
-          })),
-        };
-      });
-  }
+  if (client.getServerCapabilities()?.resources) attachResourceMethods(session, client, opts);
+  if (client.getServerCapabilities()?.prompts) attachPromptMethods(session, client, opts);
   return session;
 }
 
