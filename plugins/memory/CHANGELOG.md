@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-memory
 
+## 0.1.0-rc.20
+
+### Patch Changes
+
+- c6c82f3: Keep the memory graph stable as details load or change in narrow windows.
+
 ## 0.1.0-rc.19
 
 ### Patch Changes
