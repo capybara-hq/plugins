@@ -219,6 +219,7 @@ export class ClaudeDriver extends BaseDriver {
 
   protected async cancelTurn(): Promise<void> {
     this.interrupting = true;
+    this.observationChanged();
     this.control({ subtype: "interrupt" });
   }
 
@@ -421,7 +422,10 @@ export class ClaudeDriver extends BaseDriver {
       else this.commands?.clear(this.epoch);
     }
     if (!id || id === this.sessionId) return;
-    if (this.input) this.input.changed = true;
+    if (this.input && !this.input.changed) {
+      this.input.changed = true;
+      this.observationChanged();
+    }
     this.sessionId = id;
     this.emit({ type: "session", sessionId: id });
   }
@@ -503,7 +507,10 @@ export class ClaudeDriver extends BaseDriver {
     if (echo === "ambiguous") {
       // A conflicting terminal can invalidate activity but cannot settle a decision or
       // advance the queue. Late stream frames must not renew the old running signal.
-      if (m.type === "result") this.input.uncertainEnd = true;
+      if (m.type === "result" && !this.input.uncertainEnd) {
+        this.input.uncertainEnd = true;
+        this.observationChanged();
+      }
       return false;
     }
     if (echo === "unknown") return this.acceptUncorrelated(m);

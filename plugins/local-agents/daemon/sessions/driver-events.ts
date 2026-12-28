@@ -43,6 +43,7 @@ export async function closeRequests(
   open = takeOpen(live),
 ): Promise<void> {
   if (open.length === 0) return;
+  if (!live.requests.size) ctx.observationChanged?.(live);
   await ctx.store.write(live.meta);
   await emitExternal(ctx, live.meta.conversationId, closeEvents(open, reason));
 }
@@ -130,7 +131,9 @@ async function handleRequestEvent(
 ): Promise<void> {
   if (!turnId || turnId !== live.activeTurnId) return;
   const events = toExternalEvents(e, { treeId: live.binding.treeId, turnId });
+  const waiting = live.requests.size > 0;
   recordOpenRequests(live, e, turnId, events);
+  if (!waiting && live.requests.size) ctx.observationChanged?.(live);
   await ctx.store.write(live.meta);
   await emitExternal(ctx, live.meta.conversationId, events);
   await emitState(ctx, live.meta.conversationId, "waiting");

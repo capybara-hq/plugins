@@ -537,3 +537,31 @@ it.each(["frames", "bytes"])("caps queued %s across input quota windows", async 
   await flushed();
   expect(sample).not.toHaveBeenCalled();
 });
+
+it("checks only selected live changes and saves the report budget through repeated signals", async () => {
+  const { peer, daemon, states, sample, pipe, next } = await fixture();
+  const id = randomUUID();
+  const read = vi.fn(() => states.get(id));
+  states.set(id, "running");
+  pipe.changed(id, read);
+  peer.write(Buffer.concat([register(), challenge([id])]));
+  await next();
+  await next();
+  pipe.changed(randomUUID(), read);
+  const drain = vi.spyOn(daemon, "writableNeedDrain", "get").mockReturnValue(true);
+  pipe.changed(id, read);
+  drain.mockReturnValue(false);
+  expect(read).not.toHaveBeenCalled();
+  for (let i = 0; i < 32; i++) {
+    pipe.changed(id, read);
+    await flushed();
+  }
+  expect(sample).toHaveBeenCalledOnce();
+  states.delete(id);
+  pipe.changed(id, read);
+  expect(await next()).toMatchObject({ seq: 2, rows: [{ treeId: id, state: "withdrawn" }] });
+  pipe.close();
+  read.mockClear();
+  pipe.changed(id, read);
+  expect(read).not.toHaveBeenCalled();
+});

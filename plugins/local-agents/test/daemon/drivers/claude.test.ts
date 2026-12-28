@@ -415,7 +415,7 @@ it("keeps activity unknown when a previous successful result arrives during a se
 });
 
 // Keep the fixture busy and drive its output explicitly, including out-of-order records.
-async function heldClaude() {
+async function heldClaude(observationChanged = () => {}) {
   const { d, rec, m } = open({ FAKE_IGNORE_INTERRUPT: "1" });
   type Frame = Record<string, unknown>;
   let emit!: (frame: Frame) => void;
@@ -426,6 +426,7 @@ async function heldClaude() {
     ...startOpts(m.dir, "hold"),
     launch: {
       ...testLaunch,
+      observationChanged,
       record(child) {
         const waitForLine = (marker: string) =>
           new Promise<void>((resolve) => {
@@ -817,3 +818,23 @@ it.each(["before", "after"])(
     expect(d.resumeEvidence()).toBeUndefined();
   },
 );
+
+it("signals confirmed activity once through repeated output and withdraws ambiguous evidence", async () => {
+  const changed = vi.fn();
+  const { d, emit, stream, result } = await heldClaude(changed);
+  expect(changed).not.toHaveBeenCalled();
+  for (let i = 0; i < 100; i++) emit(stream(0));
+  expect(changed).toHaveBeenCalledOnce();
+  emit({ ...result(0), user_message_uuids: null });
+  expect(d.observe()).toBeUndefined();
+  expect(changed).toHaveBeenCalledTimes(2);
+  emit(stream(0));
+  expect(changed).toHaveBeenCalledTimes(2);
+  emit(result(0));
+  expect(d.observe()).toBe("idle");
+  expect(changed).toHaveBeenCalledTimes(3);
+  await d.send("hold", false);
+  expect(changed).toHaveBeenCalledTimes(4);
+  emit(stream(0));
+  expect(changed).toHaveBeenCalledTimes(4);
+});

@@ -158,6 +158,28 @@ it.each(["enabled", "disabled"])(
   },
 );
 
+it("withdraws the selected tree over the inherited channel on stop without a new challenge", async () => {
+  const { register, next, challenge, registration, treeId, stop, socketPath } =
+    await launch("updates");
+  register();
+  expect(await next()).toEqual(registration);
+  const id = randomUUID();
+  challenge(id);
+  expect(await next()).toMatchObject({
+    challenge: id,
+    seq: 1,
+    rows: [{ treeId, state: "running" }],
+  });
+  const work = { placementId: registration.placementId, service: "local-agents.agents", treeId };
+  expect(await rawRequest(socketPath, undefined, { kind: "stopTree", ...work })).toEqual(work);
+  expect(await next()).toMatchObject({
+    challenge: id,
+    seq: 2,
+    rows: [{ treeId, state: "withdrawn" }],
+  });
+  expect(await stop()).toEqual({ samples: 1, probes: 0, drivers: 1 });
+});
+
 it.each(["wrong placement", "lost channel"])(
   "keeps the daemon available after %s",
   async (mode) => {

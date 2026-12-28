@@ -47,6 +47,16 @@ export {
 // Enable a driver only after verifying its readiness and exit on a real device.
 const VERIFIED_DRIVERS: ReadonlySet<AgentKind> = new Set();
 
+function liveState(live: Live): DriverObservation | undefined {
+  if (live.revoked || live.stopping || live.endReason || live.processExited || live.requests.size)
+    return undefined;
+  try {
+    return live.driver.observe?.();
+  } catch {
+    return undefined;
+  }
+}
+
 export interface SessionManagerOptions {
   store: SessionStore;
   placementId?: string | undefined;
@@ -136,19 +146,36 @@ export class SessionManager {
         continue;
       }
       seen.add(binding.treeId);
-      if (
-        !verified.has(live.meta.kind) ||
-        live.revoked ||
-        live.stopping ||
-        live.endReason ||
-        live.processExited ||
-        live.requests.size
-      )
-        continue;
-      const state = live.driver.observe?.();
+      if (!verified.has(live.meta.kind)) continue;
+      const state = liveState(live);
       if (state) result.set(binding.treeId, state);
     }
     return result;
+  }
+
+  /** Signals never carry an observation across a challenge or driver boundary. */
+  watchObservations(
+    placementId: string,
+    changed: (treeId: string, read: () => DriverObservation | undefined) => void,
+    verified: ReadonlySet<AgentKind> = VERIFIED_DRIVERS,
+  ) {
+    if (!verified.size) return;
+    this.ctx.observationChanged = (live) => {
+      if (
+        this.closed ||
+        this.dispatchClosed ||
+        live.binding.placementId !== placementId ||
+        live.binding.service !== "local-agents.agents" ||
+        this.live.get(live.meta.conversationId) !== live ||
+        !verified.has(live.meta.kind)
+      )
+        return;
+      try {
+        changed(live.binding.treeId, () => liveState(live));
+      } catch {
+        // Observation loss must never change execution, decisions or stop processing.
+      }
+    };
   }
 
   /** The reason a restart now would lose a running turn, or undefined. */

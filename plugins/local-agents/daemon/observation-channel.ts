@@ -22,7 +22,11 @@ export function observeLaunch(placementId: string | undefined, sessions: Session
   try {
     if (!fstatSync(4).isSocket()) return;
     socket = new Socket({ fd: 4, readable: true, writable: true });
-    return attachObservationPipe(socket, placementId, (id, trees) => sessions.observe(id, trees));
+    const pipe = attachObservationPipe(socket, placementId, (id, trees) =>
+      sessions.observe(id, trees),
+    );
+    sessions.watchObservations(placementId, pipe.changed);
+    return pipe;
   } catch {
     // Losing the optional pipe must leave both normal service calls and fd 3 alone.
     socket?.destroy();

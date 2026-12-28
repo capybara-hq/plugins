@@ -206,6 +206,7 @@ export async function terminateLive(
 ): Promise<void> {
   if (live.stopping) return live.stopping;
   live.revoked = true;
+  ctx.observationChanged?.(live);
   live.endReason ??= "interrupted";
   clearTimeout(live.timer);
   const id = live.meta.conversationId;

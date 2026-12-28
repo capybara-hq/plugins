@@ -169,9 +169,15 @@ class Selection {
     );
   }
 
-  changed(treeId: string) {
+  changed(treeId: string, read?: () => DriverObservation | undefined) {
     if (!this.seen.has(treeId) || !this.canUpdate()) return;
     if (!this.live()) return this.close();
+    // Check only the affected live tree. Never spend a resample slot on the same
+    // state. The deferred report still samples the complete current binding.
+    if (read && this.sent.get(treeId) === (read() ?? "withdrawn")) {
+      this.pending.delete(treeId);
+      return;
+    }
     this.pending.add(treeId);
   }
 
@@ -296,8 +302,8 @@ class ObservationPipe {
     this.schedule();
   };
 
-  changed = (treeId: string) => {
-    this.window?.changed(treeId);
+  changed = (treeId: string, read?: () => DriverObservation | undefined) => {
+    this.window?.changed(treeId, read);
     this.schedule();
   };
 }

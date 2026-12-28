@@ -184,6 +184,8 @@ export interface DriverSessionOptions {
     mapping(kind: AgentKind, id: string): import("@capybara-hq/plugin-sdk").LocalAgentModeSpec;
     claim(): void;
     record(child: import("node:child_process").ChildProcessWithoutNullStreams): void;
+    /** A hint to recheck this launch's existing evidence. No state or authorization travels here. */
+    observationChanged?(): void;
     exited(reason: "failed" | "interrupted" | "exited"): void;
   };
   checkTurn?: () => void;

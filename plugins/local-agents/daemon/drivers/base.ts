@@ -156,13 +156,30 @@ export abstract class BaseDriver implements Driver {
     return proof;
   }
 
+  protected observationChanged(): void {
+    try {
+      this.opts?.launch?.observationChanged?.();
+    } catch {
+      // The private channel is optional and cannot fail a turn.
+    }
+  }
+
   /** Called only on protocol acknowledgement. A queued or written message is insufficient. */
   protected confirmed(
     state: DriverObservation,
     disposition?: DriverResumeEvidence["disposition"],
   ): void {
     if (!this.busy || !this.proc) return;
+    if (
+      state === "running" &&
+      this.evidence?.state === state &&
+      this.evidence.epoch === this.epoch &&
+      this.evidence.child === this.proc
+    )
+      return;
     this.evidence = { epoch: this.epoch, child: this.proc, state };
+    // Idle becomes observable only after endTurn releases the busy flag.
+    if (state === "running") this.observationChanged();
     const sessionId = this.sessionId;
     const cwd = this.opts?.cwd;
     if (state === "idle" && disposition && sessionId && cwd && !this.requests.size)
@@ -244,6 +261,7 @@ export abstract class BaseDriver implements Driver {
       ...(state === "failed" && failureFields(error, "other")),
     });
     this.onTurnEnded();
+    this.observationChanged();
     this.currentTurn = undefined;
     for (const w of this.idleWaiters.splice(0)) w();
     const next = this.queue.shift();
@@ -425,13 +443,29 @@ export abstract class BaseDriver implements Driver {
       void killTree(proc).catch(() => undefined);
       throw e;
     }
+    try {
+      if (this.opts?.launch?.observationChanged) {
+        const epoch = this.epoch;
+        const lost = () => {
+          if (this.proc === proc && this.epoch === epoch) this.observationChanged();
+        };
+        proc.stdin.once("finish", lost);
+        proc.stdin.once("close", lost);
+        proc.stdout.once("end", lost);
+        proc.stdout.once("close", lost);
+      }
+    } catch {
+      // Optional stream hints cannot affect process admission.
+    }
   }
   protected checkDelivery() {
     this.currentTurn?.checkTurn?.();
     this.checkRunningBinary();
   }
   private async runTurn(text: string, turn: DriverTurn | undefined): Promise<void> {
+    const prior = this.evidence;
     this.evidence = undefined;
+    if (prior) this.observationChanged();
     this.resumeProof = undefined;
     const seq = ++this.turnSeq;
     this.busy = true;

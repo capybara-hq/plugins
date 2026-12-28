@@ -7,6 +7,7 @@ import { localAgentModeDigest } from "@capybara-hq/plugin-sdk";
 import { spawnAgent } from "../../daemon/drivers/process.js";
 import { FakeRegistry } from "../../daemon/fake-driver.js";
 import { startDaemon } from "../../daemon/main.js";
+import { SessionManager } from "../../daemon/sessions.js";
 import { rawRequest, reconnect } from "./helpers.js";
 
 const [, , stateDir, placementId, treeId, scenario] = process.argv;
@@ -32,9 +33,15 @@ registry.usage = async () => {
 };
 const socketPath = join(stateDir, "svc");
 reconnect({ stateDir, socketPath });
+if (scenario === "updates") {
+  const watch = SessionManager.prototype.watchObservations;
+  SessionManager.prototype.watchObservations = function (id, changed) {
+    watch.call(this, id, changed, new Set(["claude"]));
+  };
+}
 const daemon = await startDaemon({ registry, placementId, stateDir, socketPath, home: stateDir });
 const sessions = daemon.sessions;
-if (scenario === "enabled" || scenario === "disabled") {
+if (scenario === "enabled" || scenario === "disabled" || scenario === "updates") {
   const cwd = realpathSync(stateDir);
   const result = await rawRequest(
     socketPath,
@@ -71,9 +78,11 @@ if (scenario === "enabled" || scenario === "disabled") {
       return "running";
     },
   });
-  if (scenario === "enabled") {
+  if (scenario !== "disabled") {
     const observe = sessions.observe.bind(sessions);
     sessions.observe = (placement, ids) => observe(placement, ids, new Set(["claude"]));
+  }
+  if (scenario === "enabled") {
     // Ordinary probes and grouped fake tools must never inherit the supervisor's socket.
     for (const grouped of [false, true]) {
       const child = spawnAgent(
