@@ -126,6 +126,11 @@ export class SessionCommands {
     return { source: this.#source, commands: candidate.snapshot.commands.map((c) => ({ ...c })) };
   }
 
+  /** During open, an unrelated session's scope update must leave the staged list intact. */
+  clearMatching(epoch: number, id: unknown): void {
+    if (this.#candidate?.id === id) this.clear(epoch);
+  }
+
   /** Discard observations after a scope change within the bound session. */
   clear(epoch: number): void {
     if (epoch === this.#epoch) this.#candidate = undefined;

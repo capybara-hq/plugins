@@ -65,6 +65,26 @@ describe("session command observations", () => {
     expect(commands.read(1, "s")?.commands).toEqual([{ name: "confirmed" }]);
   });
 
+  it("drops staged or confirmed commands only for the matching session and epoch", () => {
+    const commands = new SessionCommands("acp", 2);
+    commands.observe(2, "s", [{ name: "early" }]);
+    commands.clearMatching(2, "s");
+    commands.confirm(2, "s");
+    expect(commands.read(2, "s")).toBeUndefined();
+
+    const other = new SessionCommands("acp", 2);
+    other.observe(2, "s", [{ name: "kept" }]);
+    other.clearMatching(2, "foreign");
+    other.clearMatching(1, "s");
+    other.confirm(2, "s");
+    expect(other.read(2, "s")?.commands).toEqual([{ name: "kept" }]);
+    other.clearMatching(2, "foreign");
+    other.clearMatching(1, "s");
+    expect(other.read(2, "s")?.commands).toEqual([{ name: "kept" }]);
+    other.clearMatching(2, "s");
+    expect(other.read(2, "s")).toBeUndefined();
+  });
+
   it("cannot adopt a different, invalid or retired early update", () => {
     const commands = new SessionCommands("acp", 1);
     commands.observe(1, "wrong", [{ name: "pending" }]);
