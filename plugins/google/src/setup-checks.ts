@@ -206,6 +206,77 @@ const RECOPY_FIX = {
   zh: "从 Google Auth Platform → 客户端重新复制（Web 应用类型）客户端的 ID 和密钥；密钥只在创建或重置时显示。",
 };
 
+async function classifyClientProbeResponse(res: Response): Promise<SetupCheckResult> {
+  if (res.status >= 200 && res.status < 300) {
+    await res.body?.cancel().catch(() => {});
+    return unexpected(`HTTP ${res.status}`);
+  }
+  let code: string | undefined;
+  try {
+    const body = (await readJsonCapped(res)) as { error?: unknown } | null;
+    code = typeof body?.error === "string" && OAUTH_ERROR.test(body.error) ? body.error : undefined;
+  } catch {
+    code = undefined;
+  }
+  // Google answers a refused code with 400 invalid_grant; the same code on any other status is odd
+  if (code === "invalid_grant" && res.status === 400) return CLIENT_ACCEPTED;
+  if (code === "invalid_client" || code === "unauthorized_client" || res.status === 401) {
+    return clientRefused(code ?? `HTTP ${res.status}`);
+  }
+  return unexpected(code ?? `HTTP ${res.status}`);
+}
+
+async function runDirectClientCheck(
+  http: ExtensionNet["fetch"],
+  args: SetupCheckArgs,
+): Promise<SetupCheckResult> {
+  const loaded = load(args);
+  if ("status" in loaded) return loaded;
+  const { config, endpoints } = loaded;
+  if (config.clientId === undefined) {
+    return {
+      status: "failing",
+      reason: { en: "No client ID is saved.", zh: "还没有保存客户端 ID。" },
+      fix: {
+        en: "Create a Web application client in Google Auth Platform → Clients and paste its ID and secret into this page's config.",
+        zh: "在 Google Auth Platform → 客户端中创建 Web 应用类型的客户端，把它的 ID 和密钥填入本页配置。",
+      },
+    };
+  }
+  if (config.clientSecret === undefined) {
+    return {
+      status: "failing",
+      reason: { en: "No client secret is saved.", zh: "还没有保存客户端密钥。" },
+      fix: {
+        en: "Paste the secret of the same Web application client into this page's config.",
+        zh: "把同一个 Web 应用客户端的密钥填入本页配置。",
+      },
+    };
+  }
+  let res: Response;
+  try {
+    res = await http(endpoints.tokenUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        accept: "application/json",
+      },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: PROBE_CODE,
+        redirect_uri: PROBE_REDIRECT_URI,
+        client_id: config.clientId,
+        client_secret: config.clientSecret,
+      }).toString(),
+      redirect: "manual",
+      signal: args.signal,
+    });
+  } catch {
+    return unreachable("Google's token endpoint", "Google 的令牌端点");
+  }
+  return classifyClientProbeResponse(res);
+}
+
 /**
  * `google-client`: the saved client ID and secret authenticate at Google's token endpoint. One form
  * POST of a fixed invalid code with `client_secret_post`: `invalid_grant` means Google accepted the
@@ -222,68 +293,7 @@ export function clientCheck(
     async run(args): Promise<SetupCheckResult> {
       // isolated: the kernel posts the same fixed invalid code with the secret it holds
       if (probe !== undefined) return clientFromProbe(probe);
-      const loaded = load(args);
-      if ("status" in loaded) return loaded;
-      const { config, endpoints } = loaded;
-      if (config.clientId === undefined) {
-        return {
-          status: "failing",
-          reason: { en: "No client ID is saved.", zh: "还没有保存客户端 ID。" },
-          fix: {
-            en: "Create a Web application client in Google Auth Platform → Clients and paste its ID and secret into this page's config.",
-            zh: "在 Google Auth Platform → 客户端中创建 Web 应用类型的客户端，把它的 ID 和密钥填入本页配置。",
-          },
-        };
-      }
-      if (config.clientSecret === undefined) {
-        return {
-          status: "failing",
-          reason: { en: "No client secret is saved.", zh: "还没有保存客户端密钥。" },
-          fix: {
-            en: "Paste the secret of the same Web application client into this page's config.",
-            zh: "把同一个 Web 应用客户端的密钥填入本页配置。",
-          },
-        };
-      }
-      let res: Response;
-      try {
-        res = await http(endpoints.tokenUrl, {
-          method: "POST",
-          headers: {
-            "content-type": "application/x-www-form-urlencoded",
-            accept: "application/json",
-          },
-          body: new URLSearchParams({
-            grant_type: "authorization_code",
-            code: PROBE_CODE,
-            redirect_uri: PROBE_REDIRECT_URI,
-            client_id: config.clientId,
-            client_secret: config.clientSecret,
-          }).toString(),
-          redirect: "manual",
-          signal: args.signal,
-        });
-      } catch {
-        return unreachable("Google's token endpoint", "Google 的令牌端点");
-      }
-      if (res.status >= 200 && res.status < 300) {
-        await res.body?.cancel().catch(() => {});
-        return unexpected(`HTTP ${res.status}`);
-      }
-      let code: string | undefined;
-      try {
-        const body = (await readJsonCapped(res)) as { error?: unknown } | null;
-        code =
-          typeof body?.error === "string" && OAUTH_ERROR.test(body.error) ? body.error : undefined;
-      } catch {
-        code = undefined;
-      }
-      // Google answers a refused code with 400 invalid_grant; the same code on any other status is odd
-      if (code === "invalid_grant" && res.status === 400) return CLIENT_ACCEPTED;
-      if (code === "invalid_client" || code === "unauthorized_client" || res.status === 401) {
-        return clientRefused(code ?? `HTTP ${res.status}`);
-      }
-      return unexpected(code ?? `HTTP ${res.status}`);
+      return runDirectClientCheck(http, args);
     },
   };
 }

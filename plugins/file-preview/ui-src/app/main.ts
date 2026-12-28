@@ -47,11 +47,105 @@ function message(e: unknown): string {
   return e instanceof Error && e.message !== "" ? e.message : String(e);
 }
 
+interface AppState {
+  doc: Document;
+  status: HTMLDivElement;
+  content: HTMLDivElement;
+  loadRenderer: (id: PreviewerId) => Promise<Renderer>;
+  runInWorker: RunInWorker;
+  budgetMs: number;
+  controller: AbortController;
+  locale: "zh" | "en";
+  t: ReturnType<typeof translator>;
+  lifetimeOf: AbortController | undefined;
+  failed: boolean;
+  rendered: boolean;
+  initialized: boolean;
+  fail: (reason: string) => void;
+}
+
+async function renderPreviewFile(state: AppState, file: PreviewFile): Promise<void> {
+  if (file.size === 0) {
+    showEmpty(state.status, state.t);
+    return;
+  }
+  showLoading(state.status, state.t);
+  const previewer =
+    state.doc.querySelector('meta[name="previewer"]')?.getAttribute("content") ?? "";
+  state.lifetimeOf?.abort();
+  const lifetime = new AbortController();
+  state.lifetimeOf = lifetime;
+  const onTeardown = () => lifetime.abort();
+  state.controller.signal.addEventListener("abort", onTeardown);
+  const fileController = new AbortController();
+  const onAbort = () => fileController.abort();
+  state.controller.signal.addEventListener("abort", onAbort);
+  let settled = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const ctx: RenderContext = {
+    root: state.content,
+    locale: state.locale,
+    signal: fileController.signal,
+    lifetime: lifetime.signal,
+    t: state.t,
+    runInWorker: state.runInWorker,
+    showError: (reason) => {
+      if (!settled) state.fail(reason);
+    },
+  };
+  const timeout = new Promise<never>((_, reject) => {
+    // shown as the shell's timeout message (workerReason)
+    timer = setTimeout(
+      () => reject(new WorkerTimeoutError("preview", state.budgetMs)),
+      state.budgetMs,
+    );
+  });
+  try {
+    const renderer = await Promise.race([state.loadRenderer(previewer as PreviewerId), timeout]);
+    await Promise.race([renderer(file, ctx), timeout]);
+    if (!state.failed) {
+      state.rendered = true;
+      // loading / empty / error are set on the status layer by frame.ts; success too
+      state.status.dataset.state = "ready";
+      state.status.replaceChildren();
+      state.status.style.display = "none";
+      state.content.style.visibility = "";
+    }
+  } catch (e) {
+    if (!state.failed) state.fail(workerReason(e, state.locale));
+  } finally {
+    settled = true;
+    clearTimeout(timer);
+    fileController.abort();
+    state.controller.signal.removeEventListener("abort", onAbort);
+    // `onTeardown` stays: the lifetime ends with the embed or the next file, not with the render
+  }
+}
+
+function handleBridgeEvent(state: AppState, e: BridgeEvent): void {
+  switch (e.type) {
+    case "init":
+      state.locale = e.locale;
+      state.t = translator(state.locale);
+      state.doc.documentElement.lang = state.locale;
+      applyTheme(state.doc, e.theme, e.tokens);
+      // a later init (the page re-sent it) only re-themes: never loading over a painted preview
+      if (!state.initialized) showLoading(state.status, state.t);
+      state.initialized = true;
+      break;
+    case "theme":
+      applyTheme(state.doc, e.theme, e.tokens);
+      break;
+    case "file":
+      void renderPreviewFile(state, e.file);
+      break;
+  }
+}
+
 /** Starts the app in `win`; returns the function that tears it down. */
 export function startApp(deps: AppDeps = {}): () => void {
   const win = deps.win ?? window;
   const doc = win.document;
-  const loadRenderer = deps.loadRenderer ?? defaultLoadRenderer;
   // The worker scripts sit beside app.js: the shell is `…/ui/<id>`, the assets `…/ui/assets/`.
   // Creating the host touches neither `Worker` nor the modules; the first run does.
   const g = win as Window & typeof globalThis;
@@ -62,8 +156,6 @@ export function startApp(deps: AppDeps = {}): () => void {
     revokeObjectURL: (u) => g.URL.revokeObjectURL(u),
     assetBase: new URL("assets/", doc.baseURI).href,
   });
-  const runInWorker = deps.runInWorker ?? host.run;
-  const budgetMs = deps.budgetMs ?? RENDER_BUDGET_MS;
 
   const root = doc.getElementById("root");
   if (!root) throw new Error("file-preview: #root is missing");
@@ -84,107 +176,40 @@ export function startApp(deps: AppDeps = {}): () => void {
   content.style.visibility = "hidden";
   root.replaceChildren(status, content);
 
-  let locale: "zh" | "en" = "en";
-  let t = translator(locale);
   const controller = new AbortController();
-  // the lifetime of the file being previewed: a new file or the teardown ends it
-  let lifetimeOf: AbortController | undefined;
-  let failed = false;
-  let rendered = false;
-  let initialized = false;
-
-  const fail = (reason: string) => {
-    // after teardown nothing is painted: the app is gone, its renderer's late errors with it
-    if (controller.signal.aborted) return;
-    failed = true;
-    // the file is given up: no worker keeps parsing it
-    host.dispose();
-    content.style.visibility = "hidden";
-    status.style.display = "";
-    showError(status, t, reason);
+  const state: AppState = {
+    doc,
+    status,
+    content,
+    loadRenderer: deps.loadRenderer ?? defaultLoadRenderer,
+    runInWorker: deps.runInWorker ?? host.run,
+    budgetMs: deps.budgetMs ?? RENDER_BUDGET_MS,
+    controller,
+    locale: "en",
+    t: translator("en"),
+    lifetimeOf: undefined,
+    failed: false,
+    rendered: false,
+    initialized: false,
+    fail: (reason: string) => {
+      // after teardown nothing is painted: the app is gone, its renderer's late errors with it
+      if (controller.signal.aborted) return;
+      state.failed = true;
+      // the file is given up: no worker keeps parsing it
+      host.dispose();
+      content.style.visibility = "hidden";
+      status.style.display = "";
+      showError(status, state.t, reason);
+    },
   };
 
-  const run = async (file: PreviewFile) => {
-    if (file.size === 0) {
-      showEmpty(status, t);
-      return;
-    }
-    showLoading(status, t);
-    const previewer = doc.querySelector('meta[name="previewer"]')?.getAttribute("content") ?? "";
-    lifetimeOf?.abort();
-    const lifetime = new AbortController();
-    lifetimeOf = lifetime;
-    const onTeardown = () => lifetime.abort();
-    controller.signal.addEventListener("abort", onTeardown);
-    const fileController = new AbortController();
-    const onAbort = () => fileController.abort();
-    controller.signal.addEventListener("abort", onAbort);
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const ctx: RenderContext = {
-      root: content,
-      locale,
-      signal: fileController.signal,
-      lifetime: lifetime.signal,
-      t,
-      runInWorker,
-      showError: (reason) => {
-        if (!settled) fail(reason);
-      },
-    };
-    const timeout = new Promise<never>((_, reject) => {
-      // shown as the shell's timeout message (workerReason)
-      timer = setTimeout(() => reject(new WorkerTimeoutError("preview", budgetMs)), budgetMs);
-    });
-    try {
-      const renderer = await Promise.race([loadRenderer(previewer as PreviewerId), timeout]);
-      await Promise.race([renderer(file, ctx), timeout]);
-      if (!failed) {
-        rendered = true;
-        // loading / empty / error are set on the status layer by frame.ts; success too
-        status.dataset.state = "ready";
-        status.replaceChildren();
-        status.style.display = "none";
-        content.style.visibility = "";
-      }
-    } catch (e) {
-      if (!failed) fail(workerReason(e, locale));
-    } finally {
-      settled = true;
-      clearTimeout(timer);
-      fileController.abort();
-      controller.signal.removeEventListener("abort", onAbort);
-      // `onTeardown` stays: the lifetime ends with the embed or the next file, not with the render
-    }
-  };
-
-  const onEvent = (e: BridgeEvent) => {
-    switch (e.type) {
-      case "init":
-        locale = e.locale;
-        t = translator(locale);
-        doc.documentElement.lang = locale;
-        applyTheme(doc, e.theme, e.tokens);
-        // a later init (the page re-sent it) only re-themes: never loading over a painted preview
-        if (!initialized) showLoading(status, t);
-        initialized = true;
-        break;
-      case "theme":
-        applyTheme(doc, e.theme, e.tokens);
-        break;
-      case "file":
-        void run(e.file);
-        break;
-    }
-  };
-
-  const stopBridge = (deps.createBridge ?? createBridge)(win, onEvent);
+  const stopBridge = (deps.createBridge ?? createBridge)(win, (e) => handleBridgeEvent(state, e));
   // once the preview is painted, a stray error must not replace it
   const onError = (e: ErrorEvent) => {
-    if (!rendered) fail(e.message || message(e.error));
+    if (!state.rendered) state.fail(e.message || message(e.error));
   };
   const onRejection = (e: PromiseRejectionEvent) => {
-    if (!rendered) fail(message(e.reason));
+    if (!state.rendered) state.fail(message(e.reason));
   };
   win.addEventListener("error", onError);
   win.addEventListener("unhandledrejection", onRejection);

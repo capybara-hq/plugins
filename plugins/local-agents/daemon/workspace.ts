@@ -3,7 +3,9 @@ import { lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 function expand(value: string, home: string): string {
-  const path = value === "~" ? home : value.startsWith("~/") ? home + value.slice(1) : value;
+  let path = value;
+  if (value === "~") path = home;
+  else if (value.startsWith("~/")) path = home + value.slice(1);
   if (!isAbsolute(path) || resolve(path) !== path)
     throw Error("Expected a canonical absolute directory.");
   return path;

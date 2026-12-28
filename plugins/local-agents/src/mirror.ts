@@ -189,133 +189,157 @@ export function usageHint(report: UsageReport): LocalizedName | null {
 const isCtxRefusal = (e: unknown): boolean =>
   record(e) && (e as { name?: unknown }).name === "CtxReadError";
 
+async function handleUsageEvent(
+  store: Store,
+  log: Logger,
+  owner: { orgId: string; accountId: string },
+  deviceId: string,
+  u: unknown,
+  where: { orgId: string; deviceId: string; seq: number },
+): Promise<void> {
+  const kind = record(u) && isKind(u.kind) ? u.kind : undefined;
+  const report = kind === undefined ? null : parseUsageReport((u as { report?: unknown }).report);
+  if (
+    !record(u) ||
+    typeof u.inventoryAt !== "string" ||
+    typeof u.startedAt !== "string" ||
+    kind === undefined ||
+    report === null
+  ) {
+    log.warn("local-agents: a malformed usage report was dropped", where);
+    return;
+  }
+  await store.saveUsage(owner, deviceId, kind, report, usageHint(report), {
+    inventoryAt: u.inventoryAt,
+    startedAt: u.startedAt,
+  });
+}
+
+async function handleDeltaEvent(
+  conversations: MirrorDeps["conversations"],
+  log: Logger,
+  orgId: string,
+  conversationId: string,
+  d: unknown,
+  where: { orgId: string; deviceId: string; seq: number },
+): Promise<void> {
+  if (!record(d) || typeof d.messageId !== "string" || typeof d.text !== "string") return;
+  try {
+    await conversations.streamExternalText({
+      orgId,
+      conversationId,
+      messageId: d.messageId,
+      text: d.text,
+    });
+  } catch {
+    // The final message arrives separately. Keep draft text and broker errors out of logs.
+    log.warn("local-agents: partial text not streamed", where);
+  }
+}
+
+async function mirrorConversationFrame(
+  deps: MirrorDeps,
+  e: ServiceEvent,
+  conversationId: string,
+  body: Record<string, unknown>,
+  where: { orgId: string; deviceId: string; seq: number },
+): Promise<void> {
+  const { store, conversations, log } = deps;
+  const row = await store.conversation(e.orgId, conversationId);
+  // only a conversation of this org that this person started on this very device
+  if (row === undefined || row.accountId !== e.accountId || row.deviceId !== e.deviceId) {
+    log.warn(
+      "local-agents: a device event for a conversation the device does not hold was dropped",
+      { ...where, conversationId },
+    );
+    return;
+  }
+  if ("delta" in body) {
+    await handleDeltaEvent(conversations, log, e.orgId, conversationId, body.delta, where);
+    return;
+  }
+  const id =
+    typeof body.id === "number" && Number.isSafeInteger(body.id) && body.id > 0
+      ? body.id
+      : undefined;
+  // a daemon from before epochs, or a body without one, counts as the empty epoch
+  const epoch = typeof body.epoch === "string" ? body.epoch : "";
+  if (
+    id !== undefined &&
+    row.lastFrameId !== null &&
+    (row.frameEpoch ?? "") === epoch &&
+    id <= row.lastFrameId
+  ) {
+    log.info("local-agents: a device event mirrored before was dropped", {
+      ...where,
+      conversationId,
+      epoch,
+      id,
+    });
+    return;
+  }
+  try {
+    if (Array.isArray(body.events)) {
+      await conversations.appendExternal({ orgId: e.orgId, conversationId, events: body.events });
+    } else if (typeof body.state === "string" && STATES.includes(body.state)) {
+      await conversations.setExternalState({
+        orgId: e.orgId,
+        conversationId,
+        state: body.state as ExternalConversationState,
+      });
+    } else {
+      log.warn("local-agents: a device event with nothing to mirror was dropped", {
+        ...where,
+        conversationId,
+      });
+    }
+  } catch (err) {
+    // refused for good (the conversation is gone, or the events break a limit): redelivering
+    // it would be refused again
+    if (!isCtxRefusal(err)) throw err;
+    log.warn("local-agents: the kernel refused a mirrored device event", {
+      ...where,
+      conversationId,
+      err: err instanceof Error ? err.message : String(err),
+    });
+  }
+  if (id !== undefined) await store.advanceFrame(e.orgId, conversationId, epoch, id);
+}
+
+async function processServiceEvent(deps: MirrorDeps, e: ServiceEvent): Promise<void> {
+  const { store, log } = deps;
+  const where = { orgId: e.orgId, deviceId: e.deviceId, seq: e.seq };
+  let body: unknown;
+  try {
+    body = JSON.parse(DEC.decode(e.body));
+  } catch {
+    log.warn("local-agents: a device event that is not JSON was dropped", where);
+    return;
+  }
+  if (!record(body)) {
+    log.warn("local-agents: a device event that is not an object was dropped", where);
+    return;
+  }
+  const owner = { orgId: e.orgId, accountId: e.accountId };
+  if ("detect" in body) {
+    const agents = parseDetections(body.detect);
+    if (agents === null) log.warn("local-agents: a malformed detect report was dropped", where);
+    else await store.saveDetect(owner, e.deviceId, agents, DETECT_MAX_DELAY_MS);
+    return;
+  }
+  if ("usage" in body) {
+    await handleUsageEvent(store, log, owner, e.deviceId, body.usage, where);
+    return;
+  }
+  const conversationId = body.conversationId;
+  if (typeof conversationId !== "string" || conversationId === "") {
+    log.warn("local-agents: a device event without a conversation was dropped", where);
+    return;
+  }
+  await mirrorConversationFrame(deps, e, conversationId, body, where);
+}
+
 /** The handler of the `agents` service's device events. */
 export function createMirror(deps: MirrorDeps): (e: ServiceEvent) => Promise<void> {
-  const { store, conversations, log } = deps;
-
-  return async (e) => {
-    const where = { orgId: e.orgId, deviceId: e.deviceId, seq: e.seq };
-    let body: unknown;
-    try {
-      body = JSON.parse(DEC.decode(e.body));
-    } catch {
-      log.warn("local-agents: a device event that is not JSON was dropped", where);
-      return;
-    }
-    if (!record(body)) {
-      log.warn("local-agents: a device event that is not an object was dropped", where);
-      return;
-    }
-    const owner = { orgId: e.orgId, accountId: e.accountId };
-
-    if ("detect" in body) {
-      const agents = parseDetections(body.detect);
-      if (agents === null) log.warn("local-agents: a malformed detect report was dropped", where);
-      else await store.saveDetect(owner, e.deviceId, agents, DETECT_MAX_DELAY_MS);
-      return;
-    }
-    if ("usage" in body) {
-      const u = body.usage;
-      const kind = record(u) && isKind(u.kind) ? u.kind : undefined;
-      const report =
-        kind === undefined ? null : parseUsageReport((u as { report?: unknown }).report);
-      if (
-        !record(u) ||
-        typeof u.inventoryAt !== "string" ||
-        typeof u.startedAt !== "string" ||
-        kind === undefined ||
-        report === null
-      ) {
-        log.warn("local-agents: a malformed usage report was dropped", where);
-        return;
-      }
-      await store.saveUsage(owner, e.deviceId, kind, report, usageHint(report), {
-        inventoryAt: u.inventoryAt,
-        startedAt: u.startedAt,
-      });
-      return;
-    }
-
-    const conversationId = body.conversationId;
-    if (typeof conversationId !== "string" || conversationId === "") {
-      log.warn("local-agents: a device event without a conversation was dropped", where);
-      return;
-    }
-    const row = await store.conversation(e.orgId, conversationId);
-    // only a conversation of this org that this person started on this very device
-    if (row === undefined || row.accountId !== e.accountId || row.deviceId !== e.deviceId) {
-      log.warn(
-        "local-agents: a device event for a conversation the device does not hold was dropped",
-        {
-          ...where,
-          conversationId,
-        },
-      );
-      return;
-    }
-
-    if ("delta" in body) {
-      const d = body.delta;
-      if (!record(d) || typeof d.messageId !== "string" || typeof d.text !== "string") return;
-      try {
-        await conversations.streamExternalText({
-          orgId: e.orgId,
-          conversationId,
-          messageId: d.messageId,
-          text: d.text,
-        });
-      } catch {
-        // The final message arrives separately. Keep draft text and broker errors out of logs.
-        log.warn("local-agents: partial text not streamed", where);
-      }
-      return;
-    }
-
-    const id =
-      typeof body.id === "number" && Number.isSafeInteger(body.id) && body.id > 0
-        ? body.id
-        : undefined;
-    // a daemon from before epochs, or a body without one, counts as the empty epoch
-    const epoch = typeof body.epoch === "string" ? body.epoch : "";
-    if (
-      id !== undefined &&
-      row.lastFrameId !== null &&
-      (row.frameEpoch ?? "") === epoch &&
-      id <= row.lastFrameId
-    ) {
-      log.info("local-agents: a device event mirrored before was dropped", {
-        ...where,
-        conversationId,
-        epoch,
-        id,
-      });
-      return;
-    }
-    try {
-      if (Array.isArray(body.events)) {
-        await conversations.appendExternal({ orgId: e.orgId, conversationId, events: body.events });
-      } else if (typeof body.state === "string" && STATES.includes(body.state)) {
-        await conversations.setExternalState({
-          orgId: e.orgId,
-          conversationId,
-          state: body.state as ExternalConversationState,
-        });
-      } else {
-        log.warn("local-agents: a device event with nothing to mirror was dropped", {
-          ...where,
-          conversationId,
-        });
-      }
-    } catch (err) {
-      // refused for good (the conversation is gone, or the events break a limit): redelivering
-      // it would be refused again
-      if (!isCtxRefusal(err)) throw err;
-      log.warn("local-agents: the kernel refused a mirrored device event", {
-        ...where,
-        conversationId,
-        err: err instanceof Error ? err.message : String(err),
-      });
-    }
-    if (id !== undefined) await store.advanceFrame(e.orgId, conversationId, epoch, id);
-  };
+  return (e) => processServiceEvent(deps, e);
 }

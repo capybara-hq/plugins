@@ -251,14 +251,13 @@ interface Checked {
   compressed: number;
 }
 
-/**
- * The central directory of an archive in the one canonical shape where our reading and JSZip's
- * (`lib/zipEntries.js`, `lib/zipEntry.js` in jszip 3.10) provably agree; throws `Invalid` for
- * anything else and `TooLarge` past `maxEntries`.
- */
-function canonicalEntries(data: Uint8Array, maxEntries: number): Checked[] {
-  const len = data.byteLength;
-  const view = new DataView(data.buffer, data.byteOffset, len);
+interface CanonicalEocd {
+  eocd: number;
+  records: number;
+  cdOffset: number;
+}
+
+function parseCanonicalEocd(view: DataView, len: number, maxEntries: number): CanonicalEocd {
   if (len < EOCD_MIN) throw new Invalid("too short");
   // JSZip takes the LAST end record signature in the whole file (`lastIndexOfSignature`); the
   // record there must end exactly at the end of the file, so no second one hides in the comment
@@ -289,71 +288,103 @@ function canonicalEntries(data: Uint8Array, maxEntries: number): Checked[] {
   // anything else makes JSZip shift every offset ("prepended bytes") or fail
   if (cdOffset + cdSize !== eocd) throw new Invalid("directory does not end at the end record");
   if (records > maxEntries) throw new TooLarge("too many entries");
+  return { eocd, records, cdOffset };
+}
+
+function verifyDataDescriptor(
+  view: DataView,
+  end: number,
+  cdOffset: number,
+  localCompressed: number,
+  crc: number,
+  compressed: number,
+  size: number,
+): number {
+  // sizes follow the data (streaming writers: Java / POI, .NET, fflate's Zip, JSZip
+  // streamFiles); the local fields are zero or already right, the descriptor must repeat the
+  // directory's sizes (with or without its optional signature)
+  if (localCompressed !== 0 && localCompressed !== compressed) {
+    throw new Invalid("local size differs");
+  }
+  const matches = (d: number) =>
+    d + 12 <= cdOffset &&
+    view.getUint32(d, true) === crc &&
+    view.getUint32(d + 4, true) === compressed &&
+    view.getUint32(d + 8, true) === size;
+  if (end + 4 <= cdOffset && view.getUint32(end, true) === DESCRIPTOR_SIG && matches(end + 4)) {
+    return end + 16;
+  }
+  if (matches(end)) return end + 12;
+  throw new Invalid("data descriptor differs");
+}
+
+function readCanonicalEntry(
+  data: Uint8Array,
+  view: DataView,
+  at: number,
+  eocd: number,
+  cdOffset: number,
+): { entry: Checked; span: [number, number]; next: number } {
+  if (at + CD_FIXED > eocd || view.getUint32(at, true) !== CD_SIG) {
+    throw new Invalid("fewer records than counted");
+  }
+  const flags = view.getUint16(at + 8, true);
+  const method = view.getUint16(at + 10, true);
+  const crc = view.getUint32(at + 16, true);
+  const compressed = view.getUint32(at + 20, true);
+  const size = view.getUint32(at + 24, true);
+  const nameLen = view.getUint16(at + 28, true);
+  const next =
+    at + CD_FIXED + nameLen + view.getUint16(at + 30, true) + view.getUint16(at + 32, true);
+  const startDisk = view.getUint16(at + 34, true);
+  const offset = view.getUint32(at + 42, true);
+  if (next > eocd) throw new Invalid("truncated record");
+  if (compressed === MAX32 || size === MAX32 || offset === MAX32 || startDisk !== 0) {
+    throw new Invalid("zip64 or multi-disk record");
+  }
+  if ((flags & ENCRYPTION_FLAGS) !== 0) throw new Invalid("encrypted");
+  if (method !== 0 && method !== 8) throw new Invalid("unsupported method");
+
+  // the local header JSZip reads: signature, then name and extra lengths at +26 / +28
+  if (offset + 30 > cdOffset || view.getUint32(offset, true) !== LOCAL_SIG) {
+    throw new Invalid("no local header");
+  }
+  if (view.getUint16(offset + 8, true) !== method) throw new Invalid("local method differs");
+  if (view.getUint16(offset + 26, true) !== nameLen) throw new Invalid("local name differs");
+  for (let i = 0; i < nameLen; i++) {
+    if (data[offset + 30 + i] !== data[at + CD_FIXED + i]) throw new Invalid("local name differs");
+  }
+  const start = offset + 30 + nameLen + view.getUint16(offset + 28, true);
+  let end = start + compressed;
+  if (end > cdOffset) throw new Invalid("entry data out of bounds");
+  const localCompressed = view.getUint32(offset + 18, true);
+  if ((flags & DESCRIPTOR_FLAG) === 0) {
+    if (localCompressed !== compressed) throw new Invalid("local size differs");
+  } else {
+    end = verifyDataDescriptor(view, end, cdOffset, localCompressed, crc, compressed, size);
+  }
+  return { entry: { method, size, start, compressed }, span: [offset, end], next };
+}
+
+/**
+ * The central directory of an archive in the one canonical shape where our reading and JSZip's
+ * (`lib/zipEntries.js`, `lib/zipEntry.js` in jszip 3.10) provably agree; throws `Invalid` for
+ * anything else and `TooLarge` past `maxEntries`.
+ */
+function canonicalEntries(data: Uint8Array, maxEntries: number): Checked[] {
+  const len = data.byteLength;
+  const view = new DataView(data.buffer, data.byteOffset, len);
+  const { eocd, records, cdOffset } = parseCanonicalEocd(view, len, maxEntries);
 
   const entries: Checked[] = [];
   /** [start, end) of each entry's local header, data and descriptor. */
   const spans: [number, number][] = [];
   let at = cdOffset;
   for (let n = 0; n < records; n++) {
-    if (at + CD_FIXED > eocd || view.getUint32(at, true) !== CD_SIG) {
-      throw new Invalid("fewer records than counted");
-    }
-    const flags = view.getUint16(at + 8, true);
-    const method = view.getUint16(at + 10, true);
-    const crc = view.getUint32(at + 16, true);
-    const compressed = view.getUint32(at + 20, true);
-    const size = view.getUint32(at + 24, true);
-    const nameLen = view.getUint16(at + 28, true);
-    const next =
-      at + CD_FIXED + nameLen + view.getUint16(at + 30, true) + view.getUint16(at + 32, true);
-    const startDisk = view.getUint16(at + 34, true);
-    const offset = view.getUint32(at + 42, true);
-    if (next > eocd) throw new Invalid("truncated record");
-    if (compressed === MAX32 || size === MAX32 || offset === MAX32 || startDisk !== 0) {
-      throw new Invalid("zip64 or multi-disk record");
-    }
-    if ((flags & ENCRYPTION_FLAGS) !== 0) throw new Invalid("encrypted");
-    if (method !== 0 && method !== 8) throw new Invalid("unsupported method");
-
-    // the local header JSZip reads: signature, then name and extra lengths at +26 / +28
-    if (offset + 30 > cdOffset || view.getUint32(offset, true) !== LOCAL_SIG) {
-      throw new Invalid("no local header");
-    }
-    if (view.getUint16(offset + 8, true) !== method) throw new Invalid("local method differs");
-    if (view.getUint16(offset + 26, true) !== nameLen) throw new Invalid("local name differs");
-    for (let i = 0; i < nameLen; i++) {
-      if (data[offset + 30 + i] !== data[at + CD_FIXED + i])
-        throw new Invalid("local name differs");
-    }
-    const start = offset + 30 + nameLen + view.getUint16(offset + 28, true);
-    let end = start + compressed;
-    if (end > cdOffset) throw new Invalid("entry data out of bounds");
-    const localCompressed = view.getUint32(offset + 18, true);
-    if ((flags & DESCRIPTOR_FLAG) === 0) {
-      if (localCompressed !== compressed) throw new Invalid("local size differs");
-    } else {
-      // sizes follow the data (streaming writers: Java / POI, .NET, fflate's Zip, JSZip
-      // streamFiles); the local fields are zero or already right, the descriptor must repeat the
-      // directory's sizes (with or without its optional signature)
-      if (localCompressed !== 0 && localCompressed !== compressed) {
-        throw new Invalid("local size differs");
-      }
-      const matches = (d: number) =>
-        d + 12 <= cdOffset &&
-        view.getUint32(d, true) === crc &&
-        view.getUint32(d + 4, true) === compressed &&
-        view.getUint32(d + 8, true) === size;
-      if (end + 4 <= cdOffset && view.getUint32(end, true) === DESCRIPTOR_SIG && matches(end + 4)) {
-        end += 16;
-      } else if (matches(end)) {
-        end += 12;
-      } else {
-        throw new Invalid("data descriptor differs");
-      }
-    }
-    spans.push([offset, end]);
-    entries.push({ method, size, start, compressed });
-    at = next;
+    const parsed = readCanonicalEntry(data, view, at, eocd, cdOffset);
+    spans.push(parsed.span);
+    entries.push(parsed.entry);
+    at = parsed.next;
   }
   // JSZip reads records while the signature repeats: the next one must be the end record
   if (at !== eocd) throw new Invalid("more records than counted");

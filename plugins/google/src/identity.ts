@@ -126,6 +126,98 @@ async function exchangeCode(
   return idToken;
 }
 
+interface AuthorizeUrlParams {
+  authorizationUrl: string;
+  clientId: string;
+  redirectUri: string;
+  state: string;
+  nonce: string;
+  codeChallenge: string | undefined;
+  codeChallengeMethod: string | undefined;
+  hostedDomain?: string | undefined;
+}
+
+function buildGoogleAuthorizeUrl(params: AuthorizeUrlParams): string {
+  const u = new URL(params.authorizationUrl);
+  u.searchParams.set("response_type", "code");
+  u.searchParams.set("client_id", params.clientId);
+  u.searchParams.set("redirect_uri", params.redirectUri);
+  u.searchParams.set("scope", GOOGLE_OIDC_SCOPES);
+  u.searchParams.set("state", params.state);
+  u.searchParams.set("nonce", params.nonce);
+  if (params.codeChallenge !== undefined && params.codeChallengeMethod !== undefined) {
+    u.searchParams.set("code_challenge", params.codeChallenge);
+    u.searchParams.set("code_challenge_method", params.codeChallengeMethod);
+  }
+  u.searchParams.set("prompt", GOOGLE_PROMPT);
+  if (params.hostedDomain !== undefined) u.searchParams.set("hd", params.hostedDomain);
+  return u.toString();
+}
+
+async function verifyIdTokenClaims(
+  idToken: string,
+  c: ReturnType<typeof loginConfig>,
+  nonce: string,
+  signal: AbortSignal,
+  keySet: (url: string) => JWTVerifyGetKey,
+): Promise<JWTPayload> {
+  let claims: JWTPayload;
+  try {
+    claims = (
+      await jwtVerify(idToken, keySet(c.endpoints.jwksUrl), {
+        algorithms: ["RS256"],
+        issuer: c.endpoints.issuers,
+        audience: c.clientId,
+        requiredClaims: ["exp", "iat", "sub", "nonce"],
+        clockTolerance: 60,
+        maxTokenAge: MAX_TOKEN_AGE_S,
+      })
+    ).payload;
+  } catch (e) {
+    throw new Error(`Google ID token rejected: ${joseReason(e)}`);
+  }
+  signal.throwIfAborted();
+  if (typeof claims.nonce !== "string" || !sameString(claims.nonce, nonce)) {
+    throw new Error("Google ID token rejected: nonce mismatch");
+  }
+  // OIDC Core §3.1.3.7: with several audiences the authorized party must be present and be us.
+  const severalAudiences = Array.isArray(claims.aud) && claims.aud.length > 1;
+  if ((claims.azp !== undefined || severalAudiences) && claims.azp !== c.clientId) {
+    throw new Error("Google ID token rejected: azp mismatch");
+  }
+  return claims;
+}
+
+async function runDirectCallback(
+  args: Parameters<IdentitySource["callback"]>[0],
+  http: ExtensionNet["fetch"],
+  keySet: (url: string) => JWTVerifyGetKey,
+): Promise<ExternalIdentity> {
+  const c = loginConfig(args.config);
+  if (args.query.error !== undefined) {
+    const shown = OAUTH_ERROR.test(args.query.error) ? args.query.error : "invalid error parameter";
+    throw new Error(`Google authorization failed: ${shown}`);
+  }
+  const code = args.query.code;
+  if (code === undefined || code === "") throw new Error("Google authorization code missing");
+
+  const idToken = await exchangeCode(
+    c.endpoints.tokenUrl,
+    {
+      grant_type: "authorization_code",
+      code,
+      redirect_uri: args.redirectUri,
+      client_id: c.clientId,
+      client_secret: c.clientSecret,
+      ...(args.codeVerifier !== undefined && { code_verifier: args.codeVerifier }),
+    },
+    args.signal,
+    http,
+  );
+  const claims = await verifyIdTokenClaims(idToken, c, args.nonce, args.signal, keySet);
+  return toExternalIdentity(claims, hostedDomainGate(claims, c));
+}
+
 /**
  * Sign in with Google (`identity-source@1`, OpenID Connect;
  * https://developers.google.com/identity/openid-connect/openid-connect, read 2026-11-22). Spec §4.3
@@ -176,104 +268,41 @@ export function createGoogleIdentitySource(
         // Isolated: the kernel accepts only the required parameters and the policy's reviewed
         // ones (scope, prompt), so the single-domain `hd` hint (a UI hint, never the gate) is left out.
         const c = brokeredLoginConfig(config);
-        const u = new URL(GOOGLE_ENDPOINTS.authorizationUrl);
-        u.searchParams.set("response_type", "code");
-        u.searchParams.set("client_id", c.clientId);
-        u.searchParams.set("redirect_uri", redirectUri);
-        u.searchParams.set("scope", GOOGLE_OIDC_SCOPES);
-        u.searchParams.set("state", state);
-        u.searchParams.set("nonce", nonce);
-        if (codeChallenge !== undefined && codeChallengeMethod !== undefined) {
-          u.searchParams.set("code_challenge", codeChallenge);
-          u.searchParams.set("code_challenge_method", codeChallengeMethod);
-        }
-        u.searchParams.set("prompt", GOOGLE_PROMPT);
-        return u.toString();
+        return buildGoogleAuthorizeUrl({
+          authorizationUrl: GOOGLE_ENDPOINTS.authorizationUrl,
+          clientId: c.clientId,
+          redirectUri,
+          state,
+          nonce,
+          codeChallenge,
+          codeChallengeMethod,
+        });
       }
       const c = loginConfig(config);
-      const u = new URL(c.endpoints.authorizationUrl);
-      u.searchParams.set("response_type", "code");
-      u.searchParams.set("client_id", c.clientId);
-      u.searchParams.set("redirect_uri", redirectUri);
-      u.searchParams.set("scope", GOOGLE_OIDC_SCOPES);
-      u.searchParams.set("state", state);
-      u.searchParams.set("nonce", nonce);
-      if (codeChallenge !== undefined && codeChallengeMethod !== undefined) {
-        u.searchParams.set("code_challenge", codeChallenge);
-        u.searchParams.set("code_challenge_method", codeChallengeMethod);
-      }
-      u.searchParams.set("prompt", GOOGLE_PROMPT);
-      const only = c.allowedDomains.length === 1 ? c.allowedDomains[0] : undefined;
-      if (only !== undefined) u.searchParams.set("hd", only);
-      return u.toString();
+      return buildGoogleAuthorizeUrl({
+        authorizationUrl: c.endpoints.authorizationUrl,
+        clientId: c.clientId,
+        redirectUri,
+        state,
+        nonce,
+        codeChallenge,
+        codeChallengeMethod,
+        hostedDomain: c.allowedDomains.length === 1 ? c.allowedDomains[0] : undefined,
+      });
     },
 
-    async callback({
-      config,
-      redirectUri,
-      query,
-      nonce,
-      signal,
-      codeVerifier,
-      exchange,
-    }): Promise<ExternalIdentity | { evidence: IdentityEvidence }> {
-      if (exchange !== undefined) {
+    async callback(args): Promise<ExternalIdentity | { evidence: IdentityEvidence }> {
+      if (args.exchange !== undefined) {
         // Isolated: the kernel exchanged the code and verified the ID token against the reviewed
         // policy; the plugin applies its own gate to that identity and returns only the evidence.
         if (exchangeIdentity === undefined) throw new Error("Google sign-in exchange unavailable");
-        const c = brokeredLoginConfig(config);
-        const { evidence, identity } = await exchangeIdentity(exchange);
-        signal.throwIfAborted();
+        const c = brokeredLoginConfig(args.config);
+        const { evidence, identity } = await exchangeIdentity(args.exchange);
+        args.signal.throwIfAborted();
         gateVerified(identity, c);
         return { evidence };
       }
-      const c = loginConfig(config);
-      if (query.error !== undefined) {
-        const shown = OAUTH_ERROR.test(query.error) ? query.error : "invalid error parameter";
-        throw new Error(`Google authorization failed: ${shown}`);
-      }
-      const code = query.code;
-      if (code === undefined || code === "") throw new Error("Google authorization code missing");
-
-      const idToken = await exchangeCode(
-        c.endpoints.tokenUrl,
-        {
-          grant_type: "authorization_code",
-          code,
-          redirect_uri: redirectUri,
-          client_id: c.clientId,
-          client_secret: c.clientSecret,
-          ...(codeVerifier !== undefined && { code_verifier: codeVerifier }),
-        },
-        signal,
-        http,
-      );
-
-      let claims: JWTPayload;
-      try {
-        claims = (
-          await jwtVerify(idToken, keySet(c.endpoints.jwksUrl), {
-            algorithms: ["RS256"],
-            issuer: c.endpoints.issuers,
-            audience: c.clientId,
-            requiredClaims: ["exp", "iat", "sub", "nonce"],
-            clockTolerance: 60,
-            maxTokenAge: MAX_TOKEN_AGE_S,
-          })
-        ).payload;
-      } catch (e) {
-        throw new Error(`Google ID token rejected: ${joseReason(e)}`);
-      }
-      signal.throwIfAborted();
-      if (typeof claims.nonce !== "string" || !sameString(claims.nonce, nonce)) {
-        throw new Error("Google ID token rejected: nonce mismatch");
-      }
-      // OIDC Core §3.1.3.7: with several audiences the authorized party must be present and be us.
-      const severalAudiences = Array.isArray(claims.aud) && claims.aud.length > 1;
-      if ((claims.azp !== undefined || severalAudiences) && claims.azp !== c.clientId) {
-        throw new Error("Google ID token rejected: azp mismatch");
-      }
-      return toExternalIdentity(claims, hostedDomainGate(claims, c));
+      return runDirectCallback(args, http, keySet);
     },
   };
 }

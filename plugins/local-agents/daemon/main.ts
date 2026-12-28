@@ -61,26 +61,82 @@ export interface Daemon {
 const ENC = new TextEncoder();
 const DEC = new TextDecoder();
 
-const fail = (e: unknown): AgentReply =>
-  e instanceof ServiceRestarting
-    ? { ok: false, code: "service_restarting", reason: e.reason, error: e.message }
-    : {
-        ok: false,
-        error:
-          e instanceof LaunchError && e.diagnostic
-            ? e.failureCode
-            : e instanceof Error
-              ? e.message
-              : String(e),
-        ...(e instanceof LaunchError && !isReported(e) && { failureCode: e.failureCode }),
-        ...(e instanceof TreeGone && { code: "tree_gone" as const }),
-        ...(isReported(e) && { reported: true as const }),
-        ...(isRequestClosed(e) && { code: "request_closed" as const }),
-      };
+function errorTextOf(e: unknown): string {
+  if (e instanceof LaunchError && e.diagnostic) return e.failureCode;
+  if (e instanceof Error) return e.message;
+  return String(e);
+}
+
+function fail(e: unknown): AgentReply {
+  if (e instanceof ServiceRestarting) {
+    return { ok: false, code: "service_restarting", reason: e.reason, error: e.message };
+  }
+  return {
+    ok: false,
+    error: errorTextOf(e),
+    ...(e instanceof LaunchError && !isReported(e) && { failureCode: e.failureCode }),
+    ...(e instanceof TreeGone && { code: "tree_gone" as const }),
+    ...(isReported(e) && { reported: true as const }),
+    ...(isRequestClosed(e) && { code: "request_closed" as const }),
+  };
+}
 
 const str = (x: unknown): x is string => typeof x === "string" && x !== "";
 /** A conversation id: its bytes name its session directory, so its length is bounded. */
 const convId = (x: unknown): x is string => str(x) && x.length <= MAX_CONVERSATION_ID;
+
+type KeyChecker = (...keys: string[]) => boolean;
+
+function parseStartRequest(r: Record<string, unknown>, only: KeyChecker): AgentRequest | string {
+  if (
+    !only("conversationId", "messageId", "kind", "cwd", "mode", "model", "effort", "text") ||
+    (r.model !== undefined && !str(r.model)) ||
+    (r.effort !== undefined && !str(r.effort))
+  )
+    return "Invalid start.";
+  if (!convId(r.conversationId) || !isAgentKind(r.kind) || !str(r.messageId))
+    return "start needs conversationId, kind and messageId.";
+  if (r.mode !== undefined && !str(r.mode)) return "Invalid mode.";
+  if (typeof r.text !== "string") return "start needs text.";
+  if (r.cwd !== null && !str(r.cwd)) return "start needs cwd (a path, or null for free mode).";
+  return {
+    op: "start",
+    conversationId: r.conversationId,
+    kind: r.kind,
+    cwd: r.cwd as string | null,
+    ...(str(r.model) && { model: r.model }),
+    ...(str(r.effort) && { effort: r.effort }),
+    ...(str(r.mode) && { mode: r.mode }),
+    text: r.text,
+    messageId: r.messageId,
+  };
+}
+
+function parseSendRequest(r: Record<string, unknown>, only: KeyChecker): AgentRequest | string {
+  if (!only("conversationId", "messageId", "text", "interrupt") || typeof r.interrupt !== "boolean")
+    return "Invalid send.";
+  if (!convId(r.conversationId) || !str(r.messageId) || typeof r.text !== "string")
+    return "send needs conversationId, messageId and text.";
+  return {
+    op: "send",
+    conversationId: r.conversationId,
+    text: r.text,
+    messageId: r.messageId,
+    interrupt: r.interrupt === true,
+  };
+}
+
+function parseAnswerRequest(r: Record<string, unknown>, only: KeyChecker): AgentRequest | string {
+  if (!only("conversationId", "requestId", "optionId")) return "Invalid answer.";
+  if (!convId(r.conversationId) || !str(r.requestId) || !str(r.optionId))
+    return "answer needs conversationId, requestId and optionId.";
+  return {
+    op: "answer",
+    conversationId: r.conversationId,
+    requestId: r.requestId,
+    optionId: r.optionId,
+  };
+}
 
 /** Reads a request body into a typed request, or the reason it is not one. */
 export function parseRequest(raw: Uint8Array): AgentRequest | string {
@@ -92,7 +148,7 @@ export function parseRequest(raw: Uint8Array): AgentRequest | string {
   }
   if (typeof x !== "object" || x === null) return "The request must be a JSON object.";
   const r = x as Record<string, unknown>;
-  const only = (...keys: string[]) =>
+  const only: KeyChecker = (...keys) =>
     Object.keys(r).every((key) => key === "op" || keys.includes(key));
   if (r.background !== undefined && typeof r.background !== "boolean") return "Invalid background.";
   switch (r.op) {
@@ -104,53 +160,11 @@ export function parseRequest(raw: Uint8Array): AgentRequest | string {
         ? { op: "usage", kind: r.kind, ...(r.background === true && { background: true }) }
         : "usage needs a known kind.";
     case "start":
-      if (
-        !only("conversationId", "messageId", "kind", "cwd", "mode", "model", "effort", "text") ||
-        (r.model !== undefined && !str(r.model)) ||
-        (r.effort !== undefined && !str(r.effort))
-      )
-        return "Invalid start.";
-      if (!convId(r.conversationId) || !isAgentKind(r.kind) || !str(r.messageId))
-        return "start needs conversationId, kind and messageId.";
-      if (r.mode !== undefined && !str(r.mode)) return "Invalid mode.";
-      if (typeof r.text !== "string") return "start needs text.";
-      if (r.cwd !== null && !str(r.cwd)) return "start needs cwd (a path, or null for free mode).";
-      return {
-        op: "start",
-        conversationId: r.conversationId,
-        kind: r.kind,
-        cwd: r.cwd as string | null,
-        ...(str(r.model) && { model: r.model }),
-        ...(str(r.effort) && { effort: r.effort }),
-        ...(str(r.mode) && { mode: r.mode }),
-        text: r.text,
-        messageId: r.messageId,
-      };
+      return parseStartRequest(r, only);
     case "send":
-      if (
-        !only("conversationId", "messageId", "text", "interrupt") ||
-        typeof r.interrupt !== "boolean"
-      )
-        return "Invalid send.";
-      if (!convId(r.conversationId) || !str(r.messageId) || typeof r.text !== "string")
-        return "send needs conversationId, messageId and text.";
-      return {
-        op: "send",
-        conversationId: r.conversationId,
-        text: r.text,
-        messageId: r.messageId,
-        interrupt: r.interrupt === true,
-      };
+      return parseSendRequest(r, only);
     case "answer":
-      if (!only("conversationId", "requestId", "optionId")) return "Invalid answer.";
-      if (!convId(r.conversationId) || !str(r.requestId) || !str(r.optionId))
-        return "answer needs conversationId, requestId and optionId.";
-      return {
-        op: "answer",
-        conversationId: r.conversationId,
-        requestId: r.requestId,
-        optionId: r.optionId,
-      };
+      return parseAnswerRequest(r, only);
     case "stop":
     case "delete":
       return only("conversationId") && convId(r.conversationId)
@@ -159,6 +173,164 @@ export function parseRequest(raw: Uint8Array): AgentRequest | string {
     default:
       return "Unknown request.";
   }
+}
+
+type Probes = ReturnType<typeof inventoryProbes>;
+
+function writeFrame(sock: Socket, value: unknown): void {
+  if (!sock.destroyed) sock.write(encodeServiceMessage(ENC.encode(JSON.stringify(value))));
+}
+
+async function handleDaemonRequest(
+  req: AgentRequest,
+  envelope: ServiceRequestEnvelope,
+  sessions: SessionManager,
+  registry: AgentRegistry,
+  probes: Probes,
+): Promise<AgentReply> {
+  if (envelope.admission && !["start", "send", "answer"].includes(req.op))
+    throw Error("Unexpected admission.");
+  switch (req.op) {
+    case "detect":
+      if (req.background === true) {
+        probes.detectInBackground();
+        return { ok: true };
+      }
+      return { ok: true, agents: await probes.detect() };
+    case "usage":
+      if (req.background === true) return probes.usage(req.kind);
+      return { ok: true, usage: await registry.usage(req.kind) };
+    default: {
+      const code = await sessions.handle(req, envelope.admission, envelope.dispatchGeneration);
+      return code ? { ok: true, code } : { ok: true };
+    }
+  }
+}
+
+interface ConnectionState {
+  envelope: ServiceRequestEnvelope | undefined;
+  handled: boolean;
+}
+
+function handleEnvelopeFrame(
+  raw: Uint8Array,
+  sock: Socket,
+  state: ConnectionState,
+  sessions: SessionManager,
+): boolean {
+  const control = parseServiceControlEnvelope(raw);
+  if (control) {
+    state.handled = true;
+    void sessions
+      .control(control)
+      .then(
+        (r) => writeFrame(sock, r),
+        (e) => writeFrame(sock, fail(e)),
+      )
+      .finally(() => sock.end());
+    return false;
+  }
+  const first = parseServiceRequestEnvelope(raw);
+  // Network routes are for sandbox services. Never route a host operation.
+  if (
+    !first ||
+    first.route !== undefined ||
+    (first.admission &&
+      (!first.dispatchGeneration || first.dispatchGeneration !== sessions.dispatchGeneration()))
+  ) {
+    state.handled = true;
+    writeFrame(sock, fail("Invalid service envelope."));
+    sock.end();
+    return false;
+  }
+  state.envelope = first;
+  return true;
+}
+
+function handleBodyFrame(
+  raw: Uint8Array,
+  sock: Socket,
+  envelope: ServiceRequestEnvelope,
+  sessions: SessionManager,
+  registry: AgentRegistry,
+  probes: Probes,
+): void {
+  // the kernel's conversation-deleted notice: sent to sandbox services; a host service gets
+  // none (the plugin's `delete` request removes a session), so this only keeps the daemon
+  // correct if one ever comes
+  const deleted = parseConversationDeleted(raw);
+  if (!envelope.admission && deleted !== null) {
+    sessions
+      .handle({ op: "delete", conversationId: deleted.conversationId })
+      .then(() => writeFrame(sock, { ok: true }))
+      .catch((e: unknown) => writeFrame(sock, fail(String(e))))
+      .finally(() => sock.end());
+    return;
+  }
+  if (!envelope.admission && isRollCheck(raw)) {
+    const reason = sessions.busyReason();
+    writeFrame(sock, reason === undefined ? { busy: false } : { busy: true, reason });
+    sock.end();
+    return;
+  }
+  const req = parseRequest(raw);
+  const reply =
+    typeof req === "string"
+      ? Promise.resolve(fail(req))
+      : handleDaemonRequest(req, envelope, sessions, registry, probes).catch(fail);
+  void reply.then((r) => {
+    writeFrame(sock, r);
+    sock.end();
+  });
+}
+
+function attachDaemonConnection(
+  sock: Socket,
+  sockets: Set<Socket>,
+  sessions: SessionManager,
+  registry: AgentRegistry,
+  probes: Probes,
+): void {
+  sockets.add(sock);
+  sock.on("close", () => sockets.delete(sock));
+  sock.on("error", () => sock.destroy());
+  const decoder = new ServiceMessageDecoder();
+  const state: ConnectionState = { envelope: undefined, handled: false };
+  sock.on("data", (chunk: Buffer) => {
+    let messages: Uint8Array[];
+    try {
+      messages = decoder.push(chunk);
+    } catch {
+      sock.destroy();
+      return;
+    }
+    for (const raw of messages) {
+      if (state.handled) return;
+      if (!state.envelope) {
+        if (!handleEnvelopeFrame(raw, sock, state, sessions)) return;
+        continue;
+      }
+      state.handled = true;
+      handleBodyFrame(raw, sock, state.envelope, sessions, registry, probes);
+    }
+  });
+}
+
+async function listenUnixSocket(server: Server, socketPath: string): Promise<void> {
+  if (existsSync(socketPath)) unlinkSync(socketPath);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    const mask = process.umask(0o177);
+    try {
+      server.listen(socketPath, () => {
+        server.off("error", reject);
+        resolve();
+      });
+    } finally {
+      process.umask(mask);
+    }
+  });
+  chmodSync(socketPath, 0o600);
 }
 
 export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
@@ -186,127 +358,11 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   emitter.resumeDelivery();
 
   const probes = inventoryProbes(registry, emitter, log);
-
-  async function handle(req: AgentRequest, envelope: ServiceRequestEnvelope): Promise<AgentReply> {
-    if (envelope.admission && !["start", "send", "answer"].includes(req.op))
-      throw Error("Unexpected admission.");
-    switch (req.op) {
-      case "detect":
-        if (req.background === true) {
-          probes.detectInBackground();
-          return { ok: true };
-        }
-        return { ok: true, agents: await probes.detect() };
-      case "usage":
-        if (req.background === true) {
-          return probes.usage(req.kind);
-        }
-        return { ok: true, usage: await registry.usage(req.kind) };
-      default: {
-        const code = await sessions.handle(req, envelope.admission, envelope.dispatchGeneration);
-        return code ? { ok: true, code } : { ok: true };
-      }
-    }
-  }
-
   const sockets = new Set<Socket>();
-  const write = (sock: Socket, value: unknown): void => {
-    if (!sock.destroyed) sock.write(encodeServiceMessage(ENC.encode(JSON.stringify(value))));
-  };
-
-  function onConnection(sock: Socket): void {
-    sockets.add(sock);
-    sock.on("close", () => sockets.delete(sock));
-    sock.on("error", () => sock.destroy());
-    const decoder = new ServiceMessageDecoder();
-    let envelope: ServiceRequestEnvelope | undefined;
-    let handled = false;
-    sock.on("data", (chunk: Buffer) => {
-      let messages: Uint8Array[];
-      try {
-        messages = decoder.push(chunk);
-      } catch {
-        sock.destroy();
-        return;
-      }
-      for (const raw of messages) {
-        if (handled) return;
-        if (!envelope) {
-          const control = parseServiceControlEnvelope(raw);
-          if (control) {
-            handled = true;
-            void sessions
-              .control(control)
-              .then(
-                (r) => write(sock, r),
-                (e) => write(sock, fail(e)),
-              )
-              .finally(() => sock.end());
-            return;
-          }
-          const first = parseServiceRequestEnvelope(raw);
-          // Network routes are for sandbox services. Never route a host operation.
-          if (
-            !first ||
-            first.route !== undefined ||
-            (first.admission &&
-              (!first.dispatchGeneration ||
-                first.dispatchGeneration !== sessions.dispatchGeneration()))
-          ) {
-            handled = true;
-            write(sock, fail("Invalid service envelope."));
-            sock.end();
-            return;
-          }
-          envelope = first;
-          continue;
-        }
-
-        handled = true;
-        // the kernel's conversation-deleted notice: sent to sandbox services; a host service gets
-        // none (the plugin's `delete` request removes a session), so this only keeps the daemon
-        // correct if one ever comes
-        const deleted = parseConversationDeleted(raw);
-        if (!envelope.admission && deleted !== null) {
-          sessions
-            .handle({ op: "delete", conversationId: deleted.conversationId })
-            .then(() => write(sock, { ok: true }))
-            .catch((e: unknown) => write(sock, fail(String(e))))
-            .finally(() => sock.end());
-          continue;
-        }
-        if (!envelope.admission && isRollCheck(raw)) {
-          const reason = sessions.busyReason();
-          write(sock, reason === undefined ? { busy: false } : { busy: true, reason });
-          sock.end();
-          continue;
-        }
-        const req = parseRequest(raw);
-        const reply =
-          typeof req === "string" ? Promise.resolve(fail(req)) : handle(req, envelope).catch(fail);
-        void reply.then((r) => {
-          write(sock, r);
-          sock.end();
-        });
-      }
-    });
-  }
-
-  if (existsSync(opts.socketPath)) unlinkSync(opts.socketPath);
-  const server: Server = createServer(onConnection);
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    const mask = process.umask(0o177);
-    try {
-      server.listen(opts.socketPath, () => {
-        server.off("error", reject);
-        resolve();
-      });
-    } finally {
-      process.umask(mask);
-    }
-  });
-  chmodSync(opts.socketPath, 0o600);
+  const server: Server = createServer((sock) =>
+    attachDaemonConnection(sock, sockets, sessions, registry, probes),
+  );
+  await listenUnixSocket(server, opts.socketPath);
 
   let closing = false;
   return {

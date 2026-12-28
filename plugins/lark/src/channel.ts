@@ -121,6 +121,262 @@ function safeFileName(name: string): string {
   return clean === "" || clean === "." || clean === ".." ? "file" : clean;
 }
 
+type ProfileCache = Map<string, { at: number; profile: Profile | undefined }>;
+type LarkApiClient = ReturnType<typeof createLarkApi>;
+
+function parseChannelApp(config: unknown, broker?: ChannelBroker): ChannelApp {
+  if (!broker?.credentialPresent.appSecret) throw new Error("Lark requires a channel broker");
+  return { appId: LarkAppId.parse((config as { appId?: unknown }).appId), broker };
+}
+
+async function fetchBotInfo(
+  api: LarkApiClient,
+  c: ChannelApp,
+  signal: AbortSignal,
+): Promise<{ openId: string; name: string }> {
+  const r = await api.call<{ bot?: { open_id?: unknown; app_name?: unknown } }>(
+    c,
+    "/open-apis/bot/v3/info",
+    { signal },
+  );
+  const openId = typeof r.bot?.open_id === "string" ? r.bot.open_id : "";
+  if (openId === "") {
+    throw new Error("Lark bot info returned no open_id (is the bot ability enabled?)");
+  }
+  return {
+    openId,
+    name: typeof r.bot?.app_name === "string" && r.bot.app_name !== "" ? r.bot.app_name : openId,
+  };
+}
+
+async function lookupUserProfile(
+  api: LarkApiClient,
+  profiles: ProfileCache,
+  c: ChannelApp,
+  scope: string,
+  openId: string,
+  signal: AbortSignal,
+): Promise<Profile | undefined> {
+  const key = `${scope}\u0000${openId}`;
+  const hit = profiles.get(key);
+  if (hit && Date.now() - hit.at < PROFILE_TTL_MS) return hit.profile;
+  let profile: Profile | undefined;
+  try {
+    // https://open.larksuite.com/document/uAjLw4CM/ukTMukTMukTM/reference/contact-v3/user/get (requires contact permission and visibility scope)
+    const r = await api.call<{
+      data?: { user?: { name?: unknown; avatar?: { avatar_72?: unknown } } };
+    }>(c, `/open-apis/contact/v3/users/${encodeURIComponent(openId)}`, {
+      query: { user_id_type: "open_id" },
+      signal,
+      timeoutMs: PROFILE_TIMEOUT_MS,
+    });
+    const u = r.data?.user;
+    const displayName = typeof u?.name === "string" && u.name !== "" ? u.name : undefined;
+    const avatar = u?.avatar?.avatar_72;
+    const avatarUrl = typeof avatar === "string" && avatar !== "" ? avatar : undefined;
+    profile =
+      displayName !== undefined || avatarUrl !== undefined
+        ? {
+            ...(displayName !== undefined && { displayName }),
+            ...(avatarUrl !== undefined && { avatarUrl }),
+          }
+        : undefined;
+  } catch (e) {
+    // Do not cache network, timeout, or rate-limit errors; cache definitive platform rejections as empty.
+    const definitive =
+      typeof (e as { code?: unknown }).code === "number" &&
+      (e as { status: number }).status !== 429;
+    if (!definitive) return undefined;
+  }
+  profiles.delete(key);
+  profiles.set(key, { at: Date.now(), profile });
+  if (profiles.size > PROFILE_CACHE_MAX) {
+    const oldest = profiles.keys().next().value;
+    if (oldest !== undefined) profiles.delete(oldest);
+  }
+  return profile;
+}
+
+function withProfile<S extends { externalId: string; tenantId: string }>(
+  sender: S,
+  p: Profile | undefined,
+) {
+  return {
+    ...sender,
+    ...(p?.displayName !== undefined && { displayName: p.displayName }),
+    ...(p?.avatarUrl !== undefined && { avatarUrl: p.avatarUrl }),
+  };
+}
+
+/**
+ * Long-connection / webhook payload -> inbound event (one parser for both inbound modes, so the
+ * same payload yields the same event and dedupe works across a mode switch).
+ */
+async function convertToInboundEvent(
+  api: LarkApiClient,
+  profiles: ProfileCache,
+  c: ChannelApp,
+  connectionId: string,
+  botOpenId: string,
+  raw: unknown,
+  signal: AbortSignal,
+): Promise<InboundEvent | null> {
+  const a = parseCardAction(raw);
+  if (a) {
+    const p = await lookupUserProfile(api, profiles, c, connectionId, a.sender.externalId, signal);
+    return {
+      type: "card_action",
+      messageId: a.messageId,
+      ...(a.eventId !== undefined && { eventId: a.eventId }),
+      target: a.target,
+      sender: withProfile(a.sender, p),
+      action: a.action,
+    };
+  }
+  const cand = eventToInbound(raw, botOpenId);
+  if (!cand) return null;
+  if (cand.kind === "directory") return cand.event;
+  const p = await lookupUserProfile(api, profiles, c, connectionId, cand.openId, signal);
+  return { ...cand.event, sender: withProfile(cand.event.sender, p) };
+}
+
+/** kv key of a connection's bot open_id; includes a credentials hash so a new app misses. */
+function botCacheKey(connectionId: string, c: ChannelApp): string {
+  return `bot-open-id/${connectionId}/${createHash("sha256")
+    .update(c.broker.configVersion)
+    .digest("hex")
+    .slice(0, 16)}`;
+}
+
+/** The bot open_id from the kv cache, or the bot info API on a miss (then cached for an hour). */
+async function resolveBotOpenId(
+  api: LarkApiClient,
+  kv: ExtensionContext["kv"] | undefined,
+  connectionId: string,
+  c: ChannelApp,
+  signal: AbortSignal,
+): Promise<string> {
+  const key = botCacheKey(connectionId, c);
+  const hit = await kv?.get(key).catch(() => null);
+  if (hit) return hit;
+  let openId: string;
+  try {
+    openId = (await fetchBotInfo(api, c, signal)).openId;
+  } catch (e) {
+    if (e instanceof Error && e.message.startsWith("Lark bot info returned")) throw e;
+    throw describeError(e, "bot info");
+  }
+  await kv?.set(key, openId, { ttlSeconds: BOT_OPEN_ID_CACHE_TTL_SECONDS }).catch(() => {});
+  return openId;
+}
+
+function uuidFor(key: string | undefined, i: number): string | undefined {
+  if (key === undefined) return undefined;
+  return i === 0 ? key : `${key}-${i}`.slice(0, 50);
+}
+
+function resolveGroupThreadRoot(target: ChannelTarget): string | undefined {
+  // Group thread id must be the root message_id (om_...); reject invalid ids instead of posting at top level.
+  if (
+    target.chatType === "group" &&
+    target.threadId !== undefined &&
+    !MESSAGE_ID.test(target.threadId)
+  ) {
+    throw new ChannelSendError("malformed Lark thread id (expected the root message_id om_…)", {
+      retryable: false,
+      reason: "rejected",
+    });
+  }
+  return target.chatType === "group" ? target.threadId : undefined;
+}
+
+async function postLarkMessage(
+  api: LarkApiClient,
+  c: ChannelApp,
+  target: ChannelTarget,
+  root: string | undefined,
+  body: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<string> {
+  let r: { data?: { message_id?: unknown } };
+  try {
+    r =
+      root !== undefined
+        ? await api.call(c, `/open-apis/im/v1/messages/${encodeURIComponent(root)}/reply`, {
+            method: "POST",
+            body: { ...body, reply_in_thread: true },
+            signal,
+          })
+        : await api.call(c, "/open-apis/im/v1/messages", {
+            method: "POST",
+            query: { receive_id_type: "chat_id" },
+            body: { receive_id: target.chatId, ...body },
+            signal,
+          });
+  } catch (e) {
+    throw toChannelSendError(e);
+  }
+  const id = r.data?.message_id;
+  if (typeof id !== "string" || id === "") {
+    throw new ChannelSendError("Lark returned no message_id", {
+      retryable: false,
+      reason: "rejected",
+    });
+  }
+  return id;
+}
+
+function buildUploadSpec(file: { kind: "image" | "file"; name: string; data: Uint8Array }): {
+  path: string;
+  msgType: "image" | "file";
+  keyField: "image_key" | "file_key";
+  form: FormData;
+} {
+  const blob = new Blob([file.data as Uint8Array<ArrayBuffer>]);
+  const form = new FormData();
+  if (file.kind === "image") {
+    form.set("image_type", "message");
+    form.set("image", blob, "image");
+    return { path: "/open-apis/im/v1/images", msgType: "image", keyField: "image_key", form };
+  }
+  const name = safeFileName(file.name);
+  form.set("file_type", larkFileType(name));
+  form.set("file_name", name);
+  form.set("file", blob, name);
+  return { path: "/open-apis/im/v1/files", msgType: "file", keyField: "file_key", form };
+}
+
+async function sendLarkFile(
+  api: LarkApiClient,
+  args: Parameters<NonNullable<Channel["sendFile"]>>[0],
+): Promise<{ messageId: string }> {
+  const c = parseChannelApp(args.config, args.broker);
+  const root = resolveGroupThreadRoot(args.target);
+  const { path, msgType, keyField, form } = buildUploadSpec(args.file);
+  let key: unknown;
+  try {
+    const up = await api.upload<{ data?: Record<string, unknown> }>(c, path, form, {
+      signal: args.signal,
+    });
+    key = up.data?.[keyField];
+  } catch (e) {
+    throw toChannelSendError(e, "upload");
+  }
+  if (typeof key !== "string" || key === "") {
+    throw new ChannelSendError(`Lark upload returned no ${keyField}`, {
+      retryable: false,
+      reason: "rejected",
+    });
+  }
+  const uuid = uuidFor(args.idempotencyKey, 0);
+  const body = {
+    msg_type: msgType,
+    content: JSON.stringify({ [keyField]: key }),
+    ...(uuid !== undefined && { uuid }),
+  };
+  return { messageId: await postLarkMessage(api, c, args.target, root, body, args.signal) };
+}
+
 export function createLarkChannel(opts: LarkChannelOptions): Channel {
   const { log } = opts;
   const api = createLarkApi({
@@ -128,139 +384,7 @@ export function createLarkChannel(opts: LarkChannelOptions): Channel {
     fetch: opts.fetch,
     timeoutMs: opts.requestTimeoutMs ?? 15_000,
   });
-  const creds = (config: unknown, broker?: ChannelBroker): ChannelApp => {
-    if (!broker?.credentialPresent.appSecret) throw new Error("Lark requires a channel broker");
-    return { appId: LarkAppId.parse((config as { appId?: unknown }).appId), broker };
-  };
-  const botInfo = async (c: ChannelApp, signal: AbortSignal) => {
-    const r = await api.call<{ bot?: { open_id?: unknown; app_name?: unknown } }>(
-      c,
-      "/open-apis/bot/v3/info",
-      { signal },
-    );
-    const openId = typeof r.bot?.open_id === "string" ? r.bot.open_id : "";
-    if (openId === "")
-      throw new Error("Lark bot info returned no open_id (is the bot ability enabled?)");
-    return {
-      openId,
-      name: typeof r.bot?.app_name === "string" && r.bot.app_name !== "" ? r.bot.app_name : openId,
-    };
-  };
-
-  const profiles = new Map<string, { at: number; profile: Profile | undefined }>();
-  const lookupProfile = async (
-    c: ChannelApp,
-    scope: string,
-    openId: string,
-    signal: AbortSignal,
-  ): Promise<Profile | undefined> => {
-    const key = `${scope}\u0000${openId}`;
-    const hit = profiles.get(key);
-    if (hit && Date.now() - hit.at < PROFILE_TTL_MS) return hit.profile;
-    let profile: Profile | undefined;
-    try {
-      // https://open.larksuite.com/document/uAjLw4CM/ukTMukTMukTM/reference/contact-v3/user/get （需要通讯录权限与可见范围）
-      const r = await api.call<{
-        data?: { user?: { name?: unknown; avatar?: { avatar_72?: unknown } } };
-      }>(c, `/open-apis/contact/v3/users/${encodeURIComponent(openId)}`, {
-        query: { user_id_type: "open_id" },
-        signal,
-        timeoutMs: PROFILE_TIMEOUT_MS,
-      });
-      const u = r.data?.user;
-      const displayName = typeof u?.name === "string" && u.name !== "" ? u.name : undefined;
-      const avatar = u?.avatar?.avatar_72;
-      const avatarUrl = typeof avatar === "string" && avatar !== "" ? avatar : undefined;
-      profile =
-        displayName !== undefined || avatarUrl !== undefined
-          ? {
-              ...(displayName !== undefined && { displayName }),
-              ...(avatarUrl !== undefined && { avatarUrl }),
-            }
-          : undefined;
-    } catch (e) {
-      // 网络 / 超时 / 限流不缓存（下次再试）；平台明确拒绝（没有权限、不在可见范围）缓存为「没有资料」
-      const definitive =
-        typeof (e as { code?: unknown }).code === "number" &&
-        (e as { status: number }).status !== 429;
-      if (!definitive) return undefined;
-    }
-    profiles.delete(key);
-    profiles.set(key, { at: Date.now(), profile });
-    if (profiles.size > PROFILE_CACHE_MAX) {
-      const oldest = profiles.keys().next().value;
-      if (oldest !== undefined) profiles.delete(oldest);
-    }
-    return profile;
-  };
-
-  const withProfile = <S extends { externalId: string; tenantId: string }>(
-    sender: S,
-    p: Profile | undefined,
-  ) => ({
-    ...sender,
-    ...(p?.displayName !== undefined && { displayName: p.displayName }),
-    ...(p?.avatarUrl !== undefined && { avatarUrl: p.avatarUrl }),
-  });
-
-  /**
-   * Long-connection / webhook payload → inbound event (one parser for both inbound modes, so the
-   * same payload yields the same event and dedupe works across a mode switch).
-   */
-  const toEvent = async (
-    c: ChannelApp,
-    connectionId: string,
-    botOpenId: string,
-    raw: unknown,
-    signal: AbortSignal,
-  ): Promise<InboundEvent | null> => {
-    const a = parseCardAction(raw);
-    if (a) {
-      const p = await lookupProfile(c, connectionId, a.sender.externalId, signal);
-      return {
-        type: "card_action",
-        messageId: a.messageId,
-        ...(a.eventId !== undefined && { eventId: a.eventId }),
-        target: a.target,
-        sender: withProfile(a.sender, p),
-        action: a.action,
-      };
-    }
-    const cand = eventToInbound(raw, botOpenId);
-    if (!cand) return null;
-    if (cand.kind === "directory") return cand.event;
-    const p = await lookupProfile(c, connectionId, cand.openId, signal);
-    return { ...cand.event, sender: withProfile(cand.event.sender, p) };
-  };
-
-  /** kv key of a connection's bot open_id; includes a credentials hash so a new app misses. */
-  const botKey = (connectionId: string, c: ChannelApp) =>
-    `bot-open-id/${connectionId}/${createHash("sha256")
-      .update(c.broker.configVersion)
-      .digest("hex")
-      .slice(0, 16)}`;
-  const rememberBot = async (connectionId: string, c: ChannelApp, openId: string) => {
-    await opts.kv
-      ?.set(botKey(connectionId, c), openId, { ttlSeconds: BOT_OPEN_ID_CACHE_TTL_SECONDS })
-      .catch(() => {});
-  };
-  /** The bot open_id from the kv cache, or the bot info API on a miss (then cached for an hour). */
-  const botOpenIdOf = async (connectionId: string, c: ChannelApp, signal: AbortSignal) => {
-    const hit = await opts.kv?.get(botKey(connectionId, c)).catch(() => null);
-    if (hit) return hit;
-    let openId: string;
-    try {
-      openId = (await botInfo(c, signal)).openId;
-    } catch (e) {
-      if (e instanceof Error && e.message.startsWith("Lark bot info returned")) throw e;
-      throw describeError(e, "bot info");
-    }
-    await rememberBot(connectionId, c, openId);
-    return openId;
-  };
-
-  const uuidFor = (key: string | undefined, i: number) =>
-    key === undefined ? undefined : i === 0 ? key : `${key}-${i}`.slice(0, 50);
+  const profiles: ProfileCache = new Map();
 
   return {
     connectionSchema: LarkConnection,
@@ -275,10 +399,10 @@ export function createLarkChannel(opts: LarkChannelOptions): Channel {
     },
 
     async verify({ config, broker, signal }) {
-      const c = creds(config, broker);
+      const c = parseChannelApp(config, broker);
       let bot: { openId: string; name: string };
       try {
-        bot = await botInfo(c, signal);
+        bot = await fetchBotInfo(api, c, signal);
       } catch (e) {
         if (e instanceof Error && e.message.startsWith("Lark bot info returned")) throw e;
         throw describeError(e, "bot info");
@@ -300,13 +424,21 @@ export function createLarkChannel(opts: LarkChannelOptions): Channel {
     },
     webhook: {
       async handle({ connectionId, config, broker, request, signal }) {
-        const c = creds(config, broker);
+        const c = parseChannelApp(config, broker);
         return handleLarkWebhook({
           request,
-          botOpenId: () => botOpenIdOf(connectionId, c, signal),
+          botOpenId: () => resolveBotOpenId(api, opts.kv, connectionId, c, signal),
           toEvent: async (payload, botOpenId) => {
             try {
-              return await toEvent(c, connectionId, botOpenId, payload, signal);
+              return await convertToInboundEvent(
+                api,
+                profiles,
+                c,
+                connectionId,
+                botOpenId,
+                payload,
+                signal,
+              );
             } catch (e) {
               log.warn("lark: could not read a webhook event; acknowledging and skipping it", {
                 connectionId,
@@ -320,21 +452,10 @@ export function createLarkChannel(opts: LarkChannelOptions): Channel {
     },
 
     async send({ config, broker, target, message, signal, locale, idempotencyKey }) {
-      const c = creds(config, broker);
+      const c = parseChannelApp(config, broker);
       const cards = renderSend(message, locale, chatKind(target));
       for (const card of cards) checkSize(card);
-      // 群聊话题 id 必须是根消息的 message_id（om_…）；不合法时不悄悄改发到群里顶层
-      if (
-        target.chatType === "group" &&
-        target.threadId !== undefined &&
-        !MESSAGE_ID.test(target.threadId)
-      ) {
-        throw new ChannelSendError("malformed Lark thread id (expected the root message_id om_…)", {
-          retryable: false,
-          reason: "rejected",
-        });
-      }
-      const root = target.chatType === "group" ? target.threadId : undefined;
+      const root = resolveGroupThreadRoot(target);
       let last: string | undefined;
       for (const [i, card] of cards.entries()) {
         const uuid = uuidFor(idempotencyKey, i);
@@ -343,116 +464,13 @@ export function createLarkChannel(opts: LarkChannelOptions): Channel {
           content: JSON.stringify(card),
           ...(uuid !== undefined && { uuid }),
         };
-        let r: { data?: { message_id?: unknown } };
-        try {
-          r =
-            root !== undefined
-              ? await api.call(c, `/open-apis/im/v1/messages/${encodeURIComponent(root)}/reply`, {
-                  method: "POST",
-                  body: { ...body, reply_in_thread: true },
-                  signal,
-                })
-              : await api.call(c, "/open-apis/im/v1/messages", {
-                  method: "POST",
-                  query: { receive_id_type: "chat_id" },
-                  body: { receive_id: target.chatId, ...body },
-                  signal,
-                });
-        } catch (e) {
-          throw toChannelSendError(e);
-        }
-        const id = r.data?.message_id;
-        if (typeof id !== "string" || id === "") {
-          throw new ChannelSendError("Lark returned no message_id", {
-            retryable: false,
-            reason: "rejected",
-          });
-        }
-        last = id;
+        last = await postLarkMessage(api, c, target, root, body, signal);
       }
       if (last === undefined) throw new ChannelSendError("nothing to send", { retryable: false });
       return { messageId: last };
     },
 
-    async sendFile({ config, broker, target, file, signal, idempotencyKey }) {
-      const c = creds(config, broker);
-      if (
-        target.chatType === "group" &&
-        target.threadId !== undefined &&
-        !MESSAGE_ID.test(target.threadId)
-      ) {
-        throw new ChannelSendError("malformed Lark thread id (expected the root message_id om_…)", {
-          retryable: false,
-          reason: "rejected",
-        });
-      }
-      const root = target.chatType === "group" ? target.threadId : undefined;
-      const blob = new Blob([file.data as Uint8Array<ArrayBuffer>]);
-      const form = new FormData();
-      let path: string;
-      let msgType: "image" | "file";
-      let keyField: "image_key" | "file_key";
-      if (file.kind === "image") {
-        path = "/open-apis/im/v1/images";
-        msgType = "image";
-        keyField = "image_key";
-        form.set("image_type", "message");
-        form.set("image", blob, "image");
-      } else {
-        path = "/open-apis/im/v1/files";
-        msgType = "file";
-        keyField = "file_key";
-        const name = safeFileName(file.name);
-        form.set("file_type", larkFileType(name));
-        form.set("file_name", name);
-        form.set("file", blob, name);
-      }
-      let key: unknown;
-      try {
-        const up = await api.upload<{ data?: Record<string, unknown> }>(c, path, form, { signal });
-        key = up.data?.[keyField];
-      } catch (e) {
-        throw toChannelSendError(e, "upload");
-      }
-      if (typeof key !== "string" || key === "") {
-        throw new ChannelSendError(`Lark upload returned no ${keyField}`, {
-          retryable: false,
-          reason: "rejected",
-        });
-      }
-      const uuid = uuidFor(idempotencyKey, 0);
-      const body = {
-        msg_type: msgType,
-        content: JSON.stringify({ [keyField]: key }),
-        ...(uuid !== undefined && { uuid }),
-      };
-      let r: { data?: { message_id?: unknown } };
-      try {
-        r =
-          root !== undefined
-            ? await api.call(c, `/open-apis/im/v1/messages/${encodeURIComponent(root)}/reply`, {
-                method: "POST",
-                body: { ...body, reply_in_thread: true },
-                signal,
-              })
-            : await api.call(c, "/open-apis/im/v1/messages", {
-                method: "POST",
-                query: { receive_id_type: "chat_id" },
-                body: { receive_id: target.chatId, ...body },
-                signal,
-              });
-      } catch (e) {
-        throw toChannelSendError(e);
-      }
-      const id = r.data?.message_id;
-      if (typeof id !== "string" || id === "") {
-        throw new ChannelSendError("Lark returned no message_id", {
-          retryable: false,
-          reason: "rejected",
-        });
-      }
-      return { messageId: id };
-    },
+    sendFile: (args) => sendLarkFile(api, args),
 
     async update({ config, broker, target, messageId, message, signal, locale }) {
       const card = renderUpdate(message, locale, chatKind(target));
@@ -462,7 +480,7 @@ export function createLarkChannel(opts: LarkChannelOptions): Channel {
           reason: "rejected",
         });
       }
-      const c = creds(config, broker);
+      const c = parseChannelApp(config, broker);
       try {
         await api.call(c, `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`, {
           method: "PATCH",

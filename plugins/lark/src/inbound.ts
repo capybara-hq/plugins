@@ -83,6 +83,36 @@ const isHttp = (u: string) => /^https?:\/\//i.test(u);
  * `at` → 占位（再按 {@link stripMentions} 处理）、`code_block` → 带语言标注的 ``` 代码块、`emotion` → `:类型:`、
  * `hr` → `---`；图片 / 视频忽略（只剩它们的行去掉）。兼容发送格式里按语言包一层的写法（`{ zh_cn: {…} }`）。
  */
+function renderPostElement(el: unknown, block: string[]): string {
+  const e = obj(el);
+  switch (e?.tag) {
+    case "text":
+      return typeof e.text === "string" ? e.text : "";
+    case "a": {
+      const text = typeof e.text === "string" ? e.text : "";
+      const href = str(e.href);
+      return href && isHttp(href) ? `[${text || href}](${href})` : text;
+    }
+    case "at": {
+      const id = str(e.user_id);
+      if (id === "all") return "@all";
+      return id ?? "";
+    }
+    case "emotion":
+      return str(e.emoji_type) ? `:${e.emoji_type}:` : "";
+    case "hr":
+      block.push("---");
+      return "";
+    case "code_block": {
+      const lang = (str(e.language) ?? "").toLowerCase();
+      block.push(`\`\`\`${lang}`, typeof e.text === "string" ? e.text : "", "```");
+      return "";
+    }
+    default:
+      return "";
+  }
+}
+
 export function postToText(
   content: unknown,
   mentions: readonly LarkMention[] | undefined,
@@ -101,39 +131,7 @@ export function postToText(
     if (!Array.isArray(row)) continue;
     let line = "";
     const block: string[] = [];
-    for (const el of row) {
-      const e = obj(el);
-      switch (e?.tag) {
-        case "text":
-          line += typeof e.text === "string" ? e.text : "";
-          break;
-        case "a": {
-          const text = typeof e.text === "string" ? e.text : "";
-          const href = str(e.href);
-          line += href && isHttp(href) ? `[${text || href}](${href})` : text;
-          break;
-        }
-        case "at": {
-          const id = str(e.user_id);
-          if (id === "all") line += "@all";
-          else if (id) line += id;
-          break;
-        }
-        case "emotion":
-          if (str(e.emoji_type)) line += `:${e.emoji_type}:`;
-          break;
-        case "hr":
-          block.push("---");
-          break;
-        case "code_block": {
-          const lang = (str(e.language) ?? "").toLowerCase();
-          block.push(`\`\`\`${lang}`, typeof e.text === "string" ? e.text : "", "```");
-          break;
-        }
-        default:
-          break;
-      }
-    }
+    for (const el of row) line += renderPostElement(el, block);
     if (line.trim() !== "") lines.push(line);
     lines.push(...block);
   }
