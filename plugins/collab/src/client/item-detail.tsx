@@ -22,7 +22,7 @@ import {
   TextLink,
   useNavigate,
 } from "@capybara-hq/plugin-client";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import type {
   ActivityEntry,
   ItemDetailResult,
@@ -96,6 +96,167 @@ export function ItemDetail({ itemKey }: { itemKey: string }) {
   return <LoadedDetail data={data} tab={tab} onTab={setTab} />;
 }
 
+function renderDueValue(dueDate: string | null, closed: boolean, t: ReturnType<typeof useT>) {
+  if (dueDate === null) return <Text tone="muted">{t(COPY.none)}</Text>;
+  if (isOverdue(dueDate, closed)) {
+    return (
+      <Stack direction="row" gap={4} align="center">
+        <Text tone="fail">{dueDate}</Text>
+        <Badge tone="fail">{t(COPY.overdue)}</Badge>
+      </Stack>
+    );
+  }
+  return dueDate;
+}
+
+function renderAgentValue(item: ItemDetailResult["item"], t: ReturnType<typeof useT>) {
+  if (item.agent === null) return <Text tone="muted">{t(COPY.none)}</Text>;
+  return (
+    <Stack direction="row" gap={8} align="center">
+      <Avatar value={item.agent.avatar} name={item.agent.name} size={16} />
+      <Text truncate title={item.agent.name}>
+        {item.agent.name}
+      </Text>
+      {item.running ? (
+        <StatusMark status="running" label={t(COPY.running)} />
+      ) : (
+        <Text tone="muted">{t(AGENT_STATE_LABEL[item.agentState ?? "idle"])}</Text>
+      )}
+    </Stack>
+  );
+}
+
+function buildDetailFactRows(props: {
+  data: ItemDetailResult;
+  status: StatusInfo | undefined;
+  moveBusy: boolean;
+  onMove(to: string): void;
+  t: ReturnType<typeof useT>;
+}) {
+  const { data, status, moveBusy, onMove, t } = props;
+  const { item } = data;
+  const allowed = (s: StatusInfo) =>
+    s.key === item.statusKey ||
+    status === undefined ||
+    status.next.length === 0 ||
+    status.next.includes(s.key);
+
+  const rows: { k: string; v: ReactNode }[] = [
+    {
+      k: t(COPY.status),
+      v: (
+        <Stack direction="row">
+          <Select
+            aria-label={t(COPY.status)}
+            density="dense"
+            disabled={!data.canEdit || moveBusy}
+            options={data.statuses.map((s) => ({
+              value: s.key,
+              label: t(s.name),
+              ...(!allowed(s) && { disabled: true }),
+            }))}
+            value={item.statusKey}
+            onChange={(e) => onMove(e.target.value)}
+          />
+        </Stack>
+      ),
+    },
+    {
+      k: t(COPY.responsible),
+      v:
+        item.responsible === null ? (
+          <Text tone="muted">{t(COPY.none)}</Text>
+        ) : (
+          <PersonName
+            name={item.responsible.name}
+            avatarUrl={avatarUrl(item.responsible.avatar)}
+            size={16}
+          />
+        ),
+    },
+    { k: t(COPY.agent), v: renderAgentValue(item, t) },
+    { k: t(COPY.type), v: t(data.type.name) },
+    { k: t(COPY.priority), v: t(PRIORITY_LABEL[item.priority] ?? COPY.none) },
+    {
+      k: t(COPY.dueDate),
+      v: renderDueValue(item.dueDate, item.closedAt !== null, t),
+    },
+    {
+      k: t(COPY.parent),
+      v:
+        data.parent === null ? (
+          <Text tone="muted">{t(COPY.none)}</Text>
+        ) : (
+          <TextLink href={pageHref({ item: data.parent.key })}>
+            {`${data.parent.key} ${data.parent.title}`}
+          </TextLink>
+        ),
+    },
+  ];
+  if (item.labels.length > 0) {
+    rows.push({
+      k: t(COPY.labels),
+      v: (
+        <Stack direction="row" gap={4} wrap>
+          {item.labels.map((l) => (
+            <Badge key={l}>{l}</Badge>
+          ))}
+        </Stack>
+      ),
+    });
+  }
+  if (item.agentConversationId !== null) {
+    rows.push({
+      k: t(COPY.workConversation),
+      v: (
+        <TextLink href={conversationHref(item.agentConversationId)}>
+          {t(COPY.workConversation)}
+        </TextLink>
+      ),
+    });
+  }
+  if (data.childProgress.total > 0) {
+    rows.push({
+      k: t(COPY.children),
+      v: fill(t(COPY.childrenDone), {
+        done: data.childProgress.done,
+        total: data.childProgress.total,
+      }),
+    });
+  }
+  return rows;
+}
+
+function buildDetailActions(props: {
+  data: ItemDetailResult;
+  watchBusy: boolean;
+  t: ReturnType<typeof useT>;
+  onEdit(): void;
+  onToggleWatch(): void;
+}): PageAction[] {
+  const { data, watchBusy, t, onEdit, onToggleWatch } = props;
+  const menu: MenuItem[] = [
+    {
+      label: t(COPY.copyLink),
+      onSelect: () =>
+        void navigator.clipboard?.writeText(new URL(itemPath(data.item.key), location.href).href),
+    },
+  ];
+  if (data.canEdit) {
+    menu.unshift({
+      label: t(data.watching ? COPY.unfollow : COPY.follow),
+      disabled: watchBusy,
+      onSelect: onToggleWatch,
+    });
+  }
+  const actions: PageAction[] = [];
+  if (data.canEdit) {
+    actions.push({ label: t(COPY.edit), variant: "default", onSelect: onEdit });
+  }
+  actions.push({ label: t(COPY.moreActions), menu });
+  return actions;
+}
+
 function LoadedDetail(props: { data: ItemDetailResult; tab: TabId; onTab(id: TabId): void }) {
   const t = useT();
   const act = useCollabAction();
@@ -106,57 +267,24 @@ function LoadedDetail(props: { data: ItemDetailResult; tab: TabId; onTab(id: Tab
 
   const mover = useActionRunner();
   const watcher = useActionRunner();
-  const allowed = (s: StatusInfo) =>
-    s.key === item.statusKey ||
-    status === undefined ||
-    status.next.length === 0 ||
-    status.next.includes(s.key);
   const moveTo = (to: string) => {
     if (to === item.statusKey) return;
     // A gated status asks its confirmer: the host shows the toast, the select stays.
     void mover.run("move", () => act("item.move", { itemId: item.id, version: item.version, to }));
   };
 
-  const menu: MenuItem[] = [
-    {
-      label: t(COPY.copyLink),
-      onSelect: () =>
-        void navigator.clipboard?.writeText(new URL(itemPath(item.key), location.href).href),
-    },
-  ];
-  if (data.canEdit) {
-    menu.unshift({
-      label: t(data.watching ? COPY.unfollow : COPY.follow),
-      disabled: watcher.busy !== null,
-      onSelect: () =>
-        void watcher.run("watch", () =>
-          act("item.watch", { itemId: item.id, watching: !data.watching }),
-        ),
-    });
-  }
-  const actions: PageAction[] = [];
-  if (data.canEdit) {
-    actions.push({ label: t(COPY.edit), variant: "default", onSelect: () => setEditing(true) });
-  }
-  actions.push({ label: t(COPY.moreActions), menu });
+  const actions = buildDetailActions({
+    data,
+    watchBusy: watcher.busy !== null,
+    t,
+    onEdit: () => setEditing(true),
+    onToggleWatch: () =>
+      void watcher.run("watch", () =>
+        act("item.watch", { itemId: item.id, watching: !data.watching }),
+      ),
+  });
 
   const statusName = status === undefined ? item.statusKey : t(status.name);
-  const agentLine =
-    item.agent === null ? (
-      <Text tone="muted">{t(COPY.none)}</Text>
-    ) : (
-      <Stack direction="row" gap={8} align="center">
-        <Avatar value={item.agent.avatar} name={item.agent.name} size={16} />
-        <Text truncate title={item.agent.name}>
-          {item.agent.name}
-        </Text>
-        {item.running ? (
-          <StatusMark status="running" label={t(COPY.running)} />
-        ) : (
-          <Text tone="muted">{t(AGENT_STATE_LABEL[item.agentState ?? "idle"])}</Text>
-        )}
-      </Stack>
-    );
   const counts = data.counts;
   const tabCount: Partial<Record<TabId, number | null>> = {
     activity: counts.activity,
@@ -189,105 +317,13 @@ function LoadedDetail(props: { data: ItemDetailResult; tab: TabId; onTab(id: Tab
       facts={
         <KeyValue
           columns={2}
-          rows={[
-            {
-              k: t(COPY.status),
-              v: (
-                <Stack direction="row">
-                  <Select
-                    aria-label={t(COPY.status)}
-                    density="dense"
-                    disabled={!data.canEdit || mover.busy !== null}
-                    options={data.statuses.map((s) => ({
-                      value: s.key,
-                      label: t(s.name),
-                      ...(!allowed(s) && { disabled: true }),
-                    }))}
-                    value={item.statusKey}
-                    onChange={(e) => moveTo(e.target.value)}
-                  />
-                </Stack>
-              ),
-            },
-            {
-              k: t(COPY.responsible),
-              v:
-                item.responsible === null ? (
-                  <Text tone="muted">{t(COPY.none)}</Text>
-                ) : (
-                  <PersonName
-                    name={item.responsible.name}
-                    avatarUrl={avatarUrl(item.responsible.avatar)}
-                    size={16}
-                  />
-                ),
-            },
-            { k: t(COPY.agent), v: agentLine },
-            { k: t(COPY.type), v: t(data.type.name) },
-            { k: t(COPY.priority), v: t(PRIORITY_LABEL[item.priority] ?? COPY.none) },
-            {
-              k: t(COPY.dueDate),
-              v:
-                item.dueDate === null ? (
-                  <Text tone="muted">{t(COPY.none)}</Text>
-                ) : isOverdue(item.dueDate, item.closedAt !== null) ? (
-                  <Stack direction="row" gap={4} align="center">
-                    <Text tone="fail">{item.dueDate}</Text>
-                    <Badge tone="fail">{t(COPY.overdue)}</Badge>
-                  </Stack>
-                ) : (
-                  item.dueDate
-                ),
-            },
-            {
-              k: t(COPY.parent),
-              v:
-                data.parent === null ? (
-                  <Text tone="muted">{t(COPY.none)}</Text>
-                ) : (
-                  <TextLink href={pageHref({ item: data.parent.key })}>
-                    {`${data.parent.key} ${data.parent.title}`}
-                  </TextLink>
-                ),
-            },
-            ...(item.labels.length > 0
-              ? [
-                  {
-                    k: t(COPY.labels),
-                    v: (
-                      <Stack direction="row" gap={4} wrap>
-                        {item.labels.map((l) => (
-                          <Badge key={l}>{l}</Badge>
-                        ))}
-                      </Stack>
-                    ),
-                  },
-                ]
-              : []),
-            ...(item.agentConversationId !== null
-              ? [
-                  {
-                    k: t(COPY.workConversation),
-                    v: (
-                      <TextLink href={conversationHref(item.agentConversationId)}>
-                        {t(COPY.workConversation)}
-                      </TextLink>
-                    ),
-                  },
-                ]
-              : []),
-            ...(data.childProgress.total > 0
-              ? [
-                  {
-                    k: t(COPY.children),
-                    v: fill(t(COPY.childrenDone), {
-                      done: data.childProgress.done,
-                      total: data.childProgress.total,
-                    }),
-                  },
-                ]
-              : []),
-          ]}
+          rows={buildDetailFactRows({
+            data,
+            status,
+            moveBusy: mover.busy !== null,
+            onMove: moveTo,
+            t,
+          })}
         />
       }
     >

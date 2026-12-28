@@ -279,21 +279,24 @@ function optionLabel(decision: Decision, o: DecisionOption): Bilingual {
   return { zh: clip(name.zh, LABEL_CHARS), en: clip(name.en, LABEL_CHARS) };
 }
 
-/** A recipient's item (the first notice, or the reminder at the deadline). */
-async function addresseeItem(
-  db: CollabDb,
-  orgId: string,
-  { decision, item, project }: Loaded,
-  reminder: boolean,
-  recipient: string,
-): Promise<Post> {
-  const key = itemKey(project.key, item.number);
-  const options = decision.options as DecisionOption[];
-  const rec = decision.recommendation as { optionId: string; why: string } | null;
-  // Buttons only for a person who may answer (a gate routed to the owner to pick a confirmer has
-  // none), and only when every option fits; otherwise the item links to the decision's page.
-  const canAnswer = (await answerersOf(db, orgId, decision, item)).includes(recipient);
-  const buttons = canAnswer && options.length > 0 && options.length <= MAX_BUTTONS;
+function optionButtonStyle(
+  decision: Decision,
+  optionId: string,
+  recOptionId: string | undefined,
+): "danger" | "primary" | undefined {
+  if (optionId === "reject" && decision.kind === "gate") return "danger";
+  if (optionId === recOptionId || (decision.kind === "gate" && optionId === "approve")) {
+    return "primary";
+  }
+  return undefined;
+}
+
+function buildAddresseeBody(
+  decision: Decision,
+  options: readonly DecisionOption[],
+  rec: { optionId: string; why: string } | null,
+  buttons: boolean,
+): Bilingual {
   // The question, option texts and the recommendation's reason are the asker's: both languages
   // carry them as written.
   const zh = [decision.question];
@@ -313,6 +316,44 @@ async function addresseeItem(
     zh.push("请在事项页面回答。");
     en.push("Answer it on the item's page.");
   }
+  return both(zh.join("\n"), en.join("\n"), BODY_CHARS);
+}
+
+function buildOptionActions(
+  decision: Decision,
+  options: readonly DecisionOption[],
+  rec: { optionId: string; why: string } | null,
+): InboxAction[] {
+  return options.map((o) => {
+    const style = optionButtonStyle(decision, o.id, rec?.optionId);
+    return {
+      id: o.id,
+      label: optionLabel(decision, o),
+      ...(style !== undefined && { style }),
+      uiAction: {
+        contribution: PROJECTS,
+        actionId: INBOX_ANSWER,
+        payload: { decisionId: decision.id, optionId: o.id } satisfies AnswerPayload,
+      },
+    };
+  });
+}
+
+/** A recipient's item (the first notice, or the reminder at the deadline). */
+async function addresseeItem(
+  db: CollabDb,
+  orgId: string,
+  { decision, item, project }: Loaded,
+  reminder: boolean,
+  recipient: string,
+): Promise<Post> {
+  const key = itemKey(project.key, item.number);
+  const options = decision.options as DecisionOption[];
+  const rec = decision.recommendation as { optionId: string; why: string } | null;
+  // Buttons only for a person who may answer (a gate routed to the owner to pick a confirmer has
+  // none), and only when every option fits; otherwise the item links to the decision's page.
+  const canAnswer = (await answerersOf(db, orgId, decision, item)).includes(recipient);
+  const buttons = canAnswer && options.length > 0 && options.length <= MAX_BUTTONS;
   const gate = decision.kind === "gate";
   return {
     accountId: recipient,
@@ -322,25 +363,8 @@ async function addresseeItem(
       `${reminder ? "Reminder: " : ""}${gate ? "Confirm" : "Decide"} on ${key} ${item.title}`,
       TITLE_CHARS,
     ),
-    body: both(zh.join("\n"), en.join("\n"), BODY_CHARS),
-    ...(buttons
-      ? {
-          actions: options.map((o) => ({
-            id: o.id,
-            label: optionLabel(decision, o),
-            ...(o.id === "reject" && decision.kind === "gate"
-              ? { style: "danger" as const }
-              : o.id === rec?.optionId || (decision.kind === "gate" && o.id === "approve")
-                ? { style: "primary" as const }
-                : {}),
-            uiAction: {
-              contribution: PROJECTS,
-              actionId: INBOX_ANSWER,
-              payload: { decisionId: decision.id, optionId: o.id } satisfies AnswerPayload,
-            },
-          })),
-        }
-      : {}),
+    body: buildAddresseeBody(decision, options, rec, buttons),
+    ...(buttons && { actions: buildOptionActions(decision, options, rec) }),
   };
 }
 

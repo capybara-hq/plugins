@@ -113,18 +113,15 @@ function mapModel(raw: RawModel & { id: string }): ModelInfo {
   };
 }
 
-/** Read the endpoint's available models using the platform HTTP client. */
-export async function listDeepSeekModels(
+async function fetchModelsResponse(
   baseUrl: string,
   apiKey: string | undefined,
   fetchImpl: typeof fetch,
-  log?: Pick<Logger, "warn">,
-  signal?: AbortSignal,
-): Promise<ModelInfo[]> {
-  const timeoutSignal = AbortSignal.timeout(LIST_TIMEOUT_MS);
-  let res: Response;
+  signal: AbortSignal | undefined,
+  timeoutSignal: AbortSignal,
+): Promise<Response> {
   try {
-    res = await fetchImpl(`${baseUrl.replace(/\/+$/, "")}/models`, {
+    return await fetchImpl(`${baseUrl.replace(/\/+$/, "")}/models`, {
       headers: {
         ...(apiKey !== undefined && { authorization: `Bearer ${apiKey}` }),
         accept: "application/json",
@@ -139,25 +136,29 @@ export async function listDeepSeekModels(
       cause,
     });
   }
-  if (!res.ok) {
-    let code: string | null = null;
-    let message = `HTTP ${res.status}`;
-    try {
-      const body = (await res.json()) as { error?: { code?: unknown; message?: unknown } };
-      if (typeof body.error?.code === "string") code = body.error.code;
-      if (typeof body.error?.message === "string") message = body.error.message;
-    } catch {
-      // not JSON: keep the status text
-    }
-    if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
-    const kind = kindFromStatus(res.status, code);
-    const ms = kind === "rate_limited" ? retryAfterMs(res.headers) : undefined;
-    throw new ModelError(
-      kind,
-      `DeepSeek: ${message}`,
-      ms !== undefined ? { retryAfterMs: ms } : {},
-    );
+}
+
+async function throwListHttpError(res: Response, signal: AbortSignal | undefined): Promise<never> {
+  let code: string | null = null;
+  let message = `HTTP ${res.status}`;
+  try {
+    const body = (await res.json()) as { error?: { code?: unknown; message?: unknown } };
+    if (typeof body.error?.code === "string") code = body.error.code;
+    if (typeof body.error?.message === "string") message = body.error.message;
+  } catch {
+    // not JSON: keep the status text
   }
+  if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
+  const kind = kindFromStatus(res.status, code);
+  const ms = kind === "rate_limited" ? retryAfterMs(res.headers) : undefined;
+  throw new ModelError(kind, `DeepSeek: ${message}`, ms !== undefined ? { retryAfterMs: ms } : {});
+}
+
+async function parseModelListData(
+  res: Response,
+  signal: AbortSignal | undefined,
+  timeoutSignal: AbortSignal,
+): Promise<unknown[]> {
   let body: { data?: unknown };
   try {
     body = (await res.json()) as { data?: unknown };
@@ -172,15 +173,30 @@ export async function listDeepSeekModels(
   if (!Array.isArray(body.data)) {
     throw new ModelError("server", "DeepSeek: the model list has no data array");
   }
+  return body.data;
+}
+
+/** Read the endpoint's available models using the platform HTTP client. */
+export async function listDeepSeekModels(
+  baseUrl: string,
+  apiKey: string | undefined,
+  fetchImpl: typeof fetch,
+  log?: Pick<Logger, "warn">,
+  signal?: AbortSignal,
+): Promise<ModelInfo[]> {
+  const timeoutSignal = AbortSignal.timeout(LIST_TIMEOUT_MS);
+  const res = await fetchModelsResponse(baseUrl, apiKey, fetchImpl, signal, timeoutSignal);
+  if (!res.ok) await throwListHttpError(res, signal);
+  const data = await parseModelListData(res, signal, timeoutSignal);
   // A null or malformed entry is skipped (one warn), never failing the whole list
-  const entries = (body.data as unknown[]).filter(
+  const entries = data.filter(
     (m): m is RawModel & { id: string } =>
       typeof m === "object" &&
       m !== null &&
       typeof (m as RawModel).id === "string" &&
       (m as RawModel).id !== "",
   );
-  const skipped = body.data.length - entries.length;
+  const skipped = data.length - entries.length;
   if (skipped > 0) log?.warn(`deepseek: skipped ${skipped} malformed model list entries`);
   return entries.map(mapModel);
 }

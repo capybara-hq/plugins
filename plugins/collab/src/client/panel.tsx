@@ -37,6 +37,12 @@ function usePanelItem(): { item: PanelItem | null; truncated: boolean | undefine
 
 const REFRESH_ON = ["tool.finished", "run.finished"] as const;
 
+function formatAgentFact(item: PanelItem, t: ReturnType<typeof useT>): string {
+  if (item.agent === null) return t(COPY.none);
+  if (item.agentState === null) return item.agent.name;
+  return `${item.agent.name} · ${t(AGENT_STATE_LABEL[item.agentState])}`;
+}
+
 function ItemFacts({ item }: { item: PanelItem }) {
   const t = useT();
   const closed = item.statusCategory === "done" || item.statusCategory === "canceled";
@@ -46,15 +52,7 @@ function ItemFacts({ item }: { item: PanelItem }) {
       rows={[
         { k: t(COPY.status), v: t(item.statusName) },
         { k: t(COPY.responsible), v: item.responsible?.name ?? t(COPY.none) },
-        {
-          k: t(COPY.agent),
-          v:
-            item.agent === null
-              ? t(COPY.none)
-              : item.agentState === null
-                ? item.agent.name
-                : `${item.agent.name} · ${t(AGENT_STATE_LABEL[item.agentState])}`,
-        },
+        { k: t(COPY.agent), v: formatAgentFact(item, t) },
         { k: t(COPY.priority), v: t(PRIORITY_LABEL[item.priority] ?? COPY.none) },
         ...(item.dueDate !== null
           ? [

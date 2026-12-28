@@ -32,22 +32,29 @@ export function cardColumnId(
  *   order (`open`: `backlog` then `todo`; `closed`: `done` then `canceled`) and then by workflow
  *   position; the first candidate wins.
  */
-export function resolveBoardDrop(
-  card: Pick<BoardCard, "type" | "statusKey" | "statusCategory">,
-  targetColumnId: string,
-  board: Pick<ProjectBoardResult, "type" | "columns" | "workflows">,
-): string | null {
-  if (board.type !== null) {
-    if (card.statusKey === targetColumnId) return null;
-    if (!board.columns.some((c) => c.key === targetColumnId)) return null;
-    const current =
-      board.columns.find((c) => c.key === card.statusKey) ??
-      board.workflows[card.type]?.find((s) => s.key === card.statusKey);
-    const next = current?.next ?? [];
-    if (next.length > 0 && !next.includes(targetColumnId)) return null;
-    return targetColumnId;
-  }
+type DropCard = Pick<BoardCard, "type" | "statusKey" | "statusCategory">;
+type DropBoard = Pick<ProjectBoardResult, "type" | "columns" | "workflows">;
 
+function resolveSingleTypeDrop(
+  card: DropCard,
+  targetColumnId: string,
+  board: DropBoard,
+): string | null {
+  if (card.statusKey === targetColumnId) return null;
+  if (!board.columns.some((c) => c.key === targetColumnId)) return null;
+  const current =
+    board.columns.find((c) => c.key === card.statusKey) ??
+    board.workflows[card.type]?.find((s) => s.key === card.statusKey);
+  const next = current?.next ?? [];
+  if (next.length > 0 && !next.includes(targetColumnId)) return null;
+  return targetColumnId;
+}
+
+function resolveCategoryBoardDrop(
+  card: DropCard,
+  targetColumnId: string,
+  board: DropBoard,
+): string | null {
   const targetCol = board.columns.find((c) => c.key === targetColumnId);
   const categories = targetCol?.categories;
   if (categories === undefined || categories.length === 0) return null;
@@ -72,4 +79,13 @@ export function resolveBoardDrop(
     }
   }
   return bestKey;
+}
+
+export function resolveBoardDrop(
+  card: DropCard,
+  targetColumnId: string,
+  board: DropBoard,
+): string | null {
+  if (board.type !== null) return resolveSingleTypeDrop(card, targetColumnId, board);
+  return resolveCategoryBoardDrop(card, targetColumnId, board);
 }

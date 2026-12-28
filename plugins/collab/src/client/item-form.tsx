@@ -55,6 +55,185 @@ export function ItemForm(props: ItemFormProps) {
   return props.open ? <ItemFormDialog {...props} /> : null;
 }
 
+interface ItemFormValues {
+  type: string;
+  title: string;
+  description: string;
+  responsible: PersonRef | null;
+  agent: AgentRef | null;
+  priority: Priority;
+  dueDate: string;
+  labels: string;
+}
+
+async function createItem(
+  act: ReturnType<typeof useCollabAction>,
+  projectId: string,
+  parentId: string | undefined,
+  values: ItemFormValues,
+): Promise<boolean> {
+  const { type, title, description, responsible, agent, priority, dueDate, labels } = values;
+  const r = await act("item.create", {
+    projectId,
+    type,
+    title: title.trim(),
+    ...(description.trim() !== "" && { description }),
+    ...(parentId !== undefined && { parentId }),
+    ...(responsible !== null && { responsibleAccountId: responsible.id }),
+    ...(responsible !== null && agent !== null && { agentId: agent.id }),
+    priority,
+    ...(dueDate !== "" && { dueDate }),
+    labels: parseLabels(labels),
+  });
+  return r.toast === undefined;
+}
+
+async function updateItem(
+  act: ReturnType<typeof useCollabAction>,
+  current: ItemDetail,
+  values: ItemFormValues,
+): Promise<boolean> {
+  const { title, description, responsible, agent, priority, dueDate, labels } = values;
+  const nextLabels = parseLabels(labels);
+  const nextDueDate = dueDate === "" ? null : dueDate;
+  const fieldsChanged =
+    title.trim() !== current.title ||
+    description !== current.description ||
+    priority !== current.priority ||
+    nextDueDate !== current.dueDate ||
+    nextLabels.join("\n") !== current.labels.join("\n");
+  const assignChanged =
+    responsible !== null &&
+    (responsible.id !== current.responsible?.id ||
+      (agent?.id ?? null) !== (current.agent?.id ?? null));
+  if (!fieldsChanged && !assignChanged) return true;
+  // only the assignment changed: item.assign; otherwise one item.update carries the fields and,
+  // when it changed, the assignment (the server assigns at the version its update produced)
+  const r =
+    !fieldsChanged && responsible !== null
+      ? await act("item.assign", {
+          itemId: current.id,
+          version: current.version,
+          responsibleAccountId: responsible.id,
+          agentId: agent?.id ?? null,
+        })
+      : await act("item.update", {
+          itemId: current.id,
+          version: current.version,
+          title: title.trim(),
+          description,
+          priority,
+          dueDate: nextDueDate,
+          labels: nextLabels,
+          ...(assignChanged &&
+            responsible !== null && {
+              responsibleAccountId: responsible.id,
+              agentId: agent?.id ?? null,
+            }),
+        });
+  return r.toast === undefined;
+}
+
+function DescriptionField(props: {
+  value: string;
+  mode: "write" | "preview";
+  onMode(mode: "write" | "preview"): void;
+  onChange(value: string): void;
+}) {
+  const t = useT();
+  return (
+    <Stack gap={8}>
+      <Tabs
+        label={t(COPY.descriptionTabs)}
+        look="segmented-compact"
+        value={props.mode}
+        onChange={(id) => props.onMode(id === "preview" ? "preview" : "write")}
+        items={[
+          { id: "write", label: t(COPY.write) },
+          { id: "preview", label: t(COPY.preview) },
+        ]}
+      />
+      <DescriptionBody mode={props.mode} value={props.value} onChange={props.onChange} />
+    </Stack>
+  );
+}
+
+function DescriptionBody(props: {
+  mode: "write" | "preview";
+  value: string;
+  onChange(value: string): void;
+}) {
+  const t = useT();
+  if (props.mode === "write") {
+    return (
+      <Textarea
+        aria-label={t(COPY.description)}
+        value={props.value}
+        rows={8}
+        onChange={(e) => props.onChange(e.target.value)}
+      />
+    );
+  }
+  if (props.value.trim() === "") {
+    return <Text tone="muted">{t(COPY.nothingToPreview)}</Text>;
+  }
+  return <Markdown text={props.value} />;
+}
+
+function AgentSection(props: {
+  projectKey: string;
+  responsible: PersonRef | null;
+  agent: AgentRef | null;
+  onChange(agent: AgentRef | null): void;
+}) {
+  const t = useT();
+  if (props.responsible === null) {
+    return (
+      <Field label={t(COPY.agent)} help={t(COPY.pickResponsibleFirst)}>
+        <PrincipalPicker
+          aria-label={t(COPY.agent)}
+          options={[]}
+          value={[]}
+          onChange={() => {}}
+          disabled
+        />
+      </Field>
+    );
+  }
+  return (
+    <AgentPicker
+      projectKey={props.projectKey}
+      accountId={props.responsible.id}
+      value={props.agent}
+      onChange={props.onChange}
+    />
+  );
+}
+
+function DueDateField(props: { value: string; onChange(value: string): void }) {
+  const t = useT();
+  return (
+    <Field
+      label={t(COPY.dueDate)}
+      optional
+      action={
+        props.value === "" ? null : (
+          <Button variant="ghost" onClick={() => props.onChange("")}>
+            {t(COPY.clearDueDate)}
+          </Button>
+        )
+      }
+    >
+      <Input
+        type="date"
+        aria-label={t(COPY.dueDate)}
+        value={props.value}
+        onChange={(e) => props.onChange(e.target.value)}
+      />
+    </Field>
+  );
+}
+
 function ItemFormDialog(props: ItemFormProps) {
   const t = useT();
   const act = useCollabAction();
@@ -78,8 +257,21 @@ function ItemFormDialog(props: ItemFormProps) {
     if (!titleOk) return;
     setBusy(true);
     setError(null);
+    const values: ItemFormValues = {
+      type,
+      title,
+      description,
+      responsible,
+      agent,
+      priority,
+      dueDate,
+      labels,
+    };
     try {
-      const done = item === undefined ? await create() : await update(item);
+      const done =
+        item === undefined
+          ? await createItem(act, props.project.id, props.parentId, values)
+          : await updateItem(act, item, values);
       if (done) {
         props.onOpenChange(false);
         props.onSaved?.();
@@ -89,64 +281,6 @@ function ItemFormDialog(props: ItemFormProps) {
     } finally {
       setBusy(false);
     }
-  };
-
-  const create = async (): Promise<boolean> => {
-    const r = await act("item.create", {
-      projectId: props.project.id,
-      type,
-      title: title.trim(),
-      ...(description.trim() !== "" && { description }),
-      ...(props.parentId !== undefined && { parentId: props.parentId }),
-      ...(responsible !== null && { responsibleAccountId: responsible.id }),
-      ...(responsible !== null && agent !== null && { agentId: agent.id }),
-      priority,
-      ...(dueDate !== "" && { dueDate }),
-      labels: parseLabels(labels),
-    });
-    return r.toast === undefined;
-  };
-
-  const update = async (current: ItemDetail): Promise<boolean> => {
-    const nextLabels = parseLabels(labels);
-    const nextDueDate = dueDate === "" ? null : dueDate;
-    const fieldsChanged =
-      title.trim() !== current.title ||
-      description !== current.description ||
-      priority !== current.priority ||
-      nextDueDate !== current.dueDate ||
-      nextLabels.join("\n") !== current.labels.join("\n");
-    const assignChanged =
-      responsible !== null &&
-      (responsible.id !== current.responsible?.id ||
-        (agent?.id ?? null) !== (current.agent?.id ?? null));
-    if (!fieldsChanged && !assignChanged) return true;
-    // only the assignment changed: item.assign; otherwise one item.update carries the fields and,
-    // when it changed, the assignment (the server assigns at the version its update produced)
-    const r =
-      !fieldsChanged && responsible !== null
-        ? await act("item.assign", {
-            itemId: current.id,
-            version: current.version,
-            responsibleAccountId: responsible.id,
-            agentId: agent?.id ?? null,
-          })
-        : await act("item.update", {
-            itemId: current.id,
-            version: current.version,
-            title: title.trim(),
-            description,
-            priority,
-            dueDate: nextDueDate,
-            labels: nextLabels,
-            ...(assignChanged &&
-              responsible !== null && {
-                responsibleAccountId: responsible.id,
-                agentId: agent?.id ?? null,
-              }),
-          });
-    if (r.toast !== undefined) return false;
-    return true;
   };
 
   return (
@@ -188,30 +322,12 @@ function ItemFormDialog(props: ItemFormProps) {
             onChange={(e) => setTitle(e.target.value)}
           />
         </Field>
-        <Stack gap={8}>
-          <Tabs
-            label={t(COPY.descriptionTabs)}
-            look="segmented-compact"
-            value={mode}
-            onChange={(id) => setMode(id === "preview" ? "preview" : "write")}
-            items={[
-              { id: "write", label: t(COPY.write) },
-              { id: "preview", label: t(COPY.preview) },
-            ]}
-          />
-          {mode === "write" ? (
-            <Textarea
-              aria-label={t(COPY.description)}
-              value={description}
-              rows={8}
-              onChange={(e) => setDescription(e.target.value)}
-            />
-          ) : description.trim() === "" ? (
-            <Text tone="muted">{t(COPY.nothingToPreview)}</Text>
-          ) : (
-            <Markdown text={description} />
-          )}
-        </Stack>
+        <DescriptionField
+          value={description}
+          mode={mode}
+          onMode={setMode}
+          onChange={setDescription}
+        />
         <ResponsiblePicker
           projectKey={props.project.key}
           value={responsible}
@@ -221,24 +337,12 @@ function ItemFormDialog(props: ItemFormProps) {
             if (p?.id !== responsible?.id) setAgent(null);
           }}
         />
-        {responsible === null ? (
-          <Field label={t(COPY.agent)} help={t(COPY.pickResponsibleFirst)}>
-            <PrincipalPicker
-              aria-label={t(COPY.agent)}
-              options={[]}
-              value={[]}
-              onChange={() => {}}
-              disabled
-            />
-          </Field>
-        ) : (
-          <AgentPicker
-            projectKey={props.project.key}
-            accountId={responsible.id}
-            value={agent}
-            onChange={setAgent}
-          />
-        )}
+        <AgentSection
+          projectKey={props.project.key}
+          responsible={responsible}
+          agent={agent}
+          onChange={setAgent}
+        />
         <Field label={t(COPY.priority)}>
           <Segmented
             label={t(COPY.priority)}
@@ -250,24 +354,7 @@ function ItemFormDialog(props: ItemFormProps) {
             onChange={(v) => setPriority(Number(v) as Priority)}
           />
         </Field>
-        <Field
-          label={t(COPY.dueDate)}
-          optional
-          action={
-            dueDate === "" ? null : (
-              <Button variant="ghost" onClick={() => setDueDate("")}>
-                {t(COPY.clearDueDate)}
-              </Button>
-            )
-          }
-        >
-          <Input
-            type="date"
-            aria-label={t(COPY.dueDate)}
-            value={dueDate}
-            onChange={(e) => setDueDate(e.target.value)}
-          />
-        </Field>
+        <DueDateField value={dueDate} onChange={setDueDate} />
         <Field label={t(COPY.labels)} optional help={t(COPY.labelsHelp)}>
           <Input
             aria-label={t(COPY.labels)}

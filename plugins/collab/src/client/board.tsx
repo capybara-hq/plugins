@@ -51,6 +51,69 @@ export function useProjectFilter(): { type: string | undefined; filter: ItemFilt
   };
 }
 
+function buildProjectActions(
+  projectKey: string,
+  hasProject: boolean,
+  canEdit: boolean,
+  t: ReturnType<typeof useT>,
+  onCreate: () => void,
+): PageAction[] {
+  const actions: PageAction[] = [
+    {
+      label: t(COPY.settings),
+      variant: "default",
+      href: pageHref({ project: projectKey, settings: "1" }),
+    },
+  ];
+  if (canEdit && hasProject) {
+    actions.push({
+      label: t(COPY.newItem),
+      icon: "plus",
+      variant: "primary",
+      onSelect: onCreate,
+    });
+  }
+  return actions;
+}
+
+function buildTypeOptions(
+  types: readonly ItemTypeInfo[],
+  counts: Record<string, number> | undefined,
+  t: ReturnType<typeof useT>,
+) {
+  const totalCount =
+    counts !== undefined ? Object.values(counts).reduce((sum, n) => sum + n, 0) : undefined;
+  return [
+    {
+      value: ALL_TYPES,
+      label: t(COPY.allTypes),
+      ...(totalCount !== undefined && { count: totalCount }),
+    },
+    ...types.map((ty) => ({
+      value: ty.key,
+      label: t(ty.name),
+      ...(counts !== undefined && { count: counts[ty.key] ?? 0 }),
+    })),
+  ];
+}
+
+function usePreservedProjectTypes(
+  projectKey: string,
+  propTypes: ItemTypeInfo[] | undefined,
+  loading: boolean,
+): ItemTypeInfo[] {
+  // Removing the scope while the next query loads moves the search input into a
+  // different toolbar. Preserve only this project's type options across that gap.
+  const [scope, setScope] = useState<{ project: string; types: ItemTypeInfo[] }>();
+  useEffect(() => {
+    if (propTypes) setScope({ project: projectKey, types: propTypes });
+    else if (!loading) setScope(undefined);
+  }, [propTypes, projectKey, loading]);
+  if (propTypes !== undefined) return propTypes;
+  if (loading && scope?.project === projectKey) return scope.types;
+  return [];
+}
+
 /**
  * The frame both views of a project share: one `ListPage` with the project's head (name, key,
  * description, settings, new item), the board / list tabs with the search, the item type scope
@@ -86,15 +149,7 @@ export function ProjectFrame(props: {
   const [draft, setDraft] = useState("");
   const [searching, startSearch] = useTransition();
   const mine = params.mine === "1";
-  // Removing the scope while the next query loads moves the search input into a
-  // different toolbar. Preserve only this project's type options across that gap.
-  const [scope, setScope] = useState<{ project: string; types: ItemTypeInfo[] }>();
-  useEffect(() => {
-    if (props.types) setScope({ project: props.projectKey, types: props.types });
-    else if (!props.loading) setScope(undefined);
-  }, [props.types, props.projectKey, props.loading]);
-  const types =
-    props.types ?? (props.loading && scope?.project === props.projectKey ? scope.types : []);
+  const types = usePreservedProjectTypes(props.projectKey, props.types, props.loading);
   const activeType = props.activeType !== undefined ? props.activeType : filterText(params.type);
 
   if (props.notFound) {
@@ -106,36 +161,14 @@ export function ProjectFrame(props: {
     );
   }
 
-  const actions: PageAction[] = [
-    {
-      label: t(COPY.settings),
-      variant: "default",
-      href: pageHref({ project: props.projectKey, settings: "1" }),
-    },
-  ];
-  if (props.canEdit && props.project !== undefined) {
-    actions.push({
-      label: t(COPY.newItem),
-      icon: "plus",
-      variant: "primary",
-      onSelect: () => setCreating(true),
-    });
-  }
-  const counts = props.typeCounts;
-  const totalCount =
-    counts !== undefined ? Object.values(counts).reduce((sum, n) => sum + n, 0) : undefined;
-  const typeOptions = [
-    {
-      value: ALL_TYPES,
-      label: t(COPY.allTypes),
-      ...(totalCount !== undefined && { count: totalCount }),
-    },
-    ...types.map((ty) => ({
-      value: ty.key,
-      label: t(ty.name),
-      ...(counts !== undefined && { count: counts[ty.key] ?? 0 }),
-    })),
-  ];
+  const actions = buildProjectActions(
+    props.projectKey,
+    props.project !== undefined,
+    props.canEdit,
+    t,
+    () => setCreating(true),
+  );
+  const typeOptions = buildTypeOptions(types, props.typeCounts, t);
 
   return (
     <ListPage
@@ -210,6 +243,24 @@ export function ProjectFrame(props: {
 
 type Card = BoardCard & BoardCardShape;
 
+function buildBoardColumns(
+  columns: readonly {
+    key: string;
+    name: Parameters<ReturnType<typeof useT>>[0];
+    locked: boolean;
+  }[],
+  cards: readonly Card[],
+  t: ReturnType<typeof useT>,
+) {
+  return columns.map((c) => ({
+    id: c.key,
+    title: t(c.name),
+    count: cards.filter((card) => card.columnId === c.key).length,
+    locked: c.locked,
+    ...(c.locked && { hint: t(COPY.gateHint) }),
+  }));
+}
+
 /**
  * The project board: either all item types grouped by status category (`type` omitted) or one item
  * type's workflow as columns (gated columns are locked). Dragging resolves the target status in
@@ -245,6 +296,14 @@ export function ProjectBoard({ project }: { project: string }) {
     if (r.toast !== undefined) throw new Error(r.toast);
   };
 
+  const canMove = (card: Card, to: string) =>
+    data?.canEdit === true && card.columnId !== to && resolveBoardDrop(card, to, data) !== null;
+
+  const onOpen = (cardId: string) => {
+    const card = cards.find((c) => c.id === cardId);
+    if (card !== undefined) navigate({ params: { item: card.key, project: null, view: null } });
+  };
+
   return (
     <ProjectFrame
       projectKey={project}
@@ -264,25 +323,11 @@ export function ProjectBoard({ project }: { project: string }) {
       )}
       <Board<Card>
         loading={q.status === "loading"}
-        columns={columns.map((c) => ({
-          id: c.key,
-          title: t(c.name),
-          count: cards.filter((card) => card.columnId === c.key).length,
-          locked: c.locked,
-          ...(c.locked && { hint: t(COPY.gateHint) }),
-        }))}
+        columns={buildBoardColumns(columns, cards, t)}
         cards={cards}
-        canMove={(card, to) => {
-          if (data?.canEdit !== true) return false;
-          if (card.columnId === to) return false;
-          return resolveBoardDrop(card, to, data) !== null;
-        }}
+        canMove={canMove}
         onMove={(cardId, to) => onMove(cardId, to)}
-        onOpen={(cardId) => {
-          const card = cards.find((c) => c.id === cardId);
-          if (card !== undefined)
-            navigate({ params: { item: card.key, project: null, view: null } });
-        }}
+        onOpen={onOpen}
         empty={<Text tone="muted">{t(COPY.emptyBoard)}</Text>}
         renderCard={(card) => {
           const closed = card.statusCategory === "done" || card.statusCategory === "canceled";
@@ -373,15 +418,22 @@ function CardBody({
               </Text>
             )}
           </Stack>
-          {card.awaitingMe ? (
-            <Text variant="small" tone="warn" icon="hand">
-              {t(COPY.awaitingYou)}
-            </Text>
-          ) : card.running ? (
-            <StatusMark status="running" label={t(COPY.running)} />
-          ) : null}
+          <CardActivityStatus awaitingMe={card.awaitingMe} running={card.running} />
         </Stack>
       )}
     </Stack>
   );
+}
+
+function CardActivityStatus({ awaitingMe, running }: { awaitingMe: boolean; running: boolean }) {
+  const t = useT();
+  if (awaitingMe) {
+    return (
+      <Text variant="small" tone="warn" icon="hand">
+        {t(COPY.awaitingYou)}
+      </Text>
+    );
+  }
+  if (running) return <StatusMark status="running" label={t(COPY.running)} />;
+  return null;
 }
