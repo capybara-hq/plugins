@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { CodexReplyProof } from "../../../daemon/drivers/codex-reply-proof.js";
 
+const prompt = "first  prompt";
 const thread = "thr_1";
 const binding = { threadId: thread, turnId: "turn_1" };
 const start = { turn: { id: binding.turnId, status: "inProgress", items: [] } };
@@ -11,7 +12,7 @@ const reply = { ...binding, item };
 const delta = { ...binding, itemId: item.id, delta: "echo: " };
 
 function begin(ack: unknown = start) {
-  const proof = new CodexReplyProof(thread, "1234abcd");
+  const proof = new CodexReplyProof(thread, "1234abcd", prompt);
   proof.acknowledge(ack, thread);
   return proof;
 }
@@ -158,7 +159,7 @@ describe("Codex first visible reply evidence", () => {
 
   it("checks the optional turn announcement without using it as acknowledgment", () => {
     const announced = { ...start, threadId: thread };
-    const proof = new CodexReplyProof(thread, "1234abcd");
+    const proof = new CodexReplyProof(thread, "1234abcd", prompt);
     proof.observe("turn/started", announced, thread);
     proof.acknowledge(start, thread);
     proof.observe("item/completed", reply, thread);
@@ -185,7 +186,7 @@ describe("Codex first visible reply evidence", () => {
   });
 
   it("cannot restore a discarded turn on steer, cancellation, retry or process reset", () => {
-    const proof = new CodexReplyProof(thread, "1234abcd");
+    const proof = new CodexReplyProof(thread, "1234abcd", prompt);
     proof.discard();
     proof.acknowledge(start, thread);
     proof.observe("item/completed", reply, thread);
@@ -198,11 +199,11 @@ describe("Codex first visible reply evidence", () => {
   });
 
   it("cannot attribute notifications before acknowledgment or after a thread change", () => {
-    const unbound = new CodexReplyProof(undefined, "1234abcd");
+    const unbound = new CodexReplyProof(undefined, "1234abcd", prompt);
     unbound.acknowledge(start, thread);
     unbound.observe("item/completed", reply, thread);
     expect(finish(unbound)).toBeUndefined();
-    const early = new CodexReplyProof(thread, "1234abcd");
+    const early = new CodexReplyProof(thread, "1234abcd", prompt);
     early.observe("item/completed", { ...binding, item: { ...item, id: "early" } }, thread);
     early.acknowledge(start, thread);
     early.observe("item/completed", reply, thread);
@@ -223,7 +224,7 @@ describe("Codex summary notifications", () => {
   const user = {
     type: "userMessage",
     id: "user",
-    content: [{ type: "text", text: "prompt", text_elements: [] }],
+    content: [{ type: "text", text: prompt, text_elements: [] }],
   };
   const summary = { ...turn, rootTurnId, itemsView: "summary", items: [item] };
   function open(inputs = [user]) {
@@ -235,6 +236,31 @@ describe("Codex summary notifications", () => {
     }
     return proof;
   }
+
+  it.each(["other", "", "first prompt", "first  prompt "])(
+    "rejects even consistently repeated text that differs from the original RPC input %#",
+    (text) => {
+      const wrong = { ...user, content: [{ type: "text", text, text_elements: [] }] };
+      const proof = open([wrong]);
+      proof.observe("item/completed", reply, thread);
+      expect(finish(proof, { ...terminal, turn: summary })).toBeUndefined();
+    },
+  );
+
+  it.each([true, false])("checks completed-only user echoes with summary=%s", (withSummary) => {
+    const replay = (text: string) => {
+      const proof = withSummary ? open([]) : begin();
+      proof.observe(
+        "item/completed",
+        { ...binding, item: { ...user, content: [{ type: "text", text }] } },
+        thread,
+      );
+      proof.observe("item/completed", reply, thread);
+      return finish(proof, withSummary ? { ...terminal, turn: summary } : terminal);
+    };
+    expect(replay(prompt)).toBe("1234abcd-msg_1");
+    expect(replay("other")).toBeUndefined();
+  });
 
   it.each([true, false])("accepts matching snapshots with streamed=%s", (streamed) => {
     const proof = open();

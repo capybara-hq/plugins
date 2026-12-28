@@ -94,7 +94,8 @@ function agrees(
 
 /**
  * One instance for the original launch's first turn only. Construct after thread/start,
- * before turn/start. Feed its synchronous RPC acknowledgment and every notification
+ * before turn/start, passing the exact text sent in that request.
+ * Feed its synchronous RPC acknowledgment and every notification
  * from the same live peer and epoch, before normal handling. Pass the current session
  * each time. The caller owns peer/epoch checks and must discard on any delivery gap,
  * abort, cancel, reset or retry and BEFORE sending a steer, even if later refused.
@@ -108,6 +109,7 @@ export class CodexReplyProof {
   private turnId?: string;
   private summaryExpected = false;
   private user: Item | undefined;
+  private inputDigest: string | undefined;
   private announced?: string;
   private first: string | undefined;
   private pending: string | undefined;
@@ -118,14 +120,20 @@ export class CodexReplyProof {
   constructor(
     private readonly threadId: string | undefined,
     private readonly nonce: string,
+    text: string,
   ) {
-    if (!identifier(threadId) || !identifier(nonce)) this.discard();
+    if (!identifier(threadId) || !identifier(nonce) || typeof text !== "string" || !text.trim()) {
+      this.discard();
+      return;
+    }
+    this.inputDigest = digest(text);
   }
 
   discard(): void {
     this.discarded = true;
     this.items.clear();
     this.user = undefined;
+    this.inputDigest = undefined;
     this.deltas = undefined;
     this.first = undefined;
     this.pending = undefined;
@@ -271,17 +279,12 @@ export class CodexReplyProof {
       content.length !== 1 ||
       !record(content[0]) ||
       content[0].type !== "text" ||
-      typeof content[0].text !== "string"
+      typeof content[0].text !== "string" ||
+      digest(content[0].text) !== this.inputDigest
     ) {
       this.discard();
       return;
     }
-    const textDigest = digest(content[0].text);
-    if (entry.digest && entry.digest !== textDigest) {
-      this.discard();
-      return;
-    }
-    entry.digest = textDigest;
     this.user = entry;
   }
 
