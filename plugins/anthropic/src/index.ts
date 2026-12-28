@@ -249,6 +249,15 @@ interface Resolved {
   models: string[] | undefined;
 }
 
+function placementFor(
+  operation: "catalog" | "stream",
+  method: string | undefined,
+): "catalog" | "messages" | "stream-model" {
+  if (operation === "catalog") return "catalog";
+  if (method === "POST") return "messages";
+  return "stream-model";
+}
+
 /**
  * The client of this call: the org's effective config (`opts.config`) as a whole when given, else
  * the defaults. Never mixes a platform key into an org config (an org copy comes without the
@@ -292,12 +301,7 @@ function resolve(
       reference
         ? {
             async fetch(url, init, options) {
-              const placement =
-                operation === "catalog"
-                  ? "catalog"
-                  : init?.method === "POST"
-                    ? "messages"
-                    : "stream-model";
+              const placement = placementFor(operation, init?.method);
               return defaults.net.fetch(url, init, {
                 ...options,
                 secretRef: await reference(placement),
@@ -313,6 +317,112 @@ function resolve(
   return { client, baseUrl, models };
 }
 
+async function getAnthropicModel(
+  opts: AnthropicProviderOptions,
+  r: Resolved,
+  id: string,
+  signal?: AbortSignal,
+): Promise<ModelInfo> {
+  if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
+  const key = modelCacheKey(r.baseUrl, id);
+  const cached = await opts.kv.get(key);
+  if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
+  if (cached !== null) return JSON.parse(cached) as ModelInfo;
+  let info: ModelInfo;
+  try {
+    info = mapModelInfo(await r.client.models.retrieve(id, undefined, signal ? { signal } : {}));
+  } catch (e) {
+    throw toModelError(e, signal);
+  }
+  if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
+  await opts.kv.set(key, JSON.stringify(info), { ttlSeconds: MODEL_CACHE_TTL_SECONDS });
+  return info;
+}
+
+// Without configured IDs the kernel permits only the collection route. Keep the curated
+// order and prime the same per-model cache used by stream, without following cursor URLs.
+async function listDefaultModels(
+  opts: AnthropicProviderOptions,
+  r: Resolved,
+  signal?: AbortSignal,
+): Promise<ModelInfo[]> {
+  if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
+  let data: Anthropic.ModelInfo[];
+  try {
+    ({ data } = await r.client.models.list({}, signal ? { signal } : {}));
+  } catch (e) {
+    throw toModelError(e, signal);
+  }
+  if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
+  const models: ModelInfo[] = [];
+  for (const id of defaultModels()) {
+    const model = data.find((item) => item.id === id);
+    if (!model) continue;
+    const info = mapModelInfo(model);
+    await opts.kv.set(modelCacheKey(r.baseUrl, id), JSON.stringify(info), {
+      ttlSeconds: MODEL_CACHE_TTL_SECONDS,
+    });
+    models.push(info);
+  }
+  return models;
+}
+
+// For configured IDs, skip permanent failures but never cache a partial catalog on a retryable error.
+async function listConfiguredModels(
+  opts: AnthropicProviderOptions,
+  resolved: Resolved,
+  ids: string[],
+  signal?: AbortSignal,
+): Promise<ModelInfo[]> {
+  const settled = await Promise.allSettled(
+    ids.map((id) => getAnthropicModel(opts, resolved, id, signal)),
+  );
+  if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
+  const out: ModelInfo[] = [];
+  let retryable: ModelError | undefined;
+  let firstError: ModelError | undefined;
+  for (let i = 0; i < settled.length; i++) {
+    const r = settled[i];
+    if (!r) continue;
+    if (r.status === "fulfilled") {
+      out.push(r.value);
+      continue;
+    }
+    const e = toModelError(r.reason);
+    firstError ??= e;
+    if (e.retryable) {
+      retryable ??= e;
+      continue;
+    }
+    opts.log?.warn("cannot load anthropic model; skipping", { model: ids[i], err: e });
+  }
+  if (retryable !== undefined) throw retryable;
+  if (out.length === 0 && firstError !== undefined) throw firstError;
+  return out;
+}
+
+/**
+ * Look up model metadata (kv-cached), only send thinking for models with adaptive thinking,
+ * and keep only declared parameter keys (belt-and-suspenders to avoid 400 on unsupported effort).
+ */
+async function* streamAnthropic(
+  opts: AnthropicProviderOptions,
+  serverFallbacks: () => ServerFallbacks,
+  req: ModelRequest,
+  signal: AbortSignal,
+  call: ModelCallOptions,
+): AsyncGenerator<ModelStreamEvent> {
+  const r = resolve(opts, call, "stream");
+  const info = await getAnthropicModel(opts, r, req.model, signal);
+  const declared = new Set(info.parameters.map((d) => d.key));
+  const params = Object.fromEntries(Object.entries(req.params).filter(([k]) => declared.has(k)));
+  yield* streamMessages(
+    r.client,
+    { ...req, params },
+    { signal, serverFallbacks: serverFallbacks(), thinking: info.capabilities.reasoning },
+  );
+}
+
 /**
  * model-provider@2 on the official SDK and the native Messages API. No process state: model info is
  * cached in kv, and the client is built per call because the key and endpoint can differ per org.
@@ -321,100 +431,13 @@ export function createAnthropicProvider(opts: AnthropicProviderOptions): ModelPr
   const serverFallbacks = (): ServerFallbacks =>
     typeof opts.serverFallbacks === "function" ? opts.serverFallbacks() : opts.serverFallbacks;
 
-  async function getModel(r: Resolved, id: string, signal?: AbortSignal): Promise<ModelInfo> {
-    if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
-    const key = modelCacheKey(r.baseUrl, id);
-    const cached = await opts.kv.get(key);
-    if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
-    if (cached !== null) return JSON.parse(cached) as ModelInfo;
-    let info: ModelInfo;
-    try {
-      info = mapModelInfo(await r.client.models.retrieve(id, undefined, signal ? { signal } : {}));
-    } catch (e) {
-      throw toModelError(e, signal);
-    }
-    if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
-    await opts.kv.set(key, JSON.stringify(info), { ttlSeconds: MODEL_CACHE_TTL_SECONDS });
-    return info;
-  }
-
-  // Without configured IDs the kernel permits only the collection route. Keep the curated
-  // order and prime the same per-model cache used by stream, without following cursor URLs.
-  async function listDefaults(r: Resolved, signal?: AbortSignal): Promise<ModelInfo[]> {
-    if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
-    let data: Anthropic.ModelInfo[];
-    try {
-      ({ data } = await r.client.models.list({}, signal ? { signal } : {}));
-    } catch (e) {
-      throw toModelError(e, signal);
-    }
-    if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
-    const models: ModelInfo[] = [];
-    for (const id of defaultModels()) {
-      const model = data.find((item) => item.id === id);
-      if (!model) continue;
-      const info = mapModelInfo(model);
-      await opts.kv.set(modelCacheKey(r.baseUrl, id), JSON.stringify(info), {
-        ttlSeconds: MODEL_CACHE_TTL_SECONDS,
-      });
-      models.push(info);
-    }
-    return models;
-  }
-
-  // For configured IDs, skip permanent failures but never cache a partial catalog on a retryable error.
-  async function listModels(
-    call?: ModelCallOptions & { signal?: AbortSignal },
-  ): Promise<ModelInfo[]> {
-    const resolved = resolve(opts, call, "catalog");
-    const ids = resolved.models;
-    if (ids === undefined) return listDefaults(resolved, call?.signal);
-    const settled = await Promise.allSettled(ids.map((id) => getModel(resolved, id, call?.signal)));
-    if (call?.signal?.aborted) throw new ModelError("aborted", "Request aborted");
-    const out: ModelInfo[] = [];
-    let retryable: ModelError | undefined;
-    let firstError: ModelError | undefined;
-    settled.forEach((r, i) => {
-      if (r.status === "fulfilled") {
-        out.push(r.value);
-        return;
-      }
-      const e = toModelError(r.reason);
-      firstError ??= e;
-      if (e.retryable) {
-        retryable ??= e;
-        return;
-      }
-      opts.log?.warn("cannot load anthropic model; skipping", { model: ids[i], err: e });
-    });
-    if (retryable !== undefined) throw retryable;
-    if (out.length === 0 && firstError !== undefined) throw firstError;
-    return out;
-  }
-
-  /**
-   * 先取模型信息（kv 缓存），只对支持 adaptive 思考的模型发 thinking；参数只保留该模型声明过的键
-   * （内核已按声明处理，这里再兜一层，避免向不支持的模型发 effort 被 400）。
-   */
-  async function* stream(
-    req: ModelRequest,
-    signal: AbortSignal,
-    call: ModelCallOptions,
-  ): AsyncGenerator<ModelStreamEvent> {
-    const r = resolve(opts, call, "stream");
-    const info = await getModel(r, req.model, signal);
-    const declared = new Set(info.parameters.map((d) => d.key));
-    const params = Object.fromEntries(Object.entries(req.params).filter(([k]) => declared.has(k)));
-    yield* streamMessages(
-      r.client,
-      { ...req, params },
-      { signal, serverFallbacks: serverFallbacks(), thinking: info.capabilities.reasoning },
-    );
-  }
-
   return {
-    listModels,
-    stream: (req, { signal, ...call }) => stream(req, signal, call),
+    async listModels(call?: ModelCallOptions & { signal?: AbortSignal }): Promise<ModelInfo[]> {
+      const resolved = resolve(opts, call, "catalog");
+      if (resolved.models === undefined) return listDefaultModels(opts, resolved, call?.signal);
+      return listConfiguredModels(opts, resolved, resolved.models, call?.signal);
+    },
+    stream: (req, { signal, ...call }) => streamAnthropic(opts, serverFallbacks, req, signal, call),
   };
 }
 

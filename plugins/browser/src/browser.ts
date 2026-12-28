@@ -269,6 +269,64 @@ function failure(deps: BrowserDeps, call: ToolCallContext, e: unknown, starting:
   );
 }
 
+interface BackoffWindow {
+  until: number | undefined;
+  pauseMs: number;
+  maxPauseMs: number;
+}
+
+async function waitBackoff(signal: AbortSignal, window: BackoffWindow): Promise<boolean> {
+  if (signal.aborted || window.until === undefined || Date.now() + window.pauseMs > window.until) {
+    return false;
+  }
+  await pause(window.pauseMs, signal);
+  window.pauseMs = Math.min(window.pauseMs * 2, window.maxPauseMs);
+  return !signal.aborted;
+}
+
+async function ensureBrowserService(
+  deps: BrowserDeps,
+  call: ToolCallContext,
+): Promise<string | null> {
+  try {
+    const { startedAt } = await deps.deviceAccess.ensureService(call, await deps.serviceSpec());
+    return startedAt;
+  } catch (e) {
+    throw failure(deps, call, e, true);
+  }
+}
+
+async function dispatchRequestAttempt(
+  deps: BrowserDeps,
+  call: ToolCallContext,
+  req: ToolOp,
+  timeoutMs: number,
+  exiting: { startedAt: string | null } | undefined,
+  restartWait: BackoffWindow,
+): Promise<ToolReply | "retry"> {
+  let dispatched = false;
+  try {
+    const body = await requestBody(deps, call, req);
+    dispatched = true;
+    return parseReply(await deps.deviceAccess.request(call, { service: SERVICE, body, timeoutMs }));
+  } catch (e) {
+    // The service may have acted before a transport failure. Only an explicit pre-action
+    // restart or install reply can retry a protected operation.
+    if (dispatched && siteActionOf(req) !== undefined) {
+      if (call.signal.aborted) throw failure(deps, call, e, false);
+      throw new ToolError(
+        "The browser lost the site action's reply. Its outcome is unknown. Check the site before calling the tool again.",
+      );
+    }
+    // the sealed daemon may still be exiting, or the new one not yet listening
+    if (exiting !== undefined && !call.signal.aborted) {
+      if (await waitBackoff(call.signal, restartWait)) return "retry";
+      if (!call.signal.aborted) throw new ToolError(RESTARTING_MESSAGE);
+    }
+    throw failure(deps, call, e, false);
+  }
+}
+
 /**
  * One request to the daemon for a tool call: owner check, `ensureService`, `request`, then the
  * refused hosts to `reportBlockedHosts` (on success and failure alike). Resolves the ok reply;
@@ -297,74 +355,46 @@ export async function runRequest(
   // set once the daemon answered `restart`: the start time of the process that is exiting (the
   // next start runs the sealed browser), and when this call stops waiting for that
   let exiting: { startedAt: string | null } | undefined;
-  let waitUntil = 0;
-  let pauseMs = RESTART_PAUSE_FIRST_MS;
+  const restartWait: BackoffWindow = {
+    until: 0,
+    pauseMs: RESTART_PAUSE_FIRST_MS,
+    maxPauseMs: RESTART_PAUSE_MAX_MS,
+  };
   // set at the first `installing` reply: when this call stops asking, and the next pause
   const installWait = deps.installWait ?? {
     maxMs: INSTALL_WAIT_MS,
     firstPauseMs: INSTALL_PAUSE_FIRST_MS,
   };
-  let installUntil: number | undefined;
-  let installPauseMs = installWait.firstPauseMs;
-  const waitMore = async () => {
-    if (call.signal.aborted || Date.now() + pauseMs > waitUntil) return false;
-    await pause(pauseMs, call.signal);
-    pauseMs = Math.min(pauseMs * 2, RESTART_PAUSE_MAX_MS);
-    return !call.signal.aborted;
+  const installBackoff: BackoffWindow = {
+    until: undefined,
+    pauseMs: installWait.firstPauseMs,
+    maxPauseMs: INSTALL_PAUSE_MAX_MS,
   };
   for (let restarts = 0; ; ) {
-    let startedAt: string | null;
-    try {
-      ({ startedAt } = await deps.deviceAccess.ensureService(call, await deps.serviceSpec()));
-    } catch (e) {
-      throw failure(deps, call, e, true);
-    }
+    const startedAt = await ensureBrowserService(deps, call);
     // the old process is still running (it closes its browser first): it would only answer
     // `restart` again or drop the request, so wait for it to go
     if (exiting !== undefined && startedAt !== null && startedAt === exiting.startedAt) {
-      if (await waitMore()) continue;
+      if (await waitBackoff(call.signal, restartWait)) continue;
       if (call.signal.aborted) throw failure(deps, call, call.signal.reason, true);
       throw new ToolError(RESTARTING_MESSAGE);
     }
-    let dispatched = false;
-    try {
-      const body = await requestBody(deps, call, req);
-      dispatched = true;
-      reply = parseReply(
-        await deps.deviceAccess.request(call, { service: SERVICE, body, timeoutMs }),
-      );
-    } catch (e) {
-      // The service may have acted before a transport failure. Only an explicit pre-action
-      // restart or install reply can retry a protected operation.
-      if (dispatched && siteActionOf(req) !== undefined) {
-        if (call.signal.aborted) throw failure(deps, call, e, false);
-        throw new ToolError(
-          "The browser lost the site action's reply. Its outcome is unknown. Check the site before calling the tool again.",
-        );
-      }
-      // the sealed daemon may still be exiting, or the new one not yet listening
-      if (exiting !== undefined && !call.signal.aborted) {
-        if (await waitMore()) continue;
-        if (!call.signal.aborted) throw new ToolError(RESTARTING_MESSAGE);
-      }
-      throw failure(deps, call, e, false);
-    }
+    const attempt = await dispatchRequestAttempt(deps, call, req, timeoutMs, exiting, restartWait);
+    if (attempt === "retry") continue;
+    reply = attempt;
     // the daemon is installing the browser: asked again after a pause while this call may wait,
     // else its answer (with the download's progress) goes to the model
     if (!reply.ok && reply.error === "installing") {
-      installUntil ??= Date.now() + installWait.maxMs;
-      if (call.signal.aborted || Date.now() + installPauseMs > installUntil) break;
-      await pause(installPauseMs, call.signal);
-      installPauseMs = Math.min(installPauseMs * 2, INSTALL_PAUSE_MAX_MS);
-      if (call.signal.aborted) break;
-      continue;
+      installBackoff.until ??= Date.now() + installWait.maxMs;
+      if (await waitBackoff(call.signal, installBackoff)) continue;
+      break;
     }
     if (reply.ok || reply.error !== "restart") break;
     if (restarts >= RESTART_ATTEMPTS) throw new ToolError(RESTARTING_MESSAGE);
     restarts++;
     exiting = { startedAt };
-    waitUntil = Date.now() + RESTART_WAIT_MS;
-    pauseMs = RESTART_PAUSE_FIRST_MS;
+    restartWait.until = Date.now() + RESTART_WAIT_MS;
+    restartWait.pauseMs = RESTART_PAUSE_FIRST_MS;
   }
   return finishReply(deps, call, req, reply);
 }
@@ -470,6 +500,24 @@ async function requestBody(
 const isPort = (v: unknown): v is number =>
   typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 65535;
 
+function parseBlockedHosts(raw: unknown): ServiceBlockedHost[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((h: unknown) => {
+    const b = h as Partial<BlockedHost> | null;
+    if (typeof b !== "object" || b === null || typeof b.host !== "string" || b.host === "")
+      return [];
+    const layer = b.layer === "address" ? "address" : "device";
+    return [
+      {
+        host: b.host,
+        ...(isPort(b.port) ? { port: b.port } : {}),
+        layer,
+        ...(layer === "address" && b.class === "loopback" ? { class: "loopback" } : {}),
+      } as const,
+    ];
+  });
+}
+
 /** The refused hosts reported, then the ok reply, or the failure reply as an actionable ToolError. */
 async function finishReply(
   deps: BrowserDeps,
@@ -497,22 +545,7 @@ async function finishReply(
   // each host with its port and the layer the daemon read from the device's proxy: the kernel
   // asks about a `device` host it can offer, asks for a `loopback` port, and writes the
   // private-address note for any other `address` one
-  const hosts: ServiceBlockedHost[] = Array.isArray(reply.blockedHosts)
-    ? reply.blockedHosts.flatMap((h: unknown) => {
-        const b = h as Partial<BlockedHost> | null;
-        if (typeof b !== "object" || b === null || typeof b.host !== "string" || b.host === "")
-          return [];
-        const layer = b.layer === "address" ? "address" : "device";
-        return [
-          {
-            host: b.host,
-            ...(isPort(b.port) ? { port: b.port } : {}),
-            layer,
-            ...(layer === "address" && b.class === "loopback" ? { class: "loopback" } : {}),
-          } as const,
-        ];
-      })
-    : [];
+  const hosts = parseBlockedHosts(reply.blockedHosts);
   if (hosts.length > 0)
     deps.deviceAccess.reportBlockedHosts(call, hosts, {
       ...(reply.ok && reply.page !== undefined ? { url: reply.page.url } : {}),

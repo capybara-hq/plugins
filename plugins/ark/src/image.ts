@@ -94,6 +94,13 @@ async function generateOne(
   return { mediaType, data, outputTokens: nonNegInt(raw.usage?.output_tokens) };
 }
 
+function referenceImageField(refs: string[]): { image?: string | string[] } {
+  const [first] = refs;
+  if (refs.length === 1 && first !== undefined) return { image: first };
+  if (refs.length > 1) return { image: refs };
+  return {};
+}
+
 /**
  * Seedream on `POST {baseUrl}/images/generations`, one image per request (Ark has no `n`; group
  * generation may return fewer than asked). The models declare `maxImages` 1 and a larger `n` is
@@ -130,7 +137,7 @@ export async function generateImages(
     model: req.model,
     prompt: req.prompt,
     size: `${req.size.width}x${req.size.height}`,
-    ...(refs.length === 1 ? { image: refs[0] } : refs.length > 1 ? { image: refs } : {}),
+    ...referenceImageField(refs),
     response_format: "b64_json",
     watermark: false,
   };

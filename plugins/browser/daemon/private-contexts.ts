@@ -116,6 +116,55 @@ export class PrivateContexts<T extends Context> {
     void final.then(() => this.retiring.delete(final));
   }
 
+  private planScopes(
+    scopes: ServiceNetworkBinding[],
+    now: number,
+    mono: number,
+    live: boolean,
+  ): { keep: Set<string>; limits: Map<string, { expiresAt: number; deadline: number }> } {
+    if (this.retiredIds.size + scopes.length > maxRetired) invalid();
+    const keep = new Set<string>();
+    const limits = new Map<string, { expiresAt: number; deadline: number }>();
+    for (const binding of scopes) {
+      const { conversationId: id, scopeId, idleExpiresAt } = binding;
+      if (
+        this.retiredIds.has(scopeId) ||
+        this.retiredCredentials.has(credentials(binding)) ||
+        !(idleExpiresAt > now)
+      )
+        invalid();
+      let until = mono + (idleExpiresAt - now);
+      const old = this.active.get(id)?.binding;
+      const prior = this.idle.get(id);
+      if (live && old && prior && old.scopeId === scopeId) {
+        // Wall rollback and ordinary lease renewal cannot buy more idle time.
+        if (prior.expiresAt === idleExpiresAt) until = Math.min(until, prior.deadline);
+        if (digest(old.proxy) === digest(binding.proxy)) keep.add(id);
+      }
+      limits.set(id, { expiresAt: idleExpiresAt, deadline: until });
+    }
+    return { keep, limits };
+  }
+
+  private installAdditions(additions: ServiceNetworkBinding[]): void {
+    this.blocked = new Set(additions.map((b) => b.conversationId));
+    try {
+      for (const binding of additions) {
+        this.disconnect(binding.conversationId);
+        this.active.set(binding.conversationId, this.make(binding));
+      }
+    } catch {
+      for (const id of this.blocked) {
+        const scope = this.active.get(id);
+        if (scope) this.detach(scope);
+      }
+      // The prior timer still protects unaffected sessions. Never renew a
+      // partial replacement or acknowledge a retry of the failed revision.
+      invalid();
+    }
+    this.blocked.clear();
+  }
+
   // Publication has no await point. Only changed conversations lose their
   // sessions. Unrelated requests continue using their original target.
   async apply(input: ServiceNetworkEnvelope) {
@@ -138,45 +187,9 @@ export class PrivateContexts<T extends Context> {
       return;
     }
     this.watermark = { epoch, revision, digest: "" };
-    const keep = new Set<string>();
-    const limits = new Map<string, { expiresAt: number; deadline: number }>();
-    if (this.retiredIds.size + scopes.length > maxRetired) invalid();
-    for (const binding of scopes) {
-      const { conversationId: id, scopeId, idleExpiresAt } = binding;
-      if (
-        this.retiredIds.has(scopeId) ||
-        this.retiredCredentials.has(credentials(binding)) ||
-        !(idleExpiresAt > now)
-      )
-        invalid();
-      let until = mono + (idleExpiresAt - now);
-      const old = this.active.get(id)?.binding;
-      const prior = this.idle.get(id);
-      if (live && old && prior && old.scopeId === scopeId) {
-        // Wall rollback and ordinary lease renewal cannot buy more idle time.
-        if (prior.expiresAt === idleExpiresAt) until = Math.min(until, prior.deadline);
-        if (digest(old.proxy) === digest(binding.proxy)) keep.add(id);
-      }
-      limits.set(id, { expiresAt: idleExpiresAt, deadline: until });
-    }
+    const { keep, limits } = this.planScopes(scopes, now, mono, live);
     for (const [id, scope] of this.active) if (!keep.has(id)) this.detach(scope);
-    const additions = scopes.filter((b) => !keep.has(b.conversationId));
-    this.blocked = new Set(additions.map((b) => b.conversationId));
-    try {
-      for (const binding of additions) {
-        this.disconnect(binding.conversationId);
-        this.active.set(binding.conversationId, this.make(binding));
-      }
-    } catch {
-      for (const id of this.blocked) {
-        const scope = this.active.get(id);
-        if (scope) this.detach(scope);
-      }
-      // The prior timer still protects unaffected sessions. Never renew a
-      // partial replacement or acknowledge a retry of the failed revision.
-      invalid();
-    }
-    this.blocked.clear();
+    this.installAdditions(scopes.filter((b) => !keep.has(b.conversationId)));
     if (this.timer !== undefined) this.clock.cancel(this.timer);
     this.idle = limits;
     this.lease = { expiresAt, deadline };

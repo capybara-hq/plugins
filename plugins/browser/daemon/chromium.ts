@@ -141,6 +141,12 @@ export function browserRevision(build: ChromiumBuild): string | undefined {
   return browserRelease(build)?.revision;
 }
 
+function chromeUserAgentOs(platform: NodeJS.Platform): string {
+  if (platform === "darwin") return "Macintosh; Intel Mac OS X 10_15_7";
+  if (platform === "win32") return "Windows NT 10.0; Win64; x64";
+  return "X11; Linux x86_64";
+}
+
 /**
  * The browser's user agent: Chrome's own reduced user agent for the platform (the form every
  * Chrome sends since the user agent reduction: frozen OS part, `<major>.0.0.0`), so headless mode
@@ -149,12 +155,7 @@ export function browserRevision(build: ChromiumBuild): string | undefined {
  */
 export function chromeUserAgent(platform: NodeJS.Platform, version: string): string {
   const major = /^\d+/.exec(version)?.[0] ?? "0";
-  const os =
-    platform === "darwin"
-      ? "Macintosh; Intel Mac OS X 10_15_7"
-      : platform === "win32"
-        ? "Windows NT 10.0; Win64; x64"
-        : "X11; Linux x86_64";
+  const os = chromeUserAgentOs(platform);
   return `Mozilla/5.0 (${os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
 }
 
@@ -328,6 +329,43 @@ function proxiesLoopback(bypass: readonly string[]): boolean {
   return !bypass.some((h) => loopback.includes(h));
 }
 
+function parseProxyUrl(proxy: string): URL | undefined {
+  try {
+    return new URL(proxy.includes("://") ? proxy : `http://${proxy}`);
+  } catch {
+    return undefined;
+  }
+}
+
+function configureProxy(
+  env: Record<string, string | undefined>,
+  args: string[],
+): { proxy: string | undefined; proxyAuth?: LaunchPlan["proxyAuth"] } {
+  const proxy = envValue(env, "HTTPS_PROXY") ?? envValue(env, "HTTP_PROXY");
+  if (proxy === undefined) return { proxy };
+  const noProxy = envValue(env, "NO_PROXY");
+  const bypass = (noProxy ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s !== "");
+  const url = parseProxyUrl(proxy);
+  if (url !== undefined && (url.username !== "" || url.password !== "")) {
+    return {
+      proxy,
+      proxyAuth: {
+        server: `${url.protocol}//${url.host}`,
+        username: decodeURIComponent(url.username),
+        password: decodeURIComponent(url.password),
+        ...(bypass.length > 0 ? { bypass: bypass.join(",") } : {}),
+      },
+    };
+  }
+  args.push(`--proxy-server=${proxy}`);
+  const rules = proxiesLoopback(bypass) ? [...bypass, "<-loopback>"] : bypass;
+  if (rules.length > 0) args.push(`--proxy-bypass-list=${rules.join(";")}`);
+  return { proxy };
+}
+
 /** The launch for a state directory and environment (pure apart from the browsers cache check). */
 export function chromiumLaunchPlan(
   opts: {
@@ -363,38 +401,12 @@ export function chromiumLaunchPlan(
     const tmp = envValue(opts.env, "TMPDIR");
     if (tmp !== undefined) env = { MAC_CHROMIUM_TMPDIR: tmp };
   }
-  const proxy = envValue(opts.env, "HTTPS_PROXY") ?? envValue(opts.env, "HTTP_PROXY");
   // Loopback (localhost, 127.0.0.1, [::1]) goes through the proxy like every other host, where
   // the device's network rules keep a port closed until a conversation is granted it (and the
   // session's per-tab check keeps it to that conversation's tree). Chromium itself would send
   // loopback direct: Playwright adds `<-loopback>` for its own proxy option (credentials), and the
   // flag form below adds it too, both unless NO_PROXY names a loopback host.
-  let proxyAuth: LaunchPlan["proxyAuth"];
-  if (proxy !== undefined) {
-    const noProxy = envValue(opts.env, "NO_PROXY");
-    const bypass = (noProxy ?? "")
-      .split(",")
-      .map((s) => s.trim())
-      .filter((s) => s !== "");
-    let url: URL | undefined;
-    try {
-      url = new URL(proxy.includes("://") ? proxy : `http://${proxy}`);
-    } catch {
-      url = undefined;
-    }
-    if (url !== undefined && (url.username !== "" || url.password !== "")) {
-      proxyAuth = {
-        server: `${url.protocol}//${url.host}`,
-        username: decodeURIComponent(url.username),
-        password: decodeURIComponent(url.password),
-        ...(bypass.length > 0 ? { bypass: bypass.join(",") } : {}),
-      };
-    } else {
-      args.push(`--proxy-server=${proxy}`);
-      const rules = proxiesLoopback(bypass) ? [...bypass, "<-loopback>"] : bypass;
-      if (rules.length > 0) args.push(`--proxy-bypass-list=${rules.join(";")}`);
-    }
-  }
+  const { proxy, proxyAuth } = configureProxy(opts.env, args);
   return {
     ...(opts.browsersPath === undefined
       ? browsersPathFor(opts.stateDir, opts.env, release?.revision, build)
