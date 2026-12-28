@@ -96,65 +96,70 @@ class MessageAccumulator {
 
   add(ev: StreamEvent): void {
     switch (ev.type) {
-      case "message_start": {
-        this.started = true;
-        this.model = ev.message.model;
-        const u = ev.message.usage;
-        this.usage.input = u.input_tokens ?? 0;
-        this.usage.output = u.output_tokens ?? 0;
-        this.usage.cacheRead = u.cache_read_input_tokens ?? 0;
-        this.usage.cacheWrite = u.cache_creation_input_tokens ?? 0;
-        this.usage.byTtl = writeByTtlOf(u.cache_creation);
+      case "message_start":
+        this.addMessageStart(ev);
         break;
-      }
-      case "content_block_start": {
-        const b = ev.content_block;
-        if (b.type === "text") this.blocks.set(ev.index, { kind: "text", text: b.text });
-        else if (b.type === "thinking") {
-          this.blocks.set(ev.index, {
-            kind: "thinking",
-            thinking: b.thinking,
-            signature: b.signature,
-          });
-        } else if (b.type === "redacted_thinking") {
-          this.blocks.set(ev.index, { kind: "redacted_thinking", data: b.data });
-        } else if (b.type === "tool_use") {
-          this.blocks.set(ev.index, { kind: "tool_use", id: b.id, name: b.name, json: "" });
-        } else {
-          if (b.type === "fallback") this.fallbackTo = b.to.model;
-          this.blocks.set(ev.index, { kind: "other" });
-        }
+      case "content_block_start":
+        this.addContentBlockStart(ev);
         break;
-      }
-      case "content_block_delta": {
-        const acc = this.blocks.get(ev.index);
-        const d = ev.delta;
-        if (acc?.kind === "text" && d.type === "text_delta") acc.text += d.text;
-        else if (acc?.kind === "thinking" && d.type === "thinking_delta") {
-          acc.thinking += d.thinking;
-        } else if (acc?.kind === "thinking" && d.type === "signature_delta") {
-          acc.signature += d.signature;
-        } else if (acc?.kind === "tool_use" && d.type === "input_json_delta") {
-          acc.json += d.partial_json;
-        }
+      case "content_block_delta":
+        this.addContentBlockDelta(ev);
         break;
-      }
-      case "message_delta": {
-        this.stopReason = ev.delta.stop_reason;
-        const u = ev.usage;
-        if (u.output_tokens != null) this.usage.output = u.output_tokens;
-        if (u.input_tokens != null) this.usage.input = u.input_tokens;
-        if (u.cache_read_input_tokens != null) this.usage.cacheRead = u.cache_read_input_tokens;
-        if (u.cache_creation_input_tokens != null) {
-          this.usage.cacheWrite = u.cache_creation_input_tokens;
-        }
+      case "message_delta":
+        this.addMessageDelta(ev);
         break;
-      }
       case "message_stop":
         this.stopped = true;
         break;
       default:
         break;
+    }
+  }
+
+  private addMessageStart(ev: Extract<StreamEvent, { type: "message_start" }>): void {
+    this.started = true;
+    this.model = ev.message.model;
+    const u = ev.message.usage;
+    this.usage.input = u.input_tokens ?? 0;
+    this.usage.output = u.output_tokens ?? 0;
+    this.usage.cacheRead = u.cache_read_input_tokens ?? 0;
+    this.usage.cacheWrite = u.cache_creation_input_tokens ?? 0;
+    this.usage.byTtl = writeByTtlOf(u.cache_creation);
+  }
+
+  private addContentBlockStart(ev: Extract<StreamEvent, { type: "content_block_start" }>): void {
+    const b = ev.content_block;
+    if (b.type === "text") {
+      this.blocks.set(ev.index, { kind: "text", text: b.text });
+    } else if (b.type === "thinking") {
+      this.blocks.set(ev.index, { kind: "thinking", thinking: b.thinking, signature: b.signature });
+    } else if (b.type === "redacted_thinking") {
+      this.blocks.set(ev.index, { kind: "redacted_thinking", data: b.data });
+    } else if (b.type === "tool_use") {
+      this.blocks.set(ev.index, { kind: "tool_use", id: b.id, name: b.name, json: "" });
+    } else {
+      if (b.type === "fallback") this.fallbackTo = b.to.model;
+      this.blocks.set(ev.index, { kind: "other" });
+    }
+  }
+
+  private addContentBlockDelta(ev: Extract<StreamEvent, { type: "content_block_delta" }>): void {
+    const acc = this.blocks.get(ev.index);
+    const d = ev.delta;
+    if (acc?.kind === "text" && d.type === "text_delta") acc.text += d.text;
+    else if (acc?.kind === "thinking" && d.type === "thinking_delta") acc.thinking += d.thinking;
+    else if (acc?.kind === "thinking" && d.type === "signature_delta") acc.signature += d.signature;
+    else if (acc?.kind === "tool_use" && d.type === "input_json_delta") acc.json += d.partial_json;
+  }
+
+  private addMessageDelta(ev: Extract<StreamEvent, { type: "message_delta" }>): void {
+    this.stopReason = ev.delta.stop_reason;
+    const u = ev.usage;
+    if (u.output_tokens != null) this.usage.output = u.output_tokens;
+    if (u.input_tokens != null) this.usage.input = u.input_tokens;
+    if (u.cache_read_input_tokens != null) this.usage.cacheRead = u.cache_read_input_tokens;
+    if (u.cache_creation_input_tokens != null) {
+      this.usage.cacheWrite = u.cache_creation_input_tokens;
     }
   }
 
@@ -229,7 +234,34 @@ class MessageAccumulator {
 
 const aborted = () => new ModelError("aborted", "Request aborted");
 
-/** 发起一次流式调用并映射为 model-provider@2 事件；以且仅以一个 message_complete 结束，出错抛 ModelError。 */
+function streamEventFor(ev: StreamEvent, acc: MessageAccumulator): ModelStreamEvent | undefined {
+  if (ev.type === "content_block_start" && ev.content_block.type === "tool_use") {
+    return { type: "tool_call_start", id: ev.content_block.id, name: ev.content_block.name };
+  }
+  if (ev.type === "content_block_stop") {
+    // A no-argument tool streams no input text; complete() parses that as {}, so say so.
+    const block = acc.blocks.get(ev.index);
+    if (block?.kind === "tool_use" && block.json === "") {
+      return { type: "tool_call_delta", id: block.id, input: "{}" };
+    }
+    return undefined;
+  }
+  if (ev.type !== "content_block_delta") return undefined;
+  const d = ev.delta;
+  if (d.type === "input_json_delta") {
+    // Fragments follow the tool_use block's start; the id is the one message_complete carries.
+    const block = acc.blocks.get(ev.index);
+    if (block?.kind === "tool_use" && d.partial_json !== "") {
+      return { type: "tool_call_delta", id: block.id, input: d.partial_json };
+    }
+    return undefined;
+  }
+  if (d.type === "text_delta") return { type: "text_delta", text: d.text };
+  if (d.type === "thinking_delta") return { type: "thinking_delta", text: d.thinking };
+  return undefined;
+}
+
+/** Stream one Messages API call as model-provider@2 events; ends with one message_complete or throws ModelError. */
 export async function* streamMessages(
   client: Anthropic,
   req: ModelRequest,
@@ -248,26 +280,11 @@ export async function* streamMessages(
     for await (const ev of stream) {
       if (signal.aborted) throw aborted();
       acc.add(ev);
-      // message_stop 之后不再读：服务端（或中间代理）不关连接时，继续读只会等到空闲超时。
+      // Stop reading after message_stop so an unclosed upstream connection does not hit idle timeout.
       if (ev.type === "message_stop") break;
-      if (ev.type === "content_block_start" && ev.content_block.type === "tool_use") {
-        yield { type: "tool_call_start", id: ev.content_block.id, name: ev.content_block.name };
-      } else if (ev.type === "content_block_stop") {
-        // A no-argument tool streams no input text; complete() parses that as {}, so say so.
-        const block = acc.blocks.get(ev.index);
-        if (block?.kind === "tool_use" && block.json === "") {
-          yield { type: "tool_call_delta", id: block.id, input: "{}" };
-        }
-      } else if (ev.type === "content_block_delta") {
-        const d = ev.delta;
-        if (d.type === "input_json_delta") {
-          // Fragments follow the tool_use block's start; the id is the one message_complete carries.
-          const block = acc.blocks.get(ev.index);
-          if (block?.kind === "tool_use" && d.partial_json !== "") {
-            yield { type: "tool_call_delta", id: block.id, input: d.partial_json };
-          }
-        } else if (d.type === "text_delta") yield { type: "text_delta", text: d.text };
-        else if (d.type === "thinking_delta") yield { type: "thinking_delta", text: d.thinking };
+      const out = streamEventFor(ev, acc);
+      if (out !== undefined) {
+        yield out;
         if (signal.aborted) throw aborted();
       }
     }
@@ -276,7 +293,7 @@ export async function* streamMessages(
   } catch (e) {
     throw toModelError(e, signal);
   } finally {
-    // 调用方提前停止迭代时也要关掉底层连接
+    // Close the underlying connection if the caller stops iterating early.
     stream?.controller.abort();
   }
 }

@@ -350,38 +350,40 @@ export class TreeStore {
     this.scanNeeded = true;
     return this.reconcile();
   }
+  private scanFile(dir: string, name: string): void {
+    if (name.endsWith(".bad")) this.quarantined = true;
+    if (!name.endsWith(".json")) return;
+    const file = join(dir, name);
+    let r: TreeRecord | undefined;
+    try {
+      const work = parseTreeStop(JSON.parse(readFileSync(file, "utf8")).work);
+      if (this.path(work, dir) !== file) throw Error("Wrong tree key.");
+      r = this.read(work, dir);
+      if (!r || (dir === this.debts && !r.stopped)) throw Error("Missing fence.");
+    } catch (e) {
+      // Do not quarantine a transient I/O error or treat missing evidence as success.
+      if ((e as NodeJS.ErrnoException).code) throw e;
+      if (existsSync(`${file}.bad`)) throw Error("Conflicting quarantine record.");
+      renameSync(file, `${file}.bad`);
+      this.syncDirectory(dir);
+      this.quarantined = true;
+      this.log("Invalid tree record quarantined. Launches paused pending reconciliation.");
+      return;
+    }
+    if (r.stopped && !r.reason && !r.processes.length) {
+      if (dir === this.debts) unlinkSync(file);
+      return;
+    }
+    if (!r.stopped) this.save({ ...r, stopped: true, reason: "interrupted" }, dir);
+    this.pending.set(file, r.conversationId);
+  }
+
   private scan() {
     this.quarantined = false;
     this.pending.clear();
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     for (const dir of [this.debts, this.dir]) {
-      for (const name of readdirSync(dir)) {
-        if (name.endsWith(".bad")) this.quarantined = true;
-        if (!name.endsWith(".json")) continue;
-        const file = join(dir, name);
-        let r: TreeRecord | undefined;
-        try {
-          const work = parseTreeStop(JSON.parse(readFileSync(file, "utf8")).work);
-          if (this.path(work, dir) !== file) throw Error("Wrong tree key.");
-          r = this.read(work, dir);
-          if (!r || (dir === this.debts && !r.stopped)) throw Error("Missing fence.");
-        } catch (e) {
-          // Do not quarantine a transient I/O error or treat missing evidence as success.
-          if ((e as NodeJS.ErrnoException).code) throw e;
-          if (existsSync(`${file}.bad`)) throw Error("Conflicting quarantine record.");
-          renameSync(file, `${file}.bad`);
-          this.syncDirectory(dir);
-          this.quarantined = true;
-          this.log("Invalid tree record quarantined. Launches paused pending reconciliation.");
-          continue;
-        }
-        if (r.stopped && !r.reason && !r.processes.length) {
-          if (dir === this.debts) unlinkSync(file);
-          continue;
-        }
-        if (!r.stopped) this.save({ ...r, stopped: true, reason: "interrupted" }, dir);
-        this.pending.set(file, r.conversationId);
-      }
+      for (const name of readdirSync(dir)) this.scanFile(dir, name);
     }
     this.count = this.slots();
     this.scanNeeded = false;

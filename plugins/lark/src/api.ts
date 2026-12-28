@@ -139,178 +139,220 @@ export interface LarkApi {
   token(creds: LarkCredentials, signal: AbortSignal): Promise<string>;
 }
 
+interface LarkApiState {
+  base: string;
+  defaultTimeout: number;
+  fetch: ExtensionNet["fetch"];
+  tokens: Map<string, { token: string; expiresAt: number }>;
+  /** In-flight token requests shared across concurrent calls with the same credentials. */
+  inflight: Map<string, Promise<string>>;
+}
+
+function credsKeyOf(c: LarkCredentials): string {
+  return `${c.appId}\u0000${createHash("sha256").update(c.appSecret).digest("hex").slice(0, 32)}`;
+}
+
+function parseLarkCode(raw: unknown): number | undefined {
+  if (typeof raw === "number") return raw;
+  if (typeof raw === "string" && /^\d+$/.test(raw)) return Number(raw);
+  return undefined;
+}
+
+function buildFetchInit(o: LarkCallOptions, signal: AbortSignal, token?: string): RequestInit {
+  const headers: Record<string, string> = {};
+  if (o.body !== undefined && o.form === undefined) {
+    headers["content-type"] = "application/json; charset=utf-8";
+  }
+  if (token !== undefined) headers.authorization = `Bearer ${token}`;
+  let body: FormData | string | undefined;
+  if (o.form !== undefined) body = o.form;
+  else if (o.body !== undefined) body = JSON.stringify(o.body);
+  return {
+    method: o.method ?? "GET",
+    headers,
+    ...(body !== undefined && { body }),
+    signal,
+    redirect: "error",
+  };
+}
+
+async function sendLarkHttp(
+  state: LarkApiState,
+  path: string,
+  o: LarkCallOptions,
+  signal: AbortSignal,
+  token?: string,
+  channel?: ChannelApp,
+  brokered?: { secretRef: SecretReference; orgId?: string | undefined },
+): Promise<Response> {
+  if (channel) {
+    return channel.broker.request(
+      operation(path, channel.login),
+      o.form ?? (o.body as Record<string, unknown> | undefined),
+      signal,
+    );
+  }
+  const url = new URL(`${state.base}${path}`);
+  for (const [k, v] of Object.entries(o.query ?? {})) url.searchParams.set(k, v);
+  const init = buildFetchInit(o, signal, token);
+  if (brokered === undefined) return state.fetch(url.href, init);
+  return state.fetch(url.href, init, {
+    secretRef: brokered.secretRef,
+    ...(brokered.orgId !== undefined && { orgId: brokered.orgId }),
+  });
+}
+
+async function parseLarkResponse<T>(res: Response, oauth?: boolean): Promise<T> {
+  const reset = Number(res.headers.get("x-ogw-ratelimit-reset"));
+  const retryAfterMs = Number.isFinite(reset) && reset > 0 ? reset * 1000 : undefined;
+  let body: Record<string, unknown> | undefined;
+  try {
+    body = (await res.json()) as Record<string, unknown>;
+  } catch {
+    body = undefined;
+  }
+  const code = parseLarkCode(body?.code);
+  const ok = code === 0 || (oauth === true && code === undefined && body !== undefined);
+  if (!res.ok || !ok) {
+    throw new LarkApiError({
+      status: res.status,
+      ...(code !== undefined && { code }),
+      ...(retryAfterMs !== undefined && { retryAfterMs }),
+    });
+  }
+  return body as T;
+}
+
+/**
+ * Executes a single OpenAPI request. `budget` is the whole-call time limit; when omitted, the
+ * per-request default timeout applies. Caller aborts are rethrown; timeouts throw
+ * {@link LarkNetworkError}.
+ */
+async function executeLarkRequest<T>(
+  state: LarkApiState,
+  path: string,
+  o: LarkCallOptions & { oauth?: boolean },
+  token?: string,
+  budget?: AbortSignal,
+  channel?: ChannelApp,
+  brokered?: { secretRef: SecretReference; orgId?: string | undefined },
+): Promise<T> {
+  const signal = AbortSignal.any([o.signal, budget ?? AbortSignal.timeout(state.defaultTimeout)]);
+  let res: Response;
+  try {
+    res = await sendLarkHttp(state, path, o, signal, token, channel, brokered);
+  } catch (e) {
+    if (o.signal.aborted) throw e;
+    throw new LarkNetworkError(
+      signal.aborted ? "Lark API request timed out" : "Lark API request failed (network)",
+    );
+  }
+  return parseLarkResponse<T>(res, o.oauth);
+}
+
+/** Fetches a tenant token and caches it independently of any caller's abort signal. */
+async function fetchTenantToken(
+  state: LarkApiState,
+  creds: LarkCredentials,
+  key: string,
+): Promise<string> {
+  const r = await executeLarkRequest<{ tenant_access_token?: unknown; expire?: unknown }>(
+    state,
+    "/open-apis/auth/v3/tenant_access_token/internal",
+    {
+      method: "POST",
+      body: { app_id: creds.appId, app_secret: creds.appSecret },
+      signal: new AbortController().signal,
+    },
+  );
+  if (typeof r.tenant_access_token !== "string" || r.tenant_access_token === "") {
+    throw new LarkApiError({ status: 200 });
+  }
+  const expire = typeof r.expire === "number" ? r.expire : 7200;
+  state.tokens.set(key, {
+    token: r.tenant_access_token,
+    expiresAt: Date.now() + expire * 1000 - TOKEN_EARLY_MS,
+  });
+  if (state.tokens.size > 1000) {
+    const oldest = state.tokens.keys().next().value;
+    if (oldest !== undefined) state.tokens.delete(oldest);
+  }
+  return r.tenant_access_token;
+}
+
+/** Awaits a shared token promise while respecting the caller's signal and call budget. */
+function awaitWithinSignal<T>(
+  p: Promise<T>,
+  signal: AbortSignal,
+  budget?: AbortSignal,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => {
+      signal.removeEventListener("abort", stop);
+      budget?.removeEventListener("abort", stop);
+      if (signal.aborted) reject(signal.reason);
+      else reject(new LarkNetworkError("Lark API request timed out"));
+    };
+    if (signal.aborted || budget?.aborted) return stop();
+    signal.addEventListener("abort", stop, { once: true });
+    budget?.addEventListener("abort", stop, { once: true });
+    p.then(
+      (v) => {
+        signal.removeEventListener("abort", stop);
+        budget?.removeEventListener("abort", stop);
+        resolve(v);
+      },
+      (e: unknown) => {
+        signal.removeEventListener("abort", stop);
+        budget?.removeEventListener("abort", stop);
+        reject(e);
+      },
+    );
+  });
+}
+
+async function resolveTenantToken(
+  state: LarkApiState,
+  creds: LarkCredentials,
+  signal: AbortSignal,
+  budget?: AbortSignal,
+): Promise<string> {
+  const key = credsKeyOf(creds);
+  const hit = state.tokens.get(key);
+  if (hit && hit.expiresAt > Date.now()) return hit.token;
+  let p = state.inflight.get(key);
+  if (!p) {
+    p = fetchTenantToken(state, creds, key);
+    state.inflight.set(key, p);
+    const mine = p;
+    void mine
+      .finally(() => {
+        if (state.inflight.get(key) === mine) state.inflight.delete(key);
+      })
+      .catch(() => {});
+  }
+  return awaitWithinSignal(p, signal, budget);
+}
+
 export function createLarkApi(opts: {
   baseUrl: string;
   fetch: ExtensionNet["fetch"];
   timeoutMs?: number;
 }): LarkApi {
-  const base = opts.baseUrl.replace(/\/+$/, "");
-  const defaultTimeout = opts.timeoutMs ?? 15_000;
-  const tokens = new Map<string, { token: string; expiresAt: number }>();
-  /** 进行中的取 token 请求（同一凭据的并发调用共用一次）。 */
-  const inflight = new Map<string, Promise<string>>();
-  const keyOf = (c: LarkCredentials) =>
-    `${c.appId}\u0000${createHash("sha256").update(c.appSecret).digest("hex").slice(0, 32)}`;
-
-  /**
-   * 发一次请求。`budget` 是整次调用的时限（如查资料的 1 秒，含取 token 与重试）；没有时按单次请求超时。
-   * 调用方的 signal 中止时原样抛出中止；时限到了抛 {@link LarkNetworkError}。
-   */
-  async function request<T>(
-    path: string,
-    o: LarkCallOptions & { oauth?: boolean },
-    token?: string,
-    budget?: AbortSignal,
-    channel?: ChannelApp,
-    brokered?: { secretRef: SecretReference; orgId?: string | undefined },
-  ): Promise<T> {
-    const url = new URL(`${base}${path}`);
-    for (const [k, v] of Object.entries(o.query ?? {})) url.searchParams.set(k, v);
-    const signal = AbortSignal.any([o.signal, budget ?? AbortSignal.timeout(defaultTimeout)]);
-    let res: Response;
-    try {
-      res = channel
-        ? await channel.broker.request(
-            operation(path, channel.login),
-            o.form ?? (o.body as Record<string, unknown> | undefined),
-            signal,
-          )
-        : await opts.fetch(
-            url.href,
-            {
-              method: o.method ?? "GET",
-              headers: {
-                ...(o.body !== undefined &&
-                  o.form === undefined && { "content-type": "application/json; charset=utf-8" }),
-                ...(token !== undefined && { authorization: `Bearer ${token}` }),
-              },
-              ...(o.form !== undefined
-                ? { body: o.form }
-                : o.body !== undefined && { body: JSON.stringify(o.body) }),
-              signal,
-              redirect: "error",
-            },
-            ...(brokered === undefined
-              ? []
-              : [
-                  {
-                    secretRef: brokered.secretRef,
-                    ...(brokered.orgId !== undefined && { orgId: brokered.orgId }),
-                  },
-                ]),
-          );
-    } catch (e) {
-      if (o.signal.aborted) throw e;
-      throw new LarkNetworkError(
-        signal.aborted ? "Lark API request timed out" : "Lark API request failed (network)",
-      );
-    }
-    const reset = Number(res.headers.get("x-ogw-ratelimit-reset"));
-    const retryAfterMs = Number.isFinite(reset) && reset > 0 ? reset * 1000 : undefined;
-    let body: Record<string, unknown> | undefined;
-    try {
-      body = (await res.json()) as Record<string, unknown>;
-    } catch {
-      body = undefined;
-    }
-    const raw = body?.code;
-    const code =
-      typeof raw === "number"
-        ? raw
-        : typeof raw === "string" && /^\d+$/.test(raw)
-          ? Number(raw)
-          : undefined;
-    const ok = code === 0 || (o.oauth === true && code === undefined && body !== undefined);
-    if (!res.ok || !ok) {
-      throw new LarkApiError({
-        status: res.status,
-        ...(code !== undefined && { code }),
-        ...(retryAfterMs !== undefined && { retryAfterMs }),
-      });
-    }
-    return body as T;
-  }
-
-  /** 取一次 token 并写缓存（不跟任何调用方的 signal：同一凭据的并发调用共用这一次请求）。 */
-  async function fetchToken(creds: LarkCredentials, key: string): Promise<string> {
-    const r = await request<{ tenant_access_token?: unknown; expire?: unknown }>(
-      "/open-apis/auth/v3/tenant_access_token/internal",
-      {
-        method: "POST",
-        body: { app_id: creds.appId, app_secret: creds.appSecret },
-        signal: new AbortController().signal,
-      },
-    );
-    if (typeof r.tenant_access_token !== "string" || r.tenant_access_token === "") {
-      throw new LarkApiError({ status: 200 });
-    }
-    const expire = typeof r.expire === "number" ? r.expire : 7200;
-    tokens.set(key, {
-      token: r.tenant_access_token,
-      expiresAt: Date.now() + expire * 1000 - TOKEN_EARLY_MS,
-    });
-    if (tokens.size > 1000) {
-      const oldest = tokens.keys().next().value;
-      if (oldest !== undefined) tokens.delete(oldest);
-    }
-    return r.tenant_access_token;
-  }
-
-  /** 等共用的取 token 请求，但只等到调用方中止或时限到（共用的请求本身不受影响）。 */
-  function within<T>(p: Promise<T>, signal: AbortSignal, budget?: AbortSignal): Promise<T> {
-    return new Promise<T>((resolve, reject) => {
-      const stop = () => {
-        signal.removeEventListener("abort", stop);
-        budget?.removeEventListener("abort", stop);
-        if (signal.aborted) reject(signal.reason);
-        else reject(new LarkNetworkError("Lark API request timed out"));
-      };
-      if (signal.aborted || budget?.aborted) return stop();
-      signal.addEventListener("abort", stop, { once: true });
-      budget?.addEventListener("abort", stop, { once: true });
-      p.then(
-        (v) => {
-          signal.removeEventListener("abort", stop);
-          budget?.removeEventListener("abort", stop);
-          resolve(v);
-        },
-        (e: unknown) => {
-          signal.removeEventListener("abort", stop);
-          budget?.removeEventListener("abort", stop);
-          reject(e);
-        },
-      );
-    });
-  }
-
-  async function token(
-    creds: LarkCredentials,
-    signal: AbortSignal,
-    budget?: AbortSignal,
-  ): Promise<string> {
-    const key = keyOf(creds);
-    const hit = tokens.get(key);
-    if (hit && hit.expiresAt > Date.now()) return hit.token;
-    let p = inflight.get(key);
-    if (!p) {
-      p = fetchToken(creds, key);
-      inflight.set(key, p);
-      const mine = p;
-      void mine
-        .finally(() => {
-          if (inflight.get(key) === mine) inflight.delete(key);
-        })
-        .catch(() => {});
-    }
-    return within(p, signal, budget);
-  }
+  const state: LarkApiState = {
+    base: opts.baseUrl.replace(/\/+$/, ""),
+    defaultTimeout: opts.timeoutMs ?? 15_000,
+    fetch: opts.fetch,
+    tokens: new Map(),
+    inflight: new Map(),
+  };
 
   return {
     raw<T>(path: string, o: LarkRawOptions): Promise<T> {
       const budget = o.timeoutMs !== undefined ? AbortSignal.timeout(o.timeoutMs) : undefined;
-      return request<T>(path, o, o.bearer, budget);
+      return executeLarkRequest<T>(state, path, o, o.bearer, budget);
     },
-    token: (creds, signal) => token(creds, signal),
+    token: (creds, signal) => resolveTenantToken(state, creds, signal),
     upload<T>(
       creds: LarkAuth,
       path: string,
@@ -326,19 +368,29 @@ export function createLarkApi(opts: {
     },
     async call<T>(creds: LarkAuth, path: string, o: LarkCallOptions): Promise<T> {
       const budget = o.timeoutMs !== undefined ? AbortSignal.timeout(o.timeoutMs) : undefined;
-      if ("broker" in creds) return request<T>(path, o, undefined, budget, creds);
+      if ("broker" in creds) return executeLarkRequest<T>(state, path, o, undefined, budget, creds);
       if (isBrokered(creds)) {
         // The kernel owns the tenant token (exchange, cache, expiry); a reference covers one request.
         const secretRef = await creds.claim();
-        return request<T>(path, o, undefined, budget, undefined, { secretRef, orgId: creds.orgId });
+        return executeLarkRequest<T>(state, path, o, undefined, budget, undefined, {
+          secretRef,
+          orgId: creds.orgId,
+        });
       }
-      const t = await token(creds, o.signal, budget);
+      const t = await resolveTenantToken(state, creds, o.signal, budget);
       try {
-        return await request<T>(path, o, t, budget);
+        return await executeLarkRequest<T>(state, path, o, t, budget);
       } catch (e) {
         if (!(e instanceof LarkApiError) || e.code === undefined || !TOKEN_INVALID[e.code]) throw e;
-        if (tokens.get(keyOf(creds))?.token === t) tokens.delete(keyOf(creds));
-        return request<T>(path, o, await token(creds, o.signal, budget), budget);
+        if (state.tokens.get(credsKeyOf(creds))?.token === t)
+          state.tokens.delete(credsKeyOf(creds));
+        return executeLarkRequest<T>(
+          state,
+          path,
+          o,
+          await resolveTenantToken(state, creds, o.signal, budget),
+          budget,
+        );
       }
     },
   };

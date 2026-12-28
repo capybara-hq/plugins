@@ -14,7 +14,6 @@ import type {
   DriverEvent,
   DriverSink,
   DriverTurn,
-  RequestPurpose,
   UsageReport,
 } from "../protocol.js";
 import {
@@ -35,6 +34,13 @@ import {
 } from "./codex-capabilities.js";
 import { type CodexSample, observeContext } from "./codex-context.js";
 import {
+  type CodexAsk,
+  codexAsk,
+  completedDetail,
+  itemActivity,
+  itemStatus,
+} from "./codex-protocol.js";
+import {
   type Env,
   JsonRpcPeer,
   killTree,
@@ -42,8 +48,9 @@ import {
   RpcError,
   spawnAgent,
   spawned,
-  summarize,
 } from "./process.js";
+
+export { type CodexAsk, codexAsk };
 
 const CLIENT_INFO = { name: "capybara-local-agents", title: "Capybara", version: "1" };
 
@@ -58,246 +65,20 @@ const str = (x: unknown): string | undefined => (typeof x === "string" ? x : und
 
 const DELTA_MAX_CHARS = 16 * 1024;
 
-type Label = { zh: string; en: string };
-const ALLOW: Label = { zh: "允许", en: "Allow" };
-const ALLOW_SESSION: Label = { zh: "本会话内都允许", en: "Allow for this session" };
-const DENY: Label = { zh: "拒绝并继续", en: "Deny and continue" };
-
-/** One server request as the person sees it: each option carries the result it answers with. */
-export interface CodexAsk {
-  purpose?: RequestPurpose;
-  title: string;
-  detail: string;
-  options: {
-    id: string;
-    decision: import("@capybara-hq/plugin-sdk").AnswerDecision;
-    label: Label;
-    result: unknown;
-  }[];
+function requestCommand(raw: unknown): string | undefined {
+  if (typeof raw === "string") return raw;
+  if (Array.isArray(raw)) return raw.join(" ");
+  return undefined;
 }
 
-function approvalOptions(): CodexAsk["options"] {
-  return [
-    {
-      id: "accept",
-      decision: "allow",
-      label: ALLOW,
-      result: { decision: "accept" },
-    },
-    {
-      id: "accept-session",
-      decision: "allow-session",
-      label: ALLOW_SESSION,
-      result: { decision: "acceptForSession" },
-    },
-    {
-      id: "decline",
-      decision: "deny",
-      label: DENY,
-      result: { decision: "decline" },
-    },
-    {
-      id: "abort",
-      decision: "cancel",
-      label: { zh: "拒绝并停止本轮", en: "Deny and stop this turn" },
-      result: { decision: "cancel" },
-    },
-  ];
-}
-
-const join = (...parts: (string | undefined | null | false)[]): string =>
-  parts.filter((x): x is string => typeof x === "string" && x !== "").join("\n\n");
-
-/**
- * The server requests that are callbacks of the protocol, not decisions for a person: a tool
- * Capybara registers (none), a ChatGPT token Capybara holds (none), an attestation it signs
- * (none). They are refused; every other request goes to the person.
- */
-const NOT_FOR_A_PERSON = new Set([
-  "item/tool/call",
-  "account/chatgptAuthTokens/refresh",
-  "attestation/generate",
-]);
-
-/**
- * What the person is asked for a Codex server request (codex-cli 0.171 `ServerRequest`), or
- * undefined for a protocol callback. A request kind this table does not know is still shown, with
- * allow / deny answered as `decision: accept | decline`.
- */
-export function codexAsk(method: string, params: Json): CodexAsk | undefined {
-  if (NOT_FOR_A_PERSON.has(method)) return undefined;
-  const reason = str(params.reason);
-  switch (method) {
-    case "item/commandExecution/requestApproval":
-      return {
-        purpose: "approval",
-        title: "Allow this command?",
-        detail: join(reason, str(params.command), str(params.cwd) && `in ${str(params.cwd)}`),
-        options: approvalOptions(),
-      };
-    case "item/fileChange/requestApproval":
-      return {
-        purpose: "approval",
-        title: "Allow these file changes?",
-        detail: join(
-          reason,
-          str(params.grantRoot) && `write access under ${str(params.grantRoot)}`,
-        ),
-        options: approvalOptions(),
-      };
-    case "item/permissions/requestApproval": {
-      // grant exactly what was asked (its non-null parts), for the turn or the session
-      const asked = obj(params.permissions) ?? {};
-      const granted = Object.fromEntries(Object.entries(asked).filter(([, v]) => v != null));
-      return {
-        purpose: "approval",
-        title: "Allow these extra permissions?",
-        detail: join(reason, summarize(granted, 4000), str(params.cwd) && `in ${str(params.cwd)}`),
-        options: [
-          {
-            id: "grant-turn",
-            decision: "allow" as const,
-            label: ALLOW,
-            result: { permissions: granted, scope: "turn" },
-          },
-          {
-            id: "grant-session",
-            decision: "allow-session" as const,
-            label: ALLOW_SESSION,
-            result: { permissions: granted, scope: "session" },
-          },
-          {
-            id: "deny",
-            decision: "deny" as const,
-            label: DENY,
-            result: { permissions: {}, scope: "turn" },
-          },
-        ],
-      };
-    }
-    case "execCommandApproval":
-    case "applyPatchApproval":
-      return {
-        purpose: "approval",
-        title:
-          method === "execCommandApproval" ? "Allow this command?" : "Allow these file changes?",
-        detail: join(
-          reason,
-          Array.isArray(params.command) ? params.command.join(" ") : undefined,
-          params.fileChanges !== undefined
-            ? Object.keys(obj(params.fileChanges) ?? {}).join("\n")
-            : undefined,
-        ),
-        options: [
-          {
-            id: "accept",
-            decision: "allow" as const,
-            label: ALLOW,
-            result: { decision: "approved" },
-          },
-          {
-            id: "accept-session",
-            decision: "allow-session" as const,
-            label: ALLOW_SESSION,
-            result: { decision: "approved_for_session" },
-          },
-          {
-            id: "decline",
-            decision: "deny" as const,
-            label: DENY,
-            result: { decision: { denied: { rejection: "The person denied this request." } } },
-          },
-          {
-            id: "abort",
-            decision: "cancel",
-            label: { zh: "拒绝并停止本轮", en: "Deny and stop this turn" },
-            result: { decision: "abort" },
-          },
-        ],
-      };
-    case "item/tool/requestUserInput": {
-      // buttons answer one question with options; the others stay unanswered
-      const questions = (Array.isArray(params.questions) ? params.questions : [])
-        .map(obj)
-        .filter((q): q is Json => q !== undefined);
-      const q = questions.find((x) => Array.isArray(x.options) && x.options.length > 0);
-      const qid = str(q?.id) ?? "";
-      const choices = (Array.isArray(q?.options) ? q.options : [])
-        .map((o) => str(obj(o)?.label))
-        .filter((l): l is string => l !== undefined)
-        .slice(0, 7);
-      return {
-        purpose: "question",
-        title: str(q?.header) ?? "Codex asks a question",
-        detail: join(...questions.map((x) => str(x.question))),
-        options: [
-          ...choices.map((label, i) => ({
-            id: `choice-${i}`,
-            decision: "choice" as const,
-            label: { zh: label, en: label },
-            result: { answers: { [qid]: { answers: [label] } } },
-          })),
-          {
-            id: "skip",
-            decision: "choice" as const,
-            label: { zh: "不回答", en: "Skip" },
-            result: { answers: {} },
-          },
-        ],
-      };
-    }
-    case "mcpServer/elicitation/request": {
-      const url = params.mode === "url" ? str(params.url) : undefined;
-      return {
-        title: `${str(params.serverName) ?? "An MCP server"} asks for input`,
-        detail: join(str(params.message), url),
-        options: [
-          // a form cannot be filled with buttons: only a URL step can be confirmed as done
-          ...(url !== undefined
-            ? [
-                {
-                  id: "accept",
-                  decision: "allow" as const,
-                  label: { zh: "已完成", en: "Done" },
-                  result: { action: "accept", content: null, _meta: null },
-                },
-              ]
-            : []),
-          {
-            id: "decline",
-            decision: "deny" as const,
-            label: DENY,
-            result: { action: "decline", content: null, _meta: null },
-          },
-          {
-            id: "cancel",
-            decision: "cancel" as const,
-            label: { zh: "取消", en: "Cancel" },
-            result: { action: "cancel", content: null, _meta: null },
-          },
-        ],
-      };
-    }
-    default:
-      return {
-        title: `Codex asks: ${method}`,
-        detail: summarize(params, 4000),
-        options: [
-          {
-            id: "accept",
-            decision: "allow" as const,
-            label: ALLOW,
-            result: { decision: "accept" },
-          },
-          {
-            id: "decline",
-            decision: "deny" as const,
-            label: DENY,
-            result: { decision: "decline" },
-          },
-        ],
-      };
+function classifyLaunchError(e: unknown, sessionId: string | undefined): Error {
+  if (e instanceof LaunchError) return e;
+  if (e instanceof ProcessExited) return vendorFailure(e.message, "process_exited");
+  if (e instanceof RpcError) {
+    const failure = vendorFailure(e.message, sessionId ? "resume_failed" : "start_failed");
+    if (failure.failureCode !== "resume_failed") return failure;
   }
+  return new Error(`Codex could not open the conversation: ${errorText(e)}`);
 }
 
 /** Starts `codex app-server` and initializes it. */
@@ -331,53 +112,6 @@ async function openAppServer(
   }
   peer.notify("initialized");
   return { proc, peer };
-}
-
-function itemActivity(item: Json): { title: string; detail?: string } | undefined {
-  switch (item.type) {
-    case "commandExecution": {
-      const command = str(item.command) ?? "";
-      return { title: `Run: ${command.slice(0, 120)}`, detail: command };
-    }
-    case "fileChange": {
-      const paths = (Array.isArray(item.changes) ? item.changes : [])
-        .map((c) => str(obj(c)?.path))
-        .filter((p): p is string => p !== undefined);
-      return {
-        title: `Edit: ${paths.join(", ").slice(0, 120) || "files"}`,
-        detail: paths.join("\n"),
-      };
-    }
-    case "mcpToolCall":
-      return {
-        title: `${str(item.server) ?? "mcp"}.${str(item.tool) ?? "tool"}`,
-        detail: summarize(item.arguments, 4000),
-      };
-    case "dynamicToolCall":
-      return { title: str(item.tool) ?? "Tool", detail: summarize(item.arguments, 4000) };
-    case "webSearch":
-      return { title: "Web search", detail: summarize(item, 1000) };
-    default:
-      return undefined;
-  }
-}
-
-function itemStatus(item: Json): "done" | "failed" {
-  if (item.type === "commandExecution")
-    return item.status === "completed" && (item.exitCode === 0 || item.exitCode == null)
-      ? "done"
-      : "failed";
-  return item.status === "failed" || item.status === "declined" ? "failed" : "done";
-}
-
-function completedDetail(item: Json): string | undefined {
-  if (item.type === "commandExecution") return str(item.aggregatedOutput) ?? undefined;
-  if (item.type === "fileChange")
-    return (Array.isArray(item.changes) ? item.changes : [])
-      .map((c) => `${str(obj(c)?.path) ?? ""}\n${str(obj(c)?.diff) ?? ""}`)
-      .join("\n");
-  if (item.type === "mcpToolCall") return summarize(item.result ?? item.error, 4000);
-  return undefined;
 }
 
 type Terminal = Extract<DriverEvent, { type: "turn" }>;
@@ -536,6 +270,21 @@ export class CodexDriver extends BaseDriver {
     return id === undefined ? undefined : safeId(`${this.nonce}-${id}`, 128);
   }
 
+  private recordNewThread(
+    r: Json,
+    opts: NonNullable<CodexDriver["opts"]>,
+    selected: boolean,
+    capabilities: Awaited<ReturnType<typeof codexCapabilities>>,
+    epoch: number,
+  ): string {
+    if (selected) checkThreadModel(opts, str(r.model), capabilities);
+    const id = str(obj(r.thread)?.id);
+    if (id === undefined) throw new Error("Codex started no thread.");
+    this.sessionId = id;
+    this.emit({ type: "session", sessionId: id }, epoch);
+    return id;
+  }
+
   private async launch(): Promise<JsonRpcPeer> {
     const opts = this.opts;
     if (opts === undefined) throw new Error("This conversation has not started.");
@@ -582,30 +331,22 @@ export class CodexDriver extends BaseDriver {
         );
       if (selected) checkChoices(opts, capabilities);
       let r: Json;
+      let threadId: string;
       if (this.sessionId !== undefined) {
+        threadId = this.sessionId;
         r = await peer.request<Json>(
           "thread/resume",
-          { threadId: this.sessionId, ...settings, excludeTurns: true },
+          { threadId, ...settings, excludeTurns: true },
           this.ms(REQUEST_TIMEOUT_MS),
         );
       } else {
         r = await peer.request<Json>("thread/start", settings, this.ms(REQUEST_TIMEOUT_MS));
-        if (selected) checkThreadModel(opts, str(r.model), capabilities);
-        const id = str(obj(r.thread)?.id);
-        if (id === undefined) throw new Error("Codex started no thread.");
-        this.sessionId = id;
-        this.emit({ type: "session", sessionId: id }, epoch);
+        threadId = this.recordNewThread(r, opts, selected, capabilities, epoch);
       }
-      this.storage = threadStorage(r, this.sessionId, opts.cwd);
+      this.storage = threadStorage(r, threadId, opts.cwd);
     } catch (e) {
       await killTree(proc, 1000);
-      if (e instanceof LaunchError) throw e;
-      if (e instanceof ProcessExited) throw vendorFailure(e.message, "process_exited");
-      if (e instanceof RpcError) {
-        const failure = vendorFailure(e.message, this.sessionId ? "resume_failed" : "start_failed");
-        if (failure.failureCode !== "resume_failed") throw failure;
-      }
-      throw new Error(`Codex could not open the conversation: ${errorText(e)}`);
+      throw classifyLaunchError(e, this.sessionId);
     }
     await this.keepIfCurrent(epoch, proc);
     opened = true;
@@ -614,86 +355,98 @@ export class CodexDriver extends BaseDriver {
     return peer;
   }
 
+  private handleAgentMessageDelta(params: Json): void {
+    const id = this.itemId(params.itemId);
+    if (id === undefined) return;
+    const before = this.partial.get(id) ?? "";
+    if (before.length > DELTA_MAX_CHARS) return;
+    const text = before + (str(params.delta) ?? "");
+    this.partial.set(id, text);
+    if (text.length <= DELTA_MAX_CHARS) this.emit({ type: "delta", messageId: id, text });
+  }
+
+  private handleItemStarted(params: Json): void {
+    const item = obj(params.item);
+    const id = this.itemId(item?.id);
+    const a = item === undefined ? undefined : itemActivity(item);
+    if (id === undefined || a === undefined) return;
+    this.titles.set(id, a.title);
+    this.emit({
+      type: "activity",
+      activityId: id,
+      title: a.title,
+      ...(a.detail !== undefined && { detail: a.detail }),
+      status: "running",
+    });
+  }
+
+  private handleItemCompleted(params: Json): void {
+    const item = obj(params.item);
+    const id = this.itemId(item?.id);
+    if (item === undefined || id === undefined) return;
+    if (item.type === "agentMessage") {
+      this.partial.delete(id);
+      const text = str(item.text) ?? "";
+      if (text.trim() !== "") this.emit({ type: "message", messageId: id, text });
+      return;
+    }
+    const a = itemActivity(item);
+    if (a === undefined) return;
+    const title = this.titles.get(id) ?? a.title;
+    this.titles.delete(id);
+    const detail = completedDetail(item) ?? a.detail;
+    this.emit({
+      type: "activity",
+      activityId: id,
+      title,
+      ...(detail !== undefined && { detail }),
+      status: itemStatus(item),
+    });
+  }
+
+  private handleTurnCompleted(params: Json, epoch: number): void {
+    const turn = obj(params.turn);
+    if (params.threadId !== undefined && params.threadId !== this.sessionId) return;
+    const expected = this.active?.acknowledgedId;
+    if (expected && turn?.id !== expected) return;
+    // A completion can replay before the queued successor's start reply.
+    if (!expected && this.lastCompletedId && turn?.id === this.lastCompletedId) return;
+    if (this.busy && this.active) this.lastCompletedId = str(turn?.id);
+    if (
+      turn?.status === "completed" &&
+      params.threadId === this.sessionId &&
+      this.active?.confirmedStart
+    )
+      this.confirmed("idle", this.storage);
+    if (turn?.status === "failed") {
+      const why = str(obj(turn.error)?.message) ?? this.lastError ?? "Codex failed the turn.";
+      this.endTurn("failed", vendorFailure(why), epoch);
+    } else this.endTurn("ended", undefined, epoch);
+  }
+
   private onNotification(method: string, params: Json, epoch: number): void {
     if (epoch !== this.epoch) return;
     const active = this.active;
     if (active?.confirmedStart)
       active.sample = observeContext(active, method, params, this.sessionId);
     switch (method) {
-      case "item/agentMessage/delta": {
-        const id = this.itemId(params.itemId);
-        if (id === undefined) return;
-        const before = this.partial.get(id) ?? "";
-        if (before.length > DELTA_MAX_CHARS) return;
-        const text = before + (str(params.delta) ?? "");
-        this.partial.set(id, text);
-        if (text.length <= DELTA_MAX_CHARS) this.emit({ type: "delta", messageId: id, text });
+      case "item/agentMessage/delta":
+        this.handleAgentMessageDelta(params);
         return;
-      }
-      case "item/started": {
-        const item = obj(params.item);
-        const id = this.itemId(item?.id);
-        const a = item === undefined ? undefined : itemActivity(item);
-        if (id === undefined || a === undefined) return;
-        this.titles.set(id, a.title);
-        this.emit({
-          type: "activity",
-          activityId: id,
-          title: a.title,
-          ...(a.detail !== undefined && { detail: a.detail }),
-          status: "running",
-        });
+      case "item/started":
+        this.handleItemStarted(params);
         return;
-      }
-      case "item/completed": {
-        const item = obj(params.item);
-        const id = this.itemId(item?.id);
-        if (item === undefined || id === undefined) return;
-        if (item.type === "agentMessage") {
-          this.partial.delete(id);
-          const text = str(item.text) ?? "";
-          if (text.trim() !== "") this.emit({ type: "message", messageId: id, text });
-          return;
+      case "item/completed":
+        this.handleItemCompleted(params);
+        return;
+      case "error":
+        if (params.willRetry !== true) {
+          this.lastError = str(obj(params.error)?.message) ?? this.lastError;
         }
-        const a = itemActivity(item);
-        if (a === undefined) return;
-        const title = this.titles.get(id) ?? a.title;
-        this.titles.delete(id);
-        const detail = completedDetail(item) ?? a.detail;
-        this.emit({
-          type: "activity",
-          activityId: id,
-          title,
-          ...(detail !== undefined && { detail }),
-          status: itemStatus(item),
-        });
         return;
-      }
-      case "error": {
-        if (params.willRetry === true) return;
-        this.lastError = str(obj(params.error)?.message) ?? this.lastError;
+      case "turn/completed":
+        this.handleTurnCompleted(params, epoch);
         return;
-      }
-      case "turn/completed": {
-        const turn = obj(params.turn);
-        if (params.threadId !== undefined && params.threadId !== this.sessionId) return;
-        const expected = this.active?.acknowledgedId;
-        if (expected && turn?.id !== expected) return;
-        // A completion can replay before the queued successor's start reply.
-        if (!expected && this.lastCompletedId && turn?.id === this.lastCompletedId) return;
-        if (this.busy && this.active) this.lastCompletedId = str(turn?.id);
-        if (
-          turn?.status === "completed" &&
-          params.threadId === this.sessionId &&
-          this.active?.confirmedStart
-        )
-          this.confirmed("idle", this.storage);
-        if (turn?.status === "failed") {
-          const why = str(obj(turn.error)?.message) ?? this.lastError ?? "Codex failed the turn.";
-          this.endTurn("failed", vendorFailure(why), epoch);
-        } else this.endTurn("ended", undefined, epoch);
-        return;
-      }
       default:
     }
   }
@@ -720,22 +473,16 @@ export class CodexDriver extends BaseDriver {
       peer,
       results: new Map(ask.options.map((o) => [o.id, o.result])),
     });
+    const command = requestCommand(params.command);
+    const cwd = typeof params.cwd === "string" ? params.cwd : this.opts?.cwd;
     this.emit({
       type: "request",
       requestId,
       purpose: ask.purpose,
       title: ask.title,
       detail: ask.detail,
-      ...(typeof params.command === "string"
-        ? { command: params.command }
-        : Array.isArray(params.command)
-          ? { command: params.command.join(" ") }
-          : {}),
-      ...(typeof params.cwd === "string"
-        ? { cwd: params.cwd }
-        : this.opts
-          ? { cwd: this.opts.cwd }
-          : {}),
+      ...(command !== undefined ? { command } : {}),
+      ...(cwd !== undefined ? { cwd } : {}),
       options: ask.options.map(({ id, label, decision }) => ({ id, label, decision })),
     });
   }

@@ -118,28 +118,17 @@ function readText(
   return { text: applyEdits(text, edits), addressed };
 }
 
-/**
- * A Bot API update to an inbound event, or `null` when nothing should be sent (spec "Inbound
- * rules"): `message` updates, and `callback_query` updates (card button clicks, parsed by
- * `parseCallback`, only when `tokens` is given; the caller answers the query); bot senders,
- * ephemeral messages (`message_id` 0), service messages, media without a caption and group
- * messages known to neither mention the bot nor reply to it are dropped. With no identity
- * after a failed webhook lookup, keep the message unaddressed and leave filtering to the kernel.
- *
- * In a group, a reply continues the thread of its parent when the plugin recorded that parent;
- * otherwise it starts a new one. Every forwarded group message is recorded (a new root maps to its
- * own id), so replies to it find the thread. A message inside a forum
- * topic records the topic of its thread (the root's id when it has no thread yet).
- */
-export async function updateToInbound(
-  update: unknown,
-  bot: BotIdentity | undefined,
-  threads: ThreadStore,
-  tokens?: CardTokenStore,
-): Promise<InboundEvent | null> {
-  if (tokens && obj(obj(update)?.callback_query)) {
-    return (await parseCallback(update, tokens, threads))?.event ?? null;
-  }
+interface ParsedMessageMeta {
+  message: Obj;
+  chatKey: string;
+  messageId: number;
+  dm: boolean;
+  sender: { externalId: string; tenantId: string; displayName?: string };
+  text: string;
+  addressed: boolean;
+}
+
+function parseMessageMeta(update: unknown, bot: BotIdentity | undefined): ParsedMessageMeta | null {
   const message = obj(obj(update)?.message);
   if (!message) return null;
   const chat = obj(message.chat);
@@ -162,13 +151,40 @@ export async function updateToInbound(
   const dm = chatType === "private";
   if (!dm && chatType !== "group" && chatType !== "supergroup") return null;
 
-  const chatKey = String(chatId);
   const displayName = [str(from.first_name), str(from.last_name)].filter(Boolean).join(" ").trim();
   const sender = {
     externalId: String(userId),
     tenantId: SENDER_TENANT,
     ...(displayName !== "" && { displayName }),
   };
+  return { message, chatKey: String(chatId), messageId, dm, sender, text, addressed };
+}
+
+/**
+ * A Bot API update to an inbound event, or `null` when nothing should be sent (spec "Inbound
+ * rules"): `message` updates, and `callback_query` updates (card button clicks, parsed by
+ * `parseCallback`, only when `tokens` is given; the caller answers the query); bot senders,
+ * ephemeral messages (`message_id` 0), service messages, media without a caption and group
+ * messages known to neither mention the bot nor reply to it are dropped. With no identity
+ * after a failed webhook lookup, keep the message unaddressed and leave filtering to the kernel.
+ *
+ * In a group, a reply continues the thread of its parent when the plugin recorded that parent;
+ * otherwise it starts a new one. Every forwarded group message is recorded (a new root maps to its
+ * own id), so replies to it find the thread. A message inside a forum
+ * topic records the topic of its thread (the root's id when it has no thread yet).
+ */
+export async function updateToInbound(
+  update: unknown,
+  bot: BotIdentity | undefined,
+  threads: ThreadStore,
+  tokens?: CardTokenStore,
+): Promise<InboundEvent | null> {
+  if (tokens && obj(obj(update)?.callback_query)) {
+    return (await parseCallback(update, tokens, threads))?.event ?? null;
+  }
+  const meta = parseMessageMeta(update, bot);
+  if (!meta) return null;
+  const { message, chatKey, messageId, dm, sender, text, addressed } = meta;
   const base = { type: "message" as const, messageId: `${chatKey}:${messageId}`, sender, text };
 
   if (!bot || dm) {

@@ -54,31 +54,30 @@ function netDenied(e: unknown): NetDeniedError | undefined {
   return isNetDeniedError(cause) ? cause : undefined;
 }
 
-/**
- * SDK 异常 → ModelError。`signal` 已中止时一律视为 aborted（中止后 SDK 可能抛出连接类错误）。
- */
-export function toModelError(e: unknown, signal?: AbortSignal): ModelError {
+type ErrorMaker = (kind: ModelErrorKind, extra?: { retryAfterMs?: number }) => ModelError;
+
+function unwrapModelError(e: unknown): ModelError | undefined {
   if (isModelError(e)) return e as ModelError;
   // A ModelError thrown inside the SDK's fetch comes back wrapped (APIConnectionError): keep it
   const cause = typeof e === "object" && e !== null ? (e as { cause?: unknown }).cause : undefined;
-  if (isModelError(cause)) return cause as ModelError;
-  const message = e instanceof Error ? e.message : String(e);
-  const make = (kind: ModelErrorKind, extra?: { retryAfterMs?: number }) =>
-    new ModelError(kind, `OpenAI-compatible: ${message}`, { cause: e, ...extra });
+  return isModelError(cause) ? (cause as ModelError) : undefined;
+}
 
-  if (signal?.aborted || e instanceof OpenAI.APIUserAbortError) {
-    return new ModelError("aborted", "Request aborted", { cause: e });
+function fromApiErrorStatus(e: InstanceType<typeof OpenAI.APIError>, make: ErrorMaker): ModelError {
+  const status = e.status;
+  if (status === 402) return make("auth");
+  if (status === 408) return make("timeout");
+  if (status === 413) return make("context_overflow");
+  if (status === 503) return make("overloaded");
+  if (typeof status === "number" && status >= 500) return make("server");
+  if (typeof status === "number" && status >= 400) {
+    return make(kindFromCode(e.code) ?? "invalid_request");
   }
-  // The kernel's network rules refused an org's endpoint URL: retrying is useless. The message
-  // names the host, never the URL's path or query
-  const denied = netDenied(e);
-  if (denied !== undefined) {
-    return new ModelError(
-      "invalid_request",
-      `OpenAI-compatible: the request to ${denied.host || "the endpoint"} was refused by the platform's network rules: ${denied.message} Ask an administrator to check the endpoint URL.`,
-      { cause: denied },
-    );
-  }
+  // No HTTP status: mid-stream error event
+  return make(kindFromCode(e.code) ?? "server");
+}
+
+function fromOpenAIError(e: unknown, make: ErrorMaker): ModelError {
   if (e instanceof OpenAI.APIConnectionTimeoutError) return make("timeout");
   if (e instanceof OpenAI.APIConnectionError) return make("network");
   if (e instanceof OpenAI.RateLimitError) {
@@ -92,17 +91,31 @@ export function toModelError(e: unknown, signal?: AbortSignal): ModelError {
   if (e instanceof OpenAI.BadRequestError) {
     return make(e.code === "context_length_exceeded" ? "context_overflow" : "invalid_request");
   }
-  if (e instanceof OpenAI.APIError) {
-    const status = e.status;
-    if (status === 402) return make("auth");
-    if (status === 408) return make("timeout");
-    if (status === 413) return make("context_overflow");
-    if (status === 503) return make("overloaded");
-    if (typeof status === "number" && status >= 500) return make("server");
-    if (typeof status === "number" && status >= 400)
-      return make(kindFromCode(e.code) ?? "invalid_request");
-    // 无状态码：流中途的 error 事件
-    return make(kindFromCode(e.code) ?? "server");
-  }
+  if (e instanceof OpenAI.APIError) return fromApiErrorStatus(e, make);
   return make("server");
+}
+
+/**
+ * Maps an SDK exception to ModelError. Treats an already-aborted `signal` as aborted.
+ */
+export function toModelError(e: unknown, signal?: AbortSignal): ModelError {
+  const existing = unwrapModelError(e);
+  if (existing !== undefined) return existing;
+  if (signal?.aborted || e instanceof OpenAI.APIUserAbortError) {
+    return new ModelError("aborted", "Request aborted", { cause: e });
+  }
+  // The kernel's network rules refused an org's endpoint URL: retrying is useless. The message
+  // names the host, never the URL's path or query
+  const denied = netDenied(e);
+  if (denied !== undefined) {
+    return new ModelError(
+      "invalid_request",
+      `OpenAI-compatible: the request to ${denied.host || "the endpoint"} was refused by the platform's network rules: ${denied.message} Ask an administrator to check the endpoint URL.`,
+      { cause: denied },
+    );
+  }
+  const message = e instanceof Error ? e.message : String(e);
+  const make: ErrorMaker = (kind, extra) =>
+    new ModelError(kind, `OpenAI-compatible: ${message}`, { cause: e, ...extra });
+  return fromOpenAIError(e, make);
 }

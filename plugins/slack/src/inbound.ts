@@ -81,6 +81,31 @@ export function profileOf(p: unknown): Pick<SlackProfile, "displayName" | "avata
  * 发言人租户依次取 `user_team`（共享频道里的外部成员）、`team`、负载的 `team_id`。文本去掉 @ 机器人并反转义
  * `&amp;` / `&lt;` / `&gt;`。
  */
+function isIgnoredMessageEvent(
+  e: Record<string, unknown>,
+  type: "message" | "app_mention",
+): boolean {
+  if (e.subtype !== undefined && !(typeof e.subtype === "string" && TEXT_SUBTYPES[e.subtype])) {
+    return true;
+  }
+  if (e.bot_id !== undefined || e.bot_profile !== undefined) return true;
+  return type === "app_mention" && e.edited !== undefined;
+}
+
+function buildMessageTarget(
+  dm: boolean,
+  channel: string,
+  inThread: boolean,
+  threadTs: string | undefined,
+): ChannelTarget {
+  if (dm) return { chatId: channel, chatType: "dm" };
+  return {
+    chatId: channel,
+    chatType: "group",
+    ...(inThread && { threadId: `${channel}:${threadTs}` }),
+  };
+}
+
 export function eventToInbound(body: unknown, botUserId: string): InboundCandidate | null {
   const b = obj(body);
   const e = obj(b?.event);
@@ -89,23 +114,20 @@ export function eventToInbound(body: unknown, botUserId: string): InboundCandida
   const type = e.type;
 
   if (type === "team_join" || type === "user_change") {
-    if (!teamId) return null;
-    return { kind: "directory", event: { type: "directory_changed", tenantId: teamId } };
+    return teamId
+      ? { kind: "directory", event: { type: "directory_changed", tenantId: teamId } }
+      : null;
   }
   if (type !== "message" && type !== "app_mention") return null;
-  if (e.subtype !== undefined && !(typeof e.subtype === "string" && TEXT_SUBTYPES[e.subtype])) {
-    return null;
-  }
-  if (e.bot_id !== undefined || e.bot_profile !== undefined) return null;
-  if (type === "app_mention" && e.edited !== undefined) return null;
+  if (isIgnoredMessageEvent(e, type)) return null;
+
   const user = str(e.user);
   const channel = str(e.channel);
   const ts = str(e.ts);
-  const raw = typeof e.text === "string" ? e.text : "";
-  if (!user || !channel || !ts || user === botUserId) return null;
   const tenantId = str(e.user_team) ?? str(e.team) ?? teamId;
-  if (!tenantId) return null;
+  if (!user || !channel || !ts || user === botUserId || !tenantId) return null;
 
+  const raw = typeof e.text === "string" ? e.text : "";
   const mentioned = type === "app_mention" || mentions(raw, botUserId);
   const threadTs = str(e.thread_ts);
   const inThread = threadTs !== undefined && threadTs !== ts;
@@ -114,13 +136,6 @@ export function eventToInbound(body: unknown, botUserId: string): InboundCandida
 
   const text = unescapeSlack(stripBotMention(raw, botUserId));
   if (text === "") return null;
-  const target: ChannelTarget = dm
-    ? { chatId: channel, chatType: "dm" }
-    : {
-        chatId: channel,
-        chatType: "group",
-        ...(inThread && { threadId: `${channel}:${threadTs}` }),
-      };
   return {
     kind: "message",
     userId: user,
@@ -128,7 +143,7 @@ export function eventToInbound(body: unknown, botUserId: string): InboundCandida
     event: {
       type: "message",
       messageId: `${channel}:${ts}`,
-      target,
+      target: buildMessageTarget(dm, channel, inThread, threadTs),
       sender: { externalId: user, tenantId },
       text,
       mentionsBot: !dm && mentioned,

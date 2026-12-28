@@ -19,6 +19,45 @@ export interface CardTokenStore {
 const nonEmpty = (x: unknown): x is string => typeof x === "string" && x !== "";
 const SCOPES: ReadonlySet<string> = new Set(["once", "session", "always"]); // capybara:allow-module-state read-only constant list of approval scopes
 
+function isValidAnswerValue(val: unknown): boolean {
+  if (typeof val === "string" || typeof val === "boolean") return true;
+  if (typeof val === "number" && Number.isFinite(val)) return true;
+  return Array.isArray(val) && val.every((x) => typeof x === "string");
+}
+
+function decodeApprovalAction(cardId: string, o: Record<string, unknown>): CardAction | null {
+  if (o.answer !== undefined) return null;
+  if (o.action === "approve" && typeof o.scope === "string" && SCOPES.has(o.scope)) {
+    return {
+      cardKind: "approval",
+      cardId,
+      action: "approve",
+      scope: o.scope as "once" | "session" | "always",
+    };
+  }
+  if (o.action === "deny" && o.scope === undefined) {
+    return { cardKind: "approval", cardId, action: "deny" };
+  }
+  return null;
+}
+
+function decodeQuestionAction(cardId: string, o: Record<string, unknown>): CardAction | null {
+  if (o.action !== "answer" || o.scope !== undefined) return null;
+  const a = o.answer;
+  if (typeof a !== "object" || a === null || Array.isArray(a)) return null;
+  const entries = Object.entries(a);
+  if (entries.length === 0) return null;
+  for (const [k, val] of entries) {
+    if (k === "" || !isValidAnswerValue(val)) return null;
+  }
+  return {
+    cardKind: "question",
+    cardId,
+    action: "answer",
+    answer: a as NonNullable<CardAction["answer"]>,
+  };
+}
+
 /** Strict decoding: shape, kind, action, scope and every answer value are checked. */
 export function decodeCardAction(json: string): CardAction | null {
   if (typeof json !== "string" || json.length === 0 || json.length > ACTION_JSON_MAX) return null;
@@ -31,44 +70,8 @@ export function decodeCardAction(json: string): CardAction | null {
   if (typeof v !== "object" || v === null || Array.isArray(v)) return null;
   const o = v as Record<string, unknown>;
   if (!nonEmpty(o.cardId)) return null;
-  const cardId = o.cardId;
-  if (o.cardKind === "approval") {
-    if (o.answer !== undefined) return null;
-    if (o.action === "approve" && typeof o.scope === "string" && SCOPES.has(o.scope)) {
-      return {
-        cardKind: "approval",
-        cardId,
-        action: "approve",
-        scope: o.scope as "once" | "session" | "always",
-      };
-    }
-    if (o.action === "deny" && o.scope === undefined) {
-      return { cardKind: "approval", cardId, action: "deny" };
-    }
-    return null;
-  }
-  if (o.cardKind === "question") {
-    if (o.action !== "answer" || o.scope !== undefined) return null;
-    const a = o.answer;
-    if (typeof a !== "object" || a === null || Array.isArray(a)) return null;
-    const entries = Object.entries(a);
-    if (entries.length === 0) return null;
-    for (const [k, val] of entries) {
-      if (k === "") return null;
-      const ok =
-        typeof val === "string" ||
-        typeof val === "boolean" ||
-        (typeof val === "number" && Number.isFinite(val)) ||
-        (Array.isArray(val) && val.every((x) => typeof x === "string"));
-      if (!ok) return null;
-    }
-    return {
-      cardKind: "question",
-      cardId,
-      action: "answer",
-      answer: a as NonNullable<CardAction["answer"]>,
-    };
-  }
+  if (o.cardKind === "approval") return decodeApprovalAction(o.cardId, o);
+  if (o.cardKind === "question") return decodeQuestionAction(o.cardId, o);
   return null;
 }
 

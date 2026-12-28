@@ -52,20 +52,55 @@ function netDenied(e: unknown): NetDeniedError | undefined {
   return isNetDeniedError(cause) ? cause : undefined;
 }
 
-/**
- * SDK 异常 → ModelError。只按异常类、HTTP 状态码与结构化错误 `code` 判断，不匹配错误信息字符串。
- * `signal` 已中止时一律视为 aborted（中止后 SDK 可能抛出连接类错误）。
- */
-export function toModelError(e: unknown, signal?: AbortSignal): ModelError {
+type ErrorMaker = (kind: ModelErrorKind, extra?: { retryAfterMs?: number }) => ModelError;
+
+function unwrapModelError(e: unknown): ModelError | undefined {
   if (isModelError(e)) return e as ModelError;
   // A ModelError thrown inside the SDK's fetch comes back wrapped (APIConnectionError): keep it
   const wrapped =
     typeof e === "object" && e !== null ? (e as { cause?: unknown }).cause : undefined;
-  if (isModelError(wrapped)) return wrapped as ModelError;
-  const message = e instanceof Error ? e.message : String(e);
-  const make = (kind: ModelErrorKind, extra?: { retryAfterMs?: number }) =>
-    new ModelError(kind, `OpenAI: ${message}`, { cause: e, ...extra });
+  return isModelError(wrapped) ? (wrapped as ModelError) : undefined;
+}
 
+function fromApiErrorStatus(e: InstanceType<typeof OpenAI.APIError>, make: ErrorMaker): ModelError {
+  const status = e.status;
+  if (status === 408) return make("timeout");
+  if (status === 413) return make("context_overflow");
+  if (typeof status === "number" && status >= 500) return make("server");
+  if (typeof status === "number" && status >= 400) {
+    return make(kindFromCode(e.code) ?? "invalid_request");
+  }
+  // No HTTP status: mid-stream error event
+  return make(kindFromCode(e.code) ?? "server");
+}
+
+function fromOpenAIError(e: unknown, make: ErrorMaker): ModelError {
+  if (e instanceof OpenAI.APIConnectionTimeoutError) return make("timeout");
+  if (e instanceof OpenAI.APIConnectionError) return make("network");
+  if (e instanceof OpenAI.RateLimitError) {
+    // Quota exhaustion also returns 429, but retrying cannot help
+    if (e.code === "insufficient_quota") return make("auth");
+    const ms = retryAfterMs(e.headers);
+    return make("rate_limited", ms !== undefined ? { retryAfterMs: ms } : undefined);
+  }
+  if (e instanceof OpenAI.AuthenticationError || e instanceof OpenAI.PermissionDeniedError) {
+    return make("auth");
+  }
+  if (e instanceof OpenAI.BadRequestError) {
+    return make(e.code === "context_length_exceeded" ? "context_overflow" : "invalid_request");
+  }
+  if (e instanceof OpenAI.InternalServerError) return make("server");
+  if (e instanceof OpenAI.APIError) return fromApiErrorStatus(e, make);
+  return make("server");
+}
+
+/**
+ * Maps an SDK exception to ModelError using exception class, HTTP status, and structured error code.
+ * Treats an already-aborted `signal` as aborted.
+ */
+export function toModelError(e: unknown, signal?: AbortSignal): ModelError {
+  const existing = unwrapModelError(e);
+  if (existing !== undefined) return existing;
   if (signal?.aborted || e instanceof OpenAI.APIUserAbortError) {
     return new ModelError("aborted", "Request aborted", { cause: e });
   }
@@ -79,30 +114,8 @@ export function toModelError(e: unknown, signal?: AbortSignal): ModelError {
       { cause: denied },
     );
   }
-  if (e instanceof OpenAI.APIConnectionTimeoutError) return make("timeout");
-  if (e instanceof OpenAI.APIConnectionError) return make("network");
-  if (e instanceof OpenAI.RateLimitError) {
-    // 额度用尽同样是 429，但重试无用
-    if (e.code === "insufficient_quota") return make("auth");
-    const ms = retryAfterMs(e.headers);
-    return make("rate_limited", ms !== undefined ? { retryAfterMs: ms } : undefined);
-  }
-  if (e instanceof OpenAI.AuthenticationError || e instanceof OpenAI.PermissionDeniedError) {
-    return make("auth");
-  }
-  if (e instanceof OpenAI.BadRequestError) {
-    return make(e.code === "context_length_exceeded" ? "context_overflow" : "invalid_request");
-  }
-  if (e instanceof OpenAI.InternalServerError) return make("server");
-  if (e instanceof OpenAI.APIError) {
-    const status = e.status;
-    if (status === 408) return make("timeout");
-    if (status === 413) return make("context_overflow");
-    if (typeof status === "number" && status >= 500) return make("server");
-    if (typeof status === "number" && status >= 400)
-      return make(kindFromCode(e.code) ?? "invalid_request");
-    // 无状态码：流中途的 error 事件
-    return make(kindFromCode(e.code) ?? "server");
-  }
-  return make("server");
+  const message = e instanceof Error ? e.message : String(e);
+  const make: ErrorMaker = (kind, extra) =>
+    new ModelError(kind, `OpenAI: ${message}`, { cause: e, ...extra });
+  return fromOpenAIError(e, make);
 }

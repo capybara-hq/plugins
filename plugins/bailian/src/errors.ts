@@ -57,17 +57,11 @@ export function isModerationCode(code: string | null | undefined): boolean {
   return (code ?? "").startsWith("DataInspection") || code === "IPInfringementSuspect";
 }
 
-/**
- * The kind of a DashScope error. `status` is undefined for an error event inside a 200 stream;
- * an unknown code there is `server` (retryable), an unknown 4xx is `invalid_request`.
- */
-export function kindFor(
-  status: number | undefined,
-  body: ErrorBody,
-  opts: ErrorOptions = {},
-): ModelErrorKind {
-  const code = body.code ?? "";
-  const message = body.message ?? "";
+function kindFromPriorityCode(
+  code: string,
+  message: string,
+  opts: ErrorOptions,
+): ModelErrorKind | undefined {
   if (opts.moderationIsRefusal && isModerationCode(code)) return "refusal";
   if (code === "InvalidApiKey" || code.startsWith("AccessDenied") || code === "Arrearage") {
     return "auth";
@@ -80,13 +74,35 @@ export function kindFor(
   if (isInputTooLong(message)) return "context_overflow";
   // Content moderation (input or output) in chat: not retryable.
   if (isModerationCode(code)) return "invalid_request";
+  return undefined;
+}
+
+function kindFromHttpStatus(status: number): ModelErrorKind | undefined {
+  if (status === 401 || status === 403) return "auth";
+  if (status === 429) return "rate_limited";
+  if (status === 408) return "timeout";
+  if (status === 413) return "context_overflow";
+  if (status === 503) return "overloaded";
+  if (status >= 500) return "server";
+  return undefined;
+}
+
+/**
+ * The kind of a DashScope error. `status` is undefined for an error event inside a 200 stream;
+ * an unknown code there is `server` (retryable), an unknown 4xx is `invalid_request`.
+ */
+export function kindFor(
+  status: number | undefined,
+  body: ErrorBody,
+  opts: ErrorOptions = {},
+): ModelErrorKind {
+  const code = body.code ?? "";
+  const message = body.message ?? "";
+  const priority = kindFromPriorityCode(code, message, opts);
+  if (priority !== undefined) return priority;
   if (status !== undefined) {
-    if (status === 401 || status === 403) return "auth";
-    if (status === 429) return "rate_limited";
-    if (status === 408) return "timeout";
-    if (status === 413) return "context_overflow";
-    if (status === 503) return "overloaded";
-    if (status >= 500) return "server";
+    const fromStatus = kindFromHttpStatus(status);
+    if (fromStatus !== undefined) return fromStatus;
   }
   if (code === "ServiceUnavailable") return "overloaded";
   if (code.startsWith("InternalError")) return "server";

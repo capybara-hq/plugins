@@ -103,11 +103,17 @@ function sha256(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+function compareStrings(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
 /** Every file below `dir` as `[relative posix path, absolute path]`, sorted. */
 async function walk(dir: string, prefix = ""): Promise<Array<[string, string]>> {
   const out: Array<[string, string]> = [];
   const entries = (await readdir(dir, { withFileTypes: true })).sort((a, b) =>
-    a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+    compareStrings(a.name, b.name),
   );
   for (const entry of entries) {
     const rel = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
@@ -360,11 +366,38 @@ async function licenseText(pkg: PackageInfo): Promise<{ file: string; text: stri
   return { file: files.join(", "), text: parts.map((t) => t.trimEnd()).join("\n\n") };
 }
 
-const byKey = (a: PackageInfo, b: PackageInfo) => {
-  const ka = `${a.name}@${a.version}`;
-  const kb = `${b.name}@${b.version}`;
-  return ka < kb ? -1 : ka > kb ? 1 : 0;
-};
+const byKey = (a: PackageInfo, b: PackageInfo) =>
+  compareStrings(`${a.name}@${a.version}`, `${b.name}@${b.version}`);
+
+async function collectPrebuiltDeps(
+  real: string,
+  host: PackageInfo,
+  bundled: Map<string, PackageInfo>,
+  embedded: Map<string, { pkg: PackageInfo; in: Set<string> }>,
+): Promise<void> {
+  const visited = new Set<string>([real]);
+  const queue = [real];
+  for (let dir = queue.shift(); dir !== undefined; dir = queue.shift()) {
+    const json = JSON.parse(await readFile(join(dir, "package.json"), "utf8")) as {
+      dependencies?: Record<string, string>;
+    };
+    for (const dep of Object.keys(json.dependencies ?? {}).sort()) {
+      let depDir: string;
+      try {
+        depDir = await findPackage(dir, dep);
+      } catch {
+        continue;
+      }
+      if (visited.has(depDir)) continue;
+      visited.add(depDir);
+      queue.push(depDir);
+      if (bundled.has(depDir)) continue;
+      const entry = embedded.get(depDir) ?? { pkg: await packageInfo(depDir), in: new Set() };
+      entry.in.add(`${host.name}@${host.version}`);
+      embedded.set(depDir, entry);
+    }
+  }
+}
 
 /**
  * `THIRD-PARTY-LICENSES.txt`: every package an esbuild metafile lists as an input, the production
@@ -388,29 +421,7 @@ async function thirdPartyLicenses(prov: Provenance): Promise<Output> {
   // that is not inlined costs nothing; leaving one out would drop a notice that must ship.
   const embedded = new Map<string, { pkg: PackageInfo; in: Set<string> }>();
   for (const real of [...prebuilt].sort()) {
-    const host = bundled.get(real) as PackageInfo;
-    const visited = new Set<string>([real]);
-    const queue = [real];
-    for (let dir = queue.shift(); dir !== undefined; dir = queue.shift()) {
-      const json = JSON.parse(await readFile(join(dir, "package.json"), "utf8")) as {
-        dependencies?: Record<string, string>;
-      };
-      for (const dep of Object.keys(json.dependencies ?? {}).sort()) {
-        let depDir: string;
-        try {
-          depDir = await findPackage(dir, dep);
-        } catch {
-          continue;
-        }
-        if (visited.has(depDir)) continue;
-        visited.add(depDir);
-        queue.push(depDir);
-        if (bundled.has(depDir)) continue;
-        const entry = embedded.get(depDir) ?? { pkg: await packageInfo(depDir), in: new Set() };
-        entry.in.add(`${host.name}@${host.version}`);
-        embedded.set(depDir, entry);
-      }
-    }
+    await collectPrebuiltDeps(real, bundled.get(real) as PackageInfo, bundled, embedded);
   }
 
   const bundledList = [...bundled.values()].sort(byKey);
@@ -482,7 +493,7 @@ export async function buildUi(outDir: string, opts: BuildUiOptions = {}): Promis
     ...(await staticFiles(opts.staticDir ?? join(SRC, "static"))),
   ];
   outputs.push(await thirdPartyLicenses(prov));
-  outputs.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  outputs.sort((a, b) => compareStrings(a.name, b.name));
 
   const files: UiManifest["files"] = {};
   for (const { name, bytes } of outputs) {

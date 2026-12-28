@@ -53,9 +53,24 @@ function netDenied(e: unknown): NetDeniedError | undefined {
   return isNetDeniedError(cause) ? cause : undefined;
 }
 
+function kindFromApiError(e: InstanceType<typeof Anthropic.APIError>): ModelErrorKind {
+  const status = e.status;
+  if (status === 529 || e.type === "overloaded_error") return "overloaded";
+  if (status === 413) return "context_overflow";
+  if (status === 408) return "timeout";
+  if (status === 429) return "rate_limited";
+  if (typeof status === "number" && status >= 500) return "server";
+  if (typeof status === "number" && status >= 400) {
+    return kindFromType(e.type) ?? "invalid_request";
+  }
+  // No status code: mid-stream error event
+  return kindFromType(e.type) ?? "server";
+}
+
 /**
- * SDK 异常 → ModelError。只按异常类、HTTP 状态码与 API 错误 `type` 判断，不匹配错误信息字符串。
- * `signal` 已中止时一律视为 aborted（中止后 SDK 可能抛出连接类错误）。
+ * SDK exception to ModelError. Classifies only by exception class, HTTP status, and API error
+ * `type` (never matching error message strings). An aborted `signal` always wins (after abort,
+ * the SDK may throw connection errors).
  */
 export function toModelError(e: unknown, signal?: AbortSignal): ModelError {
   if (isModelError(e)) return e as ModelError;
@@ -86,22 +101,11 @@ export function toModelError(e: unknown, signal?: AbortSignal): ModelError {
     return make("auth");
   }
   if (e instanceof Anthropic.BadRequestError) {
-    // Anthropic 目前没有专门的「超出上下文」错误 type；仅 type 明确时才归为 context_overflow
+    // Anthropic has no dedicated context overflow type; only classify as context_overflow when type matches
     return make(
       kindFromType(e.type) === "context_overflow" ? "context_overflow" : "invalid_request",
     );
   }
-  if (e instanceof Anthropic.APIError) {
-    const status = e.status;
-    if (status === 529 || e.type === "overloaded_error") return make("overloaded");
-    if (status === 413) return make("context_overflow");
-    if (status === 408) return make("timeout");
-    if (status === 429) return make("rate_limited");
-    if (typeof status === "number" && status >= 500) return make("server");
-    if (typeof status === "number" && status >= 400)
-      return make(kindFromType(e.type) ?? "invalid_request");
-    // 无状态码：流中途的 error 事件
-    return make(kindFromType(e.type) ?? "server");
-  }
+  if (e instanceof Anthropic.APIError) return make(kindFromApiError(e));
   return make("server");
 }

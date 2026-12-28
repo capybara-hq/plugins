@@ -280,6 +280,236 @@ class GateAssignmentChanged extends Error {
   }
 }
 
+function isApprovedGateMove(
+  decision: Decision,
+  item: Item,
+  optionId: string | undefined,
+): decision is Decision & { gate_target: string } {
+  return (
+    decision.kind === "gate" &&
+    optionId === GATE_APPROVE &&
+    decision.gate_target !== null &&
+    decision.gate_target !== "" &&
+    item.status_key !== decision.gate_target
+  );
+}
+
+function isSupersededGate(decision: Decision, item: Item): boolean {
+  return (
+    decision.kind === "gate" &&
+    decision.gate_from !== null &&
+    item.status_key !== decision.gate_from &&
+    item.status_key !== decision.gate_target
+  );
+}
+
+function validateAnswerChoice(
+  options: readonly DecisionOption[],
+  optionId: string | undefined,
+  text: string | undefined,
+): void {
+  if (optionId !== undefined && !options.some((o) => o.id === optionId)) {
+    throw new CollabError("invalid_input", "Pick one of the decision's options.");
+  }
+  if (options.length > 0 && optionId === undefined) {
+    throw new CollabError("invalid_input", "Pick one of the decision's options.");
+  }
+  if (options.length === 0 && !text) {
+    throw new CollabError("invalid_input", "Write an answer.");
+  }
+}
+
+async function checkGateBeforeAnswer(
+  tx: CollabDb,
+  orgId: string,
+  actor: Actor,
+  current: Decision,
+  item: Item,
+  optionId: string | undefined,
+  opts: MoveOptions,
+): Promise<AnswerResult | null> {
+  if (!isApprovedGateMove(current, item, optionId)) return null;
+  // The workflow may have changed since the request: a move it no longer allows cancels the
+  // gate instead of failing every later answer.
+  const statuses = await statusesForType(tx, orgId, item.project_id, item.type);
+  let status: ReturnType<typeof checkTransition>;
+  try {
+    status = checkTransition(statuses, item.status_key, current.gate_target);
+  } catch (error) {
+    if (!(error instanceof CollabError) || error.code !== "invalid_transition") throw error;
+    await cancelWithReport(tx, orgId, actor, current, item, "disallowed", opts.decisions);
+    return { decision: { ...current, state: "canceled" }, item, outcome: "disallowed" };
+  }
+  const target = await resolveDefaultAssignment(
+    tx,
+    orgId,
+    item.project_id,
+    status,
+    opts.agentAllowed,
+  );
+  if (!gateAssignmentMatches(current, target && assignmentDiffers(item, target) ? target : null)) {
+    await cancelWithReport(tx, orgId, actor, current, item, "assignment_changed", opts.decisions);
+    return { decision: { ...current, state: "canceled" }, item, outcome: "assignment_changed" };
+  }
+  return null;
+}
+
+async function applyApprovedGateMove(
+  tx: CollabDb,
+  orgId: string,
+  actor: Actor,
+  personAccountId: string,
+  decision: Decision & { gate_target: string },
+  item: Item,
+  opts: MoveOptions,
+): Promise<Item> {
+  const moved = await transitionIn(tx, orgId, actor, item.id, item.version, decision.gate_target, {
+    ...opts,
+    // Recheck the actual write, including any automatic move of another item.
+    checkDefaultAssignment(target, status, moving) {
+      const confirmed = moving?.id === item.id && status.key === decision.gate_target;
+      if (confirmed && !gateAssignmentMatches(decision, target)) {
+        throw new GateAssignmentChanged(item.id);
+      }
+      if (!confirmed && target && target.accountId !== personAccountId) {
+        throw new CollabError(
+          "assignment_changed",
+          "This move would also hand off another item. Review that assignment separately.",
+        );
+      }
+      opts.checkDefaultAssignment?.(target, status, moving);
+    },
+  });
+  return "item" in moved ? moved.item : item;
+}
+
+async function cancelGateAfterRollback(
+  db: CollabDb,
+  orgId: string,
+  personAccountId: string,
+  decisionId: string,
+  itemId: string,
+  hooks: DecisionHooks | undefined,
+): Promise<AnswerResult> {
+  // The approval and move have rolled back. Close only the exact gate whose check failed.
+  return mutate<AnswerResult>(db, async (tx) => {
+    const item = await lockItem(tx, orgId, itemId);
+    const current = await tx
+      .selectFrom("decisions")
+      .selectAll()
+      .where("org_id", "=", orgId)
+      .where("id", "=", decisionId)
+      .executeTakeFirstOrThrow();
+    if (current.state !== "open") return { decision: current, item, outcome: "closed" };
+    await cancelWithReport(
+      tx,
+      orgId,
+      { accountId: personAccountId },
+      current,
+      item,
+      "assignment_changed",
+      hooks,
+    );
+    return { decision: { ...current, state: "canceled" }, item, outcome: "assignment_changed" };
+  });
+}
+
+async function answerDecisionInTx(
+  tx: CollabDb,
+  orgId: string,
+  personAccountId: string,
+  decisionId: string,
+  answer: DecisionAnswer,
+  text: string | undefined,
+  opts: MoveOptions,
+): Promise<AnswerResult> {
+  const found = await tx
+    .selectFrom("decisions")
+    .select("item_id")
+    .where("org_id", "=", orgId)
+    .where("id", "=", decisionId)
+    .executeTakeFirst();
+  if (!found) throw new CollabError("not_found", "Decision not found.");
+  const item = await lockItem(tx, orgId, found.item_id);
+  const current = await tx
+    .selectFrom("decisions")
+    .selectAll()
+    .where("org_id", "=", orgId)
+    .where("id", "=", decisionId)
+    .executeTakeFirstOrThrow();
+  await requireRole(tx, orgId, personAccountId, item.project_id, "read");
+  if (current.state !== "open") return { decision: current, item, outcome: "closed" };
+  const actor: Actor = { accountId: personAccountId };
+  const answerers = await answerersOf(tx, orgId, current, item);
+  if (!answerers.includes(personAccountId)) {
+    throw new CollabError(
+      "forbidden",
+      current.kind === "gate"
+        ? "Only the gate's confirmer can answer it."
+        : "Only the person the decision is addressed to can answer it.",
+    );
+  }
+  // Only a permitted answerer (or a move) closes a gate the item moved past.
+  if (isSupersededGate(current, item)) {
+    await closeDecision(tx, orgId, actor, current, "canceled", "superseded", opts.decisions);
+    return { decision: { ...current, state: "canceled" }, item, outcome: "superseded" };
+  }
+  if (await isArchived(tx, orgId, item.project_id)) {
+    await cancelWithReport(tx, orgId, actor, current, item, "archived", opts.decisions);
+    return { decision: { ...current, state: "canceled" }, item, outcome: "archived" };
+  }
+  const gateCanceled = await checkGateBeforeAnswer(
+    tx,
+    orgId,
+    actor,
+    current,
+    item,
+    answer.optionId,
+    opts,
+  );
+  if (gateCanceled) return gateCanceled;
+
+  validateAnswerChoice(current.options as DecisionOption[], answer.optionId, text);
+  const hooks = requireHooks(opts.decisions, "answering a decision");
+  const decision = await tx
+    .updateTable("decisions")
+    .set({
+      state: "answered",
+      answer: JSON.stringify({
+        ...(answer.optionId !== undefined ? { optionId: answer.optionId } : {}),
+        ...(text ? { text } : {}),
+        accountId: personAccountId,
+      }),
+      answered_at: sql`now()`,
+    })
+    .where("org_id", "=", orgId)
+    .where("id", "=", decisionId)
+    .where("answered_at", "is", null)
+    .where("state", "=", "open")
+    .returningAll()
+    .executeTakeFirst();
+  if (!decision) return { decision: current, item, outcome: "closed" };
+
+  const after = isApprovedGateMove(decision, item, answer.optionId)
+    ? await applyApprovedGateMove(tx, orgId, actor, personAccountId, decision, item, opts)
+    : item;
+  await hooks.closed(tx, decision);
+  await addActivity(tx, orgId, item.id, actor, "decision_answered", {
+    decisionId,
+    ...(answer.optionId !== undefined ? { optionId: answer.optionId } : {}),
+  });
+  await reportToAsker(
+    tx,
+    orgId,
+    actor,
+    decision,
+    after,
+    answerText(decision, { optionId: answer.optionId, text }),
+    true,
+  );
+  return { decision, item: after, outcome: "answered" };
+}
+
 /**
  * A person answers a decision (the UI action path; there is no answer tool, an agent never
  * answers). Only the addressee (a question; the project owner once the addressee left) or a
@@ -303,188 +533,21 @@ export async function answerDecision(
       `The answer must be at most ${MAX_ANSWER_CHARS} characters.`,
     );
   }
-  return mutate<AnswerResult>(db, async (tx) => {
-    const found = await tx
-      .selectFrom("decisions")
-      .select("item_id")
-      .where("org_id", "=", orgId)
-      .where("id", "=", decisionId)
-      .executeTakeFirst();
-    if (!found) throw new CollabError("not_found", "Decision not found.");
-    const item = await lockItem(tx, orgId, found.item_id);
-    const current = await tx
-      .selectFrom("decisions")
-      .selectAll()
-      .where("org_id", "=", orgId)
-      .where("id", "=", decisionId)
-      .executeTakeFirstOrThrow();
-    await requireRole(tx, orgId, personAccountId, item.project_id, "read");
-    if (current.state !== "open") return { decision: current, item, outcome: "closed" };
-    const actor: Actor = { accountId: personAccountId };
-    const answerers = await answerersOf(tx, orgId, current, item);
-    if (!answerers.includes(personAccountId)) {
-      throw new CollabError(
-        "forbidden",
-        current.kind === "gate"
-          ? "Only the gate's confirmer can answer it."
-          : "Only the person the decision is addressed to can answer it.",
-      );
-    }
-    // Only a permitted answerer (or a move) closes a gate the item moved past.
-    if (
-      current.kind === "gate" &&
-      current.gate_from !== null &&
-      item.status_key !== current.gate_from &&
-      item.status_key !== current.gate_target
-    ) {
-      await closeDecision(tx, orgId, actor, current, "canceled", "superseded", opts.decisions);
-      return { decision: { ...current, state: "canceled" }, item, outcome: "superseded" };
-    }
-    if (await isArchived(tx, orgId, item.project_id)) {
-      await cancelWithReport(tx, orgId, actor, current, item, "archived", opts.decisions);
-      return { decision: { ...current, state: "canceled" }, item, outcome: "archived" };
-    }
-    const options = current.options as DecisionOption[];
-    // The workflow may have changed since the request: a move it no longer allows cancels the
-    // gate instead of failing every later answer.
-    if (
-      current.kind === "gate" &&
-      answer.optionId === GATE_APPROVE &&
-      current.gate_target &&
-      item.status_key !== current.gate_target
-    ) {
-      const statuses = await statusesForType(tx, orgId, item.project_id, item.type);
-      let status: ReturnType<typeof checkTransition>;
-      try {
-        status = checkTransition(statuses, item.status_key, current.gate_target);
-      } catch (error) {
-        if (!(error instanceof CollabError) || error.code !== "invalid_transition") throw error;
-        await cancelWithReport(tx, orgId, actor, current, item, "disallowed", opts.decisions);
-        return { decision: { ...current, state: "canceled" }, item, outcome: "disallowed" };
-      }
-      const target = await resolveDefaultAssignment(
-        tx,
-        orgId,
-        item.project_id,
-        status,
-        opts.agentAllowed,
-      );
-      if (
-        !gateAssignmentMatches(current, target && assignmentDiffers(item, target) ? target : null)
-      ) {
-        await cancelWithReport(
-          tx,
-          orgId,
-          actor,
-          current,
-          item,
-          "assignment_changed",
-          opts.decisions,
-        );
-        return { decision: { ...current, state: "canceled" }, item, outcome: "assignment_changed" };
-      }
-    }
-    if (answer.optionId !== undefined && !options.some((o) => o.id === answer.optionId)) {
-      throw new CollabError("invalid_input", "Pick one of the decision's options.");
-    }
-    if (options.length > 0 ? answer.optionId === undefined : !text) {
-      throw new CollabError(
-        "invalid_input",
-        options.length > 0 ? "Pick one of the decision's options." : "Write an answer.",
-      );
-    }
-    const hooks = requireHooks(opts.decisions, "answering a decision");
-    const decision = await tx
-      .updateTable("decisions")
-      .set({
-        state: "answered",
-        answer: JSON.stringify({
-          ...(answer.optionId !== undefined ? { optionId: answer.optionId } : {}),
-          ...(text ? { text } : {}),
-          accountId: personAccountId,
-        }),
-        answered_at: sql`now()`,
-      })
-      .where("org_id", "=", orgId)
-      .where("id", "=", decisionId)
-      .where("answered_at", "is", null)
-      .where("state", "=", "open")
-      .returningAll()
-      .executeTakeFirst();
-    if (!decision) return { decision: current, item, outcome: "closed" };
-    let after = item;
-    if (
-      decision.kind === "gate" &&
-      answer.optionId === GATE_APPROVE &&
-      decision.gate_target &&
-      item.status_key !== decision.gate_target
-    ) {
-      const moved = await transitionIn(
-        tx,
-        orgId,
-        actor,
-        item.id,
-        item.version,
-        decision.gate_target,
-        {
-          ...opts,
-          // Recheck the actual write, including any automatic move of another item.
-          checkDefaultAssignment(target, status, moving) {
-            const confirmed = moving?.id === item.id && status.key === decision.gate_target;
-            if (confirmed && !gateAssignmentMatches(decision, target)) {
-              throw new GateAssignmentChanged(item.id);
-            }
-            if (!confirmed && target && target.accountId !== personAccountId) {
-              throw new CollabError(
-                "assignment_changed",
-                "This move would also hand off another item. Review that assignment separately.",
-              );
-            }
-            opts.checkDefaultAssignment?.(target, status, moving);
-          },
-        },
-      );
-      after = "item" in moved ? moved.item : item;
-    }
-    await hooks.closed(tx, decision);
-    await addActivity(tx, orgId, item.id, actor, "decision_answered", {
-      decisionId,
-      ...(answer.optionId !== undefined ? { optionId: answer.optionId } : {}),
-    });
-    await reportToAsker(
-      tx,
-      orgId,
-      actor,
-      decision,
-      after,
-      answerText(decision, { optionId: answer.optionId, text }),
-      true,
+  try {
+    return await mutate<AnswerResult>(db, (tx) =>
+      answerDecisionInTx(tx, orgId, personAccountId, decisionId, answer, text, opts),
     );
-    return { decision, item: after, outcome: "answered" };
-  }).catch((error: unknown) => {
+  } catch (error: unknown) {
     if (!(error instanceof GateAssignmentChanged)) throw error;
-    // The approval and move have rolled back. Close only the exact gate whose check failed.
-    return mutate<AnswerResult>(db, async (tx) => {
-      const item = await lockItem(tx, orgId, error.itemId);
-      const current = await tx
-        .selectFrom("decisions")
-        .selectAll()
-        .where("org_id", "=", orgId)
-        .where("id", "=", decisionId)
-        .executeTakeFirstOrThrow();
-      if (current.state !== "open") return { decision: current, item, outcome: "closed" };
-      await cancelWithReport(
-        tx,
-        orgId,
-        { accountId: personAccountId },
-        current,
-        item,
-        "assignment_changed",
-        opts.decisions,
-      );
-      return { decision: { ...current, state: "canceled" }, item, outcome: "assignment_changed" };
-    });
-  });
+    return cancelGateAfterRollback(
+      db,
+      orgId,
+      personAccountId,
+      decisionId,
+      error.itemId,
+      opts.decisions,
+    );
+  }
 }
 
 /**

@@ -99,44 +99,68 @@ export function Settings({ project }: { project: string }) {
       nav={nav}
       activeNav={section}
     >
-      {q.data !== undefined && isNotFound(q.data) ? (
-        <EmptyState text={t(COPY.notFound)} size="page" />
-      ) : q.status === "error" ? (
-        <EmptyState
-          text={t(COPY.loadFailed)}
-          action={{ label: t(COPY.retry), variant: "default", onSelect: q.refetch }}
-          size="page"
-        />
-      ) : data === undefined ? (
-        <FormSection
-          id="loading"
-          title={t(SECTIONS.find((s) => s.id === section)?.label ?? COPY.members)}
-          loading={{ fields: 3 }}
-        />
-      ) : (
-        <>
-          {data.project.archived ? (
-            <Text variant="small" tone="muted">
-              {t(COPY.archivedBanner)}
-            </Text>
-          ) : (
-            !data.canEdit && (
-              <Text variant="small" tone="muted">
-                {t(COPY.readOnly)}
-              </Text>
-            )
-          )}
-          {section === "general" && (
-            <GeneralSection key={`${data.project.id}-${data.project.archived}`} data={data} />
-          )}
-          {/* An archived project is read-only: only its archive switch stays usable. */}
-          {section === "members" && <MembersSection data={readOnlyWhenArchived(data)} />}
-          {section === "types" && <TypesSection data={readOnlyWhenArchived(data)} />}
-          {section === "gates" && <GatesSection data={readOnlyWhenArchived(data)} />}
-          {section === "defaults" && <DefaultsSection data={readOnlyWhenArchived(data)} />}
-        </>
-      )}
+      <SettingsBody
+        notFound={q.data !== undefined && isNotFound(q.data)}
+        status={q.status}
+        refetch={q.refetch}
+        data={data}
+        section={section}
+      />
     </SettingsPage>
+  );
+}
+
+function SettingsBody(props: {
+  notFound: boolean;
+  status: string;
+  refetch(): void;
+  data: ProjectSettingsResult | undefined;
+  section: Section;
+}) {
+  const t = useT();
+  const { notFound, status, refetch, data, section } = props;
+  if (notFound) return <EmptyState text={t(COPY.notFound)} size="page" />;
+  if (status === "error") {
+    return (
+      <EmptyState
+        text={t(COPY.loadFailed)}
+        action={{ label: t(COPY.retry), variant: "default", onSelect: refetch }}
+        size="page"
+      />
+    );
+  }
+  if (data === undefined) {
+    return (
+      <FormSection
+        id="loading"
+        title={t(SECTIONS.find((s) => s.id === section)?.label ?? COPY.members)}
+        loading={{ fields: 3 }}
+      />
+    );
+  }
+  const viewData = readOnlyWhenArchived(data);
+  return (
+    <>
+      {data.project.archived ? (
+        <Text variant="small" tone="muted">
+          {t(COPY.archivedBanner)}
+        </Text>
+      ) : (
+        !data.canEdit && (
+          <Text variant="small" tone="muted">
+            {t(COPY.readOnly)}
+          </Text>
+        )
+      )}
+      {section === "general" && (
+        <GeneralSection key={`${data.project.id}-${data.project.archived}`} data={data} />
+      )}
+      {/* An archived project is read-only: only its archive switch stays usable. */}
+      {section === "members" && <MembersSection data={viewData} />}
+      {section === "types" && <TypesSection data={viewData} />}
+      {section === "gates" && <GatesSection data={viewData} />}
+      {section === "defaults" && <DefaultsSection data={viewData} />}
+    </>
   );
 }
 
@@ -400,6 +424,39 @@ function AddMemberDialog({ data, onClose }: { data: ProjectSettingsResult; onClo
   );
 }
 
+async function saveMemberChanges(props: {
+  act: ReturnType<typeof useCollabAction>;
+  data: ProjectSettingsResult;
+  member: MemberRow;
+  role: ProjectRole;
+  fn: string;
+  agent: AgentRef | null;
+}): Promise<boolean> {
+  const { act, data, member, role, fn, agent } = props;
+  if (data.canEdit && role !== member.role) {
+    const r = await act("member.add", {
+      projectId: data.project.id,
+      accountId: member.person.id,
+      role,
+    });
+    if (r.toast !== undefined) return false;
+  }
+  const nextFn = fn.trim() === "" ? null : fn.trim();
+  const fnChanged = data.canEdit && nextFn !== member.functionLabel;
+  const agentChanged =
+    member.canSetAgent && (agent?.id ?? null) !== (member.defaultAgent?.id ?? null);
+  if (fnChanged || agentChanged) {
+    const r = await act("member.function", {
+      projectId: data.project.id,
+      accountId: member.person.id,
+      ...(fnChanged && { functionLabel: nextFn }),
+      ...(agentChanged && { defaultAgentId: agent?.id ?? null }),
+    });
+    if (r.toast !== undefined) return false;
+  }
+  return true;
+}
+
 /** A member's role and function (project owners) and default agent (owners or themselves). */
 function MemberDialog(props: { data: ProjectSettingsResult; member: MemberRow; onClose(): void }) {
   const t = useT();
@@ -421,28 +478,8 @@ function MemberDialog(props: { data: ProjectSettingsResult; member: MemberRow; o
     setBusy(true);
     setError(null);
     try {
-      if (data.canEdit && role !== member.role) {
-        const r = await act("member.add", {
-          projectId: data.project.id,
-          accountId: member.person.id,
-          role,
-        });
-        if (r.toast !== undefined) return;
-      }
-      const nextFn = fn.trim() === "" ? null : fn.trim();
-      const fnChanged = data.canEdit && nextFn !== member.functionLabel;
-      const agentChanged =
-        member.canSetAgent && (agent?.id ?? null) !== (member.defaultAgent?.id ?? null);
-      if (fnChanged || agentChanged) {
-        const r = await act("member.function", {
-          projectId: data.project.id,
-          accountId: member.person.id,
-          ...(fnChanged && { functionLabel: nextFn }),
-          ...(agentChanged && { defaultAgentId: agent?.id ?? null }),
-        });
-        if (r.toast !== undefined) return;
-      }
-      props.onClose();
+      const ok = await saveMemberChanges({ act, data, member, role, fn, agent });
+      if (ok) props.onClose();
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -638,6 +675,22 @@ function encodeAssignee(d: DefaultAssignmentRule | null): string {
   return "none";
 }
 
+function decodeAssigneeRule(
+  assignee: string,
+  status: StatusInfo,
+  memberAgent: boolean,
+): DefaultAssignmentRule | null {
+  // a fixed agent stays unless the member's own agent replaces it
+  const agentId = memberAgent ? undefined : status.defaultAssignment?.agentId;
+  const extra = {
+    ...(memberAgent && { memberAgent: true }),
+    ...(agentId !== undefined && { agentId }),
+  };
+  if (assignee.startsWith("member:")) return { accountId: assignee.slice(7), ...extra };
+  if (assignee.startsWith("function:")) return { functionLabel: assignee.slice(9), ...extra };
+  return null;
+}
+
 function DefaultsSection({ data }: { data: ProjectSettingsResult }) {
   const t = useT();
   const { save, error } = useSaveStatus(data);
@@ -652,18 +705,11 @@ function DefaultsSection({ data }: { data: ProjectSettingsResult }) {
       .map((m) => ({ value: `member:${m.person.id}`, label: m.person.name })),
   ];
   const patch = (ty: TypeSettings, s: StatusInfo, assignee: string, memberAgent: boolean) => {
-    // a fixed agent stays unless the member's own agent replaces it
-    const agentId = memberAgent ? undefined : s.defaultAssignment?.agentId;
-    const extra = {
-      ...(memberAgent && { memberAgent: true }),
-      ...(agentId !== undefined && { agentId }),
-    };
-    const rule: DefaultAssignmentRule | null = assignee.startsWith("member:")
-      ? { accountId: assignee.slice(7), ...extra }
-      : assignee.startsWith("function:")
-        ? { functionLabel: assignee.slice(9), ...extra }
-        : null;
-    save({ type: ty.key, key: s.key, defaultAssignment: rule });
+    save({
+      type: ty.key,
+      key: s.key,
+      defaultAssignment: decodeAssigneeRule(assignee, s, memberAgent),
+    });
   };
   return (
     <>

@@ -55,84 +55,66 @@ function stopReasonOf(r: Response, hasToolCall: boolean, hasRefusal: boolean): S
   return "end_turn";
 }
 
-/**
- * 终止事件里的完整响应 → message_complete。
- * opaque 按请求的模型 id 打标签：响应里的 `model` 是带日期的快照名，按它打标签下一轮永远无法回放。
- */
-export function toComplete(r: Response, model: string): Complete {
-  const content: ContentBlock[] = [];
-  let hasToolCall = false;
+type OutputItem = Response["output"][number];
+type MessageItem = Extract<OutputItem, { type: "message" }>;
+type FunctionCallItem = Extract<OutputItem, { type: "function_call" }>;
+
+function mapMessageItem(
+  item: MessageItem,
+  model: string,
+): { block?: ContentBlock; hasRefusal: boolean } {
+  let text = "";
   let hasRefusal = false;
-  for (const item of r.output) {
-    switch (item.type) {
-      case "reasoning":
-        content.push({
-          type: "thinking",
-          text: item.summary.map((s) => s.text).join(SUMMARY_SEPARATOR),
-          // 原始 reasoning 项（含 encrypted_content）原样保存，回放时逐字节不变
-          opaque: { provider: PROVIDER, model, data: item },
-        });
-        break;
-      case "message": {
-        let text = "";
-        let hasRefusalPart = false;
-        for (const part of item.content) {
-          if (part.type === "output_text") text += part.text;
-          else if (part.type === "refusal") {
-            text += part.refusal;
-            hasRefusalPart = true;
-          }
-        }
-        if (hasRefusalPart) hasRefusal = true;
-        if (text === "") break;
-        // 含拒答的消息按普通文本回放（拒答部分不能原样还原成 output_text，不冒充原输出项）
-        if (hasRefusalPart) {
-          content.push({ type: "text", text });
-          break;
-        }
-        // 输出项 id（与 phase、非 completed 的状态）随 text 块保存：跟在回放的 reasoning 项之后时要按原 id 回放
-        content.push({
-          type: "text",
-          text,
+  for (const part of item.content) {
+    if (part.type === "output_text") text += part.text;
+    else if (part.type === "refusal") {
+      text += part.refusal;
+      hasRefusal = true;
+    }
+  }
+  if (text === "") return { hasRefusal };
+  // Messages containing refusal replay as plain text without pretending to be output_text
+  if (hasRefusal) return { block: { type: "text", text }, hasRefusal: true };
+  // Preserve output item id, phase, and non-completed status for replay after reasoning items
+  return {
+    hasRefusal: false,
+    block: {
+      type: "text",
+      text,
+      opaque: {
+        provider: PROVIDER,
+        model,
+        data: {
+          id: item.id,
+          ...(item.phase != null ? { phase: item.phase } : {}),
+          ...(item.status !== "completed" ? { status: item.status } : {}),
+        } satisfies MessageOpaque,
+      },
+    },
+  };
+}
+
+function mapFunctionCallItem(item: FunctionCallItem, model: string): ContentBlock | undefined {
+  // Truncated (incomplete) tool calls have incomplete arguments; stopReason is already max_tokens
+  if (item.status === "incomplete" || item.status === "in_progress") return undefined;
+  return {
+    type: "tool_call",
+    id: item.call_id,
+    name: item.name,
+    input: parseArguments(item.arguments, item.name),
+    ...(item.id !== undefined
+      ? {
           opaque: {
             provider: PROVIDER,
             model,
-            data: {
-              id: item.id,
-              ...(item.phase != null ? { phase: item.phase } : {}),
-              ...(item.status !== "completed" ? { status: item.status } : {}),
-            } satisfies MessageOpaque,
+            data: { id: item.id } satisfies FunctionCallOpaque,
           },
-        });
-        break;
-      }
-      case "function_call": {
-        // 被截断（incomplete）的调用不回传：参数不完整，停止原因已是 max_tokens
-        if (item.status === "incomplete" || item.status === "in_progress") break;
-        hasToolCall = true;
-        content.push({
-          type: "tool_call",
-          id: item.call_id,
-          name: item.name,
-          input: parseArguments(item.arguments, item.name),
-          ...(item.id !== undefined
-            ? {
-                opaque: {
-                  provider: PROVIDER,
-                  model,
-                  data: { id: item.id } satisfies FunctionCallOpaque,
-                },
-              }
-            : {}),
-        });
-        break;
-      }
-      default:
-        // 内置工具等不在 model-provider@2 契约内的输出项不回传
-        break;
-    }
-  }
-  const u = r.usage;
+        }
+      : {}),
+  };
+}
+
+function mapUsage(u: Response["usage"]): Complete["usage"] {
   const input = u?.input_tokens ?? 0;
   const cached = u?.input_tokens_details?.cached_tokens ?? 0;
   const written = u?.input_tokens_details?.cache_write_tokens ?? 0;
@@ -146,27 +128,112 @@ export function toComplete(r: Response, model: string): Complete {
   // A split that does not sum to the written tokens is dropped.
   const byTtl = split?.reduce((n, e) => n + e.tokens, 0) === written ? split : undefined;
   return {
+    // OpenAI input_tokens includes cached/written tokens; contract inputTokens is uncached only
+    inputTokens: Math.max(0, input - cached - written),
+    outputTokens: u?.output_tokens ?? 0,
+    cacheReadTokens: cached,
+    cacheWriteTokens: written,
+    ...(byTtl !== undefined ? { cacheWriteByTtl: byTtl } : {}),
+  };
+}
+
+/**
+ * Maps the final response in a terminal event to message_complete.
+ * Tags opaque data with the requested model id (not the dated snapshot name from the response).
+ */
+export function toComplete(r: Response, model: string): Complete {
+  const content: ContentBlock[] = [];
+  let hasToolCall = false;
+  let hasRefusal = false;
+  for (const item of r.output) {
+    if (item.type === "reasoning") {
+      content.push({
+        type: "thinking",
+        text: item.summary.map((s) => s.text).join(SUMMARY_SEPARATOR),
+        // Preserve raw reasoning item (including encrypted_content) verbatim for replay
+        opaque: { provider: PROVIDER, model, data: item },
+      });
+    } else if (item.type === "message") {
+      const mapped = mapMessageItem(item, model);
+      if (mapped.hasRefusal) hasRefusal = true;
+      if (mapped.block !== undefined) content.push(mapped.block);
+    } else if (item.type === "function_call") {
+      const block = mapFunctionCallItem(item, model);
+      if (block !== undefined) {
+        hasToolCall = true;
+        content.push(block);
+      }
+    }
+  }
+  return {
     type: "message_complete",
     content,
     stopReason: stopReasonOf(r, hasToolCall, hasRefusal),
-    usage: {
-      // OpenAI 的 input_tokens 含缓存读写部分；契约里 inputTokens 只是未缓存部分（R23 / R40）
-      inputTokens: Math.max(0, input - cached - written),
-      outputTokens: u?.output_tokens ?? 0,
-      cacheReadTokens: cached,
-      cacheWriteTokens: written,
-      ...(byTtl !== undefined ? { cacheWriteByTtl: byTtl } : {}),
-    },
+    usage: mapUsage(r.usage),
   };
 }
 
 const aborted = () => new ModelError("aborted", "Request aborted");
 
+type ResponseStreamEvent = OpenAI.Responses.ResponseStreamEvent;
+
+function mapStreamEvent(
+  ev: ResponseStreamEvent,
+  callIdByItem: Map<string, string>,
+  hasFragment: Set<string>,
+): { event?: ModelStreamEvent; final?: Response } {
+  switch (ev.type) {
+    case "response.output_text.delta":
+    case "response.refusal.delta":
+      return { event: { type: "text_delta", text: ev.delta } };
+    case "response.reasoning_summary_part.added":
+      return ev.summary_index > 0
+        ? { event: { type: "thinking_delta", text: SUMMARY_SEPARATOR } }
+        : {};
+    case "response.reasoning_summary_text.delta":
+      return { event: { type: "thinking_delta", text: ev.delta } };
+    case "response.output_item.added":
+      // An item without an id cannot be matched to its argument deltas: by design that call
+      // does not stream (message_complete still carries it).
+      if (ev.item.type === "function_call" && ev.item.id !== undefined) {
+        callIdByItem.set(ev.item.id, ev.item.call_id);
+        return { event: { type: "tool_call_start", id: ev.item.call_id, name: ev.item.name } };
+      }
+      return {};
+    case "response.function_call_arguments.delta": {
+      const id = callIdByItem.get(ev.item_id);
+      if (id !== undefined && ev.delta !== "") {
+        hasFragment.add(ev.item_id);
+        return { event: { type: "tool_call_delta", id, input: ev.delta } };
+      }
+      return {};
+    }
+    case "response.output_item.done": {
+      const itemId = ev.item.type === "function_call" ? ev.item.id : undefined;
+      const id = itemId === undefined ? undefined : callIdByItem.get(itemId);
+      if (itemId !== undefined && id !== undefined && !hasFragment.has(itemId)) {
+        return { event: { type: "tool_call_delta", id, input: "{}" } };
+      }
+      return {};
+    }
+    case "response.completed":
+    case "response.incomplete":
+      return { final: ev.response };
+    case "response.failed": {
+      const err = ev.response.error;
+      throw new ModelError(
+        kindFromCode(err?.code) ?? "server",
+        `OpenAI: response failed: ${err?.message ?? "unknown error"}`,
+      );
+    }
+    default:
+      return {};
+  }
+}
+
 /**
- * 发起一次流式调用并映射为 model-provider@2 事件；以且仅以一个 message_complete 结束，出错抛 ModelError。
- * 用原始事件流（`responses.create({ stream: true })`），最终内容取自终止事件里的完整响应。
- * 不用 SDK 的 `responses.stream()`：它在本地累积并校验输出项，失败时抛出不带结构信息的
- * OpenAIError，无法按类型归类；工具参数也由本插件自己解析。
+ * Starts a streaming Responses call and maps it to model-provider@2 events, ending with
+ * exactly one message_complete event or throwing ModelError.
  */
 export async function* streamResponses(
   client: OpenAI,
@@ -193,57 +260,14 @@ export async function* streamResponses(
     // Item ids whose call has had a non-empty fragment; a call that ends without one (a tool
     // with no arguments) gets a single "{}" so its input JSON is always complete.
     const hasFragment = new Set<string>();
-    // 终止事件之后不再读：服务端（或中间代理）不关连接时，继续读只会等到空闲超时。
-    read: for await (const ev of stream) {
+    // Stop reading after the terminal event so an open upstream connection does not hit idle timeout
+    for await (const ev of stream) {
       if (signal.aborted) throw aborted();
-      switch (ev.type) {
-        case "response.output_text.delta":
-        case "response.refusal.delta":
-          yield { type: "text_delta", text: ev.delta };
-          break;
-        case "response.reasoning_summary_part.added":
-          if (ev.summary_index > 0) yield { type: "thinking_delta", text: SUMMARY_SEPARATOR };
-          break;
-        case "response.reasoning_summary_text.delta":
-          yield { type: "thinking_delta", text: ev.delta };
-          break;
-        case "response.output_item.added":
-          // An item without an id cannot be matched to its argument deltas: by design that call
-          // does not stream (message_complete still carries it).
-          if (ev.item.type === "function_call" && ev.item.id !== undefined) {
-            callIdByItem.set(ev.item.id, ev.item.call_id);
-            yield { type: "tool_call_start", id: ev.item.call_id, name: ev.item.name };
-          }
-          break;
-        case "response.function_call_arguments.delta": {
-          const id = callIdByItem.get(ev.item_id);
-          if (id !== undefined && ev.delta !== "") {
-            hasFragment.add(ev.item_id);
-            yield { type: "tool_call_delta", id, input: ev.delta };
-          }
-          break;
-        }
-        case "response.output_item.done": {
-          const itemId = ev.item.type === "function_call" ? ev.item.id : undefined;
-          const id = itemId === undefined ? undefined : callIdByItem.get(itemId);
-          if (itemId !== undefined && id !== undefined && !hasFragment.has(itemId)) {
-            yield { type: "tool_call_delta", id, input: "{}" };
-          }
-          break;
-        }
-        case "response.completed":
-        case "response.incomplete":
-          final = ev.response;
-          break read;
-        case "response.failed": {
-          const err = ev.response.error;
-          throw new ModelError(
-            kindFromCode(err?.code) ?? "server",
-            `OpenAI: response failed: ${err?.message ?? "unknown error"}`,
-          );
-        }
-        default:
-          break;
+      const mapped = mapStreamEvent(ev, callIdByItem, hasFragment);
+      if (mapped.event !== undefined) yield mapped.event;
+      if (mapped.final !== undefined) {
+        final = mapped.final;
+        break;
       }
       if (signal.aborted) throw aborted();
     }
@@ -255,7 +279,7 @@ export async function* streamResponses(
   } catch (e) {
     throw toModelError(e, signal);
   } finally {
-    // 调用方提前停止迭代时也要关掉底层连接
+    // Close the underlying connection if the caller stops iterating early
     stream?.controller.abort();
   }
 }

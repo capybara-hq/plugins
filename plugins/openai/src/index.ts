@@ -150,94 +150,121 @@ interface Resolved {
   imageModels: string[];
 }
 
-/**
- * 基于官方 SDK 与原生 Responses API 的 model-provider@2 实现。无进程内可变状态：key、端点与模型表
- * 可因组织而异，客户端按调用构造。
- */
-export function createOpenAIProvider(opts: OpenAIProviderOptions): ModelProvider {
-  /** The key, endpoint, models and client of this call: the org's whole effective config. */
-  function resolve(
-    call: ModelCallOptions | undefined,
-    placement?: "responses" | "edit" | "generate",
-  ): Resolved {
-    const reference = opts.configReference;
-    let cfg: CallConfigValue;
-    if (call?.config === undefined) {
-      // The setup defaults serve only a call without a per-call config
-      cfg = {
-        apiKey: reference ? undefined : opts.apiKey,
-        baseUrl: opts.baseUrl ?? DEFAULT_BASE_URL,
-        organization: opts.organization,
-        models: opts.models,
-        reasoningSummary: opts.reasoningSummary ?? "auto",
-        imageModels: opts.imageModels,
-      };
-    } else {
-      const parsed = (reference ? PublicConfig : CallConfig).safeParse(call.config);
-      if (!parsed.success) {
-        throw new ModelError("invalid_request", "OpenAI: the extension config is invalid");
-      }
-      cfg = parsed.data;
-    }
-    const apiKey = reference ? undefined : cfg.apiKey;
-    if (reference ? placement && !call?.credentialPresent?.apiKey : !apiKey) {
-      throw new ModelError("auth", "OpenAI: no API key is configured");
-    }
-    const baseURL = cfg.baseUrl ?? DEFAULT_BASE_URL;
-    const platform = (opts.platformBaseUrl ?? (() => opts.baseUrl))();
-    const transport = configUrlFetch(
-      {
-        fetch:
-          reference && placement
-            ? async (url, init, options) =>
-                opts.netFetch(url, init, { ...options, secretRef: await reference(placement) })
-            : opts.netFetch,
-      },
-      {
-        url: cfg.baseUrl ?? DEFAULT_BASE_URL,
-        platform: platform === undefined ? DEFAULT_BASE_URL : [platform, DEFAULT_BASE_URL],
-        orgId: call?.orgId,
-      },
-    );
-    // Give the SDK a local Response constructor for its FormData probe so it never
-    // claims an image-edit credential for the SDK's synthetic data URL.
-    Object.assign(transport, { Response });
-    // No OPENAI_* env var is read (isolatedOpenAI): an organization header only when configured
-    const client = isolatedOpenAI({
-      apiKey: apiKey ?? "unused",
-      ...(reference && { defaultHeaders: { Authorization: null } }),
-      baseURL,
-      organization: cfg.organization ?? null,
-      fetch: transport,
-      // The kernel handles retries through the fallback ladder.
-      maxRetries: 0,
-    });
-    const configuredImageModels = cfg.imageModels ?? [];
-    // An id without facts (a retired or misspelled model) is skipped, never a broken provider
-    const unknown = configuredImageModels.filter((id) => !KNOWN_IMAGE_MODEL_IDS.includes(id));
-    if (unknown.length > 0) {
-      opts.log?.warn(
-        `openai: ignoring unknown image model(s) ${unknown.join(", ")}; known: ${KNOWN_IMAGE_MODEL_IDS.join(", ")}`,
-      );
-    }
+type OpenAIPlacement = "responses" | "edit" | "generate";
+
+function parseCallConfig(
+  opts: OpenAIProviderOptions,
+  call: ModelCallOptions | undefined,
+): CallConfigValue {
+  const reference = opts.configReference;
+  if (call?.config === undefined) {
+    // The setup defaults serve only a call without a per-call config
     return {
-      client,
-      models: cfg.models ?? [],
-      reasoningSummary: cfg.reasoningSummary ?? "auto",
-      imageModels: configuredImageModels.filter((id) => KNOWN_IMAGE_MODEL_IDS.includes(id)),
+      apiKey: reference ? undefined : opts.apiKey,
+      baseUrl: opts.baseUrl ?? DEFAULT_BASE_URL,
+      organization: opts.organization,
+      models: opts.models,
+      reasoningSummary: opts.reasoningSummary ?? "auto",
+      imageModels: opts.imageModels,
     };
   }
+  const parsed = (reference ? PublicConfig : CallConfig).safeParse(call.config);
+  if (!parsed.success) {
+    throw new ModelError("invalid_request", "OpenAI: the extension config is invalid");
+  }
+  return parsed.data;
+}
 
+function buildOpenAITransport(
+  opts: OpenAIProviderOptions,
+  cfg: CallConfigValue,
+  call: ModelCallOptions | undefined,
+  placement: OpenAIPlacement | undefined,
+): typeof fetch {
+  const reference = opts.configReference;
+  const platform = (opts.platformBaseUrl ?? (() => opts.baseUrl))();
+  const fetchFn: NetFetch =
+    reference && placement
+      ? async (url, init, options) =>
+          opts.netFetch(url, init, { ...options, secretRef: await reference(placement) })
+      : opts.netFetch;
+  const transport = configUrlFetch(
+    { fetch: fetchFn },
+    {
+      url: cfg.baseUrl ?? DEFAULT_BASE_URL,
+      platform: platform === undefined ? DEFAULT_BASE_URL : [platform, DEFAULT_BASE_URL],
+      orgId: call?.orgId,
+    },
+  );
+  // Give the SDK a local Response constructor for its FormData probe so it never
+  // claims an image-edit credential for the SDK's synthetic data URL.
+  return Object.assign(transport, { Response });
+}
+
+function resolveImageModels(
+  configured: string[] | undefined,
+  log: OpenAIProviderOptions["log"],
+): string[] {
+  const configuredImageModels = configured ?? [];
+  // An id without facts (a retired or misspelled model) is skipped, never a broken provider
+  const unknown = configuredImageModels.filter((id) => !KNOWN_IMAGE_MODEL_IDS.includes(id));
+  if (unknown.length > 0) {
+    log?.warn(
+      `openai: ignoring unknown image model(s) ${unknown.join(", ")}; known: ${KNOWN_IMAGE_MODEL_IDS.join(", ")}`,
+    );
+  }
+  return configuredImageModels.filter((id) => KNOWN_IMAGE_MODEL_IDS.includes(id));
+}
+
+/** The key, endpoint, models and client of this call: the org's whole effective config. */
+function resolveOpenAICall(
+  opts: OpenAIProviderOptions,
+  call: ModelCallOptions | undefined,
+  placement?: OpenAIPlacement,
+): Resolved {
+  const reference = opts.configReference;
+  const cfg = parseCallConfig(opts, call);
+  const apiKey = reference ? undefined : cfg.apiKey;
+  const missingKey = reference ? Boolean(placement && !call?.credentialPresent?.apiKey) : !apiKey;
+  if (missingKey) {
+    throw new ModelError("auth", "OpenAI: no API key is configured");
+  }
+  const baseURL = cfg.baseUrl ?? DEFAULT_BASE_URL;
+  const transport = buildOpenAITransport(opts, cfg, call, placement);
+  // No OPENAI_* env var is read (isolatedOpenAI): an organization header only when configured
+  const client = isolatedOpenAI({
+    apiKey: apiKey ?? "unused",
+    ...(reference && { defaultHeaders: { Authorization: null } }),
+    baseURL,
+    organization: cfg.organization ?? null,
+    fetch: transport,
+    // The kernel handles retries through the fallback ladder.
+    maxRetries: 0,
+  });
+  return {
+    client,
+    models: cfg.models ?? [],
+    reasoningSummary: cfg.reasoningSummary ?? "auto",
+    imageModels: resolveImageModels(cfg.imageModels, opts.log),
+  };
+}
+
+/**
+ * model-provider@2 implementation backed by the official SDK and native Responses API.
+ * Stateless across calls: key, endpoint, and model table vary per org.
+ */
+export function createOpenAIProvider(opts: OpenAIProviderOptions): ModelProvider {
   return {
     listModels: async (call) => {
-      const { models, reasoningSummary, imageModels } = resolve(call);
+      const { models, reasoningSummary, imageModels } = resolveOpenAICall(opts, call);
       return [
         ...models.map((m) => modelInfo(m, reasoningSummary)),
         ...imageModels.map((id) => imageModelInfo(id)),
       ];
     },
     async generateImage(req, call) {
-      const { client, imageModels } = resolve(
+      const { client, imageModels } = resolveOpenAICall(
+        opts,
         call,
         req.referenceImages?.length ? "edit" : "generate",
       );
@@ -247,7 +274,7 @@ export function createOpenAIProvider(opts: OpenAIProviderOptions): ModelProvider
       return generateOpenAIImage(client, req, call.signal);
     },
     async *stream(req, call): AsyncGenerator<ModelStreamEvent> {
-      const { client, models, reasoningSummary } = resolve(call, "responses");
+      const { client, models, reasoningSummary } = resolveOpenAICall(opts, call, "responses");
       const m = models.find((x) => x.id === req.model);
       if (m === undefined) {
         throw new ModelError("invalid_request", `Model "${req.model}" is not configured`);

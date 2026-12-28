@@ -46,6 +46,12 @@ const organizationMismatch = () =>
     "The device connection does not match its authenticated organization. Ask an administrator to check the device before reconnecting.",
   );
 
+function nextMachineEpoch(stored: Connection | null, sameMachine: boolean): number {
+  if (!stored) return 0;
+  if (sameMachine) return stored.machineEpoch;
+  return stored.machineEpoch + 1;
+}
+
 export function decideHello(
   s: DeviceState,
   deviceId: string,
@@ -57,7 +63,7 @@ export function decideHello(
   if (hello.home !== undefined && hello.home.length > MAX_HOME_CHARS)
     return refuse("local.invalid_hello", "The hello's home directory is too long");
   const sameMachine = stored !== null && stored.machineId === conn.machineId;
-  const epoch = sameMachine ? stored.machineEpoch : stored ? stored.machineEpoch + 1 : 0;
+  const epoch = nextMachineEpoch(stored, sameMachine);
 
   const connection: Connection = {
     deviceId,
@@ -150,18 +156,170 @@ const isRecorded = (c: Connection, conn: DialInConnectionInfo | undefined): bool
   c.machineId === conn.machineId &&
   c.connectionId === conn?.connectionId;
 
+interface DialInDeps {
+  devices: Pick<DevicesCtx, "reportChanged" | "serviceEvent">;
+  dialIn: Pick<DialInChannel, "request">;
+  log: ExtensionContext["log"];
+  /** The plugin instance's lifecycle signal (`ctx.signal`): ends an ack in flight on revoke. */
+  signal?: AbortSignal;
+}
+
+type ChangeRunner = <T>(
+  deviceId: string,
+  fn: (s: DeviceState) => DeviceChange<T> | HelloRefusal,
+) => Promise<T | HelloRefusal>;
+
+/**
+ * A host service event: stored by the kernel (`ctx.devices.serviceEvent`), then acknowledged to
+ * the machine (`service.event.ack`), which drops it only then. A malformed event, one of any
+ * connection but the recorded one, and one the kernel did not store (a rejection) are never
+ * acknowledged: the machine keeps the event and resends it. A failed ack is only logged: the
+ * kernel stores each seq once, so the resend it causes is harmless.
+ */
+async function relayServiceEvent(
+  ctx: DialInDeps,
+  store: DeviceLocalStore,
+  deviceId: string,
+  frame: unknown,
+  conn: DialInConnectionInfo,
+): Promise<void> {
+  let event: ServiceEventFrame;
+  try {
+    event = parseServiceEventFrame(frame);
+  } catch (e) {
+    ctx.log.warn("dropped an invalid service event from a machine", {
+      deviceId,
+      error: errMsg(e),
+    });
+    return;
+  }
+  const { connection } = await store.state(deviceId);
+  if (!connection || !isRecorded(connection, conn)) return;
+  const expectedConnectionId = connection.connectionId;
+  const { name, seq, body } = event;
+  try {
+    await ctx.devices.serviceEvent({ deviceId, service: name, seq, body });
+  } catch (e) {
+    ctx.log.warn("the kernel did not store a host service event; the machine resends it", {
+      deviceId,
+      service: name,
+      seq,
+      error: errMsg(e),
+    });
+    return;
+  }
+  try {
+    await serviceCall(
+      ctx.dialIn,
+      deviceId,
+      { op: "service.event.ack", name, seq },
+      // the channel bounds the wait by the deadline; only the instance's revoke cuts it short
+      {
+        expectedConnectionId,
+        deadlineMs: OP_DEADLINE_MS,
+        signal: ctx.signal ?? new AbortController().signal,
+      },
+      parseServiceAck,
+    );
+  } catch (e) {
+    ctx.log.warn("could not acknowledge a stored host service event; the machine resends it", {
+      deviceId,
+      service: name,
+      seq,
+      error: errMsg(e),
+    });
+  }
+}
+
+async function handleHello(
+  ctx: DialInDeps,
+  change: ChangeRunner,
+  deviceId: string,
+  body: unknown,
+  signal: AbortSignal,
+  conn: DialInConnectionInfo | undefined,
+): Promise<{ ok: true } | HelloRefusal> {
+  const logRefusal = (refusal: HelloRefusal) => {
+    ctx.log.info("refused a machine's hello", { deviceId, code: refusal.code });
+    return refusal;
+  };
+  signal.throwIfAborted();
+  if (typeof deviceId !== "string" || !DEVICE_ID.test(deviceId))
+    return refuse("local.invalid_hello", "The device id is not one this provider serves");
+  if (!validConnection(conn))
+    return refuse(
+      "local.invalid_hello",
+      "The connection has no authenticated organization or machine information",
+    );
+  if (typeof body === "object" && body !== null && "orgId" in body && body.orgId !== conn.orgId)
+    return logRefusal(organizationMismatch());
+  let hello: DeviceHello;
+  try {
+    hello = parseDeviceFrame(body, "hello");
+  } catch (e) {
+    return refuse("local.invalid_hello", `Invalid hello: ${errMsg(e)}`);
+  }
+  const out = await change(deviceId, (s) => decideHello(s, deviceId, hello, conn)).catch(
+    (error: unknown) => {
+      if (error instanceof ConnectionOrganizationMismatch) return organizationMismatch();
+      throw error;
+    },
+  );
+  if (typeof out === "object" && out !== null && "ok" in out) return logRefusal(out);
+  return { ok: true };
+}
+
+function applyConsentUpdate(
+  s: DeviceState,
+  conn: DialInConnectionInfo,
+  deviceId: string,
+  consent: MachineConsent,
+  log: ExtensionContext["log"],
+): DeviceChange<undefined> {
+  if (!s.connection || !isRecorded(s.connection, conn)) return { result: undefined };
+  const stored = s.connection.consent;
+  // newer: another consent file (its epoch: the machine's counting restarted), or a higher
+  // revision of the same one
+  const newer = consent.epoch !== stored.epoch || consent.revision > stored.revision;
+  if (!newer) {
+    if (!sameConsent(consent, stored)) {
+      log.warn("dropped a machine's consent that is no newer than the recorded one", {
+        deviceId,
+        revision: consent.revision,
+      });
+    }
+    return { result: undefined };
+  }
+  return { result: undefined, connection: { ...s.connection, consent } };
+}
+
+async function handleFrame(
+  ctx: DialInDeps,
+  store: DeviceLocalStore,
+  change: ChangeRunner,
+  deviceId: string,
+  frame: unknown,
+  conn: DialInConnectionInfo,
+): Promise<void> {
+  if ((frame as { op?: unknown } | null)?.op === "service.event") {
+    await relayServiceEvent(ctx, store, deviceId, frame, conn);
+    return;
+  }
+  let event: ReturnType<typeof parseDeviceFrame<"event">>;
+  try {
+    event = parseDeviceFrame(frame, "event");
+  } catch (e) {
+    ctx.log.warn("dropped an invalid frame from a machine", { deviceId, error: errMsg(e) });
+    return;
+  }
+  // Network access events and their receipts belong to the gateway.
+  if (event.type !== "consent") return;
+  await change(deviceId, (s) => applyConsentUpdate(s, conn, deviceId, event.consent, ctx.log));
+}
+
 /** Commit the authenticated hello before notifying the kernel. Acknowledge service events
  * only after the kernel stores them. */
-export function createDialInHandler(
-  ctx: {
-    devices: Pick<DevicesCtx, "reportChanged" | "serviceEvent">;
-    dialIn: Pick<DialInChannel, "request">;
-    log: ExtensionContext["log"];
-    /** The plugin instance's lifecycle signal (`ctx.signal`): ends an ack in flight on revoke. */
-    signal?: AbortSignal;
-  },
-  store: DeviceLocalStore,
-): DialInHandler {
+export function createDialInHandler(ctx: DialInDeps, store: DeviceLocalStore): DialInHandler {
   /** Tells the kernel; a failure is logged (the next hello or change tells it again). */
   const tell = async (deviceId: string) => {
     try {
@@ -175,7 +333,7 @@ export function createDialInHandler(
   };
 
   /** Runs `fn` under the device's lock; tells the kernel once when the report revision moved. */
-  const change = async <T>(
+  const change: ChangeRunner = async <T>(
     deviceId: string,
     fn: (s: DeviceState) => DeviceChange<T> | HelloRefusal,
   ): Promise<T | HelloRefusal> => {
@@ -193,98 +351,9 @@ export function createDialInHandler(
     return out;
   };
 
-  /**
-   * A host service event: stored by the kernel (`ctx.devices.serviceEvent`), then acknowledged to
-   * the machine (`service.event.ack`), which drops it only then. A malformed event, one of any
-   * connection but the recorded one, and one the kernel did not store (a rejection) are never
-   * acknowledged: the machine keeps the event and resends it. A failed ack is only logged: the
-   * kernel stores each seq once, so the resend it causes is harmless.
-   */
-  const relayServiceEvent = async (
-    deviceId: string,
-    frame: unknown,
-    conn: DialInConnectionInfo,
-  ): Promise<void> => {
-    let event: ServiceEventFrame;
-    try {
-      event = parseServiceEventFrame(frame);
-    } catch (e) {
-      ctx.log.warn("dropped an invalid service event from a machine", {
-        deviceId,
-        error: errMsg(e),
-      });
-      return;
-    }
-    const { connection } = await store.state(deviceId);
-    if (!connection || !isRecorded(connection, conn)) return;
-    const expectedConnectionId = connection.connectionId;
-    const { name, seq, body } = event;
-    try {
-      await ctx.devices.serviceEvent({ deviceId, service: name, seq, body });
-    } catch (e) {
-      ctx.log.warn("the kernel did not store a host service event; the machine resends it", {
-        deviceId,
-        service: name,
-        seq,
-        error: errMsg(e),
-      });
-      return;
-    }
-    try {
-      await serviceCall(
-        ctx.dialIn,
-        deviceId,
-        { op: "service.event.ack", name, seq },
-        // the channel bounds the wait by the deadline; only the instance's revoke cuts it short
-        {
-          expectedConnectionId,
-          deadlineMs: OP_DEADLINE_MS,
-          signal: ctx.signal ?? new AbortController().signal,
-        },
-        parseServiceAck,
-      );
-    } catch (e) {
-      ctx.log.warn("could not acknowledge a stored host service event; the machine resends it", {
-        deviceId,
-        service: name,
-        seq,
-        error: errMsg(e),
-      });
-    }
-  };
-
-  const logRefusal = (deviceId: string, refusal: HelloRefusal) => {
-    ctx.log.info("refused a machine's hello", { deviceId, code: refusal.code });
-    return refusal;
-  };
-
   return {
-    async onHello(deviceId, body, signal, conn) {
-      signal.throwIfAborted();
-      if (typeof deviceId !== "string" || !DEVICE_ID.test(deviceId))
-        return refuse("local.invalid_hello", "The device id is not one this provider serves");
-      if (!validConnection(conn))
-        return refuse(
-          "local.invalid_hello",
-          "The connection has no authenticated organization or machine information",
-        );
-      if (typeof body === "object" && body !== null && "orgId" in body && body.orgId !== conn.orgId)
-        return logRefusal(deviceId, organizationMismatch());
-      let hello: DeviceHello;
-      try {
-        hello = parseDeviceFrame(body, "hello");
-      } catch (e) {
-        return refuse("local.invalid_hello", `Invalid hello: ${errMsg(e)}`);
-      }
-      const out = await change(deviceId, (s) => decideHello(s, deviceId, hello, conn)).catch(
-        (error: unknown) => {
-          if (error instanceof ConnectionOrganizationMismatch) return organizationMismatch();
-          throw error;
-        },
-      );
-      if (typeof out === "object" && out !== null && "ok" in out) return logRefusal(deviceId, out);
-      return { ok: true };
-    },
+    onHello: (deviceId, body, signal, conn) =>
+      handleHello(ctx, change, deviceId, body, signal, conn),
 
     /**
      * A `consent` event: the owner changed the consent on the machine while connected. It is
@@ -295,36 +364,7 @@ export function createDialInHandler(
      * machine's own enforcement stands), and so is a frame of any connection other than the one
      * whose hello was recorded last.
      */
-    async onFrame(deviceId, frame, conn) {
-      if ((frame as { op?: unknown } | null)?.op === "service.event")
-        return await relayServiceEvent(deviceId, frame, conn);
-      let event: ReturnType<typeof parseDeviceFrame<"event">>;
-      try {
-        event = parseDeviceFrame(frame, "event");
-      } catch (e) {
-        ctx.log.warn("dropped an invalid frame from a machine", { deviceId, error: errMsg(e) });
-        return;
-      }
-      // Network access events and their receipts belong to the gateway.
-      if (event.type !== "consent") return;
-      await change(deviceId, (s) => {
-        if (!s.connection || !isRecorded(s.connection, conn)) return { result: undefined };
-        const stored = s.connection.consent;
-        // newer: another consent file (its epoch: the machine's counting restarted), or a higher
-        // revision of the same one
-        const newer =
-          event.consent.epoch !== stored.epoch || event.consent.revision > stored.revision;
-        if (!newer) {
-          if (!sameConsent(event.consent, stored))
-            ctx.log.warn("dropped a machine's consent that is no newer than the recorded one", {
-              deviceId,
-              revision: event.consent.revision,
-            });
-          return { result: undefined };
-        }
-        return { result: undefined, connection: { ...s.connection, consent: event.consent } };
-      });
-    },
+    onFrame: (deviceId, frame, conn) => handleFrame(ctx, store, change, deviceId, frame, conn),
 
     /**
      * A revoked machine: when it is the recorded one, the epoch moves on, so what was approved

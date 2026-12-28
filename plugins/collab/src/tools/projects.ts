@@ -54,91 +54,95 @@ const PROJECT_CREATE: ToolSpec = {
   defaultPolicy: "ask",
 };
 
+type ToolCall = Parameters<Parameters<typeof guarded>[0]>[1];
+
+async function handleProjectList(deps: ToolDeps, input: Record<string, unknown>, call: ToolCall) {
+  const { db } = deps;
+  const person = personOf(call);
+  let query = db
+    .selectFrom("projects as p")
+    .innerJoin("project_members as m", (j) =>
+      j.onRef("m.project_id", "=", "p.id").on("m.account_id", "=", person),
+    )
+    .select(["p.id", "p.key", "p.name", "p.description", "p.archived", "m.role"])
+    .where("p.org_id", "=", call.orgId)
+    .where("m.org_id", "=", call.orgId)
+    .orderBy("p.key");
+  if (input.includeArchived !== true) query = query.where("p.archived", "=", false);
+  const projects = await query.execute();
+  if (projects.length === 0) {
+    return result(
+      "You are not a member of any project. Ask a project owner to add your person, or create one with project_create.",
+    );
+  }
+  const members = await db
+    .selectFrom("project_members")
+    .selectAll()
+    .where("org_id", "=", call.orgId)
+    .where(
+      "project_id",
+      "in",
+      projects.map((p) => p.id),
+    )
+    .orderBy("created_at")
+    .execute();
+  const names = await namesOf(
+    deps,
+    call.orgId,
+    members.map((m) => m.account_id),
+  );
+  const blocks = projects.map((p) => {
+    const own = members.filter((m) => m.project_id === p.id);
+    const lines = own.slice(0, MEMBERS_SHOWN).map((m) => {
+      const extra = [
+        m.function_label ? `function ${m.function_label}` : "",
+        m.default_agent_id ? `default agent ${m.default_agent_id}` : "",
+      ].filter(Boolean);
+      return `  - ${personLabel(names, m.account_id)}: ${m.role}${extra.length ? ` (${extra.join(", ")})` : ""}`;
+    });
+    if (own.length > MEMBERS_SHOWN) lines.push(`  - … ${own.length - MEMBERS_SHOWN} more`);
+    const head = `${p.key} "${p.name}"${p.archived ? " (archived)" : ""}; your role: ${p.role}`;
+    const desc = p.description ? `\n  ${p.description.slice(0, 300)}` : "";
+    return `${head}${desc}\n  Members:\n${lines.join("\n")}`;
+  });
+  return result(blocks.join("\n\n"), {
+    zh: `列出 ${projects.length} 个项目`,
+    en: `Listed ${projects.length} projects`,
+  });
+}
+
+async function handleProjectCreate(deps: ToolDeps, input: Record<string, unknown>, call: ToolCall) {
+  const { db } = deps;
+  const key = str(input, "key");
+  if (!PROJECT_KEY.test(key)) {
+    throw new ToolError(
+      `Project key "${key}" is invalid: pass 2 to 10 upper-case letters or digits starting with a letter (e.g. CAP) and retry.`,
+    );
+  }
+  const name = str(input, "name");
+  const description = optStr(input, "description");
+  const project = await writing(deps, call, (actor) =>
+    createProject(db, call.orgId, actor, {
+      key,
+      name,
+      ...(description ? { description } : {}),
+    }),
+  );
+  return result(
+    `Created project ${project.key} "${project.name}" with the item types requirement, task and bug. Your person owns it; add members on the Projects page.`,
+    { zh: `创建了项目 ${project.key}`, en: `Created project ${project.key}` },
+  );
+}
+
 /** Registers project_list and project_create. */
 export function registerProjectTools(deps: ToolDeps): void {
   const { ctx } = deps;
-
   ctx.tools.register(
     PROJECT_LIST,
-    guarded(async (input, call) => {
-      const { db } = deps;
-      const person = personOf(call);
-      let query = db
-        .selectFrom("projects as p")
-        .innerJoin("project_members as m", (j) =>
-          j.onRef("m.project_id", "=", "p.id").on("m.account_id", "=", person),
-        )
-        .select(["p.id", "p.key", "p.name", "p.description", "p.archived", "m.role"])
-        .where("p.org_id", "=", call.orgId)
-        .where("m.org_id", "=", call.orgId)
-        .orderBy("p.key");
-      if (input.includeArchived !== true) query = query.where("p.archived", "=", false);
-      const projects = await query.execute();
-      if (projects.length === 0) {
-        return result(
-          "You are not a member of any project. Ask a project owner to add your person, or create one with project_create.",
-        );
-      }
-      const members = await db
-        .selectFrom("project_members")
-        .selectAll()
-        .where("org_id", "=", call.orgId)
-        .where(
-          "project_id",
-          "in",
-          projects.map((p) => p.id),
-        )
-        .orderBy("created_at")
-        .execute();
-      const names = await namesOf(
-        deps,
-        call.orgId,
-        members.map((m) => m.account_id),
-      );
-      const blocks = projects.map((p) => {
-        const own = members.filter((m) => m.project_id === p.id);
-        const lines = own.slice(0, MEMBERS_SHOWN).map((m) => {
-          const extra = [
-            m.function_label ? `function ${m.function_label}` : "",
-            m.default_agent_id ? `default agent ${m.default_agent_id}` : "",
-          ].filter(Boolean);
-          return `  - ${personLabel(names, m.account_id)}: ${m.role}${extra.length ? ` (${extra.join(", ")})` : ""}`;
-        });
-        if (own.length > MEMBERS_SHOWN) lines.push(`  - … ${own.length - MEMBERS_SHOWN} more`);
-        const head = `${p.key} "${p.name}"${p.archived ? " (archived)" : ""}; your role: ${p.role}`;
-        const desc = p.description ? `\n  ${p.description.slice(0, 300)}` : "";
-        return `${head}${desc}\n  Members:\n${lines.join("\n")}`;
-      });
-      return result(blocks.join("\n\n"), {
-        zh: `列出 ${projects.length} 个项目`,
-        en: `Listed ${projects.length} projects`,
-      });
-    }),
+    guarded((input, call) => handleProjectList(deps, input, call)),
   );
-
   ctx.tools.register(
     PROJECT_CREATE,
-    guarded(async (input, call) => {
-      const { db } = deps;
-      const key = str(input, "key");
-      if (!PROJECT_KEY.test(key)) {
-        throw new ToolError(
-          `Project key "${key}" is invalid: pass 2 to 10 upper-case letters or digits starting with a letter (e.g. CAP) and retry.`,
-        );
-      }
-      const name = str(input, "name");
-      const description = optStr(input, "description");
-      const project = await writing(deps, call, (actor) =>
-        createProject(db, call.orgId, actor, {
-          key,
-          name,
-          ...(description ? { description } : {}),
-        }),
-      );
-      return result(
-        `Created project ${project.key} "${project.name}" with the item types requirement, task and bug. Your person owns it; add members on the Projects page.`,
-        { zh: `创建了项目 ${project.key}`, en: `Created project ${project.key}` },
-      );
-    }),
+    guarded((input, call) => handleProjectCreate(deps, input, call)),
   );
 }

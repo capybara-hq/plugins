@@ -194,20 +194,16 @@ const SCHEMA_ONE = [
 // capybara:allow-module-state 只读常量表
 const SCHEMA_LISTS = ["allOf", "anyOf", "oneOf", "prefixItems"];
 
-/**
- * OpenAPI 3.0 的模式方言 → JSON Schema 2020-12：`nullable` → 类型数组（或 enum 加 null），布尔形式的
- * `exclusiveMinimum` / `exclusiveMaximum` → 数值形式。3.1 的模式本来就是 JSON Schema，原样返回。
- */
-export function toJsonSchema(schema: unknown, v30: boolean): Record<string, unknown> {
-  if (!isObj(schema)) return {};
-  if (!v30) return schema;
-  const s: Record<string, unknown> = { ...schema };
+function applyNullable30(s: Record<string, unknown>): void {
   if (s.nullable === true) {
     if (typeof s.type === "string") s.type = [s.type, "null"];
     else if (Array.isArray(s.type) && !s.type.includes("null")) s.type = [...s.type, "null"];
     if (Array.isArray(s.enum) && !s.enum.includes(null)) s.enum = [...s.enum, null];
   }
   delete s.nullable;
+}
+
+function applyExclusiveBounds30(s: Record<string, unknown>): void {
   for (const [flag, bound] of [
     ["exclusiveMinimum", "minimum"],
     ["exclusiveMaximum", "maximum"],
@@ -220,6 +216,9 @@ export function toJsonSchema(schema: unknown, v30: boolean): Record<string, unkn
       delete s[flag];
     }
   }
+}
+
+function convertSubSchemas30(s: Record<string, unknown>): void {
   for (const k of SCHEMA_MAPS) {
     const m = s[k];
     if (isObj(m)) {
@@ -236,6 +235,20 @@ export function toJsonSchema(schema: unknown, v30: boolean): Record<string, unkn
     const l = s[k];
     if (Array.isArray(l)) s[k] = l.map((x) => toJsonSchema(x, true));
   }
+}
+
+/**
+ * Converts OpenAPI 3.0 schema dialect to JSON Schema 2020-12: `nullable` becomes a type array
+ * (or appends null to enum), boolean `exclusiveMinimum` / `exclusiveMaximum` become numeric.
+ * OpenAPI 3.1 schemas are already JSON Schema and are returned as-is.
+ */
+export function toJsonSchema(schema: unknown, v30: boolean): Record<string, unknown> {
+  if (!isObj(schema)) return {};
+  if (!v30) return schema;
+  const s: Record<string, unknown> = { ...schema };
+  applyNullable30(s);
+  applyExclusiveBounds30(s);
+  convertSubSchemas30(s);
   return s;
 }
 
@@ -280,6 +293,12 @@ export const CREDENTIAL_HEADER = /^(?:x-)?api-?key$|^x-auth-token$|-token$|-secr
 const JSON_MEDIA = /^application\/(?:[\w.+-]*\+)?json$/i;
 const baseMedia = (m: string) => (m.split(";")[0] ?? "").trim().toLowerCase();
 
+function resolveParamStyle(rawStyle: unknown, loc: ParamLocation): string {
+  if (typeof rawStyle === "string") return rawStyle;
+  if (loc === "query") return "form";
+  return "simple";
+}
+
 function mapParam(raw: unknown, v30: boolean, notes: string[]): Param | undefined {
   if (!isObj(raw)) return undefined;
   const name = str(raw.name);
@@ -311,7 +330,7 @@ function mapParam(raw: unknown, v30: boolean, notes: string[]): Param | undefine
   }
   const description = str(raw.description);
   if (description && schema.description === undefined) schema = { ...schema, description };
-  const style = typeof raw.style === "string" ? raw.style : loc === "query" ? "form" : "simple";
+  const style = resolveParamStyle(raw.style, loc);
   return {
     name,
     in: loc,
@@ -358,7 +377,76 @@ function mapBody(raw: unknown, v30: boolean, notes: string[]): RequestBody | und
   };
 }
 
-/** 读入并整理文档：版本检查 → 逐个操作展开所需部分（外部引用报错）→ 操作清单。 */
+function collectOperationParams(
+  path: string,
+  itemParams: readonly unknown[],
+  op: Record<string, unknown>,
+  v30: boolean,
+  notes: string[],
+): Param[] {
+  // Operation-level parameters override path-level parameters by (in, name).
+  const params = new Map<string, Param>();
+  const opParams = Array.isArray(op.parameters) ? op.parameters : [];
+  for (const p of [...itemParams, ...opParams]) {
+    const m = mapParam(p, v30, notes);
+    // Only header names are case-insensitive; path and query parameter names are case-sensitive.
+    if (m) params.set(`${m.in}:${m.in === "header" ? m.name.toLowerCase() : m.name}`, m);
+  }
+  // Fill in undeclared template variables in the path as required string parameters.
+  for (const [, name] of path.matchAll(/\{([^}]+)\}/g)) {
+    const key = `path:${name as string}`;
+    if (!params.has(key)) {
+      params.set(key, {
+        name: name as string,
+        in: "path",
+        required: true,
+        schema: { type: "string" },
+        style: "simple",
+        explode: false,
+        json: false,
+      });
+    }
+  }
+  return [...params.values()];
+}
+
+function buildOperation(
+  path: string,
+  method: (typeof METHODS)[number],
+  op: Record<string, unknown>,
+  itemParams: readonly unknown[],
+  fallbackServers: unknown[],
+  v30: boolean,
+): Operation {
+  const notes: string[] = [];
+  const params = collectOperationParams(path, itemParams, op, v30, notes);
+  // GET / HEAD cannot carry a request body in fetch; omit body and note it for the model.
+  let body: RequestBody | undefined;
+  if (method === "get" || method === "head") {
+    if (op.requestBody !== undefined) {
+      notes.push("The request body declared for this GET/HEAD operation is not sent.");
+    }
+  } else {
+    body = mapBody(op.requestBody, v30, notes);
+  }
+  const id = str(op.operationId) ?? derivedId(method, path);
+  const summary = str(op.summary);
+  const description = str(op.description);
+  return {
+    id,
+    toolName: toolNameOf(id),
+    method,
+    path,
+    ...(summary !== undefined && { summary }),
+    ...(description !== undefined && { description }),
+    params,
+    ...(body && { body }),
+    notes,
+    servers: Array.isArray(op.servers) ? op.servers : fallbackServers,
+  };
+}
+
+/** Loads and validates an OpenAPI document, resolving internal refs and listing all operations. */
 export function loadDocument(raw: unknown): OpenApiDocument {
   checkVersion(raw);
   const doc = raw;
@@ -372,59 +460,12 @@ export function loadDocument(raw: unknown): OpenApiDocument {
     const item = resolver.resolve(rawItem);
     if (!isObj(item)) continue;
     const itemParams = Array.isArray(item.parameters) ? item.parameters : [];
-    const itemServers = Array.isArray(item.servers) ? item.servers : undefined;
-    // 按文档里的键顺序（与作者的排列一致）
+    const fallbackServers = Array.isArray(item.servers) ? item.servers : docServers;
+    // Preserve document key order to match the author's layout.
     for (const [key, op] of Object.entries(item)) {
       const method = METHODS.find((m) => m === key);
       if (!method || !isObj(op)) continue;
-      const notes: string[] = [];
-      // 操作级参数按 (in, name) 覆盖 path 级参数
-      const params = new Map<string, Param>();
-      const opParams = Array.isArray(op.parameters) ? op.parameters : [];
-      for (const p of [...itemParams, ...opParams]) {
-        const m = mapParam(p, v30, notes);
-        // 只有头名不区分大小写；path / query 参数名区分大小写（`id` 与 `ID` 是两个参数）
-        if (m) params.set(`${m.in}:${m.in === "header" ? m.name.toLowerCase() : m.name}`, m);
-      }
-      // 路径模板里有、但没声明的变量：按必填字符串补上
-      for (const [, name] of path.matchAll(/\{([^}]+)\}/g)) {
-        const key = `path:${name as string}`;
-        if (!params.has(key)) {
-          params.set(key, {
-            name: name as string,
-            in: "path",
-            required: true,
-            schema: { type: "string" },
-            style: "simple",
-            explode: false,
-            json: false,
-          });
-        }
-      }
-      // GET / HEAD 不能带请求体（fetch 会拒绝）：不生成 body，描述里注明
-      let body: RequestBody | undefined;
-      if (method === "get" || method === "head") {
-        if (op.requestBody !== undefined) {
-          notes.push("The request body declared for this GET/HEAD operation is not sent.");
-        }
-      } else {
-        body = mapBody(op.requestBody, v30, notes);
-      }
-      const id = str(op.operationId) ?? derivedId(method, path);
-      const summary = str(op.summary);
-      const description = str(op.description);
-      operations.push({
-        id,
-        toolName: toolNameOf(id),
-        method,
-        path,
-        ...(summary !== undefined && { summary }),
-        ...(description !== undefined && { description }),
-        params: [...params.values()],
-        ...(body && { body }),
-        notes,
-        servers: Array.isArray(op.servers) ? op.servers : (itemServers ?? docServers),
-      });
+      operations.push(buildOperation(path, method, op, itemParams, fallbackServers, v30));
     }
   }
   return { doc, operations };
@@ -433,10 +474,56 @@ export function loadDocument(raw: unknown): OpenApiDocument {
 const scopesOf = (flow: Record<string, unknown>): string[] =>
   isObj(flow.scopes) ? Object.keys(flow.scopes) : [];
 
+function extractOAuth2Hints(
+  base: { scheme: string; description?: string },
+  flows: Record<string, unknown>,
+): AuthHint[] {
+  const hints: AuthHint[] = [];
+  const cc = flows.clientCredentials;
+  const ccTokenUrl = isObj(cc) ? str(cc.tokenUrl) : undefined;
+  if (isObj(cc) && ccTokenUrl) {
+    hints.push({ ...base, type: "oauth_client", tokenUrl: ccTokenUrl, scopes: scopesOf(cc) });
+  }
+  const ac = flows.authorizationCode;
+  const acTokenUrl = isObj(ac) ? str(ac.tokenUrl) : undefined;
+  const acAuthUrl = isObj(ac) ? str(ac.authorizationUrl) : undefined;
+  if (isObj(ac) && acTokenUrl && acAuthUrl) {
+    hints.push({
+      ...base,
+      type: "oauth_code",
+      authorizationUrl: acAuthUrl,
+      tokenUrl: acTokenUrl,
+      scopes: scopesOf(ac),
+    });
+  }
+  return hints;
+}
+
+function extractSchemeHints(scheme: string, s: Record<string, unknown>): AuthHint[] {
+  const description = str(s.description);
+  const base = { scheme, ...(description !== undefined && { description }) };
+  if (s.type === "apiKey") {
+    const name = str(s.name);
+    if (name && (s.in === "header" || s.in === "query")) {
+      return [{ ...base, type: "api_key", in: s.in, name }];
+    }
+    return [];
+  }
+  if (s.type === "http") {
+    const httpScheme = typeof s.scheme === "string" ? s.scheme.toLowerCase() : "";
+    if (httpScheme === "bearer") return [{ ...base, type: "bearer" }];
+    if (httpScheme === "basic") return [{ ...base, type: "basic" }];
+    return [];
+  }
+  if (s.type === "oauth2" && isObj(s.flows)) {
+    return extractOAuth2Hints(base, s.flows);
+  }
+  return [];
+}
+
 /**
- * `components.securitySchemes` → AuthHint（内核 ConnectorAuth 的形状）：apiKey（header / query）、http bearer / basic、
- * oauth2 的 clientCredentials / authorizationCode 流。cookie 里的 API key、其他 http scheme、OpenID Connect、
- * implicit / password 流不支持，略过。
+ * Maps `components.securitySchemes` to AuthHints (apiKey header/query, http bearer/basic,
+ * oauth2 clientCredentials/authorizationCode); unsupported schemes are skipped.
  */
 export function authHints(doc: Record<string, unknown>): AuthHint[] {
   const components = isObj(doc.components) ? doc.components : {};
@@ -451,38 +538,7 @@ export function authHints(doc: Record<string, unknown>): AuthHint[] {
       continue;
     }
     if (!isObj(s)) continue;
-    const description = str(s.description);
-    const base = { scheme, ...(description !== undefined && { description }) };
-    if (s.type === "apiKey") {
-      const name = str(s.name);
-      if (name && (s.in === "header" || s.in === "query")) {
-        out.push({ ...base, type: "api_key", in: s.in, name });
-      }
-    } else if (s.type === "http") {
-      const httpScheme = typeof s.scheme === "string" ? s.scheme.toLowerCase() : "";
-      if (httpScheme === "bearer") out.push({ ...base, type: "bearer" });
-      else if (httpScheme === "basic") out.push({ ...base, type: "basic" });
-    } else if (s.type === "oauth2" && isObj(s.flows)) {
-      const cc = s.flows.clientCredentials;
-      if (isObj(cc) && str(cc.tokenUrl)) {
-        out.push({
-          ...base,
-          type: "oauth_client",
-          tokenUrl: str(cc.tokenUrl) as string,
-          scopes: scopesOf(cc),
-        });
-      }
-      const ac = s.flows.authorizationCode;
-      if (isObj(ac) && str(ac.tokenUrl) && str(ac.authorizationUrl)) {
-        out.push({
-          ...base,
-          type: "oauth_code",
-          authorizationUrl: str(ac.authorizationUrl) as string,
-          tokenUrl: str(ac.tokenUrl) as string,
-          scopes: scopesOf(ac),
-        });
-      }
-    }
+    out.push(...extractSchemeHints(scheme, s));
   }
   return out;
 }
