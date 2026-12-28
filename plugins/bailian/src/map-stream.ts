@@ -19,18 +19,45 @@ export interface SseEvent {
   data: string;
 }
 
+interface SseParserState {
+  event: string;
+  data: string[];
+}
+
+function flushSseEvent(state: SseParserState): SseEvent | null {
+  const out =
+    state.data.length > 0 ? { event: state.event || "message", data: state.data.join("\n") } : null;
+  state.event = "";
+  state.data = [];
+  return out;
+}
+
+function consumeSseLine(line: string, state: SseParserState): SseEvent | null {
+  if (line === "") return flushSseEvent(state);
+  if (line.startsWith(":")) return null;
+  const i = line.indexOf(":");
+  const field = i < 0 ? line : line.slice(0, i);
+  let value = i < 0 ? "" : line.slice(i + 1);
+  if (value.startsWith(" ")) value = value.slice(1);
+  if (field === "event") state.event = value;
+  else if (field === "data") state.data.push(value);
+  return null;
+}
+
+function flushSseTail(buf: string, state: SseParserState): SseEvent | null {
+  if (buf !== "") {
+    // a last line without its newline
+    const i = buf.indexOf(":");
+    if (i >= 0 && buf.slice(0, i) === "data") state.data.push(buf.slice(i + 1).replace(/^ /, ""));
+  }
+  return flushSseEvent(state);
+}
+
 /** Splits a byte stream into server-sent events (`event:` / `data:` lines, blank-line separated). */
 export async function* parseSse(body: ReadableStream<Uint8Array>): AsyncGenerator<SseEvent> {
   const decoder = new TextDecoder();
   let buf = "";
-  let event = "";
-  let data: string[] = [];
-  const flush = (): SseEvent | null => {
-    const out = data.length > 0 ? { event: event || "message", data: data.join("\n") } : null;
-    event = "";
-    data = [];
-    return out;
-  };
+  const state: SseParserState = { event: "", data: [] };
   const reader = body.getReader();
   try {
     for (;;) {
@@ -40,26 +67,12 @@ export async function* parseSse(body: ReadableStream<Uint8Array>): AsyncGenerato
       while (nl >= 0) {
         const line = buf.slice(0, nl).replace(/\r$/, "");
         buf = buf.slice(nl + 1);
-        if (line === "") {
-          const ev = flush();
-          if (ev) yield ev;
-        } else if (!line.startsWith(":")) {
-          const i = line.indexOf(":");
-          const field = i < 0 ? line : line.slice(0, i);
-          let value = i < 0 ? "" : line.slice(i + 1);
-          if (value.startsWith(" ")) value = value.slice(1);
-          if (field === "event") event = value;
-          else if (field === "data") data.push(value);
-        }
+        const ev = consumeSseLine(line, state);
+        if (ev) yield ev;
         nl = buf.indexOf("\n");
       }
       if (done) {
-        if (buf !== "") {
-          // a last line without its newline
-          const i = buf.indexOf(":");
-          if (i >= 0 && buf.slice(0, i) === "data") data.push(buf.slice(i + 1).replace(/^ /, ""));
-        }
-        const ev = flush();
+        const ev = flushSseTail(buf, state);
         if (ev) yield ev;
         return;
       }
@@ -133,12 +146,11 @@ export function usageOf(raw: RawUsage | null): ModelUsage {
   };
 }
 
-const textOf = (content: string | { text?: string }[] | null | undefined): string =>
-  typeof content === "string"
-    ? content
-    : Array.isArray(content)
-      ? content.map((p) => (typeof p?.text === "string" ? p.text : "")).join("")
-      : "";
+function textOf(content: string | { text?: string }[] | null | undefined): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.map((p) => (typeof p?.text === "string" ? p.text : "")).join("");
+}
 
 /** Tool arguments parsed here: invalid JSON or a non-object is invalid_request. */
 function parseArguments(raw: string, name: string): Record<string, unknown> {
@@ -176,6 +188,135 @@ const GENERATION_PATH: Record<Endpoint, string> = {
   multimodal: "/api/v1/services/aigc/multimodal-generation/generation",
 };
 
+interface ToolAcc {
+  id: string;
+  name: string;
+  args: string;
+  started: boolean;
+}
+
+type RawToolCall = NonNullable<
+  NonNullable<NonNullable<NonNullable<Chunk["output"]>["choices"]>[number]["message"]>["tool_calls"]
+>[number];
+
+interface GenerationState {
+  text: string;
+  reasoning: string;
+  tools: Map<number, ToolAcc>;
+  finish: string | null;
+  usage: RawUsage | null;
+}
+
+function parseChunkEvent(ev: SseEvent): Chunk {
+  let chunk: Chunk;
+  try {
+    chunk = JSON.parse(ev.data) as Chunk;
+  } catch (cause) {
+    throw new ModelError("server", "Bailian: malformed stream event", { cause });
+  }
+  if (ev.event === "error" || (chunk.code && chunk.output === undefined)) {
+    throw errorFromBody(undefined, chunk);
+  }
+  return chunk;
+}
+
+function applyToolCallDelta(tools: Map<number, ToolAcc>, tc: RawToolCall): ModelStreamEvent[] {
+  const events: ModelStreamEvent[] = [];
+  const index = typeof tc.index === "number" ? tc.index : 0;
+  const acc = tools.get(index) ?? { id: "", name: "", args: "", started: false };
+  // The id is fixed when the call starts (synthesized if absent); an id that arrives after the
+  // start is ignored, so message_complete carries the id the start event announced
+  if (tc.id && !acc.started) acc.id = tc.id;
+  // Name assigned whole: some services repeat it in every delta
+  if (tc.function?.name) acc.name = tc.function.name;
+  const fragment = tc.function?.arguments;
+  if (fragment) acc.args += fragment;
+  tools.set(index, acc);
+  if (!acc.started) {
+    // Start once the name is known (an upstream may send the arguments first); an upstream
+    // that never sends an id gets a synthesized one, reused in message_complete
+    // No name yet: keep the arguments, start (and flush them) once the name arrives
+    if (acc.name === "") return events;
+    acc.id = acc.id !== "" ? acc.id : `call_${index}`;
+    acc.started = true;
+    events.push({ type: "tool_call_start", id: acc.id, name: acc.name });
+    if (acc.args !== "") events.push({ type: "tool_call_delta", id: acc.id, input: acc.args });
+  } else if (fragment) {
+    events.push({ type: "tool_call_delta", id: acc.id, input: fragment });
+  }
+  return events;
+}
+
+function processChunk(
+  chunk: Chunk,
+  state: GenerationState,
+  dropCalls: boolean,
+): ModelStreamEvent[] {
+  const events: ModelStreamEvent[] = [];
+  if (chunk.usage) state.usage = chunk.usage;
+  const choice = chunk.output?.choices?.[0];
+  const msg = choice?.message;
+  const r = msg?.reasoning_content;
+  if (typeof r === "string" && r !== "") {
+    state.reasoning += r;
+    events.push({ type: "thinking_delta", text: r });
+  }
+  const delta = textOf(msg?.content);
+  if (delta !== "") {
+    state.text += delta;
+    events.push({ type: "text_delta", text: delta });
+  }
+  // toolChoice "none" is enforced here, not by the request (toolCallsDropped)
+  for (const tc of dropCalls ? [] : (msg?.tool_calls ?? [])) {
+    events.push(...applyToolCallDelta(state.tools, tc));
+  }
+  const f = choice?.finish_reason;
+  if (typeof f === "string" && f !== "" && f !== "null") {
+    state.finish = f;
+  }
+  return events;
+}
+
+function buildBaseContent(model: string, state: GenerationState): ContentBlock[] {
+  const content: ContentBlock[] = [];
+  if (state.reasoning !== "") {
+    content.push({
+      type: "thinking",
+      text: state.reasoning,
+      opaque: {
+        provider: PROVIDER,
+        model,
+        data: { field: "reasoning_content" } satisfies ThinkingOpaque,
+      },
+    });
+  }
+  if (state.text !== "") content.push({ type: "text", text: state.text });
+  return content;
+}
+
+function* emitAndBuildToolCalls(
+  calls: ToolAcc[],
+  content: ContentBlock[],
+  signal: AbortSignal,
+): Generator<ModelStreamEvent> {
+  for (const [i, c] of calls.entries()) {
+    if (c.name === "") {
+      throw new ModelError("invalid_request", `Tool call #${i} has no function name`);
+    }
+    // A call without arguments streamed no fragment: announce its input once, as `{}`
+    if (c.args.trim() === "") {
+      yield { type: "tool_call_delta", id: c.id, input: "{}" };
+      if (signal.aborted) throw aborted();
+    }
+    content.push({
+      type: "tool_call",
+      id: c.id,
+      name: c.name,
+      input: parseArguments(c.args, c.name),
+    });
+  }
+}
+
 /**
  * One native streaming generation as model-provider@2 events: ends with exactly one
  * message_complete or throws ModelError (an `event:error` by its code, a stream ending before a
@@ -210,109 +351,38 @@ export async function* streamGeneration(
     if (!res.ok) throw await errorFromResponse(res);
     if (res.body === null) throw new ModelError("network", "Bailian: empty response body");
 
-    let text = "";
-    let reasoning = "";
-    const tools = new Map<number, { id: string; name: string; args: string; started: boolean }>();
-    let finish: string | null = null;
-    let usage: RawUsage | null = null;
+    const state: GenerationState = {
+      text: "",
+      reasoning: "",
+      tools: new Map<number, ToolAcc>(),
+      finish: null,
+      usage: null,
+    };
     for await (const ev of parseSse(res.body)) {
       if (signal.aborted) throw aborted();
-      let chunk: Chunk;
-      try {
-        chunk = JSON.parse(ev.data) as Chunk;
-      } catch (cause) {
-        throw new ModelError("server", "Bailian: malformed stream event", { cause });
-      }
-      if (ev.event === "error" || (chunk.code && chunk.output === undefined)) {
-        throw errorFromBody(undefined, chunk);
-      }
-      if (chunk.usage) usage = chunk.usage;
-      const choice = chunk.output?.choices?.[0];
-      const msg = choice?.message;
-      const r = msg?.reasoning_content;
-      if (typeof r === "string" && r !== "") {
-        reasoning += r;
-        yield { type: "thinking_delta", text: r };
-      }
-      const delta = textOf(msg?.content);
-      if (delta !== "") {
-        text += delta;
-        yield { type: "text_delta", text: delta };
-      }
-      // toolChoice "none" is enforced here, not by the request (toolCallsDropped)
-      for (const tc of dropCalls ? [] : (msg?.tool_calls ?? [])) {
-        const index = typeof tc.index === "number" ? tc.index : 0;
-        const acc = tools.get(index) ?? { id: "", name: "", args: "", started: false };
-        // The id is fixed when the call starts (synthesized if absent); an id that arrives after the
-        // start is ignored, so message_complete carries the id the start event announced
-        if (tc.id && !acc.started) acc.id = tc.id;
-        // Name assigned whole: some services repeat it in every delta
-        if (tc.function?.name) acc.name = tc.function.name;
-        const fragment = tc.function?.arguments;
-        if (fragment) acc.args += fragment;
-        tools.set(index, acc);
-        if (!acc.started) {
-          // Start once the name is known (an upstream may send the arguments first); an upstream
-          // that never sends an id gets a synthesized one, reused in message_complete
-          // No name yet: keep the arguments, start (and flush them) once the name arrives
-          if (acc.name === "") continue;
-          acc.id = acc.id !== "" ? acc.id : `call_${index}`;
-          acc.started = true;
-          yield { type: "tool_call_start", id: acc.id, name: acc.name };
-          if (acc.args !== "") yield { type: "tool_call_delta", id: acc.id, input: acc.args };
-        } else if (fragment) {
-          yield { type: "tool_call_delta", id: acc.id, input: fragment };
-        }
-      }
-      const f = choice?.finish_reason;
-      if (typeof f === "string" && f !== "" && f !== "null") {
-        finish = f;
-        // The last event carries the final usage; the server closes the stream after it
-        break;
-      }
+      const chunk = parseChunkEvent(ev);
+      for (const out of processChunk(chunk, state, dropCalls)) yield out;
+      // The last event carries the final usage; the server closes the stream after it
+      if (state.finish !== null) break;
     }
     if (signal.aborted) throw aborted();
-    if (finish === null) {
+    if (state.finish === null) {
       throw new ModelError("network", "Bailian: stream ended before finish_reason");
     }
 
-    const content: ContentBlock[] = [];
-    if (reasoning !== "") {
-      content.push({
-        type: "thinking",
-        text: reasoning,
-        opaque: {
-          provider: PROVIDER,
-          model: req.model,
-          data: { field: "reasoning_content" } satisfies ThinkingOpaque,
-        },
-      });
-    }
-    if (text !== "") content.push({ type: "text", text });
+    const content = buildBaseContent(req.model, state);
     // Cut by max tokens: the arguments are incomplete, the calls are not returned
     const calls =
-      finish === "length" ? [] : [...tools.entries()].sort(([a], [b]) => a - b).map(([, c]) => c);
-    for (const [i, c] of calls.entries()) {
-      if (c.name === "")
-        throw new ModelError("invalid_request", `Tool call #${i} has no function name`);
-      // A call without arguments streamed no fragment: announce its input once, as `{}`
-      if (c.args.trim() === "") {
-        yield { type: "tool_call_delta", id: c.id, input: "{}" };
-        if (signal.aborted) throw aborted();
-      }
-      content.push({
-        type: "tool_call",
-        id: c.id,
-        name: c.name,
-        input: parseArguments(c.args, c.name),
-      });
-    }
+      state.finish === "length"
+        ? []
+        : [...state.tools.entries()].sort(([a], [b]) => a - b).map(([, c]) => c);
+    yield* emitAndBuildToolCalls(calls, content, signal);
     if (signal.aborted) throw aborted();
     yield {
       type: "message_complete",
       content,
-      stopReason: stopReasonOf(finish, calls.length > 0),
-      usage: usageOf(usage),
+      stopReason: stopReasonOf(state.finish, calls.length > 0),
+      usage: usageOf(state.usage),
     };
   } catch (e) {
     throw toModelError(e, signal);

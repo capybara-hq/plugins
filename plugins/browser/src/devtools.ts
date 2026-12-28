@@ -444,12 +444,7 @@ function fillFormTool(deps: BrowserDeps): ToolHandler {
           `Field ${refLabel} in browser_fill_form requires exactly one of text, checked, or values; pass one of them and retry.`,
         );
       }
-      const value =
-        field.text !== undefined
-          ? field.text
-          : field.checked !== undefined
-            ? field.checked
-            : field.values;
+      const [value] = provided;
       return { ref: field.ref, value };
     });
     return toResult(await runRequest(deps, call, { op: "fill_form", fields } as ToolOp));

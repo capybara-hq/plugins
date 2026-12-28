@@ -131,13 +131,23 @@ const NO_CAPABILITIES = {
   midConversationSystem: false,
 };
 
+function formatDisplayName(
+  id: string,
+  name: string | undefined,
+  version: string | undefined,
+): string {
+  if (name === undefined) return id;
+  if (version === undefined) return name;
+  return `${name} (${version})`;
+}
+
 function mapModel(raw: RawModel, id: string, kind: ModelKind): ModelInfo {
   const name = typeof raw.name === "string" && raw.name !== "" ? raw.name : undefined;
   const version = typeof raw.version === "string" && raw.version !== "" ? raw.version : undefined;
   const publisher = publisherOf(name ?? id);
   const common = {
     id,
-    displayName: name !== undefined ? (version !== undefined ? `${name} (${version})` : name) : id,
+    displayName: formatDisplayName(id, name, version),
     kind,
     ...(publisher !== undefined ? { publisher } : {}),
   };
@@ -218,18 +228,12 @@ export interface ArkCatalog {
 
 export const nameVersionKey = (name: string, version: string) => `${name}\u0000${version}`;
 
-/**
- * `GET {baseUrl}/models` with the inference key: the models the platform serves, as ModelInfo.
- * One odd entry is skipped, never the whole list. The account's inference endpoints (`ep-…`) are
- * not in it: they come from the control plane's ListEndpoints when management keys are set
- * (see `withEndpoints`).
- */
-export async function listArkModels(
+async function fetchModelListData(
   baseUrl: string,
   apiKey: string | undefined,
   http: typeof fetch,
   signal?: AbortSignal,
-): Promise<ArkCatalog> {
+): Promise<unknown[]> {
   const timeoutSignal = AbortSignal.timeout(LIST_TIMEOUT_MS);
   let res: Response;
   try {
@@ -263,10 +267,14 @@ export async function listArkModels(
   if (!Array.isArray(body.data)) {
     throw new ModelError("server", "Ark: the model list has no data array");
   }
+  return body.data;
+}
+
+function buildArkCatalog(entries: unknown[]): ArkCatalog {
   const models: ModelInfo[] = [];
   const byNameVersion = new Map<string, ModelInfo>();
   const seen = new Set<string>();
-  for (const entry of body.data) {
+  for (const entry of entries) {
     if (typeof entry !== "object" || entry === null) continue;
     const raw = entry as RawModel;
     if (typeof raw.id !== "string" || raw.id === "" || seen.has(raw.id)) continue;
@@ -281,6 +289,22 @@ export async function listArkModels(
     }
   }
   return { models, byNameVersion };
+}
+
+/**
+ * `GET {baseUrl}/models` with the inference key: the models the platform serves, as ModelInfo.
+ * One odd entry is skipped, never the whole list. The account's inference endpoints (`ep-…`) are
+ * not in it: they come from the control plane's ListEndpoints when management keys are set
+ * (see `withEndpoints`).
+ */
+export async function listArkModels(
+  baseUrl: string,
+  apiKey: string | undefined,
+  http: typeof fetch,
+  signal?: AbortSignal,
+): Promise<ArkCatalog> {
+  const entries = await fetchModelListData(baseUrl, apiKey, http, signal);
+  return buildArkCatalog(entries);
 }
 
 /**

@@ -122,52 +122,16 @@ type Mapped =
   | { info: ModelInfo }
   | { skip: "unverified" | "no-kind" | "unknown-embedding" | "invalid" };
 
-/** One list entry → ModelInfo, or why it is left out. */
-export function mapModel(raw: RawModel): Mapped {
-  const id = raw.model;
-  if (typeof id !== "string" || id === "" || !Array.isArray(raw.capabilities)) {
-    return { skip: "invalid" };
-  }
-  if (!VERIFIED_INFERENCE_PROVIDERS.includes(String(raw.inference_provider))) {
-    return { skip: "unverified" };
-  }
-  const caps = strings(raw.capabilities);
-  const kind = kindOf(id, caps);
-  if (kind === "skip") return { skip: "no-kind" };
-  if (kind === "unknown-embedding") return { skip: "unknown-embedding" };
-  const features = strings(raw.features);
-  const info = raw.model_info ?? {};
-  const contextWindow =
-    positive(info.context_window) ?? positive(info.max_input_tokens) ?? DEFAULT_CONTEXT_WINDOW;
-  const maxOutputTokens = positive(info.max_output_tokens) ?? DEFAULT_MAX_OUTPUT_TOKENS;
-  const reasoning = kind === "chat" && caps.includes("Reasoning");
-  const out: ModelInfo = {
-    id,
-    displayName: typeof raw.name === "string" && raw.name !== "" ? raw.name : id,
-    kind,
-    ...(typeof raw.provider === "string" && raw.provider !== "" ? { publisher: raw.provider } : {}),
-    ...(typeof raw.description === "string" && raw.description !== ""
-      ? { description: raw.description }
-      : {}),
-    contextWindow: kind === "chat" ? contextWindow : (positive(info.context_window) ?? 0),
-    maxOutputTokens: kind === "chat" ? maxOutputTokens : 0,
-    capabilities: {
-      tools: kind === "chat" && features.includes("function-calling"),
-      // VU / request_modality from the list (live 2026-11-08)
-      vision: kind === "chat" && isVision(raw),
-      reasoning,
-      // Mid-conversation system turns go out as in-place "[system] " user text: whether every
-      // hosted model keeps a native mid-history system message in position is not established.
-      midConversationSystem: false,
-      // Native generation takes no inline documents (qwen-long / doc-turbo use uploaded file ids)
-      documents: false,
-    },
-    parameters:
-      kind === "chat"
-        ? [...(reasoning ? [thinkingKnob] : []), temperatureKnob, maxOutputKnob(maxOutputTokens)]
-        : [],
-    ...(reasoning ? { streamIdleTimeoutMs: REASONING_STREAM_IDLE_MS } : {}),
-  };
+const nonEmptyString = (v: unknown): string | undefined =>
+  typeof v === "string" && v !== "" ? v : undefined;
+
+function applyKindDetails(
+  out: ModelInfo,
+  id: string,
+  kind: ModelKind,
+  raw: RawModel,
+  features: string[],
+): void {
   if (kind === "chat" && features.includes("cache")) {
     const c = id.startsWith("qwen4") ? CACHE_5M_1H : CACHE_5M;
     out.cache = { ...c, ttlOptions: [...c.ttlOptions] };
@@ -191,6 +155,57 @@ export function mapModel(raw: RawModel): Mapped {
       };
     }
   }
+}
+
+function chatParameters(reasoning: boolean, maxOutputTokens: number): ModelParameter[] {
+  return [...(reasoning ? [thinkingKnob] : []), temperatureKnob, maxOutputKnob(maxOutputTokens)];
+}
+
+/** One list entry → ModelInfo, or why it is left out. */
+export function mapModel(raw: RawModel): Mapped {
+  const id = raw.model;
+  if (typeof id !== "string" || id === "" || !Array.isArray(raw.capabilities)) {
+    return { skip: "invalid" };
+  }
+  if (!VERIFIED_INFERENCE_PROVIDERS.includes(String(raw.inference_provider))) {
+    return { skip: "unverified" };
+  }
+  const caps = strings(raw.capabilities);
+  const kind = kindOf(id, caps);
+  if (kind === "skip") return { skip: "no-kind" };
+  if (kind === "unknown-embedding") return { skip: "unknown-embedding" };
+  const features = strings(raw.features);
+  const info = raw.model_info ?? {};
+  const contextWindow =
+    positive(info.context_window) ?? positive(info.max_input_tokens) ?? DEFAULT_CONTEXT_WINDOW;
+  const maxOutputTokens = positive(info.max_output_tokens) ?? DEFAULT_MAX_OUTPUT_TOKENS;
+  const isChat = kind === "chat";
+  const reasoning = isChat && caps.includes("Reasoning");
+  const publisher = nonEmptyString(raw.provider);
+  const description = nonEmptyString(raw.description);
+  const out: ModelInfo = {
+    id,
+    displayName: nonEmptyString(raw.name) ?? id,
+    kind,
+    ...(publisher !== undefined ? { publisher } : {}),
+    ...(description !== undefined ? { description } : {}),
+    contextWindow: isChat ? contextWindow : (positive(info.context_window) ?? 0),
+    maxOutputTokens: isChat ? maxOutputTokens : 0,
+    capabilities: {
+      tools: isChat && features.includes("function-calling"),
+      // VU / request_modality from the list (live 2026-11-08)
+      vision: isChat && isVision(raw),
+      reasoning,
+      // Mid-conversation system turns go out as in-place "[system] " user text: whether every
+      // hosted model keeps a native mid-history system message in position is not established.
+      midConversationSystem: false,
+      // Native generation takes no inline documents (qwen-long / doc-turbo use uploaded file ids)
+      documents: false,
+    },
+    parameters: isChat ? chatParameters(reasoning, maxOutputTokens) : [],
+    ...(reasoning ? { streamIdleTimeoutMs: REASONING_STREAM_IDLE_MS } : {}),
+  };
+  applyKindDetails(out, id, kind, raw, features);
   return { info: out };
 }
 

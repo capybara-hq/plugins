@@ -44,6 +44,48 @@ export interface SiteGrantLease {
 
 export type RegisterSiteGrant = (verify: SiteGrantLease["verify"]) => void;
 
+function verifySiteApproval(
+  approval: RequestConversation["siteAccess"] | null,
+  origin: URL | undefined,
+  action: SiteAccessAction,
+  detail: string,
+): void {
+  if (origin === undefined || approval == null || approval.origin !== origin.origin) {
+    const moved = origin === undefined ? "" : ` to ${JSON.stringify(origin.origin)}`;
+    throw new SiteAccessRefusal(`The page moved${moved} since the approval. Call the tool again.`);
+  }
+  const validSource =
+    approval.source === "human" ||
+    approval.source === "review-model" ||
+    approval.source === "full-access";
+  if (
+    !validSource ||
+    approval.action !== action ||
+    detail.length === 0 ||
+    detail.length > MAX_TEXT ||
+    approval.detailSha256 !== createHash("sha256").update(detail, "utf8").digest("hex")
+  ) {
+    throw new SiteAccessRefusal(
+      "The action or its inputs changed since approval. Call the tool again.",
+    );
+  }
+}
+
+function findActiveSiteGrant(
+  siteGrants: RequestConversation["siteGrants"],
+  origin: string,
+  action: SiteAccessAction,
+  now: number,
+) {
+  if (!Array.isArray(siteGrants) || siteGrants.length > 20) return undefined;
+  return siteGrants.find((entry) => {
+    if (entry?.origin !== origin || entry.action !== action || typeof entry.expiresAt !== "string")
+      return false;
+    const expires = Date.parse(entry.expiresAt);
+    return expires > now && new Date(expires).toISOString() === entry.expiresAt;
+  });
+}
+
 /** Authorize only this action and origin. Neither approvals nor grants are retained. */
 export function requireSiteAccess(
   req: Pick<RequestConversation, "siteAccess" | "siteGrants">,
@@ -52,26 +94,8 @@ export function requireSiteAccess(
   detail: string,
   register?: RegisterSiteGrant,
 ): SiteGrantLease | undefined {
-  const approval = req.siteAccess;
-  if (approval !== undefined) {
-    if (origin === undefined || approval?.origin !== origin.origin) {
-      const moved = origin === undefined ? "" : ` to ${JSON.stringify(origin.origin)}`;
-      throw new SiteAccessRefusal(
-        `The page moved${moved} since the approval. Call the tool again.`,
-      );
-    }
-    if (
-      (approval.source !== "human" &&
-        approval.source !== "review-model" &&
-        approval.source !== "full-access") ||
-      approval.action !== action ||
-      detail.length === 0 ||
-      detail.length > MAX_TEXT ||
-      approval.detailSha256 !== createHash("sha256").update(detail, "utf8").digest("hex")
-    )
-      throw new SiteAccessRefusal(
-        "The action or its inputs changed since approval. Call the tool again.",
-      );
+  if (req.siteAccess !== undefined) {
+    verifySiteApproval(req.siteAccess, origin, action, detail);
     return undefined;
   }
   if (origin === undefined)
@@ -85,20 +109,7 @@ export function requireSiteAccess(
     throw new SiteAccessRefusal(
       "The site request is too long to approve. Pass a shorter script or selection.",
     );
-  const now = Date.now();
-  const grant =
-    Array.isArray(req.siteGrants) && req.siteGrants.length <= 20
-      ? req.siteGrants.find((entry) => {
-          if (
-            entry?.origin !== origin.origin ||
-            entry.action !== action ||
-            typeof entry.expiresAt !== "string"
-          )
-            return false;
-          const expires = Date.parse(entry.expiresAt);
-          return expires > now && new Date(expires).toISOString() === entry.expiresAt;
-        })
-      : undefined;
+  const grant = findActiveSiteGrant(req.siteGrants, origin.origin, action, Date.now());
   if (grant !== undefined) {
     const expires = Date.parse(grant.expiresAt);
     const lease: SiteGrantLease = {
@@ -271,13 +282,7 @@ async function formatValue(
   }
 }
 
-export async function evaluateSite(
-  ctx: BrowserContext,
-  page: Page,
-  req: EvalOptions,
-  locate: (ref: string) => Promise<Locator>,
-  register?: RegisterSiteGrant,
-): Promise<string> {
+function validateEvalRequest(req: EvalOptions): number {
   if (typeof req.expression !== "string" || req.expression.length > MAX_TEXT)
     throw new Error("Pass a JavaScript expression of at most 20,000 characters.");
   if (req.ref !== undefined && (typeof req.ref !== "string" || req.ref.length > 40))
@@ -285,16 +290,14 @@ export async function evaluateSite(
   const timeout = req.timeoutMs ?? 10_000;
   if (!Number.isInteger(timeout) || timeout < 1000 || timeout > 60_000)
     throw new Error("Pass a timeoutMs between 1000 and 60000.");
-  const cdp = await ctx.newCDPSession(page);
-  const document = await frame(cdp).catch(async (error: unknown) => {
-    await cdp.detach().catch(() => undefined);
-    throw error;
-  });
-  const origin = documentOrigin(document);
-  const logs: string[] = [];
+  return timeout;
+}
+
+function attachEvalListeners(cdp: CDPSession, frameId: string, logs: string[]) {
   let current: DocumentContext | undefined;
+  let executing: number | undefined;
   cdp.on("Runtime.executionContextCreated", ({ context }) => {
-    if (context.auxData?.isDefault && context.auxData.frameId === document.id) current = context;
+    if (context.auxData?.isDefault && context.auxData.frameId === frameId) current = context;
   });
   cdp.on("Runtime.executionContextDestroyed", (event) => {
     if (event.executionContextUniqueId === current?.uniqueId) current = undefined;
@@ -302,7 +305,6 @@ export async function evaluateSite(
   cdp.on("Runtime.executionContextsCleared", () => {
     current = undefined;
   });
-  let executing: number | undefined;
   cdp.on("Runtime.consoleAPICalled", (event) => {
     if (event.executionContextId !== executing || logs.length >= 20) return;
     const line = event.args
@@ -311,7 +313,109 @@ export async function evaluateSite(
       .join(" ");
     logs.push(`${event.type} ${quoted(line, 1_000)}`);
   });
+  return {
+    getCurrent: () => current,
+    setExecuting: (id: number) => {
+      executing = id;
+    },
+  };
+}
+
+async function prepareRefExpression(
+  page: Page,
+  ref: string,
+  rawExpression: string,
+  timeout: number,
+  locate: (ref: string) => Promise<Locator>,
+  check: () => Promise<void>,
+  grant: SiteGrantLease | undefined,
+): Promise<{ expression: string; cleanup: () => Promise<void> }> {
   const marker = `data-capybara-${randomBytes(12).toString("hex")}`;
+  const loc = await locate(ref);
+  await check();
+  grant?.verify();
+  const handle = await loc.elementHandle({ timeout });
+  let marked = false;
+  const cleanup = async () => {
+    try {
+      if (marked) {
+        await check();
+        grant?.verify();
+        await handle.evaluate((el, attr) => el.removeAttribute(attr), marker);
+      }
+    } catch {
+      // The marker belongs to the original document. Its cleanup cannot run later on
+      // another document or with an expired grant.
+    } finally {
+      await handle.dispose().catch(() => undefined);
+    }
+  };
+  try {
+    if ((await handle.ownerFrame()) !== page.mainFrame())
+      throw new Error("Pass a ref from the main frame to browser_evaluate.");
+    await check();
+    grant?.verify();
+    marked = true;
+    await handle.evaluate((el, attr) => el.setAttribute(attr, ""), marker);
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
+  const expression = `(() => {
+        const el = document.querySelector(${JSON.stringify(`[${marker}]`)});
+        if (!el) throw new Error("The element moved; take a new browser_snapshot and retry.");
+        el.removeAttribute(${JSON.stringify(marker)});
+        return new Function("el", ${JSON.stringify(rawExpression)})(el);
+      })()`;
+  return { expression, cleanup };
+}
+
+function handleEvaluateError(error: unknown): undefined {
+  const message = error instanceof Error ? error.message : "";
+  if (/terminat|timed out/i.test(message))
+    throw new Error("The script timed out; retry with a shorter expression.");
+  if (/context|navigat/i.test(message))
+    throw new Error("The page moved while the script was running; use browser_snapshot and retry.");
+  if (/returned by value|serializ|reference chain/i.test(message)) return undefined;
+  throw new Error("The browser could not run the script; check the expression and retry.");
+}
+
+function formatEvaluateOutput(
+  value: string,
+  logs: string[],
+  grantNote: string | undefined,
+): string {
+  const limit = MAX_TEXT - 15 - (grantNote === undefined ? 0 : grantNote.length + 1);
+  const last = value.charCodeAt(limit - 1);
+  const end = value.length > limit && last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit;
+  const result = value.slice(0, end);
+  const lines = [
+    ...(grantNote === undefined ? [] : [grantNote]),
+    `Result: ${result}${value.length > result.length ? " (cut)" : ""}`,
+  ];
+  for (const log of logs) {
+    if (lines.join("\n").length + log.length + 1 > MAX_TEXT) break;
+    lines.push(log);
+  }
+  return lines.join("\n");
+}
+
+export async function evaluateSite(
+  ctx: BrowserContext,
+  page: Page,
+  req: EvalOptions,
+  locate: (ref: string) => Promise<Locator>,
+  register?: RegisterSiteGrant,
+): Promise<string> {
+  const timeout = validateEvalRequest(req);
+  const cdp = await ctx.newCDPSession(page);
+  const document = await frame(cdp).catch(async (error: unknown) => {
+    await cdp.detach().catch(() => undefined);
+    throw error;
+  });
+  const origin = documentOrigin(document);
+  const logs: string[] = [];
+  const listeners = attachEvalListeners(cdp, document.id, logs);
   let cleanup: (() => Promise<void>) | undefined;
   let grant: SiteGrantLease | undefined;
   try {
@@ -320,67 +424,39 @@ export async function evaluateSite(
         ? req.expression
         : `Element ref ${JSON.stringify(req.ref)}\n${req.expression}`;
     grant = requireSiteAccess(req, origin, "evaluate", detail, register);
-    const grantNote = grant?.note;
     grant?.verify();
     const check = async () => {
       if (!documentUnchanged(document, await frame(cdp))) throw new SiteAccessRefusal();
     };
     await cdp.send("Runtime.enable");
     grant?.verify();
-    const context = current;
+    const context = listeners.getCurrent();
     if (context === undefined || parseOrigin(context.origin)?.origin !== origin?.origin)
       throw new SiteAccessRefusal();
     let expression = req.expression;
     if (req.ref !== undefined) {
-      const loc = await locate(req.ref);
-      await check();
-      grant?.verify();
-      const handle = await loc.elementHandle({ timeout });
-      let marked = false;
-      cleanup = async () => {
-        try {
-          if (marked) {
-            await check();
-            grant?.verify();
-            await handle.evaluate((el, attr) => el.removeAttribute(attr), marker);
-          }
-        } catch {
-          // The marker belongs to the original document. Its cleanup cannot run later on
-          // another document or with an expired grant.
-        } finally {
-          await handle.dispose().catch(() => undefined);
-        }
-      };
-      if ((await handle.ownerFrame()) !== page.mainFrame())
-        throw new Error("Pass a ref from the main frame to browser_evaluate.");
-      await check();
-      grant?.verify();
-      marked = true;
-      await handle.evaluate((el, attr) => el.setAttribute(attr, ""), marker);
-      expression = `(() => {
-        const el = document.querySelector(${JSON.stringify(`[${marker}]`)});
-        if (!el) throw new Error("The element moved; take a new browser_snapshot and retry.");
-        el.removeAttribute(${JSON.stringify(marker)});
-        return new Function("el", ${JSON.stringify(expression)})(el);
-      })()`;
+      const prepared = await prepareRefExpression(
+        page,
+        req.ref,
+        req.expression,
+        timeout,
+        locate,
+        check,
+        grant,
+      );
+      expression = prepared.expression;
+      cleanup = prepared.cleanup;
     }
-    if (!documentUnchanged(document, await frame(cdp)) || current?.uniqueId !== context.uniqueId)
+    if (
+      !documentUnchanged(document, await frame(cdp)) ||
+      listeners.getCurrent()?.uniqueId !== context.uniqueId
+    )
       throw new SiteAccessRefusal();
-    executing = context.id;
+    listeners.setExecuting(context.id);
     const deadline = Date.now() + timeout;
     grant?.verify();
     const out = await evaluateInContext(cdp, expression, context.uniqueId, timeout).catch(
-      (error: unknown) => {
-        const message = error instanceof Error ? error.message : "";
-        if (/terminat|timed out/i.test(message))
-          throw new Error("The script timed out; retry with a shorter expression.");
-        if (/context|navigat/i.test(message))
-          throw new Error(
-            "The page moved while the script was running; use browser_snapshot and retry.",
-          );
-        if (/returned by value|serializ|reference chain/i.test(message)) return undefined;
-        throw new Error("The browser could not run the script; check the expression and retry.");
-      },
+      handleEvaluateError,
     );
     grant?.verify();
     if (out?.exceptionDetails !== undefined) {
@@ -393,19 +469,7 @@ export async function evaluateSite(
       out === undefined
         ? "(non-serializable result)"
         : await formatValue(cdp, out.result, deadline - Date.now(), grant);
-    const limit = MAX_TEXT - 15 - (grantNote === undefined ? 0 : grantNote.length + 1);
-    const last = value.charCodeAt(limit - 1);
-    const end = value.length > limit && last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit;
-    const result = value.slice(0, end);
-    const lines = [
-      ...(grantNote === undefined ? [] : [grantNote]),
-      `Result: ${result}${value.length > result.length ? " (cut)" : ""}`,
-    ];
-    for (const log of logs) {
-      if (lines.join("\n").length + log.length + 1 > MAX_TEXT) break;
-      lines.push(log);
-    }
-    return lines.join("\n");
+    return formatEvaluateOutput(value, logs, grant?.note);
   } finally {
     await cleanup?.();
     await cdp.detach().catch(() => undefined);
@@ -445,6 +509,123 @@ class StorageReport {
   }
 }
 
+function validateStorageRequest(req: StorageOptions): readonly StorageKind[] {
+  if (req.action !== "list" && req.action !== "clear")
+    throw new Error("Pass list or clear as the browser_storage action.");
+  const kinds = req.kinds ?? STORAGE_KINDS;
+  if (!Array.isArray(kinds) || !kinds.every((kind) => STORAGE_KINDS.includes(kind)))
+    throw new Error("Pass cookies, localStorage, or sessionStorage as storage kinds.");
+  if (req.name !== undefined && typeof req.name !== "string")
+    throw new Error("Pass the cookie name or storage key as text.");
+  return kinds;
+}
+
+async function handleCookieStorage(
+  ctx: BrowserContext,
+  selected: URL,
+  req: StorageOptions,
+  check: () => Promise<void>,
+  grant: SiteGrantLease | undefined,
+  report: StorageReport,
+  cleared: string[],
+): Promise<void> {
+  await check();
+  grant?.verify();
+  const cookies = (await ctx.cookies(selected.href)).filter(
+    (c) => req.name === undefined || c.name === req.name,
+  );
+  grant?.verify();
+  if (req.action === "clear") {
+    for (const cookie of cookies) {
+      await check();
+      grant?.verify();
+      await ctx.clearCookies({ domain: cookie.domain, path: cookie.path, name: cookie.name });
+    }
+    cleared.push(`${cookies.length} cookies`);
+    return;
+  }
+  for (const cookie of cookies) {
+    const value = cookie.httpOnly ? "(HttpOnly: value hidden)" : quoted(cookie.value, 200);
+    const bytes = Buffer.byteLength(cookie.name) + Buffer.byteLength(cookie.value);
+    report.add(
+      `Cookie ${quoted(cookie.name, 500)} = ${value} (${quoted(cookie.domain, 300)}, path ${quoted(cookie.path, 300)}, ${cookie.expires < 0 ? "session" : `expires ${cookie.expires}`}, ${bytes} bytes, ${cookie.secure ? "Secure, " : ""}SameSite=${cookie.sameSite}).`,
+    );
+  }
+}
+
+async function inspectDomStorage(
+  session: CDPSession,
+  document: Frame,
+  kind: "localStorage" | "sessionStorage",
+  req: StorageOptions,
+  grant: SiteGrantLease | undefined,
+  report: StorageReport,
+  cleared: string[],
+): Promise<void> {
+  grant?.verify();
+  const { storageKey } = await session.send("Storage.getStorageKeyForFrame", {
+    frameId: document.id,
+  });
+  if (!documentUnchanged(document, await frame(session))) throw new SiteAccessRefusal();
+  const storageId = { storageKey, isLocalStorage: kind === "localStorage" };
+  grant?.verify();
+  if (req.action === "clear") {
+    if (req.name === undefined) await session.send("DOMStorage.clear", { storageId });
+    else await session.send("DOMStorage.removeDOMStorageItem", { storageId, key: req.name });
+    cleared.push(`${kind}${req.name === undefined ? "" : ` key ${quoted(req.name, 500)}`}`);
+    return;
+  }
+  const { entries } = await session.send("DOMStorage.getDOMStorageItems", { storageId });
+  if (!documentUnchanged(document, await frame(session))) throw new SiteAccessRefusal();
+  grant?.verify();
+  for (const [name, value] of entries) {
+    if (name !== undefined && value !== undefined && (req.name === undefined || name === req.name))
+      report.add(`${kind} ${quoted(name, 500)} = ${quoted(value, 500)}`);
+  }
+}
+
+function resolveStorageOrigin(req: StorageOptions, active: URL | undefined): URL | undefined {
+  const selected = req.origin === undefined ? active : parseOrigin(req.origin);
+  // A foreign site is eligible only while its own document is active.
+  if (selected !== undefined && !isLoopback(selected) && selected.origin !== active?.origin) {
+    if (req.siteAccess !== undefined) throw new SiteAccessRefusal();
+    throw new SiteAccessRefusal("Open the requested site's page first, or pass a loopback origin.");
+  }
+  return selected;
+}
+
+async function handleDomStorage(
+  cdp: CDPSession,
+  doc: Frame,
+  selected: URL,
+  onActivePage: boolean,
+  kinds: readonly StorageKind[],
+  req: StorageOptions,
+  grant: SiteGrantLease | undefined,
+  report: StorageReport,
+  cleared: string[],
+  useLocalStoragePage: (
+    origin: URL,
+    inspect: (session: CDPSession) => Promise<void>,
+  ) => Promise<void>,
+): Promise<void> {
+  if (onActivePage) {
+    for (const kind of ["localStorage", "sessionStorage"] as const) {
+      if (kinds.includes(kind)) {
+        await inspectDomStorage(cdp, doc, kind, req, grant, report, cleared);
+      }
+    }
+    return;
+  }
+  if (!kinds.includes("localStorage")) return;
+  const origin = selected.origin;
+  await useLocalStoragePage(selected, async (session) => {
+    const document = await frame(session);
+    if (documentOrigin(document)?.origin !== origin) throw new SiteAccessRefusal();
+    await inspectDomStorage(session, document, "localStorage", req, grant, report, cleared);
+  });
+}
+
 export async function storageSite(
   ctx: BrowserContext,
   page: Page,
@@ -455,26 +636,13 @@ export async function storageSite(
   ) => Promise<void>,
   register?: RegisterSiteGrant,
 ): Promise<string> {
-  if (req.action !== "list" && req.action !== "clear")
-    throw new Error("Pass list or clear as the browser_storage action.");
-  const kinds = req.kinds ?? STORAGE_KINDS;
-  if (!Array.isArray(kinds) || !kinds.every((kind) => STORAGE_KINDS.includes(kind)))
-    throw new Error("Pass cookies, localStorage, or sessionStorage as storage kinds.");
-  if (req.name !== undefined && typeof req.name !== "string")
-    throw new Error("Pass the cookie name or storage key as text.");
+  const kinds = validateStorageRequest(req);
   const cdp = await ctx.newCDPSession(page);
   let grant: SiteGrantLease | undefined;
   try {
     const doc = await frame(cdp);
     const active = documentOrigin(doc);
-    const selected = req.origin === undefined ? active : parseOrigin(req.origin);
-    // A foreign site is eligible only while its own document is active.
-    if (selected !== undefined && !isLoopback(selected) && selected.origin !== active?.origin) {
-      if (req.siteAccess !== undefined) throw new SiteAccessRefusal();
-      throw new SiteAccessRefusal(
-        "Open the requested site's page first, or pass a loopback origin.",
-      );
-    }
+    const selected = resolveStorageOrigin(req, active);
     const action = req.action === "list" ? "storage-read" : "storage-clear";
     const detail = `Kinds: ${[...new Set(kinds)].sort().join(", ")}${req.name === undefined ? "" : `\nName: ${JSON.stringify(req.name)}`}`;
     grant = requireSiteAccess(req, selected, action, detail, register);
@@ -489,70 +657,20 @@ export async function storageSite(
     const report = new StorageReport((grantNote?.length ?? 0) + 1);
     const cleared: string[] = [];
     if (kinds.includes("cookies")) {
-      await check();
-      grant?.verify();
-      const cookies = (await ctx.cookies(selected.href)).filter(
-        (c) => req.name === undefined || c.name === req.name,
-      );
-      grant?.verify();
-      if (req.action === "clear") {
-        for (const cookie of cookies) {
-          await check();
-          grant?.verify();
-          await ctx.clearCookies({ domain: cookie.domain, path: cookie.path, name: cookie.name });
-        }
-        cleared.push(`${cookies.length} cookies`);
-      } else {
-        for (const cookie of cookies) {
-          const value = cookie.httpOnly ? "(HttpOnly: value hidden)" : quoted(cookie.value, 200);
-          const bytes = Buffer.byteLength(cookie.name) + Buffer.byteLength(cookie.value);
-          report.add(
-            `Cookie ${quoted(cookie.name, 500)} = ${value} (${quoted(cookie.domain, 300)}, path ${quoted(cookie.path, 300)}, ${cookie.expires < 0 ? "session" : `expires ${cookie.expires}`}, ${bytes} bytes, ${cookie.secure ? "Secure, " : ""}SameSite=${cookie.sameSite}).`,
-          );
-        }
-      }
+      await handleCookieStorage(ctx, selected, req, check, grant, report, cleared);
     }
-    const inspect = async (
-      session: CDPSession,
-      document: Frame,
-      kind: "localStorage" | "sessionStorage",
-    ) => {
-      grant?.verify();
-      const { storageKey } = await session.send("Storage.getStorageKeyForFrame", {
-        frameId: document.id,
-      });
-      if (!documentUnchanged(document, await frame(session))) throw new SiteAccessRefusal();
-      const storageId = { storageKey, isLocalStorage: kind === "localStorage" };
-      grant?.verify();
-      if (req.action === "clear") {
-        if (req.name === undefined) await session.send("DOMStorage.clear", { storageId });
-        else await session.send("DOMStorage.removeDOMStorageItem", { storageId, key: req.name });
-        cleared.push(`${kind}${req.name === undefined ? "" : ` key ${quoted(req.name, 500)}`}`);
-        return;
-      }
-      const { entries } = await session.send("DOMStorage.getDOMStorageItems", { storageId });
-      if (!documentUnchanged(document, await frame(session))) throw new SiteAccessRefusal();
-      grant?.verify();
-      for (const [name, value] of entries) {
-        if (
-          name !== undefined &&
-          value !== undefined &&
-          (req.name === undefined || name === req.name)
-        )
-          report.add(`${kind} ${quoted(name, 500)} = ${quoted(value, 500)}`);
-      }
-    };
-    if (onActivePage) {
-      for (const kind of ["localStorage", "sessionStorage"] as const) {
-        if (kinds.includes(kind)) await inspect(cdp, doc, kind);
-      }
-    } else if (kinds.includes("localStorage")) {
-      await useLocalStoragePage(selected, async (session) => {
-        const document = await frame(session);
-        if (documentOrigin(document)?.origin !== origin) throw new SiteAccessRefusal();
-        await inspect(session, document, "localStorage");
-      });
-    }
+    await handleDomStorage(
+      cdp,
+      doc,
+      selected,
+      onActivePage,
+      kinds,
+      req,
+      grant,
+      report,
+      cleared,
+      useLocalStoragePage,
+    );
     if (req.action === "list") {
       await check();
       return withGrant(report.format(origin));

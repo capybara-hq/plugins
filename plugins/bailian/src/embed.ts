@@ -16,6 +16,12 @@ interface EmbedResponse {
 
 const PATH = "/api/v1/services/embeddings/text-embedding/text-embedding";
 
+function embeddingIndex(e: { text_index?: number; index?: number }, fallback: number): number {
+  if (typeof e.text_index === "number") return e.text_index;
+  if (typeof e.index === "number") return e.index;
+  return fallback;
+}
+
 export async function embedTexts(
   t: Target,
   req: EmbedRequest,
@@ -51,7 +57,7 @@ export async function embedTexts(
     signal,
   });
   const rows = (res.output?.embeddings ?? []).map((e, i) => ({
-    at: typeof e.text_index === "number" ? e.text_index : typeof e.index === "number" ? e.index : i,
+    at: embeddingIndex(e, i),
     vector: e.embedding,
   }));
   rows.sort((a, b) => a.at - b.at);

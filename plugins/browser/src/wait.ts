@@ -232,6 +232,29 @@ export function waitWatcher(deps: BrowserDeps): ToolWatcher {
   };
 }
 
+function notMetError(
+  watch: WatchState,
+  outcome: string,
+  c: WaitCondition,
+  elapsed: string,
+): ToolError {
+  if (watch.state === "ended" && watch.reason === "deadline")
+    return new ToolError(
+      `${capitalize(pendingCondition(c))} did not happen within ${elapsed}. Check the page with browser_snapshot, then retry or call browser_wait.`,
+    );
+  if (outcome === "answered")
+    return new ToolError(
+      `The user ended the wait before ${pendingCondition(c)}; ask the user how to continue.`,
+    );
+  if (outcome === "woken")
+    return new ToolError(
+      `The wait was interrupted after ${elapsed} before ${pendingCondition(c)} (the browser service could not be checked). Call browser_wait again if still needed.`,
+    );
+  return new ToolError(
+    `${capitalize(pendingCondition(c))} did not happen within ${elapsed}. Check the page with browser_snapshot, then retry or call browser_wait.`,
+  );
+}
+
 /** The resumed invocation: end the watch and say what happened. */
 async function resume(
   deps: BrowserDeps,
@@ -281,22 +304,7 @@ async function resume(
     throw new ToolError(WAIT_LOST);
   }
   // not met: pending, or ended at the device's deadline
-  const outcome = call.resume?.outcome ?? "expired";
-  if (watch.state === "ended" && watch.reason === "deadline")
-    throw new ToolError(
-      `${capitalize(pendingCondition(c))} did not happen within ${elapsed}. Check the page with browser_snapshot, then retry or call browser_wait.`,
-    );
-  if (outcome === "answered")
-    throw new ToolError(
-      `The user ended the wait before ${pendingCondition(c)}; ask the user how to continue.`,
-    );
-  if (outcome === "woken")
-    throw new ToolError(
-      `The wait was interrupted after ${elapsed} before ${pendingCondition(c)} (the browser service could not be checked). Call browser_wait again if still needed.`,
-    );
-  throw new ToolError(
-    `${capitalize(pendingCondition(c))} did not happen within ${elapsed}. Check the page with browser_snapshot, then retry or call browser_wait.`,
-  );
+  throw notMetError(watch, call.resume?.outcome ?? "expired", c, elapsed);
 }
 
 const capitalize = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);

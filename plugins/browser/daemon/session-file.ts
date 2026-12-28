@@ -60,6 +60,101 @@ const isId = (v: unknown): v is string => typeof v === "string" && v !== "";
 /** What `state` must answer for a save. */
 type StateView = Pick<DaemonState, "conversationIds" | "rootOf" | "handoffOf" | "parksOf">;
 
+const isSavedTab = (t: unknown): t is SavedTab =>
+  typeof t === "object" &&
+  t !== null &&
+  typeof (t as Partial<SavedTab>).url === "string" &&
+  /^https?:\/\//i.test((t as SavedTab).url) &&
+  isId((t as Partial<SavedTab>).owner) &&
+  isId((t as Partial<SavedTab>).root);
+
+function parseSavedConversation(c: unknown): SavedConversation | undefined {
+  if (typeof c !== "object" || c === null) return undefined;
+  const x = c as Partial<SavedConversation>;
+  if (!isId(x.id) || !isId(x.root)) return undefined;
+  const viewport = savedViewport(x.viewport);
+  const geolocation = geolocationFrom(x.geolocation);
+  const h = x.handoff;
+  const handoff =
+    typeof h === "object" && h !== null && isId(h.callId) && typeof h.message === "string"
+      ? { callId: h.callId, message: h.message.slice(0, HANDOFF_MAX_CHARS) }
+      : undefined;
+  const parks = Array.isArray(x.parks)
+    ? x.parks
+        .filter(
+          (p) => typeof p === "object" && p !== null && isId(p.kind) && typeof p.key === "string",
+        )
+        .map((p) => ({ kind: p.kind, key: p.key }))
+    : [];
+  return {
+    id: x.id,
+    root: x.root,
+    ...(viewport === undefined ? {} : { viewport }),
+    ...(geolocation === undefined ? {} : { geolocation }),
+    ...(typeof x.active === "number" ? { active: x.active } : {}),
+    ...(handoff === undefined ? {} : { handoff }),
+    ...(parks.length === 0 ? {} : { parks }),
+  };
+}
+
+type KeptTab = ReturnType<BrowserSession["tabs"]>[number] & { owner: string; root: string };
+
+function buildSavedConversation(
+  id: string,
+  kept: KeptTab[],
+  session: BrowserSession,
+  state: StateView,
+): SavedConversation | undefined {
+  const root = kept.find((t) => t.owner === id)?.root ?? state.rootOf(id);
+  if (root === undefined) return undefined;
+  const active = kept.findIndex((t) => t.owner === id && t.active);
+  const handoff = state.handoffOf(id);
+  const viewport = session.savedViewport(id);
+  const geolocation = session.savedGeolocation(id);
+  const parks = state
+    .parksOf(id)
+    .filter((p) => p.persist === true && p.tabId === undefined && p.kind !== HANDOFF_PARK)
+    .map((p) => ({ kind: p.kind, key: p.key }));
+  if (
+    active < 0 &&
+    handoff === undefined &&
+    parks.length === 0 &&
+    viewport === undefined &&
+    geolocation === undefined
+  )
+    return undefined;
+  return {
+    id,
+    root,
+    ...(viewport === undefined ? {} : { viewport }),
+    ...(geolocation === undefined ? {} : { geolocation }),
+    ...(active < 0 ? {} : { active }),
+    ...(handoff === undefined ? {} : { handoff }),
+    ...(parks.length === 0 ? {} : { parks }),
+  };
+}
+
+function buildSavedSession(
+  session: BrowserSession,
+  state: StateView,
+  savedAt: number,
+): SavedSession {
+  const kept = session
+    .tabs()
+    .filter(
+      (t): t is KeptTab =>
+        t.owner !== undefined && t.root !== undefined && /^https?:\/\//i.test(t.url),
+    );
+  const tabs: SavedTab[] = kept.map((t) => ({ url: t.url, owner: t.owner, root: t.root }));
+  const ids = new Set<string>([...kept.map((t) => t.owner), ...state.conversationIds]);
+  const conversations: SavedConversation[] = [];
+  for (const id of ids) {
+    const conv = buildSavedConversation(id, kept, session, state);
+    if (conv !== undefined) conversations.push(conv);
+  }
+  return { version: SESSION_FILE_VERSION, savedAt, tabs, conversations };
+}
+
 export class SessionFile {
   private readonly file: string;
   private readonly clock: Clock;
@@ -91,46 +186,13 @@ export class SessionFile {
     )
       return undefined;
     const tabs = s.tabs
-      .filter(
-        (t): t is SavedTab =>
-          typeof t === "object" &&
-          t !== null &&
-          typeof t.url === "string" &&
-          /^https?:\/\//i.test(t.url) &&
-          isId(t.owner) &&
-          isId(t.root),
-      )
+      .filter(isSavedTab)
       .slice(0, MAX_TABS)
       .map((t) => ({ url: t.url, owner: t.owner, root: t.root }));
     const conversations: SavedConversation[] = [];
     for (const c of s.conversations as unknown[]) {
-      if (typeof c !== "object" || c === null) continue;
-      const x = c as Partial<SavedConversation>;
-      if (!isId(x.id) || !isId(x.root)) continue;
-      const viewport = savedViewport(x.viewport);
-      const geolocation = geolocationFrom(x.geolocation);
-      const h = x.handoff;
-      const handoff =
-        typeof h === "object" && h !== null && isId(h.callId) && typeof h.message === "string"
-          ? { callId: h.callId, message: h.message.slice(0, HANDOFF_MAX_CHARS) }
-          : undefined;
-      const parks = Array.isArray(x.parks)
-        ? x.parks
-            .filter(
-              (p) =>
-                typeof p === "object" && p !== null && isId(p.kind) && typeof p.key === "string",
-            )
-            .map((p) => ({ kind: p.kind, key: p.key }))
-        : [];
-      conversations.push({
-        id: x.id,
-        root: x.root,
-        ...(viewport === undefined ? {} : { viewport }),
-        ...(geolocation === undefined ? {} : { geolocation }),
-        ...(typeof x.active === "number" ? { active: x.active } : {}),
-        ...(handoff === undefined ? {} : { handoff }),
-        ...(parks.length === 0 ? {} : { parks }),
-      });
+      const parsed = parseSavedConversation(c);
+      if (parsed !== undefined) conversations.push(parsed);
     }
     return { version: SESSION_FILE_VERSION, savedAt: s.savedAt, tabs, conversations };
   }
@@ -145,50 +207,7 @@ export class SessionFile {
     queueMicrotask(() => {
       this.queued = false;
       if (this.forgotten) return;
-      const kept = session
-        .tabs()
-        .filter(
-          (t): t is typeof t & { owner: string; root: string } =>
-            t.owner !== undefined && t.root !== undefined && /^https?:\/\//i.test(t.url),
-        );
-      const tabs: SavedTab[] = kept.map((t) => ({ url: t.url, owner: t.owner, root: t.root }));
-      const ids = new Set<string>([...kept.map((t) => t.owner), ...state.conversationIds]);
-      const conversations: SavedConversation[] = [];
-      for (const id of ids) {
-        const root = kept.find((t) => t.owner === id)?.root ?? state.rootOf(id);
-        if (root === undefined) continue;
-        const active = kept.findIndex((t) => t.owner === id && t.active);
-        const handoff = state.handoffOf(id);
-        const viewport = session.savedViewport(id);
-        const geolocation = session.savedGeolocation(id);
-        const parks = state
-          .parksOf(id)
-          .filter((p) => p.persist === true && p.tabId === undefined && p.kind !== HANDOFF_PARK)
-          .map((p) => ({ kind: p.kind, key: p.key }));
-        if (
-          active < 0 &&
-          handoff === undefined &&
-          parks.length === 0 &&
-          viewport === undefined &&
-          geolocation === undefined
-        )
-          continue;
-        conversations.push({
-          id,
-          root,
-          ...(viewport === undefined ? {} : { viewport }),
-          ...(geolocation === undefined ? {} : { geolocation }),
-          ...(active < 0 ? {} : { active }),
-          ...(handoff === undefined ? {} : { handoff }),
-          ...(parks.length === 0 ? {} : { parks }),
-        });
-      }
-      const body: SavedSession = {
-        version: SESSION_FILE_VERSION,
-        savedAt: this.clock.now(),
-        tabs,
-        conversations,
-      };
+      const body = buildSavedSession(session, state, this.clock.now());
       try {
         writeFileSync(`${this.file}.tmp`, JSON.stringify(body), { mode: 0o600 });
         renameSync(`${this.file}.tmp`, this.file);

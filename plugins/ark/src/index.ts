@@ -177,6 +177,59 @@ function resolve(defaults: ArkDefaults, opts: ModelCallOptions | undefined): Res
   };
 }
 
+async function listModelsWithDiscovery(
+  defaults: ArkDefaults,
+  opts: (ModelCallOptions & { signal?: AbortSignal }) | undefined,
+  http: typeof fetch,
+  baseUrl: string,
+  apiKey: string | undefined,
+) {
+  const signal = opts?.signal;
+  const catalog = await listArkModels(baseUrl, apiKey, http, signal);
+  if (!opts?.arkDiscovery?.present) return catalog.models;
+  const warn = (msg: string, fields?: Record<string, unknown>) =>
+    defaults.log?.warn(msg, { ...fields, ...(opts?.orgId ? { orgId: opts.orgId } : {}) });
+  let endpoints: ArkEndpoint[];
+  try {
+    endpoints = await listEndpoints(opts.arkDiscovery, signal);
+  } catch (error) {
+    if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
+    if (!(error instanceof ModelError)) throw error;
+    warn("ark: listing inference endpoints failed; listing the models only", {
+      kind: error.kind,
+      reason: error.message,
+    });
+    return catalog.models;
+  }
+  return withEndpoints(catalog, endpoints, warn);
+}
+
+function buildStreamClient(
+  defaults: ArkDefaults,
+  net: Pick<ExtensionNet, "fetch">,
+  platformDataPlane: () => string,
+  opts: ModelCallOptions & { signal: AbortSignal },
+): OpenAI {
+  try {
+    const { apiKey, baseUrl } = resolve(defaults, opts);
+    // No OPENAI_* env var is read (isolatedOpenAI): never send a host value to Ark
+    return isolatedOpenAI({
+      baseURL: baseUrl,
+      apiKey: apiKey ?? "unused",
+      ...(apiKey === undefined && { defaultHeaders: { Authorization: null } }),
+      fetch: configUrlFetch(net, {
+        url: baseUrl,
+        platform: platformDataPlane(),
+        orgId: opts.orgId,
+      }),
+      // Retries belong to the kernel's degradation ladder
+      maxRetries: 0,
+    });
+  } catch (e) {
+    throw toModelError(e, opts.signal);
+  }
+}
+
 /**
  * model-provider@2 for Volcengine Ark: the list from the data plane's `/models`, chat on its Chat
  * Completions API (the official `openai` SDK), text embeddings on `/embeddings/multimodal`,
@@ -198,52 +251,17 @@ export function createArkProvider(defaults: ArkDefaults): ModelProvider {
   const platformDataPlane = () => defaults.baseUrl ?? dataPlane(platformRegion());
   return {
     async listModels(opts?: ModelCallOptions & { signal?: AbortSignal }) {
-      const signal = opts?.signal;
-      if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
+      if (opts?.signal?.aborted) throw new ModelError("aborted", "Request aborted");
       const { apiKey, baseUrl } = resolve(defaults, opts);
       const http = configUrlFetch(net("catalog"), {
         url: baseUrl,
         platform: platformDataPlane(),
         orgId: opts?.orgId,
       });
-      const catalog = await listArkModels(baseUrl, apiKey, http, signal);
-      if (!opts?.arkDiscovery?.present) return catalog.models;
-      const warn = (msg: string, fields?: Record<string, unknown>) =>
-        defaults.log?.warn(msg, { ...fields, ...(opts?.orgId ? { orgId: opts.orgId } : {}) });
-      let endpoints: ArkEndpoint[];
-      try {
-        endpoints = await listEndpoints(opts.arkDiscovery, signal);
-      } catch (error) {
-        if (signal?.aborted) throw new ModelError("aborted", "Request aborted");
-        if (!(error instanceof ModelError)) throw error;
-        warn("ark: listing inference endpoints failed; listing the models only", {
-          kind: error.kind,
-          reason: error.message,
-        });
-        return catalog.models;
-      }
-      return withEndpoints(catalog, endpoints, warn);
+      return listModelsWithDiscovery(defaults, opts, http, baseUrl, apiKey);
     },
     async *stream(req, opts) {
-      let client: OpenAI;
-      try {
-        const { apiKey, baseUrl } = resolve(defaults, opts);
-        // No OPENAI_* env var is read (isolatedOpenAI): never send a host value to Ark
-        client = isolatedOpenAI({
-          baseURL: baseUrl,
-          apiKey: apiKey ?? "unused",
-          ...(apiKey === undefined && { defaultHeaders: { Authorization: null } }),
-          fetch: configUrlFetch(net("chat"), {
-            url: baseUrl,
-            platform: platformDataPlane(),
-            orgId: opts.orgId,
-          }),
-          // Retries belong to the kernel's degradation ladder
-          maxRetries: 0,
-        });
-      } catch (e) {
-        throw toModelError(e, opts.signal);
-      }
+      const client = buildStreamClient(defaults, net("chat"), platformDataPlane, opts);
       yield* streamChat(
         client,
         req,
