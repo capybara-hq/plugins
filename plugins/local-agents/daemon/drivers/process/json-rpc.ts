@@ -34,13 +34,15 @@ export class JsonRpcPeer {
     private readonly handlers: {
       jsonrpc: boolean;
       acpStderr?: boolean;
+      /** An incomplete or ambiguous stream can still serve chat but cannot prove a reply. */
+      onLoss?: () => void;
       onNotification: (method: string, params: Json) => void;
       onRequest: (id: number | string, method: string, params: Json, peer: JsonRpcPeer) => void;
       onClose: (reason: string) => void;
     },
   ) {
     const stderr = handlers.acpStderr ? acpStderr(child.stderr) : tail(child.stderr);
-    readLines(child.stdout, (line) => this.onLine(line));
+    readLines(child.stdout, (line) => this.onLine(line), undefined, handlers.onLoss);
     child.once("close", (code, signal) => {
       const why = stderr() || `exited (${signal ?? `code ${code}`})`;
       this.closedError = new ProcessExited(why);
@@ -80,6 +82,7 @@ export class JsonRpcPeer {
             onResult?.(value);
             resolve(value as T);
           } catch (error) {
+            this.handlers.onLoss?.();
             reject(error);
           }
         },
@@ -107,19 +110,32 @@ export class JsonRpcPeer {
     try {
       m = JSON.parse(line) as Json;
     } catch {
-      return; // not a protocol line
+      this.handlers.onLoss?.();
+      return;
     }
-    if (typeof m !== "object" || m === null) return;
+    if (typeof m !== "object" || m === null) {
+      this.handlers.onLoss?.();
+      return;
+    }
     const params = (typeof m.params === "object" && m.params !== null ? m.params : {}) as Json;
     if (typeof m.method === "string") {
+      if (!m.method.trim() || "error" in m || "result" in m) this.handlers.onLoss?.();
       if (m.id !== undefined && m.id !== null)
         this.handlers.onRequest(m.id as number | string, m.method, params, this);
       else this.handlers.onNotification(m.method, params);
       return;
     }
-    if (typeof m.id !== "number") return;
+    if (typeof m.id !== "number") {
+      this.handlers.onLoss?.();
+      return;
+    }
     const p = this.pending.get(m.id);
-    if (p === undefined) return;
+    // Includes conflicting duplicate acknowledgments after the first one settled.
+    if (p === undefined) {
+      this.handlers.onLoss?.();
+      return;
+    }
+    if ("method" in m || !("result" in m) || m.error != null) this.handlers.onLoss?.();
     this.pending.delete(m.id);
     clearTimeout(p.timer);
     if (m.error !== undefined && m.error !== null) {

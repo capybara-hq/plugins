@@ -200,15 +200,18 @@ export class CodexDriver extends BaseDriver {
     if (active.acknowledgedId) active.id = active.acknowledgedId;
   }
 
+  private discardReply(epoch = this.epoch) {
+    if (!this.active || epoch !== this.epoch) return;
+    this.active.superseded = true;
+    this.active.proof?.discard();
+  }
+
   override async send(text: string, interrupt: boolean, turn?: DriverTurn): Promise<void> {
     const active = this.active;
     const peer = this.peer;
     // Even a refused steer can race completion. Invalidate before dispatch, including
     // queued input or interruption while thread/start is still in flight.
-    if (active) {
-      active.superseded = true;
-      active.proof?.discard();
-    }
+    this.discardReply();
     if (interrupt || !this.busy || !turn?.checkSteer || !peer || !active?.id)
       return super.send(text, interrupt, turn);
 
@@ -342,16 +345,10 @@ export class CodexDriver extends BaseDriver {
       {
         onNotification: (method, params) => {
           if (opened && this.peer === peer) this.onNotification(method, params, epoch);
-          else if (
-            this.active &&
-            epoch === this.epoch &&
-            (method.startsWith("turn/") || method.startsWith("item/") || method === "error")
-          ) {
-            // A skipped protocol frame leaves the first exchange ambiguous.
-            this.active.superseded = true;
-            this.active.proof?.discard();
-          }
+          else if (method.startsWith("turn/") || method.startsWith("item/") || method === "error")
+            this.discardReply(epoch);
         },
+        onLoss: () => this.discardReply(epoch),
         onRequest: (id, method, params, peer) => this.onRequest(peer, id, method, params, epoch),
         onClose: (why) => {
           if (opened && this.peer === peer) this.processExited(epoch, why);
@@ -512,6 +509,18 @@ export class CodexDriver extends BaseDriver {
       peer.respondError(id, -32000, "The conversation moved on.");
       return;
     }
+    // A notification carrying an RPC ID goes down the request path instead.
+    if (
+      [
+        "error",
+        "turn/started",
+        "turn/completed",
+        "item/started",
+        "item/completed",
+        "item/agentMessage/delta",
+      ].includes(method)
+    )
+      this.discardReply(epoch);
     const ask = codexAsk(method, params);
     if (ask === undefined) {
       peer.respondError(id, -32601, `Capybara does not handle ${method}.`);

@@ -275,12 +275,8 @@ describe("codex driver", () => {
     await d.start(startOpts(m.dir, "other"));
     const req = await rec.next(isRequest);
     await d.answer(req.requestId, "accept");
-    const terminal = await rec.turn(1);
-    expect(terminal).toEqual({
-      type: "turn",
-      state: "ended",
-      replyMessageId: rec.events.find((e) => e.type === "message")?.messageId,
-    });
+    expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
+    expect(rec.messages()).toHaveLength(1);
   });
 
   it("overrides hostile local settings on an omitted mode", async () => {
@@ -814,6 +810,9 @@ describe("Codex terminal evidence", () => {
     });
     driver = d;
     const calls: { id: number; method: string; params: { threadId: string } }[] = [];
+    let raw = (_chunk: string): void => {
+      throw Error("No child");
+    };
     let emit = (..._frames: unknown[]): void => {
       throw Error("No child");
     };
@@ -826,6 +825,9 @@ describe("Codex terminal evidence", () => {
         launch: {
           ...testLaunch,
           record(child) {
+            raw = (chunk) => {
+              child.stdout.emit("data", chunk);
+            };
             emit = (...frames) => {
               child.stdout.emit("data", frames.map((f) => `${JSON.stringify(f)}\n`).join(""));
             };
@@ -855,6 +857,7 @@ describe("Codex terminal evidence", () => {
       ids,
       start,
       next,
+      raw: (chunk: string) => raw(chunk),
       emit: (...frames: unknown[]) => emit(...frames),
       exit: () => exit(),
     };
@@ -1021,6 +1024,56 @@ describe("Codex terminal evidence", () => {
       for (const terminal of rec.turns()) expect(terminal).not.toHaveProperty("replyMessageId");
     },
   );
+
+  it.each([
+    "oversized first item",
+    "malformed first item",
+    "malformed error",
+    "duplicate ack",
+    "before ack",
+    "handler failure",
+    "request-shaped error",
+  ])("continues chat but abandons proof on %s", async (mode) => {
+    const { started, id, threadId: t, emit, raw, rec, d } = await begin();
+    if (mode === "before ack") raw("null\n");
+    emit(ack(id));
+    const first = JSON.stringify(reply(t, "t", "first"));
+    switch (mode) {
+      case "oversized first item":
+        raw(first.replace("OK_1", "a".repeat(32 * 1024 * 1024)));
+        raw("\n");
+        break;
+      case "malformed first item":
+        raw(`${first.slice(0, -1)}\n`);
+        break;
+      case "malformed error":
+        raw('{"method":"error","params":\n');
+        break;
+      case "request-shaped error":
+        emit({ id: 999, method: "error", params: { threadId: t, turnId: "t" } });
+        await d.answer((await rec.next(isRequest)).requestId, "decline");
+        break;
+      case "duplicate ack":
+        emit(ack(id, "conflicting"));
+        break;
+      case "handler failure": {
+        const sink = rec.sink;
+        Reflect.set(rec, "sink", () => {
+          throw Error("dropped frame");
+        });
+        emit({
+          method: "item/agentMessage/delta",
+          params: { threadId: t, turnId: "t", itemId: "msg_1", delta: "OK_1" },
+        });
+        Reflect.set(rec, "sink", sink);
+        break;
+      }
+    }
+    emit(reply(t), sample(t), done(t));
+    await started;
+    expect(rec.messages()).toEqual(["OK_1"]);
+    expect(rec.turns()).toEqual([{ type: "turn", state: "ended", contextWindow: window }]);
+  });
 
   it("never retries the first exchange after a failed start", async () => {
     const { started, id, threadId: t, emit, rec, d, next } = await begin();
