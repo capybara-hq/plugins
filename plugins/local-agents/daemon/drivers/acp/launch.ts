@@ -217,7 +217,7 @@ export interface LaunchPeerDeps<S extends ExecutableSnapshot> {
   getSession: () => Json;
   onOpened: (session: Json) => void;
   matchesSession: (id: unknown, cwd: unknown) => boolean;
-  setResumable: (resumable: boolean) => void;
+  setSessionBinding: (same: boolean, canResume: boolean) => void;
   emit: (event: DriverEvent, epoch: number) => void;
   onNotification: (method: string, params: Json, epoch: number) => void;
   onRequest: (
@@ -271,7 +271,7 @@ export async function launchAcpPeer<S extends ExecutableSnapshot>(
     const { sessionId: id, cwd } = session;
     const same = deps.matchesSession(id, cwd);
     if (!same) commands.reset();
-    deps.setResumable(!!method && same);
+    deps.setSessionBinding(same, !!method);
     verifyConfig(session, configured);
     configured.clear();
     if (closed !== undefined) throw deps.processFailure(closed);

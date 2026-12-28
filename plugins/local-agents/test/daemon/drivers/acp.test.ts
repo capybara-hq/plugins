@@ -829,10 +829,41 @@ it.each([
   );
   expect(wire()).toEqual(before);
 });
-it("rejects a replacement session id on ACP resume as continuity evidence", async () => {
-  const { d, rec, opts } = open({ sessionId: "different" });
-  expect(await d.resume("abc", opts)).toBe(true);
-  await d.send("hello", false);
+it.each([
+  [{ caps: {} }, "idle"],
+  [{ caps: {}, promptSession: "abc" }, "idle"],
+  [{ sessionCwd: "/different" }, undefined],
+  [{ caps: {}, sessionCwd: "/different" }, undefined],
+  [{ promptCwd: "/different" }, undefined],
+  [{ promptSession: "different" }, undefined],
+] as const)("checks ACP binding independently of resume capability %j", async (cfg, idle) => {
+  const { d, rec, opts } = open(cfg);
+  await d.start(opts);
+  expect((await rec.turn(1)).state).toBe("ended");
+  expect(d.observe()).toBe(idle);
+  expect(d.resumeEvidence()).toBeUndefined();
+});
+
+it.each([false, true])(
+  "rejects a replacement session id on ACP resume or load (load %s)",
+  async (load) => {
+    const { d, rec, opts } = open({ sessionId: "different", load });
+    expect(await d.resume("abc", opts)).toBe(true);
+    await d.send("hello", false);
+    expect((await rec.turn(1)).state).toBe("ended");
+    expect(d.observe()).toBeUndefined();
+    expect(d.resumeEvidence()).toBeUndefined();
+  },
+);
+
+it("keeps a conflicting ACP binding unknown when the next reply omits identity", async () => {
+  const { d, rec, opts } = open({ promptSession: "different" });
+  await d.start(opts);
   await rec.turn(1);
+  await d.send("ask", false);
+  const req = await rec.next(isRequest);
+  await d.answer(req.requestId, "o1");
+  expect((await rec.turn(2)).state).toBe("ended");
+  expect(d.observe()).toBeUndefined();
   expect(d.resumeEvidence()).toBeUndefined();
 });
