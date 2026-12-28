@@ -1,15 +1,22 @@
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EXTERNAL_EVENT_LIMITS, parseExternalEvents } from "@capybara-hq/plugin-sdk";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  batchEvents,
   EventEmitter,
   type EventEmitterOptions,
   LIVE_FRAMES_PER_SECOND,
   toExternalEvents,
 } from "../../daemon/events.js";
 import { removeDir, startEventSink } from "./helpers.js";
+
+vi.mock("node:fs/promises", async (original) => {
+  const fs = await original<typeof import("node:fs/promises")>();
+  return { ...fs, appendFile: vi.fn(fs.appendFile) };
+});
 
 const dirs: string[] = [];
 const dir = () => {
@@ -18,6 +25,7 @@ const dir = () => {
   return d;
 };
 afterEach(() => {
+  vi.mocked(appendFile).mockReset();
   for (const d of dirs.splice(0)) removeDir(d);
 });
 
@@ -124,6 +132,103 @@ describe("terminal context", () => {
         ...older,
         { type: "external_turn", payload: { ...binding, state: "ended", contextWindow: pair } },
       ]);
+    } finally {
+      await online.close();
+      await sink.close();
+    }
+  });
+});
+
+describe("assistant message enqueue", () => {
+  const messages = toExternalEvents({
+    type: "message",
+    messageId: "reply/1",
+    text: "x".repeat(2 * EXTERNAL_EVENT_LIMITS.callBytes),
+  });
+  const batches = batchEvents(messages);
+  const tree = {
+    type: "tree_ended",
+    payload: { service: "local-agents.agents", placementId: "p", treeId: "t", reason: "failed" },
+  } as const;
+
+  it("keeps every split batch offline even when the cap drops older backlog", async () => {
+    const d = dir();
+    const offline = emitter(d, join(d, "offline.sock"), { outboxMax: batches.length });
+    await offline.init(true);
+    await offline.emit(st("old"));
+    expect(batches.length).toBeGreaterThan(2);
+    expect(await offline.emitMessage("c", messages)).toBe(true);
+    await offline.close();
+    const sink = await startEventSink(d);
+    const online = emitter(d, sink.socketPath, { outboxMax: batches.length });
+    try {
+      await online.init();
+      await sink.next((b) => (b as Numbered).id === batches.length + 1);
+      expect(sink.bodies.map((b) => b.events)).toEqual(batches);
+    } finally {
+      await online.close();
+      await sink.close();
+    }
+  });
+
+  it("reports a failed middle append, logs once and still queues later batches", async () => {
+    const d = dir();
+    const logs: string[] = [];
+    const e = emitter(d, join(d, "offline.sock"), { log: (m) => logs.push(m) });
+    await e.init(true);
+    const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    vi.mocked(appendFile)
+      .mockImplementationOnce(fs.appendFile)
+      .mockRejectedValueOnce(Error("full"));
+    expect(await e.emitMessage("c", messages)).toBe(false);
+    await e.close();
+    expect(logs).toEqual(["event outbox: Error: full"]);
+    const lines = readFileSync(join(d, "outbox.jsonl"), "utf8").trim().split("\n");
+    expect(lines.map((line) => JSON.parse(line).body.events)).toEqual(
+      batches.filter((_, i) => i !== 1),
+    );
+  });
+
+  it("declines a missing socket, empty projection and closed outbox", async () => {
+    const d = dir();
+    const disabled = new EventEmitter({ socketPath: undefined, outboxFile: join(d, "outbox") });
+    await disabled.init();
+    expect(await disabled.emitMessage("c", messages)).toBe(false);
+    await disabled.close();
+    const e = emitter(d, join(d, "offline.sock"));
+    await e.init(true);
+    expect(await e.emitMessage("c", [])).toBe(false);
+    await e.close();
+    expect(await e.emitMessage("c", messages)).toBe(false);
+    expect(appendFile).not.toHaveBeenCalled();
+  });
+
+  it("declines an immediate eviction when only the protected terminal fits", async () => {
+    const d = dir();
+    const e = emitter(d, join(d, "offline.sock"), { outboxMax: 1 });
+    await e.init(true);
+    await e.emitEvents("c", [tree]);
+    expect(await e.emitMessage("c", messages.slice(0, 1))).toBe(false);
+    await e.close();
+  });
+
+  it("detects an evicted first batch while protecting the terminal and delivering the tail", async () => {
+    const d = dir();
+    const offline = emitter(d, join(d, "offline.sock"), { outboxMax: batches.length });
+    await offline.init(true);
+    vi.mocked(appendFile).mockRejectedValueOnce(Error("full"));
+    await expect(offline.emitEvents("c", [tree])).rejects.toThrow("full");
+    await offline.emitEvents("c", [tree]);
+    expect(await offline.emitMessage("c", messages)).toBe(false);
+    await offline.close();
+    const sink = await startEventSink(d);
+    const online = emitter(d, sink.socketPath, { outboxMax: batches.length });
+    try {
+      await online.init(true);
+      await online.emitEvents("c", [tree]);
+      online.resumeDelivery();
+      await sink.next((b) => (b as Numbered).id === batches.length + 2);
+      expect(sink.bodies.map((b) => b.events)).toEqual([[tree], ...batches.slice(1)]);
     } finally {
       await online.close();
       await sink.close();
