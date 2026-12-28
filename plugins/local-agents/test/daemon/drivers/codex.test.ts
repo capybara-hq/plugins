@@ -74,7 +74,12 @@ describe("codex driver", () => {
   it("starts a thread and reports the session, partial text, message and turn end", async () => {
     const { rec, d, m } = open();
     await d.start(startOpts(m.dir, "hello"));
-    expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
+    const terminal = await rec.turn(1);
+    expect(terminal).toEqual({
+      type: "turn",
+      state: "ended",
+      replyMessageId: rec.events.find((e) => e.type === "message")?.messageId,
+    });
     expect(rec.events.find((e) => e.type === "session")).toMatchObject({ type: "session" });
     expect(rec.events.filter((e) => e.type === "delta").at(-1)).toMatchObject({
       text: "echo: hello",
@@ -102,7 +107,12 @@ describe("codex driver", () => {
     expect(req.detail).toContain("rm -rf build");
     expect(req.options.map((o) => o.id)).toEqual(["accept", "accept-session", "decline", "abort"]);
     await d.answer(req.requestId, "accept-session");
-    expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
+    const terminal = await rec.turn(1);
+    expect(terminal).toEqual({
+      type: "turn",
+      state: "ended",
+      replyMessageId: rec.events.find((e) => e.type === "message")?.messageId,
+    });
     expect(rec.messages()).toEqual(["answered: acceptForSession"]);
     expect(
       rec.events.filter((e) => e.type === "activity" && !e.title.includes("not been tested")),
@@ -160,7 +170,7 @@ describe("codex driver", () => {
     ).toBe(true);
     expect(driver.resumeEvidence()).toBeUndefined();
     await driver.send("two", false);
-    await rec2.turn(1);
+    expect(await rec2.turn(1)).not.toHaveProperty("replyMessageId");
     expect(driver.resumeEvidence()).toEqual({ sessionId, cwd: m.dir, disposition: "attempt" });
     expect(rec2.messages()).toEqual(["echo: two"]);
 
@@ -265,7 +275,12 @@ describe("codex driver", () => {
     await d.start(startOpts(m.dir, "other"));
     const req = await rec.next(isRequest);
     await d.answer(req.requestId, "accept");
-    expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
+    const terminal = await rec.turn(1);
+    expect(terminal).toEqual({
+      type: "turn",
+      state: "ended",
+      replyMessageId: rec.events.find((e) => e.type === "message")?.messageId,
+    });
   });
 
   it("overrides hostile local settings on an omitted mode", async () => {
@@ -785,7 +800,7 @@ it.each([
   },
 );
 
-describe("Codex last response context", () => {
+describe("Codex terminal evidence", () => {
   // Keep the fixture launch and real JSON-RPC parser. Take over only turn RPCs to control
   // notification order, including multiple frames delivered by one stdout callback.
   function controlled() {
@@ -880,6 +895,142 @@ describe("Codex last response context", () => {
     } = await peer.next();
     return { ...peer, started, id, threadId };
   }
+
+  const reply = (threadId: string, turnId = "t", id = "msg_1") => ({
+    method: "item/completed",
+    params: { threadId, turnId, item: { type: "agentMessage", id, text: "OK_1" } },
+  });
+
+  it.each(["normal", "stream", "wrong input", "wrong summary"])(
+    "binds only the emitted first reply with matching Codex summary (%s)",
+    async (mode) => {
+      const { started, id, threadId, emit, rec, ids } = await begin();
+      const binding = { threadId, turnId: "t" };
+      const turn = {
+        id: "t",
+        rootTurnId: "t",
+        status: "inProgress",
+        items: [],
+        itemsView: "notLoaded",
+      };
+      const input = {
+        type: "userMessage",
+        id: "user",
+        content: [
+          { type: "text", text: mode === "wrong input" ? "hold " : "hold", text_elements: [] },
+        ],
+      };
+      const message = reply(threadId);
+      const item = message.params.item;
+      const summary = mode === "wrong summary" ? { ...item, text: "other" } : item;
+      emit(
+        { id, result: { turn } },
+        { method: "turn/started", params: { threadId, turn } },
+        { method: "item/started", params: { ...binding, item: input } },
+        { method: "item/completed", params: { ...binding, item: input } },
+        { method: "item/started", params: { ...binding, item: { ...item, text: "" } } },
+        ...(mode === "stream"
+          ? ["OK_", "1"].map((delta) => ({
+              method: "item/agentMessage/delta",
+              params: { ...binding, itemId: item.id, delta },
+            }))
+          : []),
+        message,
+        sample(threadId),
+        {
+          method: "turn/completed",
+          params: {
+            threadId,
+            turn: {
+              ...turn,
+              status: "completed",
+              itemsView: "summary",
+              items: [summary],
+            },
+          },
+        },
+        done(threadId),
+      );
+      await started;
+      expect(ids).toEqual(["m1"]);
+      expect(rec.messages()).toEqual(["OK_1"]);
+      const messageId = rec.events.find((e) => e.type === "message")?.messageId;
+      expect(messageId).toMatch(/-msg_1$/);
+      const terminal = await rec.turn(1);
+      expect(terminal).toEqual({
+        type: "turn",
+        state: "ended",
+        contextWindow: window,
+        ...(!mode.startsWith("wrong") && { replyMessageId: messageId }),
+      });
+      expect(toExternalEvents(terminal, { treeId: "tree", turnId: "m1" })).toEqual([
+        {
+          type: "external_turn",
+          payload: { treeId: "tree", turnId: "m1", state: "ended", contextWindow: window },
+        },
+      ]);
+    },
+  );
+
+  it.each([
+    "foreign item",
+    "duplicate",
+    "wrong ack",
+    "interrupted",
+    "failed",
+    "retry",
+    "foreign completion",
+  ])("keeps normal terminal handling without evidence for %s", async (mode) => {
+    const { started, id, threadId: t, emit, rec } = await begin();
+    emit(ack(id, "t", mode === "wrong ack" ? "unknown" : "inProgress"));
+    if (mode === "retry") emit({ method: "error", params: { willRetry: true } });
+    if (mode === "foreign item") emit(reply("else", "t", "other"));
+    if (mode === "duplicate") emit(reply(t));
+    if (mode === "foreign completion") emit(done(t, "completed", "other"));
+    emit(reply(t), done(t, mode === "interrupted" || mode === "failed" ? mode : "completed"));
+    await started;
+    expect(rec.turns()).toHaveLength(1);
+    expect(rec.turns()[0]?.state).toBe(mode === "failed" ? "failed" : "ended");
+    expect(rec.turns()[0]).not.toHaveProperty("replyMessageId");
+  });
+
+  it.each(["pending", "refused", "wrong ack", "queued"])(
+    "discards evidence before another input (%s), including on the successor",
+    async (mode) => {
+      const { started, id, threadId: t, emit, rec, d, next, ids } = await begin();
+      emit(ack(id), reply(t));
+      await started;
+      const sending = d.send("more", false, mode === "queued" ? { messageId: "m2" } : steer("m2"));
+      if (mode !== "queued") {
+        const call = await next("turn/steer");
+        if (mode === "pending") emit(done(t), { id: call.id, result: { turnId: "t" } });
+        if (mode === "refused") emit({ id: call.id, error: { code: 1, message: "late" } });
+        if (mode === "wrong ack") emit({ id: call.id, result: { turnId: "wrong" } });
+      }
+      if (mode === "wrong ack") await expect(sending).rejects.toThrow("did not confirm");
+      else await sending;
+      if (mode !== "pending") emit(done(t));
+      if (mode === "refused" || mode === "queued") {
+        emit(
+          ack((await next()).id, "next"),
+          reply(t, "next", "later"),
+          done(t, "completed", "next"),
+        );
+      }
+      expect(ids).toEqual(mode === "wrong ack" ? ["m1"] : ["m1", "m2"]);
+      for (const terminal of rec.turns()) expect(terminal).not.toHaveProperty("replyMessageId");
+    },
+  );
+
+  it("never retries the first exchange after a failed start", async () => {
+    const { started, id, threadId: t, emit, rec, d, next } = await begin();
+    emit({ id, error: { code: 1, message: "refused" } });
+    await expect(started).rejects.toThrow();
+    const sent = d.send("hold", false, { messageId: "m1" });
+    emit(ack((await next()).id), reply(t), done(t));
+    await sent;
+    expect(rec.turns()).toEqual([{ type: "turn", state: "ended" }]);
+  });
 
   it("selects only the final matching last count in the start chunk, with no raw provider fields", async () => {
     const { started, id, threadId: t, emit, rec, ids } = await begin();
@@ -1019,7 +1170,7 @@ describe("Codex last response context", () => {
       const interrupt = d.send("next", true, { messageId: "m2" });
       if (pre) emit(ack(id));
       else emit({ id: (await next("turn/interrupt")).id, result: {} });
-      emit(sample(t), done(t));
+      emit(reply(t), sample(t), done(t));
       await started;
       emit(ack((await next()).id, "next"), done(t, "completed", "next"));
       await interrupt;
@@ -1028,7 +1179,7 @@ describe("Codex last response context", () => {
   );
   it("never transfers a sample when the bound thread changes", async () => {
     const { started, id, threadId: t, emit, rec, d } = await begin();
-    emit(ack(id), sample(t));
+    emit(ack(id), reply(t), sample(t));
     await started;
     Reflect.set(d, "sessionId", "new");
     emit(done("new"));
@@ -1045,23 +1196,24 @@ describe("Codex last response context", () => {
     await started;
     const req = await rec.next(isRequest);
     await d.answer(req.requestId, "abort");
-    emit(sample(t), done(t));
+    emit(reply(t), sample(t), done(t));
     expect(rec.turns()).toEqual([{ type: "turn", state: "ended" }]);
   });
 
   it("discards a reading when the peer exits", async () => {
     const { started, id, threadId: t, emit, rec, exit } = await begin();
-    emit(ack(id), sample(t));
+    emit(ack(id), reply(t), sample(t));
     await started;
     exit();
     expect(await rec.turn(1)).toMatchObject({ state: "failed" });
     emit(done(t));
     expect(rec.turns()).toHaveLength(1);
+    expect(rec.turns()[0]).not.toHaveProperty("replyMessageId");
     expect(rec.turns()[0]).not.toHaveProperty("contextWindow");
   });
   it("ignores a replaced peer in the same epoch and late messages after stop", async () => {
     const { started, id, threadId: t, emit, rec, d, next } = await begin();
-    emit(ack(id));
+    emit(ack(id), reply(t));
     await started;
     // Simulate replacement without a second launch (real drivers require fresh admission).
     const old = Reflect.get(d, "peer");
@@ -1071,6 +1223,7 @@ describe("Codex last response context", () => {
     expect(rec.turns()).toHaveLength(0);
     emit(done(t));
     expect(rec.turns()[0]).not.toHaveProperty("contextWindow");
+    expect(rec.turns()[0]).not.toHaveProperty("replyMessageId");
     const last = d.send("last", false);
     emit(ack((await next()).id), sample(t));
     await last;

@@ -312,10 +312,14 @@ export abstract class BaseDriver implements Driver {
       ...(opts.effort !== undefined && { effort: opts.effort }),
       mode: localAgentModePolicy(this.kind, opts.initiator, opts.mode).mode,
     };
-    await this.runTurn(opts.text, {
-      messageId: opts.messageId,
-      ...(opts.checkTurn && { checkTurn: opts.checkTurn }),
-    });
+    await this.runTurn(
+      opts.text,
+      {
+        messageId: opts.messageId,
+        ...(opts.checkTurn && { checkTurn: opts.checkTurn }),
+      },
+      true,
+    );
   }
 
   async resume(sessionId: string, opts: DriverSessionOptions): Promise<boolean> {
@@ -469,7 +473,11 @@ export abstract class BaseDriver implements Driver {
     this.currentTurn?.checkTurn?.();
     this.checkRunningBinary();
   }
-  private async runTurn(text: string, turn: DriverTurn | undefined): Promise<void> {
+  private async runTurn(
+    text: string,
+    turn: DriverTurn | undefined,
+    starting = false,
+  ): Promise<void> {
     const prior = this.evidence;
     this.evidence = undefined;
     if (prior) this.observationChanged();
@@ -479,7 +487,7 @@ export abstract class BaseDriver implements Driver {
     try {
       this.currentTurn = turn;
       turn?.checkTurn?.();
-      await this.beginTurn(text);
+      await this.beginTurn(text, starting && seq === 1 ? turn?.messageId : undefined);
     } catch (e) {
       // the turn already reported its end (its process died meanwhile): one event is enough
       if (this.endedSeq >= seq) return;
@@ -503,7 +511,7 @@ export abstract class BaseDriver implements Driver {
   abstract answer(requestId: string, optionId: string): Promise<boolean>;
 
   /** Starts the agent process when there is none, then sends `text` as a new turn. */
-  protected abstract beginTurn(text: string): Promise<void>;
+  protected abstract beginTurn(text: string, initialMessageId?: string): Promise<void>;
   /** Asks the agent to cancel the running turn (its end comes as the turn's event). */
   protected abstract cancelTurn(): Promise<void>;
   /** Picks the stored session up (`this.sessionId`); false when the agent does not know it. */
