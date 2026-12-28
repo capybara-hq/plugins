@@ -156,6 +156,13 @@ export abstract class BaseDriver implements Driver {
     return proof;
   }
 
+  /** Even a late request with no turn to admit it invalidates idle evidence immediately. */
+  protected trackRequest<T>(requests: Map<string, T>, id: string, request: T) {
+    const first = requests.size === 0;
+    requests.set(id, request);
+    if (first) this.observationChanged();
+  }
+
   protected observationChanged(): void {
     try {
       this.opts?.launch?.observationChanged?.();

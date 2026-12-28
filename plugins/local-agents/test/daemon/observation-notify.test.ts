@@ -187,3 +187,38 @@ it("isolates a failed sample and a broken channel from the turn and stop", async
     ok: true,
   });
 });
+
+it("does not admit a late permission request without a turn after withdrawing idle", async () => {
+  d.daemon.sessions.watchObservations("placement", changed, verified);
+  await start();
+  confirm("idle");
+  sink({ type: "turn", state: "ended" }, "m");
+  await d.events.next(turnEnded("c"));
+  status = undefined;
+  launch.observationChanged?.();
+  sink({
+    type: "request",
+    requestId: "q",
+    title: "read?",
+    options: [{ id: "allow", label: { en: "Allow", zh: "允许" }, decision: "allow" }],
+  });
+  const answer = vi.spyOn(driver, "answer");
+  try {
+    expect(
+      await admittedRequest(d.socketPath, {
+        op: "answer",
+        conversationId: "c",
+        requestId: "q",
+        optionId: "allow",
+      }),
+    ).toMatchObject({ ok: false });
+    expect(answer).not.toHaveBeenCalled();
+    expect(d.events.bodies.some((body) => body.state === "waiting")).toBe(false);
+    expect(changed.mock.results.map((r) => r.value)).toEqual([
+      [tree, "idle"],
+      [tree, undefined],
+    ]);
+  } finally {
+    answer.mockRestore();
+  }
+});

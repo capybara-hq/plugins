@@ -1080,3 +1080,32 @@ describe("Codex last response context", () => {
     expect(rec.turns()).toHaveLength(1);
   });
 });
+
+it("withdraws running evidence before a queued Codex request reaches session processing", async () => {
+  const { d, m } = open();
+  const changes: unknown[] = [];
+  let request!: () => void;
+  await d.start({
+    ...startOpts(m.dir, "hold"),
+    launch: {
+      ...testLaunch,
+      observationChanged: () => changes.push(d.observe()),
+      record(child) {
+        request = () => {
+          const frame = {
+            jsonrpc: "2.0",
+            id: "late",
+            method: "item/commandExecution/requestApproval",
+            params: { command: "pwd", cwd: m.dir },
+          };
+          child.stdout.emit("data", `${JSON.stringify(frame)}\n`);
+        };
+      },
+    },
+  });
+  await d.send("queued", false);
+  expect(changes).toEqual(["running"]);
+  request();
+  expect(d.observe()).toBeUndefined();
+  expect(changes).toEqual(["running", undefined]);
+});

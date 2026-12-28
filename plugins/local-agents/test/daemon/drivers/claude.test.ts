@@ -838,3 +838,26 @@ it("signals confirmed activity once through repeated output and withdraws ambigu
   emit(stream(0));
   expect(changed).toHaveBeenCalledTimes(4);
 });
+
+it("withdraws idle synchronously for late Claude requests and restores only after the last cancellation", async () => {
+  const changed = vi.fn();
+  const { d, emit, result, stream } = await heldClaude(changed);
+  emit(stream(0));
+  emit(result(0));
+  expect(d.observe()).toBe("idle");
+  changed.mockClear();
+  for (const id of ["a", "b"]) {
+    emit({
+      type: "control_request",
+      request_id: id,
+      request: { subtype: "can_use_tool", tool_name: "Read", input: {} },
+    });
+    expect(d.observe()).toBeUndefined();
+    expect(changed).toHaveBeenCalledOnce();
+  }
+  emit({ type: "control_cancel_request", request_id: "a" });
+  expect(changed).toHaveBeenCalledOnce();
+  emit({ type: "control_cancel_request", request_id: "b" });
+  expect(d.observe()).toBe("idle");
+  expect(changed).toHaveBeenCalledTimes(2);
+});
