@@ -391,6 +391,7 @@ interface CodexTurn {
 export class CodexDriver extends BaseDriver {
   private peer: JsonRpcPeer | undefined;
   private active: CodexTurn | undefined;
+  private lastCompletedId: string | undefined;
   private storage: ReturnType<typeof threadStorage>;
   protected readonly requests = new Map<
     string,
@@ -496,6 +497,7 @@ export class CodexDriver extends BaseDriver {
 
   protected onProcessGone(): void {
     this.peer = undefined;
+    this.lastCompletedId = undefined;
     this.requests.clear();
     this.partial.clear();
     this.titles.clear();
@@ -659,16 +661,19 @@ export class CodexDriver extends BaseDriver {
       case "turn/completed": {
         const turn = obj(params.turn);
         if (params.threadId !== undefined && params.threadId !== this.sessionId) return;
-        if (this.active?.acknowledgedId && turn?.id !== this.active.acknowledgedId) return;
-        const status = str(turn?.status);
+        const expected = this.active?.acknowledgedId;
+        if (expected && turn?.id !== expected) return;
+        // A completion can replay before the queued successor's start reply.
+        if (!expected && this.lastCompletedId && turn?.id === this.lastCompletedId) return;
+        if (this.busy && this.active) this.lastCompletedId = str(turn?.id);
         if (
-          status === "completed" &&
+          turn?.status === "completed" &&
           params.threadId === this.sessionId &&
           this.active?.confirmedStart
         )
           this.confirmed("idle", this.storage);
-        if (status === "failed") {
-          const why = str(obj(turn?.error)?.message) ?? this.lastError ?? "Codex failed the turn.";
+        if (turn?.status === "failed") {
+          const why = str(obj(turn.error)?.message) ?? this.lastError ?? "Codex failed the turn.";
           this.endTurn("failed", vendorFailure(why), epoch);
         } else this.endTurn("ended", undefined, epoch);
         return;

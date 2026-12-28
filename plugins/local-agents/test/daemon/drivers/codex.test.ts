@@ -607,6 +607,119 @@ it("withdraws on a blocked request, queued delivery and child loss", async () =>
   expect(d.resumeEvidence()).toEqual(proof);
 });
 
+describe("queued Codex completions", () => {
+  // Let the fixture launch and open its thread. Hold only turn/start replies so the
+  // real JSON-RPC parser sees each completion on a known side of the acknowledgement.
+  function controlledStart(m: FakeMachine) {
+    const settled: (string | undefined)[] = [];
+    const d = new CodexDriver({ env: m.env }, (event, id) => {
+      if (event.type === "turn") settled.push(id);
+    });
+    driver = d;
+    const starts: { id: number; params: { threadId: string } }[] = [];
+    let emit: (frame: unknown) => void;
+    const opts = {
+      ...startOpts(m.dir, "hold"),
+      launch: {
+        ...testLaunch,
+        record(child: import("node:child_process").ChildProcessWithoutNullStreams) {
+          emit = (frame) => child.stdout.emit("data", `${JSON.stringify(frame)}\n`);
+          const write = child.stdin.write.bind(child.stdin);
+          child.stdin.write = (chunk: string) => {
+            const call = JSON.parse(chunk);
+            if (call.method !== "turn/start") return write(chunk);
+            starts.push(call);
+            return true;
+          };
+        },
+      },
+    };
+    async function next() {
+      await until(() => starts.length > 0);
+      const start = starts.shift();
+      if (!start) throw Error("Missing start");
+      const threadId = start.params.threadId;
+      return {
+        threadId,
+        ack(id?: string) {
+          emit({ id: start.id, result: { turn: { id, status: "inProgress" } } });
+        },
+        done(id?: string, thread = threadId) {
+          emit({
+            method: "turn/completed",
+            params: { threadId: thread, turn: { id, status: "completed" } },
+          });
+        },
+      };
+    }
+    return { d, opts, next, settled };
+  }
+
+  async function queue() {
+    machine = fakeMachine(["codex"]);
+    const peer = controlledStart(machine);
+    const started = peer.d.start(peer.opts);
+    const first = await peer.next();
+    first.ack("t1");
+    await started;
+    await peer.d.send("queued", false, { messageId: "m2" });
+    first.done("t1");
+    const second = await peer.next();
+    expect(second.threadId).toBe(first.threadId);
+    expect(peer.settled).toEqual(["m1"]);
+    return { ...peer, first, second, m: machine };
+  }
+
+  it.each(["before", "after", "foreign", "none"])(
+    "settles the successor only on its own completion (replay: %s)",
+    async (order) => {
+      const { first, second, settled, d } = await queue();
+      if (order === "before") first.done("t1");
+      if (order === "foreign") first.done("other-turn", "other");
+      expect(settled).toEqual(["m1"]);
+      second.ack("t2");
+      if (order === "after") first.done("t1");
+      expect(settled).toEqual(["m1"]);
+      expect(d.observe()).toBe("running");
+      second.done("t2");
+      second.done("t2");
+      expect(settled).toEqual(["m1", "m2"]);
+      expect(d.observe()).toBe("idle");
+    },
+  );
+
+  it.each(["t2", undefined])("accepts an immediate successor completion with id %j", async (id) => {
+    const { second, settled } = await queue();
+    second.done(id);
+    expect(settled).toEqual(["m1", "m2"]);
+    second.ack(id);
+    expect(settled).toEqual(["m1", "m2"]);
+  });
+
+  it("uses an acknowledged turn ID even if the preceding turn used the same ID", async () => {
+    const { second, settled } = await queue();
+    second.ack("t1");
+    second.done("t1");
+    expect(settled).toEqual(["m1", "m2"]);
+  });
+
+  it("allows a new process resuming the same thread to reuse turn IDs", async () => {
+    const { d, second, m } = await queue();
+    second.ack("t2");
+    second.done("t2");
+    await d.stop();
+    const resumed = controlledStart(m);
+    expect(await resumed.d.resume(second.threadId, resumed.opts)).toBe(true);
+    const sent = resumed.d.send("new process", false, { messageId: "m3" });
+    const next = await resumed.next();
+    expect(next.threadId).toBe(second.threadId);
+    next.done("t2");
+    next.ack("t2");
+    await sent;
+    expect(resumed.settled).toEqual(["m3"]);
+  });
+});
+
 it.each(["current", "legacy"])(
   "ignores a previous completion in the chunk acknowledging the next turn (%s)",
   async (version) => {
