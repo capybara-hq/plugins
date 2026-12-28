@@ -784,3 +784,299 @@ it.each([
     expect(d.resumeEvidence()).toBeUndefined();
   },
 );
+
+describe("Codex last response context", () => {
+  // Keep the fixture launch and real JSON-RPC parser. Take over only turn RPCs to control
+  // notification order, including multiple frames delivered by one stdout callback.
+  function controlled() {
+    machine = fakeMachine(["codex"], {});
+    const cwd = machine.dir;
+    const rec = new Recorder();
+    const ids: (string | undefined)[] = [];
+    const d = new CodexDriver({ env: machine.env }, (event, id) => {
+      if (event.type === "turn") ids.push(id);
+      rec.sink(event);
+    });
+    driver = d;
+    const calls: { id: number; method: string; params: { threadId: string } }[] = [];
+    let emit = (..._frames: unknown[]): void => {
+      throw Error("No child");
+    };
+    let exit = (): void => {
+      throw Error("No child");
+    };
+    const start = () =>
+      d.start({
+        ...startOpts(cwd, "hold"),
+        launch: {
+          ...testLaunch,
+          record(child) {
+            emit = (...frames) => {
+              child.stdout.emit("data", frames.map((f) => `${JSON.stringify(f)}\n`).join(""));
+            };
+            exit = () => {
+              child.kill();
+            };
+            const write = child.stdin.write.bind(child.stdin);
+            child.stdin.write = (chunk: string) => {
+              const call = JSON.parse(chunk);
+              if (!call.method?.startsWith("turn/")) return write(chunk);
+              calls.push(call);
+              return true;
+            };
+          },
+        },
+      });
+    const next = async (method = "turn/start") => {
+      await until(() => calls.length > 0);
+      const call = calls.shift();
+      if (!call) throw Error("No matching RPC");
+      expect(call.method).toBe(method);
+      return call;
+    };
+    return {
+      rec,
+      d,
+      ids,
+      start,
+      next,
+      emit: (...frames: unknown[]) => emit(...frames),
+      exit: () => exit(),
+    };
+  }
+  const ack = (id: number, turnId = "t", status = "inProgress") => ({
+    id,
+    result: { turn: { id: turnId, status } },
+  });
+  const sample = (
+    threadId: string | undefined,
+    used: unknown = 310,
+    total: unknown = 9500,
+    turnId = "t",
+  ) => ({
+    method: "thread/tokenUsage/updated",
+    params: {
+      threadId,
+      turnId,
+      tokenUsage: {
+        last: { totalTokens: used },
+        total: { totalTokens: 520 },
+        modelContextWindow: total,
+      },
+    },
+  });
+  const done = (threadId?: string, status = "completed", id = "t") => ({
+    method: "turn/completed",
+    params: { threadId, turn: { id, status } },
+  });
+  const window = { used: 310, total: 9500 };
+  const steer = (messageId: string) => ({ messageId, checkSteer() {} });
+  async function begin() {
+    const peer = controlled();
+    const started = peer.start();
+    const {
+      id,
+      params: { threadId },
+    } = await peer.next();
+    return { ...peer, started, id, threadId };
+  }
+
+  it("selects only the final matching last count in the start chunk, with no raw provider fields", async () => {
+    const { started, id, threadId: t, emit, rec, ids } = await begin();
+    emit(
+      ack(id),
+      sample(t, 12),
+      sample(t),
+      sample(undefined, 70),
+      sample("else", 90),
+      sample(t, 80, 100, "goal"),
+      done(t, "completed", "goal"),
+      done(t),
+      done(t),
+    );
+    await started;
+    expect(rec.turns()).toEqual([{ type: "turn", state: "ended", contextWindow: window }]);
+    expect(ids).toEqual(["m1"]);
+  });
+  it("rejects stale readings on unbound, interrupted or unknown completions and invalid samples", async () => {
+    const { started, id, threadId: t, emit, rec, d, next } = await begin();
+    emit(sample(t), ack(id), done(t));
+    await started;
+    const cases = [
+      [sample(t), done()],
+      [sample(t), done(t, "interrupted")],
+      [sample(t), done(t, "other")],
+      [sample(t), done(t, "failed")],
+      [
+        sample(t),
+        {
+          method: "turn/completed",
+          params: {
+            threadId: t,
+            turn: { id: "t", status: "completed", error: { message: "ambiguous" } },
+          },
+        },
+      ],
+      [sample(t), sample(t, -1)],
+      [sample(t), sample(t, "0")],
+      [sample(t), sample(t, 1, 0)],
+      [sample(t), sample(t, 2.5)],
+      [sample(t), sample(t, 2, 2 ** 54)],
+      [sample(t), { method: "thread/tokenUsage/updated", params: { threadId: t, turnId: "t" } }],
+      [sample(t), { method: "thread/compacted", params: { threadId: t, turnId: "t" } }],
+      ...["item/started", "item/completed"].map((method) => [
+        sample(t),
+        {
+          method,
+          params: { threadId: t, turnId: "t", item: { id: "x", type: "contextCompaction" } },
+        },
+      ]),
+      [
+        sample(t),
+        {
+          method: "error",
+          params: { threadId: t, turnId: "t", error: { message: "oops" }, willRetry: false },
+        },
+      ],
+    ];
+    for (const frames of cases) {
+      const sent = d.send("again", false, { messageId: "m2" });
+      emit(ack((await next()).id), ...frames, done(t));
+      await sent;
+    }
+    const legacy = d.send("legacy", false, { messageId: "m3" });
+    emit(ack((await next()).id, "t", "unknown"), sample(t), done(t));
+    await legacy;
+    expect(rec.turns()).toHaveLength(cases.length + 2);
+    for (const terminal of rec.turns()) expect(terminal).not.toHaveProperty("contextWindow");
+  });
+  it("retains zero and overage and accepts fresh readings after compaction", async () => {
+    const { started, id, threadId: t, emit, rec, d, next } = await begin();
+    emit(
+      ack(id),
+      sample(t),
+      { method: "thread/compacted", params: { threadId: t, turnId: "t" } },
+      sample(t, 0),
+      done(t),
+    );
+    await started;
+    const sent = d.send("more", false, { messageId: "m2" });
+    emit(ack((await next()).id, "next"), sample(t, 10, 9, "next"), done(t, "completed", "next"));
+    await sent;
+    expect(rec.turns()).toMatchObject([
+      { contextWindow: { used: 0, total: 9500 } },
+      { contextWindow: { used: 10, total: 9 } },
+    ]);
+  });
+  it("binds both timely and late steer acknowledgements before a queued successor", async () => {
+    const { started, id, threadId: t, emit, rec, d, next, ids } = await begin();
+    emit(ack(id), sample(t));
+    await started;
+    const early = d.send("early", false, steer("m2"));
+    emit({ id: (await next("turn/steer")).id, result: { turnId: "t" } });
+    await early;
+    const late = d.send("late", false, steer("m3"));
+    const rpc = await next("turn/steer");
+    await d.send("queue", false, { messageId: "m4" });
+    emit(done(t));
+    emit(ack((await next()).id, "next"), sample(t, 15, 20, "next"), done(t), sample(t), {
+      id: rpc.id,
+      result: { turnId: "t" },
+    });
+    await late;
+    emit(done(t, "completed", "next"));
+    expect(ids).toEqual(["m1", "m2", "m3", "m4"]);
+    expect(rec.turns()).toMatchObject(
+      [window, window, window, { used: 15, total: 20 }].map((contextWindow) => ({ contextWindow })),
+    );
+    expect(rec.turns()[0]).toBe(rec.turns()[2]);
+    expect(Object.isFrozen(rec.turns()[0])).toBe(true);
+    expect(Object.isFrozen(rec.turns()[0]?.contextWindow)).toBe(true);
+  });
+  it("never gives a refused or wrongly acknowledged steer the completed reading", async () => {
+    const { started, id, threadId: t, emit, rec, d, next, ids } = await begin();
+    emit(ack(id), sample(t));
+    await started;
+    const bad = d.send("wrong", false, steer("bad"));
+    emit({ id: (await next("turn/steer")).id, result: { turnId: "other" } });
+    await expect(bad).rejects.toThrow("did not confirm");
+    const late = d.send("late", false, steer("m2"));
+    emit(done(t), { id: (await next("turn/steer")).id, error: { code: 1, message: "late" } });
+    emit(ack((await next()).id, "next"), done(t, "completed", "next"));
+    await late;
+    expect(ids).toEqual(["m1", "m2"]);
+    expect(rec.turns()[0]).toHaveProperty("contextWindow", window);
+    expect(rec.turns()[1]).not.toHaveProperty("contextWindow");
+  });
+  it.each([true, false])(
+    "invalidates before interrupt, even on racing success (pre-ack %s)",
+    async (pre) => {
+      const { started, id, threadId: t, emit, rec, d, next } = await begin();
+      if (!pre) {
+        emit(ack(id), sample(t));
+        await started;
+      }
+      const interrupt = d.send("next", true, { messageId: "m2" });
+      if (pre) emit(ack(id));
+      else emit({ id: (await next("turn/interrupt")).id, result: {} });
+      emit(sample(t), done(t));
+      await started;
+      emit(ack((await next()).id, "next"), done(t, "completed", "next"));
+      await interrupt;
+      expect(rec.turns()).toEqual(Array(2).fill({ type: "turn", state: "ended" }));
+    },
+  );
+  it("never transfers a sample when the bound thread changes", async () => {
+    const { started, id, threadId: t, emit, rec, d } = await begin();
+    emit(ack(id), sample(t));
+    await started;
+    Reflect.set(d, "sessionId", "new");
+    emit(done("new"));
+    expect(rec.turns()).toEqual([{ type: "turn", state: "ended" }]);
+  });
+
+  it("keeps a cancelled approval from donating usage to a racing success", async () => {
+    const { started, id, threadId: t, emit, rec, d } = await begin();
+    emit(ack(id), sample(t), {
+      method: "item/fileChange/requestApproval",
+      id: 900,
+      params: { threadId: t, turnId: "t" },
+    });
+    await started;
+    const req = await rec.next(isRequest);
+    await d.answer(req.requestId, "abort");
+    emit(sample(t), done(t));
+    expect(rec.turns()).toEqual([{ type: "turn", state: "ended" }]);
+  });
+
+  it("discards a reading when the peer exits", async () => {
+    const { started, id, threadId: t, emit, rec, exit } = await begin();
+    emit(ack(id), sample(t));
+    await started;
+    exit();
+    expect(await rec.turn(1)).toMatchObject({ state: "failed" });
+    emit(done(t));
+    expect(rec.turns()).toHaveLength(1);
+    expect(rec.turns()[0]).not.toHaveProperty("contextWindow");
+  });
+  it("ignores a replaced peer in the same epoch and late messages after stop", async () => {
+    const { started, id, threadId: t, emit, rec, d, next } = await begin();
+    emit(ack(id));
+    await started;
+    // Simulate replacement without a second launch (real drivers require fresh admission).
+    const old = Reflect.get(d, "peer");
+    Reflect.set(d, "peer", {});
+    emit(sample(t), done(t));
+    Reflect.set(d, "peer", old);
+    expect(rec.turns()).toHaveLength(0);
+    emit(done(t));
+    expect(rec.turns()[0]).not.toHaveProperty("contextWindow");
+    const last = d.send("last", false);
+    emit(ack((await next()).id), sample(t));
+    await last;
+    const stopped = d.stop();
+    emit(done(t));
+    await stopped;
+    expect(rec.turns()).toHaveLength(1);
+  });
+});
