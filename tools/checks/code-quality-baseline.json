@@ -210,10 +210,6 @@
   "plugins/local-agents/daemon/drivers/detect.ts": {
     "nestedTernaries": 2
   },
-  "plugins/local-agents/daemon/drivers/process.ts": {
-    "lines": 880,
-    "complexFunctions": 3
-  },
   "plugins/local-agents/daemon/events.ts": {
     "complexFunctions": 1
   },
