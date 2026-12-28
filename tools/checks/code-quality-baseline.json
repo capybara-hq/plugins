@@ -99,9 +99,6 @@
   "plugins/collab/src/domain/decisions.ts": {
     "complexFunctions": 2
   },
-  "plugins/collab/src/page/contract.ts": {
-    "lines": 817
-  },
   "plugins/collab/src/tools/decisions.ts": {
     "complexFunctions": 1
   },
