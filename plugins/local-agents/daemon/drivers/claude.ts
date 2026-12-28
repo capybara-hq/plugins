@@ -33,6 +33,7 @@ import {
   tail,
   withTimeout,
 } from "./process.js";
+import { SessionCommands } from "./session-commands.js";
 
 /** A value passed after a flag: never something the CLI could read as a flag of its own. */
 const SAFE_VALUE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,127}$/;
@@ -160,6 +161,24 @@ export class ClaudeDriver extends BaseDriver {
   private interrupting = false;
   private launchSession: string | undefined;
   private controlSeq = 0;
+  private commands: SessionCommands | undefined;
+  private commandScope: ClaudeDriver["opts"];
+
+  commandSnapshot() {
+    const child = this.proc;
+    if (
+      !child ||
+      child.killed ||
+      child.exitCode !== null ||
+      child.signalCode !== null ||
+      !child.stdin.writable ||
+      !child.stdout.readable ||
+      this.opts !== this.commandScope ||
+      this.launchSession !== this.sessionId
+    )
+      return undefined;
+    return this.commands?.read(this.epoch, this.sessionId);
+  }
 
   override observe() {
     if (this.input?.changed || this.interrupting || (this.busy && this.input?.uncertainEnd))
@@ -204,6 +223,9 @@ export class ClaudeDriver extends BaseDriver {
   }
 
   protected onProcessGone(): void {
+    this.commands?.reset();
+    this.commands = undefined;
+    this.commandScope = undefined;
     this.input = undefined;
     this.initialized?.({});
     this.initialized = undefined;
@@ -281,8 +303,14 @@ export class ClaudeDriver extends BaseDriver {
     }
     await this.keepIfCurrent(epoch, proc);
     this.proc = proc;
-    readLines(proc.stdout, (line) => this.onLine(line, epoch));
+    // A natural exit retires this process without advancing the stop epoch.
+    const commands = new SessionCommands("claude", epoch, sessionId);
+    this.commands = commands;
+    readLines(proc.stdout, (line) => {
+      if (this.commands === commands) this.onLine(line, epoch);
+    });
     proc.once("close", (code, signal) => {
+      if (this.commands !== commands) return;
       this.processExited(epoch, stderr() || `it exited (${signal ?? `code ${code}`}).`);
     });
     // Correlate the response on the admitted process before sending any user text.
@@ -322,6 +350,8 @@ export class ClaudeDriver extends BaseDriver {
       this.sessionId = sessionId;
       this.emit({ type: "session", sessionId });
     }
+    this.commandScope = opts;
+    commands.confirm(epoch, sessionId);
     return proc;
   }
 
@@ -342,6 +372,9 @@ export class ClaudeDriver extends BaseDriver {
           this.initialized?.(r.subtype === "success" ? (obj(r.response) ?? {}) : {});
         return;
       }
+      case "auth_status":
+        this.commands?.clear(epoch);
+        return;
       case "system":
         this.onSystem(m);
         return;
@@ -371,11 +404,21 @@ export class ClaudeDriver extends BaseDriver {
 
   private onSystem(m: Json): void {
     const id = str(m.session_id);
-    if (m.subtype !== "init") return;
+    if (m.subtype !== "init") {
+      if (m.permissionMode !== undefined || m.model !== undefined || m.account !== undefined)
+        this.commands?.clear(this.epoch);
+      return;
+    }
     const cwdChanged = m.cwd !== undefined && m.cwd !== this.opts?.cwd;
     if (cwdChanged || (id && id !== this.launchSession)) {
+      this.commands?.reset();
       this.launchSession = undefined;
       this.resumeProof = undefined;
+    }
+    if (m.parent_tool_use_id == null) {
+      if (id && id === this.sessionId && id === this.launchSession)
+        this.commands?.observe(this.epoch, id, m.slash_commands);
+      else this.commands?.clear(this.epoch);
     }
     if (!id || id === this.sessionId) return;
     if (this.input) this.input.changed = true;
