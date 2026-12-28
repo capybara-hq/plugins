@@ -803,6 +803,7 @@ it.each([
   { turns: "unknown" },
   { turns: [], preview: "previous prompt" },
   { turns: [], forkedFromId: "previous" },
+  { turns: [], attachedToThreadId: "previous" },
   { turns: [], status: { type: "active" } },
   { turns: [], error: { message: "failure" } },
   { turns: [], threadId: "other" },
@@ -821,6 +822,8 @@ it("accepts an explicitly empty idle thread", async () => {
       turns: [],
       preview: "",
       forkedFromId: null,
+      attachedToThreadId: null,
+      parentThreadId: null,
       status: { type: "idle" },
     }),
   });

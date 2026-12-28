@@ -140,6 +140,7 @@ function freshThreadId(start: Json, cwd: string): string | undefined {
     if (
       source.error != null ||
       source.forkedFromId != null ||
+      source.attachedToThreadId != null ||
       source.parentThreadId != null ||
       ("threadId" in source && source.threadId !== id) ||
       ("cwd" in source && source.cwd !== cwd) ||
