@@ -27,12 +27,11 @@ function matches(value: Json, threadId: string, turnId: string): boolean {
   return (
     clean(value) &&
     (!("threadId" in value) || value.threadId === threadId) &&
+    (!("rootTurnId" in value) || value.rootTurnId === turnId) &&
     (!("turnId" in value) || value.turnId === turnId)
   );
 }
 
-// The supported stream has no embedded item history. A second account of the
-// turn would need reconciliation with every observed item before we could use it.
 function validTurn(
   value: unknown,
   threadId: string,
@@ -42,8 +41,11 @@ function validTurn(
     record(value) &&
     identifier(value.id) &&
     value.status === status &&
+    (!("itemsView" in value) || value.rootTurnId === value.id) &&
     matches(value, threadId, value.id) &&
-    (!("items" in value) || (Array.isArray(value.items) && value.items.length === 0))
+    (status === "completed" ||
+      ((!("itemsView" in value) || value.itemsView === "notLoaded") &&
+        (!("items" in value) || (Array.isArray(value.items) && value.items.length === 0))))
   );
 }
 
@@ -51,6 +53,43 @@ interface Item {
   raw: string;
   type: string;
   completed: boolean;
+  digest?: string;
+}
+
+function digest(text: string): string {
+  return createHash("sha256").update(text, "utf16le").digest("hex");
+}
+
+// A summary omits the user input. It must still agree with the complete
+// sequence of observed assistant messages, including blank messages.
+function agrees(
+  turn: Json & { id: string },
+  session: string,
+  items: Item[],
+  summaryExpected: boolean,
+): boolean {
+  const summary = turn.items;
+  if (
+    !summaryExpected &&
+    !("itemsView" in turn) &&
+    (!("items" in turn) || (Array.isArray(summary) && summary.length === 0))
+  )
+    return true;
+  if (!summaryExpected || !Array.isArray(summary) || turn.itemsView !== "summary") return false;
+  const replies = items.filter((item) => item.type === "agentMessage");
+  if (summary.length !== replies.length) return false;
+  return replies.every(({ raw, digest: expected }, index) => {
+    const item = summary[index];
+    return (
+      record(item) &&
+      matches(item, session, turn.id) &&
+      item.type === "agentMessage" &&
+      item.id === raw &&
+      typeof item.text === "string" &&
+      (!("status" in item) || item.status === "completed") &&
+      digest(item.text) === expected
+    );
+  });
 }
 
 /**
@@ -67,6 +106,8 @@ interface Item {
 export class CodexReplyProof {
   private readonly items = new Map<string, Item>();
   private turnId?: string;
+  private summaryExpected = false;
+  private user: Item | undefined;
   private announced?: string;
   private first: string | undefined;
   private pending: string | undefined;
@@ -84,6 +125,7 @@ export class CodexReplyProof {
   discard(): void {
     this.discarded = true;
     this.items.clear();
+    this.user = undefined;
     this.deltas = undefined;
     this.first = undefined;
     this.pending = undefined;
@@ -104,6 +146,7 @@ export class CodexReplyProof {
       return;
     }
     this.turnId = response.turn.id;
+    this.summaryExpected ||= response.turn.itemsView === "notLoaded";
   }
 
   observe(method: string, params: unknown, session: string | undefined): void {
@@ -115,6 +158,7 @@ export class CodexReplyProof {
     if (method === "turn/started") {
       if (
         this.announced ||
+        this.items.size > 0 ||
         !record(params) ||
         params.threadId !== session ||
         !validTurn(params.turn, session, "inProgress") ||
@@ -125,6 +169,7 @@ export class CodexReplyProof {
         return;
       }
       this.announced = params.turn.id;
+      this.summaryExpected ||= params.turn.itemsView === "notLoaded";
       return;
     }
     if (
@@ -144,10 +189,12 @@ export class CodexReplyProof {
       return;
     }
     if (method === "turn/completed") {
+      const items = Array.from(this.items.values());
       if (
         !validTurn(params.turn, session, "completed") ||
         params.turn.id !== this.turnId ||
-        Array.from(this.items.values()).some((item) => !item.completed) ||
+        items.some((item) => !item.completed) ||
+        !agrees(params.turn, session, items, this.summaryExpected) ||
         !this.first
       ) {
         this.discard();
@@ -198,22 +245,55 @@ export class CodexReplyProof {
       return;
     }
     entry.completed = method === "item/completed";
+    if (type === "userMessage") {
+      this.input(item, entry);
+      return;
+    }
     if (type !== "agentMessage") return;
+    if ((this.summaryExpected || this.user) && !this.user?.completed) {
+      this.discard();
+      return;
+    }
     if (this.pending && this.pending !== id) {
       this.discard();
       return;
     }
-    this.message(method, id, item, delta);
+    this.message(method, id, item, delta, entry);
   }
 
-  private message(method: string, id: string, item: Json, delta: unknown): void {
+  private input(item: Json, entry: Item): void {
+    const content = item.content;
+    if (
+      (this.user && this.user !== entry) ||
+      this.pending ||
+      this.first ||
+      !Array.isArray(content) ||
+      content.length !== 1 ||
+      !record(content[0]) ||
+      content[0].type !== "text" ||
+      typeof content[0].text !== "string"
+    ) {
+      this.discard();
+      return;
+    }
+    const textDigest = digest(content[0].text);
+    if (entry.digest && entry.digest !== textDigest) {
+      this.discard();
+      return;
+    }
+    entry.digest = textDigest;
+    this.user = entry;
+  }
+
+  private message(method: string, id: string, item: Json, delta: unknown, entry: Item): void {
     this.pending = id;
     if (method === "item/started") {
       if (
-        ("text" in item && item.text !== "") ||
+        ("text" in item && typeof item.text !== "string") ||
         ("status" in item && item.status !== "inProgress")
       )
         this.discard();
+      else if (typeof item.text === "string" && item.text) entry.digest = digest(item.text);
       return;
     }
     if (method === "item/agentMessage/delta") {
@@ -230,13 +310,15 @@ export class CodexReplyProof {
       this.discard();
       return;
     }
+    const completed = digest(item.text);
     if (
-      this.deltas &&
-      this.deltas.digest("hex") !== createHash("sha256").update(item.text, "utf16le").digest("hex")
+      (entry.digest && entry.digest !== completed) ||
+      (this.deltas && this.deltas.digest("hex") !== completed)
     ) {
       this.discard();
       return;
     }
+    entry.digest = completed;
     this.deltas = undefined;
     this.pending = undefined;
     if (item.text.trim() !== "") this.first ??= id;

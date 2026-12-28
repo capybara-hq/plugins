@@ -216,3 +216,92 @@ describe("Codex first visible reply evidence", () => {
     expect(finish(pending)).toBeUndefined();
   });
 });
+
+describe("Codex summary notifications", () => {
+  const rootTurnId = binding.turnId;
+  const announced = { ...start.turn, rootTurnId, itemsView: "notLoaded", error: null };
+  const user = {
+    type: "userMessage",
+    id: "user",
+    content: [{ type: "text", text: "prompt", text_elements: [] }],
+  };
+  const summary = { ...turn, rootTurnId, itemsView: "summary", items: [item] };
+  function open(inputs = [user]) {
+    const proof = begin({ turn: announced });
+    proof.observe("turn/started", { threadId: thread, turn: announced }, thread);
+    for (const input of inputs) {
+      proof.observe("item/started", { ...binding, item: input }, thread);
+      proof.observe("item/completed", { ...binding, item: input }, thread);
+    }
+    return proof;
+  }
+
+  it.each([true, false])("accepts matching snapshots with streamed=%s", (streamed) => {
+    const proof = open();
+    proof.observe(
+      "item/started",
+      { ...binding, item: { ...item, text: streamed ? "" : item.text } },
+      thread,
+    );
+    if (streamed) {
+      proof.observe("item/agentMessage/delta", { ...delta, delta: item.text.slice(0, -1) }, thread);
+      proof.observe("item/agentMessage/delta", { ...delta, delta: item.text.slice(-1) }, thread);
+    }
+    proof.observe("item/completed", reply, thread);
+    expect(finish(proof, { ...terminal, turn: summary })).toBe("1234abcd-msg_1");
+  });
+
+  it.each([
+    turn,
+    { ...summary, rootTurnId: "old" },
+    { ...summary, rootTurnId: undefined },
+    { ...summary, itemsView: "notLoaded" },
+    { ...summary, items: [] },
+    { ...summary, items: [item, item] },
+    { ...summary, items: [user, item] },
+    { ...summary, items: [{ ...item, text: "changed" }] },
+    { ...summary, items: [{ ...item, id: "other" }] },
+    { ...summary, items: [{ ...item, turnId: "other" }] },
+    { ...summary, items: [{ ...item, threadId: "other" }] },
+  ])("rejects missing or conflicting terminal summaries %#", (snapshot) => {
+    const proof = open();
+    proof.observe("item/completed", reply, thread);
+    expect(finish(proof, { ...terminal, turn: snapshot })).toBeUndefined();
+  });
+
+  it("checks every assistant message in order", () => {
+    const next = { ...item, id: "next", text: "more" };
+    const replay = (items: (typeof item)[]) => {
+      const proof = open();
+      proof.observe("item/completed", reply, thread);
+      proof.observe("item/completed", { ...binding, item: next }, thread);
+      return finish(proof, { ...terminal, turn: { ...summary, items } });
+    };
+    expect(replay([item, next])).toBe("1234abcd-msg_1");
+    expect(replay([next, item])).toBeUndefined();
+    expect(replay([item])).toBeUndefined();
+    expect(replay([item, { ...next, text: "different" }])).toBeUndefined();
+  });
+
+  it("rejects a missing input or additional user message even if the summary omits both", () => {
+    for (const inputs of [
+      [],
+      [{ ...user, content: [...user.content, ...user.content] }],
+      [user, { ...user, id: "steer" }],
+    ]) {
+      const proof = open(inputs);
+      proof.observe("item/completed", reply, thread);
+      expect(finish(proof, { ...terminal, turn: summary })).toBeUndefined();
+    }
+  });
+
+  it("rejects a conflicting root or initial text", () => {
+    const wrongRoot = begin({ turn: { ...start.turn, rootTurnId: "other" } });
+    wrongRoot.observe("item/completed", reply, thread);
+    expect(finish(wrongRoot)).toBeUndefined();
+    const proof = open();
+    proof.observe("item/started", { ...binding, item: { ...item, text: "other" } }, thread);
+    proof.observe("item/completed", reply, thread);
+    expect(finish(proof, { ...terminal, turn: summary })).toBeUndefined();
+  });
+});
