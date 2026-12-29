@@ -606,6 +606,11 @@ describe("bounded service restarts", () => {
     );
     expect(document.querySelector('a[href="/devices/dev-box"]')).toBeNull();
     mac.setupState = "running";
+    const inventory = mac.agents;
+    mac.agents = mac.agents.map((a) => ({ ...a, found: null, status: "unknown" }));
+    await advance(5000);
+    expect(text()).toContain("Waiting for the device to report installed tools");
+    mac.agents = inventory;
     await advance(5000);
     expect(button("Details · Claude Code · Mac")).toBeTruthy();
     expect(text()).not.toContain("taking longer than usual");

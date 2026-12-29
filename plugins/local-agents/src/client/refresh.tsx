@@ -67,7 +67,7 @@ export function usePolling(
   }, [enabled, count, limit, pending, idle, phase]);
   return {
     delayed,
-    exhausted: enabled && count >= limit,
+    exhausted: enabled && !pending && count >= limit,
     reset: () => setCounts(INITIAL_COUNTS),
   };
 }
