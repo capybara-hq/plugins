@@ -9,10 +9,7 @@
   "publisher": "Capybara",
   "icon": "./icon.svg",
   "icons": {
-    "codex": {
-      "light": "./assets/logos/OAI_OpenAI-Blossom_Black.svg",
-      "dark": "./assets/logos/OAI_OpenAI-Blossom_White.svg"
-    },
+    "codex": "./assets/logos/codex-color.svg",
     "agy": {
       "light": "./assets/logos/antigravity-icon__full-color.svg",
       "dark": "./assets/logos/antigravity-icon__white.svg"
