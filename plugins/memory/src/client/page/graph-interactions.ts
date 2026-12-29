@@ -82,7 +82,10 @@ export function paintGraphCanvas(
       }
       stage.dataset.controls = edge;
     }
-    const availableWidth = edge === "left" || edge === "right" ? space : w;
+    const side = edge === "left" || edge === "right";
+    const availableWidth = side ? space : w;
+    // Keep the whole panel scrollable if the strip cannot fit a useful legend row.
+    stage.toggleAttribute("data-short-strip", (side ? h : space) < 120);
     setCompactControls(stage, availableWidth);
     const limit = `${space}px`;
     if (stage.style.getPropertyValue("--cx-memory-space") !== limit) {

@@ -47,7 +47,7 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--cb-space-3);
+  gap: var(--cb-space-1) var(--cb-space-3);
 }
 
 .cx-memory-field {
@@ -143,7 +143,7 @@
   align-items: center;
   gap: var(--cb-space-2);
   max-width: 420px;
-  height: var(--cb-field-height, 32px);
+  height: 28px;
   padding: 0 var(--cb-space-2);
   border: 1px solid var(--cb-line);
   border-radius: var(--cb-radius-sm);
@@ -186,10 +186,7 @@
    picker or a long name can still give search its own line. */
 @media (max-width: 599px) {
   .cx-memory-toolbar {
-    gap: var(--cb-space-2);
-  }
-  .cx-memory-toolbar:has(.cx-memory-field + .cx-memory-field) .cx-memory-field-label {
-    flex: 0 0 4em;
+    column-gap: var(--cb-space-2);
   }
   .cx-memory-search {
     flex-basis: 128px;
@@ -203,11 +200,55 @@
   .cx-memory-toolbar-end > :first-child {
     margin-inline-end: auto;
   }
+  .cx-memory-toolbar:has(.cx-memory-field + .cx-memory-field) {
+    & .cx-memory-field {
+      flex: 1 1 0%;
+      gap: var(--cb-space-1);
+    }
+    & .cx-memory-field:first-child {
+      flex-grow: 1.24;
+    }
+    & .cx-memory-field-label {
+      flex: none;
+    }
+    & .cx-memory-field > :last-child {
+      flex: 1 1 0%;
+    }
+    & .cx-memory-search,
+    & .cx-memory-toolbar-end {
+      flex-basis: 100%;
+    }
+  }
 }
 
-@media (max-width: 599px), (any-pointer: coarse) {
+/* Keep the hit areas in flow without inflating the painted toolbar. */
+@media (pointer: coarse), (any-pointer: coarse) and (not (any-pointer: fine)) {
+  .cx-memory-toolbar {
+    row-gap: 2px;
+  }
   .cx-memory-search {
+    margin-block: calc((var(--cb-touch-hit, 44px) - 28px) / 2);
+  }
+  .cx-memory-search .cx-memory-input {
     height: var(--cb-touch-hit, 44px);
+    font-size: 16px;
+  }
+  :where(:root:not([data-shell], [data-native-nav])) .cx-memory-toolbar [data-cap-part="input"] {
+    --cb-field-height: 28px;
+  }
+  .cx-memory-toolbar [data-cap-part="segmented"] {
+    --cx-memory-segment-space: calc((var(--cb-touch-hit, 44px) - 30px) / 2);
+    height: 30px;
+    margin-block: var(--cx-memory-segment-space);
+  }
+  .cx-memory-toolbar [data-cap-part="segmented"] > [role="radio"] {
+    margin-block: calc(-1px - var(--cx-memory-segment-space));
+    padding-inline: 10px;
+    font-size: var(--cb-type-small-size);
+  }
+  .cx-memory-toolbar [data-cap-part="segmented"] > [role="radio"]::before,
+  .cx-memory-toolbar [data-cap-part="segmented"] > [aria-checked="true"]::after {
+    inset: calc(2px + var(--cx-memory-segment-space)) 2px;
   }
 }
 
@@ -375,7 +416,7 @@
 }
 
 .cx-memory-tools {
-  width: 254px;
+  width: 232px;
   box-sizing: border-box;
   max-width: 100%;
   flex: none;
@@ -390,10 +431,10 @@
   display: inline-flex;
   justify-content: center;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   min-width: 30px;
   min-height: 28px;
-  padding: 0 7px;
+  padding: 0 5px;
   border: 0;
   border-radius: var(--cb-radius-sm);
   background: transparent;
@@ -431,6 +472,11 @@
   margin: 0 4px;
 }
 
+.cx-memory-tools:lang(en),
+.cx-memory-legend:lang(en) {
+  width: 248px;
+}
+
 .cx-memory-stage[data-compact="true"] .cx-memory-tools {
   width: auto;
 }
@@ -444,7 +490,43 @@
 @media (max-width: 599px), (any-pointer: coarse) {
   .cx-memory-tool {
     min-width: 44px;
+  }
+
+  /* Narrow or short strips scroll internally, so keep their entire target in flow. */
+  .cx-memory-stage:is([data-compact="true"], [data-short-strip]) .cx-memory-tool {
     min-height: 44px;
+  }
+
+  .cx-memory-stage[data-compact="false"]:where(:not([data-short-strip])) {
+    & .cx-memory-controls {
+      overflow: visible;
+    }
+
+    & .cx-memory-tools {
+      row-gap: 16px;
+    }
+
+    & .cx-memory-tool {
+      position: relative;
+    }
+
+    & .cx-memory-tool::before {
+      content: "";
+      position: absolute;
+      inset: -8px 0;
+    }
+
+    & .cx-memory-legend {
+      min-height: 0;
+    }
+
+    & .cx-memory-controls:has(.cx-memory-legend) .cx-memory-tools {
+      padding-bottom: 8px;
+    }
+
+    &[data-controls="bottom"] .cx-memory-controls:has(.cx-memory-legend) .cx-memory-tools {
+      padding-block: 8px 2px;
+    }
   }
 }
 
@@ -477,7 +559,7 @@
 .cx-memory-legend {
   padding: 10px;
   min-height: 68px;
-  width: 254px;
+  width: 232px;
   box-sizing: border-box;
   max-width: 100%;
   overflow: auto;
@@ -491,7 +573,7 @@
 .cx-memory-legend-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 10px;
+  gap: 4px 6px;
   justify-content: space-between;
 }
 
@@ -534,7 +616,7 @@
 .cx-memory-legend-item {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   font-size: var(--cb-type-small-size);
   color: var(--cb-ink);
 }

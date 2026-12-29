@@ -748,6 +748,21 @@ describe("memory page", () => {
     expect(buttons(fit)).toHaveLength(1);
   });
 
+  it("reserves scrolling for a short legend strip on either edge", async () => {
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(286);
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(216);
+    const strip = vi.spyOn(graph, "controlStrip").mockReturnValue({ edge: "top", space: 72 });
+    render({});
+    const stage = document.querySelector(".cx-memory-stage");
+    expect(stage?.hasAttribute("data-short-strip")).toBe(true);
+    strip.mockReturnValue({ edge: "bottom", space: 72 });
+    await click(buttons("Zoom in")[0]);
+    expect(stage?.hasAttribute("data-short-strip")).toBe(true);
+    strip.mockReturnValue({ edge: "bottom", space: 150 });
+    await click(buttons("Zoom out")[0]);
+    expect(stage?.hasAttribute("data-short-strip")).toBe(false);
+  });
+
   it("keeps keyboard focus when zoom leaves only the closed legend visible", async () => {
     vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(340);
     vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(216);
