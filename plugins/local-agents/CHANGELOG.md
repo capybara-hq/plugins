@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.33
+
+### Patch Changes
+
+- 4e441a7: Show the purple Qwen Code mark, the Antigravity gradient and the black GitHub Copilot robot on white tiles in both themes.
+
 ## 0.1.0-rc.32
 
 ### Patch Changes
