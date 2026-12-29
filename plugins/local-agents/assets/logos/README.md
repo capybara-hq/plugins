@@ -21,8 +21,15 @@ e47dc8cfa928317cba1ce1605545d5b92f349a465b031f956a56f2788ed17c6a  Logomark_Dark.
 e51e06079e62216c018ca7feb48bc1ff49c8359e86b88692609c6c694d3c13fc  DeepSeek.png
 ```
 
-SHA-256 of the Lobe Icons file collected on 2026-12-29:
+SHA-256 of the Lobe Icons source files collected on 2026-12-29:
 
 ```
 4a2f43ce46b5b6e3722c95088f88d26ef91e6a8c2e598e70642a1c54367386e4  codex-color.svg
+652128cf55a28bb958563ee372d0bd00208d9e6fd446f523f77aafd811eef8ca  antigravity-color.svg
+bbc7fddc13448236e5edea8c399d2072dc40aa5da5bca07f7a2f412405c500a3  githubcopilot.svg
+77f5768c66d08ce1d3d14e73373975c1bc0454be88c81523ddd0ffd7e2974029  qwen-color.svg
 ```
+
+The three `-tile.svg` files wrap the matching Lobe Icons sources. Set the original SVG viewport to
+24 × 24 at (3, 3) on a white 30 × 30 square. The outer SVG sets black for Copilot’s `currentColor`.
+Keep the inner paths, masks, gradients and filters intact.

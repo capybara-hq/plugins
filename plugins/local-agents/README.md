@@ -72,7 +72,7 @@ The page does not start peers.
   |---|---|---|---|
   | Claude Code | `claude` | 2.1 | `claude --print` with stream-json input and output |
   | Codex | `codex` | 0.171 | `codex app-server` |
-  | Antigravity | `agy` | 1.5 | `agy acp` |
+  | Antigravity | [Antigravity gradient by LobeHub](https://github.com/lobehub/lobe-icons/blob/c71762f85b4eb965f369de91a1063cd5cebbd623/packages/static-svg/icons/antigravity-color.svg) | 1.5 | `agy acp` |
 
   Checked live with Claude Code 2.1.325, Codex 0.171.0-alpha.13.2 and Antigravity 1.5.20.
 
@@ -192,8 +192,8 @@ The DeepSeek icon is reserved for a future driver. Its presence does not enable 
 | --- | --- | --- |
 | Codex | [Codex color icon by LobeHub](https://github.com/lobehub/lobe-icons/blob/c71762f85b4eb965f369de91a1063cd5cebbd623/packages/static-svg/icons/codex-color.svg) | OpenAI |
 | Antigravity | [Antigravity icon](https://antigravity.google/press) | Google LLC |
-| GitHub Copilot | [Invertocat](https://brand.github.com/GitHub_Logos.zip) | GitHub, Inc. |
+| GitHub Copilot | [Copilot robot by LobeHub](https://github.com/lobehub/lobe-icons/blob/c71762f85b4eb965f369de91a1063cd5cebbd623/packages/static-svg/icons/githubcopilot.svg) | GitHub, Inc. |
 | Claude Code | [Claude icon](https://www.anthropic.com/press-kit) | Anthropic, PBC |
-| Qwen Code | [QwenLM avatar](https://avatars.githubusercontent.com/u/141221163?v=4) | Alibaba Cloud |
+| Qwen Code | [Classic purple Qwen by LobeHub](https://github.com/lobehub/lobe-icons/blob/9a9e08440e63dceb699a86fd0334f2fc4f0e998b/packages/static-svg/icons/qwen-color.svg) | Alibaba Cloud |
 | Kimi Code | [Kimi logomark](https://www.kimi.com/en/resources/kimi-brand) | Moonshot AI |
 | DeepSeek Harness | [DeepSeek whale](https://avatars.githubusercontent.com/u/148330874?v=4) | DeepSeek |

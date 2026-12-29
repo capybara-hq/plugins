@@ -8,11 +8,15 @@ rights.
 Sources checked on 2026-12-21 except where noted. The files retain their original colors, proportions and clear
 space. The links document provenance and usage terms, not a grant of permission.
 
-## Codex — color icon
+## Lobe Icons
 
-The Codex trademark belongs to OpenAI. Both themes use the unchanged
-[Lobe Icons Codex artwork](https://github.com/lobehub/lobe-icons/blob/c71762f85b4eb965f369de91a1063cd5cebbd623/packages/static-svg/icons/codex-color.svg) from LobeHub, checked on 2026-12-29.
-The [upstream MIT license](https://github.com/lobehub/lobe-icons/blob/c71762f85b4eb965f369de91a1063cd5cebbd623/LICENSE) applies to that artwork.
+We collected these Lobe Icons files on 2026-12-29. Both themes use the same artwork for Codex, Antigravity, GitHub Copilot and Qwen Code.
+The latter three use a white square with the original artwork centered at 80% width and height.
+The host rounds the corners. Previous marks remain in the source tree only.
+
+### License
+
+The [upstream MIT license](https://github.com/lobehub/lobe-icons/blob/c71762f85b4eb965f369de91a1063cd5cebbd623/LICENSE) applies to all four Lobe Icons files.
 
 ```text
 MIT License
@@ -38,32 +42,42 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Previous Codex mark — OpenAI Blossom
+## Codex — color icon
 
-The original black and white files remain in the source tree for provenance.
-The plugin no longer ships them.
+The Codex trademark belongs to OpenAI. Both themes use the unchanged
+[Lobe Icons Codex artwork](https://github.com/lobehub/lobe-icons/blob/c71762f85b4eb965f369de91a1063cd5cebbd623/packages/static-svg/icons/codex-color.svg) from LobeHub, checked on 2026-12-29.
+
+### Previous Codex mark — OpenAI Blossom
 
 [Publisher](https://openai.com/brand/) · [Usage terms](https://openai.com/brand/)
 
 - [`OpenAI-logos/SVGs/OAI_OpenAI-Blossom_Black.svg`](https://assets.ctfassets.net/kftzwdyauwt9/1HZOG40P2AQ264b9J2jklX/c16adce3ceff2f2c98669a1c5e100dd9/OpenAI-logos.zip)
 - [`OpenAI-logos/SVGs/OAI_OpenAI-Blossom_White.svg`](https://assets.ctfassets.net/kftzwdyauwt9/1HZOG40P2AQ264b9J2jklX/c16adce3ceff2f2c98669a1c5e100dd9/OpenAI-logos.zip)
 
-## Antigravity — Antigravity icon
+## Antigravity — Antigravity gradient
 
 Owner: Google LLC.
 
+[Antigravity gradient by LobeHub](https://github.com/lobehub/lobe-icons/blob/c71762f85b4eb965f369de91a1063cd5cebbd623/packages/static-svg/icons/antigravity-color.svg)
+
 Google asks users of its product icons to request approval.
+
+### Previous mark — Antigravity icon
 
 [Publisher](https://antigravity.google/press) · [Usage terms](https://about.google/brand-resource-center/brand-elements/)
 
 - [`antigravity-icon__full-color.svg`](https://antigravity.google/assets/image/brand/antigravity-icon__full-color.svg)
 - [`antigravity-icon__white.svg`](https://antigravity.google/assets/image/brand/antigravity-icon__white.svg)
 
-## GitHub Copilot — Invertocat
+## GitHub Copilot — Copilot robot
 
 Owner: GitHub, Inc.
 
-The GitHub integration mark uses the supplied clear-space variants.
+[Copilot robot by LobeHub](https://github.com/lobehub/lobe-icons/blob/c71762f85b4eb965f369de91a1063cd5cebbd623/packages/static-svg/icons/githubcopilot.svg)
+
+### Previous mark — Invertocat
+
+The previous GitHub integration mark used the supplied clear-space variants.
 
 [Publisher](https://brand.github.com/foundations/logo) · [Usage terms](https://github.com/logos)
 
@@ -80,11 +94,15 @@ The rounded icon comes from the Anthropic media kit.
 
 - [`Anthropic media resources/Anthropic logos/Claude logos/4 Claude icon/SVG/ClaudeIcon-Rounded.svg`](https://www.anthropic.com/press-kit)
 
-## Qwen Code — QwenLM avatar
+## Qwen Code — Classic purple Qwen
 
 Owner: Alibaba Cloud (Qwen team).
 
-The source is the official GitHub organization avatar.
+[Classic purple Qwen by LobeHub](https://github.com/lobehub/lobe-icons/blob/9a9e08440e63dceb699a86fd0334f2fc4f0e998b/packages/static-svg/icons/qwen-color.svg)
+
+### Previous mark — QwenLM avatar
+
+The previous source was the official GitHub organization avatar.
 
 [Publisher](https://github.com/QwenLM) · [Usage terms](https://qwen.ai/termsservice)
 
