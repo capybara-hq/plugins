@@ -81,6 +81,18 @@ export function AgentsPage() {
   return <Management />;
 }
 
+function missingDetail(d: Device | undefined, kind: string | undefined, exhausted: boolean) {
+  if (!d) return COPY.deviceMissing;
+  if (!d.online) return COPY.offlineMessage;
+  if (
+    running(d) &&
+    d.agents.some((a) => a.kind === kind) &&
+    d.agents.every((a) => a.found === null)
+  )
+    return exhausted ? COPY.timeout : COPY.awaitingTools;
+  return COPY.toolMissing;
+}
+
 function useDevicePolling(
   all: Device[] | undefined,
   refreshing: boolean | undefined,
@@ -135,7 +147,7 @@ function Management() {
     navigate({ params: { view: null, deviceId: null, kind: null }, replace: true });
   const open = ({ d, a }: Entry) =>
     navigate({ params: { view: "detail", deviceId: d.deviceId, kind: a.kind } });
-  const header = { title: t(COPY.title) };
+  const header = { title: t(page.view === "detail" ? COPY.toolDetails : COPY.title) };
   if (devices.status === "error")
     return (
       <DetailPage header={header}>
@@ -155,7 +167,13 @@ function Management() {
     ) : (
       <DetailPage header={header}>
         <EmptyState
-          text={t(COPY.scanning)}
+          text={t(
+            missingDetail(
+              all.find((d) => d.deviceId === page.deviceId),
+              page.kind,
+              polling.exhausted,
+            ),
+          )}
           action={{ label: t(UI.back), variant: "default", onSelect: back }}
         />
       </DetailPage>
@@ -225,15 +243,7 @@ function Guidance({ d, exhausted }: { d: Device; exhausted: boolean }) {
     return <Text>{t(exhausted ? COPY.timeout : COPY.checkingService)}</Text>;
   if (d.setupState === "running") {
     if (d.agents.every((a) => a.found === null))
-      return (
-        <Text tone="muted">
-          {t(
-            exhausted
-              ? COPY.timeout
-              : words("等待设备报告工具列表…", "Waiting for the device to report installed tools…"),
-          )}
-        </Text>
-      );
+      return <Text tone="muted">{t(exhausted ? COPY.timeout : COPY.awaitingTools)}</Text>;
     if (!d.agents.some((a) => a.found || a.unavailable))
       return (
         <Text tone="muted">

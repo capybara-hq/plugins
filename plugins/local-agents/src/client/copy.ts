@@ -33,7 +33,16 @@ export const MODE_LABELS: Record<AgentKind, Record<string, Text>> = {
 
 export const COPY = {
   title: { zh: "本地智能体", en: "Local agents" },
-  scanning: { zh: "正在检测已安装的智能体…", en: "Looking for installed agents…" },
+  toolDetails: { zh: "工具详情", en: "Tool details" },
+  deviceMissing: { zh: "设备列表中没有这台设备。", en: "This device is not in your device list." },
+  toolMissing: {
+    zh: "这台设备上暂时无法使用此工具。",
+    en: "This tool is unavailable on this device.",
+  },
+  awaitingTools: {
+    zh: "等待设备报告工具列表…",
+    en: "Waiting for the device to report installed tools…",
+  },
   review: { zh: "首次发送前需要你复核。", en: "Review before sending the first message." },
   "read-only": { zh: "查看和分析项目。", en: "Inspect the project." },
   ask: { zh: "操作前按需请求批准。", en: "Request approval when needed." },
