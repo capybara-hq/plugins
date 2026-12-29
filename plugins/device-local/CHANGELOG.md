@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-device-local
 
+## 0.1.0-rc.35
+
+### Patch Changes
+
+- a251335: Show the device provider as “Personal computer” in English and “个人电脑” in Chinese. Use the same names in the connection guides.
+
 ## 0.1.0-rc.34
 
 ### Patch Changes

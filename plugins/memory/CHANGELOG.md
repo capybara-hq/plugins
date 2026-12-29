@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-memory
 
+## 0.1.0-rc.21
+
+### Patch Changes
+
+- a41234e: Keep agent and member filters together on narrow screens and align the memory toolbar with compact Web controls.
+
 ## 0.1.0-rc.20
 
 ### Patch Changes
