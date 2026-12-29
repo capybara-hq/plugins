@@ -190,7 +190,7 @@ The DeepSeek icon is reserved for a future driver. Its presence does not enable 
 
 | Tool | Mark and source | Owner |
 | --- | --- | --- |
-| Codex | [OpenAI Blossom](https://openai.com/brand/) | OpenAI |
+| Codex | [Codex color icon by LobeHub](https://github.com/lobehub/lobe-icons/blob/c71762f85b4eb965f369de91a1063cd5cebbd623/packages/static-svg/icons/codex-color.svg) | OpenAI |
 | Antigravity | [Antigravity icon](https://antigravity.google/press) | Google LLC |
 | GitHub Copilot | [Invertocat](https://brand.github.com/GitHub_Logos.zip) | GitHub, Inc. |
 | Claude Code | [Claude icon](https://www.anthropic.com/press-kit) | Anthropic, PBC |

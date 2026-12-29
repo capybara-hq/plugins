@@ -5,14 +5,43 @@ to identify tools. No affiliation, sponsorship or endorsement is implied. We wil
 mark on objection from its owner. The plugin's Apache-2.0 license does not grant trademark
 rights.
 
-Sources checked on 2026-12-21. The files retain their original colors, proportions and clear
+Sources checked on 2026-12-21 except where noted. The files retain their original colors, proportions and clear
 space. The links document provenance and usage terms, not a grant of permission.
 
-## Codex — OpenAI Blossom
+## Codex — color icon
 
-Owner: OpenAI.
+The Codex trademark belongs to OpenAI. Both themes use the unchanged
+[Lobe Icons Codex artwork](https://github.com/lobehub/lobe-icons/blob/c71762f85b4eb965f369de91a1063cd5cebbd623/packages/static-svg/icons/codex-color.svg) from LobeHub, checked on 2026-12-29.
+The [upstream MIT license](https://github.com/lobehub/lobe-icons/blob/c71762f85b4eb965f369de91a1063cd5cebbd623/LICENSE) applies to that artwork.
 
-Use the standalone symbol with its original clear space.
+```text
+MIT License
+
+Copyright (c) 2023 LobeHub
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### Previous Codex mark — OpenAI Blossom
+
+The original black and white files remain in the source tree for provenance.
+The plugin no longer ships them.
 
 [Publisher](https://openai.com/brand/) · [Usage terms](https://openai.com/brand/)
 

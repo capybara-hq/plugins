@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import {
   type ConversationTargetCall,
   DeviceAccessError,
@@ -87,10 +88,15 @@ const add = (kind: AgentKind, deviceId = MAC, defaults = {}) =>
 
 describe("targets", () => {
   it("uses the tool kind as the named icon key for each registered target", async () => {
+    const { icons } = JSON.parse(
+      readFileSync(new URL("../.capybara-plugin/plugin.json", import.meta.url), "utf8"),
+    );
     await cache(...AGENT_KINDS);
     const targets = await target().targets(call());
     expect(targets).toHaveLength(AGENT_KINDS.length);
+    expect(icons.codex).toBe("./assets/logos/codex-color.svg");
     for (const kind of AGENT_KINDS) {
+      expect(icons).toHaveProperty(kind);
       expect(targets).toContainEqual(expect.objectContaining({ key: kind, icon: kind }));
     }
   });

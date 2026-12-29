@@ -20,3 +20,9 @@ a543446e0c6827bae262ec45e6bbc67cc0c9e9f446ebc86be916c082459aed25  Logomark_Light
 e47dc8cfa928317cba1ce1605545d5b92f349a465b031f956a56f2788ed17c6a  Logomark_Dark.svg
 e51e06079e62216c018ca7feb48bc1ff49c8359e86b88692609c6c694d3c13fc  DeepSeek.png
 ```
+
+SHA-256 of the Lobe Icons file collected on 2026-12-29:
+
+```
+4a2f43ce46b5b6e3722c95088f88d26ef91e6a8c2e598e70642a1c54367386e4  codex-color.svg
+```
