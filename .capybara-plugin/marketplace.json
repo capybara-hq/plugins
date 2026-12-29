@@ -728,7 +728,7 @@
     },
     {
       "name": "memory",
-      "version": "0.1.0-rc.20",
+      "version": "0.1.0-rc.21",
       "summary": {
         "en": "Let agents remember each member across conversations, with search and a memory page.",
         "zh": "让智能体跨对话记住每位成员的偏好与信息，并支持检索管理。"
@@ -785,8 +785,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-memory",
-          "version": "0.1.0-rc.20",
-          "integrity": "sha512-15mn8lHkyQDpIuj46hz/9M0WaQ9nQCyDoJ/PYvgR/xEnsA3qSj/0xB4ggW+Z4bKal5fxfm1lu3WuL7H1FcwOgg=="
+          "version": "0.1.0-rc.21",
+          "integrity": "sha512-kVEZzwUAO0N2dnuFOBRr0//6wo4sLLpvpifja7v+bxc01UWWzKIoXgOH91xc2WU1EkCoOQf/velj0tI7E7stRQ=="
         }
       }
     },
@@ -1088,7 +1088,7 @@
     },
     {
       "name": "device-local",
-      "version": "0.1.0-rc.34",
+      "version": "0.1.0-rc.35",
       "summary": {
         "en": "Let members connect their own computers as devices for agents.",
         "zh": "让成员将自己的电脑接入平台，作为智能体的工作设备。"
@@ -1112,8 +1112,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-local",
-          "version": "0.1.0-rc.34",
-          "integrity": "sha512-VYRVCd6D/OIkBZPDIjYR8us8eUeRemcDY5X8+8fOtGGgr3LHg3yArZVneCfQ5naLp6aLg3LNxBTcEsykvmVnwQ=="
+          "version": "0.1.0-rc.35",
+          "integrity": "sha512-9o1QWJjsBnHOR8OmdJ6W/Kw78omPICKTNOVTVITnRExIkODOMLm8VJEJTRpQUi9Y4eO6uwUCOcMa3CepI5oZ4Q=="
         }
       }
     },

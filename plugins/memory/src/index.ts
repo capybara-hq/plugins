@@ -17,7 +17,7 @@ import { registerTools } from "./tools.js";
  */
 export default defineExtension({
   name: "memory",
-  version: "0.1.0-rc.20",
+  version: "0.1.0-rc.21",
   sdk: "^0.1.0-rc.130",
   provides: [
     {
