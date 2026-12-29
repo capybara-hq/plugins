@@ -94,7 +94,14 @@ function DeviceSetup({ deviceId }: { deviceId: string }) {
   const result = query.status === "ready" ? query.data : undefined;
   const name = result?.name;
   const state = name && result ? result.state : "unknown";
-  const polling = usePolling(state === "waiting" || state === "restarting", false, query.refetch);
+  const restarting = state === "restarting" ? [deviceId] : [];
+  const polling = usePolling(
+    state === "waiting",
+    false,
+    query.refetch,
+    result ? restarting : undefined,
+  );
+  const delayed = state === "restarting" && polling.delayed(deviceId);
   const header = { title: t(setupTitle) };
   if (query.status === "loading") return <DetailPage header={header} loading={{ blocks: 1 }} />;
   async function setup() {
@@ -116,7 +123,7 @@ function DeviceSetup({ deviceId }: { deviceId: string }) {
         {name && <DeviceName name={name} online={state === "unknown" ? undefined : true} />}
         <Card>
           <Stack gap={12}>
-            <Text variant="h3">{t(messages[state])}</Text>
+            <Text variant="h3">{t(delayed ? COPY.restartDelayed : messages[state])}</Text>
             {state === "setup" && (
               <>
                 <Text tone="muted">
@@ -145,7 +152,8 @@ function DeviceSetup({ deviceId }: { deviceId: string }) {
                   {t(state === "setup" ? words("启动并检测", "Start and detect") : COPY.retry)}
                 </Button>
               )}
-              {(state === "unknown" || polling.exhausted) && (
+              {delayed && <Button onClick={query.refetch}>{t(COPY.latestStatus)}</Button>}
+              {(state === "unknown" || (state === "waiting" && polling.exhausted)) && (
                 <Button
                   onClick={() => {
                     polling.reset();

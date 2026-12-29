@@ -55,6 +55,11 @@ export const COPY = {
     zh: "设备已离线：连接上线后才能使用智能体或查看用量。",
     en: "The device is offline. Connect it to use agents or see usage.",
   },
+  restartDelayed: {
+    zh: "本地智能体服务尚未就绪，等待时间比平时长。",
+    en: "The local agent service isn’t ready yet. This is taking longer than usual.",
+  },
+  latestStatus: { zh: "查看最新状态", en: "Check latest status" },
   checkingService: {
     zh: "正在检查服务状态。如有确认请求，请在设备上查看。",
     en: "Checking service status. If a prompt appears, review it on the device.",

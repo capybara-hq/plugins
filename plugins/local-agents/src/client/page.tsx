@@ -81,19 +81,24 @@ export function AgentsPage() {
   return <Management />;
 }
 
+function useDevicePolling(all: Device[] | undefined, refreshing: boolean, refetch: () => void) {
+  const waiting = all?.some((d) => d.online && d.setupState === "waiting");
+  const awaiting = all?.some((d) => running(d) && d.agents.every((a) => a.found === null));
+  const restarting = all
+    ?.filter((d) => d.online && d.setupState === "restarting")
+    .map((d) => d.deviceId);
+  return usePolling(waiting || refreshing, !!awaiting, refetch, restarting);
+}
+
 function Management() {
   const { t } = useLocale();
   const action = useAction();
   const devices = usePluginQuery<DevicesResult>(QUERY_DEVICES, {});
   const usage = usePluginQuery<UsageResult>(QUERY_USAGE, {});
   const all = devices.status === "error" ? undefined : devices.data?.devices;
-  const pending = all?.some(
-    (d) => d.online && (d.setupState === "waiting" || d.setupState === "restarting"),
-  );
-  const awaiting = all?.some((d) => running(d) && d.agents.every((a) => a.found === null));
-  const polling = usePolling(
-    !!pending || !!devices.data?.refreshing || !!usage.data?.refreshing,
-    !!awaiting,
+  const polling = useDevicePolling(
+    all,
+    !!devices.data?.refreshing || !!usage.data?.refreshing,
     () => {
       devices.refetch();
       usage.refetch();
@@ -188,7 +193,9 @@ function Management() {
             rows={cards.filter((c) => c.d === d)}
             open={open}
             run={run}
-            exhausted={polling.exhausted}
+            exhausted={
+              d.setupState === "restarting" ? polling.delayed(d.deviceId) : polling.exhausted
+            }
           />
         ))}
       </Stack>
@@ -205,7 +212,15 @@ function Guidance({ d, exhausted }: { d: Device; exhausted: boolean }) {
         {t(COPY.offlineMessage)}
       </Text>
     );
-  if (d.setupState === "restarting") return <Text>{t(RESTARTING)}</Text>;
+  if (d.setupState === "restarting") {
+    if (!exhausted) return <Text>{t(RESTARTING)}</Text>;
+    return (
+      <Stack gap={8} align="start">
+        <Text>{t(COPY.restartDelayed)}</Text>
+        <DeviceLink deviceId={d.deviceId} />
+      </Stack>
+    );
+  }
   if (d.setupState === "waiting")
     return <Text>{t(exhausted ? COPY.timeout : COPY.checkingService)}</Text>;
   if (d.setupState === "running") {

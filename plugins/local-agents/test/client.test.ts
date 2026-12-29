@@ -569,6 +569,83 @@ it.each(["zh", "en"] as const)(
     );
   },
 );
+describe("bounded service restarts", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  const advance = (ms: number) =>
+    act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  it("gives each device its own wait despite usage refreshes and frequent renders", async () => {
+    vi.useFakeTimers();
+    const devices = structuredClone(DEVICES);
+    const [mac, box] = devices.devices;
+    if (!mac || !box) throw Error("fixture");
+    mac.setupState = "restarting";
+    mount({ devices, sizeClass: "compact", usage: { ...USAGE, refreshing: true } });
+    await advance(0);
+    for (let i = 0; i < 6; i++) {
+      await advance(1000);
+      host?.rerender();
+    }
+    expect(host?.queryCalls("devices")).toBe(4);
+    for (let i = 0; i < 19; i++) await advance(5000);
+    box.online = true;
+    box.setupState = "restarting";
+    host?.rerender();
+    await advance(5000);
+    await advance(5000);
+    expect(text().match(/Restarting the local agent service/g)).toHaveLength(1);
+    expect(text().match(/taking longer than usual/g)).toHaveLength(1);
+    const before = host?.queryCalls("devices") ?? 0;
+    await advance(5000);
+    expect(host?.queryCalls("devices")).toBeGreaterThan(before);
+    expect(document.querySelector('a[href="/devices/dev-mac"]')?.textContent).toBe(
+      "Open device details",
+    );
+    expect(document.querySelector('a[href="/devices/dev-box"]')).toBeNull();
+    mac.setupState = "running";
+    await advance(5000);
+    expect(button("Details · Claude Code · Mac")).toBeTruthy();
+    expect(text()).not.toContain("taking longer than usual");
+    await advance(100000);
+    expect(text()).not.toContain("Restarting");
+    expect(document.querySelector('a[href="/devices/dev-box"]')).toBeTruthy();
+    expect(calls).toEqual([]);
+  });
+
+  it("checks only the setup status after a prolonged restart", async () => {
+    vi.useFakeTimers();
+    let state = "restarting";
+    mount({
+      locale: "zh",
+      params: { view: "setup", deviceId: "dev-mac" },
+      setupStatus: () => ({ state, name: "Mac" }),
+    });
+    await advance(0);
+    expect(text()).toContain("正在重启本地智能体服务…");
+    for (let i = 0; i < 3; i++) await advance(1500);
+    for (let i = 0; i < 21; i++) await advance(5000);
+    await advance(500);
+    expect(host?.queryCalls("setupStatus")).toBe(25);
+    expect(text()).not.toContain("正在重启");
+    expect(text()).toContain("本地智能体服务尚未就绪，等待时间比平时长。");
+    const reads = host?.queryCalls("setupStatus") ?? 0;
+    await advance(900000);
+    expect(host?.queryCalls("setupStatus")).toBe(reads);
+    await act(async () => button("查看最新状态").click());
+    expect(text()).not.toContain("正在重启");
+    state = "running";
+    await act(async () => button("查看最新状态").click());
+    expect(host?.queryCalls("setupStatus")).toBe(reads + 2);
+    expect(host?.queryCalls("devices")).toBe(0);
+    expect(text()).toContain("服务正在运行");
+    expect(text()).not.toContain("查看最新状态");
+    expect(calls).toEqual([]);
+  });
+});
+
 it("does not infer a decision from a start attempt", async () => {
   mount({
     devices: {
