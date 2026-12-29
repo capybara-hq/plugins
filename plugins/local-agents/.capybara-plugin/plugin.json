@@ -10,16 +10,10 @@
   "icon": "./icon.svg",
   "icons": {
     "codex": "./assets/logos/codex-color.svg",
-    "agy": {
-      "light": "./assets/logos/antigravity-icon__full-color.svg",
-      "dark": "./assets/logos/antigravity-icon__white.svg"
-    },
-    "copilot": {
-      "light": "./assets/logos/GitHub_Invertocat_Black_Clearspace.svg",
-      "dark": "./assets/logos/GitHub_Invertocat_White_Clearspace.svg"
-    },
+    "agy": "./assets/logos/antigravity-color-tile.svg",
+    "copilot": "./assets/logos/githubcopilot-tile.svg",
     "claude": "./assets/logos/ClaudeIcon-Rounded.svg",
-    "qwen": "./assets/logos/QwenLM.png",
+    "qwen": "./assets/logos/qwen-color-tile.svg",
     "kimi": {
       "light": "./assets/logos/Logomark_Light.svg",
       "dark": "./assets/logos/Logomark_Dark.svg"

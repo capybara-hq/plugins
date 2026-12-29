@@ -94,7 +94,12 @@ describe("targets", () => {
     await cache(...AGENT_KINDS);
     const targets = await target().targets(call());
     expect(targets).toHaveLength(AGENT_KINDS.length);
-    expect(icons.codex).toBe("./assets/logos/codex-color.svg");
+    expect(icons).toMatchObject({
+      codex: "./assets/logos/codex-color.svg",
+      agy: "./assets/logos/antigravity-color-tile.svg",
+      copilot: "./assets/logos/githubcopilot-tile.svg",
+      qwen: "./assets/logos/qwen-color-tile.svg",
+    });
     for (const kind of AGENT_KINDS) {
       expect(icons).toHaveProperty(kind);
       expect(targets).toContainEqual(expect.objectContaining({ key: kind, icon: kind }));

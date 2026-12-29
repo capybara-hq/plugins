@@ -191,9 +191,9 @@ The DeepSeek icon is reserved for a future driver. Its presence does not enable 
 | Tool | Mark and source | Owner |
 | --- | --- | --- |
 | Codex | [Codex color icon by LobeHub](https://github.com/lobehub/lobe-icons/blob/c71762f85b4eb965f369de91a1063cd5cebbd623/packages/static-svg/icons/codex-color.svg) | OpenAI |
-| Antigravity | [Antigravity icon](https://antigravity.google/press) | Google LLC |
-| GitHub Copilot | [Invertocat](https://brand.github.com/GitHub_Logos.zip) | GitHub, Inc. |
+| Antigravity | [Antigravity gradient by LobeHub](https://github.com/lobehub/lobe-icons/blob/c71762f85b4eb965f369de91a1063cd5cebbd623/packages/static-svg/icons/antigravity-color.svg) | Google LLC |
+| GitHub Copilot | [Copilot robot by LobeHub](https://github.com/lobehub/lobe-icons/blob/c71762f85b4eb965f369de91a1063cd5cebbd623/packages/static-svg/icons/githubcopilot.svg) | GitHub, Inc. |
 | Claude Code | [Claude icon](https://www.anthropic.com/press-kit) | Anthropic, PBC |
-| Qwen Code | [QwenLM avatar](https://avatars.githubusercontent.com/u/141221163?v=4) | Alibaba Cloud |
+| Qwen Code | [Classic purple Qwen by LobeHub](https://github.com/lobehub/lobe-icons/blob/9a9e08440e63dceb699a86fd0334f2fc4f0e998b/packages/static-svg/icons/qwen-color.svg) | Alibaba Cloud |
 | Kimi Code | [Kimi logomark](https://www.kimi.com/en/resources/kimi-brand) | Moonshot AI |
 | DeepSeek Harness | [DeepSeek whale](https://avatars.githubusercontent.com/u/148330874?v=4) | DeepSeek |
