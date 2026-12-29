@@ -1,5 +1,12 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.32
+
+### Patch Changes
+
+- a951bc3: Show the color Codex icon in both light and dark themes.
+- bda3833: Keep the first message pending when the host requests owner approval to start the local agent service. The kernel can resume that message after approval without showing a failed turn.
+
 ## 0.1.0-rc.31
 
 ### Patch Changes
