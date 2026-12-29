@@ -615,6 +615,33 @@ describe("bounded service restarts", () => {
     expect(calls).toEqual([]);
   });
 
+  it("gives a newly running service four inventory checks after a long restart", async () => {
+    vi.useFakeTimers();
+    const devices = structuredClone(DEVICES);
+    const mac = devices.devices[0];
+    if (!mac) throw Error("fixture");
+    mac.setupState = "restarting";
+    mac.agents = mac.agents.map((a) => ({ ...a, found: null, status: "unknown" }));
+    mount({ devices });
+    await advance(0);
+    for (let i = 0; i < 8; i++) await advance(5000);
+    mac.setupState = "running";
+    await advance(5000);
+    expect(text()).toContain("Waiting for the device to report installed tools");
+    const reads = host?.queryCalls("devices") ?? 0;
+    for (let i = 0; i < 4; i++) {
+      host?.rerender();
+      await advance(5000);
+    }
+    expect(text()).toContain("No reply yet");
+    for (let i = 0; i < 3; i++) {
+      host?.rerender();
+      await advance(5000);
+    }
+    expect(host?.queryCalls("devices")).toBe(reads + 4);
+    expect(calls).toEqual([]);
+  });
+
   it("checks only the setup status after a prolonged restart", async () => {
     vi.useFakeTimers();
     let state = "restarting";
@@ -630,7 +657,7 @@ describe("bounded service restarts", () => {
     await advance(500);
     expect(host?.queryCalls("setupStatus")).toBe(25);
     expect(text()).not.toContain("正在重启");
-    expect(text()).toContain("本地智能体服务尚未就绪，等待时间比平时长。");
+    expect(text()).toContain("本地智能体服务仍未就绪。");
     const reads = host?.queryCalls("setupStatus") ?? 0;
     await advance(900000);
     expect(host?.queryCalls("setupStatus")).toBe(reads);

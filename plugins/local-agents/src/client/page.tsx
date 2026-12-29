@@ -81,7 +81,11 @@ export function AgentsPage() {
   return <Management />;
 }
 
-function useDevicePolling(all: Device[] | undefined, refreshing: boolean, refetch: () => void) {
+function useDevicePolling(
+  all: Device[] | undefined,
+  refreshing: boolean | undefined,
+  refetch: () => void,
+) {
   const waiting = all?.some((d) => d.online && d.setupState === "waiting");
   const awaiting = all?.some((d) => running(d) && d.agents.every((a) => a.found === null));
   const restarting = all
@@ -96,14 +100,10 @@ function Management() {
   const devices = usePluginQuery<DevicesResult>(QUERY_DEVICES, {});
   const usage = usePluginQuery<UsageResult>(QUERY_USAGE, {});
   const all = devices.status === "error" ? undefined : devices.data?.devices;
-  const polling = useDevicePolling(
-    all,
-    !!devices.data?.refreshing || !!usage.data?.refreshing,
-    () => {
-      devices.refetch();
-      usage.refetch();
-    },
-  );
+  const polling = useDevicePolling(all, devices.data?.refreshing || usage.data?.refreshing, () => {
+    devices.refetch();
+    usage.refetch();
+  });
   /** Runs an action; a result without `invalidate` is a refusal whose toast is the fix. */
   const run: Run = async (id, payload) => {
     try {

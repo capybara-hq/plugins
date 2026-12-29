@@ -28,10 +28,12 @@ function useRestartDeadlines(ids: string[] | undefined) {
   return { delayed, pending: ids?.some((id) => !delayed(id)) ?? false };
 }
 
+const INITIAL_COUNTS = { service: 0, inventory: 0 };
+
 /** A missing first report merits only a few checks. A start or a background
  * probe can take longer. Neither case issues an action. */
 export function usePolling(
-  active: boolean,
+  active: boolean | undefined,
   brief: boolean,
   refetch: () => void,
   restarting: string[] | undefined,
@@ -42,25 +44,32 @@ export function usePolling(
   useEffect(() => {
     read.current = refetch;
   }, [refetch]);
-  const [count, setCount] = useState(0);
-  const limit = active || pending ? 24 : 4;
-  const enabled = active || brief || pending;
+  // Keep both budgets until an idle snapshot. Switching phases (including a
+  // transient refresh flag) neither spends nor replenishes the other budget.
+  const [counts, setCounts] = useState(INITIAL_COUNTS);
+  const phase = active || pending ? "service" : "inventory";
+  const count = counts[phase];
+  const limit = phase === "service" ? 24 : 4;
+  const enabled = !!active || brief || pending;
+  const idle = !enabled && active !== undefined && restarting !== undefined;
   useEffect(() => {
-    if (!enabled) {
-      setCount(0);
-      return;
-    }
+    if (idle) setCounts(INITIAL_COUNTS);
+    if (!enabled) return;
     if (count >= limit && !pending) return;
     const timer = setTimeout(
       () => {
-        setCount(count + 1);
+        setCounts((prev) => ({ ...prev, [phase]: count + 1 }));
         read.current();
       },
       count < 3 ? 1500 : 5000,
     );
     return () => clearTimeout(timer);
-  }, [enabled, count, limit, pending]);
-  return { delayed, exhausted: enabled && count >= limit, reset: () => setCount(0) };
+  }, [enabled, count, limit, pending, idle, phase]);
+  return {
+    delayed,
+    exhausted: enabled && count >= limit,
+    reset: () => setCounts(INITIAL_COUNTS),
+  };
 }
 
 export function Refresh({ run, d, check = false }: { run: Run; d: Device; check?: boolean }) {
