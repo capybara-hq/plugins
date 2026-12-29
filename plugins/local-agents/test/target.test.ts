@@ -58,12 +58,12 @@ const cache = (...kinds: AgentKind[]) =>
     60000,
   );
 
-const target = () =>
+const target = (spec = async () => SPEC) =>
   createTarget({
     store,
     deviceAccess: c.deviceAccess,
     conversations: c.conversations,
-    spec: async () => SPEC,
+    spec,
     log: c.log,
     now: () => new Date(now),
   });
@@ -665,10 +665,94 @@ describe("conversation calls", () => {
     },
   );
 
-  it("a consent refusal reports missing host approval without device text", async () => {
+  it.each(["Owner review requested", "Device access was refused"])(
+    "leaves a committed first-start review to the kernel regardless of error text (%s)",
+    async (message) => {
+      c.failEnsure(
+        new DeviceAccessError("host_consent_missing", message, { startReviewRequested: true }),
+      );
+      await expect(target().start(startArgs())).resolves.toBeUndefined();
+      expect(c.requests).toEqual([]);
+      expect(c.mirrored).toEqual([]);
+      expect((await store.conversation(ORG, "conv-1"))?.started).toBe(false);
+
+      c.failEnsure(undefined);
+      await target().start(startArgs());
+      await target().start(startArgs());
+      expect(c.requests.map((r) => r.body)).toEqual([
+        expect.objectContaining({ op: "start", messageId: "m1", text: "hello" }),
+      ]);
+      expect((await store.conversation(ORG, "conv-1"))?.started).toBe(true);
+    },
+  );
+
+  it("does not interpret a spec lookup error as an ensure result", async () => {
+    await target(async () => {
+      throw new DeviceAccessError("host_consent_missing", "blocked", {
+        startReviewRequested: true,
+      });
+    }).start(startArgs());
+    expect(c.mirrored[0]).toMatchObject({
+      events: [
+        { type: "external_turn", payload: { state: "failed", code: "host_consent_missing" } },
+      ],
+    });
+  });
+
+  it("propagates a plain error even when its message names a review", async () => {
+    const error = new Error("host_consent_missing startReviewRequested");
+    c.failEnsure(error);
+    await expect(target().start(startArgs())).rejects.toBe(error);
+    expect(c.requests).toEqual([]);
+    expect(c.mirrored).toEqual([]);
+  });
+
+  it("does not wait for other refusal codes carrying a spurious review flag", async () => {
+    c.failEnsure(
+      Object.assign(new DeviceAccessError("not_personal_device", "blocked"), {
+        startReviewRequested: true,
+      }),
+    );
+    await target().start(startArgs());
+    expect(c.mirrored[0]).toMatchObject({
+      events: [{ type: "external_turn", payload: { state: "failed", code: "target_unavailable" } }],
+    });
+  });
+
+  it.each([
+    ["legacy", new DeviceAccessError("host_consent_missing", "Device access was refused")],
+    [
+      "disabled",
+      new DeviceAccessError("host_consent_missing", "blocked", { details: { reason: "disabled" } }),
+    ],
+    [
+      "conflicting details",
+      Object.assign(
+        new DeviceAccessError("host_consent_missing", "blocked", {
+          details: { reason: "unreadable" },
+        }),
+        { startReviewRequested: true },
+      ),
+    ],
+    [
+      "inherited flag",
+      Object.create(
+        new DeviceAccessError("host_consent_missing", "blocked", { startReviewRequested: true }),
+      ),
+    ],
+    [
+      "plain object",
+      { name: "DeviceAccessError", code: "host_consent_missing", startReviewRequested: true },
+    ],
+    [
+      "non-boolean flag",
+      Object.assign(new DeviceAccessError("host_consent_missing", "blocked"), {
+        startReviewRequested: "true",
+      }),
+    ],
+  ] as const)("reports a %s consent refusal without device text", async (_, error) => {
     add("claude");
-    // an isolated kernel sends one fixed message for every refusal: only the code counts
-    c.failEnsure(new DeviceAccessError("host_consent_missing", "Device access was refused"));
+    c.failEnsure(error);
     await target().start(startArgs());
     expect(c.requests).toEqual([]);
     expect(c.mirrored).toEqual([
@@ -820,23 +904,32 @@ describe("bounded calls, one writer of state, owed deletions", () => {
     messageId: "m2",
     interrupt: false,
   });
-  it("reports missing host approval before delivering a follow-up message", async () => {
-    await started();
-    c.failEnsure(new DeviceAccessError("host_consent_missing", "private refusal detail"));
-    await target().send(sendArgs());
-    expect(c.requests).toEqual([]);
-    expect(c.mirrored).toEqual([
-      {
-        kind: "append",
-        orgId: ORG,
-        conversationId: "conv-1",
-        events: [
-          { type: "external_turn", payload: { state: "failed", code: "host_consent_missing" } },
-        ],
-      },
-      { kind: "state", orgId: ORG, conversationId: "conv-1", state: "idle" },
-    ]);
-  });
+  it.each([undefined, true] as const)(
+    "reports missing host approval on follow-up with review flag %s",
+    async (flag) => {
+      await started();
+      c.failEnsure(
+        new DeviceAccessError(
+          "host_consent_missing",
+          "private refusal detail",
+          flag ? { startReviewRequested: flag } : undefined,
+        ),
+      );
+      await target().send(sendArgs());
+      expect(c.requests).toEqual([]);
+      expect(c.mirrored).toEqual([
+        {
+          kind: "append",
+          orgId: ORG,
+          conversationId: "conv-1",
+          events: [
+            { type: "external_turn", payload: { state: "failed", code: "host_consent_missing" } },
+          ],
+        },
+        { kind: "state", orgId: ORG, conversationId: "conv-1", state: "idle" },
+      ]);
+    },
+  );
   it.each(["start", "send", "answer"] as const)(
     "propagates typed rotation before %s without replay or failure events",
     async (op) => {

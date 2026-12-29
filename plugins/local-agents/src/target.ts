@@ -24,6 +24,7 @@ import type {
   TargetOption,
 } from "@capybara-hq/plugin-sdk";
 import {
+  DeviceAccessError,
   EXTERNAL_TURN_FAILURE_CODES,
   localAgentModePolicy,
   localAgentSpecs,
@@ -173,9 +174,33 @@ function askDaemon(
   );
 }
 
+async function ensureService(
+  ctx: TargetCtx,
+  a: ConversationTargetCall,
+  deviceId: string,
+  launching: boolean,
+): Promise<"review_requested" | undefined> {
+  const spec = await ctx.spec();
+  try {
+    await ctx.deviceAccess.ensureHostService({ person: a.person, deviceId }, spec);
+  } catch (e) {
+    if (
+      launching &&
+      e instanceof DeviceAccessError &&
+      e.code === "host_consent_missing" &&
+      e.details === undefined &&
+      Object.hasOwn(e, "startReviewRequested") &&
+      e.startReviewRequested === true
+    )
+      return "review_requested";
+    throw e;
+  }
+  return undefined;
+}
+
 /**
- * Starts the service on the conversation's device, or finds it running. Returns a refusal code
- * or undefined once it runs. Transient errors throw so the kernel retries the call.
+ * Starts the service on the conversation's device, or finds it running. Returns a refusal code,
+ * an owner review request or undefined once it runs. Transient errors throw for a kernel retry.
  */
 async function reachDeviceService(
   ctx: TargetCtx,
@@ -194,14 +219,12 @@ async function reachDeviceService(
     if (!source || !canDetect(source)) return "not_running";
   }
   try {
-    await bounded(
-      (async () =>
-        ctx.deviceAccess.ensureHostService({ person: a.person, deviceId }, await ctx.spec()))(),
+    return await bounded(
+      ensureService(ctx, a, deviceId, launching),
       b.left(),
       b.signal,
       "Starting the local agents service",
     );
-    return undefined;
   } catch (e) {
     if (isRestarting(e)) throw e;
     const refused = refusalOf(e);
@@ -380,6 +403,8 @@ async function deliverStartToDevice(
   b: Budget,
 ): Promise<void> {
   const blocked = await reachDeviceService(ctx, a, row.deviceId, b, true);
+  // Only the kernel can resume this first message after the owner decides.
+  if (blocked === "review_requested") return;
   if (blocked === "offline") throw new Error(OFFLINE_TEXT);
   if (blocked !== undefined)
     return failExternalTurn(
