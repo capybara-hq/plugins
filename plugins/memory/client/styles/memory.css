@@ -416,7 +416,7 @@
 }
 
 .cx-memory-tools {
-  width: 254px;
+  width: 232px;
   box-sizing: border-box;
   max-width: 100%;
   flex: none;
@@ -431,10 +431,10 @@
   display: inline-flex;
   justify-content: center;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   min-width: 30px;
   min-height: 28px;
-  padding: 0 7px;
+  padding: 0 5px;
   border: 0;
   border-radius: var(--cb-radius-sm);
   background: transparent;
@@ -472,6 +472,11 @@
   margin: 0 4px;
 }
 
+.cx-memory-tools:lang(en),
+.cx-memory-legend:lang(en) {
+  width: 248px;
+}
+
 .cx-memory-stage[data-compact="true"] .cx-memory-tools {
   width: auto;
 }
@@ -485,7 +490,43 @@
 @media (max-width: 599px), (any-pointer: coarse) {
   .cx-memory-tool {
     min-width: 44px;
+  }
+
+  /* Narrow or short strips scroll internally, so keep their entire target in flow. */
+  .cx-memory-stage:is([data-compact="true"], [data-short-strip]) .cx-memory-tool {
     min-height: 44px;
+  }
+
+  .cx-memory-stage[data-compact="false"]:where(:not([data-short-strip])) {
+    & .cx-memory-controls {
+      overflow: visible;
+    }
+
+    & .cx-memory-tools {
+      row-gap: 16px;
+    }
+
+    & .cx-memory-tool {
+      position: relative;
+    }
+
+    & .cx-memory-tool::before {
+      content: "";
+      position: absolute;
+      inset: -8px 0;
+    }
+
+    & .cx-memory-legend {
+      min-height: 0;
+    }
+
+    & .cx-memory-controls:has(.cx-memory-legend) .cx-memory-tools {
+      padding-bottom: 8px;
+    }
+
+    &[data-controls="bottom"] .cx-memory-controls:has(.cx-memory-legend) .cx-memory-tools {
+      padding-block: 8px 2px;
+    }
   }
 }
 
@@ -518,7 +559,7 @@
 .cx-memory-legend {
   padding: 10px;
   min-height: 68px;
-  width: 254px;
+  width: 232px;
   box-sizing: border-box;
   max-width: 100%;
   overflow: auto;
@@ -532,7 +573,7 @@
 .cx-memory-legend-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 10px;
+  gap: 4px 6px;
   justify-content: space-between;
 }
 
@@ -575,7 +616,7 @@
 .cx-memory-legend-item {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   font-size: var(--cb-type-small-size);
   color: var(--cb-ink);
 }
