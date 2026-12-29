@@ -212,7 +212,7 @@ function mount(
     setupStatus?: (input: unknown) => unknown;
     params?: Record<string, string>;
     sizeClass?: "compact" | "medium" | "expanded";
-    devices?: DevicesResult;
+    devices?: DevicesResult | Promise<DevicesResult>;
     answer?: (id: string) => { toast?: string; invalidate?: string[] };
   } = {},
 ) {
@@ -240,6 +240,17 @@ function mount(
 }
 
 describe("unavailable local agent details", () => {
+  it("keeps a distinct settings title while device data is loading", async () => {
+    const reply = deferred<DevicesResult>();
+    mount({ params: { view: "settings" }, devices: reply.promise });
+    await flush();
+    expect(text()).toContain("Settings");
+    expect(text()).not.toContain("Local agents");
+    reply.resolve(DEVICES);
+    await flush();
+    expect(text()).toContain("Settings");
+  });
+
   it.each(["zh", "en"] as const)(
     "returns from a missing device without suggesting a scan in %s",
     async (locale) => {

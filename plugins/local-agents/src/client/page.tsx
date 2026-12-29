@@ -81,6 +81,12 @@ export function AgentsPage() {
   return <Management />;
 }
 
+function pageTitle(view: string | undefined) {
+  if (view === "settings") return UI.settings;
+  if (view === "detail") return COPY.toolDetails;
+  return COPY.title;
+}
+
 function missingDetail(d: Device | undefined, kind: string | undefined, exhausted: boolean) {
   if (!d) return COPY.deviceMissing;
   if (!d.online) return COPY.offlineMessage;
@@ -147,7 +153,7 @@ function Management() {
     navigate({ params: { view: null, deviceId: null, kind: null }, replace: true });
   const open = ({ d, a }: Entry) =>
     navigate({ params: { view: "detail", deviceId: d.deviceId, kind: a.kind } });
-  const header = { title: t(page.view === "detail" ? COPY.toolDetails : COPY.title) };
+  const header = { title: t(pageTitle(page.view)) };
   if (devices.status === "error")
     return (
       <DetailPage header={header}>
