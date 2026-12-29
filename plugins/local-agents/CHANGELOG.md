@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.34
+
+### Patch Changes
+
+- 5f5a26d: Show a delayed restart separately for each device and let owners check its status without starting the service again.
+
 ## 0.1.0-rc.33
 
 ### Patch Changes

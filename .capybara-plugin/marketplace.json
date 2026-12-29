@@ -1397,7 +1397,7 @@
     },
     {
       "name": "local-agents",
-      "version": "0.1.0-rc.33",
+      "version": "0.1.0-rc.34",
       "minKernel": "0.1.0-rc.241",
       "summary": {
         "en": "Use Claude Code, Codex and Antigravity on your own computer as conversation targets.",
@@ -1434,8 +1434,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-local-agents",
-          "version": "0.1.0-rc.33",
-          "integrity": "sha512-cLBK/oCtcOjXg6aJN+58FuK1bAiXMWxV47xI48d3/lcFoEJ7LjyIrGmh4pBFyjNAnxZnnHB1ygq1BHn03Bosdw=="
+          "version": "0.1.0-rc.34",
+          "integrity": "sha512-AG5MQtc8N5wDBBqQvyNYBs17Bu32Y5+o7c3HINCNfxTn1Kaqwx+vwA7UdYfLlNwpVo8lEX2c3vvAKHR4DYUNOA=="
         }
       }
     }
