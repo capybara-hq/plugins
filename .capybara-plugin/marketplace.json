@@ -1094,8 +1094,8 @@
         "zh": "让成员将自己的电脑接入平台，作为智能体的工作设备。"
       },
       "displayName": {
-        "zh": "capybara-device",
-        "en": "capybara-device"
+        "zh": "个人电脑",
+        "en": "Personal computer"
       },
       "icon": "./plugins/device-local/icon.svg",
       "homepage": "https://github.com/capybara-hq/plugins/tree/main/plugins/device-local#readme",

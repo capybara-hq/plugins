@@ -10,10 +10,11 @@ const doc = (locale: "en" | "zh") =>
   );
 const manifest = JSON.parse(
   readFileSync(new URL("../.capybara-plugin/plugin.json", import.meta.url), "utf8"),
-) as { setupGuides: { id: string; place: string }[] };
+) as { displayName: Record<"en" | "zh", string>; setupGuides: { id: string; place: string }[] };
 
 describe("setup guide connect", () => {
   it("is the plugin's device-connection guide", () => {
+    expect(manifest.displayName).toEqual({ zh: "个人电脑", en: "Personal computer" });
     expect(manifest.setupGuides).toEqual([{ id: "connect", place: "device-connection" }]);
   });
 
@@ -53,6 +54,7 @@ describe("setup guide connect", () => {
         },
       });
       const text = JSON.stringify(r.blocks);
+      expect(text).toContain(manifest.displayName[locale]);
       expect(text).toContain("capybara-device login --url https://cap.example.com");
       expect(text).not.toContain("desktop");
       expect(text).toContain("@local");

@@ -75,7 +75,7 @@ that uncertainty. Enroll the device afresh afterward.
 
 Devices made before this plugin stay bound to the kernel's old `@local` provider and read as
 unavailable. Their owners delete them and connect the computer again with `capybara-device login`,
-choosing this provider.
+choosing **Personal computer** in the browser.
 
 ## Tests
 

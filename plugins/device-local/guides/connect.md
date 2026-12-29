@@ -18,8 +18,8 @@ capybara-device login --url {{publicUrl}}
 ```
 
 The command opens a page in your browser (with `--no-browser` it prints the address and a code to
-enter on any signed-in browser). There, pick the organization, choose **capybara-device** and a new
-device, or one of your connected devices to move it to this computer. Signing in again from
+enter on any signed-in browser). There, pick the organization, then choose **Personal computer**. Create a
+new device or move one of your connected devices to this computer. Signing in again from
 another computer into the same device replaces the first one.
 
 At login, choose separately whether to allow commands outside the sandbox and whether to
