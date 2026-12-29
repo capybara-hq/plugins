@@ -37,6 +37,15 @@ function richer() {
   const g = (globalThis as Record<string, unknown>).__CAPYBARA_CLIENT_HOST__ as { design: Design };
   const stub = g.design;
   const wrapped: Design = { ...stub };
+  wrapped.EmptyState = (p) => {
+    const action = p.action as { label: string; onSelect(): void } | undefined;
+    return createElement(
+      "div",
+      null,
+      p.text as ReactNode,
+      action && createElement("button", { type: "button", onClick: action.onSelect }, action.label),
+    );
+  };
   wrapped.Button = (p) =>
     createElement(
       "button",
@@ -203,7 +212,7 @@ function mount(
     setupStatus?: (input: unknown) => unknown;
     params?: Record<string, string>;
     sizeClass?: "compact" | "medium" | "expanded";
-    devices?: DevicesResult;
+    devices?: DevicesResult | Promise<DevicesResult>;
     answer?: (id: string) => { toast?: string; invalidate?: string[] };
   } = {},
 ) {
@@ -229,6 +238,74 @@ function mount(
   richer();
   host.rerender();
 }
+
+describe("unavailable local agent details", () => {
+  it("keeps a distinct settings title while device data is loading", async () => {
+    const reply = deferred<DevicesResult>();
+    mount({ params: { view: "settings" }, devices: reply.promise });
+    await flush();
+    expect(text()).toContain("Settings");
+    expect(text()).not.toContain("Local agents");
+    reply.resolve(DEVICES);
+    await flush();
+    expect(text()).toContain("Settings");
+  });
+
+  it.each(["zh", "en"] as const)(
+    "returns from a missing device without suggesting a scan in %s",
+    async (locale) => {
+      mount({
+        locale,
+        sizeClass: "compact",
+        params: { view: "detail", deviceId: "gone", kind: "claude" },
+      });
+      await flush();
+      expect(text()).toContain(locale === "zh" ? "工具详情" : "Tool details");
+      expect(text()).toContain(
+        locale === "zh" ? "设备列表中没有这台设备。" : "This device is not in your device list.",
+      );
+      expect(text()).not.toContain(locale === "zh" ? "本地智能体" : "Local agents");
+      await click(button(locale === "zh" ? "返回" : "Back"));
+      expect(host?.navigations.at(-1)).toEqual({
+        params: { view: null, deviceId: null, kind: null },
+        replace: true,
+      });
+      expect(calls).toEqual([]);
+    },
+  );
+
+  it("does not mistake an absent tool for a pending inventory during an unrelated refresh", async () => {
+    mount({
+      devices: { ...DEVICES, refreshing: true },
+      params: { view: "detail", deviceId: "dev-mac", kind: "agy" },
+    });
+    await flush();
+    expect(text()).toContain("This tool is unavailable on this device.");
+    expect(calls).toEqual([]);
+  });
+
+  it("distinguishes a known offline device from a missing device", async () => {
+    mount({ params: { view: "detail", deviceId: "dev-box", kind: "claude" } });
+    await flush();
+    expect(text()).toContain("The device is offline");
+    expect(calls).toEqual([]);
+  });
+
+  it("waits only for the selected device's first report", async () => {
+    const mac = DEVICES.devices[0];
+    if (!mac) throw Error("missing Mac");
+    mount({
+      params: { view: "detail", deviceId: mac.deviceId, kind: "claude" },
+      devices: {
+        refreshing: false,
+        devices: [{ ...mac, agents: mac.agents.map((a) => ({ ...a, found: null })) }],
+      },
+    });
+    await flush();
+    expect(text()).toContain("Waiting for the device to report installed tools");
+    expect(calls).toEqual([]);
+  });
+});
 
 describe("the local agents page", () => {
   it("registers the agents page component", () => {
@@ -577,6 +654,21 @@ describe("bounded service restarts", () => {
     act(async () => {
       await vi.advanceTimersByTimeAsync(ms);
     });
+  it("ends the detail wait when the first report does not arrive", async () => {
+    vi.useFakeTimers();
+    const devices = structuredClone(DEVICES);
+    const mac = devices.devices[0];
+    if (!mac) throw Error("missing Mac");
+    for (const a of mac.agents) a.found = null;
+    mount({ devices, params: { view: "detail", deviceId: mac.deviceId, kind: "claude" } });
+    await advance(0);
+    for (let i = 0; i < 4; i++) await advance(5000);
+    expect(text()).toContain("No reply yet");
+    expect(host?.queryCalls("devices")).toBe(5);
+    await advance(10000);
+    expect(host?.queryCalls("devices")).toBe(5);
+    expect(calls).toEqual([]);
+  });
   it("gives each device its own wait despite usage refreshes and frequent renders", async () => {
     vi.useFakeTimers();
     const devices = structuredClone(DEVICES);
