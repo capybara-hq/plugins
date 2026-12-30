@@ -1,5 +1,12 @@
 # @capybara-hq/plugin-file-preview
 
+## 0.1.0-rc.11
+
+### Patch Changes
+
+- 9e3151c: Allow keyboard users to tab to and scroll overflowing code, spreadsheet and Word previews. Content that fits stays out of the tab order.
+- bd880ab: Stack archive navigation above the preview in narrow panes, scroll wide Word tables independently and keep the code wrap control visible during horizontal scrolling.
+
 ## 0.1.0-rc.10
 
 ### Patch Changes

@@ -792,7 +792,7 @@
     },
     {
       "name": "file-preview",
-      "version": "0.1.0-rc.10",
+      "version": "0.1.0-rc.11",
       "summary": {
         "en": "Preview code, documents, spreadsheets, PDFs, SVGs, and archives inline in conversations.",
         "zh": "在对话中直接预览代码、文档、表格、PDF、SVG 和压缩包。"
@@ -839,8 +839,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-file-preview",
-          "version": "0.1.0-rc.10",
-          "integrity": "sha512-B0D2L4O6AieEim1EsEzl77WHJD1RXsaSC2UWBPqJMi8GtAczdCtGeVhvxY4hA9tmOefIru5fjqjgoJFAhA/XqQ=="
+          "version": "0.1.0-rc.11",
+          "integrity": "sha512-JDyflrDc+DD5m0jPxU8whUrpQRVzJ++Pg64+9uMFgKb/LnJCHr6FRHuT9U7fned/MHByv/npRvyhj5YS+cOk7g=="
         }
       }
     },
