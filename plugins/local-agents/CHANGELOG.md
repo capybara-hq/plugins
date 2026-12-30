@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.35
+
+### Patch Changes
+
+- d90f1e3: Show when a local device or tool is unavailable instead of suggesting that a scan is running. Give the detail page its own title while waiting for a report or returning to the list.
+
 ## 0.1.0-rc.34
 
 ### Patch Changes

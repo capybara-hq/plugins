@@ -728,7 +728,7 @@
     },
     {
       "name": "memory",
-      "version": "0.1.0-rc.21",
+      "version": "0.1.0-rc.22",
       "summary": {
         "en": "Let agents remember each member across conversations, with search and a memory page.",
         "zh": "让智能体跨对话记住每位成员的偏好与信息，并支持检索管理。"
@@ -785,8 +785,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-memory",
-          "version": "0.1.0-rc.21",
-          "integrity": "sha512-kVEZzwUAO0N2dnuFOBRr0//6wo4sLLpvpifja7v+bxc01UWWzKIoXgOH91xc2WU1EkCoOQf/velj0tI7E7stRQ=="
+          "version": "0.1.0-rc.22",
+          "integrity": "sha512-mLyn1USgHw3mWIWJDEhJkwNV2q1QbANI9T4070eV7hTguEu+Ts3PeXk68BuVKDXdJgIk0r3oQfoNgK5b7w8xZw=="
         }
       }
     },
@@ -1397,7 +1397,7 @@
     },
     {
       "name": "local-agents",
-      "version": "0.1.0-rc.34",
+      "version": "0.1.0-rc.35",
       "minKernel": "0.1.0-rc.241",
       "summary": {
         "en": "Use Claude Code, Codex and Antigravity on your own computer as conversation targets.",
@@ -1434,8 +1434,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-local-agents",
-          "version": "0.1.0-rc.34",
-          "integrity": "sha512-AG5MQtc8N5wDBBqQvyNYBs17Bu32Y5+o7c3HINCNfxTn1Kaqwx+vwA7UdYfLlNwpVo8lEX2c3vvAKHR4DYUNOA=="
+          "version": "0.1.0-rc.35",
+          "integrity": "sha512-00YRe1GnqM9N0Gl8yUYvYtaxGRi6Dq3gX33gMUXm2cjKu3ddVnkWXV4FVzJhvkmwdwPygOQs7BGTM1jYPYbmIg=="
         }
       }
     }
