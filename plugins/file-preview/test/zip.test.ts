@@ -266,6 +266,10 @@ describe("zip renderer", () => {
     const before = window.location.href;
     await render(fileOf(normal()), ctx);
     expect(root.querySelector(".cap-zip-tree")).not.toBeNull();
+    expect(root.querySelector(".cap-zip-detail")?.textContent).toBe("Select a file to preview it");
+    const name = row(root, "b.json").querySelector(".cap-zip-name") as HTMLElement;
+    expect(getComputedStyle(name).whiteSpace).toBe("normal");
+    expect(getComputedStyle(name).overflowWrap).toBe("anywhere");
     row(root, "b.json").click();
     await vi.waitFor(() => expect(root.querySelector(".cap-zip-detail .cap-code")).not.toBeNull());
     expect(root.querySelector(".cap-zip-detail")?.textContent).toContain('"k"');

@@ -40,8 +40,11 @@ const STRINGS = {
 } as const;
 
 const CSS = `
-.cap-code { font: 13px/1.5 ${THEME.fontMono}; }
+/* The code can grow to its longest line. Keep the sticky bar the width of the visible pane. */
+.cap-content:has(> .cap-code), .cap-zip-pane:has(> .cap-code) { container-type: inline-size; }
+.cap-code { min-width: min-content; font: 13px/1.5 ${THEME.fontMono}; }
 .cap-code-bar { display: flex; gap: 12px; align-items: center; padding: 4px 12px; position: sticky; top: 0;
+  left: 0; width: 100cqw; box-sizing: border-box;
   background: ${THEME.background}; border-bottom: 1px solid ${THEME.border}; z-index: 1;
   font-family: ${THEME.font}; font-size: 12px; color: ${THEME.mutedForeground}; }
 .cap-code-bar button { font: inherit; cursor: pointer; color: inherit; background: none;
