@@ -149,10 +149,14 @@ describe("example-board behind embed tokens", () => {
 
   it("serves the page and its script to anyone: they carry no data", async () => {
     await enable(owner, orgId, "example-board");
-    for (const path of ["/ui/board", "/ui/board-conv"]) {
+    for (const [path, padding] of [
+      ["/ui/board", "2px 2px 8px"],
+      ["/ui/board-conv", "12px 16px 16px"],
+    ] as const) {
       const r = await asPlugin("GET", path);
       expect(r.statusCode, path).toBe(200);
       expect(r.headers["content-type"]).toMatch(/^text\/html/);
+      expect(r.body, path).toContain(`padding: ${padding};`);
     }
     const js = await asPlugin("GET", "/ui/board.js");
     expect(js.statusCode).toBe(200);

@@ -1,5 +1,7 @@
 /** Public, data-free shell shared by the org page and conversation panel. */
-export const BOARD_HTML = `<!doctype html>
+export function boardHtml(surface: "org" | "conversation"): string {
+  const padding = surface === "conversation" ? "12px 16px 16px" : "2px 2px 8px";
+  return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -12,7 +14,7 @@ export const BOARD_HTML = `<!doctype html>
   * { box-sizing: border-box; }
   body {
     margin: 0; color: var(--cb-ink, CanvasText); background: var(--cb-bg, Canvas);
-    font: 13px/20px var(--cb-font-prose, system-ui, sans-serif); padding: 2px 2px 8px;
+    font: 13px/20px var(--cb-font-prose, system-ui, sans-serif); padding: ${padding};
   }
   [hidden] { display: none!important; }
   button, input { font: inherit; color: inherit; min-width: 0; scroll-margin-block: 6px; }
@@ -100,6 +102,7 @@ export const BOARD_HTML = `<!doctype html>
 </body>
 </html>
 `;
+}
 
 /** Served as board.js inside the sandboxed iframe. */
 export const BOARD_JS = `(function () {

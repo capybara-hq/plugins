@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { runInNewContext } from "node:vm";
 import { expect, it, vi } from "vitest";
-import { BOARD_HTML, BOARD_JS } from "../src/page.js";
+import { BOARD_JS, boardHtml } from "../src/page.js";
 
 // Keep the repository's Node test project free of global DOM declarations.
 interface Control {
@@ -19,6 +19,24 @@ declare const document: {
   querySelector(selector: string): Control | null;
   dispatchEvent(event: Event): void;
 };
+declare function getComputedStyle(element: typeof document.body): {
+  paddingTop: string;
+  paddingRight: string;
+  paddingBottom: string;
+  paddingLeft: string;
+};
+
+it("adds the panel inset only to the conversation board", () => {
+  function padding(surface: "org" | "conversation") {
+    document.body.innerHTML = boardHtml(surface);
+    const style = getComputedStyle(document.body);
+    return [style.paddingTop, style.paddingRight, style.paddingBottom, style.paddingLeft];
+  }
+
+  expect(padding("org")).toEqual(["2px", "2px", "8px", "2px"]);
+  expect(padding("conversation")).toEqual(["12px", "16px", "16px", "16px"]);
+});
+
 function get(selector: string) {
   const el = document.querySelector(selector);
   if (!el) throw new Error(`Missing ${selector}`);
@@ -29,7 +47,7 @@ function pressEscape() {
 }
 
 it("uses scoped requests, preserves focus across live updates and restores it after moves and adds", async () => {
-  document.body.innerHTML = BOARD_HTML;
+  document.body.innerHTML = boardHtml("conversation");
   get("#title").scrollIntoView = vi.fn();
   const card = { id: "abc/123", title: "<img src=x>", status: "todo" };
   const cards = [card];
