@@ -27,6 +27,13 @@
   min-height: 520px;
 }
 
+/* With details beside the canvas, a shorter frame keeps the selection ring in view. */
+@media (width > 900px) {
+  .cx-memory-page[data-cb-fill-body="true"]:has(.cx-memory-canvas) {
+    min-height: 368px;
+  }
+}
+
 /*
  * 全屏: the page fills the browser tab as an overlay of the web page (the shell behind it stays
  * in the document), never the display's fullscreen; below the sheets and dialogs (40 and up).
@@ -448,6 +455,7 @@
   background: var(--cb-hover);
 }
 
+.cx-memory-panel-body:focus-visible,
 .cx-memory-tool:focus-visible {
   outline: 2px solid var(--cb-accent);
   outline-offset: -2px;

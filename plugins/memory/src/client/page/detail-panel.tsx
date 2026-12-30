@@ -8,7 +8,7 @@ import {
   Text,
   useLocale,
 } from "@capybara-hq/plugin-client";
-import { type FormEvent, type ReactNode, type RefObject, useState } from "react";
+import { type FormEvent, type ReactNode, type RefObject, useEffect, useRef, useState } from "react";
 import type { MemoryDetail } from "../../page.js";
 import {
   bytesOf,
@@ -186,6 +186,39 @@ function DetailActions(props: {
   );
 }
 
+function DetailBody({ children }: { children: ReactNode }) {
+  const { t } = useLocale();
+  const ref = useRef<HTMLElement>(null);
+  const [overflow, setOverflow] = useState(false);
+
+  // The frame can stay the same size while its contents reflow or switch to the edit form.
+  useEffect(() => {
+    const region = ref.current;
+    if (!region) return;
+    const measure = () => {
+      const next = region.scrollHeight > region.clientHeight;
+      if (next !== overflow) setOverflow(next);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(region);
+    for (const child of region.children) observer.observe(child);
+    return () => observer.disconnect();
+  });
+
+  return (
+    <section
+      ref={ref}
+      className="cx-memory-panel-body"
+      aria-label={t(COPY.details)}
+      tabIndex={overflow ? 0 : undefined}
+    >
+      {children}
+    </section>
+  );
+}
+
 /** The open memory: its fields, links, edit (own memories) and delete with the confirmation. */
 export function DetailPanel(props: DetailPanelProps) {
   const { t } = useLocale();
@@ -229,7 +262,7 @@ export function DetailPanel(props: DetailPanelProps) {
           <Icon name="x" size={14} />
         </Button>
       </div>
-      <div className="cx-memory-panel-body">
+      <DetailBody>
         {mode === "edit" ? (
           <DetailEditForm
             detailId={detail.id}
@@ -277,7 +310,7 @@ export function DetailPanel(props: DetailPanelProps) {
             ) : null}
           </>
         )}
-      </div>
+      </DetailBody>
     </aside>
   );
 }

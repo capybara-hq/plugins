@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { EmptyStateProps, SegmentedProps } from "@capybara-hq/plugin-client";
 import { type FakeHost, renderWithFakeHost } from "@capybara-hq/plugin-client/testing";
 import { act, createElement, type ReactNode } from "react";
@@ -248,6 +250,66 @@ describe("memory page", () => {
     await toList();
     expect(buttons("List")[0]?.getAttribute("aria-pressed")).toBe("true");
     expect(rows().map((r) => r.dataset.memoryId)).toEqual(["m2", "m3", "m1"]);
+  });
+
+  it("lowers the height floor only for the framed two-column graph", async () => {
+    // jsdom has no layout. Check the media rule and match its selector against the real views.
+    const css = readFileSync(join(import.meta.dirname, "../client/styles/memory.css"), "utf8");
+    const rule = css.match(/@media \(width > 900px\)\s*\{\s*([^{}]+)\{\s*min-height: 368px;/);
+    const selector = rule?.[1]?.trim();
+    if (!selector) throw new Error("Missing two-column graph minimum height");
+    expect(css).toMatch(/\.cx-memory-page\[data-cb-fill-body="true"\]\s*\{\s*min-height: 520px;/);
+    expect(css).toMatch(/\.cx-memory-panel-body\s*\{[^{}]*overflow: auto;/);
+
+    render({});
+    await flush();
+    const matches = () => document.querySelector(".cx-memory-page")?.matches(selector);
+    expect(matches()).toBe(true);
+    await click(buttons("Full screen")[0]);
+    expect(matches()).toBe(false);
+    await click(buttons("Exit full screen")[0]);
+    expect(matches()).toBe(true);
+    await toList();
+    expect(matches()).toBe(false);
+  });
+
+  it("adds the named detail region to the tab order only while it overflows", async () => {
+    render({ answer: openAnswer });
+    await toList();
+    const resize = new Map<Element, () => void>();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private notify: () => void) {}
+        observe(element: Element) {
+          resize.set(element, this.notify);
+        }
+        disconnect() {
+          resize.clear();
+        }
+      },
+    );
+    await click(rows()[2]);
+    const region = document.querySelector<HTMLElement>(".cx-memory-panel-body");
+    if (!region) throw new Error("Missing memory detail region");
+    expect(region.getAttribute("aria-label")).toBe("Memory details");
+    expect(region.tabIndex).toBe(-1);
+    Object.defineProperty(region, "clientHeight", { value: 240 });
+    Object.defineProperty(region, "scrollHeight", { value: 800, configurable: true });
+    const content = region.querySelector(".cx-memory-markdown");
+    if (!content) throw new Error("Missing memory content");
+    await act(async () => resize.get(content)?.());
+    expect(region.tabIndex).toBe(0);
+    region.focus();
+    expect(document.activeElement).toBe(region);
+    Object.defineProperty(region, "scrollHeight", { value: 240 });
+    await act(async () => resize.get(region)?.());
+    expect(region.tabIndex).toBe(-1);
+    await click(buttons("Edit")[0]);
+    expect(resize.has(content)).toBe(false);
+    expect([...resize.keys()]).toContain(region.querySelector("form"));
+    await click(buttons("Close")[0]);
+    expect(resize.size).toBe(0);
   });
 
   it("requests leftover space only while the populated view is inside the host frame", async () => {
