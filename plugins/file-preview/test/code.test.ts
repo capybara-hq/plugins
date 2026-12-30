@@ -79,6 +79,43 @@ function makeCtx(locale: "zh" | "en" = "en"): RenderContext & { end(): void } {
 }
 
 describe("mountCode", () => {
+  it("only adds the shell scroller to the tab order while lines overflow", async () => {
+    const ctx = makeCtx("zh");
+    const shell = document.createElement("div");
+    shell.id = "root";
+    document.body.append(shell);
+    shell.append(ctx.root);
+    Object.defineProperties(shell, {
+      clientWidth: { value: 320 },
+      scrollWidth: { get: () => (shell.querySelector('[data-wrap="on"]') ? 320 : 640) },
+    });
+    await mountCode(ctx.root, "a", "a.txt", "", ctx);
+    expect(shell.tabIndex).toBe(0);
+    expect(shell.getAttribute("role")).toBe("region");
+    expect(shell.getAttribute("aria-label")).toBe("代码预览");
+    expect(ctx.root.hasAttribute("tabindex")).toBe(false);
+    shell.querySelector("button")?.click();
+    expect(shell.hasAttribute("tabindex")).toBe(false);
+    expect(shell.hasAttribute("role")).toBe(false);
+    expect(shell.hasAttribute("aria-label")).toBe(false);
+    shell.querySelector("button")?.click();
+    expect(shell.tabIndex).toBe(0);
+    ctx.end();
+    expect(shell.hasAttribute("tabindex")).toBe(false);
+    shell.remove();
+  });
+
+  it("focuses the archive pane locally and clears it when the selection ends", async () => {
+    const ctx = makeCtx();
+    ctx.root.className = "cap-zip-pane";
+    Object.defineProperty(ctx.root, "scrollHeight", { value: 640 });
+    await mountCode(ctx.root, "a", "a.txt", "", ctx);
+    expect(ctx.root.tabIndex).toBe(0);
+    expect(ctx.root.getAttribute("aria-label")).toBe("Code preview");
+    ctx.end();
+    expect(ctx.root.hasAttribute("tabindex")).toBe(false);
+  });
+
   it("builds spans via textContent only", async () => {
     const ctx = makeCtx();
     await mountCode(ctx.root, "<img src=x onerror=alert(1)>\nline2", "a.txt", "text/plain", ctx);
@@ -240,7 +277,7 @@ describe("highlight timeout", () => {
     expect(ctx.root.querySelectorAll(".cap-code-row")).toHaveLength(3);
     expect(ctx.root.querySelector(".cap-code-body")?.textContent).toContain("three");
   });
-  it("a later successful theme re-highlight removes the timed-out note", async () => {
+  it("a successful theme retry removes the timeout note and its scroll tab stop", async () => {
     const ctx = makeCtx();
     document.documentElement.setAttribute("data-theme", "light");
     ctx.runInWorker = vi
@@ -250,11 +287,18 @@ describe("highlight timeout", () => {
         lines: [[{ content: "x", color: "#fff" }]],
         truncated: false,
       }) as never;
+    Object.defineProperties(ctx.root, {
+      clientHeight: { value: 100 },
+      scrollHeight: { get: () => (ctx.root.querySelector(".cap-code-skipped") ? 120 : 100) },
+    });
     await mountCode(ctx.root, "x", "a.ts", "", ctx);
     expect(ctx.root.querySelector(".cap-code-skipped")).not.toBeNull();
+    expect(ctx.root.tabIndex).toBe(0);
     document.documentElement.setAttribute("data-theme", "dark");
     await vi.waitFor(() => expect(ctx.root.querySelector(".cap-code-skipped")).toBeNull());
+    expect(ctx.root.hasAttribute("tabindex")).toBe(false);
     expect(ctx.root.querySelector(".cap-code-line span")?.getAttribute("style")).toContain("color");
+    ctx.end();
   });
   it("still fails on other worker errors", async () => {
     const ctx = makeCtx();

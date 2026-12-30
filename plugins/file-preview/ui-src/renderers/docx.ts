@@ -4,17 +4,20 @@
  */
 import { showEmpty, workerReason } from "../app/frame.js";
 import { mountSanitized, sanitizeHtml } from "../app/sanitize.js";
+import { enableScrollFocus } from "../app/scroll-focus.js";
 import { THEME } from "../app/theme.js";
 import type { Renderer } from "../app/types.js";
 import type { DocxInput, DocxOutput } from "../shared/docx.js";
 
 const STRINGS = {
   zh: {
+    region: "文档预览",
     tooLarge: "文档过大，无法预览",
     external: "外部资源和脚本未加载",
     invalid: "这不是有效的 .docx 文档（文件已损坏，或扩展名与内容不符）",
   },
   en: {
+    region: "Document preview",
     tooLarge: "The document is too large to preview",
     external: "External resources and scripts are not loaded",
     invalid: "This is not a valid .docx document (the file is corrupt or not what its name says)",
@@ -65,7 +68,7 @@ export const render: Renderer = async (file, ctx) => {
   const view = doc.createElement("div");
   view.className = "cap-docx";
   view.style.cssText = `flex:1;min-height:0;overflow:auto;background:${THEME.panel}`;
-  mountSanitized(view, result);
+  const { host } = mountSanitized(view, result);
   const shell = doc.createElement("div");
   shell.style.cssText = "display:flex;flex-direction:column;height:100%";
   if (result.external) {
@@ -80,4 +83,7 @@ export const render: Renderer = async (file, ctx) => {
   }
   shell.append(view);
   ctx.root.replaceChildren(shell);
+  if (host.parentElement) {
+    enableScrollFocus(host.parentElement, host, STRINGS[ctx.locale].region, ctx.lifetime);
+  }
 };

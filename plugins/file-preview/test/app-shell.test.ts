@@ -214,7 +214,7 @@ describe("the main flow", () => {
       lifetimes.push(ctx.lifetime);
       ctx.root.textContent = "painted";
     });
-    // the page's bridge delivers one file per embed: a fake bridge drives two through the run path
+    // The real bridge delivers one file per embed. A fake bridge drives replacements.
     let emit: (e: BridgeEvent) => void = () => {};
     const fileOf = (size: number): PreviewFile => ({
       name: "a.txt",
@@ -238,6 +238,8 @@ describe("the main flow", () => {
     await vi.waitFor(() => expect(lifetimes).toHaveLength(2));
     expect(lifetimes[0]?.aborted).toBe(true);
     expect(lifetimes[1]?.aborted).toBe(false);
+    emit({ type: "file", file: fileOf(0) });
+    expect(lifetimes[1]?.aborted).toBe(true);
   });
 
   it("ctx.lifetime stays live when the render fails or runs out of budget", async () => {

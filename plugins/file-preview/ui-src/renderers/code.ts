@@ -5,6 +5,7 @@
  */
 
 import { showEmpty } from "../app/frame.js";
+import { enableScrollFocus } from "../app/scroll-focus.js";
 import { THEME } from "../app/theme.js";
 import type { RenderContext, Renderer } from "../app/types.js";
 import { WorkerTimeoutError } from "../app/worker-host.js";
@@ -25,11 +26,13 @@ function plainLines(text: string): HighlightOutput {
 
 const STRINGS = {
   zh: {
+    region: "代码预览",
     wrap: "自动换行",
     skipped: "高亮超时，已显示为纯文本",
     truncated: "文件过大，仅显示开头部分",
   },
   en: {
+    region: "Code preview",
     wrap: "Wrap lines",
     skipped: "Highlighting timed out; shown as plain text",
     truncated: "File too large: only the beginning is shown",
@@ -138,6 +141,7 @@ export async function mountCode(
     const on = wrap.dataset.wrap !== "on";
     wrap.dataset.wrap = on ? "on" : "off";
     toggle.setAttribute("aria-pressed", String(on));
+    updateFocus();
   });
   bar.append(toggle);
   if (result.truncated || capped.truncated) {
@@ -155,6 +159,9 @@ export async function mountCode(
   paint(doc, body, result.lines);
   wrap.append(bar, body);
   root.replaceChildren(wrap);
+  // The shell scrolls around its fixed-height content. Archive entries scroll in their own pane.
+  const scroller = root.parentElement?.id === "root" ? root.parentElement : root;
+  const updateFocus = enableScrollFocus(scroller, body, s.region, ctx.lifetime);
 
   // a theme switch re-colors the tokens without a reload; a failed re-run keeps the old colors
   const view = doc.defaultView;
@@ -170,6 +177,8 @@ export async function mountCode(
           paint(doc, body, next.lines);
           // the colors are real now: the "timed out" note no longer applies
           skippedNote.remove();
+          // The toolbar can shrink without resizing the observed code body or viewport.
+          updateFocus();
         },
         () => {},
       );
