@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { readFileSync } from "node:fs";
-import { URL } from "node:url";
+import { join } from "node:path";
 import type { EmptyStateProps, SegmentedProps } from "@capybara-hq/plugin-client";
 import { type FakeHost, renderWithFakeHost } from "@capybara-hq/plugin-client/testing";
 import { act, createElement, type ReactNode } from "react";
@@ -254,7 +254,7 @@ describe("memory page", () => {
 
   it("lowers the height floor only for the framed two-column graph", async () => {
     // jsdom has no layout. Check the media rule and match its selector against the real views.
-    const css = readFileSync(new URL("../client/styles/memory.css", import.meta.url), "utf8");
+    const css = readFileSync(join(import.meta.dirname, "../client/styles/memory.css"), "utf8");
     const rule = css.match(/@media \(width > 900px\)\s*\{\s*([^{}]+)\{\s*min-height: 368px;/);
     const selector = rule?.[1]?.trim();
     if (!selector) throw new Error("Missing two-column graph minimum height");
