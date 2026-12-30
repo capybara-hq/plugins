@@ -721,6 +721,10 @@ export function createTarget(deps: TargetDeps): ConversationTarget {
 
   return {
     targets: (a) => listTargetInfos(ctx, a),
+    // The kernel supplies a validated snapshot from the existing session. Never wake a driver here.
+    localReadInputV1: { readLocalCommands: true, readLocalGoal: true },
+    readLocalCommands: async ({ observation }) => observation,
+    readLocalGoal: async ({ observation }) => observation,
     start: (a) => startTargetConversation(ctx, a),
     send: (a) => sendTargetMessage(ctx, a),
     answer: (a) => answerTargetRequest(ctx, a),
