@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
+import { URL } from "node:url";
 import type { EmptyStateProps, SegmentedProps } from "@capybara-hq/plugin-client";
 import { type FakeHost, renderWithFakeHost } from "@capybara-hq/plugin-client/testing";
 import { act, createElement, type ReactNode } from "react";
@@ -248,6 +250,27 @@ describe("memory page", () => {
     await toList();
     expect(buttons("List")[0]?.getAttribute("aria-pressed")).toBe("true");
     expect(rows().map((r) => r.dataset.memoryId)).toEqual(["m2", "m3", "m1"]);
+  });
+
+  it("lowers the height floor only for the framed two-column graph", async () => {
+    // jsdom has no layout. Check the media rule and match its selector against the real views.
+    const css = readFileSync(new URL("../client/styles/memory.css", import.meta.url), "utf8");
+    const rule = css.match(/@media \(width > 900px\)\s*\{\s*([^{}]+)\{\s*min-height: 368px;/);
+    const selector = rule?.[1]?.trim();
+    if (!selector) throw new Error("Missing two-column graph minimum height");
+    expect(css).toMatch(/\.cx-memory-page\[data-cb-fill-body="true"\]\s*\{\s*min-height: 520px;/);
+    expect(css).toMatch(/\.cx-memory-panel-body\s*\{[^{}]*overflow: auto;/);
+
+    render({});
+    await flush();
+    const matches = () => document.querySelector(".cx-memory-page")?.matches(selector);
+    expect(matches()).toBe(true);
+    await click(buttons("Full screen")[0]);
+    expect(matches()).toBe(false);
+    await click(buttons("Exit full screen")[0]);
+    expect(matches()).toBe(true);
+    await toList();
+    expect(matches()).toBe(false);
   });
 
   it("requests leftover space only while the populated view is inside the host frame", async () => {
