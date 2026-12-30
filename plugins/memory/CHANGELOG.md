@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-memory
 
+## 0.1.0-rc.22
+
+### Patch Changes
+
+- 0cdc15b: Keep the selected memory ring in view on short landscape screens by letting the graph shrink when details appear beside it. Use Tab to focus long memory details and scroll them with the keyboard.
+
 ## 0.1.0-rc.21
 
 ### Patch Changes
