@@ -141,6 +141,54 @@ describe("docx renderer", () => {
     }
   });
 
+  it("uses the light document canvas colors for table focus and honors forced colors", async () => {
+    const { file, ctx, shadow } = setup(fullDocx());
+    await render(file, ctx);
+    // jsdom does not paint focus rings or emulate forced colors inside the shadow root.
+    const css = Array.from(shadow()?.querySelectorAll("style") ?? [], (el) => el.textContent)
+      .join("")
+      .replace(/\s+/g, "");
+    expect(css).toContain(".cap-docx-table:focus-visible{outline:2pxsolidCanvasText");
+    expect(css).toContain(
+      "@media(forced-colors:active){.cap-docx-table:focus-visible{outline-color:Highlight",
+    );
+  });
+
+  it("scrolls only the wide table and keeps prose and the other table outside it", async () => {
+    const { file, ctx, root, shadow } = setup(fullDocx());
+    const life = new AbortController();
+    const table = "<table><tr><td>Cell</td></tr></table>";
+    ctx.runInWorker = (async () => ({
+      html: `${table}<p>Between</p>${table}<p>End</p>`,
+    })) as unknown as RenderContext["runInWorker"];
+    await render(file, { ...ctx, lifetime: life.signal });
+    const regions = shadow()?.querySelectorAll<HTMLElement>(".cap-docx-table");
+    const first = regions?.[0];
+    const second = regions?.[1];
+    if (!first || !second) throw new Error("Expected two independent table viewports");
+    expect(first.nextElementSibling?.textContent).toBe("Between");
+    expect(second.nextElementSibling?.textContent).toBe("End");
+    expect(second.querySelector("table td")?.textContent).toBe("Cell");
+    let width = 320;
+    Object.defineProperties(second, {
+      clientWidth: { get: () => width },
+      scrollWidth: { value: 640 },
+    });
+    window.dispatchEvent(new Event("resize"));
+    expect(second.tabIndex).toBe(0);
+    expect(second.getAttribute("aria-label")).toBe("Table 2");
+    expect(first.hasAttribute("tabindex")).toBe(false);
+    expect(root.querySelector(".cap-html-frame")?.hasAttribute("tabindex")).toBe(false);
+    width = 640;
+    window.dispatchEvent(new Event("resize"));
+    expect(second.hasAttribute("tabindex")).toBe(false);
+    width = 320;
+    window.dispatchEvent(new Event("resize"));
+    expect(second.tabIndex).toBe(0);
+    life.abort();
+    expect(second.hasAttribute("tabindex")).toBe(false);
+  });
+
   it("shows the too-large reason in the locale", async () => {
     const big = declareSizes(fullDocx(), [40 * MIB]);
     const en = setup(big);

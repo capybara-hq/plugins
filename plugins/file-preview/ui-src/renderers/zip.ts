@@ -41,7 +41,7 @@ const STRINGS = {
     nested: "不再展开压缩包中的压缩包",
     noPreview: "此类型的文件无法预览",
     loading: "正在读取…",
-    pick: "选择左侧的文件进行预览",
+    pick: "选择文件进行预览",
     folder: "文件夹",
     corrupt: "此条目已损坏，无法读取",
     unsupported: "不支持此条目的压缩方式",
@@ -57,7 +57,7 @@ const STRINGS = {
     nested: "An archive inside an archive is not opened",
     noPreview: "This file type cannot be previewed",
     loading: "Reading…",
-    pick: "Select a file on the left to preview it",
+    pick: "Select a file to preview it",
     folder: "Folder",
     corrupt: "This entry is corrupt and cannot be read",
     unsupported: "This entry's compression method is not supported",
@@ -66,16 +66,18 @@ const STRINGS = {
 } as const;
 
 const STYLE = `
+.cap-content:has(> .cap-zip),.cap-zip-pane:has(> .cap-zip){container-type:inline-size}
 .cap-zip{display:flex;height:100%;min-height:0;font-family:${THEME.font};font-size:13px}
-.cap-zip-side{flex:0 0 280px;max-width:45%;display:flex;flex-direction:column;min-height:0;border-right:1px solid ${THEME.border}}
+.cap-zip-side{flex:0 0 clamp(280px,32%,380px);max-width:45%;display:flex;flex-direction:column;min-height:0;border-right:1px solid ${THEME.border}}
 .cap-zip-note{padding:6px 12px;font-size:12px;color:${THEME.mutedForeground}}
 .cap-zip-tree{margin:0;padding:0;list-style:none;overflow:auto;flex:1;min-height:0}
 .cap-zip-tree ul{margin:0;padding:0 0 0 14px;list-style:none}
 .cap-zip-tree ul[hidden]{display:none}
-.cap-zip-row{display:flex;gap:8px;align-items:baseline;width:100%;text-align:left;font:inherit;color:inherit;background:none;border:0;padding:3px 10px;cursor:pointer}
+.cap-zip-row{display:flex;gap:8px;align-items:baseline;width:100%;text-align:left;font:inherit;color:inherit;background:none;border:0;padding:5px 10px;min-height:30px;line-height:18px;cursor:pointer}
+.cap-zip-row:focus-visible{outline:2px solid currentColor;outline-offset:-2px}
 .cap-zip-row:hover{background:${THEME.hover}}
 .cap-zip-row[aria-current="true"]{background:${THEME.hover};color:${THEME.accent}}
-.cap-zip-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cap-zip-name{flex:1;min-width:0;white-space:normal;overflow-wrap:anywhere}
 .cap-zip-folder>.cap-zip-name{font-weight:600}
 .cap-zip-meta{flex:none;font-size:11px;color:${THEME.mutedForeground};font-family:${THEME.fontMono}}
 .cap-zip-lock{flex:none;font-size:11px;color:${THEME.danger}}
@@ -83,6 +85,13 @@ const STYLE = `
 .cap-zip-pane{flex:1;min-height:0;display:flex;flex-direction:column;overflow:auto}
 .cap-zip-error{padding:16px;color:${THEME.danger}}
 .cap-zip-image{max-width:100%;max-height:100%;object-fit:contain;margin:auto;padding:12px;box-sizing:border-box}
+@container (width < 600px){
+  .cap-zip{flex-direction:column}
+  .cap-zip-side{flex:0 1 auto;max-height:46%;max-width:none;border-right:none;border-bottom:1px solid ${THEME.border};box-sizing:border-box}
+  .cap-zip-tree{flex:auto;padding-block:4px}
+  .cap-zip-tree ul{padding-left:12px}
+  .cap-zip-row{min-height:36px;padding:5px 12px}
+}
 `;
 
 /**

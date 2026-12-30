@@ -90,6 +90,10 @@ describe("mountCode", () => {
       scrollWidth: { get: () => (shell.querySelector('[data-wrap="on"]') ? 320 : 640) },
     });
     await mountCode(ctx.root, "a", "a.txt", "", ctx);
+    const bar = getComputedStyle(shell.querySelector(".cap-code-bar") as HTMLElement);
+    expect(bar.position).toBe("sticky");
+    expect(bar.top).toMatch(/^0(px)?$/);
+    expect(bar.left).toMatch(/^0(px)?$/);
     expect(shell.tabIndex).toBe(0);
     expect(shell.getAttribute("role")).toBe("region");
     expect(shell.getAttribute("aria-label")).toBe("代码预览");
