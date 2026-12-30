@@ -12,7 +12,7 @@ export const BOARD_HTML = `<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Board</title>
 <style>
-  :root { color-scheme: dark light; }
+  :root { color-scheme: dark light; scroll-padding-block: 6px; }
   * { box-sizing: border-box; }
   body {
     margin: 0; padding: 12px;
@@ -26,6 +26,7 @@ export const BOARD_HTML = `<!doctype html>
   article p { margin: 0 0 6px; overflow-wrap: anywhere; }
   .moves { display: flex; flex-wrap: wrap; gap: 4px; }
   button, input {
+    scroll-margin-block: 5px;
     font: inherit; color: inherit; background: transparent;
     border: 1px solid var(--cb-line-strong, GrayText); padding: 2px 8px;
   }
@@ -102,8 +103,27 @@ export const BOARD_JS = `(function () {
     });
   }
 
+  var scrolledAway = null;
+  function trackScroll() {
+    var el = document.activeElement;
+    if (!el || !el.matches("input, button")) return;
+    var rect = el.getBoundingClientRect();
+    scrolledAway = rect.bottom <= 0 || rect.top >= window.innerHeight ? el : null;
+  }
+
+  function keepFocusVisible() {
+    var el = document.activeElement;
+    if (!el || el === scrolledAway || !el.matches("input:focus-visible, button:focus-visible")) return;
+    var rect = el.getBoundingClientRect();
+    if (rect.top < 4 || rect.bottom > window.innerHeight - 4) {
+      el.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }
+
   function resize() {
-    post({ type: "resize", height: Math.ceil(document.documentElement.scrollHeight) });
+    // The root scroll height cannot shrink below the previous iframe height.
+    post({ type: "resize", height: Math.ceil(document.body.getBoundingClientRect().height) });
+    keepFocusVisible();
   }
 
   function render(cards) {
@@ -210,6 +230,9 @@ export const BOARD_JS = `(function () {
       }, function () { setStatus(t("failed"), "warn"); });
     });
     setStatus(t("loading"));
+    window.addEventListener("focusout", function () { scrolledAway = null; });
+    window.addEventListener("scroll", trackScroll);
+    window.addEventListener("resize", keepFocusVisible);
     if (typeof ResizeObserver === "function") new ResizeObserver(resize).observe(document.body);
     load();
     listen();
