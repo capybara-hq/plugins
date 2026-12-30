@@ -7,6 +7,7 @@ import { BOARD_HTML, BOARD_JS } from "../src/page.js";
 interface Control {
   click(): void;
   focus(): void;
+  scrollIntoView(): void;
   textContent: string;
   value: string;
   hidden: boolean;
@@ -29,15 +30,22 @@ function pressEscape() {
 
 it("uses scoped requests, preserves focus across live updates and restores it after moves and adds", async () => {
   document.body.innerHTML = BOARD_HTML;
+  get("#title").scrollIntoView = vi.fn();
   const card = { id: "abc/123", title: "<img src=x>", status: "todo" };
   const cards = [card];
   const requests = vi.fn(async (path: string, options: RequestInit) => {
-    if (path === "events") return new Response(stream.locked ? new ReadableStream() : stream);
+    if (path === "events") return new Response(openStream());
     if (options.method === "POST") {
       if (rejectWrites) return new Response(null, { status: 403 });
       const body = JSON.parse(String(options.body));
-      if (path === "cards") cards.push({ id: "2", title: body.title, status: "todo" });
-      else card.status = body.status;
+      if (path === "cards")
+        cards.push({ id: String(cards.length), title: body.title, status: "todo" });
+      else {
+        const moved = cards.find((item) => path === `cards/${encodeURIComponent(item.id)}`);
+        if (!moved) return new Response(null, { status: 404 });
+        moved.status = body.status;
+        return Response.json({ card: moved });
+      }
       return Response.json({ card: cards.at(-1) });
     }
     if (rejectReads) return new Response(null, { status: 503 });
@@ -48,13 +56,14 @@ it("uses scoped requests, preserves focus across live updates and restores it af
   const reconnect = vi.fn<(callback: () => void, delay: number) => void>();
   let disconnect!: () => void;
   let send!: (event: string) => void;
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      disconnect = () => controller.error(new Error("Offline"));
-      send = (event) =>
-        controller.enqueue(new TextEncoder().encode(`event: ${event}\ndata: {}\n\n`));
-    },
-  });
+  const openStream = () =>
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        disconnect = () => controller.error(new Error("Offline"));
+        send = (event) =>
+          controller.enqueue(new TextEncoder().encode(`event: ${event}\ndata: {}\n\n`));
+      },
+    });
   const parent = { postMessage: vi.fn() };
   const listeners: Record<string, (event: unknown) => void> = {};
   const window = {
@@ -89,15 +98,15 @@ it("uses scoped requests, preserves focus across live updates and restores it af
     headers: { authorization: "Bearer test" },
     credentials: "omit",
   });
-  await vi.waitFor(() => expect(get("#status").textContent).toBe("读取卡片失败"));
+  await vi.waitFor(() => expect(get("#read").textContent).toBe("读取卡片失败"));
   expect(get("#app").getAttribute("aria-busy")).toBe("false");
-  expect(get("#status").getAttribute("data-tone")).toBe("warn");
+  expect(get("#read").getAttribute("data-tone")).toBe("warn");
   rejectReads = false;
   send("ready");
   await vi.waitFor(() => expect(get("article p").textContent).toBe(card.title));
   expect(document.querySelector("article img")).toBeNull();
   expect(get("#progress").textContent).toContain("已完成 0 / 1");
-  expect(get("#status").textContent).toBe("实时");
+  expect(get("#connection").textContent).toBe("实时");
   expect(get(".moves").hidden).toBe(true);
   get(".more").click();
   get("#progress").click();
@@ -151,12 +160,41 @@ it("uses scoped requests, preserves focus across live updates and restores it af
   expect(document.activeElement).toBe(get("#create"));
 
   disconnect();
-  await vi.waitFor(() => expect(get("#status").textContent).toBe("正在重连..."));
-  expect(get("#status").getAttribute("data-tone")).toBe("warn");
+  await vi.waitFor(() => expect(get("#connection").textContent).toBe("正在重连..."));
+  expect(get("#connection").getAttribute("data-tone")).toBe("warn");
+
+  // Follow a keyboard user who opens another action while the create is in flight.
+  get("#create").click();
+  get("#title").value = "Later";
+  get("#add").click();
+  get(".more").click();
+  get(".doing").focus();
+  await vi.waitFor(() => expect(get("#progress").textContent).toContain("1 / 4"));
+  expect(get("#new").hidden).toBe(true);
+  expect(get(".moves").hidden).toBe(false);
+  expect(document.activeElement).toBe(get(".doing"));
+  expect(get("#connection").textContent).toContain("正在重连...");
+  expect(get("#connection").getAttribute("data-tone")).toBe("warn");
+
+  get(".done").click();
+  await vi.waitFor(() => expect(get("#progress").textContent).toContain("2 / 4"));
+  expect(get("#connection").getAttribute("data-tone")).toBe("warn");
+
+  rejectWrites = true;
+  get("#create").click();
+  get("#title").value = "Retain me";
+  get("#add").click();
+  await vi.waitFor(() => expect(get("#status").textContent).toContain("保存更改失败"));
+  expect(get("#connection").textContent).toContain("正在重连...");
   expect(reconnect).toHaveBeenCalledTimes(1);
   reconnect.mock.calls[0]?.[0]();
   expect(requests).toHaveBeenLastCalledWith("events", {
     headers: { authorization: "Bearer renewed" },
     credentials: "omit",
   });
+  send("ready");
+  await vi.waitFor(() => expect(get("#connection").textContent).toContain("实时"));
+  expect(get("#connection").textContent).not.toContain("正在重连...");
+  expect(get("#status").textContent).toContain("保存更改失败");
+  expect(get("#title").value).toBe("Retain me");
 });

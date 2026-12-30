@@ -30,12 +30,12 @@ export const BOARD_HTML = `<!doctype html>
   #progress { gap: 8px; min-width: 0; font-size: 12px; color: var(--cb-muted, GrayText); font-variant-numeric: tabular-nums; }
   #progress i { width: clamp(38px, 9vw, 100px); height: 5px; background: var(--cb-selected); overflow: hidden; border-radius: 5px; }
   #progress i:before { content: ''; display: block; background: var(--cb-ok); height: 100%; width: var(--done, 0%); border-radius: 5px; }
-  #status:not([data-tone]) {
+  [role=status]:not([data-tone]) {
     position: absolute; width: 1px; height: 1px;
     overflow: hidden; clip-path: inset(50%); margin: 0; color: var(--cb-muted, GrayText); font-size: 12px;
   }
-  #status[data-tone] { margin: 0 1px 8px; color: var(--cb-muted, GrayText); font-size: 12px; }
-  #status[data-tone=warn] { color: var(--cb-warn, CanvasText); }
+  [role=status][data-tone] { margin: 0 1px 8px; color: var(--cb-muted, GrayText); font-size: 12px; }
+  [role=status][data-tone=warn] { color: var(--cb-warn, CanvasText); }
   #columns { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; align-items: start; }
   section { min-width: 0; padding: 0 8px 8px; background: var(--cb-panel); border-radius: 10px; }
   header { height: 40px; gap: 8px; padding: 0 4px; }
@@ -82,6 +82,8 @@ export const BOARD_HTML = `<!doctype html>
 </head>
 <body>
 <main id="app" aria-busy="true">
+  <p id="connection" role="status"></p>
+  <p id="read" role="status"></p>
   <p id="status" role="status"></p>
   <div id="summary" hidden>
     <div id="progress"><i aria-hidden="true"></i><span id="count"></span></div>
@@ -129,8 +131,8 @@ export const BOARD_JS = `(function () {
   function t(key) { return (TEXT[locale] || TEXT.en)[key]; }
   function $(id) { return document.getElementById(id); }
   function post(msg) { msg.protocol = PROTOCOL; window.parent.postMessage(msg, "*"); }
-  function setStatus(text, tone) {
-    var el = $("status");
+  function setStatus(id, text, tone) {
+    var el = $(id);
     el.textContent = text;
     if (tone) el.setAttribute("data-tone", tone); else el.removeAttribute("data-tone");
   }
@@ -224,10 +226,10 @@ export const BOARD_JS = `(function () {
     moving.add(card.id);
     try {
       await api("cards/" + encodeURIComponent(card.id), "POST", { status: to });
-      setStatus(t("moved") + t(to));
+      setStatus("status", t("moved") + t(to));
       await load();
     } catch {
-      setStatus(t("saveFailed"), "warn");
+      setStatus("status", t("saveFailed"), "warn");
     } finally {
       moving.delete(card.id);
     }
@@ -309,10 +311,9 @@ export const BOARD_JS = `(function () {
       const data = await api("cards");
       if (request !== revision) return;
       render(data.cards);
-      const status = $("status").textContent;
-      if (status === t("failed") || status === t("loading")) setStatus("");
+      setStatus("read", "");
     } catch {
-      if (request === revision) setStatus(t("failed"), "warn");
+      if (request === revision) setStatus("read", t("failed"), "warn");
     } finally {
       if (request === revision) $("app").setAttribute("aria-busy", "false");
     }
@@ -337,7 +338,7 @@ export const BOARD_JS = `(function () {
             block.split("\\n").forEach(function (line) {
               if (line.indexOf("event:") === 0) event = line.slice(6).trim();
             });
-            if (event === "ready") { setStatus(t("live")); load(); }
+            if (event === "ready") { setStatus("connection", t("live")); load(); }
             if (event === "cards") load();
           }
           return pump();
@@ -345,9 +346,10 @@ export const BOARD_JS = `(function () {
       }
       return pump();
     }).then(function () {
+      setStatus("connection", t("lost"), "warn");
       setTimeout(listen, 500);
     }, function () {
-      setStatus(t("lost"), "warn");
+      setStatus("connection", t("lost"), "warn");
       setTimeout(listen, 3000);
     });
   }
@@ -363,10 +365,14 @@ export const BOARD_JS = `(function () {
     $("cancel").textContent = t("cancel");
     $("summary").hidden = false;
 
-    function toggle(open) {
-      closeActions(false);
+    function showForm(open) {
       form.hidden = !open;
       create.setAttribute("aria-expanded", String(open));
+    }
+
+    function toggle(open) {
+      closeActions(false);
+      showForm(open);
       (open ? input : create).focus();
     }
 
@@ -385,22 +391,24 @@ export const BOARD_JS = `(function () {
       const title = input.value.trim();
       if (!title || input.readOnly) return;
       input.readOnly = true;
-      $("add").disabled = true;
+      $("add").setAttribute("aria-disabled", "true");
       try {
         await api("cards", "POST", { title });
         input.value = "";
-        if (!form.hidden) toggle(false);
-        setStatus(t("added"));
+        const restoreFocus = form.contains(document.activeElement);
+        showForm(false);
+        if (restoreFocus) create.focus();
+        setStatus("status", t("added"));
         post({ type: "toast", text: t("added") });
         load();
       } catch {
-        setStatus(t("saveFailed"), "warn");
+        setStatus("status", t("saveFailed"), "warn");
       } finally {
         input.readOnly = false;
-        $("add").disabled = false;
+        $("add").removeAttribute("aria-disabled");
       }
     });
-    setStatus(t("loading"), "loading");
+    setStatus("read", t("loading"), "loading");
     window.addEventListener("focusout", function () { scrolledAway = null; });
     window.addEventListener("scroll", trackScroll);
     window.addEventListener("resize", keepFocusVisible);
