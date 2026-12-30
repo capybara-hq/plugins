@@ -1,5 +1,6 @@
 /** Spreadsheet previewer: tabs of sheets, each a virtualized table with column letters on top. */
 import { formatCount, showEmpty, workerReason } from "../app/frame.js";
+import { enableScrollFocus } from "../app/scroll-focus.js";
 import { THEME } from "../app/theme.js";
 import type { RenderContext, Renderer } from "../app/types.js";
 import {
@@ -13,6 +14,7 @@ import {
 
 const STRINGS = {
   zh: {
+    region: "工作表预览",
     truncatedRows: `仅显示每个工作表的前 ${formatCount(MAX_ROWS, "zh")} 行`,
     truncatedCols: `仅显示每个工作表的前 ${formatCount(MAX_COLS, "zh")} 列`,
     emptySheet: "此工作表为空",
@@ -22,6 +24,7 @@ const STRINGS = {
     invalid: "这不是有效的 .xlsx 工作簿（文件已损坏，或扩展名与内容不符）",
   },
   en: {
+    region: "Worksheet preview",
     truncatedRows: `Showing only the first ${formatCount(MAX_ROWS, "en")} rows of each sheet`,
     truncatedCols: `Showing only the first ${formatCount(MAX_COLS, "en")} columns of each sheet`,
     emptySheet: "This sheet is empty",
@@ -37,7 +40,7 @@ const STYLE = `
 .cap-sheet-tabs{display:flex;gap:2px;overflow-x:auto;border-bottom:1px solid ${THEME.border};flex:none}
 .cap-sheet-tab{font:inherit;color:inherit;background:none;border:0;border-bottom:2px solid transparent;padding:6px 12px;cursor:pointer;white-space:nowrap}
 .cap-sheet-tab.cap-active{border-bottom-color:${THEME.accent};font-weight:600}
-.cap-sheet-body{flex:1;min-height:0;display:flex;flex-direction:column}
+.cap-sheet-body,.cap-sheet-viewport{flex:1;min-height:0;display:flex;flex-direction:column}
 .cap-sheet-note{padding:4px 12px;font-size:12px;opacity:.7;flex:none}
 .cap-sheet-scroll{flex:1;min-height:0;overflow:auto}
 .cap-sheet-table{border-collapse:separate;border-spacing:0;font-size:13px;table-layout:fixed}
@@ -113,7 +116,7 @@ function buildSheetTable(
   doc: Document,
   rows: string[][],
   nCols: number,
-): { scroller: HTMLDivElement; tbody: HTMLTableSectionElement } {
+): { scroller: HTMLDivElement; table: HTMLTableElement; tbody: HTMLTableSectionElement } {
   const scroller = el(doc, "div", "cap-sheet-scroll");
   const table = el(doc, "table", "cap-sheet-table");
   const widths = columnWidths(rows, nCols);
@@ -137,7 +140,7 @@ function buildSheetTable(
   const tbody = el(doc, "tbody");
   table.append(thead, tbody);
   scroller.append(table);
-  return { scroller, tbody };
+  return { scroller, table, tbody };
 }
 
 function buildSpacerRow(doc: Document, nCols: number, height: number): HTMLTableRowElement {
@@ -196,8 +199,11 @@ function mountSheet(
   }
 
   const byRow = indexMergesByRow(sheet.merges);
-  const { scroller, tbody } = buildSheetTable(doc, sheet.rows, nCols);
-  host.append(scroller);
+  const { scroller, table, tbody } = buildSheetTable(doc, sheet.rows, nCols);
+  // Keep truncation notes outside the stationary frame that draws the scroll focus ring.
+  const frame = el(doc, "div", "cap-sheet-viewport");
+  frame.append(scroller);
+  host.append(frame);
 
   const total = sheet.rows.length;
   let first = -1;
@@ -225,6 +231,7 @@ function mountSheet(
   scroller.addEventListener("scroll", paint, { signal });
   doc.defaultView?.addEventListener("resize", paint, { signal });
   paint();
+  enableScrollFocus(scroller, table, s.region, signal);
 }
 
 export const render: Renderer = async (file, ctx: RenderContext) => {

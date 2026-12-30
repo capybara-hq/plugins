@@ -109,6 +109,24 @@ describe("parseWorkbook", () => {
 });
 
 describe("sheet renderer", () => {
+  it("releases the old scrolling region when switching to a sheet that fits", async () => {
+    const { file, ctx, root, life } = makeCtx(fileOf(await basic()));
+    await render(file, ctx);
+    const current = () => must(root.querySelector<HTMLElement>(".cap-sheet-scroll"));
+    const first = current();
+    expect(first.hasAttribute("tabindex")).toBe(false);
+    Object.defineProperty(first, "scrollWidth", { value: 640 });
+    window.dispatchEvent(new Event("resize"));
+    expect(first.tabIndex).toBe(0);
+    expect(first.getAttribute("aria-label")).toBe("Worksheet preview");
+    must(root.querySelectorAll<HTMLButtonElement>(".cap-sheet-tab")[1]).click();
+    window.dispatchEvent(new Event("resize"));
+    expect(first.hasAttribute("tabindex")).toBe(false);
+    expect(current()).not.toBe(first);
+    expect(current().hasAttribute("tabindex")).toBe(false);
+    life.abort();
+  });
+
   it("shows a tab per sheet and switches between them", async () => {
     const { ctx, root } = makeCtx(fileOf(await basic()));
     await render(fileOf(await basic()), ctx);
@@ -138,7 +156,12 @@ describe("sheet renderer", () => {
     const { ctx, root } = makeCtx(f);
     await render(f, ctx);
     expect(root.querySelectorAll("tr").length).toBeLessThan(500);
-    expect(root.querySelector(".cap-sheet-note")?.textContent).toContain("100,000");
+    const note = must(root.querySelector(".cap-sheet-note"));
+    expect(note.textContent).toContain("100,000");
+    const frame = must(root.querySelector(".cap-sheet-viewport"));
+    expect(frame.previousElementSibling).toBe(note);
+    expect(frame.childElementCount).toBe(1);
+    expect(frame.firstElementChild).toBe(root.querySelector(".cap-sheet-scroll"));
   });
 
   it("repaints the visible window on scroll", async () => {

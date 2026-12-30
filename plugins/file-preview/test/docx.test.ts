@@ -99,6 +99,48 @@ describe("convertDocx limits", () => {
 });
 
 describe("docx renderer", () => {
+  it("tracks document growth and resizing on the frame outside the shadow root", async () => {
+    const { file, ctx, root } = setup(fullDocx(), "zh");
+    const life = new AbortController();
+    const observe = vi.fn();
+    const disconnect = vi.fn();
+    let resize = () => {};
+    const original = window.ResizeObserver;
+    window.ResizeObserver = class {
+      constructor(callback: () => void) {
+        resize = callback;
+      }
+      observe = observe;
+      disconnect = disconnect;
+    } as unknown as typeof ResizeObserver;
+    try {
+      await render(file, { ...ctx, lifetime: life.signal });
+      const frame = root.querySelector(".cap-html-frame") as HTMLElement;
+      expect(observe).toHaveBeenCalledWith(frame);
+      expect(observe).toHaveBeenCalledWith(root.querySelector(".cap-html-host"));
+      expect(frame.hasAttribute("tabindex")).toBe(false);
+      let height = 320;
+      Object.defineProperties(frame, {
+        clientHeight: { get: () => height },
+        scrollHeight: { value: 640 },
+      });
+      resize();
+      expect(frame.tabIndex).toBe(0);
+      expect(frame.getAttribute("aria-label")).toBe("文档预览");
+      height = 640;
+      resize();
+      expect(frame.hasAttribute("tabindex")).toBe(false);
+      life.abort();
+      expect(disconnect).toHaveBeenCalledOnce();
+      height = 320;
+      resize();
+      expect(frame.hasAttribute("tabindex")).toBe(false);
+    } finally {
+      life.abort();
+      window.ResizeObserver = original;
+    }
+  });
+
   it("shows the too-large reason in the locale", async () => {
     const big = declareSizes(fullDocx(), [40 * MIB]);
     const en = setup(big);

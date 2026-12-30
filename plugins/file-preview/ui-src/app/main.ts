@@ -36,6 +36,18 @@ body { font: 14px/1.5 ${THEME.font}; color: ${THEME.foreground}; background: ${T
    the host's theme; transparent, the host's pane shows through */
 :root:not([data-theme]) body, :root:not([data-theme]) .cap-status { background: transparent; }
 #root { position: relative; height: 100%; overflow: auto; }
+/* Each scroll region fills its parent. Paint above sticky controls (z-index up to 3) on that
+   stationary parent, keeping the region's own inset outline as a fallback without :has(). */
+.cap-scroll-region:focus-visible { outline: 2px solid ${THEME.accent}; outline-offset: -2px; }
+:has(> .cap-scroll-region:focus-visible) { position: relative; }
+:has(> .cap-scroll-region:focus-visible)::after {
+  content: ""; position: absolute; inset: 0; z-index: 4; pointer-events: none;
+  outline: 2px solid ${THEME.accent}; outline-offset: -2px;
+}
+@media (forced-colors: active) {
+  .cap-scroll-region:focus-visible { outline-color: Highlight; }
+  :has(> .cap-scroll-region:focus-visible)::after { outline-color: Highlight; }
+}
 .cap-content { height: 100%; }
 .cap-status { position: absolute; inset: 0; background: ${THEME.background}; }
 .cap-state { padding: 24px; text-align: center; color: ${THEME.mutedForeground}; }
@@ -65,6 +77,7 @@ interface AppState {
 }
 
 async function renderPreviewFile(state: AppState, file: PreviewFile): Promise<void> {
+  state.lifetimeOf?.abort();
   if (file.size === 0) {
     showEmpty(state.status, state.t);
     return;
@@ -72,7 +85,6 @@ async function renderPreviewFile(state: AppState, file: PreviewFile): Promise<vo
   showLoading(state.status, state.t);
   const previewer =
     state.doc.querySelector('meta[name="previewer"]')?.getAttribute("content") ?? "";
-  state.lifetimeOf?.abort();
   const lifetime = new AbortController();
   state.lifetimeOf = lifetime;
   const onTeardown = () => lifetime.abort();
@@ -167,7 +179,7 @@ export function startApp(deps: AppDeps = {}): () => void {
   // until the render succeeds. `content` is hidden with `visibility`, not `display:none`, so it is
   // laid out while the renderer runs and renderers that measure layout read real sizes.
   // `content` fills the viewport (a definite height): a renderer's own scroller (the sheet's
-  // virtual table, the zip tree, pdf pages, docx, code) does the scrolling, not `#root`; a renderer
+  // virtual table, the zip tree, pdf pages, docx) does the scrolling, not `#root`; a renderer
   // whose content overflows without a scroller of its own still scrolls through `#root`.
   const status = doc.createElement("div");
   status.className = "cap-status";
