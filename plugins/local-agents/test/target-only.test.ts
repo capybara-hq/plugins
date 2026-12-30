@@ -243,3 +243,46 @@ it("discards a refused draft without retrying, advancing the cursor or logging p
     },
   ]);
 });
+
+it("returns only the supplied command or goal observation without touching a device or mirror", async () => {
+  const { target, call, c, ctx } = await setup();
+  const devices = vi.spyOn(ctx.deviceAccess, "personalDevices");
+  const input = { ...call, deviceId: MAC, conversationId };
+  expect(target.localReadInputV1).toEqual({ readLocalCommands: true, readLocalGoal: true });
+  const commands = Object.freeze([
+    Object.freeze({ name: "explain", acceptsInput: true, hint: "<topic>" }),
+    Object.freeze({ name: "search", acceptsInput: true, hint: "" }),
+    Object.freeze({ name: "status" }),
+  ]);
+  for (const observation of [
+    { state: "reported", source: "acp", commands },
+    { state: "reported", source: "claude", commands: [] },
+    { state: "reported", source: "codex", controls: ["goal.read"] },
+    { state: "unknown" },
+  ] as const) {
+    const value = Object.freeze(observation);
+    await expect(
+      target.readLocalCommands?.({ ...input, method: "readLocalCommands", observation: value }),
+    ).resolves.toBe(value);
+  }
+  for (const observation of [
+    {
+      state: "present",
+      objective: "Review the draft",
+      status: "paused",
+      tokensUsed: 12,
+      timeUsedSeconds: 3,
+    },
+    { state: "absent" },
+    { state: "unknown" },
+    { state: "unavailable", reason: "stale" },
+  ] as const) {
+    const value = Object.freeze(observation);
+    await expect(
+      target.readLocalGoal?.({ ...input, method: "readLocalGoal", observation: value }),
+    ).resolves.toBe(value);
+  }
+  expect(devices).not.toHaveBeenCalled();
+  expect(c.mirrored).toEqual([]);
+  expect(c.logs).toEqual([]);
+});
