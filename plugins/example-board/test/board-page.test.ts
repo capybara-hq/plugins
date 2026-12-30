@@ -11,7 +11,12 @@ it("reports shrinking content and follows visible keyboard focus unless scrolled
     getBoundingClientRect: () => ({ top, bottom: top + 24 }),
     scrollIntoView: vi.fn(),
   };
-  const element = { setAttribute: vi.fn(), removeAttribute: vi.fn(), addEventListener: vi.fn() };
+  const element = {
+    append: vi.fn(),
+    setAttribute: vi.fn(),
+    removeAttribute: vi.fn(),
+    addEventListener: vi.fn(),
+  };
   const listeners: Record<string, (event?: unknown) => void> = {};
   const parent = { postMessage: vi.fn() };
   const window = {
@@ -23,6 +28,7 @@ it("reports shrinking content and follows visible keyboard focus unless scrolled
   };
   const document = {
     body: { getBoundingClientRect: () => ({ height }) },
+    addEventListener: vi.fn(),
     documentElement: { scrollHeight: 1200 },
     activeElement: input,
     getElementById: (id: string) => (id === "title" ? Object.assign(input, element) : element),
