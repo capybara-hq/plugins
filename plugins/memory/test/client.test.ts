@@ -273,6 +273,45 @@ describe("memory page", () => {
     expect(matches()).toBe(false);
   });
 
+  it("adds the named detail region to the tab order only while it overflows", async () => {
+    render({ answer: openAnswer });
+    await toList();
+    const resize = new Map<Element, () => void>();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private notify: () => void) {}
+        observe(element: Element) {
+          resize.set(element, this.notify);
+        }
+        disconnect() {
+          resize.clear();
+        }
+      },
+    );
+    await click(rows()[2]);
+    const region = document.querySelector<HTMLElement>(".cx-memory-panel-body");
+    if (!region) throw new Error("Missing memory detail region");
+    expect(region.getAttribute("aria-label")).toBe("Memory details");
+    expect(region.tabIndex).toBe(-1);
+    Object.defineProperty(region, "clientHeight", { value: 240 });
+    Object.defineProperty(region, "scrollHeight", { value: 800, configurable: true });
+    const content = region.querySelector(".cx-memory-markdown");
+    if (!content) throw new Error("Missing memory content");
+    await act(async () => resize.get(content)?.());
+    expect(region.tabIndex).toBe(0);
+    region.focus();
+    expect(document.activeElement).toBe(region);
+    Object.defineProperty(region, "scrollHeight", { value: 240 });
+    await act(async () => resize.get(region)?.());
+    expect(region.tabIndex).toBe(-1);
+    await click(buttons("Edit")[0]);
+    expect(resize.has(content)).toBe(false);
+    expect([...resize.keys()]).toContain(region.querySelector("form"));
+    await click(buttons("Close")[0]);
+    expect(resize.size).toBe(0);
+  });
+
   it("requests leftover space only while the populated view is inside the host frame", async () => {
     render({});
     await flush();

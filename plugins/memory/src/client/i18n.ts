@@ -69,6 +69,7 @@ export const COPY = {
   keyHint: { zh: "方向键浏览 · 0 适配视图", en: "Arrows to browse · 0 to fit" },
   path: { zh: "路径", en: "Path" },
   description: { zh: "描述", en: "Description" },
+  details: { zh: "记忆详情", en: "Memory details" },
   body: { zh: "正文", en: "Body" },
   recalled: { zh: "被想起", en: "Recalled" },
   lastRecalled: { zh: "最近想起", en: "Last recalled" },
