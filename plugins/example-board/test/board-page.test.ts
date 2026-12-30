@@ -53,8 +53,12 @@ it("reports shrinking content and follows visible keyboard focus unless scrolled
 
   top = 640;
   listeners.scroll?.();
-  height = 900;
+  height = 24_000;
   report();
+  expect(parent.postMessage).toHaveBeenLastCalledWith(
+    { protocol: "capybara-embed/1", type: "resize", height: 10_000 },
+    "*",
+  );
   expect(input.scrollIntoView).toHaveBeenCalledTimes(1);
   height = 220.5;
   top = 180;

@@ -122,7 +122,9 @@ export const BOARD_JS = `(function () {
 
   function resize() {
     // The root scroll height cannot shrink below the previous iframe height.
-    post({ type: "resize", height: Math.ceil(document.body.getBoundingClientRect().height) });
+    var height = Math.ceil(document.body.getBoundingClientRect().height);
+    // The bridge rejects values above 10000 before applying the host layout limit.
+    post({ type: "resize", height: Math.min(height, 10000) });
     keepFocusVisible();
   }
 
