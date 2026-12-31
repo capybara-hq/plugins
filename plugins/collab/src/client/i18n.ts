@@ -184,6 +184,7 @@ export const COPY = {
   copyLink: { zh: "复制链接", en: "Copy link" },
   childrenDone: { zh: "{done}/{total} 已完成", en: "{done}/{total} done" },
   workConversation: { zh: "工作会话", en: "Work conversation" },
+  openWorkConversation: { zh: "打开会话", en: "Open chat" },
 } satisfies Record<string, Copy>;
 
 export const ROLE_LABEL: Record<"owner" | "member" | "guest", Copy> = {

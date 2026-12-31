@@ -756,6 +756,7 @@ describe("item page", () => {
     expect(findElement(rows.Parent, TextLink)?.props).toMatchObject({ href: "?item=APP-0" });
     expect(findElement(rows["Work conversation"], TextLink)?.props).toMatchObject({
       href: "/chat/conv-1",
+      children: "Open chat",
     });
     expect(rows.Children).toBe("1/2 done");
     expect(Object.keys(rows)).toContain("Due");
