@@ -26,6 +26,7 @@ import {
   type AgentRequest,
   isAgentKind,
 } from "./protocol.js";
+import { readLaunch } from "./session-read-channel.js";
 import {
   isReported,
   isRequestClosed,
@@ -366,6 +367,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   await listenUnixSocket(server, opts.socketPath);
 
   const observation = observeLaunch(opts.placementId, sessions);
+  const reads = readLaunch(opts.placementId, sessions);
   let closing = false;
   return {
     sessions,
@@ -376,6 +378,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       // The device lifeline guard signals SIGTERM on EOF. Fence buffered calls
       // synchronously, even if the crashed device left its marker behind.
       sessions.invalidateDispatch();
+      reads?.close();
       observation?.close();
       probes.close();
       await new Promise<void>((r) => {
