@@ -1,6 +1,6 @@
 import { defineExtension, type ExtensionContext, type RouteCaller } from "@capybara-hq/plugin-sdk";
 import { z } from "zod";
-import { BOARD_HTML, BOARD_JS } from "./page.js";
+import { BOARD_JS, boardHtml } from "./page.js";
 
 /** The caller of a data route with an org embed token (the board never runs on a platform page). */
 type OrgCaller = Extract<RouteCaller, { access: "embed"; scope: "org" }>;
@@ -399,12 +399,12 @@ export default defineExtension({
   },
   setup(ctx) {
     // ---- Static page and script: no data, public ----
-    const html = async () =>
-      new Response(BOARD_HTML, {
+    const html = async (page: string) =>
+      new Response(page, {
         headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" },
       });
-    ctx.http.registerRouter({ "GET /ui/board": html });
-    ctx.http.registerRouter({ "GET /ui/board-conv": html });
+    ctx.http.registerRouter({ "GET /ui/board": () => html(boardHtml("org")) });
+    ctx.http.registerRouter({ "GET /ui/board-conv": () => html(boardHtml("conversation")) });
     ctx.http.registerRouter({
       "GET /ui/board.js": async () =>
         new Response(BOARD_JS, {
