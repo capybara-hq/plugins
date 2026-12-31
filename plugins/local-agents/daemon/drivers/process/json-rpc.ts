@@ -17,12 +17,22 @@ export class RpcError extends Error {
 
 type Json = Record<string, unknown>;
 
+function isolatedGoalReply(m: Json) {
+  if (Object.keys(m).some((k) => k !== "id" && k !== "result" && k !== "error")) return false;
+  if ("result" in m) return m.error == null;
+  const error = m.error as Json | undefined;
+  return !!error && Number.isSafeInteger(error.code) && typeof error.message === "string";
+}
+
 /**
  * JSON-RPC over a child's stdio, one JSON object per line (Codex's app-server leaves out the
  * `jsonrpc` member, ACP requires it). Every request is bounded by a timeout.
  */
 export class JsonRpcPeer {
   private nextId = 1;
+  // Keep only numeric IDs for late optional replies. Bound memory even when
+  // the server never responds. Exhaustion refuses further optional reads.
+  private readonly goalReads = new Set<number>();
   private readonly pending = new Map<
     number,
     { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }
@@ -69,7 +79,11 @@ export class JsonRpcPeer {
     onResult?: (result: unknown) => void,
   ): Promise<T> {
     if (this.closedError !== undefined) return Promise.reject(this.closedError);
+    const goalRead = !this.handlers.jsonrpc && method === "thread/goal/get";
+    if (goalRead && this.goalReads.size >= 32)
+      return Promise.reject(new Error("Goal read unavailable."));
     const id = this.nextId++;
+    if (goalRead) this.goalReads.add(id);
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
@@ -105,6 +119,24 @@ export class JsonRpcPeer {
     this.write({ id, error: { code, message } });
   }
 
+  private handleGoalReply(id: number, m: Json) {
+    const valid = isolatedGoalReply(m);
+    if (!valid) this.handlers.onLoss?.();
+    const p = this.pending.get(id);
+    if (!p) return;
+    this.pending.delete(id);
+    clearTimeout(p.timer);
+    if (!valid || m.error != null) p.reject(new Error("Goal read refused."));
+    else p.resolve(m.result);
+  }
+
+  private rejectMixedEnvelope(m: Json): boolean {
+    if (!("method" in m) || !("result" in m || "error" in m)) return false;
+    if (typeof m.id === "number" && this.goalReads.delete(m.id)) this.handleGoalReply(m.id, m);
+    else this.handlers.onLoss?.();
+    return true;
+  }
+
   private onLine(line: string): void {
     let m: Json;
     try {
@@ -117,9 +149,13 @@ export class JsonRpcPeer {
       this.handlers.onLoss?.();
       return;
     }
+    if (this.rejectMixedEnvelope(m)) return;
     const params = (typeof m.params === "object" && m.params !== null ? m.params : {}) as Json;
     if (typeof m.method === "string") {
-      if (!m.method.trim() || "error" in m || "result" in m) this.handlers.onLoss?.();
+      if (!m.method.trim()) {
+        this.handlers.onLoss?.();
+        return;
+      }
       if (m.id !== undefined && m.id !== null)
         this.handlers.onRequest(m.id as number | string, m.method, params, this);
       else this.handlers.onNotification(m.method, params);
@@ -130,6 +166,10 @@ export class JsonRpcPeer {
       return;
     }
     const p = this.pending.get(m.id);
+    if (this.goalReads.delete(m.id)) {
+      this.handleGoalReply(m.id, m);
+      return;
+    }
     // Includes conflicting duplicate acknowledgments after the first one settled.
     if (p === undefined) {
       this.handlers.onLoss?.();

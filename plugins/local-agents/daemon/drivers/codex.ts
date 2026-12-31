@@ -11,9 +11,11 @@ import { safeId } from "../events.js";
 import { vendorFailure } from "../failure.js";
 import type {
   ChoiceOption,
+  CodexReadScope,
   DriverEvent,
   DriverSink,
   DriverTurn,
+  OwnerReadFence,
   UsageReport,
 } from "../protocol.js";
 import {
@@ -40,7 +42,8 @@ import {
   itemActivity,
   itemStatus,
 } from "./codex-protocol.js";
-import { CodexReplyProof } from "./codex-reply-proof.js";
+import { CodexReplyProof, matchesNativeTurn } from "./codex-reply-proof.js";
+import { CodexSessionReads } from "./codex-session-read.js";
 import {
   type Env,
   JsonRpcPeer,
@@ -122,6 +125,7 @@ interface CodexTurn {
   superseded?: boolean;
   firstMessageId?: string;
   acknowledgedId?: string;
+  announcedId?: string;
   confirmedStart?: boolean;
   id?: string;
   steered: string[];
@@ -156,7 +160,86 @@ function freshThreadId(start: Json, cwd: string): string | undefined {
   return id;
 }
 
+function changesReadScope(method: string) {
+  return [
+    "thread/started",
+    "thread/closed",
+    "thread/archived",
+    "account/updated",
+    "model/rerouted",
+    "thread/settings/updated",
+  ].includes(method);
+}
+
+class ReadStartup {
+  coherent = true;
+  private announced: string | undefined;
+
+  observe(method: string, params: Json, cwd: string) {
+    if (method === "thread/started") this.bind(freshThreadId(params, cwd));
+    else if (method === "thread/status/changed") {
+      const status = obj(params.status)?.type;
+      if (status !== "idle" && status !== "notLoaded") this.coherent = false;
+      this.bind(str(params.threadId));
+    } else if (changesReadScope(method) || method.startsWith("turn/") || method === "error")
+      this.coherent = false;
+  }
+
+  private bind(id: string | undefined) {
+    if (!id?.trim() || (this.announced && this.announced !== id)) this.coherent = false;
+    this.announced = id;
+  }
+
+  verify(r: Json, id: string, opts: { model?: string; effort?: string }) {
+    this.bind(id);
+    const thread = obj(r.thread);
+    if (
+      (opts.model !== undefined && r.model !== opts.model) ||
+      (opts.effort !== undefined &&
+        r.reasoningEffort != null &&
+        r.reasoningEffort !== opts.effort) ||
+      (r.threadId !== undefined && r.threadId !== id) ||
+      (thread?.threadId !== undefined && thread.threadId !== id)
+    )
+      this.coherent = false;
+  }
+}
+
 export class CodexDriver extends BaseDriver {
+  private readonly goalReads = new CodexSessionReads();
+  private goalVersion: string | undefined;
+  private goalSource(scope: CodexReadScope) {
+    const { peer, sessionId: threadId, goalVersion: version, active } = this;
+    const bound = this.ownerReadFence(scope);
+    if (!bound || !version || !peer || !threadId || !this.storage || !scope.readConnectionId)
+      return;
+    const native = active?.id;
+    const current = () =>
+      bound() &&
+      this.peer === peer &&
+      this.goalVersion === version &&
+      this.active === active &&
+      (scope.turnId === null
+        ? !active
+        : !!native &&
+          active?.id === native &&
+          active.acknowledgedId === native &&
+          active.confirmedStart === true &&
+          active.threadId === threadId &&
+          !active.superseded &&
+          !active.steered.length);
+    if (current()) return { peer, threadId, version, current };
+    return;
+  }
+
+  commandHint(scope: CodexReadScope) {
+    const source = this.goalSource(scope);
+    return source && this.goalReads.catalog(scope, source);
+  }
+  async readGoal(scope: CodexReadScope, fence: OwnerReadFence) {
+    const source = this.goalSource(scope);
+    return source && this.goalReads.read(scope, source, fence);
+  }
   private peer: JsonRpcPeer | undefined;
   private active: CodexTurn | undefined;
   private lastCompletedId: string | undefined;
@@ -185,6 +268,7 @@ export class CodexDriver extends BaseDriver {
       !this.peer &&
       this.sessionId === undefined;
     const epoch = this.epoch;
+    this.goalReads.invalidate();
     const active: CodexTurn = { steered: [] };
     this.active = active;
     const peer = this.peer ?? (await this.launch());
@@ -217,6 +301,12 @@ export class CodexDriver extends BaseDriver {
         const id = str(turn?.id);
         if (!id || this.active !== active || this.peer !== peer) return;
         if (epoch === this.epoch) active.proof?.acknowledge(response, this.sessionId);
+        if (
+          id === this.lastCompletedId ||
+          !matchesNativeTurn(response, this.sessionId, "inProgress") ||
+          (active.announcedId && active.announcedId !== id)
+        )
+          this.loseGoalScope();
         active.acknowledgedId = id;
         if (turn?.status === "inProgress") {
           active.confirmedStart = true;
@@ -300,6 +390,8 @@ export class CodexDriver extends BaseDriver {
   protected onProcessGone(): void {
     this.active?.proof?.discard();
     if (this.active) this.active.sample = "discard";
+    this.goalVersion = undefined;
+    this.goalReads.invalidate();
     this.peer = undefined;
     this.lastCompletedId = undefined;
     this.requests.clear();
@@ -357,34 +449,43 @@ export class CodexDriver extends BaseDriver {
     return id;
   }
 
-  private async launch(): Promise<JsonRpcPeer> {
-    const opts = this.opts;
-    if (opts === undefined) throw new Error("This conversation has not started.");
-    const file = this.binary();
+  private launchSettings(opts: NonNullable<CodexDriver["opts"]>) {
     const policy = this.admittedMode().native.settings;
     if (!policy) throw Error("Missing Codex settings.");
-    const settings = {
+    return {
       cwd: opts.cwd,
       ...(opts.model !== undefined && { model: checkValue("model", opts.model) }),
       ...policy,
     };
+  }
+
+  private async launch(): Promise<JsonRpcPeer> {
+    const opts = this.opts;
+    if (opts === undefined) throw new Error("This conversation has not started.");
+    const file = this.binary();
+    const settings = this.launchSettings(opts);
     const original = await this.checkDedicatedVersion(file);
     this.claimLaunch(original);
     const epoch = this.epoch;
     this.nonce = newNonce();
     // a process that dies while it is opened fails the open, not the turn
     let opened = false;
+    const startup = new ReadStartup();
     const { proc, peer } = await openAppServer(
       original.file,
       { cwd: opts.cwd, env: this.ctx.env },
       {
         onNotification: (method, params) => {
+          if (!opened) startup.observe(method, params, opts.cwd);
           if (method === "thread/started") this.observeStartup(params, opts.cwd, epoch);
           if (opened && this.peer === peer) this.onNotification(method, params, epoch);
-          else if (method.startsWith("turn/") || method.startsWith("item/") || method === "error")
-            this.discardReply(epoch);
+          else if (isTurnEvent(method)) this.discardReply(epoch);
         },
-        onLoss: () => this.discardReply(epoch),
+        onLoss: () => {
+          startup.coherent = false;
+          if (epoch === this.epoch && opened && this.peer === peer) this.loseGoalScope();
+          this.discardReply(epoch);
+        },
         onRequest: (id, method, params, peer) => this.onRequest(peer, id, method, params, epoch),
         onClose: (why) => {
           if (opened && this.peer === peer) this.processExited(epoch, why);
@@ -418,8 +519,10 @@ export class CodexDriver extends BaseDriver {
       } else {
         r = await peer.request<Json>("thread/start", settings, this.ms(REQUEST_TIMEOUT_MS));
         threadId = this.recordNewThread(r, opts, selected, capabilities, epoch);
+        if (freshThreadId(r, opts.cwd) !== threadId) startup.coherent = false;
       }
       this.storage = threadStorage(r, threadId, opts.cwd);
+      startup.verify(r, threadId, opts);
     } catch (e) {
       await killTree(proc, 1000);
       throw classifyLaunchError(e, this.sessionId);
@@ -427,6 +530,7 @@ export class CodexDriver extends BaseDriver {
     await this.keepIfCurrent(epoch, proc);
     opened = true;
     this.proc = proc;
+    this.goalVersion = startup.coherent ? original.codexVersion : undefined;
     this.peer = peer;
     return peer;
   }
@@ -505,8 +609,50 @@ export class CodexDriver extends BaseDriver {
     } else this.endTurn("ended", undefined, epoch);
   }
 
+  private loseGoalScope() {
+    this.goalVersion = undefined;
+    this.goalReads.invalidate();
+  }
+
+  private observeReadScope(method: string, params: Json) {
+    if (
+      method.startsWith("thread/goal/") ||
+      method.startsWith("turn/") ||
+      method === "error" ||
+      method === "thread/status/changed"
+    )
+      this.goalReads.invalidate();
+    if (changesReadScope(method)) return this.loseGoalScope();
+    if (method === "thread/status/changed") {
+      const status = obj(params.status)?.type;
+      if (params.threadId !== this.sessionId || status !== (this.active ? "active" : "idle"))
+        this.loseGoalScope();
+    }
+    if (method !== "turn/started" && method !== "turn/completed") return;
+    const turn = this.active;
+    const id = str(obj(params.turn)?.id);
+    if (
+      !turn ||
+      !id?.trim() ||
+      id === this.lastCompletedId ||
+      !matchesNativeTurn(
+        params,
+        this.sessionId,
+        method === "turn/started" ? "inProgress" : "completed",
+      ) ||
+      params.threadId !== this.sessionId ||
+      (turn.acknowledgedId && id !== turn.acknowledgedId) ||
+      (turn.announcedId && id !== turn.announcedId)
+    ) {
+      this.loseGoalScope();
+      return;
+    }
+    turn.announcedId = id;
+  }
+
   private onNotification(method: string, params: Json, epoch: number): void {
     if (epoch !== this.epoch) return;
+    this.observeReadScope(method, params);
     const active = this.active;
     active?.proof?.observe(method, params, this.sessionId);
     if (active?.confirmedStart)
@@ -544,6 +690,7 @@ export class CodexDriver extends BaseDriver {
       peer.respondError(id, -32000, "The conversation moved on.");
       return;
     }
+    this.goalReads.invalidate();
     // A notification carrying an RPC ID goes down the request path instead.
     if (
       [
@@ -639,4 +786,8 @@ export async function codexUsage(
       return { unsupported: true, reason: `Codex reported no usage limits: ${errorText(e)}` };
     }
   });
+}
+
+function isTurnEvent(method: string): boolean {
+  return method.startsWith("turn/") || method.startsWith("item/") || method === "error";
 }

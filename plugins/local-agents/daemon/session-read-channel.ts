@@ -30,7 +30,7 @@ export function readLaunch(placementId: string | undefined, sessions: SessionMan
     if (!fstatSync(5).isSocket()) return;
     socket = new Socket({ fd: 5, readable: true, writable: true });
     return attachSessionReadPipe(socket, placementId, (request, signal, remaining) =>
-      sessions.idleCatalog(request, signal, remaining),
+      sessions.sessionRead(request, signal, remaining),
     );
   } catch {
     socket?.destroy();

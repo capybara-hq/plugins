@@ -220,6 +220,13 @@ export type IdleCatalogScope = Readonly<
   > & { sessionId: string }
 >;
 
+export type CodexReadScope = IdleCatalogScope & { readonly readConnectionId: string };
+export interface OwnerReadFence {
+  signal: AbortSignal;
+  remaining: () => number;
+  current: () => boolean;
+}
+
 /** Positive in-memory evidence only. Missing observations are unknown. */
 export type DriverObservation = "idle" | "running";
 
@@ -239,6 +246,11 @@ export interface Driver {
   /** Passive snapshot. Must never probe, launch, dispatch or refresh the driver. */
   observe?(): DriverObservation | undefined;
   idleCommands?(scope: IdleCatalogScope): import("./session-read-pipe.js").ReadSnapshot | undefined;
+  commandHint?(scope: CodexReadScope): import("./session-read-pipe.js").ReadSnapshot | undefined;
+  readGoal?(
+    scope: CodexReadScope,
+    fence: OwnerReadFence,
+  ): Promise<import("./session-read-pipe.js").ReadSnapshot | undefined>;
   resumeEvidence?(): DriverResumeEvidence | undefined;
   readonly interruptReason?: "cancelled";
   /** Starts the first turn; returns once it runs (its events come through the sink). */

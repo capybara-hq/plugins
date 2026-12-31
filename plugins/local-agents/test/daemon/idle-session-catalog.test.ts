@@ -90,7 +90,7 @@ async function setup(initiator: "agent" | "person" = "person") {
   } as const satisfies LocalSessionReadRequest;
   const controller = new AbortController();
   const read = (patch: Partial<typeof query> | Record<string, unknown> = {}) =>
-    d.daemon.sessions.idleCatalog({ ...query, ...patch }, controller.signal, () => 5000);
+    d.daemon.sessions.sessionRead({ ...query, ...patch }, controller.signal, () => 5000);
   const start = async () =>
     expect(
       await rawRequest(

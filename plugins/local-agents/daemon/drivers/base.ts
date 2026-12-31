@@ -222,6 +222,39 @@ export abstract class BaseDriver implements Driver {
     return e.state;
   }
 
+  protected ownerReadFence(scope: IdleCatalogScope) {
+    const options = this.launchOptions;
+    const readiness = this.readiness;
+    const evidence = this.evidence;
+    const turn = this.currentTurn;
+    const epoch = this.epoch;
+    if (
+      !options ||
+      !evidence ||
+      !scope.sessionId ||
+      options.initiator !== "person" ||
+      scope.agent !== this.kind ||
+      scope.conversationId !== options.conversationId ||
+      scope.cwd !== options.cwd ||
+      scope.mode !== options.mode ||
+      scope.model !== (options.model ?? null) ||
+      scope.effort !== (options.effort ?? null)
+    )
+      return;
+    if (scope.turnId === null ? !!turn : !scope.turnId || scope.turnId !== turn?.messageId) return;
+    return () =>
+      this.epoch === epoch &&
+      this.readiness === readiness &&
+      this.evidence === evidence &&
+      this.opts === options &&
+      this.launchOptions === options &&
+      this.currentTurn === turn &&
+      this.sessionId === scope.sessionId &&
+      !this.queue.length &&
+      !!this.runningBinary &&
+      this.observe() === (scope.turnId === null ? "idle" : "running");
+  }
+
   /** Keep the native evidence separate from the daemon's person and tree checks. */
   protected captureIdleCatalog(
     scope: IdleCatalogScope,
@@ -446,8 +479,16 @@ export abstract class BaseDriver implements Driver {
       throw new LaunchError("Invalid dedicated driver.");
     const epoch = this.epoch;
     const original = this.snapshot(file);
+    const probe = dedicatedProbe(kind);
+    let exact: string | undefined;
     const version = await probeVersion(
-      dedicatedProbe(kind),
+      {
+        ...probe,
+        version(output) {
+          if (kind === "codex") exact = /^codex-cli ([0-9A-Za-z.-]+)$/.exec(output.trim())?.[1];
+          return probe.version(output);
+        },
+      },
       original.file,
       {
         ...this.ctx,
@@ -464,14 +505,15 @@ export abstract class BaseDriver implements Driver {
       );
     const testedUpTo = dedicatedTestedUpTo(kind);
     const warning = versionWarning({ label: AGENT_LABELS[kind], testedUpTo }, version);
-    if (!warning) return original;
+    const checked = { ...original, codexVersion: version === exact ? exact : undefined };
+    if (!warning) return checked;
     if (this.opts?.initiator !== "person")
       throw new LaunchError(`${warning} Agents cannot start it.`);
-    if (this.warned) return original;
+    if (this.warned) return checked;
     this.warned = true;
     const code = versionNotice(testedUpTo, version);
     if (code) this.notice(code);
-    return original;
+    return checked;
   }
   protected claimLaunch(original: Executable) {
     if (this.launched || !this.opts?.launch) throw Error("A fresh tree admission is required.");

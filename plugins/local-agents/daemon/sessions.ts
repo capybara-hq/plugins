@@ -9,8 +9,8 @@ import { DeltaCoalescer, type EventEmitter } from "./events.js";
 import type { AgentKind, AgentRegistry, AgentRequest, DriverObservation } from "./protocol.js";
 import { executeRequest } from "./sessions/dispatch.js";
 import { readDispatchGeneration } from "./sessions/guards.js";
-import { idleCatalog, type ReadRequest } from "./sessions/idle-catalog.js";
 import { closeAllSessions, controlTree, recoverSessions } from "./sessions/lifecycle.js";
+import { type ReadRequest, sessionRead } from "./sessions/session-read.js";
 import { SessionStore } from "./sessions/store.js";
 import {
   type DispatchResult,
@@ -87,10 +87,12 @@ export class SessionManager {
   private dispatchClosed = false;
 
   private readonly launchPlacement: string | undefined;
-  idleCatalog(r: ReadRequest, signal: AbortSignal, remaining: () => number) {
-    return idleCatalog(
+  sessionRead(r: ReadRequest, signal: AbortSignal, remaining: () => number) {
+    return sessionRead(
       this.ctx,
       r,
+      signal,
+      remaining,
       () =>
         !this.closed &&
         !this.dispatchClosed &&

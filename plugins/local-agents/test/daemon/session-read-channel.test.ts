@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -144,47 +144,7 @@ it.each([true, false])(
       FAKE_LOCAL_COMMANDS: "1",
       ...(echo && { FAKE_ECHO: "1" }),
     });
-    onTestFinished(() => machine.remove());
-    const cwd = machine.dir;
-    const build = join(cwd, "build");
-    await buildDaemon(build);
-    const stateDir = join(cwd, "state");
-    const socketPath = join(cwd, "svc");
-    const sink = await startEventSink(cwd);
-    const placementId = randomUUID();
-    const marker =
-      'Object.defineProperty(globalThis,Symbol.for("capybara.localSessionReadV1"),{value:5});';
-    const child = spawn(
-      process.execPath,
-      ["--import", `data:text/javascript,${encodeURIComponent(marker)}`, join(build, "daemon.mjs")],
-      {
-        env: {
-          ...machine.env,
-          CAPYBARA_SERVICE_STATE: stateDir,
-          CAPYBARA_SERVICE_SOCKET: socketPath,
-          CAPYBARA_SERVICE_EVENT_SOCKET: sink.socketPath,
-          CAPYBARA_SERVICE_PLACEMENT: placementId,
-        },
-        stdio: ["ignore", "ignore", "inherit", "ignore", "ignore", "pipe"],
-      },
-    );
-    const exited = once(child, "exit");
-    onTestFinished(async () => {
-      if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
-      await exited;
-      await sink.close();
-    });
-    const socket = child.stdio.at(5);
-    if (!(socket instanceof Socket)) throw Error("missing read socket");
-    const ready = {
-      kind: "ready",
-      placementId,
-      launchId: randomUUID(),
-      readConnectionId: randomUUID(),
-      digest: `sha256:${"a".repeat(64)}`,
-    };
-    expect(await exchangeFrame(socket, ready)).toEqual(ready);
-    reconnect({ stateDir, socketPath });
+    const { cwd, ready, socket, socketPath, sink, placementId } = await bundled(machine);
     const identity = {
       placementId,
       treeId: randomUUID(),
@@ -248,5 +208,131 @@ it.each([true, false])(
       await exchangeFrame(socket, { ...read, kind: "check", revision: result.revision }),
     ).toMatchObject({ kind: "checked", current: true });
     expect(starts()).toHaveLength(1);
+  },
+);
+
+async function bundled(machine: ReturnType<typeof fakeMachine>) {
+  onTestFinished(() => machine.remove());
+  const cwd = machine.dir;
+  const build = join(cwd, "build");
+  await buildDaemon(build);
+  const stateDir = join(cwd, "state");
+  const socketPath = join(cwd, "svc");
+  const sink = await startEventSink(cwd);
+  const placementId = randomUUID();
+  const marker =
+    'Object.defineProperty(globalThis,Symbol.for("capybara.localSessionReadV1"),{value:5});';
+  const child = spawn(
+    process.execPath,
+    ["--import", `data:text/javascript,${encodeURIComponent(marker)}`, join(build, "daemon.mjs")],
+    {
+      env: {
+        ...machine.env,
+        CAPYBARA_SERVICE_STATE: stateDir,
+        CAPYBARA_SERVICE_SOCKET: socketPath,
+        CAPYBARA_SERVICE_EVENT_SOCKET: sink.socketPath,
+        CAPYBARA_SERVICE_PLACEMENT: placementId,
+      },
+      stdio: ["ignore", "ignore", "inherit", "ignore", "ignore", "pipe"],
+    },
+  );
+  const exited = once(child, "exit");
+  onTestFinished(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+    await exited;
+    await sink.close();
+  });
+  const socket = child.stdio.at(5);
+  if (!(socket instanceof Socket)) throw Error("missing read socket");
+  const ready = {
+    kind: "ready",
+    placementId,
+    launchId: randomUUID(),
+    readConnectionId: randomUUID(),
+    digest: `sha256:${"a".repeat(64)}`,
+  };
+  expect(await exchangeFrame(socket, ready)).toEqual(ready);
+  reconnect({ stateDir, socketPath });
+
+  return { cwd, ready, socket, socketPath, sink, placementId };
+}
+
+it.each(["hello", "async question"])(
+  "checks bundled Codex goal reads without implicit lookup on %s",
+  async (text) => {
+    const machine = fakeMachine(["codex"], { FAKE_CODEX_BANNER: "codex-cli 0.180.0-alpha.5.1" });
+    const log = join(machine.dir, "methods");
+    machine.env.FAKE_GOAL_LOG = log;
+    const { cwd, ready, socket, socketPath, sink, placementId } = await bundled(machine);
+    const messageId = randomUUID();
+    const identity = {
+      placementId,
+      treeId: randomUUID(),
+      orgId: "org",
+      accountId: "owner",
+      deviceId: "device",
+      conversationId: "chat",
+      agent: "codex",
+      mode: "read-only",
+      modeDigest: localAgentModeDigest("codex", "read-only"),
+      cwd,
+      root: cwd,
+    };
+    expect(
+      await rawRequest(
+        socketPath,
+        { op: "start", kind: "codex", conversationId: "chat", cwd, text, messageId },
+        {
+          ...identity,
+          service: "local-agents.agents",
+          initiator: "person",
+          action: { kind: "launch", messageId },
+        },
+      ),
+    ).toEqual({ ok: true });
+    if (text === "hello") await sink.next(turnEnded("chat"));
+    else await sink.next((b) => !!b.events?.some((e) => e.type === "external_message"));
+    const frame = {
+      ...ready,
+      ...identity,
+      kind: "read",
+      method: "readLocalCommands",
+      turnId: text === "hello" ? null : messageId,
+      model: null,
+      effort: null,
+      remainingMs: 5000,
+      expiresAt: Date.now() + 5000,
+    };
+    const request = (patch: Record<string, unknown> = {}) => ({
+      ...frame,
+      ...patch,
+      requestId: randomUUID(),
+    });
+    const goal = { method: "readLocalGoal" };
+    for (const patch of [{ accountId: "wrong" }, { turnId: randomUUID() }, { model: "mismatch" }]) {
+      expect(await exchangeFrame(socket, request({ ...goal, ...patch }))).toMatchObject({
+        observation: { state: "unavailable" },
+      });
+    }
+    expect(await exchangeFrame(socket, request())).toMatchObject({
+      observation: { state: "unknown" },
+    });
+    expect(existsSync(log)).toBe(false);
+    const get = request(goal);
+    const result = await exchangeFrame(socket, get);
+    expect(result).toMatchObject({ observation: { state: "absent" } });
+    if (result?.kind !== "result") throw Error("missing read");
+    const check = async (r: typeof get) =>
+      expect(
+        await exchangeFrame(socket, { ...r, kind: "check", revision: result.revision }),
+      ).toMatchObject({ current: true });
+    await check(get);
+    const catalog = request();
+    expect(await exchangeFrame(socket, catalog)).toMatchObject({
+      revision: result.revision,
+      observation: { state: "reported", controls: ["goal.read"] },
+    });
+    await check(catalog);
+    expect(readFileSync(log, "utf8")).toBe("thread/goal/get\n");
   },
 );
