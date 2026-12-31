@@ -1,5 +1,17 @@
 # @capybara-hq/plugin-local-agents
 
+## 0.1.0-rc.36
+
+### Patch Changes
+
+- 032136b: Allow explicit owner goal reads from a verified live Codex session. Command discovery never requests goal content.
+- 411c0c7: Bind idle command observations to an existing owner session and recheck its working directory before confirming freshness.
+- 6d5ccf1: Bind idle Claude Code and ACP command catalogs to the current local process and session. Invalidate earlier observations on replacement, loss of readiness or a new turn.
+- 3019027: Validate explicit Codex goal reads against the active thread and the original time budget before reporting owner-visible fields.
+- ab7f5bf: Accept command hints and goal observations separately from the host for an existing local session. These callbacks do not start a service or send a message.
+- ce257c1: Add bounded request framing and read-only session validation for the local agent daemon's private supervisor channel.
+- 62d2eff: Connect the daemon's idle command reader to the private session socket on supported supervisor launches.
+
 ## 0.1.0-rc.35
 
 ### Patch Changes

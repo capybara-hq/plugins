@@ -267,7 +267,7 @@ async function handleEvents(
 
 export default defineExtension({
   name: "example-board",
-  version: "0.1.0-rc.7",
+  version: "0.1.0-rc.8",
   sdk: "^0.1.0-rc.130",
   provides: [],
   migrations: {
