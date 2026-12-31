@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { parseLocalCommandCatalogObservation } from "@capybara-hq/plugin-sdk";
+
 /** Local observations only. Nothing in this list authorizes invocation. */
 export interface SessionCommand {
   name: string;
@@ -85,6 +88,7 @@ export class SessionCommands {
   readonly #epoch: number;
   #expectedId: string | undefined;
   #confirmed = false;
+  #generation = Symbol();
   #retired = false;
   #candidate: { id: string; snapshot: SessionCommandSnapshot } | undefined;
 
@@ -107,6 +111,7 @@ export class SessionCommands {
       return;
     }
     this.#expectedId = id;
+    this.#generation = Symbol();
     this.#confirmed = true;
     if (this.#candidate?.id !== id) this.#candidate = undefined;
   }
@@ -116,6 +121,7 @@ export class SessionCommands {
     if (this.#retired || epoch !== this.#epoch || !sessionId(id)) return;
     if (this.#expectedId !== undefined && id !== this.#expectedId) return;
     if (!this.#confirmed && this.#source !== "acp") return;
+    this.#generation = Symbol();
     const snapshot = parse(this.#source, list);
     this.#candidate = snapshot ? { id, snapshot } : undefined;
   }
@@ -126,14 +132,36 @@ export class SessionCommands {
     return { source: this.#source, commands: candidate.snapshot.commands.map((c) => ({ ...c })) };
   }
 
+  /** Even an identical report replaces the evidence for an outstanding read. */
+  capture(epoch: number, id: unknown) {
+    if (!this.#confirmed || epoch !== this.#epoch || id !== this.#expectedId) return;
+    const generation = this.#generation;
+    const snapshot = this.read(epoch, id);
+    const observation = snapshot
+      ? parseLocalCommandCatalogObservation({ state: "reported", ...snapshot })
+      : undefined;
+    return {
+      observation: observation ?? ({ state: "unknown" } as const),
+      revision: observation ? randomUUID() : null,
+      current: () => this.#confirmed && this.#generation === generation,
+    };
+  }
+
   /** During open, an unrelated session's scope update must leave the staged list intact. */
   clearMatching(epoch: number, id: unknown): void {
     if (this.#candidate?.id === id) this.clear(epoch);
   }
 
+  /** An equivalent scope report preserves the list but fences an in-flight read. */
+  renew(epoch: number): void {
+    if (epoch === this.#epoch) this.#generation = Symbol();
+  }
+
   /** Discard observations after a scope change within the bound session. */
   clear(epoch: number): void {
-    if (epoch === this.#epoch) this.#candidate = undefined;
+    if (epoch !== this.#epoch) return;
+    this.#generation = Symbol();
+    this.#candidate = undefined;
   }
 
   /** Failed open, changed identity or exit. Late callbacks cannot revive it. */

@@ -8,6 +8,7 @@ import type {
   ExternalNoticeCode,
   ExternalTurnFailureCode,
   LocalizedName,
+  LocalSessionReadRequest,
 } from "@capybara-hq/plugin-sdk";
 
 /** The agents the daemon can drive. */
@@ -211,6 +212,14 @@ export type DriverTurn = Pick<DriverStartOptions, "messageId" | "checkTurn"> & {
   checkSteer?: () => void;
 };
 
+/** Native session identity comes from the daemon, never from the caller. */
+export type IdleCatalogScope = Readonly<
+  Pick<
+    LocalSessionReadRequest,
+    "agent" | "conversationId" | "cwd" | "mode" | "model" | "effort" | "turnId"
+  > & { sessionId: string }
+>;
+
 /** Positive in-memory evidence only. Missing observations are unknown. */
 export type DriverObservation = "idle" | "running";
 
@@ -229,6 +238,7 @@ export type DriverResumeEvidence = Readonly<{
 export interface Driver {
   /** Passive snapshot. Must never probe, launch, dispatch or refresh the driver. */
   observe?(): DriverObservation | undefined;
+  idleCommands?(scope: IdleCatalogScope): import("./session-read-pipe.js").ReadSnapshot | undefined;
   resumeEvidence?(): DriverResumeEvidence | undefined;
   readonly interruptReason?: "cancelled";
   /** Starts the first turn; returns once it runs (its events come through the sink). */

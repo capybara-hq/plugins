@@ -259,3 +259,29 @@ describe("session command observations", () => {
     }
   });
 });
+
+it("invalidates command proof even across equivalent notifications and unknown states", () => {
+  const list = active();
+  const proof = () => list.capture(1, "s");
+  expect(list.capture(2, "s")).toBeUndefined();
+  expect(list.capture(1, "wrong")).toBeUndefined();
+  const unknown = proof();
+  expect(unknown?.observation).toEqual({ state: "unknown" });
+  list.clear(1);
+  expect(unknown?.current()).toBe(false);
+  list.observe(1, "s", []);
+  const empty = proof();
+  expect(empty?.observation).toEqual({ state: "reported", source: "acp", commands: [] });
+  list.observe(1, "other", []);
+  expect(empty?.current()).toBe(true);
+  list.observe(1, "s", []);
+  expect(empty?.current()).toBe(false);
+  const replacement = proof();
+  list.observe(1, "s", null);
+  expect(replacement?.current()).toBe(false);
+  const invalid = proof();
+  expect(invalid?.observation).toEqual({ state: "unknown" });
+  list.reset();
+  expect(invalid?.current()).toBe(false);
+  expect(proof()).toBeUndefined();
+});

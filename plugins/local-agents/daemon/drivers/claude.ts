@@ -13,7 +13,13 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { safeId } from "../events.js";
 import { vendorFailure } from "../failure.js";
-import type { ChoiceOption, DriverSink, UsageReport, UsageWindow } from "../protocol.js";
+import type {
+  ChoiceOption,
+  DriverSink,
+  IdleCatalogScope,
+  UsageReport,
+  UsageWindow,
+} from "../protocol.js";
 import {
   BaseDriver,
   checkChoices,
@@ -162,9 +168,10 @@ export class ClaudeDriver extends BaseDriver {
   private launchSession: string | undefined;
   private controlSeq = 0;
   private commands: SessionCommands | undefined;
+  private readonly commandConflicts = new Set<string>();
   private commandScope: ClaudeDriver["opts"];
 
-  commandSnapshot() {
+  private liveCommands() {
     const child = this.proc;
     if (
       !child ||
@@ -177,7 +184,17 @@ export class ClaudeDriver extends BaseDriver {
       this.launchSession !== this.sessionId
     )
       return undefined;
-    return this.commands?.read(this.epoch, this.sessionId);
+    return this.commands;
+  }
+
+  commandSnapshot() {
+    return this.liveCommands()?.read(this.epoch, this.sessionId);
+  }
+
+  idleCommands(scope: IdleCatalogScope) {
+    return this.captureIdleCatalog(scope, () =>
+      this.commandConflicts.size ? undefined : this.liveCommands(),
+    );
   }
 
   override observe() {
@@ -306,6 +323,7 @@ export class ClaudeDriver extends BaseDriver {
     this.proc = proc;
     // A natural exit retires this process without advancing the stop epoch.
     const commands = new SessionCommands("claude", epoch, sessionId);
+    this.commandConflicts.clear();
     this.commands = commands;
     readLines(proc.stdout, (line) => {
       if (this.commands === commands) this.onLine(line, epoch);
@@ -401,10 +419,30 @@ export class ClaudeDriver extends BaseDriver {
     }
   }
 
+  // A partial report cannot undo a contradiction from an earlier frame.
+  // Retain only field names, never account data or provider payloads.
+  private checkCommandScope(m: Json, id: string | undefined) {
+    if (m.parent_tool_use_id != null || (id && id !== this.launchSession)) return;
+    const check = (key: string, expected: string | undefined) => {
+      if (m[key] === undefined || expected === undefined) return;
+      if (m[key] !== expected) this.commandConflicts.add(key);
+      else if (id && id === this.launchSession) this.commandConflicts.delete(key);
+    };
+    check("permissionMode", this.opts?.mode);
+    check("model", this.opts?.model);
+    check("effort", this.opts?.effort);
+  }
+
   private onSystem(m: Json): void {
     const id = str(m.session_id);
+    this.checkCommandScope(m, id);
     if (m.subtype !== "init") {
-      if (m.permissionMode !== undefined || m.model !== undefined || m.account !== undefined)
+      if (
+        m.permissionMode !== undefined ||
+        m.model !== undefined ||
+        m.effort !== undefined ||
+        m.account !== undefined
+      )
         this.commands?.clear(this.epoch);
       return;
     }

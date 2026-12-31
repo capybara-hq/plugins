@@ -18,6 +18,7 @@ import type {
   DriverSink,
   DriverStartOptions,
   DriverTurn,
+  IdleCatalogScope,
 } from "../protocol.js";
 import { dedicatedProbe, probeVersion } from "./probe.js";
 import {
@@ -163,7 +164,10 @@ export abstract class BaseDriver implements Driver {
     if (first) this.observationChanged();
   }
 
+  private readiness = Symbol();
+
   protected observationChanged(): void {
+    this.readiness = Symbol();
     try {
       this.opts?.launch?.observationChanged?.();
     } catch {
@@ -216,6 +220,38 @@ export abstract class BaseDriver implements Driver {
     )
       return undefined;
     return e.state;
+  }
+
+  /** Keep the native evidence separate from the daemon's person and tree checks. */
+  protected captureIdleCatalog(
+    scope: IdleCatalogScope,
+    live: () => import("./session-commands.js").SessionCommands | undefined,
+  ) {
+    const options = this.launchOptions;
+    const commands = live();
+    if (!options || !commands || !scope.sessionId || scope.turnId !== null) return;
+    const readiness = this.readiness;
+    const evidence = this.evidence;
+    const current = () =>
+      this.readiness === readiness &&
+      this.evidence === evidence &&
+      this.observe() === "idle" &&
+      !this.currentTurn &&
+      this.opts === options &&
+      this.launchOptions === options &&
+      options.initiator === "person" &&
+      scope.agent === this.kind &&
+      scope.conversationId === options.conversationId &&
+      scope.cwd === options.cwd &&
+      scope.mode === options.mode &&
+      scope.model === (options.model ?? null) &&
+      scope.effort === (options.effort ?? null) &&
+      this.sessionId === scope.sessionId &&
+      live() === commands;
+    if (!current()) return;
+    const proof = commands.capture(this.epoch, scope.sessionId);
+    if (!proof) return;
+    return { ...proof, current: () => current() && proof.current() };
   }
 
   protected ms(n: number): number {
