@@ -335,3 +335,49 @@ it("keeps the lane usable after a burst of coalesced reads and a full replay win
   f.send(read());
   expect(f.sample).toHaveBeenCalledTimes(5);
 });
+
+it.each(["disconnect", "timeout", "changed", "missing", "same"])(
+  "checks directory once and fences asynchronous results on %s",
+  async (mode) => {
+    const f = setup();
+    const r = read();
+    let finish!: (v: boolean) => void;
+    const recheck = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    f.sample.mockResolvedValueOnce({ revision, current: f.current, observation, recheck });
+    f.send(ready);
+    f.send(r);
+    await vi.advanceTimersByTimeAsync(0);
+    f.send({ ...r, kind: "check", revision });
+    f.send({ ...r, kind: "check", revision });
+    expect(recheck).toHaveBeenCalledOnce();
+    if (mode === "disconnect") f.pipe.close();
+    if (mode === "timeout") await vi.advanceTimersByTimeAsync(5001);
+    if (mode === "changed") f.current.mockReturnValue(false);
+    finish(mode !== "missing");
+    await vi.advanceTimersByTimeAsync(0);
+    if (mode === "disconnect" || mode === "timeout") expect(f.replies).toHaveLength(2);
+    else expect(f.replies.at(-1)).toMatchObject({ kind: "checked", current: mode === "same" });
+  },
+);
+
+it("releases a stalled recheck at its shorter deadline", async () => {
+  const f = setup();
+  const r = read();
+  f.sample.mockResolvedValueOnce({
+    revision,
+    current: f.current,
+    observation,
+    recheck: () => new Promise(() => {}),
+  });
+  f.send(ready);
+  f.send(r);
+  await vi.advanceTimersByTimeAsync(0);
+  f.send({ ...r, kind: "check", revision, remainingMs: 50 });
+  await vi.advanceTimersByTimeAsync(51);
+  expect(f.sample.mock.calls[0]?.[1].aborted).toBe(true);
+});

@@ -32,6 +32,7 @@ export type ReadSnapshot = {
   revision: string | null;
   observation: unknown;
   current: () => boolean;
+  recheck?: ((withinBudget?: () => boolean) => Promise<boolean>) | undefined;
 };
 type Sample = (
   request: Extract<Request, { kind: "read" }>,
@@ -43,7 +44,7 @@ type Slot = {
   controller: AbortController;
   left: () => number;
   timer: ReturnType<typeof setTimeout>;
-  proof?: Pick<ReadSnapshot, "revision" | "current">;
+  proof?: Pick<ReadSnapshot, "revision" | "current" | "recheck">;
 };
 
 function echo(r: Request) {
@@ -174,7 +175,7 @@ class ReadPipe {
     if (!b || r.readConnectionId !== b.readConnectionId) return this.close();
     const left = () => remaining(start, r.remainingMs, r.expiresAt);
     if (!left()) return;
-    if (r.kind === "check") return this.check(r, left);
+    if (r.kind === "check") return void this.check(r, left).catch(this.close);
     this.admit(r, left);
   }
   private bind(r: Ready) {
@@ -244,11 +245,11 @@ class ReadPipe {
     if (!reply || !matchesLocalSessionReadReply(r, reply)) return this.release(slot);
     const bytes = encodeLocalSessionReadReplyFrame(reply, cap);
     if (!bytes || current() !== true || !left()) return this.release(slot);
-    if (revision !== null) slot.proof = { revision, current };
+    if (revision !== null) slot.proof = { revision, current, recheck: snapshot.recheck };
     this.write(bytes);
     if (revision === null) this.release(slot);
   }
-  private check(r: Extract<Request, { kind: "check" }>, left: () => number) {
+  private async check(r: Extract<Request, { kind: "check" }>, left: () => number) {
     const slot = this.slots.get(r.requestId);
     if (!slot?.proof || slot.proof.revision !== r.revision) return;
     const expected = {
@@ -258,11 +259,22 @@ class ReadPipe {
       remainingMs: r.remainingMs,
     };
     if (!isDeepStrictEqual(r, expected)) return;
+    const proof = slot.proof;
+    delete slot.proof;
     try {
-      if (!slot.left() || !left()) return;
+      const budget = Math.min(slot.left(), left());
+      if (!budget) return;
+      clearTimeout(slot.timer);
+      slot.timer = setTimeout(() => this.release(slot), budget).unref();
       let current = false;
       try {
-        current = slot.proof.current() === true;
+        current =
+          proof.current() === true &&
+          (!proof.recheck ||
+            ((await proof.recheck(
+              () => left() > 0 && slot.left() > 0 && !slot.controller.signal.aborted,
+            )) === true &&
+              proof.current() === true));
       } catch {
         // Losing this proof must not invalidate unrelated sessions.
       }
