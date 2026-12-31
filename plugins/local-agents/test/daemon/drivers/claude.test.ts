@@ -861,3 +861,64 @@ it("withdraws idle synchronously for late Claude requests and restores only afte
   expect(d.observe()).toBe("idle");
   expect(changed).toHaveBeenCalledTimes(2);
 });
+
+it("fences idle command reads across Claude approvals and later turns", async () => {
+  const { d, m, input, emit, result, stream } = await heldClaude();
+  const id = input(0).session_id;
+  const scope = {
+    sessionId: id,
+    agent: "claude",
+    conversationId: "c1",
+    cwd: m.dir,
+    mode: "acceptEdits",
+    model: "sonnet",
+    effort: "max",
+    turnId: null,
+  } as const;
+  const init = {
+    type: "system",
+    subtype: "init",
+    session_id: id,
+    model: "sonnet",
+    slash_commands: ["help"],
+  };
+  emit(stream(0));
+  emit(init);
+  expect(d.idleCommands(scope)).toBeUndefined();
+  emit(result(0));
+  const first = d.idleCommands(scope);
+  expect(first?.observation).toEqual({
+    state: "reported",
+    source: "claude",
+    commands: [{ name: "help" }],
+  });
+  emit(init);
+  expect(first?.current()).toBe(false);
+  for (const conflict of [{ permissionMode: "plan" }, { model: "other" }, { effort: "low" }]) {
+    emit({ ...init, ...conflict });
+    expect(d.idleCommands(scope)).toBeUndefined();
+    emit({ type: "system", subtype: "init", session_id: id, slash_commands: ["help"] });
+    expect(d.idleCommands(scope)).toBeUndefined();
+    emit({ ...init, permissionMode: "acceptEdits", effort: "max" });
+    expect(d.idleCommands(scope)?.current()).toBe(true);
+    emit({ ...init, subtype: "status", ...conflict });
+    emit({ type: "system", subtype: "init", session_id: id, slash_commands: ["help"] });
+    expect(d.idleCommands(scope)).toBeUndefined();
+    emit({ ...init, permissionMode: "acceptEdits", effort: "max" });
+  }
+  const second = d.idleCommands(scope);
+  expect(second?.current()).toBe(true);
+  emit({
+    type: "control_request",
+    request_id: "late",
+    request: { subtype: "can_use_tool", tool_name: "Read", input: {} },
+  });
+  expect(d.idleCommands(scope)).toBeUndefined();
+  emit({ type: "control_cancel_request", request_id: "late" });
+  expect(second?.current()).toBe(false);
+  const last = d.idleCommands(scope);
+  expect(last?.current()).toBe(true);
+  await d.send("hold", false);
+  emit(result(1));
+  expect(last?.current()).toBe(false);
+});

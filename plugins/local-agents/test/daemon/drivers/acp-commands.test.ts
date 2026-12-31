@@ -1,4 +1,5 @@
 import { once } from "node:events";
+import { localAgentModePolicy } from "@capybara-hq/plugin-sdk";
 import { afterEach, expect, it, vi } from "vitest";
 import { descriptors } from "../../../daemon/agents/index.js";
 import { AcpDriver } from "../../../daemon/drivers/acp.js";
@@ -244,5 +245,120 @@ it.each([{ promptSession: "foreign" }, { promptCwd: "/different" }, { sessionCwd
     await rec.turn(1);
     notify(report("late"));
     expect(driver.commandSnapshot()).toBeUndefined();
+  },
+);
+
+it("binds an ACP catalog to the live native session and exact idle launch", async () => {
+  const { driver, opts, rec, notify, methods } = open("qwen");
+  await driver.start(opts);
+  await rec.turn(1);
+  const session = rec.events.find((e) => e.type === "session");
+  if (!session) throw Error("Missing session");
+  const scope = {
+    sessionId: session.sessionId,
+    agent: "qwen",
+    conversationId: opts.conversationId,
+    cwd: opts.cwd,
+    mode: localAgentModePolicy("qwen", "person").mode,
+    model: null,
+    effort: null,
+    turnId: null,
+  } as const;
+  const before = methods.slice();
+  const missing = driver.idleCommands(scope);
+  expect(missing?.observation).toEqual({ state: "unknown" });
+  expect(missing?.revision).toBeNull();
+  notify(report("list"));
+  expect(missing?.current()).toBe(false);
+  const proof = driver.idleCommands(scope);
+  expect(proof?.current()).toBe(true);
+  expect(proof?.observation).toMatchObject({
+    state: "reported",
+    source: "acp",
+    commands: [{ name: "list", hint: "" }],
+  });
+  for (const wrong of [
+    { sessionId: "foreign" },
+    { agent: "kimi" as const },
+    { conversationId: "other" },
+    { cwd: "/other" },
+    { mode: "acceptEdits" as const },
+    { model: "other" },
+    { effort: "max" },
+    { turnId: "other" },
+  ])
+    expect(driver.idleCommands({ ...scope, ...wrong })).toBeUndefined();
+  notify(report("list"));
+  expect(proof?.current()).toBe(false);
+  const latest = driver.idleCommands(scope);
+  expect(latest?.revision).not.toBe(proof?.revision);
+  expect(methods).toEqual(before);
+  await driver.stop();
+  expect(latest?.current()).toBe(false);
+  expect(driver.idleCommands(scope)).toBeUndefined();
+});
+
+it.each(["equal", "lower", "model", "effort"] as const)(
+  "rechecks idle ACP scope after %s notifications",
+  async (change) => {
+    const config = change === "model" || change === "effort";
+    const kind = config ? "qwen" : "agy";
+    const { driver, opts, rec, notify } = open(kind, { config });
+    const scope = {
+      agent: kind,
+      conversationId: opts.conversationId,
+      cwd: opts.cwd,
+      mode: localAgentModePolicy(kind, "person").mode,
+      model: config ? "m" : null,
+      effort: config ? "high" : null,
+      turnId: null,
+    } as const;
+    await driver.start({ ...opts, ...(config && { model: "m", effort: "high" }) });
+    await rec.turn(1);
+    const session = rec.events.find((event) => event.type === "session");
+    if (!session) throw Error("Missing session");
+    const read = () => driver.idleCommands({ ...scope, sessionId: session.sessionId });
+    if (!config) notify({ sessionUpdate: "current_mode_update", currentModeId: "default" });
+    notify(report("list"));
+    const before = read();
+    expect(before?.current()).toBe(true);
+    if (config) {
+      notify({
+        sessionUpdate: "config_option_update",
+        configOptions: [
+          { category: "mode", currentValue: "default" },
+          { category: "model", currentValue: change === "model" ? "other" : "m" },
+          { category: "thought_level", currentValue: change === "effort" ? "other" : "high" },
+        ],
+      });
+    } else {
+      notify({
+        sessionUpdate: "current_mode_update",
+        currentModeId: change === "equal" ? "default" : "plan",
+      });
+    }
+    expect(before?.current()).toBe(false);
+    notify(report("replacement"));
+    if (change === "equal") expect(read()?.current()).toBe(true);
+    else expect(read()).toBeUndefined();
+    if (!config) return;
+    const options = [
+      { category: "mode", currentValue: "default" },
+      { category: "model", currentValue: "m" },
+      { category: "thought_level", currentValue: "high" },
+    ];
+    notify({ sessionUpdate: "config_option_update", configOptions: [...options, options[1]] });
+    notify(report("ambiguous"));
+    expect(read()).toBeUndefined();
+    notify({
+      sessionUpdate: "config_option_update",
+      configOptions: [...options, { category: "mode", currentValue: "plan" }],
+    });
+    notify(report("conflicting"));
+    expect(read()).toBeUndefined();
+    notify({ sessionUpdate: "config_option_update", configOptions: options });
+    expect(read()?.observation).toEqual({ state: "unknown" });
+    notify(report("restored"));
+    expect(read()?.observation).toMatchObject({ commands: [{ name: "restored" }] });
   },
 );

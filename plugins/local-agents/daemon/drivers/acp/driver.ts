@@ -8,9 +8,10 @@ import type {
   DriverSessionOptions,
   DriverSink,
   DriverStartOptions,
+  IdleCatalogScope,
 } from "../../protocol.js";
 import { AcpEvents } from "../acp-events.js";
-import { config, current, type Json, modeId, obj, str } from "../acp-settings.js";
+import { config, current, type Json, list, modeId, obj, str } from "../acp-settings.js";
 import { BaseDriver, type DriverContext, errorText, LaunchError } from "../base.js";
 import type { JsonRpcPeer } from "../process.js";
 import type { SessionCommands } from "../session-commands.js";
@@ -66,6 +67,36 @@ export class AcpDriver extends BaseDriver {
     const child = this.proc;
     if (!child?.pid || child.killed || child.exitCode !== null || child.signalCode !== null) return;
     return child.stdin.writable && child.stdout.readable ? this.commands : undefined;
+  }
+
+  private catalogSettingsMatch(scope: IdleCatalogScope) {
+    const options = list(this.session.configOptions);
+    if (options.filter((row) => row.category === "mode").length > 1) return false;
+    const matches = (category: string, expected: string | null) => {
+      if (expected === null) return true;
+      const rows = options.filter((option) => option.category === category);
+      return rows.length === 1 && rows[0]?.currentValue === expected;
+    };
+    return matches("model", scope.model) && matches("thought_level", scope.effort);
+  }
+
+  idleCommands(scope: IdleCatalogScope) {
+    const peer = this.peer;
+    return this.captureIdleCatalog(scope, () => {
+      if (
+        !peer ||
+        this.peer !== peer ||
+        !this.opened ||
+        !this.sessionBound ||
+        this.restore ||
+        !this.catalogSettingsMatch(scope) ||
+        this.applying ||
+        this.prompting ||
+        this.cancelling
+      )
+        return;
+      return this.liveCommands();
+    });
   }
 
   commandSnapshot() {
@@ -446,6 +477,7 @@ export class AcpDriver extends BaseDriver {
     if (params.sessionId !== this.sessionId) return;
     if (u?.sessionUpdate === "current_mode_update") {
       if (u.currentModeId !== this.observed) this.commands?.clear(epoch);
+      else this.commands?.renew(epoch);
       this.changed(str(u.currentModeId));
       return;
     }
