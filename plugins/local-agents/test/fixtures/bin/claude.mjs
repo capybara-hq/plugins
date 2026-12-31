@@ -73,7 +73,13 @@ let initSent = false;
 const init = () => {
   if (initSent) return;
   initSent = true;
-  send({ type: "system", subtype: "init", session_id: sessionId ?? "probe", model: "fake" });
+  send({
+    type: "system",
+    subtype: "init",
+    session_id: sessionId ?? "probe",
+    model: "fake",
+    ...(process.env.FAKE_LOCAL_COMMANDS === "1" && { slash_commands: ["/help", "/review"] }),
+  });
 };
 
 const queue = [];
