@@ -49,6 +49,16 @@ function validTurn(
   );
 }
 
+/** Acknowledgements may omit redundant IDs but must never contradict the live thread. */
+export function matchesNativeTurn(value: unknown, threadId: string | undefined, status: string) {
+  return (
+    !!threadId &&
+    record(value) &&
+    validTurn(value.turn, threadId, status) &&
+    matches(value, threadId, value.turn.id)
+  );
+}
+
 interface Item {
   raw: string;
   type: string;

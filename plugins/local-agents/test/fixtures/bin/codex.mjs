@@ -19,7 +19,7 @@ import {
 
 const argv = process.argv.slice(2);
 if (argv[0] === "--version") {
-  process.stdout.write("codex-cli 0.171.0-alpha.13.2\n");
+  process.stdout.write(`${process.env.FAKE_CODEX_BANNER ?? "codex-cli 0.171.0-alpha.13.2"}\n`);
   process.exit(0);
 }
 if (argv[0] !== "app-server") {
@@ -187,6 +187,29 @@ readJsonLines((m) => {
     return;
   }
   const p = m.params ?? {};
+  if (m.method.startsWith("thread/goal/") && process.env.FAKE_GOAL_LOG) {
+    appendFileSync(process.env.FAKE_GOAL_LOG, `${m.method}\n`);
+    if (m.method !== "thread/goal/get" || !knownSessions().includes(p.threadId))
+      return fail(m.id, "unexpected goal call");
+    if (process.env.FAKE_MALFORMED_GOAL)
+      return send({ id: m.id, params: {}, result: { goal: null } });
+    if (process.env.FAKE_REJECT_GOAL) return fail(m.id, "request refused");
+    if (process.env.FAKE_GOAL_NOTIFY)
+      notify(process.env.FAKE_GOAL_NOTIFY, { threadId: p.threadId, status: { type: "idle" } });
+    return reply(m.id, {
+      goal: process.env.FAKE_GOAL_PRESENT
+        ? {
+            threadId: p.threadId,
+            status: "active",
+            objective: "Private example",
+            createdAt: 1,
+            updatedAt: 2,
+            timeUsedSeconds: 3,
+            tokensUsed: 4,
+          }
+        : null,
+    });
+  }
   if (m.method.startsWith("turn/") && process.env.FAKE_TURNS)
     appendFileSync(process.env.FAKE_TURNS, `${JSON.stringify(m)}\n`);
   if (m.method === process.env.FAKE_REFUSE_RPC) {
@@ -274,6 +297,8 @@ readJsonLines((m) => {
       }
       const id = `thr_${process.pid}_${++threadN}`;
       rememberSession(id);
+      if (process.env.FAKE_START_NOTICE)
+        notify(process.env.FAKE_START_NOTICE, { thread: { id: "foreign", cwd: p.cwd } });
       reply(m.id, {
         thread: threadInfo(id, p.cwd),
         model:
@@ -298,7 +323,7 @@ readJsonLines((m) => {
         const params = { threadId: p.threadId, turn: { id: "turn_1", status: "completed" } };
         const replay = { method: "turn/completed", params };
         process.stdout.write(`${JSON.stringify(response)}\n${JSON.stringify(replay)}\n`);
-      } else reply(m.id, { turn });
+      } else reply(m.id, { turn, ...JSON.parse(process.env.FAKE_TURN_OVERRIDES ?? "{}") });
       void runTurn(p.threadId, turnId, p.input.map((i) => i.text).join(""));
       return;
     }

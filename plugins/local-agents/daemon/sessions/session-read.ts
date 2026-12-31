@@ -46,11 +46,35 @@ function matches(live: Live, r: ReadRequest) {
   );
 }
 
-function idle(live: Live) {
+function matchingTurn(live: Live, r: ReadRequest) {
+  const m = live.meta;
+  if (r.turnId === null)
+    return (
+      live.settled === true &&
+      !m.running &&
+      !m.pendingTurns.length &&
+      live.activeTurnId === undefined &&
+      live.driver.observe?.() === "idle"
+    );
+  const pending = m.pendingTurns[0];
+  const last = m.handled.at(-1);
+  return (
+    r.agent === "codex" &&
+    m.running &&
+    m.pendingTurns.length === 1 &&
+    pending?.turnId === r.turnId &&
+    pending.treeId === r.treeId &&
+    live.activeTurnId === r.turnId &&
+    typeof last === "object" &&
+    last.messageId === r.turnId &&
+    live.driver.observe?.() === "running"
+  );
+}
+
+function ready(live: Live, r: ReadRequest) {
   const m = live.meta;
   return (
     live.launched === true &&
-    live.settled === true &&
     !live.revoked &&
     !live.stopping &&
     !live.endReason &&
@@ -58,25 +82,31 @@ function idle(live: Live) {
     live.unconfirmedIdentities === 0 &&
     !live.requests.size &&
     !m.openRequests?.length &&
-    !m.running &&
-    !m.pendingTurns.length &&
     (m.outstanding ?? 0) === 0 &&
-    live.activeTurnId === undefined &&
-    live.driver.observe?.() === "idle"
+    matchingTurn(live, r)
   );
+}
+
+function eligibleRead(r: ReadRequest): boolean {
+  if (r.kind !== "read" || (r.method !== "readLocalCommands" && r.method !== "readLocalGoal"))
+    return false;
+  if (r.agent !== "codex" && (r.turnId !== null || r.method !== "readLocalCommands")) return false;
+  return true;
 }
 
 // Do not enter the work queue or load a session. Even an equal driver event
 // replaces the chain and invalidates an outstanding observation.
-export async function idleCatalog(
+export async function sessionRead(
   ctx: SessionContext,
   r: ReadRequest,
+  signal: AbortSignal,
+  remaining: () => number,
   available: () => boolean,
 ): Promise<ReadSnapshot | undefined> {
-  if (r.kind !== "read" || r.method !== "readLocalCommands" || r.turnId !== null) return;
+  if (!eligibleRead(r)) return;
   const live = ctx.live.get(r.conversationId);
   const sessionId = live?.meta.driverSessionId;
-  if (!live || !sessionId || !live.driver.idleCommands) return;
+  if (!live || !sessionId) return;
   const { chain, driver, launchCwd: cwd, binding, meta } = live;
   const requested = meta.cwd;
 
@@ -94,7 +124,7 @@ export async function idleCatalog(
         meta.driverSessionId === sessionId &&
         owns(live, r) &&
         !!matches(live, r) &&
-        idle(live) &&
+        ready(live, r) &&
         !Array.from(ctx.live.values()).some(
           (other) => other !== live && sameTree(other.binding, binding),
         ) &&
@@ -104,22 +134,11 @@ export async function idleCatalog(
     }
     return valid;
   };
-  // Keep a single optional filesystem probe outstanding even across a
-  // disconnect. Aborting a request cannot cancel an already issued lstat.
-  const directory = async (withinBudget: () => boolean = () => true) => {
-    const allowed = () => withinBudget() && current();
-    if (ctx.verifyingCatalog || !allowed()) return false;
-    ctx.verifyingCatalog = true;
-    try {
-      return await stillAdmittedDirectory(binding, ctx.home, cwd, allowed);
-    } finally {
-      ctx.verifyingCatalog = false;
-    }
-  };
+  const directory = directoryCheck(ctx, binding, cwd, current);
   try {
     if (!current() || !(await directory()) || !current()) return;
     const { agent, conversationId, mode, model, effort } = r;
-    const proof = driver.idleCommands?.({
+    const scope = {
       sessionId,
       agent,
       conversationId,
@@ -127,8 +146,27 @@ export async function idleCatalog(
       mode,
       model,
       effort,
-      turnId: null,
-    });
+      turnId: r.turnId,
+      readConnectionId: r.readConnectionId,
+    };
+    let proof: ReadSnapshot | undefined;
+    if (r.method === "readLocalGoal") {
+      proof = await driver.readGoal?.(scope, { signal, remaining, current });
+      if (!proof || !current() || !(await directory())) return;
+    } else if (agent === "codex") {
+      proof = driver.commandHint?.(scope);
+    } else {
+      proof = driver.idleCommands?.({
+        sessionId,
+        agent,
+        conversationId,
+        cwd,
+        mode,
+        model,
+        effort,
+        turnId: null,
+      });
+    }
     if (!proof) return;
     const fresh = () => {
       try {
@@ -148,4 +186,24 @@ export async function idleCatalog(
   } catch {
     return;
   }
+}
+
+function directoryCheck(
+  ctx: SessionContext,
+  binding: Live["binding"],
+  cwd: string,
+  current: () => boolean,
+) {
+  // Keep a single optional filesystem probe outstanding even across a
+  // disconnect. Aborting a request cannot cancel an already issued lstat.
+  return async (withinBudget: () => boolean = () => true) => {
+    const allowed = () => withinBudget() && current();
+    if (ctx.verifyingCatalog || !allowed()) return false;
+    ctx.verifyingCatalog = true;
+    try {
+      return await stillAdmittedDirectory(binding, ctx.home, cwd, allowed);
+    } finally {
+      ctx.verifyingCatalog = false;
+    }
+  };
 }
