@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-memory
 
+## 0.1.0-rc.23
+
+### Patch Changes
+
+- 46cca76: Keep the memory graph legend visible in short landscape windows by reducing the minimum height of the two-column graph.
+
 ## 0.1.0-rc.22
 
 ### Patch Changes

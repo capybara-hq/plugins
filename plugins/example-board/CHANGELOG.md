@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-example-board
 
+## 0.1.0-rc.8
+
+### Patch Changes
+
+- 576cc0a: Let the board iframe shrink when cards disappear and keep keyboard focus visible as the board or window resizes.
+
 ## 0.1.0-rc.7
 
 ### Patch Changes
