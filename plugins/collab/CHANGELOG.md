@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-collab
 
+## 0.1.0-rc.22
+
+### Patch Changes
+
+- 5577542: Label the work conversation link on item details “Open chat” in English and “打开会话” in Chinese.
+
 ## 0.1.0-rc.21
 
 ### Patch Changes
