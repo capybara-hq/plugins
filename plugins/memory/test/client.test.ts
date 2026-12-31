@@ -255,7 +255,9 @@ describe("memory page", () => {
   it("lowers the height floor only for the framed two-column graph", async () => {
     // jsdom has no layout. Check the media rule and match its selector against the real views.
     const css = readFileSync(join(import.meta.dirname, "../client/styles/memory.css"), "utf8");
-    const rule = css.match(/@media \(width > 900px\)\s*\{\s*([^{}]+)\{\s*min-height: 368px;/);
+    const rule = css.match(
+      /@media \(width > 900px\)\s*\{\s*([^{}]+)\{\s*min-height: clamp\(344px, 100dvh \+ 16px, 368px\);/,
+    );
     const selector = rule?.[1]?.trim();
     if (!selector) throw new Error("Missing two-column graph minimum height");
     expect(css).toMatch(/\.cx-memory-page\[data-cb-fill-body="true"\]\s*\{\s*min-height: 520px;/);

@@ -30,7 +30,7 @@
 /* With details beside the canvas, a shorter frame keeps the selection ring in view. */
 @media (width > 900px) {
   .cx-memory-page[data-cb-fill-body="true"]:has(.cx-memory-canvas) {
-    min-height: 368px;
+    min-height: clamp(344px, 100dvh + 16px, 368px);
   }
 }
 
