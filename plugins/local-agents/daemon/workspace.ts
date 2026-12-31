@@ -60,10 +60,17 @@ export async function stillAdmittedDirectory(
   binding: { root: string; cwd: string },
   home: string,
   launchCwd: string,
+  allowed: () => boolean = () => true,
 ): Promise<boolean> {
   if (expand(binding.cwd, home) !== launchCwd) return false;
   for (const path of new Set([expand(binding.root, home), launchCwd])) {
-    if (!(await lstat(path)).isDirectory() || (await realpath(path)) !== path) return false;
+    if (
+      !allowed() ||
+      !(await lstat(path)).isDirectory() ||
+      !allowed() ||
+      (await realpath(path)) !== path
+    )
+      return false;
   }
   return true;
 }

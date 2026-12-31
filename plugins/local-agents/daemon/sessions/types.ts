@@ -108,6 +108,7 @@ export interface SessionStoreHandle {
 }
 
 export interface SessionContext {
+  verifyingCatalog?: boolean;
   verifyingResume?: boolean;
   observationChanged?(live: Live): void;
   readonly live: Map<string, Live>;

@@ -9,6 +9,7 @@ import { DeltaCoalescer, type EventEmitter } from "./events.js";
 import type { AgentKind, AgentRegistry, AgentRequest, DriverObservation } from "./protocol.js";
 import { executeRequest } from "./sessions/dispatch.js";
 import { readDispatchGeneration } from "./sessions/guards.js";
+import { idleCatalog, type ReadRequest } from "./sessions/idle-catalog.js";
 import { closeAllSessions, controlTree, recoverSessions } from "./sessions/lifecycle.js";
 import { SessionStore } from "./sessions/store.js";
 import {
@@ -85,7 +86,25 @@ export class SessionManager {
   private readonly calls = new Map<string, Promise<DispatchResult>>();
   private dispatchClosed = false;
 
+  private readonly launchPlacement: string | undefined;
+  idleCatalog(r: ReadRequest, signal: AbortSignal, remaining: () => number) {
+    return idleCatalog(
+      this.ctx,
+      r,
+      () =>
+        !this.closed &&
+        !this.dispatchClosed &&
+        !!this.launchPlacement &&
+        this.launchPlacement === r.placementId &&
+        !this.calls.has(r.conversationId) &&
+        !signal.aborted &&
+        Date.now() < r.expiresAt &&
+        remaining() > 0,
+    );
+  }
+
   constructor(opts: SessionManagerOptions) {
+    this.launchPlacement = opts.placementId;
     this.store = opts.store;
     this.emitter = opts.emitter;
     this.registry = opts.registry;
