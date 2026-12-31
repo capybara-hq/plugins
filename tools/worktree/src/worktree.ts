@@ -17,6 +17,7 @@ import { findUpstream, readRemotes } from "@capybara-hq/dev/remotes";
 
 export const WORKTREE_DIR = ".worktrees";
 export const LEGACY_WORKTREE_DIRS = [".claude/worktrees"] as const;
+export const WORKTREE_WARN_THRESHOLD = 30;
 
 /** This repository's name under github.com/capybara-hq, used to find the upstream remote. */
 const REPO = "plugins";
@@ -28,6 +29,10 @@ export interface RunOptions {
   log?: (line: string) => void;
   /** Detach `rm -rf` in the background for `node_modules`-bearing worktrees; default `true`. */
   backgroundRm?: boolean;
+  /** Warn on `wt:new` when managed worktrees exceed this count; default `WORKTREE_WARN_THRESHOLD`. */
+  warnThreshold?: number;
+  /** Injectable merged-PR lookup for `wt:prune --merged-prs` (branch -> merged head SHAs). */
+  mergedPrLookup?: (root: string) => ReadonlyMap<string, ReadonlySet<string>>;
 }
 
 export interface PrunedItem {
@@ -47,6 +52,7 @@ export interface PruneResult {
   dryRun: boolean;
   pruned: PrunedItem[];
   skipped: SkippedItem[];
+  deletedBranches?: string[];
 }
 
 function git(args: string[], cwd: string, maxBuffer = 16 * 1024 * 1024): string {
@@ -183,18 +189,27 @@ export function parseRmArgs(argv: string[]): { name: string; force: boolean } {
   return { name: positionals[0] as string, force };
 }
 
-/** Argument parser for `wt:prune`: optional `--dry-run` and `--no-fetch`. */
-export function parsePruneArgs(argv: string[]): { dryRun: boolean; fetch: boolean } {
-  const usage = "Usage: pnpm wt:prune [--dry-run] [--no-fetch]";
+/** Argument parser for `wt:prune`: optional `--dry-run`, `--no-fetch`, `--merged-prs`, `--delete-branches`. */
+export function parsePruneArgs(argv: string[]): {
+  dryRun: boolean;
+  fetch: boolean;
+  mergedPrs: boolean;
+  deleteBranches: boolean;
+} {
+  const usage = "Usage: pnpm wt:prune [--dry-run] [--no-fetch] [--merged-prs] [--delete-branches]";
   let dryRun = false;
   let fetch = true;
+  let mergedPrs = false;
+  let deleteBranches = false;
   for (const a of argv) {
     if (a === "--dry-run") dryRun = true;
     else if (a === "--no-fetch") fetch = false;
+    else if (a === "--merged-prs") mergedPrs = true;
+    else if (a === "--delete-branches") deleteBranches = true;
     else if (a.startsWith("-")) throw new Error(`Unknown option \`${a}\`.\n${usage}`);
     else throw new Error(`Unexpected argument \`${a}\`.\n${usage}`);
   }
-  return { dryRun, fetch };
+  return { dryRun, fetch, mergedPrs, deleteBranches };
 }
 
 interface WorktreeEntry {
@@ -284,13 +299,22 @@ export function cmdNew(argv: string[], opts: RunOptions = {}): string {
   if (install) {
     execFileSync("pnpm", ["install", "--prefer-offline"], { cwd: target, stdio: "inherit" });
   }
-  log(
-    JSON.stringify(
-      { path: target, branch, mode, installed: install, next: `cd ${target}` },
-      null,
-      2,
-    ),
-  );
+  const dirs = managedDirs(root);
+  const managedCount = listWorktrees(root)
+    .slice(1)
+    .filter((entry) => isManagedPath(entry.path, dirs) && existsSync(entry.path)).length;
+  const threshold = opts.warnThreshold ?? WORKTREE_WARN_THRESHOLD;
+  const summary: Record<string, unknown> = {
+    path: target,
+    branch,
+    mode,
+    installed: install,
+    next: `cd ${target}`,
+  };
+  if (managedCount > threshold) {
+    summary.warning = `You have ${managedCount} managed worktrees; run \`pnpm wt:prune --dry-run\` to review merged ones.`;
+  }
+  log(JSON.stringify(summary, null, 2));
   return target;
 }
 
@@ -326,35 +350,84 @@ export function cmdRm(argv: string[], opts: RunOptions = {}): string {
   return candidate;
 }
 
-function safeRealpath(path: string): string {
+function tryRealpath(p: string): string {
   try {
-    return realpathSync(path);
+    return realpathSync(p);
   } catch {
-    return path;
+    return p;
   }
 }
 
-function isSameOrInside(cwd: string, dir: string): boolean {
-  return cwd === dir || cwd.startsWith(`${dir}/`);
+function isInsideWorktree(callerCwd: string, entryPath: string, entryReal: string): boolean {
+  return (
+    callerCwd === entryPath ||
+    callerCwd.startsWith(`${entryPath}/`) ||
+    callerCwd === entryReal ||
+    callerCwd.startsWith(`${entryReal}/`)
+  );
 }
 
-function isWorktreeClean(entryPath: string): boolean {
-  const status = spawnSync("git", ["--no-optional-locks", "status", "--porcelain"], {
-    cwd: entryPath,
-    encoding: "utf8",
-    maxBuffer: 16 * 1024 * 1024,
-  });
-  return status.status === 0 && (status.stdout ?? "").trim() === "";
+export function parseMergedPrJson(raw: string): ReadonlyMap<string, ReadonlySet<string>> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw || "[]");
+  } catch (err) {
+    throw new Error(
+      `Failed to parse merged PR list from \`gh\` (${(err as Error).message}). ` +
+        "Rerun without `--merged-prs`.",
+    );
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error(
+      "Unexpected response from `gh pr list --json` (expected an array). " +
+        "Rerun without `--merged-prs`.",
+    );
+  }
+  const map = new Map<string, Set<string>>();
+  for (const item of parsed) {
+    if (!item || typeof item !== "object") continue;
+    const row = item as { headRefName?: unknown; headRefOid?: unknown };
+    if (typeof row.headRefName !== "string" || typeof row.headRefOid !== "string") continue;
+    if (!row.headRefName || !row.headRefOid) continue;
+    let heads = map.get(row.headRefName);
+    if (!heads) {
+      heads = new Set<string>();
+      map.set(row.headRefName, heads);
+    }
+    heads.add(row.headRefOid);
+  }
+  return map;
 }
 
-function isHeadMerged(
+function defaultMergedPrLookup(root: string): ReadonlyMap<string, ReadonlySet<string>> {
+  const r = spawnSync(
+    "gh",
+    ["pr", "list", "--state", "merged", "--limit", "1000", "--json", "headRefName,headRefOid"],
+    { cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+  );
+  if (r.error || r.status !== 0) {
+    const detail = r.error?.message || (r.stderr ?? "").trim() || `exit ${r.status ?? "signal"}`;
+    throw new Error(
+      `Failed to query merged PRs via \`gh\` (${detail}). ` +
+        "Install/authenticate `gh` or rerun without `--merged-prs`.",
+    );
+  }
+  return parseMergedPrJson(r.stdout ?? "");
+}
+
+function isWorktreeMerged(
   root: string,
   baseRef: string,
   mainTree: string,
   mainCommits: Set<string>,
+  mergedPrHeads: ReadonlyMap<string, ReadonlySet<string>> | null,
+  branch: string,
   head: string,
 ): boolean {
   if (mainCommits.has(head)) return true;
+  if (mergedPrHeads !== null && branch !== "(detached)" && mergedPrHeads.get(branch)?.has(head)) {
+    return true;
+  }
   const mt = spawnSync("git", ["merge-tree", "--write-tree", baseRef, head], {
     cwd: root,
     encoding: "utf8",
@@ -362,34 +435,57 @@ function isHeadMerged(
   return mt.status === 0 && (mt.stdout ?? "").trim() === mainTree;
 }
 
-function skipReasonForEntry(
+function classifyWorktreeEntry(
   entry: WorktreeEntry,
-  callerCwd: string,
-  root: string,
-  baseRef: string,
-  mainTree: string,
-  mainCommits: Set<string>,
-): SkippedItem["reason"] | null {
-  const entryReal = safeRealpath(entry.path);
-  if (isSameOrInside(callerCwd, entry.path) || isSameOrInside(callerCwd, entryReal)) {
-    return "current";
+  ctx: {
+    root: string;
+    baseRef: string;
+    mainTree: string;
+    mainCommits: Set<string>;
+    mergedPrHeads: ReadonlyMap<string, ReadonlySet<string>> | null;
+    callerCwd: string;
+  },
+): { kind: "pruned"; item: PrunedItem } | { kind: "skipped"; item: SkippedItem } {
+  const branch = entry.branch ? entry.branch.replace(/^refs\/heads\//, "") : "(detached)";
+  if (isInsideWorktree(ctx.callerCwd, entry.path, tryRealpath(entry.path))) {
+    return { kind: "skipped", item: { path: entry.path, branch, reason: "current" } };
   }
-  if (entry.locked) return "locked";
-  if (!isWorktreeClean(entry.path)) return "dirty";
-  if (!isHeadMerged(root, baseRef, mainTree, mainCommits, entry.head)) return "unmerged";
-  return null;
+  if (entry.locked) {
+    return { kind: "skipped", item: { path: entry.path, branch, reason: "locked" } };
+  }
+  const status = spawnSync("git", ["--no-optional-locks", "status", "--porcelain"], {
+    cwd: entry.path,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (status.status !== 0 || (status.stdout ?? "").trim() !== "") {
+    return { kind: "skipped", item: { path: entry.path, branch, reason: "dirty" } };
+  }
+  if (
+    !isWorktreeMerged(
+      ctx.root,
+      ctx.baseRef,
+      ctx.mainTree,
+      ctx.mainCommits,
+      ctx.mergedPrHeads,
+      branch,
+      entry.head,
+    )
+  ) {
+    return { kind: "skipped", item: { path: entry.path, branch, reason: "unmerged" } };
+  }
+  return { kind: "pruned", item: { path: entry.path, branch, head: entry.head.slice(0, 9) } };
 }
 
-function spawnTrashCleanup(trashDir: string): void {
-  const rmBin = existsSync("/bin/rm") ? "/bin/rm" : null;
-  const child = rmBin
-    ? spawn(rmBin, ["-rf", trashDir], { detached: true, stdio: "ignore" })
-    : spawn(
-        process.execPath,
-        ["-e", "require('node:fs').rmSync(process.argv[1],{recursive:true,force:true})", trashDir],
-        { detached: true, stdio: "ignore" },
-      );
-  child.unref();
+function deletePrunedBranches(root: string, pruned: PrunedItem[]): string[] {
+  const deleted: string[] = [];
+  for (const item of pruned) {
+    if (item.branch === "(detached)" || item.branch === "main") continue;
+    if (!refExists(root, `refs/heads/${item.branch}`)) continue;
+    const r = spawnSync("git", ["branch", "-D", item.branch], { cwd: root, encoding: "utf8" });
+    if (r.status === 0) deleted.push(item.branch);
+  }
+  return deleted;
 }
 
 function removePrunedWorktrees(root: string, pruned: PrunedItem[], backgroundRm: boolean): void {
@@ -406,12 +502,21 @@ function removePrunedWorktrees(root: string, pruned: PrunedItem[], backgroundRm:
     }
   });
   execFileSync("git", ["worktree", "prune"], { cwd: root, stdio: "inherit" });
-  if (trashDir) spawnTrashCleanup(trashDir);
+  if (!trashDir) return;
+  const rmBin = existsSync("/bin/rm") ? "/bin/rm" : null;
+  const child = rmBin
+    ? spawn(rmBin, ["-rf", trashDir], { detached: true, stdio: "ignore" })
+    : spawn(
+        process.execPath,
+        ["-e", "require('node:fs').rmSync(process.argv[1],{recursive:true,force:true})", trashDir],
+        { detached: true, stdio: "ignore" },
+      );
+  child.unref();
 }
 
 export function cmdPrune(argv: string[], opts: RunOptions = {}): PruneResult {
   const log = opts.log ?? console.log;
-  const { dryRun, fetch } = parsePruneArgs(argv);
+  const { dryRun, fetch, mergedPrs, deleteBranches } = parsePruneArgs(argv);
   const root = mainRoot(opts.cwd ?? process.cwd());
   const upstream = findUpstream(readRemotes(root), REPO);
   const upstreamRemote = upstream?.remote ?? "origin";
@@ -427,28 +532,29 @@ export function cmdPrune(argv: string[], opts: RunOptions = {}): PruneResult {
       .split("\n")
       .filter(Boolean),
   );
+  const mergedPrHeads = mergedPrs ? (opts.mergedPrLookup ?? defaultMergedPrLookup)(root) : null;
 
   const dirs = managedDirs(root);
-  const callerCwd = safeRealpath(resolve(opts.cwd ?? process.cwd()));
+  const callerCwd = tryRealpath(resolve(opts.cwd ?? process.cwd()));
   const pruned: PrunedItem[] = [];
   const skipped: SkippedItem[] = [];
+  const ctx = { root, baseRef, mainTree, mainCommits, mergedPrHeads, callerCwd };
 
   for (const entry of listWorktrees(root).slice(1)) {
     if (!isManagedPath(entry.path, dirs) || !existsSync(entry.path)) continue;
-    const branch = entry.branch ? entry.branch.replace(/^refs\/heads\//, "") : "(detached)";
-    const reason = skipReasonForEntry(entry, callerCwd, root, baseRef, mainTree, mainCommits);
-    if (reason !== null) {
-      skipped.push({ path: entry.path, branch, reason });
-      continue;
-    }
-    pruned.push({ path: entry.path, branch, head: entry.head.slice(0, 9) });
+    const outcome = classifyWorktreeEntry(entry, ctx);
+    if (outcome.kind === "pruned") pruned.push(outcome.item);
+    else skipped.push(outcome.item);
   }
 
-  if (!dryRun) {
-    removePrunedWorktrees(root, pruned, opts.backgroundRm !== false);
-  }
+  if (!dryRun) removePrunedWorktrees(root, pruned, opts.backgroundRm !== false);
+  const deletedBranches =
+    !dryRun && deleteBranches ? deletePrunedBranches(root, pruned) : undefined;
 
-  const result: PruneResult = { base: baseRef, dryRun, pruned, skipped };
+  const result: PruneResult =
+    deletedBranches !== undefined
+      ? { base: baseRef, dryRun, pruned, skipped, deletedBranches }
+      : { base: baseRef, dryRun, pruned, skipped };
   log(JSON.stringify(result, null, 2));
   return result;
 }
