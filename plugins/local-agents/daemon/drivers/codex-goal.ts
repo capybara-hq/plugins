@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { parseLocalGoalObservation } from "@capybara-hq/plugin-sdk";
+
 // Private protocol experiment only. No daemon command, routing or lifecycle registration.
 const reviewedVersion = "0.180.0-alpha.5.1";
 type Status = "active" | "paused" | "complete" | "blocked" | "usageLimited" | "budgetLimited";
@@ -124,6 +127,83 @@ async function bounded(work: Promise<unknown>, ms: number, signal: AbortSignal):
     clearTimeout(timer);
     signal.removeEventListener("abort", cancel);
   }
+}
+
+/** One pre-authorized observation on a verified peer. No generic operation or mutation surface. */
+export interface CodexGoalSource {
+  readonly peer: {
+    request(
+      method: "thread/goal/get",
+      params: { threadId: string },
+      timeoutMs: number,
+    ): Promise<unknown>;
+  };
+  readonly version: string;
+  readonly threadId: string;
+  /** Recheck the exact person, process, thread, turn and notification generation. */
+  current(): boolean;
+}
+
+function projectGoal(reply: unknown, threadId: string) {
+  const row = object(reply);
+  if (!row || !Object.hasOwn(row, "goal")) return;
+  const goal = observation(row, threadId);
+  if (goal === undefined) return;
+  if (goal === null) return parseLocalGoalObservation({ state: "absent" });
+  const { objective, status, timeUsedSeconds, tokensUsed, tokenBudget } = goal;
+  return parseLocalGoalObservation({
+    state: "present",
+    objective,
+    status,
+    timeUsedSeconds,
+    tokensUsed,
+    ...(tokenBudget != null && { tokenBudget }),
+  });
+}
+
+export async function readCodexGoal(
+  source: CodexGoalSource,
+  signal: AbortSignal,
+  remaining: () => number,
+) {
+  const { threadId, version, peer } = source;
+  if (version !== reviewedVersion || !threadId.trim()) return;
+  const start = performance.now();
+  const budget = remaining();
+  if (!Number.isSafeInteger(budget) || budget <= 0 || budget > 5000) return;
+  let until = start + budget;
+  const left = () => {
+    const ms = remaining();
+    const now = performance.now();
+    if (!Number.isSafeInteger(ms) || ms <= 0 || now < start) until = -Infinity;
+    else until = Math.min(until, now + ms);
+    return Math.floor(until - now);
+  };
+  const current = () =>
+    source.peer === peer &&
+    source.threadId === threadId &&
+    source.version === version &&
+    source.current() === true &&
+    !signal.aborted &&
+    left() > 0;
+  if (!current()) return;
+  const ms = left();
+  if (ms <= 0) return;
+  let reply: unknown;
+  try {
+    const work = peer.request("thread/goal/get", { threadId }, ms);
+    reply = await bounded(work, Math.max(0, left()), signal);
+  } catch {
+    // No diagnostic, subscription or prompt text crosses the driver boundary.
+  }
+  if (!current()) return;
+  const value = projectGoal(reply, threadId);
+  if (!current()) return;
+  return {
+    observation: value ?? ({ state: "unknown" } as const),
+    revision: value ? randomUUID() : null,
+    current,
+  };
 }
 
 export class CodexGoalOperation {
