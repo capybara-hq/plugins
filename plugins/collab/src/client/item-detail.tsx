@@ -210,7 +210,7 @@ function buildDetailFactRows(props: {
       k: t(COPY.workConversation),
       v: (
         <TextLink href={conversationHref(item.agentConversationId)}>
-          {t(COPY.workConversation)}
+          {t(COPY.openWorkConversation)}
         </TextLink>
       ),
     });
