@@ -1014,7 +1014,7 @@
     },
     {
       "name": "device-docker",
-      "version": "0.1.0-rc.49",
+      "version": "0.1.0-rc.50",
       "summary": {
         "en": "Give agents isolated workspaces running in Docker containers.",
         "zh": "在 Docker 容器里为智能体提供隔离的工作环境。"
@@ -1040,14 +1040,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-docker",
-          "version": "0.1.0-rc.49",
-          "integrity": "sha512-XIWlwlY4JjFBTant7e8qnKV3OLDHANi0yhUum2DPJmZeglOQP8bWZFuK/fqWxm8zyyjASNvz/LUgccnbTMLe4g=="
+          "version": "0.1.0-rc.50",
+          "integrity": "sha512-ZspZ11D3diElsS0lisdklDm9AdCx14wucWpVU3ZxF6Lq2woKXIU/zfCb7mGedWmzV3W7Ekz7pv0n0u+pkplEWg=="
         }
       }
     },
     {
       "name": "device-e2b",
-      "version": "0.1.0-rc.49",
+      "version": "0.1.0-rc.50",
       "summary": {
         "en": "Give agents isolated workspaces in E2B cloud or self-hosted sandboxes.",
         "zh": "在 E2B 云端或自托管沙箱中为智能体提供隔离的工作环境。"
@@ -1081,8 +1081,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-device-e2b",
-          "version": "0.1.0-rc.49",
-          "integrity": "sha512-knRJeLkLB0iKsW6AyXVcsUTCrz/1spzCgwiMYzj3OhmA28ZNZ58xMVFQO5J3WqRYkRLfP4gABcIaRvdGt4n4Iw=="
+          "version": "0.1.0-rc.50",
+          "integrity": "sha512-ZfeNdFXZEqKvM9QAmdwQ2IEXSY8c44Wrf8v/KqxEKdXn4RdeYGw63xB4oJK+t03i5a4Q/ucgXRQwoZnkRC4sVw=="
         }
       }
     },
