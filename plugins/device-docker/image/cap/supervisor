@@ -1341,7 +1341,12 @@ def kill_supervisor(tag, pid, snap):
 
 
 def sub_version(ctx):
-    fields(ctx.frame, [])
+    fields(ctx.frame, [], ["kernelIdentity"])
+    identity = {}
+    if "kernelIdentity" in ctx.frame:
+        need(ctx.frame["kernelIdentity"] is True, "kernelIdentity")
+        kernel = os.uname()
+        identity = {"kernelRelease": kernel.release, "kernelVersion": kernel.version}
     problems = escalation_problems() + hardened_state_problems()
     if problems:
         raise Refusal("escalation_possible", "; ".join(problems[:10]))
@@ -1349,7 +1354,7 @@ def sub_version(ctx):
     value, _writable = ptrace_scope()
     return {"contract": CONTRACT, "treeSha256": ctx.digest,
             "ptraceScope": "absent" if value is None else value,
-            "workspaceChecked": workspace_walked()}
+            "workspaceChecked": workspace_walked(), **identity}
 
 
 def workspace_walked(inc=None):
