@@ -21,6 +21,7 @@ import {
   type GraphStateRefs,
   type GraphTip,
   handleCanvasBlur,
+  handleCanvasFocus,
   handleCanvasKeyDown,
   handleCanvasPointerDown,
   handleCanvasPointerEnd,
@@ -39,7 +40,7 @@ export interface GraphViewProps {
   highlight: ReadonlySet<string> | null;
   fitSignal: number;
   label: string;
-  onOpen(id: string): void;
+  onOpen(id: string, trigger?: HTMLCanvasElement): void;
   onEscape(): void;
 }
 
@@ -233,6 +234,7 @@ export function GraphView(props: GraphViewProps) {
         onPointerCancel={(e) => handleCanvasPointerEnd(refs, e)}
         onPointerLeave={() => handleCanvasPointerLeave(refs, setTip, paint)}
         onKeyDown={(e) => handleCanvasKeyDown(refs, e, setFocused, paint)}
+        onFocus={() => handleCanvasFocus(refs, setFocused, paint)}
         onBlur={() => handleCanvasBlur(refs, setFocused, paint)}
       />
       <div className="cx-memory-sr cx-memory-live" aria-live="polite">

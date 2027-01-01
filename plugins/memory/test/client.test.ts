@@ -982,6 +982,32 @@ describe("memory page", () => {
     expect(calls).toEqual([]);
   });
 
+  it("keeps graph navigation active and restores it after closing details by keyboard", async () => {
+    render({ answer: openAnswer });
+    const canvas = document.querySelector("canvas") as HTMLCanvasElement;
+    await act(async () => {
+      canvas.focus();
+      for (const key of ["Home", "Enter"]) {
+        canvas.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      }
+    });
+    await flush();
+    expect(document.activeElement).toBe(canvas);
+    const close = buttons("Close")[0];
+    await act(async () => close?.focus());
+    await click(close);
+    expect(document.activeElement).toBe(canvas);
+    expect(document.querySelector(".cx-memory-live")?.textContent).toContain(
+      "feedback/reply-in-chinese.md",
+    );
+    await act(async () => {
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
+    expect(document.querySelector(".cx-memory-live")?.textContent).toContain(
+      "project/github/probe.md",
+    );
+  });
+
   it("returns focus to the disclosure on Escape without leaving fullscreen or closing the memory", async () => {
     render({ answer: openAnswer, locale: "zh" });
     await click(buttons("全屏")[0]);

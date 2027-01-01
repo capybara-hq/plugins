@@ -39,7 +39,7 @@ function MemoryMainContent(props: {
   highlight: ReadonlySet<string> | null;
   fitSignal: number;
   t: (copy: Copy) => string;
-  onOpen(id: string, trigger?: HTMLButtonElement): void;
+  onOpen(id: string, trigger?: HTMLButtonElement | HTMLCanvasElement): void;
   onEscape(): void;
 }) {
   const { nodes, edges } = props.loaded;

@@ -365,7 +365,8 @@ function useMemoryDetailActions(
   const open = useCallback(
     (memoryId: string, trigger: HTMLElement | "related" | null = null) => {
       if (trigger !== "related") returnFocus.current = trigger;
-      focusPanel.current = trigger !== null;
+      // Enter on the graph keeps arrow-key navigation active until focus moves into details.
+      focusPanel.current = trigger !== null && !(trigger instanceof HTMLCanvasElement);
       if (focusPanel.current && openRef.current === memoryId && panelRef.current) {
         panelRef.current.focus();
         focusPanel.current = false;
