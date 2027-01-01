@@ -134,6 +134,7 @@ function createMenuEntry(ctx: PanelContext, item: MenuItem): HTMLElement {
 }
 
 export function openMenu(ctx: PanelContext, anchor: HTMLElement, items: MenuItem[]): void {
+  closeMenu(ctx);
   const menu = ctx.$("menu");
   menu.textContent = "";
   for (const item of items) {
@@ -153,10 +154,13 @@ export function openMenu(ctx: PanelContext, anchor: HTMLElement, items: MenuItem
   (menu.querySelector("button") as HTMLElement | null)?.focus();
 }
 
-export function closeMenu(ctx: PanelContext): void {
+export function closeMenu(ctx: PanelContext, restoreFocus = false): void {
   ctx.$("menu").hidden = true;
   for (const id of ["tabsbtn", "more", "others", "empty-others"]) {
-    ctx.$(id).removeAttribute("aria-expanded");
+    const trigger = ctx.$(id);
+    if (!trigger.hasAttribute("aria-expanded")) continue;
+    trigger.removeAttribute("aria-expanded");
+    if (restoreFocus) trigger.focus();
   }
 }
 

@@ -38,7 +38,7 @@ export interface GraphInteractionProps {
   motion: boolean;
   selectedId: string | null;
   highlight: ReadonlySet<string> | null;
-  onOpen(id: string): void;
+  onOpen(id: string, trigger?: HTMLCanvasElement): void;
   onEscape(): void;
 }
 
@@ -299,7 +299,7 @@ export function handleCanvasKeyDown(
     const memory = sim.nodes[refs.focus.current]?.memory;
     if (memory) {
       e.preventDefault();
-      refs.props.current.onOpen(memory.id);
+      refs.props.current.onOpen(memory.id, e.currentTarget);
     }
     return;
   }
@@ -313,8 +313,28 @@ export function handleCanvasKeyDown(
   const next = navigationTarget(e.key, order, refs.focus.current);
   if (next === undefined) return;
   e.preventDefault();
+  focusNode(refs, next, setFocused, paint);
+}
+
+export function handleCanvasFocus(
+  refs: GraphStateRefs,
+  setFocused: (node: GraphNode | null) => void,
+  paint: () => void,
+): void {
+  const selected = refs.props.current.selectedId;
+  if (selected === null) return;
+  const index = refs.sim.current?.nodes.findIndex((node) => node.memory?.id === selected);
+  if (index !== undefined && index >= 0) focusNode(refs, index, setFocused, paint);
+}
+
+function focusNode(
+  refs: GraphStateRefs,
+  next: number,
+  setFocused: (node: GraphNode | null) => void,
+  paint: () => void,
+): void {
   refs.focus.current = next;
-  const n = sim.nodes[next];
+  const n = refs.sim.current?.nodes[next];
   setFocused(n?.memory ?? null);
   panToFocusedNode(n, refs);
   if (!refs.props.current.motion) paint();

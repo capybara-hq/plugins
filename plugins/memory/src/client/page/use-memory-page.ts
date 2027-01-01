@@ -343,28 +343,48 @@ function useMemoryDetailActions(
 
   const searchInput = useRef<HTMLInputElement>(null);
   const panelRef = useRef<HTMLElement>(null);
-  const hitFocus = useRef<"panel" | "search" | null>(null);
+  const returnFocus = useRef<HTMLElement | null>(null);
+  const focusPanel = useRef(false);
   useLayoutEffect(() => {
-    // The hit unmounts. Focus the same aside across the loading and loaded states.
-    if (hits === null && openId !== null && hitFocus.current === "panel") {
+    // List and search results share the same panel through loading and display.
+    if (hits === null && openId !== null && focusPanel.current) {
       panelRef.current?.focus();
-      hitFocus.current = "search";
+      focusPanel.current = false;
     }
   }, [hits, openId]);
 
   const closePanel = useCallback(() => {
-    if (hitFocus.current === "search" && panelRef.current?.contains(document.activeElement)) {
-      searchInput.current?.focus();
+    const panel = panelRef.current;
+    if (panel?.contains(document.activeElement)) {
+      // Changing views unmounts the opener. Focus the current selection before clearing it
+      // so the canvas can restore the same node for arrow-key navigation.
+      const origin = returnFocus.current;
+      const target = origin?.isConnected
+        ? origin
+        : panel
+            .closest(".cx-memory-body")
+            ?.querySelector<HTMLElement>(
+              '.cx-memory-main canvas, .cx-memory-row[aria-current="true"]',
+            );
+      if (target && !target.closest("[inert]")) target.focus();
+      else searchInput.current?.focus();
     }
-    hitFocus.current = null;
+    returnFocus.current = null;
+    focusPanel.current = false;
     openRef.current = null;
     setOpenId(null);
     setDetail(null);
   }, []);
 
   const open = useCallback(
-    (memoryId: string, fromHit = false) => {
-      hitFocus.current = fromHit ? "panel" : null;
+    (memoryId: string, trigger: HTMLElement | "related" | null = null) => {
+      if (trigger !== "related") returnFocus.current = trigger;
+      // Enter on the graph keeps arrow-key navigation active until focus moves into details.
+      focusPanel.current = trigger !== null && !(trigger instanceof HTMLCanvasElement);
+      if (focusPanel.current && openRef.current === memoryId && panelRef.current) {
+        panelRef.current.focus();
+        focusPanel.current = false;
+      }
       clearSearch();
       return openMemoryAction(
         closePanel,

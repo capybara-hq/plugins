@@ -10,7 +10,7 @@ export function ListView(props: {
   nodes: GraphNode[];
   highlight: ReadonlySet<string> | null;
   selectedId: string | null;
-  onOpen(id: string): void;
+  onOpen(id: string, trigger: HTMLButtonElement): void;
 }) {
   const { locale, t } = useLocale();
   const sorted = useMemo(() => [...props.nodes].sort(compareNodePaths), [props.nodes]);
@@ -31,15 +31,21 @@ export function ListView(props: {
               className="cx-memory-row"
               data-memory-id={n.id}
               aria-current={n.id === props.selectedId ? "true" : undefined}
-              onClick={() => props.onOpen(n.id)}
+              onClick={(event) => props.onOpen(n.id, event.currentTarget)}
             >
               <span className="cx-memory-row-path">
                 <TypeDot type={n.type} />
                 {n.path}
               </span>
               <span className="cx-memory-row-desc">{n.description}</span>
-              <span className="cx-memory-row-num">{n.recalls}</span>
-              <span className="cx-memory-row-num">{relative(n.lastRecalledAt, locale)}</span>
+              <span className="cx-memory-row-num">
+                <span className="cx-memory-row-label">{t(COPY.recalled)} </span>
+                {n.recalls}
+              </span>
+              <span className="cx-memory-row-num">
+                <span className="cx-memory-row-label">{t(COPY.lastRecalled)} </span>
+                {relative(n.lastRecalledAt, locale)}
+              </span>
             </button>
           </li>
         ))}

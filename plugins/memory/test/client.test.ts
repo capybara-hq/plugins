@@ -252,6 +252,110 @@ describe("memory page", () => {
     expect(rows().map((r) => r.dataset.memoryId)).toEqual(["m2", "m3", "m1"]);
   });
 
+  it.each(["en", "zh"] as const)(
+    "keeps recall labels in compact list rows (%s)",
+    async (locale) => {
+      render({ locale });
+      await click(buttons(locale === "en" ? "List" : "列表")[0]);
+      const row = rows()[0];
+      expect(row?.textContent).toContain(locale === "en" ? "Recalled" : "被想起");
+      expect(row?.textContent).toContain(locale === "en" ? "Last recalled" : "最近想起");
+      const css = readFileSync(join(import.meta.dirname, "../client/styles/memory.css"), "utf8");
+      expect(css).toMatch(/\.cx-memory-list\s*\{[^}]*container-type: inline-size;/);
+      expect(css).toMatch(/@container [^{]+\{\s*\.cx-memory-list-head\s*\{\s*display: none;/);
+      expect(css).toMatch(/\.cx-memory-row\s*\{[^}]*min-height: var\(--cb-touch-hit, 44px\);/);
+    },
+  );
+
+  it("moves focus from a memory row into details and back on close", async () => {
+    render({ answer: openAnswer });
+    await toList();
+    const row = rows()[1];
+    row?.focus();
+    await click(row);
+    expect(document.activeElement).toBe(document.querySelector(".cx-memory-panel"));
+    const close = document.querySelector<HTMLButtonElement>(".cx-memory-panel-head button");
+    close?.focus();
+    await click(close ?? undefined);
+    expect(document.activeElement).toBe(row);
+  });
+
+  it.each(["list to graph", "graph to list", "pointer to keyboard"])(
+    "restores the current memory when closing details after switching from %s",
+    async (transition) => {
+      const memory = node("m2", "feedback/reply-in-chinese.md", 1000);
+      render({ answer: openAnswer, data: pageData({ nodes: [memory], edges: [], total: 1 }) });
+      if (transition === "list to graph") {
+        await toList();
+        await click(rows()[0]);
+        await click(buttons("Graph")[0]);
+      } else {
+        const canvas = document.querySelector("canvas") as HTMLCanvasElement;
+        if (transition === "pointer to keyboard") {
+          vi.spyOn(graph, "hitTest").mockImplementation((sim) =>
+            sim.nodes.findIndex((n) => n.id === "m2"),
+          );
+          await act(async () => {
+            for (const type of ["pointerdown", "pointerup"]) {
+              canvas.dispatchEvent(new PointerEvent(type, { pointerId: 1, bubbles: true }));
+            }
+          });
+        } else {
+          await act(async () => {
+            canvas.focus();
+            for (const key of ["Home", "Enter"]) {
+              canvas.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+            }
+          });
+          await toList();
+        }
+      }
+      await flush();
+      const close = buttons("Close")[0];
+      expect(close).toBeDefined();
+      await act(async () => close?.focus());
+      await click(close);
+      if (transition === "graph to list") {
+        expect(document.activeElement).toBe(rows()[0]);
+      } else {
+        expect(document.activeElement).toBe(document.querySelector("canvas"));
+        expect(document.querySelector(".cx-memory-live")?.textContent).toContain(memory.path);
+      }
+    },
+  );
+
+  it("refocuses an open detail panel when its row is activated again", async () => {
+    render({ answer: openAnswer });
+    await toList();
+    const row = rows()[1];
+    await click(row);
+    row?.focus();
+    await click(row);
+    expect(document.activeElement).toBe(document.querySelector(".cx-memory-panel"));
+  });
+
+  it("returns to the original list row after following a related memory", async () => {
+    render({
+      answer: (c) => {
+        const n = NODES.find((item) => item.id === c.payload.memoryId);
+        if (!n) throw new Error("Unexpected memory");
+        const detail = { ...detailOf(n), links: [{ path: "coffee", targetId: "m1" }] };
+        return { view: { blocks: [] as [], data: { detail } } };
+      },
+    });
+    await toList();
+    const row = rows().find((r) => r.dataset.memoryId === "m2");
+    await click(row);
+    await click(document.querySelector<HTMLButtonElement>("button.cx-memory-link") ?? undefined);
+    const panel = document.querySelector(".cx-memory-panel");
+    expect(panel?.textContent).toContain("Body of user/coffee.md");
+    expect(document.activeElement).toBe(panel);
+    const close = document.querySelector<HTMLButtonElement>(".cx-memory-panel-head button");
+    close?.focus();
+    await click(close ?? undefined);
+    expect(document.activeElement).toBe(row);
+  });
+
   it("lowers the height floor only for the framed two-column graph", async () => {
     // jsdom has no layout. Check the media rule and match its selector against the real views.
     const css = readFileSync(join(import.meta.dirname, "../client/styles/memory.css"), "utf8");
@@ -273,6 +377,19 @@ describe("memory page", () => {
     expect(matches()).toBe(true);
     await toList();
     expect(matches()).toBe(false);
+  });
+
+  it("wraps memory facts including the source conversation inside narrow detail panels", async () => {
+    render({ answer: openAnswer });
+    await toList();
+    await click(rows()[2]);
+    const values = document.querySelectorAll(".cx-memory-panel-body dd");
+    expect(values).toHaveLength(5);
+    for (const value of values) expect(value.querySelector(".cx-memory-fact")).toBeTruthy();
+    expect(values[4]?.querySelector("a")?.getAttribute("href")).toBe("/chat/conv-1");
+    const css = readFileSync(join(import.meta.dirname, "../client/styles/memory.css"), "utf8");
+    expect(css).toMatch(/\.cx-memory-fact\s*\{[^{}]*white-space: normal;/);
+    expect(css).toMatch(/\.cx-memory-fact\s*\{[^{}]*overflow-wrap: anywhere;/);
   });
 
   it("adds the named detail region to the tab order only while it overflows", async () => {
@@ -479,6 +596,8 @@ describe("memory page", () => {
     await toList();
     await click(rows()[0]);
     expect(calls.at(-1)?.payload).toMatchObject({ accountId: BEN, agentId: AGENT });
+    expect(document.querySelector(".cx-memory-panel-body dd a")).toBeNull();
+    expect(text()).toContain("conv-1");
     expect(buttons("Edit")).toHaveLength(0);
     expect(buttons("Delete")).toHaveLength(1);
   });
@@ -558,6 +677,35 @@ describe("memory page", () => {
     await click(buttons("Clear search")[0]);
     expect(document.querySelector(".cx-memory-list")?.hasAttribute("inert")).toBe(false);
     expect(text()).toContain("3 memories");
+  });
+
+  it("returns focus to search when results make the detail opener inert", async () => {
+    render({
+      answer: (c) =>
+        c.actionId === "search"
+          ? { view: { blocks: [], data: { hits: [{ ...NODES[0], snippet: "espresso" }] } } }
+          : openAnswer(c),
+    });
+    await toList();
+    await click(rows().find((row) => row.dataset.memoryId === NODES[0]?.id));
+    await flush();
+    const input = document.querySelector('input[type="search"]') as HTMLInputElement;
+    await act(async () => {
+      input.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(
+        input,
+        "coffee",
+      );
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => input.form?.requestSubmit());
+    await flush();
+    expect(rows()[0]?.closest("[inert]")).toBeTruthy();
+    const close = buttons("Close")[0];
+    await act(async () => close?.focus());
+    expect(document.activeElement === close).toBe(true);
+    await click(close);
+    expect(document.activeElement === input).toBe(true);
   });
 
   it("keeps search results above an inert graph and reveals the selected hit", async () => {
@@ -905,6 +1053,32 @@ describe("memory page", () => {
     expect(camera().k).toBeCloseTo(before.k * 1.5);
     expect(graph.toWorld(camera(), 175, 100).x).toBeCloseTo(graph.toWorld(before, 150, 100).x);
     expect(calls).toEqual([]);
+  });
+
+  it("keeps graph navigation active and restores it after closing details by keyboard", async () => {
+    render({ answer: openAnswer });
+    const canvas = document.querySelector("canvas") as HTMLCanvasElement;
+    await act(async () => {
+      canvas.focus();
+      for (const key of ["Home", "Enter"]) {
+        canvas.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      }
+    });
+    await flush();
+    expect(document.activeElement).toBe(canvas);
+    const close = buttons("Close")[0];
+    await act(async () => close?.focus());
+    await click(close);
+    expect(document.activeElement).toBe(canvas);
+    expect(document.querySelector(".cx-memory-live")?.textContent).toContain(
+      "feedback/reply-in-chinese.md",
+    );
+    await act(async () => {
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
+    expect(document.querySelector(".cx-memory-live")?.textContent).toContain(
+      "project/github/probe.md",
+    );
   });
 
   it("returns focus to the disclosure on Escape without leaving fullscreen or closing the memory", async () => {

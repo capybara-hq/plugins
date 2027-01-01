@@ -39,7 +39,7 @@ function MemoryMainContent(props: {
   highlight: ReadonlySet<string> | null;
   fitSignal: number;
   t: (copy: Copy) => string;
-  onOpen(id: string): void;
+  onOpen(id: string, trigger?: HTMLButtonElement | HTMLCanvasElement): void;
   onEscape(): void;
 }) {
   const { nodes, edges } = props.loaded;
@@ -174,7 +174,7 @@ function LoadedMemory({
               hits={state.hits}
               onOpen={(id) => {
                 state.requestFit();
-                void state.open(id, true);
+                void state.open(id, state.searchInput.current);
               }}
               onClear={() => {
                 state.clearSearch();
@@ -193,7 +193,7 @@ function LoadedMemory({
             highlight={highlight}
             fitSignal={state.fitSignal}
             t={t}
-            onOpen={(id) => void state.open(id)}
+            onOpen={(id, trigger) => void state.open(id, trigger)}
             onEscape={state.closePanel}
           />
         </div>
@@ -206,7 +206,7 @@ function LoadedMemory({
             canDelete={editable || data.canAdmin}
             locale={locale}
             onClose={state.closePanel}
-            onOpen={(id) => void state.open(id)}
+            onOpen={(id) => void state.open(id, "related")}
             onSave={state.save}
             onDelete={state.remove}
           />

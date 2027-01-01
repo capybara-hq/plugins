@@ -146,7 +146,10 @@ function buildDetailRows(
       ),
     });
   }
-  return rows;
+  return rows.map(({ k, v }) => ({
+    k: <span className="cx-memory-fact">{k}</span>,
+    v: <span className="cx-memory-fact">{v}</span>,
+  }));
 }
 
 function DetailActions(props: {

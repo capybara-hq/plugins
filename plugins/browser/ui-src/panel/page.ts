@@ -173,10 +173,11 @@ export const PANEL_HTML = `<!doctype html>
   .fav svg { width: 14px; height: 14px; }
   img.fav { object-fit: contain; border-radius: 2px; }
   .fav[data-glyph="loading"] { color: var(--cb-accent, #CC4609); }
-  .tab .label { flex: 1; min-width: 0; display: block; height: auto; text-align: left; overflow: hidden; text-overflow: ellipsis; font-weight: inherit; }
+  .tab:has(.x) { min-width: 90px; }
+  .tab .label { flex: 1; min-width: 24px; min-height: 24px; display: block; height: auto; text-align: left; overflow: hidden; text-overflow: ellipsis; font-weight: inherit; }
   .tab .label:hover:not(:disabled) { background: transparent; }
   .tab .label:disabled { color: inherit; }
-  .tab .x { width: 20px; min-width: 20px; height: 20px; border-radius: 4px; color: var(--cb-muted, #5E5E5A); }
+  .tab .x { width: 24px; min-width: 24px; height: 24px; border-radius: 4px; color: var(--cb-muted, #5E5E5A); }
   #tablist .add { align-self: center; color: var(--cb-muted, #5E5E5A); }
 
   /* toolbar */
@@ -204,6 +205,29 @@ export const PANEL_HTML = `<!doctype html>
     #tabs, #forward, #reload, #field { display: none; }
     #tabsbtn { display: flex; }
     #more { display: inline-grid; color: var(--cb-muted, #5E5E5A); }
+  }
+
+  /* Keep the optional metrics out of the tab count and takeover target. */
+  #metrics { display: contents; }
+  @media (max-width: 440px) {
+    #tabsbtn { container-type: inline-size; }
+    @container (width < 58px) {
+      #tabsbtn .fav, #tabsbtn .name { display: none; }
+      #tabsbtn .count { margin: auto; }
+    }
+  }
+  @media (max-width: 380px) {
+    #bar:has(.page-metric:not([hidden])) { height: auto; flex-wrap: wrap; padding-block: 6px; }
+    #metrics:has(.page-metric:not([hidden])) { display: flex; order: 1; flex: 0 0 100%; }
+  }
+  @media (pointer: coarse), (any-pointer: coarse) and (not (any-pointer: fine)) {
+    #bar > button { min-width: 44px; }
+    #bar > button, #field, #menu button, #empty button, #tabs, #tabs button { min-height: 44px; }
+    #tabs button { min-width: 44px; }
+    #tabs .tab { min-width: 110px; }
+    /* Two targets, the favicon, two gaps and the active tab's inline padding. */
+    #tabs .tab:has(.x) { min-width: 130px; }
+    #url { font-size: 16px; }
   }
 
   /* status line: one fixed-height line */
@@ -269,6 +293,14 @@ export const PANEL_HTML = `<!doctype html>
   @media (max-width: 599px), (pointer: coarse) {
     #touchbar button, #pdialog button, #pdialog input, #permission button, #phonehint button, #loopback button, #ports-list button, #site-grants-list button { min-height: 44px; }
     #touchbar button, #pdialog button { padding: 0 16px; }
+    #touchbar button { flex-shrink: 1; min-width: 44px; height: auto; white-space: normal; overflow-wrap: anywhere; }
+  }
+  @media (max-width: 440px) {
+    #touchbar { align-items: stretch; }
+    #touchbar button { padding: 4px 6px; }
+    #touchbar #keyboard { flex-shrink: 0; }
+    #touchbar .grow { display: none; }
+    #touch-handback { margin-left: auto; }
   }
 
   /* menus (narrow: tabs, more) */
@@ -310,7 +342,7 @@ export const PANEL_HTML = `<!doctype html>
     <button type="button" id="reload">${ICONS.reload}</button>
     <button type="button" id="tabsbtn" aria-haspopup="menu"><span class="fav" data-glyph="site">${ICONS.globe}</span><span class="name" id="tabsbtn-name"></span><span class="count" id="tabsbtn-count"></span></button>
     <label id="field"><span id="lock" role="img" hidden>${ICONS.lock}</span><input id="url" type="text" spellcheck="false" autocomplete="off"><span id="urltext"><span id="urltext-host"></span><span id="urltext-path"></span></span></label>
-    <span id="viewport-chip" class="page-metric" hidden></span><span id="location-chip" class="page-metric" role="img" hidden>${ICONS.location}</span>
+    <div id="metrics"><span id="viewport-chip" class="page-metric" hidden></span><span id="location-chip" class="page-metric" role="img" hidden>${ICONS.location}</span></div>
     <button type="button" id="more" aria-haspopup="menu">${ICONS.more}</button>
     <button type="button" id="takeover" class="primary" hidden></button>
     <button type="button" id="handback" class="outline" hidden></button>

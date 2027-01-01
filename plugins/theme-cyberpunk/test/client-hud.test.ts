@@ -145,6 +145,15 @@ describe("run HUD", () => {
     expect(row("Approvals")).toBe("1");
   });
 
+  it("activates the sound switch from its extended label target", () => {
+    renderHud({ reducedMotion: true });
+    const target = document.querySelector<HTMLLabelElement>("label.cx-theme-cyberpunk-hud-sound");
+    expect(target?.control).toBe(switchNamed("Sound"));
+    act(() => target?.click());
+    expect(switchNamed("Sound").getAttribute("aria-checked")).toBe("true");
+    expect(FakeAudioContext.contexts).toBe(0);
+  });
+
   it("keeps sound off by default; the switch stores the choice and plays a confirmation", () => {
     renderHud({});
     expect(localStorage.getItem(SOUND)).toBeNull();

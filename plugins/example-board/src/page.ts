@@ -62,6 +62,7 @@ export function boardHtml(surface: "org" | "conversation"): string {
     margin: 0; padding: 13px 0; border: 1px dashed var(--cb-line); border-radius: 7px;
   }
   form { gap: 8px; margin: 0 1px 14px; }
+  #new label { display: flex; flex: 1; min-width: 0; align-items: center; }
   input {
     border: 1px solid var(--cb-line-strong); background: var(--cb-field); border-radius: 6px;
     padding: 0 8px; height: 32px; flex: 1;
@@ -78,6 +79,7 @@ export function boardHtml(surface: "org" | "conversation"): string {
     .moves { gap: 16px 6px; padding: 10px 0 1px; }
     #summary, form { min-height: 44px; margin-bottom: 6px; }
     article { padding-block: 12px; }
+    #new label { min-height: 44px; }
     input { font-size: 16px; }
   }
 </style>
@@ -92,7 +94,7 @@ export function boardHtml(surface: "org" | "conversation"): string {
     <button type="button" class="primary" id="create" aria-expanded="false" aria-controls="new"></button>
   </div>
   <form id="new" hidden>
-    <input id="title" name="title" maxlength="200" required>
+    <label for="title"><input id="title" name="title" maxlength="200" required></label>
     <button class="primary" type="submit" id="add"></button>
     <button type="button" id="cancel"></button>
   </form>

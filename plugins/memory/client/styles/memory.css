@@ -760,6 +760,8 @@
 /* ---------- List view ---------- */
 
 .cx-memory-list {
+  container-type: inline-size;
+  min-width: 0;
   flex: 1;
   overflow: auto;
 }
@@ -828,6 +830,55 @@
   font-size: var(--cb-type-small-size);
   color: var(--cb-muted);
   text-align: right;
+}
+
+.cx-memory-row-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+/* The detail panel can leave a narrow list even on a wide screen. */
+@container (width < 640px) {
+  .cx-memory-list-head {
+    display: none;
+  }
+
+  .cx-memory-row {
+    display: flex;
+    flex-wrap: wrap;
+    min-height: var(--cb-touch-hit, 44px);
+    row-gap: var(--cb-space-1);
+    padding-block: var(--cb-space-3);
+  }
+
+  .cx-memory-row-path,
+  .cx-memory-row-desc {
+    flex-basis: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .cx-memory-row-num {
+    overflow-wrap: anywhere;
+    text-align: start;
+  }
+
+  .cx-memory-row-label {
+    position: static;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip-path: none;
+  }
+}
+
+@media (any-pointer: coarse) {
+  .cx-memory-row {
+    min-height: var(--cb-touch-hit, 44px);
+  }
 }
 
 /* ---------- Side panel ---------- */
@@ -913,7 +964,16 @@
   cursor: default;
 }
 
+.cx-memory-fact {
+  display: block;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .cx-memory-anchor {
+  display: inline-block;
+  max-width: 100%;
+  outline-offset: -2px;
   color: var(--cb-accent);
 }
 

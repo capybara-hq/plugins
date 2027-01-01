@@ -264,6 +264,10 @@ describe("pdf renderer", () => {
     await vi.waitFor(() => expect(renderedPages(renders)).toEqual([1, 2]));
     expect(renders[0]?.scale).toBeCloseTo(1184 / 600);
 
+    // A narrow toolbar wraps presets together, separate from the zoom controls.
+    const presets = button(root, "actual").parentElement;
+    expect(presets).toBe(button(root, "fit").parentElement);
+    expect(presets).not.toBe(button(root, "zoom-in").parentElement);
     const at = (from: number) => renders.slice(from);
     let mark = renders.length;
     button(root, "actual").click();

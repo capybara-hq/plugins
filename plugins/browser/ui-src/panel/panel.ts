@@ -125,7 +125,7 @@ function wireWindowEvents(panel: PanelController): void {
   ctx.doc.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
     if (!ctx.$("menu").hidden) {
-      closeMenu(ctx);
+      closeMenu(ctx, ctx.$("menu").contains(ctx.doc.activeElement));
       return;
     }
     if (ctx.interactive()) panel.handback();

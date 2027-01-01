@@ -350,6 +350,23 @@ describe("board", () => {
     ]);
   });
 
+  it("keeps the key, due date and long agent name available on a crowded board card", async () => {
+    const agent = { ...PRESET_AGENT, name: "Project-assistant-".repeat(4) };
+    const busy = card({ key: "APP-123456", agent, dueDate: "2020-01-01", priority: 1 });
+    renderPage(
+      { project: "APP" },
+      { queries: { ...QUERIES, "project.board": () => boardResult({ cards: [busy] }) } },
+    );
+    await flush();
+    const body = document.querySelector(`[data-card="${busy.id}"]`);
+    expect(body?.textContent).toContain(busy.key);
+    expect(body?.querySelector('[data-fake-design="StatusMark"]')?.textContent).toBe("Running");
+    expect(body?.textContent).toContain("2020-01-01");
+    expect(body?.textContent).toContain(agent.name);
+    expect(lastProps.Badge?.wrap).toBe(true);
+    expect(lastProps.Text?.truncate).not.toBe(true);
+  });
+
   it("a card shows its type, priority and the agent's run", async () => {
     renderPage(
       { project: "APP" },
