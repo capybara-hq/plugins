@@ -1613,6 +1613,35 @@ describe("design states", () => {
     expect(($(s, "takeover") as HTMLElement).hidden).toBe(false);
   });
 
+  it("returns focus to the last menu trigger on Escape, even after switching menus", async () => {
+    const s = setup({ width: 320 });
+    const sock = await live(s, state({ control: "user" }));
+    await display(sock);
+    // jsdom does not apply the compact media query that reveals these triggers.
+    $(s, "tabsbtn").style.display = "flex";
+    $(s, "more").style.display = "inline-grid";
+    $(s, "tabsbtn").click();
+    $(s, "more").click();
+    expect($(s, "tabsbtn").hasAttribute("aria-expanded")).toBe(false);
+    const w = s.dom.window;
+    expect($(s, "more").getAttribute("aria-expanded")).toBe("true");
+    expect($(s, "menu").contains(w.document.activeElement)).toBe(true);
+    w.document.activeElement?.dispatchEvent(
+      new w.KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    expect(w.document.activeElement).toBe($(s, "more"));
+    expect($(s, "more").hasAttribute("aria-expanded")).toBe(false);
+  });
+
+  it("gives narrow viewport metrics their own row and reserves touch targets", () => {
+    expect(PANEL_HTML).toContain('id="metrics"');
+    expect(PANEL_HTML).toContain(".tab:has(.x) { min-width: 90px; }");
+    expect(PANEL_HTML).toContain("#tabs .tab:has(.x) { min-width: 130px; }");
+    expect(PANEL_HTML).toMatch(/#touchbar button\s*\{[^}]*white-space: normal/);
+    expect(PANEL_HTML).toMatch(/#bar > button\s*\{[^}]*min-width: 44px/);
+    expect(PANEL_HTML).toMatch(/#metrics:has[^{}]+\{[^}]*flex: 0 0 100%/);
+  });
+
   it("a narrow panel merges tabs and address into one button with the tab count", async () => {
     const s = setup({ width: 360 });
     // the tabs menu is for the person in control (the watch state is read-only)
