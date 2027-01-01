@@ -335,6 +335,19 @@ describe("memory page", () => {
     expect(matches()).toBe(false);
   });
 
+  it("wraps memory facts including the source conversation inside narrow detail panels", async () => {
+    render({ answer: openAnswer });
+    await toList();
+    await click(rows()[2]);
+    const values = document.querySelectorAll(".cx-memory-panel-body dd");
+    expect(values).toHaveLength(5);
+    for (const value of values) expect(value.querySelector(".cx-memory-fact")).toBeTruthy();
+    expect(values[4]?.querySelector("a")?.getAttribute("href")).toBe("/chat/conv-1");
+    const css = readFileSync(join(import.meta.dirname, "../client/styles/memory.css"), "utf8");
+    expect(css).toMatch(/\.cx-memory-fact\s*\{[^{}]*white-space: normal;/);
+    expect(css).toMatch(/\.cx-memory-fact\s*\{[^{}]*overflow-wrap: anywhere;/);
+  });
+
   it("adds the named detail region to the tab order only while it overflows", async () => {
     render({ answer: openAnswer });
     await toList();
@@ -539,6 +552,8 @@ describe("memory page", () => {
     await toList();
     await click(rows()[0]);
     expect(calls.at(-1)?.payload).toMatchObject({ accountId: BEN, agentId: AGENT });
+    expect(document.querySelector(".cx-memory-panel-body dd a")).toBeNull();
+    expect(text()).toContain("conv-1");
     expect(buttons("Edit")).toHaveLength(0);
     expect(buttons("Delete")).toHaveLength(1);
   });

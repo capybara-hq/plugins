@@ -964,7 +964,16 @@
   cursor: default;
 }
 
+.cx-memory-fact {
+  display: block;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .cx-memory-anchor {
+  display: inline-block;
+  max-width: 100%;
+  outline-offset: -2px;
   color: var(--cb-accent);
 }
 
