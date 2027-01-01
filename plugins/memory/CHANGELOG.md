@@ -1,5 +1,13 @@
 # @capybara-hq/plugin-memory
 
+## 0.1.0-rc.24
+
+### Patch Changes
+
+- 302ff28: Wrap memory timestamps and the source conversation link in narrow detail panels.
+- 5beefd9: Return keyboard focus to the original memory or the current graph or list selection when closing details after a view change.
+- 7b0bd9e: Fit memory paths, descriptions and recall information in narrow lists and return keyboard focus to the selected row after closing its details.
+
 ## 0.1.0-rc.23
 
 ### Patch Changes

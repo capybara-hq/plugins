@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-file-preview
 
+## 0.1.0-rc.12
+
+### Patch Changes
+
+- 5b88442: Give code, spreadsheet, archive and PDF actions larger touch targets and keep PDF controls reachable in narrow panes.
+
 ## 0.1.0-rc.11
 
 ### Patch Changes

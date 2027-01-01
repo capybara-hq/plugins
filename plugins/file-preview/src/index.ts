@@ -10,7 +10,7 @@ import { PREVIEWERS, toProvider } from "./previewers.js";
  */
 export default defineExtension({
   name: "file-preview",
-  version: "0.1.0-rc.11",
+  version: "0.1.0-rc.12",
   sdk: "^0.1.0-rc.130",
   provides: [
     {

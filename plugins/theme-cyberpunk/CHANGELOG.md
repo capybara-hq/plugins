@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-theme-cyberpunk
 
+## 0.1.0-rc.25
+
+### Patch Changes
+
+- 56eec0a: Wrap narrow startup messages and enlarge the touch targets for skipping startup and changing sound in the Cyberpunk theme.
+
 ## 0.1.0-rc.24
 
 ### Patch Changes

@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-collab
 
+## 0.1.0-rc.23
+
+### Patch Changes
+
+- 6f0c904: Keep work item keys together on narrow boards and wrap metadata and long names within each card.
+
 ## 0.1.0-rc.22
 
 ### Patch Changes
