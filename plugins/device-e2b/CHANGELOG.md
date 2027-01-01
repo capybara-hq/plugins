@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-device-e2b
 
+## 0.1.0-rc.50
+
+### Patch Changes
+
+- bc2f0cb: Allow the kernel to request the running kernel identity from the shared supervisor for paired Docker admission. Rebuild the E2B template with the updated agent digest.
+
 ## 0.1.0-rc.49
 
 No changes in this release.
