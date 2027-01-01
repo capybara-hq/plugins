@@ -343,28 +343,33 @@ function useMemoryDetailActions(
 
   const searchInput = useRef<HTMLInputElement>(null);
   const panelRef = useRef<HTMLElement>(null);
-  const hitFocus = useRef<"panel" | "search" | null>(null);
+  const returnFocus = useRef<HTMLElement | null>(null);
+  const focusPanel = useRef(false);
   useLayoutEffect(() => {
-    // The hit unmounts. Focus the same aside across the loading and loaded states.
-    if (hits === null && openId !== null && hitFocus.current === "panel") {
+    // List and search results share the same panel through loading and display.
+    if (hits === null && openId !== null && focusPanel.current) {
       panelRef.current?.focus();
-      hitFocus.current = "search";
+      focusPanel.current = false;
     }
   }, [hits, openId]);
 
   const closePanel = useCallback(() => {
-    if (hitFocus.current === "search" && panelRef.current?.contains(document.activeElement)) {
-      searchInput.current?.focus();
-    }
-    hitFocus.current = null;
+    if (panelRef.current?.contains(document.activeElement)) returnFocus.current?.focus();
+    returnFocus.current = null;
+    focusPanel.current = false;
     openRef.current = null;
     setOpenId(null);
     setDetail(null);
   }, []);
 
   const open = useCallback(
-    (memoryId: string, fromHit = false) => {
-      hitFocus.current = fromHit ? "panel" : null;
+    (memoryId: string, trigger: HTMLElement | "related" | null = null) => {
+      if (trigger !== "related") returnFocus.current = trigger;
+      focusPanel.current = trigger !== null;
+      if (focusPanel.current && openRef.current === memoryId && panelRef.current) {
+        panelRef.current.focus();
+        focusPanel.current = false;
+      }
       clearSearch();
       return openMemoryAction(
         closePanel,

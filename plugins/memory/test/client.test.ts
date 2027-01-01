@@ -252,6 +252,66 @@ describe("memory page", () => {
     expect(rows().map((r) => r.dataset.memoryId)).toEqual(["m2", "m3", "m1"]);
   });
 
+  it.each(["en", "zh"] as const)(
+    "keeps recall labels in compact list rows (%s)",
+    async (locale) => {
+      render({ locale });
+      await click(buttons(locale === "en" ? "List" : "列表")[0]);
+      const row = rows()[0];
+      expect(row?.textContent).toContain(locale === "en" ? "Recalled" : "被想起");
+      expect(row?.textContent).toContain(locale === "en" ? "Last recalled" : "最近想起");
+      const css = readFileSync(join(import.meta.dirname, "../client/styles/memory.css"), "utf8");
+      expect(css).toMatch(/\.cx-memory-list\s*\{[^}]*container-type: inline-size;/);
+      expect(css).toMatch(/@container [^{]+\{\s*\.cx-memory-list-head\s*\{\s*display: none;/);
+      expect(css).toMatch(/\.cx-memory-row\s*\{[^}]*min-height: var\(--cb-touch-hit, 44px\);/);
+    },
+  );
+
+  it("moves focus from a memory row into details and back on close", async () => {
+    render({ answer: openAnswer });
+    await toList();
+    const row = rows()[1];
+    row?.focus();
+    await click(row);
+    expect(document.activeElement).toBe(document.querySelector(".cx-memory-panel"));
+    const close = document.querySelector<HTMLButtonElement>(".cx-memory-panel-head button");
+    close?.focus();
+    await click(close ?? undefined);
+    expect(document.activeElement).toBe(row);
+  });
+
+  it("refocuses an open detail panel when its row is activated again", async () => {
+    render({ answer: openAnswer });
+    await toList();
+    const row = rows()[1];
+    await click(row);
+    row?.focus();
+    await click(row);
+    expect(document.activeElement).toBe(document.querySelector(".cx-memory-panel"));
+  });
+
+  it("returns to the original list row after following a related memory", async () => {
+    render({
+      answer: (c) => {
+        const n = NODES.find((item) => item.id === c.payload.memoryId);
+        if (!n) throw new Error("Unexpected memory");
+        const detail = { ...detailOf(n), links: [{ path: "coffee", targetId: "m1" }] };
+        return { view: { blocks: [] as [], data: { detail } } };
+      },
+    });
+    await toList();
+    const row = rows().find((r) => r.dataset.memoryId === "m2");
+    await click(row);
+    await click(document.querySelector<HTMLButtonElement>("button.cx-memory-link") ?? undefined);
+    const panel = document.querySelector(".cx-memory-panel");
+    expect(panel?.textContent).toContain("Body of user/coffee.md");
+    expect(document.activeElement).toBe(panel);
+    const close = document.querySelector<HTMLButtonElement>(".cx-memory-panel-head button");
+    close?.focus();
+    await click(close ?? undefined);
+    expect(document.activeElement).toBe(row);
+  });
+
   it("lowers the height floor only for the framed two-column graph", async () => {
     // jsdom has no layout. Check the media rule and match its selector against the real views.
     const css = readFileSync(join(import.meta.dirname, "../client/styles/memory.css"), "utf8");
