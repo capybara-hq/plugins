@@ -375,14 +375,17 @@ function CardBody({
   ];
   return (
     <Stack gap={8}>
-      <Stack direction="row" gap={8} align="center" justify="between">
+      <Stack direction="row" gap={4} align="center" justify="between" wrap>
         <Text variant="small" tone="muted">
           {card.key}
         </Text>
-        <Stack direction="row" gap={4} align="center">
-          <Badge tone={card.type === BUG_TYPE ? "fail" : "default"}>{typeName}</Badge>
+        <Stack direction="row" gap={4} align="center" wrap>
+          <Badge wrap tone={card.type === BUG_TYPE ? "fail" : "default"}>
+            {typeName}
+          </Badge>
           {showStatus && (
             <Badge
+              wrap
               tone={
                 card.statusCategory === "in_progress" || card.statusCategory === "review"
                   ? "accent"
@@ -393,13 +396,13 @@ function CardBody({
             </Badge>
           )}
           {card.priority !== 0 && (
-            <Badge tone={card.priority === 1 ? "warn" : "default"}>
+            <Badge wrap tone={card.priority === 1 ? "warn" : "default"}>
               {t(PRIORITY_LABEL[card.priority] ?? COPY.none)}
             </Badge>
           )}
           {card.dueDate !== null &&
             (overdue ? (
-              <Badge tone="fail">{`${t(COPY.overdue)} ${card.dueDate}`}</Badge>
+              <Badge wrap tone="fail">{`${t(COPY.overdue)} ${card.dueDate}`}</Badge>
             ) : (
               <Text variant="small" tone="muted">
                 {card.dueDate}
@@ -407,13 +410,13 @@ function CardBody({
             ))}
         </Stack>
       </Stack>
-      <Text>{card.title}</Text>
+      <Text pre>{card.title}</Text>
       {(people.length > 0 || card.awaitingMe) && (
-        <Stack direction="row" gap={8} align="center" justify="between">
+        <Stack direction="row" gap={4} align="center" justify="between" wrap>
           <Stack direction="row" gap={8} align="center">
             {people.length > 0 && <AvatarStack items={people} />}
             {card.agent !== null && (
-              <Text variant="small" tone="muted" truncate>
+              <Text variant="small" tone="muted" pre>
                 {card.agent.name}
               </Text>
             )}
