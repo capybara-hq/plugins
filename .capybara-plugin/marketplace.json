@@ -639,7 +639,7 @@
     },
     {
       "name": "theme-cyberpunk",
-      "version": "0.1.0-rc.24",
+      "version": "0.1.0-rc.25",
       "summary": {
         "en": "Apply a cyberpunk theme with custom visuals and optional sound effects.",
         "zh": "提供赛博朋克风格的平台主题、界面动效与可选音效。"
@@ -671,8 +671,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-theme-cyberpunk",
-          "version": "0.1.0-rc.24",
-          "integrity": "sha512-I4oOKIZwLZkRLukuWPgmtYozcaHT+1Nk4j5M4Y1J3CQ5CjGcQSPlxGWn5afbnFx+lrqAhl1vklPlsIE4C5Zokw=="
+          "version": "0.1.0-rc.25",
+          "integrity": "sha512-Fd52sqvk//KiQ1rF8mjaxJz2arOjbYt/A+F4blJFeM0DZM4Hpr0caLnSURKN7CDFOpeSIX7TKPUg6TYgozSy5g=="
         }
       }
     },
@@ -728,7 +728,7 @@
     },
     {
       "name": "memory",
-      "version": "0.1.0-rc.23",
+      "version": "0.1.0-rc.24",
       "summary": {
         "en": "Let agents remember each member across conversations, with search and a memory page.",
         "zh": "让智能体跨对话记住每位成员的偏好与信息，并支持检索管理。"
@@ -785,14 +785,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-memory",
-          "version": "0.1.0-rc.23",
-          "integrity": "sha512-lbU0oN6Trtb4tFiCrhxHdwPTqSFt0tLc+4hoEVcmdgo4pqdg3JZHVX9HoWh1w9wd5gdA5j4oP+JDDqK5JEEJEQ=="
+          "version": "0.1.0-rc.24",
+          "integrity": "sha512-hqrZA2e+6zPknCu5R4WF//4nhgCtnDRfNmQvXNxuMLxLV8MCm5pCdlbdm4vn1vbWwMY+1+gWCfc2YA5kVNQwKQ=="
         }
       }
     },
     {
       "name": "file-preview",
-      "version": "0.1.0-rc.11",
+      "version": "0.1.0-rc.12",
       "summary": {
         "en": "Preview code, documents, spreadsheets, PDFs, SVGs, and archives inline in conversations.",
         "zh": "在对话中直接预览代码、文档、表格、PDF、SVG 和压缩包。"
@@ -839,8 +839,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-file-preview",
-          "version": "0.1.0-rc.11",
-          "integrity": "sha512-JDyflrDc+DD5m0jPxU8whUrpQRVzJ++Pg64+9uMFgKb/LnJCHr6FRHuT9U7fned/MHByv/npRvyhj5YS+cOk7g=="
+          "version": "0.1.0-rc.12",
+          "integrity": "sha512-QgvEL1+NDv2Uh8lUJC+MGy97HOVqF7x1uJIgyU5ns1uk2vUiAgxjBdGMc87KSYYdSHPqGYWSBU8s6dDUTywLeg=="
         }
       }
     },
@@ -1144,7 +1144,7 @@
     },
     {
       "name": "browser",
-      "version": "0.1.0-rc.36",
+      "version": "0.1.0-rc.37",
       "summary": {
         "en": "Let agents use a real browser on the device, with live viewing and manual takeover.",
         "zh": "让智能体在设备中操作真实浏览器，支持实时查看与人工接管。"
@@ -1262,14 +1262,14 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-browser",
-          "version": "0.1.0-rc.36",
-          "integrity": "sha512-UNa20YsYTtFk5Fgq/P84E/DsQ6YfaewIvGzU3IGnBpg07gHkIvcX6KhMIzh012T6g7knGlsDKu0hutvVfNDe/g=="
+          "version": "0.1.0-rc.37",
+          "integrity": "sha512-baH6edqRI5NIlC0Zs3ekbYaowCxQAK2T7RY+nT3OBxjs1VLXqI9X4jnzwQtj90oGdes820z8LNmw97LG5NvjvQ=="
         }
       }
     },
     {
       "name": "collab",
-      "version": "0.1.0-rc.22",
+      "version": "0.1.0-rc.23",
       "summary": {
         "en": "Manage projects, requirements, tasks, bugs, and decisions with people and agents together.",
         "zh": "让人与智能体共同管理项目、需求、任务、缺陷与决策产物。"
@@ -1390,8 +1390,8 @@
       "source": {
         "npm": {
           "package": "@capybara-hq/plugin-collab",
-          "version": "0.1.0-rc.22",
-          "integrity": "sha512-7Gi+bARMz+MkA+XCJoSX5gYeEwrEPVlU3GQPz4rzGMQ1+yrFHhCAuwEuuLI5OPM59fp+/+gckae5bCUpN2FjiA=="
+          "version": "0.1.0-rc.23",
+          "integrity": "sha512-h6I3U3vrJkeX3NQLzOtvrf4FxYFb+sOjGWoVTLgImnxNn+21XhXIVsoOIcFUNJpMU8F+HGCFg6u52U0AMdVjbw=="
         }
       }
     },

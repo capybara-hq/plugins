@@ -1,5 +1,11 @@
 # @capybara-hq/plugin-browser
 
+## 0.1.0-rc.37
+
+### Patch Changes
+
+- ffa563e: Keep tab counts and viewport information separate in narrow browser panels, enlarge touch targets and return keyboard focus after closing a menu with Escape.
+
 ## 0.1.0-rc.36
 
 ### Patch Changes
