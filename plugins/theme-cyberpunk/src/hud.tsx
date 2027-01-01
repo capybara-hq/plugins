@@ -295,7 +295,7 @@ export function RunHud({ conversationId }: ComponentProps<"conversation.properti
             </label>
           </Stack>
           <Tooltip content={soundHelp}>
-            <span className={cx("hud-sound")}>
+            <label htmlFor={soundId} className={cx("hud-sound")}>
               <Switch
                 id={soundId}
                 checked={sound}
@@ -303,7 +303,7 @@ export function RunHud({ conversationId }: ComponentProps<"conversation.properti
                 label={soundLabel}
                 aria-describedby={soundDescId}
               />
-            </span>
+            </label>
           </Tooltip>
         </Stack>
         <span id={soundDescId} hidden>

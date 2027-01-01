@@ -73,6 +73,16 @@ const with_ = (decl: string) => styleRules.filter((r) => r.body.includes(decl));
 const flat = (r: Rule) => r.chain.join(" > ");
 
 describe("cyberpunk.css", () => {
+  it("reserves compact targets and allows the boot message to wrap", () => {
+    const compact = with_("min-height: var(--cb-touch-hit, 44px)").map(flat);
+    for (const name of ["boot-skip", "hud-sound"]) {
+      expect(compact.some((rule) => rule.includes("pointer: coarse") && rule.includes(name))).toBe(
+        true,
+      );
+    }
+    expect(with_("white-space: normal").some((r) => flat(r).includes("boot-label"))).toBe(true);
+  });
+
   it("scopes every rule through :root:has(the theme token), so portaled parts get it too", () => {
     for (const r of styleRules) {
       const top = r.chain.find((p) => !p.startsWith("@"));

@@ -806,6 +806,25 @@
     cursor: pointer;
     pointer-events: auto;
   }
+  @media (max-width: 599px), (pointer: coarse), (any-pointer: coarse) and (not (any-pointer: fine)) {
+    & .cx-theme-cyberpunk-boot-skip,
+    & .cx-theme-cyberpunk-hud-sound,
+    & .cx-theme-cyberpunk-hud-sound-label {
+      min-height: var(--cb-touch-hit, 44px);
+    }
+    & .cx-theme-cyberpunk-hud-sound,
+    & .cx-theme-cyberpunk-hud-sound-label {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: var(--cb-touch-hit, 44px);
+      cursor: pointer;
+    }
+    & .cx-theme-cyberpunk-boot-label {
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+  }
   & .cx-theme-cyberpunk-boot-skip:hover {
     background: var(--cb-accent);
     color: var(--cb-on-accent);
