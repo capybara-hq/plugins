@@ -58,6 +58,8 @@ The kernel, the plugin SDK, the test kit and the plugin toolchain (`capybara-plu
 [capybara-hq/core](https://github.com/capybara-hq/core). [AGENTS.md](AGENTS.md) has the repository
 rules, and [`.agents/skills/`](.agents/skills) the guides for writing plugins.
 
+For page, panel and preview examples, see [Plugin UI layout and verification](docs/plugin-ui-layout.md).
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and the
