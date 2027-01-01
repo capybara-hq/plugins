@@ -280,6 +280,50 @@ describe("memory page", () => {
     expect(document.activeElement).toBe(row);
   });
 
+  it.each(["list to graph", "graph to list", "pointer to keyboard"])(
+    "restores the current memory when closing details after switching from %s",
+    async (transition) => {
+      const memory = node("m2", "feedback/reply-in-chinese.md", 1000);
+      render({ answer: openAnswer, data: pageData({ nodes: [memory], edges: [], total: 1 }) });
+      if (transition === "list to graph") {
+        await toList();
+        await click(rows()[0]);
+        await click(buttons("Graph")[0]);
+      } else {
+        const canvas = document.querySelector("canvas") as HTMLCanvasElement;
+        if (transition === "pointer to keyboard") {
+          vi.spyOn(graph, "hitTest").mockImplementation((sim) =>
+            sim.nodes.findIndex((n) => n.id === "m2"),
+          );
+          await act(async () => {
+            for (const type of ["pointerdown", "pointerup"]) {
+              canvas.dispatchEvent(new PointerEvent(type, { pointerId: 1, bubbles: true }));
+            }
+          });
+        } else {
+          await act(async () => {
+            canvas.focus();
+            for (const key of ["Home", "Enter"]) {
+              canvas.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+            }
+          });
+          await toList();
+        }
+      }
+      await flush();
+      const close = buttons("Close")[0];
+      expect(close).toBeDefined();
+      await act(async () => close?.focus());
+      await click(close);
+      if (transition === "graph to list") {
+        expect(document.activeElement).toBe(rows()[0]);
+      } else {
+        expect(document.activeElement).toBe(document.querySelector("canvas"));
+        expect(document.querySelector(".cx-memory-live")?.textContent).toContain(memory.path);
+      }
+    },
+  );
+
   it("refocuses an open detail panel when its row is activated again", async () => {
     render({ answer: openAnswer });
     await toList();
@@ -633,6 +677,35 @@ describe("memory page", () => {
     await click(buttons("Clear search")[0]);
     expect(document.querySelector(".cx-memory-list")?.hasAttribute("inert")).toBe(false);
     expect(text()).toContain("3 memories");
+  });
+
+  it("returns focus to search when results make the detail opener inert", async () => {
+    render({
+      answer: (c) =>
+        c.actionId === "search"
+          ? { view: { blocks: [], data: { hits: [{ ...NODES[0], snippet: "espresso" }] } } }
+          : openAnswer(c),
+    });
+    await toList();
+    await click(rows().find((row) => row.dataset.memoryId === NODES[0]?.id));
+    await flush();
+    const input = document.querySelector('input[type="search"]') as HTMLInputElement;
+    await act(async () => {
+      input.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(
+        input,
+        "coffee",
+      );
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => input.form?.requestSubmit());
+    await flush();
+    expect(rows()[0]?.closest("[inert]")).toBeTruthy();
+    const close = buttons("Close")[0];
+    await act(async () => close?.focus());
+    expect(document.activeElement === close).toBe(true);
+    await click(close);
+    expect(document.activeElement === input).toBe(true);
   });
 
   it("keeps search results above an inert graph and reveals the selected hit", async () => {
