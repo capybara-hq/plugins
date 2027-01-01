@@ -179,6 +179,24 @@ describe("the main flow", () => {
     expect(seen?.aborted).toBe(false);
   });
 
+  it("sizes preview actions for touch and lets narrow PDF controls wrap", () => {
+    stops.push(startApp({ loadRenderer: async () => vi.fn<Renderer>() }));
+    const css = [...document.head.querySelectorAll("style")].map((e) => e.textContent).join("\n");
+    expect(css).toMatch(/\.cap-pdf-bar\s*\{[^}]*flex-wrap: wrap/);
+    const touch = css.slice(css.indexOf("@media (pointer: coarse)"));
+    for (const part of [
+      ".cap-pdf-bar button",
+      ".cap-code-bar button",
+      ".cap-sheet-tab",
+      ".cap-zip-row",
+    ]) {
+      expect(touch).toContain(part);
+    }
+    expect(touch).toMatch(/\.cap-sheet-tab\s*\{[^}]*flex: none/);
+    expect(touch).toContain("min-width: 44px");
+    expect(touch).toContain("min-height: 44px");
+  });
+
   it("paints no ground before init: Canvas would flash light in the host's dark pane", () => {
     const render = vi.fn<Renderer>(async () => {});
     stops.push(startApp({ loadRenderer: async () => render }));

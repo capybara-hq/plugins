@@ -113,7 +113,9 @@ const MAX_CANVAS_PIXELS = 16_777_216;
 
 const CSS = `
 .cap-pdf { display: flex; flex-direction: column; height: 100%; font-family: ${THEME.font}; }
-.cap-pdf-bar { display: flex; align-items: center; gap: 4px; padding: 4px 8px; flex: none;
+.cap-pdf-bar, .cap-pdf-controls { display: flex; align-items: center; justify-content: flex-end; gap: 4px; }
+.cap-pdf-controls { flex-wrap: wrap; }
+.cap-pdf-bar { padding: 4px 8px; flex: none;
   border-bottom: 1px solid ${THEME.border}; background: ${THEME.panel};
   color: ${THEME.foreground}; font-size: 12px; }
 .cap-pdf-bar button { font: inherit; color: inherit; background: transparent; cursor: pointer;
@@ -250,7 +252,13 @@ function buildPdfFrame(
   const zoomIn = createToolbarButton(doc0, "zoom-in", "+", s.zoomIn);
   const fitButton = createToolbarButton(doc0, "fit", s.fit, s.fit);
   const actualButton = createToolbarButton(doc0, "actual", "100%", s.actual);
-  bar.append(indicator, zoomOut, zoomLabel, zoomIn, fitButton, actualButton);
+  const zoom = doc0.createElement("div");
+  zoom.className = "cap-pdf-controls";
+  zoom.append(zoomOut, zoomLabel, zoomIn);
+  const presets = doc0.createElement("div");
+  presets.className = "cap-pdf-controls";
+  presets.append(fitButton, actualButton);
+  bar.append(indicator, zoom, presets);
   const scroller = doc0.createElement("div");
   scroller.className = "cap-pdf-pages";
   scroller.tabIndex = 0;

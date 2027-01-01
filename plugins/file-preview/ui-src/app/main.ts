@@ -49,6 +49,19 @@ body { font: 14px/1.5 ${THEME.font}; color: ${THEME.foreground}; background: ${T
   :has(> .cap-scroll-region:focus-visible)::after { outline-color: Highlight; }
 }
 .cap-content { height: 100%; }
+/* Embedded renderers also appear inside an archive, where the pane can be much
+   narrower than the viewport. Keep actions usable without widening the pane. */
+.cap-content .cap-code-bar button { min-height: 24px; }
+.cap-content .cap-pdf-bar { flex-wrap: wrap; }
+@media (pointer: coarse), (any-pointer: coarse) and (not (any-pointer: fine)) {
+  /* The tab strip scrolls. A fixed minimum must not let long sheet names shrink. */
+  .cap-content .cap-sheet-tab { flex: none; }
+  .cap-content .cap-pdf-bar button, .cap-content .cap-code-bar button,
+  .cap-content .cap-sheet-tab, .cap-content .cap-zip-row {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
 .cap-status { position: absolute; inset: 0; background: ${THEME.background}; }
 .cap-state { padding: 24px; text-align: center; color: ${THEME.mutedForeground}; }
 .cap-error-title { font-weight: 600; color: ${THEME.foreground}; }
