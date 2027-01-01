@@ -216,3 +216,15 @@ it("uses scoped requests, preserves focus across live updates and restores it af
   expect(get("#status").textContent).toContain("保存更改失败");
   expect(get("#title").value).toBe("Retain me");
 });
+
+it.each(["org", "conversation"] as const)(
+  "reserves a touch label around the %s card title",
+  (surface) => {
+    const html = boardHtml(surface);
+    document.body.innerHTML = html;
+    expect(document.querySelector('#new label[for="title"] > input#title')).not.toBeNull();
+    expect(html).toMatch(
+      /@media \(pointer: coarse\)[^{]*\{[^@]*#new label\s*\{[^}]*min-height: 44px/,
+    );
+  },
+);
