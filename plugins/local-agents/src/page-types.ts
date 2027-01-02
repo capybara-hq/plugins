@@ -16,7 +16,11 @@ export const QUERY_USAGE = "usage";
 /** Both setup operations accept exactly {deviceId}. Setup never refreshes the fleet. */
 export const ACTION_SETUP = "setup";
 export type SetupState = "unknown" | "setup" | "waiting" | "restarting" | "blocked" | "running";
-export type SetupResult = { state: SetupState; name?: string };
+export type SetupResult = {
+  state: SetupState;
+  reason?: "approval" | "denied" | "timeout";
+  name?: string;
+};
 /** Both preference actions require deviceId and kind. Defaults replace only the options. */
 export const ACTION_SET_SHOW_IN_PICKER = "setShowInPicker";
 export const ACTION_SET_DEFAULTS = "setDefaults";

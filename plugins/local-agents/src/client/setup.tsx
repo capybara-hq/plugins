@@ -20,6 +20,11 @@ const unknown = words(
   "无法确认设备状态。请检查连接和主机服务设置。",
   "Device status unavailable. Check the connection and host service settings.",
 );
+const reasons = {
+  approval: words("请在电脑上批准", "Approve on your computer"),
+  timeout: words("已请求启动，还没收到结果", "Start requested. No result yet."),
+  denied: words("已在这台电脑上拒绝启动。", "Start denied on this computer."),
+};
 const messages = {
   setup: words("启动服务并检测工具", "Start the service and detect tools"),
   waiting: COPY.checkingService,
@@ -85,6 +90,20 @@ export function Setup({ deviceId }: { deviceId: string }) {
   return <DeviceSetup key={deviceId} deviceId={deviceId} />;
 }
 
+function setupControls(
+  state: SetupResult["state"],
+  reason: SetupResult["reason"],
+  exhausted: boolean,
+) {
+  if (state === "waiting" && exhausted && !reason) reason = "timeout";
+  const message = reason ? reasons[reason] : messages[state];
+  const retry = reason === "timeout" ? words("再次检测", "Check again") : COPY.retry;
+  const canStart = state === "setup" || state === "blocked" || reason === "timeout";
+  const canRefresh = state === "unknown" || (reason === "approval" && exhausted);
+  const refresh = reason === "approval" ? COPY.latestStatus : COPY.retry;
+  return { message, retry, canStart, canRefresh, refresh };
+}
+
 function DeviceSetup({ deviceId }: { deviceId: string }) {
   const { t } = useLocale();
   const query = usePluginQuery<SetupResult>(QUERY_SETUP_STATUS, { deviceId }, { staleMs: 0 });
@@ -96,12 +115,17 @@ function DeviceSetup({ deviceId }: { deviceId: string }) {
   const state = name && result ? result.state : "unknown";
   const restarting = state === "restarting" ? [deviceId] : [];
   const polling = usePolling(
-    state === "waiting",
+    state === "waiting" || result?.reason === "timeout",
     false,
     query.refetch,
     result ? restarting : undefined,
   );
   const delayed = state === "restarting" && polling.delayed(deviceId);
+  const { message, retry, canStart, canRefresh, refresh } = setupControls(
+    state,
+    result?.reason,
+    polling.exhausted,
+  );
   const header = { title: t(setupTitle) };
   if (query.status === "loading") return <DetailPage header={header} loading={{ blocks: 1 }} />;
   async function setup() {
@@ -123,7 +147,7 @@ function DeviceSetup({ deviceId }: { deviceId: string }) {
         {name && <DeviceName name={name} online={state === "unknown" ? undefined : true} />}
         <Card>
           <Stack gap={12}>
-            <Text variant="h3">{t(delayed ? COPY.restartDelayed : messages[state])}</Text>
+            <Text variant="h3">{t(delayed ? COPY.restartDelayed : message)}</Text>
             {state === "setup" && (
               <>
                 <Text tone="muted">
@@ -147,20 +171,20 @@ function DeviceSetup({ deviceId }: { deviceId: string }) {
             {name && state !== "setup" && state !== "running" && <DeviceLink deviceId={deviceId} />}
             {error && <Text tone="fail">{error}</Text>}
             <Stack direction="row" gap={8} wrap>
-              {(state === "setup" || state === "blocked") && (
-                <Button variant="primary" loading={starting} onClick={setup}>
-                  {t(state === "setup" ? words("启动并检测", "Start and detect") : COPY.retry)}
+              {canStart && (
+                <Button variant="primary" loading={starting} disabled={starting} onClick={setup}>
+                  {t(state === "setup" ? words("启动并检测", "Start and detect") : retry)}
                 </Button>
               )}
               {delayed && <Button onClick={query.refetch}>{t(COPY.latestStatus)}</Button>}
-              {(state === "unknown" || (state === "waiting" && polling.exhausted)) && (
+              {canRefresh && (
                 <Button
                   onClick={() => {
                     polling.reset();
                     query.refetch();
                   }}
                 >
-                  {t(COPY.retry)}
+                  {t(refresh)}
                 </Button>
               )}
               <BackToList />
