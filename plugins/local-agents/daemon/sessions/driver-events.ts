@@ -7,6 +7,7 @@ import type {
   ExternalTurnFailureCode,
 } from "@capybara-hq/plugin-sdk";
 import { parseExternalEvents } from "@capybara-hq/plugin-sdk";
+import { deepFreeze } from "../drivers/approval-review.js";
 import { toExternalEvents } from "../events.js";
 import { failureFields } from "../failure.js";
 import { type DriverEvent, OPEN_REQUESTS_MAX } from "../protocol.js";
@@ -181,26 +182,68 @@ function recordOpenRequests(
   e: Extract<DriverEvent, { type: "request" }>,
   turnId: string,
   events: ExternalEvent[],
-): void {
+): { superseded: string[]; accepted: ExternalEvent[] } {
+  const superseded: string[] = [];
+  const accepted: ExternalEvent[] = [];
   for (const event of events) {
-    if (event.type !== "external_request") continue;
-    const { requestId, options } = event.payload;
-    live.requests.set(requestId, e);
+    if (event.type !== "external_request") {
+      accepted.push(event);
+      continue;
+    }
+    const { requestId, options, review } = event.payload;
+    if (live.requests.has(requestId)) {
+      // Minimal collision guard: close the active request and reject the duplicate without renumbering.
+      live.requests.delete(requestId);
+      live.meta.openRequests = (live.meta.openRequests ?? []).filter(
+        (r) => r.requestId !== requestId,
+      );
+      superseded.push(requestId);
+      continue;
+    }
+    const frozenOptions = deepFreeze(
+      options.flatMap((o) => (o.answer ? [{ id: o.id, decision: o.answer.decision }] : [])),
+    );
+    live.requests.set(requestId, {
+      requestId,
+      driverRequestId: e.requestId,
+      turnId,
+      options: frozenOptions,
+      ...(review !== undefined && { review: deepFreeze(review) }),
+    });
     live.meta.openRequests = [
       ...(live.meta.openRequests ?? []).filter((r) => r.requestId !== requestId),
       {
         requestId,
         turnId,
-        options: options.flatMap((o) =>
-          o.answer ? [{ id: o.id, decision: o.answer.decision }] : [],
-        ),
+        options: frozenOptions.map((o) => ({ id: o.id, decision: o.decision })),
       },
     ];
     if (live.meta.openRequests.length > OPEN_REQUESTS_MAX) {
       const dropped = live.meta.openRequests.shift();
       if (dropped) live.requests.delete(dropped.requestId);
     }
+    accepted.push(event);
   }
+  return { superseded, accepted };
+}
+
+async function handleRequestClosedEvent(
+  ctx: SessionContext,
+  live: Live,
+  e: Extract<DriverEvent, { type: "request_closed" }>,
+): Promise<void> {
+  const [event] = toExternalEvents(e);
+  if (event?.type !== "external_request_closed") return;
+  const { requestId, reason } = event.payload;
+  const hadLive = live.requests.delete(requestId);
+  const open = live.meta.openRequests ?? [];
+  const nextOpen = open.filter((r) => r.requestId !== requestId);
+  const hadOpen = nextOpen.length !== open.length;
+  if (!hadLive && !hadOpen) return;
+  live.meta.openRequests = nextOpen;
+  if (!live.requests.size) ctx.observationChanged?.(live);
+  await ctx.store.write(live.meta);
+  await emitExternal(ctx, live.meta.conversationId, closeEvents([requestId], reason));
 }
 
 async function handleRequestEvent(
@@ -214,12 +257,34 @@ async function handleRequestEvent(
     return;
   }
   const events = toExternalEvents(e, { treeId: live.binding.treeId, turnId });
+  const hasRequest = events.some((ev) => ev.type === "external_request");
+  if (!hasRequest) {
+    // No usable options remained (e.g. approval_unavailable notice): emit immediately and stay running.
+    await emitExternal(ctx, live.meta.conversationId, events);
+    return;
+  }
   const waiting = live.requests.size > 0;
-  recordOpenRequests(live, e, turnId, events);
-  if (!waiting && live.requests.size) ctx.observationChanged?.(live);
+  const { superseded, accepted } = recordOpenRequests(live, e, turnId, events);
+  if (waiting !== live.requests.size > 0) ctx.observationChanged?.(live);
   await ctx.store.write(live.meta);
-  await emitExternal(ctx, live.meta.conversationId, events);
-  await emitState(ctx, live.meta.conversationId, "waiting");
+  if (superseded.length > 0) {
+    await emitExternal(ctx, live.meta.conversationId, closeEvents(superseded, "superseded"));
+    const refusal =
+      e.options.find((o) => o.decision === "deny") ??
+      e.options.find((o) => o.decision === "cancel");
+    if (refusal) {
+      await live.driver.answer(e.requestId, refusal.id).catch((err: unknown) => {
+        ctx.log(`duplicate request refusal: ${String(err)}`);
+      });
+    }
+  }
+  const acceptedRequest = accepted.some((ev) => ev.type === "external_request");
+  if (accepted.length > 0) {
+    await emitExternal(ctx, live.meta.conversationId, accepted);
+  }
+  if (acceptedRequest) {
+    await emitState(ctx, live.meta.conversationId, "waiting");
+  }
 }
 
 async function applyDriverEvent(
@@ -255,6 +320,9 @@ async function applyDriverEvent(
       return;
     case "request":
       await handleRequestEvent(ctx, live, e, turnId);
+      return;
+    case "request_closed":
+      await handleRequestClosedEvent(ctx, live, e);
       return;
     default:
       await emitExternal(ctx, live.meta.conversationId, toExternalEvents(e));

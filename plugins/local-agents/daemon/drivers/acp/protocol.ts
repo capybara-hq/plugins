@@ -4,6 +4,7 @@ import type { AcpDescriptor } from "../../agents/types.js";
 import { vendorDiagnostic, vendorFailure } from "../../failure.js";
 import type { AgentKind } from "../../protocol.js";
 import { type Json, obj, str } from "../acp-settings.js";
+import type { LiveApprovalEntry } from "../approval-review.js";
 import { errorText, LaunchError } from "../base.js";
 import { type JsonRpcPeer, ProcessExited, RpcError } from "../process.js";
 
@@ -13,12 +14,7 @@ export const REQUEST_TIMEOUT_MS = 60_000;
 export const TURN_TIMEOUT_MS = 12 * 60 * 60 * 1000;
 export const DELTA_MAX_CHARS = 16 * 1024;
 
-export interface OpenRequest {
-  rpcId: number | string;
-  peer: JsonRpcPeer;
-  /** Our option id (safe for the event) -> the agent's. */
-  options: Map<string, string>;
-}
+export type OpenRequest = LiveApprovalEntry;
 
 export type AcpCall = (
   peer: JsonRpcPeer,

@@ -7,11 +7,12 @@ import {
   SERVICE_DISPATCH_GENERATION_FILE,
   type ServiceAdmission,
 } from "@capybara-hq/plugin-sdk";
+import { checkPositiveBinding } from "../drivers/approval-review.js";
 import { LaunchError } from "../failure.js";
 import { type AgentKind, type AgentRequest, isAgentKind } from "../protocol.js";
 import { sameTree } from "../trees.js";
 import { admittedDirectory } from "../workspace.js";
-import type { Live, OpenRequest, SessionContext, SessionMeta } from "./types.js";
+import type { Live, LiveRequest, OpenRequest, SessionContext, SessionMeta } from "./types.js";
 
 const DISPATCH_GENERATION_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -127,16 +128,30 @@ export function assertAnswerMatchesPending(
   a: ServiceAdmission,
   req: Extract<AgentRequest, { op: "answer" }>,
   pending: OpenRequest,
+  liveRequest: LiveRequest,
+  now: () => number = Date.now,
 ): void {
   const { action } = a;
   if (
     a.initiator !== "person" ||
     action.kind !== "answer" ||
     action.turnId !== pending.turnId ||
+    action.turnId !== liveRequest.turnId ||
     action.requestId !== req.requestId ||
     action.optionId !== req.optionId ||
     (action.route === "im" && action.decision !== "deny") ||
-    !pending.options.some((o) => o.id === req.optionId && o.decision === action.decision)
+    !pending.options.some((o) => o.id === req.optionId && o.decision === action.decision) ||
+    !liveRequest.options.some((o) => o.id === req.optionId && o.decision === action.decision)
   )
     throw Error("Answer does not match the pending option.");
+  if (action.decision === "allow" || action.decision === "allow-session") {
+    const problem = checkPositiveBinding(
+      liveRequest.review,
+      req.optionId,
+      action.decision,
+      req,
+      now,
+    );
+    if (problem) throw Error(problem);
+  }
 }

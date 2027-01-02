@@ -2,8 +2,9 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { AnswerDecision } from "@capybara-hq/plugin-sdk";
 import { driverMode } from "../../../daemon/drivers/modes.js";
-import type { AgentKind, DriverEvent } from "../../../daemon/protocol.js";
+import type { AgentKind, AnswerVerification, DriverEvent } from "../../../daemon/protocol.js";
 
 const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "fixtures", "bin");
 
@@ -106,6 +107,20 @@ export class Recorder {
 
 export const isRequest = (e: DriverEvent): e is Extract<DriverEvent, { type: "request" }> =>
   e.type === "request";
+
+/** Builds a valid verification binding for a positive answer in driver unit tests. */
+export function allowProof(
+  req: Extract<DriverEvent, { type: "request" }>,
+  optionId: string,
+): AnswerVerification {
+  const decision: AnswerDecision = req.options.find((o) => o.id === optionId)?.decision ?? "allow";
+  const digest = req.review?.complete ? req.review.digest : undefined;
+  return {
+    decision,
+    ...(digest !== undefined && { digest }),
+    expiresAt: Date.now() + 60_000,
+  };
+}
 
 /** True while a process with this pid exists. */
 export function alive(pid: number): boolean {

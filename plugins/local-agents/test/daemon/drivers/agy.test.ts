@@ -5,6 +5,7 @@ import { agy } from "../../../daemon/agents/agy.js";
 import { AcpDriver } from "../../../daemon/drivers/acp.js";
 import {
   alive,
+  allowProof,
   type FakeMachine,
   fakeMachine,
   isRequest,
@@ -88,12 +89,12 @@ describe("agy driver", () => {
     const req = await rec.next(isRequest);
     expect(req.purpose).toBe("approval");
     expect(req.title).toBe("Run rm -rf build");
-    expect(req.detail).toContain("rm -rf build");
+    expect(req.review?.text).toContain("rm -rf build");
     expect(req.options).toMatchObject([
       { id: "o1", decision: "allow" },
       { id: "o2", decision: "deny" },
     ]);
-    await d.answer(req.requestId, "o1");
+    await d.answer(req.requestId, "o1", allowProof(req, "o1"));
     expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
     expect(rec.messages()).toEqual(["answered: proceed_once"]);
     expect(
@@ -153,7 +154,7 @@ describe("agy driver", () => {
     const { rec, d, m } = open();
     await d.start(startOpts(m.dir, "ask one"));
     const first = await rec.next(isRequest);
-    await d.answer(first.requestId, "o1");
+    await d.answer(first.requestId, "o1", allowProof(first, "o1"));
     await rec.turn(1);
     const sessionId = (rec.events.find((e) => e.type === "session") as { sessionId: string })
       .sessionId;

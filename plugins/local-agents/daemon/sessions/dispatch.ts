@@ -327,10 +327,16 @@ async function answerSession(
     const pending = live.meta.openRequests?.find((r) => r.requestId === req.requestId);
     const original = live.requests.get(req.requestId);
     if (!pending || !original || pending.turnId !== live.activeTurnId) throw requestClosed();
-    assertAnswerMatchesPending(a, req, pending);
+    assertAnswerMatchesPending(a, req, pending, original, ctx.now);
     requireDispatch(ctx, generation);
     delete live.reply;
-    if (!(await live.driver.answer(original.requestId, req.optionId))) throw requestClosed();
+    if (a.action.kind !== "answer") throw Error("Expected answer admission.");
+    const delivered = await live.driver.answer(original.driverRequestId, req.optionId, {
+      decision: a.action.decision,
+      ...(req.digest !== undefined && { digest: req.digest }),
+      ...(req.expiresAt !== undefined && { expiresAt: req.expiresAt }),
+    });
+    if (!delivered) throw requestClosed();
     live.requests.delete(req.requestId);
     if (!live.requests.size) ctx.observationChanged?.(live);
     live.meta.openRequests = (live.meta.openRequests ?? []).filter((r) => r !== pending);

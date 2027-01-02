@@ -4,6 +4,7 @@ import { type LocalAgentModeSpec, localAgentSpecs } from "@capybara-hq/plugin-sd
 import type { AcpDescriptor } from "../../agents/types.js";
 import type {
   AgentKind,
+  AnswerVerification,
   DriverEvent,
   DriverSessionOptions,
   DriverSink,
@@ -12,8 +13,9 @@ import type {
 } from "../../protocol.js";
 import { AcpEvents } from "../acp-events.js";
 import { config, current, type Json, list, modeId, obj, str } from "../acp-settings.js";
+import { answerLiveApproval } from "../approval-review.js";
 import { BaseDriver, type DriverContext, errorText, LaunchError } from "../base.js";
-import type { JsonRpcPeer } from "../process.js";
+import { type JsonRpcPeer, killTree } from "../process.js";
 import type { SessionCommands } from "../session-commands.js";
 import { launchAcpPeer } from "./launch.js";
 import { dispatchPromptUpdate, type MessageBuffer } from "./notifications.js";
@@ -408,7 +410,7 @@ export class AcpDriver extends BaseDriver {
 
   private cancelRequests() {
     for (const r of this.requests.values()) {
-      r.peer.respond(r.rpcId, { outcome: { outcome: "cancelled" } });
+      r.cancel?.();
     }
     this.requests.clear();
   }
@@ -444,14 +446,35 @@ export class AcpDriver extends BaseDriver {
     this.cancelling = false;
   }
 
-  async answer(requestId: string, optionId: string): Promise<boolean> {
-    const r = this.requests.get(requestId);
-    if (r === undefined) return false; // answered already, or its turn is over
-    const agentOption = r.options.get(optionId);
-    if (agentOption === undefined) throw new Error(`Unknown option "${optionId}".`);
-    this.requests.delete(requestId);
-    r.peer.respond(r.rpcId, { outcome: { outcome: "selected", optionId: agentOption } });
-    return true;
+  async answer(requestId: string, optionId: string, verify?: AnswerVerification): Promise<boolean> {
+    return answerLiveApproval({
+      requests: this.requests,
+      requestId,
+      optionId,
+      verify,
+      isIdentityCurrent: (id) =>
+        id.peer === this.peer &&
+        id.epoch === this.epoch &&
+        (id.nativeThreadId === undefined || id.nativeThreadId === this.sessionId),
+      now: this.ctx.now,
+      onAfterRemove: () => {
+        if (!this.requests.size) this.observationChanged();
+      },
+      onDeliveryFailed: (entry) => {
+        const proc = this.proc;
+        const closed = { type: "request_closed" as const, requestId, reason: "cancelled" as const };
+        if (this.output) this.output.push(closed);
+        else this.emit(closed, entry.identity.epoch);
+        this.processExited(
+          entry.identity.epoch,
+          this.failure(
+            new Error("The agent input channel closed before the reply was written."),
+            "process",
+          ),
+        );
+        if (proc !== undefined) void killTree(proc).catch(() => undefined);
+      },
+    });
   }
 
   private flushMessage(): void {
@@ -525,8 +548,10 @@ export class AcpDriver extends BaseDriver {
       flushMessage: () => this.flushMessage(),
       stopForOutputLimit: (error) => this.stopForViolation("output_limit", error),
       permissionNotice: (code) => this.permissionNotice(code),
-      nextRequestId: () => `p${this.nonce}-${++this.sequence}`,
+      nextRequestId: () => this.nextRequestId("acp"),
       pushRequest: (event) => this.output?.push(event),
+      pushRequestClosed: (requestId, reason) =>
+        this.output?.push({ type: "request_closed", requestId, reason }),
     });
   }
 }

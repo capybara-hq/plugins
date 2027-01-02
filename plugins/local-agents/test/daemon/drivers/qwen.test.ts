@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { RealRegistry } from "../../../daemon/drivers/registry.js";
 import { fixFor } from "../../../src/page.js";
-import { fakeMachine, isRequest, Recorder, testLaunch, until } from "./helpers.js";
+import { allowProof, fakeMachine, isRequest, Recorder, testLaunch, until } from "./helpers.js";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -185,7 +185,9 @@ it("reports why it cancelled the only mode-changing option", async () => {
   await driver.start({ ...opts, text: "ask" });
   await until(() => wire().some((x) => x.result?.outcome?.outcome === "cancelled"));
   expect(rec.events.filter(isRequest)).toEqual([]);
-  expect(rec.events.some((e) => e.type === "notice" && e.code === "no_usable_options")).toBe(true);
+  expect(rec.events.some((e) => e.type === "notice" && e.code === "approval_unavailable")).toBe(
+    true,
+  );
 });
 
 it.each([
@@ -207,12 +209,16 @@ it.each([
     const req = await rec.next(isRequest);
     expect(req.purpose).toBe("approval");
     expect(req.title).toBe(path);
-    expect(req.detail).toBe(path);
+    expect(req.review?.text).toContain(path);
     expect(req.options).toEqual([
       { id: "o1", decision: "allow", label: { zh, en } },
       { id: "o2", decision: "deny", label: { zh: denyZh, en: denyEn } },
     ]);
-    await driver.answer(req.requestId, kind === "read" ? "o1" : "o2");
+    await driver.answer(
+      req.requestId,
+      kind === "read" ? "o1" : "o2",
+      kind === "read" ? allowProof(req, "o1") : undefined,
+    );
     await rec.turn(1);
     expect(wire().at(-1).result.outcome.optionId).toBe(kind === "read" ? "proceed_once" : "cancel");
   },

@@ -10,6 +10,7 @@ import { descriptors } from "../agents/index.js";
 import { failureFields, LaunchError, vendorFailure } from "../failure.js";
 import type {
   AgentKind,
+  AnswerVerification,
   Driver,
   DriverEvent,
   DriverObservation,
@@ -73,6 +74,8 @@ export interface DriverContext {
   env: Env;
   /** Scales every wait (tests shorten them). */
   timeoutScale?: number;
+  /** Clock source for expiry checks (defaults to Date.now; injectable for tests). */
+  now?: () => number;
 }
 
 /** 8 random characters for an agent process's event ids. */
@@ -310,6 +313,13 @@ export abstract class BaseDriver implements Driver {
   }
 
   private noticeSeq = 0;
+  private requestSeq = 0;
+
+  /** Allocates a fresh, collision-free public request ID decoupled from any native tool ID. */
+  protected nextRequestId(prefix = "r"): string {
+    return `${prefix}-${this.nonce}-${++this.requestSeq}-${randomBytes(4).toString("hex")}`;
+  }
+
   protected notice(code: ExternalNoticeCode) {
     this.emit({ type: "notice", noticeId: `${this.nonce}-${++this.noticeSeq}-${code}`, code });
   }
@@ -349,6 +359,19 @@ export abstract class BaseDriver implements Driver {
       this.busy = true;
       this.endTurn("failed", e instanceof LaunchError ? e : errorText(e));
     });
+  }
+
+  /** Retires the process when its input channel cannot confirm reply delivery. */
+  protected retireBrokenChannel(epoch: number): void {
+    const proc = this.proc;
+    this.processExited(epoch, "Could not confirm reply delivery on the agent input channel.");
+    if (proc !== undefined) void killTree(proc).catch(() => undefined);
+  }
+
+  /** Closes a request and retires the process when its input channel cannot accept a reply. */
+  protected handleBrokenChannel(requestId: string, epoch: number): void {
+    this.emit({ type: "request_closed", requestId, reason: "cancelled" }, epoch);
+    this.retireBrokenChannel(epoch);
   }
 
   /** The agent process ended (crash, kill, or its own exit). */
@@ -586,7 +609,11 @@ export abstract class BaseDriver implements Driver {
     throw new Error(`${AGENT_LABELS[this.kind]} was stopped while it started.`);
   }
 
-  abstract answer(requestId: string, optionId: string): Promise<boolean>;
+  abstract answer(
+    requestId: string,
+    optionId: string,
+    verify?: AnswerVerification,
+  ): Promise<boolean>;
 
   /** Starts the agent process when there is none, then sends `text` as a new turn. */
   protected abstract beginTurn(text: string, initialMessageId?: string): Promise<void>;

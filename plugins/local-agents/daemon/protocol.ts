@@ -6,6 +6,8 @@ import type {
   AnswerDecision,
   ExternalEvent,
   ExternalNoticeCode,
+  ExternalRequestCloseReason,
+  ExternalReview,
   ExternalTurnFailureCode,
   LocalizedName,
   LocalSessionReadRequest,
@@ -98,6 +100,10 @@ export type AgentRequest =
       conversationId: string;
       requestId: string;
       optionId: string;
+      /** Lowercase SHA-256 hex of the reviewed UTF-8 text. Required for positive approvals. */
+      digest?: unknown;
+      /** Absolute decision expiry in milliseconds since the Unix epoch. Required for positive approvals. */
+      expiresAt?: unknown;
     }
   | { op: "stop"; conversationId: string }
   | { op: "delete"; conversationId: string };
@@ -162,6 +168,12 @@ export type DriverEvent =
       command?: string;
       cwd?: string;
       options: { id: string; label: LocalizedName; decision: AnswerDecision }[];
+      review?: ExternalReview;
+    }
+  | {
+      type: "request_closed";
+      requestId: string;
+      reason: ExternalRequestCloseReason;
     }
   | {
       type: "turn";
@@ -237,6 +249,13 @@ export type DriverResumeEvidence = Readonly<{
   disposition: "attempt" | "new_conversation";
 }>;
 
+/** Verification evidence passed from the daemon to the driver right before replying. */
+export interface AnswerVerification {
+  decision: AnswerDecision;
+  digest?: unknown;
+  expiresAt?: unknown;
+}
+
 /**
  * One agent process of one conversation. Every `start` and every `send` that resolves ends in
  * exactly one `turn` event (a send queued behind a running turn too); a call that throws reports
@@ -261,7 +280,7 @@ export interface Driver {
    * Answers an open request of the running turn; false when the agent holds no such request
    * (answered already, or its turn is over), and nothing is sent to the agent then.
    */
-  answer(requestId: string, optionId: string): Promise<boolean>;
+  answer(requestId: string, optionId: string, verify?: AnswerVerification): Promise<boolean>;
   /** Ends the agent process (its whole process tree); a later `send` picks the session up. */
   stop(): Promise<void>;
   /** Reattaches to a stored driver session; false when it cannot be resumed. */

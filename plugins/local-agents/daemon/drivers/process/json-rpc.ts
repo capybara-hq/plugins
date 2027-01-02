@@ -45,14 +45,19 @@ export class JsonRpcPeer {
       jsonrpc: boolean;
       acpStderr?: boolean;
       /** An incomplete or ambiguous stream can still serve chat but cannot prove a reply. */
-      onLoss?: () => void;
+      onLoss?: (reason?: "line_dropped") => void;
       onNotification: (method: string, params: Json) => void;
       onRequest: (id: number | string, method: string, params: Json, peer: JsonRpcPeer) => void;
       onClose: (reason: string) => void;
     },
   ) {
     const stderr = handlers.acpStderr ? acpStderr(child.stderr) : tail(child.stderr);
-    readLines(child.stdout, (line) => this.onLine(line), undefined, handlers.onLoss);
+    readLines(
+      child.stdout,
+      (line) => this.onLine(line),
+      undefined,
+      () => handlers.onLoss?.("line_dropped"),
+    );
     child.once("close", (code, signal) => {
       const why = stderr() || `exited (${signal ?? `code ${code}`})`;
       this.closedError = new ProcessExited(why);
@@ -65,11 +70,22 @@ export class JsonRpcPeer {
     });
   }
 
-  private write(body: Json): void {
-    if (this.closedError !== undefined || this.child.stdin.destroyed) return;
-    this.child.stdin.write(
-      `${JSON.stringify(this.handlers.jsonrpc ? { jsonrpc: "2.0", ...body } : body)}\n`,
-    );
+  private write(body: Json): boolean {
+    if (
+      this.closedError !== undefined ||
+      this.child.stdin.destroyed ||
+      !this.child.stdin.writable
+    ) {
+      return false;
+    }
+    try {
+      this.child.stdin.write(
+        `${JSON.stringify(this.handlers.jsonrpc ? { jsonrpc: "2.0", ...body } : body)}\n`,
+      );
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   request<T = Json>(
@@ -103,20 +119,24 @@ export class JsonRpcPeer {
         reject,
         timer,
       });
-      this.write({ id, method, ...(params !== undefined && { params }) });
+      if (!this.write({ id, method, ...(params !== undefined && { params }) })) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(this.closedError ?? new ProcessExited("The agent input channel closed."));
+      }
     });
   }
 
-  notify(method: string, params?: unknown): void {
-    this.write({ method, ...(params !== undefined && { params }) });
+  notify(method: string, params?: unknown): boolean {
+    return this.write({ method, ...(params !== undefined && { params }) });
   }
 
-  respond(id: number | string, result: unknown): void {
-    this.write({ id, result });
+  respond(id: number | string, result: unknown): boolean {
+    return this.write({ id, result });
   }
 
-  respondError(id: number | string, code: number, message: string): void {
-    this.write({ id, error: { code, message } });
+  respondError(id: number | string, code: number, message: string): boolean {
+    return this.write({ id, error: { code, message } });
   }
 
   private handleGoalReply(id: number, m: Json) {

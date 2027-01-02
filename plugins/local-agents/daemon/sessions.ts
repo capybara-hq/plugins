@@ -66,6 +66,7 @@ export interface SessionManagerOptions {
   registry: AgentRegistry;
   /** The home directory free mode runs in (default the person's own). */
   home?: string;
+  now?: () => number;
   log?: (message: string) => void;
 }
 
@@ -130,6 +131,7 @@ export class SessionManager {
       home: this.home,
       log: this.log,
       deltas: this.deltas,
+      ...(opts.now !== undefined && { now: opts.now }),
       isClosed: () => this.closed,
       dispatchGeneration: () => this.dispatchGeneration(),
     };

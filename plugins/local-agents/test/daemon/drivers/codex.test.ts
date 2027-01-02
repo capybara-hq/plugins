@@ -15,6 +15,7 @@ import { selectGroupHelper } from "../../../daemon/drivers/process.js";
 import { toExternalEvents } from "../../../daemon/events.js";
 import {
   alive,
+  allowProof,
   type FakeMachine,
   fakeMachine,
   isRequest,
@@ -104,9 +105,9 @@ describe("codex driver", () => {
       "deny",
       "cancel",
     ]);
-    expect(req.detail).toContain("rm -rf build");
+    expect(req.review?.text).toContain("rm -rf build");
     expect(req.options.map((o) => o.id)).toEqual(["accept", "accept-session", "decline", "abort"]);
-    await d.answer(req.requestId, "accept-session");
+    await d.answer(req.requestId, "accept-session", allowProof(req, "accept-session"));
     const terminal = await rec.turn(1);
     expect(terminal).toEqual({
       type: "turn",
@@ -234,7 +235,7 @@ describe("codex driver", () => {
     const { rec, d, m } = open();
     await d.start(startOpts(m.dir, "ask one"));
     const first = await rec.next(isRequest);
-    await d.answer(first.requestId, "accept");
+    await d.answer(first.requestId, "accept", allowProof(first, "accept"));
     await rec.turn(1);
 
     await d.stop();
@@ -248,23 +249,23 @@ describe("codex driver", () => {
     const req = await rec.next(isRequest);
     expect(req.purpose).toBe("approval");
     expect(req.title).toBe("Allow these extra permissions?");
-    expect(req.detail).toContain("needs the network");
+    expect(req.review?.text).toContain("needs the network");
     expect(req.options.map((o) => o.id)).toEqual(["grant-turn", "grant-session", "deny"]);
-    await d.answer(req.requestId, "grant-session");
+    await d.answer(req.requestId, "grant-session", allowProof(req, "grant-session"));
     await rec.turn(1);
     expect(rec.messages()).toEqual([
       `answered: ${JSON.stringify({ permissions: { network: { enabled: true } }, scope: "session" })}`,
     ]);
   });
 
-  it("shows a request kind it does not know with allow and deny", async () => {
+  it("shows a request kind it does not know with decline only", async () => {
     const { rec, d, m } = open();
     await d.start(startOpts(m.dir, "other"));
     const req = await rec.next(isRequest);
     const [event] = toExternalEvents(req, { treeId: "tree", turnId: "turn" });
     expect(event?.payload).not.toHaveProperty("purpose");
     expect(req.title).toBe("Codex asks: item/future/requestSomething");
-    expect(req.options.map((o) => o.id)).toEqual(["accept", "decline"]);
+    expect(req.options.map((o) => o.id)).toEqual(["decline"]);
     await d.answer(req.requestId, "decline");
     await rec.turn(1);
     expect(rec.messages()).toEqual([`answered: ${JSON.stringify({ decision: "decline" })}`]);
@@ -274,7 +275,7 @@ describe("codex driver", () => {
     const { rec, d, m } = open({ FAKE_GARBAGE: "1" });
     await d.start(startOpts(m.dir, "other"));
     const req = await rec.next(isRequest);
-    await d.answer(req.requestId, "accept");
+    await d.answer(req.requestId, "decline");
     expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
     expect(rec.messages()).toHaveLength(1);
   });
@@ -407,12 +408,21 @@ describe("Codex decisions", () => {
     ]);
   });
   it.each([
-    "item/commandExecution/requestApproval",
-    "item/fileChange/requestApproval",
-    "execCommandApproval",
-    "applyPatchApproval",
-  ])("keeps decline and abort distinct for %s", (method) => {
-    const ask = codexAsk(method, {});
+    ["item/commandExecution/requestApproval", { command: "echo ok", cwd: "/p" }],
+    [
+      "item/fileChange/requestApproval",
+      {
+        threadId: "thr_1",
+        turnId: "turn_1",
+        itemId: "fc_1",
+        grantRoot: "/p",
+        fileChanges: { "a.txt": { diff: "+hi" } },
+      },
+    ],
+    ["execCommandApproval", { command: ["echo", "ok"], cwd: "/p" }],
+    ["applyPatchApproval", { fileChanges: { "a.txt": { diff: "+hi" } } }],
+  ] as const)("keeps decline and abort distinct for %s", (method, params) => {
+    const ask = codexAsk(method, params);
     expect(ask?.purpose).toBe("approval");
     const opts = ask?.options;
     const modern = method.startsWith("item/");
