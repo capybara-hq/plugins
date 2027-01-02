@@ -30,13 +30,14 @@ import { checkThreadModel, codexCapabilities, threadStorage } from "./codex-capa
 import { type CodexSample, observeContext } from "./codex-context.js";
 import {
   buildCodexLiveApproval,
-  CODEX_FILE_CACHE_MAX_BYTES,
   CODEX_NOTIFICATION_RPC_METHODS,
-  CODEX_UNRETAINED_IDS_MAX,
   CodexFileChangeCache,
-  codexRequestCommand,
+  closeCodexRequests,
+  codexRequestEvent,
   extractCodexScope,
+  isCodexFileApproval,
   refuseForeignCodexRequest,
+  resolvedRequestIdFor,
 } from "./codex-file-cache.js";
 import { codexProbe, codexUsage, codexUsageReport, openAppServer } from "./codex-probe.js";
 import {
@@ -50,15 +51,8 @@ import { CodexReplyProof, matchesNativeTurn } from "./codex-reply-proof.js";
 import { CodexSessionReads } from "./codex-session-read.js";
 import { type JsonRpcPeer, killTree, ProcessExited, RpcError } from "./process.js";
 
-export {
-  CODEX_FILE_CACHE_MAX_BYTES,
-  CODEX_UNRETAINED_IDS_MAX,
-  type CodexAsk,
-  codexAsk,
-  codexProbe,
-  codexUsage,
-  codexUsageReport,
-};
+export { CODEX_FILE_CACHE_MAX_BYTES, CODEX_UNRETAINED_IDS_MAX } from "./codex-file-cache.js";
+export { type CodexAsk, codexAsk, codexProbe, codexUsage, codexUsageReport };
 
 const INIT_TIMEOUT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 60_000;
@@ -237,17 +231,33 @@ export class CodexDriver extends BaseDriver {
     epoch = this.epoch,
     sendRefusal = false,
   ): void {
-    const hadOpen = this.requests.size > 0;
-    const closed: LiveApprovalEntry[] = [];
-    for (const [k, entry] of this.requests) {
-      if (!pred(entry)) continue;
-      this.requests.delete(k);
-      closed.push(entry);
-    }
-    if (hadOpen && !this.requests.size) this.observationChanged();
-    for (const entry of closed) {
-      if (sendRefusal) entry.cancel?.();
-      this.emit({ type: "request_closed", requestId: entry.requestId, reason }, epoch);
+    const broken = closeCodexRequests({
+      requests: this.requests,
+      pred,
+      reason,
+      sendRefusal,
+      onEmpty: () => this.observationChanged(),
+      onClosed: (requestId, finalReason) =>
+        this.emit({ type: "request_closed", requestId, reason: finalReason }, epoch),
+    });
+    if (broken) this.retireBrokenChannel(epoch);
+  }
+
+  private closeStaleFiles(epoch: number): void {
+    this.closeRequestsWhere(
+      (r) => !this.fileChanges.isCurrent(r.identity),
+      "superseded",
+      epoch,
+      true,
+    );
+  }
+
+  private onStreamLoss(peer: JsonRpcPeer, epoch: number, reason?: "line_dropped"): void {
+    if (epoch !== this.epoch || this.peer !== peer) return;
+    this.loseGoalScope();
+    if (reason === "line_dropped" && this.active) {
+      this.fileChanges.markTurnLost("capture_failed");
+      this.closeStaleFiles(epoch);
     }
   }
 
@@ -417,7 +427,7 @@ export class CodexDriver extends BaseDriver {
         this.matchesCodexScope(id.peer, id.epoch, {
           threadId: id.nativeThreadId,
           turnId: id.nativeTurnId,
-        }),
+        }) && this.fileChanges.isCurrent(id),
       now: this.ctx.now,
       onBeforeDeliver: (_entry, optId) => {
         if (optId === "abort" && this.active) {
@@ -494,9 +504,9 @@ export class CodexDriver extends BaseDriver {
           if (opened && this.peer === peer) this.onNotification(method, params, epoch);
           else if (isTurnEvent(method)) this.discardReply(epoch);
         },
-        onLoss: () => {
+        onLoss: (reason) => {
           startup.coherent = false;
-          if (epoch === this.epoch && opened && this.peer === peer) this.loseGoalScope();
+          if (opened) this.onStreamLoss(peer, epoch, reason);
           this.discardReply(epoch);
         },
         onRequest: (id, method, params, peer) => this.onRequest(peer, id, method, params, epoch),
@@ -558,28 +568,19 @@ export class CodexDriver extends BaseDriver {
     if (text.length <= DELTA_MAX_CHARS) this.emit({ type: "delta", messageId: id, text });
   }
 
-  private recordStartedItem(params: Json, item: Json, epoch: number): void {
-    const threadId = str(params.threadId);
-    const turnId = str(params.turnId);
-    if (!threadId || !turnId || !this.matchesCodexScope(this.peer, epoch, { threadId, turnId })) {
-      return;
-    }
-    const recorded = this.fileChanges.record(threadId, turnId, item);
-    if (!recorded?.changed) return;
-    this.closeRequestsWhere(
-      (r) =>
-        r.identity.nativeThreadId === threadId &&
-        r.identity.nativeTurnId === turnId &&
-        r.identity.nativeItemId === recorded.itemId,
-      "superseded",
-      epoch,
-      true,
-    );
+  private observeFileChange(
+    method: "item/started" | "item/fileChange/patchUpdated" | "item/completed",
+    params: Json,
+    epoch: number,
+  ): void {
+    const scope = extractCodexScope(method, params);
+    if (!scope.ok || !this.matchesCodexScope(this.peer, epoch, scope)) return;
+    if (this.fileChanges.observeNotification(method, params, scope)) this.closeStaleFiles(epoch);
   }
 
   private handleItemStarted(params: Json, epoch: number): void {
+    this.observeFileChange("item/started", params, epoch);
     const item = obj(params.item);
-    if (item !== undefined) this.recordStartedItem(params, item, epoch);
     const id = this.itemId(item?.id);
     const a = item === undefined ? undefined : itemActivity(item);
     if (id === undefined || a === undefined) return;
@@ -593,12 +594,9 @@ export class CodexDriver extends BaseDriver {
     });
   }
 
-  private handleItemCompleted(params: Json): void {
+  private handleItemCompleted(params: Json, epoch: number): void {
+    this.observeFileChange("item/completed", params, epoch);
     const item = obj(params.item);
-    const threadId = str(params.threadId);
-    const turnId = str(params.turnId);
-    const rawItemId = str(item?.id);
-    if (threadId && turnId && rawItemId) this.fileChanges.complete(threadId, turnId, rawItemId);
     const id = this.itemId(item?.id);
     if (item === undefined || id === undefined) return;
     if (item.type === "agentMessage") {
@@ -701,12 +699,23 @@ export class CodexDriver extends BaseDriver {
       case "item/started":
         this.handleItemStarted(params, epoch);
         return;
+      case "item/fileChange/patchUpdated":
+        this.observeFileChange(method, params, epoch);
+        return;
       case "item/completed":
-        this.handleItemCompleted(params);
+        this.handleItemCompleted(params, epoch);
         return;
-      case "serverRequest/resolved":
-        this.handleServerRequestResolved(params, epoch);
+      case "serverRequest/resolved": {
+        const rpcId = resolvedRequestIdFor(params, this.sessionId);
+        if (rpcId !== undefined) {
+          this.closeRequestsWhere(
+            (r) => r.identity.peer === this.peer && r.identity.nativeRequestId === rpcId,
+            "cancelled",
+            epoch,
+          );
+        }
         return;
+      }
       case "error":
         if (params.willRetry !== true) {
           this.lastError = str(obj(params.error)?.message) ?? this.lastError;
@@ -717,22 +726,6 @@ export class CodexDriver extends BaseDriver {
         return;
       default:
     }
-  }
-
-  private handleServerRequestResolved(params: Json, epoch: number): void {
-    const rpcId = params.requestId;
-    if (typeof rpcId !== "string" && typeof rpcId !== "number") return;
-    if (
-      params.threadId !== undefined &&
-      params.threadId !== null &&
-      params.threadId !== this.sessionId
-    )
-      return;
-    this.closeRequestsWhere(
-      (r) => r.identity.peer === this.peer && r.identity.nativeRequestId === rpcId,
-      "cancelled",
-      epoch,
-    );
   }
 
   private onRequest(
@@ -758,11 +751,11 @@ export class CodexDriver extends BaseDriver {
     const scope = extractCodexScope(method, params);
     const foreign = !scope.ok || !this.matchesCodexScope(peer, epoch, scope);
     const itemId = str(params.itemId);
-    const cachedChanges =
-      !foreign && method === "item/fileChange/requestApproval"
+    const material =
+      !foreign && isCodexFileApproval(method)
         ? this.fileChanges.lookup(scope.threadId, scope.turnId, itemId)
         : undefined;
-    const ask = codexAsk(method, params, this.opts?.cwd, cachedChanges);
+    const ask = codexAsk(method, params, this.opts?.cwd, material);
     if (ask === undefined) {
       peer.respondError(id, -32601, `Capybara does not handle ${method}.`);
       return;
@@ -776,21 +769,18 @@ export class CodexDriver extends BaseDriver {
       return;
     }
     const requestId = this.nextRequestId("cx");
-    const entry = buildCodexLiveApproval({ requestId, peer, rpcId: id, epoch, scope, itemId, ask });
-    this.trackRequest(this.requests, requestId, entry);
-    const command = codexRequestCommand(params.command);
-    const cwd = typeof params.cwd === "string" ? params.cwd : this.opts?.cwd;
-    this.emit({
-      type: "request",
+    const entry = buildCodexLiveApproval({
       requestId,
-      purpose: ask.purpose,
-      title: ask.title,
-      ...(ask.detail !== undefined && { detail: ask.detail }),
-      ...(entry.review !== undefined && { review: entry.review }),
-      ...(command !== undefined ? { command } : {}),
-      ...(cwd !== undefined ? { cwd } : {}),
-      options: ask.options.map(({ id: oid, label, decision }) => ({ id: oid, label, decision })),
+      peer,
+      rpcId: id,
+      epoch,
+      scope,
+      itemId,
+      materialVersion: material?.version,
+      ask,
     });
+    this.trackRequest(this.requests, requestId, entry);
+    this.emit(codexRequestEvent(requestId, params, ask, entry.review, this.opts?.cwd));
   }
 }
 

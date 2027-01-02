@@ -45,14 +45,19 @@ export class JsonRpcPeer {
       jsonrpc: boolean;
       acpStderr?: boolean;
       /** An incomplete or ambiguous stream can still serve chat but cannot prove a reply. */
-      onLoss?: () => void;
+      onLoss?: (reason?: "line_dropped") => void;
       onNotification: (method: string, params: Json) => void;
       onRequest: (id: number | string, method: string, params: Json, peer: JsonRpcPeer) => void;
       onClose: (reason: string) => void;
     },
   ) {
     const stderr = handlers.acpStderr ? acpStderr(child.stderr) : tail(child.stderr);
-    readLines(child.stdout, (line) => this.onLine(line), undefined, handlers.onLoss);
+    readLines(
+      child.stdout,
+      (line) => this.onLine(line),
+      undefined,
+      () => handlers.onLoss?.("line_dropped"),
+    );
     child.once("close", (code, signal) => {
       const why = stderr() || `exited (${signal ?? `code ${code}`})`;
       this.closedError = new ProcessExited(why);

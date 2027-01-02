@@ -49,6 +49,7 @@ export interface LiveApprovalIdentity {
   readonly nativeTurnId?: string;
   readonly nativeItemId?: string;
   readonly nativeRequestId: string | number;
+  readonly materialVersion?: string;
 }
 
 export interface LiveApprovalOption {

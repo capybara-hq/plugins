@@ -6,7 +6,7 @@ import type {
 } from "@capybara-hq/plugin-sdk";
 import type { RequestPurpose } from "../protocol.js";
 import { buildApprovalReview, freezeSnapshot, type ReviewOptionSpec } from "./approval-review.js";
-import type { CachedFileChangesLookup } from "./codex-file-cache.js";
+import { type FileMaterialLookup, hashNormalizedChanges } from "./codex-file-cache.js";
 import { summarize } from "./process.js";
 
 type Json = Record<string, unknown>;
@@ -16,9 +16,18 @@ const str = (x: unknown): string | undefined => (typeof x === "string" ? x : und
 
 type Label = { zh: string; en: string };
 const ALLOW: Label = { zh: "允许", en: "Allow" };
+const ALLOW_TURN: Label = { zh: "本轮允许", en: "Allow for this turn" };
 const ALLOW_SESSION: Label = { zh: "本会话内都允许", en: "Allow for this session" };
 const DENY: Label = { zh: "拒绝并继续", en: "Deny and continue" };
 const ABORT: Label = { zh: "拒绝并停止本轮", en: "Deny and stop this turn" };
+
+/** Official Codex 0.171 `NetworkApprovalProtocol` wire values. */
+const KNOWN_NETWORK_PROTOCOLS: ReadonlySet<string> = new Set([
+  "http",
+  "https",
+  "socks5Tcp",
+  "socks5Udp",
+]);
 
 interface CodexOptionSpec extends ReviewOptionSpec {
   result: unknown;
@@ -42,9 +51,12 @@ export interface CodexAsk {
 function buildApprovalOptionTable(
   modern: boolean,
   isNetwork: boolean,
-  networkTarget: string | undefined,
+  networkTarget: { host: string; protocol: string } | undefined,
 ): Map<string, CodexOptionSpec> {
-  const targetLabel = networkTarget ?? "the requested network target";
+  const targetDesc =
+    networkTarget !== undefined
+      ? `host ${networkTarget.host} (protocol: ${networkTarget.protocol}, port not provided)`
+      : "the requested network target";
   const allowKey = modern ? "accept" : "approved";
   const sessionKey = modern ? "acceptForSession" : "approved_for_session";
   const denyKey = modern ? "decline" : "denied";
@@ -60,9 +72,9 @@ function buildApprovalOptionTable(
         id: "accept",
         decision: "allow",
         scope: isNetwork ? "turn" : "once",
-        label: ALLOW,
+        label: isNetwork ? ALLOW_TURN : ALLOW,
         effect: isNetwork
-          ? `Allow network access to ${targetLabel} for this turn (decision: ${allowKey}; pending requests to the same target may be approved together)`
+          ? `Allow network access to ${targetDesc} for this turn (decision: ${allowKey}; pending requests to the same target may be approved together)`
           : `Approve this action once (decision: ${allowKey})`,
         result: { decision: allowKey },
       },
@@ -75,7 +87,7 @@ function buildApprovalOptionTable(
         scope: "session",
         label: ALLOW_SESSION,
         effect: isNetwork
-          ? `Allow network access to ${targetLabel} for this entire session (decision: ${sessionKey}; pending requests to the same target may be approved together)`
+          ? `Allow network access to ${targetDesc} for this entire session (decision: ${sessionKey}; pending requests to the same target may be approved together)`
           : `Approve similar actions for this session (decision: ${sessionKey})`,
         result: { decision: sessionKey },
       },
@@ -113,7 +125,7 @@ function resolveApprovalOptions(
   rawParams: Json,
   modern: boolean,
   isNetwork: boolean,
-  networkTarget?: string,
+  networkTarget?: { host: string; protocol: string },
 ): { options: CodexOptionSpec[]; invalid: boolean } {
   const table = buildApprovalOptionTable(modern, isNetwork, networkTarget);
   if (!("availableDecisions" in rawParams) || rawParams.availableDecisions === undefined) {
@@ -259,16 +271,21 @@ function buildCommandAsk(
   let failure = initialFailure;
 
   const isNetwork = rawParams.networkApprovalContext != null;
-  let networkTarget: string | undefined;
+  let networkTarget: { host: string; protocol: string } | undefined;
   if (isNetwork) {
     const netCtx = obj(rawParams.networkApprovalContext);
     const host = nonEmptyString(netCtx?.host) ? (netCtx?.host as string) : undefined;
-    const protocol = nonEmptyString(netCtx?.protocol) ? (netCtx?.protocol as string) : undefined;
-    if (host && protocol) networkTarget = `${protocol}://${host}`;
+    const rawProtocol = nonEmptyString(netCtx?.protocol) ? (netCtx?.protocol as string) : undefined;
+    const protocol =
+      rawProtocol !== undefined && KNOWN_NETWORK_PROTOCOLS.has(rawProtocol)
+        ? rawProtocol
+        : undefined;
+    if (host && protocol) networkTarget = { host, protocol };
     details.networkApproval = {
       host: host ?? null,
-      protocol: protocol ?? null,
-      note: "Approving this network request applies for this turn; pending requests to the same target may be approved together.",
+      protocol: rawProtocol ?? null,
+      port: null,
+      note: "Port is not provided by the network approval context; pending requests to the same target may be approved together.",
     };
     if (!host || !protocol) missing.push("target");
   } else {
@@ -293,26 +310,38 @@ function buildCommandAsk(
   });
 }
 
+function inlineMatchesCachedHash(rawParams: Json, expectedHash: string): boolean {
+  for (const field of [rawParams.fileChanges, rawParams.changes]) {
+    if (field === undefined) continue;
+    const parsed = hashNormalizedChanges(field, true);
+    if (!parsed.ok || parsed.hash !== expectedHash) return false;
+  }
+  return true;
+}
+
 function buildFileChangeAsk(
   method: "item/fileChange/requestApproval" | "applyPatchApproval",
   rawParams: Json,
   launchCwd: string | undefined,
   initialFailure: ExternalReviewFailure | undefined,
-  cachedChanges: CachedFileChangesLookup | undefined,
+  cachedChanges: FileMaterialLookup | undefined,
 ): CodexAsk {
   const modern = method === "item/fileChange/requestApproval";
   const details: Record<string, unknown> = {};
   let failure = initialFailure;
 
-  // When the approval packet carries inline changes, use only those and never merge cached items.
   const hasInlineChanges = rawParams.fileChanges !== undefined || rawParams.changes !== undefined;
   let fcCached = { present: false, hasTarget: false, hasDiff: false, incomplete: false };
   const rawSources: unknown[] = [rawParams];
 
-  if (!hasInlineChanges && cachedChanges) {
-    if (cachedChanges.kind === "lost") {
-      failure ??= cachedChanges.reason;
-    } else if (cachedChanges.kind === "changes") {
+  if (cachedChanges?.kind === "lost") {
+    failure ??= cachedChanges.reason;
+  } else if (cachedChanges?.kind === "completed") {
+    failure ??= "capture_failed";
+  } else if (cachedChanges?.kind === "changes") {
+    if (hasInlineChanges) {
+      if (!inlineMatchesCachedHash(rawParams, cachedChanges.hash)) failure ??= "capture_failed";
+    } else {
       details.fileChanges = cachedChanges.changes;
       rawSources.push(cachedChanges.changes);
       fcCached = inspectFileChanges(cachedChanges.changes);
@@ -509,7 +538,7 @@ export function codexAsk(
   method: string,
   params: Json,
   launchCwd?: string,
-  cachedChanges?: CachedFileChangesLookup,
+  cachedChanges?: FileMaterialLookup,
 ): CodexAsk | undefined {
   if (NOT_FOR_A_PERSON.has(method)) return undefined;
   if (method === "item/tool/requestUserInput") return buildUserInputQuestion(params);

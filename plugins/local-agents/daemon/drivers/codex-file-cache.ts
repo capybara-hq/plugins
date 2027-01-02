@@ -5,6 +5,7 @@ import {
   freezeSnapshot,
   hasInvalidUnicodeOrNul,
   type LiveApprovalEntry,
+  type LiveApprovalIdentity,
 } from "./approval-review.js";
 import type { CodexAsk } from "./codex-protocol.js";
 import type { JsonRpcPeer } from "./process.js";
@@ -21,6 +22,7 @@ export interface CodexNativeScope {
 }
 
 const LEGACY_APPROVAL_METHODS = new Set(["execCommandApproval", "applyPatchApproval"]);
+const FILE_CHANGE_KEYS = new Set(["path", "kind", "diff"]);
 
 /** Notification methods that must still invalidate reply proof if sent with an RPC ID. */
 export const CODEX_NOTIFICATION_RPC_METHODS: ReadonlySet<string> = new Set([
@@ -32,6 +34,23 @@ export const CODEX_NOTIFICATION_RPC_METHODS: ReadonlySet<string> = new Set([
   "item/completed",
   "item/agentMessage/delta",
 ]);
+
+export function isCodexFileApproval(method: string): boolean {
+  return method === "item/fileChange/requestApproval" || method === "applyPatchApproval";
+}
+
+/** Extracts the resolved native RPC ID when a `serverRequest/resolved` applies to `sessionId`. */
+export function resolvedRequestIdFor(
+  params: Json,
+  sessionId: string | undefined,
+): string | number | undefined {
+  const rpcId = params.requestId;
+  if (typeof rpcId !== "string" && typeof rpcId !== "number") return undefined;
+  if (params.threadId !== undefined && params.threadId !== null && params.threadId !== sessionId) {
+    return undefined;
+  }
+  return rpcId;
+}
 
 /**
  * Extracts verified native thread/turn identifiers for a Codex server request.
@@ -72,18 +91,38 @@ export function extractCodexScope(method: string, params: Json): CodexNativeScop
  * immediately; 1 MiB holds >=16 max-size concurrent pending patches while bounding heap overhead.
  */
 export const CODEX_FILE_CACHE_MAX_BYTES = 1024 * 1024;
-/** Cap on tracked unretained item IDs before falling back to a turn-wide overflow flag. */
+/** Cap on tracked lost/completed markers before falling back to a turn-wide lost state. */
 export const CODEX_UNRETAINED_IDS_MAX = 256;
 
-export type CachedFileChangesLookup =
-  | { kind: "none" }
-  | { kind: "changes"; changes: readonly Json[] }
-  | { kind: "lost"; reason: ExternalReviewFailure };
+export type FileMaterialLookup =
+  | { readonly kind: "none"; readonly version: "none" }
+  | {
+      readonly kind: "changes";
+      readonly changes: readonly Json[];
+      readonly hash: string;
+      readonly version: string;
+    }
+  | {
+      readonly kind: "lost";
+      readonly reason: ExternalReviewFailure;
+      readonly version: string;
+    }
+  | { readonly kind: "completed"; readonly version: "completed" };
 
-interface CachedFileChangeRecord {
-  readonly changes: readonly Json[];
-  readonly bytes: number;
-  readonly hash: string;
+const NONE_MATERIAL: FileMaterialLookup = { kind: "none", version: "none" };
+const COMPLETED_MATERIAL: Extract<FileMaterialLookup, { kind: "completed" }> = {
+  kind: "completed",
+  version: "completed",
+};
+
+type StoredMaterial =
+  | (Extract<FileMaterialLookup, { kind: "changes" }> & { readonly bytes: number })
+  | Extract<FileMaterialLookup, { kind: "lost" | "completed" }>;
+
+function lostMaterial(
+  reason: ExternalReviewFailure,
+): Extract<FileMaterialLookup, { kind: "lost" }> {
+  return { kind: "lost", reason, version: `lost:${reason}` };
 }
 
 function fileChangeKey(threadId: string, turnId: string, itemId: string): string {
@@ -107,22 +146,27 @@ function canonicalizeValue(value: unknown): unknown {
   return Object.fromEntries(entries);
 }
 
-function extractNormalizedChanges(item: Json):
-  | {
-      ok: true;
-      changes: readonly Json[];
-      bytes: number;
-      hash: string;
-    }
-  | {
-      ok: false;
-      reason: ExternalReviewFailure;
-    } {
-  if (!Array.isArray(item.changes)) return { ok: false, reason: "capture_failed" };
+/**
+ * Normalizes a `FileUpdateChange[]` array to canonical JSON and SHA-256 hash.
+ * When `strictKeys` is true (inline approval comparison), rejects unknown entry fields.
+ */
+export function hashNormalizedChanges(
+  rawChanges: unknown,
+  strictKeys = false,
+):
+  | { ok: true; changes: readonly Json[]; bytes: number; hash: string }
+  | { ok: false; reason: ExternalReviewFailure } {
+  if (!Array.isArray(rawChanges)) return { ok: false, reason: "capture_failed" };
   const normalized: Json[] = [];
-  for (const raw of item.changes) {
+  for (const raw of rawChanges) {
     const entry = obj(raw);
     if (!entry) return { ok: false, reason: "capture_failed" };
+    if (
+      strictKeys &&
+      Object.entries(entry).some(([k, v]) => v !== undefined && !FILE_CHANGE_KEYS.has(k))
+    ) {
+      return { ok: false, reason: "capture_failed" };
+    }
     const picked: [string, unknown][] = [];
     for (const k of ["path", "kind", "diff"] as const) {
       if (entry[k] !== undefined) picked.push([k, entry[k]]);
@@ -146,107 +190,181 @@ function extractNormalizedChanges(item: Json):
 }
 
 /**
- * Per-turn byte-bounded cache of pending Codex `fileChange` patches (`path`, `kind`, `diff`).
- * Ignores `status`/key order on repeat; tracks unretained items so dropped patches fail closed.
+ * Per-turn unified material-version state for Codex `fileChange` items:
+ * `none` | `changes(hash)` | `lost(reason)` | `completed`, plus bounded scope-missing & turn-wide loss.
  */
 export class CodexFileChangeCache {
-  private readonly entries = new Map<string, CachedFileChangeRecord>();
-  private readonly unretained = new Map<string, ExternalReviewFailure>();
+  private readonly states = new Map<string, StoredMaterial>();
   private totalBytes = 0;
-  private turnOverflowed = false;
+  private markerCount = 0;
+  private turnLostReason: ExternalReviewFailure | undefined;
 
   clear(): void {
-    this.entries.clear();
-    this.unretained.clear();
+    this.states.clear();
     this.totalBytes = 0;
-    this.turnOverflowed = false;
+    this.markerCount = 0;
+    this.turnLostReason = undefined;
   }
 
-  complete(threadId: string, turnId: string, itemId: string): void {
-    const key = fileChangeKey(threadId, turnId, itemId);
-    const existing = this.entries.get(key);
-    if (existing) {
-      this.totalBytes -= existing.bytes;
-      this.entries.delete(key);
-    }
-    this.unretained.delete(key);
+  markTurnLost(reason: ExternalReviewFailure = "capture_failed"): void {
+    this.turnLostReason ??= reason;
   }
 
-  private markUnretained(key: string, reason: ExternalReviewFailure): void {
-    const existing = this.entries.get(key);
-    if (existing) {
-      this.totalBytes -= existing.bytes;
-      this.entries.delete(key);
+  private setState(key: string, next: StoredMaterial): void {
+    const prev = this.states.get(key);
+    const prevIsMarker = prev !== undefined && prev.kind !== "changes";
+    const nextIsMarker = next.kind !== "changes";
+    if (prev?.kind === "changes") this.totalBytes -= prev.bytes;
+    if (nextIsMarker && !prevIsMarker && this.markerCount >= CODEX_UNRETAINED_IDS_MAX) {
+      if (prev !== undefined) this.states.delete(key);
+      this.markTurnLost("capture_failed");
+      return;
     }
-    if (this.unretained.has(key) || this.unretained.size < CODEX_UNRETAINED_IDS_MAX) {
-      this.unretained.set(key, reason);
-    } else {
-      this.turnOverflowed = true;
-    }
+    if (nextIsMarker && !prevIsMarker) this.markerCount += 1;
+    else if (!nextIsMarker && prevIsMarker) this.markerCount -= 1;
+    if (next.kind === "changes") this.totalBytes += next.bytes;
+    this.states.set(key, next);
   }
 
-  /**
-   * Records a `fileChange` item's changes. Returns `{ itemId, changed: true }` only when the
-   * approval-relevant changes genuinely differ from a previously recorded state (or failed retention).
-   */
-  record(
-    threadId: string,
-    turnId: string,
-    item: Json,
-  ): { itemId: string; changed: boolean } | undefined {
-    if (item.type !== "fileChange") return undefined;
-    const itemId = str(item.id);
-    if (!itemId) return undefined;
-    const key = fileChangeKey(threadId, turnId, itemId);
-    const prevEntry = this.entries.get(key);
-    const prevUnretained = this.unretained.get(key);
+  /** Returns true when a live approval's frozen material version still matches current state. */
+  isCurrent(id: LiveApprovalIdentity): boolean {
+    return (
+      id.materialVersion === undefined ||
+      this.lookup(id.nativeThreadId, id.nativeTurnId, id.nativeItemId).version ===
+        id.materialVersion
+    );
+  }
 
-    const parsed = extractNormalizedChanges(item);
+  /** Applies a verified-scope `item/started`, `item/fileChange/patchUpdated`, or `item/completed`. */
+  observeNotification(
+    method: "item/started" | "item/fileChange/patchUpdated" | "item/completed",
+    params: Json,
+    scope: CodexNativeScope,
+  ): boolean {
+    const item = obj(params.item);
+    const itemId =
+      method === "item/fileChange/patchUpdated"
+        ? (str(params.itemId) ?? str(item?.id))
+        : str(item?.id);
+    if (!itemId) return false;
+    if (method === "item/started" && item?.type !== "fileChange") return false;
+    const key =
+      scope.threadId && scope.turnId
+        ? fileChangeKey(scope.threadId, scope.turnId, itemId)
+        : undefined;
+    if (
+      method === "item/completed" &&
+      item?.type !== "fileChange" &&
+      (!key || !this.states.has(key))
+    ) {
+      return false;
+    }
+    if (!key) {
+      this.setState(`item:${itemId}`, lostMaterial("capture_failed"));
+      return true;
+    }
+    if (method === "item/completed") {
+      this.setState(key, COMPLETED_MATERIAL);
+      return true;
+    }
+    const rawChanges =
+      method === "item/fileChange/patchUpdated" && params.changes !== undefined
+        ? params.changes
+        : item?.changes;
+    this.record(key, rawChanges, method === "item/started");
+    return true;
+  }
+
+  private record(key: string, rawChanges: unknown, isStart: boolean): void {
+    const prev = this.states.get(key);
+    if (prev?.kind === "lost" || (!isStart && prev?.kind === "completed")) return;
+
+    const parsed = hashNormalizedChanges(rawChanges);
     if (!parsed.ok) {
-      this.markUnretained(key, parsed.reason);
-      return { itemId, changed: prevEntry !== undefined || prevUnretained !== parsed.reason };
+      this.setState(key, lostMaterial(parsed.reason));
+      return;
     }
+    if (prev?.kind === "changes" && prev.hash === parsed.hash) return;
 
-    if (prevEntry && prevEntry.hash === parsed.hash) {
-      return { itemId, changed: false };
-    }
-
-    const nextTotal = this.totalBytes - (prevEntry?.bytes ?? 0) + parsed.bytes;
+    const nextTotal = this.totalBytes - (prev?.kind === "changes" ? prev.bytes : 0) + parsed.bytes;
     if (nextTotal > CODEX_FILE_CACHE_MAX_BYTES) {
-      this.markUnretained(key, "too_large");
-      return { itemId, changed: prevEntry !== undefined || prevUnretained !== "too_large" };
+      this.setState(key, lostMaterial("too_large"));
+      return;
     }
-
-    this.unretained.delete(key);
-    this.totalBytes = nextTotal;
-    this.entries.set(key, {
+    this.setState(key, {
+      kind: "changes",
       changes: parsed.changes,
       bytes: parsed.bytes,
       hash: parsed.hash,
+      version: `changes:${parsed.hash}`,
     });
-    return { itemId, changed: prevEntry !== undefined || prevUnretained !== undefined };
   }
 
   lookup(
     threadId: string | undefined,
     turnId: string | undefined,
     itemId: string | undefined,
-  ): CachedFileChangesLookup {
-    if (!threadId || !turnId || !itemId) {
-      return this.turnOverflowed ? { kind: "lost", reason: "capture_failed" } : { kind: "none" };
+  ): FileMaterialLookup {
+    if (this.turnLostReason !== undefined) return lostMaterial(this.turnLostReason);
+    if (itemId !== undefined) {
+      const itemLost = this.states.get(`item:${itemId}`);
+      if (itemLost !== undefined) return itemLost;
     }
-    const key = fileChangeKey(threadId, turnId, itemId);
-    const record = this.entries.get(key);
-    if (record) return { kind: "changes", changes: record.changes };
-    const lostReason = this.unretained.get(key);
-    if (lostReason) return { kind: "lost", reason: lostReason };
-    if (this.turnOverflowed) return { kind: "lost", reason: "capture_failed" };
-    return { kind: "none" };
+    if (!threadId || !turnId || !itemId) return NONE_MATERIAL;
+    return this.states.get(fileChangeKey(threadId, turnId, itemId)) ?? NONE_MATERIAL;
   }
 }
 
+/** Removes matching live approvals, optionally sending protocol refusals and signaling channel failure. */
+export function closeCodexRequests(args: {
+  requests: Map<string, LiveApprovalEntry>;
+  pred: (entry: LiveApprovalEntry) => boolean;
+  reason: "cancelled" | "superseded";
+  sendRefusal: boolean;
+  onEmpty: () => void;
+  onClosed: (requestId: string, reason: "cancelled" | "superseded") => void;
+}): boolean {
+  const hadOpen = args.requests.size > 0;
+  const closed: LiveApprovalEntry[] = [];
+  for (const [k, entry] of args.requests) {
+    if (!args.pred(entry)) continue;
+    args.requests.delete(k);
+    closed.push(entry);
+  }
+  if (hadOpen && !args.requests.size) args.onEmpty();
+  let broken = false;
+  for (const entry of closed) {
+    if (args.sendRefusal && !broken && entry.cancel && !entry.cancel()) broken = true;
+    args.onClosed(entry.requestId, broken ? "cancelled" : args.reason);
+  }
+  return broken;
+}
+
+/** Builds the driver request event emitted for an admitted Codex approval or question. */
+export function codexRequestEvent(
+  requestId: string,
+  params: Json,
+  ask: CodexAsk,
+  review: LiveApprovalEntry["review"],
+  defaultCwd: string | undefined,
+) {
+  const command = codexRequestCommand(params.command);
+  const cwd = typeof params.cwd === "string" ? params.cwd : defaultCwd;
+  return {
+    type: "request" as const,
+    requestId,
+    purpose: ask.purpose,
+    title: ask.title,
+    ...(ask.detail !== undefined && { detail: ask.detail }),
+    ...(review !== undefined && { review }),
+    ...(command !== undefined ? { command } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
+    options: ask.options.map(({ id: oid, label, decision }) => ({ id: oid, label, decision })),
+  };
+}
+
 /** Summarizes a Codex command string or argv for the driver request event. */
-export function codexRequestCommand(raw: unknown): string | undefined {
+function codexRequestCommand(raw: unknown): string | undefined {
   if (typeof raw === "string") return raw;
   if (Array.isArray(raw)) return raw.join(" ");
   return undefined;
@@ -274,6 +392,7 @@ export function buildCodexLiveApproval(args: {
   epoch: number;
   scope: CodexNativeScope;
   itemId: string | undefined;
+  materialVersion?: string | undefined;
   ask: CodexAsk;
 }): LiveApprovalEntry {
   const wireByOption = new Map<string, unknown>();
@@ -300,6 +419,7 @@ export function buildCodexLiveApproval(args: {
       ...(args.scope.threadId !== undefined && { nativeThreadId: args.scope.threadId }),
       ...(args.scope.turnId !== undefined && { nativeTurnId: args.scope.turnId }),
       ...(args.itemId !== undefined && { nativeItemId: args.itemId }),
+      ...(args.materialVersion !== undefined && { materialVersion: args.materialVersion }),
     },
     options: args.ask.options,
     review: args.ask.review,

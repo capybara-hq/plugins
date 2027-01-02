@@ -361,12 +361,17 @@ export abstract class BaseDriver implements Driver {
     });
   }
 
+  /** Retires the process when its input channel cannot confirm reply delivery. */
+  protected retireBrokenChannel(epoch: number): void {
+    const proc = this.proc;
+    this.processExited(epoch, "Could not confirm reply delivery on the agent input channel.");
+    if (proc !== undefined) void killTree(proc).catch(() => undefined);
+  }
+
   /** Closes a request and retires the process when its input channel cannot accept a reply. */
   protected handleBrokenChannel(requestId: string, epoch: number): void {
-    const proc = this.proc;
     this.emit({ type: "request_closed", requestId, reason: "cancelled" }, epoch);
-    this.processExited(epoch, "The agent input channel closed before the reply was written.");
-    if (proc !== undefined) void killTree(proc).catch(() => undefined);
+    this.retireBrokenChannel(epoch);
   }
 
   /** The agent process ended (crash, kill, or its own exit). */

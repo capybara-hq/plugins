@@ -752,8 +752,18 @@ describe("second review regressions (A-F and 6 green guards)", () => {
     expect(mutPeer.counts().negative).toHaveLength(1);
     expect(mutPeer.counts().positive).toHaveLength(0);
 
-    // 4. Inline changes in approval packet are used exclusively without merging cached started changes
+    // 4. Inline changes alone (no cached started) approve cleanly; conflicting inline vs cached fails closed
     const inlinePeer = makeCodexPeer([
+      {
+        id: 4,
+        method: "item/fileChange/requestApproval",
+        params: {
+          threadId: THR_A,
+          turnId: TURN_T,
+          itemId: "fc_inline_only",
+          fileChanges: { "a.ts": { diff: "+INLINE_A" } },
+        },
+      },
       {
         method: "item/started",
         params: {
@@ -761,27 +771,31 @@ describe("second review regressions (A-F and 6 green guards)", () => {
           turnId: TURN_T,
           item: {
             type: "fileChange",
-            id: "fc_inline",
+            id: "fc_inline_conflict",
             changes: [{ path: "a.ts", kind: { type: "update" }, diff: "+CACHED_B" }],
           },
         },
       },
       {
-        id: 4,
+        id: 5,
         method: "item/fileChange/requestApproval",
         params: {
           threadId: THR_A,
           turnId: TURN_T,
-          itemId: "fc_inline",
+          itemId: "fc_inline_conflict",
           fileChanges: { "a.ts": { diff: "+INLINE_A" } },
         },
       },
     ]);
     await inlinePeer.start();
-    const inlineReq = await inlinePeer.rec.next(isRequest);
-    if (!inlineReq.review?.complete) throw new Error("expected complete");
+    await until(() => inlinePeer.rec.events.filter(isRequest).length === 2);
+    const [inlineReq, conflictReq] = inlinePeer.rec.events.filter(isRequest);
+    if (!inlineReq?.review?.complete) throw new Error("expected complete inline-only");
     expect(inlineReq.review.text).toContain("+INLINE_A");
-    expect(inlineReq.review.text).not.toContain("+CACHED_B");
+    expect(conflictReq?.review?.complete).toBe(false);
+    expect(
+      conflictReq?.options.every((o) => o.decision === "deny" || o.decision === "cancel"),
+    ).toBe(true);
   });
 
   // Finding E (Rule 4): write failure (destroyed pipe & sync throw) returns false, closes request, ends wait
