@@ -407,8 +407,10 @@ export function createLiveApproval(args: {
   identity: LiveApprovalIdentity;
   options: readonly LiveApprovalOption[];
   review: ExternalReview | undefined;
-  deliver: (optionId: string) => void;
-  cancel?: () => void;
+  /** Writes the wire reply; returns true only when actually handed to a writable channel. */
+  deliver: (optionId: string) => boolean;
+  /** Optional protocol cancellation; returns true only when actually handed to a writable channel. */
+  cancel?: () => boolean;
 }): LiveApprovalEntry {
   const identity: LiveApprovalIdentity = Object.freeze({ ...args.identity });
   const options = deepFreeze(args.options.map((o) => ({ id: o.id, decision: o.decision })));
@@ -417,15 +419,21 @@ export function createLiveApproval(args: {
   const deliver = (optionId: string): boolean => {
     if (settled) return false;
     settled = true;
-    args.deliver(optionId);
-    return true;
+    try {
+      return args.deliver(optionId);
+    } catch {
+      return false;
+    }
   };
   const cancel = args.cancel
     ? (): boolean => {
         if (settled) return false;
         settled = true;
-        args.cancel?.();
-        return true;
+        try {
+          return args.cancel?.() ?? false;
+        } catch {
+          return false;
+        }
       }
     : undefined;
   return Object.freeze({
@@ -448,6 +456,7 @@ export function answerLiveApproval(args: {
   now?: (() => number) | undefined;
   onBeforeDeliver?: (entry: LiveApprovalEntry, optionId: string) => void;
   onAfterRemove?: () => void;
+  onDeliveryFailed?: (entry: LiveApprovalEntry) => void;
 }): boolean {
   const entry = args.requests.get(args.requestId);
   if (
@@ -484,5 +493,9 @@ export function answerLiveApproval(args: {
   args.requests.delete(args.requestId);
   args.onAfterRemove?.();
   args.onBeforeDeliver?.(entry, args.optionId);
-  return entry.deliver(args.optionId);
+  if (!entry.deliver(args.optionId)) {
+    args.onDeliveryFailed?.(entry);
+    return false;
+  }
+  return true;
 }

@@ -257,12 +257,22 @@ export class ClaudeDriver extends BaseDriver {
       onAfterRemove: () => {
         if (!this.requests.size) this.observationChanged();
       },
+      onDeliveryFailed: (entry) => this.handleBrokenChannel(requestId, entry.identity.epoch),
     });
   }
 
-  private write(body: Json): void {
-    const proc = this.proc;
-    if (proc !== undefined && !proc.stdin.destroyed) proc.stdin.write(`${JSON.stringify(body)}\n`);
+  private writeTo(proc: ChildProcessWithoutNullStreams | undefined, body: Json): boolean {
+    if (proc === undefined || proc.stdin.destroyed || !proc.stdin.writable) return false;
+    try {
+      proc.stdin.write(`${JSON.stringify(body)}\n`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private write(body: Json): boolean {
+    return this.writeTo(this.proc, body);
   }
 
   private control(request: Json): void {
@@ -629,14 +639,10 @@ export class ClaudeDriver extends BaseDriver {
             updatedPermissions: boundPerms,
           };
         else response = { behavior: "deny", message: "The person denied this request." };
-        if (boundProc !== undefined && !boundProc.stdin.destroyed) {
-          boundProc.stdin.write(
-            `${JSON.stringify({
-              type: "control_response",
-              response: { subtype: "success", request_id: boundControlId, response },
-            })}\n`,
-          );
-        }
+        return this.writeTo(boundProc, {
+          type: "control_response",
+          response: { subtype: "success", request_id: boundControlId, response },
+        });
       },
     });
     this.trackRequest(this.requests, requestId, entry);

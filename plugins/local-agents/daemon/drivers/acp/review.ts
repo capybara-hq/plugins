@@ -211,7 +211,6 @@ export function buildAcpOptionCandidates(
 /** Captures an ACP permission request before any truncation or summarization. */
 export function captureAcpApproval(args: {
   rawParams: Json;
-  rawCall: Json;
   title: string;
   purpose: RequestPurpose;
   options: readonly AcpOptionCandidate[];
@@ -219,15 +218,15 @@ export function captureAcpApproval(args: {
 }): CapturedApproval<AcpOptionCandidate> {
   const frozenParams = freezeSnapshot(args.rawParams);
   const rawParams = frozenParams.ok ? frozenParams.value : args.rawParams;
-  const frozenCall = freezeSnapshot(args.rawCall);
-  const rawCall = frozenCall.ok ? frozenCall.value : args.rawCall;
+  const rawCall: Json = obj(rawParams.toolCall) ?? (Object.freeze({}) as Json);
 
   const tool = str(rawCall.kind) ?? str(rawCall.title) ?? "acp_tool";
   const details: Record<string, unknown> = {
     ...(rawParams.options !== undefined && { rawOptions: rawParams.options }),
   };
-  const captureFailure: ExternalReviewFailure | undefined =
-    frozenParams.ok && frozenCall.ok ? undefined : "capture_failed";
+  const captureFailure: ExternalReviewFailure | undefined = frozenParams.ok
+    ? undefined
+    : "capture_failed";
 
   return buildApprovalReview({
     tool,

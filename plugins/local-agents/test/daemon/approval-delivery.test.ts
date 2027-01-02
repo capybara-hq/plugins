@@ -571,6 +571,7 @@ describe("daemon approval verification, batching, target forwarding, and mirror 
           review,
           deliver: (optId) => {
             if (optId === "allow") positiveDeliveries += 1;
+            return true;
           },
         });
         requests.set("req-clk-1", entry);

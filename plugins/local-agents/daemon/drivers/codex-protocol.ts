@@ -5,14 +5,9 @@ import type {
   ExternalReviewScope,
 } from "@capybara-hq/plugin-sdk";
 import type { RequestPurpose } from "../protocol.js";
-import {
-  buildApprovalReview,
-  createLiveApproval,
-  freezeSnapshot,
-  type LiveApprovalEntry,
-  type ReviewOptionSpec,
-} from "./approval-review.js";
-import { type JsonRpcPeer, summarize } from "./process.js";
+import { buildApprovalReview, freezeSnapshot, type ReviewOptionSpec } from "./approval-review.js";
+import type { CachedFileChangesLookup } from "./codex-file-cache.js";
+import { summarize } from "./process.js";
 
 type Json = Record<string, unknown>;
 const obj = (x: unknown): Json | undefined =>
@@ -44,103 +39,65 @@ export interface CodexAsk {
   }[];
 }
 
-function modernOptionMap(isNetwork: boolean): Map<string, CodexOptionSpec> {
-  return new Map<string, CodexOptionSpec>([
-    [
-      "accept",
-      {
-        id: "accept",
-        decision: "allow",
-        scope: isNetwork ? "turn" : "once",
-        label: ALLOW,
-        effect: isNetwork
-          ? "Allow network access for this turn (decision: accept; pending requests to the same target may be approved together)"
-          : "Accept this action once (decision: accept)",
-        result: { decision: "accept" },
-      },
-    ],
-    [
-      "acceptForSession",
-      {
-        id: "accept-session",
-        decision: "allow-session",
-        scope: "session",
-        label: ALLOW_SESSION,
-        effect: isNetwork
-          ? "Allow network access for this session (decision: acceptForSession; pending requests to the same target may be approved together)"
-          : "Accept similar actions for this session (decision: acceptForSession)",
-        result: { decision: "acceptForSession" },
-      },
-    ],
-    [
-      "decline",
-      {
-        id: "decline",
-        decision: "deny",
-        label: DENY,
-        effect: "Decline and continue the turn (decision: decline)",
-        result: { decision: "decline" },
-      },
-    ],
-    [
-      "cancel",
-      {
-        id: "abort",
-        decision: "cancel",
-        label: ABORT,
-        effect: "Decline and stop this turn (decision: cancel)",
-        result: { decision: "cancel" },
-      },
-    ],
-  ]);
-}
+function buildApprovalOptionTable(
+  modern: boolean,
+  isNetwork: boolean,
+  networkTarget: string | undefined,
+): Map<string, CodexOptionSpec> {
+  const targetLabel = networkTarget ?? "the requested network target";
+  const allowKey = modern ? "accept" : "approved";
+  const sessionKey = modern ? "acceptForSession" : "approved_for_session";
+  const denyKey = modern ? "decline" : "denied";
+  const cancelKey = modern ? "cancel" : "abort";
+  const denyResult = modern
+    ? { decision: "decline" }
+    : { decision: { denied: { rejection: "The person denied this request." } } };
 
-function legacyOptionMap(isNetwork: boolean): Map<string, CodexOptionSpec> {
   return new Map<string, CodexOptionSpec>([
     [
-      "approved",
+      allowKey,
       {
         id: "accept",
         decision: "allow",
         scope: isNetwork ? "turn" : "once",
         label: ALLOW,
         effect: isNetwork
-          ? "Approve network access for this turn (decision: approved; pending requests to the same target may be approved together)"
-          : "Approve this action once (decision: approved)",
-        result: { decision: "approved" },
+          ? `Allow network access to ${targetLabel} for this turn (decision: ${allowKey}; pending requests to the same target may be approved together)`
+          : `Approve this action once (decision: ${allowKey})`,
+        result: { decision: allowKey },
       },
     ],
     [
-      "approved_for_session",
+      sessionKey,
       {
         id: "accept-session",
         decision: "allow-session",
         scope: "session",
         label: ALLOW_SESSION,
         effect: isNetwork
-          ? "Approve network access for this session (decision: approved_for_session; pending requests to the same target may be approved together)"
-          : "Approve similar actions for this session (decision: approved_for_session)",
-        result: { decision: "approved_for_session" },
+          ? `Allow network access to ${targetLabel} for this entire session (decision: ${sessionKey}; pending requests to the same target may be approved together)`
+          : `Approve similar actions for this session (decision: ${sessionKey})`,
+        result: { decision: sessionKey },
       },
     ],
     [
-      "denied",
+      denyKey,
       {
         id: "decline",
         decision: "deny",
         label: DENY,
-        effect: "Deny and continue the turn (decision: denied)",
-        result: { decision: { denied: { rejection: "The person denied this request." } } },
+        effect: `Decline and continue the turn (decision: ${denyKey})`,
+        result: denyResult,
       },
     ],
     [
-      "abort",
+      cancelKey,
       {
         id: "abort",
         decision: "cancel",
         label: ABORT,
-        effect: "Deny and stop this turn (decision: abort)",
-        result: { decision: "abort" },
+        effect: `Decline and stop this turn (decision: ${cancelKey})`,
+        result: { decision: cancelKey },
       },
     ],
   ]);
@@ -156,8 +113,9 @@ function resolveApprovalOptions(
   rawParams: Json,
   modern: boolean,
   isNetwork: boolean,
+  networkTarget?: string,
 ): { options: CodexOptionSpec[]; invalid: boolean } {
-  const table = modern ? modernOptionMap(isNetwork) : legacyOptionMap(isNetwork);
+  const table = buildApprovalOptionTable(modern, isNetwork, networkTarget);
   if (!("availableDecisions" in rawParams) || rawParams.availableDecisions === undefined) {
     return { options: [...table.values()], invalid: false };
   }
@@ -294,7 +252,6 @@ function buildCommandAsk(
   rawParams: Json,
   launchCwd: string | undefined,
   initialFailure: ExternalReviewFailure | undefined,
-  associatedItem: Json | undefined,
 ): CodexAsk {
   const modern = method === "item/commandExecution/requestApproval";
   const details: Record<string, unknown> = {};
@@ -302,48 +259,33 @@ function buildCommandAsk(
   let failure = initialFailure;
 
   const isNetwork = rawParams.networkApprovalContext != null;
+  let networkTarget: string | undefined;
   if (isNetwork) {
     const netCtx = obj(rawParams.networkApprovalContext);
     const host = nonEmptyString(netCtx?.host) ? (netCtx?.host as string) : undefined;
     const protocol = nonEmptyString(netCtx?.protocol) ? (netCtx?.protocol as string) : undefined;
+    if (host && protocol) networkTarget = `${protocol}://${host}`;
     details.networkApproval = {
       host: host ?? null,
       protocol: protocol ?? null,
       note: "Approving this network request applies for this turn; pending requests to the same target may be approved together.",
     };
     if (!host || !protocol) missing.push("target");
+  } else {
+    if (!hasCommandValue(rawParams.command)) missing.push("command");
+    if (!nonEmptyString(rawParams.cwd)) missing.push("cwd");
   }
 
-  const assoc = associatedItem?.type === "commandExecution" ? associatedItem : undefined;
-  if (assoc) {
-    details.associatedItem = assoc;
-    if (
-      rawParams.command !== undefined &&
-      assoc.command !== undefined &&
-      JSON.stringify(rawParams.command) !== JSON.stringify(assoc.command)
-    ) {
-      failure ??= "capture_failed";
-    }
-    if (rawParams.cwd !== undefined && assoc.cwd !== undefined && rawParams.cwd !== assoc.cwd) {
-      failure ??= "capture_failed";
-    }
-  }
-
-  const effectiveCommand = rawParams.command !== undefined ? rawParams.command : assoc?.command;
-  const effectiveCwd = rawParams.cwd !== undefined ? rawParams.cwd : assoc?.cwd;
-  if (!hasCommandValue(effectiveCommand)) missing.push("command");
-  if (!nonEmptyString(effectiveCwd)) missing.push("cwd");
-
-  const resolved = resolveApprovalOptions(rawParams, modern, isNetwork);
+  const resolved = resolveApprovalOptions(rawParams, modern, isNetwork, networkTarget);
   if (resolved.invalid) failure ??= "capture_failed";
 
   return finalizeReviewedAsk({
     method,
     rawParams,
     details,
-    rawSources: assoc ? [rawParams, assoc] : [rawParams],
+    rawSources: [rawParams],
     purpose: "approval",
-    title: "Allow this command?",
+    title: isNetwork ? "Allow this network request?" : "Allow this command?",
     missing,
     options: resolved.options,
     launchCwd,
@@ -356,23 +298,34 @@ function buildFileChangeAsk(
   rawParams: Json,
   launchCwd: string | undefined,
   initialFailure: ExternalReviewFailure | undefined,
-  associatedItem: Json | undefined,
+  cachedChanges: CachedFileChangesLookup | undefined,
 ): CodexAsk {
   const modern = method === "item/fileChange/requestApproval";
   const details: Record<string, unknown> = {};
   let failure = initialFailure;
 
-  const assoc = associatedItem?.type === "fileChange" ? associatedItem : undefined;
-  if (assoc) details.associatedItem = assoc;
+  // When the approval packet carries inline changes, use only those and never merge cached items.
+  const hasInlineChanges = rawParams.fileChanges !== undefined || rawParams.changes !== undefined;
+  let fcCached = { present: false, hasTarget: false, hasDiff: false, incomplete: false };
+  const rawSources: unknown[] = [rawParams];
+
+  if (!hasInlineChanges && cachedChanges) {
+    if (cachedChanges.kind === "lost") {
+      failure ??= cachedChanges.reason;
+    } else if (cachedChanges.kind === "changes") {
+      details.fileChanges = cachedChanges.changes;
+      rawSources.push(cachedChanges.changes);
+      fcCached = inspectFileChanges(cachedChanges.changes);
+    }
+  }
 
   const fc1 = inspectFileChanges(rawParams.fileChanges);
   const fc2 = inspectFileChanges(rawParams.changes);
-  const fcAssoc = inspectFileChanges(assoc?.changes);
 
   const hasTarget =
-    fc1.hasTarget || fc2.hasTarget || fcAssoc.hasTarget || nonEmptyString(rawParams.grantRoot);
-  const anyIncomplete = fc1.incomplete || fc2.incomplete || fcAssoc.incomplete;
-  const hasDiff = !anyIncomplete && (fc1.hasDiff || fc2.hasDiff || fcAssoc.hasDiff);
+    fc1.hasTarget || fc2.hasTarget || fcCached.hasTarget || nonEmptyString(rawParams.grantRoot);
+  const anyIncomplete = fc1.incomplete || fc2.incomplete || fcCached.incomplete;
+  const hasDiff = !anyIncomplete && (fc1.hasDiff || fc2.hasDiff || fcCached.hasDiff);
 
   const missing: string[] = [];
   if (!hasTarget) missing.push("target");
@@ -385,7 +338,7 @@ function buildFileChangeAsk(
     method,
     rawParams,
     details,
-    rawSources: assoc ? [rawParams, assoc] : [rawParams],
+    rawSources,
     purpose: "approval",
     title: "Allow these file changes?",
     missing,
@@ -556,7 +509,7 @@ export function codexAsk(
   method: string,
   params: Json,
   launchCwd?: string,
-  associatedItem?: Json,
+  cachedChanges?: CachedFileChangesLookup,
 ): CodexAsk | undefined {
   if (NOT_FOR_A_PERSON.has(method)) return undefined;
   if (method === "item/tool/requestUserInput") return buildUserInputQuestion(params);
@@ -570,10 +523,10 @@ export function codexAsk(
   switch (method) {
     case "item/commandExecution/requestApproval":
     case "execCommandApproval":
-      return buildCommandAsk(method, rawParams, launchCwd, initialFailure, associatedItem);
+      return buildCommandAsk(method, rawParams, launchCwd, initialFailure);
     case "item/fileChange/requestApproval":
     case "applyPatchApproval":
-      return buildFileChangeAsk(method, rawParams, launchCwd, initialFailure, associatedItem);
+      return buildFileChangeAsk(method, rawParams, launchCwd, initialFailure, cachedChanges);
     case "item/permissions/requestApproval":
       return buildPermissionsAsk(rawParams, launchCwd, initialFailure);
     case "mcpServer/elicitation/request":
@@ -628,123 +581,4 @@ export function completedDetail(item: Json): string | undefined {
       .join("\n");
   if (item.type === "mcpToolCall") return summarize(item.result ?? item.error, 4000);
   return undefined;
-}
-
-/** Maximum item/started snapshots retained per turn for approval merging; overflow treats items as missing. */
-export const CODEX_STARTED_ITEMS_MAX = 200;
-
-interface StartedItemRecord {
-  readonly threadId: string;
-  readonly turnId: string;
-  readonly itemId: string;
-  readonly item: Json;
-  readonly serialized: string;
-}
-
-function startedItemKey(threadId: string, turnId: string, itemId: string): string {
-  return JSON.stringify([threadId, turnId, itemId]);
-}
-
-/** Bounded per-turn cache of item/started snapshots keyed by (threadId, turnId, itemId). */
-export class CodexStartedItems {
-  private readonly items = new Map<string, StartedItemRecord>();
-
-  clear(): void {
-    this.items.clear();
-  }
-
-  /**
-   * Records a `fileChange` or `commandExecution` item snapshot.
-   * Returns `{ invalidate: true }` whenever an open request for that item should be closed.
-   */
-  record(
-    threadId: string,
-    turnId: string,
-    item: Json,
-  ): { itemId: string; invalidate: boolean } | undefined {
-    if (item.type !== "fileChange" && item.type !== "commandExecution") return undefined;
-    const itemId = str(item.id);
-    if (!itemId) return undefined;
-    const key = startedItemKey(threadId, turnId, itemId);
-    const frozen = freezeSnapshot(item);
-    const serialized = frozen.ok ? JSON.stringify(frozen.value) : "";
-    const existing = this.items.get(key);
-    if (existing) {
-      if (existing.serialized === serialized) return { itemId, invalidate: false };
-      if (frozen.ok) {
-        this.items.set(key, { threadId, turnId, itemId, item: frozen.value, serialized });
-      } else {
-        this.items.delete(key);
-      }
-      return { itemId, invalidate: true };
-    }
-    if (frozen.ok && this.items.size < CODEX_STARTED_ITEMS_MAX) {
-      this.items.set(key, { threadId, turnId, itemId, item: frozen.value, serialized });
-    }
-    return { itemId, invalidate: true };
-  }
-
-  lookup(params: Json): Json | undefined {
-    const threadId = str(params.threadId);
-    const turnId = str(params.turnId);
-    const itemId = str(params.itemId);
-    if (!threadId || !turnId || !itemId) return undefined;
-    const record = this.items.get(startedItemKey(threadId, turnId, itemId));
-    if (!record) return undefined;
-    if (record.threadId !== threadId || record.turnId !== turnId || record.itemId !== itemId) {
-      return undefined;
-    }
-    return record.item;
-  }
-}
-
-/** Responds immediately with a protocol refusal/cancellation for a request outside the active thread/turn. */
-export function refuseForeignCodexRequest(
-  peer: JsonRpcPeer,
-  id: number | string,
-  ask: CodexAsk,
-): void {
-  const refusal =
-    ask.options.find((o) => o.decision === "deny") ??
-    ask.options.find((o) => o.decision === "cancel");
-  if (refusal) peer.respond(id, refusal.result);
-  else if (ask.purpose === "question") peer.respond(id, { answers: {} });
-  else peer.respondError(id, -32000, "Request does not belong to the active session or turn.");
-}
-
-/** Builds an immutable one-shot LiveApprovalEntry bound to a Codex peer and native RPC ID. */
-export function buildCodexLiveApproval(args: {
-  requestId: string;
-  peer: JsonRpcPeer;
-  rpcId: number | string;
-  epoch: number;
-  params: Json;
-  ask: CodexAsk;
-}): LiveApprovalEntry {
-  const wireByOption = new Map<string, unknown>();
-  for (const o of args.ask.options) {
-    const frozenWire = freezeSnapshot(o.result);
-    wireByOption.set(o.id, frozenWire.ok ? frozenWire.value : o.result);
-  }
-  const boundPeer = args.peer;
-  const boundRpcId = args.rpcId;
-  const nativeThreadId = str(args.params.threadId);
-  const nativeTurnId = str(args.params.turnId);
-  const nativeItemId = str(args.params.itemId);
-  return createLiveApproval({
-    requestId: args.requestId,
-    identity: {
-      peer: boundPeer,
-      epoch: args.epoch,
-      nativeRequestId: boundRpcId,
-      ...(nativeThreadId !== undefined && { nativeThreadId }),
-      ...(nativeTurnId !== undefined && { nativeTurnId }),
-      ...(nativeItemId !== undefined && { nativeItemId }),
-    },
-    options: args.ask.options,
-    review: args.ask.review,
-    deliver: (optId) => {
-      boundPeer.respond(boundRpcId, wireByOption.get(optId));
-    },
-  });
 }

@@ -174,7 +174,9 @@ rl.on("line", (line) => {
   if (m.method === "turn/start") {
     send({ id: m.id, result: { turn: { id: turnId, status: "inProgress", items: [] } } });
     for (const r of requests) {
-      send({ id: r.id, method: r.method, params: { threadId, turnId, ...r.params } });
+      const legacy = r.method === "execCommandApproval" || r.method === "applyPatchApproval";
+      const base = legacy ? { conversationId: threadId, callId: "call_1" } : { threadId, turnId };
+      send({ id: r.id, method: r.method, params: { ...base, ...r.params } });
     }
     return;
   }
@@ -985,11 +987,20 @@ describe("exact approval review capture across all six tools", () => {
     const ask = codexAsk(
       "applyPatchApproval",
       {
-        cwd: "/repo",
+        conversationId: "thr_1",
+        callId: "call_1",
         reason: "patch two files",
         fileChanges: {
-          "src/a.ts": { diff: "@@ -1 +1 @@\n-oldA\n+newA_TAIL" },
-          "src/b.ts": { diff: "@@ -1 +1 @@\n-oldB\n+newB_TAIL" },
+          "src/a.ts": {
+            type: "update",
+            unified_diff: "@@ -1 +1 @@\n-oldA\n+newA_TAIL",
+            move_path: null,
+          },
+          "src/b.ts": {
+            type: "update",
+            unified_diff: "@@ -1 +1 @@\n-oldB\n+newB_TAIL",
+            move_path: null,
+          },
         },
       },
       "/launch",

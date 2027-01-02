@@ -15,7 +15,7 @@ import {
   type LiveApprovalEntry,
 } from "../../../daemon/drivers/approval-review.js";
 import { ClaudeDriver } from "../../../daemon/drivers/claude.js";
-import { CODEX_STARTED_ITEMS_MAX, CodexDriver, codexAsk } from "../../../daemon/drivers/codex.js";
+import { CodexDriver, codexAsk } from "../../../daemon/drivers/codex.js";
 import { toExternalEvents } from "../../../daemon/events.js";
 import type { DriverEvent } from "../../../daemon/protocol.js";
 import { fakeMachine, isRequest, Recorder, testLaunch, until } from "./helpers.js";
@@ -784,29 +784,36 @@ describe("review findings regressions (items 1-10, I)", () => {
     ).toBe(false);
     expect(unknown?.options.map((o) => o.id)).toEqual(["decline"]);
 
-    // Network approval with host + protocol -> scope: turn and mentions host, protocol, batching
+    // Network approval with real Codex 0.171 shape (no command/cwd): host + protocol -> scope: turn
     const netFull = codexAsk(
       "item/commandExecution/requestApproval",
       {
-        command: "curl https://api.example.test",
-        cwd: "/repo",
+        threadId: "thr_A",
+        turnId: "turn_T",
+        itemId: "net_1",
+        approvalId: "ap_1",
         networkApprovalContext: { host: "api.example.test", protocol: "https" },
+        availableDecisions: ["accept", "acceptForSession", "cancel"],
       },
       "/launch",
     );
     if (!netFull?.review?.complete) throw new Error("expected complete");
-    expect(netFull.review.scopes.accept).toBe("turn");
+    expect(netFull.review.missing).toEqual([]);
+    expect(netFull.review.scopes).toEqual({ accept: "turn", "accept-session": "session" });
     expect(netFull.review.text).toContain("api.example.test");
     expect(netFull.review.text).toContain("https");
     expect(netFull.review.text).toMatch(/same target|pending/i);
 
-    // Network approval missing host/protocol -> only decline and abort remain (turn scope dropped on omission)
+    // Network approval missing host/protocol -> only decline and abort remain (turn & session scopes dropped)
     const netMissing = codexAsk(
       "item/commandExecution/requestApproval",
       {
-        command: "curl https://api.example.test",
-        cwd: "/repo",
+        threadId: "thr_A",
+        turnId: "turn_T",
+        itemId: "net_2",
+        approvalId: "ap_2",
         networkApprovalContext: { host: "api.example.test" },
+        availableDecisions: ["accept", "acceptForSession", "decline", "cancel"],
       },
       "/launch",
     );
@@ -1374,7 +1381,7 @@ describe("review findings regressions (items 1-10, I)", () => {
     expect(rulePeer.counts().question).toHaveLength(1);
     expect(rulePeer.counts().positive).toHaveLength(0);
 
-    // Wrong thread/turn/item cannot borrow item/started patch; cap overflow treats extra item as missing
+    // Wrong thread/turn cannot borrow item/started patch; byte-budget overflow fails closed (0 allows)
     const overflowFrames: Array<Record<string, unknown>> = [
       {
         method: "item/started",
@@ -1384,7 +1391,7 @@ describe("review findings regressions (items 1-10, I)", () => {
           item: {
             type: "fileChange",
             id: "fc_wrong",
-            changes: [{ path: "a.ts", diff: "+FOREIGN_MARK" }],
+            changes: [{ path: "a.ts", kind: { type: "update" }, diff: "+FOREIGN_MARK" }],
           },
         },
       },
@@ -1396,12 +1403,12 @@ describe("review findings regressions (items 1-10, I)", () => {
           item: {
             type: "fileChange",
             id: "fc_old_turn",
-            changes: [{ path: "a.ts", diff: "+OLD_TURN_MARK" }],
+            changes: [{ path: "a.ts", kind: { type: "update" }, diff: "+OLD_TURN_MARK" }],
           },
         },
       },
     ];
-    for (let i = 0; i < CODEX_STARTED_ITEMS_MAX; i += 1) {
+    for (let i = 0; i < 20; i += 1) {
       overflowFrames.push({
         method: "item/started",
         params: {
@@ -1410,7 +1417,9 @@ describe("review findings regressions (items 1-10, I)", () => {
           item: {
             type: "fileChange",
             id: `fc_fill_${i}`,
-            changes: [{ path: `f${i}.ts`, diff: `+fill_${i}` }],
+            changes: [
+              { path: `f${i}.ts`, kind: { type: "update" }, diff: `+${"f".repeat(60_000)}` },
+            ],
           },
         },
       });
@@ -1424,7 +1433,13 @@ describe("review findings regressions (items 1-10, I)", () => {
           item: {
             type: "fileChange",
             id: "fc_overflow",
-            changes: [{ path: "over.ts", diff: "+OVERFLOW_MARK" }],
+            changes: [
+              {
+                path: "over.ts",
+                kind: { type: "update" },
+                diff: `+${"O".repeat(50_000)}_OVERFLOW_MARK`,
+              },
+            ],
           },
         },
       },
@@ -1451,13 +1466,18 @@ describe("review findings regressions (items 1-10, I)", () => {
     for (const [req, forbidden] of [
       [rWrong, "FOREIGN_MARK"],
       [rOldTurn, "OLD_TURN_MARK"],
-      [rOver, "OVERFLOW_MARK"],
     ] as const) {
       if (!req?.review?.complete) throw new Error("expected complete");
       expect(req.review.text).not.toContain(forbidden);
       expect(req.review.missing).toContain("diff");
       expect(req.options.map((o) => o.id)).not.toContain("accept-session");
     }
+    // Overflowed item must fail closed (too_large) with 0 positive options
+    expect(rOver?.review?.complete).toBe(false);
+    expect(rOver?.options.every((o) => o.decision === "deny" || o.decision === "cancel")).toBe(
+      true,
+    );
+    expect(isoPeer.counts().positive).toHaveLength(0);
   });
 
   // Finding 8 & 9 controls: Claude empty-string Edit valid + wire session permissions; ACP plain-text content missing target
@@ -1568,6 +1588,7 @@ describe("review findings regressions (items 1-10, I)", () => {
       },
       deliver: () => {
         deliveredCount += 1;
+        return true;
       },
     });
     map.set("req-omit-turn", turnOmitEntry);

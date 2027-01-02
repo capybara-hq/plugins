@@ -65,11 +65,22 @@ export class JsonRpcPeer {
     });
   }
 
-  private write(body: Json): void {
-    if (this.closedError !== undefined || this.child.stdin.destroyed) return;
-    this.child.stdin.write(
-      `${JSON.stringify(this.handlers.jsonrpc ? { jsonrpc: "2.0", ...body } : body)}\n`,
-    );
+  private write(body: Json): boolean {
+    if (
+      this.closedError !== undefined ||
+      this.child.stdin.destroyed ||
+      !this.child.stdin.writable
+    ) {
+      return false;
+    }
+    try {
+      this.child.stdin.write(
+        `${JSON.stringify(this.handlers.jsonrpc ? { jsonrpc: "2.0", ...body } : body)}\n`,
+      );
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   request<T = Json>(
@@ -103,20 +114,24 @@ export class JsonRpcPeer {
         reject,
         timer,
       });
-      this.write({ id, method, ...(params !== undefined && { params }) });
+      if (!this.write({ id, method, ...(params !== undefined && { params }) })) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(this.closedError ?? new ProcessExited("The agent input channel closed."));
+      }
     });
   }
 
-  notify(method: string, params?: unknown): void {
-    this.write({ method, ...(params !== undefined && { params }) });
+  notify(method: string, params?: unknown): boolean {
+    return this.write({ method, ...(params !== undefined && { params }) });
   }
 
-  respond(id: number | string, result: unknown): void {
-    this.write({ id, result });
+  respond(id: number | string, result: unknown): boolean {
+    return this.write({ id, result });
   }
 
-  respondError(id: number | string, code: number, message: string): void {
-    this.write({ id, error: { code, message } });
+  respondError(id: number | string, code: number, message: string): boolean {
+    return this.write({ id, error: { code, message } });
   }
 
   private handleGoalReply(id: number, m: Json) {

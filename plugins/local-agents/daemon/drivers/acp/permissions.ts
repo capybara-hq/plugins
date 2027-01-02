@@ -168,13 +168,10 @@ function registerAcpRequest(args: {
     review: args.review,
     deliver: (optId) => {
       const wire = wireByOption.get(optId);
-      if (wire !== undefined) {
-        boundPeer.respond(boundRpcId, { outcome: { outcome: "selected", optionId: wire } });
-      }
+      if (wire === undefined) return false;
+      return boundPeer.respond(boundRpcId, { outcome: { outcome: "selected", optionId: wire } });
     },
-    cancel: () => {
-      boundPeer.respond(boundRpcId, { outcome: { outcome: "cancelled" } });
-    },
+    cancel: () => boundPeer.respond(boundRpcId, { outcome: { outcome: "cancelled" } }),
   });
   args.host.requests.set(args.requestId, entry);
   return entry;
@@ -261,7 +258,6 @@ export function handlePermissionRequest(
   const candidates = buildAcpOptionCandidates(filtered.shown, filtered.options, filtered.rawKinds);
   const captured = captureAcpApproval({
     rawParams: params,
-    rawCall: filtered.call,
     title,
     purpose,
     options: candidates,

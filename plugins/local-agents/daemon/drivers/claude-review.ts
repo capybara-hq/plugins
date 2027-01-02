@@ -110,14 +110,10 @@ function detectClaudeMissing(toolName: string, request: Json, input: Json): stri
 }
 
 function extraRequestFields(req: Json): Json | undefined {
-  const out: Json = {};
-  let hasAny = false;
-  for (const [k, v] of Object.entries(req)) {
-    if (v === undefined || CLAUDE_OMITTED_TOP_KEYS.has(k)) continue;
-    out[k] = v;
-    hasAny = true;
-  }
-  return hasAny ? out : undefined;
+  const entries = Object.entries(req).filter(
+    ([k, v]) => v !== undefined && !CLAUDE_OMITTED_TOP_KEYS.has(k),
+  );
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
 }
 
 export interface ClaudeCapturedRequest {
@@ -134,9 +130,8 @@ export function captureClaudeApproval(
 ): ClaudeCapturedRequest {
   const frozenReq = freezeSnapshot(rawRequest);
   const req = frozenReq.ok ? frozenReq.value : rawRequest;
-  const rawInput = obj(req.input) ?? {};
-  const frozenInput = freezeSnapshot(rawInput);
-  const input = frozenInput.ok ? frozenInput.value : rawInput;
+  const validInput = obj(req.input);
+  const input = validInput ?? Object.freeze({});
   const suggestions = Array.isArray(req.permission_suggestions) ? req.permission_suggestions : [];
   const sessionPermissionsRaw = suggestions.map((s) => ({
     ...(obj(s) ?? {}),
@@ -184,11 +179,11 @@ export function captureClaudeApproval(
   };
 
   const captureFailure: ExternalReviewFailure | undefined =
-    !frozenReq.ok || !frozenInput.ok || !frozenPerms.ok ? "capture_failed" : undefined;
+    !frozenReq.ok || validInput === undefined || !frozenPerms.ok ? "capture_failed" : undefined;
 
   const captured = buildApprovalReview({
     tool,
-    input: req.input !== undefined ? req.input : input,
+    input,
     details,
     rawSources: [req],
     title,

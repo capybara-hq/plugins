@@ -15,7 +15,7 @@ import { AcpEvents } from "../acp-events.js";
 import { config, current, type Json, list, modeId, obj, str } from "../acp-settings.js";
 import { answerLiveApproval } from "../approval-review.js";
 import { BaseDriver, type DriverContext, errorText, LaunchError } from "../base.js";
-import type { JsonRpcPeer } from "../process.js";
+import { type JsonRpcPeer, killTree } from "../process.js";
 import type { SessionCommands } from "../session-commands.js";
 import { launchAcpPeer } from "./launch.js";
 import { dispatchPromptUpdate, type MessageBuffer } from "./notifications.js";
@@ -459,6 +459,20 @@ export class AcpDriver extends BaseDriver {
       now: this.ctx.now,
       onAfterRemove: () => {
         if (!this.requests.size) this.observationChanged();
+      },
+      onDeliveryFailed: (entry) => {
+        const proc = this.proc;
+        const closed = { type: "request_closed" as const, requestId, reason: "cancelled" as const };
+        if (this.output) this.output.push(closed);
+        else this.emit(closed, entry.identity.epoch);
+        this.processExited(
+          entry.identity.epoch,
+          this.failure(
+            new Error("The agent input channel closed before the reply was written."),
+            "process",
+          ),
+        );
+        if (proc !== undefined) void killTree(proc).catch(() => undefined);
       },
     });
   }
