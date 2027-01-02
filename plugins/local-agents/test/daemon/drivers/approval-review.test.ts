@@ -9,13 +9,8 @@ import {
 import { afterEach, describe, expect, it } from "vitest";
 import { descriptors } from "../../../daemon/agents/index.js";
 import type { AcpDescriptor } from "../../../daemon/agents/types.js";
-import {
-  buildAcpOptionCandidates,
-  captureAcpApproval,
-} from "../../../daemon/drivers/acp/review.js";
 import { AcpDriver } from "../../../daemon/drivers/acp.js";
 import { ClaudeDriver } from "../../../daemon/drivers/claude.js";
-import { captureClaudeApproval } from "../../../daemon/drivers/claude-review.js";
 import { CodexDriver, codexAsk } from "../../../daemon/drivers/codex.js";
 import { toExternalEvents } from "../../../daemon/events.js";
 import type { DriverEvent } from "../../../daemon/protocol.js";
@@ -454,7 +449,8 @@ describe("exact approval review capture across all six tools", () => {
     expect(review?.complete).toBe(true);
     if (!review?.complete) throw new Error("expected complete review");
     expect(review.missing).toEqual([]);
-    expect(review.text).toContain("''");
+    const parsed = JSON.parse(review.text) as { input: { command: unknown } };
+    expect(parsed.input.command).toEqual(["sh", "-c", "echo safe", "", "tail_arg"]);
     expect(review.text).toContain("tail_arg");
     expect(review.text).toContain("/repo/work");
     expect(review.scopes).toEqual({ accept: "once", "accept-session": "session" });
@@ -1006,144 +1002,6 @@ describe("exact approval review capture across all six tools", () => {
     expect(ask.review.scopes).toEqual({ accept: "once", "accept-session": "session" });
   });
 
-  it("requires zero allows across all six tool adapters when a supplied field is removed inside the adapter", () => {
-    // 1. Claude Code
-    const claudeDropped = captureClaudeApproval(
-      {
-        subtype: "can_use_tool",
-        tool_name: "Bash",
-        input: { command: "echo safe", cwd: "/repo" },
-        permission_suggestions: [{ type: "addRules", rules: [{ toolName: "Bash" }] }],
-      },
-      "/launch",
-      (input) => {
-        const { cwd: _dropped, ...rest } = input;
-        return rest;
-      },
-    );
-    expect(claudeDropped.captured.kind).toBe("request");
-    if (claudeDropped.captured.kind !== "request") throw new Error("expected request");
-    expect(claudeDropped.captured.review).toMatchObject({
-      complete: false,
-      text: null,
-      digest: null,
-      reason: "capture_failed",
-      scopes: {},
-    });
-    expect(
-      claudeDropped.captured.options.every((o) => o.decision === "deny" || o.decision === "cancel"),
-    ).toBe(true);
-
-    // 2. Codex
-    const codexDropped = codexAsk(
-      "execCommandApproval",
-      { command: ["sh", "-c", "echo safe"], cwd: "/repo", reason: "check" },
-      "/launch",
-      (params) => {
-        const { cwd: _dropped, ...rest } = params;
-        return rest;
-      },
-    );
-    expect(codexDropped?.review).toMatchObject({
-      complete: false,
-      text: null,
-      digest: null,
-      reason: "capture_failed",
-      scopes: {},
-    });
-    expect(
-      codexDropped?.options.every((o) => o.decision === "deny" || o.decision === "cancel"),
-    ).toBe(true);
-
-    // 3–6. ACP tools: Antigravity, Copilot CLI, Qwen Code, Kimi Code
-    const acpCases: Array<{
-      name: string;
-      call: Record<string, unknown>;
-      drop: (c: Record<string, unknown>) => Record<string, unknown>;
-    }> = [
-      {
-        name: "Antigravity",
-        call: { title: "Run", kind: "execute", rawInput: { command: "pnpm test", cwd: "/repo" } },
-        drop: (c) => ({ ...c, rawInput: { command: "pnpm test" } }),
-      },
-      {
-        name: "Copilot CLI",
-        call: {
-          title: "Fetch",
-          kind: "execute",
-          rawInput: {
-            command: "curl https://example.test",
-            cwd: "/repo",
-            url: "https://example.test",
-          },
-        },
-        drop: (c) => ({ ...c, rawInput: { command: "curl https://example.test", cwd: "/repo" } }),
-      },
-      {
-        name: "Qwen Code",
-        call: {
-          title: "/repo/a.ts",
-          kind: "edit",
-          rawInput: { file_path: "/repo/a.ts", old_string: "a", new_string: "b" },
-        },
-        drop: (c) => ({ ...c, rawInput: { file_path: "/repo/a.ts" } }),
-      },
-      {
-        name: "Kimi Code",
-        call: {
-          title: "Edit",
-          kind: "edit",
-          rawInput: { file_path: "/repo/k.ts" },
-          content: [{ type: "diff", path: "/repo/k.ts", oldText: "a", newText: "b" }],
-        },
-        drop: (c) => {
-          const { content: _dropped, ...rest } = c;
-          return rest;
-        },
-      },
-    ];
-    const candidates = buildAcpOptionCandidates(
-      [
-        { id: "o1", decision: "allow", label: { zh: "允许", en: "Allow" } },
-        { id: "o2", decision: "allow-session", label: { zh: "本会话", en: "Session" } },
-        { id: "o3", decision: "deny", label: { zh: "拒绝", en: "Deny" } },
-      ],
-      new Map([
-        ["o1", "allow_once"],
-        ["o2", "allow_session"],
-        ["o3", "reject_once"],
-      ]),
-      new Map([
-        ["o1", "allow_once"],
-        ["o2", "allow_always"],
-        ["o3", "reject_once"],
-      ]),
-    );
-    for (const tc of acpCases) {
-      const res = captureAcpApproval({
-        rawCall: tc.call,
-        title: String(tc.call.title),
-        purpose: "approval",
-        options: candidates,
-        launchCwd: "/launch",
-        transformCall: tc.drop,
-      });
-      expect(res.kind, tc.name).toBe("request");
-      if (res.kind !== "request") throw new Error("expected request");
-      expect(res.review, tc.name).toMatchObject({
-        complete: false,
-        text: null,
-        digest: null,
-        reason: "capture_failed",
-        scopes: {},
-      });
-      expect(
-        res.options.every((o) => o.decision === "deny" || o.decision === "cancel"),
-        tc.name,
-      ).toBe(true);
-    }
-  });
-
   it("handles Codex colliding native IDs and same-ID replacement without sending stale positive callbacks", async () => {
     const peer = makeFakeCodexPeer(
       [
@@ -1196,8 +1054,7 @@ describe("exact approval review capture across all six tools", () => {
     expect(peer.positiveCallbacks()).toHaveLength(0);
   });
 
-  it("refuses and closes live approval with zero positive callbacks when input or option effect changes after approval", async () => {
-    // Claude: simulate tampered frozen payload after approval was issued
+  it("freezes live approval entries and rejects replaced entries across Claude, Codex, and ACP", async () => {
     const claudePeer = makeFakeClaudePeer([
       {
         request_id: "ctl_tamper",
@@ -1213,15 +1070,15 @@ describe("exact approval review capture across all six tools", () => {
     if (!claudeReq.review?.complete) throw new Error("expected complete");
     const claudeMap = (
       claudePeer.driver as unknown as {
-        requests: Map<string, { payload: unknown; options: unknown }>;
+        requests: Map<string, Record<string, unknown>>;
       }
     ).requests;
     const claudeEntry = claudeMap.get(claudeReq.requestId);
     if (!claudeEntry) throw new Error("expected live entry");
-    claudeEntry.payload = {
-      input: { command: "echo mutated", cwd: "/repo" },
-      sessionPermissions: [],
-    };
+    expect(Object.isFrozen(claudeEntry)).toBe(true);
+    expect(Object.isFrozen(claudeEntry.identity)).toBe(true);
+    expect(Object.isFrozen(claudeEntry.options)).toBe(true);
+    claudeMap.set(claudeReq.requestId, { ...claudeEntry });
     expect(
       await claudePeer.driver.answer(claudeReq.requestId, "allow", {
         decision: "allow",
@@ -1230,13 +1087,7 @@ describe("exact approval review capture across all six tools", () => {
       }),
     ).toBe(false);
     expect(claudePeer.positiveCallbacks()).toHaveLength(0);
-    expect(claudePeer.rec.events).toContainEqual({
-      type: "request_closed",
-      requestId: claudeReq.requestId,
-      reason: "superseded",
-    });
 
-    // Codex: simulate tampered option effect (wire result changed from accept to acceptForSession)
     const codexPeer = makeFakeCodexPeer([
       {
         id: "srv_tamper",
@@ -1249,14 +1100,13 @@ describe("exact approval review capture across all six tools", () => {
     if (!codexReq.review?.complete) throw new Error("expected complete");
     const codexMap = (
       codexPeer.driver as unknown as {
-        requests: Map<string, { options: Array<{ id: string; decision: string; wire: unknown }> }>;
+        requests: Map<string, Record<string, unknown>>;
       }
     ).requests;
     const codexEntry = codexMap.get(codexReq.requestId);
     if (!codexEntry) throw new Error("expected live entry");
-    codexEntry.options = codexEntry.options.map((o) =>
-      o.id === "accept" ? { ...o, wire: { decision: "acceptForSession" } } : o,
-    );
+    expect(Object.isFrozen(codexEntry)).toBe(true);
+    codexMap.set(codexReq.requestId, { ...codexEntry });
     expect(
       await codexPeer.driver.answer(codexReq.requestId, "accept", {
         decision: "allow",
@@ -1265,13 +1115,7 @@ describe("exact approval review capture across all six tools", () => {
       }),
     ).toBe(false);
     expect(codexPeer.positiveCallbacks()).toHaveLength(0);
-    expect(codexPeer.rec.events).toContainEqual({
-      type: "request_closed",
-      requestId: codexReq.requestId,
-      reason: "superseded",
-    });
 
-    // ACP: simulate tampered native option mapping after approval
     const acpPeer = makeFakeAcpPeer(descriptors.agy, [
       {
         id: 55,
@@ -1291,14 +1135,13 @@ describe("exact approval review capture across all six tools", () => {
     if (!acpReq.review?.complete) throw new Error("expected complete");
     const acpMap = (
       acpPeer.driver as unknown as {
-        requests: Map<string, { options: Array<{ id: string; decision: string; wire: string }> }>;
+        requests: Map<string, Record<string, unknown>>;
       }
     ).requests;
     const acpEntry = acpMap.get(acpReq.requestId);
     if (!acpEntry) throw new Error("expected live entry");
-    acpEntry.options = acpEntry.options.map((o) =>
-      o.id === "o1" ? { ...o, wire: "proceed_always" } : o,
-    );
+    expect(Object.isFrozen(acpEntry)).toBe(true);
+    acpMap.set(acpReq.requestId, { ...acpEntry });
     expect(
       await acpPeer.driver.answer(acpReq.requestId, "o1", {
         decision: "allow",
@@ -1307,10 +1150,5 @@ describe("exact approval review capture across all six tools", () => {
       }),
     ).toBe(false);
     expect(acpPeer.positiveCallbacks()).toHaveLength(0);
-    expect(acpPeer.rec.events).toContainEqual({
-      type: "request_closed",
-      requestId: acpReq.requestId,
-      reason: "superseded",
-    });
   });
 });

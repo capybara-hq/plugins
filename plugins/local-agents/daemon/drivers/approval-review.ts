@@ -1,6 +1,5 @@
-// Exact approval content capture, omission restriction, and live answer verification.
+// Exact approval content capture, omission restriction, and immutable live answer bindings.
 
-import { createHash } from "node:crypto";
 import {
   type AnswerDecision,
   EXTERNAL_EVENT_LIMITS,
@@ -20,6 +19,15 @@ const VISIBLE_CHAR_RE = /[^\s\p{White_Space}\p{Cc}\p{Cf}\p{Default_Ignorable_Cod
 const REVIEW_META_LIMIT = 1024;
 const MAX_MISSING_KEYS = 7;
 
+/** Keys that only describe an action without naming a concrete target. */
+export const DESCRIPTION_ONLY_KEYS: ReadonlySet<string> = new Set([
+  "description",
+  "title",
+  "reason",
+  "summary",
+  "message",
+]);
+
 export interface ReviewOptionSpec {
   id: string;
   decision: AnswerDecision;
@@ -30,25 +38,47 @@ export interface ReviewOptionSpec {
   effect: string;
 }
 
-export interface ReviewSection {
-  label: string;
-  value: string;
-}
-
 export type CapturedApproval<O extends ReviewOptionSpec = ReviewOptionSpec> =
   | { kind: "request"; options: O[]; review: ExternalReview }
   | { kind: "unavailable" };
 
-export interface LiveApprovalSnapshot<O extends { id: string; decision: AnswerDecision }> {
-  payload: unknown;
-  options: readonly O[];
-  review: ExternalReview | undefined;
-  integrityHash: string;
+export interface LiveApprovalIdentity {
+  readonly peer?: object;
+  readonly epoch: number;
+  readonly nativeThreadId?: string;
+  readonly nativeTurnId?: string;
+  readonly nativeItemId?: string;
+  readonly nativeRequestId: string | number;
 }
 
-export type LiveAnswerCheck =
-  | { ok: true; decision: AnswerDecision }
-  | { ok: false; reason: "unknown_option" | "integrity_mismatch" | "invalid_binding" };
+export interface LiveApprovalOption {
+  readonly id: string;
+  readonly decision: AnswerDecision;
+}
+
+export interface LiveApprovalEntry {
+  readonly requestId: string;
+  readonly identity: LiveApprovalIdentity;
+  readonly options: readonly LiveApprovalOption[];
+  readonly review: ExternalReview | undefined;
+  /** Bound at registration time with frozen native IDs/wire payloads; fires at most once. */
+  readonly deliver: (optionId: string) => boolean;
+  /** Optional protocol cancellation bound at registration time; fires at most once. */
+  readonly cancel?: () => boolean;
+}
+
+/** Cuts `s` to at most `max` UTF-16 code units without splitting a surrogate pair. */
+export function clipUtf16(s: string, max: number, ellipsis = false): string {
+  if (max <= 0) return "";
+  if (s.length <= max) return s;
+  const budget = ellipsis && max > 1 ? max - 1 : max;
+  let end = budget;
+  if (end > 0) {
+    const code = s.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  }
+  return ellipsis && max > 1 ? `${s.slice(0, end)}…` : s.slice(0, end);
+}
 
 /** Recursively freezes an object graph without throwing on already-frozen values. */
 export function deepFreeze<T>(value: T, seen = new Set<unknown>()): T {
@@ -88,57 +118,20 @@ export function hasInvalidUnicodeOrNul(value: unknown, seen = new Set<unknown>()
   return false;
 }
 
-/** Quotes an argv array unambiguously while preserving empty entries, whitespace and Unicode. */
-export function quoteArgv(argv: readonly string[]): string {
-  return argv.map((arg) => `'${arg.replace(/'/g, "'\\''")}'`).join(" ");
-}
-
-/** Formats an arbitrary JSON-compatible value verbatim without truncation. */
-export function formatVerbatim(value: unknown): { ok: true; text: string } | { ok: false } {
-  if (typeof value === "string") {
-    return INVALID_UNICODE_RE.test(value) ? { ok: false } : { ok: true, text: value };
+function checkRawSources(sources: readonly unknown[]): ExternalReviewFailure | undefined {
+  for (const source of sources) {
+    if (hasInvalidUnicodeOrNul(source)) return "capture_failed";
+    let encoded: string;
+    try {
+      const json = JSON.stringify(source);
+      if (typeof json !== "string") return "capture_failed";
+      encoded = json;
+    } catch {
+      return "capture_failed";
+    }
+    if (Buffer.byteLength(encoded) > EXTERNAL_EVENT_LIMITS.reviewBytes) return "too_large";
   }
-  if (hasInvalidUnicodeOrNul(value)) return { ok: false };
-  try {
-    const text = JSON.stringify(value, null, 2);
-    if (typeof text !== "string" || INVALID_UNICODE_RE.test(text)) return { ok: false };
-    return { ok: true, text };
-  } catch {
-    return { ok: false };
-  }
-}
-
-/** Appends every unfamiliar own defined property of `source` verbatim as readable JSON. */
-export function appendUnfamiliarFields(
-  sections: ReviewSection[],
-  source: Record<string, unknown>,
-  handledKeys: ReadonlySet<string>,
-  capturedKeys: Set<string>,
-  prefix = "Field",
-): boolean {
-  const keys = Object.keys(source)
-    .filter((k) => !handledKeys.has(k) && source[k] !== undefined)
-    .sort();
-  for (const key of keys) {
-    const formatted = formatVerbatim(source[key]);
-    if (!formatted.ok) return false;
-    sections.push({ label: `${prefix} ${key}`, value: formatted.text });
-    capturedKeys.add(key);
-  }
-  return true;
-}
-
-/** Confirms every supplied own defined field (outside protocol framing keys) was captured. */
-export function allSuppliedFieldsCaptured(
-  source: Record<string, unknown>,
-  capturedKeys: ReadonlySet<string>,
-  framingKeys: ReadonlySet<string> = new Set(),
-): boolean {
-  for (const key of Object.keys(source)) {
-    if (source[key] === undefined || framingKeys.has(key)) continue;
-    if (!capturedKeys.has(key)) return false;
-  }
-  return true;
+  return undefined;
 }
 
 function buildNegativeFallback<O extends ReviewOptionSpec>(
@@ -175,13 +168,13 @@ function estimateEventOverhead(
       turnId: "u".repeat(EXTERNAL_EVENT_LIMITS.idChars),
       requestId: "r".repeat(EXTERNAL_EVENT_LIMITS.idChars),
       ...(purpose !== undefined && { purpose }),
-      title: [...title].slice(0, EXTERNAL_EVENT_LIMITS.titleChars).join(""),
+      title: clipUtf16(title, EXTERNAL_EVENT_LIMITS.titleChars, true),
       options: options.map((o) => ({
         id: o.id,
         answer: { decision: o.decision },
         label: {
-          zh: [...o.label.zh].slice(0, EXTERNAL_EVENT_LIMITS.titleChars).join(""),
-          en: [...o.label.en].slice(0, EXTERNAL_EVENT_LIMITS.titleChars).join(""),
+          zh: clipUtf16(o.label.zh, EXTERNAL_EVENT_LIMITS.titleChars),
+          en: clipUtf16(o.label.en, EXTERNAL_EVENT_LIMITS.titleChars),
         },
       })),
       review,
@@ -237,54 +230,41 @@ function buildScopes(
   return { ok: true, scopes };
 }
 
-function assembleReviewText(
-  sections: readonly ReviewSection[],
-  launchCwd: string | undefined,
-  missing: readonly string[],
-  options: readonly ReviewOptionSpec[],
-): string {
-  const parts = sections.map((s) => `${s.label}: ${s.value}`);
-  if (launchCwd !== undefined) parts.push(`Launch cwd (not execution cwd): ${launchCwd}`);
-  if (missing.length > 0) {
-    parts.push(
-      `Missing information from tool: ${missing.join(", ")} (only one-time approval or refusal is offered)`,
-    );
-  }
-  parts.push(
-    `Options:\n${options.map((o) => `- ${o.id} [${o.scope ?? o.decision}]: ${o.effect}`).join("\n")}`,
-  );
-  return parts.join("\n");
-}
-
 /**
- * Builds an `ExternalReview` and final offered option set according to the 2027-01-02 decision:
+ * Builds a structured JSON `ExternalReview` and final offered option set shared by all drivers:
+ * - Pre-checks raw inputs and options for invalid Unicode, NUL bytes, and raw size before formatting.
+ * - Serializes one structured JSON object (`JSON.stringify(..., null, 2)`) preserving exact keys,
+ *   types, array order, empty entries, launch directory note, omissions, and option effects.
  * - Source omissions (`missing.length > 0`): allow only genuine one-shot approvals plus refusals.
- * - Capture failure / truncation / NUL / oversize: keep only deny/cancel with empty scopes.
+ * - Capture failure / NUL / oversize: keep only deny/cancel with empty scopes.
  * - No usable option remaining: return `{ kind: "unavailable" }`.
  */
 export function buildApprovalReview<O extends ReviewOptionSpec>(args: {
-  rawSource: unknown;
+  tool: string;
+  input: unknown;
+  details?: Record<string, unknown> | undefined;
+  rawSources?: readonly unknown[] | undefined;
   title: string;
   purpose?: RequestPurpose | undefined;
-  sections: readonly ReviewSection[];
   launchCwd?: string | undefined;
   missing: readonly string[];
   options: readonly O[];
   captureFailure?: ExternalReviewFailure | undefined;
 }): CapturedApproval<O> {
   const { keys: missing, failure: missingFailure } = normalizeMissing(args.missing);
-  const initialFailure =
+  const rawFailure =
     args.captureFailure ??
     missingFailure ??
-    (hasInvalidUnicodeOrNul(args.rawSource) ||
-    hasInvalidUnicodeOrNul(args.sections) ||
+    (hasInvalidUnicodeOrNul(args.tool) ||
+    hasInvalidUnicodeOrNul(args.input) ||
+    hasInvalidUnicodeOrNul(args.details) ||
     hasInvalidUnicodeOrNul(args.launchCwd) ||
     hasInvalidUnicodeOrNul(args.options)
       ? "capture_failed"
-      : undefined);
+      : checkRawSources(args.rawSources ?? []));
 
-  if (initialFailure !== undefined) {
-    return buildNegativeFallback(args.options, initialFailure, missing);
+  if (rawFailure !== undefined) {
+    return buildNegativeFallback(args.options, rawFailure, missing);
   }
 
   const kept = restrictOptionsForOmissions(args.options, missing.length > 0);
@@ -293,7 +273,36 @@ export function buildApprovalReview<O extends ReviewOptionSpec>(args: {
   const scopeResult = buildScopes(kept);
   if (!scopeResult.ok) return buildNegativeFallback(args.options, "capture_failed", missing);
 
-  const text = assembleReviewText(args.sections, args.launchCwd, missing, kept);
+  const doc: Record<string, unknown> = {
+    tool: args.tool,
+    input: args.input,
+    ...(args.details !== undefined && Object.keys(args.details).length > 0 ? args.details : {}),
+    ...(args.launchCwd !== undefined && {
+      launchCwd: {
+        path: args.launchCwd,
+        note: "Launch working directory (not the execution working directory)",
+      },
+    }),
+    missing,
+    options: kept.map((o) => ({
+      id: o.id,
+      decision: o.decision,
+      ...(o.scope !== undefined && { scope: o.scope }),
+      effect: o.effect,
+    })),
+  };
+
+  let text: string;
+  try {
+    const serialized = JSON.stringify(doc, null, 2);
+    if (typeof serialized !== "string") {
+      return buildNegativeFallback(args.options, "capture_failed", missing);
+    }
+    text = serialized;
+  } catch {
+    return buildNegativeFallback(args.options, "capture_failed", missing);
+  }
+
   if (!VISIBLE_CHAR_RE.test(text) || hasInvalidUnicodeOrNul(text)) {
     return buildNegativeFallback(args.options, "capture_failed", missing);
   }
@@ -342,80 +351,138 @@ export function buildApprovalReview<O extends ReviewOptionSpec>(args: {
   return { kind: "request", options: kept, review };
 }
 
-/** Computes an integrity seal over the frozen live callback payload, options and review. */
-export function sealLiveApproval(
-  payload: unknown,
-  options: readonly { id: string; decision: AnswerDecision; wire?: unknown }[],
-  review: ExternalReview | undefined,
-): string {
-  return createHash("sha256").update(JSON.stringify({ payload, options, review })).digest("hex");
-}
-
-function verifyPositiveBinding(
+/**
+ * Verifies digest, scope, omission restrictions, and deadline (read right before returning)
+ * for a positive approval decision. Returns an error message on failure, or undefined on success.
+ */
+export function checkPositiveBinding(
   review: ExternalReview | undefined,
   optionId: string,
   decision: "allow" | "allow-session",
-  verify: AnswerVerification | undefined,
-): boolean {
-  if (!review?.complete || !verify || verify.decision !== decision) return false;
-  if (typeof verify.digest !== "string" || !DIGEST_RE.test(verify.digest)) return false;
-  if (
-    typeof verify.expiresAt !== "number" ||
-    !Number.isSafeInteger(verify.expiresAt) ||
-    verify.expiresAt <= 0 ||
-    (verify.now ?? Date.now()) >= verify.expiresAt
-  ) {
-    return false;
+  verify: { digest?: unknown; expiresAt?: unknown } | undefined,
+  now: () => number = Date.now,
+): string | undefined {
+  if (!verify || typeof verify.digest !== "string" || !DIGEST_RE.test(verify.digest)) {
+    return "Positive approval requires a valid review digest.";
+  }
+  if (!review?.complete) {
+    return "Approval review is missing or incomplete.";
   }
   let recomputed: string;
   try {
     recomputed = externalReviewDigest(review.text);
   } catch {
-    return false;
+    return "Approval review digest could not be verified.";
   }
-  if (recomputed !== review.digest || recomputed !== verify.digest) return false;
+  if (recomputed !== review.digest || recomputed !== verify.digest) {
+    return "Approval digest does not match the live request.";
+  }
   const scope = Object.getOwnPropertyDescriptor(review.scopes, optionId)?.value as
     | ExternalReviewScope
     | undefined;
-  if (decision === "allow-session") return scope === "session" && review.missing.length === 0;
-  if (scope !== "once" && scope !== "turn") return false;
-  return review.missing.length === 0 || scope === "once";
+  if (decision === "allow-session") {
+    if (scope !== "session" || review.missing.length > 0) {
+      return "Session approval is not permitted for this request.";
+    }
+  } else if (scope !== "once" && scope !== "turn") {
+    return "Approval option has no verified scope.";
+  } else if (review.missing.length > 0 && scope !== "once") {
+    return "Omitted tool details restrict approval to allow once.";
+  }
+  const currentMs = now();
+  if (
+    typeof verify.expiresAt !== "number" ||
+    !Number.isSafeInteger(verify.expiresAt) ||
+    verify.expiresAt <= 0 ||
+    currentMs >= verify.expiresAt
+  ) {
+    return "Approval decision has expired or lacks a valid expiry.";
+  }
+  return undefined;
 }
 
-/** Verifies the live callback snapshot, option mapping, digest and expiry immediately before replying. */
-export function verifyLiveApprovalAnswer<
-  O extends { id: string; decision: AnswerDecision; wire?: unknown },
->(
-  snapshot: LiveApprovalSnapshot<O>,
-  optionId: string,
-  verify?: AnswerVerification,
-): LiveAnswerCheck {
-  const option = snapshot.options.find((o) => o.id === optionId);
-  if (!option) return { ok: false, reason: "unknown_option" };
+/** Creates an immutable, one-shot live approval entry whose callback closes over native IDs. */
+export function createLiveApproval(args: {
+  requestId: string;
+  identity: LiveApprovalIdentity;
+  options: readonly LiveApprovalOption[];
+  review: ExternalReview | undefined;
+  deliver: (optionId: string) => void;
+  cancel?: () => void;
+}): LiveApprovalEntry {
+  const identity: LiveApprovalIdentity = Object.freeze({ ...args.identity });
+  const options = deepFreeze(args.options.map((o) => ({ id: o.id, decision: o.decision })));
+  const review = args.review ? deepFreeze(args.review) : undefined;
+  let settled = false;
+  const deliver = (optionId: string): boolean => {
+    if (settled) return false;
+    settled = true;
+    args.deliver(optionId);
+    return true;
+  };
+  const cancel = args.cancel
+    ? (): boolean => {
+        if (settled) return false;
+        settled = true;
+        args.cancel?.();
+        return true;
+      }
+    : undefined;
+  return Object.freeze({
+    requestId: args.requestId,
+    identity,
+    options,
+    review,
+    deliver,
+    ...(cancel !== undefined && { cancel }),
+  });
+}
 
-  let currentSeal: string;
-  try {
-    currentSeal = sealLiveApproval(snapshot.payload, snapshot.options, snapshot.review);
-  } catch {
-    return { ok: false, reason: "integrity_mismatch" };
+/** Shared answer verification and one-shot delivery used by Claude, Codex, and ACP drivers. */
+export function answerLiveApproval(args: {
+  requests: Map<string, LiveApprovalEntry>;
+  requestId: string;
+  optionId: string;
+  verify?: AnswerVerification | undefined;
+  isIdentityCurrent: (identity: LiveApprovalIdentity) => boolean;
+  now?: (() => number) | undefined;
+  onBeforeDeliver?: (entry: LiveApprovalEntry, optionId: string) => void;
+  onAfterRemove?: () => void;
+}): boolean {
+  const entry = args.requests.get(args.requestId);
+  if (
+    entry === undefined ||
+    !Object.isFrozen(entry) ||
+    entry.requestId !== args.requestId ||
+    !args.isIdentityCurrent(entry.identity)
+  ) {
+    return false;
   }
-  if (currentSeal !== snapshot.integrityHash) {
-    return { ok: false, reason: "integrity_mismatch" };
+  const option = entry.options.find((o) => o.id === args.optionId);
+  if (!option) throw new Error(`Unknown option "${args.optionId}".`);
+
+  if (option.decision === "allow" || option.decision === "allow-session") {
+    if (!args.verify || args.verify.decision !== option.decision) return false;
+    if (
+      checkPositiveBinding(
+        entry.review,
+        args.optionId,
+        option.decision,
+        args.verify,
+        args.now ?? Date.now,
+      ) !== undefined
+    ) {
+      return false;
+    }
+  } else if (option.decision === "choice") {
+    if (entry.review !== undefined) return false;
   }
 
-  // Denials and cancellations always remain available regardless of digest or expiry.
-  if (option.decision === "deny" || option.decision === "cancel") {
-    return { ok: true, decision: option.decision };
+  if (args.requests.get(args.requestId) !== entry || !args.isIdentityCurrent(entry.identity)) {
+    return false;
   }
-
-  // Ordinary questions carry no review and require no digest binding.
-  if (option.decision === "choice") {
-    return snapshot.review === undefined
-      ? { ok: true, decision: "choice" }
-      : { ok: false, reason: "invalid_binding" };
-  }
-
-  return verifyPositiveBinding(snapshot.review, optionId, option.decision, verify)
-    ? { ok: true, decision: option.decision }
-    : { ok: false, reason: "invalid_binding" };
+  args.requests.delete(args.requestId);
+  args.onAfterRemove?.();
+  args.onBeforeDeliver?.(entry, args.optionId);
+  return entry.deliver(args.optionId);
 }

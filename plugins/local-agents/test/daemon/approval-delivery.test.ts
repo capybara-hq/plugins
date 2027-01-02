@@ -448,4 +448,285 @@ describe("daemon approval verification, batching, target forwarding, and mirror 
       expiresAt,
     });
   });
+
+  it("11. closes old active request and rejects colliding duplicate public IDs (x_y and x:y vs x/y) with 0 positive callbacks", async () => {
+    const text = JSON.stringify(
+      { tool: "Bash", input: { command: "echo dup", cwd: "/repo" } },
+      null,
+      2,
+    );
+    const digest = externalReviewDigest(text);
+    const mkReq = (requestId: string) => ({
+      type: "request" as const,
+      purpose: "approval" as const,
+      requestId,
+      title: "Allow Bash?",
+      options: [
+        { id: "allow", decision: "allow" as const, label: { zh: "允许", en: "Allow" } },
+        { id: "deny", decision: "deny" as const, label: { zh: "拒绝", en: "Deny" } },
+      ],
+      review: {
+        complete: true as const,
+        text,
+        reason: null,
+        digest,
+        missing: [],
+        scopes: { allow: "once" as const },
+      },
+    });
+
+    for (const [firstId, secondId] of [
+      ["x_y", "x_y"],
+      ["x:y", "x/y"],
+    ] as const) {
+      let emitSecond: (() => void) | undefined;
+      const { registry, answers } = scriptedRegistry((sink, turnId) => {
+        sink(mkReq(firstId), turnId);
+        emitSecond = () => sink(mkReq(secondId), turnId);
+      });
+      const d = await startTestDaemon({ registry });
+      cleanups.push(async () => {
+        await d.stop();
+        removeDir(d.stateDir);
+      });
+
+      const convId = `c-dup-${firstId.replace(/\W/g, "_")}`;
+      expect(
+        await admittedRequest(d.socketPath, {
+          op: "start",
+          conversationId: convId,
+          kind: "claude",
+          cwd: process.cwd(),
+          text: "go",
+          messageId: "m1",
+        }),
+      ).toEqual({ ok: true });
+      await d.events.next((b) => b.conversationId === convId && b.state === "waiting");
+
+      emitSecond?.();
+      await d.events.next(
+        (b) =>
+          b.conversationId === convId &&
+          (b.events ?? []).some(
+            (e) =>
+              e.type === "external_request_closed" &&
+              e.payload.requestId === "x_y" &&
+              e.payload.reason === "superseded",
+          ),
+      );
+
+      // Replaying approval for the first public ID must fail with 0 positive callbacks
+      expect(
+        await admittedRequest(d.socketPath, {
+          op: "answer",
+          conversationId: convId,
+          requestId: "x_y",
+          optionId: "allow",
+          digest,
+          expiresAt: Date.now() + 60_000,
+        }),
+      ).toMatchObject({ ok: false });
+      expect(answers.filter((a) => a.optionId === "allow")).toHaveLength(0);
+      expect(answers.filter((a) => a.optionId === "deny")).toHaveLength(1);
+    }
+  });
+
+  it("3. daemon-to-driver clock boundary: passes session guard at expiresAt-1 and rejects in driver at expiresAt", async () => {
+    const text = JSON.stringify(
+      { tool: "Bash", input: { command: "echo clock", cwd: "/repo" } },
+      null,
+      2,
+    );
+    const digest = externalReviewDigest(text);
+    const expiresAt = 20_000;
+    let reads = 0;
+    let boundary = false;
+    const now = () => {
+      reads += 1;
+      if (!boundary) return expiresAt - 1;
+      return reads === 1 ? expiresAt - 1 : expiresAt;
+    };
+    const { createLiveApproval, answerLiveApproval } = await import(
+      "../../daemon/drivers/approval-review.js"
+    );
+    const requests = new Map<string, ReturnType<typeof createLiveApproval>>();
+    let positiveDeliveries = 0;
+    const { registry } = scriptedRegistry(
+      (sink, turnId) => {
+        const review = {
+          complete: true as const,
+          text,
+          reason: null,
+          digest,
+          missing: [],
+          scopes: { allow: "once" as const },
+        };
+        const entry = createLiveApproval({
+          requestId: "req-clk-1",
+          identity: { epoch: 1, nativeRequestId: "nat-1" },
+          options: [
+            { id: "allow", decision: "allow" },
+            { id: "deny", decision: "deny" },
+          ],
+          review,
+          deliver: (optId) => {
+            if (optId === "allow") positiveDeliveries += 1;
+          },
+        });
+        requests.set("req-clk-1", entry);
+        sink(
+          {
+            type: "request",
+            purpose: "approval",
+            requestId: "req-clk-1",
+            title: "Allow Bash?",
+            options: [
+              { id: "allow", decision: "allow", label: { zh: "允许", en: "Allow" } },
+              { id: "deny", decision: "deny", label: { zh: "拒绝", en: "Deny" } },
+            ],
+            review,
+          },
+          turnId,
+        );
+      },
+      (requestId, optionId, verify) =>
+        answerLiveApproval({
+          requests,
+          requestId,
+          optionId,
+          verify,
+          isIdentityCurrent: () => true,
+          now,
+        }),
+    );
+
+    const d = await startTestDaemon({ registry, now });
+    cleanups.push(async () => {
+      await d.stop();
+      removeDir(d.stateDir);
+    });
+
+    expect(
+      await admittedRequest(d.socketPath, {
+        op: "start",
+        conversationId: "c-clk",
+        kind: "claude",
+        cwd: process.cwd(),
+        text: "go",
+        messageId: "m1",
+      }),
+    ).toEqual({ ok: true });
+    await d.events.next((b) => b.conversationId === "c-clk" && b.state === "waiting");
+
+    // Cross the deadline between session guard (read 1: expiresAt - 1) and driver write (read 2: expiresAt)
+    boundary = true;
+    reads = 0;
+    expect(
+      await admittedRequest(d.socketPath, {
+        op: "answer",
+        conversationId: "c-clk",
+        requestId: "req-clk-1",
+        optionId: "allow",
+        digest,
+        expiresAt,
+      }),
+    ).toMatchObject({ ok: false });
+    expect(reads).toBe(2);
+    expect(positiveDeliveries).toBe(0);
+
+    // Control: both reads before deadline succeed 1 time
+    boundary = false;
+    reads = 0;
+    expect(
+      await admittedRequest(d.socketPath, {
+        op: "answer",
+        conversationId: "c-clk",
+        requestId: "req-clk-1",
+        optionId: "allow",
+        digest,
+        expiresAt,
+      }),
+    ).toEqual({ ok: true });
+    expect(positiveDeliveries).toBe(1);
+  });
+
+  it("12. delivers negative replies over daemon socket even when digest or expiresAt is corrupted", async () => {
+    const text = JSON.stringify(
+      { tool: "Bash", input: { command: "echo neg", cwd: "/repo" } },
+      null,
+      2,
+    );
+    const digest = externalReviewDigest(text);
+    for (const badEvidence of [
+      { digest: "bad" },
+      { expiresAt: -1 },
+      { digest: "not-hex", expiresAt: "invalid" },
+      {},
+    ]) {
+      const { registry, answers } = scriptedRegistry((sink, turnId) => {
+        sink(
+          {
+            type: "request",
+            purpose: "approval",
+            requestId: "req-neg-1",
+            title: "Allow Bash?",
+            options: [
+              { id: "allow", decision: "allow", label: { zh: "允许", en: "Allow" } },
+              { id: "deny", decision: "deny", label: { zh: "拒绝", en: "Deny" } },
+            ],
+            review: {
+              complete: true,
+              text,
+              reason: null,
+              digest,
+              missing: [],
+              scopes: { allow: "once" },
+            },
+          },
+          turnId,
+        );
+      });
+      const d = await startTestDaemon({ registry });
+      cleanups.push(async () => {
+        await d.stop();
+        removeDir(d.stateDir);
+      });
+
+      expect(
+        await admittedRequest(d.socketPath, {
+          op: "start",
+          conversationId: "c-neg",
+          kind: "claude",
+          cwd: process.cwd(),
+          text: "go",
+          messageId: "m1",
+        }),
+      ).toEqual({ ok: true });
+      await d.events.next((b) => b.conversationId === "c-neg" && b.state === "waiting");
+
+      // Same bad evidence for allow must be rejected with 0 positive callbacks
+      expect(
+        await admittedRequest(d.socketPath, {
+          op: "answer",
+          conversationId: "c-neg",
+          requestId: "req-neg-1",
+          optionId: "allow",
+          ...badEvidence,
+        }),
+      ).toMatchObject({ ok: false });
+      expect(answers.filter((a) => a.optionId === "allow")).toHaveLength(0);
+
+      // Negative reply with the same bad evidence must succeed with 1 negative callback
+      expect(
+        await admittedRequest(d.socketPath, {
+          op: "answer",
+          conversationId: "c-neg",
+          requestId: "req-neg-1",
+          optionId: "deny",
+          ...badEvidence,
+        }),
+      ).toEqual({ ok: true });
+      expect(answers.filter((a) => a.optionId === "deny")).toHaveLength(1);
+    }
+  });
 });

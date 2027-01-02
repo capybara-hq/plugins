@@ -51,6 +51,8 @@ export interface DaemonOptions {
   home?: string;
   /** How long a lost event connection waits before it is tried again. */
   eventRetryMs?: number;
+  /** Injectable clock for expiry checks (defaults to Date.now). */
+  now?: () => number;
   log?: (message: string) => void;
 }
 
@@ -128,20 +130,13 @@ function parseSendRequest(r: Record<string, unknown>, only: KeyChecker): AgentRe
   };
 }
 
-const DIGEST_RE = /^[0-9a-f]{64}$/;
-
 function parseAnswerRequest(r: Record<string, unknown>, only: KeyChecker): AgentRequest | string {
   if (!only("conversationId", "requestId", "optionId", "digest", "expiresAt"))
     return "Invalid answer.";
   if (!convId(r.conversationId) || !str(r.requestId) || !str(r.optionId))
     return "answer needs conversationId, requestId and optionId.";
-  if (r.digest !== undefined && (typeof r.digest !== "string" || !DIGEST_RE.test(r.digest)))
-    return "Invalid answer digest.";
-  if (
-    r.expiresAt !== undefined &&
-    (typeof r.expiresAt !== "number" || !Number.isSafeInteger(r.expiresAt) || r.expiresAt <= 0)
-  )
-    return "Invalid answer expiry.";
+  // Do not reject malformed digest/expiresAt here: denials and cancellations ignore extraneous
+  // evidence and are checked by decision type in the session guard and driver.
   return {
     op: "answer",
     conversationId: r.conversationId,
@@ -364,6 +359,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     emitter,
     registry,
     ...(opts.home !== undefined && { home: opts.home }),
+    ...(opts.now !== undefined && { now: opts.now }),
     log,
   });
   // Reconcile pending terminal notices before delivery can compact their journal evidence.

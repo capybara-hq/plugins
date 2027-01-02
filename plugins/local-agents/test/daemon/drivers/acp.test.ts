@@ -252,7 +252,7 @@ it("keeps question choices", async () => {
 it("cancels an unusable permission with a notice", async () => {
   const { d, opts, rec, wire } = open({ options: [option("forever", "allow_always")] });
   await d.start({ ...opts, text: "ask" });
-  await rec.next((e) => e.type === "notice" && e.code === "no_usable_options");
+  await rec.next((e) => e.type === "notice" && e.code === "approval_unavailable");
   await until(() => wire().some((m) => m.result?.outcome.outcome === "cancelled"));
   expect(rec.types()).not.toContain("request");
 });

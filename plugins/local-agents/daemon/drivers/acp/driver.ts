@@ -13,7 +13,7 @@ import type {
 } from "../../protocol.js";
 import { AcpEvents } from "../acp-events.js";
 import { config, current, type Json, list, modeId, obj, str } from "../acp-settings.js";
-import { verifyLiveApprovalAnswer } from "../approval-review.js";
+import { answerLiveApproval } from "../approval-review.js";
 import { BaseDriver, type DriverContext, errorText, LaunchError } from "../base.js";
 import type { JsonRpcPeer } from "../process.js";
 import type { SessionCommands } from "../session-commands.js";
@@ -410,7 +410,7 @@ export class AcpDriver extends BaseDriver {
 
   private cancelRequests() {
     for (const r of this.requests.values()) {
-      r.peer.respond(r.rpcId, { outcome: { outcome: "cancelled" } });
+      r.cancel?.();
     }
     this.requests.clear();
   }
@@ -447,24 +447,20 @@ export class AcpDriver extends BaseDriver {
   }
 
   async answer(requestId: string, optionId: string, verify?: AnswerVerification): Promise<boolean> {
-    const r = this.requests.get(requestId);
-    if (r === undefined || r.peer !== this.peer) return false; // answered already, or its turn is over
-    const check = verifyLiveApprovalAnswer(r, optionId, verify);
-    if (!check.ok) {
-      if (check.reason === "unknown_option") throw new Error(`Unknown option "${optionId}".`);
-      if (check.reason === "integrity_mismatch") {
-        this.requests.delete(requestId);
+    return answerLiveApproval({
+      requests: this.requests,
+      requestId,
+      optionId,
+      verify,
+      isIdentityCurrent: (id) =>
+        id.peer === this.peer &&
+        id.epoch === this.epoch &&
+        (id.nativeThreadId === undefined || id.nativeThreadId === this.sessionId),
+      now: this.ctx.now,
+      onAfterRemove: () => {
         if (!this.requests.size) this.observationChanged();
-        this.output?.push({ type: "request_closed", requestId, reason: "superseded" });
-      }
-      return false;
-    }
-    const chosen = r.options.find((o) => o.id === optionId);
-    if (!chosen) throw new Error(`Unknown option "${optionId}".`);
-    this.requests.delete(requestId);
-    if (!this.requests.size) this.observationChanged();
-    r.peer.respond(r.rpcId, { outcome: { outcome: "selected", optionId: chosen.wire } });
-    return true;
+      },
+    });
   }
 
   private flushMessage(): void {

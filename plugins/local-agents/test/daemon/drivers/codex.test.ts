@@ -258,14 +258,14 @@ describe("codex driver", () => {
     ]);
   });
 
-  it("shows a request kind it does not know with allow and deny", async () => {
+  it("shows a request kind it does not know with decline only", async () => {
     const { rec, d, m } = open();
     await d.start(startOpts(m.dir, "other"));
     const req = await rec.next(isRequest);
     const [event] = toExternalEvents(req, { treeId: "tree", turnId: "turn" });
     expect(event?.payload).not.toHaveProperty("purpose");
     expect(req.title).toBe("Codex asks: item/future/requestSomething");
-    expect(req.options.map((o) => o.id)).toEqual(["accept", "decline"]);
+    expect(req.options.map((o) => o.id)).toEqual(["decline"]);
     await d.answer(req.requestId, "decline");
     await rec.turn(1);
     expect(rec.messages()).toEqual([`answered: ${JSON.stringify({ decision: "decline" })}`]);
@@ -275,7 +275,7 @@ describe("codex driver", () => {
     const { rec, d, m } = open({ FAKE_GARBAGE: "1" });
     await d.start(startOpts(m.dir, "other"));
     const req = await rec.next(isRequest);
-    await d.answer(req.requestId, "accept", allowProof(req, "accept"));
+    await d.answer(req.requestId, "decline");
     expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
     expect(rec.messages()).toHaveLength(1);
   });

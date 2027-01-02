@@ -184,30 +184,32 @@ it.each([
 it.each([
   ["plan_revise", "plan_approve", "plan_reject_and_exit", "plan_opt_42"],
   ["approve_always", "allow_always"],
-])("cancels filtered %s options with a notice only for mode changes", async (...ids) => {
-  const { d, opts, rec, log } = setup({
-    toolCall: question,
-    options: options(...ids),
-  });
-  await d.start({ ...opts, text: "ask" });
-  await until(() => log("wire").some((x) => x.result?.outcome?.outcome === "cancelled"));
-  expect(rec.events.filter(isRequest)).toEqual([]);
-  const notices = rec.events
-    .flatMap((e) => toExternalEvents(e))
-    .filter((e) => e.type === "external_notice" && e.payload.code !== "version_unverified");
-  expect(notices).toEqual(
-    ids[0]?.startsWith("plan_")
-      ? [
-          {
-            type: "external_notice",
-            payload: { noticeId: expect.any(String), code: "mode_change_required" },
-          },
-        ]
-      : [],
-  );
-  expect(parseExternalEvents(notices)).toEqual(notices);
-  expect(rec.events.filter((e) => e.type === "activity").map((e) => e.title)).toEqual([]);
-});
+])(
+  "cancels filtered %s options with a mode-change or approval_unavailable notice",
+  async (...ids) => {
+    const { d, opts, rec, log } = setup({
+      toolCall: question,
+      options: options(...ids),
+    });
+    await d.start({ ...opts, text: "ask" });
+    await until(() => log("wire").some((x) => x.result?.outcome?.outcome === "cancelled"));
+    expect(rec.events.filter(isRequest)).toEqual([]);
+    const notices = rec.events
+      .flatMap((e) => toExternalEvents(e))
+      .filter((e) => e.type === "external_notice" && e.payload.code !== "version_unverified");
+    expect(notices).toEqual([
+      {
+        type: "external_notice",
+        payload: {
+          noticeId: expect.any(String),
+          code: ids[0]?.startsWith("plan_") ? "mode_change_required" : "approval_unavailable",
+        },
+      },
+    ]);
+    expect(parseExternalEvents(notices)).toEqual(notices);
+    expect(rec.events.filter((e) => e.type === "activity").map((e) => e.title)).toEqual([]);
+  },
+);
 it.each(["session/new", "session/prompt"])(
   "keeps a Kimi subscription refusal at %s separate from login evidence",
   async (fail) => {

@@ -9,7 +9,7 @@ import type { OptionRules } from "../../agents/types.js";
 import { type DriverEvent, OPEN_REQUESTS_MAX } from "../../protocol.js";
 import { acpPurpose, permissionLabel } from "../acp-requests.js";
 import { type Json, list, obj, str } from "../acp-settings.js";
-import { deepFreeze, freezeSnapshot, sealLiveApproval } from "../approval-review.js";
+import { clipUtf16, createLiveApproval } from "../approval-review.js";
 import { type JsonRpcPeer, olderThan, summarize } from "../process.js";
 import { type OpenRequest, toolContentText } from "./protocol.js";
 import { buildAcpOptionCandidates, captureAcpApproval } from "./review.js";
@@ -17,13 +17,12 @@ import { buildAcpOptionCandidates, captureAcpApproval } from "./review.js";
 export type RequestEvent = Extract<DriverEvent, { type: "request" }>;
 
 export type PermissionNoticeCode =
-  | "no_usable_options"
   | "approval_unavailable"
   | "approval_in_full_access"
   | "mode_change_required";
 
 export type FilteredPermissionOptions =
-  | { ok: false; notice?: "no_usable_options" | "mode_change_required" }
+  | { ok: false; notice: "approval_unavailable" | "mode_change_required" }
   | {
       ok: true;
       call: Json;
@@ -96,7 +95,7 @@ function filterPermissionOptions(
   for (const o of offered) {
     const raw = str(o.optionId);
     if (!raw || raw.length > 256 || seen.has(raw)) {
-      return { ok: false, notice: "no_usable_options" };
+      return { ok: false, notice: "approval_unavailable" };
     }
     seen.add(raw);
     const modeChange = Boolean(
@@ -112,14 +111,14 @@ function filterPermissionOptions(
     const ours = `o${options.size + 1}`;
     options.set(ours, raw);
     rawKinds.set(ours, str(o.kind));
-    const name = (str(o.name) || raw).slice(0, 200);
+    const name = clipUtf16(str(o.name) || raw, EXTERNAL_EVENT_LIMITS.titleChars);
     shown.push({ id: ours, decision, label: permissionLabel(call.kind, decision, o.kind, name) });
   }
-  if (!shown.length && rules.modeChangeNotice) {
-    return filteredModeChange ? { ok: false, notice: "mode_change_required" } : { ok: false };
+  if (!shown.length && rules.modeChangeNotice && filteredModeChange) {
+    return { ok: false, notice: "mode_change_required" };
   }
   if (!shown.length || shown.length > EXTERNAL_EVENT_LIMITS.options) {
-    return { ok: false, notice: "no_usable_options" };
+    return { ok: false, notice: "approval_unavailable" };
   }
   return {
     ok: true,
@@ -134,7 +133,7 @@ function filterPermissionOptions(
 function closeSameRpcId(host: PermissionRequestHost, peer: JsonRpcPeer, id: number | string): void {
   const superseded: string[] = [];
   for (const [k, existing] of host.requests) {
-    if (existing.rpcId === id && existing.peer === peer) {
+    if (existing.identity.nativeRequestId === id && existing.identity.peer === peer) {
       host.requests.delete(k);
       superseded.push(k);
     }
@@ -142,6 +141,43 @@ function closeSameRpcId(host: PermissionRequestHost, peer: JsonRpcPeer, id: numb
   for (const oldId of superseded) {
     host.pushRequestClosed?.(oldId, "superseded");
   }
+}
+
+function registerAcpRequest(args: {
+  host: PermissionRequestHost;
+  peer: JsonRpcPeer;
+  rpcId: number | string;
+  epoch: number;
+  sessionId: string | undefined;
+  requestId: string;
+  options: readonly { id: string; decision: AnswerDecision; rawOptionId: string }[];
+  review: OpenRequest["review"];
+}): OpenRequest {
+  const wireByOption = new Map<string, string>(args.options.map((o) => [o.id, o.rawOptionId]));
+  const boundPeer = args.peer;
+  const boundRpcId = args.rpcId;
+  const entry = createLiveApproval({
+    requestId: args.requestId,
+    identity: {
+      peer: boundPeer,
+      epoch: args.epoch,
+      nativeRequestId: boundRpcId,
+      ...(args.sessionId !== undefined && { nativeThreadId: args.sessionId }),
+    },
+    options: args.options,
+    review: args.review,
+    deliver: (optId) => {
+      const wire = wireByOption.get(optId);
+      if (wire !== undefined) {
+        boundPeer.respond(boundRpcId, { outcome: { outcome: "selected", optionId: wire } });
+      }
+    },
+    cancel: () => {
+      boundPeer.respond(boundRpcId, { outcome: { outcome: "cancelled" } });
+    },
+  });
+  args.host.requests.set(args.requestId, entry);
+  return entry;
 }
 
 export function handlePermissionRequest(
@@ -152,7 +188,12 @@ export function handlePermissionRequest(
   epoch: number,
   host: PermissionRequestHost,
 ): void {
-  if (method !== "session/request_permission" || !host.isCurrentEpoch(epoch)) {
+  if (!host.isCurrentEpoch(epoch)) {
+    peer.respondError(id, -32601, `Capybara does not handle ${method}.`);
+    return;
+  }
+  closeSameRpcId(host, peer, id);
+  if (method !== "session/request_permission") {
     peer.respondError(id, -32601, `Capybara does not handle ${method}.`);
     return;
   }
@@ -163,7 +204,6 @@ export function handlePermissionRequest(
   }
   host.flushMessage();
   if (!host.isCurrentEpoch(epoch)) return;
-  closeSameRpcId(host, peer, id);
   if (host.requests.size >= OPEN_REQUESTS_MAX) {
     cancel();
     host.stopForOutputLimit("Too many open permission requests.");
@@ -171,7 +211,7 @@ export function handlePermissionRequest(
   }
   const filtered = filterPermissionOptions(params, host.rules, host.version);
   if (!filtered.ok) {
-    if (filtered.notice) host.permissionNotice(filtered.notice);
+    host.permissionNotice(filtered.notice);
     cancel();
     return;
   }
@@ -181,27 +221,28 @@ export function handlePermissionRequest(
     filtered.verifiedQuestion,
     filtered.shown,
   );
-  const title = str(filtered.call.title)?.slice(0, 200) ?? "Allow this action?";
+  const title = clipUtf16(
+    str(filtered.call.title) ?? "Allow this action?",
+    EXTERNAL_EVENT_LIMITS.titleChars,
+  );
+  const sessionId = str(params.sessionId);
   const isQuestion = purpose === "question" || filtered.shown.every((o) => o.decision === "choice");
 
   if (isQuestion) {
     const requestId = host.nextRequestId();
-    const frozenCall = freezeSnapshot(filtered.call);
-    const payload = frozenCall.ok ? frozenCall.value : deepFreeze({});
-    const options = deepFreeze(
-      filtered.shown.map((o) => ({
+    registerAcpRequest({
+      host,
+      peer,
+      rpcId: id,
+      epoch,
+      sessionId,
+      requestId,
+      options: filtered.shown.map((o) => ({
         id: o.id,
         decision: o.decision,
-        wire: filtered.options.get(o.id) ?? o.id,
+        rawOptionId: filtered.options.get(o.id) ?? o.id,
       })),
-    );
-    host.requests.set(requestId, {
-      rpcId: id,
-      peer,
-      payload,
-      options,
       review: undefined,
-      integrityHash: sealLiveApproval(payload, options, undefined),
     });
     host.pushRequest({
       type: "request",
@@ -219,6 +260,7 @@ export function handlePermissionRequest(
 
   const candidates = buildAcpOptionCandidates(filtered.shown, filtered.options, filtered.rawKinds);
   const captured = captureAcpApproval({
+    rawParams: params,
     rawCall: filtered.call,
     title,
     purpose,
@@ -234,24 +276,15 @@ export function handlePermissionRequest(
     host.permissionNotice("approval_in_full_access");
   }
   const requestId = host.nextRequestId();
-  const frozenCall = freezeSnapshot(filtered.call);
-  const payload = frozenCall.ok ? frozenCall.value : deepFreeze({});
-  const options = deepFreeze(
-    captured.options.map((o) => ({
-      id: o.id,
-      decision: o.decision,
-      wire: o.rawOptionId,
-    })),
-  );
-  const review = deepFreeze(captured.review);
-  const integrityHash = sealLiveApproval(payload, options, review);
-  host.requests.set(requestId, {
-    rpcId: id,
+  const entry = registerAcpRequest({
+    host,
     peer,
-    payload,
-    options,
-    review,
-    integrityHash,
+    rpcId: id,
+    epoch,
+    sessionId,
+    requestId,
+    options: captured.options,
+    review: captured.review,
   });
   const command = str(obj(filtered.call.rawInput)?.command);
   host.pushRequest({
@@ -262,6 +295,6 @@ export function handlePermissionRequest(
     ...(host.cwd !== undefined && { cwd: host.cwd }),
     title,
     options: captured.options.map(({ id: oid, decision, label }) => ({ id: oid, decision, label })),
-    review,
+    ...(entry.review !== undefined && { review: entry.review }),
   });
 }

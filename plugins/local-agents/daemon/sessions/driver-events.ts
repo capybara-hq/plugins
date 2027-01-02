@@ -182,12 +182,24 @@ function recordOpenRequests(
   e: Extract<DriverEvent, { type: "request" }>,
   turnId: string,
   events: ExternalEvent[],
-): string[] {
+): { superseded: string[]; accepted: ExternalEvent[] } {
   const superseded: string[] = [];
+  const accepted: ExternalEvent[] = [];
   for (const event of events) {
-    if (event.type !== "external_request") continue;
+    if (event.type !== "external_request") {
+      accepted.push(event);
+      continue;
+    }
     const { requestId, options, review } = event.payload;
-    if (live.requests.has(requestId)) superseded.push(requestId);
+    if (live.requests.has(requestId)) {
+      // Minimal collision guard: close the active request and reject the duplicate without renumbering.
+      live.requests.delete(requestId);
+      live.meta.openRequests = (live.meta.openRequests ?? []).filter(
+        (r) => r.requestId !== requestId,
+      );
+      superseded.push(requestId);
+      continue;
+    }
     const frozenOptions = deepFreeze(
       options.flatMap((o) => (o.answer ? [{ id: o.id, decision: o.answer.decision }] : [])),
     );
@@ -210,8 +222,9 @@ function recordOpenRequests(
       const dropped = live.meta.openRequests.shift();
       if (dropped) live.requests.delete(dropped.requestId);
     }
+    accepted.push(event);
   }
-  return superseded;
+  return { superseded, accepted };
 }
 
 async function handleRequestClosedEvent(
@@ -251,14 +264,27 @@ async function handleRequestEvent(
     return;
   }
   const waiting = live.requests.size > 0;
-  const superseded = recordOpenRequests(live, e, turnId, events);
-  if (!waiting && live.requests.size) ctx.observationChanged?.(live);
+  const { superseded, accepted } = recordOpenRequests(live, e, turnId, events);
+  if (waiting !== live.requests.size > 0) ctx.observationChanged?.(live);
   await ctx.store.write(live.meta);
   if (superseded.length > 0) {
     await emitExternal(ctx, live.meta.conversationId, closeEvents(superseded, "superseded"));
+    const refusal =
+      e.options.find((o) => o.decision === "deny") ??
+      e.options.find((o) => o.decision === "cancel");
+    if (refusal) {
+      await live.driver.answer(e.requestId, refusal.id).catch((err: unknown) => {
+        ctx.log(`duplicate request refusal: ${String(err)}`);
+      });
+    }
   }
-  await emitExternal(ctx, live.meta.conversationId, events);
-  await emitState(ctx, live.meta.conversationId, "waiting");
+  const acceptedRequest = accepted.some((ev) => ev.type === "external_request");
+  if (accepted.length > 0) {
+    await emitExternal(ctx, live.meta.conversationId, accepted);
+  }
+  if (acceptedRequest) {
+    await emitState(ctx, live.meta.conversationId, "waiting");
+  }
 }
 
 async function applyDriverEvent(

@@ -101,9 +101,9 @@ export type AgentRequest =
       requestId: string;
       optionId: string;
       /** Lowercase SHA-256 hex of the reviewed UTF-8 text. Required for positive approvals. */
-      digest?: string;
+      digest?: unknown;
       /** Absolute decision expiry in milliseconds since the Unix epoch. Required for positive approvals. */
-      expiresAt?: number;
+      expiresAt?: unknown;
     }
   | { op: "stop"; conversationId: string }
   | { op: "delete"; conversationId: string };
@@ -252,9 +252,8 @@ export type DriverResumeEvidence = Readonly<{
 /** Verification evidence passed from the daemon to the driver right before replying. */
 export interface AnswerVerification {
   decision: AnswerDecision;
-  digest?: string;
-  expiresAt?: number;
-  now?: number;
+  digest?: unknown;
+  expiresAt?: unknown;
 }
 
 /**

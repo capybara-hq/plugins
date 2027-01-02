@@ -327,8 +327,7 @@ async function answerSession(
     const pending = live.meta.openRequests?.find((r) => r.requestId === req.requestId);
     const original = live.requests.get(req.requestId);
     if (!pending || !original || pending.turnId !== live.activeTurnId) throw requestClosed();
-    const now = Date.now();
-    assertAnswerMatchesPending(a, req, pending, original, now);
+    assertAnswerMatchesPending(a, req, pending, original, ctx.now);
     requireDispatch(ctx, generation);
     delete live.reply;
     if (a.action.kind !== "answer") throw Error("Expected answer admission.");
@@ -336,7 +335,6 @@ async function answerSession(
       decision: a.action.decision,
       ...(req.digest !== undefined && { digest: req.digest }),
       ...(req.expiresAt !== undefined && { expiresAt: req.expiresAt }),
-      now,
     });
     if (!delivered) throw requestClosed();
     live.requests.delete(req.requestId);

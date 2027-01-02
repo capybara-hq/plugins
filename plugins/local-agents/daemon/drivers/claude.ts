@@ -11,10 +11,14 @@
 
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import type { AnswerDecision, ExternalReview } from "@capybara-hq/plugin-sdk";
 import { vendorFailure } from "../failure.js";
 import type { AnswerVerification, DriverSink, IdleCatalogScope } from "../protocol.js";
-import { deepFreeze, sealLiveApproval, verifyLiveApprovalAnswer } from "./approval-review.js";
+import {
+  answerLiveApproval,
+  createLiveApproval,
+  deepFreeze,
+  type LiveApprovalEntry,
+} from "./approval-review.js";
 import {
   BaseDriver,
   checkChoices,
@@ -71,14 +75,6 @@ const str = (x: unknown): string | undefined => (typeof x === "string" ? x : und
 
 /** Partial text sent for live display stops past this (the final text still arrives). */
 const DELTA_MAX_CHARS = 16 * 1024;
-
-interface OpenRequest {
-  controlId: string;
-  payload: Readonly<{ input: Json; sessionPermissions: readonly Json[] }>;
-  options: readonly { id: string; decision: AnswerDecision }[];
-  review: ExternalReview;
-  integrityHash: string;
-}
 
 function toolResultText(content: unknown): string {
   if (typeof content === "string") return content;
@@ -148,7 +144,7 @@ function mainReply(m: Json) {
 
 export class ClaudeDriver extends BaseDriver {
   private initialized: ((info: Json) => void) | undefined;
-  protected readonly requests = new Map<string, OpenRequest>();
+  protected readonly requests = new Map<string, LiveApprovalEntry>();
   private readonly partial = new Map<string, string>();
   /** Content blocks seen per assistant message id (a block's index in the message). */
   private readonly blocks = new Map<string, number>();
@@ -251,36 +247,17 @@ export class ClaudeDriver extends BaseDriver {
   }
 
   async answer(requestId: string, optionId: string, verify?: AnswerVerification): Promise<boolean> {
-    const r = this.requests.get(requestId);
-    if (r === undefined) return false; // answered already, or its turn is over
-    const check = verifyLiveApprovalAnswer(r, optionId, verify);
-    if (!check.ok) {
-      if (check.reason === "unknown_option") throw new Error(`Unknown option "${optionId}".`);
-      if (check.reason === "integrity_mismatch") {
-        this.requests.delete(requestId);
+    return answerLiveApproval({
+      requests: this.requests,
+      requestId,
+      optionId,
+      verify,
+      isIdentityCurrent: (id) => id.peer === this.proc && id.epoch === this.epoch,
+      now: this.ctx.now,
+      onAfterRemove: () => {
         if (!this.requests.size) this.observationChanged();
-        this.emit({ type: "request_closed", requestId, reason: "superseded" });
-      }
-      return false;
-    }
-    let response: Json;
-    if (optionId === "allow") response = { behavior: "allow", updatedInput: r.payload.input };
-    else if (optionId === "allow-session")
-      response = {
-        behavior: "allow",
-        updatedInput: r.payload.input,
-        updatedPermissions: r.payload.sessionPermissions,
-      };
-    else if (optionId === "deny")
-      response = { behavior: "deny", message: "The person denied this request." };
-    else throw new Error(`Unknown option "${optionId}".`);
-    this.requests.delete(requestId);
-    if (!this.requests.size) this.observationChanged();
-    this.write({
-      type: "control_response",
-      response: { subtype: "success", request_id: r.controlId, response },
+      },
     });
-    return true;
   }
 
   private write(body: Json): void {
@@ -594,7 +571,7 @@ export class ClaudeDriver extends BaseDriver {
     const waiting = this.requests.size > 0;
     const closed: string[] = [];
     for (const [k, r] of this.requests) {
-      if (r.controlId !== id) continue;
+      if (r.identity.nativeRequestId !== id) continue;
       this.requests.delete(k);
       closed.push(k);
     }
@@ -608,6 +585,7 @@ export class ClaudeDriver extends BaseDriver {
 
   private onControlRequest(controlId: string | undefined, request: Json | undefined): void {
     if (controlId === undefined) return;
+    this.closeByControlId(controlId, "superseded");
     if (request?.subtype !== "can_use_tool") {
       this.write({
         type: "control_response",
@@ -619,7 +597,6 @@ export class ClaudeDriver extends BaseDriver {
       });
       return;
     }
-    this.closeByControlId(controlId, "superseded");
     const { title, input, sessionPermissions, captured } = captureClaudeApproval(
       request,
       this.opts?.cwd,
@@ -629,17 +606,40 @@ export class ClaudeDriver extends BaseDriver {
       return;
     }
     const requestId = this.nextRequestId("cl");
-    const payload = deepFreeze({ input, sessionPermissions });
-    const options = deepFreeze(captured.options.map((o) => ({ id: o.id, decision: o.decision })));
-    const review = deepFreeze(captured.review);
-    const integrityHash = sealLiveApproval(payload, options, review);
-    this.trackRequest(this.requests, requestId, {
-      controlId,
-      payload,
-      options,
-      review,
-      integrityHash,
+    const boundProc = this.proc;
+    const boundControlId = controlId;
+    const boundInput = deepFreeze(input);
+    const boundPerms = deepFreeze(sessionPermissions);
+    const entry = createLiveApproval({
+      requestId,
+      identity: {
+        ...(boundProc !== undefined && { peer: boundProc }),
+        epoch: this.epoch,
+        nativeRequestId: boundControlId,
+      },
+      options: captured.options,
+      review: captured.review,
+      deliver: (optId) => {
+        let response: Json;
+        if (optId === "allow") response = { behavior: "allow", updatedInput: boundInput };
+        else if (optId === "allow-session")
+          response = {
+            behavior: "allow",
+            updatedInput: boundInput,
+            updatedPermissions: boundPerms,
+          };
+        else response = { behavior: "deny", message: "The person denied this request." };
+        if (boundProc !== undefined && !boundProc.stdin.destroyed) {
+          boundProc.stdin.write(
+            `${JSON.stringify({
+              type: "control_response",
+              response: { subtype: "success", request_id: boundControlId, response },
+            })}\n`,
+          );
+        }
+      },
     });
+    this.trackRequest(this.requests, requestId, entry);
     this.emit({
       type: "request",
       purpose: "approval",
@@ -648,7 +648,7 @@ export class ClaudeDriver extends BaseDriver {
       ...(this.opts && { cwd: this.opts.cwd }),
       title,
       options: captured.options.map(({ id, label, decision }) => ({ id, label, decision })),
-      review,
+      ...(entry.review !== undefined && { review: entry.review }),
     });
   }
 }

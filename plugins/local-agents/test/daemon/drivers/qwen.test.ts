@@ -185,7 +185,9 @@ it("reports why it cancelled the only mode-changing option", async () => {
   await driver.start({ ...opts, text: "ask" });
   await until(() => wire().some((x) => x.result?.outcome?.outcome === "cancelled"));
   expect(rec.events.filter(isRequest)).toEqual([]);
-  expect(rec.events.some((e) => e.type === "notice" && e.code === "no_usable_options")).toBe(true);
+  expect(rec.events.some((e) => e.type === "notice" && e.code === "approval_unavailable")).toBe(
+    true,
+  );
 });
 
 it.each([

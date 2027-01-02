@@ -8,6 +8,7 @@ import {
   type ExternalReview,
   parseExternalEvents,
 } from "@capybara-hq/plugin-sdk";
+import { clipUtf16 } from "./drivers/approval-review.js";
 import { vendorDiagnostic } from "./failure.js";
 import type { DriverEvent } from "./protocol.js";
 
@@ -55,15 +56,11 @@ export function trimText(text: string, maxBytes = DETAIL_MAX_BYTES): string {
 
 function trimTitle(title: string): string {
   const t = title.trim() === "" ? "Activity" : title;
-  const chars = [...t];
-  return chars.length <= EXTERNAL_EVENT_LIMITS.titleChars
-    ? t
-    : `${chars.slice(0, EXTERNAL_EVENT_LIMITS.titleChars - 1).join("")}…`;
+  return clipUtf16(t, EXTERNAL_EVENT_LIMITS.titleChars, true);
 }
 
 function clip(s: string, max: number): string {
-  const chars = [...s];
-  return chars.length <= max ? s : chars.slice(0, max).join("");
+  return clipUtf16(s, max, false);
 }
 
 /** Splits `text` into pieces of at most `maxBytes` UTF-8 bytes, never inside a character. */
@@ -123,6 +120,13 @@ export function uniqueOptions<T extends { id: string; decision: string }>(option
   return shown;
 }
 
+const SAFE_FALLBACK_TITLE = "Approval request";
+
+function fallbackOptionLabel(decision: string): { zh: string; en: string } {
+  if (decision === "cancel") return { zh: "取消", en: "Cancel" };
+  return { zh: "拒绝", en: "Deny" };
+}
+
 function projectReviewedRequest(
   e: Extract<DriverEvent, { type: "request" }>,
   binding: { treeId: string; turnId: string },
@@ -130,25 +134,31 @@ function projectReviewedRequest(
 ): ExternalEvent[] {
   const requestId = safeId(e.requestId, 128);
   const title = trimTitle(e.title);
-  const formatOptions = (opts: typeof e.options) =>
+  const formatOptions = (opts: typeof e.options, safeLabels = false) =>
     uniqueOptions(opts).map((o) => ({
       id: o.id,
       answer: { decision: o.decision },
-      label: {
-        zh: clip(o.label.zh, EXTERNAL_EVENT_LIMITS.titleChars),
-        en: clip(o.label.en, EXTERNAL_EVENT_LIMITS.titleChars),
-      },
+      label: safeLabels
+        ? fallbackOptionLabel(o.decision)
+        : {
+            zh: clip(o.label.zh, EXTERNAL_EVENT_LIMITS.titleChars),
+            en: clip(o.label.en, EXTERNAL_EVENT_LIMITS.titleChars),
+          },
     }));
 
-  const buildEvent = (opts: typeof e.options, rev: ExternalReview): ExternalEvent => ({
+  const buildEvent = (
+    opts: typeof e.options,
+    rev: ExternalReview,
+    safe = false,
+  ): ExternalEvent => ({
     type: "external_request",
     payload: {
       requestId,
       ...(e.purpose !== undefined && { purpose: e.purpose }),
       treeId: binding.treeId,
       turnId: binding.turnId,
-      title,
-      options: formatOptions(opts),
+      title: safe ? SAFE_FALLBACK_TITLE : title,
+      options: formatOptions(opts, safe),
       review: rev,
     },
   });
@@ -173,7 +183,7 @@ function projectReviewedRequest(
       scopes: {},
     };
     try {
-      return parseExternalEvents([buildEvent(negative, failedReview)]);
+      return parseExternalEvents([buildEvent(negative, failedReview, true)]);
     } catch {
       // Fall through to parameter-free approval_unavailable notice.
     }

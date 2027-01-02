@@ -6,7 +6,6 @@
 // approvals with `item/commandExecution/requestApproval` and `item/fileChange/requestApproval`.
 // Usage: `account/rateLimits/read` and `account/read` (no model call).
 
-import type { AnswerDecision, ExternalReview } from "@capybara-hq/plugin-sdk";
 import { safeId } from "../events.js";
 import { vendorFailure } from "../failure.js";
 import type {
@@ -17,12 +16,7 @@ import type {
   DriverTurn,
   OwnerReadFence,
 } from "../protocol.js";
-import {
-  deepFreeze,
-  freezeSnapshot,
-  sealLiveApproval,
-  verifyLiveApprovalAnswer,
-} from "./approval-review.js";
+import { answerLiveApproval, type LiveApprovalEntry } from "./approval-review.js";
 import {
   BaseDriver,
   checkChoices,
@@ -36,17 +30,28 @@ import { checkThreadModel, codexCapabilities, threadStorage } from "./codex-capa
 import { type CodexSample, observeContext } from "./codex-context.js";
 import { codexProbe, codexUsage, codexUsageReport, openAppServer } from "./codex-probe.js";
 import {
+  buildCodexLiveApproval,
+  CODEX_STARTED_ITEMS_MAX,
   type CodexAsk,
+  CodexStartedItems,
   codexAsk,
   completedDetail,
   itemActivity,
   itemStatus,
+  refuseForeignCodexRequest,
 } from "./codex-protocol.js";
 import { CodexReplyProof, matchesNativeTurn } from "./codex-reply-proof.js";
 import { CodexSessionReads } from "./codex-session-read.js";
 import { type JsonRpcPeer, killTree, ProcessExited, RpcError } from "./process.js";
 
-export { type CodexAsk, codexAsk, codexProbe, codexUsage, codexUsageReport };
+export {
+  CODEX_STARTED_ITEMS_MAX,
+  type CodexAsk,
+  codexAsk,
+  codexProbe,
+  codexUsage,
+  codexUsageReport,
+};
 
 const INIT_TIMEOUT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 60_000;
@@ -201,20 +206,31 @@ export class CodexDriver extends BaseDriver {
   private active: CodexTurn | undefined;
   private lastCompletedId: string | undefined;
   private storage: ReturnType<typeof threadStorage>;
-  protected readonly requests = new Map<
-    string,
-    {
-      rpcId: number | string;
-      peer: JsonRpcPeer;
-      payload: unknown;
-      options: readonly { id: string; decision: AnswerDecision; wire: unknown }[];
-      review: ExternalReview | undefined;
-      integrityHash: string;
-    }
-  >();
+  protected readonly requests = new Map<string, LiveApprovalEntry>();
+  private readonly startedItems = new CodexStartedItems();
   private readonly partial = new Map<string, string>();
   private readonly titles = new Map<string, string>();
   private lastError: string | undefined;
+
+  private currentNativeTurnId(): string | undefined {
+    return this.active?.id ?? this.active?.acknowledgedId ?? this.active?.announcedId;
+  }
+
+  private closeRequestsWhere(
+    pred: (entry: LiveApprovalEntry) => boolean,
+    reason: "cancelled" | "superseded",
+    epoch = this.epoch,
+  ): void {
+    const hadOpen = this.requests.size > 0;
+    const closed: string[] = [];
+    for (const [k, entry] of this.requests) {
+      if (!pred(entry)) continue;
+      this.requests.delete(k);
+      closed.push(k);
+    }
+    if (hadOpen && !this.requests.size) this.observationChanged();
+    for (const requestId of closed) this.emit({ type: "request_closed", requestId, reason }, epoch);
+  }
 
   constructor(ctx: DriverContext, sink: DriverSink) {
     super("codex", ctx, sink);
@@ -359,40 +375,41 @@ export class CodexDriver extends BaseDriver {
     this.peer = undefined;
     this.lastCompletedId = undefined;
     this.requests.clear();
+    this.startedItems.clear();
     this.partial.clear();
     this.titles.clear();
   }
 
   protected onTurnEnded(): void {
     this.requests.clear();
+    this.startedItems.clear();
     this.partial.clear();
     this.titles.clear();
     this.active = undefined;
   }
 
   async answer(requestId: string, optionId: string, verify?: AnswerVerification): Promise<boolean> {
-    const r = this.requests.get(requestId);
-    if (r === undefined || r.peer !== this.peer) return false; // answered already, or its turn is over
-    const check = verifyLiveApprovalAnswer(r, optionId, verify);
-    if (!check.ok) {
-      if (check.reason === "unknown_option") throw new Error(`Unknown option "${optionId}".`);
-      if (check.reason === "integrity_mismatch") {
-        this.requests.delete(requestId);
+    return answerLiveApproval({
+      requests: this.requests,
+      requestId,
+      optionId,
+      verify,
+      isIdentityCurrent: (id) =>
+        id.peer === this.peer &&
+        id.epoch === this.epoch &&
+        (id.nativeThreadId === undefined || id.nativeThreadId === this.sessionId) &&
+        (id.nativeTurnId === undefined || id.nativeTurnId === this.currentNativeTurnId()),
+      now: this.ctx.now,
+      onBeforeDeliver: (_entry, optId) => {
+        if (optId === "abort" && this.active) {
+          this.active.proof?.discard();
+          this.active.sample = "discard";
+        }
+      },
+      onAfterRemove: () => {
         if (!this.requests.size) this.observationChanged();
-        this.emit({ type: "request_closed", requestId, reason: "superseded" });
-      }
-      return false;
-    }
-    const chosen = r.options.find((o) => o.id === optionId);
-    if (!chosen) throw new Error(`Unknown option "${optionId}".`);
-    this.requests.delete(requestId);
-    if (!this.requests.size) this.observationChanged();
-    if (optionId === "abort" && this.active) {
-      this.active.proof?.discard();
-      this.active.sample = "discard";
-    }
-    r.peer.respond(r.rpcId, chosen.wire);
-    return true;
+      },
+    });
   }
 
   /** An item's event id: the process's nonce first (item ids may repeat across processes). */
@@ -521,8 +538,27 @@ export class CodexDriver extends BaseDriver {
     if (text.length <= DELTA_MAX_CHARS) this.emit({ type: "delta", messageId: id, text });
   }
 
-  private handleItemStarted(params: Json): void {
+  private recordStartedItem(params: Json, item: Json, epoch: number): void {
+    const threadId = str(params.threadId);
+    const turnId = str(params.turnId);
+    if (!threadId || !turnId || threadId !== this.sessionId) return;
+    const currentTurn = this.currentNativeTurnId();
+    if (currentTurn !== undefined && turnId !== currentTurn) return;
+    const recorded = this.startedItems.record(threadId, turnId, item);
+    if (!recorded?.invalidate) return;
+    this.closeRequestsWhere(
+      (r) =>
+        r.identity.nativeThreadId === threadId &&
+        r.identity.nativeTurnId === turnId &&
+        r.identity.nativeItemId === recorded.itemId,
+      "superseded",
+      epoch,
+    );
+  }
+
+  private handleItemStarted(params: Json, epoch: number): void {
     const item = obj(params.item);
+    if (item !== undefined) this.recordStartedItem(params, item, epoch);
     const id = this.itemId(item?.id);
     const a = item === undefined ? undefined : itemActivity(item);
     if (id === undefined || a === undefined) return;
@@ -638,10 +674,13 @@ export class CodexDriver extends BaseDriver {
         this.handleAgentMessageDelta(params);
         return;
       case "item/started":
-        this.handleItemStarted(params);
+        this.handleItemStarted(params, epoch);
         return;
       case "item/completed":
         this.handleItemCompleted(params);
+        return;
+      case "serverRequest/resolved":
+        this.handleServerRequestResolved(params, epoch);
         return;
       case "error":
         if (params.willRetry !== true) {
@@ -655,6 +694,28 @@ export class CodexDriver extends BaseDriver {
     }
   }
 
+  private handleServerRequestResolved(params: Json, epoch: number): void {
+    const rpcId = params.requestId;
+    if (typeof rpcId !== "string" && typeof rpcId !== "number") return;
+    if (params.threadId !== undefined && params.threadId !== this.sessionId) return;
+    this.closeRequestsWhere(
+      (r) => r.identity.peer === this.peer && r.identity.nativeRequestId === rpcId,
+      "cancelled",
+      epoch,
+    );
+  }
+
+  private hasForeignOwnership(peer: JsonRpcPeer, params: Json): boolean {
+    if (peer !== this.peer) return true;
+    if (params.threadId !== undefined && params.threadId !== this.sessionId) return true;
+    if (params.turnId === undefined) return false;
+    const turnId = str(params.turnId);
+    if (!turnId || !this.active) return true;
+    const currentTurn = this.currentNativeTurnId();
+    if (currentTurn !== undefined) return turnId !== currentTurn;
+    return turnId === this.lastCompletedId;
+  }
+
   private onRequest(
     peer: JsonRpcPeer,
     id: number | string,
@@ -666,6 +727,12 @@ export class CodexDriver extends BaseDriver {
       peer.respondError(id, -32000, "The conversation moved on.");
       return;
     }
+    // Always retire any live request sharing this native RPC ID before dispatching the method.
+    this.closeRequestsWhere(
+      (r) => r.identity.peer === peer && r.identity.nativeRequestId === id,
+      "superseded",
+      epoch,
+    );
     this.goalReads.invalidate();
     // A notification carrying an RPC ID goes down the request path instead.
     if (
@@ -680,48 +747,24 @@ export class CodexDriver extends BaseDriver {
       ].includes(method)
     )
       this.discardReply(epoch);
-    const ask = codexAsk(method, params, this.opts?.cwd);
+    const foreign = this.hasForeignOwnership(peer, params);
+    const associated = foreign ? undefined : this.startedItems.lookup(params);
+    const ask = codexAsk(method, params, this.opts?.cwd, associated);
     if (ask === undefined) {
       peer.respondError(id, -32601, `Capybara does not handle ${method}.`);
       return;
     }
-    // Close any live request carrying the exact same native RPC ID before reissuing.
-    const superseded: string[] = [];
-    for (const [k, existing] of this.requests) {
-      if (existing.rpcId === id && existing.peer === peer) {
-        this.requests.delete(k);
-        superseded.push(k);
-      }
-    }
-    for (const oldId of superseded) {
-      this.emit({ type: "request_closed", requestId: oldId, reason: "superseded" }, epoch);
+    if (foreign) {
+      refuseForeignCodexRequest(peer, id, ask);
+      return;
     }
     if (ask.unavailable) {
       this.notice("approval_unavailable");
       return;
     }
     const requestId = this.nextRequestId("cx");
-    const frozenPayload = freezeSnapshot({ method, params });
-    const payload = frozenPayload.ok ? frozenPayload.value : deepFreeze({ method });
-    const options = deepFreeze(
-      ask.options.map((o) => ({
-        id: o.id,
-        decision: o.decision,
-        wire: freezeSnapshot(o.result).ok
-          ? (freezeSnapshot(o.result) as { ok: true; value: unknown }).value
-          : o.result,
-      })),
-    );
-    const review = ask.review ? deepFreeze(ask.review) : undefined;
-    const integrityHash = sealLiveApproval(payload, options, review);
-    this.trackRequest(this.requests, requestId, {
-      rpcId: id,
-      peer,
-      payload,
-      options,
-      review,
-      integrityHash,
-    });
+    const entry = buildCodexLiveApproval({ requestId, peer, rpcId: id, epoch, params, ask });
+    this.trackRequest(this.requests, requestId, entry);
     const command = requestCommand(params.command);
     const cwd = typeof params.cwd === "string" ? params.cwd : this.opts?.cwd;
     this.emit({
@@ -730,10 +773,10 @@ export class CodexDriver extends BaseDriver {
       purpose: ask.purpose,
       title: ask.title,
       ...(ask.detail !== undefined && { detail: ask.detail }),
-      ...(review !== undefined && { review }),
+      ...(entry.review !== undefined && { review: entry.review }),
       ...(command !== undefined ? { command } : {}),
       ...(cwd !== undefined ? { cwd } : {}),
-      options: ask.options.map(({ id, label, decision }) => ({ id, label, decision })),
+      options: ask.options.map(({ id: oid, label, decision }) => ({ id: oid, label, decision })),
     });
   }
 }

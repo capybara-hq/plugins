@@ -2,15 +2,11 @@
 
 import type { ExternalReviewFailure } from "@capybara-hq/plugin-sdk";
 import {
-  allSuppliedFieldsCaptured,
-  appendUnfamiliarFields,
   buildApprovalReview,
   type CapturedApproval,
-  formatVerbatim,
+  DESCRIPTION_ONLY_KEYS,
   freezeSnapshot,
-  quoteArgv,
   type ReviewOptionSpec,
-  type ReviewSection,
 } from "./approval-review.js";
 
 type Json = Record<string, unknown>;
@@ -18,51 +14,13 @@ const obj = (x: unknown): Json | undefined =>
   typeof x === "object" && x !== null && !Array.isArray(x) ? (x as Json) : undefined;
 const str = (x: unknown): string | undefined => (typeof x === "string" ? x : undefined);
 
-const CLAUDE_FRAMING_KEYS = new Set(["subtype", "tool_use_id"]);
-const CLAUDE_REQUEST_KNOWN_KEYS = new Set([
+const CLAUDE_OMITTED_TOP_KEYS = new Set([
   "subtype",
   "tool_use_id",
   "tool_name",
-  "title",
-  "description",
-  "decision_reason",
   "input",
   "permission_suggestions",
-  "cwd",
 ]);
-
-const CLAUDE_INPUT_LABELS: readonly [string, string][] = [
-  ["command", "Command"],
-  ["cmd", "Command"],
-  ["argv", "Command (argv)"],
-  ["cwd", "Execution cwd"],
-  ["workdir", "Execution cwd"],
-  ["working_directory", "Execution cwd"],
-  ["file_path", "Path"],
-  ["path", "Path"],
-  ["paths", "Paths"],
-  ["notebook_path", "Notebook path"],
-  ["target_file", "Target file"],
-  ["destination", "Destination"],
-  ["url", "URL"],
-  ["domain", "Domain"],
-  ["host", "Host"],
-  ["description", "Description"],
-  ["old_string", "Old string"],
-  ["new_string", "New string"],
-  ["content", "Content"],
-  ["new_source", "New source"],
-  ["edits", "Edits"],
-  ["diff", "Diff"],
-  ["patch", "Patch"],
-  ["replace_all", "Replace all"],
-  ["pattern", "Pattern"],
-  ["query", "Query"],
-  ["prompt", "Prompt"],
-  ["subagent_type", "Subagent"],
-  ["timeout", "Timeout"],
-  ["run_in_background", "Run in background"],
-];
 
 const COMMAND_TOOLS = new Set(["bash", "terminal", "shell", "execute", "run_command"]);
 const WRITE_TOOLS = new Set(["write", "filewrite", "notebookedit"]);
@@ -78,12 +36,18 @@ function nonEmptyStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.length > 0 && value.every((v) => typeof v === "string");
 }
 
-function formatInputField(key: string, value: unknown): { ok: true; text: string } | { ok: false } {
-  if ((key === "command" || key === "cmd" || key === "argv") && nonEmptyStringArray(value)) {
-    const joined = quoteArgv(value);
-    return formatVerbatim(joined);
+function hasValidEditDiff(input: Json): boolean {
+  if (typeof input.old_string === "string" && typeof input.new_string === "string") return true;
+  if (nonEmptyString(input.diff) || nonEmptyString(input.patch)) return true;
+  if (Array.isArray(input.edits) && input.edits.length > 0) {
+    return input.edits.every((e) => {
+      const eo = obj(e);
+      return (
+        eo !== undefined && typeof eo.old_string === "string" && typeof eo.new_string === "string"
+      );
+    });
   }
-  return formatVerbatim(value);
+  return false;
 }
 
 function claudeInputFacts(request: Json, input: Json) {
@@ -105,13 +69,12 @@ function claudeInputFacts(request: Json, input: Json) {
       nonEmptyString(input.target_file) ||
       nonEmptyStringArray(input.paths),
     hasWriteContent: typeof input.content === "string" || typeof input.new_source === "string",
-    hasEditDiff:
-      typeof input.new_string === "string" ||
-      typeof input.diff === "string" ||
-      typeof input.patch === "string" ||
-      (Array.isArray(input.edits) && input.edits.length > 0),
+    hasEditDiff: hasValidEditDiff(input),
     hasNetTarget: nonEmptyString(input.url) || nonEmptyString(input.query),
     hasSearchTarget: nonEmptyString(input.pattern) || nonEmptyString(input.query),
+    hasConcreteInput: Object.keys(input).some(
+      (k) => !DESCRIPTION_ONLY_KEYS.has(k) && input[k] !== undefined,
+    ),
   };
 }
 
@@ -143,54 +106,18 @@ function detectClaudeMissing(toolName: string, request: Json, input: Json): stri
     if (!facts.hasNetTarget) missing.push("target");
     return missing;
   }
-  return Object.keys(input).length === 0 ? ["target"] : [];
+  return facts.hasConcreteInput ? [] : ["target"];
 }
 
-function collectClaudeSections(
-  req: Json,
-  tool: string,
-  input: Json,
-  viewInput: Json,
-): { sections: ReviewSection[]; ok: boolean } {
-  const sections: ReviewSection[] = [{ label: "Tool", value: tool }];
-  for (const [key, label] of [
-    ["title", "Title"],
-    ["description", "Description"],
-    ["decision_reason", "Reason"],
-    ["cwd", "Execution cwd"],
-  ] as const) {
-    const val = str(req[key]);
-    if (val) sections.push({ label, value: val });
+function extraRequestFields(req: Json): Json | undefined {
+  const out: Json = {};
+  let hasAny = false;
+  for (const [k, v] of Object.entries(req)) {
+    if (v === undefined || CLAUDE_OMITTED_TOP_KEYS.has(k)) continue;
+    out[k] = v;
+    hasAny = true;
   }
-
-  let ok = true;
-  const handledInputKeys = new Set<string>();
-  const capturedInputKeys = new Set<string>();
-  for (const [key, label] of CLAUDE_INPUT_LABELS) {
-    handledInputKeys.add(key);
-    if (viewInput[key] === undefined) continue;
-    const formatted = formatInputField(key, viewInput[key]);
-    if (!formatted.ok) {
-      ok = false;
-      continue;
-    }
-    sections.push({ label, value: formatted.text });
-    capturedInputKeys.add(key);
-  }
-  if (!appendUnfamiliarFields(sections, viewInput, handledInputKeys, capturedInputKeys, "Input")) {
-    ok = false;
-  }
-  const capturedReqKeys = new Set(CLAUDE_REQUEST_KNOWN_KEYS);
-  if (!appendUnfamiliarFields(sections, req, CLAUDE_REQUEST_KNOWN_KEYS, capturedReqKeys, "Field")) {
-    ok = false;
-  }
-  if (
-    !allSuppliedFieldsCaptured(input, capturedInputKeys) ||
-    !allSuppliedFieldsCaptured(req, capturedReqKeys, CLAUDE_FRAMING_KEYS)
-  ) {
-    ok = false;
-  }
-  return { sections, ok };
+  return hasAny ? out : undefined;
 }
 
 export interface ClaudeCapturedRequest {
@@ -200,14 +127,10 @@ export interface ClaudeCapturedRequest {
   captured: CapturedApproval<ReviewOptionSpec>;
 }
 
-/**
- * Captures a Claude `can_use_tool` request before any formatting or summarization.
- * Optional `transformInput` is an internal seam for verifying adapter field-loss detection.
- */
+/** Captures a Claude `can_use_tool` request before any formatting or summarization. */
 export function captureClaudeApproval(
   rawRequest: Json,
   launchCwd: string | undefined,
-  transformInput?: (input: Json) => Json,
 ): ClaudeCapturedRequest {
   const frozenReq = freezeSnapshot(rawRequest);
   const req = frozenReq.ok ? frozenReq.value : rawRequest;
@@ -224,7 +147,6 @@ export function captureClaudeApproval(
 
   const tool = str(req.tool_name) ?? "a tool";
   const title = str(req.title) ?? `Allow ${tool}?`;
-  const permsJson = formatVerbatim(sessionPermissions);
   const candidateOptions: ReviewOptionSpec[] = [
     {
       id: "allow",
@@ -240,7 +162,7 @@ export function captureClaudeApproval(
             decision: "allow-session" as const,
             scope: "session" as const,
             label: { zh: "本会话内都允许", en: "Allow for this session" },
-            effect: `Allow ${tool} and apply session permissions: ${permsJson.ok ? permsJson.text : "(unserializable)"}`,
+            effect: `Allow ${tool} and apply appliedSessionPermissions for this session`,
           },
         ]
       : []),
@@ -252,18 +174,25 @@ export function captureClaudeApproval(
     },
   ];
 
-  const viewInput = transformInput ? transformInput({ ...input }) : input;
-  const { sections, ok } = collectClaudeSections(req, tool, input, viewInput);
+  const requestExtra = extraRequestFields(req);
+  const details: Record<string, unknown> = {
+    ...(requestExtra !== undefined && { request: requestExtra }),
+    ...(req.permission_suggestions !== undefined && {
+      permissionSuggestions: req.permission_suggestions,
+    }),
+    ...(sessionPermissions.length > 0 && { appliedSessionPermissions: sessionPermissions }),
+  };
+
   const captureFailure: ExternalReviewFailure | undefined =
-    !frozenReq.ok || !frozenInput.ok || !frozenPerms.ok || !permsJson.ok || !ok
-      ? "capture_failed"
-      : undefined;
+    !frozenReq.ok || !frozenInput.ok || !frozenPerms.ok ? "capture_failed" : undefined;
 
   const captured = buildApprovalReview({
-    rawSource: req,
+    tool,
+    input: req.input !== undefined ? req.input : input,
+    details,
+    rawSources: [req],
     title,
     purpose: "approval",
-    sections,
     launchCwd,
     missing: detectClaudeMissing(tool, req, input),
     options: candidateOptions,

@@ -129,6 +129,7 @@ export interface SessionContext {
   readonly home: string;
   readonly log: (message: string) => void;
   readonly deltas: DeltaCoalescer;
+  readonly now?: () => number;
   isClosed(): boolean;
   dispatchGeneration(): string | undefined;
 }

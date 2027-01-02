@@ -74,6 +74,8 @@ export interface DriverContext {
   env: Env;
   /** Scales every wait (tests shorten them). */
   timeoutScale?: number;
+  /** Clock source for expiry checks (defaults to Date.now; injectable for tests). */
+  now?: () => number;
 }
 
 /** 8 random characters for an agent process's event ids. */

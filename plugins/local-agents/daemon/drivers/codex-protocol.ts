@@ -6,16 +6,13 @@ import type {
 } from "@capybara-hq/plugin-sdk";
 import type { RequestPurpose } from "../protocol.js";
 import {
-  allSuppliedFieldsCaptured,
-  appendUnfamiliarFields,
   buildApprovalReview,
-  formatVerbatim,
+  createLiveApproval,
   freezeSnapshot,
-  quoteArgv,
+  type LiveApprovalEntry,
   type ReviewOptionSpec,
-  type ReviewSection,
 } from "./approval-review.js";
-import { summarize } from "./process.js";
+import { type JsonRpcPeer, summarize } from "./process.js";
 
 type Json = Record<string, unknown>;
 const obj = (x: unknown): Json | undefined =>
@@ -26,8 +23,7 @@ type Label = { zh: string; en: string };
 const ALLOW: Label = { zh: "允许", en: "Allow" };
 const ALLOW_SESSION: Label = { zh: "本会话内都允许", en: "Allow for this session" };
 const DENY: Label = { zh: "拒绝并继续", en: "Deny and continue" };
-
-const CODEX_FRAMING_KEYS = new Set(["threadId", "turnId", "itemId", "callId", "approvalId"]);
+const ABORT: Label = { zh: "拒绝并停止本轮", en: "Deny and stop this turn" };
 
 interface CodexOptionSpec extends ReviewOptionSpec {
   result: unknown;
@@ -48,74 +44,137 @@ export interface CodexAsk {
   }[];
 }
 
-function modernApprovalOptions(): CodexOptionSpec[] {
-  return [
-    {
-      id: "accept",
-      decision: "allow",
-      scope: "once",
-      label: ALLOW,
-      effect: "Accept this action once (decision: accept)",
-      result: { decision: "accept" },
-    },
-    {
-      id: "accept-session",
-      decision: "allow-session",
-      scope: "session",
-      label: ALLOW_SESSION,
-      effect: "Accept similar actions for this session (decision: acceptForSession)",
-      result: { decision: "acceptForSession" },
-    },
-    {
-      id: "decline",
-      decision: "deny",
-      label: DENY,
-      effect: "Decline and continue the turn (decision: decline)",
-      result: { decision: "decline" },
-    },
-    {
-      id: "abort",
-      decision: "cancel",
-      label: { zh: "拒绝并停止本轮", en: "Deny and stop this turn" },
-      effect: "Decline and stop this turn (decision: cancel)",
-      result: { decision: "cancel" },
-    },
-  ];
+function modernOptionMap(isNetwork: boolean): Map<string, CodexOptionSpec> {
+  return new Map<string, CodexOptionSpec>([
+    [
+      "accept",
+      {
+        id: "accept",
+        decision: "allow",
+        scope: isNetwork ? "turn" : "once",
+        label: ALLOW,
+        effect: isNetwork
+          ? "Allow network access for this turn (decision: accept; pending requests to the same target may be approved together)"
+          : "Accept this action once (decision: accept)",
+        result: { decision: "accept" },
+      },
+    ],
+    [
+      "acceptForSession",
+      {
+        id: "accept-session",
+        decision: "allow-session",
+        scope: "session",
+        label: ALLOW_SESSION,
+        effect: isNetwork
+          ? "Allow network access for this session (decision: acceptForSession; pending requests to the same target may be approved together)"
+          : "Accept similar actions for this session (decision: acceptForSession)",
+        result: { decision: "acceptForSession" },
+      },
+    ],
+    [
+      "decline",
+      {
+        id: "decline",
+        decision: "deny",
+        label: DENY,
+        effect: "Decline and continue the turn (decision: decline)",
+        result: { decision: "decline" },
+      },
+    ],
+    [
+      "cancel",
+      {
+        id: "abort",
+        decision: "cancel",
+        label: ABORT,
+        effect: "Decline and stop this turn (decision: cancel)",
+        result: { decision: "cancel" },
+      },
+    ],
+  ]);
 }
 
-function legacyApprovalOptions(): CodexOptionSpec[] {
-  return [
-    {
-      id: "accept",
-      decision: "allow",
-      scope: "once",
-      label: ALLOW,
-      effect: "Approve this action once (decision: approved)",
-      result: { decision: "approved" },
-    },
-    {
-      id: "accept-session",
-      decision: "allow-session",
-      scope: "session",
-      label: ALLOW_SESSION,
-      effect: "Approve similar actions for this session (decision: approved_for_session)",
-      result: { decision: "approved_for_session" },
-    },
-    {
-      id: "decline",
-      decision: "deny",
-      label: DENY,
-      effect: "Deny and continue the turn (decision: denied)",
-      result: { decision: { denied: { rejection: "The person denied this request." } } },
-    },
-    {
-      id: "abort",
-      decision: "cancel",
-      label: { zh: "拒绝并停止本轮", en: "Deny and stop this turn" },
-      effect: "Deny and stop this turn (decision: abort)",
-      result: { decision: "abort" },
-    },
-  ];
+function legacyOptionMap(isNetwork: boolean): Map<string, CodexOptionSpec> {
+  return new Map<string, CodexOptionSpec>([
+    [
+      "approved",
+      {
+        id: "accept",
+        decision: "allow",
+        scope: isNetwork ? "turn" : "once",
+        label: ALLOW,
+        effect: isNetwork
+          ? "Approve network access for this turn (decision: approved; pending requests to the same target may be approved together)"
+          : "Approve this action once (decision: approved)",
+        result: { decision: "approved" },
+      },
+    ],
+    [
+      "approved_for_session",
+      {
+        id: "accept-session",
+        decision: "allow-session",
+        scope: "session",
+        label: ALLOW_SESSION,
+        effect: isNetwork
+          ? "Approve network access for this session (decision: approved_for_session; pending requests to the same target may be approved together)"
+          : "Approve similar actions for this session (decision: approved_for_session)",
+        result: { decision: "approved_for_session" },
+      },
+    ],
+    [
+      "denied",
+      {
+        id: "decline",
+        decision: "deny",
+        label: DENY,
+        effect: "Deny and continue the turn (decision: denied)",
+        result: { decision: { denied: { rejection: "The person denied this request." } } },
+      },
+    ],
+    [
+      "abort",
+      {
+        id: "abort",
+        decision: "cancel",
+        label: ABORT,
+        effect: "Deny and stop this turn (decision: abort)",
+        result: { decision: "abort" },
+      },
+    ],
+  ]);
+}
+
+function decisionKeyOf(raw: unknown, modern: boolean): string | undefined {
+  if (typeof raw === "string") return raw;
+  if (!modern && obj(raw) && "denied" in (raw as Json)) return "denied";
+  return undefined;
+}
+
+function resolveApprovalOptions(
+  rawParams: Json,
+  modern: boolean,
+  isNetwork: boolean,
+): { options: CodexOptionSpec[]; invalid: boolean } {
+  const table = modern ? modernOptionMap(isNetwork) : legacyOptionMap(isNetwork);
+  if (!("availableDecisions" in rawParams) || rawParams.availableDecisions === undefined) {
+    return { options: [...table.values()], invalid: false };
+  }
+  if (!Array.isArray(rawParams.availableDecisions)) {
+    return { options: [], invalid: true };
+  }
+  const seen = new Set<string>();
+  const matched: CodexOptionSpec[] = [];
+  for (const item of rawParams.availableDecisions) {
+    const key = decisionKeyOf(item, modern);
+    if (!key) continue;
+    const spec = table.get(key);
+    if (!spec || seen.has(spec.id)) continue;
+    seen.add(spec.id);
+    matched.push(spec);
+  }
+  return { options: matched, invalid: false };
 }
 
 const join = (...parts: (string | undefined | null | false)[]): string =>
@@ -140,106 +199,74 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((v) => typeof v === "string");
 }
 
-function captureField(
-  sections: ReviewSection[],
-  params: Json,
-  key: string,
-  label: string,
-  handled: Set<string>,
-  captured: Set<string>,
-  asArgv = false,
-): boolean {
-  handled.add(key);
-  if (params[key] === undefined) return true;
-  if (asArgv && isStringArray(params[key])) {
-    const quoted = quoteArgv(params[key]);
-    const formatted = formatVerbatim(quoted);
-    if (!formatted.ok) return false;
-    sections.push({ label, value: formatted.text });
-    captured.add(key);
-    return true;
-  }
-  const formatted = formatVerbatim(params[key]);
-  if (!formatted.ok) return false;
-  sections.push({ label, value: formatted.text });
-  captured.add(key);
-  return true;
+function hasCommandValue(value: unknown): boolean {
+  return nonEmptyString(value) || (isStringArray(value) && value.length > 0);
 }
 
-function captureFileChanges(
-  sections: ReviewSection[],
-  raw: unknown,
-): { ok: boolean; hasDiff: boolean; hasTarget: boolean } {
-  if (raw === undefined) return { ok: true, hasDiff: false, hasTarget: false };
+function inspectFileChanges(raw: unknown): {
+  present: boolean;
+  hasTarget: boolean;
+  hasDiff: boolean;
+  incomplete: boolean;
+} {
+  if (raw === undefined)
+    return { present: false, hasTarget: false, hasDiff: false, incomplete: false };
   const map = obj(raw);
   if (map) {
     const entries = Object.entries(map);
-    if (entries.length === 0) return { ok: true, hasDiff: false, hasTarget: false };
-    let hasDiff = true;
+    if (entries.length === 0)
+      return { present: true, hasTarget: false, hasDiff: false, incomplete: false };
+    let allHaveDiff = true;
     for (const [path, change] of entries) {
-      const formatted = formatVerbatim(change);
-      if (!formatted.ok) return { ok: false, hasDiff: false, hasTarget: false };
-      sections.push({ label: `File change (${path})`, value: formatted.text });
       if (
+        !nonEmptyString(path) ||
         change === null ||
         change === undefined ||
         (typeof change === "object" && Object.keys(change as Json).length === 0)
       ) {
-        hasDiff = false;
+        allHaveDiff = false;
       }
     }
-    return { ok: true, hasDiff, hasTarget: true };
+    return { present: true, hasTarget: true, hasDiff: allHaveDiff, incomplete: !allHaveDiff };
   }
   if (Array.isArray(raw)) {
-    if (raw.length === 0) return { ok: true, hasDiff: false, hasTarget: false };
-    const formatted = formatVerbatim(raw);
-    if (!formatted.ok) return { ok: false, hasDiff: false, hasTarget: false };
-    sections.push({ label: "File changes", value: formatted.text });
-    return { ok: true, hasDiff: true, hasTarget: true };
+    if (raw.length === 0)
+      return { present: true, hasTarget: false, hasDiff: false, incomplete: false };
+    const allHavePath = raw.every((c) => nonEmptyString(obj(c)?.path));
+    const allHaveDiff = raw.every((c) => typeof obj(c)?.diff === "string");
+    return {
+      present: true,
+      hasTarget: allHavePath,
+      hasDiff: allHaveDiff,
+      incomplete: !allHavePath || !allHaveDiff,
+    };
   }
-  const formatted = formatVerbatim(raw);
-  if (!formatted.ok) return { ok: false, hasDiff: false, hasTarget: false };
-  sections.push({ label: "File changes", value: formatted.text });
-  return { ok: true, hasDiff: false, hasTarget: false };
+  return { present: true, hasTarget: false, hasDiff: false, incomplete: true };
 }
 
 function finalizeReviewedAsk(args: {
+  method: string;
   rawParams: Json;
-  viewParams: Json;
+  details?: Record<string, unknown> | undefined;
+  rawSources?: readonly unknown[] | undefined;
   purpose?: RequestPurpose | undefined;
   title: string;
-  sections: ReviewSection[];
-  handled: Set<string>;
-  captured: Set<string>;
   missing: string[];
   options: CodexOptionSpec[];
   launchCwd?: string | undefined;
   initialFailure?: ExternalReviewFailure | undefined;
 }): CodexAsk {
-  let captureFailure = args.initialFailure;
-  if (
-    !appendUnfamiliarFields(
-      args.sections,
-      args.viewParams,
-      new Set([...args.handled, ...CODEX_FRAMING_KEYS]),
-      args.captured,
-      "Param",
-    )
-  ) {
-    captureFailure ??= "capture_failed";
-  }
-  if (!allSuppliedFieldsCaptured(args.rawParams, args.captured, CODEX_FRAMING_KEYS)) {
-    captureFailure ??= "capture_failed";
-  }
   const built = buildApprovalReview({
-    rawSource: args.rawParams,
+    tool: args.method,
+    input: args.rawParams,
+    details: args.details,
+    rawSources: args.rawSources ?? [args.rawParams],
     title: args.title,
     purpose: args.purpose,
-    sections: args.sections,
     launchCwd: args.launchCwd,
     missing: args.missing,
     options: args.options,
-    captureFailure,
+    captureFailure: args.initialFailure,
   });
   if (built.kind === "unavailable") {
     return {
@@ -265,45 +292,60 @@ function finalizeReviewedAsk(args: {
 function buildCommandAsk(
   method: "item/commandExecution/requestApproval" | "execCommandApproval",
   rawParams: Json,
-  viewParams: Json,
   launchCwd: string | undefined,
   initialFailure: ExternalReviewFailure | undefined,
+  associatedItem: Json | undefined,
 ): CodexAsk {
-  const sections: ReviewSection[] = [{ label: "Method", value: method }];
-  const handled = new Set<string>();
-  const captured = new Set<string>();
+  const modern = method === "item/commandExecution/requestApproval";
+  const details: Record<string, unknown> = {};
+  const missing: string[] = [];
   let failure = initialFailure;
-  const fields: readonly [string, string, boolean][] = [
-    ["reason", "Reason", false],
-    ["command", Array.isArray(viewParams.command) ? "Command (argv)" : "Command", true],
-    ["cwd", "Execution cwd", false],
-    ["parsedCmd", "Parsed command", false],
-    ["commandActions", "Command actions", false],
-    ["networkApprovalContext", "Network context", false],
-    ["proposedExecpolicyAmendment", "Proposed exec policy amendment", false],
-    ["proposedNetworkPolicyAmendments", "Proposed network policy amendments", false],
-  ];
-  for (const [key, label, asArgv] of fields) {
-    if (!captureField(sections, viewParams, key, label, handled, captured, asArgv)) {
+
+  const isNetwork = rawParams.networkApprovalContext != null;
+  if (isNetwork) {
+    const netCtx = obj(rawParams.networkApprovalContext);
+    const host = nonEmptyString(netCtx?.host) ? (netCtx?.host as string) : undefined;
+    const protocol = nonEmptyString(netCtx?.protocol) ? (netCtx?.protocol as string) : undefined;
+    details.networkApproval = {
+      host: host ?? null,
+      protocol: protocol ?? null,
+      note: "Approving this network request applies for this turn; pending requests to the same target may be approved together.",
+    };
+    if (!host || !protocol) missing.push("target");
+  }
+
+  const assoc = associatedItem?.type === "commandExecution" ? associatedItem : undefined;
+  if (assoc) {
+    details.associatedItem = assoc;
+    if (
+      rawParams.command !== undefined &&
+      assoc.command !== undefined &&
+      JSON.stringify(rawParams.command) !== JSON.stringify(assoc.command)
+    ) {
+      failure ??= "capture_failed";
+    }
+    if (rawParams.cwd !== undefined && assoc.cwd !== undefined && rawParams.cwd !== assoc.cwd) {
       failure ??= "capture_failed";
     }
   }
-  const missing: string[] = [];
-  const hasCommand =
-    nonEmptyString(rawParams.command) ||
-    (isStringArray(rawParams.command) && rawParams.command.length > 0);
-  if (!hasCommand) missing.push("command");
-  if (!nonEmptyString(rawParams.cwd)) missing.push("cwd");
+
+  const effectiveCommand = rawParams.command !== undefined ? rawParams.command : assoc?.command;
+  const effectiveCwd = rawParams.cwd !== undefined ? rawParams.cwd : assoc?.cwd;
+  if (!hasCommandValue(effectiveCommand)) missing.push("command");
+  if (!nonEmptyString(effectiveCwd)) missing.push("cwd");
+
+  const resolved = resolveApprovalOptions(rawParams, modern, isNetwork);
+  if (resolved.invalid) failure ??= "capture_failed";
+
   return finalizeReviewedAsk({
+    method,
     rawParams,
-    viewParams,
+    details,
+    rawSources: assoc ? [rawParams, assoc] : [rawParams],
     purpose: "approval",
     title: "Allow this command?",
-    sections,
-    handled,
-    captured,
     missing,
-    options: method === "execCommandApproval" ? legacyApprovalOptions() : modernApprovalOptions(),
+    options: resolved.options,
     launchCwd,
     initialFailure: failure,
   });
@@ -312,45 +354,42 @@ function buildCommandAsk(
 function buildFileChangeAsk(
   method: "item/fileChange/requestApproval" | "applyPatchApproval",
   rawParams: Json,
-  viewParams: Json,
   launchCwd: string | undefined,
   initialFailure: ExternalReviewFailure | undefined,
+  associatedItem: Json | undefined,
 ): CodexAsk {
-  const sections: ReviewSection[] = [{ label: "Method", value: method }];
-  const handled = new Set<string>(["fileChanges", "changes"]);
-  const captured = new Set<string>();
+  const modern = method === "item/fileChange/requestApproval";
+  const details: Record<string, unknown> = {};
   let failure = initialFailure;
-  for (const [key, label] of [
-    ["reason", "Reason"],
-    ["grantRoot", "Write root"],
-    ["cwd", "Execution cwd"],
-  ] as const) {
-    if (!captureField(sections, viewParams, key, label, handled, captured)) {
-      failure ??= "capture_failed";
-    }
-  }
-  const fc1 = captureFileChanges(sections, viewParams.fileChanges);
-  if (viewParams.fileChanges !== undefined) captured.add("fileChanges");
-  const fc2 = captureFileChanges(sections, viewParams.changes);
-  if (viewParams.changes !== undefined) captured.add("changes");
-  if (!fc1.ok || !fc2.ok) failure ??= "capture_failed";
 
-  const hasDiff = fc1.hasDiff || fc2.hasDiff;
-  const hasTarget = fc1.hasTarget || fc2.hasTarget || nonEmptyString(rawParams.grantRoot);
+  const assoc = associatedItem?.type === "fileChange" ? associatedItem : undefined;
+  if (assoc) details.associatedItem = assoc;
+
+  const fc1 = inspectFileChanges(rawParams.fileChanges);
+  const fc2 = inspectFileChanges(rawParams.changes);
+  const fcAssoc = inspectFileChanges(assoc?.changes);
+
+  const hasTarget =
+    fc1.hasTarget || fc2.hasTarget || fcAssoc.hasTarget || nonEmptyString(rawParams.grantRoot);
+  const anyIncomplete = fc1.incomplete || fc2.incomplete || fcAssoc.incomplete;
+  const hasDiff = !anyIncomplete && (fc1.hasDiff || fc2.hasDiff || fcAssoc.hasDiff);
+
   const missing: string[] = [];
   if (!hasTarget) missing.push("target");
   if (!hasDiff) missing.push("diff");
 
+  const resolved = resolveApprovalOptions(rawParams, modern, false);
+  if (resolved.invalid) failure ??= "capture_failed";
+
   return finalizeReviewedAsk({
+    method,
     rawParams,
-    viewParams,
+    details,
+    rawSources: assoc ? [rawParams, assoc] : [rawParams],
     purpose: "approval",
     title: "Allow these file changes?",
-    sections,
-    handled,
-    captured,
     missing,
-    options: method === "applyPatchApproval" ? legacyApprovalOptions() : modernApprovalOptions(),
+    options: resolved.options,
     launchCwd,
     initialFailure: failure,
   });
@@ -358,47 +397,21 @@ function buildFileChangeAsk(
 
 function buildPermissionsAsk(
   rawParams: Json,
-  viewParams: Json,
   launchCwd: string | undefined,
   initialFailure: ExternalReviewFailure | undefined,
 ): CodexAsk {
   const asked = obj(rawParams.permissions) ?? {};
   const granted = Object.fromEntries(Object.entries(asked).filter(([, v]) => v != null));
-  const grantedFormatted = formatVerbatim(granted);
-  const sections: ReviewSection[] = [
-    { label: "Method", value: "item/permissions/requestApproval" },
-  ];
-  const handled = new Set<string>(["permissions"]);
-  const captured = new Set<string>();
-  let failure = initialFailure ?? (grantedFormatted.ok ? undefined : "capture_failed");
-
-  for (const [key, label] of [
-    ["reason", "Reason"],
-    ["cwd", "Execution cwd"],
-  ] as const) {
-    if (!captureField(sections, viewParams, key, label, handled, captured)) {
-      failure ??= "capture_failed";
-    }
-  }
-  if (viewParams.permissions !== undefined) {
-    const permFormatted = formatVerbatim(viewParams.permissions);
-    if (!permFormatted.ok) failure ??= "capture_failed";
-    else {
-      sections.push({ label: "Requested permissions", value: permFormatted.text });
-      captured.add("permissions");
-    }
-  }
-
   const missing: string[] = [];
   if (Object.keys(granted).length === 0) missing.push("scope");
-  const permSummary = grantedFormatted.ok ? grantedFormatted.text : "(unserializable)";
+
   const options: CodexOptionSpec[] = [
     {
       id: "grant-turn",
       decision: "allow",
       scope: "turn" as ExternalReviewScope,
       label: ALLOW,
-      effect: `Grant permissions for this entire turn (scope: turn): ${permSummary}`,
+      effect: "Grant grantedPermissions for this entire turn (scope: turn)",
       result: { permissions: granted, scope: "turn" },
     },
     {
@@ -406,7 +419,7 @@ function buildPermissionsAsk(
       decision: "allow-session",
       scope: "session",
       label: ALLOW_SESSION,
-      effect: `Grant permissions for this entire session (scope: session): ${permSummary}`,
+      effect: "Grant grantedPermissions for this entire session (scope: session)",
       result: { permissions: granted, scope: "session" },
     },
     {
@@ -419,17 +432,15 @@ function buildPermissionsAsk(
   ];
 
   return finalizeReviewedAsk({
+    method: "item/permissions/requestApproval",
     rawParams,
-    viewParams,
+    details: { grantedPermissions: granted },
     purpose: "approval",
     title: "Allow these extra permissions?",
-    sections,
-    handled,
-    captured,
     missing,
     options,
     launchCwd,
-    initialFailure: failure,
+    initialFailure,
   });
 }
 
@@ -467,26 +478,10 @@ function buildUserInputQuestion(params: Json): CodexAsk {
 
 function buildMcpElicitationAsk(
   rawParams: Json,
-  viewParams: Json,
   launchCwd: string | undefined,
   initialFailure: ExternalReviewFailure | undefined,
 ): CodexAsk {
   const url = rawParams.mode === "url" ? str(rawParams.url) : undefined;
-  const sections: ReviewSection[] = [{ label: "Method", value: "mcpServer/elicitation/request" }];
-  const handled = new Set<string>();
-  const captured = new Set<string>();
-  let failure = initialFailure;
-  for (const [key, label] of [
-    ["serverName", "MCP server"],
-    ["mode", "Mode"],
-    ["message", "Message"],
-    ["url", "URL"],
-    ["requestedSchema", "Requested schema"],
-  ] as const) {
-    if (!captureField(sections, viewParams, key, label, handled, captured)) {
-      failure ??= "capture_failed";
-    }
-  }
   const options: CodexOptionSpec[] = [
     ...(url !== undefined
       ? [
@@ -516,38 +511,24 @@ function buildMcpElicitationAsk(
     },
   ];
   return finalizeReviewedAsk({
+    method: "mcpServer/elicitation/request",
     rawParams,
-    viewParams,
     title: `${str(rawParams.serverName) ?? "An MCP server"} asks for input`,
-    sections,
-    handled,
-    captured,
     missing: [],
     options,
     launchCwd,
-    initialFailure: failure,
+    initialFailure,
   });
 }
 
 function buildUnknownAsk(
   method: string,
   rawParams: Json,
-  viewParams: Json,
   launchCwd: string | undefined,
   initialFailure: ExternalReviewFailure | undefined,
 ): CodexAsk {
-  const sections: ReviewSection[] = [{ label: "Method", value: method }];
-  const handled = new Set<string>();
-  const captured = new Set<string>();
+  // Unknown methods never synthesize an allow option.
   const options: CodexOptionSpec[] = [
-    {
-      id: "accept",
-      decision: "allow",
-      scope: "once",
-      label: ALLOW,
-      effect: `Accept unknown Codex request ${method} once (decision: accept)`,
-      result: { decision: "accept" },
-    },
     {
       id: "decline",
       decision: "deny",
@@ -557,12 +538,9 @@ function buildUnknownAsk(
     },
   ];
   return finalizeReviewedAsk({
+    method,
     rawParams,
-    viewParams,
     title: `Codex asks: ${method}`,
-    sections,
-    handled,
-    captured,
     missing: ["scope"],
     options,
     launchCwd,
@@ -578,7 +556,7 @@ export function codexAsk(
   method: string,
   params: Json,
   launchCwd?: string,
-  transformParams?: (p: Json) => Json,
+  associatedItem?: Json,
 ): CodexAsk | undefined {
   if (NOT_FOR_A_PERSON.has(method)) return undefined;
   if (method === "item/tool/requestUserInput") return buildUserInputQuestion(params);
@@ -588,21 +566,20 @@ export function codexAsk(
   const initialFailure: ExternalReviewFailure | undefined = frozen.ok
     ? undefined
     : "capture_failed";
-  const viewParams = transformParams ? transformParams({ ...rawParams }) : rawParams;
 
   switch (method) {
     case "item/commandExecution/requestApproval":
     case "execCommandApproval":
-      return buildCommandAsk(method, rawParams, viewParams, launchCwd, initialFailure);
+      return buildCommandAsk(method, rawParams, launchCwd, initialFailure, associatedItem);
     case "item/fileChange/requestApproval":
     case "applyPatchApproval":
-      return buildFileChangeAsk(method, rawParams, viewParams, launchCwd, initialFailure);
+      return buildFileChangeAsk(method, rawParams, launchCwd, initialFailure, associatedItem);
     case "item/permissions/requestApproval":
-      return buildPermissionsAsk(rawParams, viewParams, launchCwd, initialFailure);
+      return buildPermissionsAsk(rawParams, launchCwd, initialFailure);
     case "mcpServer/elicitation/request":
-      return buildMcpElicitationAsk(rawParams, viewParams, launchCwd, initialFailure);
+      return buildMcpElicitationAsk(rawParams, launchCwd, initialFailure);
     default:
-      return buildUnknownAsk(method, rawParams, viewParams, launchCwd, initialFailure);
+      return buildUnknownAsk(method, rawParams, launchCwd, initialFailure);
   }
 }
 
@@ -651,4 +628,123 @@ export function completedDetail(item: Json): string | undefined {
       .join("\n");
   if (item.type === "mcpToolCall") return summarize(item.result ?? item.error, 4000);
   return undefined;
+}
+
+/** Maximum item/started snapshots retained per turn for approval merging; overflow treats items as missing. */
+export const CODEX_STARTED_ITEMS_MAX = 200;
+
+interface StartedItemRecord {
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly itemId: string;
+  readonly item: Json;
+  readonly serialized: string;
+}
+
+function startedItemKey(threadId: string, turnId: string, itemId: string): string {
+  return JSON.stringify([threadId, turnId, itemId]);
+}
+
+/** Bounded per-turn cache of item/started snapshots keyed by (threadId, turnId, itemId). */
+export class CodexStartedItems {
+  private readonly items = new Map<string, StartedItemRecord>();
+
+  clear(): void {
+    this.items.clear();
+  }
+
+  /**
+   * Records a `fileChange` or `commandExecution` item snapshot.
+   * Returns `{ invalidate: true }` whenever an open request for that item should be closed.
+   */
+  record(
+    threadId: string,
+    turnId: string,
+    item: Json,
+  ): { itemId: string; invalidate: boolean } | undefined {
+    if (item.type !== "fileChange" && item.type !== "commandExecution") return undefined;
+    const itemId = str(item.id);
+    if (!itemId) return undefined;
+    const key = startedItemKey(threadId, turnId, itemId);
+    const frozen = freezeSnapshot(item);
+    const serialized = frozen.ok ? JSON.stringify(frozen.value) : "";
+    const existing = this.items.get(key);
+    if (existing) {
+      if (existing.serialized === serialized) return { itemId, invalidate: false };
+      if (frozen.ok) {
+        this.items.set(key, { threadId, turnId, itemId, item: frozen.value, serialized });
+      } else {
+        this.items.delete(key);
+      }
+      return { itemId, invalidate: true };
+    }
+    if (frozen.ok && this.items.size < CODEX_STARTED_ITEMS_MAX) {
+      this.items.set(key, { threadId, turnId, itemId, item: frozen.value, serialized });
+    }
+    return { itemId, invalidate: true };
+  }
+
+  lookup(params: Json): Json | undefined {
+    const threadId = str(params.threadId);
+    const turnId = str(params.turnId);
+    const itemId = str(params.itemId);
+    if (!threadId || !turnId || !itemId) return undefined;
+    const record = this.items.get(startedItemKey(threadId, turnId, itemId));
+    if (!record) return undefined;
+    if (record.threadId !== threadId || record.turnId !== turnId || record.itemId !== itemId) {
+      return undefined;
+    }
+    return record.item;
+  }
+}
+
+/** Responds immediately with a protocol refusal/cancellation for a request outside the active thread/turn. */
+export function refuseForeignCodexRequest(
+  peer: JsonRpcPeer,
+  id: number | string,
+  ask: CodexAsk,
+): void {
+  const refusal =
+    ask.options.find((o) => o.decision === "deny") ??
+    ask.options.find((o) => o.decision === "cancel");
+  if (refusal) peer.respond(id, refusal.result);
+  else if (ask.purpose === "question") peer.respond(id, { answers: {} });
+  else peer.respondError(id, -32000, "Request does not belong to the active session or turn.");
+}
+
+/** Builds an immutable one-shot LiveApprovalEntry bound to a Codex peer and native RPC ID. */
+export function buildCodexLiveApproval(args: {
+  requestId: string;
+  peer: JsonRpcPeer;
+  rpcId: number | string;
+  epoch: number;
+  params: Json;
+  ask: CodexAsk;
+}): LiveApprovalEntry {
+  const wireByOption = new Map<string, unknown>();
+  for (const o of args.ask.options) {
+    const frozenWire = freezeSnapshot(o.result);
+    wireByOption.set(o.id, frozenWire.ok ? frozenWire.value : o.result);
+  }
+  const boundPeer = args.peer;
+  const boundRpcId = args.rpcId;
+  const nativeThreadId = str(args.params.threadId);
+  const nativeTurnId = str(args.params.turnId);
+  const nativeItemId = str(args.params.itemId);
+  return createLiveApproval({
+    requestId: args.requestId,
+    identity: {
+      peer: boundPeer,
+      epoch: args.epoch,
+      nativeRequestId: boundRpcId,
+      ...(nativeThreadId !== undefined && { nativeThreadId }),
+      ...(nativeTurnId !== undefined && { nativeTurnId }),
+      ...(nativeItemId !== undefined && { nativeItemId }),
+    },
+    options: args.ask.options,
+    review: args.ask.review,
+    deliver: (optId) => {
+      boundPeer.respond(boundRpcId, wireByOption.get(optId));
+    },
+  });
 }
