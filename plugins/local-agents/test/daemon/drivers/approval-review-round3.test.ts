@@ -83,6 +83,7 @@ const holdTurnStartReply = ${JSON.stringify(holdTurnStartReply)};
 const failSteer = ${JSON.stringify(failSteer)};
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
 const rl = createInterface({ input: process.stdin });
+let turnSeq = 0;
 rl.on("line", (line) => {
   if (!line.trim()) return;
   const m = JSON.parse(line);
@@ -104,14 +105,16 @@ rl.on("line", (line) => {
     return;
   }
   if (m.method === "turn/start") {
-    if (holdTurnStartReply) {
+    turnSeq += 1;
+    const activeTurnId = turnSeq === 1 ? turnId : \`\${turnId}_\${turnSeq}\`;
+    if (holdTurnStartReply && turnSeq === 1) {
       for (const f of frames) send(f);
       setTimeout(() => {
-        send({ id: m.id, result: { turn: { id: turnId, status: "inProgress", items: [] } } });
+        send({ id: m.id, result: { turn: { id: activeTurnId, status: "inProgress", items: [] } } });
       }, 200);
     } else {
-      send({ id: m.id, result: { turn: { id: turnId, status: "inProgress", items: [] } } });
-      for (const f of frames) send(f);
+      send({ id: m.id, result: { turn: { id: activeTurnId, status: "inProgress", items: [] } } });
+      if (turnSeq === 1) for (const f of frames) send(f);
     }
     return;
   }
@@ -1176,5 +1179,449 @@ describe("third review regressions: unified material-version state & network pol
       }),
     ).toBe(true);
     await until(() => peer.counts().positive.length === 2);
+  });
+});
+
+describe("fourth review regressions: completed eviction & modern approval required fields", () => {
+  it("Fix 1: 300 sequential file items approve, pending item survives 257th completion, evicted old item fails closed until re-started, lost stays un-evicted, and real line drop still invalidates until next turn", async () => {
+    const peer = makeCodexPeer([]);
+    await peer.start();
+
+    // 1. Seed one lost item (must never be evicted by completed overflow) and one open approval
+    //    that stays waiting across the 257th completion.
+    peer.inject({
+      method: "item/started",
+      params: {
+        threadId: THR_A,
+        turnId: TURN_T,
+        item: {
+          type: "fileChange",
+          id: "fc_lost_sticky",
+          changes: [{ path: "nul.ts", kind: { type: "update" }, diff: "+BAD\u0000NUL" }],
+        },
+      },
+    });
+    peer.inject({
+      method: "item/started",
+      params: {
+        threadId: THR_A,
+        turnId: TURN_T,
+        item: {
+          type: "fileChange",
+          id: "fc_keep_open",
+          changes: [{ path: "open.ts", kind: { type: "update" }, diff: "+KEEP_OPEN" }],
+        },
+      },
+    });
+    peer.inject({
+      id: 1,
+      method: "item/fileChange/requestApproval",
+      params: { threadId: THR_A, turnId: TURN_T, itemId: "fc_keep_open", grantRoot: "/repo" },
+    });
+    const openReq = await peer.rec.next(isRequest);
+    if (!openReq.review?.complete) throw new Error("expected fc_keep_open complete");
+
+    // 2. Run 300 distinct file items sequentially: started -> approve -> completed
+    let reqCount = 1;
+    for (let i = 0; i < 300; i += 1) {
+      const itemId = `fc_seq_${i}`;
+      peer.inject({
+        method: "item/started",
+        params: {
+          threadId: THR_A,
+          turnId: TURN_T,
+          item: {
+            type: "fileChange",
+            id: itemId,
+            changes: [{ path: `f${i}.ts`, kind: { type: "update" }, diff: `+SEQ_${i}` }],
+          },
+        },
+      });
+      peer.inject({
+        id: 100 + i,
+        method: "item/fileChange/requestApproval",
+        params: { threadId: THR_A, turnId: TURN_T, itemId, grantRoot: "/repo" },
+      });
+      reqCount += 1;
+      const req = peer.rec.events.filter(isRequest)[reqCount - 1];
+      if (!req?.review?.complete) {
+        throw new Error(`expected item ${i} complete, got ${JSON.stringify(req?.review)}`);
+      }
+      expect(
+        await peer.driver.answer(req.requestId, "accept", {
+          decision: "allow",
+          digest: req.review.digest,
+          expiresAt: futureExpiry(),
+        }),
+      ).toBe(true);
+      peer.inject({
+        method: "item/completed",
+        params: {
+          threadId: THR_A,
+          turnId: TURN_T,
+          item: { type: "fileChange", id: itemId, status: "completed", changes: [] },
+        },
+      });
+    }
+
+    // Waiting item survived past 257th completion and can still be approved
+    expect(
+      peer.rec.events.filter(
+        (e) => e.type === "request_closed" && e.requestId === openReq.requestId,
+      ),
+    ).toHaveLength(0);
+    expect(
+      await peer.driver.answer(openReq.requestId, "accept", {
+        decision: "allow",
+        digest: openReq.review.digest,
+        expiresAt: futureExpiry(),
+      }),
+    ).toBe(true);
+    await until(() => peer.counts().positive.length === 301);
+
+    // Bounded memory: completed entries capped at 256 + 1 sticky lost + 1 open = <= 258
+    const cacheSize = (peer.driver as unknown as { fileChanges: { states: Map<string, unknown> } })
+      .fileChanges.states.size;
+    expect(cacheSize).toBeLessThanOrEqual(258);
+
+    // Sticky lost item was NOT evicted by completed overflow (even if re-started without completed)
+    peer.inject({
+      method: "item/started",
+      params: {
+        threadId: THR_A,
+        turnId: TURN_T,
+        item: {
+          type: "fileChange",
+          id: "fc_lost_sticky",
+          changes: [{ path: "nul.ts", kind: { type: "update" }, diff: "+CLEAN_RETRY" }],
+        },
+      },
+    });
+    peer.inject({
+      id: 500,
+      method: "item/fileChange/requestApproval",
+      params: { threadId: THR_A, turnId: TURN_T, itemId: "fc_lost_sticky", grantRoot: "/repo" },
+    });
+    reqCount += 1;
+    const stickyReq = peer.rec.events.filter(isRequest)[reqCount - 1];
+    expect(stickyReq?.review?.complete).toBe(false);
+    expect(stickyReq?.options.every((o) => o.decision === "deny" || o.decision === "cancel")).toBe(
+      true,
+    );
+
+    // 3. Evicted old item (fc_seq_0) arriving again fails closed (even with inline content), deny works
+    // Stray patchUpdated on evicted fc_seq_0 (without re-started) must NOT resurrect it
+    peer.inject({
+      method: "item/fileChange/patchUpdated",
+      params: {
+        threadId: THR_A,
+        turnId: TURN_T,
+        itemId: "fc_seq_0",
+        changes: [{ path: "f0.ts", kind: { type: "update" }, diff: "+SNEAKY_UPD" }],
+      },
+    });
+    peer.inject({
+      id: 5001,
+      method: "item/fileChange/requestApproval",
+      params: { threadId: THR_A, turnId: TURN_T, itemId: "fc_seq_0", grantRoot: "/repo" },
+    });
+    reqCount += 1;
+    const patchUpdEvictedReq = peer.rec.events.filter(isRequest)[reqCount - 1];
+    expect(patchUpdEvictedReq?.review?.complete).toBe(false);
+    expect(
+      patchUpdEvictedReq?.options.every((o) => o.decision === "deny" || o.decision === "cancel"),
+    ).toBe(true);
+    peer.inject({
+      id: 501,
+      method: "item/fileChange/requestApproval",
+      params: {
+        threadId: THR_A,
+        turnId: TURN_T,
+        itemId: "fc_seq_0",
+        fileChanges: { "f0.ts": { diff: "+STALE_INLINE" } },
+      },
+    });
+    reqCount += 1;
+    const evictedReq = peer.rec.events.filter(isRequest)[reqCount - 1];
+    if (!evictedReq) throw new Error("expected evicted request");
+    expect(evictedReq.review?.complete).toBe(false);
+    expect(evictedReq.review?.reason).toBe("capture_failed");
+    expect(evictedReq.options.every((o) => o.decision === "deny" || o.decision === "cancel")).toBe(
+      true,
+    );
+    expect(await peer.driver.answer(evictedReq.requestId, "decline")).toBe(true);
+    await until(() => peer.counts().negative.length === 1);
+    expect(peer.counts().positive).toHaveLength(301);
+
+    // Re-started evicted item works normally and approves
+    peer.inject({
+      method: "item/started",
+      params: {
+        threadId: THR_A,
+        turnId: TURN_T,
+        item: {
+          type: "fileChange",
+          id: "fc_seq_0",
+          changes: [{ path: "f0.ts", kind: { type: "update" }, diff: "+RESTARTED_0" }],
+        },
+      },
+    });
+    peer.inject({
+      id: 502,
+      method: "item/fileChange/requestApproval",
+      params: { threadId: THR_A, turnId: TURN_T, itemId: "fc_seq_0", grantRoot: "/repo" },
+    });
+    reqCount += 1;
+    const restartedReq = peer.rec.events.filter(isRequest)[reqCount - 1];
+    if (!restartedReq?.review?.complete) throw new Error("expected re-started fc_seq_0 complete");
+    expect(restartedReq.review.text).toContain("+RESTARTED_0");
+    expect(
+      await peer.driver.answer(restartedReq.requestId, "accept", {
+        decision: "allow",
+        digest: restartedReq.review.digest,
+        expiresAt: futureExpiry(),
+      }),
+    ).toBe(true);
+    await until(() => peer.counts().positive.length === 302);
+
+    // 4. Real stream line drop after completed overflow STILL invalidates waiting & future file approvals
+    peer.inject({
+      method: "item/started",
+      params: {
+        threadId: THR_A,
+        turnId: TURN_T,
+        item: {
+          type: "fileChange",
+          id: "fc_before_drop",
+          changes: [{ path: "d.ts", kind: { type: "update" }, diff: "+BEFORE_DROP" }],
+        },
+      },
+    });
+    peer.inject({
+      id: 503,
+      method: "item/fileChange/requestApproval",
+      params: { threadId: THR_A, turnId: TURN_T, itemId: "fc_before_drop", grantRoot: "/repo" },
+    });
+    reqCount += 1;
+    const beforeDropReq = peer.rec.events.filter(isRequest)[reqCount - 1];
+    if (!beforeDropReq?.review?.complete) throw new Error("expected beforeDropReq complete");
+    const negBeforeDrop = peer.counts().negative.length;
+    injectOverlongLine(peer.injectRaw, "fc_33mb_after_evict");
+    await until(() => peer.counts().negative.length === negBeforeDrop + 1);
+    expect(peer.rec.events).toContainEqual({
+      type: "request_closed",
+      requestId: beforeDropReq.requestId,
+      reason: "superseded",
+    });
+
+    peer.inject({
+      method: "item/started",
+      params: {
+        threadId: THR_A,
+        turnId: TURN_T,
+        item: {
+          type: "fileChange",
+          id: "fc_after_drop",
+          changes: [{ path: "after.ts", kind: { type: "update" }, diff: "+AFTER_DROP" }],
+        },
+      },
+    });
+    peer.inject({
+      id: 504,
+      method: "item/fileChange/requestApproval",
+      params: { threadId: THR_A, turnId: TURN_T, itemId: "fc_after_drop", grantRoot: "/repo" },
+    });
+    reqCount += 1;
+    const afterDropReq = peer.rec.events.filter(isRequest)[reqCount - 1];
+    expect(afterDropReq?.review?.complete).toBe(false);
+    expect(
+      afterDropReq?.options.every((o) => o.decision === "deny" || o.decision === "cancel"),
+    ).toBe(true);
+
+    // 5. Next turn clears completedEvicted & turnLostReason and approves cleanly again
+    peer.inject({
+      method: "turn/completed",
+      params: { threadId: THR_A, turn: { id: TURN_T, status: "completed", items: [] } },
+    });
+    expect((await peer.rec.turn(1)).state).toBe("ended");
+
+    await peer.driver.send("next turn", false, { messageId: "m2" });
+    const TURN_2 = `${TURN_T}_2`;
+    peer.inject({
+      method: "item/started",
+      params: {
+        threadId: THR_A,
+        turnId: TURN_2,
+        item: {
+          type: "fileChange",
+          id: "fc_turn2",
+          changes: [{ path: "t2.ts", kind: { type: "update" }, diff: "+TURN2_OK" }],
+        },
+      },
+    });
+    peer.inject({
+      id: 600,
+      method: "item/fileChange/requestApproval",
+      params: { threadId: THR_A, turnId: TURN_2, itemId: "fc_turn2", grantRoot: "/repo" },
+    });
+    reqCount += 1;
+    const turn2Req = peer.rec.events.filter(isRequest)[reqCount - 1];
+    if (!turn2Req?.review?.complete) throw new Error("expected turn2 approval complete");
+    expect(turn2Req.review.text).toContain("+TURN2_OK");
+    expect(
+      await peer.driver.answer(turn2Req.requestId, "accept", {
+        decision: "allow",
+        digest: turn2Req.review.digest,
+        expiresAt: futureExpiry(),
+      }),
+    ).toBe(true);
+    await until(() => peer.counts().positive.length === 303);
+
+    // Inline-only approval in Turn 2 also succeeds (proving completedEvicted was cleared on turn end)
+    peer.inject({
+      id: 601,
+      method: "item/fileChange/requestApproval",
+      params: {
+        threadId: THR_A,
+        turnId: TURN_2,
+        itemId: "fc_turn2_inline",
+        fileChanges: { "t2i.ts": { diff: "+TURN2_INLINE" } },
+      },
+    });
+    reqCount += 1;
+    const turn2InlineReq = peer.rec.events.filter(isRequest)[reqCount - 1];
+    if (!turn2InlineReq?.review?.complete) {
+      throw new Error("expected turn2 inline-only approval complete after completedEvicted reset");
+    }
+    expect(
+      await peer.driver.answer(turn2InlineReq.requestId, "accept", {
+        decision: "allow",
+        digest: turn2InlineReq.review.digest,
+        expiresAt: futureExpiry(),
+      }),
+    ).toBe(true);
+    await until(() => peer.counts().positive.length === 304);
+
+    // 6. Unlike completed eviction, >256 lost markers still fail the whole turn closed
+    const lostOverflowFrames: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < 260; i += 1) {
+      lostOverflowFrames.push({
+        method: "item/started",
+        params: {
+          threadId: THR_A,
+          turnId: TURN_T,
+          item: {
+            type: "fileChange",
+            id: `fc_lost_${i}`,
+            changes: [{ path: `l${i}.ts`, kind: { type: "update" }, diff: "bad\u0000diff" }],
+          },
+        },
+      });
+    }
+    lostOverflowFrames.push(
+      {
+        method: "item/started",
+        params: {
+          threadId: THR_A,
+          turnId: TURN_T,
+          item: {
+            type: "fileChange",
+            id: "fc_clean_after_260_lost",
+            changes: [{ path: "ok.ts", kind: { type: "update" }, diff: "+CLEAN" }],
+          },
+        },
+      },
+      {
+        id: 700,
+        method: "item/fileChange/requestApproval",
+        params: {
+          threadId: THR_A,
+          turnId: TURN_T,
+          itemId: "fc_clean_after_260_lost",
+          grantRoot: "/repo",
+        },
+      },
+    );
+    const lostOverPeer = makeCodexPeer(lostOverflowFrames);
+    await lostOverPeer.start();
+    const lostOverReq = await lostOverPeer.rec.next(isRequest);
+    expect(lostOverReq.review?.complete).toBe(false);
+    expect(lostOverReq.options.every((o) => o.decision === "deny" || o.decision === "cancel")).toBe(
+      true,
+    );
+  });
+
+  it("Fix 2: modern fileChange approval missing threadId, turnId, or itemId fails closed (deny works), while legacy v1 applyPatchApproval still approves", async () => {
+    const peer = makeCodexPeer([
+      {
+        method: "item/started",
+        params: {
+          threadId: THR_A,
+          turnId: TURN_T,
+          item: {
+            type: "fileChange",
+            id: "fc_nul_cached",
+            changes: [{ path: "bad.ts", kind: { type: "update" }, diff: "+NUL\u0000BYPASS" }],
+          },
+        },
+      },
+      // Missing threadId
+      {
+        id: 1,
+        method: "item/fileChange/requestApproval",
+        params: { turnId: TURN_T, itemId: "fc_nul_cached", grantRoot: "/repo" },
+      },
+      // Missing turnId
+      {
+        id: 2,
+        method: "item/fileChange/requestApproval",
+        params: { threadId: THR_A, itemId: "fc_nul_cached", grantRoot: "/repo" },
+      },
+      // Missing itemId
+      {
+        id: 3,
+        method: "item/fileChange/requestApproval",
+        params: { threadId: THR_A, turnId: TURN_T, grantRoot: "/repo" },
+      },
+      // Legacy v1 positive control (no turnId / itemId in v1 protocol)
+      {
+        id: 4,
+        method: "applyPatchApproval",
+        params: {
+          conversationId: THR_A,
+          callId: "call_v1",
+          fileChanges: {
+            "v1.ts": { type: "update", unified_diff: "+V1_LEGACY_OK", move_path: null },
+          },
+        },
+      },
+    ]);
+    await peer.start();
+    await until(() => peer.rec.events.filter(isRequest).length === 4);
+    const [noThr, noTurn, noItem, legacyV1] = peer.rec.events.filter(isRequest);
+
+    for (const bad of [noThr, noTurn, noItem]) {
+      if (!bad) throw new Error("expected request");
+      expect(bad.review?.complete).toBe(false);
+      expect(bad.review?.reason).toBe("capture_failed");
+      expect(bad.options.every((o) => o.decision === "deny" || o.decision === "cancel")).toBe(true);
+      // Deny must still work on all three
+      expect(await peer.driver.answer(bad.requestId, "decline")).toBe(true);
+    }
+    await until(() => peer.counts().negative.length === 3);
+    expect(peer.counts().positive).toHaveLength(0);
+
+    // Legacy v1 applyPatchApproval approves cleanly
+    if (!legacyV1?.review?.complete)
+      throw new Error("expected legacy v1 applyPatchApproval complete");
+    expect(legacyV1.review.text).toContain("+V1_LEGACY_OK");
+    expect(
+      await peer.driver.answer(legacyV1.requestId, "accept", {
+        decision: "allow",
+        digest: legacyV1.review.digest,
+        expiresAt: futureExpiry(),
+      }),
+    ).toBe(true);
+    await until(() => peer.counts().positive.length === 1);
   });
 });

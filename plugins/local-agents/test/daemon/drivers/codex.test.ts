@@ -411,7 +411,13 @@ describe("Codex decisions", () => {
     ["item/commandExecution/requestApproval", { command: "echo ok", cwd: "/p" }],
     [
       "item/fileChange/requestApproval",
-      { grantRoot: "/p", fileChanges: { "a.txt": { diff: "+hi" } } },
+      {
+        threadId: "thr_1",
+        turnId: "turn_1",
+        itemId: "fc_1",
+        grantRoot: "/p",
+        fileChanges: { "a.txt": { diff: "+hi" } },
+      },
     ],
     ["execCommandApproval", { command: ["echo", "ok"], cwd: "/p" }],
     ["applyPatchApproval", { fileChanges: { "a.txt": { diff: "+hi" } } }],

@@ -464,7 +464,13 @@ describe("exact approval review capture across all six tools", () => {
       {
         id: "srv_file",
         method: "item/fileChange/requestApproval",
-        params: { grantRoot: "/repo/config", reason: "update settings" },
+        params: {
+          threadId: "thr_1",
+          turnId: "turn_1",
+          itemId: "fc_omit",
+          grantRoot: "/repo/config",
+          reason: "update settings",
+        },
       },
     ]);
     await peer.start();

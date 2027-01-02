@@ -195,14 +195,18 @@ export function hashNormalizedChanges(
  */
 export class CodexFileChangeCache {
   private readonly states = new Map<string, StoredMaterial>();
+  private readonly completedOrder = new Set<string>();
   private totalBytes = 0;
-  private markerCount = 0;
+  private lostCount = 0;
+  private completedEvicted = false;
   private turnLostReason: ExternalReviewFailure | undefined;
 
   clear(): void {
     this.states.clear();
+    this.completedOrder.clear();
     this.totalBytes = 0;
-    this.markerCount = 0;
+    this.lostCount = 0;
+    this.completedEvicted = false;
     this.turnLostReason = undefined;
   }
 
@@ -210,19 +214,37 @@ export class CodexFileChangeCache {
     this.turnLostReason ??= reason;
   }
 
+  private trackCompleted(key: string): void {
+    if (this.completedOrder.has(key)) return;
+    if (this.completedOrder.size >= CODEX_UNRETAINED_IDS_MAX) {
+      const oldest = this.completedOrder.values().next().value;
+      if (oldest !== undefined) {
+        this.completedOrder.delete(oldest);
+        this.states.delete(oldest);
+      }
+      this.completedEvicted = true;
+    }
+    this.completedOrder.add(key);
+  }
+
   private setState(key: string, next: StoredMaterial): void {
     const prev = this.states.get(key);
-    const prevIsMarker = prev !== undefined && prev.kind !== "changes";
-    const nextIsMarker = next.kind !== "changes";
     if (prev?.kind === "changes") this.totalBytes -= prev.bytes;
-    if (nextIsMarker && !prevIsMarker && this.markerCount >= CODEX_UNRETAINED_IDS_MAX) {
-      if (prev !== undefined) this.states.delete(key);
-      this.markTurnLost("capture_failed");
-      return;
+    if (prev?.kind === "lost" && next.kind !== "lost") this.lostCount -= 1;
+    if (prev?.kind === "completed" && next.kind !== "completed") this.completedOrder.delete(key);
+
+    if (next.kind === "lost" && prev?.kind !== "lost") {
+      if (this.lostCount >= CODEX_UNRETAINED_IDS_MAX) {
+        if (prev !== undefined) this.states.delete(key);
+        this.markTurnLost("capture_failed");
+        return;
+      }
+      this.lostCount += 1;
+    } else if (next.kind === "completed") {
+      this.trackCompleted(key);
+    } else if (next.kind === "changes") {
+      this.totalBytes += next.bytes;
     }
-    if (nextIsMarker && !prevIsMarker) this.markerCount += 1;
-    else if (!nextIsMarker && prevIsMarker) this.markerCount -= 1;
-    if (next.kind === "changes") this.totalBytes += next.bytes;
     this.states.set(key, next);
   }
 
@@ -277,7 +299,12 @@ export class CodexFileChangeCache {
 
   private record(key: string, rawChanges: unknown, isStart: boolean): void {
     const prev = this.states.get(key);
-    if (prev?.kind === "lost" || (!isStart && prev?.kind === "completed")) return;
+    if (
+      prev?.kind === "lost" ||
+      (!isStart && (prev?.kind === "completed" || (prev === undefined && this.completedEvicted)))
+    ) {
+      return;
+    }
 
     const parsed = hashNormalizedChanges(rawChanges);
     if (!parsed.ok) {
@@ -311,7 +338,9 @@ export class CodexFileChangeCache {
       if (itemLost !== undefined) return itemLost;
     }
     if (!threadId || !turnId || !itemId) return NONE_MATERIAL;
-    return this.states.get(fileChangeKey(threadId, turnId, itemId)) ?? NONE_MATERIAL;
+    const state = this.states.get(fileChangeKey(threadId, turnId, itemId));
+    if (state !== undefined) return state;
+    return this.completedEvicted ? lostMaterial("capture_failed") : NONE_MATERIAL;
   }
 }
 

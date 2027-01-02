@@ -334,6 +334,15 @@ function buildFileChangeAsk(
   let fcCached = { present: false, hasTarget: false, hasDiff: false, incomplete: false };
   const rawSources: unknown[] = [rawParams];
 
+  if (
+    modern &&
+    (!nonEmptyString(rawParams.threadId) ||
+      !nonEmptyString(rawParams.turnId) ||
+      !nonEmptyString(rawParams.itemId))
+  ) {
+    failure ??= "capture_failed";
+  }
+
   if (cachedChanges?.kind === "lost") {
     failure ??= cachedChanges.reason;
   } else if (cachedChanges?.kind === "completed") {
