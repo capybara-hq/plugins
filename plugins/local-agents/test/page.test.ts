@@ -571,23 +571,25 @@ describe("scoped setup", () => {
     expect(c.ensured).toEqual([]);
     expect(c.requests).toEqual([]);
   });
-  it("reads only service state and the selected device cache, leaving claims and refusals unchanged", async () => {
+  it("settles only the selected device and preserves unrelated claims and refusals", async () => {
     const mac = c.devices[0] as PersonalDeviceView;
     c.devices.push({ ...mac, deviceId: BOX });
     const states = vi.spyOn(store, "deviceStates");
     const quotas = vi.spyOn(store, "usage");
+    await store.claimRefresh(OWNER, BOX, "starting", 120000);
     expect(await status()).toEqual({ name: "Mac", state: "running" });
     await store.claimRefresh(OWNER, MAC, "starting", 120000);
     expect(await status()).toEqual({ name: "Mac", state: "waiting" });
     mac.hostServiceStarts = [outcome("waiting")];
-    expect(await status()).toEqual({ name: "Mac", state: "waiting" });
+    expect(await status()).toEqual({ name: "Mac", state: "waiting", reason: "approval" });
     now++;
     mac.hostServiceStarts = [outcome("denied")];
-    expect(await status()).toEqual({ name: "Mac", state: "blocked" });
+    expect(await status()).toEqual({ name: "Mac", state: "blocked", reason: "denied" });
+    expect(await store.claimedWithin(OWNER, [MAC, BOX], "starting", 120000)).toEqual([BOX]);
     mac.hostServiceStarts = [outcome("running")];
     expect(await status()).toEqual({ name: "Mac", state: "running" });
     await store.saveBlocked(OWNER, MAC, NOT_STARTED);
-    expect(await status()).toEqual({ name: "Mac", state: "blocked" });
+    expect(await status()).toEqual({ name: "Mac", state: "blocked", reason: "timeout" });
     mac.restartingHostServices = ["agents"];
     expect(await status()).toEqual({ name: "Mac", state: "restarting" });
     mac.online = false;
@@ -626,6 +628,105 @@ describe("scoped setup", () => {
       c.setRunning(false);
       hold();
     });
+
+    it.each([91_000, 180_000])("retries from setup alone after %i ms", async (elapsed) => {
+      await setup();
+      kernelSaw("waiting", now);
+      now += elapsed;
+      expect(await status()).toEqual({ name: "Mac", state: "blocked", reason: "timeout" });
+      expect(c.ensured).toHaveLength(1);
+      await setup();
+      expect(c.ensured).toHaveLength(2);
+      release();
+    });
+
+    it("holds a start through repeated clicks and a fresh approval", async () => {
+      await setup();
+      now += START_DIALOG_MS - 1;
+      await setup();
+      expect(c.ensured).toHaveLength(1);
+      kernelSaw("waiting", now);
+      now += 35_000;
+      expect(await status()).toEqual({ name: "Mac", state: "waiting", reason: "approval" });
+      expect(store.claims.size).toBe(1);
+      await setup();
+      expect(c.ensured).toHaveLength(1);
+      release();
+    });
+
+    it("admits one retry from two tabs without an intervening read", async () => {
+      await setup();
+      now += START_DIALOG_MS + 1;
+      await Promise.all([setup(), setup()]);
+      expect(c.ensured).toHaveLength(2);
+      release();
+    });
+
+    it("accepts late success after expiry but ignores an older running record", async () => {
+      await setup();
+      kernelSaw("running", now - 1);
+      now += 180_000;
+      expect(await status()).toEqual({ name: "Mac", state: "blocked", reason: "timeout" });
+      kernelSaw("running", now);
+      expect(await status()).toEqual({ name: "Mac", state: "running" });
+      await setup();
+      expect(c.ensured).toHaveLength(1);
+      release();
+    });
+
+    it("does not attribute a previous denial to a lost retry", async () => {
+      kernelSaw("denied", now - 1);
+      await setup();
+      now += 180_000;
+      expect(await status()).toEqual({ name: "Mac", state: "blocked", reason: "timeout" });
+      kernelSaw("denied", now);
+      expect(await status()).toEqual({ name: "Mac", state: "blocked", reason: "denied" });
+      release();
+    });
+
+    it("allows a retry after an orphaned dialog expires", async () => {
+      kernelSaw("waiting", now);
+      await setup();
+      expect(c.ensured).toHaveLength(0);
+      now += START_DIALOG_MS;
+      expect(await status()).toEqual({ name: "Mac", state: "blocked", reason: "timeout" });
+      await setup();
+      expect(c.ensured).toHaveLength(1);
+      release();
+    });
+
+    it("settles a lost start on the list beyond the claim guard", async () => {
+      await setup();
+      now += 180_000;
+      expect((await devices()).devices[0]?.setupState).toBe("blocked");
+      expect(store.claims.size).toBe(0);
+      release();
+    });
+
+    it("retries a denial only at the owner's request", async () => {
+      await setup();
+      kernelSaw("denied", ++now);
+      expect(await status()).toEqual({ name: "Mac", state: "blocked", reason: "denied" });
+      expect(c.ensured).toHaveLength(1);
+      now++;
+      await setup();
+      expect(c.ensured).toHaveLength(2);
+      release();
+    });
+
+    it.each([{ online: false }, { hostServices: false }, { restartingHostServices: ["agents"] }])(
+      "does not retry an expired start on %j",
+      async (patch) => {
+        await setup();
+        now += 180_000;
+        Object.assign(c.devices[0] as PersonalDeviceView, patch);
+        await status();
+        await setup();
+        expect(c.ensured).toHaveLength(1);
+        expect(store.claims.size).toBe(1);
+        release();
+      },
+    );
 
     it("answers within the short wait while the ensure is still pending", async () => {
       const r = await setup();
@@ -788,7 +889,10 @@ describe("scoped setup", () => {
       // a later read asks nothing of the owner: only the person asks again
       await devices();
       expect(c.ensured.length).toBe(ensured);
-      expect((await store.deviceStates(OWNER, [MAC]))[0]?.blocked).toEqual(NOT_STARTED);
+      expect((await store.deviceStates(OWNER, [MAC]))[0]?.blocked).toEqual({
+        ...NOT_STARTED,
+        retryAt: now - START_DIALOG_MS - 1000,
+      });
     });
 
     /** The kernel's record of this plugin's start on the device (`hostServiceStarts`). */
@@ -825,7 +929,10 @@ describe("scoped setup", () => {
       await devices();
       expect(c.ensured.length).toBe(ensured);
       expect(c.requestOpts.some((o) => !o.ifRunning)).toBe(false);
-      expect((await store.deviceStates(OWNER, [MAC]))[0]?.blocked).toEqual(START_DENIED);
+      expect((await store.deviceStates(OWNER, [MAC]))[0]?.blocked).toEqual({
+        ...START_DENIED,
+        retryAt: now - 5000,
+      });
       // observed in the kernel's record by the read
       expect(c.logs.find((l) => l.msg.includes("denied on the device"))?.fields).toMatchObject({
         code: "start_denied",

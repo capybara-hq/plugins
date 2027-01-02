@@ -10,6 +10,7 @@ import type {
 import { AGENT_KINDS, type AgentKind } from "../daemon/protocol.js";
 import { daemonRequest, isRestarting, restarting, within } from "./device-link.js";
 
+import { deniedSince, NOT_STARTED, START_DENIED, START_DIALOG_MS } from "./page-helpers.js";
 import { type SetupState, USAGE_REFRESH_MS } from "./page-types.js";
 import { canDetect, type DiscoveryDevice, selectAgent } from "./selection.js";
 import { SERVICE } from "./service.js";
@@ -41,13 +42,56 @@ export function startPending(device: PersonalDeviceView, claimedAt: Date | undef
   );
 }
 
-export function setupState({ device, state, starting }: DiscoveryDevice): SetupState {
+function dialogState(device: PersonalDeviceView, now: number) {
+  const start = device.hostServiceStarts.find((s) => s.service === SERVICE);
+  if (start?.state !== "waiting") return;
+  const at = Date.parse(start.at);
+  // An unknown dialog age is not permission to prompt again.
+  return at > 0 && now - at >= START_DIALOG_MS ? "expired" : "pending";
+}
+
+// Read the claim generation without an age filter. finishClaim compares it
+// atomically so a stale reader cannot release a newer attempt.
+async function settleStarts(ctx: RefreshDeps, owner: Owner, devices: PersonalDeviceView[]) {
+  const times = await ctx.store.claimTimes(
+    owner,
+    devices.map((d) => d.deviceId),
+    STARTING_CLAIM,
+  );
+  const now = ctx.now().getTime();
+  await Promise.all(
+    devices.map(async (device) => {
+      const { deviceId } = device;
+      const since = times.get(deviceId);
+      if (!since || !device.online || device.hostServices !== true || restarting(device)) return;
+      if (device.hostServiceStarts.filter((s) => s.service === SERVICE).length > 1) return;
+      let block: Blocked | null = null;
+      if (deniedSince(device, since)) {
+        block = { ...START_DENIED, retryAt: since.getTime() };
+        ctx.log.info("local-agents: a start was refused as denied on the device", {
+          orgId: owner.orgId,
+          deviceId,
+          code: block.code,
+          inferred: false,
+        });
+      } else if (startPending(device, since)) {
+        if (now - since.getTime() < START_DIALOG_MS || dialogState(device, now) === "pending")
+          return;
+        block = { ...NOT_STARTED, retryAt: since.getTime() };
+      }
+      await ctx.store.finishClaim(owner, deviceId, STARTING_CLAIM, since, block);
+    }),
+  );
+}
+
+export function setupState({ device, state, starting, dialog }: DiscoveryDevice): SetupState {
   if (!device.online || device.hostServices !== true) return "unknown";
   if (restarting(device)) return "restarting";
   const starts = device.hostServiceStarts.filter((s) => s.service === SERVICE);
   if (starts.length > 1) return "unknown";
   const latest = starts[0];
-  if (starting) return "waiting";
+  if (starting || dialog === "pending") return "waiting";
+  if (dialog === "expired") return "blocked";
   if (latest?.state === "denied") return "blocked";
   if (state?.blocked?.code === "not_running")
     return latest?.state === "waiting" ? "waiting" : "setup";
@@ -65,6 +109,11 @@ function runningAt(device: PersonalDeviceView) {
 /** A later start (including from an existing conversation) can disprove a stop.
  * Inventory alone and the original running outcome cannot. */
 function supersedesStop(device: PersonalDeviceView, block: Blocked | null) {
+  if (
+    (block?.code === "not_started" || block?.code === "start_denied") &&
+    block.retryAt !== undefined
+  )
+    return Date.parse(runningAt(device) ?? "") >= block.retryAt;
   if (block?.code !== "not_running" || !block.stoppedStartAt) return false;
   const at = Date.parse(runningAt(device) ?? "");
   return (
@@ -206,10 +255,11 @@ async function refreshSourceIfDue(
 // "starting" is owned by the management action. While it is live even a previous
 // running outcome can refer to the service being replaced.
 async function snapshotDevices(
-  store: Store,
+  ctx: RefreshDeps,
   owner: Owner,
   devices: PersonalDeviceView[],
 ): Promise<DiscoveryDevice[]> {
+  const { store } = ctx;
   const ids = devices.map((d) => d.deviceId);
   const [states, starting] = await Promise.all([
     store.deviceStates(owner, ids),
@@ -219,7 +269,13 @@ async function snapshotDevices(
   return devices.map((device) => {
     let state = states.find((s) => s.deviceId === device.deviceId);
     if (state && supersedesStop(device, state.blocked)) state = { ...state, blocked: null };
-    return { device, state, starting: startPending(device, times.get(device.deviceId)) };
+    const dialog = dialogState(device, ctx.now().getTime());
+    return {
+      device,
+      state,
+      starting: startPending(device, times.get(device.deviceId)),
+      dialog,
+    };
   });
 }
 
@@ -267,8 +323,9 @@ export function createRefresher(deps: RefreshDeps) {
       acknowledgeCall(ctx.waitMs, a, operation),
     refreshIfDue: (a: Caller, source: DiscoveryDevice, kinds: AgentKind[], usage: UsageRow[]) =>
       refreshSourceIfDue(ctx, a, source, kinds, usage),
-    snapshot: (owner: Owner, devices: PersonalDeviceView[]) =>
-      snapshotDevices(ctx.store, owner, devices),
+    settleStarts: (owner: Owner, devices: PersonalDeviceView[]) =>
+      settleStarts(ctx, owner, devices),
+    snapshot: (owner: Owner, devices: PersonalDeviceView[]) => snapshotDevices(ctx, owner, devices),
     quotaKinds: (source: DiscoveryDevice, preferences: AddedAgent[]) =>
       selectQuotaKinds(ctx.now, source, preferences),
     rescan: (a: UiOrgActionArgs, source: DiscoveryDevice) => runBackgroundProbe(ctx, a, source, []),

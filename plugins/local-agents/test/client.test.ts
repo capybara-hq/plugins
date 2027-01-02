@@ -213,7 +213,9 @@ function mount(
     params?: Record<string, string>;
     sizeClass?: "compact" | "medium" | "expanded";
     devices?: DevicesResult | Promise<DevicesResult>;
-    answer?: (id: string) => { toast?: string; invalidate?: string[] };
+    answer?: (
+      id: string,
+    ) => { toast?: string; invalidate?: string[] } | Promise<{ invalidate: string[] }>;
   } = {},
 ) {
   calls.length = 0;
@@ -736,6 +738,54 @@ describe("bounded service restarts", () => {
       await advance(5000);
     }
     expect(host?.queryCalls("devices")).toBe(reads + 4);
+    expect(calls).toEqual([]);
+  });
+
+  it("offers a guarded action when setup polling exhausts without an outcome", async () => {
+    vi.useFakeTimers();
+    mount({
+      locale: "zh",
+      params: { view: "setup", deviceId: "dev-box" },
+      setupStatus: () => ({ name: "Box", state: "waiting" }),
+      answer: () => ({ invalidate: ["setupStatus"] }),
+    });
+    await advance(0);
+    for (let i = 0; i < 24; i++) await advance(i < 3 ? 1500 : 5000);
+    expect(text()).toContain("已请求启动，还没收到结果");
+    expect(calls).toEqual([]);
+    await act(async () => button("再次检测").click());
+    expect(calls).toEqual([{ id: "setup", payload: { deviceId: "dev-box" } }]);
+  });
+
+  it("picks up late success during the remaining setup polls", async () => {
+    vi.useFakeTimers();
+    let running = false;
+    mount({
+      params: { view: "setup", deviceId: "dev-box" },
+      setupStatus: () =>
+        running
+          ? { name: "Box", state: "running" }
+          : { name: "Box", state: "blocked", reason: "timeout" },
+    });
+    await advance(0);
+    expect(text()).toContain("No result yet");
+    running = true;
+    await advance(1500);
+    expect(text()).toContain("The service is running");
+    expect(calls).toEqual([]);
+  });
+
+  it("keeps approval passive after polling ends", async () => {
+    vi.useFakeTimers();
+    mount({
+      locale: "zh",
+      params: { view: "setup", deviceId: "dev-box" },
+      setupStatus: () => ({ name: "Box", state: "waiting", reason: "approval" }),
+    });
+    await advance(0);
+    for (let i = 0; i < 24; i++) await advance(i < 3 ? 1500 : 5000);
+    expect(text()).toContain("请在电脑上批准");
+    expect(text()).not.toContain("再次检测");
     expect(calls).toEqual([]);
   });
 
@@ -1271,6 +1321,27 @@ describe("setup for a single personal device", () => {
       expect(text()).toContain("Claude Code");
     },
   );
+  it.each(["zh", "en"] as const)("sends one protected retry while busy in %s", async (locale) => {
+    const pending = deferred<{ invalidate: string[] }>();
+    mount({
+      locale,
+      params: { view: "setup", deviceId: "dev-box" },
+      setupStatus: () => ({ name: "Box", state: "blocked", reason: "timeout" }),
+      answer: () => pending.promise,
+    });
+    await flush();
+    expect(text()).toContain(
+      locale === "zh" ? "已请求启动，还没收到结果" : "Start requested. No result yet.",
+    );
+    const retry = button(locale === "zh" ? "再次检测" : "Check again");
+    await click(retry);
+    expect(retry.disabled).toBe(true);
+    await click(retry);
+    expect(calls).toEqual([{ id: "setup", payload: { deviceId: "dev-box" } }]);
+    pending.resolve({ invalidate: ["setupStatus"] });
+    await flush();
+  });
+
   it.each(["waiting", "restarting", "running", "blocked", "unknown"])(
     "limits the %s state to status and owner controls",
     async (state) => {

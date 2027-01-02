@@ -1,4 +1,4 @@
-import type { PersonalDeviceView, UiOrgQueryArgs } from "@capybara-hq/plugin-sdk";
+import type { UiOrgQueryArgs } from "@capybara-hq/plugin-sdk";
 import { localAgentModePolicy } from "@capybara-hq/plugin-sdk";
 import type { AgentDetection, AgentKind } from "../daemon/protocol.js";
 import { MODE_LABELS } from "./client/copy.js";
@@ -9,12 +9,10 @@ import {
   deviceOf,
   displayedKinds,
   fixFor,
-  NOT_STARTED,
   ownerOf,
   type PageContext,
   refusal,
   START_DENIED,
-  START_DIALOG_MS,
   STEP_DISABLED,
   singleId,
   stepOfBlocked,
@@ -29,77 +27,22 @@ import {
   type UsageResult,
   type UsageView,
 } from "./page-types.js";
-import {
-  PROBE_GUARD_MS,
-  STARTING_CLAIM,
-  STARTING_GUARD_MS,
-  setupState,
-  startPending,
-} from "./refresh.js";
+import { PROBE_GUARD_MS, setupState } from "./refresh.js";
 import { canDetect, type DiscoveryDevice, selectAgent } from "./selection.js";
 import { SERVICE } from "./service.js";
 import type { AddedAgent } from "./store.js";
 import { defaultModelUnavailable, labelOf } from "./target.js";
 
-/** Check a detached start without asking the owner again. */
-async function settleStart(
-  ctx: PageContext,
-  a: UiOrgQueryArgs,
-  device: PersonalDeviceView,
-  claimedAt: Date | undefined,
-  expired: boolean,
-): Promise<void> {
-  const owner = ownerOf(a);
-  const deviceId = device.deviceId;
-  if (!claimedAt) return;
-  if (deniedSince(device, claimedAt)) {
-    ctx.log.info("local-agents: a start was refused as denied on the device", {
-      orgId: a.orgId,
-      deviceId,
-      code: START_DENIED.code,
-      inferred: false,
-    });
-    await ctx.store.finishClaim(owner, deviceId, STARTING_CLAIM, claimedAt, START_DENIED);
-    return;
-  }
-  if (!startPending(device, claimedAt)) {
-    await ctx.store.finishClaim(owner, deviceId, STARTING_CLAIM, claimedAt, null);
-    return;
-  }
-  if (!expired) return;
-  await ctx.store.finishClaim(owner, deviceId, STARTING_CLAIM, claimedAt, NOT_STARTED);
-}
-
-async function settlePendingStarts(
-  ctx: PageContext,
-  a: UiOrgQueryArgs,
-  devices: PersonalDeviceView[],
-  claimed: string[],
-): Promise<void> {
-  const owner = ownerOf(a);
-  const [fresh, times] = await Promise.all([
-    ctx.store.claimedWithin(owner, claimed, STARTING_CLAIM, START_DIALOG_MS),
-    ctx.store.claimTimes(owner, claimed, STARTING_CLAIM),
-  ]);
-  await Promise.all(
-    devices.map(async (d) => {
-      if (!claimed.includes(d.deviceId) || restarting(d) || !d.online || d.hostServices !== true)
-        return;
-      await settleStart(ctx, a, d, times.get(d.deviceId), !fresh.includes(d.deviceId));
-    }),
-  );
-}
-
 async function loadPageData(ctx: PageContext, a: UiOrgQueryArgs) {
   const owner = ownerOf(a);
   const devices = await ctx.deviceAccess.personalDevices(owner);
   const ids = devices.map((d) => d.deviceId);
-  const [preferences, usage, claimed] = await Promise.all([
+  const [preferences, usage] = await Promise.all([
     ctx.store.addedAgents(owner),
     a.query === QUERY_USAGE ? ctx.store.usage(owner, ids) : [],
-    ctx.store.claimedWithin(owner, ids, STARTING_CLAIM, STARTING_GUARD_MS),
+    ctx.refresher.settleStarts(owner, devices),
   ]);
-  await settlePendingStarts(ctx, a, devices, claimed);
+
   const scanning =
     a.query === QUERY_USAGE
       ? await ctx.store.claimedWithin(owner, ids, "detect", PROBE_GUARD_MS)
@@ -303,6 +246,18 @@ export async function querySetupStatus(ctx: PageContext, a: UiOrgQueryArgs): Pro
   if (!id) return { state: "unknown" };
   const device = await deviceOf(ctx, a, id);
   if (!device) return { state: "unknown" };
-  const [source] = await ctx.refresher.snapshot(ownerOf(a), [device]);
-  return { state: source ? setupState(source) : "unknown", name: device.name };
+  const owner = ownerOf(a);
+  await ctx.refresher.settleStarts(owner, [device]);
+  const [source] = await ctx.refresher.snapshot(owner, [device]);
+  if (!source) return { state: "unknown" };
+  const result: SetupResult = { state: setupState(source), name: device.name };
+  if (result.state === "waiting" && source.dialog === "pending") result.reason = "approval";
+  if (result.state === "blocked") {
+    const block = source.state?.blocked;
+    if (block?.code === "start_denied" || deniedSince(device, new Date(block?.retryAt ?? 0)))
+      result.reason = "denied";
+    else if (source.dialog === "expired" || block?.code === "not_started")
+      result.reason = "timeout";
+  }
+  return result;
 }

@@ -14,6 +14,7 @@ export interface DiscoveryDevice {
   device: PersonalDeviceView;
   state: DeviceState | undefined;
   starting: boolean;
+  dialog?: "pending" | "expired" | undefined;
 }
 
 export function canDetect({ device, state, starting }: DiscoveryDevice): boolean {

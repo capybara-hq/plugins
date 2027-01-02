@@ -122,6 +122,7 @@ async function runSetupAction(
   const device = await deviceOf(ctx, a, deviceId);
   if (!device) return refuse(NOT_YOUR_DEVICE);
   const owner = ownerOf(a);
+  await ctx.refresher.settleStarts(owner, [device]);
   const [source] = await ctx.refresher.snapshot(owner, [device]);
   if (!source) return refuse(NOT_YOUR_DEVICE);
   const state = setupState(source);
@@ -130,12 +131,6 @@ async function runSetupAction(
   if (state === "restarting") return { toast: RESTARTING, invalidate };
   if (state === "waiting") return { toast: STARTING, invalidate };
   if (state === "running") return { invalidate };
-  // A detached attempt may already have a terminal denial. Settle before retrying.
-  if (state === "blocked") {
-    const since = (await ctx.store.claimTimes(owner, [deviceId], STARTING_CLAIM)).get(deviceId);
-    if (since && deniedSince(device, since))
-      await ctx.store.finishClaim(owner, deviceId, STARTING_CLAIM, since, START_DENIED);
-  }
   const result = await startHostService(ctx, a, deviceId);
   if (!result) return { toast: STARTING, invalidate };
   if ("refused" in result)
