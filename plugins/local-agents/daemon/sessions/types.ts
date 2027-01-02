@@ -4,11 +4,12 @@ import type {
   AnswerDecision,
   ExternalEvent,
   ExternalRequestCloseReason,
+  ExternalReview,
   ServiceAdmission,
   TreeStop,
 } from "@capybara-hq/plugin-sdk";
 import type { DeltaCoalescer, EventEmitter, TreeEnded } from "../events.js";
-import type { AgentKind, AgentRegistry, Driver, DriverEvent } from "../protocol.js";
+import type { AgentKind, AgentRegistry, Driver } from "../protocol.js";
 import type { TreeStore } from "../trees.js";
 import type { ReplyFragments } from "./reply-fragments.js";
 
@@ -34,6 +35,15 @@ export interface OpenRequest {
   requestId: string;
   turnId: string;
   options: { id: string; decision: AnswerDecision }[];
+}
+
+/** In-memory live request bound to an active driver callback. Never reconstructed from meta.json. */
+export interface LiveRequest {
+  requestId: string;
+  driverRequestId: string;
+  turnId: string;
+  options: readonly { id: string; decision: AnswerDecision }[];
+  review?: ExternalReview;
 }
 
 export const NOT_FOUND_MESSAGE =
@@ -84,7 +94,7 @@ export interface Live {
   settled?: boolean;
   /** Count before enqueueing a session event. A failed write never releases its slot. */
   unconfirmedIdentities: number;
-  requests: Map<string, Extract<DriverEvent, { type: "request" }>>;
+  requests: Map<string, LiveRequest>;
   revoked?: boolean;
   stopping?: Promise<void>;
   endReason?: EndReason;

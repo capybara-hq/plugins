@@ -10,6 +10,7 @@ import { descriptors } from "../agents/index.js";
 import { failureFields, LaunchError, vendorFailure } from "../failure.js";
 import type {
   AgentKind,
+  AnswerVerification,
   Driver,
   DriverEvent,
   DriverObservation,
@@ -310,6 +311,13 @@ export abstract class BaseDriver implements Driver {
   }
 
   private noticeSeq = 0;
+  private requestSeq = 0;
+
+  /** Allocates a fresh, collision-free public request ID decoupled from any native tool ID. */
+  protected nextRequestId(prefix = "r"): string {
+    return `${prefix}-${this.nonce}-${++this.requestSeq}-${randomBytes(4).toString("hex")}`;
+  }
+
   protected notice(code: ExternalNoticeCode) {
     this.emit({ type: "notice", noticeId: `${this.nonce}-${++this.noticeSeq}-${code}`, code });
   }
@@ -586,7 +594,11 @@ export abstract class BaseDriver implements Driver {
     throw new Error(`${AGENT_LABELS[this.kind]} was stopped while it started.`);
   }
 
-  abstract answer(requestId: string, optionId: string): Promise<boolean>;
+  abstract answer(
+    requestId: string,
+    optionId: string,
+    verify?: AnswerVerification,
+  ): Promise<boolean>;
 
   /** Starts the agent process when there is none, then sends `text` as a new turn. */
   protected abstract beginTurn(text: string, initialMessageId?: string): Promise<void>;

@@ -11,15 +11,10 @@
 
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { safeId } from "../events.js";
+import type { AnswerDecision, ExternalReview } from "@capybara-hq/plugin-sdk";
 import { vendorFailure } from "../failure.js";
-import type {
-  ChoiceOption,
-  DriverSink,
-  IdleCatalogScope,
-  UsageReport,
-  UsageWindow,
-} from "../protocol.js";
+import type { AnswerVerification, DriverSink, IdleCatalogScope } from "../protocol.js";
+import { deepFreeze, sealLiveApproval, verifyLiveApprovalAnswer } from "./approval-review.js";
 import {
   BaseDriver,
   checkChoices,
@@ -28,18 +23,12 @@ import {
   LaunchError,
   newNonce,
 } from "./base.js";
-import {
-  isoTime,
-  killTree,
-  percent,
-  readLines,
-  spawnAgent,
-  spawned,
-  summarize,
-  tail,
-  withTimeout,
-} from "./process.js";
+import { claudeControl, claudeModels, claudeUsageReport } from "./claude-probe.js";
+import { captureClaudeApproval } from "./claude-review.js";
+import { readLines, spawnAgent, spawned, summarize, tail, withTimeout } from "./process.js";
 import { SessionCommands } from "./session-commands.js";
+
+export { claudeControl, claudeModels, claudeUsageReport };
 
 /** A value passed after a flag: never something the CLI could read as a flag of its own. */
 const SAFE_VALUE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,127}$/;
@@ -85,8 +74,10 @@ const DELTA_MAX_CHARS = 16 * 1024;
 
 interface OpenRequest {
   controlId: string;
-  input: Json;
-  suggestions: unknown[];
+  payload: Readonly<{ input: Json; sessionPermissions: readonly Json[] }>;
+  options: readonly { id: string; decision: AnswerDecision }[];
+  review: ExternalReview;
+  integrityHash: string;
 }
 
 function toolResultText(content: unknown): string {
@@ -259,24 +250,32 @@ export class ClaudeDriver extends BaseDriver {
     this.tools.clear();
   }
 
-  async answer(requestId: string, optionId: string): Promise<boolean> {
+  async answer(requestId: string, optionId: string, verify?: AnswerVerification): Promise<boolean> {
     const r = this.requests.get(requestId);
     if (r === undefined) return false; // answered already, or its turn is over
+    const check = verifyLiveApprovalAnswer(r, optionId, verify);
+    if (!check.ok) {
+      if (check.reason === "unknown_option") throw new Error(`Unknown option "${optionId}".`);
+      if (check.reason === "integrity_mismatch") {
+        this.requests.delete(requestId);
+        if (!this.requests.size) this.observationChanged();
+        this.emit({ type: "request_closed", requestId, reason: "superseded" });
+      }
+      return false;
+    }
     let response: Json;
-    if (optionId === "allow") response = { behavior: "allow", updatedInput: r.input };
+    if (optionId === "allow") response = { behavior: "allow", updatedInput: r.payload.input };
     else if (optionId === "allow-session")
       response = {
         behavior: "allow",
-        updatedInput: r.input,
-        updatedPermissions: r.suggestions.map((s) => ({
-          ...(obj(s) ?? {}),
-          destination: "session",
-        })),
+        updatedInput: r.payload.input,
+        updatedPermissions: r.payload.sessionPermissions,
       };
     else if (optionId === "deny")
       response = { behavior: "deny", message: "The person denied this request." };
     else throw new Error(`Unknown option "${optionId}".`);
     this.requests.delete(requestId);
+    if (!this.requests.size) this.observationChanged();
     this.write({
       type: "control_response",
       response: { subtype: "success", request_id: r.controlId, response },
@@ -591,10 +590,20 @@ export class ClaudeDriver extends BaseDriver {
     this.endTurn("ended");
   }
 
-  private cancelRequest(id: string | undefined) {
+  private closeByControlId(id: string | undefined, reason: "cancelled" | "superseded") {
     const waiting = this.requests.size > 0;
-    for (const [k, r] of this.requests) if (r.controlId === id) this.requests.delete(k);
+    const closed: string[] = [];
+    for (const [k, r] of this.requests) {
+      if (r.controlId !== id) continue;
+      this.requests.delete(k);
+      closed.push(k);
+    }
     if (waiting && !this.requests.size) this.observationChanged();
+    for (const requestId of closed) this.emit({ type: "request_closed", requestId, reason });
+  }
+
+  private cancelRequest(id: string | undefined) {
+    this.closeByControlId(id, "cancelled");
   }
 
   private onControlRequest(controlId: string | undefined, request: Json | undefined): void {
@@ -610,166 +619,36 @@ export class ClaudeDriver extends BaseDriver {
       });
       return;
     }
-    const tool = str(request.tool_name) ?? "a tool";
-    const input = obj(request.input) ?? {};
-    const suggestions = Array.isArray(request.permission_suggestions)
-      ? request.permission_suggestions
-      : [];
-    const requestId = safeId(`perm-${this.nonce}-${controlId}`, 128);
-    this.trackRequest(this.requests, requestId, { controlId, input, suggestions });
-    const reason = str(request.decision_reason);
-    const what = summarize(input, 4000);
+    this.closeByControlId(controlId, "superseded");
+    const { title, input, sessionPermissions, captured } = captureClaudeApproval(
+      request,
+      this.opts?.cwd,
+    );
+    if (captured.kind === "unavailable") {
+      this.notice("approval_unavailable");
+      return;
+    }
+    const requestId = this.nextRequestId("cl");
+    const payload = deepFreeze({ input, sessionPermissions });
+    const options = deepFreeze(captured.options.map((o) => ({ id: o.id, decision: o.decision })));
+    const review = deepFreeze(captured.review);
+    const integrityHash = sealLiveApproval(payload, options, review);
+    this.trackRequest(this.requests, requestId, {
+      controlId,
+      payload,
+      options,
+      review,
+      integrityHash,
+    });
     this.emit({
       type: "request",
       purpose: "approval",
       requestId,
       ...(typeof input.command === "string" && { command: input.command }),
       ...(this.opts && { cwd: this.opts.cwd }),
-      title: str(request.title) ?? `Allow ${tool}?`,
-      detail: [str(request.description), reason, what]
-        .filter((x) => x !== undefined && x !== "")
-        .join("\n\n"),
-      options: [
-        { id: "allow", decision: "allow", label: { zh: "允许", en: "Allow" } },
-        ...(suggestions.length > 0
-          ? [
-              {
-                id: "allow-session",
-                decision: "allow-session" as const,
-                label: { zh: "本会话内都允许", en: "Allow for this session" },
-              },
-            ]
-          : []),
-        { id: "deny", decision: "deny", label: { zh: "拒绝", en: "Deny" } },
-      ],
+      title,
+      options: captured.options.map(({ id, label, decision }) => ({ id, label, decision })),
+      review,
     });
   }
-}
-
-/** Arguments of a short Claude Code process that only answers control requests. */
-const PROBE_ARGS = [
-  "--print",
-  "--input-format",
-  "stream-json",
-  "--output-format",
-  "stream-json",
-  "--verbose",
-  "--strict-mcp-config",
-  "--settings",
-  JSON.stringify({ disableAllHooks: true }),
-  "--no-session-persistence",
-];
-
-/**
- * Starts Claude Code without a prompt, sends control requests and collects their responses (no
- * model call, no hooks, no MCP servers, nothing saved).
- */
-export async function claudeControl(
-  file: string,
-  requests: Json[],
-  opts: { env: Record<string, string | undefined>; cwd: string; timeoutMs: number },
-): Promise<Json[]> {
-  const proc = spawnAgent(file, PROBE_ARGS, { cwd: opts.cwd, env: opts.env });
-  const stderr = tail(proc.stderr);
-  const answers: (Json | undefined)[] = requests.map(() => undefined);
-  try {
-    return await withTimeout(
-      new Promise<Json[]>((resolve, reject) => {
-        readLines(proc.stdout, (line) => {
-          let m: Json | undefined;
-          try {
-            m = obj(JSON.parse(line));
-          } catch {
-            return;
-          }
-          if (m === undefined) return;
-          const r = obj(m.response);
-          if (m.type !== "control_response" || r === undefined) return;
-          const i = Number(/^probe-(\d+)$/.exec(str(r.request_id) ?? "")?.[1]);
-          if (!Number.isInteger(i) || i < 0 || i >= answers.length) return;
-          if (r.subtype !== "success") {
-            reject(new Error(str(r.error) ?? "Claude Code refused the request."));
-            return;
-          }
-          answers[i] = obj(r.response) ?? {};
-          if (answers.every((a) => a !== undefined)) resolve(answers as Json[]);
-        });
-        proc.once("error", reject);
-        proc.once("close", (code) =>
-          reject(new Error(stderr() || `Claude Code exited (code ${code}) before it answered.`)),
-        );
-        requests.forEach((request, i) => {
-          proc.stdin.write(
-            `${JSON.stringify({ type: "control_request", request_id: `probe-${i}`, request })}\n`,
-          );
-        });
-      }),
-      opts.timeoutMs,
-      "Claude Code did not answer within the time limit.",
-    );
-  } finally {
-    proc.stdin.end();
-    await killTree(proc, 1000);
-  }
-}
-
-/** The models and effort levels the installed Claude Code offers (its `initialize` response). */
-export function claudeModels(init: Json): { models: ChoiceOption[]; efforts: string[] } {
-  const models: ChoiceOption[] = [];
-  const efforts = new Set<string>();
-  for (const raw of Array.isArray(init.models) ? init.models : []) {
-    const m = obj(raw);
-    const id = str(m?.value);
-    if (m === undefined || id === undefined) continue;
-    const model: ChoiceOption = { id, label: str(m.displayName) ?? id };
-    if (Array.isArray(m.supportedEffortLevels)) {
-      model.efforts = [
-        ...new Set(
-          m.supportedEffortLevels.filter((e): e is string => typeof e === "string" && e !== ""),
-        ),
-      ];
-      for (const e of model.efforts) efforts.add(e);
-    }
-    models.push(model);
-  }
-  return { models, efforts: [...efforts] };
-}
-
-const CLAUDE_WINDOWS: [key: string, id: string, label: string][] = [
-  ["five_hour", "5h", "5-hour limit"],
-  ["seven_day", "weekly", "Weekly limit"],
-  ["seven_day_opus", "weekly-opus", "Weekly limit (Opus)"],
-  ["seven_day_sonnet", "weekly-sonnet", "Weekly limit (Sonnet)"],
-];
-
-/** Claude Code's plan limits from its `get_usage` (and `initialize` for the account). */
-export function claudeUsageReport(init: Json, usage: Json): UsageReport {
-  const limits = obj(usage.rate_limits);
-  if (usage.rate_limits_available !== true || limits === undefined)
-    return {
-      unsupported: true,
-      reason:
-        "Claude Code reports no plan limits for this login (an API key or a cloud provider has none).",
-    };
-  const windows: UsageWindow[] = [];
-  for (const [key, id, label] of CLAUDE_WINDOWS) {
-    const w = obj(limits[key]);
-    if (w === undefined || typeof w.utilization !== "number") continue;
-    windows.push({
-      id,
-      label,
-      usedPercent: percent(w.utilization),
-      resetsAt: isoTime(w.resets_at),
-    });
-  }
-  if (windows.length === 0)
-    return { unsupported: true, reason: "Claude Code reported no usage windows for this login." };
-  const account = obj(init.account);
-  const plan = str(usage.subscription_type) ?? str(account?.subscriptionType);
-  const email = str(account?.email);
-  return {
-    windows,
-    ...(plan !== undefined && { plan }),
-    ...(email !== undefined && { account: email }),
-  };
 }

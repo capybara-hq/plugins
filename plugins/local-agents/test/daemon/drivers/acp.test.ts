@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { AcpDescriptor } from "../../../daemon/agents/types.js";
 import { AcpDriver } from "../../../daemon/drivers/acp.js";
 import { driverMode } from "../../../daemon/drivers/modes.js";
-import { fakeMachine, isRequest, Recorder, until } from "./helpers.js";
+import { allowProof, fakeMachine, isRequest, Recorder, until } from "./helpers.js";
 
 const descriptor: AcpDescriptor<"agy"> = {
   kind: "agy",
@@ -205,6 +205,11 @@ const option = (optionId: string, kind = "allow_once") => ({ optionId, kind });
 it.each(["1.2.3", "1.2.4"])("retains exact verified scope and raw ids for %s", async (version) => {
   const { d, opts, rec, wire, machine } = open({
     version,
+    toolCall: {
+      title: "Run command",
+      kind: "execute",
+      rawInput: { command: "echo ok", cwd: "/repo" },
+    },
     options: [
       option("raw id"),
       option("switch"),
@@ -233,7 +238,7 @@ it.each(["1.2.3", "1.2.4"])("retains exact verified scope and raw ids for %s", a
     true,
   );
   expect(wire().some((m) => m.id === 42)).toBe(false);
-  await d.answer(req.requestId, "o1");
+  await d.answer(req.requestId, "o1", allowProof(req, "o1"));
   await rec.turn(1);
   expect(wire().at(-1).result.outcome.optionId).toBe("raw id");
 });
@@ -862,7 +867,7 @@ it("keeps a conflicting ACP binding unknown when the next reply omits identity",
   await rec.turn(1);
   await d.send("ask", false);
   const req = await rec.next(isRequest);
-  await d.answer(req.requestId, "o1");
+  await d.answer(req.requestId, "o1", allowProof(req, "o1"));
   expect((await rec.turn(2)).state).toBe("ended");
   expect(d.observe()).toBeUndefined();
   expect(d.resumeEvidence()).toBeUndefined();

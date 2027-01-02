@@ -4,6 +4,7 @@ import { type LocalAgentModeSpec, localAgentSpecs } from "@capybara-hq/plugin-sd
 import type { AcpDescriptor } from "../../agents/types.js";
 import type {
   AgentKind,
+  AnswerVerification,
   DriverEvent,
   DriverSessionOptions,
   DriverSink,
@@ -12,6 +13,7 @@ import type {
 } from "../../protocol.js";
 import { AcpEvents } from "../acp-events.js";
 import { config, current, type Json, list, modeId, obj, str } from "../acp-settings.js";
+import { verifyLiveApprovalAnswer } from "../approval-review.js";
 import { BaseDriver, type DriverContext, errorText, LaunchError } from "../base.js";
 import type { JsonRpcPeer } from "../process.js";
 import type { SessionCommands } from "../session-commands.js";
@@ -444,13 +446,24 @@ export class AcpDriver extends BaseDriver {
     this.cancelling = false;
   }
 
-  async answer(requestId: string, optionId: string): Promise<boolean> {
+  async answer(requestId: string, optionId: string, verify?: AnswerVerification): Promise<boolean> {
     const r = this.requests.get(requestId);
-    if (r === undefined) return false; // answered already, or its turn is over
-    const agentOption = r.options.get(optionId);
-    if (agentOption === undefined) throw new Error(`Unknown option "${optionId}".`);
+    if (r === undefined || r.peer !== this.peer) return false; // answered already, or its turn is over
+    const check = verifyLiveApprovalAnswer(r, optionId, verify);
+    if (!check.ok) {
+      if (check.reason === "unknown_option") throw new Error(`Unknown option "${optionId}".`);
+      if (check.reason === "integrity_mismatch") {
+        this.requests.delete(requestId);
+        if (!this.requests.size) this.observationChanged();
+        this.output?.push({ type: "request_closed", requestId, reason: "superseded" });
+      }
+      return false;
+    }
+    const chosen = r.options.find((o) => o.id === optionId);
+    if (!chosen) throw new Error(`Unknown option "${optionId}".`);
     this.requests.delete(requestId);
-    r.peer.respond(r.rpcId, { outcome: { outcome: "selected", optionId: agentOption } });
+    if (!this.requests.size) this.observationChanged();
+    r.peer.respond(r.rpcId, { outcome: { outcome: "selected", optionId: chosen.wire } });
     return true;
   }
 
@@ -525,8 +538,10 @@ export class AcpDriver extends BaseDriver {
       flushMessage: () => this.flushMessage(),
       stopForOutputLimit: (error) => this.stopForViolation("output_limit", error),
       permissionNotice: (code) => this.permissionNotice(code),
-      nextRequestId: () => `p${this.nonce}-${++this.sequence}`,
+      nextRequestId: () => this.nextRequestId("acp"),
       pushRequest: (event) => this.output?.push(event),
+      pushRequestClosed: (requestId, reason) =>
+        this.output?.push({ type: "request_closed", requestId, reason }),
     });
   }
 }

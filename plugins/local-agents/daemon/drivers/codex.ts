@@ -6,18 +6,23 @@
 // approvals with `item/commandExecution/requestApproval` and `item/fileChange/requestApproval`.
 // Usage: `account/rateLimits/read` and `account/read` (no model call).
 
-import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import type { AnswerDecision, ExternalReview } from "@capybara-hq/plugin-sdk";
 import { safeId } from "../events.js";
 import { vendorFailure } from "../failure.js";
 import type {
-  ChoiceOption,
+  AnswerVerification,
   CodexReadScope,
   DriverEvent,
   DriverSink,
   DriverTurn,
   OwnerReadFence,
-  UsageReport,
 } from "../protocol.js";
+import {
+  deepFreeze,
+  freezeSnapshot,
+  sealLiveApproval,
+  verifyLiveApprovalAnswer,
+} from "./approval-review.js";
 import {
   BaseDriver,
   checkChoices,
@@ -27,14 +32,9 @@ import {
   newNonce,
 } from "./base.js";
 import { checkValue } from "./claude.js";
-import {
-  checkThreadModel,
-  codexCapabilities,
-  codexLogin,
-  codexUsageReport,
-  threadStorage,
-} from "./codex-capabilities.js";
+import { checkThreadModel, codexCapabilities, threadStorage } from "./codex-capabilities.js";
 import { type CodexSample, observeContext } from "./codex-context.js";
+import { codexProbe, codexUsage, codexUsageReport, openAppServer } from "./codex-probe.js";
 import {
   type CodexAsk,
   codexAsk,
@@ -44,19 +44,9 @@ import {
 } from "./codex-protocol.js";
 import { CodexReplyProof, matchesNativeTurn } from "./codex-reply-proof.js";
 import { CodexSessionReads } from "./codex-session-read.js";
-import {
-  type Env,
-  JsonRpcPeer,
-  killTree,
-  ProcessExited,
-  RpcError,
-  spawnAgent,
-  spawned,
-} from "./process.js";
+import { type JsonRpcPeer, killTree, ProcessExited, RpcError } from "./process.js";
 
-export { type CodexAsk, codexAsk };
-
-const CLIENT_INFO = { name: "capybara-local-agents", title: "Capybara", version: "1" };
+export { type CodexAsk, codexAsk, codexProbe, codexUsage, codexUsageReport };
 
 const INIT_TIMEOUT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 60_000;
@@ -83,39 +73,6 @@ function classifyLaunchError(e: unknown, sessionId: string | undefined): Error {
     if (failure.failureCode !== "resume_failed") return failure;
   }
   return new Error(`Codex could not open the conversation: ${errorText(e)}`);
-}
-
-/** Starts `codex app-server` and initializes it. */
-async function openAppServer(
-  file: string,
-  opts: { cwd: string; env: Env },
-  handlers: Omit<ConstructorParameters<typeof JsonRpcPeer>[1], "jsonrpc">,
-  timeoutMs: number,
-  onSpawn?: (proc: ChildProcessWithoutNullStreams) => void,
-): Promise<{ proc: ChildProcessWithoutNullStreams; peer: JsonRpcPeer }> {
-  const proc = spawnAgent(file, ["app-server"], opts, onSpawn);
-  try {
-    await spawned(proc);
-  } catch (e) {
-    throw new LaunchError(
-      `Codex could not start: ${errorText(e)}`,
-      (e as NodeJS.ErrnoException).code === "ENOENT" ? "not_installed" : "start_failed",
-    );
-  }
-  const peer = new JsonRpcPeer(proc, { jsonrpc: false, ...handlers });
-  try {
-    await peer.request("initialize", { clientInfo: CLIENT_INFO, capabilities: null }, timeoutMs);
-  } catch (e) {
-    await killTree(proc, 1000);
-    if (e instanceof RpcError || e instanceof ProcessExited)
-      throw vendorFailure(
-        e.message,
-        e instanceof ProcessExited ? "process_exited" : "start_failed",
-      );
-    throw new Error(`Codex did not start its app server: ${errorText(e)}`);
-  }
-  peer.notify("initialized");
-  return { proc, peer };
 }
 
 type Terminal = Extract<DriverEvent, { type: "turn" }>;
@@ -246,7 +203,14 @@ export class CodexDriver extends BaseDriver {
   private storage: ReturnType<typeof threadStorage>;
   protected readonly requests = new Map<
     string,
-    { rpcId: number | string; peer: JsonRpcPeer; results: Map<string, unknown> }
+    {
+      rpcId: number | string;
+      peer: JsonRpcPeer;
+      payload: unknown;
+      options: readonly { id: string; decision: AnswerDecision; wire: unknown }[];
+      review: ExternalReview | undefined;
+      integrityHash: string;
+    }
   >();
   private readonly partial = new Map<string, string>();
   private readonly titles = new Map<string, string>();
@@ -406,16 +370,28 @@ export class CodexDriver extends BaseDriver {
     this.active = undefined;
   }
 
-  async answer(requestId: string, optionId: string): Promise<boolean> {
+  async answer(requestId: string, optionId: string, verify?: AnswerVerification): Promise<boolean> {
     const r = this.requests.get(requestId);
-    if (r === undefined) return false; // answered already, or its turn is over
-    if (!r.results.has(optionId)) throw new Error(`Unknown option "${optionId}".`);
+    if (r === undefined || r.peer !== this.peer) return false; // answered already, or its turn is over
+    const check = verifyLiveApprovalAnswer(r, optionId, verify);
+    if (!check.ok) {
+      if (check.reason === "unknown_option") throw new Error(`Unknown option "${optionId}".`);
+      if (check.reason === "integrity_mismatch") {
+        this.requests.delete(requestId);
+        if (!this.requests.size) this.observationChanged();
+        this.emit({ type: "request_closed", requestId, reason: "superseded" });
+      }
+      return false;
+    }
+    const chosen = r.options.find((o) => o.id === optionId);
+    if (!chosen) throw new Error(`Unknown option "${optionId}".`);
     this.requests.delete(requestId);
+    if (!this.requests.size) this.observationChanged();
     if (optionId === "abort" && this.active) {
       this.active.proof?.discard();
       this.active.sample = "discard";
     }
-    r.peer.respond(r.rpcId, r.results.get(optionId));
+    r.peer.respond(r.rpcId, chosen.wire);
     return true;
   }
 
@@ -704,16 +680,47 @@ export class CodexDriver extends BaseDriver {
       ].includes(method)
     )
       this.discardReply(epoch);
-    const ask = codexAsk(method, params);
+    const ask = codexAsk(method, params, this.opts?.cwd);
     if (ask === undefined) {
       peer.respondError(id, -32601, `Capybara does not handle ${method}.`);
       return;
     }
-    const requestId = safeId(`a${this.nonce}-${String(id)}`, 128);
+    // Close any live request carrying the exact same native RPC ID before reissuing.
+    const superseded: string[] = [];
+    for (const [k, existing] of this.requests) {
+      if (existing.rpcId === id && existing.peer === peer) {
+        this.requests.delete(k);
+        superseded.push(k);
+      }
+    }
+    for (const oldId of superseded) {
+      this.emit({ type: "request_closed", requestId: oldId, reason: "superseded" }, epoch);
+    }
+    if (ask.unavailable) {
+      this.notice("approval_unavailable");
+      return;
+    }
+    const requestId = this.nextRequestId("cx");
+    const frozenPayload = freezeSnapshot({ method, params });
+    const payload = frozenPayload.ok ? frozenPayload.value : deepFreeze({ method });
+    const options = deepFreeze(
+      ask.options.map((o) => ({
+        id: o.id,
+        decision: o.decision,
+        wire: freezeSnapshot(o.result).ok
+          ? (freezeSnapshot(o.result) as { ok: true; value: unknown }).value
+          : o.result,
+      })),
+    );
+    const review = ask.review ? deepFreeze(ask.review) : undefined;
+    const integrityHash = sealLiveApproval(payload, options, review);
     this.trackRequest(this.requests, requestId, {
       rpcId: id,
       peer,
-      results: new Map(ask.options.map((o) => [o.id, o.result])),
+      payload,
+      options,
+      review,
+      integrityHash,
     });
     const command = requestCommand(params.command);
     const cwd = typeof params.cwd === "string" ? params.cwd : this.opts?.cwd;
@@ -722,70 +729,13 @@ export class CodexDriver extends BaseDriver {
       requestId,
       purpose: ask.purpose,
       title: ask.title,
-      detail: ask.detail,
+      ...(ask.detail !== undefined && { detail: ask.detail }),
+      ...(review !== undefined && { review }),
       ...(command !== undefined ? { command } : {}),
       ...(cwd !== undefined ? { cwd } : {}),
       options: ask.options.map(({ id, label, decision }) => ({ id, label, decision })),
     });
   }
-}
-
-/** Runs `fn` against a short-lived app server (no thread, no model call). */
-async function withAppServer<T>(
-  file: string,
-  opts: { env: Env; cwd: string; timeoutMs: number },
-  fn: (peer: JsonRpcPeer) => Promise<T>,
-): Promise<T> {
-  const { proc, peer } = await openAppServer(
-    file,
-    { cwd: opts.cwd, env: opts.env },
-    {
-      onNotification: () => undefined,
-      onRequest: (id, method, _params, peer) =>
-        peer.respondError(id, -32601, `Capybara does not handle ${method}.`),
-      onClose: () => undefined,
-    },
-    opts.timeoutMs,
-  );
-  try {
-    return await fn(peer);
-  } finally {
-    proc.stdin.end();
-    await killTree(proc, 1000);
-  }
-}
-
-/** Codex's login, models and effort levels. */
-export async function codexProbe(
-  file: string,
-  opts: { env: Env; cwd: string; timeoutMs: number },
-): Promise<{ loggedIn: boolean | null; models: ChoiceOption[]; efforts: string[] }> {
-  return withAppServer(file, opts, (peer) => codexCapabilities(peer, opts.timeoutMs, true));
-}
-
-export { codexUsageReport };
-
-/** Codex's usage limits, read from a short-lived app server. */
-export async function codexUsage(
-  file: string,
-  opts: { env: Env; cwd: string; timeoutMs: number },
-): Promise<UsageReport> {
-  return withAppServer(file, opts, async (peer) => {
-    const account = await peer.request<Json>("account/read", {}, opts.timeoutMs);
-    if (codexLogin(account) === false)
-      return {
-        unsupported: true,
-        reason: "Codex is not logged in. Run `codex login` on this computer.",
-      };
-    try {
-      return codexUsageReport(
-        account,
-        await peer.request<Json>("account/rateLimits/read", undefined, opts.timeoutMs),
-      );
-    } catch (e) {
-      return { unsupported: true, reason: `Codex reported no usage limits: ${errorText(e)}` };
-    }
-  });
 }
 
 function isTurnEvent(method: string): boolean {

@@ -9,10 +9,12 @@
 //   `stream:<n>:<ms>` `<n>` partial texts, one every `<ms>` ms, then the whole message
 // Any other text is answered with `echo: <text>`.
 
+import { externalReviewDigest } from "@capybara-hq/plugin-sdk";
 import type {
   AgentDetection,
   AgentKind,
   AgentRegistry,
+  AnswerVerification,
   Driver,
   DriverSessionOptions,
   DriverSink,
@@ -139,7 +141,11 @@ export class FakeDriver implements Driver {
     void this.runTurn(text, turn?.messageId);
   }
 
-  async answer(requestId: string, optionId: string): Promise<boolean> {
+  async answer(
+    requestId: string,
+    optionId: string,
+    _verify?: AnswerVerification,
+  ): Promise<boolean> {
     void requestId;
     const pending = this.pendingAnswer;
     if (pending === undefined) return false;
@@ -197,15 +203,25 @@ export class FakeDriver implements Driver {
       const choice = new Promise<string>((r) => {
         this.pendingAnswer = r;
       });
+      const reviewText = `Tool: fake\nCommand: ${text}\nExecution cwd: ${this.cwd ?? "/fake"}\nOptions:\n- allow [once]: Allow fake action once\n- deny [deny]: Deny fake action`;
       this.sink(
         {
           type: "request",
+          purpose: "approval",
           requestId: `${id}-r`,
           title: "Allow this command?",
           options: [
             { id: "allow", decision: "allow", label: { zh: "允许", en: "Allow" } },
             { id: "deny", decision: "deny", label: { zh: "拒绝", en: "Deny" } },
           ],
+          review: {
+            complete: true,
+            text: reviewText,
+            reason: null,
+            digest: externalReviewDigest(reviewText),
+            missing: [],
+            scopes: { allow: "once" },
+          },
         },
         turnId,
       );

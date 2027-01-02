@@ -3,6 +3,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  externalReviewDigest,
   localAgentModePolicy,
   SERVICE_DISPATCH_GENERATION_FILE,
   type ServiceAdmission,
@@ -11,7 +12,7 @@ import { LaunchError } from "../failure.js";
 import { type AgentKind, type AgentRequest, isAgentKind } from "../protocol.js";
 import { sameTree } from "../trees.js";
 import { admittedDirectory } from "../workspace.js";
-import type { Live, OpenRequest, SessionContext, SessionMeta } from "./types.js";
+import type { Live, LiveRequest, OpenRequest, SessionContext, SessionMeta } from "./types.js";
 
 const DISPATCH_GENERATION_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -123,20 +124,66 @@ export function assertExistingSessionIdentity(
     throw Error("Session identity mismatch.");
 }
 
+const ANSWER_DIGEST_RE = /^[0-9a-f]{64}$/;
+
+function assertPositiveAnswerEvidence(
+  req: Extract<AgentRequest, { op: "answer" }>,
+  decision: "allow" | "allow-session",
+  liveRequest: LiveRequest,
+  now: number,
+): void {
+  if (typeof req.digest !== "string" || !ANSWER_DIGEST_RE.test(req.digest)) {
+    throw Error("Positive approval requires a valid review digest.");
+  }
+  if (
+    typeof req.expiresAt !== "number" ||
+    !Number.isSafeInteger(req.expiresAt) ||
+    req.expiresAt <= 0 ||
+    now >= req.expiresAt
+  ) {
+    throw Error("Approval decision has expired or lacks a valid expiry.");
+  }
+  const review = liveRequest.review;
+  if (!review?.complete) {
+    throw Error("Approval review is missing or incomplete.");
+  }
+  const recomputed = externalReviewDigest(review.text);
+  if (recomputed !== review.digest || recomputed !== req.digest) {
+    throw Error("Approval digest does not match the live request.");
+  }
+  const scope = Object.getOwnPropertyDescriptor(review.scopes, req.optionId)?.value;
+  if (decision === "allow-session") {
+    if (scope !== "session" || review.missing.length > 0) {
+      throw Error("Session approval is not permitted for this request.");
+    }
+  } else if (scope !== "once" && scope !== "turn") {
+    throw Error("Approval option has no verified scope.");
+  } else if (review.missing.length > 0 && scope !== "once") {
+    throw Error("Omitted tool details restrict approval to allow once.");
+  }
+}
+
 export function assertAnswerMatchesPending(
   a: ServiceAdmission,
   req: Extract<AgentRequest, { op: "answer" }>,
   pending: OpenRequest,
+  liveRequest: LiveRequest,
+  now = Date.now(),
 ): void {
   const { action } = a;
   if (
     a.initiator !== "person" ||
     action.kind !== "answer" ||
     action.turnId !== pending.turnId ||
+    action.turnId !== liveRequest.turnId ||
     action.requestId !== req.requestId ||
     action.optionId !== req.optionId ||
     (action.route === "im" && action.decision !== "deny") ||
-    !pending.options.some((o) => o.id === req.optionId && o.decision === action.decision)
+    !pending.options.some((o) => o.id === req.optionId && o.decision === action.decision) ||
+    !liveRequest.options.some((o) => o.id === req.optionId && o.decision === action.decision)
   )
     throw Error("Answer does not match the pending option.");
+  if (action.decision === "allow" || action.decision === "allow-session") {
+    assertPositiveAnswerEvidence(req, action.decision, liveRequest, now);
+  }
 }

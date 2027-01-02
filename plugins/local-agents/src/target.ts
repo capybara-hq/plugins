@@ -600,6 +600,8 @@ async function answerTargetRequest(
       conversationId: row.conversationId,
       requestId: a.requestId,
       optionId: a.optionId,
+      ...(a.digest !== undefined && { digest: a.digest }),
+      ...(a.expiresAt !== undefined && { expiresAt: a.expiresAt }),
     },
     b,
     CALL_BUDGET_MS,

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { externalReviewDigest } from "@capybara-hq/plugin-sdk";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type {
   AgentRegistry,
@@ -82,13 +83,25 @@ function confirm(state: DriverObservation) {
   status = state;
   launch.observationChanged?.();
 }
+const REVIEW_TEXT = "Tool: read\nPath: /repo/file.ts\nOptions:\n- allow [once]: Allow read once";
+const REVIEW_DIGEST = externalReviewDigest(REVIEW_TEXT);
+
 function request() {
   sink(
     {
       type: "request",
+      purpose: "approval",
       requestId: "q",
       title: "read?",
       options: [{ id: "allow", label: { en: "Allow", zh: "允许" }, decision: "allow" }],
+      review: {
+        complete: true,
+        text: REVIEW_TEXT,
+        reason: null,
+        digest: REVIEW_DIGEST,
+        missing: [],
+        scopes: { allow: "once" },
+      },
     },
     "m",
   );
@@ -113,6 +126,8 @@ it("targets the admitted tree across a decision, answer, idle and exit without o
       conversationId: "c",
       requestId: "q",
       optionId: "allow",
+      digest: REVIEW_DIGEST,
+      expiresAt: Date.now() + 60_000,
     }),
   ).toEqual({ ok: true });
   expect(changed).toHaveLastReturnedWith([tree, "running"]);

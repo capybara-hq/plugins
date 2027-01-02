@@ -6,6 +6,7 @@ import { detectAgent } from "../../../daemon/drivers/detect.js";
 import { driverMode, modeChoices } from "../../../daemon/drivers/modes.js";
 import {
   alive,
+  allowProof,
   type FakeMachine,
   fakeMachine,
   isRequest,
@@ -93,9 +94,9 @@ describe("claude driver", () => {
     const req = await rec.next(isRequest);
     expect(req.purpose).toBe("approval");
     expect(req.title).toBe("Allow Bash?");
-    expect(req.detail).toContain("rm -rf build");
+    expect(req.review?.text).toContain("rm -rf build");
     expect(req.options.map((o) => o.id)).toEqual(["allow", "allow-session", "deny"]);
-    await d.answer(req.requestId, "allow-session");
+    await d.answer(req.requestId, "allow-session", allowProof(req, "allow-session"));
     expect(await rec.turn(1)).toEqual({ type: "turn", state: "ended" });
     expect(rec.messages()).toEqual(["answered: allow for the session"]);
     expect(
@@ -221,7 +222,7 @@ describe("claude driver", () => {
     const { rec, d, m } = open();
     await d.start(startOpts(m.dir, "ask one"));
     const first = await rec.next(isRequest);
-    await d.answer(first.requestId, "allow");
+    await d.answer(first.requestId, "allow", allowProof(first, "allow"));
     await rec.turn(1);
     await d.stop();
     await expect(d.send("ask two", false)).rejects.toThrow(/fresh tree/);

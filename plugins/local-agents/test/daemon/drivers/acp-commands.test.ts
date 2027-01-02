@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { descriptors } from "../../../daemon/agents/index.js";
 import { AcpDriver } from "../../../daemon/drivers/acp.js";
 import { JsonRpcPeer } from "../../../daemon/drivers/process.js";
-import { fakeMachine, isRequest, Recorder, testLaunch } from "./helpers.js";
+import { allowProof, fakeMachine, isRequest, Recorder, testLaunch } from "./helpers.js";
 
 type Kind = keyof typeof descriptors;
 type Json = Record<string, unknown>;
@@ -152,7 +152,8 @@ it("keeps a pending permission decision intact while commands change", async () 
   expect(rec.events).toEqual(before);
   const option = request.options.find((o) => o.decision === "allow");
   expect(option).toBeDefined();
-  expect(await driver.answer(request.requestId, option?.id ?? "")).toBe(true);
+  const oid = option?.id ?? "";
+  expect(await driver.answer(request.requestId, oid, allowProof(request, oid))).toBe(true);
   expect(await rec.turn(1)).toMatchObject({ state: "ended" });
   expect(rec.events.filter(isRequest)).toHaveLength(1);
 });

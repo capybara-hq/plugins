@@ -128,15 +128,27 @@ function parseSendRequest(r: Record<string, unknown>, only: KeyChecker): AgentRe
   };
 }
 
+const DIGEST_RE = /^[0-9a-f]{64}$/;
+
 function parseAnswerRequest(r: Record<string, unknown>, only: KeyChecker): AgentRequest | string {
-  if (!only("conversationId", "requestId", "optionId")) return "Invalid answer.";
+  if (!only("conversationId", "requestId", "optionId", "digest", "expiresAt"))
+    return "Invalid answer.";
   if (!convId(r.conversationId) || !str(r.requestId) || !str(r.optionId))
     return "answer needs conversationId, requestId and optionId.";
+  if (r.digest !== undefined && (typeof r.digest !== "string" || !DIGEST_RE.test(r.digest)))
+    return "Invalid answer digest.";
+  if (
+    r.expiresAt !== undefined &&
+    (typeof r.expiresAt !== "number" || !Number.isSafeInteger(r.expiresAt) || r.expiresAt <= 0)
+  )
+    return "Invalid answer expiry.";
   return {
     op: "answer",
     conversationId: r.conversationId,
     requestId: r.requestId,
     optionId: r.optionId,
+    ...(r.digest !== undefined && { digest: r.digest }),
+    ...(r.expiresAt !== undefined && { expiresAt: r.expiresAt }),
   };
 }
 

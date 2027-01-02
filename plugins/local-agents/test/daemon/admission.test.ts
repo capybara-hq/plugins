@@ -216,7 +216,16 @@ it("binds answers to the exact option, decision, live tree and current turn", as
   const payload = b.events?.find((e) => e.type === "external_request")?.payload;
   expect(payload).toMatchObject({ turnId: "m", treeId: a.treeId });
   const requestId = String(payload?.requestId);
-  const req = { op: "answer", conversationId: "c", requestId, optionId: "allow" };
+  const review = payload?.review as { complete?: boolean; digest?: string } | undefined;
+  const digest = review?.complete ? review.digest : undefined;
+  const req = {
+    op: "answer",
+    conversationId: "c",
+    requestId,
+    optionId: "allow",
+    digest,
+    expiresAt: Date.now() + 60_000,
+  };
   const action = {
     kind: "answer",
     turnId: "m",

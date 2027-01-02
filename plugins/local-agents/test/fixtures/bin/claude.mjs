@@ -126,7 +126,7 @@ async function runTurn(text) {
       request: {
         subtype: "can_use_tool",
         tool_name: "Bash",
-        input: { command: "rm -rf build" },
+        input: { command: "rm -rf build", cwd: process.cwd() },
         tool_use_id: "toolu_1",
         permission_suggestions: [{ type: "addRules", rules: [{ toolName: "Bash" }] }],
       },

@@ -1,17 +1,24 @@
-// ACP permission request option filtering and request routing.
+// ACP permission request option filtering, exact review capture, and request routing.
 
-import { type AnswerDecision, EXTERNAL_EVENT_LIMITS } from "@capybara-hq/plugin-sdk";
+import {
+  type AnswerDecision,
+  EXTERNAL_EVENT_LIMITS,
+  type ExternalRequestCloseReason,
+} from "@capybara-hq/plugin-sdk";
 import type { OptionRules } from "../../agents/types.js";
 import { type DriverEvent, OPEN_REQUESTS_MAX } from "../../protocol.js";
 import { acpPurpose, permissionLabel } from "../acp-requests.js";
 import { type Json, list, obj, str } from "../acp-settings.js";
+import { deepFreeze, freezeSnapshot, sealLiveApproval } from "../approval-review.js";
 import { type JsonRpcPeer, olderThan, summarize } from "../process.js";
 import { type OpenRequest, toolContentText } from "./protocol.js";
+import { buildAcpOptionCandidates, captureAcpApproval } from "./review.js";
 
 export type RequestEvent = Extract<DriverEvent, { type: "request" }>;
 
 export type PermissionNoticeCode =
   | "no_usable_options"
+  | "approval_unavailable"
   | "approval_in_full_access"
   | "mode_change_required";
 
@@ -21,6 +28,7 @@ export type FilteredPermissionOptions =
       ok: true;
       call: Json;
       options: Map<string, string>;
+      rawKinds: Map<string, string | undefined>;
       shown: RequestEvent["options"];
       verifiedQuestion: boolean;
     };
@@ -38,6 +46,7 @@ export interface PermissionRequestHost {
   permissionNotice: (code: PermissionNoticeCode) => void;
   nextRequestId: () => string;
   pushRequest: (event: RequestEvent) => void;
+  pushRequestClosed?: (requestId: string, reason: ExternalRequestCloseReason) => void;
 }
 
 function isSessionScopedAllowed(
@@ -76,6 +85,7 @@ function filterPermissionOptions(
   version: string | undefined,
 ): FilteredPermissionOptions {
   const options = new Map<string, string>();
+  const rawKinds = new Map<string, string | undefined>();
   const shown: RequestEvent["options"] = [];
   const call = obj(params.toolCall) ?? {};
   const seen = new Set<string>();
@@ -101,6 +111,7 @@ function filterPermissionOptions(
     if (!decision) continue;
     const ours = `o${options.size + 1}`;
     options.set(ours, raw);
+    rawKinds.set(ours, str(o.kind));
     const name = (str(o.name) || raw).slice(0, 200);
     shown.push({ id: ours, decision, label: permissionLabel(call.kind, decision, o.kind, name) });
   }
@@ -114,30 +125,23 @@ function filterPermissionOptions(
     ok: true,
     call,
     options,
+    rawKinds,
     shown,
     verifiedQuestion: rules.questionSet !== undefined && questions,
   };
 }
 
-function buildPermissionRequestEvent(
-  requestId: string,
-  call: Json,
-  rawOptions: unknown,
-  verifiedQuestion: boolean,
-  shown: RequestEvent["options"],
-  cwd: string | undefined,
-): RequestEvent {
-  const command = str(obj(call.rawInput)?.command)?.slice(0, 4000);
-  return {
-    type: "request",
-    purpose: acpPurpose(call, rawOptions, verifiedQuestion, shown),
-    requestId,
-    ...(command && { command }),
-    ...(cwd !== undefined && { cwd }),
-    title: str(call.title)?.slice(0, 200) ?? "Allow this action?",
-    detail: summarize(call.rawInput, 4000) || toolContentText(call.content).slice(0, 4000),
-    options: shown,
-  };
+function closeSameRpcId(host: PermissionRequestHost, peer: JsonRpcPeer, id: number | string): void {
+  const superseded: string[] = [];
+  for (const [k, existing] of host.requests) {
+    if (existing.rpcId === id && existing.peer === peer) {
+      host.requests.delete(k);
+      superseded.push(k);
+    }
+  }
+  for (const oldId of superseded) {
+    host.pushRequestClosed?.(oldId, "superseded");
+  }
 }
 
 export function handlePermissionRequest(
@@ -159,6 +163,7 @@ export function handlePermissionRequest(
   }
   host.flushMessage();
   if (!host.isCurrentEpoch(epoch)) return;
+  closeSameRpcId(host, peer, id);
   if (host.requests.size >= OPEN_REQUESTS_MAX) {
     cancel();
     host.stopForOutputLimit("Too many open permission requests.");
@@ -170,19 +175,93 @@ export function handlePermissionRequest(
     cancel();
     return;
   }
-  if (host.isFullAccess() && filtered.shown.some((o) => o.decision !== "choice")) {
+  const purpose = acpPurpose(
+    filtered.call,
+    params.options,
+    filtered.verifiedQuestion,
+    filtered.shown,
+  );
+  const title = str(filtered.call.title)?.slice(0, 200) ?? "Allow this action?";
+  const isQuestion = purpose === "question" || filtered.shown.every((o) => o.decision === "choice");
+
+  if (isQuestion) {
+    const requestId = host.nextRequestId();
+    const frozenCall = freezeSnapshot(filtered.call);
+    const payload = frozenCall.ok ? frozenCall.value : deepFreeze({});
+    const options = deepFreeze(
+      filtered.shown.map((o) => ({
+        id: o.id,
+        decision: o.decision,
+        wire: filtered.options.get(o.id) ?? o.id,
+      })),
+    );
+    host.requests.set(requestId, {
+      rpcId: id,
+      peer,
+      payload,
+      options,
+      review: undefined,
+      integrityHash: sealLiveApproval(payload, options, undefined),
+    });
+    host.pushRequest({
+      type: "request",
+      purpose,
+      requestId,
+      ...(host.cwd !== undefined && { cwd: host.cwd }),
+      title,
+      detail:
+        summarize(filtered.call.rawInput, 4000) ||
+        toolContentText(filtered.call.content).slice(0, 4000),
+      options: filtered.shown,
+    });
+    return;
+  }
+
+  const candidates = buildAcpOptionCandidates(filtered.shown, filtered.options, filtered.rawKinds);
+  const captured = captureAcpApproval({
+    rawCall: filtered.call,
+    title,
+    purpose,
+    options: candidates,
+    launchCwd: host.cwd,
+  });
+  if (captured.kind === "unavailable") {
+    host.permissionNotice("approval_unavailable");
+    cancel();
+    return;
+  }
+  if (host.isFullAccess() && captured.options.some((o) => o.decision !== "choice")) {
     host.permissionNotice("approval_in_full_access");
   }
   const requestId = host.nextRequestId();
-  host.requests.set(requestId, { rpcId: id, peer, options: filtered.options });
-  host.pushRequest(
-    buildPermissionRequestEvent(
-      requestId,
-      filtered.call,
-      params.options,
-      filtered.verifiedQuestion,
-      filtered.shown,
-      host.cwd,
-    ),
+  const frozenCall = freezeSnapshot(filtered.call);
+  const payload = frozenCall.ok ? frozenCall.value : deepFreeze({});
+  const options = deepFreeze(
+    captured.options.map((o) => ({
+      id: o.id,
+      decision: o.decision,
+      wire: o.rawOptionId,
+    })),
   );
+  const review = deepFreeze(captured.review);
+  const integrityHash = sealLiveApproval(payload, options, review);
+  host.requests.set(requestId, {
+    rpcId: id,
+    peer,
+    payload,
+    options,
+    review,
+    integrityHash,
+  });
+  const command = str(obj(filtered.call.rawInput)?.command);
+  host.pushRequest({
+    type: "request",
+    purpose,
+    requestId,
+    ...(command !== undefined && { command }),
+    ...(host.cwd !== undefined && { cwd: host.cwd }),
+    title,
+    options: captured.options.map(({ id: oid, decision, label }) => ({ id: oid, decision, label })),
+    review,
+  });
 }

@@ -9,25 +9,35 @@ import { randomBytes } from "node:crypto";
 import { appendFile, readFile, rename, writeFile } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import {
-  DEVICE_SERVICE_EVENT_MAX_BODY,
-  EXTERNAL_EVENT_LIMITS,
-  EXTERNAL_OPTION_ID_RE,
   type ExternalConversationState,
   type ExternalEvent,
   encodeServiceEventFrame,
   parseExternalEvents,
 } from "@capybara-hq/plugin-sdk";
-import { vendorDiagnostic } from "./failure.js";
-import type { DeviceReportBody, DriverEvent } from "./protocol.js";
+import {
+  batchEvents,
+  DETAIL_MAX_BYTES,
+  headBytes,
+  safeId,
+  splitText,
+  toExternalEvents,
+  trimText,
+  uniqueOptions,
+} from "./event-projection.js";
+import type { DeviceReportBody } from "./protocol.js";
+
+export {
+  batchEvents,
+  DETAIL_MAX_BYTES,
+  headBytes,
+  safeId,
+  splitText,
+  toExternalEvents,
+  trimText,
+  uniqueOptions,
+};
 
 const ENC = new TextEncoder();
-const bytes = (s: string): number => ENC.encode(s).length;
-
-/** Activity details are trimmed to this (well inside the SDK limit). */
-export const DETAIL_MAX_BYTES = 16 * 1024;
-
-/** Bytes of one frame body kept free for the envelope around the events. */
-const ENVELOPE_BYTES = 4096;
 
 /**
  * What goes out in one frame. `id` is the body's number in the outbox (stable across restarts):
@@ -52,218 +62,6 @@ export type EventBody =
 
 /** An epoch as kept in `<outboxFile>.epoch`. */
 const EPOCH_RE = /^[A-Za-z0-9_-]{8,64}$/;
-
-/** An id the SDK accepts: invalid characters become `_`, room is left for `-<n>` suffixes. */
-export function safeId(id: string, max = 120): string {
-  const cleaned = id.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, max);
-  return cleaned === "" ? "x" : cleaned;
-}
-
-/** Cuts `s` to at most `max` UTF-8 bytes at a character boundary. */
-export function headBytes(s: string, max: number): string {
-  if (max <= 0) return "";
-  if (bytes(s) <= max) return s;
-  // the largest prefix within the limit (the byte count only grows with the prefix)
-  let lo = 0;
-  let hi = Math.min(s.length, max);
-  while (lo < hi) {
-    const mid = Math.ceil((lo + hi) / 2);
-    if (bytes(s.slice(0, mid)) <= max) lo = mid;
-    else hi = mid - 1;
-  }
-  let end = lo;
-  // never end inside a surrogate pair
-  const last = s.charCodeAt(end - 1);
-  if (end > 0 && last >= 0xd800 && last <= 0xdbff) end -= 1;
-  return s.slice(0, end);
-}
-
-/** Text over `maxBytes` is cut and says how much stayed on the device. */
-export function trimText(text: string, maxBytes = DETAIL_MAX_BYTES): string {
-  if (bytes(text) <= maxBytes) return text;
-  const note = (n: number) => `… (${n} more characters on the device)`;
-  // the note's size depends on the count: settle on it in two passes
-  let head = headBytes(text, maxBytes - bytes(note(text.length)));
-  head = headBytes(head, maxBytes - bytes(note(text.length - head.length)));
-  return `${head}${note(text.length - head.length)}`;
-}
-
-function trimTitle(title: string): string {
-  const t = title.trim() === "" ? "Activity" : title;
-  const chars = [...t];
-  return chars.length <= EXTERNAL_EVENT_LIMITS.titleChars
-    ? t
-    : `${chars.slice(0, EXTERNAL_EVENT_LIMITS.titleChars - 1).join("")}…`;
-}
-
-function clip(s: string, max: number): string {
-  const chars = [...s];
-  return chars.length <= max ? s : chars.slice(0, max).join("");
-}
-
-/** Splits `text` into pieces of at most `maxBytes` UTF-8 bytes, never inside a character. */
-export function splitText(text: string, maxBytes: number): string[] {
-  const out: string[] = [];
-  let rest = text;
-  while (rest !== "") {
-    const piece = headBytes(rest, maxBytes);
-    // a limit smaller than one character still moves on
-    const take = piece === "" ? ([...rest][0] ?? rest) : piece;
-    out.push(take);
-    rest = rest.slice(take.length);
-  }
-  return out;
-}
-
-const jsonBytes = (e: ExternalEvent): number => bytes(JSON.stringify(e));
-
-/** The messages of one assistant message: the first keeps the id, the rest are `<id>-<n>`. */
-function messageEvents(messageId: string, text: string): ExternalEvent[] {
-  const id = safeId(messageId);
-  let size: number = EXTERNAL_EVENT_LIMITS.textBytes;
-  for (;;) {
-    const pieces = splitText(text, size);
-    const events = pieces.map(
-      (piece, i): ExternalEvent => ({
-        type: "external_message",
-        payload: {
-          messageId: i === 0 ? id : `${id}-${i}`,
-          role: "assistant",
-          text: piece,
-        },
-      }),
-    );
-    // JSON escaping can grow a piece past the event limit: cut smaller pieces then
-    if (events.every((e) => jsonBytes(e) <= EXTERNAL_EVENT_LIMITS.eventBytes) || size <= 256)
-      return events.length > 0
-        ? events
-        : [{ type: "external_message", payload: { messageId: id, role: "assistant", text: "" } }];
-    size = Math.floor(size / 2);
-  }
-}
-
-/** The options of a request: at most the limit, with every id once without rewriting it. */
-export function uniqueOptions<T extends { id: string; decision: string }>(options: T[]): T[] {
-  const seen = new Set<string>();
-  const out: T[] = [];
-  for (const o of options) {
-    const id = o.id;
-    if (!EXTERNAL_OPTION_ID_RE.test(id)) throw Error("Invalid option id.");
-    if (seen.has(id)) continue;
-    seen.add(id);
-    out.push(o);
-  }
-  const shown = out.slice(0, EXTERNAL_EVENT_LIMITS.options);
-  const refusal = (o: T) => o.decision === "deny" || o.decision === "cancel";
-  const fallback = out.find(refusal);
-  if (fallback && !shown.some(refusal)) shown[shown.length - 1] = fallback;
-  return shown;
-}
-
-/** The external events of one driver event (none for session and delta events). */
-export function toExternalEvents(
-  e: DriverEvent,
-  binding?: { treeId: string; turnId: string },
-): ExternalEvent[] {
-  switch (e.type) {
-    case "notice":
-      return [
-        { type: "external_notice", payload: { noticeId: safeId(e.noticeId, 128), code: e.code } },
-      ];
-    case "message":
-      return messageEvents(e.messageId, e.text);
-    case "activity": {
-      const detail = e.detail === undefined ? undefined : trimText(e.detail);
-      return [
-        {
-          type: "external_activity",
-          payload: {
-            activityId: safeId(e.activityId, 128),
-            title: trimTitle(e.title),
-            ...(detail !== undefined && { detail }),
-            status: e.status,
-          },
-        },
-      ];
-    }
-    case "request": {
-      if (!binding) throw Error("Missing request binding.");
-      const detail = e.detail === undefined ? undefined : trimText(e.detail);
-      return [
-        {
-          type: "external_request",
-          payload: {
-            requestId: safeId(e.requestId, 128),
-            ...(e.purpose !== undefined && { purpose: e.purpose }),
-            treeId: binding.treeId,
-            turnId: binding.turnId,
-            title: trimTitle(e.title),
-            ...(detail !== undefined && { detail }),
-            options: uniqueOptions(e.options).map((o) => ({
-              id: o.id,
-              answer: { decision: o.decision },
-              label: {
-                zh: clip(o.label.zh, EXTERNAL_EVENT_LIMITS.titleChars),
-                en: clip(o.label.en, EXTERNAL_EVENT_LIMITS.titleChars),
-              },
-            })),
-          },
-        },
-      ];
-    }
-    case "turn": {
-      if (!binding) throw Error("Missing turn binding.");
-      const diagnostic =
-        e.state === "failed" && e.diagnostic ? vendorDiagnostic(e.diagnostic) : undefined;
-      // Only the SDK projection reaches the journal and outbox. It masks diagnostics and
-      // rebuilds the pair from own numeric fields when both admission IDs are present.
-      const contextWindow =
-        e.state === "ended" && !e.cancelled
-          ? Object.getOwnPropertyDescriptor(e, "contextWindow")?.value
-          : undefined;
-      return parseExternalEvents([
-        {
-          type: "external_turn",
-          payload: {
-            ...binding,
-            state: e.state,
-            contextWindow,
-            ...(e.state === "failed" && { code: e.code ?? "other" }),
-            ...(diagnostic && { diagnostic }),
-          },
-        },
-      ]);
-    }
-    default:
-      return [];
-  }
-}
-
-/** Groups events into frames within the event count and the body limits. */
-export function batchEvents(events: ExternalEvent[]): ExternalEvent[][] {
-  const maxBody = Math.min(
-    EXTERNAL_EVENT_LIMITS.callBytes - ENVELOPE_BYTES,
-    DEVICE_SERVICE_EVENT_MAX_BODY - ENVELOPE_BYTES,
-  );
-  const batches: ExternalEvent[][] = [];
-  let current: ExternalEvent[] = [];
-  let size = 0;
-  for (const e of events) {
-    const n = jsonBytes(e) + 1;
-    if (
-      current.length > 0 &&
-      (current.length >= EXTERNAL_EVENT_LIMITS.events || size + n > maxBody)
-    ) {
-      batches.push(current);
-      current = [];
-      size = 0;
-    }
-    current.push(e);
-    size += n;
-  }
-  if (current.length > 0) batches.push(current);
-  return batches;
-}
 
 /** UTF-8 bytes of partial text one live frame carries at most (its head; the rest comes whole). */
 export const DELTA_MAX_BYTES = 16 * 1024;

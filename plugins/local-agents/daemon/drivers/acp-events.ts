@@ -2,7 +2,7 @@ import type { DriverEvent } from "../protocol.js";
 
 type Output = Extract<
   DriverEvent,
-  { type: "notice" | "activity" | "request" | "message" | "delta" }
+  { type: "notice" | "activity" | "request" | "request_closed" | "message" | "delta" }
 >;
 const BURST = 100;
 const PER_SECOND = 20;
@@ -44,6 +44,9 @@ export class AcpEvents {
         break;
       case "request":
         key = `r:${event.requestId}`;
+        break;
+      case "request_closed":
+        key = `rc:${event.requestId}`;
         break;
       default:
         key = `m:${event.messageId}`;
@@ -102,7 +105,12 @@ export class AcpEvents {
     clearTimeout(this.timer);
     this.finish = undefined;
     for (const { event } of this.pending.values()) {
-      if (event.type === "activity" || event.type === "message" || event.type === "notice")
+      if (
+        event.type === "activity" ||
+        event.type === "message" ||
+        event.type === "notice" ||
+        event.type === "request_closed"
+      )
         this.deliver(event);
     }
     this.pending.clear();
